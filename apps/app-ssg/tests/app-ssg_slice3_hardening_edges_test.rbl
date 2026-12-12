@@ -1,0 +1,171 @@
+// app-ssg Slice 3 hardening: additional public-API failure and boundary tests.
+//
+// These complement app-ssg_public_api_edge_test.rbl by covering the remaining
+// public helpers with absent values, malformed state, empty collections and
+// filesystem failure paths. Every fixture created here is removed again.
+test "escaping and text conversion guard absent and nested values"
+    import AppSsg
+    expect AppSsg.escape_html(nothing) to be ""
+    expect AppSsg.escape_html("a&b<c>") to be "a&amp;b&lt;c&gt;"
+    expect AppSsg.escape_attr(nothing) to be ""
+    expect AppSsg.xml_escape(nothing) to be ""
+    expect AppSsg.xml_escape("A & 'B'") to be "A &amp; &#39;B&#39;"
+    expect AppSsg.to_text_value(nothing) to be ""
+    expect AppSsg.to_text_value(12) to be "12"
+    expect AppSsg.to_text_value(yes) to be "yes"
+    expect AppSsg.html_to_text(nothing) to be ""
+    expect AppSsg.html_to_text("<div>a<br>b</div>") to be "a b"
+    expect AppSsg.html_to_text("&amp;lt;b&amp;gt;") to be "&lt;b&gt;"
+    expect AppSsg.truncate_text("abcdef", 3) to be "abc..."
+    expect AppSsg.truncate_text("abc", 3) to be "abc"
+    expect AppSsg.truncate_text("abcdef", -1) to be "abcdef"
+    expect AppSsg.truncate_text(nothing, 5) to be ""
+end
+test "date and url helpers reject impossible and partial input"
+    import AppSsg
+    expect AppSsg.date_iso("2024-02-29") to be "2024-02-29"
+    expect AppSsg.date_iso("2023-02-29") to be ""
+    expect AppSsg.date_iso("2024-02-30") to be ""
+    expect AppSsg.date_iso("2024-1-2") to be ""
+    expect AppSsg.date_iso("") to be ""
+    expect AppSsg.date_rfc822("2024-13-01") to be ""
+    expect AppSsg.date_rfc822("not-a-date") to be ""
+    expect AppSsg.url_absolute("https://example.com/", "https://other.example/x") to be "https://other.example/x"
+    expect AppSsg.url_absolute("https://example.com/", "") to be "https://example.com/"
+    expect AppSsg.url_absolute("", "") to be "/"
+    expect AppSsg.url_absolute("https://example.com", "/a") to be "https://example.com/a"
+    expect AppSsg.url_absolute("/", "a") to be "/a"
+end
+test "record maps normalize hostile shapes without entries"
+    import AppSsg
+    set empty to AppSsg.map_from_record(nothing)
+    expect length(empty.entries) to be 0
+    set populated to AppSsg.map_from_record({a: 1, b: "x"})
+    expect AppSsg.map_get(populated, "a").value to be 1
+    expect AppSsg.map_get(populated, "b").value to be "x"
+    expect AppSsg.map_get(populated, "missing").found to be no
+end
+test "cache primitives reject malformed and empty payloads"
+    import AppSsg
+    set empty to AppSsg.empty_cache(nothing)
+    expect empty.version to be 1
+    expect length(empty.entries) to be 0
+    expect length(empty.artifacts) to be 0
+    expect length(empty.sources) to be 0
+    expect AppSsg.cache_checksum(empty) to be AppSsg.cache_checksum({})
+    expect AppSsg.cache_validate("not a cache").ok to be no
+    expect AppSsg.cache_validate("not a cache").status to be "invalid"
+    expect AppSsg.cache_validate({version: 999}).status to be "version"
+    expect AppSsg.cache_validate(empty).ok to be yes
+    set sealed to AppSsg.cache_seal(empty)
+    expect AppSsg.cache_validate(sealed).ok to be yes
+    expect sealed.checksum to be AppSsg.cache_checksum(sealed)
+    set sealed.entries to [{source: "a.md", fingerprint: "f", output_hash: "h"}]
+    expect AppSsg.cache_validate(sealed).status to be "checksum"
+    expect AppSsg.cache_find(nothing, "a.md") to be nothing
+    expect AppSsg.cache_find("bad", "a.md") to be nothing
+    expect AppSsg.cache_find({entries: "bad"}, "a.md") to be nothing
+    set found to AppSsg.cache_find({entries: ["junk", {source: "a.md", fingerprint: "f"}]}, "a.md")
+    expect found.fingerprint to be "f"
+end
+test "cache persistence fails cleanly for blank and missing directories"
+    import AppSsg
+    set cache to AppSsg.empty_cache(nothing)
+    expect AppSsg.cache_load("").status to be "missing"
+    expect AppSsg.cache_save("", cache).ok to be no
+    expect AppSsg.cache_save("tests/fixtures/missing-dir/.edge2-cache.json", cache).ok to be no
+    expect files.exists("tests/fixtures/missing-dir/.edge2-cache.json") to be no
+    expect AppSsg.cache_backup_path("") to be ".bak"
+    set health to AppSsg.cache_health("tests/fixtures/public/.edge2-absent-cache.json")
+    expect health.status to be "missing"
+    expect health.recoverable to be no
+    expect AppSsg.cache_load_with_recovery("tests/fixtures/public/.edge2-absent-cache.json").source to be "primary"
+    expect AppSsg.cache_quarantine("").ok to be no
+    expect AppSsg.cache_quarantine("").skipped to be yes
+    expect AppSsg.cache_repair("").ok to be no
+    expect AppSsg.cache_repair("tests/fixtures/public/.edge2-absent-cache.json").ok to be yes
+end
+test "atomic writes and path relations reject absent values"
+    import AppSsg
+    expect AppSsg.write_file_atomic("", "x").ok to be no
+    expect AppSsg.write_file_atomic("tests/fixtures/missing-dir/.edge2-atomic.txt", "x").ok to be no
+    expect files.exists("tests/fixtures/missing-dir/.edge2-atomic.txt") to be no
+    expect AppSsg.same_path(nothing, "x") to be no
+    expect AppSsg.same_path("tests/fixtures/public", "tests/fixtures/public") to be yes
+    expect AppSsg.path_within(nothing, "tests/fixtures/public") to be no
+    expect AppSsg.path_within("tests/fixtures/public", "tests/fixtures/public") to be yes
+    expect AppSsg.path_within("tests/fixtures/publicity/page.html", "tests/fixtures/public") to be no
+    expect AppSsg.output_path_safe(".") to be yes
+    expect AppSsg.output_path_safe("../x") to be no
+end
+test "lock helpers reject blank paths and missing parents"
+    import AppSsg
+    set pid to AppSsg.current_pid()
+    set session to AppSsg.lock_session()
+    expect length(session) > 0 to be yes
+    expect contains(session, to_text(pid)) to be yes
+    set status to AppSsg.lock_status("")
+    expect status.held to be no
+    expect status.stale to be no
+    expect contains(status.message, "No lock path") to be yes
+    expect AppSsg.acquire_lock("", pid, session).ok to be no
+    expect AppSsg.release_lock("", pid).ok to be no
+    expect AppSsg.release_lock_session("", pid, session).ok to be no
+    expect AppSsg.lock_refresh("", pid, session).ok to be no
+    set missing_path to "tests/fixtures/missing-dir/.edge2.lock"
+    set acquired to AppSsg.acquire_lock(missing_path, pid, session)
+    expect acquired.ok to be no
+    expect files.exists(missing_path) to be no
+    expect AppSsg.release_lock("tests/fixtures/public/.edge2-absent.lock", pid).ok to be yes
+    expect AppSsg.release_lock_session("tests/fixtures/public/.edge2-absent.lock", pid, session).ok to be yes
+    expect AppSsg.cache_lock_path({}) to be "public/.ssg-cache.json.lock"
+end
+test "template include discovery and page dependencies follow nested partials"
+    import AppSsg
+    set tl to "{"
+    set tr to "}"
+    set partials to AppSsg.map_new(nothing)
+    set partials to AppSsg.map_put(partials, "header", tl + "% include \"footer\" %" + tr)
+    set partials to AppSsg.map_put(partials, "footer", "footer body")
+    expect AppSsg.template_include_names("plain", partials, []) to be []
+    set names to AppSsg.template_include_names(tl + "% include \"header\" %" + tr, partials, [])
+    expect names to be ["header", "footer"]
+    expect AppSsg.template_include_names(tl + "% include \"header\" %" + tr, partials, ["header"]) to be []
+    set deps to AppSsg.page_dependencies("a.md", "layout.html", tl + "% include \"ghost\" %" + tr, AppSsg.map_new(nothing), AppSsg.map_new(nothing))
+    expect contains(deps, "a.md") to be yes
+    expect contains(deps, "layout.html") to be yes
+    expect contains(deps, "partial:ghost") to be yes
+    expect contains(deps, "@site") to be yes
+    expect contains(deps, "@config") to be yes
+    set plain_deps to AppSsg.page_dependencies("a.md", "none", "", AppSsg.map_new(nothing), AppSsg.map_new(nothing))
+    expect plain_deps to be ["a.md", "@site", "@config"]
+end
+test "taxonomy output paths fall back when the nested parent is missing"
+    import AppSsg
+    expect AppSsg.taxonomy_output_path("tags", "red", {taxonomy_dir: "tests/fixtures/public/.edge2-tax"}, no) to be "tests/fixtures/public/.edge2-tax/tags/red.html"
+    expect AppSsg.taxonomy_output_path("tags", "", {taxonomy_dir: "tests/fixtures/public/.edge2-tax"}, yes) to be "tests/fixtures/public/.edge2-tax/tags/index.html"
+    expect AppSsg.taxonomy_output_path("tags", "red", {output_dir: "tests/fixtures/missing-dir"}, no) to be "tags-red.html"
+    expect AppSsg.taxonomy_output_path("tags", "red", {output_dir: "tests/fixtures/missing-dir", taxonomy_fallback: no}, no) to be "tags/red.html"
+    expect AppSsg.collect_taxonomies([], {taxonomies: "tags"}) to be []
+end
+test "feed and sitemap render stable empty documents"
+    import AppSsg
+    set feed to AppSsg.render_feed([], {base_url: "https://example.com"})
+    expect feed.ok to be yes
+    expect feed.count to be 0
+    expect contains(feed.output, "<channel>") to be yes
+    set sitemap to AppSsg.render_sitemap([], {base_url: "https://example.com"})
+    expect sitemap.ok to be yes
+    expect sitemap.count to be 0
+    expect contains(sitemap.output, "</urlset>") to be yes
+end
+test "partial directories and word counts handle missing and blank input"
+    import AppSsg
+    set missing to AppSsg.load_partials_dir("tests/fixtures/missing-partials-dir", nothing)
+    expect missing.ok to be no
+    expect contains(missing.message, "Partials directory not found") to be yes
+    expect length(missing.partials.entries) to be 0
+    expect AppSsg.word_count(nothing) to be 0
+    expect AppSsg.word_count("   \t\n") to be 0
+    expect AppSsg.word_count("one, two! three?") to be 3
+end
