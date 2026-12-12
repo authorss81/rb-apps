@@ -1,0 +1,513 @@
+test "public helper arithmetic and predicates handle boundary inputs"
+    import app_fzf_core
+    expect app_fzf_core.fz_char_at("abc", -1) to be ""
+    expect app_fzf_core.fz_char_at("abc", 9) to be ""
+    expect app_fzf_core.fz_char_at("abc", 1) to be "b"
+    expect app_fzf_core.fz_clamp(5, 1, 3) to be 3
+    expect app_fzf_core.fz_clamp(-5, 1, 3) to be 1
+    expect app_fzf_core.fz_wrap_index(-1, 3) to be 2
+    expect app_fzf_core.fz_wrap_index(4, 3) to be 1
+    expect app_fzf_core.fz_wrap_index(9, 0) to be 0
+    expect app_fzf_core.fz_min(3, 2) to be 2
+    expect app_fzf_core.fz_max(3, 2) to be 3
+    expect app_fzf_core.fz_prepend([2, 3], 1) to be [1, 2, 3]
+    expect app_fzf_core.fz_remove_at([1, 2, 3], 1) to be [1, 3]
+    expect app_fzf_core.fz_remove_at([1], 9) to be [1]
+    expect app_fzf_core.fz_unique_values(["a", "b", "a", "c", "b"]) to be ["a", "b", "c"]
+    expect app_fzf_core.fz_is_digit_char("7") to be yes
+    expect app_fzf_core.fz_is_digit_char("x") to be no
+    expect app_fzf_core.fz_is_alpha_char("Z") to be yes
+    expect app_fzf_core.fz_is_alpha_char("") to be no
+    expect app_fzf_core.fz_is_space_char("\t") to be yes
+    expect app_fzf_core.fz_is_space_char("x") to be no
+    expect app_fzf_core.fz_has_upper("abc") to be no
+    expect app_fzf_core.fz_has_upper("aBc") to be yes
+    expect app_fzf_core.fz_has_upper("123") to be no
+    expect app_fzf_core.fz_slice([1, 2, 3], 1, 9) to be [2, 3]
+    expect app_fzf_core.fz_slice([1, 2, 3], 9, 1) to be []
+    expect app_fzf_core.fz_reverse_values([1, 2, 3]) to be [3, 2, 1]
+    expect app_fzf_core.fz_is_boundary_char("") to be no
+    expect app_fzf_core.fz_is_boundary_char("/") to be yes
+    expect app_fzf_core.fz_is_boundary("fooBar", 3) to be yes
+    expect app_fzf_core.fz_is_boundary("foo", 2) to be no
+    expect app_fzf_core.fz_is_boundary("foo", 0) to be yes
+    expect app_fzf_core.fz_get_field({a: 1}, "a", 0) to be 1
+    expect app_fzf_core.fz_get_field({a: 1}, "b", 9) to be 9
+    expect app_fzf_core.fz_get_field(nothing, "a", 7) to be 7
+    expect app_fzf_core.fz_has_field({a: 1}, "a") to be yes
+    expect app_fzf_core.fz_has_field({a: 1}, "b") to be no
+    expect app_fzf_core.fz_has_field(nothing, "a") to be no
+    expect app_fzf_core.fz_case_sensitive("abc", {case_mode: "smart"}) to be no
+    expect app_fzf_core.fz_case_sensitive("Abc", {case_mode: "smart"}) to be yes
+    expect app_fzf_core.fz_case_sensitive("abc", {case_mode: "sensitive"}) to be yes
+    expect app_fzf_core.fz_case_sensitive("Abc", {case_mode: "insensitive"}) to be no
+    expect app_fzf_core.fz_effective_total(10, {max_results: 3}) to be 3
+    expect app_fzf_core.fz_effective_total(10, {max_results: 0}) to be 10
+    expect app_fzf_core.fz_effective_total(10, {max_results: 99}) to be 10
+    set empty to app_fzf_core.fz_initial_state([], {}, [])
+    set empty.page_size to 0
+    set empty.cursor to 5
+    set visible to app_fzf_core.fz_ensure_visible(empty)
+    expect visible.cursor to be 0
+    expect visible.offset to be 0
+    expect visible.page_size to be 0
+end
+test "lazy helpers materialize in bounded windows and respect limits"
+    import app_fzf_core
+    set items to []
+    set i to 0
+    while i < 2100
+        set items to push(items, "item_" + to_text(i))
+        set i to i + 1
+    end
+    expect app_fzf_core.fz_should_lazy(items, {}, "x", "score") to be no
+    expect app_fzf_core.fz_should_lazy(items, {}, "", "reverse") to be no
+    expect app_fzf_core.fz_should_lazy(items, {select_all: yes}, "", "score") to be no
+    expect app_fzf_core.fz_should_lazy(["a"], {}, "", "score") to be no
+    expect app_fzf_core.fz_should_lazy(items, {}, "", "score") to be yes
+    set state to app_fzf_core.fz_initial_state(items, {}, [])
+    expect state.lazy to be yes
+    expect app_fzf_core.fz_lazy_state(state) to be yes
+    expect app_fzf_core.fz_matched_count(state) to be 2100
+    expect length(state.filtered) < 2100 to be yes
+    set partial to app_fzf_core.fz_materialize_through(state, 100)
+    expect length(partial.filtered) >= 100 to be yes
+    expect partial.lazy to be yes
+    set all to app_fzf_core.fz_materialize_all(partial)
+    expect all.lazy to be no
+    expect length(all.filtered) to be 2100
+    set limited to app_fzf_core.fz_initial_state(items, {max_results: 5}, [])
+    expect app_fzf_core.fz_matched_count(limited) to be 5
+    set materialized to app_fzf_core.fz_materialize_all(limited)
+    expect length(materialized.filtered) to be 5
+    set ranged to app_fzf_core.fz_make_result_range(["a", "b", "c"], 1, 9)
+    expect length(ranged) to be 2
+    expect ranged[0].item to be "b"
+    expect ranged[0].index to be 1
+    expect ranged[1].length to be 1
+end
+test "terminal and ansi helpers tolerate lone escapes and zero widths"
+    import app_fzf_core
+    set esc to bytes.text([27])
+    expect app_fzf_core.fz_ansi_end(esc + "[31mX", 0) to be 5
+    expect app_fzf_core.fz_ansi_end("abc", 0) to be 0
+    expect app_fzf_core.fz_ansi_end(esc + "31m", 0) to be 0
+    expect app_fzf_core.fz_visible_length(esc + "[31mab" + esc + "[0m") to be 2
+    expect app_fzf_core.fz_visible_length("a" + esc) to be 2
+    expect app_fzf_core.fz_ansi_clear(yes) to be esc + "[2J" + esc + "[H"
+    expect app_fzf_core.fz_fit("", 3) to be "   "
+    expect app_fzf_core.fz_fit_right("abcdef", 3) to be "abc"
+    expect app_fzf_core.fz_fit_right("", 2) to be "  "
+end
+test "file splitting globbing and walk filters cover CR LF and separators"
+    import app_fzf_core
+    set path to "tests/app_fzf_edge_records.txt"
+    files.write(path, "a\r\nb\r\n")
+    expect app_fzf_core.fz_read_records(path, no) to be ["a", "b"]
+    expect app_fzf_core.fz_split_text_lines("") to be []
+    expect app_fzf_core.fz_split_text_lines("\n") to be [""]
+    expect app_fzf_core.fz_split_text_lines("a\n\n") to be ["a", ""]
+    expect app_fzf_core.fz_strip_trailing_cr("x\r\r") to be "x\r"
+    expect app_fzf_core.fz_is_directory("tests") to be yes
+    expect app_fzf_core.fz_is_directory("tests/fixtures/walk_v1/a.txt") to be no
+    expect app_fzf_core.fz_is_directory("tests/no_such_dir_xyz") to be no
+    expect app_fzf_core.fz_regex_escape_char(".") to be "\\."
+    expect app_fzf_core.fz_regex_escape_char("a") to be "a"
+    expect app_fzf_core.fz_glob_to_regex("*.log") to be "^[^/]*\\.log$"
+    expect app_fzf_core.fz_glob_match("*.log", "x.log") to be yes
+    expect app_fzf_core.fz_glob_match("*.log", "a/b.log") to be no
+    expect app_fzf_core.fz_glob_match("**/*.log", "a/b.log") to be yes
+    expect app_fzf_core.fz_glob_match("", "x") to be no
+    expect app_fzf_core.fz_walk_hidden_name(".git") to be yes
+    expect app_fzf_core.fz_walk_hidden_name("..") to be yes
+    expect app_fzf_core.fz_walk_hidden_name("src") to be no
+    expect app_fzf_core.fz_walk_excluded("a.log", "a.log", ["*.log"]) to be yes
+    expect app_fzf_core.fz_walk_excluded("src/a.log", "a.log", ["src/*.log"]) to be yes
+    expect app_fzf_core.fz_walk_excluded("src/a.rb", "a.rb", ["*.log"]) to be no
+    files.delete(path)
+end
+test "preview formatting clamps negative offsets and reports boundaries"
+    import app_fzf_core
+    set options to app_fzf_core.fz_preview_options(2, 20, 1, yes)
+    expect options.preview to be yes
+    expect options.preview_lines to be 2
+    expect options.preview_width to be 20
+    expect options.preview_offset to be 1
+    expect options.preview_numbers to be yes
+    expect app_fzf_core.fz_format_numbered_lines([], 0, 3, 10, yes) to be ["(empty file)"]
+    expect app_fzf_core.fz_format_numbered_lines(["a", "b"], 9, 3, 10, yes) to be ["(end of file)"]
+    set formatted to app_fzf_core.fz_format_numbered_lines(["a", "b"], -5, 1, 10, yes)
+    expect length(formatted) to be 1
+    expect text.starts_with(formatted[0], "1") to be yes
+    set negative_count to app_fzf_core.fz_format_numbered_lines(["a"], 0, -1, 10, yes)
+    expect negative_count to be []
+    expect app_fzf_core.fz_render_preview("a", {preview: no}) to be ""
+    expect text.contains(app_fzf_core.fz_render_preview(nothing, {preview: yes, preview_width: 20}), "(no selection)") to be yes
+end
+test "selection preview help and sort helpers are reversible"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta"], {multi: yes}, [])
+    expect app_fzf_core.fz_is_selected(state, "alpha") to be no
+    set state to app_fzf_core.fz_toggle_selection(state)
+    expect app_fzf_core.fz_is_selected(state, "alpha") to be yes
+    expect app_fzf_core.fz_result_selected(state, state.filtered[0]) to be yes
+    set state to app_fzf_core.fz_clear_selection(state)
+    expect app_fzf_core.fz_selection_count(state) to be 0
+    set state to app_fzf_core.fz_toggle_preview(state)
+    expect state.preview to be no
+    expect state.message to be "Preview off"
+    set state to app_fzf_core.fz_toggle_preview(state)
+    expect state.preview to be yes
+    set state to app_fzf_core.fz_toggle_help(state)
+    expect state.show_help to be yes
+    set state to app_fzf_core.fz_toggle_help(state)
+    expect state.show_help to be no
+    set state.preview_offset to 3
+    set state to app_fzf_core.fz_scroll_preview(state, -9)
+    expect state.preview_offset to be 0
+    set state to app_fzf_core.fz_scroll_preview(state, -9)
+    expect state.preview_offset to be 0
+    set state to app_fzf_core.fz_scroll_preview(state, 2)
+    expect state.preview_offset to be 2
+    expect state.sort_mode to be "score"
+    set state to app_fzf_core.fz_toggle_sort(state)
+    expect state.sort_mode to be "index"
+    set state to app_fzf_core.fz_toggle_sort(state)
+    expect state.sort_mode to be "reverse"
+    set state to app_fzf_core.fz_toggle_sort(state)
+    expect state.sort_mode to be "score"
+    expect text.contains(state.message, "Sort:") to be yes
+end
+test "binding helpers normalize keys quote safely and reject unknown actions"
+    import app_fzf_core
+    expect app_fzf_core.fz_normalize_key(" RETURN ") to be "enter"
+    expect app_fzf_core.fz_normalize_key("Escape") to be "esc"
+    expect app_fzf_core.fz_normalize_key("Control-X") to be "ctrl-x"
+    expect app_fzf_core.fz_normalize_key("C-/") to be "ctrl-/"
+    expect app_fzf_core.fz_normalize_key("PageUp") to be "pgup"
+    expect app_fzf_core.fz_normalize_key("shift-tab") to be "btab"
+    expect app_fzf_core.fz_normalize_key("spacebar") to be "space"
+    expect app_fzf_core.fz_normalize_key("   ") to be ""
+    expect app_fzf_core.fz_binding_actions("execute") to be yes
+    expect app_fzf_core.fz_binding_actions("clear-selection") to be yes
+    expect app_fzf_core.fz_binding_actions("nope") to be no
+    expect app_fzf_core.fz_shell_quote("a'b") to be "'a'\\''b'"
+    expect app_fzf_core.fz_shell_quote_list(["a", "b c"]) to be "'a' 'b c'"
+    expect app_fzf_core.fz_is_literal_key("a") to be yes
+    expect app_fzf_core.fz_is_literal_key("ctrl-a") to be no
+    expect app_fzf_core.fz_is_literal_key("enter") to be no
+    expect app_fzf_core.fz_is_literal_key("space") to be no
+    expect app_fzf_core.fz_is_literal_key("") to be no
+    expect app_fzf_core.fz_template_token("bogus", {}, [], "", "", "", "") to be nothing
+    set binding to app_fzf_core.fz_parse_binding("ctrl-x:abort")
+    expect app_fzf_core.fz_binding_for([binding], "CTRL-X").key to be "ctrl-x"
+    expect app_fzf_core.fz_binding_for([binding], "ctrl-z") to be nothing
+    set state to app_fzf_core.fz_initial_state(["alpha"], {}, [])
+    set aborted to app_fzf_core.fz_apply_binding(state, binding)
+    expect aborted.action to be "abort"
+    expect aborted.running to be no
+    set unknown to app_fzf_core.fz_apply_binding(state, {action: "bogus", key: "x", command: ""})
+    expect unknown.running to be yes
+    expect text.contains(unknown.message, "Unknown action") to be yes
+end
+test "control records preview lifecycle and debounce helpers are defensive"
+    import app_fzf_core
+    set table to app_fzf_core.fz_control_char_table()
+    expect length(table) to be 33
+    expect text.contains(table, bytes.text([0])) to be yes
+    expect text.contains(table, bytes.text([127])) to be yes
+    set record to app_fzf_core.fz_record_with({a: 1, b: 2}, "b", 9)
+    expect record.a to be 1
+    expect record.b to be 9
+    set added to app_fzf_core.fz_record_with({a: 1}, "c", 3)
+    expect added.c to be 3
+    set state to app_fzf_core.fz_initial_state(["alpha"], {}, [])
+    set begun to app_fzf_core.fz_preview_begin(state)
+    expect begun.preview_generation to be 1
+    expect begun.preview_cleanup_pending to be yes
+    set cleaned to app_fzf_core.fz_preview_cleanup(begun)
+    expect cleaned.cleaned to be yes
+    expect cleaned.killed to be 1
+    expect cleaned.state.preview_cleanup_pending to be no
+    expect app_fzf_core.fz_preview_cleanup(cleaned.state).killed to be 0
+    set interrupted to app_fzf_core.fz_preview_interrupt(state)
+    expect interrupted.preview_interrupted to be yes
+    expect interrupted.preview_cleanup_pending to be yes
+    expect app_fzf_core.fz_preview_command_lines(interrupted) to be ["(preview interrupted)"]
+    expect app_fzf_core.fz_preview_command_lines(state) to be ["(preview pending)"]
+    set empty_output to app_fzf_core.fz_record_with(state, "preview_output", "")
+    expect app_fzf_core.fz_preview_command_lines(empty_output) to be ["(no preview output)"]
+    expect app_fzf_core.fz_debounce_ready(0, 100, 30) to be yes
+    expect app_fzf_core.fz_debounce_ready(100, 110, 30) to be no
+    expect app_fzf_core.fz_debounce_ready(100, 130, 30) to be yes
+    expect app_fzf_core.fz_debounce_ready(100, 110, 0) to be yes
+    set batch to app_fzf_core.fz_debounce_batch(["a", "b"], 30)
+    expect batch.keys to be ["a", "b"]
+    expect batch.count to be 2
+    expect batch.wait_ms to be 30
+end
+test "argv helpers validate values inline forms and stdin detection"
+    import app_fzf_core
+    set defaults to app_fzf_core.fz_default_options(nothing)
+    expect defaults.input to be ""
+    expect defaults.multi to be yes
+    expect defaults.workers to be 1
+    expect app_fzf_core.fz_parse_uint("0") to be 0
+    expect app_fzf_core.fz_parse_uint("007") to be 7
+    expect app_fzf_core.fz_parse_uint("-1") to be nothing
+    expect app_fzf_core.fz_parse_uint("") to be nothing
+    expect app_fzf_core.fz_parse_uint("12x") to be nothing
+    set inline to app_fzf_core.fz_take_value(["--flag", "value"], 0, "inline", "--flag")
+    expect inline.value to be "inline"
+    expect inline.next to be 1
+    expect inline.error to be nothing
+    set separate to app_fzf_core.fz_take_value(["--flag", "value"], 0, nothing, "--flag")
+    expect separate.value to be "value"
+    expect separate.next to be 2
+    set missing to app_fzf_core.fz_take_value(["--flag"], 0, nothing, "--flag")
+    expect text.contains(missing.error, "needs a value") to be yes
+    set extras to app_fzf_core.fz_extract_extras(defaults, ["--walk", "src", "--walk-depth", "2", "--hidden", "--dirs", "--exclude", "*.log", "--debounce=5", "--candidate-limit=3", "--stream", "--tui", "raw", "--unknown"])
+    expect extras.options.walk to be ["src"]
+    expect extras.options.walk_depth to be 2
+    expect extras.options.walk_hidden to be yes
+    expect extras.options.walk_dirs to be yes
+    expect extras.options.walk_exclude to be ["*.log"]
+    expect extras.options.debounce_ms to be 5
+    expect extras.options.candidate_limit to be 3
+    expect extras.options.stream to be yes
+    expect extras.options.tui_mode to be "raw"
+    expect extras.rest to be ["--unknown"]
+    expect text.contains(app_fzf_core.fz_extract_extras(defaults, ["--walk"]).options.error, "needs a value") to be yes
+    expect text.contains(app_fzf_core.fz_extract_extras(defaults, ["--walk-depth", "x"]).options.error, "non-negative") to be yes
+    expect text.contains(app_fzf_core.fz_extract_extras(defaults, ["--tui", "bogus"]).options.error, "line, raw, or auto") to be yes
+    expect app_fzf_core.fz_uses_stdin(app_fzf_core.fz_parse_args(["--input", "-"])) to be yes
+    expect app_fzf_core.fz_uses_stdin(app_fzf_core.fz_parse_args(["--", "-"])) to be yes
+    expect app_fzf_core.fz_uses_stdin(app_fzf_core.fz_parse_args(["--input", "file"])) to be no
+end
+test "candidate bounding and stream helpers keep only the newest window"
+    import app_fzf_core
+    set bounded to app_fzf_core.fz_bound_candidates(["a", "b", "c"], 2)
+    expect bounded.candidates to be ["b", "c"]
+    expect bounded.dropped to be 1
+    expect app_fzf_core.fz_bound_candidates(["a"], 0).candidates to be ["a"]
+    expect app_fzf_core.fz_bound_candidates(["a"], -1).candidates to be ["a"]
+    set state to app_fzf_core.fz_stream_state(2)
+    set state to app_fzf_core.fz_stream_push_many(state, ["a", "b", "c"])
+    expect state.candidates to be ["b", "c"]
+    expect state.seen to be 3
+    expect state.dropped to be 1
+    set options to app_fzf_core.fz_stream_filter_options(state)
+    expect options.exact to be no
+    expect options.case_mode to be "smart"
+    set state to app_fzf_core.fz_stream_query(state, "c")
+    expect state.matched to be 1
+    expect app_fzf_core.fz_stream_output_items(state) to be ["c"]
+    set state to app_fzf_core.fz_stream_toggle(state, 0)
+    expect length(state.selected) to be 1
+    expect app_fzf_core.fz_stream_output_items(state) to be ["c"]
+    set state to app_fzf_core.fz_stream_toggle(state, 9)
+    expect length(state.selected) to be 1
+    set empty to app_fzf_core.fz_stream_query(app_fzf_core.fz_stream_state(0), "zzz")
+    expect app_fzf_core.fz_stream_output_items(empty) to be []
+end
+test "matching internals expose consistent scores positions and ordering"
+    import app_fzf_core
+    expect app_fzf_core.fz_has_positive_query("!a") to be no
+    expect app_fzf_core.fz_has_positive_query("a !b") to be yes
+    expect app_fzf_core.fz_has_positive_query("") to be no
+    expect app_fzf_core.fz_has_positive_query("^$") to be yes
+    expect app_fzf_core.fz_fuzzy_match_options("ab", "aXb", {}).matched to be yes
+    expect app_fzf_core.fz_fuzzy_match_options("AB", "ab", {}).matched to be no
+    expect app_fzf_core.fz_fuzzy_match_options("", "ab", {}).matched to be yes
+    expect app_fzf_core.fz_fuzzy_match_options("abc", "ab", {}).matched to be no
+    set equal_term to {text: "ab", mode: "equal", negate: no}
+    expect app_fzf_core.fz_term_match(equal_term, "ab").matched to be yes
+    expect app_fzf_core.fz_term_match(equal_term, "abx").matched to be no
+    set fuzzy_term to {text: "ab", mode: "fuzzy", negate: no}
+    expect app_fzf_core.fz_term_match_options(fuzzy_term, "a_b", {exact: yes}).matched to be no
+    expect app_fzf_core.fz_term_match_options(fuzzy_term, "aXb", {exact: yes}).matched to be no
+    set fast to app_fzf_core.fz_term_match_fast(fuzzy_term, "aXb", {})
+    set full to app_fzf_core.fz_term_match(fuzzy_term, "aXb")
+    expect fast.matched to be yes
+    expect fast.score to be full.score
+    expect app_fzf_core.fz_term_match_fast({text: "", mode: "fuzzy", negate: no}, "x", {}).matched to be yes
+    expect app_fzf_core.fz_term_match_fast({text: "abc", mode: "fuzzy", negate: no}, "ab", {}).matched to be no
+    expect app_fzf_core.fz_merge_positions([1, 3], [2, 3]) to be [1, 3, 2]
+    expect app_fzf_core.fz_range_positions(2, 3) to be [2, 3, 4]
+    expect app_fzf_core.fz_result_before({score: 5, length: 9, index: 9}, {score: 4, length: 1, index: 0}) to be yes
+    expect app_fzf_core.fz_result_before({score: 5, length: 1, index: 9}, {score: 5, length: 2, index: 0}) to be yes
+    expect app_fzf_core.fz_result_before({score: 5, length: 1, index: 1}, {score: 5, length: 1, index: 2}) to be yes
+    expect app_fzf_core.fz_result_before({score: 1, length: 1, index: 3}, {score: 2, length: 1, index: 0}) to be no
+    set parsed to app_fzf_core.fz_parse_query("ab !xy")
+    set scored to app_fzf_core.fz_score_candidate(0, "aXbZ", parsed, {}, 10)
+    expect scored.ok to be yes
+    expect scored.index to be 10
+    expect scored.length to be 4
+    expect length(scored.positions) to be 2
+    set fast_scored to app_fzf_core.fz_score_candidate_fast(0, "aXbZ", parsed, {}, 10)
+    expect fast_scored.ok to be yes
+    expect fast_scored.score to be scored.score
+    expect app_fzf_core.fz_score_candidate(0, "xy", parsed, {}, 0).ok to be no
+    set core to app_fzf_core.fz_filter_core(["aXbZ", "xy", "ab"], "ab !xy", {}, 0)
+    expect length(core) to be 2
+    set sorted to app_fzf_core.fz_sort_results([{item: "b", score: 1, positions: [], index: 1, length: 1}, {item: "a", score: 9, positions: [], index: 2, length: 1}])
+    expect sorted[0].item to be "a"
+    set by_index to app_fzf_core.fz_sort_by_index([{item: "b", score: 1, positions: [], index: 2, length: 1}, {item: "a", score: 9, positions: [], index: 0, length: 1}])
+    expect by_index[0].item to be "a"
+    expect app_fzf_core.fz_reverse_results([1, 2, 3]) to be [3, 2, 1]
+end
+test "list rows and help lines sanitize and mark state"
+    import app_fzf_core
+    set help to app_fzf_core.fz_help_lines("score")
+    expect length(help) > 0 to be yes
+    expect text.contains(text.join(help, "\n"), "Keys:") to be yes
+    set state to app_fzf_core.fz_initial_state(["alpha"], {multi: yes}, [])
+    set row to app_fzf_core.fz_list_row(state.filtered[0], state, yes)
+    expect text.starts_with(row, "> [ ] ") to be yes
+    set state to app_fzf_core.fz_toggle_selection(state)
+    expect text.starts_with(app_fzf_core.fz_list_row(state.filtered[0], state, yes), "> [x] ") to be yes
+    expect text.starts_with(app_fzf_core.fz_list_row(state.filtered[0], state, no), "  [x] ") to be yes
+    set single to app_fzf_core.fz_initial_state(["alpha"], {multi: no}, [])
+    expect app_fzf_core.fz_list_row(single.filtered[0], single, no) to be "  alpha"
+end
+test "temporary paths and atomic writes avoid sidecar collisions"
+    import app_fzf_core
+    set path to "tests/app_fzf_edge_atomic.txt"
+    set first_temp to path + ".tmp"
+    set second_temp to path + ".tmp.0"
+    set third_temp to path + ".tmp.1"
+    for each candidate in [path, path + ".bak", first_temp, second_temp, third_temp]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect text.ends_with(app_fzf_core.fz_unique_temp_path(path), ".tmp") to be yes
+    files.write(first_temp, "occupied")
+    expect app_fzf_core.fz_unique_temp_path(path) to be second_temp
+    files.write(second_temp, "occupied")
+    expect app_fzf_core.fz_unique_temp_path(path) to be third_temp
+    set atomic to app_fzf_core.fz_write_file_atomic(path, "one\ntwo")
+    expect atomic.ok to be yes
+    expect atomic.wrote to be yes
+    expect files.read(path) to be "one\ntwo"
+    set replaced to app_fzf_core.fz_write_file_safe(path, "three", yes)
+    expect replaced.ok to be yes
+    expect replaced.backed_up to be yes
+    expect files.read(path) to be "three"
+    expect files.read(path + ".bak") to be "one\ntwo"
+    for each candidate in [path, path + ".bak", first_temp, second_temp, third_temp]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "history internals preserve whitespace entries and bound oldest data"
+    import app_fzf_core
+    set nul to bytes.text([0])
+    expect app_fzf_core.fz_history_content(["a", "b"]) to be "a\nb"
+    expect app_fzf_core.fz_history_content([]) to be ""
+    expect app_fzf_core.fz_history_bounded(["a", "b", "c"], 2) to be ["b", "c"]
+    expect app_fzf_core.fz_history_bounded(["a"], 0) to be []
+    expect app_fzf_core.fz_history_bounded(["a"], 5) to be ["a"]
+    set parsed to app_fzf_core.fz_history_parse("a\n  spaced  \n\nbad" + nul + "line\n")
+    expect parsed.entries to be ["a", "  spaced  "]
+    expect parsed.invalid to be 1
+    expect parsed.count to be 3
+    set path to "tests/app_fzf_edge_history_internal.txt"
+    set backup to path + ".bak"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    set spaced to app_fzf_core.fz_history_append(path, "  ", 5, no)
+    expect spaced.ok to be yes
+    expect spaced.wrote to be yes
+    expect spaced.entries to be ["  "]
+    expect app_fzf_core.fz_history_parse(files.read(path)).entries to be ["  "]
+    set recorded to app_fzf_core.fz_history_record_with_options(path, "x", 5, no)
+    expect recorded.ok to be yes
+    expect recorded.entries to be ["  ", "x"]
+    files.delete(path)
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+end
+test "cli wrappers expose version status codes and history actions"
+    import app_fzf_core
+    set path to "tests/app_fzf_edge_cli.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a\n")
+    expect app_fzf_core.fz_run_value(["--version"]).output to be "app-fzf 0.1.0"
+    expect app_fzf_core.fz_run_value(["--bogus"]).ok to be no
+    set hit to app_fzf_core.fz_run(["--filter", "", "--input", path])
+    expect hit.status to be "match"
+    expect app_fzf_core.fz_exit_code(hit) to be 0
+    set miss to app_fzf_core.fz_run(["--filter", "zzz", "--input", path])
+    expect miss.status to be "no-match"
+    expect app_fzf_core.fz_exit_code(miss) to be 1
+    set bad to app_fzf_core.fz_run(["--bogus"])
+    expect bad.status to be "error"
+    expect app_fzf_core.fz_exit_code(bad) to be 2
+    set action to app_fzf_core.fz_run_history_action(app_fzf_core.fz_parse_args(["--history", path, "--history-clear"]))
+    expect action.ok to be yes
+    expect text.contains(action.output, "History cleared") to be yes
+    expect files.read(path) to be ""
+    files.delete(path)
+end
+test "interactive finish persists selections and history only when accepted"
+    import app_fzf_core
+    set output to "tests/app_fzf_edge_finish_out.txt"
+    set history to "tests/app_fzf_edge_finish_history.txt"
+    set aborted_output to "tests/app_fzf_edge_finish_aborted.txt"
+    for each candidate in [output, history, aborted_output]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta"], {multi: yes}, [])
+    set state to app_fzf_core.fz_set_query(state, "al")
+    set state to app_fzf_core.fz_accept(state)
+    set options to app_fzf_core.fz_parse_args(["--output", output, "--history", history, "--history-limit", "5"])
+    set finish to app_fzf_core.fz_interactive_finish(state, options)
+    expect finish.ok to be yes
+    expect finish.count to be 1
+    expect finish.output to be "alpha"
+    expect files.read(output) to be "alpha"
+    expect files.read(history) to be "al"
+    set aborted to app_fzf_core.fz_initial_state(["alpha"], {multi: yes}, [])
+    set aborted_options to app_fzf_core.fz_parse_args(["--output", aborted_output])
+    set aborted_finish to app_fzf_core.fz_interactive_finish(aborted, aborted_options)
+    expect aborted_finish.count to be 0
+    expect files.exists(aborted_output) to be no
+    for each candidate in [output, history, aborted_output]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "history import and output collisions fail before touching files"
+    import app_fzf_core
+    set path to "tests/app_fzf_edge_import_target.txt"
+    set missing to "tests/app_fzf_edge_import_missing.txt"
+    for each candidate in [path, missing]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set imported to app_fzf_core.fz_history_import(path, missing, 5)
+    expect imported.ok to be no
+    expect text.contains(imported.message, "does not exist") to be yes
+    expect files.exists(path) to be no
+    expect text.contains(app_fzf_core.fz_parse_args(["--history", path, "--output", path]).error, "different files") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--history", path, "--history-export", "--output", path]).error, "different files") to be yes
+    expect app_fzf_core.fz_parse_args(["--history", path, "--output", "-"]).error to be nothing
+    for each candidate in [path, missing]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

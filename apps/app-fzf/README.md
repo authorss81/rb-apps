@@ -112,6 +112,11 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
 - `tests/app-fzf_slice1_streaming_test.rbl` - preview protocol expansion,
   stale-output rejection, control-character sanitization, bounded streaming
   candidates, multi-select, redraw coalescing, and resize behavior.
+- `tests/app-fzf_slice3_edge_cases_test.rbl` - slice 3 hardening coverage for
+  helper boundaries, lazy materialization, ANSI fitting, glob/walk helpers,
+  preview/history internals, argv validation, matching internals, bindings,
+  atomic writes, CLI status codes, persistence, import failures, and file
+  collisions.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Usage

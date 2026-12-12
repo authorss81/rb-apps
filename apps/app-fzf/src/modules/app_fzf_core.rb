@@ -697,6 +697,27 @@ to fz_score_candidate_fast(fz_score_candidate_fast__index, fz_score_candidate_fa
     end
     give back {ok: fz_score_candidate_fast__ok, item: fz_score_candidate_fast__candidate, score: fz_score_candidate_fast__score, positions: [], index: fz_score_candidate_fast__base_index + fz_score_candidate_fast__index, length: length(to_text(fz_score_candidate_fast__candidate))}
 end
+to fz_score_candidate(fz_score_candidate__index, fz_score_candidate__candidate, fz_score_candidate__parsed, fz_score_candidate__options, fz_score_candidate__base_index)
+    set fz_score_candidate__ok to yes
+    set fz_score_candidate__score to 0
+    set fz_score_candidate__positions to []
+    for each fz_score_candidate__term in fz_score_candidate__parsed.terms
+        set fz_score_candidate__match to fz_term_match_options(fz_score_candidate__term, fz_score_candidate__candidate, fz_score_candidate__options)
+        if fz_score_candidate__term.negate is yes then
+            if fz_score_candidate__match.matched is yes then
+                set fz_score_candidate__ok to no
+            end
+        else
+            if fz_score_candidate__match.matched is no then
+                set fz_score_candidate__ok to no
+            else
+                set fz_score_candidate__score to fz_score_candidate__score + fz_score_candidate__match.score
+                set fz_score_candidate__positions to fz_merge_positions(fz_score_candidate__positions, fz_score_candidate__match.positions)
+            end
+        end
+    end
+    give back {ok: fz_score_candidate__ok, item: fz_score_candidate__candidate, score: fz_score_candidate__score, positions: fz_score_candidate__positions, index: fz_score_candidate__base_index + fz_score_candidate__index, length: length(to_text(fz_score_candidate__candidate))}
+end
 to fz_filter_core(fz_filter_core__ffc_candidates, fz_filter_core__ffc_query, fz_filter_core__ffc_options, fz_filter_core__ffc_base_index)
     set fz_filter_core__ffc_parsed to fz_parse_query(fz_filter_core__ffc_query)
     if length(fz_filter_core__ffc_parsed.terms) is 0 then
@@ -721,27 +742,6 @@ to fz_filter_core(fz_filter_core__ffc_candidates, fz_filter_core__ffc_query, fz_
         give back fz_filter_core__ffc_results
     end
     give back fz_sort_results(fz_filter_core__ffc_results)
-end
-to fz_score_candidate(fz_score_candidate__index, fz_score_candidate__candidate, fz_score_candidate__parsed, fz_score_candidate__options, fz_score_candidate__base_index)
-    set fz_score_candidate__ok to yes
-    set fz_score_candidate__score to 0
-    set fz_score_candidate__positions to []
-    for each fz_score_candidate__term in fz_score_candidate__parsed.terms
-        set fz_score_candidate__match to fz_term_match_options(fz_score_candidate__term, fz_score_candidate__candidate, fz_score_candidate__options)
-        if fz_score_candidate__term.negate is yes then
-            if fz_score_candidate__match.matched is yes then
-                set fz_score_candidate__ok to no
-            end
-        else
-            if fz_score_candidate__match.matched is no then
-                set fz_score_candidate__ok to no
-            else
-                set fz_score_candidate__score to fz_score_candidate__score + fz_score_candidate__match.score
-                set fz_score_candidate__positions to fz_merge_positions(fz_score_candidate__positions, fz_score_candidate__match.positions)
-            end
-        end
-    end
-    give back {ok: fz_score_candidate__ok, item: fz_score_candidate__candidate, score: fz_score_candidate__score, positions: fz_score_candidate__positions, index: fz_score_candidate__base_index + fz_score_candidate__index, length: length(to_text(fz_score_candidate__candidate))}
 end
 to fz_batch_sizes(fz_batch_sizes__fbs_total, fz_batch_sizes__fbs_workers)
     if fz_batch_sizes__fbs_total <= 0 then
@@ -1146,6 +1146,12 @@ to fz_format_numbered_lines(fz_format_numbered_lines__fnl_lines, fz_format_numbe
     set fz_format_numbered_lines__fnl_out to []
     if length(fz_format_numbered_lines__fnl_lines) is 0 then
         give back ["(empty file)"]
+    end
+    if fz_format_numbered_lines__fnl_start < 0 then
+        set fz_format_numbered_lines__fnl_start to 0
+    end
+    if fz_format_numbered_lines__fnl_count < 0 then
+        set fz_format_numbered_lines__fnl_count to 0
     end
     set fz_format_numbered_lines__fnl_end to fz_min(length(fz_format_numbered_lines__fnl_lines), fz_format_numbered_lines__fnl_start + fz_format_numbered_lines__fnl_count)
     if fz_format_numbered_lines__fnl_start >= length(fz_format_numbered_lines__fnl_lines) then
@@ -2306,7 +2312,13 @@ to fz_non_tty_output(fz_non_tty_output__fnt_text, fz_non_tty_output__fnt_query, 
     if fz_get_field(fz_non_tty_output__fnt_options, "print0", no) is yes then
         set fz_non_tty_output__fnt_separator to FZ_NUL
     end
-    give back {ok: yes, output: text.join(fz_non_tty_output__fnt_lines, fz_non_tty_output__fnt_separator), count: length(fz_non_tty_output__fnt_items), items: fz_non_tty_output__fnt_items, candidates: fz_non_tty_output__fnt_bound.candidates, seen: length(fz_non_tty_output__fnt_candidates), dropped: fz_non_tty_output__fnt_bound.dropped, terminal_sequences: no, status: "match", exit_code: 0}
+    set fz_non_tty_output__fnt_status to "match"
+    set fz_non_tty_output__fnt_exit_code to 0
+    if length(fz_non_tty_output__fnt_items) is 0 then
+        set fz_non_tty_output__fnt_status to "no-match"
+        set fz_non_tty_output__fnt_exit_code to 1
+    end
+    give back {ok: yes, output: text.join(fz_non_tty_output__fnt_lines, fz_non_tty_output__fnt_separator), count: length(fz_non_tty_output__fnt_items), items: fz_non_tty_output__fnt_items, candidates: fz_non_tty_output__fnt_bound.candidates, seen: length(fz_non_tty_output__fnt_candidates), dropped: fz_non_tty_output__fnt_bound.dropped, terminal_sequences: no, status: fz_non_tty_output__fnt_status, exit_code: fz_non_tty_output__fnt_exit_code}
 end
 to fz_list_row(fz_list_row__flr_result, fz_list_row__flr_state, fz_list_row__flr_is_cursor)
     set fz_list_row__flr_marker to "  "
@@ -3124,6 +3136,10 @@ to fz_parse_args(fz_parse_args__fpa_arguments)
         set fz_parse_args__fpa_options.error to "History and import source must be different files."
         give back fz_parse_args__fpa_options
     end
+    if fz_parse_args__fpa_options.history is not "" and fz_parse_args__fpa_options.output_file is not "" and fz_parse_args__fpa_options.output_file is not "-" and path.normalize(fz_parse_args__fpa_options.history) is path.normalize(fz_parse_args__fpa_options.output_file) then
+        set fz_parse_args__fpa_options.error to "History and output must be different files."
+        give back fz_parse_args__fpa_options
+    end
     give back fz_parse_args__fpa_options
 end
 to fz_uses_stdin(fz_uses_stdin__fus_options)
@@ -3391,7 +3407,7 @@ to fz_history_parse(fz_history_parse__fhp_text)
     set fz_history_parse__fhp_count to 0
     for each fz_history_parse__fhp_line in fz_split_text_lines(fz_history_parse__fhp_text)
         set fz_history_parse__fhp_clean to text.replace(fz_history_parse__fhp_line, "\r", "")
-        if trim(fz_history_parse__fhp_clean) is not "" then
+        if fz_history_parse__fhp_clean is not "" then
             set fz_history_parse__fhp_count to fz_history_parse__fhp_count + 1
             if text.contains(fz_history_parse__fhp_clean, FZ_NUL) then
                 set fz_history_parse__fhp_invalid to fz_history_parse__fhp_invalid + 1
@@ -3561,6 +3577,9 @@ to fz_history_import(fz_history_import__fhi_target, fz_history_import__fhi_sourc
     end
     if path.normalize(fz_history_import__fhi_target) is path.normalize(fz_history_import__fhi_source) then
         give back {ok: no, entries: [], imported: 0, skipped: 0, wrote: no, message: "History and import source must be different files."}
+    end
+    if files.exists(fz_history_import__fhi_source) is no then
+        give back {ok: no, entries: [], imported: 0, skipped: 0, wrote: no, message: "Cannot read history " + fz_history_import__fhi_source + ": file does not exist."}
     end
     set fz_history_import__fhi_recovery to fz_history_recover(fz_history_import__fhi_target)
     if fz_history_import__fhi_recovery.ok is no then
