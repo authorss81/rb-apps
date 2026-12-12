@@ -1,0 +1,11 @@
+// app-miller canonical entry point.
+//
+// Parsing and writing live in miller_io, put expressions in miller_expr and
+// the CLI/table verbs in app_miller.
+import miller_io
+import miller_expr
+import app_miller
+set am_result to app_miller.main(sys.argv())
+if am_result.ok is no then
+    assert("app-miller failed: " + am_result.message, "app-miller succeeded")
+end

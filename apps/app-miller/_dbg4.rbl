@@ -1,0 +1,6 @@
+import miller_expr
+set p to miller_expr.me_parse_program("label = \"n\" . string(total)")
+set ast to p.assignments[0].ast
+say "left.kind=" + to_text(ast.left.kind)
+say "left.value=" + to_text(ast.left.value)
+say "left.ident=" + to_text(ast.left.ident)

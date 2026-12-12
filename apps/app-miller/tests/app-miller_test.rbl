@@ -1,0 +1,220 @@
+test "chained cut then sort is byte identical in CSV and JSON"
+    import app_miller
+    set path to "tests/.am_chain.csv"
+    files.write(path, "name,score,team\nAlice,30,red\nBob,5,blue\nCarol,20,red\n")
+    set csv_res to app_miller.run_command(["cut", "-f", "name,score", "then", "sort", "-f", "score", path])
+    expect csv_res.ok to be yes
+    expect csv_res.output to be "name,score\nBob,5\nCarol,20\nAlice,30"
+    set json_res to app_miller.run_command(["cut", "-f", "name,score", "then", "sort", "-f", "score", path, "--ojson"])
+    expect json_res.ok to be yes
+    expect json_res.output to be "[{\"name\": \"Bob\", \"score\": 5}, {\"name\": \"Carol\", \"score\": 20}, {\"name\": \"Alice\", \"score\": 30}]"
+end
+
+test "global aliases and a single sort stage agree with explicit chains"
+    import app_miller
+    set path to "tests/.am_alias.csv"
+    files.write(path, "name,score\nAlice,30\nBob,5\nCarol,20\n")
+    set a to app_miller.run_command(["--cut", "name,score", "--sort-by", "score", path])
+    expect a.ok to be yes
+    expect a.output to be "name,score\nBob,5\nCarol,20\nAlice,30"
+    set b to app_miller.run_command(["select", "-f", "score", path])
+    expect b.ok to be yes
+    expect b.output to be "score\n30\n5\n20"
+end
+
+test "quoted delimiters newlines doubled quotes and CRLF round-trip"
+    import app_miller
+    set path to "tests/.am_quoted.csv"
+    files.write(path, "\uFEFFid,note\r\n1,\"a,b\"\r\n2,\"line1\nline2\"\r\n3,\"say \"\"hi\"\"\"\r\n")
+    set res to app_miller.run_command(["cut", "-f", "id,note", "then", "sort", "-f", "id", path])
+    expect res.ok to be yes
+    expect res.output to be "id,note\n1,\"a,b\"\n2,\"line1\nline2\"\n3,\"say \"\"hi\"\"\""
+    set json to app_miller.run_command(["cut", "-f", "id,note", "then", "sort", "-f", "id", path, "--ojson"])
+    expect json.ok to be yes
+    expect contains(json.output, "\"a,b\"") to be yes
+    expect contains(json.output, "line1\\nline2") to be yes
+    expect contains(json.output, "say \\\"hi\\\"") to be yes
+end
+
+test "ragged rows report record and line and honor pad and truncate"
+    import app_miller
+    set path to "tests/.am_ragged.csv"
+    files.write(path, "a,b\n1,2\n3,4,5\n")
+    set bad to app_miller.run_command(["cut", "-f", "a", path])
+    expect bad.ok to be no
+    expect contains(bad.message, "record 2") to be yes
+    expect contains(bad.message, "line 3") to be yes
+    expect contains(bad.message, "expected 2 fields, found 3") to be yes
+    set truncated to app_miller.run_command(["cut", "-f", "a,b", path, "--ragged=truncate"])
+    expect truncated.ok to be yes
+    expect truncated.output to be "a,b\n1,2\n3,4"
+    set short_path to "tests/.am_short.csv"
+    files.write(short_path, "a,b\n1\n2,3\n")
+    set short_bad to app_miller.run_command(["cut", "-f", "a,b", short_path])
+    expect short_bad.ok to be no
+    expect contains(short_bad.message, "record 1") to be yes
+    set padded to app_miller.run_command(["cut", "-f", "a,b", short_path, "--pad"])
+    expect padded.ok to be yes
+    expect padded.output to be "a,b\n1,\n2,3"
+end
+
+test "duplicate headers pass through and JSON disambiguates keys"
+    import app_miller
+    set path to "tests/.am_duplicate.csv"
+    files.write(path, "x,x,y\n1,2,3\n")
+    set passthrough to app_miller.run_command([path])
+    expect passthrough.ok to be yes
+    expect passthrough.output to be "x,x,y\n1,2,3"
+    set first to app_miller.run_command(["cut", "-f", "x", path])
+    expect first.ok to be yes
+    expect first.output to be "x\n1"
+    set json to app_miller.run_command([path, "--ojson"])
+    expect json.ok to be yes
+    expect json.output to be "[{\"x\": 1, \"x_2\": 2, \"y\": 3}]"
+end
+
+test "JSON array and JSON lines keep first-seen field order and missing keys"
+    import app_miller
+    set path to "tests/.am_jsonl.jsonl"
+    files.write(path, "{\"b\": 2, \"a\": 1}\n\n{\"a\": 3, \"c\": 4}\n")
+    set res to app_miller.run_command(["--ijsonl", path, "--ojson"])
+    expect res.ok to be yes
+    expect res.output to be "[{\"b\": 2, \"a\": 1, \"c\": null}, {\"b\": null, \"a\": 3, \"c\": 4}]"
+    set array_path to "tests/.am_array.json"
+    files.write(array_path, "[{\"id\": 2, \"name\": \"Bob\"}, {\"id\": 1, \"name\": \"Alice\"}]")
+    set sorted to app_miller.run_command(["--ijson", array_path, "sort", "-f", "id", "--ocsv"])
+    expect sorted.ok to be yes
+    expect sorted.output to be "id,name\n1,Alice\n2,Bob"
+end
+
+test "malformed JSON lines report the offending record"
+    import app_miller
+    set path to "tests/.am_bad.jsonl"
+    files.write(path, "{\"a\": 1}\n{\"a\": }\n")
+    set res to app_miller.run_command(["--ijsonl", path])
+    expect res.ok to be no
+    expect contains(res.message, "record 2") to be yes
+    expect contains(res.message, "line 2") to be yes
+    expect contains(res.message, "malformed JSON") to be yes
+end
+
+test "numeric inference explicit types and no-infer are deterministic"
+    import app_miller
+    set path to "tests/.am_types.csv"
+    files.write(path, "id,score\n1,2.5\n2,3\n")
+    set inferred to app_miller.run_command([path, "--ojson"])
+    expect inferred.ok to be yes
+    expect inferred.output to be "[{\"id\": 1, \"score\": 2.5}, {\"id\": 2, \"score\": 3}]"
+    set strings to app_miller.run_command([path, "--ojson", "--no-infer"])
+    expect strings.ok to be yes
+    expect strings.output to be "[{\"id\": \"1\", \"score\": \"2.5\"}, {\"id\": \"2\", \"score\": \"3\"}]"
+    set explicit to app_miller.run_command([path, "--ojson", "--types", "id:int,score:string"])
+    expect explicit.ok to be yes
+    expect explicit.output to be "[{\"id\": 1, \"score\": \"2.5\"}, {\"id\": 2, \"score\": \"3\"}]"
+    set bad_type to app_miller.run_command([path, "--type", "score:int"])
+    expect bad_type.ok to be no
+    expect contains(bad_type.message, "record 1") to be yes
+end
+
+test "put adds computed fields updates existing fields and chains"
+    import app_miller
+    set path to "tests/.am_put.csv"
+    files.write(path, "a,b\n2,3\n4,5\n")
+    set res to app_miller.run_command(["put", "-e", "total = a + b; label = \"n\" . string(total)", "then", "cut", "-f", "total,label", path])
+    expect res.ok to be yes
+    expect res.output to be "total,label\n5,n5\n9,n9"
+    set update to app_miller.run_command(["put", "-e", "a = a * 2; b = if(a > 5, \"big\", \"small\")", path])
+    expect update.ok to be yes
+    expect update.output to be "a,b\n4,small\n8,big"
+    set concat to app_miller.run_command(["put", "-e", "full = upper(\"ab\") . \"-\" . lower(\"CD\")", path])
+    expect concat.ok to be yes
+    expect concat.output to be "a,b,full\n2,3,AB-cd\n4,5,AB-cd"
+    set division to app_miller.run_command(["put", "-e", "x = a / 0", path])
+    expect division.ok to be no
+    expect contains(division.message, "division by zero") to be yes
+end
+
+test "TSV and headerless input work"
+    import app_miller
+    set path to "tests/.am_tsv.tsv"
+    files.write(path, "id\tvalue\n1\tx\n2\ty\n")
+    set res to app_miller.run_command(["--itsv", "--otsv", "cut", "-f", "id,value", path])
+    expect res.ok to be yes
+    expect res.output to be "id\tvalue\n1\tx\n2\ty"
+    set bare to "tests/.am_bare.csv"
+    files.write(bare, "1,Alice\n2,Bob\n")
+    set hless to app_miller.run_command(["-n", "cut", "-f", "column_2", bare])
+    expect hless.ok to be yes
+    expect hless.output to be "Alice\nBob"
+    set hj to app_miller.run_command(["-n", "cut", "-f", "column_1", bare, "--ojson"])
+    expect hj.ok to be yes
+    expect hj.output to be "[{\"column_1\": 1}, {\"column_1\": 2}]"
+end
+
+test "output file receives a trailing newline and no stdout"
+    import app_miller
+    set path to "tests/.am_out.csv"
+    set out to "tests/.am_out_result.csv"
+    if files.exists(out) is yes then
+        files.delete(out)
+    end
+    files.write(path, "a,b\n1,2\n3,4\n")
+    set res to app_miller.run_command(["cut", "-f", "a", "-o", out, path])
+    expect res.ok to be yes
+    expect res.output to be ""
+    expect files.read(out) to be "a\n1\n3\n"
+end
+
+test "non-sorting pipeline handles a large fixture incrementally"
+    import app_miller
+    set path to "tests/.am_large.csv"
+    set lines to ["id,value"]
+    set i to 0
+    while i < 5000
+        append("lines", to_text(i) + ",v" + to_text(i))
+        set i to i + 1
+    end
+    files.write(path, text.join(lines, "\n") + "\n")
+    set res to app_miller.run_command(["cut", "-f", "id", path, "--stream"])
+    expect res.ok to be yes
+    set out_lines to text.split(res.output, "\n")
+    expect length(out_lines) to be 5001
+    expect out_lines[0] to be "id"
+    expect out_lines[1] to be "0"
+    expect out_lines[5000] to be "4999"
+end
+
+test "process_text and pipeline expose the pure table layer"
+    import app_miller
+    set options to app_miller.am_default_options()
+    set verb to app_miller.am_new_verb("cut")
+    set verb.fields to "a"
+    set res to app_miller.process_text("a,b\n1,2\n3,4\n", [verb], options)
+    expect res.ok to be yes
+    expect res.output to be "a\n1\n3"
+    set direct to app_miller.pipeline("a,b\n1,2\n", [verb])
+    expect direct.ok to be yes
+    expect direct.output to be "a\n1"
+end
+
+test "unknown fields bad delimiters and empty inputs are actionable"
+    import app_miller
+    set path to "tests/.am_errors.csv"
+    files.write(path, "a,b\n1,2\n")
+    set missing to app_miller.run_command(["cut", "-f", "nope", path])
+    expect missing.ok to be no
+    expect contains(missing.message, "unknown column 'nope'") to be yes
+    set delimiter to app_miller.run_command(["-d", "ab", "cut", "-f", "a", path])
+    expect delimiter.ok to be no
+    expect contains(delimiter.message, "delimiter must be exactly one character") to be yes
+    set empty_path to "tests/.am_empty.csv"
+    files.write(empty_path, "")
+    set empty to app_miller.run_command([empty_path])
+    expect empty.ok to be yes
+    expect empty.output to be ""
+    set empty_json_path to "tests/.am_empty.json"
+    files.write(empty_json_path, "[]")
+    set empty_json to app_miller.run_command(["--ijson", empty_json_path, "--ojson"])
+    expect empty_json.ok to be yes
+    expect empty_json.output to be "[]"
+end

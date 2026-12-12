@@ -1,0 +1,8 @@
+import miller_expr
+set t to miller_expr.me_tokenize("label = \"n\" . string(total)")
+set i to 0
+while i < length(t.tokens)
+    set tok to t.tokens[i]
+    say to_text(i) + ":" + to_text(tok.kind) + ":" + to_text(tok.value)
+    set i to i + 1
+end

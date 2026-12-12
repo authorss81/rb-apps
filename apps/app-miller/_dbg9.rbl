@@ -1,0 +1,5 @@
+import app_miller
+set path to "tests/.am_put.csv"
+files.write(path, "a,b\n2,3\n4,5\n")
+set res to app_miller.run_command(["put", "-e", "label = \"n\" . \"x\"", path])
+say res.output

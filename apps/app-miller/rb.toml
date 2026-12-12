@@ -1,0 +1,4 @@
+[package]
+name = "app-miller"
+version = "0.1.0"
+description = "Streaming CSV/TSV/JSON record processor with chainable cut, sort and put verbs"

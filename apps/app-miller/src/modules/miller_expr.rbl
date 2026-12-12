@@ -1,0 +1,773 @@
+// miller_expr: a small, deterministic put-expression language.
+//
+// The grammar is deliberately conservative: assignments to field names, field
+// references, numeric and string literals, the usual arithmetic operators,
+// dotted string concatenation and a handful of pure conversion functions. It
+// is enough for record shaping without embedding a general interpreter.
+module miller_expr
+    import miller_io
+
+    to me_char_at(lf_me_char_at_text_value, lf_me_char_at_index)
+        if lf_me_char_at_index < 0 or lf_me_char_at_index >= length(lf_me_char_at_text_value) then
+            give back ""
+        end
+        give back text.slice(lf_me_char_at_text_value, lf_me_char_at_index, 1)
+    end
+
+    to me_is_digit(lf_me_is_digit_ch)
+        if is_text(lf_me_is_digit_ch) is no or length(lf_me_is_digit_ch) is not 1 then
+            give back no
+        end
+        give back text.contains("0123456789", lf_me_is_digit_ch)
+    end
+
+    to me_is_ident_start(lf_me_is_ident_start_ch)
+        if is_text(lf_me_is_ident_start_ch) is no or length(lf_me_is_ident_start_ch) is not 1 then
+            give back no
+        end
+        give back text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", lf_me_is_ident_start_ch)
+    end
+
+    to me_is_ident_char(lf_me_is_ident_char_ch)
+        if me_is_ident_start(lf_me_is_ident_char_ch) is yes then
+            give back yes
+        end
+        give back me_is_digit(lf_me_is_ident_char_ch)
+    end
+
+    to me_push_token(lf_me_push_token_tokens, lf_me_push_token_kind, lf_me_push_token_value)
+        give back push(lf_me_push_token_tokens, {kind: lf_me_push_token_kind, value: lf_me_push_token_value})
+    end
+
+    to me_decode_string(lf_me_decode_string_text_value, lf_me_decode_string_start)
+        set lf_me_decode_string_out to ""
+        set lf_me_decode_string_i to lf_me_decode_string_start + 1
+        set lf_me_decode_string_quote to text.slice(lf_me_decode_string_text_value, lf_me_decode_string_start, 1)
+        while lf_me_decode_string_i < length(lf_me_decode_string_text_value)
+            set lf_me_decode_string_ch to text.slice(lf_me_decode_string_text_value, lf_me_decode_string_i, 1)
+            if lf_me_decode_string_ch is lf_me_decode_string_quote then
+                give back {ok: yes, value: lf_me_decode_string_out, next: lf_me_decode_string_i + 1, message: ""}
+            end
+            if lf_me_decode_string_ch is "\\" then
+                if lf_me_decode_string_i + 1 >= length(lf_me_decode_string_text_value) then
+                    give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unterminated string escape"}
+                end
+                set lf_me_decode_string_esc to text.slice(lf_me_decode_string_text_value, lf_me_decode_string_i + 1, 1)
+                if lf_me_decode_string_esc is "n" then
+                    set lf_me_decode_string_out to lf_me_decode_string_out + "\n"
+                else if lf_me_decode_string_esc is "t" then
+                    set lf_me_decode_string_out to lf_me_decode_string_out + "\t"
+                else if lf_me_decode_string_esc is "r" then
+                    set lf_me_decode_string_out to lf_me_decode_string_out + "\r"
+                else if lf_me_decode_string_esc is "\\" then
+                    set lf_me_decode_string_out to lf_me_decode_string_out + "\\"
+                else if lf_me_decode_string_esc is "\"" then
+                    set lf_me_decode_string_out to lf_me_decode_string_out + "\""
+                else if lf_me_decode_string_esc is "'" then
+                    set lf_me_decode_string_out to lf_me_decode_string_out + "'"
+                else
+                    set lf_me_decode_string_out to lf_me_decode_string_out + lf_me_decode_string_esc
+                end
+                set lf_me_decode_string_i to lf_me_decode_string_i + 2
+            else
+                set lf_me_decode_string_out to lf_me_decode_string_out + lf_me_decode_string_ch
+                set lf_me_decode_string_i to lf_me_decode_string_i + 1
+            end
+        end
+        give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unterminated string"}
+    end
+
+    to me_tokenize(lf_me_tokenize_body)
+        set lf_me_tokenize_tokens to []
+        set lf_me_tokenize_i to 0
+        while lf_me_tokenize_i < length(lf_me_tokenize_body)
+            set lf_me_tokenize_ch to text.slice(lf_me_tokenize_body, lf_me_tokenize_i, 1)
+            if lf_me_tokenize_ch is " " or lf_me_tokenize_ch is "\t" or lf_me_tokenize_ch is "\r" or lf_me_tokenize_ch is "\n" then
+                set lf_me_tokenize_i to lf_me_tokenize_i + 1
+            else if lf_me_tokenize_ch is "\"" or lf_me_tokenize_ch is "'" then
+                set lf_me_tokenize_decoded to me_decode_string(lf_me_tokenize_body, lf_me_tokenize_i)
+                if lf_me_tokenize_decoded.ok is no then
+                    give back {ok: no, tokens: [], message: lf_me_tokenize_decoded.message}
+                end
+                set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "str", lf_me_tokenize_decoded.value)
+                set lf_me_tokenize_i to lf_me_tokenize_decoded.next
+            else if me_is_digit(lf_me_tokenize_ch) then
+                set lf_me_tokenize_start to lf_me_tokenize_i
+                set lf_me_tokenize_seen_dot to no
+                set lf_me_tokenize_seen_exp to no
+                while lf_me_tokenize_i < length(lf_me_tokenize_body)
+                    set lf_me_tokenize_cur to text.slice(lf_me_tokenize_body, lf_me_tokenize_i, 1)
+                    if me_is_digit(lf_me_tokenize_cur) then
+                        set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                    else if lf_me_tokenize_cur is "." and lf_me_tokenize_seen_dot is no and lf_me_tokenize_seen_exp is no then
+                        set lf_me_tokenize_seen_dot to yes
+                        set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                    else if (lf_me_tokenize_cur is "e" or lf_me_tokenize_cur is "E") and lf_me_tokenize_seen_exp is no then
+                        set lf_me_tokenize_seen_exp to yes
+                        set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                        if lf_me_tokenize_i < length(lf_me_tokenize_body) then
+                            set lf_me_tokenize_sign to text.slice(lf_me_tokenize_body, lf_me_tokenize_i, 1)
+                            if lf_me_tokenize_sign is "+" or lf_me_tokenize_sign is "-" then
+                                set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                            end
+                        end
+                    else
+                        break
+                    end
+                end
+                set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "num", text.slice(lf_me_tokenize_body, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
+            else if me_is_ident_start(lf_me_tokenize_ch) then
+                set lf_me_tokenize_start to lf_me_tokenize_i
+                while me_is_ident_char(me_char_at(lf_me_tokenize_body, lf_me_tokenize_i)) is yes
+                    set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                end
+                set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "ident", text.slice(lf_me_tokenize_body, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
+            else if lf_me_tokenize_ch is "$" then
+                set lf_me_tokenize_start to lf_me_tokenize_i + 1
+                set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                if me_char_at(lf_me_tokenize_body, lf_me_tokenize_i) is "{" then
+                    set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                    set lf_me_tokenize_start to lf_me_tokenize_i
+                    while me_char_at(lf_me_tokenize_body, lf_me_tokenize_i) is not "" and me_char_at(lf_me_tokenize_body, lf_me_tokenize_i) is not "}"
+                        set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                    end
+                    if lf_me_tokenize_i >= length(lf_me_tokenize_body) then
+                        give back {ok: no, tokens: [], message: "unterminated brace field reference"}
+                    end
+                    set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "field", text.slice(lf_me_tokenize_body, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
+                    set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                else
+                    while me_is_ident_char(me_char_at(lf_me_tokenize_body, lf_me_tokenize_i)) is yes
+                        set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                    end
+                    if lf_me_tokenize_i is lf_me_tokenize_start then
+                        give back {ok: no, tokens: [], message: "empty $ field reference"}
+                    end
+                    set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "field", text.slice(lf_me_tokenize_body, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
+                end
+            else
+                set lf_me_tokenize_two to ""
+                if lf_me_tokenize_i + 1 < length(lf_me_tokenize_body) then
+                    set lf_me_tokenize_two to text.slice(lf_me_tokenize_body, lf_me_tokenize_i, 2)
+                end
+                if lf_me_tokenize_two is "==" or lf_me_tokenize_two is "!=" or lf_me_tokenize_two is "<=" or lf_me_tokenize_two is ">=" or lf_me_tokenize_two is ":=" or lf_me_tokenize_two is "&&" or lf_me_tokenize_two is "||" then
+                    set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "op", lf_me_tokenize_two)
+                    set lf_me_tokenize_i to lf_me_tokenize_i + 2
+                else if text.contains("+-*/.%()<>,;=!", lf_me_tokenize_ch) then
+                    set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "op", lf_me_tokenize_ch)
+                    set lf_me_tokenize_i to lf_me_tokenize_i + 1
+                else
+                    give back {ok: no, tokens: [], message: "unexpected character '" + lf_me_tokenize_ch + "'"}
+                end
+            end
+        end
+        set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "eof", "")
+        give back {ok: yes, tokens: lf_me_tokenize_tokens, message: ""}
+    end
+
+    // ---- parser ----------------------------------------------------------
+    to me_peek(lf_me_peek_tokens, lf_me_peek_index)
+        if lf_me_peek_index >= length(lf_me_peek_tokens) then
+            give back {kind: "eof", value: ""}
+        end
+        give back lf_me_peek_tokens[lf_me_peek_index]
+    end
+
+    to me_is_op(lf_me_is_op_tokens, lf_me_is_op_index, lf_me_is_op_value)
+        set lf_me_is_op_token to me_peek(lf_me_is_op_tokens, lf_me_is_op_index)
+        give back lf_me_is_op_token.kind is "op" and lf_me_is_op_token.value is lf_me_is_op_value
+    end
+
+    to me_is_word(lf_me_is_word_tokens, lf_me_is_word_index, lf_me_is_word_value)
+        set lf_me_is_word_token to me_peek(lf_me_is_word_tokens, lf_me_is_word_index)
+        give back lf_me_is_word_token.kind is "ident" and lf_me_is_word_token.value is lf_me_is_word_value
+    end
+
+    to me_parse_expr(lf_me_parse_expr_tokens, lf_me_parse_expr_index)
+        give back miller_expr.me_parse_or(lf_me_parse_expr_tokens, lf_me_parse_expr_index)
+    end
+
+    to me_parse_or(lf_me_parse_or_tokens, lf_me_parse_or_index)
+        set lf_me_parse_or_left to miller_expr.me_parse_and(lf_me_parse_or_tokens, lf_me_parse_or_index)
+        if lf_me_parse_or_left.ok is no then
+            give back lf_me_parse_or_left
+        end
+        set lf_me_parse_or_at to lf_me_parse_or_left.next
+        while me_is_op(lf_me_parse_or_tokens, lf_me_parse_or_at, "||") is yes or me_is_word(lf_me_parse_or_tokens, lf_me_parse_or_at, "or") is yes
+            set lf_me_parse_or_right to miller_expr.me_parse_and(lf_me_parse_or_tokens, lf_me_parse_or_at + 1)
+            if lf_me_parse_or_right.ok is no then
+                give back lf_me_parse_or_right
+            end
+            set lf_me_parse_or_left to {ok: yes, node: {kind: "binary", op: "or", left: lf_me_parse_or_left.node, right: lf_me_parse_or_right.node}, next: lf_me_parse_or_right.next, message: ""}
+            set lf_me_parse_or_at to lf_me_parse_or_right.next
+        end
+        give back lf_me_parse_or_left
+    end
+
+    to me_parse_and(lf_me_parse_and_tokens, lf_me_parse_and_index)
+        set lf_me_parse_and_left to miller_expr.me_parse_compare(lf_me_parse_and_tokens, lf_me_parse_and_index)
+        if lf_me_parse_and_left.ok is no then
+            give back lf_me_parse_and_left
+        end
+        set lf_me_parse_and_at to lf_me_parse_and_left.next
+        while me_is_op(lf_me_parse_and_tokens, lf_me_parse_and_at, "&&") is yes or me_is_word(lf_me_parse_and_tokens, lf_me_parse_and_at, "and") is yes
+            set lf_me_parse_and_right to miller_expr.me_parse_compare(lf_me_parse_and_tokens, lf_me_parse_and_at + 1)
+            if lf_me_parse_and_right.ok is no then
+                give back lf_me_parse_and_right
+            end
+            set lf_me_parse_and_left to {ok: yes, node: {kind: "binary", op: "and", left: lf_me_parse_and_left.node, right: lf_me_parse_and_right.node}, next: lf_me_parse_and_right.next, message: ""}
+            set lf_me_parse_and_at to lf_me_parse_and_right.next
+        end
+        give back lf_me_parse_and_left
+    end
+
+    to me_parse_compare(lf_me_parse_compare_tokens, lf_me_parse_compare_index)
+        set lf_me_parse_compare_left to miller_expr.me_parse_add(lf_me_parse_compare_tokens, lf_me_parse_compare_index)
+        if lf_me_parse_compare_left.ok is no then
+            give back lf_me_parse_compare_left
+        end
+        set lf_me_parse_compare_at to lf_me_parse_compare_left.next
+        while me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, "==") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, "!=") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, "<") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, "<=") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, ">") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, ">=") is yes
+            set lf_me_parse_compare_op to me_peek(lf_me_parse_compare_tokens, lf_me_parse_compare_at).value
+            set lf_me_parse_compare_right to miller_expr.me_parse_add(lf_me_parse_compare_tokens, lf_me_parse_compare_at + 1)
+            if lf_me_parse_compare_right.ok is no then
+                give back lf_me_parse_compare_right
+            end
+            set lf_me_parse_compare_left to {ok: yes, node: {kind: "binary", op: lf_me_parse_compare_op, left: lf_me_parse_compare_left.node, right: lf_me_parse_compare_right.node}, next: lf_me_parse_compare_right.next, message: ""}
+            set lf_me_parse_compare_at to lf_me_parse_compare_right.next
+        end
+        give back lf_me_parse_compare_left
+    end
+
+    to me_parse_add(lf_me_parse_add_tokens, lf_me_parse_add_index)
+        set lf_me_parse_add_left to miller_expr.me_parse_mul(lf_me_parse_add_tokens, lf_me_parse_add_index)
+        if lf_me_parse_add_left.ok is no then
+            give back lf_me_parse_add_left
+        end
+        set lf_me_parse_add_at to lf_me_parse_add_left.next
+        while me_is_op(lf_me_parse_add_tokens, lf_me_parse_add_at, "+") is yes or me_is_op(lf_me_parse_add_tokens, lf_me_parse_add_at, "-") is yes or me_is_op(lf_me_parse_add_tokens, lf_me_parse_add_at, ".") is yes
+            set lf_me_parse_add_op to me_peek(lf_me_parse_add_tokens, lf_me_parse_add_at).value
+            set lf_me_parse_add_right to miller_expr.me_parse_mul(lf_me_parse_add_tokens, lf_me_parse_add_at + 1)
+            if lf_me_parse_add_right.ok is no then
+                give back lf_me_parse_add_right
+            end
+            set lf_me_parse_add_left to {ok: yes, node: {kind: "binary", op: lf_me_parse_add_op, left: lf_me_parse_add_left.node, right: lf_me_parse_add_right.node}, next: lf_me_parse_add_right.next, message: ""}
+            set lf_me_parse_add_at to lf_me_parse_add_right.next
+        end
+        give back lf_me_parse_add_left
+    end
+
+    to me_parse_mul(lf_me_parse_mul_tokens, lf_me_parse_mul_index)
+        set lf_me_parse_mul_left to miller_expr.me_parse_unary(lf_me_parse_mul_tokens, lf_me_parse_mul_index)
+        if lf_me_parse_mul_left.ok is no then
+            give back lf_me_parse_mul_left
+        end
+        set lf_me_parse_mul_at to lf_me_parse_mul_left.next
+        while me_is_op(lf_me_parse_mul_tokens, lf_me_parse_mul_at, "*") is yes or me_is_op(lf_me_parse_mul_tokens, lf_me_parse_mul_at, "/") is yes or me_is_op(lf_me_parse_mul_tokens, lf_me_parse_mul_at, "%") is yes
+            set lf_me_parse_mul_op to me_peek(lf_me_parse_mul_tokens, lf_me_parse_mul_at).value
+            set lf_me_parse_mul_right to miller_expr.me_parse_unary(lf_me_parse_mul_tokens, lf_me_parse_mul_at + 1)
+            if lf_me_parse_mul_right.ok is no then
+                give back lf_me_parse_mul_right
+            end
+            set lf_me_parse_mul_left to {ok: yes, node: {kind: "binary", op: lf_me_parse_mul_op, left: lf_me_parse_mul_left.node, right: lf_me_parse_mul_right.node}, next: lf_me_parse_mul_right.next, message: ""}
+            set lf_me_parse_mul_at to lf_me_parse_mul_right.next
+        end
+        give back lf_me_parse_mul_left
+    end
+
+    to me_parse_unary(lf_me_parse_unary_tokens, lf_me_parse_unary_index)
+        if me_is_op(lf_me_parse_unary_tokens, lf_me_parse_unary_index, "-") is yes then
+            set lf_me_parse_unary_operand to miller_expr.me_parse_unary(lf_me_parse_unary_tokens, lf_me_parse_unary_index + 1)
+            if lf_me_parse_unary_operand.ok is no then
+                give back lf_me_parse_unary_operand
+            end
+            give back {ok: yes, node: {kind: "unary", op: "-", operand: lf_me_parse_unary_operand.node}, next: lf_me_parse_unary_operand.next, message: ""}
+        end
+        if me_is_op(lf_me_parse_unary_tokens, lf_me_parse_unary_index, "!") is yes then
+            set lf_me_parse_unary_operand to miller_expr.me_parse_unary(lf_me_parse_unary_tokens, lf_me_parse_unary_index + 1)
+            if lf_me_parse_unary_operand.ok is no then
+                give back lf_me_parse_unary_operand
+            end
+            give back {ok: yes, node: {kind: "unary", op: "!", operand: lf_me_parse_unary_operand.node}, next: lf_me_parse_unary_operand.next, message: ""}
+        end
+        give back miller_expr.me_parse_primary(lf_me_parse_unary_tokens, lf_me_parse_unary_index)
+    end
+
+    to me_parse_args(lf_me_parse_args_tokens, lf_me_parse_args_index)
+        set lf_me_parse_args_args to []
+        set lf_me_parse_args_at to lf_me_parse_args_index
+        if me_is_op(lf_me_parse_args_tokens, lf_me_parse_args_at, ")") is yes then
+            give back {ok: yes, args: lf_me_parse_args_args, next: lf_me_parse_args_at + 1, message: ""}
+        end
+        set lf_me_parse_args_go to yes
+        while lf_me_parse_args_go
+            set lf_me_parse_args_parsed to miller_expr.me_parse_expr(lf_me_parse_args_tokens, lf_me_parse_args_at)
+            if lf_me_parse_args_parsed.ok is no then
+                give back {ok: no, args: [], next: lf_me_parse_args_at, message: lf_me_parse_args_parsed.message}
+            end
+            append("lf_me_parse_args_args", lf_me_parse_args_parsed.node)
+            set lf_me_parse_args_at to lf_me_parse_args_parsed.next
+            if me_is_op(lf_me_parse_args_tokens, lf_me_parse_args_at, ",") is yes then
+                set lf_me_parse_args_at to lf_me_parse_args_at + 1
+            else
+                set lf_me_parse_args_go to no
+            end
+        end
+        if me_is_op(lf_me_parse_args_tokens, lf_me_parse_args_at, ")") is no then
+            give back {ok: no, args: [], next: lf_me_parse_args_at, message: "expected ')' in function call"}
+        end
+        give back {ok: yes, args: lf_me_parse_args_args, next: lf_me_parse_args_at + 1, message: ""}
+    end
+
+    to me_parse_primary(lf_me_parse_primary_tokens, lf_me_parse_primary_index)
+        set lf_me_parse_primary_token to me_peek(lf_me_parse_primary_tokens, lf_me_parse_primary_index)
+        if lf_me_parse_primary_token.kind is "num" then
+            give back {ok: yes, node: {kind: "num", value: to_number(lf_me_parse_primary_token.value)}, next: lf_me_parse_primary_index + 1, message: ""}
+        end
+        if lf_me_parse_primary_token.kind is "str" then
+            give back {ok: yes, node: {kind: "str", value: lf_me_parse_primary_token.value}, next: lf_me_parse_primary_index + 1, message: ""}
+        end
+        if lf_me_parse_primary_token.kind is "field" then
+            give back {ok: yes, node: {kind: "field", ident: lf_me_parse_primary_token.value}, next: lf_me_parse_primary_index + 1, message: ""}
+        end
+        if lf_me_parse_primary_token.kind is "ident" then
+            if lf_me_parse_primary_token.value is "true" then
+                give back {ok: yes, node: {kind: "bool", value: yes}, next: lf_me_parse_primary_index + 1, message: ""}
+            end
+            if lf_me_parse_primary_token.value is "false" then
+                give back {ok: yes, node: {kind: "bool", value: no}, next: lf_me_parse_primary_index + 1, message: ""}
+            end
+            if lf_me_parse_primary_token.value is "null" or lf_me_parse_primary_token.value is "nothing" then
+                give back {ok: yes, node: {kind: "null"}, next: lf_me_parse_primary_index + 1, message: ""}
+            end
+            if me_is_op(lf_me_parse_primary_tokens, lf_me_parse_primary_index + 1, "(") is yes then
+                set lf_me_parse_primary_fname to to_text(lf_me_parse_primary_token.value)
+                set lf_me_parse_primary_args to miller_expr.me_parse_args(lf_me_parse_primary_tokens, lf_me_parse_primary_index + 2)
+                if lf_me_parse_primary_args.ok is no then
+                    give back lf_me_parse_primary_args
+                end
+                give back {ok: yes, node: {kind: "call", callee: lf_me_parse_primary_fname, call_args: lf_me_parse_primary_args.args}, next: lf_me_parse_primary_args.next, message: ""}
+            end
+            give back {ok: yes, node: {kind: "field", ident: lf_me_parse_primary_token.value}, next: lf_me_parse_primary_index + 1, message: ""}
+        end
+        if me_is_op(lf_me_parse_primary_tokens, lf_me_parse_primary_index, "(") is yes then
+            set lf_me_parse_primary_parsed to miller_expr.me_parse_expr(lf_me_parse_primary_tokens, lf_me_parse_primary_index + 1)
+            if lf_me_parse_primary_parsed.ok is no then
+                give back lf_me_parse_primary_parsed
+            end
+            if me_is_op(lf_me_parse_primary_tokens, lf_me_parse_primary_parsed.next, ")") is no then
+                give back {ok: no, node: nothing, next: lf_me_parse_primary_parsed.next, message: "expected ')'"}
+            end
+            give back {ok: yes, node: lf_me_parse_primary_parsed.node, next: lf_me_parse_primary_parsed.next + 1, message: ""}
+        end
+        give back {ok: no, node: nothing, next: lf_me_parse_primary_index, message: "unexpected token in expression"}
+    end
+
+    to me_parse_program(lf_me_parse_program_body)
+        set lf_me_parse_program_tokenized to me_tokenize(to_text(lf_me_parse_program_body))
+        if lf_me_parse_program_tokenized.ok is no then
+            give back {ok: no, assignments: [], message: lf_me_parse_program_tokenized.message}
+        end
+        set lf_me_parse_program_tokens to lf_me_parse_program_tokenized.tokens
+        set lf_me_parse_program_assignments to []
+        set lf_me_parse_program_at to 0
+        while me_peek(lf_me_parse_program_tokens, lf_me_parse_program_at).kind is not "eof"
+            set lf_me_parse_program_target to me_peek(lf_me_parse_program_tokens, lf_me_parse_program_at)
+            if lf_me_parse_program_target.kind is not "ident" and lf_me_parse_program_target.kind is not "field" then
+                give back {ok: no, assignments: [], message: "expected a field name before '='"}
+            end
+            set lf_me_parse_program_at to lf_me_parse_program_at + 1
+            if me_is_op(lf_me_parse_program_tokens, lf_me_parse_program_at, "=") is no and me_is_op(lf_me_parse_program_tokens, lf_me_parse_program_at, ":=") is no then
+                give back {ok: no, assignments: [], message: "expected '=' after field '" + lf_me_parse_program_target.value + "'"}
+            end
+            set lf_me_parse_program_parsed to me_parse_expr(lf_me_parse_program_tokens, lf_me_parse_program_at + 1)
+            if lf_me_parse_program_parsed.ok is no then
+                give back {ok: no, assignments: [], message: lf_me_parse_program_parsed.message}
+            end
+            append("lf_me_parse_program_assignments", {name: lf_me_parse_program_target.value, ast: lf_me_parse_program_parsed.node})
+            set lf_me_parse_program_at to lf_me_parse_program_parsed.next
+            if me_is_op(lf_me_parse_program_tokens, lf_me_parse_program_at, ";") is yes then
+                set lf_me_parse_program_at to lf_me_parse_program_at + 1
+            else if me_peek(lf_me_parse_program_tokens, lf_me_parse_program_at).kind is not "eof" then
+                give back {ok: no, assignments: [], message: "expected ';' or end of expression"}
+            end
+        end
+        if length(lf_me_parse_program_assignments) is 0 then
+            give back {ok: no, assignments: [], message: "put needs at least one assignment"}
+        end
+        give back {ok: yes, assignments: lf_me_parse_program_assignments, message: ""}
+    end
+
+    // ---- evaluator -------------------------------------------------------
+    to me_is_numeric_value(lf_me_is_numeric_value_value)
+        import miller_io
+        if is_number(lf_me_is_numeric_value_value) then
+            give back yes
+        end
+        if is_text(lf_me_is_numeric_value_value) then
+            give back miller_io.mi_is_number_text(lf_me_is_numeric_value_value)
+        end
+        give back no
+    end
+
+    to me_as_number(lf_me_as_number_value)
+        if is_number(lf_me_as_number_value) then
+            give back {ok: yes, value: lf_me_as_number_value, message: ""}
+        end
+        if is_text(lf_me_as_number_value) then
+            try
+                give back {ok: yes, value: to_number(lf_me_as_number_value), message: ""}
+            catch error of Error lf_me_as_number_problem
+                give back {ok: no, value: 0, message: "cannot read '" + lf_me_as_number_value + "' as a number"}
+            end
+        end
+        if lf_me_as_number_value is yes then
+            give back {ok: yes, value: 1, message: ""}
+        end
+        if lf_me_as_number_value is no then
+            give back {ok: yes, value: 0, message: ""}
+        end
+        give back {ok: no, value: 0, message: "cannot read value as a number"}
+    end
+
+    to me_field_index(lf_me_field_index_headers, lf_me_field_index_name)
+        set lf_me_field_index_i to 0
+        while lf_me_field_index_i < length(lf_me_field_index_headers)
+            if to_text(lf_me_field_index_headers[lf_me_field_index_i]) is lf_me_field_index_name then
+                give back lf_me_field_index_i
+            end
+            set lf_me_field_index_i to lf_me_field_index_i + 1
+        end
+        if regex.is_match(lf_me_field_index_name, "^[0-9]+$") then
+            give back to_number(lf_me_field_index_name) - 1
+        end
+        give back -1
+    end
+
+    to me_truthy(lf_me_truthy_value)
+        if lf_me_truthy_value is nothing then
+            give back no
+        end
+        if lf_me_truthy_value is no then
+            give back no
+        end
+        if is_text(lf_me_truthy_value) then
+            give back lf_me_truthy_value is not ""
+        end
+        if is_number(lf_me_truthy_value) then
+            give back lf_me_truthy_value is not 0
+        end
+        give back yes
+    end
+
+    to me_compare(lf_me_compare_left, lf_me_compare_right)
+        import miller_io
+        if is_number(lf_me_compare_left) and is_number(lf_me_compare_right) then
+            if lf_me_compare_left < lf_me_compare_right then
+                give back -1
+            end
+            if lf_me_compare_left > lf_me_compare_right then
+                give back 1
+            end
+            give back 0
+        end
+        set lf_me_compare_left_text to miller_io.mi_value_text(lf_me_compare_left)
+        set lf_me_compare_right_text to miller_io.mi_value_text(lf_me_compare_right)
+        if lf_me_compare_left_text < lf_me_compare_right_text then
+            give back -1
+        end
+        if lf_me_compare_left_text > lf_me_compare_right_text then
+            give back 1
+        end
+        give back 0
+    end
+
+    to me_eval(lf_me_eval_node, lf_me_eval_headers, lf_me_eval_row)
+        import miller_io
+        set lf_me_eval_kind to lf_me_eval_node.kind
+        if lf_me_eval_kind is "num" or lf_me_eval_kind is "str" or lf_me_eval_kind is "bool" then
+            give back {ok: yes, value: lf_me_eval_node.value, message: ""}
+        end
+        if lf_me_eval_kind is "null" then
+            give back {ok: yes, value: nothing, message: ""}
+        end
+        if lf_me_eval_kind is "field" then
+            set lf_me_eval_index to me_field_index(lf_me_eval_headers, lf_me_eval_node.ident)
+            if lf_me_eval_index < 0 or lf_me_eval_index >= length(lf_me_eval_row) then
+                give back {ok: yes, value: nothing, message: ""}
+            end
+            give back {ok: yes, value: lf_me_eval_row[lf_me_eval_index], message: ""}
+        end
+        if lf_me_eval_kind is "unary" then
+            set lf_me_eval_operand to miller_expr.me_eval(lf_me_eval_node.operand, lf_me_eval_headers, lf_me_eval_row)
+            if lf_me_eval_operand.ok is no then
+                give back lf_me_eval_operand
+            end
+            if lf_me_eval_node.op is "-" then
+                set lf_me_eval_number to me_as_number(lf_me_eval_operand.value)
+                if lf_me_eval_number.ok is no then
+                    give back lf_me_eval_number
+                end
+                give back {ok: yes, value: 0 - lf_me_eval_number.value, message: ""}
+            end
+            give back {ok: yes, value: not me_truthy(lf_me_eval_operand.value), message: ""}
+        end
+        if lf_me_eval_kind is "binary" then
+            if lf_me_eval_node.op is "and" then
+                set lf_me_eval_left_bool to miller_expr.me_eval(lf_me_eval_node.left, lf_me_eval_headers, lf_me_eval_row)
+                if lf_me_eval_left_bool.ok is no then
+                    give back lf_me_eval_left_bool
+                end
+                if me_truthy(lf_me_eval_left_bool.value) is no then
+                    give back {ok: yes, value: no, message: ""}
+                end
+                set lf_me_eval_right_bool to miller_expr.me_eval(lf_me_eval_node.right, lf_me_eval_headers, lf_me_eval_row)
+                if lf_me_eval_right_bool.ok is no then
+                    give back lf_me_eval_right_bool
+                end
+                give back {ok: yes, value: me_truthy(lf_me_eval_right_bool.value), message: ""}
+            end
+            if lf_me_eval_node.op is "or" then
+                set lf_me_eval_left_bool to miller_expr.me_eval(lf_me_eval_node.left, lf_me_eval_headers, lf_me_eval_row)
+                if lf_me_eval_left_bool.ok is no then
+                    give back lf_me_eval_left_bool
+                end
+                if me_truthy(lf_me_eval_left_bool.value) is yes then
+                    give back {ok: yes, value: yes, message: ""}
+                end
+                set lf_me_eval_right_bool to miller_expr.me_eval(lf_me_eval_node.right, lf_me_eval_headers, lf_me_eval_row)
+                if lf_me_eval_right_bool.ok is no then
+                    give back lf_me_eval_right_bool
+                end
+                give back {ok: yes, value: me_truthy(lf_me_eval_right_bool.value), message: ""}
+            end
+            set lf_me_eval_left to miller_expr.me_eval(lf_me_eval_node.left, lf_me_eval_headers, lf_me_eval_row)
+            if lf_me_eval_left.ok is no then
+                give back lf_me_eval_left
+            end
+            set lf_me_eval_right to miller_expr.me_eval(lf_me_eval_node.right, lf_me_eval_headers, lf_me_eval_row)
+            if lf_me_eval_right.ok is no then
+                give back lf_me_eval_right
+            end
+            if lf_me_eval_node.op is "." then
+                give back {ok: yes, value: miller_io.mi_value_text(lf_me_eval_left.value) + miller_io.mi_value_text(lf_me_eval_right.value), message: ""}
+            end
+            if lf_me_eval_node.op is "+" then
+                if is_number(lf_me_eval_left.value) and is_number(lf_me_eval_right.value) then
+                    give back {ok: yes, value: lf_me_eval_left.value + lf_me_eval_right.value, message: ""}
+                end
+                if miller_io.mi_is_number_text(miller_io.mi_value_text(lf_me_eval_left.value)) is yes and miller_io.mi_is_number_text(miller_io.mi_value_text(lf_me_eval_right.value)) is yes and (is_text(lf_me_eval_left.value) or is_text(lf_me_eval_right.value)) then
+                    set lf_me_eval_left_num to me_as_number(lf_me_eval_left.value)
+                    set lf_me_eval_right_num to me_as_number(lf_me_eval_right.value)
+                    if lf_me_eval_left_num.ok is yes and lf_me_eval_right_num.ok is yes then
+                        give back {ok: yes, value: lf_me_eval_left_num.value + lf_me_eval_right_num.value, message: ""}
+                    end
+                end
+                give back {ok: yes, value: miller_io.mi_value_text(lf_me_eval_left.value) + miller_io.mi_value_text(lf_me_eval_right.value), message: ""}
+            end
+            if lf_me_eval_node.op is "==" then
+                give back {ok: yes, value: lf_me_eval_left.value is lf_me_eval_right.value, message: ""}
+            end
+            if lf_me_eval_node.op is "!=" then
+                give back {ok: yes, value: lf_me_eval_left.value is not lf_me_eval_right.value, message: ""}
+            end
+            if lf_me_eval_node.op is "<" then
+                give back {ok: yes, value: me_compare(lf_me_eval_left.value, lf_me_eval_right.value) < 0, message: ""}
+            end
+            if lf_me_eval_node.op is "<=" then
+                give back {ok: yes, value: me_compare(lf_me_eval_left.value, lf_me_eval_right.value) <= 0, message: ""}
+            end
+            if lf_me_eval_node.op is ">" then
+                give back {ok: yes, value: me_compare(lf_me_eval_left.value, lf_me_eval_right.value) > 0, message: ""}
+            end
+            if lf_me_eval_node.op is ">=" then
+                give back {ok: yes, value: me_compare(lf_me_eval_left.value, lf_me_eval_right.value) >= 0, message: ""}
+            end
+            set lf_me_eval_left_num to me_as_number(lf_me_eval_left.value)
+            if lf_me_eval_left_num.ok is no then
+                give back lf_me_eval_left_num
+            end
+            set lf_me_eval_right_num to me_as_number(lf_me_eval_right.value)
+            if lf_me_eval_right_num.ok is no then
+                give back lf_me_eval_right_num
+            end
+            if lf_me_eval_node.op is "-" then
+                give back {ok: yes, value: lf_me_eval_left_num.value - lf_me_eval_right_num.value, message: ""}
+            end
+            if lf_me_eval_node.op is "*" then
+                give back {ok: yes, value: lf_me_eval_left_num.value * lf_me_eval_right_num.value, message: ""}
+            end
+            if lf_me_eval_node.op is "/" then
+                if lf_me_eval_right_num.value is 0 then
+                    give back {ok: no, value: 0, message: "division by zero"}
+                end
+                give back {ok: yes, value: lf_me_eval_left_num.value / lf_me_eval_right_num.value, message: ""}
+            end
+            if lf_me_eval_node.op is "%" then
+                if lf_me_eval_right_num.value is 0 then
+                    give back {ok: no, value: 0, message: "division by zero"}
+                end
+                give back {ok: yes, value: lf_me_eval_left_num.value mod lf_me_eval_right_num.value, message: ""}
+            end
+            give back {ok: no, value: 0, message: "unknown operator '" + lf_me_eval_node.op + "'"}
+        end
+        if lf_me_eval_kind is "call" then
+            if lf_me_eval_node.callee is "if" then
+                if length(lf_me_eval_node.call_args) is not 3 then
+                    give back {ok: no, value: 0, message: "if() needs three arguments"}
+                end
+                set lf_me_eval_condition to miller_expr.me_eval(lf_me_eval_node.call_args[0], lf_me_eval_headers, lf_me_eval_row)
+                if lf_me_eval_condition.ok is no then
+                    give back lf_me_eval_condition
+                end
+                if me_truthy(lf_me_eval_condition.value) is yes then
+                    give back miller_expr.me_eval(lf_me_eval_node.call_args[1], lf_me_eval_headers, lf_me_eval_row)
+                end
+                give back miller_expr.me_eval(lf_me_eval_node.call_args[2], lf_me_eval_headers, lf_me_eval_row)
+            end
+            if lf_me_eval_node.callee is "coalesce" then
+                for each lf_me_eval_arg in lf_me_eval_node.call_args
+                    set lf_me_eval_value to miller_expr.me_eval(lf_me_eval_arg, lf_me_eval_headers, lf_me_eval_row)
+                    if lf_me_eval_value.ok is no then
+                        give back lf_me_eval_value
+                    end
+                    if lf_me_eval_value.value is not nothing and miller_io.mi_value_text(lf_me_eval_value.value) is not "" then
+                        give back lf_me_eval_value
+                    end
+                end
+                give back {ok: yes, value: nothing, message: ""}
+            end
+            set lf_me_eval_values to []
+            for each lf_me_eval_arg in lf_me_eval_node.call_args
+                set lf_me_eval_evaluated to miller_expr.me_eval(lf_me_eval_arg, lf_me_eval_headers, lf_me_eval_row)
+                if lf_me_eval_evaluated.ok is no then
+                    give back lf_me_eval_evaluated
+                end
+                append("lf_me_eval_values", lf_me_eval_evaluated.value)
+            end
+            if lf_me_eval_node.callee is "int" or lf_me_eval_node.callee is "integer" then
+                if length(lf_me_eval_values) is not 1 then
+                    give back {ok: no, value: 0, message: "int() needs one argument"}
+                end
+                set lf_me_eval_number to me_as_number(lf_me_eval_values[0])
+                if lf_me_eval_number.ok is no then
+                    give back lf_me_eval_number
+                end
+                give back {ok: yes, value: math.floor(lf_me_eval_number.value), message: ""}
+            end
+            if lf_me_eval_node.callee is "float" or lf_me_eval_node.callee is "number" then
+                if length(lf_me_eval_values) is not 1 then
+                    give back {ok: no, value: 0, message: "number() needs one argument"}
+                end
+                give back me_as_number(lf_me_eval_values[0])
+            end
+            if lf_me_eval_node.callee is "string" or lf_me_eval_node.callee is "str" then
+                if length(lf_me_eval_values) is not 1 then
+                    give back {ok: no, value: "", message: "string() needs one argument"}
+                end
+                give back {ok: yes, value: miller_io.mi_value_text(lf_me_eval_values[0]), message: ""}
+            end
+            if lf_me_eval_node.callee is "upper" or lf_me_eval_node.callee is "uppercase" then
+                if length(lf_me_eval_values) is not 1 then
+                    give back {ok: no, value: "", message: "upper() needs one argument"}
+                end
+                give back {ok: yes, value: uppercase(miller_io.mi_value_text(lf_me_eval_values[0])), message: ""}
+            end
+            if lf_me_eval_node.callee is "lower" or lf_me_eval_node.callee is "lowercase" then
+                if length(lf_me_eval_values) is not 1 then
+                    give back {ok: no, value: "", message: "lower() needs one argument"}
+                end
+                give back {ok: yes, value: lowercase(miller_io.mi_value_text(lf_me_eval_values[0])), message: ""}
+            end
+            if lf_me_eval_node.callee is "trim" then
+                if length(lf_me_eval_values) is not 1 then
+                    give back {ok: no, value: "", message: "trim() needs one argument"}
+                end
+                give back {ok: yes, value: text.trim(miller_io.mi_value_text(lf_me_eval_values[0])), message: ""}
+            end
+            if lf_me_eval_node.callee is "length" then
+                if length(lf_me_eval_values) is not 1 then
+                    give back {ok: no, value: 0, message: "length() needs one argument"}
+                end
+                if is_text(lf_me_eval_values[0]) or is_list(lf_me_eval_values[0]) then
+                    give back {ok: yes, value: length(lf_me_eval_values[0]), message: ""}
+                end
+                give back {ok: yes, value: length(miller_io.mi_value_text(lf_me_eval_values[0])), message: ""}
+            end
+            if lf_me_eval_node.callee is "abs" then
+                set lf_me_eval_number to me_as_number(lf_me_eval_values[0])
+                if lf_me_eval_number.ok is no then
+                    give back lf_me_eval_number
+                end
+                give back {ok: yes, value: math.abs(lf_me_eval_number.value), message: ""}
+            end
+            if lf_me_eval_node.callee is "floor" then
+                set lf_me_eval_number to me_as_number(lf_me_eval_values[0])
+                if lf_me_eval_number.ok is no then
+                    give back lf_me_eval_number
+                end
+                give back {ok: yes, value: math.floor(lf_me_eval_number.value), message: ""}
+            end
+            if lf_me_eval_node.callee is "ceil" then
+                set lf_me_eval_number to me_as_number(lf_me_eval_values[0])
+                if lf_me_eval_number.ok is no then
+                    give back lf_me_eval_number
+                end
+                give back {ok: yes, value: math.ceil(lf_me_eval_number.value), message: ""}
+            end
+            if lf_me_eval_node.callee is "round" then
+                set lf_me_eval_number to me_as_number(lf_me_eval_values[0])
+                if lf_me_eval_number.ok is no then
+                    give back lf_me_eval_number
+                end
+                give back {ok: yes, value: math.round(lf_me_eval_number.value), message: ""}
+            end
+            if lf_me_eval_node.callee is "concat" then
+                set lf_me_eval_out to ""
+                for each lf_me_eval_value in lf_me_eval_values
+                    set lf_me_eval_out to lf_me_eval_out + miller_io.mi_value_text(lf_me_eval_value)
+                end
+                give back {ok: yes, value: lf_me_eval_out, message: ""}
+            end
+            if lf_me_eval_node.callee is "substr" or lf_me_eval_node.callee is "substring" then
+                if length(lf_me_eval_values) < 2 then
+                    give back {ok: no, value: "", message: "substr() needs text and a start"}
+                end
+                set lf_me_eval_source to miller_io.mi_value_text(lf_me_eval_values[0])
+                set lf_me_eval_start_num to me_as_number(lf_me_eval_values[1])
+                if lf_me_eval_start_num.ok is no then
+                    give back lf_me_eval_start_num
+                end
+                set lf_me_eval_start to math.floor(lf_me_eval_start_num.value)
+                set lf_me_eval_take_len to length(lf_me_eval_source)
+                if length(lf_me_eval_values) >= 3 then
+                    set lf_me_eval_len_num to me_as_number(lf_me_eval_values[2])
+                    if lf_me_eval_len_num.ok is no then
+                        give back lf_me_eval_len_num
+                    end
+                    set lf_me_eval_take_len to math.floor(lf_me_eval_len_num.value)
+                end
+                if lf_me_eval_start < 0 then
+                    set lf_me_eval_start to 0
+                end
+                if lf_me_eval_start > length(lf_me_eval_source) then
+                    set lf_me_eval_start to length(lf_me_eval_source)
+                end
+                if lf_me_eval_start + lf_me_eval_take_len > length(lf_me_eval_source) then
+                    set lf_me_eval_take_len to length(lf_me_eval_source) - lf_me_eval_start
+                end
+                give back {ok: yes, value: text.slice(lf_me_eval_source, lf_me_eval_start, lf_me_eval_take_len), message: ""}
+            end
+            if lf_me_eval_node.callee is "replace" then
+                if length(lf_me_eval_values) is not 3 then
+                    give back {ok: no, value: "", message: "replace() needs three arguments"}
+                end
+                give back {ok: yes, value: text.replace(miller_io.mi_value_text(lf_me_eval_values[0]), miller_io.mi_value_text(lf_me_eval_values[1]), miller_io.mi_value_text(lf_me_eval_values[2])), message: ""}
+            end
+            give back {ok: no, value: 0, message: "unknown function '" + lf_me_eval_node.callee + "'"}
+        end
+        give back {ok: no, value: 0, message: "cannot evaluate expression node '" + lf_me_eval_kind + "'"}
+    end
+
+    export all
+end

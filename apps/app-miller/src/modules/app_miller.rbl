@@ -1,0 +1,1310 @@
+// app_miller: streaming record pipelines with composable CSV/TSV/JSON verbs.
+//
+// The CLI accepts either a chain separated by `then` or one verb with global
+// aliases. Every table is a header list plus row lists, so projection preserves
+// duplicate header names and stable field order. Sorting is the only verb that
+// must buffer rows; cut and put walk the rows once.
+module app_miller
+    import miller_io
+    import miller_expr
+
+    constant APP_NAME to "app-miller"
+    constant APP_VERSION to "0.1.0"
+
+    to am_list_contains(lf_am_list_contains_values, lf_am_list_contains_wanted)
+        for each lf_am_list_contains_value in lf_am_list_contains_values
+            if lf_am_list_contains_value is lf_am_list_contains_wanted then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to am_with_newline(lf_am_with_newline_value)
+        if lf_am_with_newline_value is "" then
+            give back ""
+        end
+        give back lf_am_with_newline_value + "\n"
+    end
+
+    to am_is_verb(lf_am_is_verb_value)
+        give back lf_am_is_verb_value is "cut" or lf_am_is_verb_value is "select" or lf_am_is_verb_value is "sort" or lf_am_is_verb_value is "put" or lf_am_is_verb_value is "cat"
+    end
+
+    to am_new_verb(lf_am_new_verb_name)
+        give back {name: lf_am_new_verb_name, fields: "", exclude: "", expression: "", reverse: no, numeric: no, ignore_case: no}
+    end
+
+    to am_verb_complete(lf_am_verb_complete_verb)
+        if lf_am_verb_complete_verb is nothing then
+            give back no
+        end
+        if lf_am_verb_complete_verb.name is "cut" or lf_am_verb_complete_verb.name is "select" then
+            give back lf_am_verb_complete_verb.fields is not "" or lf_am_verb_complete_verb.exclude is not ""
+        end
+        if lf_am_verb_complete_verb.name is "sort" then
+            give back lf_am_verb_complete_verb.fields is not ""
+        end
+        if lf_am_verb_complete_verb.name is "put" then
+            give back lf_am_verb_complete_verb.expression is not ""
+        end
+        give back yes
+    end
+
+    to am_default_options()
+        give back {
+            input: "",
+            output: "",
+            input_format: "auto",
+            output_format: "auto",
+            delimiter: ",",
+            delimiter_set: no,
+            has_headers: yes,
+            infer: yes,
+            ragged: "error",
+            verbs: [],
+            type_specs: [],
+            help: no,
+            version: no,
+            stream: no,
+            errors: []
+        }
+    end
+
+    to am_usage()
+        give back text.join([
+            APP_NAME + " " + APP_VERSION + " - streaming CSV/TSV/JSON record pipelines",
+            "",
+            "Usage:",
+            "  rb run src/app-miller.rbl [options] verb [verb-options] [then verb ...] [FILE]",
+            "  rb run src/app-miller.rbl cut -f name,city then sort -f name data.csv",
+            "  rb run src/app-miller.rbl cut -f name,score --ojson data.csv",
+            "",
+            "Verbs:",
+            "  cut -f a,b            keep columns by name, 1-based index, range (2-4), or *",
+            "  select -f a,b         alias for cut",
+            "  sort -f a,b           stable multi-key sort; -r reverse, -n numeric",
+            "  put -e 'total = a + b' evaluate assignments and add or replace fields",
+            "",
+            "Global options:",
+            "  -i, --input PATH       input file (default standard input)",
+            "  -o, --output PATH      write the result to PATH instead of stdout",
+            "  -d, --delimiter CHAR   CSV/TSV delimiter (default comma, tab for tsv)",
+            "  --icsv --itsv --ijson --ijsonl     input format",
+            "  --ocsv --otsv --ojson --ojsonl     output format",
+            "  --format FMT           set input and output format (csv, tsv, json, jsonl)",
+            "  -n, --no-headers       treat input as headerless and omit the output header",
+            "  --infer / --no-infer   numeric inference for CSV cells (default on)",
+            "  --type NAME:KIND       explicit type: int, number, bool, string, json",
+            "  --types a:int,b:number comma-separated explicit types",
+            "  --ragged MODE          error (default), pad, or truncate",
+            "  --pad / --truncate     shorthands for --ragged pad / truncate",
+            "  --stream / --no-stream force streaming where the core permits it",
+            "  -h, --help             show this help",
+            "  -V, --version          show the version",
+            "",
+            "Quoted CSV fields with delimiters, newlines and doubled quotes are",
+            "parsed losslessly. Ragged rows report the data record number and the",
+            "physical line. Put supports + - * / %, dotted concatenation, parentheses,",
+            "comparisons, if/coalesce, and int/number/string/upper/lower/trim/length.",
+            "Non-sorting pipelines process rows one at a time; only sort buffers."
+        ], "\n")
+    end
+
+    to am_version()
+        give back APP_NAME + " " + APP_VERSION
+    end
+
+    to am_split_option(lf_am_split_option_token)
+        if starts_with(lf_am_split_option_token, "-") and text.contains(lf_am_split_option_token, "=") then
+            set lf_am_split_option_at to text.index_of(lf_am_split_option_token, "=")
+            give back {
+                name: text.slice(lf_am_split_option_token, 0, lf_am_split_option_at),
+                value: text.slice(lf_am_split_option_token, lf_am_split_option_at + 1, length(lf_am_split_option_token) - lf_am_split_option_at - 1),
+                has_value: yes
+            }
+        end
+        give back {name: lf_am_split_option_token, value: "", has_value: no}
+    end
+
+    to am_option_value(lf_am_option_value_args, lf_am_option_value_index, lf_am_option_value_inline, lf_am_option_value_name)
+        if lf_am_option_value_inline.has_value is yes then
+            give back {ok: yes, value: lf_am_option_value_inline.value, next: lf_am_option_value_index + 1, message: ""}
+        end
+        if lf_am_option_value_index + 1 >= length(lf_am_option_value_args) then
+            give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: "missing value for " + lf_am_option_value_name}
+        end
+        give back {ok: yes, value: lf_am_option_value_args[lf_am_option_value_index + 1], next: lf_am_option_value_index + 2, message: ""}
+    end
+
+    to am_format_from_path(lf_am_format_from_path_path, lf_am_format_from_path_fallback)
+        if lf_am_format_from_path_path is "" then
+            give back lf_am_format_from_path_fallback
+        end
+        set lf_am_format_from_path_lowered to lowercase(lf_am_format_from_path_path)
+        if ends_with(lf_am_format_from_path_lowered, ".jsonl") or ends_with(lf_am_format_from_path_lowered, ".ndjson") then
+            give back "jsonl"
+        end
+        if ends_with(lf_am_format_from_path_lowered, ".json") then
+            give back "json"
+        end
+        if ends_with(lf_am_format_from_path_lowered, ".tsv") or ends_with(lf_am_format_from_path_lowered, ".tab") then
+            give back "tsv"
+        end
+        if ends_with(lf_am_format_from_path_lowered, ".csv") then
+            give back "csv"
+        end
+        give back lf_am_format_from_path_fallback
+    end
+
+    to am_append_synth_verb(lf_am_append_synth_verb_options, lf_am_append_synth_verb_name, lf_am_append_synth_verb_value, lf_am_append_synth_verb_field_key)
+        if lf_am_append_synth_verb_name is "cut" or lf_am_append_synth_verb_name is "select" then
+            set lf_am_append_synth_verb_verb to am_new_verb(lf_am_append_synth_verb_name)
+            set lf_am_append_synth_verb_verb.fields to lf_am_append_synth_verb_value
+            set lf_am_append_synth_verb_options.verbs to push(lf_am_append_synth_verb_options.verbs, lf_am_append_synth_verb_verb)
+        else if lf_am_append_synth_verb_name is "sort" then
+            set lf_am_append_synth_verb_verb to am_new_verb("sort")
+            set lf_am_append_synth_verb_verb.fields to lf_am_append_synth_verb_value
+            set lf_am_append_synth_verb_options.verbs to push(lf_am_append_synth_verb_options.verbs, lf_am_append_synth_verb_verb)
+        else if lf_am_append_synth_verb_name is "put" then
+            set lf_am_append_synth_verb_verb to am_new_verb("put")
+            set lf_am_append_synth_verb_verb.expression to lf_am_append_synth_verb_value
+            set lf_am_append_synth_verb_options.verbs to push(lf_am_append_synth_verb_options.verbs, lf_am_append_synth_verb_verb)
+        end
+        give back lf_am_append_synth_verb_options
+    end
+
+    to am_parse_args(lf_am_parse_args_args)
+        set lf_am_parse_args_options to am_default_options()
+        set lf_am_parse_args_current to nothing
+        set lf_am_parse_args_i to 0
+        set lf_am_parse_args_literal to no
+        while lf_am_parse_args_i < length(lf_am_parse_args_args)
+            set lf_am_parse_args_token to lf_am_parse_args_args[lf_am_parse_args_i]
+            if lf_am_parse_args_literal is yes then
+                if lf_am_parse_args_current is nothing then
+                    if app_miller.am_is_verb(lf_am_parse_args_token) then
+                        set lf_am_parse_args_current to am_new_verb(lf_am_parse_args_token)
+                    else if lf_am_parse_args_options.input is "" then
+                        set lf_am_parse_args_options.input to lf_am_parse_args_token
+                    else
+                        set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, "unexpected argument '" + lf_am_parse_args_token + "'")
+                    end
+                else
+                    set lf_am_parse_args_handled to am_positional(lf_am_parse_args_options, lf_am_parse_args_current, lf_am_parse_args_token)
+                    set lf_am_parse_args_options to lf_am_parse_args_handled.options
+                    set lf_am_parse_args_current to lf_am_parse_args_handled.current
+                end
+                set lf_am_parse_args_i to lf_am_parse_args_i + 1
+            else if lf_am_parse_args_token is "--" then
+                set lf_am_parse_args_literal to yes
+                set lf_am_parse_args_i to lf_am_parse_args_i + 1
+            else if lf_am_parse_args_token is "then" then
+                if lf_am_parse_args_current is nothing then
+                    set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, "then without a preceding verb")
+                else
+                    set lf_am_parse_args_options.verbs to push(lf_am_parse_args_options.verbs, lf_am_parse_args_current)
+                    set lf_am_parse_args_current to nothing
+                end
+                set lf_am_parse_args_i to lf_am_parse_args_i + 1
+            else if app_miller.am_is_verb(lf_am_parse_args_token) and lf_am_parse_args_current is not nothing and app_miller.am_verb_complete(lf_am_parse_args_current) is yes then
+                set lf_am_parse_args_options.verbs to push(lf_am_parse_args_options.verbs, lf_am_parse_args_current)
+                set lf_am_parse_args_current to am_new_verb(lf_am_parse_args_token)
+                set lf_am_parse_args_i to lf_am_parse_args_i + 1
+            else if app_miller.am_is_verb(lf_am_parse_args_token) and lf_am_parse_args_current is nothing then
+                set lf_am_parse_args_current to am_new_verb(lf_am_parse_args_token)
+                set lf_am_parse_args_i to lf_am_parse_args_i + 1
+            else if starts_with(lf_am_parse_args_token, "-") then
+                set lf_am_parse_args_inline to am_split_option(lf_am_parse_args_token)
+                set lf_am_parse_args_name to lf_am_parse_args_inline.name
+                if lf_am_parse_args_name is "-h" or lf_am_parse_args_name is "--help" then
+                    set lf_am_parse_args_options.help to yes
+                    set lf_am_parse_args_i to lf_am_parse_args_i + 1
+                else if lf_am_parse_args_name is "-V" or lf_am_parse_args_name is "--version" then
+                    set lf_am_parse_args_options.version to yes
+                    set lf_am_parse_args_i to lf_am_parse_args_i + 1
+                else
+                    set lf_am_parse_args_verb_handled to am_handle_verb_option(lf_am_parse_args_options, lf_am_parse_args_current, lf_am_parse_args_name, lf_am_parse_args_args, lf_am_parse_args_i, lf_am_parse_args_inline)
+                    if lf_am_parse_args_verb_handled is not nothing then
+                        set lf_am_parse_args_options to lf_am_parse_args_verb_handled.options
+                        set lf_am_parse_args_current to lf_am_parse_args_verb_handled.current
+                        set lf_am_parse_args_i to lf_am_parse_args_verb_handled.next
+                    else
+                        set lf_am_parse_args_handled to am_handle_global_option(lf_am_parse_args_options, lf_am_parse_args_name, lf_am_parse_args_args, lf_am_parse_args_i, lf_am_parse_args_inline)
+                        if lf_am_parse_args_handled.ok is no then
+                            set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, lf_am_parse_args_handled.message)
+                            set lf_am_parse_args_i to lf_am_parse_args_i + 1
+                        else
+                            set lf_am_parse_args_options to lf_am_parse_args_handled.options
+                            set lf_am_parse_args_i to lf_am_parse_args_handled.next
+                        end
+                    end
+                end
+            else
+                if lf_am_parse_args_current is nothing then
+                    if lf_am_parse_args_options.input is "" then
+                        set lf_am_parse_args_options.input to lf_am_parse_args_token
+                    else
+                        set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, "unexpected argument '" + lf_am_parse_args_token + "'")
+                    end
+                else
+                    set lf_am_parse_args_handled to am_positional(lf_am_parse_args_options, lf_am_parse_args_current, lf_am_parse_args_token)
+                    set lf_am_parse_args_options to lf_am_parse_args_handled.options
+                    set lf_am_parse_args_current to lf_am_parse_args_handled.current
+                end
+                set lf_am_parse_args_i to lf_am_parse_args_i + 1
+            end
+        end
+        if lf_am_parse_args_current is not nothing then
+            set lf_am_parse_args_options.verbs to push(lf_am_parse_args_options.verbs, lf_am_parse_args_current)
+        end
+        for each lf_am_parse_args_verb in lf_am_parse_args_options.verbs
+            if app_miller.am_verb_complete(lf_am_parse_args_verb) is no then
+                if lf_am_parse_args_verb.name is "sort" then
+                    set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, "sort needs a field: use -f NAME")
+                else if lf_am_parse_args_verb.name is "put" then
+                    set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, "put needs an expression: use -e 'field = value'")
+                else
+                    set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, lf_am_parse_args_verb.name + " needs fields: use -f NAME")
+                end
+            end
+        end
+        if lf_am_parse_args_options.delimiter_set is yes and length(lf_am_parse_args_options.delimiter) is not 1 then
+            set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, "delimiter must be exactly one character")
+        end
+        give back lf_am_parse_args_options
+    end
+
+    to am_positional(lf_am_positional_options, lf_am_positional_current, lf_am_positional_token)
+        if lf_am_positional_current.name is "cut" or lf_am_positional_current.name is "select" then
+            if lf_am_positional_current.fields is "" and lf_am_positional_current.exclude is "" then
+                set lf_am_positional_current.fields to lf_am_positional_token
+            else if lf_am_positional_options.input is "" then
+                set lf_am_positional_options.input to lf_am_positional_token
+            else
+                set lf_am_positional_options.errors to push(lf_am_positional_options.errors, "unexpected argument '" + lf_am_positional_token + "'")
+            end
+        else if lf_am_positional_current.name is "sort" then
+            if lf_am_positional_current.fields is "" then
+                set lf_am_positional_current.fields to lf_am_positional_token
+            else if lf_am_positional_options.input is "" then
+                set lf_am_positional_options.input to lf_am_positional_token
+            else
+                set lf_am_positional_options.errors to push(lf_am_positional_options.errors, "unexpected argument '" + lf_am_positional_token + "'")
+            end
+        else if lf_am_positional_current.name is "put" then
+            if lf_am_positional_current.expression is "" then
+                set lf_am_positional_current.expression to lf_am_positional_token
+            else if lf_am_positional_options.input is "" then
+                set lf_am_positional_options.input to lf_am_positional_token
+            else
+                set lf_am_positional_options.errors to push(lf_am_positional_options.errors, "unexpected argument '" + lf_am_positional_token + "'")
+            end
+        else
+            if lf_am_positional_options.input is "" then
+                set lf_am_positional_options.input to lf_am_positional_token
+            else
+                set lf_am_positional_options.errors to push(lf_am_positional_options.errors, "unexpected argument '" + lf_am_positional_token + "'")
+            end
+        end
+        give back {options: lf_am_positional_options, current: lf_am_positional_current}
+    end
+
+    to am_handle_verb_option(lf_am_handle_verb_option_options, lf_am_handle_verb_option_current, lf_am_handle_verb_option_name, lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline)
+        if lf_am_handle_verb_option_current is nothing then
+            give back nothing
+        end
+        if lf_am_handle_verb_option_current.name is "cut" or lf_am_handle_verb_option_current.name is "select" then
+            if lf_am_handle_verb_option_name is "-f" or lf_am_handle_verb_option_name is "--fields" or lf_am_handle_verb_option_name is "--field" or lf_am_handle_verb_option_name is "--columns" or lf_am_handle_verb_option_name is "--column" or lf_am_handle_verb_option_name is "-c" then
+                set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
+                if lf_am_handle_verb_option_got.ok is no then
+                    set lf_am_handle_verb_option_options.errors to push(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
+                else
+                    set lf_am_handle_verb_option_current.fields to lf_am_handle_verb_option_got.value
+                end
+                give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_got.next}
+            end
+            if lf_am_handle_verb_option_name is "-x" or lf_am_handle_verb_option_name is "--exclude" or lf_am_handle_verb_option_name is "--without" then
+                set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
+                if lf_am_handle_verb_option_got.ok is no then
+                    set lf_am_handle_verb_option_options.errors to push(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
+                else
+                    set lf_am_handle_verb_option_current.exclude to lf_am_handle_verb_option_got.value
+                end
+                give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_got.next}
+            end
+            give back nothing
+        end
+        if lf_am_handle_verb_option_current.name is "sort" then
+            if lf_am_handle_verb_option_name is "-f" or lf_am_handle_verb_option_name is "--by" or lf_am_handle_verb_option_name is "--field" or lf_am_handle_verb_option_name is "--on" or lf_am_handle_verb_option_name is "--sort-field" then
+                set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
+                if lf_am_handle_verb_option_got.ok is no then
+                    set lf_am_handle_verb_option_options.errors to push(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
+                else
+                    set lf_am_handle_verb_option_current.fields to lf_am_handle_verb_option_got.value
+                end
+                give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_got.next}
+            end
+            if lf_am_handle_verb_option_name is "-r" or lf_am_handle_verb_option_name is "--reverse" or lf_am_handle_verb_option_name is "--desc" or lf_am_handle_verb_option_name is "--descending" then
+                set lf_am_handle_verb_option_current.reverse to yes
+                give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_index + 1}
+            end
+            if lf_am_handle_verb_option_name is "-n" or lf_am_handle_verb_option_name is "--numeric" or lf_am_handle_verb_option_name is "--numeric-sort" then
+                set lf_am_handle_verb_option_current.numeric to yes
+                give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_index + 1}
+            end
+            if lf_am_handle_verb_option_name is "-nr" or lf_am_handle_verb_option_name is "--reverse-numeric" then
+                set lf_am_handle_verb_option_current.numeric to yes
+                set lf_am_handle_verb_option_current.reverse to yes
+                give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_index + 1}
+            end
+            if lf_am_handle_verb_option_name is "--ignore-case" then
+                set lf_am_handle_verb_option_current.ignore_case to yes
+                give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_index + 1}
+            end
+            give back nothing
+        end
+        if lf_am_handle_verb_option_current.name is "put" then
+            if lf_am_handle_verb_option_name is "-e" or lf_am_handle_verb_option_name is "--expression" or lf_am_handle_verb_option_name is "--expr" then
+                set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
+                if lf_am_handle_verb_option_got.ok is no then
+                    set lf_am_handle_verb_option_options.errors to push(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
+                else
+                    set lf_am_handle_verb_option_current.expression to lf_am_handle_verb_option_got.value
+                end
+                give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_got.next}
+            end
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to am_handle_global_option(lf_am_handle_global_option_options, lf_am_handle_global_option_name, lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline)
+        if lf_am_handle_global_option_name is "-i" or lf_am_handle_global_option_name is "--input" or lf_am_handle_global_option_name is "--from" or lf_am_handle_global_option_name is "--file" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            set lf_am_handle_global_option_options.input to lf_am_handle_global_option_got.value
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "-o" or lf_am_handle_global_option_name is "--output" or lf_am_handle_global_option_name is "--to" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            set lf_am_handle_global_option_options.output to lf_am_handle_global_option_got.value
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "-d" or lf_am_handle_global_option_name is "--delimiter" or lf_am_handle_global_option_name is "--fs" or lf_am_handle_global_option_name is "--ifs" or lf_am_handle_global_option_name is "--ofs" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            set lf_am_handle_global_option_options.delimiter to lf_am_handle_global_option_got.value
+            set lf_am_handle_global_option_options.delimiter_set to yes
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "-n" or lf_am_handle_global_option_name is "--no-headers" or lf_am_handle_global_option_name is "--headerless" then
+            set lf_am_handle_global_option_options.has_headers to no
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--headers" or lf_am_handle_global_option_name is "--header" then
+            set lf_am_handle_global_option_options.has_headers to yes
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--infer" then
+            set lf_am_handle_global_option_options.infer to yes
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--no-infer" then
+            set lf_am_handle_global_option_options.infer to no
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--ragged" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            if lf_am_handle_global_option_got.value is not "error" and lf_am_handle_global_option_got.value is not "pad" and lf_am_handle_global_option_got.value is not "truncate" then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: "ragged mode must be error, pad, or truncate"}
+            end
+            set lf_am_handle_global_option_options.ragged to lf_am_handle_global_option_got.value
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--pad" then
+            set lf_am_handle_global_option_options.ragged to "pad"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--truncate" then
+            set lf_am_handle_global_option_options.ragged to "truncate"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--icsv" then
+            set lf_am_handle_global_option_options.input_format to "csv"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--itsv" then
+            set lf_am_handle_global_option_options.input_format to "tsv"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--ijson" then
+            set lf_am_handle_global_option_options.input_format to "json"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--ijsonl" or lf_am_handle_global_option_name is "--indjson" then
+            set lf_am_handle_global_option_options.input_format to "jsonl"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--ocsv" then
+            set lf_am_handle_global_option_options.output_format to "csv"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--otsv" then
+            set lf_am_handle_global_option_options.output_format to "tsv"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--ojson" then
+            set lf_am_handle_global_option_options.output_format to "json"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--ojsonl" or lf_am_handle_global_option_name is "--ondjson" then
+            set lf_am_handle_global_option_options.output_format to "jsonl"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--csv" then
+            set lf_am_handle_global_option_options.input_format to "csv"
+            set lf_am_handle_global_option_options.output_format to "csv"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--tsv" then
+            set lf_am_handle_global_option_options.input_format to "tsv"
+            set lf_am_handle_global_option_options.output_format to "tsv"
+            if lf_am_handle_global_option_options.delimiter_set is no then
+                set lf_am_handle_global_option_options.delimiter to "\t"
+                set lf_am_handle_global_option_options.delimiter_set to yes
+            end
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--json" then
+            set lf_am_handle_global_option_options.input_format to "json"
+            set lf_am_handle_global_option_options.output_format to "json"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--jsonl" or lf_am_handle_global_option_name is "--ndjson" then
+            set lf_am_handle_global_option_options.input_format to "jsonl"
+            set lf_am_handle_global_option_options.output_format to "jsonl"
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--format" or lf_am_handle_global_option_name is "--ifmt" or lf_am_handle_global_option_name is "--input-format" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            if lf_am_handle_global_option_name is "--format" then
+                set lf_am_handle_global_option_options.input_format to lf_am_handle_global_option_got.value
+                set lf_am_handle_global_option_options.output_format to lf_am_handle_global_option_got.value
+            else
+                set lf_am_handle_global_option_options.input_format to lf_am_handle_global_option_got.value
+            end
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--ofmt" or lf_am_handle_global_option_name is "--output-format" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            set lf_am_handle_global_option_options.output_format to lf_am_handle_global_option_got.value
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--type" or lf_am_handle_global_option_name is "--types" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            set lf_am_handle_global_option_options.type_specs to push(lf_am_handle_global_option_options.type_specs, lf_am_handle_global_option_got.value)
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--sort-by" or lf_am_handle_global_option_name is "--sort" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            set lf_am_handle_global_option_options to am_append_synth_verb(lf_am_handle_global_option_options, "sort", lf_am_handle_global_option_got.value, "fields")
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--cut" or lf_am_handle_global_option_name is "--select" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            set lf_am_handle_global_option_options to am_append_synth_verb(lf_am_handle_global_option_options, "cut", lf_am_handle_global_option_got.value, "fields")
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--put" then
+            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            if lf_am_handle_global_option_got.ok is no then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            set lf_am_handle_global_option_options to am_append_synth_verb(lf_am_handle_global_option_options, "put", lf_am_handle_global_option_got.value, "expression")
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--stream" then
+            set lf_am_handle_global_option_options.stream to yes
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        if lf_am_handle_global_option_name is "--no-stream" then
+            set lf_am_handle_global_option_options.stream to no
+            give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
+        end
+        give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: "unknown option '" + lf_am_handle_global_option_name + "'"}
+    end
+
+    // ---- field resolution -----------------------------------------------
+    to am_field_index(lf_am_field_index_headers, lf_am_field_index_name)
+        set lf_am_field_index_i to 0
+        while lf_am_field_index_i < length(lf_am_field_index_headers)
+            if to_text(lf_am_field_index_headers[lf_am_field_index_i]) is lf_am_field_index_name then
+                give back lf_am_field_index_i
+            end
+            set lf_am_field_index_i to lf_am_field_index_i + 1
+        end
+        give back -1
+    end
+
+    to am_range_indexes(lf_am_range_indexes_token, lf_am_range_indexes_width)
+        if lf_am_range_indexes_token is "*" then
+            set lf_am_range_indexes_out to []
+            set lf_am_range_indexes_i to 0
+            while lf_am_range_indexes_i < lf_am_range_indexes_width
+                append("lf_am_range_indexes_out", lf_am_range_indexes_i)
+                set lf_am_range_indexes_i to lf_am_range_indexes_i + 1
+            end
+            give back {ok: yes, indexes: lf_am_range_indexes_out, message: ""}
+        end
+        if regex.is_match(lf_am_range_indexes_token, "^[0-9]+$") then
+            set lf_am_range_indexes_number to to_number(lf_am_range_indexes_token)
+            if lf_am_range_indexes_number < 1 or lf_am_range_indexes_number > lf_am_range_indexes_width then
+                give back {ok: no, indexes: [], message: "column " + lf_am_range_indexes_token + " is out of range (1-" + to_text(lf_am_range_indexes_width) + ")"}
+            end
+            give back {ok: yes, indexes: [math.floor(lf_am_range_indexes_number) - 1], message: ""}
+        end
+        if regex.is_match(lf_am_range_indexes_token, "^[0-9]+-[0-9]*$") then
+            set lf_am_range_indexes_dash to text.index_of(lf_am_range_indexes_token, "-")
+            set lf_am_range_indexes_left to to_number(text.slice(lf_am_range_indexes_token, 0, lf_am_range_indexes_dash))
+            set lf_am_range_indexes_right_text to text.slice(lf_am_range_indexes_token, lf_am_range_indexes_dash + 1, length(lf_am_range_indexes_token) - lf_am_range_indexes_dash - 1)
+            set lf_am_range_indexes_out to []
+            if lf_am_range_indexes_right_text is "" then
+                set lf_am_range_indexes_right to lf_am_range_indexes_width
+            else
+                set lf_am_range_indexes_right to to_number(lf_am_range_indexes_right_text)
+            end
+            if lf_am_range_indexes_left < 1 or lf_am_range_indexes_left > lf_am_range_indexes_width or lf_am_range_indexes_right < 1 or lf_am_range_indexes_right > lf_am_range_indexes_width then
+                give back {ok: no, indexes: [], message: "range " + lf_am_range_indexes_token + " is out of range (1-" + to_text(lf_am_range_indexes_width) + ")"}
+            end
+            set lf_am_range_indexes_left_index to math.floor(lf_am_range_indexes_left) - 1
+            set lf_am_range_indexes_right_index to math.floor(lf_am_range_indexes_right) - 1
+            if lf_am_range_indexes_left_index <= lf_am_range_indexes_right_index then
+                set lf_am_range_indexes_at to lf_am_range_indexes_left_index
+                while lf_am_range_indexes_at <= lf_am_range_indexes_right_index
+                    append("lf_am_range_indexes_out", lf_am_range_indexes_at)
+                    set lf_am_range_indexes_at to lf_am_range_indexes_at + 1
+                end
+            else
+                set lf_am_range_indexes_at to lf_am_range_indexes_left_index
+                while lf_am_range_indexes_at >= lf_am_range_indexes_right_index
+                    append("lf_am_range_indexes_out", lf_am_range_indexes_at)
+                    set lf_am_range_indexes_at to lf_am_range_indexes_at - 1
+                end
+            end
+            give back {ok: yes, indexes: lf_am_range_indexes_out, message: ""}
+        end
+        give back {ok: no, indexes: [], message: "unknown column '" + lf_am_range_indexes_token + "'"}
+    end
+
+    to am_resolve_one(lf_am_resolve_one_headers, lf_am_resolve_one_token)
+        set lf_am_resolve_one_direct to am_field_index(lf_am_resolve_one_headers, lf_am_resolve_one_token)
+        if lf_am_resolve_one_direct >= 0 then
+            give back {ok: yes, indexes: [lf_am_resolve_one_direct], message: ""}
+        end
+        give back app_miller.am_range_indexes(lf_am_resolve_one_token, length(lf_am_resolve_one_headers))
+    end
+
+    to am_resolve_fields(lf_am_resolve_fields_headers, lf_am_resolve_fields_spec)
+        set lf_am_resolve_fields_out to []
+        if text.trim(lf_am_resolve_fields_spec) is "" then
+            give back {ok: yes, indexes: lf_am_resolve_fields_out, message: ""}
+        end
+        for each lf_am_resolve_fields_raw in text.split(lf_am_resolve_fields_spec, ",")
+            set lf_am_resolve_fields_token to text.trim(lf_am_resolve_fields_raw)
+            if lf_am_resolve_fields_token is not "" then
+                set lf_am_resolve_fields_resolved to am_resolve_one(lf_am_resolve_fields_headers, lf_am_resolve_fields_token)
+                if lf_am_resolve_fields_resolved.ok is no then
+                    give back {ok: no, indexes: [], message: lf_am_resolve_fields_resolved.message}
+                end
+                for each lf_am_resolve_fields_index in lf_am_resolve_fields_resolved.indexes
+                    append("lf_am_resolve_fields_out", lf_am_resolve_fields_index)
+                end
+            end
+        end
+        give back {ok: yes, indexes: lf_am_resolve_fields_out, message: ""}
+    end
+
+    to am_resolve_verb_fields(lf_am_resolve_verb_fields_headers, lf_am_resolve_verb_fields_verb)
+        if lf_am_resolve_verb_fields_verb.name is "cut" or lf_am_resolve_verb_fields_verb.name is "select" then
+            if lf_am_resolve_verb_fields_verb.fields is not "" and lf_am_resolve_verb_fields_verb.exclude is not "" then
+                give back {ok: no, indexes: [], message: "cannot mix included and excluded columns"}
+            end
+            if lf_am_resolve_verb_fields_verb.exclude is not "" then
+                set lf_am_resolve_verb_fields_excluded to am_resolve_fields(lf_am_resolve_verb_fields_headers, lf_am_resolve_verb_fields_verb.exclude)
+                if lf_am_resolve_verb_fields_excluded.ok is no then
+                    give back {ok: no, indexes: [], message: lf_am_resolve_verb_fields_excluded.message}
+                end
+                set lf_am_resolve_verb_fields_out to []
+                set lf_am_resolve_verb_fields_i to 0
+                while lf_am_resolve_verb_fields_i < length(lf_am_resolve_verb_fields_headers)
+                    if app_miller.am_list_contains(lf_am_resolve_verb_fields_excluded.indexes, lf_am_resolve_verb_fields_i) is no then
+                        append("lf_am_resolve_verb_fields_out", lf_am_resolve_verb_fields_i)
+                    end
+                    set lf_am_resolve_verb_fields_i to lf_am_resolve_verb_fields_i + 1
+                end
+                give back {ok: yes, indexes: lf_am_resolve_verb_fields_out, message: ""}
+            end
+            give back app_miller.am_resolve_fields(lf_am_resolve_verb_fields_headers, lf_am_resolve_verb_fields_verb.fields)
+        end
+        give back app_miller.am_resolve_fields(lf_am_resolve_verb_fields_headers, lf_am_resolve_verb_fields_verb.fields)
+    end
+
+    // ---- table verbs -----------------------------------------------------
+    to am_project(lf_am_project_table, lf_am_project_indexes)
+        import miller_io
+        set lf_am_project_headers to []
+        for each lf_am_project_index in lf_am_project_indexes
+            if lf_am_project_index >= 0 and lf_am_project_index < length(lf_am_project_table.headers) then
+                append("lf_am_project_headers", lf_am_project_table.headers[lf_am_project_index])
+            end
+        end
+        set lf_am_project_rows to []
+        for each lf_am_project_row in lf_am_project_table.rows
+            set lf_am_project_new_row to []
+            for each lf_am_project_index in lf_am_project_indexes
+                append("lf_am_project_new_row", miller_io.mi_cell(lf_am_project_row, lf_am_project_index))
+            end
+            append("lf_am_project_rows", lf_am_project_new_row)
+        end
+        give back {
+            headers: lf_am_project_headers,
+            rows: lf_am_project_rows,
+            width: length(lf_am_project_headers),
+            has_headers: lf_am_project_table.has_headers,
+            delimiter: lf_am_project_table.delimiter,
+            message: ""
+        }
+    end
+
+    to am_set_cell(lf_am_set_cell_row, lf_am_set_cell_index, lf_am_set_cell_value)
+        set lf_am_set_cell_out to []
+        set lf_am_set_cell_i to 0
+        while lf_am_set_cell_i < length(lf_am_set_cell_row)
+            if lf_am_set_cell_i is lf_am_set_cell_index then
+                append("lf_am_set_cell_out", lf_am_set_cell_value)
+            else
+                append("lf_am_set_cell_out", lf_am_set_cell_row[lf_am_set_cell_i])
+            end
+            set lf_am_set_cell_i to lf_am_set_cell_i + 1
+        end
+        while length(lf_am_set_cell_out) <= lf_am_set_cell_index
+            append("lf_am_set_cell_out", nothing)
+        end
+        give back lf_am_set_cell_out
+    end
+
+    to am_lookup_index(lf_am_lookup_index_headers, lf_am_lookup_index_name)
+        set lf_am_lookup_index_index to am_field_index(lf_am_lookup_index_headers, lf_am_lookup_index_name)
+        if lf_am_lookup_index_index >= 0 then
+            give back lf_am_lookup_index_index
+        end
+        if regex.is_match(lf_am_lookup_index_name, "^[0-9]+$") then
+            set lf_am_lookup_index_number to math.floor(to_number(lf_am_lookup_index_name)) - 1
+            if lf_am_lookup_index_number >= 0 and lf_am_lookup_index_number < length(lf_am_lookup_index_headers) then
+                give back lf_am_lookup_index_number
+            end
+        end
+        give back -1
+    end
+
+    to am_register_put_headers(lf_am_register_put_headers_headers, lf_am_register_put_headers_assignments)
+        set lf_am_register_put_headers_out to lf_am_register_put_headers_headers
+        for each lf_am_register_put_headers_assignment in lf_am_register_put_headers_assignments
+            set lf_am_register_put_headers_name to lf_am_register_put_headers_assignment.name
+            if app_miller.am_lookup_index(lf_am_register_put_headers_out, lf_am_register_put_headers_name) < 0 then
+                set lf_am_register_put_headers_out to push(lf_am_register_put_headers_out, lf_am_register_put_headers_name)
+            end
+        end
+        give back lf_am_register_put_headers_out
+    end
+
+    to am_apply_put(lf_am_apply_put_table, lf_am_apply_put_verb)
+        import miller_expr
+        set lf_am_apply_put_parsed to miller_expr.me_parse_program(lf_am_apply_put_verb.expression)
+        if lf_am_apply_put_parsed.ok is no then
+            give back {ok: no, table: lf_am_apply_put_table, message: "put: " + lf_am_apply_put_parsed.message}
+        end
+        set lf_am_apply_put_headers to am_register_put_headers(lf_am_apply_put_table.headers, lf_am_apply_put_parsed.assignments)
+        set lf_am_apply_put_rows to []
+        set lf_am_apply_put_record_no to 0
+        for each lf_am_apply_put_source_row in lf_am_apply_put_table.rows
+            set lf_am_apply_put_record_no to lf_am_apply_put_record_no + 1
+            set lf_am_apply_put_row to lf_am_apply_put_source_row
+            while length(lf_am_apply_put_row) < length(lf_am_apply_put_headers)
+                set lf_am_apply_put_row to push(lf_am_apply_put_row, nothing)
+            end
+            for each lf_am_apply_put_assignment in lf_am_apply_put_parsed.assignments
+                set lf_am_apply_put_evaluated to miller_expr.me_eval(lf_am_apply_put_assignment.ast, lf_am_apply_put_headers, lf_am_apply_put_row)
+                if lf_am_apply_put_evaluated.ok is no then
+                    give back {ok: no, table: lf_am_apply_put_table, message: "record " + to_text(lf_am_apply_put_record_no) + " put: " + lf_am_apply_put_evaluated.message}
+                end
+                set lf_am_apply_put_index to am_lookup_index(lf_am_apply_put_headers, lf_am_apply_put_assignment.name)
+                if lf_am_apply_put_index < 0 then
+                    give back {ok: no, table: lf_am_apply_put_table, message: "record " + to_text(lf_am_apply_put_record_no) + " put: cannot resolve field '" + lf_am_apply_put_assignment.name + "'"}
+                end
+                set lf_am_apply_put_row to am_set_cell(lf_am_apply_put_row, lf_am_apply_put_index, lf_am_apply_put_evaluated.value)
+            end
+            append("lf_am_apply_put_rows", lf_am_apply_put_row)
+        end
+        give back {
+            ok: yes,
+            table: {
+                headers: lf_am_apply_put_headers,
+                rows: lf_am_apply_put_rows,
+                width: length(lf_am_apply_put_headers),
+                has_headers: lf_am_apply_put_table.has_headers,
+                delimiter: lf_am_apply_put_table.delimiter,
+                message: ""
+            },
+            message: ""
+        }
+    end
+
+    to am_value_numeric(lf_am_value_numeric_value)
+        import miller_io
+        if is_number(lf_am_value_numeric_value) then
+            give back yes
+        end
+        if is_text(lf_am_value_numeric_value) then
+            give back miller_io.mi_is_number_text(lf_am_value_numeric_value)
+        end
+        give back no
+    end
+
+    to am_detect_numeric(lf_am_detect_numeric_table, lf_am_detect_numeric_indexes, lf_am_detect_numeric_forced)
+        import miller_io
+        set lf_am_detect_numeric_flags to []
+        for each lf_am_detect_numeric_index in lf_am_detect_numeric_indexes
+            if lf_am_detect_numeric_forced is yes then
+                append("lf_am_detect_numeric_flags", yes)
+            else
+                set lf_am_detect_numeric_seen to 0
+                set lf_am_detect_numeric_numeric to yes
+                for each lf_am_detect_numeric_row in lf_am_detect_numeric_table.rows
+                    set lf_am_detect_numeric_value to miller_io.mi_cell(lf_am_detect_numeric_row, lf_am_detect_numeric_index)
+                    if lf_am_detect_numeric_value is not nothing and miller_io.mi_value_text(lf_am_detect_numeric_value) is not "" then
+                        set lf_am_detect_numeric_seen to lf_am_detect_numeric_seen + 1
+                        if app_miller.am_value_numeric(lf_am_detect_numeric_value) is no then
+                            set lf_am_detect_numeric_numeric to no
+                        end
+                    end
+                end
+                if lf_am_detect_numeric_seen is 0 then
+                    set lf_am_detect_numeric_numeric to no
+                end
+                append("lf_am_detect_numeric_flags", lf_am_detect_numeric_numeric)
+            end
+        end
+        give back lf_am_detect_numeric_flags
+    end
+
+    to am_validate_numeric(lf_am_validate_numeric_table, lf_am_validate_numeric_indexes, lf_am_validate_numeric_flags)
+        import miller_io
+        if am_list_contains(lf_am_validate_numeric_flags, yes) is no then
+            give back {ok: yes, message: ""}
+        end
+        set lf_am_validate_numeric_record_no to 0
+        for each lf_am_validate_numeric_row in lf_am_validate_numeric_table.rows
+            set lf_am_validate_numeric_record_no to lf_am_validate_numeric_record_no + 1
+            set lf_am_validate_numeric_key_no to 0
+            for each lf_am_validate_numeric_index in lf_am_validate_numeric_indexes
+                if lf_am_validate_numeric_flags[lf_am_validate_numeric_key_no] is yes then
+                    set lf_am_validate_numeric_value to miller_io.mi_cell(lf_am_validate_numeric_row, lf_am_validate_numeric_index)
+                    if lf_am_validate_numeric_value is not nothing and miller_io.mi_value_text(lf_am_validate_numeric_value) is not "" and app_miller.am_value_numeric(lf_am_validate_numeric_value) is no then
+                        give back {ok: no, message: "record " + to_text(lf_am_validate_numeric_record_no) + " sort: non-numeric value '" + miller_io.mi_value_text(lf_am_validate_numeric_value) + "' in field " + to_text(lf_am_validate_numeric_table.headers[lf_am_validate_numeric_index])}
+                    end
+                end
+                set lf_am_validate_numeric_key_no to lf_am_validate_numeric_key_no + 1
+            end
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to am_compare_rows(lf_am_compare_rows_left, lf_am_compare_rows_right, lf_am_compare_rows_indexes, lf_am_compare_rows_flags, lf_am_compare_rows_reverse, lf_am_compare_rows_ignore_case)
+        import miller_io
+        set lf_am_compare_rows_key_no to 0
+        while lf_am_compare_rows_key_no < length(lf_am_compare_rows_indexes)
+            set lf_am_compare_rows_index to lf_am_compare_rows_indexes[lf_am_compare_rows_key_no]
+            set lf_am_compare_rows_left_value to miller_io.mi_cell(lf_am_compare_rows_left, lf_am_compare_rows_index)
+            set lf_am_compare_rows_right_value to miller_io.mi_cell(lf_am_compare_rows_right, lf_am_compare_rows_index)
+            set lf_am_compare_rows_comparison to 0
+            if lf_am_compare_rows_flags[lf_am_compare_rows_key_no] is yes then
+                set lf_am_compare_rows_left_number to 0
+                set lf_am_compare_rows_right_number to 0
+                if lf_am_compare_rows_left_value is not nothing and miller_io.mi_value_text(lf_am_compare_rows_left_value) is not "" then
+                    set lf_am_compare_rows_left_number to to_number(miller_io.mi_value_text(lf_am_compare_rows_left_value))
+                end
+                if lf_am_compare_rows_right_value is not nothing and miller_io.mi_value_text(lf_am_compare_rows_right_value) is not "" then
+                    set lf_am_compare_rows_right_number to to_number(miller_io.mi_value_text(lf_am_compare_rows_right_value))
+                end
+                if lf_am_compare_rows_left_number < lf_am_compare_rows_right_number then
+                    set lf_am_compare_rows_comparison to -1
+                else if lf_am_compare_rows_left_number > lf_am_compare_rows_right_number then
+                    set lf_am_compare_rows_comparison to 1
+                end
+            else
+                set lf_am_compare_rows_left_text to miller_io.mi_value_text(lf_am_compare_rows_left_value)
+                set lf_am_compare_rows_right_text to miller_io.mi_value_text(lf_am_compare_rows_right_value)
+                if lf_am_compare_rows_ignore_case is yes then
+                    set lf_am_compare_rows_left_text to lowercase(lf_am_compare_rows_left_text)
+                    set lf_am_compare_rows_right_text to lowercase(lf_am_compare_rows_right_text)
+                end
+                if lf_am_compare_rows_left_text < lf_am_compare_rows_right_text then
+                    set lf_am_compare_rows_comparison to -1
+                else if lf_am_compare_rows_left_text > lf_am_compare_rows_right_text then
+                    set lf_am_compare_rows_comparison to 1
+                end
+            end
+            if lf_am_compare_rows_comparison is not 0 then
+                if lf_am_compare_rows_reverse is yes then
+                    give back 0 - lf_am_compare_rows_comparison
+                end
+                give back lf_am_compare_rows_comparison
+            end
+            set lf_am_compare_rows_key_no to lf_am_compare_rows_key_no + 1
+        end
+        give back 0
+    end
+
+    to am_sort_rows(lf_am_sort_rows_rows, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_ignore_case)
+        set lf_am_sort_rows_work to []
+        set lf_am_sort_rows_index to 0
+        for each lf_am_sort_rows_row in lf_am_sort_rows_rows
+            append("lf_am_sort_rows_work", {row: lf_am_sort_rows_row, seq: lf_am_sort_rows_index})
+            set lf_am_sort_rows_index to lf_am_sort_rows_index + 1
+        end
+        set lf_am_sort_rows_total to length(lf_am_sort_rows_work)
+        set lf_am_sort_rows_width to 1
+        while lf_am_sort_rows_width < lf_am_sort_rows_total
+            set lf_am_sort_rows_merged to []
+            set lf_am_sort_rows_start to 0
+            while lf_am_sort_rows_start < lf_am_sort_rows_total
+                set lf_am_sort_rows_middle to lf_am_sort_rows_start + lf_am_sort_rows_width
+                if lf_am_sort_rows_middle > lf_am_sort_rows_total then
+                    set lf_am_sort_rows_middle to lf_am_sort_rows_total
+                end
+                set lf_am_sort_rows_stop to lf_am_sort_rows_start + lf_am_sort_rows_width + lf_am_sort_rows_width
+                if lf_am_sort_rows_stop > lf_am_sort_rows_total then
+                    set lf_am_sort_rows_stop to lf_am_sort_rows_total
+                end
+                set lf_am_sort_rows_left to lf_am_sort_rows_start
+                set lf_am_sort_rows_right to lf_am_sort_rows_middle
+                while lf_am_sort_rows_left < lf_am_sort_rows_middle and lf_am_sort_rows_right < lf_am_sort_rows_stop
+                    set lf_am_sort_rows_comparison to am_compare_rows(lf_am_sort_rows_work[lf_am_sort_rows_left].row, lf_am_sort_rows_work[lf_am_sort_rows_right].row, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_ignore_case)
+                    if lf_am_sort_rows_comparison <= 0 then
+                        append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_left])
+                        set lf_am_sort_rows_left to lf_am_sort_rows_left + 1
+                    else
+                        append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_right])
+                        set lf_am_sort_rows_right to lf_am_sort_rows_right + 1
+                    end
+                end
+                while lf_am_sort_rows_left < lf_am_sort_rows_middle
+                    append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_left])
+                    set lf_am_sort_rows_left to lf_am_sort_rows_left + 1
+                end
+                while lf_am_sort_rows_right < lf_am_sort_rows_stop
+                    append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_right])
+                    set lf_am_sort_rows_right to lf_am_sort_rows_right + 1
+                end
+                set lf_am_sort_rows_start to lf_am_sort_rows_stop
+            end
+            set lf_am_sort_rows_work to lf_am_sort_rows_merged
+            set lf_am_sort_rows_width to lf_am_sort_rows_width + lf_am_sort_rows_width
+        end
+        set lf_am_sort_rows_out to []
+        for each lf_am_sort_rows_item in lf_am_sort_rows_work
+            append("lf_am_sort_rows_out", lf_am_sort_rows_item.row)
+        end
+        give back lf_am_sort_rows_out
+    end
+
+    to am_apply_sort(lf_am_apply_sort_table, lf_am_apply_sort_verb)
+        set lf_am_apply_sort_resolved to am_resolve_fields(lf_am_apply_sort_table.headers, lf_am_apply_sort_verb.fields)
+        if lf_am_apply_sort_resolved.ok is no then
+            give back {ok: no, table: lf_am_apply_sort_table, message: "sort: " + lf_am_apply_sort_resolved.message}
+        end
+        if length(lf_am_apply_sort_resolved.indexes) is 0 then
+            give back {ok: no, table: lf_am_apply_sort_table, message: "sort: no columns selected"}
+        end
+        set lf_am_apply_sort_flags to am_detect_numeric(lf_am_apply_sort_table, lf_am_apply_sort_resolved.indexes, lf_am_apply_sort_verb.numeric)
+        set lf_am_apply_sort_checked to am_validate_numeric(lf_am_apply_sort_table, lf_am_apply_sort_resolved.indexes, lf_am_apply_sort_flags)
+        if lf_am_apply_sort_checked.ok is no then
+            give back {ok: no, table: lf_am_apply_sort_table, message: lf_am_apply_sort_checked.message}
+        end
+        set lf_am_apply_sort_rows to am_sort_rows(lf_am_apply_sort_table.rows, lf_am_apply_sort_resolved.indexes, lf_am_apply_sort_flags, lf_am_apply_sort_verb.reverse, lf_am_apply_sort_verb.ignore_case)
+        give back {
+            ok: yes,
+            table: {
+                headers: lf_am_apply_sort_table.headers,
+                rows: lf_am_apply_sort_rows,
+                width: lf_am_apply_sort_table.width,
+                has_headers: lf_am_apply_sort_table.has_headers,
+                delimiter: lf_am_apply_sort_table.delimiter,
+                message: ""
+            },
+            message: ""
+        }
+    end
+
+    to am_apply_verb(lf_am_apply_verb_table, lf_am_apply_verb_verb)
+        if lf_am_apply_verb_verb.name is "cut" or lf_am_apply_verb_verb.name is "select" then
+            set lf_am_apply_verb_resolved to am_resolve_verb_fields(lf_am_apply_verb_table.headers, lf_am_apply_verb_verb)
+            if lf_am_apply_verb_resolved.ok is no then
+                give back {ok: no, table: lf_am_apply_verb_table, message: lf_am_apply_verb_verb.name + ": " + lf_am_apply_verb_resolved.message}
+            end
+            give back {ok: yes, table: app_miller.am_project(lf_am_apply_verb_table, lf_am_apply_verb_resolved.indexes), message: ""}
+        end
+        if lf_am_apply_verb_verb.name is "sort" then
+            give back app_miller.am_apply_sort(lf_am_apply_verb_table, lf_am_apply_verb_verb)
+        end
+        if lf_am_apply_verb_verb.name is "put" then
+            give back app_miller.am_apply_put(lf_am_apply_verb_table, lf_am_apply_verb_verb)
+        end
+        give back {ok: yes, table: lf_am_apply_verb_table, message: ""}
+    end
+
+    // ---- explicit types --------------------------------------------------
+    to am_type_pair(lf_am_type_pair_spec)
+        set lf_am_type_pair_raw to text.trim(lf_am_type_pair_spec)
+        if text.contains(lf_am_type_pair_raw, "=") then
+            set lf_am_type_pair_at to text.index_of(lf_am_type_pair_raw, "=")
+            give back {name: text.trim(text.slice(lf_am_type_pair_raw, 0, lf_am_type_pair_at)), kind: text.trim(text.slice(lf_am_type_pair_raw, lf_am_type_pair_at + 1, length(lf_am_type_pair_raw) - lf_am_type_pair_at - 1))}
+        end
+        if text.contains(lf_am_type_pair_raw, ":") then
+            set lf_am_type_pair_at to text.index_of(lf_am_type_pair_raw, ":")
+            set lf_am_type_pair_left to text.trim(text.slice(lf_am_type_pair_raw, 0, lf_am_type_pair_at))
+            set lf_am_type_pair_right to text.trim(text.slice(lf_am_type_pair_raw, lf_am_type_pair_at + 1, length(lf_am_type_pair_raw) - lf_am_type_pair_at - 1))
+            set lf_am_type_pair_kinds to ["int", "integer", "number", "float", "double", "bool", "boolean", "string", "text", "str", "json"]
+            if app_miller.am_list_contains(lf_am_type_pair_kinds, lf_am_type_pair_left) then
+                give back {name: lf_am_type_pair_right, kind: lf_am_type_pair_left}
+            end
+            give back {name: lf_am_type_pair_left, kind: lf_am_type_pair_right}
+        end
+        give back {name: lf_am_type_pair_raw, kind: ""}
+    end
+
+    to am_apply_types(lf_am_apply_types_table, lf_am_apply_types_options)
+        import miller_io
+        set lf_am_apply_types_specs to []
+        for each lf_am_apply_types_raw in lf_am_apply_types_options.type_specs
+            for each lf_am_apply_types_part in text.split(lf_am_apply_types_raw, ",")
+                if text.trim(lf_am_apply_types_part) is not "" then
+                    append("lf_am_apply_types_specs", app_miller.am_type_pair(lf_am_apply_types_part))
+                end
+            end
+        end
+        if length(lf_am_apply_types_specs) is 0 then
+            give back {ok: yes, table: lf_am_apply_types_table, message: ""}
+        end
+        set lf_am_apply_types_rows to lf_am_apply_types_table.rows
+        for each lf_am_apply_types_spec in lf_am_apply_types_specs
+            if lf_am_apply_types_spec.kind is "" then
+                give back {ok: no, table: lf_am_apply_types_table, message: "type annotation '" + lf_am_apply_types_spec.name + "' needs a kind"}
+            end
+            set lf_am_apply_types_matches to []
+            set lf_am_apply_types_col to 0
+            while lf_am_apply_types_col < length(lf_am_apply_types_table.headers)
+                if to_text(lf_am_apply_types_table.headers[lf_am_apply_types_col]) is lf_am_apply_types_spec.name then
+                    append("lf_am_apply_types_matches", lf_am_apply_types_col)
+                end
+                set lf_am_apply_types_col to lf_am_apply_types_col + 1
+            end
+            if length(lf_am_apply_types_matches) is 0 then
+                give back {ok: no, table: lf_am_apply_types_table, message: "type annotation names unknown field '" + lf_am_apply_types_spec.name + "'"}
+            end
+            for each lf_am_apply_types_col in lf_am_apply_types_matches
+                set lf_am_apply_types_record_no to 0
+                set lf_am_apply_types_converted to []
+                for each lf_am_apply_types_row in lf_am_apply_types_rows
+                    set lf_am_apply_types_record_no to lf_am_apply_types_record_no + 1
+                    set lf_am_apply_types_value to nothing
+                    try
+                        set lf_am_apply_types_value to miller_io.mi_convert_explicit(miller_io.mi_cell(lf_am_apply_types_row, lf_am_apply_types_col), lf_am_apply_types_spec.kind)
+                    catch error of Error lf_am_apply_types_problem
+                        give back {ok: no, table: lf_am_apply_types_table, message: "record " + to_text(lf_am_apply_types_record_no) + " field " + lf_am_apply_types_spec.name + ": " + to_text(lf_am_apply_types_problem)}
+                    end
+                    append("lf_am_apply_types_converted", am_set_cell(lf_am_apply_types_row, lf_am_apply_types_col, lf_am_apply_types_value))
+                end
+                set lf_am_apply_types_rows to lf_am_apply_types_converted
+            end
+        end
+        set lf_am_apply_types_table.rows to lf_am_apply_types_rows
+        give back {ok: yes, table: lf_am_apply_types_table, message: ""}
+    end
+
+    // ---- input and output ------------------------------------------------
+    to am_read_text(lf_am_read_text_path)
+        if lf_am_read_text_path is "" or lf_am_read_text_path is "-" then
+            try
+                give back {ok: yes, text: files.read("/dev/stdin"), message: ""}
+            catch error of Error lf_am_read_text_problem
+                give back {ok: no, text: "", message: "cannot read standard input: " + to_text(lf_am_read_text_problem)}
+            end
+        end
+        try
+            give back {ok: yes, text: files.read(lf_am_read_text_path), message: ""}
+        catch error of Error lf_am_read_text_problem
+            give back {ok: no, text: "", message: "cannot read " + to_text(lf_am_read_text_path) + ": " + to_text(lf_am_read_text_problem)}
+        end
+    end
+
+    to am_sniff_format(lf_am_sniff_format_body)
+        set lf_am_sniff_format_trimmed to text.trim(lf_am_sniff_format_body)
+        if starts_with(lf_am_sniff_format_trimmed, "[") then
+            give back "json"
+        end
+        if starts_with(lf_am_sniff_format_trimmed, "{") then
+            if text.contains(lf_am_sniff_format_trimmed, "\n{") then
+                set lf_am_sniff_format_parsed to nothing
+                try
+                    set lf_am_sniff_format_parsed to json.parse(lf_am_sniff_format_trimmed)
+                catch error of Error lf_am_sniff_format_problem
+                    give back "jsonl"
+                end
+            end
+            give back "json"
+        end
+        give back "csv"
+    end
+
+    to am_input_delimiter(lf_am_input_delimiter_options, lf_am_input_delimiter_format)
+        if lf_am_input_delimiter_options.delimiter_set is yes then
+            give back lf_am_input_delimiter_options.delimiter
+        end
+        if lf_am_input_delimiter_format is "tsv" then
+            give back "\t"
+        end
+        give back ","
+    end
+
+    to am_output_delimiter(lf_am_output_delimiter_options, lf_am_output_delimiter_format)
+        if lf_am_output_delimiter_options.delimiter_set is yes then
+            give back lf_am_output_delimiter_options.delimiter
+        end
+        if lf_am_output_delimiter_format is "tsv" then
+            give back "\t"
+        end
+        give back ","
+    end
+
+    to am_load_table(lf_am_load_table_options)
+        import miller_io
+        set lf_am_load_table_format to lf_am_load_table_options.input_format
+        if lf_am_load_table_format is "auto" then
+            set lf_am_load_table_from_path to am_format_from_path(lf_am_load_table_options.input, "")
+            if lf_am_load_table_from_path is not "" then
+                set lf_am_load_table_format to lf_am_load_table_from_path
+            end
+        end
+        if lf_am_load_table_format is "auto" then
+            set lf_am_load_table_read_first to am_read_text(lf_am_load_table_options.input)
+            if lf_am_load_table_read_first.ok is no then
+                give back {ok: no, table: nothing, format: "csv", message: lf_am_load_table_read_first.message}
+            end
+            set lf_am_load_table_format to am_sniff_format(lf_am_load_table_read_first.text)
+            if lf_am_load_table_format is "json" or lf_am_load_table_format is "jsonl" then
+                set lf_am_load_table_parsed_json to miller_io.mi_parse_json_text(lf_am_load_table_read_first.text, lf_am_load_table_format)
+                if lf_am_load_table_parsed_json.ok is no then
+                    give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed_json.message}
+                end
+                set lf_am_load_table_parsed_json.has_headers to yes
+                give back {ok: yes, table: lf_am_load_table_parsed_json, format: lf_am_load_table_format, message: ""}
+            end
+            set lf_am_load_table_parsed_csv to miller_io.mi_parse_csv_text(lf_am_load_table_read_first.text, app_miller.am_input_delimiter(lf_am_load_table_options, lf_am_load_table_format), lf_am_load_table_options.has_headers, lf_am_load_table_options.ragged, lf_am_load_table_options.infer)
+            if lf_am_load_table_parsed_csv.ok is no then
+                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed_csv.message}
+            end
+            give back {ok: yes, table: lf_am_load_table_parsed_csv, format: lf_am_load_table_format, message: ""}
+        end
+        if lf_am_load_table_format is "json" or lf_am_load_table_format is "jsonl" or lf_am_load_table_format is "ndjson" then
+            set lf_am_load_table_read_json to am_read_text(lf_am_load_table_options.input)
+            if lf_am_load_table_read_json.ok is no then
+                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_read_json.message}
+            end
+            set lf_am_load_table_parsed to miller_io.mi_parse_json_text(lf_am_load_table_read_json.text, lf_am_load_table_format)
+            if lf_am_load_table_parsed.ok is no then
+                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed.message}
+            end
+            set lf_am_load_table_parsed.has_headers to yes
+            give back {ok: yes, table: lf_am_load_table_parsed, format: lf_am_load_table_format, message: ""}
+        end
+        set lf_am_load_table_delimiter to am_input_delimiter(lf_am_load_table_options, lf_am_load_table_format)
+        if (lf_am_load_table_format is "csv" or lf_am_load_table_format is "tsv") and lf_am_load_table_options.input is not "" and lf_am_load_table_options.input is not "-" then
+            set lf_am_load_table_parsed_file to miller_io.mi_read_csv_file(lf_am_load_table_options.input, lf_am_load_table_delimiter, lf_am_load_table_options.has_headers, lf_am_load_table_options.ragged, lf_am_load_table_options.infer)
+            if lf_am_load_table_parsed_file.ok is no then
+                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed_file.message}
+            end
+            give back {ok: yes, table: lf_am_load_table_parsed_file, format: lf_am_load_table_format, message: ""}
+        end
+        set lf_am_load_table_read_text to am_read_text(lf_am_load_table_options.input)
+        if lf_am_load_table_read_text.ok is no then
+            give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_read_text.message}
+        end
+        set lf_am_load_table_parsed_text to miller_io.mi_parse_csv_text(lf_am_load_table_read_text.text, lf_am_load_table_delimiter, lf_am_load_table_options.has_headers, lf_am_load_table_options.ragged, lf_am_load_table_options.infer)
+        if lf_am_load_table_parsed_text.ok is no then
+            give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed_text.message}
+        end
+        give back {ok: yes, table: lf_am_load_table_parsed_text, format: lf_am_load_table_format, message: ""}
+    end
+
+    to am_output_format(lf_am_output_format_options, lf_am_output_format_input_format)
+        if lf_am_output_format_options.output_format is not "auto" then
+            give back lf_am_output_format_options.output_format
+        end
+        set lf_am_output_format_from_path to am_format_from_path(lf_am_output_format_options.output, "")
+        if lf_am_output_format_from_path is not "" then
+            give back lf_am_output_format_from_path
+        end
+        if lf_am_output_format_input_format is "jsonl" or lf_am_output_format_input_format is "ndjson" then
+            give back "jsonl"
+        end
+        if lf_am_output_format_input_format is "json" then
+            give back "json"
+        end
+        if lf_am_output_format_input_format is "tsv" then
+            give back "tsv"
+        end
+        give back "csv"
+    end
+
+    to am_finish(lf_am_finish_options, lf_am_finish_table, lf_am_finish_output_format)
+        import miller_io
+        set lf_am_finish_delimiter to am_output_delimiter(lf_am_finish_options, lf_am_finish_output_format)
+        set lf_am_finish_write_headers to lf_am_finish_options.has_headers
+        if lf_am_finish_table.has_headers is no then
+            set lf_am_finish_write_headers to no
+        end
+        set lf_am_finish_rendered to miller_io.mi_render_table(lf_am_finish_table.headers, lf_am_finish_table.rows, lf_am_finish_output_format, lf_am_finish_delimiter, lf_am_finish_write_headers)
+        if lf_am_finish_options.output is not "" then
+            try
+                files.write(lf_am_finish_options.output, app_miller.am_with_newline(lf_am_finish_rendered))
+            catch error of Error lf_am_finish_problem
+                give back {ok: no, output: "", message: "cannot write " + to_text(lf_am_finish_options.output) + ": " + to_text(lf_am_finish_problem)}
+            end
+            give back {ok: yes, output: "", message: ""}
+        end
+        give back {ok: yes, output: lf_am_finish_rendered, message: ""}
+    end
+
+    // ---- entry points ----------------------------------------------------
+    to run_command(lf_run_command_args)
+        set lf_run_command_options to am_parse_args(lf_run_command_args)
+        if length(lf_run_command_options.errors) > 0 then
+            give back {ok: no, output: "", message: text.join(lf_run_command_options.errors, "; ")}
+        end
+        if lf_run_command_options.help is yes then
+            give back {ok: yes, output: app_miller.am_usage(), message: ""}
+        end
+        if lf_run_command_options.version is yes then
+            give back {ok: yes, output: app_miller.am_version(), message: ""}
+        end
+        if length(lf_run_command_options.verbs) is 0 and lf_run_command_options.input is "" then
+            give back {ok: no, output: "", message: app_miller.am_usage()}
+        end
+        set lf_run_command_loaded to am_load_table(lf_run_command_options)
+        if lf_run_command_loaded.ok is no then
+            give back {ok: no, output: "", message: lf_run_command_loaded.message}
+        end
+        set lf_run_command_typed to am_apply_types(lf_run_command_loaded.table, lf_run_command_options)
+        if lf_run_command_typed.ok is no then
+            give back {ok: no, output: "", message: lf_run_command_typed.message}
+        end
+        set lf_run_command_table to lf_run_command_typed.table
+        for each lf_run_command_verb in lf_run_command_options.verbs
+            set lf_run_command_applied to am_apply_verb(lf_run_command_table, lf_run_command_verb)
+            if lf_run_command_applied.ok is no then
+                give back {ok: no, output: "", message: lf_run_command_applied.message}
+            end
+            set lf_run_command_table to lf_run_command_applied.table
+        end
+        set lf_run_command_output_format to am_output_format(lf_run_command_options, lf_run_command_loaded.format)
+        set lf_run_command_finished to am_finish(lf_run_command_options, lf_run_command_table, lf_run_command_output_format)
+        if lf_run_command_finished.ok is no then
+            give back {ok: no, output: "", message: lf_run_command_finished.message}
+        end
+        give back {ok: yes, output: lf_run_command_finished.output, message: "", table: lf_run_command_table, format: lf_run_command_output_format}
+    end
+
+    to process_text(lf_process_text_body, lf_process_text_verbs, lf_process_text_options)
+        import miller_io
+        set lf_process_text_table_state to nothing
+        set lf_process_text_format to lf_process_text_options.input_format
+        if lf_process_text_format is "auto" then
+            set lf_process_text_format to am_sniff_format(lf_process_text_body)
+        end
+        if lf_process_text_format is "json" or lf_process_text_format is "jsonl" or lf_process_text_format is "ndjson" then
+            set lf_process_text_parsed to miller_io.mi_parse_json_text(lf_process_text_body, lf_process_text_format)
+            if lf_process_text_parsed.ok is no then
+                give back {ok: no, output: "", message: lf_process_text_parsed.message}
+            end
+            set lf_process_text_parsed.has_headers to yes
+            set lf_process_text_table_state to lf_process_text_parsed
+        else
+            set lf_process_text_parsed to miller_io.mi_parse_csv_text(lf_process_text_body, app_miller.am_input_delimiter(lf_process_text_options, lf_process_text_format), lf_process_text_options.has_headers, lf_process_text_options.ragged, lf_process_text_options.infer)
+            if lf_process_text_parsed.ok is no then
+                give back {ok: no, output: "", message: lf_process_text_parsed.message}
+            end
+            set lf_process_text_table_state to lf_process_text_parsed
+        end
+        set lf_process_text_typed to am_apply_types(lf_process_text_table_state, lf_process_text_options)
+        if lf_process_text_typed.ok is no then
+            give back {ok: no, output: "", message: lf_process_text_typed.message}
+        end
+        set lf_process_text_table_state to lf_process_text_typed.table
+        for each lf_process_text_verb in lf_process_text_verbs
+            set lf_process_text_applied to am_apply_verb(lf_process_text_table_state, lf_process_text_verb)
+            if lf_process_text_applied.ok is no then
+                give back {ok: no, output: "", message: lf_process_text_applied.message}
+            end
+            set lf_process_text_table_state to lf_process_text_applied.table
+        end
+        set lf_process_text_output_format to am_output_format(lf_process_text_options, lf_process_text_format)
+        set lf_process_text_rendered to miller_io.mi_render_table(lf_process_text_table_state.headers, lf_process_text_table_state.rows, lf_process_text_output_format, app_miller.am_output_delimiter(lf_process_text_options, lf_process_text_output_format), lf_process_text_options.has_headers)
+        give back {ok: yes, output: lf_process_text_rendered, message: "", table: lf_process_text_table_state, format: lf_process_text_output_format}
+    end
+
+    to pipeline(lf_pipeline_body, lf_pipeline_verbs)
+        give back process_text(lf_pipeline_body, lf_pipeline_verbs, app_miller.am_default_options())
+    end
+
+    to main(lf_main_args)
+        set lf_main_result to run_command(lf_main_args)
+        if lf_main_result.ok is yes then
+            if lf_main_result.output is not "" then
+                say lf_main_result.output
+            end
+        else
+            console.error(APP_NAME + ": " + lf_main_result.message)
+        end
+        give back lf_main_result
+    end
+
+    export all
+end

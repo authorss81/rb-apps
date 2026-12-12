@@ -1,0 +1,6 @@
+import miller_expr
+set p to miller_expr.me_parse_program("label = \"n\" . string(total)")
+set ast to p.assignments[0].ast
+say "right.kind=" + to_text(ast.right.kind)
+say "right.callee=" + to_text(ast.right.callee)
+say "arg0.ident=" + to_text(ast.right.call_args[0].ident)

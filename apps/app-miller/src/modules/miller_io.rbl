@@ -1,0 +1,542 @@
+// miller_io: deterministic CSV/TSV and JSON table readers and writers.
+//
+// Values keep their Redblue type: CSV cells are inferred as numbers when
+// requested, JSON values arrive already typed, and explicit annotations are
+// applied by the caller. Rows are ordinary lists aligned with the header list,
+// so duplicate CSV headers survive a projection instead of collapsing into a
+// record.
+module miller_io
+    to mi_char_at(lf_mi_char_at_text_value, lf_mi_char_at_index)
+        if lf_mi_char_at_index < 0 or lf_mi_char_at_index >= length(lf_mi_char_at_text_value) then
+            give back ""
+        end
+        give back text.slice(lf_mi_char_at_text_value, lf_mi_char_at_index, 1)
+    end
+
+    to mi_strip_bom(lf_mi_strip_bom_value)
+        set lf_mi_strip_bom_text_value to to_text(lf_mi_strip_bom_value)
+        if starts_with(lf_mi_strip_bom_text_value, "\uFEFF") then
+            give back text.slice(lf_mi_strip_bom_text_value, 1, length(lf_mi_strip_bom_text_value) - 1)
+        end
+        give back lf_mi_strip_bom_text_value
+    end
+
+    to mi_strip_cr(lf_mi_strip_cr_value)
+        set lf_mi_strip_cr_line to to_text(lf_mi_strip_cr_value)
+        if length(lf_mi_strip_cr_line) > 0 and ends_with(lf_mi_strip_cr_line, "\r") then
+            give back text.slice(lf_mi_strip_cr_line, 0, length(lf_mi_strip_cr_line) - 1)
+        end
+        give back lf_mi_strip_cr_line
+    end
+
+    to mi_contains(lf_mi_contains_values, lf_mi_contains_wanted)
+        for each lf_mi_contains_value in lf_mi_contains_values
+            if lf_mi_contains_value is lf_mi_contains_wanted then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to mi_cell(lf_mi_cell_row, lf_mi_cell_index)
+        if is_list(lf_mi_cell_row) is no then
+            give back ""
+        end
+        if lf_mi_cell_index < 0 or lf_mi_cell_index >= length(lf_mi_cell_row) then
+            give back ""
+        end
+        give back lf_mi_cell_row[lf_mi_cell_index]
+    end
+
+    // ---- CSV scanner -----------------------------------------------------
+    to mi_line_quote_state(lf_mi_line_quote_state_line, lf_mi_line_quote_state_delimiter)
+        set lf_mi_line_quote_state_in_quotes to no
+        set lf_mi_line_quote_state_at_start to yes
+        set lf_mi_line_quote_state_i to 0
+        while lf_mi_line_quote_state_i < length(lf_mi_line_quote_state_line)
+            set lf_mi_line_quote_state_ch to text.slice(lf_mi_line_quote_state_line, lf_mi_line_quote_state_i, 1)
+            if lf_mi_line_quote_state_in_quotes is yes then
+                if lf_mi_line_quote_state_ch is "\"" then
+                    if mi_char_at(lf_mi_line_quote_state_line, lf_mi_line_quote_state_i + 1) is "\"" then
+                        set lf_mi_line_quote_state_i to lf_mi_line_quote_state_i + 1
+                    else
+                        set lf_mi_line_quote_state_in_quotes to no
+                    end
+                end
+            else
+                if lf_mi_line_quote_state_ch is lf_mi_line_quote_state_delimiter then
+                    set lf_mi_line_quote_state_at_start to yes
+                else if lf_mi_line_quote_state_ch is "\"" and lf_mi_line_quote_state_at_start is yes then
+                    set lf_mi_line_quote_state_in_quotes to yes
+                    set lf_mi_line_quote_state_at_start to no
+                else
+                    set lf_mi_line_quote_state_at_start to no
+                end
+            end
+            set lf_mi_line_quote_state_i to lf_mi_line_quote_state_i + 1
+        end
+        give back lf_mi_line_quote_state_in_quotes
+    end
+
+    to mi_parse_quoted_line(lf_mi_parse_quoted_line_line, lf_mi_parse_quoted_line_delimiter)
+        set lf_mi_parse_quoted_line_out to []
+        set lf_mi_parse_quoted_line_current to ""
+        set lf_mi_parse_quoted_line_in_quotes to no
+        set lf_mi_parse_quoted_line_at_start to yes
+        set lf_mi_parse_quoted_line_closed to no
+        set lf_mi_parse_quoted_line_problem to ""
+        set lf_mi_parse_quoted_line_i to 0
+        while lf_mi_parse_quoted_line_i < length(lf_mi_parse_quoted_line_line)
+            set lf_mi_parse_quoted_line_ch to text.slice(lf_mi_parse_quoted_line_line, lf_mi_parse_quoted_line_i, 1)
+            if lf_mi_parse_quoted_line_in_quotes is yes then
+                if lf_mi_parse_quoted_line_ch is "\"" then
+                    if mi_char_at(lf_mi_parse_quoted_line_line, lf_mi_parse_quoted_line_i + 1) is "\"" then
+                        set lf_mi_parse_quoted_line_current to lf_mi_parse_quoted_line_current + "\""
+                        set lf_mi_parse_quoted_line_i to lf_mi_parse_quoted_line_i + 1
+                    else
+                        set lf_mi_parse_quoted_line_in_quotes to no
+                        set lf_mi_parse_quoted_line_closed to yes
+                    end
+                else
+                    set lf_mi_parse_quoted_line_current to lf_mi_parse_quoted_line_current + lf_mi_parse_quoted_line_ch
+                end
+            else
+                if lf_mi_parse_quoted_line_closed is yes then
+                    if lf_mi_parse_quoted_line_ch is lf_mi_parse_quoted_line_delimiter then
+                        append("lf_mi_parse_quoted_line_out", lf_mi_parse_quoted_line_current)
+                        set lf_mi_parse_quoted_line_current to ""
+                        set lf_mi_parse_quoted_line_closed to no
+                        set lf_mi_parse_quoted_line_at_start to yes
+                    else
+                        set lf_mi_parse_quoted_line_problem to "unexpected text after a closing quote"
+                        set lf_mi_parse_quoted_line_i to length(lf_mi_parse_quoted_line_line)
+                    end
+                else if lf_mi_parse_quoted_line_ch is lf_mi_parse_quoted_line_delimiter then
+                    append("lf_mi_parse_quoted_line_out", lf_mi_parse_quoted_line_current)
+                    set lf_mi_parse_quoted_line_current to ""
+                    set lf_mi_parse_quoted_line_at_start to yes
+                else if lf_mi_parse_quoted_line_ch is "\"" and lf_mi_parse_quoted_line_at_start is yes then
+                    set lf_mi_parse_quoted_line_in_quotes to yes
+                    set lf_mi_parse_quoted_line_at_start to no
+                else
+                    set lf_mi_parse_quoted_line_current to lf_mi_parse_quoted_line_current + lf_mi_parse_quoted_line_ch
+                    set lf_mi_parse_quoted_line_at_start to no
+                end
+            end
+            set lf_mi_parse_quoted_line_i to lf_mi_parse_quoted_line_i + 1
+        end
+        if lf_mi_parse_quoted_line_problem is "" and lf_mi_parse_quoted_line_in_quotes is yes then
+            set lf_mi_parse_quoted_line_problem to "unterminated quoted field"
+        end
+        append("lf_mi_parse_quoted_line_out", lf_mi_parse_quoted_line_current)
+        if lf_mi_parse_quoted_line_problem is not "" then
+            give back {ok: no, fields: [], message: lf_mi_parse_quoted_line_problem}
+        end
+        give back {ok: yes, fields: lf_mi_parse_quoted_line_out, message: ""}
+    end
+
+    to mi_collect_rows(lf_mi_collect_rows_lines, lf_mi_collect_rows_delimiter)
+        set lf_mi_collect_rows_rows to []
+        set lf_mi_collect_rows_total to length(lf_mi_collect_rows_lines)
+        set lf_mi_collect_rows_i to 0
+        set lf_mi_collect_rows_logical to 0
+        while lf_mi_collect_rows_i < lf_mi_collect_rows_total
+            set lf_mi_collect_rows_line_no to lf_mi_collect_rows_i + 1
+            set lf_mi_collect_rows_line to mi_strip_cr(lf_mi_collect_rows_lines[lf_mi_collect_rows_i])
+            if lf_mi_collect_rows_i is 0 then
+                set lf_mi_collect_rows_line to mi_strip_bom(lf_mi_collect_rows_line)
+            end
+            if lf_mi_collect_rows_line is "" then
+                set lf_mi_collect_rows_i to lf_mi_collect_rows_i + 1
+            else
+                set lf_mi_collect_rows_combined to lf_mi_collect_rows_line
+                set lf_mi_collect_rows_next_index to lf_mi_collect_rows_i + 1
+                while mi_line_quote_state(lf_mi_collect_rows_combined, lf_mi_collect_rows_delimiter) is yes
+                    if lf_mi_collect_rows_next_index >= lf_mi_collect_rows_total then
+                        give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_line_no) + "): unterminated quoted field"}
+                    end
+                    set lf_mi_collect_rows_combined to lf_mi_collect_rows_combined + "\n" + mi_strip_cr(lf_mi_collect_rows_lines[lf_mi_collect_rows_next_index])
+                    set lf_mi_collect_rows_next_index to lf_mi_collect_rows_next_index + 1
+                end
+                if text.contains(lf_mi_collect_rows_combined, "\"") then
+                    set lf_mi_collect_rows_parsed to mi_parse_quoted_line(lf_mi_collect_rows_combined, lf_mi_collect_rows_delimiter)
+                    if lf_mi_collect_rows_parsed.ok is no then
+                        give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_line_no) + "): " + lf_mi_collect_rows_parsed.message}
+                    end
+                    set lf_mi_collect_rows_fields to lf_mi_collect_rows_parsed.fields
+                else
+                    set lf_mi_collect_rows_fields to text.split(lf_mi_collect_rows_combined, lf_mi_collect_rows_delimiter)
+                end
+                append("lf_mi_collect_rows_rows", {fields: lf_mi_collect_rows_fields, line: lf_mi_collect_rows_line_no, record: lf_mi_collect_rows_logical + 1})
+                set lf_mi_collect_rows_logical to lf_mi_collect_rows_logical + 1
+                set lf_mi_collect_rows_i to lf_mi_collect_rows_next_index
+            end
+        end
+        give back {ok: yes, rows: lf_mi_collect_rows_rows, message: ""}
+    end
+
+    // ---- numeric inference ----------------------------------------------
+    to mi_is_integer_text(lf_mi_is_integer_text_value)
+        give back regex.is_match(lf_mi_is_integer_text_value, "^-?[0-9]+$")
+    end
+
+    to mi_is_number_text(lf_mi_is_number_text_value)
+        if mi_is_integer_text(lf_mi_is_number_text_value) then
+            give back yes
+        end
+        give back regex.is_match(lf_mi_is_number_text_value, "^-?([0-9]+[.][0-9]*|[0-9]*[.][0-9]+)([eE][-+]?[0-9]+)?$")
+    end
+
+    to mi_infer_value(lf_mi_infer_value_value, lf_mi_infer_value_infer)
+        if is_text(lf_mi_infer_value_value) is no then
+            give back lf_mi_infer_value_value
+        end
+        if lf_mi_infer_value_infer is no or lf_mi_infer_value_value is "" then
+            give back lf_mi_infer_value_value
+        end
+        if mi_is_number_text(lf_mi_infer_value_value) then
+            try
+                give back to_number(lf_mi_infer_value_value)
+            catch error of Error lf_mi_infer_value_problem
+                give back lf_mi_infer_value_value
+            end
+        end
+        give back lf_mi_infer_value_value
+    end
+
+    to mi_value_text(lf_mi_value_text_value)
+        if lf_mi_value_text_value is nothing then
+            give back ""
+        end
+        if is_text(lf_mi_value_text_value) then
+            give back lf_mi_value_text_value
+        end
+        if is_number(lf_mi_value_text_value) then
+            give back to_text(lf_mi_value_text_value)
+        end
+        if lf_mi_value_text_value is yes then
+            give back "true"
+        end
+        if lf_mi_value_text_value is no then
+            give back "false"
+        end
+        give back json.stringify(lf_mi_value_text_value)
+    end
+
+    to mi_convert_explicit(lf_mi_convert_explicit_value, lf_mi_convert_explicit_kind)
+        if lf_mi_convert_explicit_value is "" or lf_mi_convert_explicit_value is nothing then
+            if lf_mi_convert_explicit_kind is "int" or lf_mi_convert_explicit_kind is "integer" or lf_mi_convert_explicit_kind is "float" or lf_mi_convert_explicit_kind is "number" then
+                give back nothing
+            end
+            if lf_mi_convert_explicit_kind is "bool" or lf_mi_convert_explicit_kind is "boolean" then
+                give back nothing
+            end
+            give back lf_mi_convert_explicit_value
+        end
+        if lf_mi_convert_explicit_kind is "string" or lf_mi_convert_explicit_kind is "text" or lf_mi_convert_explicit_kind is "str" then
+            give back mi_value_text(lf_mi_convert_explicit_value)
+        end
+        if lf_mi_convert_explicit_kind is "int" or lf_mi_convert_explicit_kind is "integer" then
+            set lf_mi_convert_explicit_number to to_number(mi_value_text(lf_mi_convert_explicit_value))
+            set lf_mi_convert_explicit_floored to math.floor(lf_mi_convert_explicit_number)
+            if lf_mi_convert_explicit_floored is not lf_mi_convert_explicit_number then
+                assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as an integer", "")
+            end
+            give back lf_mi_convert_explicit_floored
+        end
+        if lf_mi_convert_explicit_kind is "float" or lf_mi_convert_explicit_kind is "number" or lf_mi_convert_explicit_kind is "double" then
+            give back to_number(mi_value_text(lf_mi_convert_explicit_value))
+        end
+        if lf_mi_convert_explicit_kind is "bool" or lf_mi_convert_explicit_kind is "boolean" then
+            set lf_mi_convert_explicit_lowered to lowercase(mi_value_text(lf_mi_convert_explicit_value))
+            if lf_mi_convert_explicit_lowered is "true" or lf_mi_convert_explicit_lowered is "yes" or lf_mi_convert_explicit_lowered is "1" then
+                give back yes
+            end
+            if lf_mi_convert_explicit_lowered is "false" or lf_mi_convert_explicit_lowered is "no" or lf_mi_convert_explicit_lowered is "0" then
+                give back no
+            end
+            assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as boolean", "")
+        end
+        if lf_mi_convert_explicit_kind is "json" then
+            give back json.parse(mi_value_text(lf_mi_convert_explicit_value))
+        end
+        assert("unknown type '" + to_text(lf_mi_convert_explicit_kind) + "'", "")
+    end
+
+    // ---- CSV table assembly ---------------------------------------------
+    to mi_fit_row(lf_mi_fit_row_row, lf_mi_fit_row_width, lf_mi_fit_row_ragged, lf_mi_fit_row_record_label, lf_mi_fit_row_line)
+        set lf_mi_fit_row_fields to lf_mi_fit_row_row
+        if length(lf_mi_fit_row_fields) is lf_mi_fit_row_width then
+            give back {ok: yes, fields: lf_mi_fit_row_fields, message: ""}
+        end
+        if lf_mi_fit_row_ragged is "error" then
+            give back {ok: no, fields: [], message: lf_mi_fit_row_record_label + " (line " + to_text(lf_mi_fit_row_line) + "): expected " + to_text(lf_mi_fit_row_width) + " fields, found " + to_text(length(lf_mi_fit_row_fields))}
+        end
+        if length(lf_mi_fit_row_fields) > lf_mi_fit_row_width then
+            if lf_mi_fit_row_ragged is "truncate" then
+                set lf_mi_fit_row_fields to take(lf_mi_fit_row_fields, lf_mi_fit_row_width)
+                give back {ok: yes, fields: lf_mi_fit_row_fields, message: ""}
+            end
+            give back {ok: no, fields: [], message: lf_mi_fit_row_record_label + " (line " + to_text(lf_mi_fit_row_line) + "): expected " + to_text(lf_mi_fit_row_width) + " fields, found " + to_text(length(lf_mi_fit_row_fields)) + "; use --ragged=truncate to drop extras"}
+        end
+        while length(lf_mi_fit_row_fields) < lf_mi_fit_row_width
+            append("lf_mi_fit_row_fields", "")
+        end
+        give back {ok: yes, fields: lf_mi_fit_row_fields, message: ""}
+    end
+
+    to mi_assemble_csv(lf_mi_assemble_csv_collected, lf_mi_assemble_csv_delimiter, lf_mi_assemble_csv_has_headers, lf_mi_assemble_csv_ragged, lf_mi_assemble_csv_infer)
+        if length(lf_mi_assemble_csv_collected) is 0 then
+            give back {ok: yes, headers: [], rows: [], width: 0, has_headers: lf_mi_assemble_csv_has_headers, delimiter: lf_mi_assemble_csv_delimiter, message: ""}
+        end
+        set lf_mi_assemble_csv_width to length(lf_mi_assemble_csv_collected[0].fields)
+        set lf_mi_assemble_csv_headers to []
+        set lf_mi_assemble_csv_data_rows to []
+        if lf_mi_assemble_csv_has_headers is yes then
+            set lf_mi_assemble_csv_headers to lf_mi_assemble_csv_collected[0].fields
+            set lf_mi_assemble_csv_width to length(lf_mi_assemble_csv_headers)
+            set lf_mi_assemble_csv_data_rows to skip(lf_mi_assemble_csv_collected, 1)
+        else
+            set lf_mi_assemble_csv_i to 0
+            while lf_mi_assemble_csv_i < lf_mi_assemble_csv_width
+                append("lf_mi_assemble_csv_headers", "column_" + to_text(lf_mi_assemble_csv_i + 1))
+                set lf_mi_assemble_csv_i to lf_mi_assemble_csv_i + 1
+            end
+            set lf_mi_assemble_csv_data_rows to lf_mi_assemble_csv_collected
+        end
+        set lf_mi_assemble_csv_rows to []
+        set lf_mi_assemble_csv_data_index to 0
+        for each lf_mi_assemble_csv_item in lf_mi_assemble_csv_data_rows
+            set lf_mi_assemble_csv_label to "record " + to_text(lf_mi_assemble_csv_data_index + 1)
+            set lf_mi_assemble_csv_fitted to mi_fit_row(lf_mi_assemble_csv_item.fields, lf_mi_assemble_csv_width, lf_mi_assemble_csv_ragged, lf_mi_assemble_csv_label, lf_mi_assemble_csv_item.line)
+            if lf_mi_assemble_csv_fitted.ok is no then
+                give back {ok: no, headers: [], rows: [], width: lf_mi_assemble_csv_width, has_headers: lf_mi_assemble_csv_has_headers, delimiter: lf_mi_assemble_csv_delimiter, message: lf_mi_assemble_csv_fitted.message}
+            end
+            set lf_mi_assemble_csv_values to []
+            for each lf_mi_assemble_csv_field in lf_mi_assemble_csv_fitted.fields
+                append("lf_mi_assemble_csv_values", mi_infer_value(lf_mi_assemble_csv_field, lf_mi_assemble_csv_infer))
+            end
+            append("lf_mi_assemble_csv_rows", lf_mi_assemble_csv_values)
+            set lf_mi_assemble_csv_data_index to lf_mi_assemble_csv_data_index + 1
+        end
+        give back {ok: yes, headers: lf_mi_assemble_csv_headers, rows: lf_mi_assemble_csv_rows, width: lf_mi_assemble_csv_width, has_headers: lf_mi_assemble_csv_has_headers, delimiter: lf_mi_assemble_csv_delimiter, message: ""}
+    end
+
+    to mi_parse_csv_lines(lf_mi_parse_csv_lines_lines, lf_mi_parse_csv_lines_delimiter, lf_mi_parse_csv_lines_has_headers, lf_mi_parse_csv_lines_ragged, lf_mi_parse_csv_lines_infer)
+        set lf_mi_parse_csv_lines_collected to mi_collect_rows(lf_mi_parse_csv_lines_lines, lf_mi_parse_csv_lines_delimiter)
+        if lf_mi_parse_csv_lines_collected.ok is no then
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_parse_csv_lines_has_headers, delimiter: lf_mi_parse_csv_lines_delimiter, message: lf_mi_parse_csv_lines_collected.message}
+        end
+        give back mi_assemble_csv(lf_mi_parse_csv_lines_collected.rows, lf_mi_parse_csv_lines_delimiter, lf_mi_parse_csv_lines_has_headers, lf_mi_parse_csv_lines_ragged, lf_mi_parse_csv_lines_infer)
+    end
+
+    to mi_parse_csv_text(lf_mi_parse_csv_text_body, lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
+        give back mi_parse_csv_lines(text.split(to_text(lf_mi_parse_csv_text_body), "\n"), lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
+    end
+
+    to mi_read_csv_file(lf_mi_read_csv_file_path, lf_mi_read_csv_file_delimiter, lf_mi_read_csv_file_has_headers, lf_mi_read_csv_file_ragged, lf_mi_read_csv_file_infer)
+        set lf_mi_read_csv_file_lines to []
+        try
+            set lf_mi_read_csv_file_lines to files.lines(lf_mi_read_csv_file_path)
+        catch error of Error lf_mi_read_csv_file_problem
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_read_csv_file_has_headers, delimiter: lf_mi_read_csv_file_delimiter, message: "cannot read " + to_text(lf_mi_read_csv_file_path) + ": " + to_text(lf_mi_read_csv_file_problem)}
+        end
+        give back mi_parse_csv_lines(lf_mi_read_csv_file_lines, lf_mi_read_csv_file_delimiter, lf_mi_read_csv_file_has_headers, lf_mi_read_csv_file_ragged, lf_mi_read_csv_file_infer)
+    end
+
+    // ---- JSON input ------------------------------------------------------
+    to mi_parse_json_lines(lf_mi_parse_json_lines_body, lf_mi_parse_json_lines_infer)
+        set lf_mi_parse_json_lines_records to []
+        set lf_mi_parse_json_lines_line_no to 0
+        set lf_mi_parse_json_lines_record_no to 0
+        for each lf_mi_parse_json_lines_raw in text.split(to_text(lf_mi_parse_json_lines_body), "\n")
+            set lf_mi_parse_json_lines_line_no to lf_mi_parse_json_lines_line_no + 1
+            set lf_mi_parse_json_lines_line to text.trim(mi_strip_cr(lf_mi_parse_json_lines_raw))
+            if lf_mi_parse_json_lines_line is not "" then
+                set lf_mi_parse_json_lines_record_no to lf_mi_parse_json_lines_record_no + 1
+                set lf_mi_parse_json_lines_parsed to nothing
+                try
+                    set lf_mi_parse_json_lines_parsed to json.parse(lf_mi_parse_json_lines_line)
+                catch error of Error lf_mi_parse_json_lines_problem
+                    give back {ok: no, records: [], message: "record " + to_text(lf_mi_parse_json_lines_record_no) + " (line " + to_text(lf_mi_parse_json_lines_line_no) + "): malformed JSON: " + to_text(lf_mi_parse_json_lines_problem)}
+                end
+                if is_record(lf_mi_parse_json_lines_parsed) is no then
+                    give back {ok: no, records: [], message: "record " + to_text(lf_mi_parse_json_lines_record_no) + " (line " + to_text(lf_mi_parse_json_lines_line_no) + "): expected a JSON object"}
+                end
+                append("lf_mi_parse_json_lines_records", lf_mi_parse_json_lines_parsed)
+            end
+        end
+        give back {ok: yes, records: lf_mi_parse_json_lines_records, message: ""}
+    end
+
+    to mi_json_records_table(lf_mi_json_records_table_records)
+        set lf_mi_json_records_table_headers to []
+        for each lf_mi_json_records_table_record in lf_mi_json_records_table_records
+            for each lf_mi_json_records_table_key in keys(lf_mi_json_records_table_record)
+                if mi_contains(lf_mi_json_records_table_headers, lf_mi_json_records_table_key) is no then
+                    append("lf_mi_json_records_table_headers", lf_mi_json_records_table_key)
+                end
+            end
+        end
+        set lf_mi_json_records_table_rows to []
+        set lf_mi_json_records_table_record_no to 0
+        for each lf_mi_json_records_table_record in lf_mi_json_records_table_records
+            set lf_mi_json_records_table_record_no to lf_mi_json_records_table_record_no + 1
+            set lf_mi_json_records_table_row to []
+            for each lf_mi_json_records_table_key in lf_mi_json_records_table_headers
+                if mi_contains(keys(lf_mi_json_records_table_record), lf_mi_json_records_table_key) is yes then
+                    append("lf_mi_json_records_table_row", collections.field(lf_mi_json_records_table_record, lf_mi_json_records_table_key))
+                else
+                    append("lf_mi_json_records_table_row", nothing)
+                end
+            end
+            append("lf_mi_json_records_table_rows", lf_mi_json_records_table_row)
+        end
+        give back {ok: yes, headers: lf_mi_json_records_table_headers, rows: lf_mi_json_records_table_rows, width: length(lf_mi_json_records_table_headers), has_headers: yes, delimiter: ",", message: ""}
+    end
+
+    to mi_parse_json_text(lf_mi_parse_json_text_body, lf_mi_parse_json_text_format)
+        set lf_mi_parse_json_text_trimmed to text.trim(to_text(lf_mi_parse_json_text_body))
+        if lf_mi_parse_json_text_trimmed is "" then
+            give back {ok: yes, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: ""}
+        end
+        if lf_mi_parse_json_text_format is "jsonl" or lf_mi_parse_json_text_format is "ndjson" then
+            set lf_mi_parse_json_text_parsed_lines to mi_parse_json_lines(lf_mi_parse_json_text_body, no)
+            if lf_mi_parse_json_text_parsed_lines.ok is no then
+                give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: lf_mi_parse_json_text_parsed_lines.message}
+            end
+            give back mi_json_records_table(lf_mi_parse_json_text_parsed_lines.records)
+        end
+        set lf_mi_parse_json_text_parsed to nothing
+        try
+            set lf_mi_parse_json_text_parsed to json.parse(lf_mi_parse_json_text_body)
+        catch error of Error lf_mi_parse_json_text_problem
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: "malformed JSON: " + to_text(lf_mi_parse_json_text_problem)}
+        end
+        if is_list(lf_mi_parse_json_text_parsed) then
+            set lf_mi_parse_json_text_record_no to 0
+            for each lf_mi_parse_json_text_item in lf_mi_parse_json_text_parsed
+                set lf_mi_parse_json_text_record_no to lf_mi_parse_json_text_record_no + 1
+                if is_record(lf_mi_parse_json_text_item) is no then
+                    give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: "record " + to_text(lf_mi_parse_json_text_record_no) + ": expected a JSON object"}
+                end
+            end
+            give back mi_json_records_table(lf_mi_parse_json_text_parsed)
+        end
+        if is_record(lf_mi_parse_json_text_parsed) then
+            give back mi_json_records_table([lf_mi_parse_json_text_parsed])
+        end
+        give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: "JSON input must be an object or an array of objects"}
+    end
+
+    // ---- rendering -------------------------------------------------------
+    to mi_value_json(lf_mi_value_json_value)
+        if lf_mi_value_json_value is nothing then
+            give back "null"
+        end
+        if is_text(lf_mi_value_json_value) then
+            give back json.stringify(lf_mi_value_json_value)
+        end
+        if is_number(lf_mi_value_json_value) then
+            give back to_text(lf_mi_value_json_value)
+        end
+        if lf_mi_value_json_value is yes then
+            give back "true"
+        end
+        if lf_mi_value_json_value is no then
+            give back "false"
+        end
+        give back json.stringify(lf_mi_value_json_value)
+    end
+
+    to mi_encode_field(lf_mi_encode_field_value, lf_mi_encode_field_delimiter)
+        set lf_mi_encode_field_out to mi_value_text(lf_mi_encode_field_value)
+        set lf_mi_encode_field_needs to no
+        if text.contains(lf_mi_encode_field_out, lf_mi_encode_field_delimiter) then
+            set lf_mi_encode_field_needs to yes
+        end
+        if text.contains(lf_mi_encode_field_out, "\"") or text.contains(lf_mi_encode_field_out, "\n") or text.contains(lf_mi_encode_field_out, "\r") then
+            set lf_mi_encode_field_needs to yes
+        end
+        if lf_mi_encode_field_needs is yes then
+            set lf_mi_encode_field_out to text.replace(lf_mi_encode_field_out, "\"", "\"\"")
+            give back "\"" + lf_mi_encode_field_out + "\""
+        end
+        give back lf_mi_encode_field_out
+    end
+
+    to mi_encode_row(lf_mi_encode_row_row, lf_mi_encode_row_delimiter)
+        set lf_mi_encode_row_cells to []
+        for each lf_mi_encode_row_value in lf_mi_encode_row_row
+            append("lf_mi_encode_row_cells", mi_encode_field(lf_mi_encode_row_value, lf_mi_encode_row_delimiter))
+        end
+        give back text.join(lf_mi_encode_row_cells, lf_mi_encode_row_delimiter)
+    end
+
+    to mi_encode_table(lf_mi_encode_table_headers, lf_mi_encode_table_rows, lf_mi_encode_table_delimiter, lf_mi_encode_table_write_headers)
+        set lf_mi_encode_table_out to []
+        if lf_mi_encode_table_write_headers is yes then
+            append("lf_mi_encode_table_out", mi_encode_row(lf_mi_encode_table_headers, lf_mi_encode_table_delimiter))
+        end
+        for each lf_mi_encode_table_row in lf_mi_encode_table_rows
+            append("lf_mi_encode_table_out", mi_encode_row(lf_mi_encode_table_row, lf_mi_encode_table_delimiter))
+        end
+        give back text.join(lf_mi_encode_table_out, "\n")
+    end
+
+    to mi_unique_headers(lf_mi_unique_headers_headers)
+        set lf_mi_unique_headers_used to []
+        set lf_mi_unique_headers_out to []
+        for each lf_mi_unique_headers_header in lf_mi_unique_headers_headers
+            set lf_mi_unique_headers_name to to_text(lf_mi_unique_headers_header)
+            set lf_mi_unique_headers_candidate to lf_mi_unique_headers_name
+            set lf_mi_unique_headers_suffix to 2
+            while mi_contains(lf_mi_unique_headers_used, lf_mi_unique_headers_candidate) is yes
+                set lf_mi_unique_headers_candidate to lf_mi_unique_headers_name + "_" + to_text(lf_mi_unique_headers_suffix)
+                set lf_mi_unique_headers_suffix to lf_mi_unique_headers_suffix + 1
+            end
+            append("lf_mi_unique_headers_used", lf_mi_unique_headers_candidate)
+            append("lf_mi_unique_headers_out", lf_mi_unique_headers_candidate)
+        end
+        give back lf_mi_unique_headers_out
+    end
+
+    to mi_json_object(lf_mi_json_object_headers, lf_mi_json_object_row)
+        set lf_mi_json_object_names to mi_unique_headers(lf_mi_json_object_headers)
+        set lf_mi_json_object_parts to []
+        set lf_mi_json_object_i to 0
+        while lf_mi_json_object_i < length(lf_mi_json_object_names)
+            append("lf_mi_json_object_parts", json.stringify(lf_mi_json_object_names[lf_mi_json_object_i]) + ": " + mi_value_json(mi_cell(lf_mi_json_object_row, lf_mi_json_object_i)))
+            set lf_mi_json_object_i to lf_mi_json_object_i + 1
+        end
+        give back "{" + text.join(lf_mi_json_object_parts, ", ") + "}"
+    end
+
+    to mi_json_array(lf_mi_json_array_headers, lf_mi_json_array_rows, lf_mi_json_array_json_lines)
+        set lf_mi_json_array_out to []
+        for each lf_mi_json_array_row in lf_mi_json_array_rows
+            set lf_mi_json_array_encoded to mi_json_object(lf_mi_json_array_headers, lf_mi_json_array_row)
+            if lf_mi_json_array_json_lines is yes then
+                append("lf_mi_json_array_out", lf_mi_json_array_encoded)
+            else
+                append("lf_mi_json_array_out", lf_mi_json_array_encoded)
+            end
+        end
+        if lf_mi_json_array_json_lines is yes then
+            give back text.join(lf_mi_json_array_out, "\n")
+        end
+        give back "[" + text.join(lf_mi_json_array_out, ", ") + "]"
+    end
+
+    to mi_render_table(lf_mi_render_table_headers, lf_mi_render_table_rows, lf_mi_render_table_format, lf_mi_render_table_delimiter, lf_mi_render_table_write_headers)
+        if lf_mi_render_table_format is "json" then
+            give back mi_json_array(lf_mi_render_table_headers, lf_mi_render_table_rows, no)
+        end
+        if lf_mi_render_table_format is "jsonl" or lf_mi_render_table_format is "ndjson" then
+            give back mi_json_array(lf_mi_render_table_headers, lf_mi_render_table_rows, yes)
+        end
+        give back mi_encode_table(lf_mi_render_table_headers, lf_mi_render_table_rows, lf_mi_render_table_delimiter, lf_mi_render_table_write_headers)
+    end
+
+    export all
+end
