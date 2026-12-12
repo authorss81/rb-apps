@@ -429,8 +429,21 @@ module WrkCore
         give back {ok: yes, error: "", value: pip_value}
     end
 
+    to has_url_whitespace(huw_text)
+        if text.contains(huw_text, " ") or text.contains(huw_text, "\t") then
+            give back yes
+        end
+        if text.contains(huw_text, "\r") or text.contains(huw_text, "\n") then
+            give back yes
+        end
+        give back no
+    end
+
     to is_supported_url(isu_url)
         if isu_url is "" then
+            give back no
+        end
+        if has_url_whitespace(isu_url) then
             give back no
         end
         if isu_url is "echo://local" then
@@ -508,7 +521,9 @@ module WrkCore
                 else
                     set pa_value to option_parts(pa_arg).value
                 end
-                if pa_value is not "" then
+                if pa_value is "" then
+                    set pa_errors to push(pa_errors, "-t/--threads needs a non-empty value")
+                else
                     set pa_parsed to parse_positive_int(pa_value, "threads", MAX_THREADS)
                     if pa_parsed.ok is no then
                         set pa_errors to push(pa_errors, pa_parsed.error)
@@ -535,7 +550,9 @@ module WrkCore
                 else
                     set pa_cvalue to option_parts(pa_arg).value
                 end
-                if pa_cvalue is not "" then
+                if pa_cvalue is "" then
+                    set pa_errors to push(pa_errors, "-c/--connections needs a non-empty value")
+                else
                     set pa_cparsed to parse_positive_int(pa_cvalue, "connections", MAX_CONNECTIONS)
                     if pa_cparsed.ok is no then
                         set pa_errors to push(pa_errors, pa_cparsed.error)
@@ -562,7 +579,9 @@ module WrkCore
                 else
                     set pa_dvalue to option_parts(pa_arg).value
                 end
-                if pa_dvalue is not "" then
+                if pa_dvalue is "" then
+                    set pa_errors to push(pa_errors, "-d/--duration needs a non-empty value")
+                else
                     set pa_dparsed to parse_duration_text(pa_dvalue)
                     if pa_dparsed.ok is no then
                         set pa_errors to push(pa_errors, pa_dparsed.error)
@@ -589,7 +608,9 @@ module WrkCore
                 else
                     set pa_hvalue to option_parts(pa_arg).value
                 end
-                if pa_hvalue is not "" then
+                if pa_hvalue is "" then
+                    set pa_errors to push(pa_errors, "-H/--header needs a non-empty NAME: VALUE")
+                else
                     set pa_hparsed to parse_header(pa_hvalue)
                     if pa_hparsed.ok is no then
                         set pa_errors to push(pa_errors, pa_hparsed.error)
@@ -606,7 +627,11 @@ module WrkCore
                 if pa_hparsed2.ok is no then
                     set pa_errors to push(pa_errors, pa_hparsed2.error)
                 else
-                    set pa_options.headers to push(pa_options.headers, pa_hparsed2.header)
+                    if length(pa_options.headers) >= MAX_HEADERS then
+                        set pa_errors to push(pa_errors, "at most " + to_text(MAX_HEADERS) + " headers are supported")
+                    else
+                        set pa_options.headers to push(pa_options.headers, pa_hparsed2.header)
+                    end
                 end
             else if pa_arg is "--timeout" or starts_with(pa_arg, "--timeout=") then
                 set pa_tvalue to ""
@@ -620,7 +645,9 @@ module WrkCore
                 else
                     set pa_tvalue to option_parts(pa_arg).value
                 end
-                if pa_tvalue is not "" then
+                if pa_tvalue is "" then
+                    set pa_errors to push(pa_errors, "--timeout needs a non-empty value")
+                else
                     set pa_tparsed to parse_duration_text(pa_tvalue)
                     if pa_tparsed.ok is no then
                         set pa_errors to push(pa_errors, "--timeout " + pa_tparsed.error)
@@ -640,7 +667,9 @@ module WrkCore
                 else
                     set pa_mvalue to option_parts(pa_arg).value
                 end
-                if pa_mvalue is not "" then
+                if pa_mvalue is "" then
+                    set pa_errors to push(pa_errors, "--method needs a non-empty value")
+                else
                     set pa_method to pa_mvalue
                     set pa_method_upper to ""
                     set pa_method_i to 0
@@ -680,7 +709,12 @@ module WrkCore
                         set pa_options.url to pa_args[pa_i]
                     end
                 else
-                    set pa_options.url to option_parts(pa_arg).value
+                    set pa_url_value to option_parts(pa_arg).value
+                    if pa_url_value is "" then
+                        set pa_errors to push(pa_errors, "--url needs a non-empty value")
+                    else
+                        set pa_options.url to pa_url_value
+                    end
                 end
             else if starts_with(pa_arg, "-") then
                 set pa_errors to push(pa_errors, "unknown option: " + pa_arg)
@@ -919,10 +953,18 @@ module WrkCore
     to make_connections(mc_options)
         set mc_conns to []
         set mc_i to 0
-        while mc_i < mc_options.connections
+        set mc_threads to mc_options.threads
+        if mc_threads < 1 then
+            set mc_threads to 1
+        end
+        set mc_count to mc_options.connections
+        if mc_count < 0 then
+            set mc_count to 0
+        end
+        while mc_i < mc_count
             set mc_conns to push(mc_conns, {
                 id: mc_i,
-                thread: mc_i mod mc_options.threads,
+                thread: mc_i mod mc_threads,
                 open: no,
                 next_at: 0,
                 requests: 0,
@@ -1179,6 +1221,10 @@ module WrkCore
         if br_state.requests > 0 then
             set br_success_ratio to br_state.success / br_state.requests
         end
+        set br_error_rate to 0
+        if br_state.attempts > 0 then
+            set br_error_rate to br_errors / br_state.attempts
+        end
         give back {
             target: br_options.url,
             method: br_options.method,
@@ -1186,11 +1232,14 @@ module WrkCore
             connections: br_options.connections,
             duration_seconds: br_options.duration_seconds,
             elapsed_ms: br_elapsed,
+            attempts: br_state.attempts,
             requests: br_state.requests,
             completed: br_state.completed,
             success: br_state.success,
             errors: br_errors,
+            error_rate: br_error_rate,
             success_ratio: br_success_ratio,
+            show_latency: field_or(br_options, "latency", no),
             connect_errors: br_state.connect_errors,
             socket_errors: br_state.socket_errors,
             non_2xx_errors: br_state.non_2xx_errors,
@@ -1307,10 +1356,11 @@ module WrkCore
         set rr_lines to push(rr_lines, APP_NAME + " " + APP_VERSION + " - " + rr_report.method + " " + rr_report.target)
         set rr_lines to push(rr_lines, "Threads: " + to_text(rr_report.threads) + "   Connections: " + to_text(rr_report.connections) + "   Duration: " + format_number(rr_report.duration_seconds, 3) + "s")
         set rr_lines to push(rr_lines, "")
+        set rr_lines to push(rr_lines, "Attempts:          " + to_text(field_or(rr_report, "attempts", rr_report.requests)))
         set rr_lines to push(rr_lines, "Requests:          " + to_text(rr_report.requests))
         set rr_lines to push(rr_lines, "Completed:         " + to_text(rr_report.completed))
         set rr_lines to push(rr_lines, "Success:           " + to_text(rr_report.success) + " (" + format_number(rr_report.success_ratio * 100, 2) + "%)")
-        set rr_lines to push(rr_lines, "Errors:            " + to_text(rr_report.errors) + " (connect=" + to_text(rr_report.connect_errors) + ", socket=" + to_text(rr_report.socket_errors) + ", non-2xx=" + to_text(rr_report.non_2xx_errors) + ", timeout=" + to_text(rr_report.timeouts) + ")")
+        set rr_lines to push(rr_lines, "Errors:            " + to_text(rr_report.errors) + " (" + format_number(field_or(rr_report, "error_rate", 0) * 100, 2) + "%; connect=" + to_text(rr_report.connect_errors) + ", socket=" + to_text(rr_report.socket_errors) + ", non-2xx=" + to_text(rr_report.non_2xx_errors) + ", timeout=" + to_text(rr_report.timeouts) + ")")
         set rr_lines to push(rr_lines, "Requests/sec:      " + format_number(rr_report.requests_per_sec, 2))
         set rr_lines to push(rr_lines, "Transfer/sec:      " + format_number(rr_report.transfer_per_sec, 2) + " bytes")
         set rr_lines to push(rr_lines, "Bytes in/out:      " + to_text(rr_report.bytes_in_total) + "/" + to_text(rr_report.bytes_out_total))
@@ -1333,6 +1383,16 @@ module WrkCore
         end
         if rr_report.histogram.count > 0 then
             set rr_lines to push(rr_lines, "Histogram buckets: " + to_text(rr_report.histogram.count) + " samples, overflow=" + to_text(rr_report.histogram.overflow))
+            if field_or(rr_report, "show_latency", no) is yes then
+                set rh_i to 0
+                while rh_i < length(rr_report.histogram.buckets_us)
+                    set rh_count to rr_report.histogram.counts[rh_i]
+                    if rh_count > 0 then
+                        set rr_lines to push(rr_lines, "  <= " + to_text(rr_report.histogram.buckets_us[rh_i]) + " us   " + to_text(rh_count))
+                    end
+                    set rh_i to rh_i + 1
+                end
+            end
         end
         give back text.join(rr_lines, "\n") + "\n"
     end
@@ -1345,11 +1405,14 @@ module WrkCore
             connections: rj_report.connections,
             duration_seconds: rj_report.duration_seconds,
             elapsed_ms: rj_report.elapsed_ms,
+            attempts: field_or(rj_report, "attempts", 0),
             requests: rj_report.requests,
             completed: rj_report.completed,
             success: rj_report.success,
             errors: rj_report.errors,
+            error_rate: field_or(rj_report, "error_rate", 0),
             success_ratio: rj_report.success_ratio,
+            show_latency: field_or(rj_report, "show_latency", no),
             connect_errors: rj_report.connect_errors,
             socket_errors: rj_report.socket_errors,
             non_2xx_errors: rj_report.non_2xx_errors,

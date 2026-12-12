@@ -1,0 +1,133 @@
+test "wrk: empty option values are rejected instead of silently ignored"
+    import wrk_core
+    expect wrk_core.parse_args(["--threads=", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["--connections=", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["--duration=", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["--header=", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["--timeout=", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["--method=", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["--url=", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-t", "", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-c", "", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-d", "", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-H", "", "http://x/"]).ok to be no
+end
+
+test "wrk: URL validation rejects whitespace and keeps valid authorities"
+    import wrk_core
+    expect wrk_core.is_supported_url("http://example.com/a?b=c") to be yes
+    expect wrk_core.is_supported_url("https://example.com:8443/a") to be yes
+    expect wrk_core.is_supported_url("http://exa mple.com/") to be no
+    expect wrk_core.is_supported_url("http://example.com/a\tb") to be no
+    expect wrk_core.is_supported_url("http://example.com/a\nb") to be no
+    expect wrk_core.is_supported_url("http://") to be no
+end
+
+test "wrk: percentile handles empty singletons and linear interpolation"
+    import wrk_core
+    expect wrk_core.percentile([], 50) to be 0
+    expect wrk_core.percentile([7], 99) to be 7
+    expect wrk_core.percentile([1, 2, 3, 4], 0) to be 1
+    expect wrk_core.percentile([1, 2, 3, 4], 50) to be 2.5
+    expect wrk_core.percentile([1, 2, 3, 4], 90) to be 3.7
+    expect wrk_core.percentile([1, 2, 3, 4], 100) to be 4
+    expect wrk_core.percentile([1, 2, 3, 4], -5) to be 1
+    expect wrk_core.percentile([1, 2, 3, 4], 150) to be 4
+end
+
+test "wrk: connections spread over threads and invalid thread counts stay safe"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 2
+    set options.connections to 5
+    set conns to wrk_core.make_connections(options)
+    expect length(conns) to be 5
+    expect conns[0].thread to be 0
+    expect conns[1].thread to be 1
+    expect conns[2].thread to be 0
+    expect conns[3].thread to be 1
+    expect conns[4].thread to be 0
+    set options.threads to 0
+    set options.connections to 2
+    set clamped to wrk_core.make_connections(options)
+    expect length(clamped) to be 2
+    expect clamped[0].thread to be 0
+    expect clamped[1].thread to be 0
+    set options.threads to 1
+    set options.connections to -3
+    expect length(wrk_core.make_connections(options)) to be 0
+end
+
+test "wrk: mixed failures keep attempts errors and latency samples separate"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 1
+    set options.connections to 1
+    set options.duration_seconds to 1
+    set options.reconnect_delay_ms to 1
+    set options.max_requests to 3
+    set options.url to "http://bench.local/"
+    set responses to [
+        {latency_ms: 3, status: 500, body: "bad"},
+        {latency_ms: 2, status: 0, error: "connection reset", body: ""},
+        {latency_ms: 5, status: 200, body: "ok"}
+    ]
+    set run to wrk_core.run_benchmark_with_driver(options, wrk_core.driver_scripted([], responses))
+    expect run.report.attempts to be 3
+    expect run.report.requests to be 3
+    expect run.report.completed to be 2
+    expect run.report.success to be 1
+    expect run.report.non_2xx_errors to be 1
+    expect run.report.socket_errors to be 1
+    expect run.report.errors to be 2
+    expect run.report.error_rate > 0.66 to be yes
+    expect run.report.error_rate < 0.67 to be yes
+    expect run.report.latency_min_ms to be 3
+    expect run.report.latency_max_ms to be 5
+    expect run.report.latency_p50_ms to be 4
+    expect run.report.histogram.count to be 2
+    expect text.contains(wrk_core.render_text_report(run.report), "Errors:") to be yes
+end
+
+test "wrk: --latency exposes histogram rows and JSON reports attempts"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 1
+    set options.connections to 1
+    set options.duration_seconds to 0.002
+    set options.latency to yes
+    set options.url to "echo://local"
+    set run to wrk_core.run_benchmark_with_driver(options, wrk_core.driver_echo(1, "ok"))
+    set report_text to wrk_core.render_text_report(run.report)
+    expect text.contains(report_text, "Attempts:") to be yes
+    expect text.contains(report_text, "<= ") to be yes
+    set parsed to json.parse(wrk_core.render_json_report(run.report))
+    expect parsed.attempts to be run.report.attempts
+    expect parsed.show_latency to be yes
+    expect parsed.error_rate to be run.report.error_rate
+end
+
+test "wrk: attached headers still respect the header limit"
+    import wrk_core
+    set args to []
+    set index to 0
+    while index < 129
+        set args to push(args, "-HX-" + to_text(index) + ": v")
+        set index to index + 1
+    end
+    set args to push(args, "http://x/")
+    expect wrk_core.parse_args(args).ok to be no
+end
+
+test "wrk: help and version succeed while a missing URL is a usage error"
+    import wrk_core
+    set help_result to wrk_core.main(["-h"])
+    expect help_result.ok to be yes
+    expect help_result.status to be 0
+    set version_result to wrk_core.main(["--version"])
+    expect version_result.ok to be yes
+    expect version_result.status to be 0
+    set missing to wrk_core.main([])
+    expect missing.ok to be no
+    expect missing.status to be 2
+end
