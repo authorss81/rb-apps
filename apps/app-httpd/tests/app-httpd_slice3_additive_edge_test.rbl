@@ -1,0 +1,360 @@
+// app-httpd Slice 3 additive hardening tests.
+//
+// These complement the existing suites by exercising the remaining public and
+// production-helper functions directly with malformed inputs, boundary values,
+// and failure paths. Temporary files are created below tests/ and removed.
+
+test "slice3 additive byte guards and hex helpers reject bad values"
+    import AppHttpd
+    set u01_bytes to AppHttpd.take_bytes_checked("hello", 99)
+    expect u01_bytes.ok to be yes
+    expect u01_bytes.text to be "hello"
+    expect AppHttpd.take_bytes_checked("hello", -1).text to be ""
+    expect AppHttpd.guard_nonblank_text(nothing) to be no
+    expect AppHttpd.guard_nonblank_text("   ") to be no
+    expect AppHttpd.guard_nonblank_text(" ok ") to be yes
+    expect AppHttpd.guard_number_at_least("1", 1) to be no
+    expect AppHttpd.guard_number_at_least(1, 1) to be yes
+    expect AppHttpd.guard_number_at_least(0, 1) to be no
+    expect AppHttpd.guard_number_above(1, 1) to be no
+    expect AppHttpd.guard_number_above(2, 1) to be yes
+    expect AppHttpd.guard_number_above(nothing, 0) to be no
+    expect AppHttpd.hex_value("A") to be 10
+    expect AppHttpd.hex_value("g") to be nothing
+    expect AppHttpd.hex_value("ab") to be nothing
+    expect AppHttpd.hex_to_number("0A") to be 10
+    expect AppHttpd.hex_to_number("ff") to be 255
+    expect AppHttpd.hex_to_number("") to be nothing
+    expect AppHttpd.hex_to_number("zz") to be nothing
+    expect AppHttpd.hex_to_number(nothing) to be nothing
+end
+
+test "slice3 additive target patterns queries and bare lf detection"
+    import AppHttpd
+    expect length(AppHttpd.pattern_segments("/")) to be 0
+    set u02_parts to AppHttpd.pattern_segments("/a/b/")
+    expect length(u02_parts) to be 2
+    expect u02_parts[0] to be "a"
+    expect u02_parts[1] to be "b"
+    expect AppHttpd.absolute_target_tail("example.test") to be "/"
+    expect AppHttpd.absolute_target_tail("example.test/a/b?x=1") to be "/a/b?x=1"
+    expect AppHttpd.absolute_target_tail("example.test?q=1") to be "/?q=1"
+    expect AppHttpd.absolute_target_tail("?q=1") to be "/?q=1"
+    set u02_abs to AppHttpd.parse_target("https://Example.test/a%20b?x=1#frag")
+    expect u02_abs.path to be "/a b"
+    expect u02_abs.query to be "x=1"
+    expect u02_abs.target to be "/a%20b?x=1"
+    expect u02_abs.raw_path to be "/a b"
+    expect AppHttpd.parse_target(nothing).path to be "/"
+    set u02_query to AppHttpd.parse_query("a=1&b=hello+world&c&a=%32")
+    expect length(u02_query) to be 4
+    expect u02_query[0].name to be "a"
+    expect u02_query[0].value to be "1"
+    expect u02_query[1].value to be "hello world"
+    expect u02_query[2].name to be "c"
+    expect u02_query[2].value to be ""
+    expect u02_query[3].value to be "2"
+    expect length(AppHttpd.parse_query(nothing)) to be 0
+    expect AppHttpd.has_bare_lf("a\nb") to be yes
+    expect AppHttpd.has_bare_lf("a\r\nb") to be no
+    expect AppHttpd.has_bare_lf(nothing) to be no
+end
+
+test "slice3 additive etags header ends and token splitting"
+    import AppHttpd
+    expect AppHttpd.normalize_etag(" W/ \"abc\" ") to be "\"abc\""
+    expect AppHttpd.normalize_etag("w/\"x\"") to be "\"x\""
+    expect AppHttpd.normalize_etag(42) to be ""
+    expect AppHttpd.etag_strong_matches("W/\"x\"", "\"x\"") to be no
+    expect AppHttpd.etag_strong_matches("\"x\", \"y\"", "\"y\"") to be yes
+    expect AppHttpd.etag_strong_matches("*", "\"x\"") to be yes
+    expect AppHttpd.etag_strong_matches(nothing, "\"x\"") to be no
+    expect AppHttpd.find_header_end("abc").found to be no
+    set u03_lf to AppHttpd.find_header_end("GET / HTTP/1.1\n\n")
+    expect u03_lf.found to be yes
+    expect u03_lf.width to be 2
+    set u03_crlf to AppHttpd.find_header_end("abc\r\n\r\n")
+    expect u03_crlf.index to be 3
+    expect u03_crlf.width to be 4
+    set u03_lines to AppHttpd.split_header_lines("a\r\nb\rc\nd")
+    expect length(u03_lines) to be 4
+    expect u03_lines[2] to be "c"
+    set u03_words to AppHttpd.split_whitespace("  a\t b  c ")
+    expect length(u03_words) to be 3
+    expect u03_words[1] to be "b"
+    expect AppHttpd.is_method_token("GET") to be yes
+    expect AppHttpd.is_method_token("G ET") to be no
+    expect AppHttpd.is_method_token("") to be no
+    expect AppHttpd.is_method_token(nothing) to be no
+end
+
+test "slice3 additive request and header line parsers reject malformed input"
+    import AppHttpd
+    expect AppHttpd.parse_request_line("").ok to be no
+    expect AppHttpd.parse_request_line("GET / HTTP/2.0").message to be "unsupported HTTP version"
+    expect AppHttpd.parse_request_line("G@T / HTTP/1.1").message to be "invalid method"
+    expect AppHttpd.parse_request_line("GET /a\tb HTTP/1.1").ok to be no
+    set u04_line to AppHttpd.parse_request_line("GET /ok HTTP/1.1")
+    expect u04_line.ok to be yes
+    expect u04_line.method to be "GET"
+    expect u04_line.target to be "/ok"
+    expect AppHttpd.parse_header_line("NoColon").ok to be no
+    expect AppHttpd.parse_header_line("X : y").message to be "whitespace before header colon"
+    expect AppHttpd.parse_header_line(": x").message to be "empty header name"
+    expect AppHttpd.parse_header_line("Bad Name: x").message to be "invalid header name"
+    expect AppHttpd.parse_header_line("X: a\rb").ok to be no
+    set u04_header to AppHttpd.parse_header_line("X-Test: ok")
+    expect u04_header.ok to be yes
+    expect u04_header.header.name to be "X-Test"
+    expect u04_header.header.value to be "ok"
+end
+
+test "slice3 additive declared length and chunk decoding boundaries"
+    import AppHttpd
+    expect AppHttpd.header_declared_length("Content-Length: 5\r\n") to be 5
+    expect AppHttpd.header_declared_length("Content-Length: 5\r\nContent-Length: 5\r\n") to be 5
+    expect AppHttpd.header_declared_length("Content-Length: 5\r\nContent-Length: 6\r\n") to be nothing
+    expect AppHttpd.header_declared_length("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n") to be nothing
+    expect AppHttpd.header_declared_length("Host: x\r\n") to be nothing
+    set u05_chunk to AppHttpd.decode_chunked_limited("1\r\na\r\n0\r\n\r\n", 10, 100, 4)
+    expect u05_chunk.ok to be yes
+    expect u05_chunk.body to be "a"
+    expect AppHttpd.decode_chunked("Z\r\n", 10).message to be "invalid chunk size"
+    expect AppHttpd.decode_chunked("5\r\nabc", 10).need_more to be yes
+    expect AppHttpd.decode_chunked("1\r\na\r\n0\r\n\r\n", 0).oversized to be yes
+    set u05_lf to AppHttpd.decode_chunked_limited("1\na\n0\n\n", 10, 100, 2)
+    expect u05_lf.ok to be yes
+    expect u05_lf.body to be "a"
+    expect AppHttpd.decode_chunked_limited("1\r\na\n0\n\n", 10, 100, 2).message to be "mixed line endings"
+end
+
+test "slice3 additive route matching covers wildcards fallback and misses"
+    import AppHttpd
+    set u06_wild to AppHttpd.match_pattern("/a/*rest", "/a/b/c")
+    expect u06_wild.matched to be yes
+    expect u06_wild.params[0].name to be "rest"
+    expect u06_wild.params[0].value to be "b/c"
+    set u06_param to AppHttpd.match_pattern("/a/:id", "/a/7")
+    expect u06_param.matched to be yes
+    expect u06_param.params[0].value to be "7"
+    expect AppHttpd.match_pattern("/a", "/a/extra").matched to be no
+    set u06_nested to AppHttpd.match_pattern("/x/:y/z", "/x/a/z")
+    expect u06_nested.matched to be yes
+    expect u06_nested.params[0].value to be "a"
+end
+
+test "slice3 additive range parts and multipart bodies stay well formed"
+    import AppHttpd
+    expect AppHttpd.parse_range_part("5-2", 10).unsatisfiable to be yes
+    expect AppHttpd.parse_range_part("-", 10).ok to be no
+    expect AppHttpd.parse_range_part("0", 10).ok to be no
+    set u07_suffix to AppHttpd.parse_range_part("-5", 3)
+    expect u07_suffix.start to be 0
+    expect u07_suffix.finish to be 2
+    expect AppHttpd.parse_range_part("15-20", 10).unsatisfiable to be yes
+    set u07_multi to AppHttpd.multipart_range_response("abcdefghij", "text/plain", [{start: 0, finish: 1}, {start: 8, finish: 9}], "\"tag\"")
+    expect u07_multi.status to be 206
+    expect contains(u07_multi.body, "Content-Range: bytes 0-1/10") to be yes
+    expect contains(u07_multi.body, "ij") to be yes
+    expect contains(AppHttpd.header_get(u07_multi.headers, "Content-Type"), "multipart/byteranges") to be yes
+end
+
+test "slice3 additive static confinement rejects outside and missing targets"
+    import AppHttpd
+    expect AppHttpd.path_appears_directory_link("tests/fixtures/public/does-not-exist") to be no
+    expect AppHttpd.static_path_confined("tests/fixtures/public", "tests/fixtures/public/about.html") to be yes
+    expect AppHttpd.static_path_confined("tests/fixtures/public", "tests/fixtures/outside/secret.txt") to be no
+end
+
+test "slice3 additive line streaming and close responses"
+    import AppHttpd
+    set u09_close to AppHttpd.connection_close_response(429, "Too Many Requests")
+    expect u09_close.status to be 429
+    expect AppHttpd.header_get(u09_close.headers, "Connection") to be "close"
+    expect u09_close.body to be "Too Many Requests\n"
+    set u09_first to AppHttpd.line_stream_feed("", "GET /health HTTP/1.1\r", AppHttpd.demo_router(0), nothing)
+    expect u09_first.count to be 0
+    set u09_second to AppHttpd.line_stream_feed(u09_first.buffer, "Host: x\r", AppHttpd.demo_router(0), nothing)
+    expect u09_second.count to be 0
+    set u09_third to AppHttpd.line_stream_feed(u09_second.buffer, "\r", AppHttpd.demo_router(0), nothing)
+    expect u09_third.count to be 1
+    expect contains(u09_third.output, "HTTP/1.1 200 OK") to be yes
+    expect trim(u09_third.buffer) to be ""
+    set u09_bad to AppHttpd.line_stream_feed(42, nothing, AppHttpd.demo_router(0), nothing)
+    expect u09_bad.buffer to be ""
+    expect u09_bad.output to be ""
+    expect u09_bad.count to be 0
+end
+
+test "slice3 additive record list and atomic file helpers"
+    import AppHttpd
+    expect AppHttpd.ah_record_get({a: 1}, "a", 9) to be 1
+    expect AppHttpd.ah_record_get({a: 1}, "missing", 9) to be 9
+    expect AppHttpd.ah_record_get({a: nothing}, "a", 9) to be 9
+    expect AppHttpd.ah_record_get(nothing, "a", 9) to be 9
+    set u10_concat to AppHttpd.ah_list_concat([1, 2], [3])
+    expect length(u10_concat) to be 3
+    expect u10_concat[2] to be 3
+    set u10_tail to AppHttpd.ah_tail_list([1, 2, 3], 2)
+    expect length(u10_tail) to be 2
+    expect u10_tail[0] to be 2
+    expect length(AppHttpd.ah_tail_list([1, 2, 3], "x")) to be 0
+    expect length(AppHttpd.ah_tail_list([1, 2, 3], 9)) to be 3
+    set u10_missing to "tests/.httpd_helpers_missing.txt"
+    expect AppHttpd.ah_remove_quiet(u10_missing) to be yes
+    files.write(u10_missing, "x")
+    expect AppHttpd.ah_remove_quiet(u10_missing) to be yes
+    expect files.exists(u10_missing) to be no
+    expect AppHttpd.ah_unique_temp_path(42, "tmp") to be ""
+    expect AppHttpd.ah_unique_temp_path("   ", "tmp") to be ""
+    set u10_temp to AppHttpd.ah_unique_temp_path("tests/.httpd_helpers_temp", "tmp")
+    expect u10_temp is not "" to be yes
+    expect starts_with(u10_temp, "tests/.httpd_helpers_temp.tmp.") to be yes
+    set u10_read to AppHttpd.ah_read_text_ct("tests/fixtures/request.txt")
+    expect u10_read.ok to be yes
+    expect u10_read.text is not "" to be yes
+    expect AppHttpd.ah_read_text_ct("tests/.httpd_helpers_missing.txt").ok to be no
+    expect AppHttpd.ah_atomic_write(42, "x").ok to be no
+    expect AppHttpd.ah_atomic_write("tests/.httpd_helpers_atomic.txt", 42).ok to be no
+    set u10_atomic_path to "tests/.httpd_helpers_atomic.txt"
+    set u10_write to AppHttpd.ah_atomic_write(u10_atomic_path, "hello\n")
+    expect u10_write.ok to be yes
+    expect files.read(u10_atomic_path) to be "hello\n"
+    if files.exists(u10_atomic_path) then
+        files.delete(u10_atomic_path)
+    end
+end
+
+test "slice3 additive access log normalizers and validators"
+    import AppHttpd
+    expect AppHttpd.access_log_format_ok(" JSON ") to be yes
+    expect AppHttpd.access_log_format_ok("xml") to be no
+    expect AppHttpd.access_log_format_ok(nothing) to be no
+    set u11_norm to AppHttpd.access_log_normalize({path: "x", format: "common", limit_bytes: -1, backups: 2.9, max_line: 0, max_memory: "x", lines: "4", entries: "bad", errors: [], recovered: yes})
+    expect u11_norm.path to be "x"
+    expect u11_norm.enabled to be yes
+    expect u11_norm.format to be "common"
+    expect u11_norm.limit_bytes to be 1048576
+    expect u11_norm.backups to be 2
+    expect u11_norm.max_line to be 8192
+    expect u11_norm.max_memory to be 512
+    expect u11_norm.lines to be 0
+    expect AppHttpd.access_log_normalize({lines: 4}).lines to be 4
+    expect length(u11_norm.entries) to be 0
+    expect u11_norm.recovered to be yes
+    expect AppHttpd.access_log_sanitize(nothing) to be ""
+    expect AppHttpd.access_log_sanitize("a\r\n\"b\"") to be "a  'b'"
+    expect AppHttpd.access_log_field({a: 1}, "a", 9) to be 1
+    expect AppHttpd.access_log_field({a: 1}, "b", 9) to be 9
+    expect AppHttpd.access_log_field({a: nothing}, "a", 9) to be 9
+    expect AppHttpd.access_log_field(nothing, "a", 9) to be 9
+    set u11_common to AppHttpd.access_log_line({version: 1, ts: 1, method: "GET", target: "/", http_version: "HTTP/1.1", status: 200, bytes: 2, remote: "192.0.2.1"}, "common")
+    expect AppHttpd.access_log_common_valid(u11_common, "common") to be yes
+    expect AppHttpd.access_log_common_valid(u11_common, "combined") to be no
+    expect AppHttpd.access_log_common_valid("garbage", "common") to be no
+    expect AppHttpd.access_log_line_valid("{\"a\":1}", "json") to be yes
+    expect AppHttpd.access_log_line_valid("[1]", "json") to be no
+    expect AppHttpd.access_log_line_valid("GET / HTTP/1.1", "json") to be no
+    expect AppHttpd.access_log_line_valid("", "json") to be no
+    expect AppHttpd.access_log_line_valid("x", "xml") to be no
+    expect AppHttpd.access_log_line_valid(u11_common, "common") to be yes
+end
+
+test "slice3 additive access log rotation handles disabled and zero backup logs"
+    import AppHttpd
+    set u12_blank to AppHttpd.access_log_rotate(AppHttpd.new_access_log({}))
+    expect u12_blank.rotations to be 0
+    set u12_path to "tests/.httpd_helpers_rotate.log"
+    if files.exists(u12_path) then
+        files.delete(u12_path)
+    end
+    files.write(u12_path, "line\n")
+    set u12_log to AppHttpd.new_access_log({path: u12_path, backups: 0})
+    set u12_rotated to AppHttpd.access_log_rotate(u12_log)
+    expect u12_rotated.rotations to be 1
+    expect u12_rotated.bytes to be 0
+    expect u12_rotated.lines to be 0
+    expect files.exists(u12_path) to be no
+end
+
+test "slice3 additive breaker and scheduler normalization clamps state"
+    import AppHttpd
+    set u13_breaker to AppHttpd.breaker_normalize({state: "bogus", threshold: 0, reset_seconds: -1, failures: -2, probes: -3})
+    expect u13_breaker.state to be "closed"
+    expect u13_breaker.threshold to be 5
+    expect u13_breaker.reset_seconds to be 30
+    expect u13_breaker.failures to be 0
+    expect u13_breaker.probes to be 0
+    set u13_open to AppHttpd.breaker_normalize({threshold: 2.9, state: "open", opened_at: 4, clock: 5, probes: 1.8, last_error: "x"})
+    expect u13_open.threshold to be 2
+    expect u13_open.state to be "open"
+    expect u13_open.opened_at to be 4
+    expect u13_open.clock to be 5
+    expect u13_open.probes to be 1
+    expect u13_open.last_error to be "x"
+    set u13_sched to AppHttpd.scheduler_normalize({max_concurrency: 999, max_attempts: 99, max_queue: 0, next_id: 0, queue: "bad", completed: "bad", errors: "bad", clock: -1})
+    expect u13_sched.max_concurrency to be 64
+    expect u13_sched.max_attempts to be 10
+    expect u13_sched.max_queue to be 1024
+    expect u13_sched.next_id to be 1
+    expect length(u13_sched.queue) to be 0
+    expect length(u13_sched.errors) to be 0
+    expect u13_sched.clock to be 0
+    expect AppHttpd.scheduler_retryable(nothing) to be no
+    expect AppHttpd.scheduler_retryable({status: "500"}) to be no
+    expect AppHttpd.scheduler_retryable({status: 501}) to be no
+    expect AppHttpd.scheduler_retryable({status: 503}) to be yes
+end
+
+test "slice3 additive demo handlers and usage text expose safe defaults"
+    import AppHttpd
+    set u14_health to AppHttpd.handler_health({}, [])
+    expect u14_health.status to be 200
+    expect json.parse(u14_health.body).ok to be yes
+    set u14_route to AppHttpd.handler_hello({query_params: []}, [{name: "name", value: "Route"}])
+    expect json.parse(u14_route.body).message to be "Hello, Route!"
+    set u14_query to AppHttpd.handler_hello({query_params: [{name: "name", value: "Unit"}]}, [{name: "name", value: "Route"}])
+    expect json.parse(u14_query.body).message to be "Hello, Unit!"
+    set u14_echo to AppHttpd.handler_echo({body: "{\"x\":1}"}, [])
+    expect u14_echo.status to be 200
+    expect json.parse(u14_echo.body).received.x to be 1
+    set u14_bad to AppHttpd.handler_echo({body: "not-json"}, [])
+    expect u14_bad.status to be 400
+    expect json.parse(u14_bad.body).ok to be no
+    expect contains(AppHttpd.usage(0), "Usage:") to be yes
+    expect contains(AppHttpd.usage(0), "--print-config") to be yes
+end
+
+test "slice3 additive read_file_text reports missing files without raising"
+    import AppHttpd
+    set u15_read to AppHttpd.read_file_text("tests/fixtures/request.txt")
+    expect u15_read.ok to be yes
+    expect contains(u15_read.text, "GET") to be yes
+    set u15_missing to AppHttpd.read_file_text("tests/.httpd_helpers_missing.txt")
+    expect u15_missing.ok to be no
+    expect u15_missing.text to be ""
+    expect u15_missing.message is not "" to be yes
+end
+
+test "slice3 additive stdio adapters and main tolerate empty input streams"
+    import AppHttpd
+    set u16_state to "tests/.httpd_helpers_stdio_state.json"
+    for each u16_suffix in ["", ".bak"]
+        if files.exists(u16_state + u16_suffix) then
+            files.delete(u16_state + u16_suffix)
+        end
+    end
+    set u16_hardened to AppHttpd.serve_stdio_hardened(AppHttpd.demo_router(0), nothing, {max_requests: 0, state: u16_state})
+    expect u16_hardened to be nothing
+    set u16_connection to AppHttpd.serve_stdio_connection(AppHttpd.demo_router(0), nothing, {})
+    expect u16_connection to be nothing
+    set u16_plain to AppHttpd.serve_stdio(AppHttpd.demo_router(0), nothing)
+    expect u16_plain to be nothing
+    set u16_main to AppHttpd.main(["--version"])
+    expect u16_main to be nothing
+    for each u16_suffix in ["", ".bak"]
+        if files.exists(u16_state + u16_suffix) then
+            files.delete(u16_state + u16_suffix)
+        end
+    end
+end

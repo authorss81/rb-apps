@@ -77,3 +77,18 @@ now rejects a non-record connection and still refuses envelopes larger than
 `MAX_CONNECTION_STATE_BYTES`. Additive coverage lives in
 `tests/app-httpd_slice3_recovery_edge_test.rbl` (with a byte-identical `.rb`
 mirror). No new core APIs were required, so no new blockers were added.
+
+The additive edge pass adds `tests/app-httpd_slice3_additive_edge_test.rbl` and
+covers the remaining public helpers directly: byte/hex guards, target and query
+parsing, ETags and header splitting, request/header line validation, declared
+length and chunked decoding boundaries, route/path matching, range parts and
+multipart responses, static confinement, line streaming, atomic file helpers,
+access-journal normalization/rotation/validation, breaker and scheduler
+normalization, demo handlers, file reads, and the stdin adapters. It also fixes
+two ordering defects that had been masked by the existing suites:
+`ah_tail_list` now stores the `skip` result before returning it, so bounded
+tails (default scheduler completion and journal memory caps) no longer become
+`nothing`, and the persistent-connection helpers now precede the stdio
+adapters, honoring Redblue's define-before-use rule so `serve_stdio_connection`,
+`serve_stdio`, and `serve_stdio_hardened` no longer fail with an unknown
+`new_connection`/`connection_feed` function. No new core APIs were required.

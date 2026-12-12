@@ -2033,132 +2033,6 @@ module AppHttpd
         give back {output: st_output, count: st_count, errors: st_errors}
     end
 
-    to serve_stdio_connection(ssk_router, ssk_root, ssk_options)
-        set ssk_conn to new_connection(ssk_options)
-        set ssk_running to yes
-        set ssk_empty_count to 0
-        while ssk_running is yes
-            set ssk_line to ""
-            set ssk_eof to no
-            try
-                set ssk_line to input()
-            catch error
-                set ssk_eof to yes
-            end
-            if ssk_eof is yes then
-                set ssk_running to no
-            else if ssk_line is "" and trim(ssk_conn.buffer) is "" then
-                set ssk_running to no
-            else
-                set ssk_feed to connection_feed(ssk_conn, ssk_line + "\n", ssk_router, ssk_root)
-                set ssk_conn to ssk_feed.connection
-                if ssk_feed.output is not "" then
-                    console.log(ssk_feed.output)
-                end
-                if ssk_line is "" and ssk_feed.output is "" and trim(ssk_conn.buffer) is not "" then
-                    set ssk_empty_count to ssk_empty_count + 1
-                    if ssk_empty_count >= 2 then
-                        set ssk_running to no
-                    end
-                else
-                    set ssk_empty_count to 0
-                end
-                if ssk_conn.closed is yes then
-                    set ssk_running to no
-                end
-            end
-        end
-        if ssk_conn.closed is no and trim(ssk_conn.buffer) is not "" then
-            set ssk_final to connection_feed(ssk_conn, "", ssk_router, ssk_root)
-            if ssk_final.output is not "" then
-                console.log(ssk_final.output)
-            end
-        end
-        give back nothing
-    end
-
-    to line_stream_feed(lsf_buffer, lsf_line, lsf_router, lsf_root)
-        set lsf_next to lsf_buffer
-        if not is_text(lsf_next) then
-            set lsf_next to ""
-        end
-        if is_text(lsf_line) then
-            set lsf_next to lsf_next + lsf_line + "\n"
-        end
-        set lsf_output to ""
-        set lsf_count to 0
-        set lsf_running to yes
-        while lsf_running is yes
-            if trim(lsf_next) is "" then
-                set lsf_next to ""
-                set lsf_running to no
-            else
-                set lsf_result to process_request(lsf_next, lsf_router, lsf_root)
-                if lsf_result.need_more is yes then
-                    set lsf_running to no
-                else
-                    set lsf_output to lsf_output + lsf_result.output
-                    set lsf_count to lsf_count + 1
-                    if lsf_result.consumed <= 0 then
-                        set lsf_next to ""
-                        set lsf_running to no
-                    else
-                        set lsf_next to slice_safe(lsf_next, lsf_result.consumed, length(lsf_next) - lsf_result.consumed)
-                    end
-                end
-            end
-        end
-        give back {buffer: lsf_next, output: lsf_output, count: lsf_count}
-    end
-
-    to serve_line_stream(sls_lines, sls_router, sls_root)
-        set sls_buffer to ""
-        set sls_output to ""
-        set sls_count to 0
-        for each sls_line in sls_lines
-            set sls_feed to line_stream_feed(sls_buffer, sls_line, sls_router, sls_root)
-            set sls_buffer to sls_feed.buffer
-            set sls_output to sls_output + sls_feed.output
-            set sls_count to sls_count + sls_feed.count
-        end
-        if trim(sls_buffer) is not "" then
-            set sls_final to process_request(sls_buffer, sls_router, sls_root)
-            set sls_output to sls_output + sls_final.output
-            set sls_count to sls_count + 1
-        end
-        give back {output: sls_output, count: sls_count}
-    end
-
-    to serve_stdio(ssi_router, ssi_root)
-        set ssi_buffer to ""
-        set ssi_running to yes
-        while ssi_running is yes
-            set ssi_line to ""
-            try
-                set ssi_line to input()
-            catch error
-                set ssi_running to no
-            end
-            if ssi_running is yes then
-                set ssi_feed to line_stream_feed(ssi_buffer, ssi_line, ssi_router, ssi_root)
-                set ssi_buffer to ssi_feed.buffer
-                if ssi_feed.output is not "" then
-                    console.log(ssi_feed.output)
-                end
-                if ssi_line is "" and trim(ssi_buffer) is "" and ssi_feed.count is 0 then
-                    set ssi_running to no
-                end
-            end
-        end
-        if trim(ssi_buffer) is not "" then
-            set ssi_final to process_request(ssi_buffer, ssi_router, ssi_root)
-            if ssi_final.output is not "" then
-                console.log(ssi_final.output)
-            end
-        end
-        give back nothing
-    end
-
     // ---- persistent connections --------------------------------------------
 
     to connection_close_response(ccr_status, ccr_message)
@@ -2473,6 +2347,132 @@ module AppHttpd
         }
     end
 
+    to serve_stdio_connection(ssk_router, ssk_root, ssk_options)
+        set ssk_conn to new_connection(ssk_options)
+        set ssk_running to yes
+        set ssk_empty_count to 0
+        while ssk_running is yes
+            set ssk_line to ""
+            set ssk_eof to no
+            try
+                set ssk_line to input()
+            catch error
+                set ssk_eof to yes
+            end
+            if ssk_eof is yes then
+                set ssk_running to no
+            else if ssk_line is "" and trim(ssk_conn.buffer) is "" then
+                set ssk_running to no
+            else
+                set ssk_feed to connection_feed(ssk_conn, ssk_line + "\n", ssk_router, ssk_root)
+                set ssk_conn to ssk_feed.connection
+                if ssk_feed.output is not "" then
+                    console.log(ssk_feed.output)
+                end
+                if ssk_line is "" and ssk_feed.output is "" and trim(ssk_conn.buffer) is not "" then
+                    set ssk_empty_count to ssk_empty_count + 1
+                    if ssk_empty_count >= 2 then
+                        set ssk_running to no
+                    end
+                else
+                    set ssk_empty_count to 0
+                end
+                if ssk_conn.closed is yes then
+                    set ssk_running to no
+                end
+            end
+        end
+        if ssk_conn.closed is no and trim(ssk_conn.buffer) is not "" then
+            set ssk_final to connection_feed(ssk_conn, "", ssk_router, ssk_root)
+            if ssk_final.output is not "" then
+                console.log(ssk_final.output)
+            end
+        end
+        give back nothing
+    end
+
+    to line_stream_feed(lsf_buffer, lsf_line, lsf_router, lsf_root)
+        set lsf_next to lsf_buffer
+        if not is_text(lsf_next) then
+            set lsf_next to ""
+        end
+        if is_text(lsf_line) then
+            set lsf_next to lsf_next + lsf_line + "\n"
+        end
+        set lsf_output to ""
+        set lsf_count to 0
+        set lsf_running to yes
+        while lsf_running is yes
+            if trim(lsf_next) is "" then
+                set lsf_next to ""
+                set lsf_running to no
+            else
+                set lsf_result to process_request(lsf_next, lsf_router, lsf_root)
+                if lsf_result.need_more is yes then
+                    set lsf_running to no
+                else
+                    set lsf_output to lsf_output + lsf_result.output
+                    set lsf_count to lsf_count + 1
+                    if lsf_result.consumed <= 0 then
+                        set lsf_next to ""
+                        set lsf_running to no
+                    else
+                        set lsf_next to slice_safe(lsf_next, lsf_result.consumed, length(lsf_next) - lsf_result.consumed)
+                    end
+                end
+            end
+        end
+        give back {buffer: lsf_next, output: lsf_output, count: lsf_count}
+    end
+
+    to serve_line_stream(sls_lines, sls_router, sls_root)
+        set sls_buffer to ""
+        set sls_output to ""
+        set sls_count to 0
+        for each sls_line in sls_lines
+            set sls_feed to line_stream_feed(sls_buffer, sls_line, sls_router, sls_root)
+            set sls_buffer to sls_feed.buffer
+            set sls_output to sls_output + sls_feed.output
+            set sls_count to sls_count + sls_feed.count
+        end
+        if trim(sls_buffer) is not "" then
+            set sls_final to process_request(sls_buffer, sls_router, sls_root)
+            set sls_output to sls_output + sls_final.output
+            set sls_count to sls_count + 1
+        end
+        give back {output: sls_output, count: sls_count}
+    end
+
+    to serve_stdio(ssi_router, ssi_root)
+        set ssi_buffer to ""
+        set ssi_running to yes
+        while ssi_running is yes
+            set ssi_line to ""
+            try
+                set ssi_line to input()
+            catch error
+                set ssi_running to no
+            end
+            if ssi_running is yes then
+                set ssi_feed to line_stream_feed(ssi_buffer, ssi_line, ssi_router, ssi_root)
+                set ssi_buffer to ssi_feed.buffer
+                if ssi_feed.output is not "" then
+                    console.log(ssi_feed.output)
+                end
+                if ssi_line is "" and trim(ssi_buffer) is "" and ssi_feed.count is 0 then
+                    set ssi_running to no
+                end
+            end
+        end
+        if trim(ssi_buffer) is not "" then
+            set ssi_final to process_request(ssi_buffer, ssi_router, ssi_root)
+            if ssi_final.output is not "" then
+                console.log(ssi_final.output)
+            end
+        end
+        give back nothing
+    end
+
     // ---- production hardening: persistence helpers -------------------------
 
     to ah_record_get(arg_rec, arg_name, arg_default)
@@ -2513,7 +2513,8 @@ module AppHttpd
         if length(atl_items) <= atl_limit_ok then
             give back atl_items
         end
-        give back skip(atl_items, length(atl_items) - atl_limit_ok)
+        set atl_tail to skip(atl_items, length(atl_items) - atl_limit_ok)
+        give back atl_tail
     end
 
     to ah_remove_quiet(arq_path)
