@@ -381,20 +381,6 @@ module ApiAssertions
         end
         give back no
     end
-    to value_in(vi_actual, vi_expected)
-        if is_list(vi_expected) then
-            for each vi_item in vi_expected
-                if values_equal(vi_actual, vi_item) is yes then
-                    give back yes
-                end
-            end
-            give back no
-        end
-        if is_text(vi_expected) and is_text(vi_actual) then
-            give back contains(vi_expected, vi_actual)
-        end
-        give back no
-    end
     to boolean_text_equals(bt_text, bt_value)
         set bt_lower to lowercase(trim(bt_text))
         if bt_value is yes then
@@ -419,6 +405,20 @@ module ApiAssertions
         end
         if is_text(ve_right) and (ve_left is yes or ve_left is no or ve_left is nothing) then
             give back boolean_text_equals(ve_right, ve_left)
+        end
+        give back no
+    end
+    to value_in(vi_actual, vi_expected)
+        if is_list(vi_expected) then
+            for each vi_item in vi_expected
+                if values_equal(vi_actual, vi_item) is yes then
+                    give back yes
+                end
+            end
+            give back no
+        end
+        if is_text(vi_expected) and is_text(vi_actual) then
+            give back contains(vi_expected, vi_actual)
         end
         give back no
     end

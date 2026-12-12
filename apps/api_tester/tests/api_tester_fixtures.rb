@@ -90,6 +90,14 @@ module ApiTesterFixtures
         import ApiRunner
         give back ApiRunner.run_suite(fx_suite, sample_transport, fx_options, fx_sleeper)
     end
+    to execute_retries_sample(fx_request, fx_options)
+        import ApiRunner
+        give back ApiRunner.execute_with_retries(fx_request, sample_transport, fx_options, nothing)
+    end
+    to run_tester_options(fx_suite, fx_options)
+        import ApiTester
+        give back ApiTester.run_suite_with_options(fx_suite, sample_transport, fx_options, nothing)
+    end
     to run_suite_retry(fx_suite, fx_options)
         import ApiRunner
         give back ApiRunner.run_suite(fx_suite, retry_state_transport, fx_options, record_sleep)

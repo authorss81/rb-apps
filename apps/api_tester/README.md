@@ -96,6 +96,7 @@ apps/api_tester/
   tests/api_tester_slice3_recovery_hardening_test.rbl  canonical-Redblue corrupt-primary backup recovery tests
   tests/api_tester_slice3_backup_salvage_test.rbl  canonical-Redblue partial-backup salvage, redaction, summary, and BOM tests
   tests/api_tester_slice3_defaults_failures_test.rbl  canonical-Redblue suite-defaults and max-failures tests
+  tests/api_tester_slice3_hardening_helpers_test.rbl  canonical-Redblue helper, persistence, runner, and CLI edge tests
   tests/api_tester_fixtures.rb   deterministic fake transports
   src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```
@@ -324,6 +325,7 @@ rb test tests/api_tester_slice3_history_import_test.rbl
 rb test tests/api_tester_slice3_recovery_hardening_test.rbl
 rb test tests/api_tester_slice3_backup_salvage_test.rbl
 rb test tests/api_tester_slice3_defaults_failures_test.rbl
+rb test tests/api_tester_slice3_hardening_helpers_test.rbl
 ```
 
 `rb test` discovers the existing `.rb` suites; the canonical-Redblue edge,
