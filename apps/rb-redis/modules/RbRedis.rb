@@ -712,6 +712,18 @@ module RbRedis
         end
         give back {ok: yes, need_more: no, consumed: pic_line.next, command: pic_command, message: ""}
     end
+    to is_resp_frame_prefix(rfp_char)
+        if rfp_char is "$" or rfp_char is "=" or rfp_char is "+" or rfp_char is "-" or rfp_char is ":" then
+            give back yes
+        end
+        if rfp_char is "#" or rfp_char is "," or rfp_char is "(" or rfp_char is "!" then
+            give back yes
+        end
+        if rfp_char is "%" or rfp_char is "~" or rfp_char is ">" or rfp_char is "|" then
+            give back yes
+        end
+        give back no
+    end
     to parse_command(pcm_raw)
         if not is_text(pcm_raw) then
             give back {ok: no, need_more: no, consumed: 0, command: [], message: "command is not text"}
@@ -722,7 +734,7 @@ module RbRedis
         if char_at(pcm_raw, 0) is "*" then
             give back parse_array_command(pcm_raw)
         end
-        if char_at(pcm_raw, 0) is "$" or char_at(pcm_raw, 0) is "=" or char_at(pcm_raw, 0) is "+" or char_at(pcm_raw, 0) is "-" or char_at(pcm_raw, 0) is ":" then
+        if is_resp_frame_prefix(char_at(pcm_raw, 0)) is yes then
             give back {ok: no, need_more: no, consumed: 0, command: [], message: "unexpected RESP type at start of command"}
         end
         give back parse_inline_command(pcm_raw)

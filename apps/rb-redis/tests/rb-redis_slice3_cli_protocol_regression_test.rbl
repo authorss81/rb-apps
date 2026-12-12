@@ -1,0 +1,45 @@
+test "cli regression: command-file save failures are reported with output"
+    import RbRedis
+    set cmd_path to "tests/.rb_redis_prod_err3.cmd"
+    set save_path to "tests/.rb_redis_regression_save.snapshot"
+    for each stale in [save_path, save_path + ".bak", save_path + ".tmp", save_path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(cmd_path, "SET ok 1\r\n")
+    set ran to RbRedis.run_command(["--save", "tests/no_such_dir/out.snapshot", "--command-file", cmd_path])
+    expect ran.ok to be no
+    expect contains(ran.output, "+OK") to be yes
+    expect contains(ran.message, "cannot save snapshot") to be yes
+    for each stale in [save_path, save_path + ".bak", save_path + ".tmp", save_path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "cli regression: command-file malformed array frames surface protocol errors"
+    import RbRedis
+    set cmd_path to "tests/.rb_redis_prod_err14.cmd"
+    files.write(cmd_path, "*1\r\n$3\r\nSET\r\n$1\r\nx\r\n")
+    set bad to RbRedis.run_command(["--command-file", cmd_path])
+    expect bad.ok to be no
+    expect contains(bad.message, "Protocol error") to be yes
+    expect contains(bad.message, "unexpected RESP type") to be yes
+    expect contains(bad.output, "Protocol error") to be yes
+end
+
+test "cli regression: every RESP data-type prefix is rejected at command start"
+    import RbRedis
+    for each marker in ["$", "=", "+", "-", ":", "#", ",", "(", "!", "%", "~", ">", "|"]
+        set parsed to RbRedis.parse_command(marker + "1\r\n")
+        expect parsed.ok to be no
+        expect parsed.need_more to be no
+        expect parsed.message to be "unexpected RESP type at start of command"
+        set bad to RbRedis.run_command(["--command", marker + "1\r\n"])
+        expect bad.ok to be no
+        expect contains(bad.message, "Protocol error") to be yes
+        expect contains(bad.output, "-ERR Protocol error") to be yes
+    end
+end
