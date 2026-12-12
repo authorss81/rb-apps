@@ -1043,6 +1043,53 @@ module Bandwhich
         end
         give back {schema: "app-bandwhich.snapshot/v1", version: APP_VERSION, generated_at: bsr_generated_at, source: bsr_status.mode, interval_seconds: snapshot_field_number(bsr_report, "seconds"), limits: {max_connections: bsr_options.max_connections, history_ttl: bsr_options.history_ttl, lru_capacity: bsr_lru.capacity, lru_evicted: bsr_lru.evicted}, interfaces: bsr_interfaces, processes: bsr_processes, connections: bsr_connections, totals: {rx_rate: snapshot_field_number(bsr_report.totals, "rx_rate"), tx_rate: snapshot_field_number(bsr_report.totals, "tx_rate"), rx_bytes: bsr_attributed_rx, tx_bytes: bsr_attributed_tx, attributed_rx_bytes: bsr_attributed_rx, attributed_tx_bytes: bsr_attributed_tx, kernel_rx_bytes: bsr_kernel_rx, kernel_tx_bytes: bsr_kernel_tx}, reconciliation: {kernel_rx_bytes: bsr_kernel_rx, kernel_tx_bytes: bsr_kernel_tx, attributed_rx_bytes: bsr_attributed_rx, attributed_tx_bytes: bsr_attributed_tx, tolerance_bytes: bsr_tolerance_bytes, tolerance_ratio: bsr_tolerance_ratio, within_tolerance: bsr_within}, capture: bsr_capture, errors: bsr_status.errors}
     end
+    to snapshot_text_connection(stc_connection)
+        give back fit(text.uppercase(snapshot_field_text(stc_connection, "protocol")), 5) + " " + fit_right(to_text(snapshot_field_number(stc_connection, "pid")), 7) + " " + fit_right(format_rate(snapshot_field_number(stc_connection, "rx_rate")), 11) + " " + fit_right(format_rate(snapshot_field_number(stc_connection, "tx_rate")), 11) + " " + fit(endpoint_text(snapshot_field_text(stc_connection, "local_ip"), snapshot_field_number(stc_connection, "local_port")), 22) + " -> " + fit(endpoint_text(snapshot_field_text(stc_connection, "remote_ip"), snapshot_field_number(stc_connection, "remote_port")), 22) + " " + fit(snapshot_field_text(stc_connection, "state_text"), 12) + " " + fit(snapshot_field_text(stc_connection, "host"), 20) + " " + fit(snapshot_field_text(stc_connection, "process"), 20) + " " + fit_right(format_bytes(snapshot_field_number(stc_connection, "rx_total")), 12) + " " + fit_right(format_bytes(snapshot_field_number(stc_connection, "tx_total")), 12)
+    end
+    to snapshot_text_process(stp_process)
+        give back fit_right(to_text(snapshot_field_number(stp_process, "pid")), 7) + " " + fit_right(format_rate(snapshot_field_number(stp_process, "rx_rate")), 13) + " " + fit_right(format_rate(snapshot_field_number(stp_process, "tx_rate")), 13) + " " + fit_right(to_text(snapshot_field_number(stp_process, "connections")), 4) + " " + fit(snapshot_field_text(stp_process, "name"), 32) + " " + fit_right(format_bytes(snapshot_field_number(stp_process, "rx_bytes")), 12) + " " + fit_right(format_bytes(snapshot_field_number(stp_process, "tx_bytes")), 12)
+    end
+    to format_snapshot_text(fst_snapshot)
+        set fst_lines to []
+        set fst_lines to push(fst_lines, APP_NAME + " snapshot " + snapshot_field_text(fst_snapshot, "schema"))
+        set fst_lines to push(fst_lines, "version: " + snapshot_field_text(fst_snapshot, "version") + "  source: " + snapshot_field_text(fst_snapshot, "source") + "  generated_at: " + to_text(snapshot_field_number(fst_snapshot, "generated_at")))
+        set fst_totals to record_field_value(fst_snapshot, "totals")
+        set fst_reconciliation to record_field_value(fst_snapshot, "reconciliation")
+        set fst_lines to push(fst_lines, "totals: RX " + format_rate(snapshot_field_number(fst_totals, "rx_rate")) + " TX " + format_rate(snapshot_field_number(fst_totals, "tx_rate")) + "  bytes RX " + format_bytes(snapshot_field_number(fst_totals, "rx_bytes")) + " TX " + format_bytes(snapshot_field_number(fst_totals, "tx_bytes")))
+        set fst_lines to push(fst_lines, "kernel: RX " + format_bytes(snapshot_field_number(fst_totals, "kernel_rx_bytes")) + " TX " + format_bytes(snapshot_field_number(fst_totals, "kernel_tx_bytes")))
+        set fst_lines to push(fst_lines, "reconciliation: within_tolerance=" + to_text(record_field_value(fst_reconciliation, "within_tolerance")) + " tolerance_bytes=" + to_text(snapshot_field_number(fst_reconciliation, "tolerance_bytes")) + " tolerance_ratio=" + to_text(snapshot_field_number(fst_reconciliation, "tolerance_ratio")))
+        set fst_lines to push(fst_lines, "")
+        set fst_lines to push(fst_lines, "interfaces:")
+        set fst_interfaces to record_field_value(fst_snapshot, "interfaces")
+        if length(fst_interfaces) is 0 then
+            set fst_lines to push(fst_lines, "  (none)")
+        else
+            for each fst_interface in fst_interfaces
+                set fst_lines to push(fst_lines, "  " + fit(snapshot_field_text(fst_interface, "name"), 12) + " RX " + fit_right(format_rate(snapshot_field_number(fst_interface, "rx_rate")), 13) + " TX " + fit_right(format_rate(snapshot_field_number(fst_interface, "tx_rate")), 13))
+            end
+        end
+        set fst_lines to push(fst_lines, "")
+        set fst_lines to push(fst_lines, "processes:")
+        set fst_processes to record_field_value(fst_snapshot, "processes")
+        if length(fst_processes) is 0 then
+            set fst_lines to push(fst_lines, "  (none)")
+        else
+            for each fst_process in fst_processes
+                set fst_lines to push(fst_lines, "  " + snapshot_text_process(fst_process))
+            end
+        end
+        set fst_lines to push(fst_lines, "")
+        set fst_lines to push(fst_lines, "connections:")
+        set fst_connections to record_field_value(fst_snapshot, "connections")
+        if length(fst_connections) is 0 then
+            set fst_lines to push(fst_lines, "  (none)")
+        else
+            for each fst_connection in fst_connections
+                set fst_lines to push(fst_lines, "  " + snapshot_text_connection(fst_connection))
+            end
+        end
+        give back text.join(fst_lines, "\n")
+    end
     to is_connection_visible(icv_connection)
         if icv_connection.active is yes then
             give back yes
@@ -1785,7 +1832,11 @@ module Bandwhich
         set rsn_live to build_live_report(rsn_previous, rsn_current, dns_new_state(), history_new_state(rsn_options.history_ttl, rsn_options.max_connections), rsn_hosts, rsn_options, rsn_now)
         set rsn_lru to bandwhich_protocol.bp_lru_update(bandwhich_protocol.bp_empty_lru(rsn_options.max_connections), rsn_live.report.connections, rsn_now, rsn_live.report.seconds)
         set rsn_snapshot to build_snapshot_report(rsn_live.report, rsn_lru, rsn_now, rsn_options, rsn_status)
-        say json.stringify(rsn_snapshot)
+        if rsn_options.snapshot_format is "text" then
+            say format_snapshot_text(rsn_snapshot)
+        else
+            say json.stringify(rsn_snapshot)
+        end
         give back {exit_code: 0, ok: yes, message: "", snapshot: rsn_snapshot}
     end
     to run_once(ron_options)

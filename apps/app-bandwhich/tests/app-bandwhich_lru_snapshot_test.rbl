@@ -152,3 +152,58 @@ test "bandwhich snapshot: renderer uses cursor home rather than a full flicker c
     expect text.starts_with(screen, escape + "[H") to be yes
     expect text.contains(screen, escape + "[2J") to be no
 end
+test "bandwhich snapshot: text renderer summarizes totals processes and connections"
+    import bandwhich_protocol as bp
+    import bandwhich_core
+    set row to {protocol: "tcp", family: "ipv4", local_ip: "10.0.0.2", local_port: 5000, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "dns.example", pid: 7, state: "01", state_text: "ESTABLISHED", inode: 55, rx_rate: 10, tx_rate: 5}
+    set report to {seconds: 2, totals: {rx_rate: 50, tx_rate: 25}, interfaces: [{name: "eth0", rx_bytes: 1000, tx_bytes: 500, rx_delta: 100, tx_delta: 50, rx_rate: 50, tx_rate: 25, rx_packets: 3, tx_packets: 2}], processes: [{pid: 7, name: "alpha", connections: 1, rx_rate: 10, tx_rate: 5}], connections: [row], capture: {platform: "linux", mode: "proc", healthy: yes, permission_denied: no, messages: [], summary: "capturing via proc", recovery: ""}}
+    set status to {ok: yes, platform: "linux", mode: "proc", missing: [], unreadable: [], errors: [], message: "reading kernel network tables from /proc"}
+    set options to bandwhich_core.parse_args(["--snapshot=text", "--max-connections=8", "--history-ttl=12"])
+    set snapshot to bandwhich_core.build_snapshot_report(report, bp.bp_lru_update(bp.bp_empty_lru(8), [row], 10, 2), 10, options, status)
+    set output to bandwhich_core.format_snapshot_text(snapshot)
+    expect text.contains(output, "app-bandwhich snapshot app-bandwhich.snapshot/v1") to be yes
+    expect text.contains(output, "within_tolerance=yes") to be yes
+    expect text.contains(output, "eth0") to be yes
+    expect text.contains(output, "alpha") to be yes
+    expect text.contains(output, "10.0.0.2:5000") to be yes
+    expect text.contains(output, "8.8.8.8:443") to be yes
+    expect text.contains(output, "dns.example") to be yes
+end
+test "bandwhich snapshot: text renderer labels an empty capture without sockets"
+    import bandwhich_protocol as bp
+    import bandwhich_core
+    set report to {seconds: 1, totals: {rx_rate: 0, tx_rate: 0}, interfaces: [], processes: [], connections: [], capture: {platform: "linux", mode: "proc", healthy: yes, permission_denied: no, messages: [], summary: "capturing via proc", recovery: ""}}
+    set status to {ok: yes, platform: "linux", mode: "proc", missing: [], unreadable: [], errors: [], message: "reading kernel network tables from /proc"}
+    set options to bandwhich_core.parse_args(["--snapshot=text"])
+    set snapshot to bandwhich_core.build_snapshot_report(report, bp.bp_empty_lru(8), 1, options, status)
+    set output to bandwhich_core.format_snapshot_text(snapshot)
+    expect text.contains(output, "interfaces:\n  (none)") to be yes
+    expect text.contains(output, "processes:\n  (none)") to be yes
+    expect text.contains(output, "connections:\n  (none)") to be yes
+    expect snapshot.reconciliation.within_tolerance to be yes
+end
+test "bandwhich snapshot: reconciliation reports out-of-tolerance attribution"
+    import bandwhich_protocol as bp
+    import bandwhich_core
+    set report to {seconds: 1, totals: {rx_rate: 0, tx_rate: 0}, interfaces: [{name: "eth0", rx_bytes: 200000, tx_bytes: 400000, rx_delta: 200000, tx_delta: 400000, rx_rate: 200000, tx_rate: 400000, rx_packets: 0, tx_packets: 0}], processes: [], connections: [], capture: {platform: "linux", mode: "proc", healthy: yes, permission_denied: no, messages: [], summary: "capturing via proc", recovery: ""}}
+    set status to {ok: yes, platform: "linux", mode: "proc", missing: [], unreadable: [], errors: [], message: "reading kernel network tables from /proc"}
+    set options to bandwhich_core.parse_args(["--snapshot=json"])
+    set snapshot to bandwhich_core.build_snapshot_report(report, bp.bp_empty_lru(8), 1, options, status)
+    expect snapshot.totals.kernel_rx_bytes to be 200000
+    expect snapshot.totals.attributed_rx_bytes to be 0
+    expect snapshot.reconciliation.tolerance_bytes to be 20000
+    expect snapshot.reconciliation.within_tolerance to be no
+end
+test "bandwhich snapshot: connection projection defaults malformed rows safely"
+    import bandwhich_core
+    set projected to bandwhich_core.snapshot_connection({})
+    expect projected.protocol to be ""
+    expect projected.local_port to be 0
+    expect projected.remote_port to be 0
+    expect projected.pid to be 0
+    expect projected.rx_bytes to be 0
+    expect projected.tx_bytes to be 0
+    expect projected.rx_total to be 0
+    expect projected.tx_total to be 0
+    expect is_text(projected.key) to be yes
+end

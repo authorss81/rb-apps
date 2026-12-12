@@ -61,6 +61,7 @@ rb run src/app-bandwhich.rbl
 rb run src/app-bandwhich.rbl --once
 rb run src/app-bandwhich.rbl --json
 rb run src/app-bandwhich.rbl --snapshot json
+rb run src/app-bandwhich.rbl --snapshot text
 rb run src/app-bandwhich.rbl --auto --frames=5
 rb run src/app-bandwhich.rbl --connections
 rb run src/app-bandwhich.rbl --all
@@ -76,7 +77,8 @@ rb run src/app-bandwhich.rbl --diagnose
 remains as a compatible legacy entry. `--once` prints one report. `--json`
 prints the same report as JSON. `--snapshot json` prints the stable
 `app-bandwhich.snapshot/v1` schema for scripts and exits 0 even when the kernel
-tables contain no sockets. `--auto --frames=N` renders a fixed number of
+tables contain no sockets. `--snapshot text` renders the same totals, process
+and connection data as a human-readable report. `--auto --frames=N` renders a fixed number of
 fixed-interval live frames without waiting for input. `--interval=N` sets the
 seconds between samples (fractions are allowed). `--connections` starts on the
 connection panel, and `--all` includes idle or unowned connections instead of
