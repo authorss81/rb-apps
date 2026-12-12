@@ -722,6 +722,9 @@ module RbRedis
         if char_at(pcm_raw, 0) is "*" then
             give back parse_array_command(pcm_raw)
         end
+        if char_at(pcm_raw, 0) is "$" or char_at(pcm_raw, 0) is "=" or char_at(pcm_raw, 0) is "+" or char_at(pcm_raw, 0) is "-" or char_at(pcm_raw, 0) is ":" then
+            give back {ok: no, need_more: no, consumed: 0, command: [], message: "unexpected RESP type at start of command"}
+        end
         give back parse_inline_command(pcm_raw)
     end
     to arg_text(art_value)
@@ -3502,7 +3505,11 @@ module RbRedis
         end
         set ext_taken to take_output(ext_fed.server, ext_id)
         if length(ext_fed.errors) > 0 then
-            give back {ok: no, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: join(ext_fed.errors, "; ")}
+            set ext_message to join(ext_fed.errors, ";")
+            if contains(ext_taken.data, "Protocol error") is yes and starts_with(ext_message, "Protocol error") is no then
+                set ext_message to "Protocol error: " + ext_message
+            end
+            give back {ok: no, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: ext_message}
         end
         give back {ok: yes, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: ""}
     end
