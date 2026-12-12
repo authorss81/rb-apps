@@ -669,7 +669,7 @@ module AppMarkdown
             set md26_rest to text.slice(md26_source, md26_count, length(md26_source) - md26_count)
         end
         set md26_content to trim(md26_rest)
-        give back {ok: yes, level: md26_count, text: AppMarkdown.strip_closing_hashes(md26_content)}
+        give back {ok: yes, level: md26_count, text: strip_closing_hashes(md26_content)}
     end
 
     to strip_closing_hashes(md27_value)
@@ -855,7 +855,7 @@ module AppMarkdown
             else
                 set md36_lazy to no
                 if length(md36_collected) > 0 then
-                    if AppMarkdown.can_lazy_continue(md36_collected[length(md36_collected) - 1]) is yes and AppMarkdown.interrupts_paragraph(md36_lines[md36_i]) is no then
+                    if can_lazy_continue(md36_collected[length(md36_collected) - 1]) is yes and interrupts_paragraph(md36_lines[md36_i]) is no then
                         set md36_lazy to yes
                     end
                 end
@@ -968,7 +968,7 @@ module AppMarkdown
                         end
                         set md38_item_lines to push(md38_item_lines, strip_up_to(md38_current_line, md38_content_indent))
                         set md38_j to md38_j + 1
-                    else if AppMarkdown.interrupts_paragraph(md38_current_line) is no then
+                    else if interrupts_paragraph(md38_current_line) is no then
                         if md38_pending_blank is yes then
                             set md38_loose to yes
                             set md38_pending_blank to no
@@ -991,7 +991,7 @@ module AppMarkdown
                 end
             end
             set md_list_frames to push(md_list_frames, {lines: md38_lines, items: md38_items, defs: md38_defs, loose: md38_loose, ordered: md38_list_ordered, marker: md38_list_marker, i: md38_i, j: md38_j, first: md38_first})
-            set md38_parsed to AppMarkdown.parse_blocks(md38_item_lines)
+            set md38_parsed to parse_blocks(md38_item_lines)
             set md38_frame to md_list_frames[length(md_list_frames) - 1]
             set md_list_frames to list_drop_last(md_list_frames)
             set md38_lines to md38_frame.lines
@@ -1117,7 +1117,7 @@ module AppMarkdown
         if char_at(md41_source, md41_close + 1) is not ":" then
             give back {ok: no, def: nothing}
         end
-        set md41_label to AppMarkdown.normalize_label(text.slice(md41_source, 1, md41_close - 1))
+        set md41_label to normalize_label(text.slice(md41_source, 1, md41_close - 1))
         if md41_label is "" then
             give back {ok: no, def: nothing}
         end
@@ -1346,7 +1346,7 @@ module AppMarkdown
             else if is_blockquote_line(md47_current_line) is yes then
                 set md47_collected to collect_blockquote(md47_lines, md47_i)
                 set md_block_frames to push(md_block_frames, {lines: md47_lines, blocks: md47_blocks, defs: md47_defs, i: md47_i, collected: md47_collected})
-                set md47_inner to AppMarkdown.parse_blocks(md47_collected.lines)
+                set md47_inner to parse_blocks(md47_collected.lines)
                 set md47_frame to md_block_frames[length(md_block_frames) - 1]
                 set md_block_frames to list_drop_last(md_block_frames)
                 set md47_lines to md47_frame.lines
@@ -1568,7 +1568,7 @@ module AppMarkdown
     end
 
     to parse_link_children(md90_label, md90_refs, md90_kind, md90_url, md90_title, md90_next)
-        set md90_children to AppMarkdown.parse_inlines(md90_label, md90_refs)
+        set md90_children to parse_inlines(md90_label, md90_refs)
         give back {ok: yes, kind: md90_kind, url: md90_url, title: md90_title, children: md90_children, next_index: md90_next}
     end
 
@@ -1716,7 +1716,7 @@ module AppMarkdown
                 if md57_node.kind is "delim" then
                     if md57_node.can_close is yes then
                         if md57_node.length > 0 then
-                            set md57_opener_index to AppMarkdown.find_opener(md57_current, md57_i)
+                            set md57_opener_index to find_opener(md57_current, md57_i)
                             if md57_opener_index is not nothing then
                                 set md57_opener to md57_current[md57_opener_index]
                                 set md57_use to 1
@@ -1769,7 +1769,7 @@ module AppMarkdown
                 if md58_candidate.char is md58_closer.char then
                     if md58_candidate.can_open is yes then
                         if md58_candidate.length > 0 then
-                            if AppMarkdown.emphasis_rule_ok(md58_candidate, md58_closer) is yes then
+                            if emphasis_rule_ok(md58_candidate, md58_closer) is yes then
                                 give back md58_i
                             end
                         end
@@ -1802,7 +1802,7 @@ module AppMarkdown
                 set md60_out to push_text_node(md60_out, repeat_text(md60_node.char, md60_node.length))
             else if md60_node.kind is "em" or md60_node.kind is "strong" then
                 set md_finalize_frames to push(md_finalize_frames, {nodes: md60_nodes, i: md60_i, out: md60_out, node: md60_node})
-                set md60_child to AppMarkdown.finalize_inline(md60_node.children)
+                set md60_child to finalize_inline(md60_node.children)
                 set md60_frame to md_finalize_frames[length(md_finalize_frames) - 1]
                 set md_finalize_frames to list_drop_last(md_finalize_frames)
                 set md60_nodes to md60_frame.nodes
@@ -1812,7 +1812,7 @@ module AppMarkdown
                 set md60_out to push(md60_out, {kind: md60_node.kind, children: md60_child})
             else if md60_node.kind is "link" or md60_node.kind is "image" then
                 set md_finalize_frames to push(md_finalize_frames, {nodes: md60_nodes, i: md60_i, out: md60_out, node: md60_node})
-                set md60_child to AppMarkdown.finalize_inline(md60_node.children)
+                set md60_child to finalize_inline(md60_node.children)
                 set md60_frame to md_finalize_frames[length(md_finalize_frames) - 1]
                 set md_finalize_frames to list_drop_last(md_finalize_frames)
                 set md60_nodes to md60_frame.nodes
@@ -2033,9 +2033,6 @@ module AppMarkdown
     end
 
     to render_plain(md65_nodes)
-        if is_list(md65_nodes) is no then
-            give back ""
-        end
         set md65_out to ""
         set md65_i to 0
         while md65_i < length(md65_nodes)
@@ -2044,7 +2041,7 @@ module AppMarkdown
                 set md65_out to md65_out + md65_node.value
             else if md65_node.kind is "em" or md65_node.kind is "strong" or md65_node.kind is "link" or md65_node.kind is "image" then
                 set md_plain_frames to push(md_plain_frames, {nodes: md65_nodes, i: md65_i, out: md65_out, node: md65_node})
-                set md65_child to AppMarkdown.render_plain(md65_node.children)
+                set md65_child to render_plain(md65_node.children)
                 set md65_frame to md_plain_frames[length(md_plain_frames) - 1]
                 set md_plain_frames to list_drop_last(md_plain_frames)
                 set md65_nodes to md65_frame.nodes
@@ -2061,9 +2058,6 @@ module AppMarkdown
     end
 
     to render_inline_nodes(md66_nodes)
-        if is_list(md66_nodes) is no then
-            give back ""
-        end
         set md66_out to ""
         set md66_i to 0
         while md66_i < length(md66_nodes)
@@ -2074,7 +2068,7 @@ module AppMarkdown
                 set md66_out to md66_out + "<code>" + escape_html(md66_node.value) + "</code>"
             else if md66_node.kind is "em" then
                 set md_emit_frames to push(md_emit_frames, {nodes: md66_nodes, i: md66_i, out: md66_out, node: md66_node})
-                set md66_child to AppMarkdown.render_inline_nodes(md66_node.children)
+                set md66_child to render_inline_nodes(md66_node.children)
                 set md66_frame to md_emit_frames[length(md_emit_frames) - 1]
                 set md_emit_frames to list_drop_last(md_emit_frames)
                 set md66_nodes to md66_frame.nodes
@@ -2084,7 +2078,7 @@ module AppMarkdown
                 set md66_out to md66_out + "<em>" + md66_child + "</em>"
             else if md66_node.kind is "strong" then
                 set md_emit_frames to push(md_emit_frames, {nodes: md66_nodes, i: md66_i, out: md66_out, node: md66_node})
-                set md66_child to AppMarkdown.render_inline_nodes(md66_node.children)
+                set md66_child to render_inline_nodes(md66_node.children)
                 set md66_frame to md_emit_frames[length(md_emit_frames) - 1]
                 set md_emit_frames to list_drop_last(md_emit_frames)
                 set md66_nodes to md66_frame.nodes
@@ -2094,7 +2088,7 @@ module AppMarkdown
                 set md66_out to md66_out + "<strong>" + md66_child + "</strong>"
             else if md66_node.kind is "link" then
                 set md_emit_frames to push(md_emit_frames, {nodes: md66_nodes, i: md66_i, out: md66_out, node: md66_node})
-                set md66_child to AppMarkdown.render_inline_nodes(md66_node.children)
+                set md66_child to render_inline_nodes(md66_node.children)
                 set md66_frame to md_emit_frames[length(md_emit_frames) - 1]
                 set md_emit_frames to list_drop_last(md_emit_frames)
                 set md66_nodes to md66_frame.nodes
@@ -2133,12 +2127,6 @@ module AppMarkdown
     end
 
     to render_list(md68_block, md68_refs)
-        if is_record(md68_block) is no then
-            give back ""
-        end
-        if is_list(md68_refs) is no then
-            set md68_refs to []
-        end
         set md68_tag to "ul"
         if md68_block.ordered is yes then
             set md68_tag to "ol"
@@ -2154,7 +2142,7 @@ module AppMarkdown
         while md68_i < length(md68_items)
             set md68_item_blocks to md68_items[md68_i]
             set md_render_list_frames to push(md_render_list_frames, {block: md68_block, refs: md68_refs, tag: md68_tag, opening: md68_opening, parts: md68_parts, items: md68_items, i: md68_i, item_blocks: md68_item_blocks})
-            set md68_content to AppMarkdown.render_blocks(md68_item_blocks, md68_refs, md68_block.tight)
+            set md68_content to render_blocks(md68_item_blocks, md68_refs, md68_block.tight)
             set md68_frame to md_render_list_frames[length(md_render_list_frames) - 1]
             set md_render_list_frames to list_drop_last(md_render_list_frames)
             set md68_block to md68_frame.block
@@ -2184,12 +2172,6 @@ module AppMarkdown
     end
 
     to render_block(md69_block, md69_refs, md69_tight)
-        if is_record(md69_block) is no then
-            give back ""
-        end
-        if is_list(md69_refs) is no then
-            set md69_refs to []
-        end
         if md69_block.kind is "paragraph" then
             set md69_content to render_inlines(md69_block.text, md69_refs)
             if md69_tight is yes then
@@ -2201,7 +2183,7 @@ module AppMarkdown
             set md69_anchor to ""
             if md_anchor_ids is yes then
                 set md69_plain to render_plain(parse_inlines(md69_block.text, md69_refs))
-                set md69_unique to AppMarkdown.unique_slug(AppMarkdown.slugify(md69_plain), md_anchor_used)
+                set md69_unique to unique_slug(slugify(md69_plain), md_anchor_used)
                 set md_anchor_used to md69_unique.used
                 set md69_anchor to " id=\"" + escape_attr(md69_unique.slug) + "\""
             end
@@ -2233,7 +2215,7 @@ module AppMarkdown
             give back md69_block.text
         end
         if md69_block.kind is "block_quote" then
-            set md69_content to AppMarkdown.render_blocks(md69_block.children, md69_refs, no)
+            set md69_content to render_blocks(md69_block.children, md69_refs, no)
             if md69_content is "" then
                 give back "<blockquote>\n</blockquote>"
             end
@@ -2246,12 +2228,6 @@ module AppMarkdown
     end
 
     to render_blocks(md70_blocks, md70_refs, md70_tight)
-        if is_list(md70_blocks) is no then
-            give back ""
-        end
-        if is_list(md70_refs) is no then
-            set md70_refs to []
-        end
         set md70_parts to []
         set md70_i to 0
         while md70_i < length(md70_blocks)
@@ -2412,18 +2388,6 @@ module AppMarkdown
     end
 
     to collect_headings(ach_blocks, ach_defs, ach_out, ach_used)
-        if is_list(ach_blocks) is no then
-            set ach_blocks to []
-        end
-        if is_list(ach_defs) is no then
-            set ach_defs to []
-        end
-        if is_list(ach_out) is no then
-            set ach_out to []
-        end
-        if is_list(ach_used) is no then
-            set ach_used to []
-        end
         set ach_i to 0
         while ach_i < length(ach_blocks)
             set ach_block to ach_blocks[ach_i]
@@ -2442,7 +2406,7 @@ module AppMarkdown
                         set ach_child_blocks to chain(ach_child_blocks, ach_item_blocks)
                     end
                 end
-                set ach_child to AppMarkdown.collect_headings(ach_child_blocks, ach_defs, ach_out, ach_used)
+                set ach_child to collect_headings(ach_child_blocks, ach_defs, ach_out, ach_used)
                 set ach_frame to md_heading_frames[length(md_heading_frames) - 1]
                 set md_heading_frames to list_drop_last(md_heading_frames)
                 set ach_blocks to ach_frame.blocks
@@ -3118,9 +3082,6 @@ module AppMarkdown
         end
         set art_full_text to text.replace(art_full, "\\", "/")
         set art_root_text to text.replace(art_root, "\\", "/")
-        while length(art_root_text) > 1 and ends_with(art_root_text, "/") is yes
-            set art_root_text to text.slice(art_root_text, 0, length(art_root_text) - 1)
-        end
         if art_root_text is "." or art_root_text is "" then
             give back art_full_text
         end

@@ -712,18 +712,6 @@ module RbRedis
         end
         give back {ok: yes, need_more: no, consumed: pic_line.next, command: pic_command, message: ""}
     end
-    to is_resp_frame_prefix(rfp_char)
-        if rfp_char is "$" or rfp_char is "=" or rfp_char is "+" or rfp_char is "-" or rfp_char is ":" then
-            give back yes
-        end
-        if rfp_char is "#" or rfp_char is "," or rfp_char is "(" or rfp_char is "!" then
-            give back yes
-        end
-        if rfp_char is "%" or rfp_char is "~" or rfp_char is ">" or rfp_char is "|" then
-            give back yes
-        end
-        give back no
-    end
     to parse_command(pcm_raw)
         if not is_text(pcm_raw) then
             give back {ok: no, need_more: no, consumed: 0, command: [], message: "command is not text"}
@@ -734,8 +722,9 @@ module RbRedis
         if char_at(pcm_raw, 0) is "*" then
             give back parse_array_command(pcm_raw)
         end
-        if is_resp_frame_prefix(char_at(pcm_raw, 0)) is yes then
-            give back {ok: no, need_more: no, consumed: 0, command: [], message: "unexpected RESP type at start of command"}
+        set pcm_lead to char_at(pcm_raw, 0)
+        if pcm_lead is "$" or pcm_lead is "=" or pcm_lead is "+" or pcm_lead is ":" or pcm_lead is "-" then
+            give back {ok: no, need_more: no, consumed: 0, command: [], message: "unexpected RESP element outside an array"}
         end
         give back parse_inline_command(pcm_raw)
     end
@@ -3517,11 +3506,7 @@ module RbRedis
         end
         set ext_taken to take_output(ext_fed.server, ext_id)
         if length(ext_fed.errors) > 0 then
-            set ext_message to join(ext_fed.errors, ";")
-            if contains(ext_taken.data, "Protocol error") is yes and starts_with(ext_message, "Protocol error") is no then
-                set ext_message to "Protocol error: " + ext_message
-            end
-            give back {ok: no, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: ext_message}
+            give back {ok: no, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: join(ext_fed.errors, "; ")}
         end
         give back {ok: yes, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: ""}
     end

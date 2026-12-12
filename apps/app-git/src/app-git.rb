@@ -118,7 +118,7 @@ module AppGit
     end
 
     to store_paths(sps_root)
-        set sps_base to sps_root + ".app-git"
+        set sps_base to sps_root
         if is_directory(sps_root) then
             set sps_base to join_path(sps_root, ".app-git")
         end
@@ -492,47 +492,6 @@ module AppGit
         give back hash_sha256(chs_text)
     end
 
-    to has_control_char(hcc_value)
-        if not is_text(hcc_value) then
-            give back no
-        end
-        set hcc_bytes to bytes_from_text(hcc_value)
-        for each hcc_byte in hcc_bytes
-            if hcc_byte < 32 or hcc_byte is 127 then
-                give back yes
-            end
-        end
-        give back no
-    end
-
-    to tree_entry_valid(tev_entry)
-        if not is_record(tev_entry) then
-            give back {ok: no, message: "Tree entry must be an object."}
-        end
-        if not is_text(tev_entry.name) then
-            give back {ok: no, message: "Tree entry has no name."}
-        end
-        if trim(tev_entry.name) is "" then
-            give back {ok: no, message: "Tree entry name must not be empty."}
-        end
-        if tev_entry.name is "." or tev_entry.name is ".." then
-            give back {ok: no, message: "Tree entry name must not be a dot segment."}
-        end
-        if contains(tev_entry.name, "/") then
-            give back {ok: no, message: "Tree entry name must not contain a slash."}
-        end
-        if has_control_char(tev_entry.name) then
-            give back {ok: no, message: "Tree entry name must not contain control characters."}
-        end
-        if is_blank_text(tev_entry.id) then
-            give back {ok: no, message: "Tree entry has no object id."}
-        end
-        if not valid_mode(tev_entry.mode) then
-            give back {ok: no, message: "Tree entry has an invalid mode: " + to_text(tev_entry.mode)}
-        end
-        give back {ok: yes, message: ""}
-    end
-
     to object_valid(ovd_object)
         if not is_record(ovd_object) then
             give back {ok: no, message: "Object must be an object."}
@@ -589,6 +548,19 @@ module AppGit
         give back {ok: no, message: "Unknown object type: " + to_text(ovd_object.type)}
     end
 
+    to has_control_char(hcc_value)
+        if not is_text(hcc_value) then
+            give back no
+        end
+        set hcc_bytes to bytes_from_text(hcc_value)
+        for each hcc_byte in hcc_bytes
+            if hcc_byte < 32 or hcc_byte is 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     to valid_ref_name(vrn_name)
         if is_blank_text(vrn_name) then
             give back no
@@ -624,15 +596,6 @@ module AppGit
             if vrn_part is "" or vrn_part is "." or vrn_part is ".." then
                 give back no
             end
-            if starts_with(vrn_part, ".") then
-                give back no
-            end
-            if ends_with(vrn_part, ".lock") then
-                give back no
-            end
-            if ends_with(vrn_part, ".") then
-                give back no
-            end
         end
         give back yes
     end
@@ -657,6 +620,34 @@ module AppGit
             end
         end
         give back {ok: yes, parts: vrp_parts, message: ""}
+    end
+
+    to tree_entry_valid(tev_entry)
+        if not is_record(tev_entry) then
+            give back {ok: no, message: "Tree entry must be an object."}
+        end
+        if not is_text(tev_entry.name) then
+            give back {ok: no, message: "Tree entry has no name."}
+        end
+        if trim(tev_entry.name) is "" then
+            give back {ok: no, message: "Tree entry name must not be empty."}
+        end
+        if tev_entry.name is "." or tev_entry.name is ".." then
+            give back {ok: no, message: "Tree entry name must not be a dot segment."}
+        end
+        if contains(tev_entry.name, "/") then
+            give back {ok: no, message: "Tree entry name must not contain a slash."}
+        end
+        if has_control_char(tev_entry.name) then
+            give back {ok: no, message: "Tree entry name must not contain control characters."}
+        end
+        if is_blank_text(tev_entry.id) then
+            give back {ok: no, message: "Tree entry has no object id."}
+        end
+        if not valid_mode(tev_entry.mode) then
+            give back {ok: no, message: "Tree entry has an invalid mode: " + to_text(tev_entry.mode)}
+        end
+        give back {ok: yes, message: ""}
     end
 
     to normalize_tree_entry(nte_entry)
@@ -1007,11 +998,8 @@ module AppGit
         if not is_list(wtf_files) then
             give back {ok: no, id: "", entries: [], blobs: [], message: "Files must be a list."}
         end
-        // Validate every path and mode before writing any blob. A malformed
-        // entry must not leave orphan objects behind in an otherwise failed
-        // tree build.
-        set wtf_plan to []
-        set wtf_paths to []
+        set wtf_entries to []
+        set wtf_blobs to []
         for each wtf_file in wtf_files
             if not is_record(wtf_file) then
                 give back {ok: no, id: "", entries: [], blobs: [], message: "File entry must be an object."}
@@ -1019,31 +1007,15 @@ module AppGit
             if not is_text(wtf_file.path) or not is_text(wtf_file.content) then
                 give back {ok: no, id: "", entries: [], blobs: [], message: "File entry needs a text path and text content."}
             end
-            set wtf_parts to path_parts(wtf_file.path)
-            if wtf_parts.ok is no then
-                give back {ok: no, id: "", entries: [], blobs: [], message: wtf_parts.message}
-            end
-            if wtf_file.path is in wtf_paths then
-                give back {ok: no, id: "", entries: [], blobs: [], message: "Duplicate path: " + wtf_file.path}
-            end
             set wtf_mode to MODE_FILE
             if is_text(wtf_file.mode) then
                 set wtf_mode to wtf_file.mode
             end
-            if not valid_mode(wtf_mode) or tree_kind(wtf_mode) is OBJECT_TREE then
-                give back {ok: no, id: "", entries: [], blobs: [], message: "File entry has an invalid mode: " + to_text(wtf_mode)}
-            end
-            set wtf_paths to push(wtf_paths, wtf_file.path)
-            set wtf_plan to push(wtf_plan, {path: wtf_file.path, content: wtf_file.content, mode: wtf_mode})
-        end
-        set wtf_entries to []
-        set wtf_blobs to []
-        for each wtf_file in wtf_plan
             set wtf_written to write_blob(wtf_repo, wtf_file.content)
             if wtf_written.ok is no then
                 give back {ok: no, id: "", entries: [], blobs: [], message: wtf_written.message}
             end
-            set wtf_entries to push(wtf_entries, {path: wtf_file.path, id: wtf_written.id, mode: wtf_file.mode})
+            set wtf_entries to push(wtf_entries, {path: wtf_file.path, id: wtf_written.id, mode: wtf_mode})
             set wtf_blobs to push(wtf_blobs, {path: wtf_file.path, id: wtf_written.id})
         end
         set wtf_tree to write_tree_from_paths(wtf_repo, wtf_entries)
@@ -1196,13 +1168,7 @@ module AppGit
             give back {ok: no, refs: [], message: "Refs file must hold a list."}
         end
         for each lrf_ref in lrf_parsed
-            if not is_record(lrf_ref) then
-                give back {ok: no, refs: [], message: "Refs file has an invalid entry."}
-            end
-            if not is_text(lrf_ref.name) then
-                give back {ok: no, refs: [], message: "Refs file has an invalid entry."}
-            end
-            if not is_text(lrf_ref.id) then
+            if not is_record(lrf_ref) or not is_text(lrf_ref.name) or not is_text(lrf_ref.id) then
                 give back {ok: no, refs: [], message: "Refs file has an invalid entry."}
             end
         end
@@ -2902,20 +2868,6 @@ module AppGit
         if ends_with(vbn_name, "/") or contains(vbn_name, "//") or ends_with(vbn_name, ".") then
             give back no
         end
-        if vbn_name is "@" then
-            give back no
-        end
-        for each vbn_part in text.split(vbn_name, "/")
-            if vbn_part is "" or vbn_part is "." or vbn_part is ".." then
-                give back no
-            end
-            if starts_with(vbn_part, ".") then
-                give back no
-            end
-            if ends_with(vbn_part, ".lock") or ends_with(vbn_part, ".") then
-                give back no
-            end
-        end
         give back yes
     end
 
@@ -3271,10 +3223,6 @@ module AppGit
                 set cad_added to cad_added + 1
             end
         else
-            // Resolve and read every requested path before staging anything so
-            // an invalid or missing operand cannot leave earlier files staged
-            // as orphan blobs.
-            set cad_plan to []
             for each cad_path in cad_paths
                 set cad_parts to path_parts(cad_path)
                 if cad_parts.ok is no then
@@ -3290,7 +3238,12 @@ module AppGit
                         give back command_error(cad_scan.message)
                     end
                     for each cad_file in cad_scan.files
-                        set cad_plan to push(cad_plan, {path: cad_file.path, content: cad_file.content, mode: cad_file.mode})
+                        set cad_blob to write_blob(cad_repo, cad_file.content)
+                        if cad_blob.ok is no then
+                            give back command_error(cad_blob.message)
+                        end
+                        set cad_entries to index_upsert(cad_entries, {path: cad_file.path, id: cad_blob.id, mode: cad_file.mode})
+                        set cad_added to cad_added + 1
                     end
                 else
                     set cad_content to ""
@@ -3299,16 +3252,13 @@ module AppGit
                     catch error of Error cad_problem
                         give back command_error("Cannot read " + cad_path + ": " + cad_problem.message)
                     end
-                    set cad_plan to push(cad_plan, {path: cad_path, content: cad_content, mode: MODE_FILE})
+                    set cad_blob to write_blob(cad_repo, cad_content)
+                    if cad_blob.ok is no then
+                        give back command_error(cad_blob.message)
+                    end
+                    set cad_entries to index_upsert(cad_entries, {path: cad_path, id: cad_blob.id, mode: MODE_FILE})
+                    set cad_added to cad_added + 1
                 end
-            end
-            for each cad_file in cad_plan
-                set cad_blob to write_blob(cad_repo, cad_file.content)
-                if cad_blob.ok is no then
-                    give back command_error(cad_blob.message)
-                end
-                set cad_entries to index_upsert(cad_entries, {path: cad_file.path, id: cad_blob.id, mode: cad_file.mode})
-                set cad_added to cad_added + 1
             end
         end
         set cad_saved to write_index(cad_repo, sort(cad_entries, "path"))
