@@ -70,6 +70,10 @@ backup can be taken while writes continue.
   store/snapshot/transaction records fail closed, record and operation shape
   validation, blank CLI identifiers and unreadable stores, corrupt lease
   recovery, and path/manifest helper boundaries.
+- `tests/app-kv_slice10_edge_test.rbl` - direct store-state, snapshot, and
+  transaction validator coverage, non-text record-line rejection, blank backup
+  source rejection, CLI numeric/empty-read boundaries, and stale concurrent
+  handle rebasing across reopens.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -424,3 +428,9 @@ same-length WAL replacement conflict detection, lease heartbeat and
 session-checked release failures, duplicate-sequence recovery and read-only
 check behavior, restore source/target validation and safety, and direct helper,
 header, path, and backup-input boundary checks.
+
+The Slice 10 edge suite adds direct coverage for the store-state, snapshot,
+transaction, and transaction-view validators; rejection of non-text record
+lines, fractional snapshot sequences, malformed transaction snapshots/states,
+and blank backup sources; CLI count/scan/lock-info/getat boundary behavior; and
+stale concurrent handles rebasing onto the latest committed WAL.

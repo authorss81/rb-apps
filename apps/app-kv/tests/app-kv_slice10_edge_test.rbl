@@ -1,0 +1,219 @@
+test "slice10: store-state validator accepts canonical states and rejects malformed fields"
+    import AppKv
+    set path to "tests/.app_kv_slice10_state.wal"
+    set entries to AppKv.empty_entries()
+    set versions to AppKv.empty_versions()
+    set good to {path: path, entries: entries, versions: versions, history: [], next_seq: 1}
+    expect AppKv.valid_store_state(good) to be yes
+    expect AppKv.valid_store_state(AppKv.empty_state(path)) to be yes
+    for each bad in [nothing, 5, "state", [], {}]
+        expect AppKv.valid_store_state(bad) to be no
+    end
+    expect AppKv.valid_store_state(AppKv.empty_state(5)) to be no
+    expect AppKv.valid_store_state(AppKv.empty_state("")) to be no
+    expect AppKv.valid_store_state(AppKv.empty_state("   ")) to be no
+    for each bad_seq in [0, -1, 1.5, "1", nothing]
+        set candidate to {path: path, entries: entries, versions: versions, history: [], next_seq: bad_seq}
+        expect AppKv.valid_store_state(candidate) to be no
+    end
+    expect AppKv.valid_store_state({path: path, entries: [], versions: versions, history: [], next_seq: 1}) to be no
+    expect AppKv.valid_store_state({path: path, entries: "entries", versions: versions, history: [], next_seq: 1}) to be no
+    expect AppKv.valid_store_state({path: path, entries: entries, versions: [], history: [], next_seq: 1}) to be no
+    expect AppKv.valid_store_state({path: path, entries: entries, versions: versions, history: {}, next_seq: 1}) to be no
+    expect AppKv.valid_store_state({path: path, entries: entries, versions: versions, history: "history", next_seq: 1}) to be no
+    expect AppKv.valid_store_state({path: path, entries: entries, versions: versions, history: [], next_seq: 1, records: 0, epoch: 0}) to be yes
+    expect AppKv.put(good, "", "value").ok to be no
+    expect AppKv.put(good, "key", 5).ok to be no
+    expect AppKv.delete(good, "").ok to be no
+    expect AppKv.get(good, "").ok to be no
+end
+test "slice10: snapshot validator accepts canonical views and rejects malformed sequences and entries"
+    import AppKv
+    set path to "tests/.app_kv_slice10_snapshot.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to AppKv.open_store(path).state
+    set state to AppKv.put(state, "a", "1").state
+    set snap to AppKv.snapshot(state).snapshot
+    expect AppKv.valid_snapshot(snap) to be yes
+    for each bad in [nothing, 5, "snapshot", [], {}]
+        expect AppKv.valid_snapshot(bad) to be no
+    end
+    set base to {seq: 1, entries: AppKv.empty_entries()}
+    expect AppKv.valid_snapshot(base) to be yes
+    for each bad_seq in ["1", nothing, 1.5]
+        expect AppKv.valid_snapshot({seq: bad_seq, entries: AppKv.empty_entries()}) to be no
+    end
+    expect AppKv.valid_snapshot({seq: 1}) to be no
+    expect AppKv.valid_snapshot({seq: 1, entries: []}) to be no
+    expect AppKv.valid_snapshot({seq: 1, entries: "entries"}) to be no
+    set fractional to {seq: 1.5, entries: AppKv.empty_entries()}
+    expect AppKv.snapshot_get(fractional, "a").ok to be no
+    expect AppKv.snapshot_has(fractional, "a") to be no
+    expect AppKv.snapshot_key_list(fractional) to be []
+    expect AppKv.snapshot_entry_list(fractional) to be []
+    expect length(AppKv.snapshot_scan(fractional, "")) to be 0
+    expect AppKv.snapshot_stats(fractional).ok to be no
+    expect AppKv.snapshot_get(snap, "a").value to be "1"
+    files.delete(path)
+end
+test "slice10: transaction validator rejects malformed snapshots states and operations"
+    import AppKv
+    set path to "tests/.app_kv_slice10_tx.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to AppKv.open_store(path).state
+    set state to AppKv.put(state, "a", "1").state
+    set tx to AppKv.begin_transaction(state).tx
+    expect AppKv.valid_transaction(tx) to be yes
+    expect AppKv.valid_transaction_view(tx) to be yes
+    for each bad in [nothing, 5, "tx", [], {}]
+        expect AppKv.valid_transaction(bad) to be no
+        expect AppKv.valid_transaction_view(bad) to be no
+    end
+    set snap to tx.snapshot
+    set bad_snapshot_tx to {state: state, ops: [], snapshot: {seq: 1}, read_seq: 1, epoch: 0}
+    expect AppKv.valid_transaction(bad_snapshot_tx) to be no
+    expect AppKv.valid_transaction_view(bad_snapshot_tx) to be no
+    set fractional_tx to {state: state, ops: [], snapshot: {seq: 1.5, entries: AppKv.empty_entries()}, read_seq: 1, epoch: 0}
+    expect AppKv.valid_transaction(fractional_tx) to be no
+    set bad_state_tx to {state: {path: path}, ops: [], snapshot: snap, read_seq: 1, epoch: 0}
+    expect AppKv.valid_transaction(bad_state_tx) to be no
+    set bad_ops_tx to {state: state, ops: {}, snapshot: snap, read_seq: 1, epoch: 0}
+    expect AppKv.valid_transaction(bad_ops_tx) to be no
+    for each broken in [bad_snapshot_tx, fractional_tx, bad_state_tx, bad_ops_tx]
+        expect AppKv.tx_get(broken, "a").ok to be no
+        expect AppKv.tx_has(broken, "a") to be no
+        expect AppKv.tx_keys(broken) to be []
+        expect AppKv.tx_entries(broken) to be []
+        expect AppKv.tx_scan(broken, "") to be []
+        expect AppKv.tx_put(broken, "b", "2").ok to be no
+        expect AppKv.tx_delete(broken, "a").ok to be no
+        expect AppKv.tx_append(broken, "a", "2").ok to be no
+        expect AppKv.tx_rename(broken, "a", "b").ok to be no
+        expect AppKv.commit(broken).ok to be no
+        expect AppKv.rollback(broken).ok to be no
+        expect AppKv.check_conflicts(broken, state).conflict to be yes
+    end
+    set working to AppKv.tx_put(tx, "b", "2")
+    expect working.ok to be yes
+    expect AppKv.valid_transaction(working.tx) to be yes
+    files.delete(path)
+end
+test "slice10: record-line parsing fails closed on non-text and whitespace boundaries"
+    import AppKv
+    for each bad in [nothing, 5, [], {}, yes]
+        expect AppKv.parse_record_line(bad).ok to be no
+    end
+    expect AppKv.parse_record_line("").ok to be no
+    expect AppKv.parse_record_line("   ").ok to be no
+    expect AppKv.parse_record_line("\t").ok to be no
+    expect AppKv.parse_record_line(" checksum payload").ok to be no
+    expect AppKv.parse_record_line("checksum-only").ok to be no
+    set record to {v: 1, op: "put", seq: 1, key: "key", value: "value", gen: 0}
+    set line to AppKv.format_record(record)
+    set parsed to AppKv.parse_record_line(text.trim(line))
+    expect parsed.ok to be yes
+    expect parsed.record.key to be "key"
+    expect parsed.record.value to be "value"
+end
+test "slice10: backup manifests reject blank sources while empty history round trips"
+    import AppKv
+    set path to "tests/.app_kv_slice10_backup.wal"
+    set backup_path to "tests/.app_kv_slice10_backup.bak"
+    if files.exists(backup_path) then
+        files.delete(backup_path)
+    end
+    set blank_source to {format: "app-kv-backup", v: 1, source: "   ", seq: 0, records: 0, keys: 0, created: 0, body_sha256: hash_sha256("")}
+    files.write(backup_path, json.stringify(blank_source) + "\n")
+    set blank_read to AppKv.read_backup(backup_path)
+    expect blank_read.ok to be no
+    expect contains(blank_read.message, "source") to be yes
+    set missing_source to {format: "app-kv-backup", v: 1, seq: 0, records: 0, keys: 0, created: 0, body_sha256: hash_sha256("")}
+    files.write(backup_path, json.stringify(missing_source) + "\n")
+    expect AppKv.read_backup(backup_path).ok to be no
+    set empty_source to {format: "app-kv-backup", v: 1, source: path, seq: 0, records: 0, keys: 0, created: 0, body_sha256: hash_sha256("")}
+    files.write(backup_path, json.stringify(empty_source) + "\n")
+    set valid_read to AppKv.read_backup(backup_path)
+    expect valid_read.ok to be yes
+    expect valid_read.header.seq to be 0
+    expect length(valid_read.records) to be 0
+    expect length(valid_read.entries.entries) to be 0
+    expect AppKv.backup_info(backup_path).ok to be yes
+    files.delete(backup_path)
+end
+test "slice10: CLI numeric boundaries and empty reads are reported without side effects"
+    import AppKv
+    set path to "tests/.app_kv_slice10_cli.wal"
+    set missing_backup to "tests/.app_kv_slice10_missing.bak"
+    set missing_lock to "tests/.app_kv_slice10_missing.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(missing_backup) then
+        files.delete(missing_backup)
+    end
+    if files.exists(missing_lock) then
+        files.delete(missing_lock)
+    end
+    expect AppKv.run_command(path, ["put", "a", "1"]).ok to be yes
+    expect AppKv.run_command(path, ["put", "b", "2"]).ok to be yes
+    expect AppKv.run_command(path, ["count", ""]).output to be "2"
+    expect AppKv.run_command(path, ["count", "a"]).output to be "1"
+    expect AppKv.run_command(path, ["count", "z"]).output to be "0"
+    expect AppKv.run_command(path, ["keys", "z"]).output to be "No keys."
+    expect AppKv.run_command(path, ["list", "z"]).output to be "No entries."
+    expect AppKv.run_command(path, ["scan", "z"]).output to be "No entries."
+    expect AppKv.run_command(path, ["getat", "a", "0"]).ok to be no
+    expect AppKv.run_command(path, ["getat", "a", "-2"]).ok to be no
+    expect AppKv.run_command(path, ["getat", "a", "999"]).output to be "1"
+    expect AppKv.run_command(path, ["getat", "a", "1.5"]).ok to be no
+    expect AppKv.run_command(path, ["getat", "a", "nope"]).ok to be no
+    expect AppKv.run_command(path, ["lock-info", ""]).ok to be no
+    set lock_info to AppKv.run_command(path, ["lock-info", missing_lock])
+    expect lock_info.ok to be yes
+    expect contains(lock_info.output, "locked: no") to be yes
+    expect files.exists(missing_lock) to be no
+    expect AppKv.run_command(path, ["backup-info", missing_backup]).ok to be no
+    expect AppKv.run_command(path, ["restore", missing_backup]).ok to be no
+    set empty_txn to AppKv.run_command(path, ["txn"])
+    expect empty_txn.ok to be yes
+    expect empty_txn.output to be "Committed 0 operation(s)."
+    expect empty_txn.changed to be no
+    expect AppKv.run_command(path, ["info"]).ok to be yes
+    expect AppKv.run_command(path, ["recover"]).ok to be yes
+    files.delete(path)
+end
+test "slice10: stale concurrent handles rebase onto the latest committed WAL"
+    import AppKv
+    set path to "tests/.app_kv_slice10_concurrent.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set first to AppKv.open_store(path).state
+    set second to AppKv.open_store(path).state
+    set first to AppKv.put(first, "a", "1").state
+    set first to AppKv.put(first, "b", "2").state
+    set wrote_second to AppKv.put(second, "c", "3")
+    expect wrote_second.ok to be yes
+    set second to wrote_second.state
+    expect second.next_seq to be 4
+    expect AppKv.get(second, "a").value to be "1"
+    expect AppKv.get(second, "b").value to be "2"
+    expect AppKv.get(second, "c").value to be "3"
+    set reopened to AppKv.open_store(path)
+    expect reopened.ok to be yes
+    expect reopened.repaired to be no
+    expect reopened.records to be 3
+    expect AppKv.key_list(reopened.state) to be ["a", "b", "c"]
+    set snap to AppKv.snapshot(reopened.state).snapshot
+    expect snap.seq to be 3
+    expect AppKv.snapshot_key_list(snap) to be ["a", "b", "c"]
+    set versions to AppKv.version_list(reopened.state, "a")
+    expect length(versions) to be 1
+    expect versions[0].seq to be 1
+    expect versions[0].value to be "1"
+    files.delete(path)
+end
