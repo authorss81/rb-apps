@@ -118,7 +118,7 @@ module AppGit
     end
 
     to store_paths(sps_root)
-        set sps_base to sps_root
+        set sps_base to sps_root + ".app-git"
         if is_directory(sps_root) then
             set sps_base to join_path(sps_root, ".app-git")
         end
@@ -492,6 +492,47 @@ module AppGit
         give back hash_sha256(chs_text)
     end
 
+    to has_control_char(hcc_value)
+        if not is_text(hcc_value) then
+            give back no
+        end
+        set hcc_bytes to bytes_from_text(hcc_value)
+        for each hcc_byte in hcc_bytes
+            if hcc_byte < 32 or hcc_byte is 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to tree_entry_valid(tev_entry)
+        if not is_record(tev_entry) then
+            give back {ok: no, message: "Tree entry must be an object."}
+        end
+        if not is_text(tev_entry.name) then
+            give back {ok: no, message: "Tree entry has no name."}
+        end
+        if trim(tev_entry.name) is "" then
+            give back {ok: no, message: "Tree entry name must not be empty."}
+        end
+        if tev_entry.name is "." or tev_entry.name is ".." then
+            give back {ok: no, message: "Tree entry name must not be a dot segment."}
+        end
+        if contains(tev_entry.name, "/") then
+            give back {ok: no, message: "Tree entry name must not contain a slash."}
+        end
+        if has_control_char(tev_entry.name) then
+            give back {ok: no, message: "Tree entry name must not contain control characters."}
+        end
+        if is_blank_text(tev_entry.id) then
+            give back {ok: no, message: "Tree entry has no object id."}
+        end
+        if not valid_mode(tev_entry.mode) then
+            give back {ok: no, message: "Tree entry has an invalid mode: " + to_text(tev_entry.mode)}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to object_valid(ovd_object)
         if not is_record(ovd_object) then
             give back {ok: no, message: "Object must be an object."}
@@ -546,19 +587,6 @@ module AppGit
             give back {ok: yes, message: ""}
         end
         give back {ok: no, message: "Unknown object type: " + to_text(ovd_object.type)}
-    end
-
-    to has_control_char(hcc_value)
-        if not is_text(hcc_value) then
-            give back no
-        end
-        set hcc_bytes to bytes_from_text(hcc_value)
-        for each hcc_byte in hcc_bytes
-            if hcc_byte < 32 or hcc_byte is 127 then
-                give back yes
-            end
-        end
-        give back no
     end
 
     to valid_ref_name(vrn_name)
@@ -620,34 +648,6 @@ module AppGit
             end
         end
         give back {ok: yes, parts: vrp_parts, message: ""}
-    end
-
-    to tree_entry_valid(tev_entry)
-        if not is_record(tev_entry) then
-            give back {ok: no, message: "Tree entry must be an object."}
-        end
-        if not is_text(tev_entry.name) then
-            give back {ok: no, message: "Tree entry has no name."}
-        end
-        if trim(tev_entry.name) is "" then
-            give back {ok: no, message: "Tree entry name must not be empty."}
-        end
-        if tev_entry.name is "." or tev_entry.name is ".." then
-            give back {ok: no, message: "Tree entry name must not be a dot segment."}
-        end
-        if contains(tev_entry.name, "/") then
-            give back {ok: no, message: "Tree entry name must not contain a slash."}
-        end
-        if has_control_char(tev_entry.name) then
-            give back {ok: no, message: "Tree entry name must not contain control characters."}
-        end
-        if is_blank_text(tev_entry.id) then
-            give back {ok: no, message: "Tree entry has no object id."}
-        end
-        if not valid_mode(tev_entry.mode) then
-            give back {ok: no, message: "Tree entry has an invalid mode: " + to_text(tev_entry.mode)}
-        end
-        give back {ok: yes, message: ""}
     end
 
     to normalize_tree_entry(nte_entry)
@@ -1168,7 +1168,13 @@ module AppGit
             give back {ok: no, refs: [], message: "Refs file must hold a list."}
         end
         for each lrf_ref in lrf_parsed
-            if not is_record(lrf_ref) or not is_text(lrf_ref.name) or not is_text(lrf_ref.id) then
+            if not is_record(lrf_ref) then
+                give back {ok: no, refs: [], message: "Refs file has an invalid entry."}
+            end
+            if not is_text(lrf_ref.name) then
+                give back {ok: no, refs: [], message: "Refs file has an invalid entry."}
+            end
+            if not is_text(lrf_ref.id) then
                 give back {ok: no, refs: [], message: "Refs file has an invalid entry."}
             end
         end

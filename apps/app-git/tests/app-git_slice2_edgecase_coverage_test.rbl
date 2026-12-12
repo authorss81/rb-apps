@@ -1,0 +1,230 @@
+// Slice 2 hardening coverage for helpers that earlier suites only reached
+// indirectly. Each test below calls a public helper directly and exercises at
+// least one malformed, empty, or failure input in addition to the happy path.
+
+test "serialization helpers format empty and multi-parent records"
+    import AppGit
+    expect AppGit.tree_body([]) to be ""
+    set tree_text to AppGit.tree_body([{mode: "100644", name: "a.txt", id: "abc"}, {mode: "40000", name: "dir", id: "def"}])
+    expect contains(tree_text, "100644 blob abc\ta.txt") to be yes
+    expect contains(tree_text, "40000 tree def\tdir") to be yes
+    set empty_commit to {tree: "tid", parents: [], author: {name: "A", email: "a@example.test", time: 1}, committer: {name: "A", email: "a@example.test", time: 1}, message: "m"}
+    set empty_body to AppGit.commit_body(empty_commit)
+    expect starts_with(empty_body, "tree tid\n") to be yes
+    expect contains(empty_body, "parent ") to be no
+    expect contains(empty_body, "author A <a@example.test> 1 +0000") to be yes
+    expect ends_with(empty_body, "m") to be yes
+    set merged to {tree: "tid", parents: ["p1", "p2"], author: {name: "B", email: "b@example.test", time: 2}, committer: {name: "B", email: "b@example.test", time: 2}, message: "merge"}
+    set merged_body to AppGit.commit_body(merged)
+    expect contains(merged_body, "parent p1\n") to be yes
+    expect contains(merged_body, "parent p2\n") to be yes
+    expect ends_with(merged_body, "merge") to be yes
+end
+
+test "path and tree entry validators reject every malformed shape"
+    import AppGit
+    expect AppGit.valid_relative_path("").ok to be no
+    expect AppGit.valid_relative_path(nothing).ok to be no
+    expect AppGit.valid_relative_path("/a").ok to be no
+    expect AppGit.valid_relative_path("a/").ok to be no
+    expect AppGit.valid_relative_path("a//b").ok to be no
+    expect AppGit.valid_relative_path("a/./b").ok to be no
+    expect AppGit.valid_relative_path("a/../b").ok to be no
+    expect AppGit.valid_relative_path("a\nb").ok to be no
+    set good to AppGit.valid_relative_path("dir/notes..txt")
+    expect good.ok to be yes
+    expect length(good.parts) to be 2
+    expect AppGit.tree_entry_valid(nothing).ok to be no
+    expect AppGit.tree_entry_valid([]).ok to be no
+    expect AppGit.tree_entry_valid({name: "", id: "x", mode: "100644"}).ok to be no
+    expect AppGit.tree_entry_valid({name: ".", id: "x", mode: "100644"}).ok to be no
+    expect AppGit.tree_entry_valid({name: "..", id: "x", mode: "100644"}).ok to be no
+    expect AppGit.tree_entry_valid({name: "a/b", id: "x", mode: "100644"}).ok to be no
+    expect AppGit.tree_entry_valid({name: "a\nb", id: "x", mode: "100644"}).ok to be no
+    expect AppGit.tree_entry_valid({name: "a", id: "", mode: "100644"}).ok to be no
+    expect AppGit.tree_entry_valid({name: "a", id: "x", mode: "999"}).ok to be no
+    expect AppGit.tree_entry_valid({name: "a", id: "x", mode: "100644"}).ok to be yes
+    expect AppGit.normalize_tree_entry(nothing).ok to be no
+    set defaulted to AppGit.normalize_tree_entry({name: "a", id: "x"})
+    expect defaulted.ok to be yes
+    expect defaulted.entry.mode to be "100644"
+    expect AppGit.normalize_tree_entry({name: "a", id: "x", mode: "999"}).ok to be no
+end
+
+test "atomic writes persist, overwrite, and fail without leaving debris"
+    import AppGit
+    set target to "tests/.app_git_edge_atomic.txt"
+    if files.exists(target) then
+        files.delete(target)
+    end
+    set first to AppGit.atomic_write_text(target, "one\n")
+    expect first.ok to be yes
+    expect files.read(target) to be "one\n"
+    set second to AppGit.atomic_write_text(target, "two\n")
+    expect second.ok to be yes
+    expect files.read(target) to be "two\n"
+    set failed to AppGit.atomic_write_text("tests/.app_git_missing_dir_xyz/file.txt", "x")
+    expect failed.ok to be no
+    expect files.exists("tests/.app_git_missing_dir_xyz/file.txt") to be no
+    files.delete(target)
+end
+
+test "duplicate record detection reports duplicates and tolerates a missing database"
+    import AppGit
+    set root to "tests/.app_git_edge_duplicates"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect length(AppGit.duplicate_object_errors(repo)) to be 0
+    set blob to AppGit.write_blob(repo, "duplicate me\n")
+    set raw to files.read(repo.objects_path)
+    set first_line to text.split(trim(raw), "\n")[0]
+    files.append(repo.objects_path, first_line + "\n")
+    set errors to AppGit.duplicate_object_errors(repo)
+    expect length(errors) to be 1
+    expect contains(errors[0], "Duplicate object record") to be yes
+    expect contains(errors[0], blob.id) to be yes
+    AppGit.remove_repo(root)
+    expect length(AppGit.duplicate_object_errors(repo)) to be 0
+end
+
+test "commit work tree reports a missing scan target and commits a real fixture"
+    import AppGit
+    set missing_root to "tests/.app_git_edge_missing_work"
+    AppGit.remove_repo(missing_root)
+    set missing_repo to AppGit.init(missing_root).repo
+    set missing to AppGit.commit_work_tree(missing_repo, "message", "Ada <ada@example.test>", 5)
+    expect missing.ok to be no
+    expect contains(missing.message, "Work tree directory does not exist") to be yes
+    AppGit.remove_repo(missing_root)
+    set root to "tests/fixtures/hardening"
+    set target to root + "/edge-commit-work.txt"
+    AppGit.remove_repo(root)
+    if files.exists(target) then
+        files.delete(target)
+    end
+    set repo to AppGit.init(root).repo
+    files.write(target, "committed\n")
+    set committed to AppGit.commit_work_tree(repo, "edge commit", "Ada <ada@example.test>", 12)
+    expect committed.ok to be yes
+    expect AppGit.head_commit(repo).id to be committed.id
+    expect AppGit.find_file_by_path(committed.files, "edge-commit-work.txt").content to be "committed\n"
+    files.delete(target)
+    AppGit.remove_repo(root)
+end
+
+test "diff flat entries classifies additions deletions and modifications"
+    import AppGit
+    set before to [{path: "a.txt", id: "1", mode: "100644"}, {path: "b.txt", id: "2", mode: "100644"}, {path: "gone.txt", id: "4", mode: "100644"}]
+    set after to [{path: "a.txt", id: "1", mode: "100644"}, {path: "b.txt", id: "3", mode: "100644"}, {path: "new.txt", id: "5", mode: "100644"}]
+    set result to AppGit.diff_flat_entries(before, after)
+    expect result.ok to be yes
+    expect result.added to be 1
+    expect result.deleted to be 1
+    expect result.modified to be 1
+    expect length(result.entries) to be 3
+    expect AppGit.find_entry_by_path(result.entries, "new.txt").status to be "A"
+    expect AppGit.find_entry_by_path(result.entries, "b.txt").status to be "M"
+    expect AppGit.find_entry_by_path(result.entries, "gone.txt").status to be "D"
+    expect length(AppGit.diff_flat_entries([], []).entries) to be 0
+    expect AppGit.diff_flat_entries([{path: "x", id: "1", mode: "100644"}], []).deleted to be 1
+end
+
+test "treeish resolution accepts trees commits and refs but rejects blobs"
+    import AppGit
+    set root to "tests/.app_git_edge_treeish"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "treeish\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "t.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "treeish", 3)
+    set direct to AppGit.resolve_treeish_id(repo, tree.id)
+    expect direct.ok to be yes
+    expect direct.id to be tree.id
+    set from_commit to AppGit.resolve_treeish_id(repo, commit.id)
+    expect from_commit.ok to be yes
+    expect from_commit.id to be tree.id
+    expect AppGit.resolve_treeish_id(repo, blob.id).ok to be no
+    expect AppGit.resolve_treeish_id(repo, "missing-treeish").ok to be no
+    expect AppGit.ref_set(repo, "refs/heads/edge", commit.id).ok to be yes
+    set from_ref to AppGit.resolve_treeish_id(repo, "edge")
+    expect from_ref.ok to be yes
+    expect from_ref.id to be tree.id
+    AppGit.remove_repo(root)
+end
+
+test "branch name validator rejects unsafe names and accepts nested names"
+    import AppGit
+    expect AppGit.valid_branch_name(nothing) to be no
+    expect AppGit.valid_branch_name("") to be no
+    expect AppGit.valid_branch_name("-bad") to be no
+    expect AppGit.valid_branch_name(".bad") to be no
+    expect AppGit.valid_branch_name("/bad") to be no
+    expect AppGit.valid_branch_name("bad name") to be no
+    expect AppGit.valid_branch_name("bad..name") to be no
+    expect AppGit.valid_branch_name("bad~name") to be no
+    expect AppGit.valid_branch_name("bad^name") to be no
+    expect AppGit.valid_branch_name("bad:name") to be no
+    expect AppGit.valid_branch_name("bad?name") to be no
+    expect AppGit.valid_branch_name("bad*name") to be no
+    expect AppGit.valid_branch_name("bad\\name") to be no
+    expect AppGit.valid_branch_name("bad[name") to be no
+    expect AppGit.valid_branch_name("bad@{name") to be no
+    expect AppGit.valid_branch_name("bad/") to be no
+    expect AppGit.valid_branch_name("bad//name") to be no
+    expect AppGit.valid_branch_name("bad.") to be no
+    expect AppGit.valid_branch_name("feature/edge") to be yes
+    expect AppGit.valid_branch_name("release-1.0") to be yes
+end
+
+test "reference verification reports missing and mistyped objects"
+    import AppGit
+    set root to "tests/.app_git_edge_references"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "references\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "r.txt", id: blob.id}])
+    set tree_obj to AppGit.read_object(repo, tree.id).obj
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "references", 4)
+    set commit_obj to AppGit.read_object(repo, commit.id).obj
+    expect length(AppGit.object_reference_errors(repo, tree.id, tree_obj)) to be 0
+    expect length(AppGit.object_reference_errors(repo, commit.id, commit_obj)) to be 0
+    set missing_tree_entry to AppGit.object_reference_errors(repo, "tid", {type: "tree", entries: [{mode: "100644", name: "m", id: "missing-object"}]})
+    expect contains(missing_tree_entry[0], "missing object") to be yes
+    set wrong_tree_entry to AppGit.object_reference_errors(repo, "tid", {type: "tree", entries: [{mode: "40000", name: "d", id: blob.id}]})
+    expect contains(wrong_tree_entry[0], "expects tree") to be yes
+    set missing_tree to AppGit.object_reference_errors(repo, "cid", {type: "commit", tree: "missing-tree", parents: []})
+    expect contains(missing_tree[0], "missing tree") to be yes
+    set wrong_tree to AppGit.object_reference_errors(repo, "cid", {type: "commit", tree: blob.id, parents: []})
+    expect contains(wrong_tree[0], "tree is not a tree") to be yes
+    set missing_parent to AppGit.object_reference_errors(repo, "cid", {type: "commit", tree: tree.id, parents: ["missing-parent"]})
+    expect contains(missing_parent[0], "missing parent") to be yes
+    set wrong_parent to AppGit.object_reference_errors(repo, "cid", {type: "commit", tree: tree.id, parents: [blob.id]})
+    expect contains(wrong_parent[0], "parent is not a commit") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "index CLI helpers reject bad options and paths directly"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    set target to root + "/edge-index-cli.txt"
+    AppGit.remove_repo(root)
+    if files.exists(target) then
+        files.delete(target)
+    end
+    set repo to AppGit.init(root).repo
+    files.write(target, "indexed\n")
+    expect AppGit.cli_add(repo, []).ok to be no
+    expect AppGit.cli_add(repo, ["--bad"]).ok to be no
+    expect AppGit.cli_add(repo, ["missing-edge-index.txt"]).ok to be no
+    expect AppGit.cli_add(repo, ["../escape"]).ok to be no
+    expect AppGit.cli_add(repo, ["edge-index-cli.txt"]).ok to be yes
+    expect AppGit.cli_rm(repo, []).ok to be no
+    expect AppGit.cli_rm(repo, ["--bad", "edge-index-cli.txt"]).ok to be no
+    expect AppGit.cli_rm(repo, ["missing-edge-index.txt"]).ok to be no
+    expect AppGit.cli_rm(repo, ["--cached", "edge-index-cli.txt"]).ok to be yes
+    expect AppGit.cli_reset(repo, ["--bad"]).ok to be no
+    expect AppGit.cli_add(repo, ["edge-index-cli.txt"]).ok to be yes
+    expect AppGit.cli_reset(repo, ["edge-index-cli.txt"]).ok to be yes
+    files.delete(target)
+    AppGit.remove_repo(root)
+end
