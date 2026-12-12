@@ -2867,7 +2867,7 @@ module Hexyl
         end
         if length(hx_parse_args__pa_positional) is 0 then
             if hx_parse_args__pa_options.help is no and hx_parse_args__pa_options.version is no and hx_parse_args__pa_options.list_bookmarks is no and hx_parse_args__pa_options.check_store is no and hx_parse_args__pa_options.repair_store is no and hx_parse_args__pa_options.prune_store is no and hx_parse_args__pa_options.merge_store is nothing and hx_parse_args__pa_options.hex_input is nothing then
-                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "missing FILE argument")
+                set hx_parse_args__pa_options.path to "-"
             end
         else
             set hx_parse_args__pa_options.path to hx_parse_args__pa_positional[0]
@@ -2991,6 +2991,9 @@ module Hexyl
         if main_options.version is yes then
             say APP_NAME + " " + APP_VERSION
             give back nothing
+        end
+        if main_options.path is nothing and main_options.list_bookmarks is no and main_options.check_store is no and main_options.repair_store is no and main_options.prune_store is no and main_options.merge_store is nothing and main_options.hex_input is nothing then
+            set main_options.path to "-"
         end
         if length(main_options.errors) > 0 then
             for each main_problem in main_options.errors
@@ -3117,11 +3120,54 @@ module Hexyl
             give back nothing
         end
         if main_options.pager is yes then
-            say hx_render_pager(main_state)
+            set main_finish to hx_visible_finish(main_state)
+            set main_offset to main_state.offset
+            set main_step to 1
+            if is_number(main_state.rows) is yes and is_number(main_state.width) is yes then
+                set main_step to main_state.rows * main_state.width
+            end
+            set main_step to math.floor(main_step)
+            if main_step < 1 then
+                set main_step to 1
+            end
+            set main_first_page to yes
+            while main_offset < main_finish
+                set main_page to hx_pager_page_state(main_state, main_offset, main_finish)
+                if main_first_page is no then
+                    print bytes.text([12])
+                end
+                say hx_render_screen(main_page)
+                set main_first_page to no
+                set main_previous to main_offset
+                set main_offset to main_offset + main_step
+                if main_offset <= main_previous then
+                    break
+                end
+            end
             give back nothing
         end
         if main_options.stream is yes then
-            say hx_render_stream(main_state)
+            set main_stream_finish to hx_stream_finish(main_state)
+            set main_stream_width to main_state.width
+            if is_number(main_stream_width) is no then
+                set main_stream_width to DEFAULT_WIDTH
+            end
+            set main_stream_width to math.floor(main_stream_width)
+            if main_stream_width < 1 then
+                set main_stream_width to DEFAULT_WIDTH
+            end
+            set main_stream_offset to main_state.offset
+            set main_stream_view to hx_view_from_state(main_state)
+            while main_stream_offset < main_state.size and main_stream_offset < main_stream_finish
+                set main_stream_rows to hx_stream_lines(main_state.data, main_stream_offset, 1, main_stream_width, main_state.use_color, main_stream_finish, main_state.search_match, main_state.search_length, main_stream_view, main_state.size, main_state.chunk_size)
+                if length(main_stream_rows) is 0 then
+                    break
+                end
+                for each main_stream_line in main_stream_rows
+                    say main_stream_line
+                end
+                set main_stream_offset to main_stream_offset + main_stream_width
+            end
             give back nothing
         end
         if main_options.interactive is no then

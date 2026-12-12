@@ -376,8 +376,8 @@ end
 test "hexyl: parse_args reports missing files and bad options"
     import hexyl_core
     set missing to hexyl_core.hx_parse_args([])
-    expect length(missing.errors) to be 1
-    expect text.contains(missing.errors[0], "missing FILE") to be yes
+    expect length(missing.errors) to be 0
+    expect missing.path to be "-"
     set unknown to hexyl_core.hx_parse_args(["--bogus", "f"])
     expect length(unknown.errors) to be 1
     expect text.contains(unknown.errors[0], "unknown option") to be yes

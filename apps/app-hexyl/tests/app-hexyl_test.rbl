@@ -287,7 +287,7 @@ test "hexyl cli: listing bookmarks does not require a file argument"
     set options to hx.hx_parse_args(["--list-bookmarks"])
     expect length(options.errors) to be 0
     expect options.list_bookmarks to be yes
-    expect options.path to be nothing
+    expect options.path to be "-"
     set withfile to hx.hx_parse_args(["--list-bookmarks", "--store=/tmp/x.json", "f"])
     expect length(withfile.errors) to be 0
     expect withfile.path to be "f"
@@ -708,10 +708,12 @@ test "hexyl cli: statistics, store maintenance and hex input flags parse"
 end
 test "hexyl cli: new flags validate missing values and conflicts"
     import hexyl_core as hx
-    expect length(hx.hx_parse_args(["--merge-store"]).errors) to be 2
-    expect length(hx.hx_parse_args(["--merge-store="]).errors) to be 2
-    expect length(hx.hx_parse_args(["--from-hex"]).errors) to be 2
-    expect length(hx.hx_parse_args(["--from-hex="]).errors) to be 2
+    expect length(hx.hx_parse_args(["--merge-store"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--merge-store="]).errors) to be 1
+    expect length(hx.hx_parse_args(["--from-hex"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--from-hex="]).errors) to be 1
+    expect length(hx.hx_parse_args([]).errors) to be 0
+    expect hx.hx_parse_args([]).path to be "-"
     expect length(hx.hx_parse_args(["--stats", "--reverse", "f"]).errors) to be 1
     expect length(hx.hx_parse_args(["--stats", "--interactive", "f"]).errors) to be 1
     expect length(hx.hx_parse_args(["--check-store", "--repair-store"]).errors) to be 1
