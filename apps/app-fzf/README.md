@@ -117,6 +117,12 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
   preview/history internals, argv validation, matching internals, bindings,
   atomic writes, CLI status codes, persistence, import failures, and file
   collisions.
+- `tests/app-fzf_recovery_edge_test.rbl` - recovery coverage for degenerate
+  terminal heights, raw-key collection, filter-output separators, usage/version
+  text, finished interactive loops, `fz_main`, clamped slices, unsigned parsing,
+  missing operands, history snapshot/recover/clear/export failures, unwritable
+  writes, argv conflicts, missing inputs, batch scheduling, and safe-write
+  cleanup.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Usage
@@ -377,4 +383,8 @@ adds chunk/worker ranking parity above the lazy threshold, the recover-history C
 action, empty-file persistence, invalid import recovery, and degenerate batch
 planning. The edge suite adds fast/full scoring parity, true subsequence
 semantics above the lazy threshold, lazy first/last bindings, and maximum-result
-selection on lazy states.
+selection on lazy states. The recovery edge suite adds coverage for degenerate
+heights, raw-key collection, output separators, finished loops, `fz_main`,
+clamped ranges, malformed unsigned values, missing operands, history recovery
+failures, unwritable writes, argv conflicts, missing inputs, batch planning, and
+safe-write cleanup.

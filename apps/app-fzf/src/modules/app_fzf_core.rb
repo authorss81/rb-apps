@@ -170,6 +170,8 @@ to fz_has_upper(fz_has_upper__fhu_text)
 end
 to fz_slice(fz_slice__fsl_values, fz_slice__fsl_start, fz_slice__fsl_count)
     set fz_slice__fsl_out to []
+    set fz_slice__fsl_start to fz_max(0, fz_slice__fsl_start)
+    set fz_slice__fsl_count to fz_max(0, fz_slice__fsl_count)
     set fz_slice__fsl_i to fz_slice__fsl_start
     set fz_slice__fsl_end to fz_min(length(fz_slice__fsl_values), fz_slice__fsl_start + fz_slice__fsl_count)
     while fz_slice__fsl_i < fz_slice__fsl_end
@@ -268,6 +270,8 @@ to fz_should_lazy(fz_should_lazy__fsl_candidates, fz_should_lazy__fsl_options, f
 end
 to fz_make_result_range(fz_make_result_range__fmrr_candidates, fz_make_result_range__fmrr_start, fz_make_result_range__fmrr_count)
     set fz_make_result_range__fmrr_out to []
+    set fz_make_result_range__fmrr_start to fz_max(0, fz_make_result_range__fmrr_start)
+    set fz_make_result_range__fmrr_count to fz_max(0, fz_make_result_range__fmrr_count)
     set fz_make_result_range__fmrr_i to fz_make_result_range__fmrr_start
     set fz_make_result_range__fmrr_end to fz_min(length(fz_make_result_range__fmrr_candidates), fz_make_result_range__fmrr_start + fz_make_result_range__fmrr_count)
     while fz_make_result_range__fmrr_i < fz_make_result_range__fmrr_end
@@ -3069,7 +3073,11 @@ to fz_parse_args(fz_parse_args__fpa_arguments)
                     give back fz_parse_args__fpa_options
                 end
                 set fz_parse_args__fpa_number to fz_parse_uint(fz_parse_args__fpa_take.value)
-                if fz_parse_args__fpa_number is nothing or fz_parse_args__fpa_number < 1 or fz_parse_args__fpa_number > FZ_MAX_WORKERS then
+                if fz_parse_args__fpa_number is nothing then
+                    set fz_parse_args__fpa_options.error to fz_parse_args__fpa_name + " needs a number between 1 and " + to_text(FZ_MAX_WORKERS) + "."
+                    give back fz_parse_args__fpa_options
+                end
+                if fz_parse_args__fpa_number < 1 or fz_parse_args__fpa_number > FZ_MAX_WORKERS then
                     set fz_parse_args__fpa_options.error to fz_parse_args__fpa_name + " needs a number between 1 and " + to_text(FZ_MAX_WORKERS) + "."
                     give back fz_parse_args__fpa_options
                 end
