@@ -52,6 +52,10 @@ backup can be taken while writes continue.
   and PID validation, deterministic helper edge cases, temporary-file cleanup
   after rename failures, manifest creation-time/count/sequence validation,
   empty-path option parsing, aged lease reclamation, and CLI alias coverage.
+- `tests/app-kv_slice6_edge_test.rbl` - stale-state reconciliation for
+  concurrent handles, lease heartbeat refresh, blank lease-option and path
+  rejection, empty snapshot/identifier boundaries, restore safety, and
+  compaction path validation.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -214,6 +218,7 @@ Important functions:
 | `lock_status(path, root)` | `{ok, path, locked, stale, owner, message}`. |
 | `acquire_lock(path, pid, session, root)` | `{ok, acquired, stale, owner, message}`. |
 | `acquire_lock_aged(path, pid, session, root, max_age)` | same, reclaiming a heartbeat older than `max_age`. |
+| `heartbeat_lock(path, pid, session)` | `{ok, refreshed, owner, message}` refreshing the matching owner. |
 | `release_lock(path, pid)` | `{ok, message}` when owned by `pid`. |
 | `release_lock_session(path, pid, session)` | `{ok, released, message}` when both match. |
 | `run_command_locked(path, args, lock_path, stale_age)` | run a CLI command inside the lease. |
@@ -342,9 +347,12 @@ compaction are rejected on commit.
   snapshot. The store is designed for one writer per process.
 - **Concurrency**: `--lock PATH` enables an advisory cooperative writer lease.
   A lease records the owner PID, session, heartbeat, and heartbeat count; a
-  stale owner (dead PID, invalid payload, or aged heartbeat) can be reclaimed.
-  Because Redblue has no atomic exclusive-create or OS file lock, a small
-  check-then-rename race remains and the lease cannot replace real file locking.
+  stale owner (dead PID, invalid payload, or aged heartbeat) can be reclaimed,
+  and `heartbeat_lock` refreshes the matching session without changing owners.
+  Mutating calls reconcile their state against the WAL before appending, so a
+  stale handle rebases onto the latest committed sequence instead of writing a
+  duplicate record. Because Redblue has no atomic exclusive-create or OS file
+  lock, a small check-then-rename race remains for cross-process writers.
 - **Durability**: the WAL is appended before the in-memory state changes. The
   Redblue standard library does not expose `fsync`/`fdatasync`, so durability
   against sudden power loss relies on the operating system's writeback policy.

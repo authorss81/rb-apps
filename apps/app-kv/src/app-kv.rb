@@ -609,6 +609,24 @@ module AppKv
         end
         give back {ok: yes, path: ck_path, exists: yes, records: ck_records, next_seq: ck_expected, dropped: ck_dropped, epoch: ck_epoch, keys: length(ck_entries.entries), bytes: length(ck_raw), terminated: ck_terminated, normalized: ck_normalized, needs_repair: ck_needs_repair, message: ""}
     end
+    to synchronize_state(sy_state)
+        if not is_text(sy_state.path) then
+            give back {ok: no, state: sy_state, reconciled: no, message: "Store path must be text."}
+        end
+        if trim(sy_state.path) is "" then
+            give back {ok: no, state: sy_state, reconciled: no, message: "Store path must not be empty."}
+        end
+        set sy_opened to open_store(sy_state.path)
+        if sy_opened.ok is no then
+            give back {ok: no, state: sy_state, reconciled: no, message: sy_opened.message}
+        end
+        if sy_opened.state.next_seq is sy_state.next_seq then
+            if sy_opened.state.epoch is sy_state.epoch then
+                give back {ok: yes, state: sy_state, reconciled: no, message: ""}
+            end
+        end
+        give back {ok: yes, state: sy_opened.state, reconciled: yes, message: ""}
+    end
     to put(pu_state, pu_key, pu_value)
         if not is_key(pu_key) then
             give back {ok: no, state: pu_state, message: "Key must be non-empty text."}
@@ -616,6 +634,11 @@ module AppKv
         if not is_text(pu_value) then
             give back {ok: no, state: pu_state, message: "Value must be text."}
         end
+        set pu_synced to synchronize_state(pu_state)
+        if pu_synced.ok is no then
+            give back {ok: no, state: pu_state, message: "Cannot append to store: " + pu_synced.message}
+        end
+        set pu_state to pu_synced.state
         set pu_record to {v: FORMAT_VERSION, op: OP_PUT, seq: pu_state.next_seq, key: pu_key, value: pu_value, gen: pu_state.epoch}
         set pu_appended to append_line(pu_state.path, format_record(pu_record))
         if pu_appended.ok is no then
@@ -628,6 +651,11 @@ module AppKv
         if not is_key(dl_key) then
             give back {ok: no, state: dl_state, existed: no, message: "Key must be non-empty text."}
         end
+        set dl_synced to synchronize_state(dl_state)
+        if dl_synced.ok is no then
+            give back {ok: no, state: dl_state, existed: no, message: "Cannot append to store: " + dl_synced.message}
+        end
+        set dl_state to dl_synced.state
         set dl_existing to lookup(dl_state.entries, dl_key)
         set dl_record to {v: FORMAT_VERSION, op: OP_DELETE, seq: dl_state.next_seq, key: dl_key, gen: dl_state.epoch}
         set dl_appended to append_line(dl_state.path, format_record(dl_record))
@@ -676,6 +704,11 @@ module AppKv
         if length(wb_ops) is 0 then
             give back {ok: yes, state: wb_state, applied: 0, message: ""}
         end
+        set wb_synced to synchronize_state(wb_state)
+        if wb_synced.ok is no then
+            give back {ok: no, state: wb_state, applied: 0, message: "Cannot append to store: " + wb_synced.message}
+        end
+        set wb_state to wb_synced.state
         set wb_record to {v: FORMAT_VERSION, op: OP_BATCH, seq: wb_state.next_seq, ops: wb_ops, gen: wb_state.epoch}
         set wb_appended to append_line(wb_state.path, format_record(wb_record))
         if wb_appended.ok is no then
@@ -691,6 +724,11 @@ module AppKv
         if not is_text(av_suffix) then
             give back {ok: no, state: av_state, existed: no, value: nothing, message: "Value must be text."}
         end
+        set av_synced to synchronize_state(av_state)
+        if av_synced.ok is no then
+            give back {ok: no, state: av_state, existed: no, value: nothing, message: "Cannot append to store: " + av_synced.message}
+        end
+        set av_state to av_synced.state
         set av_existing to lookup(av_state.entries, av_key)
         set av_base to ""
         if av_existing.found is yes then
@@ -710,6 +748,11 @@ module AppKv
         if not is_key(rk_new) then
             give back {ok: no, state: rk_state, existed: no, message: "New key must be non-empty text."}
         end
+        set rk_synced to synchronize_state(rk_state)
+        if rk_synced.ok is no then
+            give back {ok: no, state: rk_state, existed: no, message: "Cannot append to store: " + rk_synced.message}
+        end
+        set rk_state to rk_synced.state
         set rk_existing to lookup(rk_state.entries, rk_old)
         if rk_existing.found is no then
             give back {ok: no, state: rk_state, existed: no, message: "Key not found: " + rk_old + "."}
@@ -924,6 +967,16 @@ module AppKv
         give back {ok: yes, state: rb_tx.state, message: ""}
     end
     to compact(cp_state)
+        if not is_text(cp_state.path) then
+            give back {ok: no, state: cp_state, before_records: cp_state.records, after_records: cp_state.records, message: "Cannot compact store: Store path must be text."}
+        end
+        if trim(cp_state.path) is "" then
+            give back {ok: no, state: cp_state, before_records: cp_state.records, after_records: cp_state.records, message: "Cannot compact store: Store path must not be empty."}
+        end
+        set cp_synced to synchronize_state(cp_state)
+        if cp_synced.ok is yes then
+            set cp_state to cp_synced.state
+        end
         set cp_before to cp_state.records
         set cp_ops to []
         for each cp_entry in sorted_entries(cp_state.entries)
@@ -1126,6 +1179,15 @@ module AppKv
         if trim(ali_session) is "" then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock session must not be empty"}
         end
+        if not is_number(ali_max_age) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock stale age must be a whole non-negative number"}
+        end
+        if ali_max_age < 0 then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock stale age must be a whole non-negative number"}
+        end
+        if floor(ali_max_age) is not ali_max_age then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock stale age must be a whole non-negative number"}
+        end
         set ali_stale to no
         if files.exists(ali_path) is yes then
             set ali_current to lock_status(ali_path, ali_root)
@@ -1179,6 +1241,21 @@ module AppKv
         if trim(rls_path) is "" then
             give back {ok: no, released: no, message: "no lock path given"}
         end
+        if not is_number(rls_pid) then
+            give back {ok: no, released: no, message: "lock pid must be a whole number"}
+        end
+        if rls_pid <= 0 then
+            give back {ok: no, released: no, message: "lock pid must be a whole number"}
+        end
+        if floor(rls_pid) is not rls_pid then
+            give back {ok: no, released: no, message: "lock pid must be a whole number"}
+        end
+        if not is_text(rls_session) then
+            give back {ok: no, released: no, message: "lock session must not be empty"}
+        end
+        if trim(rls_session) is "" then
+            give back {ok: no, released: no, message: "lock session must not be empty"}
+        end
         if files.exists(rls_path) is no then
             give back {ok: yes, released: no, message: ""}
         end
@@ -1198,12 +1275,71 @@ module AppKv
         end
         give back {ok: yes, released: yes, message: ""}
     end
+    to heartbeat_lock(hb_path, hb_pid, hb_session)
+        if not is_text(hb_path) then
+            give back {ok: no, refreshed: no, owner: nothing, message: "no lock path given"}
+        end
+        if trim(hb_path) is "" then
+            give back {ok: no, refreshed: no, owner: nothing, message: "no lock path given"}
+        end
+        if not is_number(hb_pid) then
+            give back {ok: no, refreshed: no, owner: nothing, message: "lock pid must be a whole number"}
+        end
+        if hb_pid <= 0 then
+            give back {ok: no, refreshed: no, owner: nothing, message: "lock pid must be a whole number"}
+        end
+        if floor(hb_pid) is not hb_pid then
+            give back {ok: no, refreshed: no, owner: nothing, message: "lock pid must be a whole number"}
+        end
+        if not is_text(hb_session) then
+            give back {ok: no, refreshed: no, owner: nothing, message: "lock session must not be empty"}
+        end
+        if trim(hb_session) is "" then
+            give back {ok: no, refreshed: no, owner: nothing, message: "lock session must not be empty"}
+        end
+        if files.exists(hb_path) is no then
+            give back {ok: yes, refreshed: no, owner: nothing, message: ""}
+        end
+        set hb_current to read_lock(hb_path)
+        if hb_current.ok is no then
+            give back {ok: no, refreshed: no, owner: nothing, message: "lock is not valid: " + hb_current.message}
+        end
+        set hb_owner_pid to value_or(field_or(hb_current.owner, "pid", 0), 0)
+        set hb_owner_session to to_text(field_or(hb_current.owner, "session", ""))
+        if hb_owner_pid is not hb_pid or hb_owner_session is not hb_session then
+            give back {ok: no, refreshed: no, owner: hb_current.owner, message: "lock is owned by another session"}
+        end
+        set hb_now to time.now().seconds
+        set hb_beats to value_or(field_or(hb_current.owner, "beats", 0), 0)
+        set hb_next to {pid: hb_pid, session: hb_session, app: field_or(hb_current.owner, "app", APP_NAME), version: field_or(hb_current.owner, "version", APP_VERSION), started_epoch: field_or(hb_current.owner, "started_epoch", hb_now), heartbeat: hb_now, beats: hb_beats + 1}
+        set hb_temporary to unique_temp_path(hb_path, "lock")
+        if hb_temporary is "" then
+            give back {ok: no, refreshed: no, owner: hb_current.owner, message: "cannot choose a lock temporary path for " + hb_path}
+        end
+        try
+            files.write(hb_temporary, json.stringify(hb_next) + "\n")
+            files.rename(hb_temporary, hb_path)
+        catch error of Error hb_problem
+            remove_file_quiet(hb_temporary)
+            give back {ok: no, refreshed: no, owner: hb_current.owner, message: "cannot write lock " + hb_path + ": " + hb_problem.message}
+        end
+        give back {ok: yes, refreshed: yes, owner: hb_next, message: ""}
+    end
     to release_lock(rl_path, rl_pid)
         if not is_text(rl_path) then
             give back {ok: no, message: "no lock path given"}
         end
         if trim(rl_path) is "" then
             give back {ok: no, message: "no lock path given"}
+        end
+        if not is_number(rl_pid) then
+            give back {ok: no, message: "lock pid must be a whole number"}
+        end
+        if rl_pid <= 0 then
+            give back {ok: no, message: "lock pid must be a whole number"}
+        end
+        if floor(rl_pid) is not rl_pid then
+            give back {ok: no, message: "lock pid must be a whole number"}
         end
         if files.exists(rl_path) is no then
             give back {ok: yes, message: ""}
@@ -1851,6 +1987,9 @@ module AppKv
                     give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--lock needs a path."}
                 end
                 set psa_lock to psa_arguments[psa_index + 1]
+                if trim(psa_lock) is "" then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--lock needs a path."}
+                end
                 set psa_index to psa_index + 2
             else if starts_with(psa_token, "--lock=") then
                 set psa_lock to text.slice(psa_token, length("--lock="), length(psa_token) - length("--lock="))
@@ -1892,7 +2031,7 @@ module AppKv
             give back command_error("Lock path must be text.")
         end
         if trim(rcl_lock) is "" then
-            give back run_command(rcl_path, rcl_arguments)
+            give back command_error("Lock path must not be empty.")
         end
         if paths_alias(rcl_lock, rcl_path) then
             give back command_error("Lock path must differ from the store path.")

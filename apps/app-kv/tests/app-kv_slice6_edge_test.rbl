@@ -1,0 +1,312 @@
+test "slice6: stale store states rebase instead of corrupting the WAL"
+    import AppKv
+    set path to "tests/.app_kv_slice6_stale.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set first to AppKv.open_store(path).state
+    set second to AppKv.open_store(path).state
+    set first to AppKv.put(first, "a", "1").state
+    set second to AppKv.put(second, "b", "2").state
+    expect second.next_seq to be 3
+    expect AppKv.get(second, "a").value to be "1"
+    expect AppKv.get(second, "b").value to be "2"
+    set third to AppKv.open_store(path).state
+    set first to AppKv.put(first, "c", "3").state
+    set deleted to AppKv.delete(third, "a")
+    expect deleted.ok to be yes
+    expect deleted.existed to be yes
+    expect deleted.state.next_seq to be 5
+    expect AppKv.get(deleted.state, "c").value to be "3"
+    expect AppKv.key_exists(deleted.state, "a") to be no
+    set reopened to AppKv.open_store(path)
+    expect reopened.ok to be yes
+    expect reopened.repaired to be no
+    expect reopened.state.records to be 4
+    expect reopened.state.next_seq to be 5
+    expect AppKv.get(reopened.state, "b").value to be "2"
+    expect AppKv.get(reopened.state, "c").value to be "3"
+    expect AppKv.key_exists(reopened.state, "a") to be no
+    files.delete(path)
+end
+test "slice6: append and rename rebase stale states and keep sequences contiguous"
+    import AppKv
+    set path to "tests/.app_kv_slice6_derive.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to AppKv.open_store(path).state
+    set state to AppKv.put(state, "k", "alpha").state
+    set stale to AppKv.open_store(path).state
+    set state to AppKv.put(state, "k", "beta").state
+    set appended to AppKv.append_value(stale, "k", "!")
+    expect appended.ok to be yes
+    expect appended.existed to be yes
+    expect appended.value to be "beta!"
+    expect appended.state.next_seq to be 4
+    expect AppKv.get(appended.state, "k").value to be "beta!"
+    set base to AppKv.put(appended.state, "old", "moved").state
+    set rename_stale to appended.state
+    set renamed to AppKv.rename_key(rename_stale, "old", "new")
+    expect renamed.ok to be yes
+    expect renamed.existed to be yes
+    expect renamed.state.next_seq to be 6
+    expect AppKv.get(renamed.state, "new").value to be "moved"
+    expect AppKv.key_exists(renamed.state, "old") to be no
+    set same to AppKv.rename_key(renamed.state, "new", "new")
+    expect same.ok to be yes
+    expect same.existed to be yes
+    expect same.state.next_seq to be renamed.state.next_seq
+    expect AppKv.rename_key(renamed.state, "new", "").ok to be no
+    expect AppKv.rename_key(renamed.state, "missing", "x").ok to be no
+    set deleted to AppKv.delete(renamed.state, "missing")
+    expect deleted.ok to be yes
+    expect deleted.existed to be no
+    expect deleted.state.next_seq to be renamed.state.next_seq + 1
+    expect base.next_seq to be 5
+    set reopened to AppKv.open_store(path)
+    expect reopened.ok to be yes
+    expect reopened.repaired to be no
+    expect AppKv.get(reopened.state, "k").value to be "beta!"
+    expect AppKv.get(reopened.state, "new").value to be "moved"
+    files.delete(path)
+end
+test "slice6: lease heartbeats update only the owning session"
+    import AppKv
+    set path to "tests/.app_kv_slice6_heartbeat.wal"
+    set lock_path to path + ".lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to AppKv.current_pid("/proc")
+    set acquired to AppKv.acquire_lock(lock_path, pid, "session-hb", "/proc")
+    expect acquired.ok to be yes
+    expect acquired.acquired to be yes
+    set before to AppKv.read_lock(lock_path)
+    expect before.ok to be yes
+    expect before.owner.beats to be 0
+    set wrong to AppKv.heartbeat_lock(lock_path, pid, "other")
+    expect wrong.ok to be no
+    expect wrong.refreshed to be no
+    expect contains(wrong.message, "another session") to be yes
+    expect AppKv.read_lock(lock_path).owner.beats to be 0
+    set first to AppKv.heartbeat_lock(lock_path, pid, "session-hb")
+    expect first.ok to be yes
+    expect first.refreshed to be yes
+    expect first.owner.beats to be 1
+    set second to AppKv.heartbeat_lock(lock_path, pid, "session-hb")
+    expect second.ok to be yes
+    expect second.owner.beats to be 2
+    set after to AppKv.read_lock(lock_path)
+    expect after.ok to be yes
+    expect after.owner.beats to be 2
+    expect after.owner.heartbeat >= before.owner.heartbeat to be yes
+    expect AppKv.heartbeat_lock(5, pid, "session-hb").ok to be no
+    expect AppKv.heartbeat_lock("", pid, "session-hb").ok to be no
+    expect AppKv.heartbeat_lock("   ", pid, "session-hb").ok to be no
+    expect AppKv.heartbeat_lock(lock_path, 0, "session-hb").ok to be no
+    expect AppKv.heartbeat_lock(lock_path, 1.5, "session-hb").ok to be no
+    expect AppKv.heartbeat_lock(lock_path, "pid", "session-hb").ok to be no
+    expect AppKv.heartbeat_lock(lock_path, pid, "").ok to be no
+    expect AppKv.heartbeat_lock(lock_path, pid, "   ").ok to be no
+    expect AppKv.release_lock_session(lock_path, pid, "session-hb").ok to be yes
+    set missing to AppKv.heartbeat_lock(lock_path, pid, "session-hb")
+    expect missing.ok to be yes
+    expect missing.refreshed to be no
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+test "slice6: lease acquisition and release reject invalid aging and ids"
+    import AppKv
+    set path to "tests/.app_kv_slice6_lease.wal"
+    set lock_path to path + ".lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to AppKv.current_pid("/proc")
+    set bad_text to AppKv.acquire_lock_aged(lock_path, pid, "s", "/proc", "soon")
+    expect bad_text.ok to be no
+    expect contains(bad_text.message, "stale age") to be yes
+    set bad_negative to AppKv.acquire_lock_aged(lock_path, pid, "s", "/proc", -1)
+    expect bad_negative.ok to be no
+    expect contains(bad_negative.message, "stale age") to be yes
+    set bad_fraction to AppKv.acquire_lock_aged(lock_path, pid, "s", "/proc", 1.5)
+    expect bad_fraction.ok to be no
+    expect contains(bad_fraction.message, "stale age") to be yes
+    expect files.exists(lock_path) to be no
+    set acquired to AppKv.acquire_lock_aged(lock_path, pid, "s", "/proc", 0)
+    expect acquired.ok to be yes
+    expect acquired.acquired to be yes
+    expect AppKv.release_lock(lock_path, 0).ok to be no
+    expect AppKv.release_lock(lock_path, 1.5).ok to be no
+    expect AppKv.release_lock(lock_path, "pid").ok to be no
+    expect files.exists(lock_path) to be yes
+    expect AppKv.release_lock_session(lock_path, 0, "s").ok to be no
+    expect AppKv.release_lock_session(lock_path, 1.5, "s").ok to be no
+    expect AppKv.release_lock_session(lock_path, pid, "").ok to be no
+    expect AppKv.release_lock_session(lock_path, pid, 5).ok to be no
+    expect AppKv.release_lock_session(lock_path, pid, "other").ok to be no
+    expect files.exists(lock_path) to be yes
+    expect AppKv.release_lock_session(lock_path, pid, "s").ok to be yes
+    expect files.exists(lock_path) to be no
+    expect AppKv.release_lock(lock_path, pid).ok to be yes
+    expect AppKv.release_lock("", pid).ok to be no
+    expect AppKv.release_lock_session("", pid, "s").ok to be no
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+test "slice6: option parsing rejects blank lease paths and blank locks fail closed"
+    import AppKv
+    set separated_empty to AppKv.parse_store_args(["--lock", "", "keys"])
+    expect separated_empty.ok to be no
+    expect separated_empty.message to be "--lock needs a path."
+    set separated_blank to AppKv.parse_store_args(["--lock", "   ", "keys"])
+    expect separated_blank.ok to be no
+    expect separated_blank.message to be "--lock needs a path."
+    set attached_blank to AppKv.parse_store_args(["--lock=   ", "keys"])
+    expect attached_blank.ok to be no
+    set blank_age to AppKv.parse_store_args(["--lock-stale-age", "   ", "keys"])
+    expect blank_age.ok to be no
+    set no_lock to AppKv.parse_store_args(["--db=data.wal", "--lock=x.lock", "--no-lock", "keys"])
+    expect no_lock.ok to be yes
+    expect no_lock.lock to be nothing
+    set zero_age to AppKv.parse_store_args(["--db=data.wal", "--lock=x.lock", "--lock-stale-age=0", "keys"])
+    expect zero_age.ok to be yes
+    expect zero_age.lock_stale_age to be 0
+    set blank_lock_command to AppKv.run_command_locked("tests/.app_kv_slice6_cli.wal", ["help"], "   ", 0)
+    expect blank_lock_command.ok to be no
+    expect contains(blank_lock_command.message, "Lock path") to be yes
+    set text_lock_command to AppKv.run_command_locked("tests/.app_kv_slice6_cli.wal", ["help"], 5, 0)
+    expect text_lock_command.ok to be no
+    set no_lock_command to AppKv.run_command_locked("tests/.app_kv_slice6_cli.wal", ["help"], nothing, 0)
+    expect no_lock_command.ok to be yes
+    set self_lock_command to AppKv.run_command_locked("tests/.app_kv_slice6_cli.wal", ["help"], "./tests/../tests/.app_kv_slice6_cli.wal", 0)
+    expect self_lock_command.ok to be no
+end
+test "slice6: empty snapshots and invalid identifiers are handled safely"
+    import AppKv
+    set path to "tests/.app_kv_slice6_ident.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to AppKv.open_store(path).state
+    expect AppKv.key_list(state) to be []
+    expect AppKv.entry_list(state) to be []
+    expect AppKv.key_exists(state, 5) to be no
+    expect AppKv.get(state, 5).ok to be no
+    expect AppKv.delete(state, 5).ok to be no
+    expect AppKv.version_list(state, 5) to be []
+    expect AppKv.scan(state, 5) to be []
+    set current to AppKv.snapshot(state)
+    expect current.ok to be yes
+    expect current.snapshot.seq to be 0
+    expect AppKv.snapshot_key_list(current.snapshot) to be []
+    expect AppKv.snapshot_entry_list(current.snapshot) to be []
+    expect AppKv.snapshot_stats(current.snapshot).keys to be 0
+    expect AppKv.snapshot_get(current.snapshot, 5).ok to be no
+    expect AppKv.snapshot_has(current.snapshot, 5) to be no
+    expect AppKv.snapshot_at(state, -3).ok to be yes
+    expect AppKv.snapshot_at(state, -3).snapshot.seq to be 0
+    expect AppKv.snapshot_at(state, 1.5).ok to be no
+    set tx to AppKv.begin_transaction(state).tx
+    expect AppKv.tx_get(tx, 5).ok to be no
+    expect AppKv.tx_has(tx, 5) to be no
+    expect AppKv.tx_keys(tx) to be []
+    expect AppKv.tx_entries(tx) to be []
+    expect AppKv.tx_scan(tx, 5) to be []
+    expect AppKv.tx_put(tx, "a", 5).ok to be no
+    expect AppKv.tx_delete(tx, 5).ok to be no
+    expect AppKv.tx_append(tx, "a", 5).ok to be no
+    expect AppKv.tx_append(tx, 5, "x").ok to be no
+    expect AppKv.tx_rename(tx, "a", "b").ok to be no
+    expect AppKv.tx_rename(tx, 5, "b").ok to be no
+    expect AppKv.tx_rename(tx, "a", 5).ok to be no
+    set with_a to AppKv.tx_put(tx, "a", "1").tx
+    set same to AppKv.tx_rename(with_a, "a", "a")
+    expect same.ok to be yes
+    expect same.existed to be yes
+    expect length(same.tx.ops) to be length(with_a.ops)
+    set rolled to AppKv.rollback(with_a)
+    expect rolled.ok to be yes
+    expect AppKv.key_exists(rolled.state, "a") to be no
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+test "slice6: backup restore and check paths reject blank inputs safely"
+    import AppKv
+    set path to "tests/.app_kv_slice6_paths.wal"
+    set backup_path to "tests/.app_kv_slice6_paths.bak"
+    set target to "tests/.app_kv_slice6_paths_target.wal"
+    for each cleanup_path in [path, backup_path, target]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+    set state to AppKv.open_store(path).state
+    set state to AppKv.put(state, "a", "1").state
+    expect AppKv.backup(state, "   ").ok to be no
+    expect AppKv.read_backup("   ").ok to be no
+    expect AppKv.backup_info("   ").ok to be no
+    expect AppKv.check_store("   ").ok to be no
+    expect AppKv.check_store(5).ok to be no
+    expect AppKv.check_store(path).ok to be yes
+    expect AppKv.backup(state, backup_path).ok to be yes
+    files.write(target, "sentinel\n")
+    expect AppKv.restore(backup_path, "   ").ok to be no
+    expect AppKv.restore("   ", target).ok to be no
+    expect AppKv.restore(backup_path, 5).ok to be no
+    expect files.read(target) to be "sentinel\n"
+    set restored to AppKv.restore(backup_path, target)
+    expect restored.ok to be yes
+    expect AppKv.get(restored.state, "a").value to be "1"
+    files.delete(path)
+    files.delete(backup_path)
+    files.delete(target)
+end
+test "slice6: compaction rejects blank and non-text paths without temp files"
+    import AppKv
+    set empty_path to AppKv.compact(AppKv.empty_state(""))
+    expect empty_path.ok to be no
+    expect contains(empty_path.message, "Cannot compact") to be yes
+    expect files.exists(".compact") to be no
+    set blank_path to AppKv.compact(AppKv.empty_state("   "))
+    expect blank_path.ok to be no
+    expect contains(blank_path.message, "Cannot compact") to be yes
+    set typed_path to AppKv.compact(AppKv.empty_state(5))
+    expect typed_path.ok to be no
+    expect contains(typed_path.message, "Cannot compact") to be yes
+    expect files.exists(".compact") to be no
+end
+test "slice6: the CLI reports empty snapshots filters and missing history"
+    import AppKv
+    set path to "tests/.app_kv_slice6_cli_empty.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set snapshot to AppKv.run_command(path, ["snapshot"])
+    expect snapshot.ok to be yes
+    expect snapshot.output to be "seq: 0\nepoch: 0\nkeys: 0"
+    expect AppKv.run_command(path, ["keys"]).output to be "No keys."
+    expect AppKv.run_command(path, ["list"]).output to be "No entries."
+    expect AppKv.run_command(path, ["scan", "user:"]).output to be "No entries."
+    expect AppKv.run_command(path, ["count"]).output to be "0"
+    expect AppKv.run_command(path, ["count", "user:"]).output to be "0"
+    expect AppKv.run_command(path, ["versions", "missing"]).output to be "No versions."
+    set absent to AppKv.run_command(path, ["getat", "missing", "5"])
+    expect absent.ok to be no
+    expect contains(absent.message, "Key not found at sequence 0") to be yes
+    set future to AppKv.run_command(path, ["put", "a", "1"])
+    expect future.ok to be yes
+    expect AppKv.run_command(path, ["getat", "a", "999"]).output to be "1"
+    expect AppKv.run_command(path, ["getat", "a", "-1"]).ok to be no
+    files.delete(path)
+end
