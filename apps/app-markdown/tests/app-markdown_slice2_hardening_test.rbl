@@ -1,0 +1,327 @@
+// app-markdown Slice 2 hardening regression tests.
+//
+// These tests pin the failure paths that matter for persistence, cache and
+// lock recovery, CLI completeness and the public helper surface. They focus on
+// degenerate arguments that previously escaped as runtime errors and on the
+// checked document-save wrappers that back up before replacing a document.
+// Every filesystem artifact lives under tests/fixtures and is removed again.
+test "text helper primitives tolerate degenerate arguments"
+    import AppMarkdown
+    expect AppMarkdown.char_at(nothing, 0) to be ""
+    expect AppMarkdown.char_at("abc", nothing) to be ""
+    expect AppMarkdown.char_at("abc", -1) to be ""
+    expect AppMarkdown.char_at("abc", 3) to be ""
+    expect AppMarkdown.char_at("abc", 1) to be "b"
+    expect AppMarkdown.repeat_text(nothing, 3) to be ""
+    expect AppMarkdown.repeat_text("x", nothing) to be ""
+    expect AppMarkdown.repeat_text("x", -1) to be ""
+    expect AppMarkdown.repeat_text("ab", 2) to be "abab"
+    expect AppMarkdown.count_run("aaab", 0, "a") to be 3
+    expect AppMarkdown.count_run(nothing, 0, "a") to be 0
+    expect AppMarkdown.count_run("aaa", nothing, "a") to be 0
+    expect AppMarkdown.count_digits("123x", 0) to be 3
+    expect AppMarkdown.count_digits(nothing, 0) to be 0
+    expect AppMarkdown.count_digits("123", nothing) to be 0
+    expect AppMarkdown.is_digit_char(nothing) to be no
+    expect AppMarkdown.is_digit_char("") to be no
+    expect AppMarkdown.is_digit_char("5") to be yes
+    expect AppMarkdown.is_digit_char("55") to be no
+    expect AppMarkdown.is_hex_digit_char(nothing) to be no
+    expect AppMarkdown.is_hex_digit_char("F") to be yes
+    expect AppMarkdown.is_hex_digit_char("g") to be no
+    expect AppMarkdown.is_letter_char(nothing) to be no
+    expect AppMarkdown.is_letter_char("a") to be yes
+    expect AppMarkdown.is_letter_char("1") to be no
+    expect AppMarkdown.is_letter_char(" ") to be no
+    expect AppMarkdown.is_space_char(nothing) to be no
+    expect AppMarkdown.is_space_char("") to be yes
+    expect AppMarkdown.is_space_char("\t") to be yes
+    expect AppMarkdown.is_space_char("x") to be no
+    expect AppMarkdown.is_punctuation_char(nothing) to be no
+    expect AppMarkdown.is_punctuation_char("") to be no
+    expect AppMarkdown.is_punctuation_char("!") to be yes
+    expect AppMarkdown.is_punctuation_char("a") to be no
+    expect AppMarkdown.is_blank(nothing) to be yes
+    expect AppMarkdown.is_blank("   ") to be yes
+    expect AppMarkdown.is_blank(" x ") to be no
+    expect AppMarkdown.leading_spaces(nothing) to be 0
+    expect AppMarkdown.leading_spaces("   x") to be 3
+    expect AppMarkdown.strip_up_to(nothing, 2) to be ""
+    expect AppMarkdown.strip_up_to("  x", nothing) to be "  x"
+    expect AppMarkdown.strip_up_to("    x", 2) to be "  x"
+    expect AppMarkdown.strip_paragraph_indent("   x") to be "x"
+    expect AppMarkdown.trim_trailing_spaces(nothing) to be ""
+    expect AppMarkdown.trim_trailing_spaces("a   ") to be "a"
+    expect AppMarkdown.trim_trailing_spaces("   ") to be ""
+    expect AppMarkdown.list_slice(nothing, 0, 1) to be []
+    expect AppMarkdown.list_slice([1, 2, 3], 1, 5) to be [2, 3]
+    expect AppMarkdown.list_slice([1], nothing, 1) to be []
+    expect AppMarkdown.list_drop_last(nothing) to be []
+    expect AppMarkdown.list_drop_last([]) to be []
+    expect AppMarkdown.list_drop_last([1, 2]) to be [1]
+    expect AppMarkdown.push_text_node(nothing, "x") to be []
+    expect length(AppMarkdown.push_text_node([], "x")) to be 1
+    expect AppMarkdown.push_text_node([], nothing) to be []
+    set hp_merged to AppMarkdown.push_text_node([{kind: "text", value: "a"}], "b")
+    expect hp_merged[0].value to be "ab"
+    expect is_text(AppMarkdown.codepoint_text(nothing)) to be yes
+    expect AppMarkdown.hex_value(nothing) to be 0
+    expect AppMarkdown.hex_value("F") to be 15
+    expect AppMarkdown.hex_value("z") to be 0
+    expect AppMarkdown.hex_to_number(nothing) to be 0
+    expect AppMarkdown.hex_to_number("ff") to be 255
+    expect AppMarkdown.lookup_entity(nothing) to be nothing
+    expect AppMarkdown.lookup_entity("amp") to be "&"
+    expect AppMarkdown.lookup_entity("bogus") to be nothing
+    expect AppMarkdown.decode_entities(nothing) to be ""
+    expect starts_with(AppMarkdown.decode_entities("&amp; tail"), "& tail") to be yes
+    expect AppMarkdown.unescape_backslashes(nothing) to be ""
+end
+
+test "render helpers accept non-text input and missing files"
+    import AppMarkdown
+    expect AppMarkdown.render(nothing) to be ""
+    expect AppMarkdown.render(42) to be ""
+    expect AppMarkdown.render_mode(nothing, no) to be ""
+    expect AppMarkdown.render_safe(nothing) to be ""
+    expect AppMarkdown.render_file(nothing) to be ""
+    expect AppMarkdown.render_file("tests/fixtures/.markdown-slice2-missing.md") to be ""
+    expect length(AppMarkdown.source_blocks(nothing).blocks) to be 0
+    expect length(AppMarkdown.outline(nothing)) to be 0
+    expect AppMarkdown.toc_html(nothing) to be ""
+    set hr_doc to "tests/fixtures/.markdown-slice2-render.md"
+    if files.exists(hr_doc) then
+        files.delete(hr_doc)
+    end
+    files.write(hr_doc, bytes.text([239, 187, 191]) + "# BOM Heading\n")
+    expect contains(AppMarkdown.render_file(hr_doc), "<h1>BOM Heading</h1>") to be yes
+    files.delete(hr_doc)
+end
+
+test "cache and document guards accept blank or non-text paths"
+    import AppMarkdown
+    import MarkdownStore
+    expect MarkdownStore.cache_load(nothing).status to be "missing"
+    expect MarkdownStore.cache_load("").status to be "missing"
+    expect MarkdownStore.cache_load(5).status to be "missing"
+    expect MarkdownStore.cache_save(nothing, {}).ok to be no
+    expect MarkdownStore.cache_save("", {}).ok to be no
+    expect MarkdownStore.cache_health(nothing).ok to be no
+    expect MarkdownStore.cache_health("").ok to be no
+    expect MarkdownStore.cache_backup(nothing).ok to be no
+    expect MarkdownStore.cache_quarantine(nothing).skipped to be yes
+    expect MarkdownStore.cache_restore(nothing).ok to be no
+    expect MarkdownStore.load_document(nothing).kind to be "missing"
+    expect MarkdownStore.load_document("").kind to be "missing"
+    expect MarkdownStore.save_document(nothing, "x").ok to be no
+    expect MarkdownStore.save_document("", "x").ok to be no
+    expect MarkdownStore.save_document_limited("tests/fixtures/.markdown-slice2-doc.md", nothing, 10).ok to be no
+    expect MarkdownStore.save_document_checked("tests/fixtures/.markdown-slice2-doc.md", "x", "").ok to be yes
+    if files.exists("tests/fixtures/.markdown-slice2-doc.md") then
+        files.delete("tests/fixtures/.markdown-slice2-doc.md")
+    end
+    expect MarkdownStore.read_regular(nothing, 10).ok to be no
+    expect MarkdownStore.write_atomic(nothing, "x").ok to be no
+    expect MarkdownStore.write_atomic("", "x").ok to be no
+    expect MarkdownStore.read_lock(nothing).ok to be no
+    expect MarkdownStore.acquire_lock(nothing, 1, "s").ok to be no
+    expect MarkdownStore.release_lock_token(nothing, 1, "s").ok to be no
+    expect MarkdownStore.lock_status(nothing).ok to be no
+    expect MarkdownStore.default_lock_path(nothing) to be ""
+    expect MarkdownStore.blank(nothing) to be yes
+    expect MarkdownStore.number_or_nothing(nothing) to be nothing
+    expect MarkdownStore.text_size(nothing) to be 0
+    expect MarkdownStore.field_get(nothing, "x").found to be no
+    expect MarkdownStore.path_within(nothing, "x") to be no
+    expect MarkdownStore.paths_equal(nothing, nothing) to be no
+end
+
+test "checked document save with backup preserves the previous version"
+    import AppMarkdown
+    import MarkdownStore
+    set hb_doc to "tests/fixtures/.markdown-slice2-checked.md"
+    set hb_backup to hb_doc + ".bak"
+    for each hb_candidate in [hb_doc, hb_backup, hb_doc + ".corrupt"]
+        if files.exists(hb_candidate) then
+            files.delete(hb_candidate)
+        end
+    end
+    expect MarkdownStore.save_document(hb_doc, "# Original\n").ok to be yes
+    set hb_hash to MarkdownStore.read_document_hash(hb_doc).hash
+    set hb_conflict to MarkdownStore.save_document_checked_with_backup(hb_doc, "# Conflict\n", "deadbeef")
+    expect hb_conflict.ok to be no
+    expect hb_conflict.conflict to be yes
+    expect files.read(hb_doc) to be "# Original\n"
+    set hb_saved to MarkdownStore.save_document_checked_with_backup(hb_doc, "# Replaced\n", hb_hash)
+    expect hb_saved.ok to be yes
+    expect hb_saved.conflict to be no
+    expect hb_saved.backup to be hb_backup
+    expect files.read(hb_doc) to be "# Replaced\n"
+    expect files.read(hb_backup) to be "# Original\n"
+    set hb_bad_content to MarkdownStore.save_document_checked_with_backup_limited(hb_doc, nothing, "x", 10)
+    expect hb_bad_content.ok to be no
+    expect files.read(hb_doc) to be "# Replaced\n"
+    for each hb_candidate in [hb_doc, hb_backup, hb_doc + ".corrupt"]
+        if files.exists(hb_candidate) then
+            files.delete(hb_candidate)
+        end
+    end
+end
+
+test "cli session and argument guards stay total"
+    import AppMarkdown
+    expect AppMarkdown.cli_session({session: "named-session"}) to be "named-session"
+    expect AppMarkdown.cli_session({}) is not "" to be yes
+    expect AppMarkdown.cli_session(nothing) is not "" to be yes
+    expect AppMarkdown.cli_session({session: 7}) is not "" to be yes
+    expect AppMarkdown.expand_arguments(nothing) to be []
+    expect length(AppMarkdown.expand_arguments([])) to be 0
+    expect AppMarkdown.run_command(nothing).ok to be yes
+    expect contains(AppMarkdown.run_command(nothing).output, "Usage:") to be yes
+    expect AppMarkdown.main(nothing) to be nothing
+    expect AppMarkdown.run_command([]).ok to be yes
+    expect AppMarkdown.run_command(["--definitely-unknown"]).ok to be no
+    expect contains(AppMarkdown.run_command(["--definitely-unknown"]).message, "Unknown option") to be yes
+    expect AppMarkdown.run_command(["version"]).output to be AppMarkdown.version()
+    expect length(AppMarkdown.usage()) > 0 to be yes
+    set hs_parsed to AppMarkdown.parse_build_options(nothing, 0)
+    expect hs_parsed.ok to be yes
+    expect hs_parsed.options.source to be ""
+    expect hs_parsed.options.max_depth to be 64
+    set hs_flag to AppMarkdown.bool_flag(["--toc", "nonsense"], 0)
+    expect hs_flag.value to be yes
+    expect hs_flag.next to be 1
+    set hs_flag_value to AppMarkdown.bool_flag(["--toc", "off"], 0)
+    expect hs_flag_value.value to be no
+    expect hs_flag_value.next to be 2
+    expect AppMarkdown.option_value(["--toc"], 0, "--toc").ok to be no
+    expect AppMarkdown.option_value(["--toc", "--next"], 0, "--toc").ok to be no
+    expect AppMarkdown.option_value(["--toc", ""], 0, "--toc").ok to be yes
+    expect AppMarkdown.option_value(["--toc", "value"], 0, "--toc").value to be "value"
+end
+
+test "cache verify reports malformed caches and incomplete entries"
+    import AppMarkdown
+    import MarkdownStore
+    set hv_cache to "tests/fixtures/.markdown-slice2-verify.json"
+    set hv_output to "tests/fixtures/.markdown-slice2-verify.html"
+    for each hv_candidate in [hv_cache, hv_cache + ".bak", hv_cache + ".corrupt", hv_output]
+        if files.exists(hv_candidate) then
+            files.delete(hv_candidate)
+        end
+    end
+    set hv_missing to AppMarkdown.cache_verify(nothing)
+    expect hv_missing.ok to be no
+    expect contains(hv_missing.message, "No cache") to be yes
+    files.write(hv_cache, "this is not a cache")
+    set hv_invalid to AppMarkdown.cache_verify(hv_cache)
+    expect hv_invalid.ok to be no
+    expect hv_invalid.checked to be 0
+    expect contains(hv_invalid.message, "invalid") to be yes
+    set hv_empty_entry to {version: 1, entries: [{source: "a.md", fingerprint: "f", source_hash: "s", output: "", output_hash: ""}]}
+    files.write(hv_cache, json.stringify(MarkdownStore.cache_seal(hv_empty_entry)))
+    set hv_checked to AppMarkdown.cache_verify(hv_cache)
+    expect hv_checked.ok to be yes
+    expect hv_checked.healthy to be no
+    expect hv_checked.checked to be 1
+    expect hv_checked.missing to be 1
+    files.write(hv_output, "<h1>ok</h1>")
+    set hv_valid_entry to {version: 1, entries: [{source: "a.md", fingerprint: "f", source_hash: "s", output: hv_output, output_hash: MarkdownStore.hash_text("<h1>ok</h1>")}]}
+    files.write(hv_cache, json.stringify(MarkdownStore.cache_seal(hv_valid_entry)))
+    set hv_valid to AppMarkdown.cache_verify(hv_cache)
+    expect hv_valid.ok to be yes
+    expect hv_valid.healthy to be yes
+    expect hv_valid.checked to be 1
+    expect hv_valid.valid to be 1
+    for each hv_candidate in [hv_cache, hv_cache + ".bak", hv_cache + ".corrupt", hv_output]
+        if files.exists(hv_candidate) then
+            files.delete(hv_candidate)
+        end
+    end
+end
+
+test "document and render writers reject unsafe targets and limits"
+    import AppMarkdown
+    set hw_doc to "tests/fixtures/.markdown-slice2-write.md"
+    set hw_out to "tests/fixtures/.markdown-slice2-write.html"
+    for each hw_candidate in [hw_doc, hw_out, hw_out + ".bak"]
+        if files.exists(hw_candidate) then
+            files.delete(hw_candidate)
+        end
+    end
+    files.write(hw_doc, "# Write\n")
+    expect AppMarkdown.render_document_to("", hw_out, {}).ok to be no
+    expect AppMarkdown.render_document_to("tests/fixtures/.markdown-slice2-missing.md", hw_out, {}).ok to be no
+    expect AppMarkdown.render_document_to(hw_doc, hw_doc, {}).ok to be no
+    set hw_limited to AppMarkdown.render_document_to(hw_doc, hw_out, {max_bytes: 1})
+    expect hw_limited.ok to be no
+    expect contains(hw_limited.message, "too large") to be yes
+    expect files.exists(hw_out) to be no
+    expect AppMarkdown.render_to(nothing, hw_out).ok to be no
+    expect AppMarkdown.render_to_mode(hw_doc, "", {}).ok to be no
+    expect AppMarkdown.render_to_mode(hw_doc, hw_doc, {}).ok to be no
+    expect AppMarkdown.render_to_mode("tests/fixtures/.markdown-slice2-missing.md", hw_out, {}).ok to be no
+    set hw_rendered to AppMarkdown.render_to_mode(hw_doc, hw_out, {})
+    expect hw_rendered.ok to be yes
+    expect files.exists(hw_out) to be yes
+    expect contains(files.read(hw_out), "<h1>Write</h1>") to be yes
+    set hw_document to AppMarkdown.render_document_to(hw_doc, hw_out, {title: "T", standalone: yes})
+    expect hw_document.ok to be yes
+    expect contains(files.read(hw_out), "<!DOCTYPE html>") to be yes
+    for each hw_candidate in [hw_doc, hw_out, hw_out + ".bak"]
+        if files.exists(hw_candidate) then
+            files.delete(hw_candidate)
+        end
+    end
+end
+
+test "build guards reject invalid limits and lock collisions"
+    import AppMarkdown
+    set hg_doc to "tests/fixtures/.markdown-slice2-build.md"
+    set hg_other to "tests/fixtures/.markdown-slice2-build-other.md"
+    if files.exists(hg_doc) then
+        files.delete(hg_doc)
+    end
+    if files.exists(hg_other) then
+        files.delete(hg_other)
+    end
+    files.write(hg_doc, "# Build\n")
+    files.write(hg_other, "# Other\n")
+    expect AppMarkdown.build_execute(nothing).ok to be no
+    expect contains(AppMarkdown.build_execute(nothing).message, "needs --source") to be yes
+    set hg_missing_source to AppMarkdown.build_execute({source: "tests/fixtures/.markdown-slice2-absent", output: "tests/fixtures"})
+    expect hg_missing_source.ok to be no
+    expect contains(hg_missing_source.message, "Source not found") to be yes
+    set hg_missing_output to AppMarkdown.build_execute({source: "tests/fixtures", output: ""})
+    expect hg_missing_output.ok to be no
+    set hg_same_file to AppMarkdown.build_execute({source: hg_doc, output: hg_doc})
+    expect hg_same_file.ok to be no
+    expect contains(hg_same_file.message, "must differ") to be yes
+    set hg_many_a to "tests/fixtures/slice2-source/markdown-slice2-hard-a.md"
+    set hg_many_b to "tests/fixtures/slice2-source/markdown-slice2-hard-b.md"
+    files.write(hg_many_a, "# A\n")
+    files.write(hg_many_b, "# B\n")
+    set hg_too_many to AppMarkdown.build_execute({source: "tests/fixtures/slice2-source", output: "tests/fixtures/slice2-output", max_files: 1})
+    expect hg_too_many.ok to be no
+    expect contains(hg_too_many.message, "exceeds the limit") to be yes
+    if files.exists(hg_many_a) then
+        files.delete(hg_many_a)
+    end
+    if files.exists(hg_many_b) then
+        files.delete(hg_many_b)
+    end
+    set hg_empty to AppMarkdown.build_execute({source: "tests/fixtures/slice5-empty", output: "tests/fixtures/slice5-output", fail_empty: yes})
+    expect hg_empty.ok to be no
+    expect contains(hg_empty.message, "no Markdown sources") to be yes
+    set hg_lock_collision to AppMarkdown.build({source: "tests/fixtures/slice2-source", output: "tests/fixtures/slice2-output", lock: yes, cache_file: "tests/fixtures/.markdown-slice2-lock.json", lock_file: "tests/fixtures/.markdown-slice2-lock.json"})
+    expect hg_lock_collision.ok to be no
+    expect contains(hg_lock_collision.message, "Lock path must differ") to be yes
+    set hg_lock_source to AppMarkdown.build({source: hg_doc, output: "tests/fixtures/.markdown-slice2-build.html", lock: yes, cache_file: "tests/fixtures/.markdown-slice2-build.cache.json", lock_file: hg_doc})
+    expect hg_lock_source.ok to be no
+    expect contains(hg_lock_source.message, "source file") to be yes
+    for each hg_candidate in [hg_doc, hg_other, "tests/fixtures/.markdown-slice2-build.html", "tests/fixtures/.markdown-slice2-build.cache.json", "tests/fixtures/.markdown-slice2-lock.json", "tests/fixtures/.markdown-slice2-lock.json.lock"]
+        if files.exists(hg_candidate) then
+            files.delete(hg_candidate)
+        end
+    end
+end

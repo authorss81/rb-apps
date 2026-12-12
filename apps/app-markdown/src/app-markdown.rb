@@ -42,6 +42,12 @@ module AppMarkdown
 
     // ---- Small text and list helpers -------------------------------------
     to char_at(md1_value, md1_index)
+        if is_text(md1_value) is no then
+            give back ""
+        end
+        if is_number(md1_index) is no then
+            give back ""
+        end
         if md1_index < 0 or md1_index >= length(md1_value) then
             give back ""
         end
@@ -50,6 +56,12 @@ module AppMarkdown
 
     to repeat_text(md2_value, md2_count)
         set md2_out to ""
+        if is_text(md2_value) is no then
+            give back md2_out
+        end
+        if is_number(md2_count) is no then
+            give back md2_out
+        end
         set md2_i to 0
         while md2_i < md2_count
             set md2_out to md2_out + md2_value
@@ -59,6 +71,9 @@ module AppMarkdown
     end
 
     to count_run(md3_value, md3_start, md3_marker)
+        if is_text(md3_value) is no or is_number(md3_start) is no then
+            give back 0
+        end
         set md3_i to md3_start
         while md3_i < length(md3_value) and char_at(md3_value, md3_i) is md3_marker
             set md3_i to md3_i + 1
@@ -66,7 +81,20 @@ module AppMarkdown
         give back md3_i - md3_start
     end
 
+    to is_digit_char(md5_value)
+        if is_text(md5_value) is no then
+            give back no
+        end
+        if length(md5_value) is not 1 then
+            give back no
+        end
+        give back text.index_of("0123456789", md5_value) is not nothing
+    end
+
     to count_digits(md4_value, md4_start)
+        if is_text(md4_value) is no or is_number(md4_start) is no then
+            give back 0
+        end
         set md4_i to md4_start
         while md4_i < length(md4_value) and is_digit_char(char_at(md4_value, md4_i)) is yes
             set md4_i to md4_i + 1
@@ -74,16 +102,21 @@ module AppMarkdown
         give back md4_i - md4_start
     end
 
-    to is_digit_char(md5_value)
-        give back length(md5_value) is 1 and text.index_of("0123456789", md5_value) is not nothing
-    end
-
     to is_hex_digit_char(md6_value)
+        if is_text(md6_value) is no then
+            give back no
+        end
         set md6_lowered to lowercase(md6_value)
-        give back length(md6_value) is 1 and text.index_of("0123456789abcdef", md6_lowered) is not nothing
+        if length(md6_value) is not 1 then
+            give back no
+        end
+        give back text.index_of("0123456789abcdef", md6_lowered) is not nothing
     end
 
     to is_letter_char(md7_value)
+        if is_text(md7_value) is no then
+            give back no
+        end
         if length(md7_value) is not 1 then
             give back no
         end
@@ -96,6 +129,9 @@ module AppMarkdown
     end
 
     to is_space_char(md8_value)
+        if is_text(md8_value) is no then
+            give back no
+        end
         if md8_value is "" then
             give back yes
         end
@@ -103,6 +139,9 @@ module AppMarkdown
     end
 
     to is_punctuation_char(md9_value)
+        if is_text(md9_value) is no then
+            give back no
+        end
         if md9_value is "" then
             give back no
         end
@@ -110,10 +149,16 @@ module AppMarkdown
     end
 
     to is_blank(md10_value)
+        if is_text(md10_value) is no then
+            give back yes
+        end
         give back trim(md10_value) is ""
     end
 
     to leading_spaces(md11_value)
+        if is_text(md11_value) is no then
+            give back 0
+        end
         set md11_i to 0
         while md11_i < length(md11_value) and char_at(md11_value, md11_i) is " "
             set md11_i to md11_i + 1
@@ -122,6 +167,12 @@ module AppMarkdown
     end
 
     to strip_up_to(md12_value, md12_count)
+        if is_text(md12_value) is no then
+            give back ""
+        end
+        if is_number(md12_count) is no then
+            give back md12_value
+        end
         set md12_i to 0
         while md12_i < md12_count and md12_i < length(md12_value) and char_at(md12_value, md12_i) is " "
             set md12_i to md12_i + 1
@@ -134,6 +185,9 @@ module AppMarkdown
     end
 
     to trim_trailing_spaces(md14_value)
+        if is_text(md14_value) is no then
+            give back ""
+        end
         set md14_end_index to length(md14_value)
         while md14_end_index > 0 and char_at(md14_value, md14_end_index - 1) is " "
             set md14_end_index to md14_end_index - 1
@@ -143,6 +197,9 @@ module AppMarkdown
 
     to list_slice(md15_items, md15_start, md15_count)
         set md15_out to []
+        if is_list(md15_items) is no or is_number(md15_start) is no or is_number(md15_count) is no then
+            give back md15_out
+        end
         set md15_i to md15_start
         set md15_stop to md15_start + md15_count
         while md15_i < md15_stop and md15_i < length(md15_items)
@@ -153,6 +210,9 @@ module AppMarkdown
     end
 
     to list_drop_last(md16_items)
+        if is_list(md16_items) is no then
+            give back []
+        end
         if length(md16_items) is 0 then
             give back []
         end
@@ -160,6 +220,12 @@ module AppMarkdown
     end
 
     to push_text_node(md17_tokens, md17_value)
+        if is_list(md17_tokens) is no then
+            give back []
+        end
+        if is_text(md17_value) is no then
+            give back md17_tokens
+        end
         if md17_value is "" then
             give back md17_tokens
         end
@@ -186,6 +252,9 @@ module AppMarkdown
     // ---- Entity handling --------------------------------------------------
     to codepoint_text(md18_code)
         set md18_point to md18_code
+        if is_number(md18_point) is no then
+            set md18_point to 65533
+        end
         if md18_point <= 0 or md18_point > 1114111 or (md18_point >= 55296 and md18_point <= 57343) then
             set md18_point to 65533
         end
@@ -211,6 +280,9 @@ module AppMarkdown
     end
 
     to hex_value(md19_value)
+        if is_text(md19_value) is no then
+            give back 0
+        end
         set md19_lowered to lowercase(md19_value)
         set md19_digits to "0123456789abcdef"
         set md19_index to text.index_of(md19_digits, md19_lowered)
@@ -221,6 +293,9 @@ module AppMarkdown
     end
 
     to hex_to_number(md20_value)
+        if is_text(md20_value) is no then
+            give back 0
+        end
         set md20_total to 0
         set md20_i to 0
         while md20_i < length(md20_value)
@@ -231,6 +306,9 @@ module AppMarkdown
     end
 
     to lookup_entity(md21_name)
+        if is_text(md21_name) is no then
+            give back nothing
+        end
         if md21_name is "amp" then
             give back "&"
         end
@@ -526,6 +604,9 @@ module AppMarkdown
 
     to decode_entities(md23_value)
         set md23_out to ""
+        if is_text(md23_value) is no then
+            give back md23_out
+        end
         set md23_i to 0
         while md23_i < length(md23_value)
             if char_at(md23_value, md23_i) is "&" then
@@ -547,6 +628,9 @@ module AppMarkdown
 
     to unescape_backslashes(md24_value)
         set md24_out to ""
+        if is_text(md24_value) is no then
+            give back md24_out
+        end
         set md24_i to 0
         while md24_i < length(md24_value)
             if char_at(md24_value, md24_i) is "\\" and md24_i + 1 < length(md24_value) and is_punctuation_char(char_at(md24_value, md24_i + 1)) then
@@ -2215,7 +2299,16 @@ module AppMarkdown
     end
 
     to render_file(md72_path)
-        give back render(files.read(md72_path))
+        if is_text(md72_path) is no then
+            give back ""
+        end
+        set md72_text to ""
+        try
+            set md72_text to files.read(md72_path)
+        catch md72_error
+            set md72_text to ""
+        end
+        give back render(md72_text)
     end
 
     // ---- Document outline, anchors and standalone HTML --------------------
@@ -2270,6 +2363,12 @@ module AppMarkdown
     end
 
     to unique_slug(asu_base, asu_used)
+        if is_text(asu_base) is no then
+            set asu_base to to_text(asu_base)
+        end
+        if is_list(asu_used) is no then
+            set asu_used to []
+        end
         set asu_candidate to asu_base
         set asu_n to 2
         while contains(asu_used, asu_candidate) is yes
@@ -2561,6 +2660,9 @@ module AppMarkdown
 
     to expand_arguments(aea_arguments)
         set aea_out to []
+        if is_list(aea_arguments) is no then
+            give back aea_out
+        end
         set aea_after_dash to no
         for each aea_arg in aea_arguments
             if aea_after_dash is yes then
@@ -2622,6 +2724,12 @@ module AppMarkdown
         import MarkdownStore
         set apb_options to build_defaults(0)
         set apb_positionals to []
+        if is_list(apb_arguments) is no then
+            give back {ok: yes, options: apb_options, positionals: apb_positionals, message: ""}
+        end
+        if is_number(apb_start) is no then
+            set apb_start to 0
+        end
         set apb_i to apb_start
         while apb_i < length(apb_arguments)
             set apb_arg to apb_arguments[apb_i]
@@ -2941,6 +3049,9 @@ module AppMarkdown
 
     // ---- Build path helpers -----------------------------------------------
     to is_markdown_name(amn_name)
+        if is_text(amn_name) is no then
+            give back no
+        end
         set amn_lower to lowercase(amn_name)
         for each amn_ext in MARKDOWN_EXTENSIONS
             if ends_with(amn_lower, amn_ext) is yes then
@@ -2951,6 +3062,9 @@ module AppMarkdown
     end
 
     to base_name(abn_path)
+        if is_text(abn_path) is no then
+            give back ""
+        end
         set abn_text to text.replace(abn_path, "\\", "/")
         set abn_i to length(abn_text) - 1
         while abn_i >= 0 and char_at(abn_text, abn_i) is not "/"
@@ -2960,6 +3074,12 @@ module AppMarkdown
     end
 
     to relative_to(art_full, art_root)
+        if is_text(art_full) is no then
+            give back ""
+        end
+        if is_text(art_root) is no then
+            set art_root to ""
+        end
         set art_full_text to text.replace(art_full, "\\", "/")
         set art_root_text to text.replace(art_root, "\\", "/")
         if art_root_text is "." or art_root_text is "" then
@@ -2972,6 +3092,9 @@ module AppMarkdown
     end
 
     to html_name(ahn_rel, ahn_flat)
+        if is_text(ahn_rel) is no then
+            give back ""
+        end
         set ahn_text to text.replace(ahn_rel, "\\", "/")
         if ahn_flat is yes then
             set ahn_text to text.replace(ahn_text, "/", "-")
@@ -2993,6 +3116,15 @@ module AppMarkdown
     to collect_markdown(acm_root, acm_skip, acm_hidden, acm_max_depth)
         import MarkdownStore
         set acm_out to []
+        if is_text(acm_root) is no then
+            give back acm_out
+        end
+        if trim(acm_root) is "" then
+            give back acm_out
+        end
+        if is_text(acm_skip) is no then
+            set acm_skip to ""
+        end
         set acm_stack to [{path: acm_root, depth: 0}]
         set acm_skipped to 0
         while length(acm_stack) > 0

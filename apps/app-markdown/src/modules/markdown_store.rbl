@@ -701,6 +701,12 @@ module MarkdownStore
 
     to cache_load(mscl_path)
         set mscl_empty to MarkdownStore.empty_cache(nothing)
+        if is_text(mscl_path) is no then
+            give back {ok: yes, cache: mscl_empty, message: "", status: "missing"}
+        end
+        if trim(mscl_path) is "" then
+            give back {ok: yes, cache: mscl_empty, message: "", status: "missing"}
+        end
         if files.exists(mscl_path) is no then
             give back {ok: yes, cache: mscl_empty, message: "", status: "missing"}
         end
@@ -747,6 +753,12 @@ module MarkdownStore
     end
 
     to cache_save(mscs_path, mscs_cache)
+        if is_text(mscs_path) is no then
+            give back {ok: no, message: "no cache path given"}
+        end
+        if trim(mscs_path) is "" then
+            give back {ok: no, message: "no cache path given"}
+        end
         set mscs_body to json.stringify(mscs_cache)
         set mscs_written to MarkdownStore.write_atomic(mscs_path, mscs_body)
         if mscs_written.ok is no then
@@ -774,6 +786,12 @@ module MarkdownStore
 
     to cache_health(msch_path)
         set msch_primary to MarkdownStore.cache_load(msch_path)
+        if is_text(msch_path) is no then
+            give back {ok: no, path: "", status: "missing", primary_ok: no, entries: 0, message: "No cache path given.", backup_path: "", backup_exists: no, backup_status: "missing", backup_entries: 0, recoverable: no}
+        end
+        if trim(msch_path) is "" then
+            give back {ok: no, path: "", status: "missing", primary_ok: no, entries: 0, message: "No cache path given.", backup_path: "", backup_exists: no, backup_status: "missing", backup_entries: 0, recoverable: no}
+        end
         set msch_backup_path to MarkdownStore.cache_backup_path(msch_path)
         set msch_backup to MarkdownStore.cache_load(msch_backup_path)
         set msch_recoverable to no
@@ -788,7 +806,10 @@ module MarkdownStore
     end
 
     to cache_quarantine(mscq_path)
-        if trim(to_text(mscq_path)) is "" then
+        if is_text(mscq_path) is no then
+            give back {ok: no, skipped: yes, path: "", status: "missing", message: "No cache path given."}
+        end
+        if trim(mscq_path) is "" then
             give back {ok: no, skipped: yes, path: "", status: "missing", message: "No cache path given."}
         end
         if files.exists(mscq_path) is no then
