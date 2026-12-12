@@ -509,3 +509,59 @@ test "app-entr: multi-file bursts wait for one quiet window and claim every path
     files.delete(first_path)
     files.delete(second_path)
 end
+
+test "app-entr: bulk watch helpers add and remove without duplicates"
+    import entr_watch
+    set first_path to "tests/.app_entr_bulk_a.txt"
+    set second_path to "tests/.app_entr_bulk_b.txt"
+    set watcher to entr_watch.watch_new([first_path], 0.1)
+    set watcher to entr_watch.watch_prime(watcher)
+    set watcher to entr_watch.watch_add_paths(watcher, [second_path, first_path, "", second_path + "/", second_path])
+    expect length(watcher.files) to be 2
+    expect watcher.files[0].path to be first_path
+    expect watcher.files[1].path to be second_path
+    expect length(entr_watch.watch_add_paths(watcher, "not-a-list").files) to be 2
+    set watcher to entr_watch.watch_remove_paths(watcher, [first_path, first_path])
+    expect length(watcher.files) to be 1
+    expect watcher.files[0].path to be second_path
+    expect length(entr_watch.watch_remove_paths(watcher, nothing).files) to be 1
+end
+
+test "app-entr: partial engine options receive safe defaults"
+    import app_entr_core
+    set options to {command_text: "echo partial"}
+    set engine to app_entr_core.ae_engine_new_at([], options, 100)
+    expect engine.options.debounce to be 0.25
+    expect engine.options.poll_interval to be 0.1
+    expect engine.options.grace to be 2
+    expect engine.options.max_runs to be 0
+    expect engine.command to be "echo partial"
+    set merged to app_entr_core.ae_options_merge({debounce: -4, poll_interval: 0, grace: -1, max_runs: -2, once: "yes", command: ["make", "test"]})
+    expect merged.debounce to be 0
+    expect merged.poll_interval to be 0.1
+    expect merged.grace to be 0
+    expect merged.max_runs to be 0
+    expect merged.once to be yes
+    expect merged.command_text to be "make test"
+    set fallback to app_entr_core.ae_options_merge(nothing)
+    expect fallback.command_text to be ""
+    expect fallback.debounce to be 0.25
+end
+
+test "app-entr: finishing without an active child is a safe no-op"
+    import app_entr_core
+    set options to app_entr_core.ae_parse_args(["--run-initial", "--", "job"])
+    set engine to app_entr_core.ae_engine_new_at([], options, 1)
+    set started to app_entr_core.ae_engine_tick(engine, 1.3, nothing)
+    expect started.engine.runs to be 1
+    expect started.engine.supervisor.active to be yes
+    set done to app_entr_core.ae_engine_finish(started.engine, {ok: yes, exit_code: 0}, 2)
+    expect done.ok to be yes
+    expect done.engine.supervisor.active to be no
+    set again to app_entr_core.ae_engine_finish(done.engine, {ok: no, exit_code: 1, error: "late"}, 3)
+    expect again.ok to be no
+    expect again.message to be "no child is running"
+    expect again.engine.failures to be 0
+    expect again.engine.runs to be 1
+    expect again.engine.supervisor.active to be no
+end

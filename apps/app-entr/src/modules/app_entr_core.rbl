@@ -70,6 +70,77 @@ module AppEntrCore
         give back {command: [], command_text: "", debounce: AE_DEFAULT_DEBOUNCE, poll_interval: AE_DEFAULT_POLL, grace: AE_DEFAULT_GRACE, once: no, run_initial: no, quiet: no, json: no, max_runs: 0, help: no, version: no, error: "", positionals: []}
     end
 
+    to ae_bool(value, fallback)
+        if value is yes then
+            give back yes
+        end
+        if value is no then
+            give back no
+        end
+        if is_number(value) then
+            if value is not 0 then
+                give back yes
+            end
+            give back no
+        end
+        if is_text(value) then
+            set ab_clean to text.uppercase(text.trim(value))
+            if ab_clean is "YES" or ab_clean is "TRUE" or ab_clean is "1" then
+                give back yes
+            end
+            if ab_clean is "NO" or ab_clean is "FALSE" or ab_clean is "0" or ab_clean is "" then
+                give back no
+            end
+        end
+        give back fallback
+    end
+
+    to ae_options_merge(raw)
+        set om_options to ae_default_options()
+        if is_record(raw) is no then
+            give back om_options
+        end
+        set om_options.debounce to ae_number(ae_field(raw, "debounce", om_options.debounce), om_options.debounce)
+        if om_options.debounce < 0 then
+            set om_options.debounce to 0
+        end
+        set om_options.poll_interval to ae_number(ae_field(raw, "poll_interval", om_options.poll_interval), om_options.poll_interval)
+        if om_options.poll_interval <= 0 then
+            set om_options.poll_interval to AE_DEFAULT_POLL
+        end
+        set om_options.grace to ae_number(ae_field(raw, "grace", om_options.grace), om_options.grace)
+        if om_options.grace < 0 then
+            set om_options.grace to 0
+        end
+        set om_max to ae_integer(ae_field(raw, "max_runs", om_options.max_runs), om_options.max_runs)
+        if om_max < 0 then
+            set om_max to 0
+        end
+        set om_options.max_runs to om_max
+        set om_options.once to ae_bool(ae_field(raw, "once", om_options.once), om_options.once)
+        set om_options.run_initial to ae_bool(ae_field(raw, "run_initial", om_options.run_initial), om_options.run_initial)
+        set om_options.quiet to ae_bool(ae_field(raw, "quiet", om_options.quiet), om_options.quiet)
+        set om_options.json to ae_bool(ae_field(raw, "json", om_options.json), om_options.json)
+        set om_options.help to ae_bool(ae_field(raw, "help", om_options.help), om_options.help)
+        set om_options.version to ae_bool(ae_field(raw, "version", om_options.version), om_options.version)
+        set om_command to ae_field(raw, "command", om_options.command)
+        if is_list(om_command) is yes then
+            set om_options.command to om_command
+        end
+        set om_command_text to ae_field(raw, "command_text", "")
+        if is_text(om_command_text) is yes and om_command_text is not "" then
+            set om_options.command_text to om_command_text
+        else if length(om_options.command) > 0 then
+            set om_options.command_text to text.join(om_options.command, " ")
+        end
+        set om_pos to ae_field(raw, "positionals", om_options.positionals)
+        if is_list(om_pos) is yes then
+            set om_options.positionals to om_pos
+        end
+        set om_options.error to ae_text(ae_field(raw, "error", om_options.error), om_options.error)
+        give back om_options
+    end
+
     to ae_usage()
         set au_lines to [
             "app-entr - rerun a command when watched files change",
@@ -392,11 +463,12 @@ module AppEntrCore
     to ae_engine_new_at(paths, options, now)
         import entr_watch
         import entr_supervisor
-        set en_watcher to entr_watch.watch_new(paths, options.debounce)
+        set en_options to ae_options_merge(options)
+        set en_watcher to entr_watch.watch_new(paths, en_options.debounce)
         set en_watcher to entr_watch.watch_prime(en_watcher)
         set en_supervisor to entr_supervisor.sup_new()
-        set en_engine to {watcher: en_watcher, supervisor: en_supervisor, options: options, command: options.command_text, runs: 0, failures: 0, events: [], stopped: no, last_error: "", initial_pending: no}
-        if options.run_initial is yes or options.once is yes then
+        set en_engine to {watcher: en_watcher, supervisor: en_supervisor, options: en_options, command: en_options.command_text, runs: 0, failures: 0, events: [], stopped: no, last_error: "", initial_pending: no}
+        if en_options.run_initial is yes or en_options.once is yes then
             set en_engine to ae_engine_prime_initial(en_engine, now)
         end
         give back en_engine
@@ -418,6 +490,9 @@ module AppEntrCore
     to ae_engine_finish(engine, outcome, now)
         import entr_supervisor
         set ef_norm to ae_normalize_outcome(outcome)
+        if engine.supervisor.active is no then
+            give back {ok: no, engine: engine, outcome: ef_norm, child: nothing, message: "no child is running"}
+        end
         set ef_finish to entr_supervisor.sup_finish(engine.supervisor, ef_norm.exit_code, ef_norm.signal, now)
         set ef_engine to engine
         set ef_engine.supervisor to ef_finish.supervisor
@@ -541,7 +616,7 @@ module AppEntrCore
     to ae_run_once(paths, options, runner, now)
         set ro_engine to ae_engine_new_at(paths, options, now)
         set ro_engine to ae_engine_prime_initial(ro_engine, now)
-        set ro_tick to ae_engine_tick(ro_engine, now + options.debounce + options.poll_interval, runner)
+        set ro_tick to ae_engine_tick(ro_engine, now + ro_engine.options.debounce + ro_engine.options.poll_interval, runner)
         give back ro_tick
     end
 

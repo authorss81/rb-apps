@@ -193,6 +193,28 @@ module EntrWatch
         give back wrp_watcher
     end
 
+    to watch_add_paths(watcher, paths)
+        set waps_watcher to watcher
+        if is_list(paths) is no then
+            give back waps_watcher
+        end
+        for each waps_path in paths
+            set waps_watcher to watch_add_path(waps_watcher, waps_path)
+        end
+        give back waps_watcher
+    end
+
+    to watch_remove_paths(watcher, paths)
+        set wrps_watcher to watcher
+        if is_list(paths) is no then
+            give back wrps_watcher
+        end
+        for each wrps_path in paths
+            set wrps_watcher to watch_remove_path(wrps_watcher, wrps_path)
+        end
+        give back wrps_watcher
+    end
+
     to watch_pending_path_append(paths, path)
         set wpp_out to paths
         if watch_has_path(wpp_out, path) is no and length(wpp_out) < WATCH_MAX_PENDING_PATHS then
