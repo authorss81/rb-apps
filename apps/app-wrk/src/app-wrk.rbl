@@ -1,0 +1,9 @@
+// app-wrk entry point. The engine lives in src/modules/wrk_core.rbl.
+import wrk_core
+
+set wr_result to wrk_core.main(sys.argv())
+if wr_result.ok is no then
+    // Redblue has no process-exit API, so a deliberate assertion carries the
+    // recorded usage status to the process exit code for CLI callers.
+    assert("app-wrk exited with status " + to_text(wr_result.status), "app-wrk succeeded")
+end

@@ -1,0 +1,298 @@
+test "wrk: defaults are safe and documented"
+    import wrk_core
+    set options to wrk_core.default_options()
+    expect options.threads to be 2
+    expect options.connections to be 10
+    expect options.duration_seconds to be 10
+    expect options.timeout_seconds to be 2
+    expect options.method to be "GET"
+    expect options.url to be ""
+    expect options.headers to be []
+    expect options.json to be no
+    expect options.latency to be no
+    expect options.dry_run to be no
+    expect options.max_requests to be 2000000
+end
+
+test "wrk: parse_args accepts regular long and joined flag forms"
+    import wrk_core
+    set parsed to wrk_core.parse_args(["-t", "4", "-c=12", "-d", "250ms", "-H", "X-Test: 1", "-H", "Accept: */*", "--timeout", "1.5s", "--method", "post", "--body", "hi", "--json", "--latency", "http://127.0.0.1:9/"])
+    expect parsed.ok to be yes
+    expect parsed.options.threads to be 4
+    expect parsed.options.connections to be 12
+    expect parsed.options.duration_seconds to be 0.25
+    expect parsed.options.timeout_seconds to be 1.5
+    expect parsed.options.method to be "POST"
+    expect parsed.options.body to be "hi"
+    expect length(parsed.options.headers) to be 2
+    expect parsed.options.headers[0].name to be "X-Test"
+    expect parsed.options.headers[1].value to be "*/*"
+    expect parsed.options.json to be yes
+    expect parsed.options.latency to be yes
+    expect parsed.options.url to be "http://127.0.0.1:9/"
+end
+
+test "wrk: parse_args handles attached short values and a leading separator"
+    import wrk_core
+    set parsed to wrk_core.parse_args(["--", "-t2", "-c3", "-d10ms", "-HX-A: b", "echo://local"])
+    expect parsed.ok to be yes
+    expect parsed.options.threads to be 2
+    expect parsed.options.connections to be 3
+    expect parsed.options.duration_seconds to be 0.01
+    expect length(parsed.options.headers) to be 1
+    expect parsed.options.headers[0].name to be "X-A"
+    expect parsed.options.url to be "echo://local"
+end
+
+test "wrk: parse_args rejects invalid -t -c -d header method and unknown flags"
+    import wrk_core
+    expect wrk_core.parse_args(["-t", "0", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-t", "1.5", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-c", "-2", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-c", "100001", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-d", "0", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-d", "abc", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-d", "1d", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-H", "Broken", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-H", "Bad Name: x", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-H", "X: a\r\nY: b", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["--method", "PUT", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["--wat", "http://x/"]).ok to be no
+    expect wrk_core.parse_args(["-t"]).ok to be no
+end
+
+test "wrk: header parsing preserves colons in values and rejects injection"
+    import wrk_core
+    set good to wrk_core.parse_header("X-Trace: a:b:c")
+    expect good.ok to be yes
+    expect good.header.name to be "X-Trace"
+    expect good.header.value to be "a:b:c"
+    expect good.header.raw to be "X-Trace: a:b:c"
+    set bad_name to wrk_core.parse_header("Bad Name: x")
+    expect bad_name.ok to be no
+    set empty_value to wrk_core.parse_header("X-Empty:")
+    expect empty_value.ok to be yes
+    expect empty_value.header.value to be ""
+end
+
+test "wrk: duration parser supports seconds milliseconds minutes and hours"
+    import wrk_core
+    expect wrk_core.parse_duration_text("30").seconds to be 30
+    expect wrk_core.parse_duration_text("500ms").seconds to be 0.5
+    expect wrk_core.parse_duration_text("2m").seconds to be 120
+    expect wrk_core.parse_duration_text("1h").seconds to be 3600
+    expect wrk_core.parse_duration_text("0").ok to be no
+    expect wrk_core.parse_duration_text("-1s").ok to be no
+    expect wrk_core.parse_duration_text("x").ok to be no
+end
+
+test "wrk: URL validation accepts http https echo and rejects malformed targets"
+    import wrk_core
+    expect wrk_core.is_supported_url("http://127.0.0.1:8080/") to be yes
+    expect wrk_core.is_supported_url("https://example.com/a") to be yes
+    expect wrk_core.is_supported_url("echo://local") to be yes
+    expect wrk_core.is_supported_url("http://") to be no
+    expect wrk_core.is_supported_url("ftp://example.com/") to be no
+    expect wrk_core.is_supported_url("") to be no
+end
+
+test "wrk: scripted benchmark reports throughput percentiles and keep-alive reuse"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 2
+    set options.connections to 2
+    set options.duration_seconds to 0.01
+    set options.url to "http://bench.local/"
+    set opens to [{error: "", latency_ms: 1}, {error: "", latency_ms: 1}]
+    set responses to [{latency_ms: 2, status: 200, body: "ok", bytes_in: 2}]
+    set run to wrk_core.run_benchmark_with_driver(options, wrk_core.driver_scripted(opens, responses))
+    expect run.report.requests >= 6 to be yes
+    expect run.report.completed to be run.report.requests
+    expect run.report.success to be run.report.requests
+    expect run.report.errors to be 0
+    expect run.report.connection_opens to be 2
+    expect run.report.connection_reuses >= 1 to be yes
+    expect run.report.connection_closes to be 0
+    expect run.report.requests_per_sec > 0 to be yes
+    expect run.report.transfer_per_sec > 0 to be yes
+    expect run.report.latency_p50_ms to be 2
+    expect run.report.latency_p90_ms to be 2
+    expect run.report.latency_p99_ms to be 2
+    expect run.report.status_counts[0].key to be "200"
+    expect run.report.histogram.count to be run.report.completed
+end
+
+test "wrk: setup failures are counted and excluded from latency samples"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 1
+    set options.connections to 1
+    set options.duration_seconds to 0.02
+    set options.reconnect_delay_ms to 1
+    set options.url to "http://bench.local/"
+    set opens to [{error: "connection refused", setup_latency_ms: 3}, {error: "", setup_latency_ms: 1}]
+    set responses to [{latency_ms: 7, status: 200, body: "ok", bytes_in: 2}]
+    set run to wrk_core.run_benchmark_with_driver(options, wrk_core.driver_scripted(opens, responses))
+    expect run.report.connect_errors to be 1
+    expect run.report.setup_failures to be 1
+    expect run.report.completed >= 2 to be yes
+    expect run.report.latency_min_ms to be 7
+    expect run.report.latency_p50_ms to be 7
+    expect run.report.latency_max_ms to be 7
+    expect run.report.histogram.min_us to be 7000
+end
+
+test "wrk: non-2xx responses stay in the latency distribution and count as errors"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 1
+    set options.connections to 1
+    set options.duration_seconds to 0.01
+    set options.reconnect_delay_ms to 1
+    set options.url to "http://bench.local/"
+    set responses to [{latency_ms: 5, status: 500, body: "bad"}, {latency_ms: 7, status: 200, body: "ok"}]
+    set run to wrk_core.run_benchmark_with_driver(options, wrk_core.driver_scripted([], responses))
+    expect run.report.completed >= 2 to be yes
+    expect run.report.non_2xx_errors >= 1 to be yes
+    expect run.report.success >= 1 to be yes
+    expect run.report.errors to be run.report.non_2xx_errors
+    expect run.report.latency_min_ms to be 5
+    expect run.report.latency_max_ms to be 7
+    expect run.report.histogram.count to be run.report.completed
+    set status_keys to []
+    for each status_entry in run.report.status_counts
+        set status_keys to push(status_keys, status_entry.key)
+    end
+    expect text.contains(text.join(status_keys, ","), "500") to be yes
+    expect text.contains(text.join(status_keys, ","), "200") to be yes
+end
+
+test "wrk: transport errors are counted separately and never sampled"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 1
+    set options.connections to 1
+    set options.duration_seconds to 0.01
+    set options.reconnect_delay_ms to 1
+    set options.url to "http://bench.local/"
+    set responses to [{latency_ms: 2, status: 0, error: "timeout while reading", body: ""}]
+    set run to wrk_core.run_benchmark_with_driver(options, wrk_core.driver_scripted([], responses))
+    expect run.report.completed to be 0
+    expect run.report.socket_errors >= 1 to be yes
+    expect run.report.timeouts to be run.report.socket_errors
+    expect run.report.latency_p50_ms to be 0
+    expect run.report.latency_min_ms to be 0
+    expect run.report.histogram.count to be 0
+    expect run.report.status_counts[0].key to be "socket_error"
+end
+
+test "wrk: server closes trigger reconnects instead of stale keep-alive reuse"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 1
+    set options.connections to 1
+    set options.duration_seconds to 0.01
+    set options.reconnect_delay_ms to 1
+    set options.url to "http://bench.local/"
+    set responses to [{latency_ms: 1, status: 200, body: "ok", close: yes}]
+    set run to wrk_core.run_benchmark_with_driver(options, wrk_core.driver_scripted([], responses))
+    expect run.report.connection_closes >= 1 to be yes
+    expect run.report.connection_opens > 1 to be yes
+    expect run.report.connection_reuses to be 0
+    expect run.report.completed to be run.report.requests
+end
+
+test "wrk: histogram add and merge keep immutable bucket totals"
+    import wrk_core
+    set hist to wrk_core.histogram_new()
+    set hist to wrk_core.histogram_add(hist, 0.5)
+    set hist to wrk_core.histogram_add(hist, 2)
+    set hist to wrk_core.histogram_add(hist, 10)
+    set hist to wrk_core.histogram_add(hist, 50)
+    set hist to wrk_core.histogram_add(hist, 40000)
+    expect hist.count to be 5
+    expect hist.overflow to be 1
+    expect hist.min_us to be 500
+    expect hist.max_us to be 40000000
+    expect hist.counts[2] to be 1
+    expect hist.counts[4] to be 1
+    expect hist.counts[6] to be 1
+    expect hist.counts[8] to be 1
+    set other to wrk_core.histogram_add(wrk_core.histogram_new(), 1)
+    set merged to wrk_core.histogram_merge(hist, other)
+    expect merged.count to be 6
+    expect merged.overflow to be 1
+    expect merged.min_us to be 500
+    expect merged.max_us to be 40000000
+    expect merged.counts[3] to be 1
+end
+
+test "wrk: text and JSON reports expose throughput errors and percentiles"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.threads to 1
+    set options.connections to 1
+    set options.duration_seconds to 0.01
+    set options.reconnect_delay_ms to 1
+    set options.url to "http://bench.local/"
+    set responses to [{latency_ms: 5, status: 500, body: "bad"}, {latency_ms: 7, status: 200, body: "ok"}]
+    set run to wrk_core.run_benchmark_with_driver(options, wrk_core.driver_scripted([], responses))
+    set report_text to wrk_core.render_text_report(run.report)
+    expect text.contains(report_text, "Requests/sec:") to be yes
+    expect text.contains(report_text, "Transfer/sec:") to be yes
+    expect text.contains(report_text, "p50") to be yes
+    expect text.contains(report_text, "p90") to be yes
+    expect text.contains(report_text, "p99") to be yes
+    expect text.contains(report_text, "Errors:") to be yes
+    expect text.contains(report_text, "Keep-alive:") to be yes
+    set json_text to wrk_core.render_json_report(run.report)
+    set parsed to json.parse(json_text)
+    expect parsed.requests to be run.report.requests
+    expect parsed.completed to be run.report.completed
+    expect parsed.errors to be run.report.errors
+    expect parsed.requests_per_sec > 0 to be yes
+    expect parsed.latency_p50_ms to be run.report.latency_p50_ms
+    expect parsed.latency_p90_ms to be run.report.latency_p90_ms
+    expect parsed.latency_p99_ms to be run.report.latency_p99_ms
+end
+
+test "wrk: make_request carries method URL body and scripted headers"
+    import wrk_core
+    set options to wrk_core.default_options()
+    set options.method to "POST"
+    set options.url to "http://bench.local/submit"
+    set options.body to "hello"
+    set header_a to wrk_core.parse_header("X-Test: one")
+    set header_b to wrk_core.parse_header("Authorization: Bearer token")
+    set options.headers to [header_a.header, header_b.header]
+    set request to wrk_core.make_request(options, 3)
+    expect request.method to be "POST"
+    expect request.url to be "http://bench.local/submit"
+    expect request.body to be "hello"
+    expect request.connection_id to be 3
+    expect length(request.headers) to be 2
+    expect request.headers[0].name to be "X-Test"
+    expect request.headers[1].value to be "Bearer token"
+    expect wrk_core.request_bytes_out(request) > length(bytes_from_text("hello")) to be yes
+end
+
+test "wrk: main rejects invalid arguments and runs the deterministic echo target"
+    import wrk_core
+    set bad_t to wrk_core.main(["-t", "0", "-c", "1", "-d", "1ms", "echo://local"])
+    expect bad_t.ok to be no
+    expect bad_t.status to be 2
+    set bad_c to wrk_core.main(["-t", "1", "-c", "nope", "-d", "1ms", "echo://local"])
+    expect bad_c.ok to be no
+    expect bad_c.status to be 2
+    set bad_d to wrk_core.main(["-t", "1", "-c", "1", "-d", "-1", "echo://local"])
+    expect bad_d.ok to be no
+    expect bad_d.status to be 2
+    set bad_url to wrk_core.main(["-t", "1", "-c", "1", "-d", "1ms", "ftp://example.com/"])
+    expect bad_url.ok to be no
+    expect bad_url.status to be 2
+    set good to wrk_core.main(["-t", "1", "-c", "1", "-d", "2ms", "--json", "echo://local"])
+    expect good.ok to be yes
+    expect good.status to be 0
+    expect good.report.requests >= 1 to be yes
+    expect good.report.connection_opens to be 1
+end

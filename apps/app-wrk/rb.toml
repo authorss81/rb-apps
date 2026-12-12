@@ -1,0 +1,4 @@
+[package]
+name = "app-wrk"
+version = "0.1.0"
+description = "Duration-bounded HTTP benchmark with keep-alive pools and latency percentiles"

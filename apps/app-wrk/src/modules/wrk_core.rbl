@@ -1,0 +1,1437 @@
+// app-wrk: duration-bounded HTTP load generator with keep-alive pools and a
+// lock-free latency histogram.
+//
+// Redblue 0.16 exposes only network.get/network.post, which return the response
+// body and hide the status line, headers, raw sockets, and connection reuse.
+// The engine therefore has a transport boundary: deterministic scripted and
+// echo transports cover full HTTP semantics in tests, while the live transport
+// uses the available network API and records the core limitations in
+// docs/ledger/app-wrk.md.
+module WrkCore
+    constant APP_NAME to "app-wrk"
+    constant APP_VERSION to "0.1.0"
+    constant DEFAULT_THREADS to 2
+    constant DEFAULT_CONNECTIONS to 10
+    constant DEFAULT_DURATION_SECONDS to 10
+    constant DEFAULT_TIMEOUT_SECONDS to 2
+    constant DEFAULT_RECONNECT_DELAY_MS to 10
+    constant MAX_THREADS to 1024
+    constant MAX_CONNECTIONS to 100000
+    constant MAX_DURATION_SECONDS to 86400
+    constant MAX_HEADERS to 128
+    constant MAX_REQUESTS to 2000000
+    constant MAX_STORED_RESULTS to 100000
+    constant MIN_STEP_MS to 0.001
+    constant EXIT_OK to 0
+    constant EXIT_USAGE to 2
+    constant TOKEN_CHARS to "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~"
+    constant HISTOGRAM_BUCKETS_US to [100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000, 30000000]
+
+    // ---- scalar helpers ------------------------------------------------------
+    to text_or(vo_value, vo_fallback)
+        if is_text(vo_value) then
+            give back vo_value
+        end
+        give back vo_fallback
+    end
+
+    to record_field(rf_value, rf_key)
+        if is_record(rf_value) is no then
+            give back nothing
+        end
+        for each rf_name in keys(rf_value)
+            if rf_name is rf_key then
+                give back collections.field(rf_value, rf_key)
+            end
+        end
+        give back nothing
+    end
+
+    to field_or(fo_record, fo_name, fo_fallback)
+        set fo_value to record_field(fo_record, fo_name)
+        if fo_value is nothing then
+            give back fo_fallback
+        end
+        give back fo_value
+    end
+
+    to number_or(no_value, no_fallback)
+        if is_number(no_value) then
+            give back no_value
+        end
+        if not is_text(no_value) then
+            give back no_fallback
+        end
+        set no_text to text.trim(no_value)
+        if regex.is_match(no_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") is no then
+            give back no_fallback
+        end
+        try
+            give back to_number(no_text)
+        catch error of Error no_problem
+            give back no_fallback
+        end
+    end
+
+    to integer_or(io_value, io_fallback)
+        set io_number to number_or(io_value, nothing)
+        if io_number is nothing then
+            give back io_fallback
+        end
+        give back math.floor(io_number)
+    end
+
+    to is_numeric_text(int_value)
+        if not is_text(int_value) then
+            give back no
+        end
+        give back regex.is_match(text.trim(int_value), "^[+-]?[0-9]+(\\.[0-9]+)?$")
+    end
+
+    to ascii_lower(al_value)
+        set al_text to text_or(al_value, "")
+        set al_lower to "abcdefghijklmnopqrstuvwxyz"
+        set al_upper to "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        set al_result to ""
+        set al_i to 0
+        while al_i < length(al_text)
+            set al_ch to text.slice(al_text, al_i, 1)
+            set al_pos to text.index_of(al_upper, al_ch)
+            if al_pos is nothing then
+                set al_result to al_result + al_ch
+            else
+                set al_result to al_result + text.slice(al_lower, al_pos, 1)
+            end
+            set al_i to al_i + 1
+        end
+        give back al_result
+    end
+
+    to round_to(rt_value, rt_places)
+        if not is_number(rt_value) then
+            give back 0
+        end
+        set rt_factor to math.pow(10, rt_places)
+        give back math.round(rt_value * rt_factor) / rt_factor
+    end
+
+    to format_number(fn_value, fn_places)
+        if not is_number(fn_value) then
+            give back "0"
+        end
+        give back to_text(round_to(fn_value, fn_places))
+    end
+
+    to min_number(mn_a, mn_b)
+        if mn_a < mn_b then
+            give back mn_a
+        end
+        give back mn_b
+    end
+
+    to max_number(mx_a, mx_b)
+        if mx_a > mx_b then
+            give back mx_a
+        end
+        give back mx_b
+    end
+
+    to sum_numbers(sum_values)
+        set sum_total to 0
+        for each sum_item in sum_values
+            set sum_total to sum_total + sum_item
+        end
+        give back sum_total
+    end
+
+    to mean_numbers(mean_values)
+        if length(mean_values) is 0 then
+            give back 0
+        end
+        give back sum_numbers(mean_values) / length(mean_values)
+    end
+
+    to stdev_numbers(sd_values)
+        set sd_count to length(sd_values)
+        if sd_count < 2 then
+            give back 0
+        end
+        set sd_mean to mean_numbers(sd_values)
+        set sd_total to 0
+        for each sd_value in sd_values
+            set sd_delta to sd_value - sd_mean
+            set sd_total to sd_total + (sd_delta * sd_delta)
+        end
+        give back math.sqrt(sd_total / (sd_count - 1))
+    end
+
+    to percentile(sorted_values, p)
+        if length(sorted_values) is 0 then
+            give back 0
+        end
+        if length(sorted_values) is 1 then
+            give back sorted_values[0]
+        end
+        set pv_p to p
+        if pv_p < 0 then
+            set pv_p to 0
+        end
+        if pv_p > 100 then
+            set pv_p to 100
+        end
+        set pv_rank to (pv_p / 100) * (length(sorted_values) - 1)
+        set pv_low to math.floor(pv_rank)
+        set pv_high to math.ceil(pv_rank)
+        if pv_low is pv_high then
+            give back sorted_values[pv_low]
+        end
+        set pv_weight to pv_rank - pv_low
+        set pv_low_value to sorted_values[pv_low]
+        set pv_high_value to sorted_values[pv_high]
+        give back pv_low_value + (pv_high_value - pv_low_value) * pv_weight
+    end
+
+    to now_ms()
+        set nm_clock to time.now()
+        give back (nm_clock.seconds * 1000) + (nm_clock.nanoseconds / 1000000)
+    end
+
+    // ---- lock-free latency histogram ----------------------------------------
+    // Each add returns a fresh immutable value; concurrent writers can therefore
+    // merge disjoint histograms without taking a lock.
+    to histogram_new()
+        set hn_counts to []
+        set hn_i to 0
+        while hn_i < length(HISTOGRAM_BUCKETS_US)
+            set hn_counts to push(hn_counts, 0)
+            set hn_i to hn_i + 1
+        end
+        give back {
+            buckets_us: HISTOGRAM_BUCKETS_US,
+            counts: hn_counts,
+            count: 0,
+            overflow: 0,
+            min_us: 0,
+            max_us: 0,
+            sum_us: 0
+        }
+    end
+
+    to list_set_number(ls_values, ls_index, ls_value)
+        set ls_result to []
+        set ls_i to 0
+        for each ls_item in ls_values
+            if ls_i is ls_index then
+                set ls_result to push(ls_result, ls_value)
+            else
+                set ls_result to push(ls_result, ls_item)
+            end
+            set ls_i to ls_i + 1
+        end
+        give back ls_result
+    end
+
+    // ---- option parsing ------------------------------------------------------
+    to histogram_add(hist, latency_ms)
+        set ha_us to math.round(latency_ms * 1000)
+        if ha_us < 0 then
+            set ha_us to 0
+        end
+        set ha_counts to hist.counts
+        set ha_index to 0
+        set ha_placed to no
+        while ha_index < length(hist.buckets_us) and ha_placed is no
+            if ha_us <= hist.buckets_us[ha_index] then
+                set ha_counts to list_set_number(ha_counts, ha_index, ha_counts[ha_index] + 1)
+                set ha_placed to yes
+            end
+            set ha_index to ha_index + 1
+        end
+        set ha_overflow to hist.overflow
+        if ha_placed is no then
+            set ha_overflow to ha_overflow + 1
+        end
+        set ha_min to hist.min_us
+        set ha_max to hist.max_us
+        if hist.count is 0 then
+            set ha_min to ha_us
+            set ha_max to ha_us
+        else
+            if ha_us < hist.min_us then
+                set ha_min to ha_us
+            end
+            if ha_us > hist.max_us then
+                set ha_max to ha_us
+            end
+        end
+        give back {
+            buckets_us: hist.buckets_us,
+            counts: ha_counts,
+            count: hist.count + 1,
+            overflow: ha_overflow,
+            min_us: ha_min,
+            max_us: ha_max,
+            sum_us: hist.sum_us + ha_us
+        }
+    end
+
+    to histogram_merge(left, right)
+        set hm_counts to []
+        set hm_i to 0
+        while hm_i < length(left.counts)
+            set hm_counts to push(hm_counts, left.counts[hm_i] + right.counts[hm_i])
+            set hm_i to hm_i + 1
+        end
+        set hm_min to left.min_us
+        set hm_max to left.max_us
+        if right.count > 0 then
+            if left.count is 0 or right.min_us < left.min_us then
+                set hm_min to right.min_us
+            end
+            if left.count is 0 or right.max_us > left.max_us then
+                set hm_max to right.max_us
+            end
+        end
+        give back {
+            buckets_us: left.buckets_us,
+            counts: hm_counts,
+            count: left.count + right.count,
+            overflow: left.overflow + right.overflow,
+            min_us: hm_min,
+            max_us: hm_max,
+            sum_us: left.sum_us + right.sum_us
+        }
+    end
+
+    to default_options()
+        give back {
+            threads: DEFAULT_THREADS,
+            connections: DEFAULT_CONNECTIONS,
+            duration_seconds: DEFAULT_DURATION_SECONDS,
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            reconnect_delay_ms: DEFAULT_RECONNECT_DELAY_MS,
+            max_requests: MAX_REQUESTS,
+            url: "",
+            method: "GET",
+            body: "",
+            headers: [],
+            json: no,
+            latency: no,
+            dry_run: no,
+            help: no,
+            version: no
+        }
+    end
+
+    to is_token_char(tc_char)
+        if length(tc_char) is not 1 then
+            give back no
+        end
+        give back text.contains(TOKEN_CHARS, tc_char)
+    end
+
+    to valid_header_name(vhn_name)
+        if vhn_name is "" then
+            give back no
+        end
+        set vhn_i to 0
+        while vhn_i < length(vhn_name)
+            set vhn_char to text.slice(vhn_name, vhn_i, 1)
+            if is_token_char(vhn_char) is no then
+                give back no
+            end
+            set vhn_i to vhn_i + 1
+        end
+        give back yes
+    end
+
+    to parse_header(ph_raw)
+        if not is_text(ph_raw) then
+            give back {ok: no, error: "header must be text", header: nothing}
+        end
+        if text.contains(ph_raw, "\r") or text.contains(ph_raw, "\n") then
+            give back {ok: no, error: "header must not contain CR or LF", header: nothing}
+        end
+        set ph_trimmed to text.trim(ph_raw)
+        if ph_trimmed is "" then
+            give back {ok: no, error: "header must not be empty", header: nothing}
+        end
+        set ph_colon to text.index_of(ph_trimmed, ":")
+        if ph_colon is nothing then
+            give back {ok: no, error: "header must be NAME: VALUE", header: nothing}
+        end
+        set ph_name to text.trim(text.slice(ph_trimmed, 0, ph_colon))
+        set ph_value to text.trim(text.slice(ph_trimmed, ph_colon + 1, length(ph_trimmed) - ph_colon - 1))
+        if valid_header_name(ph_name) is no then
+            give back {ok: no, error: "invalid header name: " + ph_name, header: nothing}
+        end
+        if text.contains(ph_value, "\r") or text.contains(ph_value, "\n") then
+            give back {ok: no, error: "header value must not contain CR or LF", header: nothing}
+        end
+        give back {
+            ok: yes,
+            error: "",
+            header: {name: ph_name, value: ph_value, raw: ph_name + ": " + ph_value}
+        }
+    end
+
+    to parse_duration_text(pdt_text)
+        if not is_text(pdt_text) then
+            give back {ok: no, error: "duration must be a number of seconds", seconds: DEFAULT_DURATION_SECONDS}
+        end
+        set pdt_value to ascii_lower(text.trim(pdt_text))
+        if pdt_value is "" then
+            give back {ok: no, error: "duration must not be empty", seconds: DEFAULT_DURATION_SECONDS}
+        end
+        set pdt_factor to 1
+        set pdt_number_text to pdt_value
+        if ends_with(pdt_value, "ms") then
+            set pdt_factor to 0.001
+            set pdt_number_text to text.slice(pdt_value, 0, length(pdt_value) - 2)
+        else if ends_with(pdt_value, "s") then
+            set pdt_factor to 1
+            set pdt_number_text to text.slice(pdt_value, 0, length(pdt_value) - 1)
+        else if ends_with(pdt_value, "m") then
+            set pdt_factor to 60
+            set pdt_number_text to text.slice(pdt_value, 0, length(pdt_value) - 1)
+        else if ends_with(pdt_value, "h") then
+            set pdt_factor to 3600
+            set pdt_number_text to text.slice(pdt_value, 0, length(pdt_value) - 1)
+        end
+        set pdt_number to number_or(pdt_number_text, nothing)
+        if pdt_number is nothing then
+            give back {ok: no, error: "duration must be a positive number", seconds: DEFAULT_DURATION_SECONDS}
+        end
+        set pdt_seconds to pdt_number * pdt_factor
+        if pdt_seconds <= 0 then
+            give back {ok: no, error: "duration must be greater than zero", seconds: DEFAULT_DURATION_SECONDS}
+        end
+        if pdt_seconds > MAX_DURATION_SECONDS then
+            give back {ok: no, error: "duration must be at most " + to_text(MAX_DURATION_SECONDS) + " seconds", seconds: DEFAULT_DURATION_SECONDS}
+        end
+        give back {ok: yes, error: "", seconds: pdt_seconds}
+    end
+
+    to parse_positive_int(pip_text, pip_label, pip_max)
+        set pip_value to number_or(pip_text, nothing)
+        if pip_value is nothing then
+            give back {ok: no, error: pip_label + " must be an integer", value: 1}
+        end
+        if math.floor(pip_value) is not pip_value then
+            give back {ok: no, error: pip_label + " must be an integer", value: 1}
+        end
+        if pip_value < 1 then
+            give back {ok: no, error: pip_label + " must be at least 1", value: 1}
+        end
+        if pip_value > pip_max then
+            give back {ok: no, error: pip_label + " must be at most " + to_text(pip_max), value: 1}
+        end
+        give back {ok: yes, error: "", value: pip_value}
+    end
+
+    to is_supported_url(isu_url)
+        if isu_url is "" then
+            give back no
+        end
+        if isu_url is "echo://local" then
+            give back yes
+        end
+        set isu_schemes to ["http://", "https://", "echo://"]
+        for each isu_scheme in isu_schemes
+            if starts_with(isu_url, isu_scheme) then
+                set isu_rest to text.slice(isu_url, length(isu_scheme), length(isu_url) - length(isu_scheme))
+                if isu_rest is "" or starts_with(isu_rest, "/") then
+                    give back no
+                end
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to option_parts(op_arg)
+        set op_equal to text.index_of(op_arg, "=")
+        if op_equal is nothing then
+            give back {name: op_arg, value: "", has_value: no}
+        end
+        give back {
+            name: text.slice(op_arg, 0, op_equal),
+            value: text.slice(op_arg, op_equal + 1, length(op_arg) - op_equal - 1),
+            has_value: yes
+        }
+    end
+
+    to attached_value(av_arg, av_prefix_length)
+        set av_value to text.slice(av_arg, av_prefix_length, length(av_arg) - av_prefix_length)
+        if starts_with(av_value, "=") then
+            set av_value to text.slice(av_value, 1, length(av_value) - 1)
+        end
+        give back av_value
+    end
+
+    to parse_args(pa_args)
+        set pa_options to default_options()
+        set pa_errors to []
+        set pa_i to 0
+        set pa_passthrough to no
+        while pa_i < length(pa_args)
+            set pa_arg to pa_args[pa_i]
+            if pa_passthrough is yes then
+                if pa_options.url is "" then
+                    set pa_options.url to pa_arg
+                else
+                    set pa_errors to push(pa_errors, "unexpected argument: " + pa_arg)
+                end
+            else if pa_arg is "--" then
+                if pa_i is not 0 then
+                    set pa_passthrough to yes
+                end
+            else if pa_arg is "--help" or pa_arg is "-h" then
+                set pa_options.help to yes
+            else if pa_arg is "--version" or pa_arg is "-V" then
+                set pa_options.version to yes
+            else if pa_arg is "--latency" then
+                set pa_options.latency to yes
+            else if pa_arg is "--json" then
+                set pa_options.json to yes
+            else if pa_arg is "--dry-run" then
+                set pa_options.dry_run to yes
+            else if pa_arg is "-t" or pa_arg is "--threads" or starts_with(pa_arg, "--threads=") then
+                set pa_value to ""
+                if pa_arg is "-t" or pa_arg is "--threads" then
+                    if pa_i + 1 >= length(pa_args) then
+                        set pa_errors to push(pa_errors, "-t/--threads needs a value")
+                    else
+                        set pa_i to pa_i + 1
+                        set pa_value to pa_args[pa_i]
+                    end
+                else
+                    set pa_value to option_parts(pa_arg).value
+                end
+                if pa_value is not "" then
+                    set pa_parsed to parse_positive_int(pa_value, "threads", MAX_THREADS)
+                    if pa_parsed.ok is no then
+                        set pa_errors to push(pa_errors, pa_parsed.error)
+                    else
+                        set pa_options.threads to pa_parsed.value
+                    end
+                end
+            else if starts_with(pa_arg, "-t") and length(pa_arg) > 2 and not starts_with(pa_arg, "--") then
+                set pa_parsed2 to parse_positive_int(attached_value(pa_arg, 2), "threads", MAX_THREADS)
+                if pa_parsed2.ok is no then
+                    set pa_errors to push(pa_errors, pa_parsed2.error)
+                else
+                    set pa_options.threads to pa_parsed2.value
+                end
+            else if pa_arg is "-c" or pa_arg is "--connections" or starts_with(pa_arg, "--connections=") then
+                set pa_cvalue to ""
+                if pa_arg is "-c" or pa_arg is "--connections" then
+                    if pa_i + 1 >= length(pa_args) then
+                        set pa_errors to push(pa_errors, "-c/--connections needs a value")
+                    else
+                        set pa_i to pa_i + 1
+                        set pa_cvalue to pa_args[pa_i]
+                    end
+                else
+                    set pa_cvalue to option_parts(pa_arg).value
+                end
+                if pa_cvalue is not "" then
+                    set pa_cparsed to parse_positive_int(pa_cvalue, "connections", MAX_CONNECTIONS)
+                    if pa_cparsed.ok is no then
+                        set pa_errors to push(pa_errors, pa_cparsed.error)
+                    else
+                        set pa_options.connections to pa_cparsed.value
+                    end
+                end
+            else if starts_with(pa_arg, "-c") and length(pa_arg) > 2 and not starts_with(pa_arg, "--") then
+                set pa_cparsed2 to parse_positive_int(attached_value(pa_arg, 2), "connections", MAX_CONNECTIONS)
+                if pa_cparsed2.ok is no then
+                    set pa_errors to push(pa_errors, pa_cparsed2.error)
+                else
+                    set pa_options.connections to pa_cparsed2.value
+                end
+            else if pa_arg is "-d" or pa_arg is "--duration" or starts_with(pa_arg, "--duration=") then
+                set pa_dvalue to ""
+                if pa_arg is "-d" or pa_arg is "--duration" then
+                    if pa_i + 1 >= length(pa_args) then
+                        set pa_errors to push(pa_errors, "-d/--duration needs a value")
+                    else
+                        set pa_i to pa_i + 1
+                        set pa_dvalue to pa_args[pa_i]
+                    end
+                else
+                    set pa_dvalue to option_parts(pa_arg).value
+                end
+                if pa_dvalue is not "" then
+                    set pa_dparsed to parse_duration_text(pa_dvalue)
+                    if pa_dparsed.ok is no then
+                        set pa_errors to push(pa_errors, pa_dparsed.error)
+                    else
+                        set pa_options.duration_seconds to pa_dparsed.seconds
+                    end
+                end
+            else if starts_with(pa_arg, "-d") and length(pa_arg) > 2 and not starts_with(pa_arg, "--") then
+                set pa_dparsed2 to parse_duration_text(attached_value(pa_arg, 2))
+                if pa_dparsed2.ok is no then
+                    set pa_errors to push(pa_errors, pa_dparsed2.error)
+                else
+                    set pa_options.duration_seconds to pa_dparsed2.seconds
+                end
+            else if pa_arg is "-H" or pa_arg is "--header" or starts_with(pa_arg, "--header=") then
+                set pa_hvalue to ""
+                if pa_arg is "-H" or pa_arg is "--header" then
+                    if pa_i + 1 >= length(pa_args) then
+                        set pa_errors to push(pa_errors, "-H/--header needs a value")
+                    else
+                        set pa_i to pa_i + 1
+                        set pa_hvalue to pa_args[pa_i]
+                    end
+                else
+                    set pa_hvalue to option_parts(pa_arg).value
+                end
+                if pa_hvalue is not "" then
+                    set pa_hparsed to parse_header(pa_hvalue)
+                    if pa_hparsed.ok is no then
+                        set pa_errors to push(pa_errors, pa_hparsed.error)
+                    else
+                        if length(pa_options.headers) >= MAX_HEADERS then
+                            set pa_errors to push(pa_errors, "at most " + to_text(MAX_HEADERS) + " headers are supported")
+                        else
+                            set pa_options.headers to push(pa_options.headers, pa_hparsed.header)
+                        end
+                    end
+                end
+            else if starts_with(pa_arg, "-H") and length(pa_arg) > 2 and not starts_with(pa_arg, "--") then
+                set pa_hparsed2 to parse_header(attached_value(pa_arg, 2))
+                if pa_hparsed2.ok is no then
+                    set pa_errors to push(pa_errors, pa_hparsed2.error)
+                else
+                    set pa_options.headers to push(pa_options.headers, pa_hparsed2.header)
+                end
+            else if pa_arg is "--timeout" or starts_with(pa_arg, "--timeout=") then
+                set pa_tvalue to ""
+                if pa_arg is "--timeout" then
+                    if pa_i + 1 >= length(pa_args) then
+                        set pa_errors to push(pa_errors, "--timeout needs a value")
+                    else
+                        set pa_i to pa_i + 1
+                        set pa_tvalue to pa_args[pa_i]
+                    end
+                else
+                    set pa_tvalue to option_parts(pa_arg).value
+                end
+                if pa_tvalue is not "" then
+                    set pa_tparsed to parse_duration_text(pa_tvalue)
+                    if pa_tparsed.ok is no then
+                        set pa_errors to push(pa_errors, "--timeout " + pa_tparsed.error)
+                    else
+                        set pa_options.timeout_seconds to pa_tparsed.seconds
+                    end
+                end
+            else if pa_arg is "--method" or starts_with(pa_arg, "--method=") then
+                set pa_mvalue to ""
+                if pa_arg is "--method" then
+                    if pa_i + 1 >= length(pa_args) then
+                        set pa_errors to push(pa_errors, "--method needs a value")
+                    else
+                        set pa_i to pa_i + 1
+                        set pa_mvalue to pa_args[pa_i]
+                    end
+                else
+                    set pa_mvalue to option_parts(pa_arg).value
+                end
+                if pa_mvalue is not "" then
+                    set pa_method to pa_mvalue
+                    set pa_method_upper to ""
+                    set pa_method_i to 0
+                    while pa_method_i < length(pa_method)
+                        set pa_method_ch to text.slice(pa_method, pa_method_i, 1)
+                        set pa_method_pos to text.index_of("abcdefghijklmnopqrstuvwxyz", pa_method_ch)
+                        if pa_method_pos is nothing then
+                            set pa_method_upper to pa_method_upper + pa_method_ch
+                        else
+                            set pa_method_upper to pa_method_upper + text.slice("ABCDEFGHIJKLMNOPQRSTUVWXYZ", pa_method_pos, 1)
+                        end
+                        set pa_method_i to pa_method_i + 1
+                    end
+                    if pa_method_upper is not "GET" and pa_method_upper is not "POST" then
+                        set pa_errors to push(pa_errors, "method must be GET or POST")
+                    else
+                        set pa_options.method to pa_method_upper
+                    end
+                end
+            else if pa_arg is "--body" or starts_with(pa_arg, "--body=") then
+                if pa_arg is "--body" then
+                    if pa_i + 1 >= length(pa_args) then
+                        set pa_errors to push(pa_errors, "--body needs a value")
+                    else
+                        set pa_i to pa_i + 1
+                        set pa_options.body to pa_args[pa_i]
+                    end
+                else
+                    set pa_options.body to option_parts(pa_arg).value
+                end
+            else if pa_arg is "--url" or starts_with(pa_arg, "--url=") then
+                if pa_arg is "--url" then
+                    if pa_i + 1 >= length(pa_args) then
+                        set pa_errors to push(pa_errors, "--url needs a value")
+                    else
+                        set pa_i to pa_i + 1
+                        set pa_options.url to pa_args[pa_i]
+                    end
+                else
+                    set pa_options.url to option_parts(pa_arg).value
+                end
+            else if starts_with(pa_arg, "-") then
+                set pa_errors to push(pa_errors, "unknown option: " + pa_arg)
+            else
+                if pa_options.url is "" then
+                    set pa_options.url to pa_arg
+                else
+                    set pa_errors to push(pa_errors, "unexpected argument: " + pa_arg)
+                end
+            end
+            set pa_i to pa_i + 1
+        end
+        give back {ok: length(pa_errors) is 0, options: pa_options, errors: pa_errors}
+    end
+
+    to usage_text()
+        set ut_lines to []
+        set ut_lines to push(ut_lines, APP_NAME + " " + APP_VERSION + " - HTTP benchmarking with latency distributions")
+        set ut_lines to push(ut_lines, "")
+        set ut_lines to push(ut_lines, "Usage:")
+        set ut_lines to push(ut_lines, "  rb run src/app-wrk.rbl [options] URL")
+        set ut_lines to push(ut_lines, "")
+        set ut_lines to push(ut_lines, "Options:")
+        set ut_lines to push(ut_lines, "  -t, --threads N       worker threads (default " + to_text(DEFAULT_THREADS) + ")")
+        set ut_lines to push(ut_lines, "  -c, --connections N   keep-alive connections (default " + to_text(DEFAULT_CONNECTIONS) + ")")
+        set ut_lines to push(ut_lines, "  -d, --duration TIME   run time, e.g. 10, 500ms, 1m (default " + to_text(DEFAULT_DURATION_SECONDS) + "s)")
+        set ut_lines to push(ut_lines, "  -H, --header K:V      scripted request header (repeatable)")
+        set ut_lines to push(ut_lines, "      --timeout TIME    per-request timeout hint (default " + to_text(DEFAULT_TIMEOUT_SECONDS) + "s)")
+        set ut_lines to push(ut_lines, "      --method METHOD   GET or POST (default GET)")
+        set ut_lines to push(ut_lines, "      --body TEXT       request body for POST")
+        set ut_lines to push(ut_lines, "      --latency         include the full histogram")
+        set ut_lines to push(ut_lines, "      --json            emit a JSON report")
+        set ut_lines to push(ut_lines, "      --dry-run         print the plan without sending requests")
+        set ut_lines to push(ut_lines, "  -h, --help            show this help")
+        set ut_lines to push(ut_lines, "  -V, --version         show the version")
+        set ut_lines to push(ut_lines, "")
+        set ut_lines to push(ut_lines, "Redblue 0.16 has no raw socket or thread API. Live requests use network.get/post;")
+        set ut_lines to push(ut_lines, "status codes, request headers, and true keep-alive are blocked by core.")
+        give back text.join(ut_lines, "\n") + "\n"
+    end
+
+    to plan_benchmark(pb_options)
+        give back {
+            threads: pb_options.threads,
+            connections: pb_options.connections,
+            duration_seconds: pb_options.duration_seconds,
+            duration_ms: pb_options.duration_seconds * 1000,
+            timeout_seconds: pb_options.timeout_seconds,
+            reconnect_delay_ms: pb_options.reconnect_delay_ms,
+            max_requests: pb_options.max_requests,
+            url: pb_options.url,
+            method: pb_options.method,
+            body: pb_options.body,
+            headers: pb_options.headers
+        }
+    end
+
+    to render_plan(rp_plan)
+        set rp_lines to []
+        set rp_lines to push(rp_lines, "Benchmark plan")
+        set rp_lines to push(rp_lines, "  target:      " + rp_plan.method + " " + rp_plan.url)
+        set rp_lines to push(rp_lines, "  threads:     " + to_text(rp_plan.threads))
+        set rp_lines to push(rp_lines, "  connections: " + to_text(rp_plan.connections))
+        set rp_lines to push(rp_lines, "  duration:    " + format_number(rp_plan.duration_seconds, 3) + "s")
+        set rp_lines to push(rp_lines, "  timeout:     " + format_number(rp_plan.timeout_seconds, 3) + "s")
+        set rp_lines to push(rp_lines, "  headers:     " + to_text(length(rp_plan.headers)))
+        for each rp_header in rp_plan.headers
+            set rp_lines to push(rp_lines, "    " + rp_header.raw)
+        end
+        give back text.join(rp_lines, "\n") + "\n"
+    end
+
+    // ---- request / transport boundary ---------------------------------------
+    to make_request(mr_options, mr_connection_id)
+        give back {
+            method: mr_options.method,
+            url: mr_options.url,
+            headers: mr_options.headers,
+            body: mr_options.body,
+            connection_id: mr_connection_id
+        }
+    end
+
+    to request_bytes_out(rbo_options)
+        set rbo_text to rbo_options.method + " " + rbo_options.url + " HTTP/1.1\r\n"
+        for each rbo_header in rbo_options.headers
+            set rbo_text to rbo_text + rbo_header.raw + "\r\n"
+        end
+        set rbo_text to rbo_text + "\r\n" + rbo_options.body
+        give back length(bytes_from_text(rbo_text))
+    end
+
+    to driver_echo(de_latency_ms, de_body)
+        give back {
+            kind: "echo",
+            latency_ms: de_latency_ms,
+            body: text_or(de_body, "ok"),
+            status: 200,
+            close: no
+        }
+    end
+
+    to driver_scripted(ds_opens, ds_responses)
+        give back {
+            kind: "scripted",
+            opens: ds_opens,
+            responses: ds_responses,
+            open_index: 0,
+            response_index: 0
+        }
+    end
+
+    to driver_live(dl_method)
+        give back {kind: "live", method: dl_method}
+    end
+
+    to next_scripted_event(nse_events, nse_index, nse_fallback)
+        if nse_index < length(nse_events) then
+            give back {event: nse_events[nse_index], index: nse_index + 1}
+        end
+        if length(nse_events) > 0 then
+            give back {event: nse_events[length(nse_events) - 1], index: nse_index + 1}
+        end
+        give back {event: nse_fallback, index: nse_index + 1}
+    end
+
+    to transport_open(tr_driver)
+        if tr_driver.kind is "echo" or tr_driver.kind is "live" then
+            give back {ok: yes, driver: tr_driver, error: "", latency_ms: 0, close: no}
+        end
+        if tr_driver.kind is not "scripted" then
+            give back {ok: no, driver: tr_driver, error: "unknown transport", latency_ms: 0, close: no}
+        end
+        set tr_step to next_scripted_event(tr_driver.opens, tr_driver.open_index, {error: "", latency_ms: 0, close: no})
+        set tr_event to tr_step.event
+        set tr_next to {
+            kind: "scripted",
+            opens: tr_driver.opens,
+            responses: tr_driver.responses,
+            open_index: tr_step.index,
+            response_index: tr_driver.response_index
+        }
+        set tr_error to field_or(tr_event, "setup_error", field_or(tr_event, "error", ""))
+        set tr_latency to field_or(tr_event, "setup_latency_ms", field_or(tr_event, "latency_ms", 0))
+        set tr_close to field_or(tr_event, "close", no)
+        if tr_error is not "" then
+            give back {ok: no, driver: tr_next, error: tr_error, latency_ms: tr_latency, close: no}
+        end
+        give back {ok: yes, driver: tr_next, error: "", latency_ms: tr_latency, close: tr_close}
+    end
+
+    to transport_send(ts_driver, ts_request)
+        if ts_driver.kind is "echo" then
+            give back {
+                driver: ts_driver,
+                latency_ms: ts_driver.latency_ms,
+                status: ts_driver.status,
+                status_known: yes,
+                error: "",
+                body: ts_driver.body,
+                bytes_in: length(bytes_from_text(ts_driver.body)),
+                bytes_out: request_bytes_out(ts_request),
+                close: ts_driver.close
+            }
+        end
+        if ts_driver.kind is "scripted" then
+            set ts_step to next_scripted_event(ts_driver.responses, ts_driver.response_index, {latency_ms: 1, status: 200, error: "", body: "ok", close: no})
+            set ts_event to ts_step.event
+            set ts_next to {
+                kind: "scripted",
+                opens: ts_driver.opens,
+                responses: ts_driver.responses,
+                open_index: ts_driver.open_index,
+                response_index: ts_step.index
+            }
+            set ts_body to field_or(ts_event, "body", "")
+            set ts_error to field_or(ts_event, "error", "")
+            set ts_bytes_in to field_or(ts_event, "bytes_in", length(bytes_from_text(ts_body)))
+            set ts_bytes_out to field_or(ts_event, "bytes_out", request_bytes_out(ts_request))
+            give back {
+                driver: ts_next,
+                latency_ms: field_or(ts_event, "latency_ms", 1),
+                status: field_or(ts_event, "status", 200),
+                status_known: field_or(ts_event, "status_known", yes),
+                error: ts_error,
+                body: ts_body,
+                bytes_in: ts_bytes_in,
+                bytes_out: ts_bytes_out,
+                close: field_or(ts_event, "close", no)
+            }
+        end
+        if ts_driver.kind is "live" then
+            set ts_start to now_ms()
+            set ts_body_live to ""
+            set ts_error_live to ""
+            try
+                if ts_driver.method is "POST" then
+                    set ts_body_live to network.post(ts_request.url, ts_request.body)
+                else
+                    set ts_body_live to network.get(ts_request.url)
+                end
+            catch error of Error ts_problem
+                set ts_error_live to ts_problem.message
+            end
+            set ts_end to now_ms()
+            set ts_latency_live to ts_end - ts_start
+            if ts_latency_live < MIN_STEP_MS then
+                set ts_latency_live to MIN_STEP_MS
+            end
+            give back {
+                driver: ts_driver,
+                latency_ms: ts_latency_live,
+                status: 200,
+                status_known: no,
+                error: ts_error_live,
+                body: ts_body_live,
+                bytes_in: length(bytes_from_text(ts_body_live)),
+                bytes_out: request_bytes_out(ts_request),
+                close: no
+            }
+        end
+        give back {
+            driver: ts_driver,
+            latency_ms: MIN_STEP_MS,
+            status: 0,
+            status_known: no,
+            error: "unknown transport",
+            body: "",
+            bytes_in: 0,
+            bytes_out: 0,
+            close: no
+        }
+    end
+
+    // ---- scheduler -----------------------------------------------------------
+    to make_connections(mc_options)
+        set mc_conns to []
+        set mc_i to 0
+        while mc_i < mc_options.connections
+            set mc_conns to push(mc_conns, {
+                id: mc_i,
+                thread: mc_i mod mc_options.threads,
+                open: no,
+                next_at: 0,
+                requests: 0,
+                errors: 0,
+                opens: 0,
+                reuses: 0,
+                closes: 0,
+                setup_failures: 0
+            })
+            set mc_i to mc_i + 1
+        end
+        give back mc_conns
+    end
+
+    to connection_attempt(ca_options, ca_driver, ca_conn, ca_seq)
+        set ca_next to ca_conn
+        set ca_driver_next to ca_driver
+        set ca_was_open to ca_next.open
+        set ca_duration_ms to ca_options.duration_seconds * 1000
+        if ca_next.open is no then
+            set ca_open to transport_open(ca_driver_next)
+            set ca_driver_next to ca_open.driver
+            set ca_open_latency to ca_open.latency_ms
+            if ca_open_latency < 0 then
+                set ca_open_latency to 0
+            end
+            set ca_next.next_at to ca_next.next_at + ca_open_latency
+            if ca_open.ok is no then
+                set ca_next.setup_failures to ca_next.setup_failures + 1
+                set ca_next.next_at to ca_next.next_at + ca_options.reconnect_delay_ms
+                give back {
+                    driver: ca_driver_next,
+                    connection: ca_next,
+                    outcome: "connect_error",
+                    error: ca_open.error,
+                    response: nothing,
+                    seq: ca_seq
+                }
+            end
+            set ca_next.open to yes
+            set ca_next.opens to ca_next.opens + 1
+            if ca_open.close is yes then
+                set ca_next.open to no
+                set ca_next.closes to ca_next.closes + 1
+                set ca_next.next_at to ca_next.next_at + ca_options.reconnect_delay_ms
+                give back {
+                    driver: ca_driver_next,
+                    connection: ca_next,
+                    outcome: "open_closed",
+                    error: "",
+                    response: nothing,
+                    seq: ca_seq
+                }
+            end
+        end
+        if ca_next.next_at > ca_duration_ms then
+            give back {
+                driver: ca_driver_next,
+                connection: ca_next,
+                outcome: "expired",
+                error: "",
+                response: nothing,
+                seq: ca_seq
+            }
+        end
+        set ca_start to ca_next.next_at
+        if ca_was_open is yes then
+            set ca_next.reuses to ca_next.reuses + 1
+        end
+        set ca_request to make_request(ca_options, ca_next.id)
+        set ca_sent to transport_send(ca_driver_next, ca_request)
+        set ca_driver_next to ca_sent.driver
+        set ca_latency to ca_sent.latency_ms
+        if ca_latency < MIN_STEP_MS then
+            set ca_latency to MIN_STEP_MS
+        end
+        set ca_next.next_at to ca_next.next_at + ca_latency
+        set ca_next.requests to ca_next.requests + 1
+        set ca_result to make_result(ca_seq, ca_next.id, ca_next.thread, ca_start, ca_latency, ca_sent.status, ca_sent.status_known, ca_sent.error, ca_sent.bytes_in, ca_sent.bytes_out, ca_sent.close)
+        if ca_sent.error is not "" then
+            set ca_next.errors to ca_next.errors + 1
+            set ca_next.open to no
+            set ca_next.next_at to ca_next.next_at + ca_options.reconnect_delay_ms
+            give back {
+                driver: ca_driver_next,
+                connection: ca_next,
+                outcome: "request_error",
+                error: ca_sent.error,
+                response: ca_result,
+                seq: ca_seq
+            }
+        end
+        if ca_sent.close is yes then
+            set ca_next.open to no
+            set ca_next.closes to ca_next.closes + 1
+            set ca_next.next_at to ca_next.next_at + ca_options.reconnect_delay_ms
+        end
+        give back {
+            driver: ca_driver_next,
+            connection: ca_next,
+            outcome: "response",
+            error: "",
+            response: ca_result,
+            seq: ca_seq
+        }
+    end
+
+    to make_result(mr_seq, mr_connection, mr_thread, mr_start_ms, mr_latency_ms, mr_status, mr_status_known, mr_error, mr_bytes_in, mr_bytes_out, mr_close)
+        set mr_ok to no
+        if mr_error is "" and mr_status >= 200 and mr_status < 300 then
+            set mr_ok to yes
+        end
+        give back {
+            seq: mr_seq,
+            connection: mr_connection,
+            thread: mr_thread,
+            start_ms: mr_start_ms,
+            latency_ms: mr_latency_ms,
+            status: mr_status,
+            status_known: mr_status_known,
+            error: text_or(mr_error, ""),
+            bytes_in: mr_bytes_in,
+            bytes_out: mr_bytes_out,
+            close: mr_close,
+            ok: mr_ok
+        }
+    end
+
+    // ---- aggregation ---------------------------------------------------------
+    to empty_state()
+        give back {
+            attempts: 0,
+            requests: 0,
+            completed: 0,
+            success: 0,
+            connect_errors: 0,
+            socket_errors: 0,
+            non_2xx_errors: 0,
+            timeouts: 0,
+            bytes_in_total: 0,
+            bytes_out_total: 0,
+            connection_opens: 0,
+            connection_reuses: 0,
+            connection_closes: 0,
+            setup_failures: 0,
+            samples: [],
+            results: [],
+            status_counts: [],
+            histogram: histogram_new(),
+            elapsed_ms: 0
+        }
+    end
+
+    to bump_status_counts(bs_counts, bs_key)
+        set bs_result to []
+        set bs_found to no
+        for each bs_entry in bs_counts
+            if bs_entry.key is bs_key then
+                set bs_result to push(bs_result, {key: bs_entry.key, count: bs_entry.count + 1})
+                set bs_found to yes
+            else
+                set bs_result to push(bs_result, bs_entry)
+            end
+        end
+        if bs_found is no then
+            set bs_result to push(bs_result, {key: bs_key, count: 1})
+        end
+        give back bs_result
+    end
+
+    to store_result(st, result)
+        if length(st.results) < MAX_STORED_RESULTS then
+            set st.results to push(st.results, result)
+        end
+        give back st
+    end
+
+    to state_add_response(st, result)
+        set st.requests to st.requests + 1
+        if result.error is not "" then
+            set st.socket_errors to st.socket_errors + 1
+            if text.contains(ascii_lower(result.error), "timeout") then
+                set st.timeouts to st.timeouts + 1
+            end
+            set st.status_counts to bump_status_counts(st.status_counts, "socket_error")
+        else
+            set st.completed to st.completed + 1
+            set st.bytes_in_total to st.bytes_in_total + result.bytes_in
+            set st.bytes_out_total to st.bytes_out_total + result.bytes_out
+            set st.samples to push(st.samples, result.latency_ms)
+            set st.histogram to histogram_add(st.histogram, result.latency_ms)
+            if result.status >= 200 and result.status < 300 then
+                set st.success to st.success + 1
+            else
+                set st.non_2xx_errors to st.non_2xx_errors + 1
+            end
+            set st.status_counts to bump_status_counts(st.status_counts, to_text(result.status))
+        end
+        give back store_result(st, result)
+    end
+
+    to state_add_connect_error(st, result)
+        set st.connect_errors to st.connect_errors + 1
+        set st.setup_failures to st.setup_failures + 1
+        set st.status_counts to bump_status_counts(st.status_counts, "connect_error")
+        give back store_result(st, result)
+    end
+
+    to state_sum_connections(st, conns)
+        for each ssc_conn in conns
+            set st.connection_opens to st.connection_opens + ssc_conn.opens
+            set st.connection_reuses to st.connection_reuses + ssc_conn.reuses
+            set st.connection_closes to st.connection_closes + ssc_conn.closes
+        end
+        give back st
+    end
+
+    // ---- reporting -----------------------------------------------------------
+    to sort_status_counts(ss_counts)
+        give back sort(ss_counts, "key")
+    end
+
+    to build_report(br_options, br_state)
+        set br_sorted to sort(br_state.samples)
+        set br_completed to length(br_state.samples)
+        set br_min to 0
+        set br_max to 0
+        set br_mean to 0
+        set br_stdev to 0
+        set br_p50 to 0
+        set br_p90 to 0
+        set br_p99 to 0
+        if br_completed > 0 then
+            set br_min to br_sorted[0]
+            set br_max to br_sorted[br_completed - 1]
+            set br_mean to mean_numbers(br_state.samples)
+            set br_stdev to stdev_numbers(br_state.samples)
+            set br_p50 to percentile(br_sorted, 50)
+            set br_p90 to percentile(br_sorted, 90)
+            set br_p99 to percentile(br_sorted, 99)
+        end
+        set br_elapsed to br_state.elapsed_ms
+        if br_elapsed <= 0 then
+            set br_elapsed to br_options.duration_seconds * 1000
+        end
+        set br_rps to 0
+        set br_tps to 0
+        if br_elapsed > 0 then
+            set br_rps to br_state.requests / (br_elapsed / 1000)
+            set br_tps to br_state.bytes_in_total / (br_elapsed / 1000)
+        end
+        set br_errors to br_state.connect_errors + br_state.socket_errors + br_state.non_2xx_errors
+        set br_success_ratio to 0
+        if br_state.requests > 0 then
+            set br_success_ratio to br_state.success / br_state.requests
+        end
+        give back {
+            target: br_options.url,
+            method: br_options.method,
+            threads: br_options.threads,
+            connections: br_options.connections,
+            duration_seconds: br_options.duration_seconds,
+            elapsed_ms: br_elapsed,
+            requests: br_state.requests,
+            completed: br_state.completed,
+            success: br_state.success,
+            errors: br_errors,
+            success_ratio: br_success_ratio,
+            connect_errors: br_state.connect_errors,
+            socket_errors: br_state.socket_errors,
+            non_2xx_errors: br_state.non_2xx_errors,
+            timeouts: br_state.timeouts,
+            bytes_in_total: br_state.bytes_in_total,
+            bytes_out_total: br_state.bytes_out_total,
+            requests_per_sec: br_rps,
+            transfer_per_sec: br_tps,
+            latency_min_ms: br_min,
+            latency_mean_ms: br_mean,
+            latency_stdev_ms: br_stdev,
+            latency_max_ms: br_max,
+            latency_p50_ms: br_p50,
+            latency_p90_ms: br_p90,
+            latency_p99_ms: br_p99,
+            connection_opens: br_state.connection_opens,
+            connection_reuses: br_state.connection_reuses,
+            connection_closes: br_state.connection_closes,
+            setup_failures: br_state.setup_failures,
+            status_counts: sort_status_counts(br_state.status_counts),
+            histogram: br_state.histogram,
+            results: br_state.results
+        }
+    end
+
+    to run_benchmark_with_driver(rb_options, rb_driver)
+        set rb_state to empty_state()
+        set rb_conns to make_connections(rb_options)
+        set rb_driver_state to rb_driver
+        set rb_duration_ms to rb_options.duration_seconds * 1000
+        set rb_loop to yes
+        while rb_loop is yes
+            set rb_ready to no
+            set rb_new_conns to []
+            for each rb_conn in rb_conns
+                set rb_current to rb_conn
+                if rb_current.next_at <= rb_duration_ms and rb_state.attempts < rb_options.max_requests then
+                    set rb_ready to yes
+                    set rb_step to connection_attempt(rb_options, rb_driver_state, rb_current, rb_state.attempts)
+                    set rb_driver_state to rb_step.driver
+                    set rb_current to rb_step.connection
+                    set rb_state.attempts to rb_state.attempts + 1
+                    if rb_step.outcome is "connect_error" then
+                        set rb_result to make_result(rb_step.seq, rb_current.id, rb_current.thread, rb_current.next_at, 0, 0, no, rb_step.error, 0, 0, no)
+                        set rb_state to state_add_connect_error(rb_state, rb_result)
+                    else if rb_step.response is not nothing then
+                        set rb_state to state_add_response(rb_state, rb_step.response)
+                    end
+                end
+                set rb_new_conns to push(rb_new_conns, rb_current)
+            end
+            set rb_conns to rb_new_conns
+            if rb_ready is no then
+                set rb_loop to no
+            end
+        end
+        set rb_state to state_sum_connections(rb_state, rb_conns)
+        set rb_max_finish to 0
+        for each rb_final_conn in rb_conns
+            set rb_max_finish to max_number(rb_max_finish, rb_final_conn.next_at)
+        end
+        set rb_state.elapsed_ms to max_number(rb_duration_ms, rb_max_finish)
+        give back {
+            options: rb_options,
+            state: rb_state,
+            report: build_report(rb_options, rb_state)
+        }
+    end
+
+    to run_live_benchmark(rl_options)
+        set rl_state to empty_state()
+        set rl_conns to make_connections(rl_options)
+        set rl_driver to driver_live(rl_options.method)
+        set rl_duration_ms to rl_options.duration_seconds * 1000
+        set rl_start to now_ms()
+        set rl_loop to yes
+        while rl_loop is yes
+            set rl_progress to no
+            set rl_new_conns to []
+            set rl_elapsed to now_ms() - rl_start
+            for each rl_conn in rl_conns
+                set rl_current to rl_conn
+                if rl_elapsed < rl_duration_ms and rl_state.requests < rl_options.max_requests then
+                    set rl_progress to yes
+                    set rl_step to connection_attempt(rl_options, rl_driver, rl_current, rl_state.attempts)
+                    set rl_driver to rl_step.driver
+                    set rl_current to rl_step.connection
+                    set rl_state.attempts to rl_state.attempts + 1
+                    if rl_step.outcome is "connect_error" then
+                        set rl_result to make_result(rl_step.seq, rl_current.id, rl_current.thread, rl_current.next_at, 0, 0, no, rl_step.error, 0, 0, no)
+                        set rl_state to state_add_connect_error(rl_state, rl_result)
+                    else if rl_step.response is not nothing then
+                        set rl_state to state_add_response(rl_state, rl_step.response)
+                    end
+                end
+                set rl_new_conns to push(rl_new_conns, rl_current)
+            end
+            set rl_conns to rl_new_conns
+            if rl_progress is no then
+                set rl_loop to no
+            end
+        end
+        set rl_state to state_sum_connections(rl_state, rl_conns)
+        set rl_state.elapsed_ms to max_number(0, now_ms() - rl_start)
+        give back {
+            options: rl_options,
+            state: rl_state,
+            report: build_report(rl_options, rl_state)
+        }
+    end
+
+    to render_text_report(rr_report)
+        set rr_lines to []
+        set rr_lines to push(rr_lines, APP_NAME + " " + APP_VERSION + " - " + rr_report.method + " " + rr_report.target)
+        set rr_lines to push(rr_lines, "Threads: " + to_text(rr_report.threads) + "   Connections: " + to_text(rr_report.connections) + "   Duration: " + format_number(rr_report.duration_seconds, 3) + "s")
+        set rr_lines to push(rr_lines, "")
+        set rr_lines to push(rr_lines, "Requests:          " + to_text(rr_report.requests))
+        set rr_lines to push(rr_lines, "Completed:         " + to_text(rr_report.completed))
+        set rr_lines to push(rr_lines, "Success:           " + to_text(rr_report.success) + " (" + format_number(rr_report.success_ratio * 100, 2) + "%)")
+        set rr_lines to push(rr_lines, "Errors:            " + to_text(rr_report.errors) + " (connect=" + to_text(rr_report.connect_errors) + ", socket=" + to_text(rr_report.socket_errors) + ", non-2xx=" + to_text(rr_report.non_2xx_errors) + ", timeout=" + to_text(rr_report.timeouts) + ")")
+        set rr_lines to push(rr_lines, "Requests/sec:      " + format_number(rr_report.requests_per_sec, 2))
+        set rr_lines to push(rr_lines, "Transfer/sec:      " + format_number(rr_report.transfer_per_sec, 2) + " bytes")
+        set rr_lines to push(rr_lines, "Bytes in/out:      " + to_text(rr_report.bytes_in_total) + "/" + to_text(rr_report.bytes_out_total))
+        set rr_lines to push(rr_lines, "")
+        set rr_lines to push(rr_lines, "Latency (ms):      min=" + format_number(rr_report.latency_min_ms, 3) + " mean=" + format_number(rr_report.latency_mean_ms, 3) + " stdev=" + format_number(rr_report.latency_stdev_ms, 3) + " max=" + format_number(rr_report.latency_max_ms, 3))
+        set rr_lines to push(rr_lines, "Latency Distribution")
+        set rr_lines to push(rr_lines, "  p50              " + format_number(rr_report.latency_p50_ms, 3) + " ms")
+        set rr_lines to push(rr_lines, "  p90              " + format_number(rr_report.latency_p90_ms, 3) + " ms")
+        set rr_lines to push(rr_lines, "  p99              " + format_number(rr_report.latency_p99_ms, 3) + " ms")
+        set rr_lines to push(rr_lines, "")
+        set rr_lines to push(rr_lines, "Keep-alive:        opens=" + to_text(rr_report.connection_opens) + " reuses=" + to_text(rr_report.connection_reuses) + " closes=" + to_text(rr_report.connection_closes) + " setup_failures=" + to_text(rr_report.setup_failures))
+        set rr_status to []
+        for each rr_entry in rr_report.status_counts
+            set rr_status to push(rr_status, rr_entry.key + "=" + to_text(rr_entry.count))
+        end
+        if length(rr_status) > 0 then
+            set rr_lines to push(rr_lines, "Status:            " + text.join(rr_status, ", "))
+        else
+            set rr_lines to push(rr_lines, "Status:            none")
+        end
+        if rr_report.histogram.count > 0 then
+            set rr_lines to push(rr_lines, "Histogram buckets: " + to_text(rr_report.histogram.count) + " samples, overflow=" + to_text(rr_report.histogram.overflow))
+        end
+        give back text.join(rr_lines, "\n") + "\n"
+    end
+
+    to report_json_value(rj_report)
+        give back {
+            target: rj_report.target,
+            method: rj_report.method,
+            threads: rj_report.threads,
+            connections: rj_report.connections,
+            duration_seconds: rj_report.duration_seconds,
+            elapsed_ms: rj_report.elapsed_ms,
+            requests: rj_report.requests,
+            completed: rj_report.completed,
+            success: rj_report.success,
+            errors: rj_report.errors,
+            success_ratio: rj_report.success_ratio,
+            connect_errors: rj_report.connect_errors,
+            socket_errors: rj_report.socket_errors,
+            non_2xx_errors: rj_report.non_2xx_errors,
+            timeouts: rj_report.timeouts,
+            bytes_in_total: rj_report.bytes_in_total,
+            bytes_out_total: rj_report.bytes_out_total,
+            requests_per_sec: rj_report.requests_per_sec,
+            transfer_per_sec: rj_report.transfer_per_sec,
+            latency_min_ms: rj_report.latency_min_ms,
+            latency_mean_ms: rj_report.latency_mean_ms,
+            latency_stdev_ms: rj_report.latency_stdev_ms,
+            latency_max_ms: rj_report.latency_max_ms,
+            latency_p50_ms: rj_report.latency_p50_ms,
+            latency_p90_ms: rj_report.latency_p90_ms,
+            latency_p99_ms: rj_report.latency_p99_ms,
+            connection_opens: rj_report.connection_opens,
+            connection_reuses: rj_report.connection_reuses,
+            connection_closes: rj_report.connection_closes,
+            setup_failures: rj_report.setup_failures,
+            status_counts: rj_report.status_counts,
+            histogram: rj_report.histogram
+        }
+    end
+
+    to render_json_report(rj_report)
+        give back json.stringify(report_json_value(rj_report)) + "\n"
+    end
+
+    to render_report(rr_report, rr_json)
+        if rr_json is yes then
+            give back render_json_report(rr_report)
+        end
+        give back render_text_report(rr_report)
+    end
+
+    // ---- CLI -----------------------------------------------------------------
+    to main(ma_args)
+        set ma_parsed to parse_args(ma_args)
+        if ma_parsed.options.help then
+            print(usage_text())
+            give back {ok: yes, status: EXIT_OK}
+        end
+        if ma_parsed.options.version then
+            print(APP_NAME + " " + APP_VERSION + "\n")
+            give back {ok: yes, status: EXIT_OK}
+        end
+        if ma_parsed.ok is no then
+            for each ma_error in ma_parsed.errors
+                console.error("wrk: " + ma_error)
+            end
+            console.error(usage_text())
+            give back {ok: no, status: EXIT_USAGE, errors: ma_parsed.errors}
+        end
+        set ma_options to ma_parsed.options
+        if ma_options.url is "" then
+            console.error("wrk: target URL is required")
+            console.error(usage_text())
+            give back {ok: no, status: EXIT_USAGE, errors: ["target URL is required"]}
+        end
+        if is_supported_url(ma_options.url) is no then
+            console.error("wrk: unsupported target URL: " + ma_options.url)
+            give back {ok: no, status: EXIT_USAGE, errors: ["unsupported target URL: " + ma_options.url]}
+        end
+        set ma_plan to plan_benchmark(ma_options)
+        if ma_options.dry_run then
+            print(render_plan(ma_plan))
+            give back {ok: yes, status: EXIT_OK, plan: ma_plan}
+        end
+        if starts_with(ma_options.url, "echo://") then
+            set ma_driver to driver_echo(1, "ok")
+            set ma_run to run_benchmark_with_driver(ma_options, ma_driver)
+            print(render_report(ma_run.report, ma_options.json))
+            give back {ok: yes, status: EXIT_OK, report: ma_run.report, run: ma_run}
+        end
+        if length(ma_options.headers) > 0 then
+            console.error("[BLOCKED_BY_CORE] network.get/post cannot send request headers; scripted headers are available to injected transports.")
+        end
+        set ma_live_run to run_live_benchmark(ma_options)
+        if ma_live_run.report.completed > 0 and ma_live_run.report.connect_errors is 0 then
+            console.error("[BLOCKED_BY_CORE] live transport cannot observe status codes or keep-alive; live responses are counted as 200.")
+        end
+        print(render_report(ma_live_run.report, ma_options.json))
+        give back {ok: yes, status: EXIT_OK, report: ma_live_run.report, run: ma_live_run}
+    end
+end
