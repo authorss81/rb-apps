@@ -443,6 +443,12 @@ module MarkdownStore
         if MarkdownStore.blank(msqf_path) then
             give back ""
         end
+        if is_text(msqf_suffix) is no then
+            give back ""
+        end
+        if trim(msqf_suffix) is "" then
+            give back ""
+        end
         if files.exists(msqf_path) is no then
             give back ""
         end
@@ -594,8 +600,13 @@ module MarkdownStore
             give back nothing
         end
         for each mscf_entry in mscf_field.value
-            if is_record(mscf_entry) is yes and MarkdownStore.field_get(mscf_entry, "source").value is mscf_source then
-                give back mscf_entry
+            if is_record(mscf_entry) is yes then
+                set mscf_entry_source to MarkdownStore.field_get(mscf_entry, "source")
+                if mscf_entry_source.found is yes and is_text(mscf_entry_source.value) is yes then
+                    if mscf_entry_source.value is not "" and mscf_entry_source.value is mscf_source then
+                        give back mscf_entry
+                    end
+                end
             end
         end
         give back nothing

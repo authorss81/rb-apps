@@ -2991,6 +2991,7 @@ module AppMarkdown
     end
 
     to collect_markdown(acm_root, acm_skip, acm_hidden, acm_max_depth)
+        import MarkdownStore
         set acm_out to []
         set acm_stack to [{path: acm_root, depth: 0}]
         set acm_skipped to 0

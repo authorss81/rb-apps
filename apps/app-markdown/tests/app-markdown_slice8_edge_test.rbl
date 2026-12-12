@@ -1,0 +1,276 @@
+// app-markdown Slice 8 edge-case hardening tests.
+//
+// Focuses on public helpers that were previously only exercised indirectly:
+// argument expansion and option parsing, value coercion, slug/path helpers,
+// source discovery controls, cache lookup tolerances, quarantine wrappers,
+// CLI positional validation and render/build limit boundaries. Every artifact
+// is created under tests/fixtures and removed again.
+test "argument expansion preserves dash values and rejects bad limits"
+    import AppMarkdown
+    set s8a_expanded to AppMarkdown.expand_arguments(["--title=--dash", "--max-bytes=5", "--", "-file.md"])
+    expect length(s8a_expanded) to be 6
+    set s8a_parsed to AppMarkdown.parse_build_options(s8a_expanded, 0)
+    expect s8a_parsed.ok to be yes
+    expect s8a_parsed.options.title to be "--dash"
+    expect s8a_parsed.options.max_bytes to be 5
+    expect length(s8a_parsed.positionals) to be 1
+    expect s8a_parsed.positionals[0] to be "-file.md"
+    set s8a_defaults to AppMarkdown.build_defaults(nothing)
+    expect s8a_defaults.cache to be yes
+    expect s8a_defaults.max_files to be 10000
+    expect s8a_defaults.max_depth to be 64
+    expect s8a_defaults.lang to be "en"
+    expect AppMarkdown.parse_build_options(["--max-bytes"], 0).ok to be no
+    expect contains(AppMarkdown.parse_build_options(["--max-bytes"], 0).message, "needs a value") to be yes
+    set s8a_zero to AppMarkdown.parse_build_options(AppMarkdown.expand_arguments(["--max-bytes=0"]), 0)
+    expect s8a_zero.ok to be no
+    expect contains(s8a_zero.message, "positive number") to be yes
+    set s8a_neg_depth to AppMarkdown.parse_build_options(AppMarkdown.expand_arguments(["--max-depth=-1"]), 0)
+    expect s8a_neg_depth.ok to be no
+    expect contains(s8a_neg_depth.message, "non-negative") to be yes
+    set s8a_bad_depth to AppMarkdown.parse_build_options(AppMarkdown.expand_arguments(["--max-depth=nope"]), 0)
+    expect s8a_bad_depth.ok to be no
+    expect contains(s8a_bad_depth.message, "non-negative") to be yes
+    expect AppMarkdown.parse_build_options(["-x"], 0).ok to be no
+    set s8a_flags to AppMarkdown.parse_build_options(["--cache", "no", "--lenient", "off", "--safe", "false"], 0)
+    expect s8a_flags.ok to be yes
+    expect s8a_flags.options.cache to be no
+    expect s8a_flags.options.lenient to be no
+    expect s8a_flags.options.safe to be no
+    set s8a_invert to AppMarkdown.parse_build_options(["--no-cache", "no", "--no-lock", "no"], 0)
+    expect s8a_invert.ok to be yes
+    expect s8a_invert.options.cache to be yes
+    expect s8a_invert.options.lock to be yes
+end
+
+test "option primitives and render helpers handle unknown values"
+    import AppMarkdown
+    expect AppMarkdown.cli_bool("YES").found to be yes
+    expect AppMarkdown.cli_bool("YES").value to be yes
+    expect AppMarkdown.cli_bool("off").found to be yes
+    expect AppMarkdown.cli_bool("off").value to be no
+    expect AppMarkdown.cli_bool(9).found to be no
+    expect AppMarkdown.cli_bool("maybe").found to be no
+    expect AppMarkdown.option_text(nothing, ["x"], "fallback") to be "fallback"
+    expect AppMarkdown.option_text({x: 7}, ["x"], "fallback") to be "fallback"
+    expect AppMarkdown.option_text({x: "value"}, ["x"], "fallback") to be "value"
+    expect AppMarkdown.option_bool(nothing, ["x"], yes) to be yes
+    expect AppMarkdown.option_bool({x: "true"}, ["x"], no) to be yes
+    expect AppMarkdown.option_bool({x: 0}, ["x"], yes) to be no
+    expect AppMarkdown.option_bool({x: "bogus"}, ["x"], yes) to be yes
+    expect AppMarkdown.option_number(nothing, ["x"], 42) to be 42
+    expect AppMarkdown.option_number({x: "12"}, ["x"], 1) to be 12
+    expect AppMarkdown.option_number({x: "bogus"}, ["x"], 1) to be 1
+    expect AppMarkdown.escape_html("&<>") to be "&amp;&lt;&gt;"
+    expect AppMarkdown.escape_attr("\"&<>") to be "&quot;&amp;&lt;&gt;"
+    expect AppMarkdown.render_title(nothing) to be ""
+    expect AppMarkdown.render_title("a\"b") to be " title=\"a&quot;b\""
+    expect AppMarkdown.safe_url(nothing) to be "#"
+    expect AppMarkdown.safe_url("") to be ""
+    expect AppMarkdown.safe_url("HTTP://x/y") to be "HTTP://x/y"
+    expect AppMarkdown.safe_url("javascript:alert(1)") to be "#"
+    expect AppMarkdown.safe_url("/a:b") to be "/a:b"
+    expect AppMarkdown.strip_bom(nothing) to be ""
+    expect AppMarkdown.strip_bom("plain") to be "plain"
+end
+
+test "slug and path helpers normalise edge cases"
+    import AppMarkdown
+    import MarkdownStore
+    expect AppMarkdown.slugify("") to be "section"
+    expect AppMarkdown.slugify("Hello!! World") to be "hello-world"
+    expect AppMarkdown.slugify("A_B C") to be "a_b-c"
+    set s8c_slug to AppMarkdown.unique_slug("a", ["a", "a-2"])
+    expect s8c_slug.slug to be "a-3"
+    expect contains(s8c_slug.used, "a-3") to be yes
+    expect AppMarkdown.is_markdown_name("A.MD") to be yes
+    expect AppMarkdown.is_markdown_name(".markdown") to be yes
+    expect AppMarkdown.is_markdown_name("file.txt") to be no
+    expect AppMarkdown.base_name("a/b/c.md") to be "c.md"
+    expect AppMarkdown.base_name("a\\b.md") to be "b.md"
+    expect AppMarkdown.base_name("") to be ""
+    expect AppMarkdown.relative_to("root/a/b.md", "root") to be "a/b.md"
+    expect AppMarkdown.relative_to("root/a.md", "other") to be "a.md"
+    expect AppMarkdown.relative_to("root/a.md", ".") to be "root/a.md"
+    expect AppMarkdown.html_name("a/b.md", no) to be "a/b.html"
+    expect AppMarkdown.html_name("a/b.md", yes) to be "a-b.html"
+    expect AppMarkdown.html_name("file", no) to be "file.html"
+    expect AppMarkdown.build_cache_path("a.md", "a.html", no, "") to be "a.html.cache.json"
+    expect AppMarkdown.build_cache_path("src", "out", yes, "") to be "out/.markdown-cache.json"
+    expect AppMarkdown.build_cache_path("src", "out", yes, "custom.json") to be "custom.json"
+    expect AppMarkdown.cache_option_path({}) to be ".markdown-cache.json"
+    expect AppMarkdown.cache_option_path({cache_file: "cc.json"}) to be "cc.json"
+    expect AppMarkdown.cache_option_path({output: "tests/fixtures/slice5-output"}) to be "tests/fixtures/slice5-output/.markdown-cache.json"
+    expect AppMarkdown.cache_option_path({output: "out.html"}) to be "out.html.cache.json"
+    expect AppMarkdown.lock_option_path({cache_file: "cc.json"}) to be "cc.json.lock"
+    expect AppMarkdown.lock_option_path({lock_file: "ll.lock"}) to be "ll.lock"
+    expect MarkdownStore.default_lock_path("") to be ""
+    expect MarkdownStore.default_lock_path("a") to be "a.lock"
+end
+
+test "collect_markdown respects depth skip and hidden controls"
+    import AppMarkdown
+    set s8d_root to "tests/fixtures/slice8-source"
+    set s8d_a to s8d_root + "/slice8-a.md"
+    set s8d_z to s8d_root + "/slice8-z.markdown"
+    set s8d_hidden to s8d_root + "/.slice8-hidden.md"
+    set s8d_nested to s8d_root + "/nested/slice8-n.md"
+    set s8d_deep to s8d_root + "/nested/deep/slice8-d.md"
+    for each s8d_candidate in [s8d_a, s8d_z, s8d_hidden, s8d_nested, s8d_deep]
+        if files.exists(s8d_candidate) then
+            files.delete(s8d_candidate)
+        end
+    end
+    files.write(s8d_a, "# A\n")
+    files.write(s8d_z, "# Z\n")
+    files.write(s8d_hidden, "# H\n")
+    files.write(s8d_nested, "# N\n")
+    files.write(s8d_deep, "# D\n")
+    set s8d_depth_one to AppMarkdown.collect_markdown(s8d_root, "", no, 1)
+    expect contains(s8d_depth_one, s8d_a) to be yes
+    expect contains(s8d_depth_one, s8d_z) to be yes
+    expect contains(s8d_depth_one, s8d_nested) to be yes
+    expect contains(s8d_depth_one, s8d_deep) to be no
+    expect contains(s8d_depth_one, s8d_hidden) to be no
+    set s8d_hidden_yes to AppMarkdown.collect_markdown(s8d_root, "", yes, 0)
+    expect contains(s8d_hidden_yes, s8d_a) to be yes
+    expect contains(s8d_hidden_yes, s8d_hidden) to be yes
+    expect contains(s8d_hidden_yes, s8d_nested) to be no
+    set s8d_skipped to AppMarkdown.collect_markdown(s8d_root, s8d_root + "/nested", no, 64)
+    expect contains(s8d_skipped, s8d_nested) to be no
+    expect contains(s8d_skipped, s8d_deep) to be no
+    expect contains(s8d_skipped, s8d_a) to be yes
+    expect AppMarkdown.collect_markdown("tests/fixtures/slice8-does-not-exist", "", no, 64) to be []
+    for each s8d_candidate in [s8d_a, s8d_z, s8d_hidden, s8d_nested, s8d_deep]
+        if files.exists(s8d_candidate) then
+            files.delete(s8d_candidate)
+        end
+    end
+end
+
+test "cache lookup ignores malformed records and empty sources"
+    import MarkdownStore
+    set s8e_entry to {source: "a.md", fingerprint: "fp", source_hash: "sh", output: "a.html", output_hash: "oh"}
+    expect MarkdownStore.cache_find({entries: ["junk", s8e_entry, {source: ""}]}, nothing) to be nothing
+    expect MarkdownStore.cache_find({entries: ["junk"]}, "a.md") to be nothing
+    expect MarkdownStore.cache_find({entries: []}, "") to be nothing
+    expect MarkdownStore.cache_find({entries: [s8e_entry]}, "a.md").fingerprint to be "fp"
+    expect MarkdownStore.cache_find({entries: [s8e_entry]}, "b.md") to be nothing
+    set s8e_sealed to MarkdownStore.cache_seal(nothing)
+    expect s8e_sealed.entries to be []
+    expect MarkdownStore.hash_format_ok(s8e_sealed.checksum) to be yes
+    expect MarkdownStore.cache_validate(s8e_sealed).ok to be yes
+    set s8e_bad_seal to MarkdownStore.cache_seal({entries: "not-a-list"})
+    expect s8e_bad_seal.entries to be []
+    expect MarkdownStore.cache_save("", {version: 1, entries: []}).ok to be no
+    expect MarkdownStore.cache_save("tests/fixtures", {version: 1, entries: []}).ok to be no
+    expect MarkdownStore.cache_restore("").ok to be no
+    expect MarkdownStore.cache_backup_path("x") to be "x.bak"
+end
+
+test "quarantine and lock wrappers survive degenerate inputs"
+    import MarkdownStore
+    set s8f_doc to "tests/fixtures/.slice8-quarantine.md"
+    if files.exists(s8f_doc) then
+        files.delete(s8f_doc)
+    end
+    files.write(s8f_doc, "payload")
+    expect MarkdownStore.quarantine_file(s8f_doc, nothing) to be ""
+    expect files.exists(s8f_doc) to be yes
+    set s8f_moved to MarkdownStore.quarantine_file(s8f_doc, ".corrupt")
+    expect is_text(s8f_moved) to be yes
+    expect files.exists(s8f_doc) to be no
+    if is_text(s8f_moved) is yes then
+        files.delete(s8f_moved)
+    end
+    expect MarkdownStore.path_within("/a/b", "/a") to be yes
+    expect MarkdownStore.path_within("/a", "/a/b") to be no
+    expect MarkdownStore.paths_equal("/a/b/", "/a/b") to be yes
+    expect MarkdownStore.paths_equal(" ", " ") to be no
+    set s8f_lock to "tests/fixtures/.slice8-wrapper.lock"
+    if files.exists(s8f_lock) then
+        files.delete(s8f_lock)
+    end
+    set s8f_pid to MarkdownStore.current_pid(0)
+    expect MarkdownStore.acquire_lock(s8f_lock, s8f_pid, "wrap").ok to be yes
+    expect MarkdownStore.release_lock(s8f_lock, s8f_pid + 1).ok to be no
+    expect MarkdownStore.release_lock(s8f_lock, s8f_pid).ok to be yes
+    expect files.exists(s8f_lock) to be no
+    expect MarkdownStore.release_lock("", s8f_pid).ok to be no
+end
+
+test "cli maintenance commands require exactly one document path"
+    import AppMarkdown
+    for each s8g_command in ["doc-status", "doc-hash", "doc-load", "doc-save", "doc-backup", "doc-restore", "doc-quarantine", "doc-recover", "toc"]
+        set s8g_result to AppMarkdown.run_command([s8g_command])
+        expect s8g_result.ok to be no
+    end
+    set s8g_outline to AppMarkdown.run_command(["outline"])
+    expect s8g_outline.ok to be no
+    expect contains(s8g_outline.message, "needs one") to be yes
+    set s8g_render to AppMarkdown.run_command(["render", "--"])
+    expect s8g_render.ok to be no
+    expect contains(s8g_render.message, "needs a Markdown file path") to be yes
+    set s8g_cache_value to AppMarkdown.run_command(["cache-status", "--cache-file"])
+    expect s8g_cache_value.ok to be no
+    expect contains(s8g_cache_value.message, "needs a value") to be yes
+    set s8g_lock_value to AppMarkdown.run_command(["lock-acquire", "--lock-file"])
+    expect s8g_lock_value.ok to be no
+    expect contains(s8g_lock_value.message, "needs a value") to be yes
+    set s8g_bad_bytes to AppMarkdown.run_command(["build", "--source=x", "--output=y", "--max-bytes=0"])
+    expect s8g_bad_bytes.ok to be no
+    expect contains(s8g_bad_bytes.message, "positive number") to be yes
+end
+
+test "render and build handle zero and negative byte limits before writing"
+    import AppMarkdown
+    set s8h_src to "tests/fixtures/.slice8-render.md"
+    set s8h_out to "tests/fixtures/slice5-output/.slice8-render.html"
+    for each s8h_candidate in [s8h_src, s8h_out]
+        if files.exists(s8h_candidate) then
+            files.delete(s8h_candidate)
+        end
+    end
+    files.write(s8h_src, "# Edge\n")
+    expect AppMarkdown.render_document_to("tests/fixtures/.slice8-missing.md", s8h_out, {}).ok to be no
+    expect AppMarkdown.render_to_mode(s8h_src, s8h_out, {max_bytes: 0}).ok to be yes
+    expect files.exists(s8h_out) to be yes
+    expect AppMarkdown.render_to_mode(s8h_src, s8h_out, {max_bytes: -1}).ok to be yes
+    expect AppMarkdown.render_to_mode(s8h_src, s8h_out, {max_bytes: 1}).ok to be no
+    expect contains(AppMarkdown.render_to_mode(s8h_src, s8h_out, {max_bytes: 1}).message, "too large") to be yes
+    expect AppMarkdown.render_to_mode(s8h_src, s8h_src, {}).ok to be no
+    set s8h_build to AppMarkdown.build_execute({source: s8h_src, output: s8h_out, cache: no, max_files: 0})
+    expect s8h_build.ok to be yes
+    expect s8h_build.built to be 1
+    set s8h_neg to AppMarkdown.build_execute({source: s8h_src, output: s8h_out, cache: no, max_bytes: -1})
+    expect s8h_neg.ok to be yes
+    for each s8h_candidate in [s8h_src, s8h_out]
+        if files.exists(s8h_candidate) then
+            files.delete(s8h_candidate)
+        end
+    end
+end
+
+test "cache verify counts records without output paths as missing"
+    import AppMarkdown
+    import MarkdownStore
+    set s8i_cache to "tests/fixtures/.slice8-verify.json"
+    for each s8i_candidate in [s8i_cache, s8i_cache + ".bak", s8i_cache + ".corrupt"]
+        if files.exists(s8i_candidate) then
+            files.delete(s8i_candidate)
+        end
+    end
+    set s8i_entry to {source: "a.md", fingerprint: "fp", source_hash: "sh", output: "", output_hash: "oh"}
+    expect MarkdownStore.cache_save(s8i_cache, MarkdownStore.cache_seal({version: 1, entries: [s8i_entry]})).ok to be yes
+    set s8i_verify to AppMarkdown.cache_verify(s8i_cache)
+    expect s8i_verify.ok to be yes
+    expect s8i_verify.healthy to be no
+    expect s8i_verify.checked to be 1
+    expect s8i_verify.missing to be 1
+    expect s8i_verify.mismatched to be 0
+    for each s8i_candidate in [s8i_cache, s8i_cache + ".bak", s8i_cache + ".corrupt"]
+        if files.exists(s8i_candidate) then
+            files.delete(s8i_candidate)
+        end
+    end
+end
