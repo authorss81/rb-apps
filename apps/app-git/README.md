@@ -125,6 +125,10 @@ Redblue does not expose SHA-1 or zlib compression.
   index list editing, command-result helper, `version`/`usage`/`main`, wrong
   object-type read, invalid ref/HEAD write, diff specifier, and empty-bundle
   edge cases.
+- `tests/app-git_slice2_edgecase_coverage_test.rbl` - direct malformed-input
+  coverage for serialization, tree/path validation, atomic writes, duplicate
+  object detection, work-tree commits, flat diffs, treeish resolution, branch
+  names, reference verification, and the index CLI helpers.
 - `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
 - `redblue.manifest` / `rb.toml` - project metadata.
 

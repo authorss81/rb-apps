@@ -1,0 +1,246 @@
+test "preview builder clamps degenerate options and reports missing or terminal targets"
+    import app_fzf_core
+    expect app_fzf_core.fz_build_preview(nothing, {}) to be ["(no selection)"]
+    expect app_fzf_core.fz_build_preview("", {}) to be ["(no selection)"]
+    expect app_fzf_core.fz_format_numbered_lines(["a"], 1, 2, 10, yes) to be ["(end of file)"]
+    set missing to app_fzf_core.fz_build_preview("tests/no_such_preview_target_xyz", {preview_lines: 0, preview_width: 0, preview_offset: -5})
+    expect length(missing) to be 1
+    expect text.contains(missing[0], "tests/no") to be yes
+    set terminal to app_fzf_core.fz_build_preview("tests/fixtures/walk_v1/a.txt", {preview_lines: 2, preview_width: 20, preview_offset: 99})
+    expect terminal to be ["(end of file)"]
+    set directory to app_fzf_core.fz_build_preview("tests/fixtures/walk_v1", {preview_lines: 2, preview_width: 20})
+    set directory_text to text.join(directory, "\n")
+    expect text.contains(directory_text, "a.txt") to be yes
+    expect text.contains(directory_text, ".hidden/") to be yes
+end
+test "preview request apply and interrupt reject stale generations and items"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta"], {}, [])
+    set template to "echo " + app_fzf_core.fz_ph("") + " " + app_fzf_core.fz_ph("q")
+    set request to app_fzf_core.fz_preview_request(state, template)
+    expect request.generation to be 1
+    expect request.item to be "alpha"
+    expect text.contains(request.command, "'alpha'") to be yes
+    expect request.state.preview_cleanup_pending to be yes
+    set applied to app_fzf_core.fz_preview_apply(request.state, request.generation, "alpha", "hello")
+    expect applied.applied to be yes
+    expect applied.stale to be no
+    expect applied.state.preview_output to be "hello"
+    expect applied.state.preview_cleanup_pending to be no
+    set stale to app_fzf_core.fz_preview_apply(applied.state, 0, "alpha", "old")
+    expect stale.stale to be yes
+    expect stale.applied to be no
+    expect stale.state.preview_output to be "hello"
+    set mismatch to app_fzf_core.fz_preview_apply(applied.state, applied.state.preview_generation, "beta", "wrong")
+    expect mismatch.stale to be yes
+    expect mismatch.applied to be no
+    set interrupted to app_fzf_core.fz_preview_interrupt(applied.state)
+    expect interrupted.preview_interrupted to be yes
+    expect interrupted.preview_cleanup_pending to be yes
+    expect interrupted.preview_output to be nothing
+    expect app_fzf_core.fz_preview_command_lines(interrupted) to be ["(preview interrupted)"]
+end
+test "stream resize redraw and render clamp degenerate dimensions"
+    import app_fzf_core
+    set state to app_fzf_core.fz_stream_state_with_options(-5, {})
+    expect state.limit to be 0
+    set resized to app_fzf_core.fz_stream_resize(state, 0, 0)
+    expect resized.width to be 20
+    expect resized.height to be 5
+    expect resized.resize_generation to be 1
+    expect resized.preview_generation to be 1
+    expect resized.preview_cleanup_pending to be yes
+    expect resized.dirty to be yes
+    expect app_fzf_core.fz_stream_redraw_due(resized, 0) to be yes
+    set marked to app_fzf_core.fz_stream_mark_redrawn(resized, 100)
+    expect marked.last_redraw_ms to be 100
+    expect marked.redraw_pending to be no
+    expect marked.dirty to be no
+    expect marked.render_generation to be 1
+    expect app_fzf_core.fz_stream_redraw_due(marked, 130) to be no
+    set pushed to app_fzf_core.fz_stream_push(marked, "alpha")
+    expect pushed.redraw_pending to be yes
+    expect app_fzf_core.fz_stream_redraw_due(pushed, 110) to be no
+    expect app_fzf_core.fz_stream_redraw_due(pushed, 130) to be yes
+    set render to app_fzf_core.fz_stream_render(app_fzf_core.fz_stream_query(pushed, "zzz"))
+    expect text.contains(render, "(no matches)") to be yes
+    set with_match to app_fzf_core.fz_stream_render(app_fzf_core.fz_stream_query(pushed, "alpha"))
+    expect text.contains(with_match, "alpha") to be yes
+end
+test "stream accept honors print query nul separators and empty matches"
+    import app_fzf_core
+    set nul to bytes.text([0])
+    set state to app_fzf_core.fz_stream_state(0)
+    set state to app_fzf_core.fz_stream_push_many(state, ["alpha", "beta"])
+    set state to app_fzf_core.fz_stream_query(state, "")
+    set state to app_fzf_core.fz_stream_toggle(state, 0)
+    set state.print_query to yes
+    set state.print0 to yes
+    set accepted to app_fzf_core.fz_stream_accept(state)
+    expect accepted.ok to be yes
+    expect accepted.count to be 1
+    expect accepted.items to be ["alpha"]
+    expect accepted.output to be nul + "alpha"
+    set empty to app_fzf_core.fz_stream_accept(app_fzf_core.fz_stream_query(app_fzf_core.fz_stream_state(0), "zzz"))
+    expect empty.count to be 0
+    expect empty.items to be []
+    expect empty.output to be ""
+    set unselected to app_fzf_core.fz_stream_push_many(app_fzf_core.fz_stream_state(0), ["one", "two"])
+    expect app_fzf_core.fz_stream_accept(app_fzf_core.fz_stream_query(unselected, "")).output to be "one"
+end
+test "candidate loading rejects oversized input and skips it when relaxed"
+    import app_fzf_core
+    set path to "tests/app_fzf_extra_oversized_input.txt"
+    files.write(path, "abcd")
+    set strict to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path, "--max-input-bytes", "3"]))
+    expect strict.ok to be no
+    expect strict.skipped to be 1
+    expect text.contains(strict.message, "exceeds --max-input-bytes") to be yes
+    set relaxed to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path, "--max-input-bytes", "3", "--ignore-missing"]))
+    expect relaxed.ok to be yes
+    expect relaxed.candidates to be []
+    expect relaxed.skipped to be 1
+    expect length(relaxed.warnings) to be 1
+    expect text.contains(relaxed.warnings[0], "exceeds --max-input-bytes") to be yes
+    set stdin_options to app_fzf_core.fz_parse_args(["--input", "-"])
+    set stdin_options.stdin_text to "one\ntwo\n"
+    expect app_fzf_core.fz_load_candidates(stdin_options).candidates to be ["one", "two"]
+    set nul to bytes.text([0])
+    set read0_options to app_fzf_core.fz_parse_args(["--input", "-", "--read0"])
+    set read0_options.stdin_text to "one" + nul + "two"
+    expect app_fzf_core.fz_load_candidates(read0_options).candidates to be ["one", "two"]
+    files.delete(path)
+end
+test "non tty output reports no match and dropped candidate windows"
+    import app_fzf_core
+    set miss to app_fzf_core.fz_non_tty_output("a\nb\n", "zzz", {})
+    expect miss.ok to be yes
+    expect miss.status to be "no-match"
+    expect miss.exit_code to be 1
+    expect miss.count to be 0
+    expect miss.output to be ""
+    set limited to app_fzf_core.fz_non_tty_output("a\nb\nc\n", "", {candidate_limit: 1})
+    expect limited.dropped to be 2
+    expect limited.candidates to be ["c"]
+    expect limited.count to be 1
+    expect limited.output to be "c"
+    expect limited.status to be "match"
+    set nul to bytes.text([0])
+    set printed to app_fzf_core.fz_non_tty_output("alpha\nbeta\n", "a", {print_query: yes, print0: yes})
+    expect printed.count to be 2
+    expect text.starts_with(printed.output, "a" + nul) to be yes
+    expect text.contains(printed.output, nul) to be yes
+end
+test "history repair clean files and recovery of corrupt files without backups"
+    import app_fzf_core
+    set clean_path to "tests/app_fzf_extra_clean_history.txt"
+    set corrupt_path to "tests/app_fzf_extra_corrupt_history.txt"
+    set missing_path to "tests/app_fzf_extra_missing_history.txt"
+    set nul to bytes.text([0])
+    for each candidate in [clean_path, clean_path + ".bak", corrupt_path, corrupt_path + ".bak", missing_path, missing_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(clean_path, "one\ntwo\n")
+    set clean to app_fzf_core.fz_history_repair(clean_path)
+    expect clean.ok to be yes
+    expect clean.repaired to be 0
+    expect clean.valid to be 2
+    expect clean.invalid to be 0
+    expect clean.recovered to be no
+    expect app_fzf_core.fz_history_verify(clean_path).ok to be yes
+    set zero_export to app_fzf_core.fz_history_export(clean_path, 0)
+    expect zero_export.ok to be yes
+    expect zero_export.count to be 0
+    expect zero_export.total to be 2
+    expect zero_export.text to be ""
+    files.write(corrupt_path, "bad" + nul + "line")
+    set recovered to app_fzf_core.fz_history_recover(corrupt_path)
+    expect recovered.ok to be yes
+    expect recovered.entries to be []
+    expect recovered.recovered to be yes
+    expect recovered.restored to be no
+    expect recovered.repaired to be 1
+    set fresh to app_fzf_core.fz_history_clear(missing_path)
+    expect fresh.ok to be yes
+    expect fresh.cleared to be 0
+    expect fresh.fresh to be yes
+    expect fresh.backup to be no
+    expect app_fzf_core.fz_history_import("", clean_path, 5).ok to be no
+    expect text.contains(app_fzf_core.fz_history_import("", clean_path, 5).message, "target and source") to be yes
+    expect app_fzf_core.fz_history_snapshot("").ok to be no
+    expect app_fzf_core.fz_history_load("").ok to be no
+    for each candidate in [clean_path, clean_path + ".bak", corrupt_path, corrupt_path + ".bak", missing_path, missing_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "run value rejects invalid bindings and output failures while rejecting interactive stdin"
+    import app_fzf_core
+    set path to "tests/app_fzf_extra_run_input.txt"
+    files.write(path, "alpha\nbeta\n")
+    set bad_bind to app_fzf_core.fz_run_value(["--bind", "nocolon", "--filter", "a", "--input", path])
+    expect bad_bind.ok to be no
+    expect text.contains(bad_bind.message, "Invalid binding") to be yes
+    set help to app_fzf_core.fz_run(["--help"])
+    expect help.ok to be yes
+    expect text.contains(help.output, "Usage:") to be yes
+    expect help.exit_code to be 0
+    set stdin to app_fzf_core.fz_run(["--input", "-", "--query", "a"])
+    expect stdin.ok to be no
+    expect text.contains(stdin.message, "FZF-006") to be yes
+    expect stdin.status to be "error"
+    expect stdin.exit_code to be 2
+    set write_failure to app_fzf_core.fz_run(["--filter", "", "--input", path, "--output", "tests"])
+    expect write_failure.ok to be no
+    expect text.contains(write_failure.message, "Cannot write") to be yes
+    expect write_failure.status to be "error"
+    files.delete(path)
+end
+test "walk rejects files and honours zero depth exclusions and globs"
+    import app_fzf_core
+    set root to "tests/fixtures/walk_v1"
+    set not_dir to app_fzf_core.fz_walk_directory(root + "/a.txt", {})
+    expect not_dir.ok to be no
+    expect text.contains(not_dir.message, "not a readable directory") to be yes
+    set default_depth to app_fzf_core.fz_walk_directory(root, {walk_depth: 0})
+    expect default_depth.ok to be yes
+    expect length(default_depth.entries) to be 5
+    set excluded to app_fzf_core.fz_walk_directory(root, {walk_exclude: ["src"]})
+    expect excluded.ok to be yes
+    expect text.contains(text.join(excluded.entries, "\n"), "/src") to be no
+    expect length(excluded.entries) to be 3
+    expect app_fzf_core.fz_glob_match("*.log", "a/b.log") to be no
+    expect app_fzf_core.fz_glob_match("**/*.log", "a/b.log") to be yes
+    expect app_fzf_core.fz_glob_match("", "anything") to be no
+end
+test "render caps rows and surfaces pending preview output"
+    import app_fzf_core
+    set empty to app_fzf_core.fz_render(app_fzf_core.fz_initial_state([], {height: 5, width: 20, preview: no}, []))
+    expect text.contains(empty, "(no matches)") to be yes
+    expect length(text.split(empty, "\n")) <= 5 to be yes
+    set help_state to app_fzf_core.fz_initial_state(["alpha"], {height: 8, width: 40, preview: no}, [])
+    set help_state to app_fzf_core.fz_toggle_help(help_state)
+    expect text.contains(app_fzf_core.fz_render(help_state), "Keys:") to be yes
+    set preview_state to app_fzf_core.fz_initial_state(["alpha"], {height: 10, width: 100, preview: yes, preview_command: "echo " + app_fzf_core.fz_ph("")}, [])
+    set preview_state.preview_generation to 1
+    set preview_state.preview_cleanup_pending to yes
+    expect text.contains(app_fzf_core.fz_render(preview_state), "(preview pending)") to be yes
+end
+test "ansi fitting drops unterminated escape sequences instead of overflowing"
+    import app_fzf_core
+    set esc to bytes.text([27])
+    set malformed to "ab" + esc + "[31"
+    set fitted to app_fzf_core.fz_fit(malformed, 4)
+    expect text.contains(fitted, esc) to be no
+    expect app_fzf_core.fz_visible_length(fitted) <= 4 to be yes
+    expect app_fzf_core.fz_fit(malformed, 4) to be "ab  "
+    set tail to "a" + esc + "[31b"
+    set tail_fit to app_fzf_core.fz_fit(tail, 6)
+    expect text.contains(tail_fit, esc) to be no
+    expect app_fzf_core.fz_visible_length(tail_fit) to be 6
+    expect app_fzf_core.fz_truncate_unterminated_ansi("plain") to be "plain"
+    expect app_fzf_core.fz_truncate_unterminated_ansi(esc + "[31mok") to be esc + "[31mok"
+end

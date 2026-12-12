@@ -1,0 +1,164 @@
+test "text helpers treat nothing as empty instead of crashing"
+    import app_fzf_core
+    expect app_fzf_core.fz_char_at(nothing, 0) to be ""
+    expect app_fzf_core.fz_repeat(nothing, 3) to be ""
+    expect app_fzf_core.fz_is_boundary_char(nothing) to be no
+    expect app_fzf_core.fz_has_upper(nothing) to be no
+    expect app_fzf_core.fz_split_text_lines(nothing) to be []
+    expect app_fzf_core.fz_visible_length(nothing) to be 0
+    expect app_fzf_core.fz_truncate_unterminated_ansi(nothing) to be ""
+    expect app_fzf_core.fz_regex_escape_char(nothing) to be ""
+    expect app_fzf_core.fz_glob_to_regex(nothing) to be "^$"
+    expect app_fzf_core.fz_walk_hidden_name(nothing) to be no
+    expect app_fzf_core.fz_shell_quote(nothing) to be "''"
+    expect app_fzf_core.fz_shell_quote_list(nothing) to be ""
+    expect app_fzf_core.fz_sanitize_screen_text(nothing) to be ""
+    expect app_fzf_core.fz_split_records(nothing, no) to be []
+    expect app_fzf_core.fz_history_parse(nothing).entries to be []
+end
+test "list helpers accept nothing without raising"
+    import app_fzf_core
+    expect app_fzf_core.fz_list_has(nothing, "x") to be no
+    expect app_fzf_core.fz_unique_values(nothing) to be []
+    expect app_fzf_core.fz_reverse_values(nothing) to be []
+end
+test "fast matching honors exact mode and empty needles"
+    import app_fzf_core
+    set exact to app_fzf_core.fz_term_match_fast({text: "ab", mode: "fuzzy", negate: no}, "a-b", {exact: yes})
+    set fuzzy to app_fzf_core.fz_term_match_fast({text: "ab", mode: "fuzzy", negate: no}, "a-b", {})
+    expect fuzzy.matched to be yes
+    expect fuzzy.mode to be "fuzzy"
+    expect exact.matched to be no
+    expect exact.mode to be "exact"
+    set full_exact to app_fzf_core.fz_term_match_options({text: "ab", mode: "fuzzy", negate: no}, "a-b", {exact: yes})
+    expect exact.matched to be full_exact.matched
+    expect exact.score to be full_exact.score
+    for each mode in ["exact", "prefix", "suffix"]
+        set term to {text: "", mode: mode, negate: no}
+        set full to app_fzf_core.fz_term_match_options(term, "abc", {})
+        set fast to app_fzf_core.fz_term_match_fast(term, "abc", {})
+        expect full.matched to be yes
+        expect fast.matched to be yes
+        expect fast.score to be full.score
+    end
+    set numeric to app_fzf_core.fz_term_match_fast({text: "term", mode: "fuzzy", negate: no}, 12345, {})
+    expect numeric.matched to be no
+    expect numeric.score to be 0
+    set numeric_exact to app_fzf_core.fz_term_match_fast({text: "12345", mode: "fuzzy", negate: no}, 12345, {exact: yes})
+    expect numeric_exact.matched to be yes
+end
+test "fast and full filtering agree when exact mode is explicit"
+    import app_fzf_core
+    set items to ["ab", "a-b", "axb", "ABC", 12345, "12345"]
+    set filtered to app_fzf_core.fz_filter_with_options(items, "ab", {fast: yes, exact: yes})
+    expect length(filtered) to be 2
+    expect filtered[0].item to be "ab"
+    set whole to app_fzf_core.fz_filter_with_options(items, "ab", {exact: yes})
+    expect length(whole) to be 2
+    expect whole[0].item to be "ab"
+    set empty_fast to app_fzf_core.fz_filter_with_options(items, "", {fast: yes, exact: yes})
+    set empty_full to app_fzf_core.fz_filter_with_options(items, "", {exact: yes})
+    expect length(empty_fast) to be length(empty_full)
+end
+test "lazy materialization respects a zero or partial matched count"
+    import app_fzf_core
+    set none to {lazy: yes, matched: 0, candidates: ["a", "b", "c"], filtered: []}
+    set materialized_none to app_fzf_core.fz_materialize_all(none)
+    expect materialized_none.filtered to be []
+    expect materialized_none.lazy to be no
+    set some to {lazy: yes, matched: 2, candidates: ["a", "b", "c"], filtered: []}
+    set materialized_some to app_fzf_core.fz_materialize_all(some)
+    expect length(materialized_some.filtered) to be 2
+    expect materialized_some.filtered[0].item to be "a"
+    expect materialized_some.filtered[1].item to be "b"
+    set empty_candidates to {lazy: yes, matched: 0, candidates: [], filtered: []}
+    set through to app_fzf_core.fz_materialize_through(empty_candidates, 10)
+    expect through.filtered to be []
+end
+test "unsigned parsing rejects nothing and huge layout values"
+    import app_fzf_core
+    expect app_fzf_core.fz_parse_uint(nothing) to be nothing
+    expect app_fzf_core.fz_parse_uint("") to be nothing
+    expect app_fzf_core.fz_parse_uint("0") to be 0
+    expect app_fzf_core.fz_parse_uint("-1") to be nothing
+    expect text.contains(app_fzf_core.fz_parse_args(["--preview-offset", "10001"]).error, "at most") to be yes
+    expect app_fzf_core.fz_parse_args(["--preview-offset", "10000"]).error to be nothing
+end
+test "history append recovers interleaved writers and suppresses adjacent duplicates"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_hardening_history.txt"
+    set backup to path + ".bak"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    files.write(path, "one\ntwo\n")
+    set duplicate to app_fzf_core.fz_history_append(path, "two", 10, no)
+    expect duplicate.wrote to be no
+    expect duplicate.entries to be ["one", "two"]
+    files.write(path, "external\n")
+    set appended to app_fzf_core.fz_history_append(path, "next", 10, yes)
+    expect appended.wrote to be yes
+    expect appended.entries to be ["external", "next"]
+    expect app_fzf_core.fz_read_lines(path) to be ["external", "next"]
+    expect files.read(backup) to be "external\n"
+    set bounded to app_fzf_core.fz_history_append(path, "last", 2, no)
+    expect bounded.entries to be ["next", "last"]
+    expect app_fzf_core.fz_read_lines(path) to be ["next", "last"]
+    files.delete(path)
+    files.delete(backup)
+end
+test "stream candidate limits drop the oldest entry and clear selections"
+    import app_fzf_core
+    set state to app_fzf_core.fz_stream_state(2)
+    set state to app_fzf_core.fz_stream_push_many(state, ["a", "b", "c"])
+    expect state.candidates to be ["b", "c"]
+    expect state.seen to be 3
+    expect state.dropped to be 1
+    set state to app_fzf_core.fz_stream_query(state, "c")
+    expect state.matched to be 1
+    set state to app_fzf_core.fz_stream_toggle(state, 0)
+    expect length(state.selected) to be 1
+    set state to app_fzf_core.fz_stream_push(state, "d")
+    expect state.candidates to be ["c", "d"]
+    expect state.selected to be []
+    expect state.dropped to be 2
+    set resized to app_fzf_core.fz_stream_resize(state, 1, 1)
+    expect resized.width to be 20
+    expect resized.height to be 5
+    expect resized.preview_cleanup_pending to be yes
+    expect resized.preview_interrupted to be no
+end
+test "preview requests reject stale and interrupted generations"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta"], {}, [])
+    set request to app_fzf_core.fz_preview_request(state, "show {}")
+    expect request.item to be "alpha"
+    expect request.command to be "show 'alpha'"
+    set applied to app_fzf_core.fz_preview_apply(request.state, request.generation, request.item, "first")
+    expect applied.applied to be yes
+    expect app_fzf_core.fz_preview_command_lines(applied.state) to be ["first"]
+    set stale to app_fzf_core.fz_preview_apply(applied.state, request.generation - 1, request.item, "stale")
+    expect stale.applied to be no
+    expect stale.stale to be yes
+    set interrupted to app_fzf_core.fz_preview_interrupt(applied.state)
+    expect app_fzf_core.fz_preview_command_lines(interrupted) to be ["(preview interrupted)"]
+    set late to app_fzf_core.fz_preview_apply(interrupted, request.generation, request.item, "late")
+    expect late.applied to be no
+    expect late.stale to be yes
+end
+test "glob matching handles question marks, doubled stars, and empty patterns"
+    import app_fzf_core
+    expect app_fzf_core.fz_glob_match("a?c", "abc") to be yes
+    expect app_fzf_core.fz_glob_match("a?c", "a/c") to be no
+    expect app_fzf_core.fz_glob_match("**", "abc") to be yes
+    expect app_fzf_core.fz_glob_match("", "abc") to be no
+    expect app_fzf_core.fz_glob_match(nothing, "abc") to be no
+    expect app_fzf_core.fz_walk_hidden_name("") to be no
+    expect app_fzf_core.fz_walk_hidden_name(".") to be yes
+    expect app_fzf_core.fz_walk_hidden_name("..") to be yes
+    expect app_fzf_core.fz_walk_hidden_name(".hidden") to be yes
+    expect app_fzf_core.fz_walk_hidden_name("visible") to be no
+end

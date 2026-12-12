@@ -1,0 +1,192 @@
+// app-lsp Slice 2 failure-mode regression tests.
+//
+// These exercise public helpers with malformed or hostile arguments that the
+// earlier suites only fed well-formed values: non-text symbol names, non-list
+// diagnostic containers, non-numeric counter deltas, double-corrupt snapshots,
+// fractional drain limits, and malformed dispatch inputs.  Nothing here may
+// raise, and every temporary path below tests/ is removed again.
+
+test "failure symbol and diagnostic constructors tolerate malformed values"
+    import AppLsp
+    set f1_symbol to AppLsp.make_symbol(nothing, nothing, "bad", nothing, "long", yes)
+    expect f1_symbol.name to be "(anonymous)"
+    expect f1_symbol.range.start.line to be 0
+    expect f1_symbol.range.start.character to be 0
+    expect collections.field(f1_symbol.range, "end").character to be 0
+    expect f1_symbol.selectionRange.start.character to be 0
+    expect collections.field(f1_symbol.selectionRange, "end").character to be 0
+
+    set f1_fractional to AppLsp.make_symbol("ab", "detail", 12, 0, 4.9, 2.2)
+    expect f1_fractional.selectionRange.start.character to be 2
+    expect collections.field(f1_fractional.selectionRange, "end").character to be 4
+
+    set f1_negative to AppLsp.make_symbol("abcd", "detail", 12, -3, -9, -5)
+    expect f1_negative.range.start.line to be 0
+    expect f1_negative.range.start.character to be 0
+    expect f1_negative.selectionRange.start.character to be 0
+    expect collections.field(f1_negative.selectionRange, "end").character to be 0
+
+    set f1_diagnostics to AppLsp.add_diagnostic(nothing, "bad", nothing, "worse", "high", nothing)
+    expect length(f1_diagnostics) to be 1
+    expect f1_diagnostics[0].range.start.line to be 0
+    expect f1_diagnostics[0].range.start.character to be 0
+    expect collections.field(f1_diagnostics[0].range, "end").character to be 0
+    expect f1_diagnostics[0].severity to be "high"
+    expect f1_diagnostics[0].message to be nothing
+end
+
+test "failure stats bump rejects non-numeric deltas and truncates fractions"
+    import AppLsp
+    set f2_state to AppLsp.new_state(0)
+    set f2_bad to AppLsp.hstats_bump(f2_state.stats, "requests", "many")
+    expect f2_bad.requests to be 0
+    set f2_fractional to AppLsp.hstats_bump(f2_state.stats, "notifications", 2.7)
+    expect f2_fractional.notifications to be 2
+    set f2_unknown to AppLsp.hstats_bump(f2_state.stats, "unknown", 9)
+    expect f2_unknown.requests to be 0
+    expect f2_unknown.notifications to be 0
+    set f2_rolled_back to AppLsp.hstats_bump(AppLsp.hstats_bump(f2_state.stats, "persisted", 1), "persisted", -1)
+    expect f2_rolled_back.persisted to be 0
+end
+
+test "failure restore payload sanitizes every malformed section"
+    import AppLsp
+    set f3_payload to {documents: "bad", pending: "bad", cancelled: [1, "string:a"], stats: {requests: -1, notifications: 3.9}, received: -4, initialized: "yes", shutdown: 1}
+    set f3_state to AppLsp.hstate_restore_payload(f3_payload)
+    expect length(f3_state.documents) to be 0
+    expect length(f3_state.pending) to be 0
+    expect length(f3_state.cancelled) to be 1
+    expect f3_state.cancelled[0] to be "string:a"
+    expect f3_state.received to be 0
+    expect f3_state.initialized to be no
+    expect f3_state.shutdown to be no
+    expect f3_state.stats.requests to be 0
+    expect f3_state.stats.notifications to be 3
+    expect length(AppLsp.hstate_restore_payload(nothing).documents) to be 0
+    expect length(AppLsp.hstate_restore_payload("bad").documents) to be 0
+end
+
+test "failure load reports when both primary and backup snapshots are corrupt"
+    import AppLsp
+    set f4_path to "tests/.app_lsp_failure_double_corrupt.json"
+    set f4_backup to f4_path + ".bak"
+    for each f4_cleanup in [f4_path, f4_backup]
+        if files.exists(f4_cleanup) then
+            files.delete(f4_cleanup)
+        end
+    end
+    files.write(f4_path, "{not json")
+    files.write(f4_backup, "still not json")
+    set f4_loaded to AppLsp.load_state(f4_path)
+    expect f4_loaded.ok to be no
+    expect contains(f4_loaded.message, "backup is invalid") to be yes
+    expect length(f4_loaded.state.documents) to be 0
+    set f4_info to AppLsp.state_info(f4_path)
+    expect f4_info.ok to be no
+    expect f4_info.documents to be 0
+    expect contains(f4_info.message, "backup is invalid") to be yes
+    for each f4_cleanup in [f4_path, f4_backup]
+        if files.exists(f4_cleanup) then
+            files.delete(f4_cleanup)
+        end
+    end
+end
+
+test "failure checked save reports a corrupt primary as a conflict"
+    import AppLsp
+    set f5_path to "tests/.app_lsp_failure_checked_corrupt.json"
+    set f5_backup to f5_path + ".bak"
+    for each f5_cleanup in [f5_path, f5_backup]
+        if files.exists(f5_cleanup) then
+            files.delete(f5_cleanup)
+        end
+    end
+    files.write(f5_path, "{corrupt")
+    set f5_saved to AppLsp.hstate_save_checked(f5_path, AppLsp.new_state(0), "")
+    expect f5_saved.ok to be no
+    expect f5_saved.conflict to be yes
+    expect contains(f5_saved.message, "cannot verify") to be yes
+    set f5_created to AppLsp.hstate_save_checked("tests/.app_lsp_failure_checked_absent.json", AppLsp.new_state(0), yes)
+    expect f5_created.ok to be no
+    expect f5_created.conflict to be no
+    for each f5_cleanup in [f5_path, f5_backup]
+        if files.exists(f5_cleanup) then
+            files.delete(f5_cleanup)
+        end
+    end
+end
+
+test "failure dispatch and queue helpers tolerate non-record input"
+    import AppLsp
+    set f6_state to AppLsp.new_state(0)
+    set f6_request to AppLsp.handle_request(f6_state, nothing)
+    expect f6_request.exit to be no
+    expect f6_request.state.received to be 1
+    expect length(f6_request.messages) to be 0
+    expect f6_request.state.stats.notifications to be 1
+
+    set f6_body to AppLsp.handle_body(f6_state, nothing)
+    expect f6_body.messages[0].error.code to be -32700
+    expect f6_body.state.stats.errors to be 1
+
+    set f6_queue to AppLsp.queue_request(f6_state, nothing)
+    expect f6_queue.ok to be no
+    expect f6_queue.entry to be nothing
+    expect f6_queue.state.stats.rejected to be 0
+
+    set f6_cancel to AppLsp.cancel_request(f6_state, 1.5)
+    expect f6_cancel.ok to be yes
+    set f6_bad_cancel to AppLsp.cancel_request(f6_state, yes)
+    expect f6_bad_cancel.ok to be no
+end
+
+test "failure drain queue floors a fractional limit"
+    import AppLsp
+    set f7_state to AppLsp.new_state(0)
+    set f7_first to AppLsp.queue_request(f7_state, {jsonrpc: "2.0", id: 1, method: "workspace/symbol", params: {query: ""}})
+    set f7_second to AppLsp.queue_request(f7_first.state, {jsonrpc: "2.0", id: 2, method: "workspace/symbol", params: {query: ""}})
+    expect f7_second.ok to be yes
+    set f7_drained to AppLsp.drain_queue(f7_second.state, 1.9)
+    expect f7_drained.processed to be 1
+    expect length(f7_drained.state.pending) to be 1
+    expect f7_drained.state.pending[0].id to be 2
+    set f7_rest to AppLsp.drain_queue(f7_drained.state, nothing)
+    expect f7_rest.processed to be 1
+    expect length(f7_rest.state.pending) to be 0
+end
+
+test "failure serve_stream normalizes a missing state container"
+    import AppLsp
+    set f8_result to AppLsp.serve_stream(nothing, nothing)
+    expect f8_result.exit to be no
+    expect length(f8_result.messages) to be 0
+    expect f8_result.state.received to be 0
+    expect length(f8_result.state.documents) to be 0
+    set f8_frame to AppLsp.frame_message({jsonrpc: "2.0", method: "initialized", params: {}})
+    set f8_live to AppLsp.serve_stream(nothing, f8_frame)
+    expect f8_live.state.received to be 1
+    expect f8_live.state.stats.notifications to be 1
+end
+
+test "failure stdio option drivers and main tolerate malformed arguments"
+    import AppLsp
+    set f9_state to AppLsp.run_stdio_with_options(nothing)
+    expect f9_state.received to be 0
+    expect length(f9_state.documents) to be 0
+    expect AppLsp.read_frame(nothing).eof to be yes
+    expect AppLsp.run_command(nothing).ok to be no
+    expect AppLsp.main([]) to be nothing
+end
+
+test "failure frame helpers serialize non-record messages safely"
+    import AppLsp
+    set f10_body to json.stringify(nothing)
+    set f10_frame to AppLsp.frame_message(nothing)
+    expect contains(f10_frame, "Content-Length: " + to_text(AppLsp.byte_length(f10_body))) to be yes
+    set f10_bodies to AppLsp.parse_frames(f10_frame)
+    expect length(f10_bodies) to be 1
+    expect json.parse(f10_bodies[0]) to be nothing
+    set f10_rendered to AppLsp.render_messages([nothing])
+    expect f10_rendered is not "" to be yes
+    expect length(AppLsp.parse_frames(f10_rendered)) to be 1
+end

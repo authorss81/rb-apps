@@ -1,0 +1,196 @@
+// app-hexyl slice 3 public completion tests: direct byte-class boundaries and
+// end-to-end CLI paths through main() that earlier suites only reached through
+// helper functions. Every on-disk case uses a unique /tmp path and cleans up.
+
+test "hexyl completion: byte classifier covers every boundary and rejects bad values"
+    import hexyl_core as hx
+    expect hx.hx_byte_class(0) to be "nul"
+    expect hx.hx_byte_class(1) to be "control"
+    expect hx.hx_byte_class(8) to be "control"
+    expect hx.hx_byte_class(9) to be "whitespace"
+    expect hx.hx_byte_class(10) to be "whitespace"
+    expect hx.hx_byte_class(11) to be "control"
+    expect hx.hx_byte_class(12) to be "control"
+    expect hx.hx_byte_class(13) to be "whitespace"
+    expect hx.hx_byte_class(31) to be "control"
+    expect hx.hx_byte_class(32) to be "whitespace"
+    expect hx.hx_byte_class(33) to be "printable"
+    expect hx.hx_byte_class(126) to be "printable"
+    expect hx.hx_byte_class(127) to be "control"
+    expect hx.hx_byte_class(128) to be "high"
+    expect hx.hx_byte_class(255) to be "high"
+    expect hx.hx_byte_class(255.9) to be "high"
+    expect hx.hx_byte_class(-1) to be "invalid"
+    expect hx.hx_byte_class(0 - 0.5) to be "invalid"
+    expect hx.hx_byte_class(256) to be "invalid"
+    expect hx.hx_byte_class(nothing) to be "invalid"
+    expect hx.hx_byte_class("65") to be "invalid"
+end
+
+test "hexyl completion: main rejects a missing input without touching the store"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-completion-missing.bin"
+    set storePath to "/tmp/app-hexyl-completion-missing.json"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    store.hs_store_delete(storePath)
+    expect hx.main(["--store", storePath, path]) to be nothing
+    expect files.exists(storePath) to be no
+    store.hs_store_delete(storePath)
+end
+
+test "hexyl completion: main check-store recovers backup and repair rewrites primary"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-completion-repair.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/live.bin", "keep", 4, 1).store
+    expect store.hs_store_write(path, first).ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/live.bin", "next", 8, 2).store
+    expect store.hs_store_write(path, second).ok to be yes
+    files.write(path, "{broken primary")
+    expect hx.main(["--check-store", "--store=" + path]) to be nothing
+    set recovered to store.hs_store_read(path)
+    expect recovered.ok to be yes
+    expect recovered.backup to be yes
+    expect store.hs_bookmark_get(recovered.store, "/tmp/live.bin", "keep") to be 4
+    expect hx.main(["--repair-store", "--store=" + path]) to be nothing
+    set repaired to store.hs_store_read(path)
+    expect repaired.ok to be yes
+    expect repaired.backup is yes to be no
+    expect store.hs_bookmark_get(repaired.store, "/tmp/live.bin", "keep") to be 4
+    store.hs_store_delete(path)
+end
+
+test "hexyl completion: main prune-store keeps live paths and drops missing ones"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set livePath to "/tmp/app-hexyl-completion-live.bin"
+    set storePath to "/tmp/app-hexyl-completion-prune.json"
+    files.write(livePath, "abc")
+    store.hs_store_delete(storePath)
+    set saved to store.hs_bookmark_set(store.hs_default(), livePath, "live", 1, 1).store
+    set saved to store.hs_bookmark_set(saved, "/tmp/app-hexyl-completion-gone.bin", "gone", 2, 2).store
+    expect store.hs_store_write(storePath, saved).ok to be yes
+    expect hx.main(["--prune-store", "--store=" + storePath]) to be nothing
+    set pruned to store.hs_store_read(storePath)
+    expect pruned.ok to be yes
+    expect store.hs_bookmark_get(pruned.store, livePath, "live") to be 1
+    expect store.hs_bookmark_get(pruned.store, "/tmp/app-hexyl-completion-gone.bin", "gone") is nothing to be yes
+    store.hs_store_delete(storePath)
+    if files.exists(livePath) is yes then
+        files.delete(livePath)
+    end
+end
+
+test "hexyl completion: main store-only merge is idempotent and rejects a missing source"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set leftPath to "/tmp/app-hexyl-completion-left.json"
+    set rightPath to "/tmp/app-hexyl-completion-right.json"
+    store.hs_store_delete(leftPath)
+    store.hs_store_delete(rightPath)
+    set left to store.hs_bookmark_set(store.hs_default(), "/tmp/left.bin", "left", 1, 1).store
+    set right to store.hs_bookmark_set(store.hs_default(), "/tmp/right.bin", "right", 2, 2).store
+    expect store.hs_store_write(leftPath, left).ok to be yes
+    expect store.hs_store_write(rightPath, right).ok to be yes
+    expect hx.main(["--merge-store=" + rightPath, "--store=" + leftPath]) to be nothing
+    expect hx.main(["--merge-store=" + rightPath, "--store=" + leftPath]) to be nothing
+    set merged to store.hs_store_read(leftPath)
+    expect merged.ok to be yes
+    expect store.hs_bookmark_get(merged.store, "/tmp/left.bin", "left") to be 1
+    expect store.hs_bookmark_get(merged.store, "/tmp/right.bin", "right") to be 2
+    expect hx.main(["--merge-store=/tmp/app-hexyl-completion-absent.json", "--store=" + leftPath]) to be nothing
+    set unchanged to store.hs_store_read(leftPath)
+    expect store.hs_store_counts(unchanged.store).bookmarks to be 2
+    expect store.hs_bookmark_get(unchanged.store, "/tmp/right.bin", "right") to be 2
+    store.hs_store_delete(leftPath)
+    store.hs_store_delete(rightPath)
+end
+
+test "hexyl completion: main stats and reverse output work from real files"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set dataPath to "/tmp/app-hexyl-completion-data.bin"
+    set outputPath to "/tmp/app-hexyl-completion-data.hex"
+    set storePath to "/tmp/app-hexyl-completion-data.json"
+    files.write(dataPath, "ABCDEF")
+    if files.exists(outputPath) is yes then
+        files.delete(outputPath)
+    end
+    store.hs_store_delete(storePath)
+    expect hx.main(["--stats", "--json", "--store=" + storePath, dataPath]) to be nothing
+    expect files.exists(storePath) to be no
+    expect hx.main(["--stats", "--store=" + storePath, dataPath]) to be nothing
+    expect hx.main(["--reverse", "--output=" + outputPath, "--store=" + storePath, dataPath]) to be nothing
+    expect files.exists(outputPath) to be yes
+    set reverse to files.read(outputPath)
+    expect text.contains(reverse, "41") to be yes
+    expect text.contains(reverse, "46") to be yes
+    if files.exists(outputPath) is yes then
+        files.delete(outputPath)
+    end
+    if files.exists(dataPath) is yes then
+        files.delete(dataPath)
+    end
+    store.hs_store_delete(storePath)
+end
+
+test "hexyl completion: main from-hex rejects malformed dumps without side effects"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set badPath to "/tmp/app-hexyl-completion-bad.dump"
+    set goodPath to "/tmp/app-hexyl-completion-good.dump"
+    set storePath to "/tmp/app-hexyl-completion-hex.json"
+    files.write(badPath, "not a hex dump\n")
+    files.write(goodPath, "00000000  41 42 43 44  |ABCD|\n")
+    store.hs_store_delete(storePath)
+    expect hx.main(["--from-hex=" + badPath, "--stats", "--json", "--store=" + storePath]) to be nothing
+    expect files.exists(storePath) to be no
+    expect hx.main(["--from-hex=" + goodPath, "--stats", "--json", "--store=" + storePath]) to be nothing
+    expect files.exists(storePath) to be no
+    if files.exists(badPath) is yes then
+        files.delete(badPath)
+    end
+    if files.exists(goodPath) is yes then
+        files.delete(goodPath)
+    end
+    store.hs_store_delete(storePath)
+end
+
+test "hexyl completion: main bookmark persistence and goto failures stay safe"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set dataPath to "/tmp/app-hexyl-completion-bookmark.bin"
+    set storePath to "/tmp/app-hexyl-completion-bookmark.json"
+    files.write(dataPath, "0123456789")
+    store.hs_store_delete(storePath)
+    expect hx.main(["--bookmark", "start", "--offset", "4", "--store=" + storePath, dataPath]) to be nothing
+    set saved to store.hs_store_read(storePath)
+    expect saved.ok to be yes
+    expect store.hs_bookmark_get(saved.store, dataPath, "start") to be 4
+    expect hx.main(["--goto-bookmark", "start", "--json", "--store=" + storePath, dataPath]) to be nothing
+    expect hx.main(["--goto-bookmark", "missing", "--store=" + storePath, dataPath]) to be nothing
+    set unchanged to store.hs_store_read(storePath)
+    expect store.hs_bookmark_get(unchanged.store, dataPath, "start") to be 4
+    store.hs_store_delete(storePath)
+    if files.exists(dataPath) is yes then
+        files.delete(dataPath)
+    end
+end
+
+test "hexyl completion: main list-bookmarks handles missing, corrupt and valid stores"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set storePath to "/tmp/app-hexyl-completion-list.json"
+    store.hs_store_delete(storePath)
+    expect hx.main(["--list-bookmarks", "--store=" + storePath]) to be nothing
+    set saved to store.hs_bookmark_set(store.hs_default(), "/tmp/list.bin", "start", 3, 1).store
+    expect store.hs_store_write(storePath, saved).ok to be yes
+    expect hx.main(["--list-bookmarks", "--store=" + storePath]) to be nothing
+    files.write(storePath, "{corrupt")
+    expect hx.main(["--list-bookmarks", "--store=" + storePath]) to be nothing
+    store.hs_store_delete(storePath)
+end

@@ -148,3 +148,13 @@ list, JSON, and numeric APIs and add no new `[BLOCKED_BY_CORE]` entries. The
 durability, concurrency, locking, canonical-file-identity, numeric-precision,
 pre-read-size, process-liveness, and exit-status limits recorded as API-003
 through API-011 still apply.
+
+The Slice 3 uncovered-edge pass added canonical-Redblue tests for the remaining
+public helpers and failure paths: both BOM stripping helpers, format record
+lookup fallbacks, live/default transport error wrapping, the CLI `main`
+entrypoint, blank/overflowing count parsing, malformed decimal parsing,
+malformed assertion path tokens, and absolute/relative path normalization.
+These use only existing Redblue text, record, list, numeric, and file APIs and
+add no new `[BLOCKED_BY_CORE]` entries. The durability, concurrency, locking,
+canonical-file-identity, numeric-precision, pre-read-size, process-liveness, and
+exit-status limits recorded as API-003 through API-011 still apply.

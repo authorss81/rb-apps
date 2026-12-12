@@ -1,0 +1,245 @@
+// app-hexyl slice 3 regression coverage: bounded chunk helpers, defensive
+// renderer geometry, stream lookup guards, CLI toggle aliases and store
+// parsing boundaries. File-backed cases use unique /tmp names and clean up.
+test "hexyl regression: chunk data handles empty, invalid and default sizes"
+    import hexyl_core to hx
+    expect hx.hx_chunk_data([], 2) to be []
+    expect hx.hx_chunk_data(nothing, 2) to be []
+    set chunks to hx.hx_chunk_data([1, 2, 3], 0)
+    expect length(chunks) to be 1
+    expect chunks[0].size to be 3
+    expect chunks[0].eof to be yes
+    expect hx.hx_chunk_size(1.9) to be 1
+    expect hx.hx_chunk_size(-5) to be 4096
+end
+test "hexyl regression: read chunk reports past-end and empty sources"
+    import hexyl_core to hx
+    set tail to hx.hx_read_chunk([1, 2, 3], 2, 2)
+    expect tail.ok to be yes
+    expect tail.offset to be 3
+    expect tail.size to be 0
+    expect tail.short to be yes
+    expect tail.eof to be yes
+    set empty to hx.hx_read_chunk([], 0, 4)
+    expect empty.ok to be yes
+    expect empty.size to be 0
+    expect empty.eof to be yes
+    set fractional to hx.hx_read_chunk([1, 2, 3, 4], 1.9, 2)
+    expect fractional.data to be [3, 4]
+    expect hx.hx_read_chunk([1], "x", 2).ok to be no
+end
+test "hexyl regression: collect window tolerates missing sources and fractions"
+    import hexyl_core to hx
+    set absent to hx.hx_collect_window(nothing, 0, 4, 2)
+    expect absent.ok to be yes
+    expect absent.size to be 0
+    expect absent.source_size to be 0
+    set fractional to hx.hx_collect_window([1, 2, 3, 4], 1.9, 2.9, 1.9)
+    expect fractional.data to be [2, 3]
+    expect fractional.offset to be 1
+    expect fractional.size to be 2
+    expect fractional.chunks to be 2
+end
+test "hexyl regression: load window clamps negative and zero-length requests"
+    import hexyl_core to hx
+    set path to "/tmp/app-hexyl-regression-window.txt"
+    files.write(path, "abcdef")
+    set negative to hx.hx_load_window(path, -3, 2, 2)
+    expect negative.ok to be yes
+    expect negative.offset to be 0
+    expect negative.data to be [97, 98]
+    set zero to hx.hx_load_window(path, 2, 0, 2)
+    expect zero.ok to be yes
+    expect zero.size to be 0
+    expect zero.source_size to be 6
+    set far to hx.hx_load_window(path, 99, 5, 2)
+    expect far.ok to be yes
+    expect far.size to be 0
+    expect far.offset to be 6
+    set missing to hx.hx_load_window("/tmp/app-hexyl-regression-absent.txt", 0, 2, 2)
+    expect missing.ok to be no
+    expect text.contains(missing.message, "cannot read") to be yes
+    files.delete(path)
+end
+test "hexyl regression: stream byte lookup rejects malformed geometry"
+    import hexyl_core to hx
+    set row to {offset: 0, data: [65, 66]}
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, 2, 0, row) to be 65
+    expect hx.hx_stream_byte_at([65, 66], "2", 0, 2, 0, row) is nothing to be yes
+    expect hx.hx_stream_byte_at([65, 66], 2, nothing, 2, 0, row) is nothing to be yes
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, nothing, 0, row) is nothing to be yes
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, 2, nothing, row) is nothing to be yes
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, 2, 0, nothing) is nothing to be yes
+end
+test "hexyl regression: stream rows honor uppercase and border toggles"
+    import hexyl_core to hx
+    set view to hx.hx_default_view()
+    set view.uppercase to yes
+    set view.border to "none"
+    set row to hx.hx_stream_render_row([171], 0, 1, no, 1, nothing, 0, view, 1, 1)
+    expect text.contains(row, "AB") to be yes
+    expect text.contains(row, "|") to be no
+    set view.uppercase to no
+    set view.show_ascii to no
+    set bare to hx.hx_stream_render_row([65, 66], 0, 2, no, 2, nothing, 0, view, 2, 1)
+    expect bare to be "00000000  41 42"
+end
+test "hexyl regression: stream lines stop on empty windows and bad geometry"
+    import hexyl_core to hx
+    set view to hx.hx_default_view()
+    expect hx.hx_stream_lines(nothing, 0, 1, 2, no, 2, nothing, 0, view, 2, 1) to be []
+    expect hx.hx_stream_lines([1, 2], 0, "x", 2, no, 2, nothing, 0, view, 2, 1) to be []
+    expect hx.hx_stream_lines([1, 2], 0, 1, "x", no, 2, nothing, 0, view, 2, 1) to be []
+    expect hx.hx_stream_lines([1, 2], 0, 0, 2, no, 2, nothing, 0, view, 2, 1) to be []
+    expect hx.hx_stream_lines([1, 2], 0, 1, 2, no, 0, nothing, 0, view, 2, 1) to be []
+    expect length(hx.hx_stream_lines([1, 2], 0, 1, 2, no, 2, nothing, 0, view, 2, 1)) to be 1
+end
+test "hexyl regression: stream page lines reject invalid state geometry"
+    import hexyl_core to hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), [65, 66, 67])
+    set state.rows to "x"
+    expect hx.hx_stream_page_lines(state, 0) to be []
+    set state.rows to 1
+    set state.width to -4
+    expect hx.hx_stream_page_lines(state, 0) to be []
+end
+test "hexyl regression: render stream handles empty and malformed data"
+    import hexyl_core to hx
+    set empty to hx.hx_initial_state(hx.hx_default_options(), [])
+    expect hx.hx_render_stream(empty) to be ""
+    set empty.data to nothing
+    expect hx.hx_render_stream(empty) to be ""
+end
+test "hexyl regression: pager keeps one deterministic page for zero limits"
+    import hexyl_core to hx
+    set state to hx.hx_initial_state(hx.hx_parse_args(["--no-color", "--length=1", "f"]), [65, 66])
+    set state.limit to 0
+    set pages to hx.hx_pager_pages(state)
+    expect length(pages) to be 1
+    expect text.contains(pages[0], "bytes 0-0 of 2") to be yes
+    expect hx.hx_render_pager(state) to be pages[0]
+end
+test "hexyl regression: byte class counts isolate invalid and fractional values"
+    import hexyl_core to hx
+    set empty to hx.hx_byte_class_counts(nothing)
+    expect empty.total to be 0
+    set counts to hx.hx_byte_class_counts([255, 256, -1, 65.9, 0])
+    expect counts.high to be 1
+    expect counts.invalid to be 2
+    expect counts.printable to be 1
+    expect counts.nul to be 1
+    expect counts.total to be 5
+end
+test "hexyl regression: toggle treats only the boolean yes as true"
+    import hexyl_core to hx
+    expect hx.hx_toggle(yes) to be no
+    expect hx.hx_toggle(no) to be yes
+    expect hx.hx_toggle(nothing) to be yes
+    expect hx.hx_toggle("yes") to be yes
+end
+test "hexyl regression: column headers floor and sanitize bad widths"
+    import hexyl_core to hx
+    set wide to hx.hx_column_header_sized(2.9, 8)
+    expect text.contains(wide, "00 01") to be yes
+    expect text.contains(wide, "02") to be no
+    set invalid to hx.hx_column_header_sized("x", 8)
+    expect text.contains(invalid, "Offset") to be yes
+    expect text.contains(invalid, "00") to be no
+    set negative to hx.hx_column_header_sized(-4, 8)
+    expect text.contains(negative, "Offset") to be yes
+    set viewHeader to hx.hx_column_header_view("x", 8, nothing)
+    expect text.contains(viewHeader, "Offset") to be yes
+end
+test "hexyl regression: page slices reject invalid geometry safely"
+    import hexyl_core to hx
+    expect hx.hx_page_slice([1, 2, 3], 0, "x", 2, no, 3, nothing, 0) to be []
+    expect hx.hx_page_slice([1, 2, 3], 0, 1, nothing, no, 3, nothing, 0) to be []
+    expect hx.hx_page_slice([1, 2, 3], 0, 1, 0, no, 3, nothing, 0) to be []
+    expect hx.hx_page_slice([1, 2, 3], 0, 0 - 1, 2, no, 3, nothing, 0) to be []
+    expect hx.hx_page_slice([1, 2, 3], nothing, 1, 2, no, 3, nothing, 0) to be []
+    expect length(hx.hx_page_slice([1, 2, 3], 0, 1, 2, no, nothing, nothing, 0)) to be 1
+    expect hx.hx_page_slice_view([65, 66], 0, "x", 2, no, 2, nothing, 0, hx.hx_default_view()) to be []
+    set safe to hx.hx_page_slice_view([65, 66], 0, 1, 2, no, 2, nothing, 0, nothing)
+    expect length(safe) to be 1
+    expect text.contains(safe[0], "|AB|") to be yes
+end
+test "hexyl regression: store parsing rejects fractional versions"
+    import hexyl_store to store
+    set fractional to store.hs_store_parse("{\"version\":1.5,\"bookmarks\":[],\"views\":[]}")
+    expect fractional.ok to be no
+    expect fractional.recovered to be yes
+    expect text.contains(fractional.message, "version") to be yes
+    set whole to store.hs_store_parse("{\"version\":1.0,\"bookmarks\":[],\"views\":[]}")
+    expect whole.ok to be yes
+    expect whole.fresh is not yes to be yes
+end
+test "hexyl regression: bookmark parsing trims names and floors offsets"
+    import hexyl_store to store
+    set parsed to store.hs_parse_bookmark({path: "p", name: "  named  ", offset: 3.9, updated: -2})
+    expect parsed.name to be "named"
+    expect parsed.offset to be 3
+    expect parsed.updated to be 0
+    expect store.hs_parse_bookmark({path: 5, name: "x", offset: 1}) is nothing to be yes
+    set saved to store.hs_bookmark_set(store.hs_default(), "/tmp/r", "  spaced  ", 4.9, -3)
+    expect saved.ok to be yes
+    expect saved.store.bookmarks[0].name to be "spaced"
+    expect saved.store.bookmarks[0].offset to be 4
+    expect saved.store.bookmarks[0].updated to be 0
+    expect store.hs_bookmark_get(saved.store, "/tmp/r", " spaced ") to be 4
+end
+test "hexyl regression: view parsing clamps geometry and color"
+    import hexyl_store to store
+    set parsed to store.hs_parse_view({path: "p", offset: 2.9, width: 4.9, rows: 2.9, color: "bogus", updated: 7})
+    expect parsed.offset to be 2
+    expect parsed.width to be 4
+    expect parsed.rows to be 2
+    expect parsed.color to be "auto"
+    expect parsed.updated to be 7
+    set numericColor to store.hs_parse_view({path: "p", offset: 0, width: 4, rows: 2, color: 5})
+    expect numericColor.color to be "auto"
+end
+test "hexyl regression: store write normalizes a non-record document"
+    import hexyl_store to store
+    set path to "/tmp/app-hexyl-regression-normalize.json"
+    store.hs_store_delete(path)
+    set written to store.hs_store_write(path, "not a store")
+    expect written.ok to be yes
+    set loaded to store.hs_store_read(path)
+    expect loaded.ok to be yes
+    expect store.hs_store_counts(loaded.store).bookmarks to be 0
+    expect store.hs_store_counts(loaded.store).views to be 0
+    store.hs_store_delete(path)
+end
+test "hexyl regression: CLI pager, color and aliased geometry stay in range"
+    import hexyl_core to hx
+    set off to hx.hx_parse_args(["--pager=false", "f"])
+    expect off.pager to be no
+    expect off.errors to be []
+    set on to hx.hx_parse_args(["--pager=yes", "f"])
+    expect on.pager to be yes
+    set upper to hx.hx_parse_args(["--color=ALWAYS", "f"])
+    expect upper.color to be "always"
+    set aliases to hx.hx_parse_args(["--columns=8", "--lines=2", "--buffer-size=0x10", "f"])
+    expect aliases.width to be 8
+    expect aliases.rows to be 2
+    expect aliases.chunk_size to be 16
+    expect aliases.errors to be []
+    set hexLength to hx.hx_parse_args(["--length=0x10", "f"])
+    expect hexLength.length to be 16
+    set emptyBorder to hx.hx_parse_args(["--border=", "f"])
+    expect emptyBorder.border to be "ascii"
+    expect emptyBorder.errors to be []
+end
+test "hexyl regression: CLI reports missing and out-of-range chunk values"
+    import hexyl_core to hx
+    set missing to hx.hx_parse_args(["--chunk-size"])
+    expect text.contains(missing.errors[0], "needs a value") to be yes
+    set low to hx.hx_parse_args(["--chunk-size=0", "f"])
+    expect text.contains(low.errors[0], "1-1048576") to be yes
+    set high to hx.hx_parse_args(["--buffer-size=1048577", "f"])
+    expect text.contains(high.errors[0], "1-1048576") to be yes
+    set emptyStore to hx.hx_parse_args(["--store=", "f"])
+    expect text.contains(emptyStore.errors[0], "non-empty") to be yes
+    set missingOutput to hx.hx_parse_args(["--output"])
+    expect text.contains(missingOutput.errors[0], "needs a value") to be yes
+end

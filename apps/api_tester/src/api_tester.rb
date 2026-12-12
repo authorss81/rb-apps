@@ -587,7 +587,6 @@ module ApiTester
         end
         set ao_written to ApiState.atomic_write(ao_path, ao_content, "output")
         set ao_result.output_path to ao_path
-        set ao_result.output_saved to no
         if ao_written.ok is yes then
             set ao_result.output_saved to yes
         else
