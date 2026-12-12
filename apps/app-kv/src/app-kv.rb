@@ -220,6 +220,9 @@ module AppKv
         if not is_number(vs_seq) then
             give back no
         end
+        if vs_seq < 0 then
+            give back no
+        end
         if floor(vs_seq) is not vs_seq then
             give back no
         end
@@ -898,6 +901,9 @@ module AppKv
         end
         if not is_number(ms_seq) then
             give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a number."}
+        end
+        if ms_seq < 0 then
+            give back {ok: no, snapshot: nothing, message: "Snapshot sequence must not be negative."}
         end
         if floor(ms_seq) is not ms_seq then
             give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a whole number."}

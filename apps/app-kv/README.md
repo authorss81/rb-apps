@@ -74,6 +74,11 @@ backup can be taken while writes continue.
   transaction validator coverage, non-text record-line rejection, blank backup
   source rejection, CLI numeric/empty-read boundaries, and stale concurrent
   handle rebasing across reopens.
+- `tests/app-kv_slice11_hardening_test.rbl` - helper and path boundary coverage,
+  malformed operation/record/backup-manifest validation, duplicate/gap WAL
+  recovery, negative snapshot rejection, empty compaction and stale-handle
+  rebasing, lease payload/aged-owner fail-closed behavior, CLI alias
+  completeness, and Unicode/multiline persistence.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run

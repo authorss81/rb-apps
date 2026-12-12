@@ -46,3 +46,11 @@ raising, validates record and operation shapes more strictly, rejects blank CLI
 identifiers and unreadable store paths, recovers corrupt writer leases, and
 covers path/manifest helper boundaries. The same behavior is exercised by
 `tests/app-kv_slice9_edge_test.rbl` and its byte-identical `.rb` mirror.
+
+The Slice 11 hardening pass added no new `[BLOCKED_BY_CORE]` items. It rejects
+negative MVCC snapshot sequences, exercises duplicate/gap WAL recovery and
+missing terminators, empty-store compaction with stale-handle rebasing, full
+backup-manifest field validation, aged/corrupt writer leases, CLI alias and
+argument completeness, and Unicode/multiline value persistence. The new
+canonical test is `tests/app-kv_slice11_hardening_test.rbl`; `rb test`
+discovers it alongside the existing `.rbl` and `.rb` suites.
