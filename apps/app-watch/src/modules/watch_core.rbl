@@ -337,9 +337,14 @@ module WatchCore
                 set wc_i to wc_i + 1
             end
         end
+        if wc_options.once is yes then
+            set wc_options.max_runs to 1
+        end
         set wc_options.command_text to text.join(wc_options.command, " ")
-        if wc_options.error is "" and wc_options.help is no and wc_options.version is no and length(wc_options.command) is 0 then
-            set wc_options.error to "no command given; use -- COMMAND [ARGUMENTS...]"
+        if wc_options.error is "" and wc_options.help is no and wc_options.version is no then
+            if length(wc_options.command) is 0 or text.trim(wc_options.command_text) is "" then
+                set wc_options.error to "no command given; use -- COMMAND [ARGUMENTS...]"
+            end
         end
         give back wc_options
     end

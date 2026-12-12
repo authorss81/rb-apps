@@ -387,3 +387,121 @@ test "app-watch: deterministic session driver repeats and tears down cleanly"
     expect session.engine.failures to be 0
     expect text.contains(session.summary.diff, "+") to be yes
 end
+
+test "app-watch: once is authoritative regardless of flag order"
+    import watch_diff
+    import watch_terminal
+    import watch_scheduler
+    import watch_core
+    set first to watch_core.wc_parse_args(["--once", "--max-runs", "5", "--", "x"])
+    expect first.once to be yes
+    expect first.max_runs to be 1
+    set second to watch_core.wc_parse_args(["--max-runs", "5", "--once", "--", "x"])
+    expect second.max_runs to be 1
+    set limited to watch_core.wc_parse_args(["--max-runs", "4", "--", "x"])
+    expect limited.max_runs to be 4
+    set options to watch_core.wc_parse_args(["--once", "--", "demo"])
+    set engine to watch_core.wc_engine_new(options, 0)
+    set engine to watch_core.wc_engine_start(engine).engine
+    set tick to watch_core.wc_engine_tick(engine, 0, {outcomes: [{exit_code: 0, stdout: "one\n"}]})
+    expect tick.engine.runs to be 1
+    expect tick.stopped to be yes
+end
+
+test "app-watch: interval boundaries and attached values are validated"
+    import watch_scheduler
+    import watch_core
+    expect watch_scheduler.ws_validate_interval("0.000001").ok to be yes
+    expect watch_scheduler.ws_validate_interval("86400").ok to be yes
+    expect watch_scheduler.ws_validate_interval("0.0000001").ok to be no
+    expect watch_scheduler.ws_validate_interval("86401").ok to be no
+    expect watch_scheduler.ws_validate_interval(" 2.5 ").value to be 2.5
+    expect watch_scheduler.ws_validate_interval("+2").value to be 2
+    expect watch_scheduler.ws_validate_interval("-0.5").ok to be no
+    expect watch_scheduler.ws_validate_interval("1_000").ok to be no
+    expect watch_core.wc_parse_args(["-n=1.5", "--", "x"]).interval to be 1.5
+    expect watch_core.wc_parse_args(["-n1.5", "--", "x"]).interval to be 1.5
+    expect text.contains(watch_core.wc_parse_args(["-n=", "--", "x"]).error, "invalid interval") to be yes
+    expect text.contains(watch_core.wc_parse_args(["-n"]).error, "missing value") to be yes
+    expect text.contains(watch_core.wc_parse_args(["--width"]).error, "missing value") to be yes
+    expect text.contains(watch_core.wc_parse_args(["--height=abc", "x"]).error, "invalid number") to be yes
+    expect text.contains(watch_core.wc_parse_args(["-d=", "--", "x"]).error, "permanent") to be yes
+    expect text.contains(watch_core.wc_parse_args(["--", ""]).error, "no command") to be yes
+end
+
+test "app-watch: scheduler cancellation and gap skipping are explicit"
+    import watch_scheduler
+    set scheduler to watch_scheduler.ws_new(2, 0, no)
+    set begun to watch_scheduler.ws_begin(scheduler, 0)
+    set cancelled to watch_scheduler.ws_cancel(begun.scheduler, 1)
+    expect cancelled.running to be no
+    expect cancelled.next_due to be 1
+    expect watch_scheduler.ws_due(cancelled, 1) to be yes
+    set quiet to watch_scheduler.ws_new(2, 10, no)
+    set advanced to watch_scheduler.ws_advance(quiet, 17)
+    expect advanced.next_due to be 18
+    expect advanced.skips to be 4
+    set summary to watch_scheduler.ws_summary(advanced)
+    expect summary.interval to be 2
+    expect summary.skips to be 4
+end
+
+test "app-watch: all termination signals restore the alternate screen once"
+    import watch_diff
+    import watch_terminal
+    import watch_scheduler
+    import watch_core
+    set options to watch_core.wc_parse_args(["-d", "--", "demo"])
+    for each sig in ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", 2, 15, 1, 3]
+        set engine to watch_core.wc_engine_new(options, 5)
+        set engine to watch_core.wc_engine_start(engine).engine
+        expect engine.terminal.active to be yes
+        set stopped to watch_core.wc_engine_handle_signal(engine, sig, 6)
+        expect stopped.engine.terminal.active to be no
+        expect stopped.engine.stopped to be yes
+        expect text.contains(stopped.output, "[?1049l") to be yes
+        expect text.contains(stopped.output, "[?25h") to be yes
+        set again to watch_core.wc_engine_handle_signal(stopped.engine, sig, 7)
+        expect again.output to be ""
+    end
+    expect watch_terminal.wt_signal_name("hup") to be "SIGHUP"
+    expect watch_terminal.wt_signal_name(3) to be "SIGQUIT"
+end
+
+test "app-watch: runner failures are normalized and do not leave the screen active"
+    import watch_diff
+    import watch_terminal
+    import watch_scheduler
+    import watch_core
+    set options to watch_core.wc_parse_args(["--max-runs", "1", "--", "boom"])
+    set engine to watch_core.wc_engine_new(options, 0)
+    set engine to watch_core.wc_engine_start(engine).engine
+    set unsupported to to (request)
+        give back 42
+    end
+    set tick to watch_core.wc_engine_tick(engine, 0, unsupported)
+    expect tick.ran to be yes
+    expect tick.result.ok to be no
+    expect text.contains(tick.result.error, "unsupported outcome") to be yes
+    expect tick.engine.failures to be 1
+    expect tick.stopped to be yes
+    set stopped to watch_core.wc_engine_shutdown(tick.engine, "EXIT", 1)
+    expect stopped.engine.terminal.active to be no
+    set summary to watch_core.wc_engine_summary(stopped.engine)
+    expect summary.failures to be 1
+    expect summary.last_error to be tick.result.error
+end
+
+test "app-watch: non-title render clamps small terminals and sanitizes controls"
+    import watch_diff
+    import watch_terminal
+    set options to {command_text: "echo hi", interval: 2, no_title: yes}
+    set view to {columns: 1, rows: 1, run: 1, exit_code: 0, duration: 0, summary: "unchanged", diff: no}
+    set frame to watch_terminal.wt_render_frame(watch_diff.wd_unchanged("abcdef\n\tghij"), options, view)
+    expect text.contains(frame, "Every") to be no
+    expect text.contains(frame, "abcdef") to be yes
+    set crlf to watch_diff.wd_diff("a\r\nb\r\n", "a\r\nB\r\n")
+    expect crlf.current_count to be 2
+    expect crlf.current[1].text to be "B"
+    expect crlf.changed_count to be 1
+end
