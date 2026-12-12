@@ -101,10 +101,11 @@ module Hexyl
         if is_number(value) is no then
             give back no
         end
-        if value < 0 then
+        set hx_is_byte__ib_number to math.floor(value)
+        if hx_is_byte__ib_number < 0 then
             give back no
         end
-        if value > 255 then
+        if hx_is_byte__ib_number > 255 then
             give back no
         end
         give back yes
