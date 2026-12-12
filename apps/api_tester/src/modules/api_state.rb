@@ -602,22 +602,22 @@ to redact_request_like(rrl_record)
         set rrl_record.tags to rrl_tags
     end
     if record_has_key(rrl_record, "request") then
-        set rrl_record.request to ApiState.redact_request_like(rrl_record.request)
+        set rrl_record.request to redact_request_like(rrl_record.request)
     end
     if record_has_key(rrl_record, "response") then
-        set rrl_record.response to ApiState.redact_request_like(rrl_record.response)
+        set rrl_record.response to redact_request_like(rrl_record.response)
     end
     if record_has_key(rrl_record, "requests") and is_list(rrl_record.requests) then
         set rrl_requests to []
         for each rrl_request in rrl_record.requests
-            append("rrl_requests", ApiState.redact_request_like(rrl_request))
+            append("rrl_requests", redact_request_like(rrl_request))
         end
         set rrl_record.requests to rrl_requests
     end
     if record_has_key(rrl_record, "assertions") and is_list(rrl_record.assertions) then
         set rrl_assertions to []
         for each rrl_assertion in rrl_record.assertions
-            append("rrl_assertions", ApiState.redact_request_like(rrl_assertion))
+            append("rrl_assertions", redact_request_like(rrl_assertion))
         end
         set rrl_record.assertions to rrl_assertions
     end

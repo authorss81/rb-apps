@@ -659,6 +659,10 @@ to keep_cores_visible(kcv_state, kcv_count)
     give back kcv_state
 end
 to apply_key(aky_state, aky_key, aky_core_count)
+    if is_text(aky_key) is no then
+        set aky_state.message to "Unknown key"
+        give back keep_cores_visible(aky_state, aky_core_count)
+    end
     set aky_command to text.lowercase(text.trim(aky_key))
     if aky_command is "q" or aky_command is "quit" or aky_command is "exit" or aky_command is "" then
         set aky_state.running to no

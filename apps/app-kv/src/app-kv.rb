@@ -99,6 +99,12 @@ module AppKv
         give back utp_candidate
     end
     to remove_file_quiet(rfq_path)
+        if not is_text(rfq_path) then
+            give back nothing
+        end
+        if trim(rfq_path) is "" then
+            give back nothing
+        end
         if files.exists(rfq_path) then
             try
                 files.delete(rfq_path)
@@ -122,6 +128,9 @@ module AppKv
         give back {path: es_path, entries: empty_entries(), versions: empty_versions(), history: [], next_seq: 1, records: 0, repaired: no, dropped: 0, recovered: no, epoch: 0}
     end
     to list_contains(lc_list, lc_value)
+        if not is_list(lc_list) then
+            give back no
+        end
         for each lc_item in lc_list
             if lc_item is lc_value then
                 give back yes
@@ -130,6 +139,9 @@ module AppKv
         give back no
     end
     to list_add_unique(lau_list, lau_value)
+        if not is_list(lau_list) then
+            give back [lau_value]
+        end
         if list_contains(lau_list, lau_value) then
             give back lau_list
         end
@@ -137,6 +149,9 @@ module AppKv
     end
     to write_keys(wk_ops)
         set wk_keys to []
+        if not is_list(wk_ops) then
+            give back wk_keys
+        end
         for each wk_op in wk_ops
             set wk_keys to list_add_unique(wk_keys, wk_op.key)
         end
@@ -249,7 +264,14 @@ module AppKv
         give back yes
     end
     to lookup(lu_entries, lu_key)
-        for each lu_pair in lu_entries.entries
+        if not is_record(lu_entries) then
+            give back {found: no, value: nothing}
+        end
+        set lu_list to field_or(lu_entries, "entries", nothing)
+        if not is_list(lu_list) then
+            give back {found: no, value: nothing}
+        end
+        for each lu_pair in lu_list
             if lu_pair[0] is lu_key then
                 give back {found: yes, value: lu_pair[1]}
             end
@@ -257,6 +279,9 @@ module AppKv
         give back {found: no, value: nothing}
     end
     to put_entry(pe_entries, pe_key, pe_value)
+        if not is_record(pe_entries) then
+            give back empty_entries()
+        end
         give back collections.put(pe_entries, pe_key, pe_value)
     end
     to versions_of(vo_versions, vo_key)
@@ -267,15 +292,27 @@ module AppKv
         give back []
     end
     to version_add(va_versions, va_key, va_version)
+        if not is_record(va_versions) then
+            give back empty_versions()
+        end
         give back collections.put(va_versions, va_key, push(versions_of(va_versions, va_key), va_version))
     end
     to versions_apply_op(vao_versions, vao_op, vao_seq)
+        if not is_record(vao_op) then
+            give back vao_versions
+        end
         if vao_op.op is OP_PUT then
             give back version_add(vao_versions, vao_op.key, {seq: vao_seq, op: OP_PUT, value: vao_op.value})
         end
-        give back version_add(vao_versions, vao_op.key, {seq: vao_seq, op: OP_DELETE, value: nothing})
+        if vao_op.op is OP_DELETE then
+            give back version_add(vao_versions, vao_op.key, {seq: vao_seq, op: OP_DELETE, value: nothing})
+        end
+        give back vao_versions
     end
     to versions_apply_record(var_versions, var_record)
+        if not is_record(var_record) then
+            give back var_versions
+        end
         if var_record.op is OP_PUT then
             give back version_add(var_versions, var_record.key, {seq: var_record.seq, op: OP_PUT, value: var_record.value})
         end
@@ -283,6 +320,9 @@ module AppKv
             give back version_add(var_versions, var_record.key, {seq: var_record.seq, op: OP_DELETE, value: nothing})
         end
         set var_updated to var_versions
+        if not is_list(field_or(var_record, "ops", nothing)) then
+            give back var_updated
+        end
         for each var_op in var_record.ops
             set var_updated to versions_apply_op(var_updated, var_op, var_record.seq)
         end
@@ -297,10 +337,20 @@ module AppKv
     end
     to entries_at(ea_versions, ea_seq)
         set ea_entries to empty_entries()
+        if not is_record(ea_versions) then
+            give back ea_entries
+        end
+        set ea_list to field_or(ea_versions, "entries", nothing)
+        if not is_list(ea_list) then
+            give back ea_entries
+        end
+        if not is_number(ea_seq) then
+            give back ea_entries
+        end
         if ea_seq < 1 then
             give back ea_entries
         end
-        for each ea_pair in ea_versions.entries
+        for each ea_pair in ea_list
             set ea_chosen to nothing
             for each ea_version in ea_pair[1]
                 if ea_version.seq <= ea_seq then
@@ -317,7 +367,14 @@ module AppKv
     end
     to delete_entry(de_entries, de_key)
         set de_kept to empty_entries()
-        for each de_pair in de_entries.entries
+        if not is_record(de_entries) then
+            give back de_kept
+        end
+        set de_list to field_or(de_entries, "entries", nothing)
+        if not is_list(de_list) then
+            give back de_kept
+        end
+        for each de_pair in de_list
             if de_pair[0] is not de_key then
                 set de_kept to collections.put(de_kept, de_pair[0], de_pair[1])
             end
@@ -326,14 +383,28 @@ module AppKv
     end
     to sorted_keys(sk_entries)
         set sk_result to []
-        for each sk_pair in sk_entries.entries
+        if not is_record(sk_entries) then
+            give back sk_result
+        end
+        set sk_list to field_or(sk_entries, "entries", nothing)
+        if not is_list(sk_list) then
+            give back sk_result
+        end
+        for each sk_pair in sk_list
             set sk_result to push(sk_result, sk_pair[0])
         end
         give back sort(sk_result)
     end
     to sorted_entries(se_entries)
         set se_result to []
-        for each se_pair in se_entries.entries
+        if not is_record(se_entries) then
+            give back se_result
+        end
+        set se_list to field_or(se_entries, "entries", nothing)
+        if not is_list(se_list) then
+            give back se_result
+        end
+        for each se_pair in se_list
             set se_result to push(se_result, {key: se_pair[0], value: se_pair[1]})
         end
         give back sort(se_result, "key")
@@ -429,12 +500,27 @@ module AppKv
         give back {ok: no, message: "unknown record operation: " + to_text(rv_record.op)}
     end
     to apply_op(ao_entries, ao_op)
+        if not is_record(ao_entries) then
+            give back empty_entries()
+        end
+        if not is_record(ao_op) then
+            give back ao_entries
+        end
         if ao_op.op is OP_PUT then
             give back put_entry(ao_entries, ao_op.key, ao_op.value)
         end
-        give back delete_entry(ao_entries, ao_op.key)
+        if ao_op.op is OP_DELETE then
+            give back delete_entry(ao_entries, ao_op.key)
+        end
+        give back ao_entries
     end
     to apply_record(ar_entries, ar_record)
+        if not is_record(ar_entries) then
+            give back empty_entries()
+        end
+        if not is_record(ar_record) then
+            give back ar_entries
+        end
         if ar_record.op is OP_PUT then
             give back put_entry(ar_entries, ar_record.key, ar_record.value)
         end
@@ -442,6 +528,9 @@ module AppKv
             give back delete_entry(ar_entries, ar_record.key)
         end
         set ar_updated to ar_entries
+        if not is_list(field_or(ar_record, "ops", nothing)) then
+            give back ar_updated
+        end
         for each ar_op in ar_record.ops
             set ar_updated to apply_op(ar_updated, ar_op)
         end
@@ -452,6 +541,9 @@ module AppKv
         give back hash_sha256(fr_payload) + " " + fr_payload + "\n"
     end
     to parse_record_line(pl_line)
+        if not is_text(pl_line) then
+            give back {ok: no, record: nothing, message: "record line is not text"}
+        end
         if trim(pl_line) is "" then
             give back {ok: no, record: nothing, message: "blank line"}
         end
@@ -488,6 +580,15 @@ module AppKv
         end
     end
     to rewrite_wal(rw_path, rw_lines)
+        if not is_text(rw_path) then
+            give back {ok: no, message: "Store path must be text."}
+        end
+        if trim(rw_path) is "" then
+            give back {ok: no, message: "Store path must not be empty."}
+        end
+        if not is_list(rw_lines) then
+            give back {ok: no, message: "WAL lines must be a list."}
+        end
         set rw_content to ""
         if length(rw_lines) > 0 then
             set rw_content to join(rw_lines, "\n") + "\n"
@@ -693,6 +794,9 @@ module AppKv
         give back yes
     end
     to synchronize_state(sy_state)
+        if not is_record(sy_state) then
+            give back {ok: no, state: sy_state, reconciled: no, message: "Store state is not valid."}
+        end
         if not valid_store_state(sy_state) then
             give back {ok: no, state: sy_state, reconciled: no, message: "State must be a valid store record."}
         end
@@ -812,6 +916,9 @@ module AppKv
         set wb_checked to ops_valid(wb_ops)
         if wb_checked.ok is no then
             give back {ok: no, state: wb_state, applied: 0, message: wb_checked.message}
+        end
+        if not is_record(wb_state) then
+            give back {ok: no, state: wb_state, applied: 0, message: "Store state is not valid."}
         end
         if length(wb_ops) is 0 then
             give back {ok: yes, state: wb_state, applied: 0, message: ""}
@@ -1181,9 +1288,15 @@ module AppKv
         if not valid_transaction(rb_tx) then
             give back {ok: no, state: rb_tx, message: "Transaction must be a valid transaction record."}
         end
-        give back {ok: yes, state: rb_tx.state, message: ""}
+        if not is_record(rb_tx) then
+            give back {ok: no, state: rb_tx, message: "Transaction is not valid."}
+        end
+        give back {ok: yes, state: field_or(rb_tx, "state", rb_tx), message: ""}
     end
     to compact(cp_state)
+        if not is_record(cp_state) then
+            give back {ok: no, state: cp_state, before_records: 0, after_records: 0, message: "Cannot compact store: Store state is not valid."}
+        end
         if not valid_store_state(cp_state) then
             give back {ok: no, state: cp_state, before_records: 0, after_records: 0, message: "Cannot compact store: State must be a valid store record."}
         end
@@ -1239,15 +1352,29 @@ module AppKv
         if not valid_store_state(st_state) then
             give back {ok: no, keys: 0, records: 0, next_seq: 0, epoch: 0, repaired: no, dropped: 0, recovered: no, path: "", bytes: 0, message: "State must be a valid store record."}
         end
+        if not is_record(st_state) then
+            give back {ok: no, keys: 0, records: 0, next_seq: 0, epoch: 0, repaired: no, dropped: 0, recovered: no, path: nothing, bytes: 0, message: "Store state is not valid."}
+        end
+        set st_path to field_or(st_state, "path", nothing)
+        if not is_text(st_path) then
+            give back {ok: no, keys: 0, records: 0, next_seq: 0, epoch: 0, repaired: no, dropped: 0, recovered: no, path: st_path, bytes: 0, message: "Store path must be text."}
+        end
+        set st_entries to field_or(st_state, "entries", empty_entries())
+        set st_keys to 0
+        if is_record(st_entries) then
+            if is_list(st_entries.entries) then
+                set st_keys to length(st_entries.entries)
+            end
+        end
         set st_bytes to 0
-        if files.exists(st_state.path) then
+        if files.exists(st_path) then
             try
-                set st_bytes to length(files.read(st_state.path))
+                set st_bytes to length(files.read(st_path))
             catch error of Error st_problem
                 set st_bytes to 0
             end
         end
-        give back {ok: yes, keys: length(st_state.entries.entries), records: st_state.records, next_seq: st_state.next_seq, epoch: st_state.epoch, repaired: st_state.repaired, dropped: st_state.dropped, recovered: st_state.recovered, path: st_state.path, bytes: st_bytes, message: ""}
+        give back {ok: yes, keys: st_keys, records: value_or(field_or(st_state, "records", 0), 0), next_seq: value_or(field_or(st_state, "next_seq", 0), 0), epoch: value_or(field_or(st_state, "epoch", 0), 0), repaired: field_or(st_state, "repaired", no), dropped: value_or(field_or(st_state, "dropped", 0), 0), recovered: field_or(st_state, "recovered", no), path: st_path, bytes: st_bytes, message: ""}
     end
     to close_store(cs_state)
         if not valid_store_state(cs_state) then
@@ -1359,6 +1486,12 @@ module AppKv
             give back no
         end
         if floor(pa_number) is not pa_number then
+            give back no
+        end
+        if not is_text(pa_root) then
+            give back no
+        end
+        if trim(pa_root) is "" then
             give back no
         end
         give back files.exists(pa_root + "/" + to_text(pa_number))
@@ -1594,6 +1727,9 @@ module AppKv
         give back dlp_db + LOCK_SUFFIX
     end
     to split_header(sh_text)
+        if not is_text(sh_text) then
+            give back {header_text: "", body: ""}
+        end
         set sh_index to text.index_of(sh_text, "\n")
         if sh_index is nothing then
             give back {header_text: sh_text, body: ""}
@@ -1601,7 +1737,25 @@ module AppKv
         give back {header_text: text.slice(sh_text, 0, sh_index), body: text.slice(sh_text, sh_index + 1, length(sh_text) - sh_index - 1)}
     end
     to backup_header(bh_state, bh_body)
-        give back {format: BACKUP_FORMAT, v: FORMAT_VERSION, source: bh_state.path, seq: bh_state.next_seq - 1, records: length(bh_state.history), keys: length(bh_state.entries.entries), created: time.now().seconds, body_sha256: hash_sha256(bh_body)}
+        if not is_text(bh_body) then
+            set bh_body to ""
+        end
+        if not is_record(bh_state) then
+            set bh_state to empty_state("")
+        end
+        set bh_history to field_or(bh_state, "history", [])
+        if not is_list(bh_history) then
+            set bh_history to []
+        end
+        set bh_entries to field_or(bh_state, "entries", empty_entries())
+        set bh_keys to 0
+        if is_record(bh_entries) then
+            if is_list(field_or(bh_entries, "entries", nothing)) then
+                set bh_keys to length(bh_entries.entries)
+            end
+        end
+        set bh_seq to value_or(field_or(bh_state, "next_seq", 1), 1) - 1
+        give back {format: BACKUP_FORMAT, v: FORMAT_VERSION, source: field_or(bh_state, "path", ""), seq: bh_seq, records: length(bh_history), keys: bh_keys, created: time.now().seconds, body_sha256: hash_sha256(bh_body)}
     end
     to backup(bk_state, bk_path)
         if not valid_store_state(bk_state) then
@@ -1613,11 +1767,20 @@ module AppKv
         if trim(bk_path) is "" then
             give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Backup path must not be empty."}
         end
-        if paths_alias(bk_path, bk_state.path) or paths_alias(bk_path, bk_state.path + ".tmp") or paths_alias(bk_path, bk_state.path + ".compact") or paths_alias(bk_path + ".tmp", bk_state.path) or paths_alias(bk_path + ".tmp", bk_state.path + ".compact") then
+        if not is_record(bk_state) then
+            give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Store state is not valid."}
+        end
+        set bk_source to field_or(bk_state, "path", nothing)
+        set bk_history to field_or(bk_state, "history", nothing)
+        set bk_entries to field_or(bk_state, "entries", nothing)
+        if not is_text(bk_source) or not is_list(bk_history) or not is_record(bk_entries) then
+            give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Store state is not valid."}
+        end
+        if paths_alias(bk_path, bk_source) or paths_alias(bk_path, bk_source + ".tmp") or paths_alias(bk_path, bk_source + ".compact") or paths_alias(bk_path + ".tmp", bk_source) or paths_alias(bk_path + ".tmp", bk_source + ".compact") then
             give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Backup path must differ from the live store path."}
         end
         set bk_body to ""
-        for each bk_record in bk_state.history
+        for each bk_record in bk_history
             set bk_body to bk_body + format_record(bk_record)
         end
         set bk_header to backup_header(bk_state, bk_body)
@@ -1760,6 +1923,12 @@ module AppKv
         if trim(rs_target) is "" then
             give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Restore target must not be empty."}
         end
+        if not is_text(rs_path) then
+            give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Backup path must be text."}
+        end
+        if trim(rs_path) is "" then
+            give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Backup path must not be empty."}
+        end
         if paths_alias(rs_path, rs_target) or paths_alias(rs_path, rs_target + ".tmp") or paths_alias(rs_path, rs_target + ".compact") or paths_alias(rs_target, rs_path + ".tmp") or paths_alias(rs_target, rs_path + ".compact") then
             give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Restore target must differ from the backup path."}
         end
@@ -1778,7 +1947,15 @@ module AppKv
         give back {ok: yes, state: rs_opened.state, restored: yes, seq: rs_read.header.seq, records: rs_read.header.records, keys: rs_read.header.keys, message: ""}
     end
     to format_entry(fe_entry)
-        give back fe_entry.key + " = " + fe_entry.value
+        if not is_record(fe_entry) then
+            give back ""
+        end
+        set fe_key to field_or(fe_entry, "key", nothing)
+        set fe_value to field_or(fe_entry, "value", nothing)
+        if not is_text(fe_key) or not is_text(fe_value) then
+            give back ""
+        end
+        give back fe_key + " = " + fe_value
     end
     to usage()
         give back "app-kv - embedded ACID key-value store with an append-only WAL\n\nUsage:\n  rb run src/app-kv.rb [--db PATH] [--lock PATH] <command> [options]\n\nGlobal options:\n  --db PATH, -f PATH        Select the store WAL (also --db=PATH, -f=PATH)\n  --lock PATH               Cooperative writer lease (also --lock=PATH)\n  --lock-stale-age SECONDS  Reclaim a heartbeat lease older than SECONDS\n  --no-lock                 Disable the writer lease\n\nCommands:\n  put KEY VALUE...            Store a value (alias: set)\n  append KEY VALUE...         Append text to a value, creating it if needed\n  get KEY                     Print a value\n  getat KEY SEQ               Print a key as of a committed sequence\n  delete KEY                  Delete a key\n  rename OLD NEW              Atomically move a value (alias: move)\n  has KEY                     Print yes or no (alias: exists)\n  keys [PREFIX]               List keys, optionally by prefix\n  list [PREFIX]               List key = value entries\n  scan PREFIX                 List entries under a prefix\n  count [PREFIX]              Print the number of matching keys\n  versions KEY                Show the MVCC versions of a key\n  snapshot                    Show the current MVCC snapshot\n  stats                       Show store statistics (alias: info)\n  check                       Validate the WAL without repairing it\n  compact                     Rewrite the WAL with only live keys\n  recover                     Open the store and report recovery\n  backup PATH                 Write a consistent online backup\n  backup-info PATH            Validate and describe a backup\n  restore PATH                Restore a backup into the configured store\n  lock-info [PATH]            Show the cooperative writer lease state\n  version                     Print the app-kv version\n  txn [--put KEY VALUE]... [--delete KEY]...\n                              Commit a batch atomically\n  help                        Show this help\n\nThe default store is .app-kv.wal. Every mutation is appended to the WAL\nbefore it is applied in memory, and every record carries a SHA-256 checksum.\nTorn or corrupt tails are dropped and repaired on open. BOM and CRLF line\nendings are normalized while replaying. MVCC snapshots read a consistent\ncommitted view, and backups are validated by a manifest checksum."
@@ -1792,8 +1969,14 @@ module AppKv
     to parse_txn_args(pt_arguments)
         set pt_ops to []
         set pt_index to 0
+        if not is_list(pt_arguments) then
+            give back {ok: no, ops: [], message: "Transaction arguments must be a list."}
+        end
         while pt_index < length(pt_arguments)
             set pt_token to pt_arguments[pt_index]
+            if not is_text(pt_token) then
+                give back {ok: no, ops: [], message: "Unknown transaction option: " + to_text(pt_token)}
+            end
             if pt_token is "--put" then
                 if pt_index + 2 >= length(pt_arguments) then
                     give back {ok: no, ops: [], message: "--put needs a key and a value."}
@@ -1813,6 +1996,12 @@ module AppKv
         give back {ok: yes, ops: pt_ops, message: ""}
     end
     to validate_command_arguments(vc_command, vc_rest)
+        if not is_text(vc_command) then
+            give back {ok: no, message: "Unknown command '" + to_text(vc_command) + "'. Try 'help'."}
+        end
+        if not is_list(vc_rest) then
+            give back {ok: no, message: "Command arguments must be a list."}
+        end
         if not list_contains(["put", "set", "append", "get", "delete", "del", "remove", "rename", "move", "has", "exists", "keys", "list", "scan", "count", "stats", "info", "recover", "compact", "txn", "transaction", "getat", "get-at", "versions", "snapshot", "backup"], vc_command) then
             give back {ok: no, message: "Unknown command '" + vc_command + "'. Try 'help'."}
         end
@@ -1883,8 +2072,14 @@ module AppKv
         give back {ok: yes, message: ""}
     end
     to run_command(rc_path, rc_arguments)
+        if not is_list(rc_arguments) then
+            give back command_error("Arguments must be a list.")
+        end
         if length(rc_arguments) is 0 then
             give back command_error("No command. Try 'help'.")
+        end
+        if not is_text(rc_arguments[0]) then
+            give back command_error("Command must be text.")
         end
         set rc_command to lowercase(rc_arguments[0])
         set rc_rest to skip(rc_arguments, 1)
@@ -2194,13 +2389,22 @@ module AppKv
         set psa_lock to nothing
         set psa_lock_age to 0
         set psa_index to 0
+        if not is_list(psa_arguments) then
+            give back {ok: no, path: psa_path, args: [], lock: psa_lock, lock_stale_age: psa_lock_age, message: "Arguments must be a list."}
+        end
         while psa_index < length(psa_arguments)
             set psa_token to psa_arguments[psa_index]
+            if not is_text(psa_token) then
+                give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "Arguments must be text."}
+            end
             if psa_token is "--db" or psa_token is "-f" then
                 if psa_index + 1 >= length(psa_arguments) then
                     give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--db needs a path."}
                 end
                 set psa_path to psa_arguments[psa_index + 1]
+                if not is_text(psa_path) then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--db needs a path."}
+                end
                 if trim(psa_path) is "" then
                     give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--db needs a path."}
                 end
@@ -2222,6 +2426,9 @@ module AppKv
                     give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--lock needs a path."}
                 end
                 set psa_lock to psa_arguments[psa_index + 1]
+                if not is_text(psa_lock) then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--lock needs a path."}
+                end
                 if trim(psa_lock) is "" then
                     give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--lock needs a path."}
                 end
@@ -2259,6 +2466,9 @@ module AppKv
         give back {ok: yes, path: psa_path, args: [], lock: psa_lock, lock_stale_age: psa_lock_age, message: ""}
     end
     to run_command_locked(rcl_path, rcl_arguments, rcl_lock, rcl_stale_age)
+        if not is_list(rcl_arguments) then
+            give back command_error("Arguments must be a list.")
+        end
         if rcl_lock is nothing then
             give back run_command(rcl_path, rcl_arguments)
         end

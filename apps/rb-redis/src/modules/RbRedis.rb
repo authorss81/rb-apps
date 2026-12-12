@@ -722,6 +722,10 @@ module RbRedis
         if char_at(pcm_raw, 0) is "*" then
             give back parse_array_command(pcm_raw)
         end
+        set pcm_lead to char_at(pcm_raw, 0)
+        if pcm_lead is "$" or pcm_lead is "=" or pcm_lead is "+" or pcm_lead is ":" or pcm_lead is "-" then
+            give back {ok: no, need_more: no, consumed: 0, command: [], message: "unexpected RESP element outside an array"}
+        end
         give back parse_inline_command(pcm_raw)
     end
     to arg_text(art_value)

@@ -1,0 +1,48 @@
+// Btop-rb Slice 5 production hardening: save failures and command errors.
+
+test "btop slice5 prod: checkpoint save failure is reported without raising"
+    import btop_core
+    import BtopState
+    set bad_options to btop_core.parse_args(["--capacity=3", "--history=tests/fixtures/no-such-dir/prod.ckpt", "--interval=0"])
+    set bad_history to btop_core.initial_history(3)
+    set bad_history to btop_core.update_history(bad_history, 10, 20, 30, [])
+    set bad_saved to BtopState.save_checkpoint(bad_options.history, bad_history, bad_options)
+    expect bad_saved.ok to be no
+    expect text.contains(bad_saved.message, "cannot write checkpoint") to be yes
+    expect bad_saved.history.errors to be 1
+    expect bad_saved.history.saves to be 0
+    expect files.exists(bad_options.history) to be no
+end
+
+test "btop slice5 prod: once output surfaces save failures and stays machine-readable"
+    import btop_core
+    set once_options to btop_core.parse_args(["--json", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=tests/fixtures/no-such-dir/prod.ckpt", "--capacity=3"])
+    set payload to json.parse(btop_core.once_output(once_options))
+    expect payload.save_ok to be no
+    expect payload.degraded to be yes
+    expect length(payload.errors) >= 1 to be yes
+    expect text.contains(text.join(payload.errors, "; "), "cannot write checkpoint") to be yes
+    expect text.contains(payload.save_message, "cannot write checkpoint") to be yes
+    expect payload.proc_root to be "tests/fixtures/proc"
+end
+
+test "btop slice5 prod: key command errors are surfaced and scrolling stays bounded"
+    import btop_core
+    set key_state to btop_core.initial_state(52, 8)
+    set unknown_state to btop_core.apply_key(key_state, "bogus", 0)
+    expect unknown_state.running to be yes
+    expect text.contains(unknown_state.message, "Unknown key: bogus") to be yes
+    set nontext_state to btop_core.apply_key(key_state, nothing, 0)
+    expect nontext_state.running to be yes
+    expect text.contains(nontext_state.message, "Unknown key") to be yes
+    set scrolled_state to btop_core.apply_key(key_state, "j", 0)
+    expect scrolled_state.core_offset to be 0
+end
+
+test "btop slice5 prod: quit clears the loop even after an unknown command"
+    import btop_core
+    set quit_state to btop_core.initial_state(52, 8)
+    set quit_state to btop_core.apply_key(quit_state, "bogus", 4)
+    set quit_state to btop_core.apply_key(quit_state, "q", 4)
+    expect quit_state.running to be no
+end
