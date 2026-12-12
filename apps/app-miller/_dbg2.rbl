@@ -1,7 +1,0 @@
-import app_miller
-set path to "tests/.am_put.csv"
-files.write(path, "a,b\n2,3\n4,5\n")
-set res to app_miller.run_command(["put", "-e", "label = \"n\" . string(total)", path])
-say "ok=" + to_text(res.ok)
-say "out=" + to_text(res.output)
-say "msg=" + to_text(res.message)
