@@ -89,6 +89,7 @@ apps/api_tester/
   tests/api_tester_hardening_test.rb  persistence, retry, CLI, and format tests
   tests/api_tester_review_regression_test.rb  bounds, redaction, and sanitization tests
   tests/api_tester_hardening_edge_test.rbl  canonical-Redblue Slice 3 edge tests
+  tests/api_tester_slice3_edge_coverage_test.rbl  canonical-Redblue public-function edge and failure tests
   tests/api_tester_slice3_persistence_test.rbl  canonical-Redblue persistence, recovery, and CLI policy tests
   tests/api_tester_slice3_cli_completion_test.rbl  canonical-Redblue clear, output, schema, and redaction tests
   tests/api_tester_slice3_history_export_verify_test.rbl  canonical-Redblue history export and read-only verification tests
@@ -318,6 +319,7 @@ From `apps/api_tester`:
 ```sh
 rb test
 rb test tests/api_tester_hardening_edge_test.rbl
+rb test tests/api_tester_slice3_edge_coverage_test.rbl
 rb test tests/api_tester_slice3_persistence_test.rbl
 rb test tests/api_tester_slice3_cli_completion_test.rbl
 rb test tests/api_tester_slice3_history_export_verify_test.rbl

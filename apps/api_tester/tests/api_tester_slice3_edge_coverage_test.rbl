@@ -1,0 +1,499 @@
+test "edge coverage: assertion fallbacks, length operators, and missing paths"
+    import ApiAssertions
+    expect ApiAssertions.strip_body_bom(5) to be ""
+    expect ApiAssertions.strip_body_bom("\uFEFF") to be ""
+    expect ApiAssertions.normalize_operator(nothing) to be "equals"
+    expect ApiAssertions.normalize_operator("   ") to be "equals"
+    expect ApiAssertions.path_tokens("") to be []
+    expect ApiAssertions.path_tokens("json.items[0].") to be ["json", "items", "0"]
+    expect ApiAssertions.index_token("+1") is nothing to be yes
+    expect ApiAssertions.child_value("abc", "length").value to be 3
+    expect ApiAssertions.child_value({a: 1}, "missing").ok to be no
+    expect ApiAssertions.child_value([1], "-2").ok to be no
+    expect ApiAssertions.child_value(nothing, "x").ok to be no
+    set bom_response to {body: "\uFEFF{\"a\": 1}", ok: yes, error: nothing}
+    expect ApiAssertions.resolve(bom_response, "json.a").value to be 1
+    expect ApiAssertions.resolve({body: "{\"a\": 1}", ok: yes, error: nothing}, "a").value to be 1
+    expect ApiAssertions.resolve({body: "plain", ok: yes, error: nothing}, "json.a").ok to be no
+    expect ApiAssertions.numeric_or_nothing("") is nothing to be yes
+    expect ApiAssertions.compare_values("10", "9") to be 1
+    expect ApiAssertions.compare_values(1, "x") is nothing to be yes
+    expect ApiAssertions.length_of({a: 1, b: 2}) to be 2
+    expect ApiAssertions.length_of(yes) is nothing to be yes
+    expect ApiAssertions.is_empty_value([]) to be yes
+    expect ApiAssertions.is_empty_value({}) to be yes
+    expect ApiAssertions.is_empty_value(" ") to be no
+    expect ApiAssertions.contains_value({a: 1}, 1) to be no
+    expect ApiAssertions.contains_value(5, 5) to be no
+    expect ApiAssertions.boolean_text_equals("NULL", nothing) to be yes
+    expect ApiAssertions.boolean_text_equals("FALSE", no) to be yes
+    expect ApiAssertions.boolean_text_equals("maybe", yes) to be no
+    expect ApiAssertions.values_equal(yes, "yes") to be yes
+    expect ApiAssertions.values_equal(no, "false") to be yes
+    expect ApiAssertions.values_equal(1, "2") to be no
+    expect ApiAssertions.value_in(1, 5) to be no
+    expect ApiAssertions.value_in("x", ["x"]) to be yes
+    expect ApiAssertions.type_matches(2.0, "whole") to be yes
+    expect ApiAssertions.type_matches({}, "object") to be yes
+    expect ApiAssertions.type_matches([], "map") to be no
+    expect ApiAssertions.type_matches(5, "string") to be no
+    expect ApiAssertions.evaluate("abc", "length greater than", 2).passed to be yes
+    expect ApiAssertions.evaluate("abc", "length less than", 2).passed to be no
+    expect ApiAssertions.evaluate(5, "length equals", 1).ok to be no
+    expect ApiAssertions.evaluate("abc", "length equals", "x").ok to be no
+    expect ApiAssertions.evaluate("", "empty", nothing).passed to be yes
+    expect ApiAssertions.evaluate("x", "not empty", nothing).passed to be yes
+    expect ApiAssertions.evaluate({a: 1}, "json equals", "{\"a\": 1}").passed to be yes
+    expect ApiAssertions.evaluate(1, "json equals", "not json").ok to be no
+    set missing_exists to ApiAssertions.run_assertion({body: "{\"a\": 1}", ok: yes, error: nothing}, {path: "json.b", operator: "exists"})
+    expect missing_exists.passed to be no
+    set present_missing to ApiAssertions.run_assertion({body: "{\"a\": 1}", ok: yes, error: nothing}, {path: "json.a", operator: "missing"})
+    expect present_missing.passed to be no
+    set bad_regex to ApiAssertions.run_assertion({body: "abc", ok: yes, error: nothing}, {path: "body", operator: "matches", value: "["})
+    expect bad_regex.passed to be no
+    expect contains(bad_regex.message, "invalid regular expression") to be yes
+    expect ApiAssertions.run_assertions({body: "", ok: yes, error: nothing}, nothing) to be []
+    expect ApiAssertions.run_assertions({body: "", ok: yes, error: nothing}, "bad") to be []
+    expect ApiAssertions.summarize([]) to be {total: 0, passed: 0, failed: 0}
+    expect ApiAssertions.all_passed([{passed: yes}, {passed: yes}]) to be yes
+    expect ApiAssertions.display_value(5) to be "5"
+end
+
+test "edge coverage: format sanitizers, empty reports, and escaping"
+    import ApiFormat
+    expect ApiFormat.strip_body_bom(5) to be ""
+    expect ApiFormat.indent_text(0) to be ""
+    expect ApiFormat.pretty_json([1, {a: "b"}], 0) to be "[\n  1,\n  {\n    \"a\": \"b\"\n  }\n]"
+    expect ApiFormat.pretty_text(" { \"a\" : 1 } ", 0) to be "{\n  \"a\": 1\n}"
+    expect ApiFormat.char_codepoint("") to be 0
+    expect ApiFormat.char_codepoint("😀") to be 128512
+    expect ApiFormat.unsafe_output_codepoint(159) to be yes
+    expect ApiFormat.unsafe_output_codepoint(8232) to be yes
+    expect ApiFormat.unsafe_output_codepoint(65279) to be yes
+    expect ApiFormat.unsafe_output_codepoint(65) to be no
+    expect ApiFormat.sanitize_text("a\tb") to be "a b"
+    expect ApiFormat.sanitize_text("a\u007fb") to be "a?b"
+    expect ApiFormat.sanitize_text("😀") to be "😀"
+    expect contains(ApiFormat.format_body("\uFEFF{\"a\": 1}"), "\"a\": 1") to be yes
+    expect ApiFormat.format_body("42") to be "42"
+    expect ApiFormat.format_assertion({path: "body", operator: "equals", expected: nothing, passed: yes, message: ""}) to be "PASS body equals"
+    set success_entry to {ok: yes, request: {method: "GET", url: "http://example.test/x"}, response: {ok: yes, body: "{\"a\": 1}", error: nothing}, assertions: []}
+    set success_text to ApiFormat.format_entry(success_entry)
+    expect contains(success_text, "PASS GET http://example.test/x") to be yes
+    expect contains(success_text, "(no assertions)") to be yes
+    set failed_report to {name: "fail", requests: [], total_requests: 0, passed_requests: 0, total_assertions: 0, passed_assertions: 0, ok: no}
+    expect contains(ApiFormat.format_report(failed_report), "Result: FAIL") to be yes
+    expect ApiFormat.af_record_get("bad", "x", 9) to be 9
+    expect ApiFormat.one_line(5) to be "5"
+    expect ApiFormat.xml_escape("&<") to be "&amp;&lt;"
+    expect ApiFormat.format_list({requests: [{url: "http://example.test/x"}]}) to be "Suite: api_tester\n1. GET http://example.test/x"
+    expect ApiFormat.format_tap({requests: []}) to be "TAP version 13\n1..0"
+    expect ApiFormat.junit_failure_text({response: {ok: yes}, assertions: []}) to be "request failed"
+    expect contains(ApiFormat.format_junit({name: "a&b", requests: []}), "name=\"a&amp;b\"") to be yes
+    expect ApiFormat.format_comparison({}) to be "Baseline: 0 regressions, 0 fixed, 0 new, 0 removed, 0 unchanged"
+    expect contains(ApiFormat.format_history_summary({runs: 0, passed_runs: 0, failed_runs: 0, pass_rate: 0, total_entries: 0, summarized_entries: 0, flaky: []}), "0% pass rate") to be yes
+    expect contains(ApiFormat.format_history_verification({ok: yes, valid: 0, invalid: 0, count: 0, size: 0, fresh: yes, error: nothing}), "does not exist yet") to be yes
+end
+
+test "edge coverage: request validation rejects hostile and malformed values"
+    import ApiRequests
+    expect ApiRequests.utf8_codepoint("") to be 0
+    expect ApiRequests.utf8_codepoint("😀") to be 128512
+    expect ApiRequests.unsafe_url_codepoint(0) to be yes
+    expect ApiRequests.unsafe_url_codepoint(8232) to be yes
+    expect ApiRequests.unsafe_url_codepoint(127) to be yes
+    expect ApiRequests.unsafe_url_codepoint(128) to be yes
+    expect ApiRequests.unsafe_url_codepoint(33) to be no
+    expect ApiRequests.url_has_forbidden_characters("\uFEFFhttp://example.test") to be yes
+    expect ApiRequests.url_has_forbidden_characters("http://example.test/\u0001") to be yes
+    expect ApiRequests.url_first_index("abc", ["z"], 7) to be 7
+    expect ApiRequests.url_port_valid(" 80") to be no
+    expect ApiRequests.url_port_valid("00080") to be yes
+    expect ApiRequests.url_port_valid("65535") to be yes
+    expect ApiRequests.url_host_valid("") to be no
+    expect ApiRequests.url_host_valid("...") to be no
+    expect ApiRequests.url_host_valid("a`b") to be no
+    expect ApiRequests.url_authority_checked("a@b@example.test:8080/x", 1).ok to be yes
+    expect ApiRequests.url_authority_checked("example.test:80:90/x", 1).ok to be no
+    expect ApiRequests.url_authority_checked("[::1]:/x", 1).ok to be no
+    expect ApiRequests.url_authority_checked("example.test:/x", 1).ok to be no
+    expect ApiRequests.normalize_method("7") to be "7"
+    expect ApiRequests.normalize_body(5) to be "5"
+    expect ApiRequests.clamp_request_retry_delay(60) to be 60
+    expect ApiRequests.clamp_request_retry_delay(-0.1) to be 0
+    expect ApiRequests.optional_count(1.9, "retries", 1).value to be 1
+    expect ApiRequests.optional_count("1.5", "retries", 1).ok to be no
+    expect ApiRequests.optional_count("999999999999999999999999", "retries", 1).value to be 10
+    expect ApiRequests.optional_decimal("-1", "retry delay", 1).ok to be no
+    expect ApiRequests.optional_decimal("1.2.3", "retry delay", 1).ok to be no
+    expect ApiRequests.optional_decimal(0.5, "retry delay", 1).value to be 0.5
+    expect ApiRequests.request_tags([], 1).tags to be []
+    expect ApiRequests.request_tags("x", 1).ok to be no
+    expect ApiRequests.request_text_without_bom("\uFEFF") to be ""
+    expect ApiRequests.request_text_without_bom("") to be ""
+    expect ApiRequests.validate_url("HTTP://EXAMPLE.TEST:80/x", 1).ok to be yes
+    expect ApiRequests.validate_url("http://example.test:/x", 1).ok to be no
+    expect ApiRequests.validate_url("http://example.test:1:2/x", 1).ok to be no
+    expect ApiRequests.validate_url("http://[::1]junk/x", 1).ok to be no
+    expect ApiRequests.validate_url("http://user@/x", 1).ok to be no
+    expect ApiRequests.validate_url(5, 1).ok to be no
+    expect ApiRequests.validate_url("", 1).ok to be no
+    expect ApiRequests.validate_url("http://example.test/\u2028", 1).ok to be no
+    expect ApiRequests.parse_request("http://example.test/x", 1).request.name to be "GET http://example.test/x"
+    set post to ApiRequests.parse_request({url: "http://example.test/x", method: "post", body: {a: 1}, name: "   "}, 1)
+    expect post.ok to be yes
+    expect post.request.method to be "POST"
+    expect post.request.body to be "{\"a\": 1}"
+    expect post.request.name to be "POST http://example.test/x"
+    expect ApiRequests.parse_request({url: "http://example.test/x", method: "PUT"}, 1).ok to be no
+    expect ApiRequests.parse_request(5, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://example.test/x", name: 5}, 1).request.name to be "GET http://example.test/x"
+    expect ApiRequests.request_matches_selector(5, "", "") to be no
+    expect ApiRequests.request_matches_selector({name: "a", url: "b", tags: []}, "", "x") to be no
+    expect ApiRequests.defaults_count(1.5, "retries").value to be 1
+    expect ApiRequests.defaults_count(-1, "retries").ok to be no
+    expect ApiRequests.defaults_count([], "retries").ok to be no
+    expect ApiRequests.defaults_decimal(-1, "retry delay").ok to be no
+    expect ApiRequests.defaults_decimal("x", "retry delay").ok to be no
+    expect ApiRequests.parse_suite_defaults(nothing).ok to be yes
+    expect ApiRequests.parse_suite_defaults([]).ok to be no
+    expect ApiRequests.parse_suite_defaults({retries: -1}).ok to be no
+    expect ApiRequests.parse_suite_defaults({retry_delay: -1}).ok to be no
+    expect ApiRequests.parse_suite_defaults({tags: [" a ", ""]}).defaults.tags to be ["a"]
+    expect length(ApiRequests.parse_suite_defaults({assertions: [{path: "body"}]}).defaults.assertions) to be 1
+    expect ApiRequests.merge_suite_defaults("x", {}) to be "x"
+    expect ApiRequests.merge_suite_defaults({a: 1}, "bad") to be {a: 1}
+    expect ApiRequests.parse_suite_limited("bad", 0, "", "", no).ok to be no
+    expect ApiRequests.parse_suite_limited({requests: "x"}, 0, "", "", no).ok to be no
+    expect ApiRequests.parse_suite_limited({url: "http://example.test/x"}, 0, "", "", no).ok to be yes
+    expect ApiRequests.parse_suite_limited([{url: "http://example.test/x"}], 0, "", "", no).ok to be yes
+    expect ApiRequests.parse_suite([]).ok to be yes
+    expect ApiRequests.load_suite_raw("tests/.at_s3ec_missing_suite.json").ok to be no
+    expect ApiRequests.load_suite("tests/.at_s3ec_missing_suite.json").ok to be no
+    expect ApiRequests.bounded_response_body("ok") to be "ok"
+end
+
+test "edge coverage: runner defaults, batch clamping, and retry overrides"
+    import ApiRunner
+    import ApiTesterFixtures
+    expect ApiRunner.ar_number_or("1e3", 0) to be 0
+    expect ApiRunner.ar_number_or(" -2.5 ", 0) to be -2.5
+    expect ApiRunner.ar_number_or(nothing, 0) to be 0
+    expect ApiRunner.ar_int(-2.1, 0) to be -3
+    expect ApiRunner.ar_bool(no, yes) to be no
+    expect ApiRunner.normalize_options("bad").concurrency to be 1
+    set clamped to ApiRunner.normalize_options({retries: "2", concurrency: 999, max_failures: 999999})
+    expect clamped.retries to be 2
+    expect clamped.concurrency to be 64
+    expect clamped.max_failures to be 100000
+    expect ApiRunner.request_matches(5, "", "") to be yes
+    expect ApiRunner.request_matches({name: "a", url: "b", tags: "x"}, "", "x") to be no
+    expect ApiRunner.filter_requests("bad", "", "") to be []
+    expect ApiRunner.schedule_batches("bad", 2) to be []
+    expect ApiRunner.schedule_batches([1, 2, 3], 0) to be [[1], [2], [3]]
+    expect ApiRunner.schedule_batches([1, 2, 3], 999) to be [[1, 2, 3]]
+    expect ApiRunner.request_retries({retries: -2}, {retries: 1}) to be 0
+    expect ApiRunner.request_retry_delay({retry_delay: -2}, {retry_delay: 1}) to be 0
+    expect ApiRunner.request_retry_delay({retry_delay: "2"}, {retry_delay: 1}) to be 1
+    set no_retry to ApiTesterFixtures.execute_retries_sample({url: "http://example.test/error", method: "GET"}, {retries: 0, retry_delay: 0})
+    expect no_retry.attempts to be 1
+    expect no_retry.retried to be no
+    set one_retry to ApiTesterFixtures.execute_retries_sample({url: "http://example.test/error", method: "GET"}, {retries: 1, retry_delay: 0})
+    expect one_retry.attempts to be 2
+    expect one_retry.retried to be yes
+    expect length(one_retry.retry_errors) to be 2
+    set bad_suite to ApiTesterFixtures.run_suite_options("bad", {}, nothing)
+    expect bad_suite.ok to be no
+    expect contains(bad_suite.error, "must be an object") to be yes
+    set bad_requests to ApiTesterFixtures.run_suite_options({requests: "bad"}, {}, nothing)
+    expect bad_requests.ok to be no
+    expect contains(bad_requests.error, "requests must be a list") to be yes
+    set fail_fast_suite to {requests: [{name: "bad", url: "http://example.test/error"}, {name: "good", url: "http://example.test/text"}]}
+    set fail_fast to ApiTesterFixtures.run_suite_options(fail_fast_suite, {fail_fast: yes}, nothing)
+    expect fail_fast.ok to be no
+    expect fail_fast.not_run to be 1
+    set max_failures to ApiTesterFixtures.run_suite_options(fail_fast_suite, {max_failures: 1}, nothing)
+    expect max_failures.failed_requests to be 1
+    expect max_failures.not_run to be 1
+    set empty to ApiTesterFixtures.run_suite_options({requests: []}, {fail_empty: yes}, nothing)
+    expect empty.ok to be no
+    expect empty.empty to be yes
+end
+
+test "edge coverage: CLI missing values, output aliases, and formatting policies"
+    import ApiTester
+    import ApiFormat
+    expect contains(ApiTester.parse_arguments(["--url"]).error, "--url needs a value") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--data"]).error, "--data needs a value") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--assert", "a", "equals"]).error, "--assert needs") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--history"]).error, "--history needs a value") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--history-export"]).error, "needs --history") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--history-verify"]).error, "needs --history") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--history-summary"]).error, "needs --history") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", "h", "--history-import="]).error, "non-empty path") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--retries", "11"]).error, "between 0 and 10") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--retry-delay", "61"]).error, "between 0 and 60") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--workers", "65"]).error, "between 1 and 64") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--max-requests", "100001"]).error, "between 1 and 100000") to be yes
+    set last_wins to ApiTester.parse_arguments(["--url", "http://x", "--json", "--format", "tap"])
+    expect last_wins.json to be no
+    expect last_wins.format to be "tap"
+    set equals to ApiTester.parse_arguments(["--url=http://x", "--method=POST", "--data=body", "--filter=a", "--tag=t"])
+    expect equals.error is nothing to be yes
+    expect equals.method to be "POST"
+    expect equals.data to be "body"
+    expect equals.filter to be "a"
+    expect equals.tag to be "t"
+    set alias_error to ApiTester.path_alias_error({history: "h", output: "h.lock"})
+    expect contains(alias_error, "paths must be distinct") to be yes
+    expect ApiTester.path_alias_error({suite_path: "a", output: "b", history: "c"}) is nothing to be yes
+    set comparison to {ok: yes, regressed: yes, regressions: [{name: "r"}], fixed: [], new: [], removed: [], unchanged: 0}
+    set plain to ApiTester.format_result({name: "x", requests: [], total_requests: 0, passed_requests: 0, total_assertions: 0, passed_assertions: 0, ok: no}, "text", no, comparison)
+    expect contains(plain, "REGRESSION r") to be yes
+    expect ApiTester.format_result({name: "x", requests: [], total_requests: 0, passed_requests: 0, total_assertions: 0, passed_assertions: 0, ok: no}, "text", yes, comparison) to be "Result: FAIL"
+    set action_ok to ApiTester.action_output({ok: yes, warnings: []}, nothing, "x")
+    expect action_ok.ok to be yes
+    expect action_ok.output_saved is nothing to be yes
+    set action_bad to ApiTester.action_output({ok: yes, warnings: []}, "tests/.at_s3ec_missing_dir/out.txt", "x")
+    expect action_bad.ok to be no
+    expect action_bad.output_saved to be no
+    expect length(action_bad.warnings) to be 1
+end
+
+test "edge coverage: state paths, redaction, and report write limits"
+    import ApiState
+    expect ApiState.as_list_slice("bad", 0, 2) to be []
+    expect ApiState.as_list_slice([1, 2, 3], 9, 2) to be []
+    expect ApiState.as_record_get("bad", "a", 9) to be 9
+    expect ApiState.as_record_get({a: nothing}, "a", 9) to be 9
+    expect ApiState.as_number_or("1e3", 9) to be 9
+    expect ApiState.as_number_or("  -2.5 ", 9) to be -2.5
+    expect ApiState.normalize_path("a/../../b") to be "../b"
+    expect ApiState.normalize_path("/a/../..") to be "/"
+    expect ApiState.normalize_path("a/b/") to be "a/b"
+    expect ApiState.paths_alias("a/b/", "./a/b") to be yes
+    expect ApiState.paths_alias(1, "a") to be no
+    expect ApiState.unique_sidecar("tests/.at_s3ec_sidecar", "x") is not "" to be yes
+    set sidecar to ApiState.unique_sidecar("tests/.at_s3ec_sidecar", "x")
+    expect starts_with(sidecar, "tests/.at_s3ec_sidecar.") to be yes
+    expect ApiState.atomic_write("", "x", "report").ok to be no
+    expect ApiState.atomic_write(5, "x", "report").ok to be no
+    set big_text to ""
+    for each chunk_index in [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        set big_text to big_text + text.pad("", 1000000, "x")
+    end
+    set limits to ApiState.write_report("tests/.at_s3ec_report_limit.json", {name: "x", ok: yes, requests: [], padding: big_text}, "json")
+    expect limits.ok to be no
+    expect contains(limits.error, "report is too large") to be yes
+    expect ApiState.save_baseline("tests/.at_s3ec_baseline_limit.json", {name: "x", ok: yes, requests: [], padding: big_text}).ok to be no
+end
+
+test "edge coverage: state history stats, plans, locks, and imports"
+    import ApiState
+    expect ApiState.history_plan([], 10).content to be ""
+    expect ApiState.history_plan([], 10).ok to be yes
+    set entry_one to ApiState.history_entry({name: "n", ok: yes, requests: [{name: "a", ok: yes, passed: 1, failed: 0}]}, 1)
+    set entry_two to ApiState.history_entry({name: "n", ok: no, requests: [{name: "a", ok: no, passed: 0, failed: 1}]}, 2)
+    set entry_three to ApiState.history_entry({name: "n", ok: yes, requests: [{name: "a", ok: yes, passed: 1, failed: 0}]}, 3)
+    set planned to ApiState.history_plan([entry_one, entry_two, entry_three], 2)
+    expect planned.ok to be yes
+    expect length(planned.entries) to be 2
+    expect planned.dropped to be 1
+    expect ApiState.history_text_stats("  \n\n").count to be 0
+    set oversized_line to text.pad("", 70000, "x")
+    expect ApiState.history_text_stats(oversized_line + "\n").oversized to be 1
+    expect ApiState.parse_history_text("").valid to be 0
+    expect ApiState.parse_history_text("badline\n").invalid to be 1
+    expect ApiState.history_content([]) to be ""
+    expect ApiState.parse_import_text("").total to be 0
+    expect ApiState.parse_import_text("{\"a\":1}").invalid to be 0
+    expect ApiState.parse_import_text("[1,2]").invalid to be 2
+    expect ApiState.parse_import_text("[]").entries to be []
+    expect ApiState.parse_import_line("{\"a\": 1}").a to be 1
+    expect ApiState.parse_import_line("[]") is nothing to be yes
+    expect ApiState.parse_import_line("x") is nothing to be yes
+    expect ApiState.import_entry_valid("x") to be no
+    expect ApiState.import_entry_valid({a: 1}) to be yes
+    expect ApiState.history_summary([]).runs to be 0
+    expect ApiState.history_summary([]).pass_rate to be 0
+    expect ApiState.history_summary([]).latest is nothing to be yes
+    set attempts_summary to ApiState.history_summary([{ok: yes, requests: [{attempts: -3}, {attempts: "bad"}]}])
+    expect attempts_summary.total_attempts to be 1
+    expect ApiState.flaky_names([]) to be []
+    expect ApiState.flaky_names([{requests: [{name: "a", ok: no}]}]) to be []
+    expect ApiState.compare_reports({}, "bad").ok to be no
+    set duplicate_base to {requests: [{name: "a", ok: yes}, {name: "a", ok: no}]}
+    set duplicate_cur to {requests: [{name: "a", ok: no}, {name: "a", ok: no}]}
+    set duplicate_cmp to ApiState.compare_reports(duplicate_base, duplicate_cur)
+    expect length(duplicate_cmp.regressions) to be 1
+    expect duplicate_cmp.changed to be yes
+    set lock_path to "tests/.at_s3ec_lock"
+    for each lock_item in [lock_path, lock_path + ".bak", lock_path + ".tmp"]
+        if files.exists(lock_item) then
+            files.delete(lock_item)
+        end
+    end
+    files.write(lock_path, "not json")
+    set stale_lock to ApiState.acquire_lock(lock_path, 424243)
+    expect stale_lock.ok to be yes
+    expect stale_lock.stale to be yes
+    expect ApiState.release_lock(lock_path, 424243).ok to be yes
+    expect ApiState.release_lock("tests/.at_s3ec_missing_lock", 1).ok to be yes
+    expect ApiState.default_lock_path(5) to be ""
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    if files.exists(lock_path + ".bak") then
+        files.delete(lock_path + ".bak")
+    end
+    if files.exists(lock_path + ".tmp") then
+        files.delete(lock_path + ".tmp")
+    end
+end
+
+test "edge coverage: corrupt report recovery and quarantine sidecars"
+    import ApiState
+    set path to "tests/.at_s3ec_report.json"
+    set backup to path + ".bak"
+    set cleanup to [path, backup, path + ".tmp", backup + ".tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set valid_report to {name: "old", ok: yes, requests: [{name: "a", ok: yes}]}
+    files.write(path, json.stringify(valid_report))
+    set written to ApiState.write_report(path, {name: "new", ok: no, requests: []}, "json")
+    expect written.ok to be yes
+    expect files.exists(backup) to be yes
+    set loaded_backup to ApiState.load_report(backup)
+    expect loaded_backup.ok to be yes
+    expect loaded_backup.report.name to be "old"
+    files.write(path, "{not json")
+    set recovered to ApiState.recover_report(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.restored to be yes
+    expect recovered.report.name to be "old"
+    expect files.exists(path) to be yes
+    set missing_primary to "tests/.at_s3ec_missing_report.json"
+    if files.exists(missing_primary) then
+        files.delete(missing_primary)
+    end
+    if files.exists(missing_primary + ".bak") then
+        files.delete(missing_primary + ".bak")
+    end
+    set fresh to ApiState.recover_report(missing_primary)
+    expect fresh.ok to be no
+    expect fresh.fresh to be yes
+    expect ApiState.write_report("tests/.at_s3ec_missing_dir/out.json", valid_report, "json").ok to be no
+    expect ApiState.save_baseline("tests/.at_s3ec_missing_dir/base.json", valid_report).ok to be no
+    set quarantine_path to "tests/.at_s3ec_quarantine.json"
+    if files.exists(quarantine_path) then
+        files.delete(quarantine_path)
+    end
+    files.write(quarantine_path, "corrupt")
+    set quarantined to ApiState.quarantine(quarantine_path)
+    expect starts_with(quarantined, quarantine_path + ".corrupt.") to be yes
+    expect files.exists(quarantine_path) to be no
+    if files.exists(quarantined) then
+        files.delete(quarantined)
+    end
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each stale in path.list("tests")
+        if starts_with(stale, ".at_s3ec_report.json.corrupt.") then
+            files.delete("tests/" + stale)
+        end
+    end
+end
+
+test "edge coverage: redaction handles relative, IPv6, and uppercase URLs"
+    import ApiState
+    expect ApiState.redact_url(5) to be 5
+    expect ApiState.redact_url("/relative?x=1#f") to be "/relative?x=REDACTED"
+    expect ApiState.redact_url("HTTP://user:pass@[::1]:8080/a?b=1#frag") to be "HTTP://[::1]:8080/a?b=REDACTED"
+    expect ApiState.redact_url("http://example.test/a?flag&x=&y=1") to be "http://example.test/a?flag=REDACTED&x=REDACTED&y=REDACTED"
+    expect ApiState.redact_query("") to be ""
+    expect ApiState.redact_query_value("=x") to be "=REDACTED"
+    expect ApiState.redact_text(5) to be 5
+    expect contains(ApiState.redact_text("(HTTPS://user:pass@example.test/x?k=v)"), "HTTPS://example.test/x?k=REDACTED") to be yes
+    expect ApiState.is_url_scheme_char(5) to be no
+    expect ApiState.is_url_scheme_char("ab") to be no
+    expect ApiState.is_url_scheme_char("+") to be yes
+    expect ApiState.is_url_token_delimiter(")") to be yes
+    expect ApiState.is_url_token_delimiter("a") to be no
+    expect ApiState.record_has_key("bad", "x") to be no
+    expect ApiState.record_has_key({x: nothing}, "x") to be yes
+    expect ApiState.redact_request_like(5) is nothing to be yes
+    set unsafe to ApiState.redact_request_like({url: 5, name: "see http://h/x?k=v", tags: ["http://h/y?z=1"], request: {url: "http://h/z?q=1"}})
+    expect contains(unsafe.name, "http://h/x?k=REDACTED") to be yes
+    expect unsafe.tags[0] to be "http://h/y?z=REDACTED"
+    expect unsafe.request.url to be "http://h/z?q=REDACTED"
+    expect ApiState.redact_status_list("bad") to be []
+    expect ApiState.redact_status_list([{name: "n", url: "http://h/x?k=v"}])[0].url to be "http://h/x?k=REDACTED"
+    expect ApiState.redact_report("bad") to be "bad"
+    expect ApiState.redact_suite(5) to be 5
+    expect ApiState.redact_history_summary("bad") to be "bad"
+    expect ApiState.redact_history_entry(5) to be 5
+    set redacted_report to ApiState.redact_report({name: "http://h/x?k=v", requests: [{name: "http://h/y?z=1", url: "http://h/y?z=1", ok: yes}], comparison: {regressions: [], fixed: [], new: [], removed: []}})
+    expect contains(redacted_report.name, "http://h/x?k=REDACTED") to be yes
+    expect redacted_report.requests[0].url to be "http://h/y?z=REDACTED"
+end
+
+test "edge coverage: CLI history actions and persistence failures stay deterministic"
+    import ApiTesterFixtures
+    import ApiState
+    set history to "tests/.at_s3ec_cli.jsonl"
+    set source to "tests/.at_s3ec_cli_source.json"
+    set output to "tests/.at_s3ec_cli_out.txt"
+    set cleanup to [history, history + ".bak", history + ".lock", history + ".lock.bak", history + ".lock.tmp", source, output, output + ".bak"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set entry_one to ApiState.history_entry({name: "n", ok: yes, requests: [{name: "a", ok: yes, passed: 1, failed: 0}]}, 1)
+    set entry_two to ApiState.history_entry({name: "n", ok: no, requests: [{name: "a", ok: no, passed: 0, failed: 1}]}, 2)
+    files.write(source, json.stringify([entry_one, entry_two]))
+    set imported to ApiTesterFixtures.run_cli_sample(["--history", history, "--history-import", source, "--history-limit", "1", "--format", "json"])
+    expect imported.ok to be yes
+    expect imported.history_import.imported to be 2
+    expect imported.history_import.dropped to be 1
+    expect imported.history_import.count to be 1
+    set exported to ApiTesterFixtures.run_cli_sample(["--history", history, "--history-export", "--format", "json"])
+    expect exported.ok to be yes
+    expect length(exported.text) > 0 to be yes
+    set verified to ApiTesterFixtures.run_cli_sample(["--history", history, "--history-verify"])
+    expect verified.ok to be yes
+    expect verified.history_verify.valid to be 1
+    set summary to ApiTesterFixtures.run_cli_sample(["--history", history, "--history-summary", "--history-limit", "1", "--output", output, "--format", "json"])
+    expect summary.ok to be yes
+    expect summary.history_summary.summarized_entries to be 1
+    expect summary.output_saved to be yes
+    set bad_output to ApiTesterFixtures.run_cli_sample(["--history", history, "--history-verify", "--output", "tests/.at_s3ec_missing_dir/out.txt"])
+    expect bad_output.ok to be no
+    expect bad_output.error is not nothing to be yes
+    set bad_import to ApiTesterFixtures.run_cli_sample(["--history", history, "--history-import", source, "--output", history])
+    expect bad_import.ok to be no
+    expect contains(bad_import.error, "paths must be distinct") to be yes
+    set corrupt_source to "tests/.at_s3ec_cli_corrupt.json"
+    if files.exists(corrupt_source) then
+        files.delete(corrupt_source)
+    end
+    files.write(corrupt_source, "not history")
+    set rejected_import to ApiTesterFixtures.run_cli_sample(["--history", history, "--history-import", corrupt_source])
+    expect rejected_import.ok to be no
+    expect contains(rejected_import.error, "no valid history entries") to be yes
+    if files.exists(corrupt_source) then
+        files.delete(corrupt_source)
+    end
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
