@@ -66,6 +66,10 @@ backup can be taken while writes continue.
   WAL replacement conflict detection, lease heartbeat/release failure paths,
   duplicate-sequence persistence and restore safety, and helper/header/path
   boundary coverage.
+- `tests/app-kv_slice9_edge_test.rbl` (mirrored as `.rb`) - malformed
+  store/snapshot/transaction records fail closed, record and operation shape
+  validation, blank CLI identifiers and unreadable stores, corrupt lease
+  recovery, and path/manifest helper boundaries.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run

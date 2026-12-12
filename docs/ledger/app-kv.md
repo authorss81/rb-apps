@@ -39,3 +39,10 @@ The canonical new entry is `src/app-kv.rbl`; the implementation remains in the
 importable `src/app-kv.rb` module. `rb test` auto-discovers `*_test.rb` only, so
 the canonical `.rbl` tests have byte-identical `.rb` mirrors; `ops-core/verify.sh`
 runs both.
+
+The Slice 9 hardening pass added no new `[BLOCKED_BY_CORE]` items. It makes
+malformed store, snapshot, and transaction records fail closed instead of
+raising, validates record and operation shapes more strictly, rejects blank CLI
+identifiers and unreadable store paths, recovers corrupt writer leases, and
+covers path/manifest helper boundaries. The same behavior is exercised by
+`tests/app-kv_slice9_edge_test.rbl` and its byte-identical `.rb` mirror.

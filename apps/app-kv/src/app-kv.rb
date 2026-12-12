@@ -184,6 +184,70 @@ module AppKv
         end
         give back trim(ik_key) is not ""
     end
+    to valid_store_state(vs_state)
+        if not is_record(vs_state) then
+            give back no
+        end
+        if not is_text(field_or(vs_state, "path", nothing)) then
+            give back no
+        end
+        if trim(field_or(vs_state, "path", nothing)) is "" then
+            give back no
+        end
+        set vs_seq to field_or(vs_state, "next_seq", nothing)
+        if not is_number(vs_seq) then
+            give back no
+        end
+        if vs_seq < 1 or floor(vs_seq) is not vs_seq then
+            give back no
+        end
+        if not is_record(field_or(vs_state, "entries", nothing)) then
+            give back no
+        end
+        if not is_record(field_or(vs_state, "versions", nothing)) then
+            give back no
+        end
+        if not is_list(field_or(vs_state, "history", nothing)) then
+            give back no
+        end
+        give back yes
+    end
+    to valid_snapshot(vs_snapshot)
+        if not is_record(vs_snapshot) then
+            give back no
+        end
+        if not is_number(field_or(vs_snapshot, "seq", nothing)) then
+            give back no
+        end
+        if not is_record(field_or(vs_snapshot, "entries", nothing)) then
+            give back no
+        end
+        give back yes
+    end
+    to valid_transaction(vt_tx)
+        if not is_record(vt_tx) then
+            give back no
+        end
+        if not is_record(field_or(vt_tx, "snapshot", nothing)) then
+            give back no
+        end
+        if not is_list(field_or(vt_tx, "ops", nothing)) then
+            give back no
+        end
+        if not is_record(field_or(vt_tx, "state", nothing)) then
+            give back no
+        end
+        give back yes
+    end
+    to valid_transaction_view(vtv_tx)
+        if not valid_transaction(vtv_tx) then
+            give back no
+        end
+        if not valid_snapshot(vtv_tx.snapshot) then
+            give back no
+        end
+        give back yes
+    end
     to lookup(lu_entries, lu_key)
         for each lu_pair in lu_entries.entries
             if lu_pair[0] is lu_key then
@@ -629,6 +693,9 @@ module AppKv
         give back yes
     end
     to synchronize_state(sy_state)
+        if not valid_store_state(sy_state) then
+            give back {ok: no, state: sy_state, reconciled: no, message: "State must be a valid store record."}
+        end
         if not is_text(sy_state.path) then
             give back {ok: no, state: sy_state, reconciled: no, message: "Store path must be text."}
         end
@@ -649,6 +716,9 @@ module AppKv
         give back {ok: yes, state: sy_opened.state, reconciled: yes, message: ""}
     end
     to put(pu_state, pu_key, pu_value)
+        if not valid_store_state(pu_state) then
+            give back {ok: no, state: pu_state, message: "State must be a valid store record."}
+        end
         if not is_key(pu_key) then
             give back {ok: no, state: pu_state, message: "Key must be non-empty text."}
         end
@@ -669,6 +739,9 @@ module AppKv
         give back {ok: yes, state: pu_next_state, message: ""}
     end
     to delete(dl_state, dl_key)
+        if not valid_store_state(dl_state) then
+            give back {ok: no, state: dl_state, existed: no, message: "State must be a valid store record."}
+        end
         if not is_key(dl_key) then
             give back {ok: no, state: dl_state, existed: no, message: "Key must be non-empty text."}
         end
@@ -687,6 +760,9 @@ module AppKv
         give back {ok: yes, state: dl_next_state, existed: dl_existing.found, message: ""}
     end
     to get(gt_state, gt_key)
+        if not valid_store_state(gt_state) then
+            give back {ok: no, found: no, value: nothing, message: "State must be a valid store record."}
+        end
         if not is_key(gt_key) then
             give back {ok: no, found: no, value: nothing, message: "Key must be non-empty text."}
         end
@@ -694,18 +770,30 @@ module AppKv
         give back {ok: yes, found: gt_existing.found, value: gt_existing.value, message: ""}
     end
     to key_exists(ke_state, ke_key)
+        if not valid_store_state(ke_state) then
+            give back no
+        end
         if not is_key(ke_key) then
             give back no
         end
         give back lookup(ke_state.entries, ke_key).found
     end
     to key_list(kl_state)
+        if not valid_store_state(kl_state) then
+            give back []
+        end
         give back sorted_keys(kl_state.entries)
     end
     to entry_list(el_state)
+        if not valid_store_state(el_state) then
+            give back []
+        end
         give back sorted_entries(el_state.entries)
     end
     to scan(sc_state, sc_prefix)
+        if not valid_store_state(sc_state) then
+            give back []
+        end
         if not is_text(sc_prefix) then
             give back []
         end
@@ -718,6 +806,9 @@ module AppKv
         give back sc_result
     end
     to write_batch(wb_state, wb_ops)
+        if not valid_store_state(wb_state) then
+            give back {ok: no, state: wb_state, applied: 0, message: "State must be a valid store record."}
+        end
         set wb_checked to ops_valid(wb_ops)
         if wb_checked.ok is no then
             give back {ok: no, state: wb_state, applied: 0, message: wb_checked.message}
@@ -739,6 +830,9 @@ module AppKv
         give back {ok: yes, state: wb_next_state, applied: length(wb_ops), message: ""}
     end
     to append_value(av_state, av_key, av_suffix)
+        if not valid_store_state(av_state) then
+            give back {ok: no, state: av_state, existed: no, value: nothing, message: "State must be a valid store record."}
+        end
         if not is_key(av_key) then
             give back {ok: no, state: av_state, existed: no, value: nothing, message: "Key must be non-empty text."}
         end
@@ -763,6 +857,9 @@ module AppKv
         give back {ok: yes, state: av_put.state, existed: av_existing.found, value: av_combined, message: ""}
     end
     to rename_key(rk_state, rk_old, rk_new)
+        if not valid_store_state(rk_state) then
+            give back {ok: no, state: rk_state, existed: no, message: "State must be a valid store record."}
+        end
         if not is_key(rk_old) then
             give back {ok: no, state: rk_state, existed: no, message: "Key must be non-empty text."}
         end
@@ -789,13 +886,28 @@ module AppKv
         give back {ok: yes, state: rk_written.state, existed: yes, message: ""}
     end
     to make_snapshot(ms_state, ms_seq)
+        if not valid_store_state(ms_state) then
+            give back {ok: no, snapshot: nothing, message: "State must be a valid store record."}
+        end
+        if not is_number(ms_seq) then
+            give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a number."}
+        end
+        if floor(ms_seq) is not ms_seq then
+            give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a whole number."}
+        end
         set ms_entries to entries_at(ms_state.versions, ms_seq)
         give back {ok: yes, snapshot: {seq: ms_seq, epoch: ms_state.epoch, entries: ms_entries, path: ms_state.path, created: time.now().seconds}, message: ""}
     end
     to snapshot(sn_state)
+        if not valid_store_state(sn_state) then
+            give back {ok: no, snapshot: nothing, message: "State must be a valid store record."}
+        end
         give back make_snapshot(sn_state, sn_state.next_seq - 1)
     end
     to snapshot_at(sa_state, sa_seq)
+        if not valid_store_state(sa_state) then
+            give back {ok: no, snapshot: nothing, message: "State must be a valid store record."}
+        end
         if not is_number(sa_seq) then
             give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a number."}
         end
@@ -812,6 +924,9 @@ module AppKv
         give back make_snapshot(sa_state, sa_clean)
     end
     to snapshot_get(sg_snapshot, sg_key)
+        if not valid_snapshot(sg_snapshot) then
+            give back {ok: no, found: no, value: nothing, message: "Snapshot must be a valid snapshot record."}
+        end
         if not is_key(sg_key) then
             give back {ok: no, found: no, value: nothing, message: "Key must be non-empty text."}
         end
@@ -819,18 +934,30 @@ module AppKv
         give back {ok: yes, found: sg_existing.found, value: sg_existing.value, message: ""}
     end
     to snapshot_has(sh_snapshot, sh_key)
+        if not valid_snapshot(sh_snapshot) then
+            give back no
+        end
         if not is_key(sh_key) then
             give back no
         end
         give back lookup(sh_snapshot.entries, sh_key).found
     end
     to snapshot_key_list(sk_snapshot)
+        if not valid_snapshot(sk_snapshot) then
+            give back []
+        end
         give back sorted_keys(sk_snapshot.entries)
     end
     to snapshot_entry_list(se_snapshot)
+        if not valid_snapshot(se_snapshot) then
+            give back []
+        end
         give back sorted_entries(se_snapshot.entries)
     end
     to snapshot_scan(ss_snapshot, ss_prefix)
+        if not valid_snapshot(ss_snapshot) then
+            give back []
+        end
         if not is_text(ss_prefix) then
             give back []
         end
@@ -843,20 +970,32 @@ module AppKv
         give back ss_result
     end
     to snapshot_stats(sst_snapshot)
+        if not valid_snapshot(sst_snapshot) then
+            give back {ok: no, seq: 0, epoch: 0, keys: 0, path: "", created: 0, message: "Snapshot must be a valid snapshot record."}
+        end
         give back {ok: yes, seq: sst_snapshot.seq, epoch: sst_snapshot.epoch, keys: length(sst_snapshot.entries.entries), path: sst_snapshot.path, created: sst_snapshot.created, message: ""}
     end
     to version_list(vl_state, vl_key)
+        if not valid_store_state(vl_state) then
+            give back []
+        end
         if not is_key(vl_key) then
             give back []
         end
         give back versions_of(vl_state.versions, vl_key)
     end
     to begin_transaction(bt_state)
+        if not valid_store_state(bt_state) then
+            give back {ok: no, tx: nothing, message: "State must be a valid store record."}
+        end
         set bt_seq to bt_state.next_seq - 1
         set bt_snapshot to {seq: bt_seq, epoch: bt_state.epoch, entries: entries_at(bt_state.versions, bt_seq), path: bt_state.path, created: time.now().seconds}
         give back {ok: yes, tx: {state: bt_state, ops: [], snapshot: bt_snapshot, read_seq: bt_seq, epoch: bt_state.epoch}, message: ""}
     end
     to tx_get(tg_tx, tg_key)
+        if not valid_transaction_view(tg_tx) then
+            give back {ok: no, found: no, value: nothing, message: "Transaction must be a valid transaction record."}
+        end
         if not is_key(tg_key) then
             give back {ok: no, found: no, value: nothing, message: "Key must be non-empty text."}
         end
@@ -864,18 +1003,30 @@ module AppKv
         give back {ok: yes, found: tg_existing.found, value: tg_existing.value, message: ""}
     end
     to tx_has(th_tx, th_key)
+        if not valid_transaction_view(th_tx) then
+            give back no
+        end
         if not is_key(th_key) then
             give back no
         end
         give back lookup(th_tx.snapshot.entries, th_key).found
     end
     to tx_keys(tk_tx)
+        if not valid_transaction_view(tk_tx) then
+            give back []
+        end
         give back sorted_keys(tk_tx.snapshot.entries)
     end
     to tx_entries(te_tx)
+        if not valid_transaction_view(te_tx) then
+            give back []
+        end
         give back sorted_entries(te_tx.snapshot.entries)
     end
     to tx_scan(ts_tx, ts_prefix)
+        if not valid_transaction_view(ts_tx) then
+            give back []
+        end
         if not is_text(ts_prefix) then
             give back []
         end
@@ -888,6 +1039,9 @@ module AppKv
         give back ts_result
     end
     to tx_put(tp_tx, tp_key, tp_value)
+        if not valid_transaction(tp_tx) then
+            give back {ok: no, tx: tp_tx, message: "Transaction must be a valid transaction record."}
+        end
         if not is_key(tp_key) then
             give back {ok: no, tx: tp_tx, message: "Key must be non-empty text."}
         end
@@ -898,6 +1052,9 @@ module AppKv
         give back {ok: yes, tx: {state: tp_tx.state, ops: push(tp_tx.ops, tp_op), snapshot: tp_tx.snapshot, read_seq: tp_tx.read_seq, epoch: tp_tx.epoch}, message: ""}
     end
     to tx_delete(td_tx, td_key)
+        if not valid_transaction(td_tx) then
+            give back {ok: no, tx: td_tx, message: "Transaction must be a valid transaction record."}
+        end
         if not is_key(td_key) then
             give back {ok: no, tx: td_tx, message: "Key must be non-empty text."}
         end
@@ -905,6 +1062,9 @@ module AppKv
         give back {ok: yes, tx: {state: td_tx.state, ops: push(td_tx.ops, td_op), snapshot: td_tx.snapshot, read_seq: td_tx.read_seq, epoch: td_tx.epoch}, message: ""}
     end
     to tx_effective(txeff_tx, txeff_key)
+        if not valid_transaction_view(txeff_tx) then
+            give back {found: no, value: nothing}
+        end
         set txeff_found to lookup(txeff_tx.snapshot.entries, txeff_key)
         set txeff_exists to txeff_found.found
         set txeff_value to txeff_found.value
@@ -922,6 +1082,9 @@ module AppKv
         give back {found: txeff_exists, value: txeff_value}
     end
     to tx_append(ta_tx, ta_key, ta_suffix)
+        if not valid_transaction(ta_tx) then
+            give back {ok: no, tx: ta_tx, existed: no, message: "Transaction must be a valid transaction record."}
+        end
         if not is_key(ta_key) then
             give back {ok: no, tx: ta_tx, existed: no, message: "Key must be non-empty text."}
         end
@@ -937,6 +1100,9 @@ module AppKv
         give back {ok: ta_added.ok, tx: ta_added.tx, existed: ta_existing.found, message: ta_added.message}
     end
     to tx_rename(tr_tx, tr_old, tr_new)
+        if not valid_transaction(tr_tx) then
+            give back {ok: no, tx: tr_tx, existed: no, message: "Transaction must be a valid transaction record."}
+        end
         if not is_key(tr_old) then
             give back {ok: no, tx: tr_tx, existed: no, message: "Key must be non-empty text."}
         end
@@ -955,6 +1121,12 @@ module AppKv
         give back {ok: tr_added.ok, tx: tr_added.tx, existed: yes, message: tr_added.message}
     end
     to check_conflicts(cc_tx, cc_current)
+        if not valid_transaction(cc_tx) then
+            give back {conflict: yes, message: "Transaction must be a valid transaction record."}
+        end
+        if not valid_store_state(cc_current) then
+            give back {conflict: yes, message: "Current state must be a valid store record."}
+        end
         if cc_tx.epoch is not cc_current.epoch then
             give back {conflict: yes, message: "Store was compacted after the transaction began."}
         end
@@ -987,6 +1159,9 @@ module AppKv
         give back {conflict: no, message: ""}
     end
     to commit(cm_tx)
+        if not valid_transaction(cm_tx) then
+            give back {ok: no, state: cm_tx, applied: 0, conflict: no, message: "Transaction must be a valid transaction record."}
+        end
         if length(cm_tx.ops) is 0 then
             give back {ok: yes, state: cm_tx.state, applied: 0, conflict: no, message: ""}
         end
@@ -1003,9 +1178,15 @@ module AppKv
         give back {ok: cm_result.ok, state: cm_result.state, applied: cm_result.applied, conflict: no, message: cm_result.message}
     end
     to rollback(rb_tx)
+        if not valid_transaction(rb_tx) then
+            give back {ok: no, state: rb_tx, message: "Transaction must be a valid transaction record."}
+        end
         give back {ok: yes, state: rb_tx.state, message: ""}
     end
     to compact(cp_state)
+        if not valid_store_state(cp_state) then
+            give back {ok: no, state: cp_state, before_records: 0, after_records: 0, message: "Cannot compact store: State must be a valid store record."}
+        end
         if not is_text(cp_state.path) then
             give back {ok: no, state: cp_state, before_records: cp_state.records, after_records: cp_state.records, message: "Cannot compact store: Store path must be text."}
         end
@@ -1055,6 +1236,9 @@ module AppKv
         give back {ok: yes, state: cp_next_state, before_records: cp_before, after_records: cp_after, message: ""}
     end
     to stats(st_state)
+        if not valid_store_state(st_state) then
+            give back {ok: no, keys: 0, records: 0, next_seq: 0, epoch: 0, repaired: no, dropped: 0, recovered: no, path: "", bytes: 0, message: "State must be a valid store record."}
+        end
         set st_bytes to 0
         if files.exists(st_state.path) then
             try
@@ -1066,6 +1250,9 @@ module AppKv
         give back {ok: yes, keys: length(st_state.entries.entries), records: st_state.records, next_seq: st_state.next_seq, epoch: st_state.epoch, repaired: st_state.repaired, dropped: st_state.dropped, recovered: st_state.recovered, path: st_state.path, bytes: st_bytes, message: ""}
     end
     to close_store(cs_state)
+        if not valid_store_state(cs_state) then
+            give back {ok: no, state: cs_state, message: "State must be a valid store record."}
+        end
         give back {ok: yes, state: cs_state, message: ""}
     end
     to lock_payload(lp_pid, lp_session)
@@ -1417,6 +1604,9 @@ module AppKv
         give back {format: BACKUP_FORMAT, v: FORMAT_VERSION, source: bh_state.path, seq: bh_state.next_seq - 1, records: length(bh_state.history), keys: length(bh_state.entries.entries), created: time.now().seconds, body_sha256: hash_sha256(bh_body)}
     end
     to backup(bk_state, bk_path)
+        if not valid_store_state(bk_state) then
+            give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "State must be a valid store record."}
+        end
         if not is_text(bk_path) then
             give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Backup path must be text."}
         end
