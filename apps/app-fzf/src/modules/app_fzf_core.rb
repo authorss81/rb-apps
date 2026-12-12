@@ -984,6 +984,12 @@ to fz_fit_right(fz_fit_right__ffr_text, fz_fit_right__ffr_width)
     give back text.align(fz_fit_right__ffr_value, fz_fit_right__ffr_width, "right")
 end
 // ---- Files and preview ---------------------------------------------------
+to fz_strip_trailing_cr(fz_strip_trailing_cr__line)
+    if text.ends_with(fz_strip_trailing_cr__line, "\r") then
+        give back text.slice(fz_strip_trailing_cr__line, 0, length(fz_strip_trailing_cr__line) - 1)
+    end
+    give back fz_strip_trailing_cr__line
+end
 to fz_split_text_lines(fz_split_text_lines__stl_text)
     set fz_split_text_lines__stl_value to fz_text_value(fz_split_text_lines__stl_text)
     if fz_split_text_lines__stl_value is "" then
@@ -1003,12 +1009,6 @@ to fz_split_text_lines(fz_split_text_lines__stl_text)
         give back fz_split_text_lines__stl_raw
     end
     give back map(fz_split_text_lines__stl_raw, to(fz_split_text_lines__stl_line) give back fz_strip_trailing_cr(fz_split_text_lines__stl_line) end)
-end
-to fz_strip_trailing_cr(fz_strip_trailing_cr__line)
-    if text.ends_with(fz_strip_trailing_cr__line, "\r") then
-        give back text.slice(fz_strip_trailing_cr__line, 0, length(fz_strip_trailing_cr__line) - 1)
-    end
-    give back fz_strip_trailing_cr__line
 end
 to fz_read_lines(fz_read_lines__frl_path)
     give back fz_split_text_lines(files.read(fz_read_lines__frl_path))
