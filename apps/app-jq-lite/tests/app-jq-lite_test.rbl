@@ -1,0 +1,264 @@
+test "app-jq-lite: tokenizer and parser build a pipe AST"
+    import app_jq_lite
+    set lexed to app_jq_lite.tokenize(".items[] | select(.active) | .name")
+    expect lexed.ok to be yes
+    expect length(lexed.tokens) > 5 to be yes
+    set parsed to app_jq_lite.parse_filter(".items[] | select(.active) | .name")
+    expect parsed.ok to be yes
+    expect parsed.ast.kind to be "pipe"
+    set simple to app_jq_lite.parse_filter(".a")
+    expect simple.ok to be yes
+    expect simple.ast.kind to be "field"
+    set grouped to app_jq_lite.parse_filter("(map(.a) | .[0])")
+    expect grouped.ok to be yes
+end
+
+test "app-jq-lite: malformed and unknown filters are rejected"
+    import app_jq_lite
+    set trailing to app_jq_lite.parse_filter(".a |")
+    expect trailing.ok to be no
+    expect text.contains(trailing.message, "unexpected") to be yes
+    set open to app_jq_lite.parse_filter("(map(.a)")
+    expect open.ok to be no
+    set bad to app_jq_lite.parse_filter(".a[")
+    expect bad.ok to be no
+    set bad_index to app_jq_lite.parse_filter(".[]")
+    expect bad_index.ok to be yes
+    set unknown to app_jq_lite.parse_filter("definitely_not_a_filter(")
+    expect unknown.ok to be no
+end
+
+test "app-jq-lite: field access and null propagation"
+    import app_jq_lite
+    expect app_jq_lite.run_filter(".a.b", {a: {b: 2}}).values to be [2]
+    expect app_jq_lite.run_filter(".missing", {a: 1}).values to be [nothing]
+    expect app_jq_lite.run_filter(".a.b", {a: nothing}).values to be [nothing]
+    expect app_jq_lite.run_filter(".a.b.c", {}).values to be [nothing]
+    expect app_jq_lite.run_filter(".[\"key with spaces\"]", json.parse("{\"key with spaces\": 9}")).values to be [9]
+    expect app_jq_lite.run_filter(".", {a: 1}).values to be [{a: 1}]
+end
+
+test "app-jq-lite: array indexing is null-safe and supports negatives"
+    import app_jq_lite
+    expect app_jq_lite.run_filter(".a[1]", {a: [10, 20, 30]}).values to be [20]
+    expect app_jq_lite.run_filter(".[-1]", [10, 20, 30]).values to be [30]
+    expect app_jq_lite.run_filter(".[-10]", [1, 2, 3]).values to be [nothing]
+    expect app_jq_lite.run_filter(".[3]", [1, 2, 3]).values to be [nothing]
+    expect app_jq_lite.run_filter(".[0]", "abc").values to be ["a"]
+    expect app_jq_lite.run_filter(".[\"x\"]", {x: 7}).values to be [7]
+    expect app_jq_lite.run_filter(".x[0].y", {x: [{y: 5}]}).values to be [5]
+end
+
+test "app-jq-lite: iteration handles arrays objects and null"
+    import app_jq_lite
+    expect app_jq_lite.run_filter(".[]", [1, 2, 3]).values to be [1, 2, 3]
+    set object_values to app_jq_lite.run_filter(".[]", {a: 1, b: 2}).values
+    expect length(object_values) to be 2
+    expect object_values[0] to be 1
+    expect object_values[1] to be 2
+    expect length(app_jq_lite.run_filter(".[]", nothing).values) to be 0
+    expect app_jq_lite.run_filter(".[] | . + 1", [1, 2, 3]).values to be [2, 3, 4]
+end
+
+test "app-jq-lite: select map and pipe chaining"
+    import app_jq_lite
+    set users to {
+        items: [
+            {name: "Ada", active: yes, age: 41},
+            {name: "Bob", active: no, age: 22},
+            {name: "Linus", active: yes, age: 54}
+        ]
+    }
+    expect app_jq_lite.run_filter(".items[] | select(.active) | .name", users).values to be ["Ada", "Linus"]
+    expect app_jq_lite.run_filter(".items[] | select(.age >= 40) | .name", users).values to be ["Ada", "Linus"]
+    expect app_jq_lite.run_filter("map(.name)", users.items).values to be [["Ada", "Bob", "Linus"]]
+    expect app_jq_lite.run_filter("map(select(.active)) | map(.name)", users.items).values to be [["Ada", "Linus"]]
+    expect app_jq_lite.run_filter("[.[] | select(.active) | .name]", users.items).values to be [["Ada", "Linus"]]
+    set optional to app_jq_lite.run_filter(".a?", 5)
+    expect optional.ok to be yes
+    expect length(optional.values) to be 0
+end
+
+test "app-jq-lite: compact and pretty rendering modes"
+    import app_jq_lite
+    set compact to app_jq_lite.run_filter(".", {a: 1, b: [2, 3]})
+    expect compact.output to be "{\"a\":1,\"b\":[2,3]}"
+    set pretty to app_jq_lite.run_filter_pretty(".", {a: 1, b: [2, 3]})
+    expect text.contains(pretty.output, "{\n  \"a\": 1,") to be yes
+    expect text.contains(pretty.output, "  \"b\": [\n    2,\n    3\n  ]") to be yes
+    set raw to app_jq_lite.render_values(["x", "y"], yes, yes)
+    expect raw.output to be "x\ny"
+    set empty_object to app_jq_lite.render_value({}, no)
+    expect empty_object to be "{}"
+    set empty_array to app_jq_lite.render_value([], no)
+    expect empty_array to be "[]"
+end
+
+test "app-jq-lite: streams newline-delimited documents independently"
+    import app_jq_lite
+    set stream to app_jq_lite.run_stream(".x", "{\"x\":1}\n{\"x\":2}\n{\"x\":3}\n")
+    expect stream.ok to be yes
+    expect stream.values to be [1, 2, 3]
+    expect stream.output to be "1\n2\n3"
+    expect stream.documents to be 3
+    set blank to app_jq_lite.run_stream(".x", "\n{\"x\":1}\n\n{\"x\":2}\n")
+    expect blank.values to be [1, 2]
+    set empty to app_jq_lite.run_stream(".", "")
+    expect empty.ok to be yes
+    expect empty.output to be ""
+    expect empty.documents to be 0
+end
+
+test "app-jq-lite: concatenated and pretty multi-document input"
+    import app_jq_lite
+    set concatenated to app_jq_lite.run_stream(".x", "{\"x\":1}{\"x\":2}")
+    expect concatenated.ok to be yes
+    expect concatenated.values to be [1, 2]
+    set pretty_docs to app_jq_lite.run_stream(".x", "{\n  \"x\": 1\n}\n{\"x\": 2}\n")
+    expect pretty_docs.ok to be yes
+    expect pretty_docs.values to be [1, 2]
+    expect pretty_docs.documents to be 2
+end
+
+test "app-jq-lite: malformed JSON reports the offending input and continues"
+    import app_jq_lite
+    set result to app_jq_lite.run_stream(".x", "{\"x\":1}\nnot json\n{\"x\":3}\n")
+    expect result.ok to be no
+    expect result.exit_code is not 0 to be yes
+    expect result.values to be [1, 3]
+    expect result.output to be "1\n3"
+    expect length(result.errors) to be 1
+    expect text.contains(result.errors[0].message, "not json") to be yes
+    expect text.contains(result.message, "not json") to be yes
+    expect result.errors[0].line to be 2
+    set trailing to app_jq_lite.run_stream(".x", "{\"x\":1} trailing\n")
+    expect trailing.ok to be no
+    expect text.contains(trailing.message, "trailing") to be yes
+end
+
+test "app-jq-lite: evaluation errors include offending input"
+    import app_jq_lite
+    set result to app_jq_lite.run_filter(".a", [1])
+    expect result.ok to be no
+    expect result.exit_code is not 0 to be yes
+    expect text.contains(result.message, "cannot index") to be yes
+    expect text.contains(result.message, "offending input") to be yes
+    expect text.contains(result.message, "[1]") to be yes
+    set streamed to app_jq_lite.run_stream(".a", "[1]\n")
+    expect streamed.ok to be no
+    expect text.contains(streamed.message, "[1]") to be yes
+    set iterate_scalar to app_jq_lite.run_filter(".[]", 5)
+    expect iterate_scalar.ok to be no
+    expect text.contains(iterate_scalar.message, "cannot iterate") to be yes
+end
+
+test "app-jq-lite: filter failures return nonzero from run_filter"
+    import app_jq_lite
+    set bad to app_jq_lite.run_filter(".a |", {a: 1})
+    expect bad.ok to be no
+    expect bad.exit_code is not 0 to be yes
+    expect text.contains(bad.message, "unexpected") to be yes
+    set bad_stream to app_jq_lite.run_stream(".a[", "{}")
+    expect bad_stream.ok to be no
+    expect bad_stream.exit_code is not 0 to be yes
+end
+
+test "app-jq-lite: slurp evaluates the collected array once"
+    import app_jq_lite
+    set path to "tests/.ajl_slurp.ndjson"
+    files.write(path, "1\n2\n3\n")
+    set result to app_jq_lite.run_command(["-s", "add", path])
+    expect result.ok to be yes
+    expect result.output to be "6"
+    expect result.documents to be 3
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+end
+
+test "app-jq-lite: CLI compact raw and pretty file modes"
+    import app_jq_lite
+    set path to "tests/.ajl_users.json"
+    files.write(path, "{\"items\":[{\"name\":\"Ada\",\"active\":true},{\"name\":\"Bob\",\"active\":false},{\"name\":\"Linus\",\"active\":true}]}")
+    set compact to app_jq_lite.run_command(["-c", ".items[] | select(.active) | .name", path])
+    expect compact.ok to be yes
+    expect compact.output to be "\"Ada\"\n\"Linus\""
+    set raw to app_jq_lite.run_command(["-r", ".items[] | select(.active) | .name", path])
+    expect raw.ok to be yes
+    expect raw.output to be "Ada\nLinus"
+    set pretty to app_jq_lite.run_command([".items[0]", path])
+    expect pretty.ok to be yes
+    expect text.contains(pretty.output, "\n  \"name\": \"Ada\"") to be yes
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+end
+
+test "app-jq-lite: CLI stream and malformed file handling"
+    import app_jq_lite
+    set stream_path to "tests/.ajl_stream.ndjson"
+    files.write(stream_path, "{\"x\":1}\n{\"x\":2}\n")
+    set streamed to app_jq_lite.run_command([".x", stream_path])
+    expect streamed.ok to be yes
+    expect streamed.output to be "1\n2"
+    expect streamed.documents to be 2
+    set bad_path to "tests/.ajl_bad.ndjson"
+    files.write(bad_path, "{\"x\":1}\nnot json\n{\"x\":3}\n")
+    set bad to app_jq_lite.run_command([".x", bad_path])
+    expect bad.ok to be no
+    expect bad.exit_code is not 0 to be yes
+    expect text.contains(bad.message, "not json") to be yes
+    expect bad.output to be "1\n3"
+    if files.exists(stream_path) is yes then
+        files.delete(stream_path)
+    end
+    if files.exists(bad_path) is yes then
+        files.delete(bad_path)
+    end
+end
+
+test "app-jq-lite: CLI usage help version and unknown options"
+    import app_jq_lite
+    set help to app_jq_lite.run_command(["-h"])
+    expect help.ok to be yes
+    expect text.contains(help.output, "Usage:") to be yes
+    set version to app_jq_lite.run_command(["-V"])
+    expect version.ok to be yes
+    expect text.contains(version.output, "app-jq-lite") to be yes
+    set missing to app_jq_lite.run_command([])
+    expect missing.ok to be no
+    expect missing.exit_code to be 2
+    set unknown to app_jq_lite.run_command(["--nope"])
+    expect unknown.ok to be no
+    expect unknown.exit_code to be 2
+    expect text.contains(unknown.message, "unknown option") to be yes
+    set bad_filter to app_jq_lite.run_command([".a |"])
+    expect bad_filter.ok to be no
+    expect bad_filter.exit_code is not 0 to be yes
+end
+
+test "app-jq-lite: unicode strings and escapes render deterministically"
+    import app_jq_lite
+    set value to {text: "line\nbreak", cafe: "caf\u00e9", emoji: "smile"}
+    set compact to app_jq_lite.run_filter(".", value)
+    expect compact.ok to be yes
+    expect text.contains(compact.output, "line\\nbreak") to be yes
+    set round to json.parse(compact.output)
+    expect json.stringify(round) to be json.stringify(value)
+end
+
+test "app-jq-lite: options can be combined and files may follow the filter"
+    import app_jq_lite
+    set path to "tests/.ajl_combined.json"
+    files.write(path, "{\"name\":\"Ada\",\"age\":41}")
+    set combined to app_jq_lite.run_command(["-cr", ".name", path])
+    expect combined.ok to be yes
+    expect combined.output to be "Ada"
+    set after to app_jq_lite.run_command([".name", path])
+    expect after.ok to be yes
+    expect text.contains(after.output, "\"name\"") to be no
+    expect text.contains(after.output, "\"Ada\"") to be yes
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+end

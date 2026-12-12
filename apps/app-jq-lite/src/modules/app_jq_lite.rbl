@@ -1,0 +1,313 @@
+module app_jq_lite
+    constant APP_NAME to "app-jq-lite"
+    constant APP_VERSION to "0.1.0"
+    constant EXIT_OK to 0
+    constant EXIT_RUNTIME to 5
+
+    to aj_is_ws(ajw_ch)
+        give back ajw_ch is " " or ajw_ch is "\t" or ajw_ch is "\r" or ajw_ch is "\n"
+    end
+
+    to aj_char(ajc_text, ajc_index)
+        if not is_text(ajc_text) then
+            give back ""
+        end
+        if ajc_index < 0 or ajc_index >= length(ajc_text) then
+            give back ""
+        end
+        give back text.slice(ajc_text, ajc_index, 1)
+    end
+
+    to aj_spaces(ajs_count)
+        set ajs_out to ""
+        set ajs_i to 0
+        while ajs_i < ajs_count
+            set ajs_out to ajs_out + " "
+            set ajs_i to ajs_i + 1
+        end
+        give back ajs_out
+    end
+
+    to aj_compact_value(ajcv_value)
+        set ajcv_text to json.stringify(ajcv_value)
+        set ajcv_out to ""
+        set ajcv_in_string to no
+        set ajcv_escaped to no
+        set ajcv_i to 0
+        while ajcv_i < length(ajcv_text)
+            set ajcv_ch to aj_char(ajcv_text, ajcv_i)
+            if ajcv_in_string is yes then
+                set ajcv_out to ajcv_out + ajcv_ch
+                if ajcv_escaped is yes then
+                    set ajcv_escaped to no
+                else if ajcv_ch is "\\" then
+                    set ajcv_escaped to yes
+                else if ajcv_ch is "\"" then
+                    set ajcv_in_string to no
+                end
+            else if ajcv_ch is "\"" then
+                set ajcv_in_string to yes
+                set ajcv_out to ajcv_out + ajcv_ch
+            else if aj_is_ws(ajcv_ch) is no then
+                set ajcv_out to ajcv_out + ajcv_ch
+            end
+            set ajcv_i to ajcv_i + 1
+        end
+        give back ajcv_out
+    end
+
+    to aj_pretty_value(ajpv_value)
+        set ajpv_text to json.stringify(ajpv_value)
+        set ajpv_out to ""
+        set ajpv_indent to 0
+        set ajpv_in_string to no
+        set ajpv_escaped to no
+        set ajpv_i to 0
+        while ajpv_i < length(ajpv_text)
+            set ajpv_ch to aj_char(ajpv_text, ajpv_i)
+            if ajpv_in_string is yes then
+                set ajpv_out to ajpv_out + ajpv_ch
+                if ajpv_escaped is yes then
+                    set ajpv_escaped to no
+                else if ajpv_ch is "\\" then
+                    set ajpv_escaped to yes
+                else if ajpv_ch is "\"" then
+                    set ajpv_in_string to no
+                end
+                set ajpv_i to ajpv_i + 1
+            else if ajpv_ch is "\"" then
+                set ajpv_in_string to yes
+                set ajpv_out to ajpv_out + ajpv_ch
+                set ajpv_i to ajpv_i + 1
+            else if ajpv_ch is "{" or ajpv_ch is "[" then
+                set ajpv_j to ajpv_i + 1
+                while ajpv_j < length(ajpv_text) and aj_is_ws(aj_char(ajpv_text, ajpv_j)) is yes
+                    set ajpv_j to ajpv_j + 1
+                end
+                set ajpv_close to aj_char(ajpv_text, ajpv_j)
+                if (ajpv_ch is "{" and ajpv_close is "}") or (ajpv_ch is "[" and ajpv_close is "]") then
+                    set ajpv_out to ajpv_out + ajpv_ch + ajpv_close
+                    set ajpv_i to ajpv_j + 1
+                else
+                    set ajpv_indent to ajpv_indent + 2
+                    set ajpv_out to ajpv_out + ajpv_ch + "\n" + aj_spaces(ajpv_indent)
+                    set ajpv_i to ajpv_i + 1
+                end
+            else if ajpv_ch is "}" or ajpv_ch is "]" then
+                set ajpv_indent to ajpv_indent - 2
+                if ajpv_indent < 0 then
+                    set ajpv_indent to 0
+                end
+                set ajpv_out to ajpv_out + "\n" + aj_spaces(ajpv_indent) + ajpv_ch
+                set ajpv_i to ajpv_i + 1
+            else if ajpv_ch is "," then
+                set ajpv_out to ajpv_out + ",\n" + aj_spaces(ajpv_indent)
+                set ajpv_i to ajpv_i + 1
+            else if ajpv_ch is ":" then
+                set ajpv_out to ajpv_out + ": "
+                set ajpv_i to ajpv_i + 1
+            else if aj_is_ws(ajpv_ch) then
+                set ajpv_i to ajpv_i + 1
+            else
+                set ajpv_out to ajpv_out + ajpv_ch
+                set ajpv_i to ajpv_i + 1
+            end
+        end
+        give back ajpv_out
+    end
+
+    to render_value(ajrv_value, ajrv_compact)
+        if ajrv_compact is yes then
+            give back aj_compact_value(ajrv_value)
+        end
+        give back aj_pretty_value(ajrv_value)
+    end
+
+    to render_values(ajrs_values, ajrs_compact, ajrs_raw)
+        set ajrs_lines to []
+        for each ajrs_value in ajrs_values
+            if ajrs_raw is yes and is_text(ajrs_value) then
+                set ajrs_lines to push(ajrs_lines, ajrs_value)
+            else
+                set ajrs_lines to push(ajrs_lines, render_value(ajrs_value, ajrs_compact))
+            end
+        end
+        give back {lines: ajrs_lines, output: text.join(ajrs_lines, "\n"), has_output: length(ajrs_lines) > 0}
+    end
+
+    to tokenize(ajt_filter)
+        import jq_filter
+        give back jq_filter.jq_lex(ajt_filter)
+    end
+
+    to parse_filter(ajpf_filter)
+        import jq_filter
+        give back jq_filter.jq_parse_filter(ajpf_filter)
+    end
+
+    to evaluate(aje_ast, aje_input)
+        import jq_eval
+        give back jq_eval.evaluate(aje_ast, aje_input)
+    end
+
+    to aj_abbrev(aja_text, aja_limit)
+        if not is_text(aja_text) then
+            give back to_text(aja_text)
+        end
+        if length(aja_text) <= aja_limit then
+            give back aja_text
+        end
+        give back text.slice(aja_text, 0, aja_limit) + "..."
+    end
+
+    to aj_annotate_error(ajae_error, ajae_lines)
+        set ajae_line to ajae_error.line
+        if not is_number(ajae_line) then
+            give back ajae_error
+        end
+        if ajae_line < 1 or ajae_line > length(ajae_lines) then
+            give back ajae_error
+        end
+        set ajae_snippet to aj_abbrev(ajae_lines[ajae_line - 1], 200)
+        if ajae_snippet is "" then
+            give back ajae_error
+        end
+        set ajae_message to ajae_error.message + " (offending input: " + ajae_snippet + ")"
+        give back {message: ajae_message, line: ajae_line, column: ajae_error.column, offset: ajae_error.offset, source: ajae_error.source, index: ajae_error.index, input: ajae_snippet}
+    end
+
+    to aj_annotate_errors(ajaes_errors, ajaes_text)
+        set ajaes_lines to text.split(ajaes_text, "\n")
+        set ajaes_out to []
+        for each ajaes_error in ajaes_errors
+            set ajaes_out to push(ajaes_out, aj_annotate_error(ajaes_error, ajaes_lines))
+        end
+        give back ajaes_out
+    end
+
+    to run_filter(ajrf_filter, ajrf_input)
+        import jq_cli
+        set ajrf_result to jq_cli.run_filter(ajrf_filter, ajrf_input)
+        if ajrf_result.ok is no then
+            set ajrf_message to ajrf_result.message + " (offending input: " + aj_abbrev(aj_compact_value(ajrf_input), 200) + ")"
+            give back {ok: no, output: "", values: [], errors: [{kind: "eval", message: ajrf_message, line: ajrf_result.line, column: ajrf_result.column, offset: ajrf_result.offset, input: aj_abbrev(aj_compact_value(ajrf_input), 200)}], message: ajrf_message, exit_code: EXIT_RUNTIME, filter: ajrf_filter, line: ajrf_result.line, column: ajrf_result.column, offset: ajrf_result.offset}
+        end
+        set ajrf_rendered to render_values(ajrf_result.values, yes, no)
+        give back {ok: yes, output: ajrf_rendered.output, values: ajrf_result.values, errors: [], message: "", exit_code: EXIT_OK, filter: ajrf_filter}
+    end
+
+    to run_filter_pretty(ajrfp_filter, ajrfp_input)
+        import jq_cli
+        set ajrfp_result to jq_cli.run_filter(ajrfp_filter, ajrfp_input)
+        if ajrfp_result.ok is no then
+            set ajrfp_message to ajrfp_result.message + " (offending input: " + aj_abbrev(aj_compact_value(ajrfp_input), 200) + ")"
+            give back {ok: no, output: "", values: [], errors: [{kind: "eval", message: ajrfp_message, line: ajrfp_result.line, column: ajrfp_result.column, offset: ajrfp_result.offset, input: aj_abbrev(aj_compact_value(ajrfp_input), 200)}], message: ajrfp_message, exit_code: EXIT_RUNTIME, filter: ajrfp_filter, line: ajrfp_result.line, column: ajrfp_result.column, offset: ajrfp_result.offset}
+        end
+        set ajrfp_rendered to render_values(ajrfp_result.values, no, no)
+        give back {ok: yes, output: ajrfp_rendered.output, values: ajrfp_result.values, errors: [], message: "", exit_code: EXIT_OK, filter: ajrfp_filter}
+    end
+
+    to run_stream_options(ajrso_filter, ajrso_text, ajrso_compact, ajrso_raw)
+        import jq_cli
+        set ajrso_options to jq_cli.cli_default_options()
+        set ajrso_options.compact to ajrso_compact
+        set ajrso_options.raw_output to ajrso_raw
+        set ajrso_result to jq_cli.cli_run_texts(ajrso_filter, [{name: "<stream>", text: ajrso_text}], ajrso_options)
+        set ajrso_result.errors to aj_annotate_errors(ajrso_result.errors, ajrso_text)
+        if length(ajrso_result.errors) > 0 then
+            set ajrso_result.message to ajrso_result.errors[0].message
+        end
+        set ajrso_rendered to render_values(ajrso_result.values, ajrso_compact, ajrso_raw)
+        set ajrso_code to EXIT_OK
+        if ajrso_result.ok is no then
+            set ajrso_code to ajrso_result.exit_status
+            if not is_number(ajrso_code) or ajrso_code is 0 then
+                set ajrso_code to EXIT_RUNTIME
+            end
+        end
+        give back {ok: ajrso_result.ok, output: ajrso_rendered.output, values: ajrso_result.values, errors: ajrso_result.errors, message: ajrso_result.message, exit_code: ajrso_code, documents: length(ajrso_result.records), filter: ajrso_filter}
+    end
+
+    to run_stream(ajrs_filter, ajrs_text)
+        give back run_stream_options(ajrs_filter, ajrs_text, yes, no)
+    end
+
+    to run_stream_pretty(ajrsp_filter, ajrsp_text)
+        give back run_stream_options(ajrsp_filter, ajrsp_text, no, no)
+    end
+
+    to run_json(ajrj_filter, ajrj_text)
+        give back run_stream_options(ajrj_filter, ajrj_text, yes, no)
+    end
+
+    to usage()
+        set aju_lines to [
+            APP_NAME + " " + APP_VERSION + " - streaming JSON query processor",
+            "",
+            "Usage:",
+            "  rb run src/app-jq-lite.rbl [options] FILTER [FILE...]",
+            "",
+            "Options:",
+            "  -c, --compact-output   emit compact JSON",
+            "  -r, --raw-output       emit string results without JSON quotes",
+            "  -s, --slurp            collect all input values before filtering",
+            "  -h, --help             show this help",
+            "  -V, --version          show the version",
+            "",
+            "A FILE of '-' (or no FILE) reads standard input. Input may be",
+            "newline-delimited JSON, concatenated JSON values, or one pretty document."
+        ]
+        give back text.join(aju_lines, "\n")
+    end
+
+    to run_command(ajrc_args)
+        import jq_cli
+        set ajrc_stdin to ""
+        if jq_cli.cli_needs_stdin(ajrc_args) is yes then
+            try
+                set ajrc_stdin to files.read("/dev/stdin")
+            catch error of Error ajrc_problem
+                give back {ok: no, output: "", values: [], errors: [{kind: "io", message: "cannot read standard input: " + ajrc_problem.message}], message: "cannot read standard input: " + ajrc_problem.message, exit_code: EXIT_RUNTIME, documents: 0, filter: ""}
+            end
+        end
+        set ajrc_result to jq_cli.cli_run_command(ajrc_args, ajrc_stdin)
+        set ajrc_annotation_text to ajrc_stdin
+        if length(ajrc_result.errors) > 0 then
+            set ajrc_first_source to ajrc_result.errors[0].source
+            if is_text(ajrc_first_source) and ajrc_first_source is not "<stdin>" and ajrc_first_source is not "<options>" and ajrc_first_source is not "<filter>" and files.exists(ajrc_first_source) is yes then
+                set ajrc_annotation_text to files.read(ajrc_first_source)
+            end
+            set ajrc_result.errors to aj_annotate_errors(ajrc_result.errors, ajrc_annotation_text)
+            if length(ajrc_result.errors) > 0 then
+                set ajrc_result.message to ajrc_result.errors[0].message
+            end
+        end
+        set ajrc_output to ajrc_result.output
+        if ajrc_result.options.help is yes then
+            set ajrc_output to usage()
+        else if ajrc_result.options.version is yes then
+            set ajrc_output to APP_NAME + " " + APP_VERSION
+        else
+            set ajrc_rendered to render_values(ajrc_result.values, ajrc_result.options.compact, ajrc_result.options.raw_output)
+            set ajrc_output to ajrc_rendered.output
+        end
+        set ajrc_code to ajrc_result.exit_status
+        if not is_number(ajrc_code) then
+            set ajrc_code to EXIT_OK
+        end
+        give back {ok: ajrc_result.ok, output: ajrc_output, values: ajrc_result.values, errors: ajrc_result.errors, message: ajrc_result.message, exit_code: ajrc_code, status: ajrc_result.status, documents: length(ajrc_result.records), filter: ajrc_result.options.filter}
+    end
+
+    to main(ajm_args)
+        set ajm_result to run_command(ajm_args)
+        if ajm_result.output is not "" then
+            print(ajm_result.output)
+        end
+        for each ajm_error in ajm_result.errors
+            console.error(APP_NAME + ": " + ajm_error.message)
+        end
+        give back ajm_result
+    end
+
+    export all
+end

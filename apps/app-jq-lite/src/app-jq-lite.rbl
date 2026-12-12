@@ -1,0 +1,5 @@
+import app_jq_lite
+set ajl_result to app_jq_lite.main(sys.argv())
+if ajl_result.exit_code is not 0 then
+    assert("app-jq-lite failed: " + ajl_result.message, "app-jq-lite succeeded")
+end

@@ -1,0 +1,4 @@
+[package]
+name = "app-jq-lite"
+version = "0.1.0"
+description = "Streaming JSON query processor with filters and formatting modes"
