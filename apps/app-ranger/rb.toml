@@ -1,0 +1,4 @@
+[package]
+name = "app-ranger"
+version = "0.1.0"
+description = "Keyboard-driven terminal file manager with three-pane navigation and preview"

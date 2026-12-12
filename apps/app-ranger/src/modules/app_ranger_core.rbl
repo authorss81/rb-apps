@@ -1,0 +1,1093 @@
+module Ranger
+    constant APP_NAME to "app-ranger"
+    constant APP_VERSION to "0.1.0"
+    constant DEFAULT_WIDTH to 100
+    constant DEFAULT_HEIGHT to 24
+    constant MIN_WIDTH to 20
+    constant MAX_WIDTH to 400
+    constant MIN_HEIGHT to 5
+    constant MAX_HEIGHT to 200
+    constant DEFAULT_PREVIEW_LINES to 24
+    constant DEFAULT_PREVIEW_WIDTH to 80
+    constant MAX_PREVIEW_LINES to 500
+    constant MAX_PREVIEW_WIDTH to 400
+    constant SPECIAL_PREFIXES to ["/dev/", "/proc/", "/sys/"]
+    to text_value(text_value__value)
+        if text_value__value is nothing then
+            give back ""
+        end
+        give back to_text(text_value__value)
+    end
+    to record_get(record_get__value, record_get__field, record_get__fallback)
+        if is_record(record_get__value) is no then
+            give back record_get__fallback
+        end
+        for each record_get__key in keys(record_get__value)
+            if record_get__key is record_get__field then
+                set record_get__found to collections.field(record_get__value, record_get__key)
+                if record_get__found is nothing then
+                    give back record_get__fallback
+                end
+                give back record_get__found
+            end
+        end
+        give back record_get__fallback
+    end
+    to list_has(list_has__values, list_has__value)
+        for each list_has__item in list_has__values
+            if list_has__item is list_has__value then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to list_replace(list_replace__values, list_replace__index, list_replace__replacement)
+        set list_replace__out to []
+        set list_replace__i to 0
+        for each list_replace__item in list_replace__values
+            if list_replace__i is list_replace__index then
+                set list_replace__out to push(list_replace__out, list_replace__replacement)
+            else
+                set list_replace__out to push(list_replace__out, list_replace__item)
+            end
+            set list_replace__i to list_replace__i + 1
+        end
+        give back list_replace__out
+    end
+    to clamp(clamp__value, clamp__low, clamp__high)
+        if clamp__value < clamp__low then
+            give back clamp__low
+        end
+        if clamp__value > clamp__high then
+            give back clamp__high
+        end
+        give back clamp__value
+    end
+    to min_value(min_value__left, min_value__right)
+        if min_value__left < min_value__right then
+            give back min_value__left
+        end
+        give back min_value__right
+    end
+    to max_value(max_value__left, max_value__right)
+        if max_value__left > max_value__right then
+            give back max_value__left
+        end
+        give back max_value__right
+    end
+    to repeat_text(repeat_text__value, repeat_text__count)
+        set repeat_text__out to ""
+        set repeat_text__i to 0
+        while repeat_text__i < repeat_text__count
+            set repeat_text__out to repeat_text__out + repeat_text__value
+            set repeat_text__i to repeat_text__i + 1
+        end
+        give back repeat_text__out
+    end
+    to char_code(char_code__value)
+        if is_text(char_code__value) is no then
+            give back 0
+        end
+        set char_code__codes to bytes.from_text(char_code__value)
+        if is_list(char_code__codes) is no then
+            give back 0
+        end
+        if length(char_code__codes) is 0 then
+            give back 0
+        end
+        give back char_code__codes[0]
+    end
+    to compare_text(compare_text__left, compare_text__right)
+        set compare_text__left_text to to_text(compare_text__left)
+        set compare_text__right_text to to_text(compare_text__right)
+        set compare_text__limit to min_value(length(compare_text__left_text), length(compare_text__right_text))
+        set compare_text__i to 0
+        while compare_text__i < compare_text__limit
+            set compare_text__left_code to char_code(text.slice(compare_text__left_text, compare_text__i, 1))
+            set compare_text__right_code to char_code(text.slice(compare_text__right_text, compare_text__i, 1))
+            if compare_text__left_code < compare_text__right_code then
+                give back 0 - 1
+            end
+            if compare_text__left_code > compare_text__right_code then
+                give back 1
+            end
+            set compare_text__i to compare_text__i + 1
+        end
+        if length(compare_text__left_text) < length(compare_text__right_text) then
+            give back 0 - 1
+        end
+        if length(compare_text__left_text) > length(compare_text__right_text) then
+            give back 1
+        end
+        give back 0
+    end
+    to sanitize_line(sanitize_line__value, sanitize_line__limit)
+        set sanitize_line__source to to_text(sanitize_line__value)
+        set sanitize_line__out to ""
+        set sanitize_line__i to 0
+        while sanitize_line__i < length(sanitize_line__source)
+            if sanitize_line__limit > 0 and length(sanitize_line__out) >= sanitize_line__limit then
+                give back sanitize_line__out
+            end
+            set sanitize_line__glyph to text.slice(sanitize_line__source, sanitize_line__i, 1)
+            set sanitize_line__code to char_code(sanitize_line__glyph)
+            if sanitize_line__code is 9 or sanitize_line__code is 10 or sanitize_line__code is 13 then
+                set sanitize_line__out to sanitize_line__out + " "
+            else if sanitize_line__code < 32 or sanitize_line__code is 127 then
+                set sanitize_line__out to sanitize_line__out + "?"
+            else
+                set sanitize_line__out to sanitize_line__out + sanitize_line__glyph
+            end
+            set sanitize_line__i to sanitize_line__i + 1
+        end
+        give back sanitize_line__out
+    end
+    to fit(fit__value, fit__width)
+        if fit__width <= 0 then
+            give back ""
+        end
+        set fit__clean to sanitize_line(fit__value, fit__width + 8)
+        if length(fit__clean) >= fit__width then
+            give back text.slice(fit__clean, 0, fit__width)
+        end
+        give back text.pad(fit__clean, fit__width, " ")
+    end
+    to clean_lines(clean_lines__value, clean_lines__max_lines, clean_lines__max_width)
+        set clean_lines__out to []
+        set clean_lines__parts to text.split(to_text(clean_lines__value), "\n")
+        set clean_lines__i to 0
+        for each clean_lines__part in clean_lines__parts
+            if clean_lines__max_lines <= 0 or clean_lines__i < clean_lines__max_lines then
+                set clean_lines__line to sanitize_line(clean_lines__part, clean_lines__max_width)
+                if clean_lines__max_width > 3 and length(clean_lines__line) > clean_lines__max_width then
+                    set clean_lines__line to text.slice(clean_lines__line, 0, clean_lines__max_width - 3) + "..."
+                end
+                set clean_lines__out to push(clean_lines__out, clean_lines__line)
+            end
+            set clean_lines__i to clean_lines__i + 1
+        end
+        if clean_lines__max_lines > 0 and length(clean_lines__parts) > clean_lines__max_lines then
+            set clean_lines__out to push(clean_lines__out, "[preview truncated]")
+        end
+        if length(clean_lines__out) is 0 then
+            set clean_lines__out to [""]
+        end
+        give back clean_lines__out
+    end
+    to words(words__value)
+        set words__normalized to text.replace(to_text(words__value), "\t", " ")
+        set words__normalized to text.replace(words__normalized, "\r", " ")
+        set words__normalized to text.replace(words__normalized, "\n", " ")
+        set words__out to []
+        for each words__word in text.split(words__normalized, " ")
+            if words__word is not "" then
+                set words__out to push(words__out, words__word)
+            end
+        end
+        give back words__out
+    end
+    to absolute_text(absolute_text__value)
+        try
+            give back to_text(path.resolve(absolute_text__value))
+        catch absolute_text__problem
+            give back to_text(path.normalize(absolute_text__value))
+        end
+    end
+    to same_path(same_path__left, same_path__right)
+        give back absolute_text(same_path__left) is absolute_text(same_path__right)
+    end
+    to path_within(path_within__root, path_within__candidate)
+        if text_value(path_within__root) is "" then
+            give back yes
+        end
+        set path_within__root_text to absolute_text(path_within__root)
+        set path_within__candidate_text to absolute_text(path_within__candidate)
+        if path_within__candidate_text is path_within__root_text then
+            give back yes
+        end
+        if text.ends_with(path_within__root_text, "/") then
+            give back text.starts_with(path_within__candidate_text, path_within__root_text)
+        end
+        give back text.starts_with(path_within__candidate_text, path_within__root_text + "/")
+    end
+    to is_special_path(is_special_path__value)
+        set is_special_path__absolute to absolute_text(is_special_path__value)
+        for each is_special_path__prefix in SPECIAL_PREFIXES
+            set is_special_path__bare to text.slice(is_special_path__prefix, 0, length(is_special_path__prefix) - 1)
+            if is_special_path__absolute is is_special_path__bare then
+                give back yes
+            end
+            if text.starts_with(is_special_path__absolute, is_special_path__prefix) then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to path_is_directory(path_is_directory__value)
+        try
+            path.list(path_is_directory__value)
+            give back yes
+        catch path_is_directory__problem
+            give back no
+        end
+    end
+    to kind_is_directory(kind_is_directory__kind)
+        give back text.starts_with(to_text(kind_is_directory__kind), "dir")
+    end
+    to probe_kind(probe_kind__value)
+        try
+            path.list(probe_kind__value)
+            give back "dir"
+        catch probe_kind__problem
+            if files.exists(probe_kind__value) is no then
+                give back "missing"
+            end
+            give back "file"
+        end
+    end
+    to make_entry(make_entry__parent, make_entry__name)
+        set make_entry__full to to_text(path.join(make_entry__parent, make_entry__name))
+        set make_entry__kind to probe_kind(make_entry__full)
+        give back {name: make_entry__name, path: make_entry__full, kind: make_entry__kind, hidden: text.starts_with(make_entry__name, "."), readable: make_entry__kind is not "missing", error: ""}
+    end
+    to entry_key(entry_key__entry)
+        set entry_key__rank to "1"
+        if kind_is_directory(record_get(entry_key__entry, "kind", "file")) then
+            set entry_key__rank to "0"
+        end
+        give back entry_key__rank + text.lowercase(record_get(entry_key__entry, "name", ""))
+    end
+    to sort_entries(sort_entries__entries)
+        set sort_entries__out to []
+        for each sort_entries__entry in sort_entries__entries
+            set sort_entries__out to push(sort_entries__out, sort_entries__entry)
+        end
+        set sort_entries__i to 1
+        while sort_entries__i < length(sort_entries__out)
+            set sort_entries__current to sort_entries__out[sort_entries__i]
+            set sort_entries__key to entry_key(sort_entries__current)
+            set sort_entries__j to sort_entries__i - 1
+            set sort_entries__moving to yes
+            while sort_entries__j >= 0 and sort_entries__moving is yes
+                set sort_entries__prior to sort_entries__out[sort_entries__j]
+                if compare_text(entry_key(sort_entries__prior), sort_entries__key) > 0 then
+                    set sort_entries__out to list_replace(sort_entries__out, sort_entries__j + 1, sort_entries__prior)
+                    set sort_entries__j to sort_entries__j - 1
+                else
+                    set sort_entries__moving to no
+                end
+            end
+            set sort_entries__out to list_replace(sort_entries__out, sort_entries__j + 1, sort_entries__current)
+            set sort_entries__i to sort_entries__i + 1
+        end
+        give back sort_entries__out
+    end
+    to scan_directory(scan_directory__directory, scan_directory__options)
+        set scan_directory__result to {ok: no, path: to_text(scan_directory__directory), entries: [], error: ""}
+        set scan_directory__names to []
+        try
+            set scan_directory__names to path.list(scan_directory__directory)
+        catch scan_directory__problem
+            set scan_directory__result.error to "unreadable or not a directory"
+            give back scan_directory__result
+        end
+        set scan_directory__show_hidden to record_get(scan_directory__options, "show_hidden", no)
+        set scan_directory__entries to []
+        for each scan_directory__name in scan_directory__names
+            if scan_directory__name is not "" and (scan_directory__show_hidden is yes or text.starts_with(scan_directory__name, ".") is no) then
+                set scan_directory__entries to push(scan_directory__entries, make_entry(scan_directory__directory, scan_directory__name))
+            end
+        end
+        set scan_directory__result.entries to sort_entries(scan_directory__entries)
+        set scan_directory__result.ok to yes
+        give back scan_directory__result
+    end
+    to make_column(make_column__directory, make_column__options)
+        set make_column__scan to scan_directory(make_column__directory, make_column__options)
+        give back {path: to_text(make_column__directory), entries: make_column__scan.entries, selected: 0, error: make_column__scan.error, loaded: make_column__scan.ok}
+    end
+    to column_entry_at(column_entry_at__column, column_entry_at__index)
+        if column_entry_at__index < 0 or column_entry_at__index >= length(column_entry_at__column.entries) then
+            give back nothing
+        end
+        give back column_entry_at__column.entries[column_entry_at__index]
+    end
+    to selected_entry_from_column(selected_entry_from_column__column)
+        if selected_entry_from_column__column is nothing then
+            give back nothing
+        end
+        give back column_entry_at(selected_entry_from_column__column, record_get(selected_entry_from_column__column, "selected", 0))
+    end
+    to column_select_path(column_select_path__column, column_select_path__target)
+        set column_select_path__column.selected to 0
+        if text_value(column_select_path__target) is "" then
+            give back column_select_path__column
+        end
+        set column_select_path__i to 0
+        for each column_select_path__entry in column_select_path__column.entries
+            if record_get(column_select_path__entry, "path", "") is column_select_path__target then
+                set column_select_path__column.selected to column_select_path__i
+            end
+            set column_select_path__i to column_select_path__i + 1
+        end
+        give back column_select_path__column
+    end
+    to empty_preview()
+        give back {status: "empty", path: "", lines: ["(no selection)"], text: "", error: ""}
+    end
+    to preview_job(preview_job__path_value, preview_job__options)
+        set preview_job__target to text_value(preview_job__path_value)
+        if preview_job__target is "" then
+            give back empty_preview()
+        end
+        set preview_job__lines_limit to clamp(record_get(preview_job__options, "preview_lines", DEFAULT_PREVIEW_LINES), 1, MAX_PREVIEW_LINES)
+        set preview_job__width_limit to clamp(record_get(preview_job__options, "preview_width", DEFAULT_PREVIEW_WIDTH), 8, MAX_PREVIEW_WIDTH)
+        if files.exists(preview_job__target) is no then
+            give back {status: "error", path: preview_job__target, lines: ["[missing entry]"], text: "[missing entry]", error: "missing entry"}
+        end
+        if is_special_path(preview_job__target) then
+            give back {status: "error", path: preview_job__target, lines: ["[preview unavailable: special path]"], text: "[preview unavailable: special path]", error: "special path"}
+        end
+        if path_is_directory(preview_job__target) then
+            set preview_job__scan to scan_directory(preview_job__target, preview_job__options)
+            if preview_job__scan.ok is no then
+                set preview_job__lines to ["[unreadable directory]", preview_job__scan.error]
+                give back {status: "error", path: preview_job__target, lines: preview_job__lines, text: text.join(preview_job__lines, "\n"), error: preview_job__scan.error}
+            end
+            set preview_job__lines to ["[directory] " + text_value(path.filename(preview_job__target))]
+            set preview_job__count to 0
+            for each preview_job__entry in preview_job__scan.entries
+                if preview_job__count < preview_job__lines_limit then
+                    set preview_job__label to record_get(preview_job__entry, "name", "")
+                    if kind_is_directory(record_get(preview_job__entry, "kind", "file")) then
+                        set preview_job__label to preview_job__label + "/"
+                    end
+                    set preview_job__lines to push(preview_job__lines, preview_job__label)
+                end
+                set preview_job__count to preview_job__count + 1
+            end
+            if preview_job__count > preview_job__lines_limit then
+                set preview_job__lines to push(preview_job__lines, "[preview truncated]")
+            end
+            if preview_job__count is 0 then
+                set preview_job__lines to push(preview_job__lines, "(empty directory)")
+            end
+            give back {status: "directory", path: preview_job__target, lines: preview_job__lines, text: text.join(preview_job__lines, "\n"), error: ""}
+        end
+        try
+            set preview_job__content to files.read(preview_job__target)
+        catch preview_job__problem
+            set preview_job__lines to ["[cannot read file]", "permission denied or unavailable"]
+            give back {status: "error", path: preview_job__target, lines: preview_job__lines, text: text.join(preview_job__lines, "\n"), error: "cannot read file"}
+        end
+        set preview_job__lines to clean_lines(preview_job__content, preview_job__lines_limit, preview_job__width_limit)
+        set preview_job__status to "ok"
+        if preview_job__content is "" then
+            set preview_job__lines to ["(empty file)"]
+        end
+        give back {status: preview_job__status, path: preview_job__target, lines: preview_job__lines, text: text.join(preview_job__lines, "\n"), error: ""}
+    end
+    to selected_entry(selected_entry__state)
+        give back selected_entry_from_column(selected_entry__state.current_column)
+    end
+    to preview_for_entry(preview_for_entry__entry, preview_for_entry__options)
+        if preview_for_entry__entry is nothing then
+            give back empty_preview()
+        end
+        give back preview_job(record_get(preview_for_entry__entry, "path", ""), preview_for_entry__options)
+    end
+    to update_preview(update_preview__state)
+        set update_preview__state.preview to preview_for_entry(selected_entry(update_preview__state), update_preview__state.options)
+        give back update_preview__state
+    end
+    to set_current_selected(set_current_selected__state, set_current_selected__index)
+        set set_current_selected__column to set_current_selected__state.current_column
+        set set_current_selected__column.selected to set_current_selected__index
+        set set_current_selected__state.current_column to set_current_selected__column
+        give back set_current_selected__state
+    end
+    to bump_stat(bump_stat__state, bump_stat__field, bump_stat__delta)
+        set bump_stat__stats to bump_stat__state.stats
+        if bump_stat__field is "copies" then
+            set bump_stat__stats.copies to bump_stat__stats.copies + bump_stat__delta
+        else if bump_stat__field is "moves" then
+            set bump_stat__stats.moves to bump_stat__stats.moves + bump_stat__delta
+        else if bump_stat__field is "deletes" then
+            set bump_stat__stats.deletes to bump_stat__stats.deletes + bump_stat__delta
+        else if bump_stat__field is "errors" then
+            set bump_stat__stats.errors to bump_stat__stats.errors + bump_stat__delta
+        end
+        set bump_stat__state.stats to bump_stat__stats
+        give back bump_stat__state
+    end
+    to default_options()
+        give back {root: ".", width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, preview: yes, preview_lines: DEFAULT_PREVIEW_LINES, preview_width: DEFAULT_PREVIEW_WIDTH, show_hidden: no, errors: [], help: no, version: no, once: no, json: no}
+    end
+    to normalize_root(normalize_root__value)
+        set normalize_root__clean to text.trim(text_value(normalize_root__value))
+        if normalize_root__clean is "" then
+            set normalize_root__clean to "."
+        end
+        give back to_text(path.normalize(normalize_root__clean))
+    end
+    to build_state(build_state__root, build_state__options)
+        set build_state__state to {root: normalize_root(build_state__root), cwd: "", options: build_state__options, show_hidden: record_get(build_state__options, "show_hidden", no), width: clamp(record_get(build_state__options, "width", DEFAULT_WIDTH), MIN_WIDTH, MAX_WIDTH), height: clamp(record_get(build_state__options, "height", DEFAULT_HEIGHT), MIN_HEIGHT, MAX_HEIGHT), parent_column: nothing, current_column: nothing, preview: empty_preview(), pending: nothing, message: "", show_help: no, running: yes, selection: [], stats: {copies: 0, moves: 0, deletes: 0, errors: 0}}
+        set build_state__state.cwd to build_state__state.root
+        set build_state__parent_text to text_value(path.parent(build_state__state.cwd))
+        if is_text(build_state__parent_text) is no or build_state__parent_text is "" then
+            set build_state__parent_text to build_state__state.cwd
+        end
+        set build_state__state.parent_column to make_column(build_state__parent_text, build_state__state.options)
+        set build_state__state.current_column to make_column(build_state__state.cwd, build_state__state.options)
+        set build_state__state.parent_column to column_select_path(build_state__state.parent_column, build_state__state.cwd)
+        set build_state__state to set_current_selected(build_state__state, 0)
+        if build_state__state.current_column.loaded is no then
+            set build_state__state.message to "cannot read " + build_state__state.cwd
+            set build_state__state to bump_stat(build_state__state, "errors", 1)
+        end
+        give back update_preview(build_state__state)
+    end
+    to refresh_columns(refresh_columns__state, refresh_columns__current_target, refresh_columns__parent_target)
+        set refresh_columns__parent_text to text_value(path.parent(refresh_columns__state.cwd))
+        if is_text(refresh_columns__parent_text) is no or refresh_columns__parent_text is "" then
+            set refresh_columns__parent_text to refresh_columns__state.cwd
+        end
+        set refresh_columns__state.parent_column to make_column(refresh_columns__parent_text, refresh_columns__state.options)
+        set refresh_columns__state.current_column to make_column(refresh_columns__state.cwd, refresh_columns__state.options)
+        if text_value(refresh_columns__parent_target) is not "" then
+            set refresh_columns__state.parent_column to column_select_path(refresh_columns__state.parent_column, refresh_columns__parent_target)
+        else
+            set refresh_columns__state.parent_column to column_select_path(refresh_columns__state.parent_column, refresh_columns__state.cwd)
+        end
+        if text_value(refresh_columns__current_target) is not "" then
+            set refresh_columns__state.current_column to column_select_path(refresh_columns__state.current_column, refresh_columns__current_target)
+        end
+        return update_preview(refresh_columns__state)
+    end
+    to refresh_state(refresh_state__state)
+        set refresh_state__target to ""
+        set refresh_state__entry to selected_entry(refresh_state__state)
+        if refresh_state__entry is not nothing then
+            set refresh_state__target to record_get(refresh_state__entry, "path", "")
+        end
+        return refresh_columns(refresh_state__state, refresh_state__target, refresh_state__state.cwd)
+    end
+    to move_selection(move_selection__state, move_selection__delta)
+        if move_selection__state.current_column is nothing then
+            give back move_selection__state
+        end
+        set move_selection__count to length(move_selection__state.current_column.entries)
+        if move_selection__count is 0 then
+            set move_selection__state to set_current_selected(move_selection__state, 0)
+            set move_selection__state.message to "empty directory"
+            give back update_preview(move_selection__state)
+        end
+        set move_selection__state to set_current_selected(move_selection__state, clamp(move_selection__state.current_column.selected + move_selection__delta, 0, move_selection__count - 1))
+        set move_selection__state.message to ""
+        give back update_preview(move_selection__state)
+    end
+    to select_first(select_first__state)
+        if select_first__state.current_column is nothing then
+            give back select_first__state
+        end
+        set select_first__state to set_current_selected(select_first__state, 0)
+        give back update_preview(select_first__state)
+    end
+    to select_last(select_last__state)
+        if select_last__state.current_column is nothing then
+            give back select_last__state
+        end
+        set select_last__state to set_current_selected(select_last__state, max_value(0, length(select_last__state.current_column.entries) - 1))
+        give back update_preview(select_last__state)
+    end
+    to enter_selected(enter_selected__state)
+        set enter_selected__entry to selected_entry(enter_selected__state)
+        if enter_selected__entry is nothing then
+            set enter_selected__state.message to "nothing selected"
+            give back enter_selected__state
+        end
+        if kind_is_directory(record_get(enter_selected__entry, "kind", "file")) is no then
+            set enter_selected__state.message to "not a directory: " + record_get(enter_selected__entry, "name", "")
+            give back update_preview(enter_selected__state)
+        end
+        set enter_selected__state.cwd to record_get(enter_selected__entry, "path", enter_selected__state.cwd)
+        set enter_selected__state.message to ""
+        give back refresh_columns(enter_selected__state, "", enter_selected__state.cwd)
+    end
+    to go_parent(go_parent__state)
+        set go_parent__parent_text to text_value(path.parent(go_parent__state.cwd))
+        if is_text(go_parent__parent_text) is no or go_parent__parent_text is "" or same_path(go_parent__parent_text, go_parent__state.cwd) then
+            set go_parent__state.message to "already at the filesystem root"
+            give back go_parent__state
+        end
+        set go_parent__previous to go_parent__state.cwd
+        set go_parent__state.cwd to to_text(go_parent__parent_text)
+        set go_parent__state.message to ""
+        give back refresh_columns(go_parent__state, go_parent__previous, go_parent__state.cwd)
+    end
+    to toggle_hidden(toggle_hidden__state)
+        set toggle_hidden__state.show_hidden to toggle_hidden__state.show_hidden is no
+        set toggle_hidden__options to toggle_hidden__state.options
+        set toggle_hidden__options.show_hidden to toggle_hidden__state.show_hidden
+        set toggle_hidden__state.options to toggle_hidden__options
+        if toggle_hidden__state.show_hidden then
+            set toggle_hidden__state.message to "hidden files shown"
+        else
+            set toggle_hidden__state.message to "hidden files hidden"
+        end
+        return refresh_state(toggle_hidden__state)
+    end
+    to resize(resize__state, resize__width, resize__height)
+        set resize__state.width to clamp(resize__width, MIN_WIDTH, MAX_WIDTH)
+        set resize__state.height to clamp(resize__height, MIN_HEIGHT, MAX_HEIGHT)
+        set resize__options to resize__state.options
+        set resize__options.preview_width to max_value(8, math.floor(resize__state.width / 3))
+        set resize__state.options to resize__options
+        set resize__state.message to "resized to " + to_text(resize__state.width) + "x" + to_text(resize__state.height)
+        give back update_preview(resize__state)
+    end
+    to operation_sources(operation_sources__state)
+        if length(operation_sources__state.selection) > 0 then
+            give back operation_sources__state.selection
+        end
+        set operation_sources__entry to selected_entry(operation_sources__state)
+        if operation_sources__entry is nothing then
+            give back []
+        end
+        give back [record_get(operation_sources__entry, "path", "")]
+    end
+    to plan_operation(plan_operation__state, plan_operation__kind, plan_operation__destination)
+        set plan_operation__sources to operation_sources(plan_operation__state)
+        set plan_operation__items to []
+        set plan_operation__errors to []
+        set plan_operation__dest to text.trim(text_value(plan_operation__destination))
+        set plan_operation__valid_kind to plan_operation__kind is "copy" or plan_operation__kind is "move" or plan_operation__kind is "delete"
+        if plan_operation__valid_kind is no then
+            set plan_operation__errors to push(plan_operation__errors, "unknown operation: " + text_value(plan_operation__kind))
+        end
+        if length(plan_operation__sources) is 0 then
+            set plan_operation__errors to push(plan_operation__errors, "nothing selected")
+        end
+        if plan_operation__kind is not "delete" then
+            if plan_operation__dest is "" then
+                set plan_operation__errors to push(plan_operation__errors, "destination is required")
+            else if path_is_directory(plan_operation__dest) is no then
+                set plan_operation__errors to push(plan_operation__errors, "destination is not a directory: " + plan_operation__dest)
+            end
+        end
+        for each plan_operation__source in plan_operation__sources
+            set plan_operation__source_text to text_value(plan_operation__source)
+            set plan_operation__name to path.filename(plan_operation__source_text)
+            set plan_operation__item to {source: plan_operation__source_text, target: "", name: text_value(plan_operation__name), ok: no, error: ""}
+            if files.exists(plan_operation__source_text) is no then
+                set plan_operation__item.error to "source does not exist"
+                set plan_operation__errors to push(plan_operation__errors, plan_operation__item.error + ": " + plan_operation__source_text)
+            else if plan_operation__kind is "delete" then
+                if same_path(plan_operation__source_text, plan_operation__state.cwd) or same_path(plan_operation__source_text, plan_operation__state.root) then
+                    set plan_operation__item.error to "refusing to delete the current directory or root"
+                    set plan_operation__errors to push(plan_operation__errors, plan_operation__item.error)
+                else
+                    set plan_operation__item.ok to yes
+                end
+            else if is_text(plan_operation__name) is no or plan_operation__name is "" then
+                set plan_operation__item.error to "source has no filename"
+                set plan_operation__errors to push(plan_operation__errors, plan_operation__item.error + ": " + plan_operation__source_text)
+            else
+                set plan_operation__target to to_text(path.join(plan_operation__dest, to_text(plan_operation__name)))
+                set plan_operation__item.target to plan_operation__target
+                if same_path(plan_operation__source_text, plan_operation__target) then
+                    set plan_operation__item.error to "source and destination are the same"
+                    set plan_operation__errors to push(plan_operation__errors, plan_operation__item.error)
+                else if files.exists(plan_operation__target) then
+                    set plan_operation__item.error to "target already exists"
+                    set plan_operation__errors to push(plan_operation__errors, plan_operation__item.error + ": " + plan_operation__target)
+                else if plan_operation__kind is "move" and path_within(plan_operation__source_text, plan_operation__target) then
+                    set plan_operation__item.error to "cannot move a directory into itself"
+                    set plan_operation__errors to push(plan_operation__errors, plan_operation__item.error)
+                else if plan_operation__kind is "copy" and path_is_directory(plan_operation__source_text) then
+                    set plan_operation__item.error to "directory copy is blocked by the core"
+                    set plan_operation__errors to push(plan_operation__errors, plan_operation__item.error + " [BLOCKED_BY_CORE]")
+                else
+                    set plan_operation__item.ok to yes
+                end
+            end
+            set plan_operation__items to push(plan_operation__items, plan_operation__item)
+        end
+        give back {ok: length(plan_operation__errors) is 0, kind: plan_operation__kind, sources: plan_operation__sources, destination: plan_operation__dest, items: plan_operation__items, errors: plan_operation__errors}
+    end
+    to request_operation(request_operation__state, request_operation__kind, request_operation__destination)
+        set request_operation__plan to plan_operation(request_operation__state, request_operation__kind, request_operation__destination)
+        if request_operation__plan.ok is no then
+            set request_operation__state.pending to nothing
+            set request_operation__state.message to "cannot " + request_operation__kind + ": " + text.join(request_operation__plan.errors, "; ")
+            set request_operation__state to bump_stat(request_operation__state, "errors", 1)
+            give back {ok: no, state: request_operation__state, plan: request_operation__plan}
+        end
+        set request_operation__prompt to "confirm " + request_operation__kind + " of " + to_text(length(request_operation__plan.items)) + " entries"
+        if request_operation__plan.destination is not "" then
+            set request_operation__prompt to request_operation__prompt + " to " + request_operation__plan.destination
+        end
+        set request_operation__prompt to request_operation__prompt + "? (yes/no)"
+        set request_operation__state.pending to {kind: request_operation__kind, plan: request_operation__plan, confirmed: no, prompt: request_operation__prompt}
+        set request_operation__state.message to request_operation__prompt
+        give back {ok: yes, state: request_operation__state, plan: request_operation__plan}
+    end
+    to cancel_operation(cancel_operation__state)
+        if cancel_operation__state.pending is nothing then
+            set cancel_operation__state.message to "no pending operation"
+        else
+            set cancel_operation__state.message to "cancelled " + record_get(cancel_operation__state.pending, "kind", "operation")
+        end
+        set cancel_operation__state.pending to nothing
+        give back cancel_operation__state
+    end
+    to operation_failure(operation_failure__state, operation_failure__plan, operation_failure__failures, operation_failure__executed)
+        set operation_failure__state.pending to nothing
+        set operation_failure__state to bump_stat(operation_failure__state, "errors", 1)
+        set operation_failure__state.message to operation_failure__plan.kind + " failed after " + to_text(operation_failure__executed) + " entries: " + text.join(operation_failure__failures, "; ")
+        give back {ok: no, state: operation_failure__state, executed: operation_failure__executed, errors: operation_failure__failures}
+    end
+    to execute_plan(execute_plan__state, execute_plan__plan)
+        set execute_plan__executed to []
+        set execute_plan__failures to []
+        if execute_plan__plan.ok is no then
+            set execute_plan__state.message to "cannot " + record_get(execute_plan__plan, "kind", "operate") + ": " + text.join(execute_plan__plan.errors, "; ")
+            give back {ok: no, state: execute_plan__state, executed: [], errors: execute_plan__plan.errors}
+        end
+        if execute_plan__plan.kind is "copy" then
+            for each execute_plan__item in execute_plan__plan.items
+                if record_get(execute_plan__item, "ok", no) is yes and length(execute_plan__failures) is 0 then
+                    try
+                        set execute_plan__content to files.read(record_get(execute_plan__item, "source", ""))
+                        files.write(record_get(execute_plan__item, "target", ""), execute_plan__content)
+                        set execute_plan__executed to push(execute_plan__executed, execute_plan__item)
+                    catch execute_plan__problem
+                        set execute_plan__failures to push(execute_plan__failures, "copy failed: " + record_get(execute_plan__item, "source", ""))
+                    end
+                end
+            end
+            if length(execute_plan__failures) > 0 then
+                set execute_plan__i to length(execute_plan__executed) - 1
+                while execute_plan__i >= 0
+                    try
+                        files.delete(record_get(execute_plan__executed[execute_plan__i], "target", ""))
+                    catch execute_plan__cleanup_problem
+                        set execute_plan__failures to push(execute_plan__failures, "cleanup failed: " + to_text(execute_plan__cleanup_problem))
+                    end
+                    set execute_plan__i to execute_plan__i - 1
+                end
+                give back operation_failure(execute_plan__state, execute_plan__plan, execute_plan__failures, length(execute_plan__executed))
+            end
+            set execute_plan__state to bump_stat(execute_plan__state, "copies", length(execute_plan__executed))
+        else if execute_plan__plan.kind is "move" then
+            for each execute_plan__item in execute_plan__plan.items
+                if record_get(execute_plan__item, "ok", no) is yes and length(execute_plan__failures) is 0 then
+                    try
+                        files.rename(record_get(execute_plan__item, "source", ""), record_get(execute_plan__item, "target", ""))
+                        set execute_plan__executed to push(execute_plan__executed, execute_plan__item)
+                    catch execute_plan__problem
+                        set execute_plan__failures to push(execute_plan__failures, "move failed: " + record_get(execute_plan__item, "source", ""))
+                    end
+                end
+            end
+            if length(execute_plan__failures) > 0 then
+                set execute_plan__i to length(execute_plan__executed) - 1
+                while execute_plan__i >= 0
+                    try
+                        files.rename(record_get(execute_plan__executed[execute_plan__i], "target", ""), record_get(execute_plan__executed[execute_plan__i], "source", ""))
+                    catch execute_plan__rollback_problem
+                        set execute_plan__failures to push(execute_plan__failures, "rollback failed: " + to_text(execute_plan__rollback_problem))
+                    end
+                    set execute_plan__i to execute_plan__i - 1
+                end
+                give back operation_failure(execute_plan__state, execute_plan__plan, execute_plan__failures, length(execute_plan__executed))
+            end
+            set execute_plan__state to bump_stat(execute_plan__state, "moves", length(execute_plan__executed))
+        else if execute_plan__plan.kind is "delete" then
+            for each execute_plan__item in execute_plan__plan.items
+                if record_get(execute_plan__item, "ok", no) is yes and length(execute_plan__failures) is 0 then
+                    try
+                        files.delete(record_get(execute_plan__item, "source", ""))
+                        set execute_plan__executed to push(execute_plan__executed, execute_plan__item)
+                    catch execute_plan__problem
+                        set execute_plan__failures to push(execute_plan__failures, "delete failed: " + record_get(execute_plan__item, "source", ""))
+                    end
+                end
+            end
+            if length(execute_plan__failures) > 0 then
+                give back operation_failure(execute_plan__state, execute_plan__plan, execute_plan__failures, length(execute_plan__executed))
+            end
+            set execute_plan__state to bump_stat(execute_plan__state, "deletes", length(execute_plan__executed))
+        else
+            set execute_plan__failures to push(execute_plan__failures, "unknown operation")
+            give back operation_failure(execute_plan__state, execute_plan__plan, execute_plan__failures, 0)
+        end
+        set execute_plan__state.pending to nothing
+        set execute_plan__state.message to execute_plan__plan.kind + "d " + to_text(length(execute_plan__executed)) + " entries"
+        set execute_plan__state to refresh_columns(execute_plan__state, "", execute_plan__state.cwd)
+        give back {ok: yes, state: execute_plan__state, executed: length(execute_plan__executed), errors: []}
+    end
+    to confirm_operation(confirm_operation__state, confirm_operation__answer)
+        if confirm_operation__state.pending is nothing then
+            set confirm_operation__state.message to "no pending operation"
+            give back {ok: no, state: confirm_operation__state, message: confirm_operation__state.message}
+        end
+        set confirm_operation__decision to text.lowercase(text.trim(text_value(confirm_operation__answer)))
+        if confirm_operation__decision is "yes" or confirm_operation__decision is "y" then
+            set confirm_operation__plan to record_get(confirm_operation__state.pending, "plan", nothing)
+            if is_record(confirm_operation__plan) is no then
+                set confirm_operation__state.pending to nothing
+                set confirm_operation__state.message to "pending operation is invalid"
+                give back {ok: no, state: confirm_operation__state, message: confirm_operation__state.message}
+            end
+            give back execute_plan(confirm_operation__state, confirm_operation__plan)
+        end
+        set confirm_operation__state.message to "cancelled " + record_get(confirm_operation__state.pending, "kind", "operation")
+        set confirm_operation__state.pending to nothing
+        give back {ok: no, state: confirm_operation__state, message: confirm_operation__state.message}
+    end
+    to status_line(status_line__state)
+        set status_line__hidden_text to "off"
+        if status_line__state.show_hidden then
+            set status_line__hidden_text to "on"
+        end
+        set status_line__line to status_line__state.cwd + " | hidden " + status_line__hidden_text
+        if status_line__state.pending is not nothing then
+            set status_line__line to status_line__line + " | " + record_get(status_line__state.pending, "prompt", "")
+        else if status_line__state.message is not "" then
+            set status_line__line to status_line__line + " | " + status_line__state.message
+        end
+        give back status_line__line
+    end
+    to help_line()
+        give back "j/k move  g/G first/last  h/p parent  l/Enter open  . hidden  c copy  m move  d delete  y/n confirm  resize W H  ? help  q quit"
+    end
+    to column_lines(column_lines__column, column_lines__title, column_lines__active, column_lines__rows, column_lines__width)
+        set column_lines__header to column_lines__title + ": " + text_value(path.filename(column_lines__column.path))
+        if column_lines__active then
+            set column_lines__header to "[" + column_lines__header + "]"
+        end
+        set column_lines__out to [fit(column_lines__header, column_lines__width), fit(repeat_text("-", column_lines__width), column_lines__width)]
+        if column_lines__column.error is not "" then
+            set column_lines__out to push(column_lines__out, fit("! " + column_lines__column.error, column_lines__width))
+        end
+        set column_lines__start to max_value(0, column_lines__column.selected - column_lines__rows + 1)
+        set column_lines__shown to 0
+        while column_lines__shown < column_lines__rows
+            set column_lines__index to column_lines__start + column_lines__shown
+            if column_lines__index < length(column_lines__column.entries) then
+                set column_lines__entry to column_lines__column.entries[column_lines__index]
+                set column_lines__prefix to "  "
+                if column_lines__index is column_lines__column.selected then
+                    set column_lines__prefix to "> "
+                end
+                set column_lines__label to record_get(column_lines__entry, "name", "")
+                if kind_is_directory(record_get(column_lines__entry, "kind", "file")) then
+                    set column_lines__label to column_lines__label + "/"
+                end
+                set column_lines__out to push(column_lines__out, fit(column_lines__prefix + column_lines__label, column_lines__width))
+            else if length(column_lines__column.entries) is 0 and column_lines__column.error is "" then
+                set column_lines__out to push(column_lines__out, fit("  (empty)", column_lines__width))
+            else
+                set column_lines__out to push(column_lines__out, fit("", column_lines__width))
+            end
+            set column_lines__shown to column_lines__shown + 1
+        end
+        give back column_lines__out
+    end
+    to preview_lines(preview_lines__state, preview_lines__rows, preview_lines__width)
+        set preview_lines__out to [fit("Preview: " + text_value(path.filename(preview_lines__state.preview.path)) + " [" + preview_lines__state.preview.status + "]", preview_lines__width), fit(repeat_text("-", preview_lines__width), preview_lines__width)]
+        set preview_lines__shown to 0
+        while preview_lines__shown < preview_lines__rows
+            if preview_lines__shown < length(preview_lines__state.preview.lines) then
+                set preview_lines__out to push(preview_lines__out, fit(preview_lines__state.preview.lines[preview_lines__shown], preview_lines__width))
+            else
+                set preview_lines__out to push(preview_lines__out, fit("", preview_lines__width))
+            end
+            set preview_lines__shown to preview_lines__shown + 1
+        end
+        give back preview_lines__out
+    end
+    to render(render__state)
+        set render__width to clamp(render__state.width, MIN_WIDTH, MAX_WIDTH)
+        set render__height to clamp(render__state.height, MIN_HEIGHT, MAX_HEIGHT)
+        set render__rows to max_value(1, render__height - 3)
+        set render__base to max_value(10, math.floor((render__width - 4) / 3))
+        set render__preview_width to max_value(10, render__width - render__base - render__base - 2)
+        set render__parent_lines to column_lines(render__state.parent_column, "Parent", no, render__rows, render__base)
+        set render__current_lines to column_lines(render__state.current_column, "Current", yes, render__rows, render__base)
+        set render__preview_block to preview_lines(render__state, render__rows, render__preview_width)
+        set render__out to [fit(APP_NAME + " " + APP_VERSION + " | Parent | Current | Preview", render__width)]
+        set render__row to 0
+        while render__row < render__rows + 2
+            set render__left to fit("", render__base)
+            set render__middle to fit("", render__base)
+            if render__row < length(render__parent_lines) then
+                set render__left to render__parent_lines[render__row]
+            end
+            if render__row < length(render__current_lines) then
+                set render__middle to render__current_lines[render__row]
+            end
+            set render__right to fit("", render__preview_width)
+            if render__row < length(render__preview_block) then
+                set render__right to render__preview_block[render__row]
+            end
+            set render__out to push(render__out, render__left + " | " + render__middle + " | " + render__right)
+            set render__row to render__row + 1
+        end
+        set render__out to push(render__out, fit(status_line(render__state), render__width))
+        if render__state.show_help then
+            set render__out to push(render__out, fit(help_line(), render__width))
+        end
+        give back text.join(render__out, "\n")
+    end
+    to state_json(state_json__state)
+        set state_json__entry to selected_entry(state_json__state)
+        set state_json__selected_path to ""
+        if state_json__entry is not nothing then
+            set state_json__selected_path to record_get(state_json__entry, "path", "")
+        end
+        give back json.stringify({app: APP_NAME, version: APP_VERSION, root: state_json__state.root, cwd: state_json__state.cwd, show_hidden: state_json__state.show_hidden, width: state_json__state.width, height: state_json__state.height, selected: state_json__selected_path, preview: {status: state_json__state.preview.status, path: state_json__state.preview.path}, pending: state_json__state.pending is not nothing, stats: state_json__state.stats})
+    end
+    to apply_command(apply_command__state, apply_command__line)
+        set apply_command__clean to text.trim(text_value(apply_command__line))
+        if apply_command__clean is "" or apply_command__clean is "q" or apply_command__clean is "quit" or apply_command__clean is "exit" then
+            set apply_command__state.running to no
+            set apply_command__state.message to "quit"
+            give back {state: apply_command__state, output: ""}
+        end
+        if apply_command__clean is ":" then
+            set apply_command__clean to ""
+        else if text.starts_with(apply_command__clean, ":") then
+            set apply_command__clean to text.trim(text.slice(apply_command__clean, 1, length(apply_command__clean) - 1))
+        end
+        set apply_command__lower to text.lowercase(apply_command__clean)
+        if apply_command__clean is "G" or apply_command__lower is "end" or apply_command__lower is "last" then
+            set apply_command__state to select_last(apply_command__state)
+        else if apply_command__lower is "j" or apply_command__lower is "down" or apply_command__lower is "next" then
+            set apply_command__state to move_selection(apply_command__state, 1)
+        else if apply_command__lower is "k" or apply_command__lower is "up" or apply_command__lower is "prev" then
+            set apply_command__state to move_selection(apply_command__state, 0 - 1)
+        else if apply_command__lower is "g" or apply_command__lower is "home" or apply_command__lower is "first" then
+            set apply_command__state to select_first(apply_command__state)
+        else if apply_command__lower is "h" or apply_command__lower is "left" or apply_command__lower is "back" or apply_command__lower is "parent" or apply_command__lower is "p" then
+            set apply_command__state to go_parent(apply_command__state)
+        else if apply_command__lower is "l" or apply_command__lower is "right" or apply_command__lower is "enter" or apply_command__lower is "open" then
+            set apply_command__state to enter_selected(apply_command__state)
+        else if apply_command__lower is "." or apply_command__lower is "hidden" or apply_command__lower is "toggle-hidden" then
+            set apply_command__state to toggle_hidden(apply_command__state)
+        else if apply_command__lower is "?" or apply_command__lower is "help" then
+            set apply_command__state.show_help to apply_command__state.show_help is no
+        else if apply_command__lower is "preview" then
+            set apply_command__state to update_preview(apply_command__state)
+        else if apply_command__lower is "refresh" or apply_command__lower is "reload" or apply_command__lower is "r" then
+            set apply_command__state to refresh_state(apply_command__state)
+        else if apply_command__lower is "yes" or apply_command__lower is "confirm" or apply_command__lower is "y" then
+            set apply_command__result to confirm_operation(apply_command__state, "yes")
+            set apply_command__state to apply_command__result.state
+        else if apply_command__lower is "no" or apply_command__lower is "cancel" or apply_command__lower is "n" then
+            set apply_command__state to cancel_operation(apply_command__state)
+        else if apply_command__lower is "delete" or apply_command__lower is "rm" then
+            set apply_command__result to request_operation(apply_command__state, "delete", "")
+            set apply_command__state to apply_command__result.state
+        else if text.starts_with(apply_command__lower, "copy ") then
+            set apply_command__destination to text.trim(text.slice(apply_command__clean, 5, length(apply_command__clean) - 5))
+            set apply_command__result to request_operation(apply_command__state, "copy", apply_command__destination)
+            set apply_command__state to apply_command__result.state
+        else if text.starts_with(apply_command__lower, "move ") then
+            set apply_command__destination to text.trim(text.slice(apply_command__clean, 5, length(apply_command__clean) - 5))
+            set apply_command__result to request_operation(apply_command__state, "move", apply_command__destination)
+            set apply_command__state to apply_command__result.state
+        else if text.starts_with(apply_command__lower, "resize ") then
+            set apply_command__parts to words(apply_command__clean)
+            if length(apply_command__parts) >= 3 then
+                set apply_command__next_width to apply_command__state.width
+                set apply_command__next_height to apply_command__state.height
+                set apply_command__resize_problem to ""
+                try
+                    set apply_command__next_width to to_number(apply_command__parts[1])
+                catch apply_command__width_problem
+                    set apply_command__resize_problem to to_text(apply_command__width_problem)
+                    set apply_command__next_width to apply_command__state.width
+                end
+                try
+                    set apply_command__next_height to to_number(apply_command__parts[2])
+                catch apply_command__height_problem
+                    set apply_command__resize_problem to to_text(apply_command__height_problem)
+                    set apply_command__next_height to apply_command__state.height
+                end
+                set apply_command__state to resize(apply_command__state, apply_command__next_width, apply_command__next_height)
+                if apply_command__resize_problem is not "" then
+                    set apply_command__state.message to "resize ignored an invalid value"
+                end
+            else
+                set apply_command__state.message to "usage: resize W H"
+            end
+        else
+            set apply_command__state.message to "unknown command: " + apply_command__clean
+            set apply_command__state to bump_stat(apply_command__state, "errors", 1)
+        end
+        give back {state: apply_command__state, output: ""}
+    end
+    to value_after(value_after__value, value_after__prefix)
+        give back text.slice(value_after__value, length(value_after__prefix), length(value_after__value) - length(value_after__prefix))
+    end
+    to parse_number_option(parse_number_option__options, parse_number_option__name, parse_number_option__value)
+        try
+            set parse_number_option__number to to_number(parse_number_option__value)
+        catch parse_number_option__problem
+            set parse_number_option__options.errors to push(parse_number_option__options.errors, "invalid number for --" + parse_number_option__name + ": " + to_text(parse_number_option__value))
+            give back parse_number_option__options
+        end
+        if parse_number_option__name is "width" then
+            set parse_number_option__options.width to parse_number_option__number
+        else if parse_number_option__name is "height" then
+            set parse_number_option__options.height to parse_number_option__number
+        else if parse_number_option__name is "preview-lines" then
+            set parse_number_option__options.preview_lines to parse_number_option__number
+        else if parse_number_option__name is "preview-width" then
+            set parse_number_option__options.preview_width to parse_number_option__number
+        end
+        give back parse_number_option__options
+    end
+    to parse_args(parse_args__arguments)
+        set parse_args__options to default_options()
+        set parse_args__i to 0
+        while parse_args__i < length(parse_args__arguments)
+            set parse_args__argument to parse_args__arguments[parse_args__i]
+            set parse_args__has_next to parse_args__i + 1 < length(parse_args__arguments)
+            set parse_args__next to ""
+            if parse_args__has_next then
+                set parse_args__next to parse_args__arguments[parse_args__i + 1]
+            end
+            if parse_args__argument is "--help" or parse_args__argument is "-h" then
+                set parse_args__options.help to yes
+            else if parse_args__argument is "--version" or parse_args__argument is "-V" then
+                set parse_args__options.version to yes
+            else if parse_args__argument is "--once" then
+                set parse_args__options.once to yes
+            else if parse_args__argument is "--json" then
+                set parse_args__options.json to yes
+                set parse_args__options.once to yes
+            else if parse_args__argument is "--hidden" then
+                set parse_args__options.show_hidden to yes
+            else if parse_args__argument is "--no-hidden" then
+                set parse_args__options.show_hidden to no
+            else if parse_args__argument is "--preview" then
+                set parse_args__options.preview to yes
+            else if parse_args__argument is "--no-preview" then
+                set parse_args__options.preview to no
+            else if text.starts_with(parse_args__argument, "--root=") then
+                set parse_args__options.root to value_after(parse_args__argument, "--root=")
+            else if parse_args__argument is "--root" then
+                if parse_args__has_next then
+                    set parse_args__options.root to parse_args__next
+                    set parse_args__i to parse_args__i + 1
+                else
+                    set parse_args__options.errors to push(parse_args__options.errors, "missing value for --root")
+                end
+            else if text.starts_with(parse_args__argument, "--width=") then
+                set parse_args__options to parse_number_option(parse_args__options, "width", value_after(parse_args__argument, "--width="))
+            else if parse_args__argument is "--width" then
+                if parse_args__has_next then
+                    set parse_args__options to parse_number_option(parse_args__options, "width", parse_args__next)
+                    set parse_args__i to parse_args__i + 1
+                else
+                    set parse_args__options.errors to push(parse_args__options.errors, "missing value for --width")
+                end
+            else if text.starts_with(parse_args__argument, "--height=") then
+                set parse_args__options to parse_number_option(parse_args__options, "height", value_after(parse_args__argument, "--height="))
+            else if parse_args__argument is "--height" then
+                if parse_args__has_next then
+                    set parse_args__options to parse_number_option(parse_args__options, "height", parse_args__next)
+                    set parse_args__i to parse_args__i + 1
+                else
+                    set parse_args__options.errors to push(parse_args__options.errors, "missing value for --height")
+                end
+            else if text.starts_with(parse_args__argument, "--preview-lines=") then
+                set parse_args__options to parse_number_option(parse_args__options, "preview-lines", value_after(parse_args__argument, "--preview-lines="))
+            else if parse_args__argument is "--preview-lines" then
+                if parse_args__has_next then
+                    set parse_args__options to parse_number_option(parse_args__options, "preview-lines", parse_args__next)
+                    set parse_args__i to parse_args__i + 1
+                else
+                    set parse_args__options.errors to push(parse_args__options.errors, "missing value for --preview-lines")
+                end
+            else if text.starts_with(parse_args__argument, "--preview-width=") then
+                set parse_args__options to parse_number_option(parse_args__options, "preview-width", value_after(parse_args__argument, "--preview-width="))
+            else if parse_args__argument is "--preview-width" then
+                if parse_args__has_next then
+                    set parse_args__options to parse_number_option(parse_args__options, "preview-width", parse_args__next)
+                    set parse_args__i to parse_args__i + 1
+                else
+                    set parse_args__options.errors to push(parse_args__options.errors, "missing value for --preview-width")
+                end
+            else
+                set parse_args__options.errors to push(parse_args__options.errors, "unknown option: " + parse_args__argument)
+            end
+            set parse_args__i to parse_args__i + 1
+        end
+        set parse_args__options.width to clamp(parse_args__options.width, MIN_WIDTH, MAX_WIDTH)
+        set parse_args__options.height to clamp(parse_args__options.height, MIN_HEIGHT, MAX_HEIGHT)
+        set parse_args__options.preview_lines to clamp(parse_args__options.preview_lines, 1, MAX_PREVIEW_LINES)
+        set parse_args__options.preview_width to clamp(parse_args__options.preview_width, 8, MAX_PREVIEW_WIDTH)
+        give back parse_args__options
+    end
+    to help_text()
+        give back APP_NAME + " " + APP_VERSION + " - terminal file manager with three-pane navigation\n\nUsage:\n  rb run src/app-ranger.rbl [options]\n  rb run src/app-ranger.rbl --once [--json] [options]\n\nOptions:\n  --root PATH           directory to open (default .)\n  --width N             terminal width, " + to_text(MIN_WIDTH) + "-" + to_text(MAX_WIDTH) + "\n  --height N            terminal height, " + to_text(MIN_HEIGHT) + "-" + to_text(MAX_HEIGHT) + "\n  --preview-lines N     maximum preview lines\n  --preview-width N     maximum preview columns\n  --hidden              show dotfiles\n  --once                render one frame and exit\n  --json                print one JSON state and exit\n  -h, --help            show this help\n  -V, --version         show the version"
+    end
+    to run_tui(run_tui__state)
+        while run_tui__state.running is yes
+            say render(run_tui__state)
+            print "> "
+            set run_tui__line to ""
+            try
+                set run_tui__line to input()
+            catch run_tui__problem
+                set run_tui__line to "q"
+            end
+            set run_tui__result to apply_command(run_tui__state, run_tui__line)
+            set run_tui__state to run_tui__result.state
+        end
+        say "Goodbye."
+        give back nothing
+    end
+    to main(main__arguments)
+        set main__options to parse_args(main__arguments)
+        if main__options.help then
+            say help_text()
+            give back nothing
+        end
+        if main__options.version then
+            say APP_NAME + " " + APP_VERSION
+            give back nothing
+        end
+        if length(main__options.errors) > 0 then
+            for each main__problem in main__options.errors
+                console.error("Error: " + main__problem)
+            end
+            console.error("Try '" + APP_NAME + " --help' for usage.")
+            give back nothing
+        end
+        set main__root to normalize_root(main__options.root)
+        if files.exists(main__root) is no then
+            console.error("Error: root does not exist: " + main__root)
+            give back nothing
+        end
+        if path_is_directory(main__root) is no then
+            console.error("Error: root is not a directory: " + main__root)
+            give back nothing
+        end
+        set main__state to build_state(main__root, main__options)
+        if main__options.json then
+            say state_json(main__state)
+            give back nothing
+        end
+        if main__options.once then
+            say render(main__state)
+            give back nothing
+        end
+        run_tui(main__state)
+        give back nothing
+    end
+end

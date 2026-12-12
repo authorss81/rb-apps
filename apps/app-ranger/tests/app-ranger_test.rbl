@@ -1,0 +1,312 @@
+test "app-ranger: text helpers clamp fit and preview lines"
+    import app_ranger_core
+    expect app_ranger_core.text_value(nothing) to be ""
+    expect app_ranger_core.text_value(5) to be "5"
+    expect app_ranger_core.clamp(3, 1, 2) to be 2
+    expect app_ranger_core.clamp(0, 1, 2) to be 1
+    expect app_ranger_core.min_value(2, 5) to be 2
+    expect app_ranger_core.max_value(2, 5) to be 5
+    expect app_ranger_core.repeat_text("ab", 3) to be "ababab"
+    expect app_ranger_core.fit("hi", 4) to be "hi  "
+    expect app_ranger_core.fit("abcdef", 3) to be "abc"
+    expect app_ranger_core.fit("a\tb", 5) to be "a b  "
+    set h_lines to app_ranger_core.clean_lines("one\ntwo\nthree", 2, 20)
+    expect length(h_lines) to be 3
+    expect h_lines[0] to be "one"
+    expect h_lines[2] to be "[preview truncated]"
+    expect app_ranger_core.same_path("tests/fixtures/tree", "tests/fixtures/tree/../tree") to be yes
+    expect app_ranger_core.path_within("tests/fixtures/tree", "tests/fixtures/tree/docs") to be yes
+    expect app_ranger_core.path_within("tests/fixtures/tree", "tests/fixtures/treehouse") to be no
+end
+test "app-ranger: option parsing validates and clamps values"
+    import app_ranger_core
+    set h_opts to app_ranger_core.parse_args(["--root", "tests/fixtures/tree", "--width=40", "--height", "10", "--hidden", "--preview-lines", "3", "--preview-width=20", "--once"])
+    expect h_opts.root to be "tests/fixtures/tree"
+    expect h_opts.width to be 40
+    expect h_opts.height to be 10
+    expect h_opts.show_hidden to be yes
+    expect h_opts.preview_lines to be 3
+    expect h_opts.preview_width to be 20
+    expect h_opts.once to be yes
+    expect h_opts.errors to be []
+    set h_bad to app_ranger_core.parse_args(["--width=2", "--height=999", "--bogus"])
+    expect h_bad.width to be 20
+    expect h_bad.height to be 200
+    expect length(h_bad.errors) to be 1
+    set h_missing to app_ranger_core.parse_args(["--root"])
+    expect length(h_missing.errors) to be 1
+end
+test "app-ranger: directory scan hides dotfiles and reports unreadable paths"
+    import app_ranger_core
+    set h_scan to app_ranger_core.scan_directory("tests/fixtures/tree", {show_hidden: no})
+    expect h_scan.ok to be yes
+    expect length(h_scan.entries) to be 5
+    expect h_scan.entries[0].name to be "docs"
+    expect h_scan.entries[1].name to be "empty"
+    expect h_scan.entries[2].name to be "src"
+    set h_names to []
+    for each h_entry in h_scan.entries
+        set h_names to push(h_names, h_entry.name)
+    end
+    expect app_ranger_core.list_has(h_names, ".hidden") to be no
+    set h_hidden to app_ranger_core.scan_directory("tests/fixtures/tree", {show_hidden: yes})
+    expect length(h_hidden.entries) to be 6
+    expect h_hidden.entries[0].name to be ".hidden"
+    set h_file_scan to app_ranger_core.scan_directory("tests/fixtures/tree/alpha.txt", {show_hidden: no})
+    expect h_file_scan.ok to be no
+    expect h_file_scan.error to be "unreadable or not a directory"
+    set h_missing to app_ranger_core.scan_directory("tests/fixtures/tree/does-not-exist", {show_hidden: no})
+    expect h_missing.ok to be no
+end
+test "app-ranger: initial state builds three panes and a directory preview"
+    import app_ranger_core
+    set h_opts to app_ranger_core.default_options()
+    set h_state to app_ranger_core.build_state("tests/fixtures/tree", h_opts)
+    expect h_state.cwd to be "tests/fixtures/tree"
+    expect h_state.parent_column.path to be "tests/fixtures"
+    expect length(h_state.current_column.entries) to be 5
+    expect h_state.current_column.selected to be 0
+    expect h_state.preview.status to be "directory"
+    expect text.contains(h_state.preview.text, "guide.md") to be yes
+    set h_frame to app_ranger_core.render(h_state)
+    expect text.contains(h_frame, "Parent") to be yes
+    expect text.contains(h_frame, "Current") to be yes
+    expect text.contains(h_frame, "Preview") to be yes
+    expect text.contains(h_frame, "alpha.txt") to be yes
+    expect text.contains(h_frame, "guide.md") to be yes
+end
+test "app-ranger: vim navigation updates selection and preview"
+    import app_ranger_core
+    set h_state to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_state to app_ranger_core.move_selection(h_state, 1)
+    expect h_state.current_column.selected to be 1
+    expect h_state.preview.path to be "tests/fixtures/tree/empty"
+    expect h_state.preview.status to be "directory"
+    set h_state to app_ranger_core.move_selection(h_state, 2)
+    expect h_state.preview.path to be "tests/fixtures/tree/alpha.txt"
+    expect h_state.preview.status to be "ok"
+    expect text.contains(h_state.preview.text, "alpha") to be yes
+    set h_state to app_ranger_core.select_last(h_state)
+    expect h_state.preview.path to be "tests/fixtures/tree/README.md"
+    set h_state to app_ranger_core.select_first(h_state)
+    expect h_state.preview.path to be "tests/fixtures/tree/docs"
+    set h_entered to app_ranger_core.enter_selected(h_state)
+    expect h_entered.cwd to be "tests/fixtures/tree/docs"
+    expect length(h_entered.current_column.entries) to be 2
+    expect h_entered.parent_column.path to be "tests/fixtures/tree"
+    expect h_entered.current_column.selected to be 0
+    expect text.contains(h_entered.preview.text, "Ranger Guide") to be yes
+    set h_back to app_ranger_core.go_parent(h_entered)
+    expect h_back.cwd to be "tests/fixtures/tree"
+    expect h_back.current_column.entries[h_back.current_column.selected].name to be "docs"
+    set h_file to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_column to app_ranger_core.column_select_path(h_file.current_column, "tests/fixtures/tree/alpha.txt")
+    set h_file.current_column to h_column
+    set h_not_dir to app_ranger_core.enter_selected(h_file)
+    expect h_not_dir.cwd to be "tests/fixtures/tree"
+    expect text.contains(h_not_dir.message, "not a directory") to be yes
+end
+test "app-ranger: hidden toggle and resize preserve navigation"
+    import app_ranger_core
+    set h_state to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_state to app_ranger_core.move_selection(h_state, 3)
+    expect h_state.preview.path to be "tests/fixtures/tree/alpha.txt"
+    set h_shown to app_ranger_core.toggle_hidden(h_state)
+    expect h_shown.show_hidden to be yes
+    expect length(h_shown.current_column.entries) to be 6
+    expect h_shown.current_column.entries[0].name to be ".hidden"
+    expect h_shown.preview.path to be "tests/fixtures/tree/alpha.txt"
+    set h_first to app_ranger_core.select_first(h_shown)
+    expect h_first.preview.path to be "tests/fixtures/tree/.hidden"
+    set h_hidden_again to app_ranger_core.toggle_hidden(h_shown)
+    expect h_hidden_again.show_hidden to be no
+    expect length(h_hidden_again.current_column.entries) to be 5
+    set h_resized to app_ranger_core.resize(h_shown, 64, 12)
+    expect h_resized.width to be 64
+    expect h_resized.height to be 12
+    expect h_resized.cwd to be h_shown.cwd
+    expect text.contains(app_ranger_core.render(h_resized), "Preview") to be yes
+    set h_tiny to app_ranger_core.resize(h_resized, 1, 1)
+    expect h_tiny.width to be 20
+    expect h_tiny.height to be 5
+    set h_frame to app_ranger_core.render(h_tiny)
+    expect length(text.split(h_frame, "\n")) >= 5 to be yes
+end
+test "app-ranger: preview worker handles text directories and errors"
+    import app_ranger_core
+    set h_options to app_ranger_core.default_options()
+    set h_text to app_ranger_core.preview_job("tests/fixtures/tree/alpha.txt", h_options)
+    expect h_text.status to be "ok"
+    expect h_text.lines[0] to be "alpha"
+    expect text.contains(h_text.text, "gamma") to be yes
+    set h_listing to app_ranger_core.preview_job("tests/fixtures/tree/docs", h_options)
+    expect h_listing.status to be "directory"
+    expect text.contains(h_listing.text, "guide.md") to be yes
+    set h_missing to app_ranger_core.preview_job("tests/fixtures/tree/nope.txt", h_options)
+    expect h_missing.status to be "error"
+    expect text.contains(h_missing.text, "missing") to be yes
+    set h_special to app_ranger_core.preview_job("/dev/null", h_options)
+    expect h_special.status to be "error"
+    expect text.contains(h_special.text, "special path") to be yes
+    set h_cut to app_ranger_core.preview_job("tests/fixtures/tree/alpha.txt", {preview_lines: 1, preview_width: 8, show_hidden: no})
+    expect h_cut.lines[0] to be "alpha"
+    expect length(h_cut.lines) > 1 to be yes
+end
+test "app-ranger: copy plans require confirmation and protect overwrite"
+    import app_ranger_core
+    set h_source to "tests/fixtures/tree/ranger_copy_source.txt"
+    set h_target to "tests/fixtures/tree/empty/ranger_copy_source.txt"
+    if files.exists(h_source) then
+        files.delete(h_source)
+    end
+    if files.exists(h_target) then
+        files.delete(h_target)
+    end
+    files.write(h_source, "copy payload\n")
+    set h_state to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_state.selection to [h_source]
+    set h_request to app_ranger_core.request_operation(h_state, "copy", "tests/fixtures/tree/empty")
+    expect h_request.ok to be yes
+    expect h_request.state.pending is nothing to be no
+    expect text.contains(h_request.state.pending.prompt, "confirm copy") to be yes
+    expect files.exists(h_target) to be no
+    set h_cancel to app_ranger_core.confirm_operation(h_request.state, "no")
+    expect h_cancel.ok to be no
+    expect files.exists(h_target) to be no
+    set h_again to app_ranger_core.request_operation(h_state, "copy", "tests/fixtures/tree/empty")
+    set h_done to app_ranger_core.confirm_operation(h_again.state, "yes")
+    expect h_done.ok to be yes
+    expect files.exists(h_target) to be yes
+    expect files.read(h_target) to be "copy payload\n"
+    expect h_done.state.stats.copies to be 1
+    set h_conflict to app_ranger_core.request_operation(h_state, "copy", "tests/fixtures/tree/empty")
+    expect h_conflict.ok to be no
+    expect text.contains(h_conflict.state.message, "already exists") to be yes
+    set h_directory to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_directory.selection to ["tests/fixtures/tree/docs"]
+    set h_blocked to app_ranger_core.request_operation(h_directory, "copy", "tests/fixtures/tree/empty")
+    expect h_blocked.ok to be no
+    expect text.contains(h_blocked.state.message, "BLOCKED_BY_CORE") to be yes
+    if files.exists(h_target) then
+        files.delete(h_target)
+    end
+    if files.exists(h_source) then
+        files.delete(h_source)
+    end
+end
+test "app-ranger: move and delete operations confirm and refresh safely"
+    import app_ranger_core
+    set h_move_source to "tests/fixtures/tree/ranger_move_source.txt"
+    set h_move_target to "tests/fixtures/tree/empty/ranger_move_source.txt"
+    set h_delete_source to "tests/fixtures/tree/ranger_delete_source.txt"
+    set h_paths to [h_move_source, h_move_target, h_delete_source]
+    for each h_path in h_paths
+        if files.exists(h_path) then
+            files.delete(h_path)
+        end
+    end
+    files.write(h_move_source, "move payload\n")
+    files.write(h_delete_source, "delete payload\n")
+    set h_state to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_state.selection to [h_move_source]
+    set h_request to app_ranger_core.request_operation(h_state, "move", "tests/fixtures/tree/empty")
+    expect h_request.ok to be yes
+    set h_moved to app_ranger_core.confirm_operation(h_request.state, "yes")
+    expect h_moved.ok to be yes
+    expect files.exists(h_move_source) to be no
+    expect files.exists(h_move_target) to be yes
+    expect files.read(h_move_target) to be "move payload\n"
+    expect h_moved.state.stats.moves to be 1
+    set h_delete_state to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_delete_state.selection to [h_delete_source]
+    set h_delete_request to app_ranger_core.request_operation(h_delete_state, "delete", "")
+    expect h_delete_request.ok to be yes
+    expect files.exists(h_delete_source) to be yes
+    set h_deleted to app_ranger_core.confirm_operation(h_delete_request.state, "yes")
+    expect h_deleted.ok to be yes
+    expect files.exists(h_delete_source) to be no
+    expect h_deleted.state.stats.deletes to be 1
+    set h_guard to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_guard.selection to [h_guard.cwd]
+    set h_refused to app_ranger_core.request_operation(h_guard, "delete", "")
+    expect h_refused.ok to be no
+    expect text.contains(h_refused.state.message, "refusing") to be yes
+    set h_missing to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_missing.selection to ["tests/fixtures/tree/ranger_missing.txt"]
+    set h_missing_request to app_ranger_core.request_operation(h_missing, "copy", "tests/fixtures/tree/empty")
+    expect h_missing_request.ok to be no
+    expect text.contains(h_missing_request.state.message, "does not exist") to be yes
+    for each h_path in h_paths
+        if files.exists(h_path) then
+            files.delete(h_path)
+        end
+    end
+end
+test "app-ranger: command dispatcher routes vim keys and confirmation"
+    import app_ranger_core
+    set h_state to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_result to app_ranger_core.apply_command(h_state, "j")
+    expect h_result.state.current_column.selected to be 1
+    set h_result to app_ranger_core.apply_command(h_result.state, "G")
+    expect h_result.state.preview.path to be "tests/fixtures/tree/README.md"
+    set h_result to app_ranger_core.apply_command(h_result.state, "g")
+    expect h_result.state.current_column.selected to be 0
+    set h_result to app_ranger_core.apply_command(h_result.state, "l")
+    expect h_result.state.cwd to be "tests/fixtures/tree/docs"
+    set h_result to app_ranger_core.apply_command(h_result.state, "h")
+    expect h_result.state.cwd to be "tests/fixtures/tree"
+    set h_result to app_ranger_core.apply_command(h_result.state, ".")
+    expect h_result.state.show_hidden to be yes
+    set h_result to app_ranger_core.apply_command(h_result.state, "resize 80 12")
+    expect h_result.state.width to be 80
+    expect h_result.state.height to be 12
+    set h_result to app_ranger_core.apply_command(h_result.state, "?")
+    expect h_result.state.show_help to be yes
+    set h_result to app_ranger_core.apply_command(h_result.state, "delete")
+    expect h_result.state.pending is nothing to be no
+    set h_result to app_ranger_core.apply_command(h_result.state, "no")
+    expect h_result.state.pending is nothing to be yes
+    set h_result to app_ranger_core.apply_command(h_result.state, "bogus")
+    expect text.contains(h_result.state.message, "unknown command") to be yes
+    set h_result to app_ranger_core.apply_command(h_result.state, "q")
+    expect h_result.state.running to be no
+end
+test "app-ranger: preview sanitizes control bytes and plans reject bad targets"
+    import app_ranger_core
+    set h_control to "tests/fixtures/tree/ranger_control.txt"
+    if files.exists(h_control) then
+        files.delete(h_control)
+    end
+    files.write(h_control, "safe" + bytes.text([27]) + "[31mred" + bytes.text([0]) + "\nnext\n")
+    set h_preview to app_ranger_core.preview_job(h_control, app_ranger_core.default_options())
+    expect h_preview.status to be "ok"
+    expect text.contains(h_preview.text, bytes.text([27])) to be no
+    expect text.contains(h_preview.text, bytes.text([0])) to be no
+    expect text.contains(h_preview.text, "?") to be yes
+    set h_state to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_state.selection to [h_control]
+    set h_no_dest to app_ranger_core.request_operation(h_state, "copy", "")
+    expect h_no_dest.ok to be no
+    expect text.contains(h_no_dest.state.message, "destination is required") to be yes
+    set h_missing_dest to app_ranger_core.request_operation(h_state, "move", "tests/fixtures/tree/nope")
+    expect h_missing_dest.ok to be no
+    expect text.contains(h_missing_dest.state.message, "not a directory") to be yes
+    set h_docs to app_ranger_core.build_state("tests/fixtures/tree", app_ranger_core.default_options())
+    set h_docs.selection to ["tests/fixtures/tree/docs"]
+    set h_self to app_ranger_core.request_operation(h_docs, "move", "tests/fixtures/tree/docs")
+    expect h_self.ok to be no
+    expect text.contains(h_self.state.message, "into itself") to be yes
+    files.delete(h_control)
+end
+test "app-ranger: unreadable roots and small terminals render without crashing"
+    import app_ranger_core
+    set h_bad to app_ranger_core.build_state("tests/fixtures/tree/alpha.txt", app_ranger_core.default_options())
+    expect h_bad.current_column.loaded to be no
+    expect text.contains(h_bad.message, "cannot read") to be yes
+    expect text.contains(app_ranger_core.render(h_bad), "unreadable") to be yes
+    set h_small to app_ranger_core.build_state("tests/fixtures/tree", {width: 5, height: 2, preview_lines: 2, preview_width: 8, show_hidden: no})
+    expect h_small.width to be 20
+    expect h_small.height to be 5
+    expect text.contains(app_ranger_core.render(h_small), "Parent") to be yes
+    expect text.contains(app_ranger_core.state_json(h_small), "app-ranger") to be yes
+end

@@ -1,0 +1,2 @@
+import app_ranger_core
+app_ranger_core.main(sys.argv())
