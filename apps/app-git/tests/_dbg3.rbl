@@ -1,0 +1,17 @@
+test "debug helper values"
+    import AppGit
+    say "blank nothing=" + to_text(AppGit.is_blank_text(nothing))
+    say "blank spaces=" + to_text(AppGit.is_blank_text(" \t "))
+    say "blank x=" + to_text(AppGit.is_blank_text("x"))
+    set root to "tests/.app_git_dbg3"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    say "load empty ok=" + to_text(AppGit.load_refs(repo).ok)
+    files.write(repo.refs_path, "{}")
+    set lr to AppGit.load_refs(repo)
+    say "load obj ok=" + to_text(lr.ok) + " msg=" + lr.message
+    files.write(repo.refs_path, "[1]")
+    set lr2 to AppGit.load_refs(repo)
+    say "load list1 ok=" + to_text(lr2.ok) + " msg=" + lr2.message
+    AppGit.remove_repo(root)
+end

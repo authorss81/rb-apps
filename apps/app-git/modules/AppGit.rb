@@ -571,6 +571,21 @@ module AppGit
         if has_control_char(vrn_name) then
             give back no
         end
+        if contains(vrn_name, " ") or contains(vrn_name, "~") or contains(vrn_name, "^") then
+            give back no
+        end
+        if contains(vrn_name, ":") or contains(vrn_name, "?") or contains(vrn_name, "*") then
+            give back no
+        end
+        if contains(vrn_name, "\\") or contains(vrn_name, "[") or contains(vrn_name, "@{") then
+            give back no
+        end
+        if contains(vrn_name, "..") then
+            give back no
+        end
+        if ends_with(vrn_name, ".") then
+            give back no
+        end
         if not starts_with(vrn_name, "refs/") then
             give back no
         end
@@ -695,7 +710,8 @@ module AppGit
         end
         for each oex_line in oex_lines
             if trim(oex_line) is not "" then
-                if starts_with(oex_line, oex_id + " ") then
+                set oex_parsed to parse_object_line(oex_line)
+                if oex_parsed.ok is yes and oex_parsed.id is oex_id then
                     give back yes
                 end
             end
@@ -712,7 +728,19 @@ module AppGit
         if object_exists(wob_repo, wob_id) then
             give back {ok: yes, id: wob_id, obj: wob_object, created: no, message: ""}
         end
-        set wob_line to wob_id + " " + json.stringify(wob_object) + "\n"
+        set wob_prefix to ""
+        if files.exists(wob_repo.objects_path) then
+            set wob_existing to ""
+            try
+                set wob_existing to files.read(wob_repo.objects_path)
+            catch error
+                set wob_existing to ""
+            end
+            if wob_existing is not "" and not ends_with(wob_existing, "\n") then
+                set wob_prefix to "\n"
+            end
+        end
+        set wob_line to wob_prefix + wob_id + " " + json.stringify(wob_object) + "\n"
         try
             files.append(wob_repo.objects_path, wob_line)
         catch error of Error wob_problem
@@ -1327,11 +1355,15 @@ module AppGit
         if is_blank_text(sth_target) then
             give back {ok: no, head: "", message: "HEAD target must be non-empty text."}
         end
-        set sth_written to atomic_write_text(sth_repo.head_path, trim(sth_target))
+        set sth_clean to trim(sth_target)
+        if starts_with(sth_clean, "refs/") and not valid_ref_name(sth_clean) then
+            give back {ok: no, head: "", message: "Invalid HEAD ref name: " + sth_clean}
+        end
+        set sth_written to atomic_write_text(sth_repo.head_path, sth_clean)
         if sth_written.ok is no then
             give back {ok: no, head: "", message: "Cannot write HEAD: " + sth_written.message}
         end
-        give back {ok: yes, head: trim(sth_target), message: ""}
+        give back {ok: yes, head: sth_clean, message: ""}
     end
 
     to resolve_ref(rrf_repo, rrf_name)
@@ -2815,7 +2847,7 @@ module AppGit
         if is_blank_text(vbn_name) then
             give back no
         end
-        if starts_with(vbn_name, "-") or starts_with(vbn_name, ".") then
+        if starts_with(vbn_name, "-") or starts_with(vbn_name, ".") or starts_with(vbn_name, "/") then
             give back no
         end
         if has_control_char(vbn_name) then
@@ -2824,7 +2856,16 @@ module AppGit
         if contains(vbn_name, " ") or contains(vbn_name, "..") then
             give back no
         end
-        if ends_with(vbn_name, "/") or contains(vbn_name, "//") then
+        if contains(vbn_name, "~") or contains(vbn_name, "^") or contains(vbn_name, ":") then
+            give back no
+        end
+        if contains(vbn_name, "?") or contains(vbn_name, "*") or contains(vbn_name, "\\") then
+            give back no
+        end
+        if contains(vbn_name, "[") or contains(vbn_name, "@{") then
+            give back no
+        end
+        if ends_with(vbn_name, "/") or contains(vbn_name, "//") or ends_with(vbn_name, ".") then
             give back no
         end
         give back yes
