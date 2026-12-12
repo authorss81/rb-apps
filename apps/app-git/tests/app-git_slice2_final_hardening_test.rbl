@@ -1,0 +1,211 @@
+// Final Slice 2 hardening: validator reservations, write-ahead staging,
+// restore rollback, ownership boundaries and direct helper failure paths.
+
+test "ref and branch names reject git-reserved dot and lock forms"
+    import AppGit
+    expect AppGit.valid_ref_name("refs/heads/main") to be yes
+    expect AppGit.valid_ref_name("refs/heads/feature@2") to be yes
+    expect AppGit.valid_ref_name("refs/heads/@") to be yes
+    expect AppGit.valid_ref_name("refs/.hidden") to be no
+    expect AppGit.valid_ref_name("refs/heads/foo.lock") to be no
+    expect AppGit.valid_ref_name("refs/heads/foo/.bar") to be no
+    expect AppGit.valid_ref_name("refs/heads/foo/bar.") to be no
+    expect AppGit.valid_ref_name("refs/heads/foo.lock/bar") to be no
+    expect AppGit.valid_branch_name("feature/edge") to be yes
+    expect AppGit.valid_branch_name("feature@2") to be yes
+    expect AppGit.valid_branch_name("@") to be no
+    expect AppGit.valid_branch_name("foo.lock") to be no
+    expect AppGit.valid_branch_name("foo/.bar") to be no
+    expect AppGit.valid_branch_name("foo/bar.") to be no
+    expect AppGit.valid_branch_name("foo.lock/bar") to be no
+    expect AppGit.valid_branch_name("foo/./bar") to be no
+    expect AppGit.valid_branch_name("foo/../bar") to be no
+end
+
+test "write_tree_from_files validates all entries before writing blobs"
+    import AppGit
+    set root to "tests/.app_git_slice2_final_tree_files"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set duplicate to AppGit.write_tree_from_files(repo, [{path: "dup.txt", content: "one", mode: "100644"}, {path: "dup.txt", content: "two", mode: "100644"}])
+    expect duplicate.ok to be no
+    expect contains(duplicate.message, "Duplicate path") to be yes
+    expect AppGit.object_stats(repo).total to be 0
+    expect AppGit.write_tree_from_files(repo, [{path: "bad.txt", content: "x", mode: "40000"}]).ok to be no
+    expect AppGit.write_tree_from_files(repo, [{path: "../bad.txt", content: "x", mode: "100644"}]).ok to be no
+    expect AppGit.write_tree_from_files(repo, [{path: "no-mode.txt", content: "x", mode: "999999"}]).ok to be no
+    expect AppGit.object_stats(repo).total to be 0
+    set good to AppGit.write_tree_from_files(repo, [{path: "nested/good.txt", content: "good\n", mode: "100644"}])
+    expect good.ok to be yes
+    expect length(good.blobs) to be 1
+    expect AppGit.object_stats(repo).total to be 3
+    AppGit.remove_repo(root)
+end
+
+test "cli_add stages nothing when a later operand is invalid or missing"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    set work_file to "slice2-final-add.txt"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/" + work_file) then
+        files.delete(root + "/" + work_file)
+    end
+    set repo to AppGit.init(root).repo
+    files.write(root + "/" + work_file, "good\n")
+    set missing to AppGit.cli_add(repo, [work_file, "missing.txt"])
+    expect missing.ok to be no
+    expect length(AppGit.read_index(repo).entries) to be 0
+    expect AppGit.object_stats(repo).total to be 0
+    set escaped to AppGit.cli_add(repo, [work_file, "../escape.txt"])
+    expect escaped.ok to be no
+    expect length(AppGit.read_index(repo).entries) to be 0
+    expect AppGit.object_stats(repo).total to be 0
+    expect AppGit.cli_add(repo, [work_file]).ok to be yes
+    expect length(AppGit.read_index(repo).entries) to be 1
+    files.delete(root + "/" + work_file)
+    AppGit.remove_repo(root)
+end
+
+test "bundle restore rolls metadata back when a later write is impossible"
+    import AppGit
+    set source_root to "tests/.app_git_slice2_final_bundle_src"
+    set target_root to "tests/.app_git_slice2_final_bundle_dst"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    set source to AppGit.init(source_root).repo
+    set blob to AppGit.write_blob(source, "bundle rollback\n")
+    set tree to AppGit.write_tree(source, [{mode: "100644", name: "rollback.txt", id: blob.id}])
+    set commit to AppGit.write_commit(source, tree.id, [], "Ada <ada@example.test>", "rollback", 5)
+    expect commit.ok to be yes
+    expect AppGit.update_head(source, commit.id).ok to be yes
+    set exported to AppGit.export_bundle(source)
+    expect exported.ok to be yes
+    set target to AppGit.init(target_root).repo
+    set before_objects to files.read(target.objects_path)
+    set broken to {objects_path: target.objects_path, refs_path: "tests/fixtures", head_path: target.head_path, index_path: target.index_path}
+    set restored to AppGit.restore_bundle_text(broken, exported.text, yes)
+    expect restored.ok to be no
+    expect files.read(target.objects_path) to be before_objects
+    expect AppGit.head_ref(target) to be "refs/heads/main"
+    expect length(AppGit.read_index(target).entries) to be 0
+    expect AppGit.is_directory("tests/fixtures") to be yes
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+end
+
+test "repair and gc stay safe when the object database is absent"
+    import AppGit
+    set root to "tests/.app_git_slice2_final_missing_db"
+    AppGit.remove_repo(root)
+    set repo to AppGit.store_paths(root)
+    set repaired to AppGit.repair_repo(repo)
+    expect repaired.ok to be yes
+    expect repaired.before to be 0
+    expect repaired.after to be 0
+    expect repaired.repaired to be no
+    set recovered to AppGit.recover_repo(repo)
+    expect recovered.ok to be yes
+    expect recovered.after to be 0
+    set collected to AppGit.collect_reachable(repo)
+    expect collected.ok to be yes
+    expect length(collected.ids) to be 0
+    set collected_gc to AppGit.gc_repo(repo, no)
+    expect collected_gc.ok to be yes
+    expect collected_gc.removed to be 0
+    expect AppGit.repo_exists(root) to be no
+    AppGit.remove_repo(root)
+end
+
+test "history and rev-list reject blob and missing starting points"
+    import AppGit
+    set root to "tests/.app_git_slice2_final_history"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "history\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "h.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "history", 6)
+    expect commit.ok to be yes
+    expect AppGit.history(repo, blob.id).ok to be no
+    expect AppGit.history(repo, "missing-history").ok to be no
+    expect AppGit.rev_list(repo, blob.id, 0).ok to be no
+    expect AppGit.rev_list(repo, "missing-history", 0).ok to be no
+    expect AppGit.rev_list(repo, commit.id, 0).ok to be yes
+    expect length(AppGit.rev_list(repo, commit.id, 0).ids) to be 1
+    AppGit.remove_repo(root)
+end
+
+test "write_index rejects malformed entries without clobbering the saved index"
+    import AppGit
+    set root to "tests/.app_git_slice2_final_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "index\n")
+    expect AppGit.write_index(repo, [{path: "saved.txt", id: blob.id, mode: "100644"}]).ok to be yes
+    set before to files.read(repo.index_path)
+    expect AppGit.write_index(repo, nothing).ok to be no
+    expect AppGit.write_index(repo, [{path: "x", id: blob.id, mode: "100644"}, {path: "x", id: blob.id, mode: "100644"}]).ok to be no
+    expect AppGit.write_index(repo, [{path: "../x", id: blob.id, mode: "100644"}]).ok to be no
+    expect AppGit.write_index(repo, [{path: "x", id: blob.id, mode: "999"}]).ok to be no
+    expect files.read(repo.index_path) to be before
+    expect length(AppGit.read_index(repo).entries) to be 1
+    AppGit.remove_repo(root)
+end
+
+test "checkout preflights nested parents and writes no partial files"
+    import AppGit
+    set root to "tests/.app_git_slice2_final_checkout"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    for each path in [root, target + "/a.txt"]
+        if files.exists(path) then
+            if path is target + "/a.txt" then
+                files.delete(path)
+            end
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "partial\n")
+    set tree to AppGit.write_tree_from_paths(repo, [{path: "a.txt", id: blob.id, mode: "100644"}, {path: "missing-parent/deep.txt", id: blob.id, mode: "100644"}])
+    expect tree.ok to be yes
+    set checked_out to AppGit.checkout(repo, tree.id, target)
+    expect checked_out.ok to be no
+    expect files.exists(target + "/a.txt") to be no
+    AppGit.remove_repo(root)
+end
+
+test "helper serializers and validators tolerate malformed inputs"
+    import AppGit
+    expect AppGit.object_body(nothing) to be ""
+    expect AppGit.object_type(nothing) to be ""
+    expect AppGit.object_type({type: 7}) to be ""
+    expect AppGit.object_valid(nothing).ok to be no
+    expect AppGit.object_valid({type: "tag", name: "v1"}).ok to be no
+    expect AppGit.tree_kind("999999") to be "blob"
+    expect AppGit.valid_mode("999999") to be no
+    expect AppGit.content_hash(nothing) to be ""
+    expect AppGit.has_control_char(nothing) to be no
+    expect contains(AppGit.format_object({type: "unknown", value: 1}), "unknown") to be yes
+    expect AppGit.first_line(nothing) to be ""
+    expect AppGit.short_id(nothing) to be ""
+end
+
+test "live lock ownership cannot be stolen and release is idempotent"
+    import AppGit
+    set root to "tests/.app_git_slice2_final_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    expect acquired.token is not "" to be yes
+    expect AppGit.acquire_lock(repo).ok to be no
+    expect AppGit.release_lock_owned(repo, "").ok to be no
+    expect AppGit.release_lock_owned(repo, "not-the-token").ok to be no
+    expect AppGit.lock_status(repo, 0).valid to be yes
+    set released to AppGit.release_lock_owned(repo, acquired.token)
+    expect released.ok to be yes
+    expect released.removed to be yes
+    set again to AppGit.release_lock_owned(repo, acquired.token)
+    expect again.ok to be yes
+    expect again.removed to be no
+    AppGit.remove_repo(root)
+end
