@@ -30,6 +30,12 @@ per-process, and per-connection usage with an ANSI terminal UI.
 - Bounded short-lived connection history with TTL and entry caps so retired
   sockets remain visible without unbounded memory growth. Duplicate live rows
   are merged and retired sockets can reactivate without losing their totals.
+- A bounded least-recently-used connection cache keyed by protocol, endpoints,
+  inode, and pid. Sockets that vanish between scans are retired; the least
+  recently touched row is evicted once `--max-connections` is reached.
+- A stable `--snapshot json` schema (`app-bandwhich.snapshot/v1`) for scripting,
+  with kernel and attributed byte totals plus a reconciliation block. It emits
+  empty arrays and zero totals with exit status 0 when no sockets are visible.
 - Interface add/remove/counter-reset detection with automatic rate recovery.
 - Capture diagnostics that classify permission failures and suggest a recovery.
 - Strict `/etc/hosts` parsing that validates IPv4 and compressed IPv6 forms
@@ -54,6 +60,7 @@ From `apps/app-bandwhich`:
 rb run src/app-bandwhich.rbl
 rb run src/app-bandwhich.rbl --once
 rb run src/app-bandwhich.rbl --json
+rb run src/app-bandwhich.rbl --snapshot json
 rb run src/app-bandwhich.rbl --auto --frames=5
 rb run src/app-bandwhich.rbl --connections
 rb run src/app-bandwhich.rbl --all
@@ -67,7 +74,9 @@ rb run src/app-bandwhich.rbl --diagnose
 
 `src/app-bandwhich.rbl` is the canonical entry point; `src/app-bandwhich.rb`
 remains as a compatible legacy entry. `--once` prints one report. `--json`
-prints the same report as JSON. `--auto --frames=N` renders a fixed number of
+prints the same report as JSON. `--snapshot json` prints the stable
+`app-bandwhich.snapshot/v1` schema for scripts and exits 0 even when the kernel
+tables contain no sockets. `--auto --frames=N` renders a fixed number of
 fixed-interval live frames without waiting for input. `--interval=N` sets the
 seconds between samples (fractions are allowed). `--connections` starts on the
 connection panel, and `--all` includes idle or unowned connections instead of
@@ -122,6 +131,22 @@ Loopback sockets are attributed to the loopback interface and all other sockets
 to the remaining interfaces. Connections without an owning process are still
 listed when `--all` is enabled but do not contribute to process totals.
 
+`--snapshot json` reconciles the attributed connection totals against the
+kernel interface deltas in `totals` and `reconciliation`. The documented
+tolerance is 5% of the larger kernel direction or 4096 bytes, whichever is
+greater. Attribution can be lower than the kernel when sockets have no visible
+owner or when queue weights are stale, and the snapshot reports
+`reconciliation.within_tolerance` rather than hiding the difference.
+
+## Failure behavior
+
+When the required `/proc/net/dev`, `/proc/net/tcp`, or `/proc/net/udp` sources
+are missing or unreadable, the CLI prints a diagnostic naming the source and
+suggests running on Linux with `/proc` mounted or replaying a capture with
+`--pcap`. It exits non-zero through the entry-point assertion instead of
+panicking. Sockets disappearing between refreshes are normal: the LRU and
+history keep their totals and mark them inactive for the next scan.
+
 ## Layout
 
 - `src/app-bandwhich.rbl` — canonical entry point; imports the core and starts
@@ -158,7 +183,10 @@ collection. `tests/app-bandwhich_edge_test.rbl` adds malformed IPv6 host
 validation, duplicate-flow merging, zero-bound CLI handling, separated option
 values, null-safe sorting, truncated transport headers, and empty pcap
 regression coverage. The live tests assert types and ranges rather than
-machine-specific traffic values.
+machine-specific traffic values. `tests/app-bandwhich_lru_snapshot_test.rbl`
+adds LRU bound and eviction checks, snapshot schema/reconciliation assertions,
+no-socket snapshots, /proc diagnostics, guarded `--snapshot` parsing, socket
+disappearance between scans, and flicker-free repaint coverage.
 
 ## Notes
 

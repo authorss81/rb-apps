@@ -5,6 +5,10 @@
 - Canonical entry: `src/app-bandwhich.rbl` (`.rb` kept for compatibility).
 - Deterministic tests cover parsing, packet/pcap decoding, DNS queue, history bounds, filtering/sorting, interface-change detection, permission diagnostics, rendering, CLI, and live `/proc` integration.
 - Replayed TCP captures derive connection state from SYN/ACK/FIN/RST flags, and the bounded DNS cache expires entries on every refresh.
+- A bounded LRU cache keys connections by protocol, endpoints, inode, and pid, retires sockets that vanish between scans, and evicts the least recently touched row at `--max-connections`.
+- `--snapshot json` emits `app-bandwhich.snapshot/v1` with interfaces, processes, connections, kernel/attributed byte totals, and a 5%-or-4096-byte reconciliation tolerance. It exits 0 with an empty schema when no sockets are visible.
+- Missing or unreadable `/proc/net/{dev,tcp,udp}` sources produce a named diagnostic and a non-zero entry-point status instead of a panic.
+- The TUI repaints from the cursor home position (`ESC[H`/`ESC[0J`) rather than a full-screen clear, avoiding flicker at the 1s default interval.
 
 ## [BLOCKED_BY_CORE]
 - Raw packet capture / BPF / AF_PACKET socket API is not available in Redblue stdlib. Live collection uses `/proc/net/dev` and `/proc/net/{tcp,tcp6,udp,udp6}` on Linux; pcap replay is supported for offline/cross-platform capture analysis.

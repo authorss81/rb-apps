@@ -31,6 +31,7 @@ module bandwhich_protocol
     constant DEFAULT_DNS_MAX_PENDING to 512
     constant DEFAULT_HISTORY_TTL to 30
     constant DEFAULT_HISTORY_MAX to 2048
+    constant DEFAULT_LRU_CAPACITY to 4096
     constant DEFAULT_FILTER_FIELDS to ["process", "protocol", "state_text", "state", "local_ip", "remote_ip", "host", "local_port", "remote_port", "pid"]
 
     // ---- byte and address helpers ---------------------------------------
@@ -1668,6 +1669,180 @@ module bandwhich_protocol
             set b78_result to push(b78_result, bp_field_text(b78_item, b78_field))
         end
         give back b78_result
+    end
+    // ---- bounded least-recently-used connection cache -------------------
+    //
+    // The Linux collector rescans the kernel socket tables on every refresh.
+    // Sockets can disappear between two scans, so totals have to survive a
+    // scan without retaining every socket forever. This cache keeps at most
+    // `capacity` connection records, refreshes the touch stamp of sockets that
+    // are still present, retires vanished ones, and evicts the least recently
+    // touched row when the bound is exceeded.
+    to bp_lru_number(b79_record, b79_field, b79_fallback)
+        set b79_value to bp_record_get(b79_record, b79_field, b79_fallback)
+        if is_number(b79_value) is no then
+            give back b79_fallback
+        end
+        give back b79_value
+    end
+    to bp_lru_entry(b79c_connection, b79c_now)
+        set b79c_rx_rate to bp_lru_number(b79c_connection, "rx_rate", 0)
+        set b79c_tx_rate to bp_lru_number(b79c_connection, "tx_rate", 0)
+        give back {key: bp_connection_key(b79c_connection), protocol: bp_record_get(b79c_connection, "protocol", ""), family: bp_record_get(b79c_connection, "family", "unknown"), local_ip: bp_record_get(b79c_connection, "local_ip", ""), local_port: bp_lru_number(b79c_connection, "local_port", 0), remote_ip: bp_record_get(b79c_connection, "remote_ip", ""), remote_port: bp_lru_number(b79c_connection, "remote_port", 0), process: bp_record_get(b79c_connection, "process", ""), host: bp_record_get(b79c_connection, "host", ""), pid: bp_lru_number(b79c_connection, "pid", 0), state: bp_record_get(b79c_connection, "state", ""), state_text: bp_record_get(b79c_connection, "state_text", ""), inode: bp_lru_number(b79c_connection, "inode", 0), active: yes, first_seen: b79c_now, last_seen: b79c_now, touch: 0, samples: 0, rx_rate: b79c_rx_rate, tx_rate: b79c_tx_rate, rx_bytes: 0, tx_bytes: 0}
+    end
+    to bp_lru_copy(b79d_entry)
+        give back {key: b79d_entry.key, protocol: b79d_entry.protocol, family: b79d_entry.family, local_ip: b79d_entry.local_ip, local_port: b79d_entry.local_port, remote_ip: b79d_entry.remote_ip, remote_port: b79d_entry.remote_port, process: b79d_entry.process, host: b79d_entry.host, pid: b79d_entry.pid, state: b79d_entry.state, state_text: b79d_entry.state_text, inode: b79d_entry.inode, active: b79d_entry.active, first_seen: b79d_entry.first_seen, last_seen: b79d_entry.last_seen, touch: b79d_entry.touch, samples: b79d_entry.samples, rx_rate: b79d_entry.rx_rate, tx_rate: b79d_entry.tx_rate, rx_bytes: b79d_entry.rx_bytes, tx_bytes: b79d_entry.tx_bytes}
+    end
+    to bp_empty_lru(b79e_capacity)
+        set b79e_limit to b79e_capacity
+        if is_number(b79e_limit) is no then
+            set b79e_limit to DEFAULT_LRU_CAPACITY
+        end
+        if b79e_limit < 0 then
+            set b79e_limit to 0
+        end
+        give back {capacity: math.floor(b79e_limit), entries: [], sequence: 0, touched: 0, evicted: 0, dropped: 0}
+    end
+    to bp_lru_default()
+        give back bp_empty_lru(DEFAULT_LRU_CAPACITY)
+    end
+    to bp_lru_index(b79f_entries, b79f_key)
+        set b79f_index to 0
+        while b79f_index < length(b79f_entries)
+            if b79f_entries[b79f_index].key is b79f_key then
+                give back b79f_index
+            end
+            set b79f_index to b79f_index + 1
+        end
+        give back -1
+    end
+    to bp_lru_replace(b79g_entries, b79g_index, b79g_entry)
+        set b79g_result to []
+        set b79g_cursor to 0
+        while b79g_cursor < length(b79g_entries)
+            if b79g_cursor is b79g_index then
+                set b79g_result to push(b79g_result, b79g_entry)
+            else
+                set b79g_result to push(b79g_result, b79g_entries[b79g_cursor])
+            end
+            set b79g_cursor to b79g_cursor + 1
+        end
+        give back b79g_result
+    end
+    to bp_lru_oldest_index(b79h_entries)
+        if length(b79h_entries) is 0 then
+            give back -1
+        end
+        set b79h_index to 0
+        set b79h_oldest to 0
+        while b79h_index < length(b79h_entries)
+            if b79h_entries[b79h_index].touch < b79h_entries[b79h_oldest].touch then
+                set b79h_oldest to b79h_index
+            end
+            set b79h_index to b79h_index + 1
+        end
+        give back b79h_oldest
+    end
+    to bp_lru_update(b79i_state, b79i_connections, b79i_now, b79i_seconds)
+        set b79i_work to b79i_state
+        set b79i_entries to []
+        set b79i_seconds_work to b79i_seconds
+        if is_number(b79i_seconds_work) is no then
+            set b79i_seconds_work to 0
+        end
+        if b79i_seconds_work < 0 then
+            set b79i_seconds_work to 0
+        end
+        for each b79i_existing in b79i_state.entries
+            set b79i_retired to bp_lru_copy(b79i_existing)
+            set b79i_retired.active to no
+            set b79i_retired.rx_rate to 0
+            set b79i_retired.tx_rate to 0
+            set b79i_entries to push(b79i_entries, b79i_retired)
+        end
+        for each b79i_connection in b79i_connections
+            if is_record(b79i_connection) is yes then
+                set b79i_key to bp_connection_key(b79i_connection)
+                set b79i_rx_rate to bp_lru_number(b79i_connection, "rx_rate", 0)
+                set b79i_tx_rate to bp_lru_number(b79i_connection, "tx_rate", 0)
+                set b79i_rx_delta to b79i_rx_rate * b79i_seconds_work
+                set b79i_tx_delta to b79i_tx_rate * b79i_seconds_work
+                set b79i_index to bp_lru_index(b79i_entries, b79i_key)
+                set b79i_touch to b79i_work.sequence + 1
+                set b79i_work.sequence to b79i_touch
+                if b79i_index < 0 then
+                    set b79i_entry to bp_lru_entry(b79i_connection, b79i_now)
+                    set b79i_entry.touch to b79i_touch
+                    set b79i_entry.samples to 1
+                    set b79i_entry.rx_bytes to b79i_rx_delta
+                    set b79i_entry.tx_bytes to b79i_tx_delta
+                    set b79i_entries to push(b79i_entries, b79i_entry)
+                else
+                    set b79i_entry to bp_lru_copy(b79i_entries[b79i_index])
+                    set b79i_entry.protocol to bp_record_get(b79i_connection, "protocol", b79i_entry.protocol)
+                    set b79i_entry.family to bp_record_get(b79i_connection, "family", b79i_entry.family)
+                    set b79i_entry.local_ip to bp_record_get(b79i_connection, "local_ip", b79i_entry.local_ip)
+                    set b79i_entry.local_port to bp_lru_number(b79i_connection, "local_port", b79i_entry.local_port)
+                    set b79i_entry.remote_ip to bp_record_get(b79i_connection, "remote_ip", b79i_entry.remote_ip)
+                    set b79i_entry.remote_port to bp_lru_number(b79i_connection, "remote_port", b79i_entry.remote_port)
+                    set b79i_entry.process to bp_record_get(b79i_connection, "process", b79i_entry.process)
+                    set b79i_entry.host to bp_record_get(b79i_connection, "host", b79i_entry.host)
+                    set b79i_entry.pid to bp_lru_number(b79i_connection, "pid", b79i_entry.pid)
+                    set b79i_entry.state to bp_record_get(b79i_connection, "state", b79i_entry.state)
+                    set b79i_entry.state_text to bp_record_get(b79i_connection, "state_text", b79i_entry.state_text)
+                    set b79i_entry.inode to bp_lru_number(b79i_connection, "inode", b79i_entry.inode)
+                    set b79i_entry.rx_rate to b79i_rx_rate
+                    set b79i_entry.tx_rate to b79i_tx_rate
+                    set b79i_entry.rx_bytes to b79i_entry.rx_bytes + b79i_rx_delta
+                    set b79i_entry.tx_bytes to b79i_entry.tx_bytes + b79i_tx_delta
+                    set b79i_entry.samples to b79i_entry.samples + 1
+                    set b79i_entry.active to yes
+                    set b79i_entry.last_seen to b79i_now
+                    set b79i_entry.touch to b79i_touch
+                    set b79i_entries to bp_lru_replace(b79i_entries, b79i_index, b79i_entry)
+                end
+                set b79i_work.touched to b79i_work.touched + 1
+            end
+        end
+        while length(b79i_entries) > b79i_work.capacity
+            set b79i_oldest to bp_lru_oldest_index(b79i_entries)
+            if b79i_oldest < 0 then
+                break
+            end
+            set b79i_kept to []
+            set b79i_cursor to 0
+            while b79i_cursor < length(b79i_entries)
+                if b79i_cursor is not b79i_oldest then
+                    set b79i_kept to push(b79i_kept, b79i_entries[b79i_cursor])
+                end
+                set b79i_cursor to b79i_cursor + 1
+            end
+            if length(b79i_kept) >= length(b79i_entries) then
+                break
+            end
+            set b79i_entries to b79i_kept
+            set b79i_work.evicted to b79i_work.evicted + 1
+            set b79i_work.dropped to b79i_work.dropped + 1
+        end
+        set b79i_work.entries to b79i_entries
+        give back b79i_work
+    end
+    to bp_lru_records(b79j_state)
+        set b79j_records to []
+        for each b79j_entry in b79j_state.entries
+            set b79j_records to push(b79j_records, bp_lru_copy(b79j_entry))
+        end
+        give back b79j_records
+    end
+    to bp_lru_total(b79k_state, b79k_field)
+        set b79k_total to 0
+        for each b79k_entry in b79k_state.entries
+            set b79k_value to bp_record_get(b79k_entry, b79k_field, 0)
+            if is_number(b79k_value) is yes then
+                set b79k_total to b79k_total + b79k_value
+            end
+        end
+        give back b79k_total
     end
     export all
 end

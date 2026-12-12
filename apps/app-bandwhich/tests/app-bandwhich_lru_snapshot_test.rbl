@@ -1,0 +1,154 @@
+// Production hardening for app-bandwhich: bounded LRU connection state,
+// stable headless snapshots, /proc health diagnostics and tolerant rescans.
+test "bandwhich snapshot: LRU bounds entries and evicts the least recently touched"
+    import bandwhich_protocol as bp
+    set alpha to {protocol: "tcp", family: "ipv4", local_ip: "10.0.0.2", local_port: 1001, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "", pid: 10, state: "01", state_text: "ESTABLISHED", inode: 11, rx_rate: 1, tx_rate: 1}
+    set beta to {protocol: "tcp", family: "ipv4", local_ip: "10.0.0.2", local_port: 1002, remote_ip: "8.8.4.4", remote_port: 443, process: "beta", host: "", pid: 20, state: "01", state_text: "ESTABLISHED", inode: 22, rx_rate: 1, tx_rate: 1}
+    set gamma to {protocol: "tcp", family: "ipv4", local_ip: "10.0.0.2", local_port: 1003, remote_ip: "1.1.1.1", remote_port: 443, process: "gamma", host: "", pid: 30, state: "01", state_text: "ESTABLISHED", inode: 33, rx_rate: 1, tx_rate: 1}
+    set lru to bp.bp_empty_lru(2)
+    set lru to bp.bp_lru_update(lru, [alpha, beta], 1, 1)
+    expect length(lru.entries) to be 2
+    set lru to bp.bp_lru_update(lru, [alpha], 2, 1)
+    set lru to bp.bp_lru_update(lru, [gamma], 3, 1)
+    expect length(lru.entries) to be 2
+    expect lru.evicted to be 1
+    expect bp.bp_lru_index(lru.entries, bp.bp_connection_key(alpha)) >= 0 to be yes
+    expect bp.bp_lru_index(lru.entries, bp.bp_connection_key(gamma)) >= 0 to be yes
+    expect bp.bp_lru_index(lru.entries, bp.bp_connection_key(beta)) to be -1
+end
+test "bandwhich snapshot: LRU accumulates byte totals and merges duplicate live rows"
+    import bandwhich_protocol as bp
+    set row to {protocol: "udp", family: "ipv4", local_ip: "10.0.0.2", local_port: 5353, remote_ip: "1.1.1.1", remote_port: 53, process: "dns", host: "", pid: 7, state: "01", state_text: "ESTABLISHED", inode: 44, rx_rate: 10, tx_rate: 5}
+    set lru to bp.bp_empty_lru(8)
+    set lru to bp.bp_lru_update(lru, [row, row], 1, 2)
+    expect length(lru.entries) to be 1
+    expect lru.entries[0].samples to be 2
+    expect lru.entries[0].rx_bytes to be 40
+    expect lru.entries[0].tx_bytes to be 20
+    set lru to bp.bp_lru_update(lru, [row], 3, 2)
+    expect lru.entries[0].samples to be 3
+    expect bp.bp_lru_total(lru, "rx_bytes") to be 60
+    expect bp.bp_lru_total(lru, "tx_bytes") to be 30
+end
+test "bandwhich snapshot: zero-capacity LRU stays bounded and never raises"
+    import bandwhich_protocol as bp
+    set row to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 2, process: "alpha", pid: 1, inode: 1, rx_rate: 4, tx_rate: 2}
+    set lru to bp.bp_empty_lru(0)
+    set lru to bp.bp_lru_update(lru, [row], 1, 1)
+    expect length(lru.entries) to be 0
+    expect lru.evicted to be 1
+    expect bp.bp_lru_total(lru, "rx_bytes") to be 0
+    set malformed to bp.bp_empty_lru(-4)
+    expect malformed.capacity to be 0
+    set malformed to bp.bp_lru_update(malformed, [nothing, "junk"], 1, nothing)
+    expect length(malformed.entries) to be 0
+end
+test "bandwhich snapshot: LRU copy records preserve stable connection fields"
+    import bandwhich_protocol as bp
+    set row to {protocol: "tcp", family: "ipv6", local_ip: "::1", local_port: 1, remote_ip: "::ffff:8.8.8.8", remote_port: 2, process: "alpha", host: "dns.example", pid: 9, state: "01", state_text: "ESTABLISHED", inode: 90, rx_rate: 2, tx_rate: 1}
+    set lru to bp.bp_lru_update(bp.bp_empty_lru(4), [row], 5, 1)
+    set records to bp.bp_lru_records(lru)
+    expect length(records) to be 1
+    expect records[0].protocol to be "tcp"
+    expect records[0].family to be "ipv6"
+    expect records[0].host to be "dns.example"
+    expect records[0].inode to be 90
+    expect records[0].rx_bytes to be 2
+    expect records[0].tx_bytes to be 1
+end
+test "bandwhich snapshot: stable schema reconciles kernel and attributed bytes"
+    import bandwhich_protocol as bp
+    import bandwhich_core
+    set row to {protocol: "tcp", family: "ipv4", local_ip: "10.0.0.2", local_port: 5000, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "", pid: 7, state: "01", state_text: "ESTABLISHED", inode: 55, rx_rate: 10, tx_rate: 5}
+    set report to {seconds: 2, totals: {rx_rate: 50, tx_rate: 25}, interfaces: [{name: "eth0", rx_bytes: 1000, tx_bytes: 500, rx_delta: 100, tx_delta: 50, rx_rate: 50, tx_rate: 25, rx_packets: 3, tx_packets: 2}], processes: [{pid: 7, name: "alpha", connections: 1, rx_rate: 10, tx_rate: 5}], connections: [row], capture: {platform: "linux", mode: "proc", healthy: yes, permission_denied: no, messages: [], summary: "capturing via proc", recovery: ""}}
+    set lru to bp.bp_lru_update(bp.bp_empty_lru(8), [row], 10, 2)
+    set status to {ok: yes, platform: "linux", mode: "proc", missing: [], unreadable: [], errors: [], message: "reading kernel network tables from /proc"}
+    set options to bandwhich_core.parse_args(["--snapshot", "json", "--max-connections=8", "--history-ttl=12"])
+    set snapshot to bandwhich_core.build_snapshot_report(report, lru, 10, options, status)
+    expect snapshot.schema to be "app-bandwhich.snapshot/v1"
+    expect snapshot.version to be "0.1.0"
+    expect snapshot.source to be "proc"
+    expect length(snapshot.interfaces) to be 1
+    expect snapshot.interfaces[0].rx_delta to be 100
+    expect length(snapshot.processes) to be 1
+    expect snapshot.processes[0].rx_bytes to be 20
+    expect snapshot.processes[0].tx_bytes to be 10
+    expect length(snapshot.connections) to be 1
+    expect snapshot.connections[0].rx_total to be 20
+    expect snapshot.connections[0].tx_total to be 10
+    expect snapshot.totals.kernel_rx_bytes to be 100
+    expect snapshot.totals.attributed_rx_bytes to be 20
+    expect snapshot.reconciliation.tolerance_bytes to be 4096
+    expect snapshot.reconciliation.tolerance_ratio to be 0.05
+    expect snapshot.reconciliation.within_tolerance to be yes
+    expect snapshot.limits.max_connections to be 8
+    expect snapshot.limits.history_ttl to be 12
+    expect text.contains(json.stringify(snapshot), "app-bandwhich.snapshot/v1") to be yes
+end
+test "bandwhich snapshot: no visible sockets produces an empty stable snapshot"
+    import bandwhich_protocol as bp
+    import bandwhich_core
+    set report to {seconds: 1, totals: {rx_rate: 0, tx_rate: 0}, interfaces: [{name: "eth0", rx_bytes: 0, tx_bytes: 0, rx_delta: 0, tx_delta: 0, rx_rate: 0, tx_rate: 0, rx_packets: 0, tx_packets: 0}], processes: [], connections: [], capture: {platform: "linux", mode: "proc", healthy: yes, permission_denied: no, messages: [], summary: "capturing via proc", recovery: ""}}
+    set status to {ok: yes, platform: "linux", mode: "proc", missing: [], unreadable: [], errors: [], message: "reading kernel network tables from /proc"}
+    set options to bandwhich_core.parse_args(["--snapshot=json"])
+    set snapshot to bandwhich_core.build_snapshot_report(report, bp.bp_empty_lru(8), 1, options, status)
+    expect snapshot.schema to be "app-bandwhich.snapshot/v1"
+    expect length(snapshot.connections) to be 0
+    expect length(snapshot.processes) to be 0
+    expect snapshot.totals.rx_bytes to be 0
+    expect snapshot.totals.tx_bytes to be 0
+    expect snapshot.reconciliation.within_tolerance to be yes
+    expect length(snapshot.errors) to be 0
+end
+test "bandwhich snapshot: missing /proc returns a diagnostic instead of panicking"
+    import bandwhich_core
+    set status to bandwhich_core.proc_source_status(["/proc/does-not-exist/dev", "/proc/does-not-exist/tcp"])
+    expect status.ok to be no
+    expect length(status.missing) to be 2
+    expect status.missing[0] to be "/proc/does-not-exist/dev"
+    expect text.contains(status.message, "cannot read kernel network tables") to be yes
+    expect text.contains(status.message, "--pcap") to be yes
+    set sources to bandwhich_core.proc_sources()
+    expect length(sources) to be 3
+    expect sources[0] to be "/proc/net/dev"
+end
+test "bandwhich snapshot: --snapshot accepts separated equals and guarded forms"
+    import bandwhich_core
+    set separated to bandwhich_core.parse_args(["--snapshot", "json"])
+    expect separated.snapshot to be "yes"
+    expect separated.snapshot_format to be "json"
+    expect separated.once to be yes
+    set text_form to bandwhich_core.parse_args(["--snapshot=text"])
+    expect text_form.snapshot to be "yes"
+    expect text_form.snapshot_format to be "text"
+    set guarded to bandwhich_core.parse_args(["--snapshot", "--no-dns"])
+    expect guarded.snapshot to be "yes"
+    expect guarded.dns to be no
+    set plain to bandwhich_core.parse_args(["--snapshot"])
+    expect plain.snapshot to be "yes"
+    expect plain.snapshot_format to be "json"
+end
+test "bandwhich snapshot: sockets disappearing between scans retire without raising"
+    import bandwhich_core
+    set connection to {protocol: "tcp", family: "ipv4", local_ip: "10.0.0.2", local_port: 5000, remote_ip: "8.8.8.8", remote_port: 443, state: "01", state_text: "ESTABLISHED", tx_queue: 2, rx_queue: 0, uid: 1, inode: 5, pid: 10, process: "alpha"}
+    set before to {time_seconds: 10, time_text: "00:00:10", interfaces: [{name: "eth0", rx_bytes: 100, tx_bytes: 200}], connections: [connection]}
+    set after to {time_seconds: 11, time_text: "00:00:11", interfaces: [{name: "eth0", rx_bytes: 200, tx_bytes: 400}], connections: []}
+    set options to bandwhich_core.parse_args(["--interval=0", "--max-connections=8"])
+    set hosts to []
+    set warm_before to {time_seconds: 9, time_text: "00:00:09", interfaces: [{name: "eth0", rx_bytes: 50, tx_bytes: 100}], connections: [connection]}
+    set warm to bandwhich_core.build_live_report(warm_before, before, bandwhich_core.dns_new_state(), bandwhich_core.history_new_state(30, 8), hosts, options, 10)
+    set live to bandwhich_core.build_live_report(before, after, bandwhich_core.dns_new_state(), warm.history, hosts, options, 11)
+    expect live.report.seconds to be 1
+    expect length(live.report.connections) to be 0
+    expect live.report.retained_connections to be 1
+    expect length(live.history.entries) to be 1
+    expect live.history.entries[0].active to be no
+end
+test "bandwhich snapshot: renderer uses cursor home rather than a full flicker clear"
+    import bandwhich_core
+    set report to {seconds: 1, time_text: "00:00:01", interfaces: [], connections: [], processes: [], totals: {rx_rate: 0, tx_rate: 0}, active_connections: 0, process_count: 0, retained_connections: 0, history_connections: [], interface_events: {added: [], removed: [], reset: [], added_count: 0, removed_count: 0, reset_count: 0}, capture: {platform: "linux", mode: "proc", healthy: yes, permission_denied: no, messages: [], summary: "capturing via proc", recovery: ""}}
+    set screen to bandwhich_core.render_screen(report, bandwhich_core.initial_state(5))
+    set escape to bytes.text([27])
+    expect text.starts_with(screen, escape + "[H") to be yes
+    expect text.contains(screen, escape + "[2J") to be no
+end

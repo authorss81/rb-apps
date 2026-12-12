@@ -925,6 +925,124 @@ module Bandwhich
         set cgd_status to bandwhich_protocol.bp_capture_status(cgd_platform, cgd_interfaces, cgd_connections, cgd_errors)
         give back cgd_status
     end
+    // ---- production snapshot and /proc health ---------------------------
+    to proc_sources()
+        give back ["/proc/net/dev", "/proc/net/tcp", "/proc/net/udp"]
+    end
+    to proc_source_status(psp_paths)
+        set psp_missing to []
+        set psp_unreadable to []
+        set psp_errors to []
+        for each psp_path in psp_paths
+            if files.exists(psp_path) is no then
+                set psp_missing to push(psp_missing, psp_path)
+            else
+                try
+                    set psp_text to files.read(psp_path)
+                    if is_text(psp_text) is no then
+                        set psp_unreadable to push(psp_unreadable, psp_path + ": unreadable table")
+                        set psp_errors to push(psp_errors, {path: psp_path, message: "unreadable table", permission: no})
+                    end
+                catch error of Error psp_problem
+                    set psp_unreadable to push(psp_unreadable, psp_path + ": " + to_text(psp_problem.message))
+                    set psp_errors to push(psp_errors, {path: psp_path, message: to_text(psp_problem.message), permission: no})
+                end
+            end
+        end
+        set psp_ok to no
+        if length(psp_missing) is 0 and length(psp_errors) is 0 then
+            set psp_ok to yes
+        end
+        set psp_message to "reading kernel network tables from /proc"
+        if psp_ok is no then
+            set psp_parts to []
+            if length(psp_missing) > 0 then
+                set psp_parts to push(psp_parts, "missing " + text.join(psp_missing, ", "))
+            end
+            if length(psp_unreadable) > 0 then
+                set psp_parts to push(psp_parts, "unreadable " + text.join(psp_unreadable, "; "))
+            end
+            set psp_message to "bandwhich: cannot read kernel network tables: " + text.join(psp_parts, "; ") + ". Run on Linux with /proc mounted, or replay a capture with --pcap."
+        end
+        give back {ok: psp_ok, platform: "linux", mode: "proc", missing: psp_missing, unreadable: psp_unreadable, errors: psp_errors, message: psp_message}
+    end
+    to snapshot_source_status()
+        give back proc_source_status(proc_sources())
+    end
+    to snapshot_field_number(sfn_record, sfn_field)
+        set sfn_value to record_field_value(sfn_record, sfn_field)
+        if is_number(sfn_value) is yes then
+            give back sfn_value
+        end
+        give back 0
+    end
+    to snapshot_field_text(sfn_record, sfn_field)
+        set sfn_value to record_field_value(sfn_record, sfn_field)
+        if sfn_value is nothing then
+            give back ""
+        end
+        if is_text(sfn_value) is yes then
+            give back sfn_value
+        end
+        give back to_text(sfn_value)
+    end
+    to snapshot_connection(scn_entry)
+        set scn_rx to snapshot_field_number(scn_entry, "rx_bytes")
+        set scn_tx to snapshot_field_number(scn_entry, "tx_bytes")
+        give back {key: snapshot_field_text(scn_entry, "key"), protocol: snapshot_field_text(scn_entry, "protocol"), family: snapshot_field_text(scn_entry, "family"), local_ip: snapshot_field_text(scn_entry, "local_ip"), local_port: snapshot_field_number(scn_entry, "local_port"), remote_ip: snapshot_field_text(scn_entry, "remote_ip"), remote_port: snapshot_field_number(scn_entry, "remote_port"), process: snapshot_field_text(scn_entry, "process"), host: snapshot_field_text(scn_entry, "host"), pid: snapshot_field_number(scn_entry, "pid"), state: snapshot_field_text(scn_entry, "state"), state_text: snapshot_field_text(scn_entry, "state_text"), inode: snapshot_field_number(scn_entry, "inode"), active: record_field_value(scn_entry, "active"), first_seen: snapshot_field_number(scn_entry, "first_seen"), last_seen: snapshot_field_number(scn_entry, "last_seen"), samples: snapshot_field_number(scn_entry, "samples"), rx_rate: snapshot_field_number(scn_entry, "rx_rate"), tx_rate: snapshot_field_number(scn_entry, "tx_rate"), rx_bytes: scn_rx, tx_bytes: scn_tx, rx_total: scn_rx, tx_total: scn_tx}
+    end
+    to snapshot_process_totals(spt_process, spt_entries)
+        set spt_rx_bytes to 0
+        set spt_tx_bytes to 0
+        for each spt_entry in spt_entries
+            if snapshot_field_number(spt_entry, "pid") is snapshot_field_number(spt_process, "pid") then
+                set spt_connection_name to snapshot_field_text(spt_entry, "process")
+                set spt_process_name to snapshot_field_text(spt_process, "name")
+                if spt_connection_name is spt_process_name or spt_connection_name is "" then
+                    set spt_rx_bytes to spt_rx_bytes + snapshot_field_number(spt_entry, "rx_bytes")
+                    set spt_tx_bytes to spt_tx_bytes + snapshot_field_number(spt_entry, "tx_bytes")
+                end
+            end
+        end
+        give back {rx_bytes: spt_rx_bytes, tx_bytes: spt_tx_bytes}
+    end
+    to build_snapshot_report(bsr_report, bsr_lru, bsr_generated_at, bsr_options, bsr_status)
+        import bandwhich_protocol
+        set bsr_interfaces to []
+        for each bsr_interface in bsr_report.interfaces
+            set bsr_interfaces to push(bsr_interfaces, {name: bsr_interface.name, rx_bytes: bsr_interface.rx_bytes, tx_bytes: bsr_interface.tx_bytes, rx_delta: bsr_interface.rx_delta, tx_delta: bsr_interface.tx_delta, rx_rate: bsr_interface.rx_rate, tx_rate: bsr_interface.tx_rate, rx_packets: snapshot_field_number(bsr_interface, "rx_packets"), tx_packets: snapshot_field_number(bsr_interface, "tx_packets")})
+        end
+        set bsr_connections to []
+        for each bsr_entry in bsr_lru.entries
+            set bsr_connections to push(bsr_connections, snapshot_connection(bsr_entry))
+        end
+        set bsr_processes to []
+        for each bsr_process in bsr_report.processes
+            set bsr_process_bytes to snapshot_process_totals(bsr_process, bsr_lru.entries)
+            set bsr_processes to push(bsr_processes, {pid: snapshot_field_number(bsr_process, "pid"), name: snapshot_field_text(bsr_process, "name"), connections: snapshot_field_number(bsr_process, "connections"), rx_rate: snapshot_field_number(bsr_process, "rx_rate"), tx_rate: snapshot_field_number(bsr_process, "tx_rate"), rx_bytes: bsr_process_bytes.rx_bytes, tx_bytes: bsr_process_bytes.tx_bytes})
+        end
+        set bsr_kernel_rx to 0
+        set bsr_kernel_tx to 0
+        for each bsr_kernel_interface in bsr_report.interfaces
+            set bsr_kernel_rx to bsr_kernel_rx + snapshot_field_number(bsr_kernel_interface, "rx_delta")
+            set bsr_kernel_tx to bsr_kernel_tx + snapshot_field_number(bsr_kernel_interface, "tx_delta")
+        end
+        set bsr_attributed_rx to bandwhich_protocol.bp_lru_total(bsr_lru, "rx_bytes")
+        set bsr_attributed_tx to bandwhich_protocol.bp_lru_total(bsr_lru, "tx_bytes")
+        set bsr_tolerance_ratio to 0.05
+        set bsr_tolerance_bytes to larger(4096, math.floor(larger(bsr_kernel_rx, bsr_kernel_tx) * bsr_tolerance_ratio))
+        set bsr_error_rx to abs(bsr_kernel_rx - bsr_attributed_rx)
+        set bsr_error_tx to abs(bsr_kernel_tx - bsr_attributed_tx)
+        set bsr_within to yes
+        if bsr_error_rx > bsr_tolerance_bytes or bsr_error_tx > bsr_tolerance_bytes then
+            set bsr_within to no
+        end
+        set bsr_capture to record_field_value(bsr_report, "capture")
+        if bsr_capture is nothing then
+            set bsr_capture to {platform: bsr_status.platform, mode: bsr_status.mode, healthy: bsr_status.ok, permission_denied: no, messages: [], summary: bsr_status.message, recovery: ""}
+        end
+        give back {schema: "app-bandwhich.snapshot/v1", version: APP_VERSION, generated_at: bsr_generated_at, source: bsr_status.mode, interval_seconds: snapshot_field_number(bsr_report, "seconds"), limits: {max_connections: bsr_options.max_connections, history_ttl: bsr_options.history_ttl, lru_capacity: bsr_lru.capacity, lru_evicted: bsr_lru.evicted}, interfaces: bsr_interfaces, processes: bsr_processes, connections: bsr_connections, totals: {rx_rate: snapshot_field_number(bsr_report.totals, "rx_rate"), tx_rate: snapshot_field_number(bsr_report.totals, "tx_rate"), rx_bytes: bsr_attributed_rx, tx_bytes: bsr_attributed_tx, attributed_rx_bytes: bsr_attributed_rx, attributed_tx_bytes: bsr_attributed_tx, kernel_rx_bytes: bsr_kernel_rx, kernel_tx_bytes: bsr_kernel_tx}, reconciliation: {kernel_rx_bytes: bsr_kernel_rx, kernel_tx_bytes: bsr_kernel_tx, attributed_rx_bytes: bsr_attributed_rx, attributed_tx_bytes: bsr_attributed_tx, tolerance_bytes: bsr_tolerance_bytes, tolerance_ratio: bsr_tolerance_ratio, within_tolerance: bsr_within}, capture: bsr_capture, errors: bsr_status.errors}
+    end
     to is_connection_visible(icv_connection)
         if icv_connection.active is yes then
             give back yes
@@ -1243,7 +1361,7 @@ module Bandwhich
     end
     to ansi_clear(anc_marker)
         set anc_escape to bytes.text([27])
-        give back anc_escape + "[2J" + anc_escape + "[H"
+        give back anc_escape + "[H" + anc_escape + "[0J"
     end
     to render_screen(rsc_report, rsc_state)
         set rsc_lines to []
@@ -1350,10 +1468,10 @@ module Bandwhich
         give back text.join(rsc_lines, "\n")
     end
     to help_text(hlt_marker)
-        give back APP_NAME + " " + APP_VERSION + " - a Redblue bandwidth monitor\n\nUsage:\n  rb run src/app-bandwhich.rbl                 interactive monitor\n  rb run src/app-bandwhich.rbl --once          print one report\n  rb run src/app-bandwhich.rbl --json          print one report as JSON\n  rb run src/app-bandwhich.rbl --auto --frames=5  fixed-interval live frames\n  rb run src/app-bandwhich.rbl --interval=2    seconds between samples\n  rb run src/app-bandwhich.rbl --connections   start on the connection panel\n  rb run src/app-bandwhich.rbl --all           include idle connections\n  rb run src/app-bandwhich.rbl --filter=ssh    filter process/connection fields\n  rb run src/app-bandwhich.rbl --host=example  filter by resolved host or IP\n  rb run src/app-bandwhich.rbl --sort=tx_rate  choose the initial sort key\n  rb run src/app-bandwhich.rbl --pcap=FILE     replay a classic pcap capture\n  rb run src/app-bandwhich.rbl --local=IP      local address for pcap direction\n  rb run src/app-bandwhich.rbl --history-ttl=N keep short-lived rows N seconds\n  rb run src/app-bandwhich.rbl --max-connections=N bound retained connections\n  rb run src/app-bandwhich.rbl --no-dns        disable hostname lookups\n  rb run src/app-bandwhich.rbl --diagnose      print capture diagnostics\n\nKeys:\n  tab             switch between processes and connections\n  j/down, k/up    move the selection\n  next/prev       page down or up\n  g/home, end     first or last row\n  s               cycle the sort field\n  a               show or hide idle connections\n  /TEXT           filter the current panel\n  :host HOST      filter connections by host or remote IP\n  :sort FIELD     jump to a sort field (rx_rate, tx_rate, host, process)\n  :history        show retained short-lived connections\n  :dns            toggle hostname resolution\n  :clear / x      clear filters\n  p               pause or resume sampling\n  h/?             toggle help\n  c               clear the status message\n  r/Enter         take a fresh sample\n  q               quit\n\nRedblue exposes line-oriented input rather than raw key events; press Enter\nafter each command. The core has no raw socket, BPF, thread or async-DNS API.\nLive Linux capture reads /proc, pcap replay covers Linux/macOS captures, and the\nbounded DNS queue resolves from the hosts file without blocking sampling. See\ndocs/ledger/app-bandwhich.md."
+        give back APP_NAME + " " + APP_VERSION + " - a Redblue bandwidth monitor\n\nUsage:\n  rb run src/app-bandwhich.rbl                 interactive monitor\n  rb run src/app-bandwhich.rbl --once          print one report\n  rb run src/app-bandwhich.rbl --json          print one report as JSON\n  rb run src/app-bandwhich.rbl --snapshot json stable headless snapshot\n  rb run src/app-bandwhich.rbl --auto --frames=5  fixed-interval live frames\n  rb run src/app-bandwhich.rbl --interval=2    seconds between samples\n  rb run src/app-bandwhich.rbl --connections   start on the connection panel\n  rb run src/app-bandwhich.rbl --all           include idle connections\n  rb run src/app-bandwhich.rbl --filter=ssh    filter process/connection fields\n  rb run src/app-bandwhich.rbl --host=example  filter by resolved host or IP\n  rb run src/app-bandwhich.rbl --sort=tx_rate  choose the initial sort key\n  rb run src/app-bandwhich.rbl --pcap=FILE     replay a classic pcap capture\n  rb run src/app-bandwhich.rbl --local=IP      local address for pcap direction\n  rb run src/app-bandwhich.rbl --history-ttl=N keep short-lived rows N seconds\n  rb run src/app-bandwhich.rbl --max-connections=N bound retained connections\n  rb run src/app-bandwhich.rbl --no-dns        disable hostname lookups\n  rb run src/app-bandwhich.rbl --diagnose      print capture diagnostics\n\nKeys:\n  tab             switch between processes and connections\n  j/down, k/up    move the selection\n  next/prev       page down or up\n  g/home, end     first or last row\n  s               cycle the sort field\n  a               show or hide idle connections\n  /TEXT           filter the current panel\n  :host HOST      filter connections by host or remote IP\n  :sort FIELD     jump to a sort field (rx_rate, tx_rate, host, process)\n  :history        show retained short-lived connections\n  :dns            toggle hostname resolution\n  :clear / x      clear filters\n  p               pause or resume sampling\n  h/?             toggle help\n  c               clear the status message\n  r/Enter         take a fresh sample\n  q               quit\n\nRedblue exposes line-oriented input rather than raw key events; press Enter\nafter each command. The core has no raw socket, BPF, thread or async-DNS API.\nLive Linux capture reads /proc, pcap replay covers Linux/macOS captures, and the\nbounded DNS queue resolves from the hosts file without blocking sampling. See\ndocs/ledger/app-bandwhich.md."
     end
     to parse_args(par_arguments)
-        set par_options to {once: no, json: no, help: no, interval: 1, page_size: 15, all: no, tab: "processes", filter: "", host_filter: "", hosts_file: "/etc/hosts", sort_field: "", sort_set: no, dns: yes, history_ttl: 30, max_connections: 2048, frames: 0, auto: no, pcap: "", local_ips: [], diagnose: no, dns_step: 8}
+        set par_options to {once: no, json: no, help: no, interval: 1, page_size: 15, all: no, tab: "processes", filter: "", host_filter: "", hosts_file: "/etc/hosts", sort_field: "", sort_set: no, dns: yes, history_ttl: 30, max_connections: 2048, frames: 0, auto: no, pcap: "", local_ips: [], diagnose: no, dns_step: 8, snapshot: "", snapshot_format: "json"}
         set par_index to 0
         while par_index < length(par_arguments)
             set par_argument to par_arguments[par_index]
@@ -1370,6 +1488,24 @@ module Bandwhich
             else if par_argument is "--json" then
                 set par_options.json to yes
                 set par_options.once to yes
+            else if par_argument is "--snapshot" then
+                set par_options.snapshot to "yes"
+                set par_options.once to yes
+                if par_has_value is yes then
+                    set par_index to par_index + 1
+                    if text.lowercase(par_next) is "text" then
+                        set par_options.snapshot_format to "text"
+                    else
+                        set par_options.snapshot_format to "json"
+                    end
+                end
+            else if text.starts_with(par_argument, "--snapshot=") then
+                set par_options.snapshot to "yes"
+                set par_options.once to yes
+                set par_options.snapshot_format to "json"
+                if text.lowercase(text.slice(par_argument, 11, length(par_argument) - 11)) is "text" then
+                    set par_options.snapshot_format to "text"
+                end
             else if par_argument is "--help" or par_argument is "-h" then
                 set par_options.help to yes
             else if par_argument is "--all" then
@@ -1632,19 +1768,44 @@ module Bandwhich
         end
         give back text.join(dgo_lines, "\n")
     end
+    to run_snapshot(rsn_options)
+        import bandwhich_protocol
+        set rsn_status to snapshot_source_status()
+        if rsn_status.ok is no then
+            say rsn_status.message
+            give back {exit_code: 2, ok: no, message: rsn_status.message, snapshot: nothing}
+        end
+        set rsn_previous to collect_snapshot(0)
+        if rsn_options.interval > 0 then
+            time.sleep(rsn_options.interval)
+        end
+        set rsn_current to collect_snapshot(0)
+        set rsn_now to time.now().seconds
+        set rsn_hosts to dns_read_hosts(rsn_options.hosts_file)
+        set rsn_live to build_live_report(rsn_previous, rsn_current, dns_new_state(), history_new_state(rsn_options.history_ttl, rsn_options.max_connections), rsn_hosts, rsn_options, rsn_now)
+        set rsn_lru to bandwhich_protocol.bp_lru_update(bandwhich_protocol.bp_empty_lru(rsn_options.max_connections), rsn_live.report.connections, rsn_now, rsn_live.report.seconds)
+        set rsn_snapshot to build_snapshot_report(rsn_live.report, rsn_lru, rsn_now, rsn_options, rsn_status)
+        say json.stringify(rsn_snapshot)
+        give back {exit_code: 0, ok: yes, message: "", snapshot: rsn_snapshot}
+    end
     to run_once(ron_options)
+        set ron_status to snapshot_source_status()
+        if ron_status.ok is no and ron_options.pcap is "" and ron_options.diagnose is no then
+            say ron_status.message
+            give back {exit_code: 2, ok: no, message: ron_status.message}
+        end
         if ron_options.diagnose is yes then
-            set ron_status to capture_diagnostics()
+            set ron_diagnostics to capture_diagnostics()
             if ron_options.json is yes then
-                say json.stringify(ron_status)
+                say json.stringify(ron_diagnostics)
             else
-                say diagnose_output(ron_status)
+                say diagnose_output(ron_diagnostics)
             end
-            give back nothing
+            give back {exit_code: 0, ok: yes, message: ""}
         end
         if ron_options.pcap is not "" then
             run_pcap(ron_options)
-            give back nothing
+            give back {exit_code: 0, ok: yes, message: ""}
         end
         set ron_previous to collect_snapshot(0)
         if ron_options.interval > 0 then
@@ -1657,14 +1818,19 @@ module Bandwhich
         set ron_report to ron_live.report
         if ron_options.json is yes then
             say json.stringify(ron_report)
-            give back nothing
+            give back {exit_code: 0, ok: yes, message: ""}
         end
         set ron_state to initial_state(ron_options.page_size)
         set ron_state to apply_options_to_state(ron_state, ron_options)
         say render_screen(ron_report, ron_state)
-        give back nothing
+        give back {exit_code: 0, ok: yes, message: ""}
     end
     to run_tui(rtu_options)
+        set rtu_health to snapshot_source_status()
+        if rtu_health.ok is no then
+            say rtu_health.message
+            give back {exit_code: 2, ok: no, message: rtu_health.message}
+        end
         set rtu_hosts to dns_read_hosts(rtu_options.hosts_file)
         set rtu_dns to dns_new_state()
         set rtu_history to history_new_state(rtu_options.history_ttl, rtu_options.max_connections)
@@ -1736,19 +1902,21 @@ module Bandwhich
             end
         end
         say "Goodbye."
-        give back nothing
+        give back {exit_code: 0, ok: yes, message: ""}
     end
     to main(mna_arguments)
         set mna_options to parse_args(mna_arguments)
         if mna_options.help is yes then
             say help_text(0)
-            give back nothing
+            give back {exit_code: 0, ok: yes, message: ""}
+        end
+        if mna_options.snapshot is not "" then
+            give back run_snapshot(mna_options)
         end
         if mna_options.once is yes then
-            run_once(mna_options)
-            give back nothing
+            give back run_once(mna_options)
         end
-        run_tui(mna_options)
+        give back run_tui(mna_options)
     end
     export all
 end
