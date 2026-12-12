@@ -1,0 +1,84 @@
+test "slice range and page helpers clamp invalid windows"
+    import app_fzf_core
+    expect app_fzf_core.fz_slice([1, 2, 3], -1, 2) to be [1, 2]
+    expect app_fzf_core.fz_slice([1, 2, 3], -5, 9) to be [1, 2, 3]
+    expect app_fzf_core.fz_slice([1, 2, 3], 0, -1) to be []
+    expect app_fzf_core.fz_slice([1, 2, 3], 4, 2) to be []
+    set ranged to app_fzf_core.fz_make_result_range(["a", "b", "c"], -2, 2)
+    expect length(ranged) to be 2
+    expect ranged[0].item to be "a"
+    expect ranged[0].index to be 0
+    expect ranged[1].item to be "b"
+    expect ranged[1].index to be 1
+    expect app_fzf_core.fz_make_result_range(["a"], 0, -5) to be []
+    expect app_fzf_core.fz_page_size(24) to be 21
+    expect app_fzf_core.fz_page_size(5) to be 2
+    expect app_fzf_core.fz_page_size(4) to be 1
+    expect app_fzf_core.fz_page_size(0) to be 1
+end
+test "filter output helper handles empty queries print0 and limits"
+    import app_fzf_core
+    set nul to bytes.text([0])
+    set limited to app_fzf_core.fz_filter_output_with_options(["a", "b", "c"], "", yes, yes, {max_results: 2})
+    expect limited.count to be 2
+    expect limited.items to be ["a", "b"]
+    expect limited.output to be "" + nul + "a" + nul + "b"
+    set plain to app_fzf_core.fz_filter_output_with_options(["a", "b", "c"], "", no, no, {max_results: 1})
+    expect plain.count to be 1
+    expect plain.output to be "a"
+    set miss to app_fzf_core.fz_filter_output_with_options(["a", "b"], "zzz", no, no, {})
+    expect miss.count to be 0
+    expect miss.output to be ""
+    set newest to app_fzf_core.fz_filter_output_with_options(["old", "new"], "new", no, yes, {})
+    expect newest.output to be "new"
+end
+test "cli usage and version text stay complete and stable"
+    import app_fzf_core
+    set usage to app_fzf_core.fz_usage()
+    expect text.contains(usage, "Usage:") to be yes
+    expect text.contains(usage, "--input") to be yes
+    expect text.contains(usage, "--walk") to be yes
+    expect text.contains(usage, "--tui") to be yes
+    expect text.starts_with(usage, "app-fzf 0.1.0") to be yes
+    expect app_fzf_core.fz_version_text(nothing) to be "app-fzf 0.1.0"
+end
+test "raw key collection starts with the triggering key and stays bounded"
+    import app_fzf_core
+    set keys to app_fzf_core.fz_collect_raw_keys("z")
+    expect length(keys) >= 1 to be yes
+    expect length(keys) <= 64 to be yes
+    expect keys[0] to be "z"
+end
+test "inactive interactive loops finish without writing output or history"
+    import app_fzf_core
+    set output to "tests/app_fzf_completion_inactive_out.txt"
+    set history to "tests/app_fzf_completion_inactive_history.txt"
+    for each candidate in [output, history]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to app_fzf_core.fz_initial_state(["alpha"], {multi: yes}, [])
+    set state.running to no
+    set options to app_fzf_core.fz_parse_args(["--output", output, "--history", history])
+    set line_finish to app_fzf_core.fz_interactive_loop(state, options)
+    expect line_finish.ok to be yes
+    expect line_finish.count to be 0
+    expect files.exists(output) to be no
+    expect files.exists(history) to be no
+    set raw_finish to app_fzf_core.fz_interactive_loop_raw(state, options)
+    expect raw_finish.ok to be yes
+    expect raw_finish.count to be 0
+    expect files.exists(output) to be no
+    expect files.exists(history) to be no
+    for each candidate in [output, history]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "main entrypoint handles version arguments without raising"
+    import app_fzf_core
+    app_fzf_core.fz_main(["--version"])
+    expect yes to be yes
+end
