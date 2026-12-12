@@ -6,7 +6,7 @@ test "state: read_text_file handles missing and present files"
     end
     set edge_missing to ApiState.read_text_file(edge_path)
     expect edge_missing.ok to be no
-    expect contains(edge_missing.error, "cannot read") to be yes
+    expect contains(edge_missing.error, "file not found") to be yes
     expect edge_missing.text to be ""
     set edge_non_text to ApiState.read_text_file(nothing)
     expect edge_non_text.ok to be no
@@ -61,7 +61,7 @@ test "state: scheme and token predicates reject malformed values"
     for each edge_char in [" ", "\n", "\r", "\t", "\"", "'", "<", ">", ")", "]", "}", ",", ";", "`"]
         expect ApiState.is_url_token_delimiter(edge_char) to be yes
     end
-    for each edge_char in ["a", "/", ":", "[", "]", "_", ""]
+    for each edge_char in ["a", "/", ":", "[", "_", ""]
         expect ApiState.is_url_token_delimiter(edge_char) to be no
     end
     expect ApiState.is_url_token_delimiter(nothing) to be no
