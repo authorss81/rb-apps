@@ -27,7 +27,7 @@ module AppSsg
     constant CACHE_BACKUP_SUFFIX to ".bak"
     constant LOCK_STALE_SECONDS to 300
     // ---- Small text helpers ----------------------------------------------
-    to slice_safe(ss_value, ss_start, ss_count)
+    to slice_safe_impl(ss_value, ss_start, ss_count)
         set ss_value to to_text_value_impl(ss_value)
         set ss_start to number_value_impl(ss_start, 0)
         set ss_count to number_value_impl(ss_count, 0)
@@ -58,7 +58,7 @@ module AppSsg
         if ca_index < 0 or ca_index >= length(ca_value) then
             give back ""
         end
-        give back slice_safe(ca_value, ca_index, 1)
+        give back slice_safe_impl(ca_value, ca_index, 1)
     end
     to repeat_text_impl(rtx_value, rtx_count)
         set rtx_value to to_text_value_impl(rtx_value)
@@ -126,7 +126,7 @@ module AppSsg
         while tts_end > 0 and char_at_impl(tts_value, tts_end - 1) is " "
             set tts_end to tts_end - 1
         end
-        give back slice_safe(tts_value, 0, tts_end)
+        give back slice_safe_impl(tts_value, 0, tts_end)
     end
     to trim_trailing_whitespace_impl(ttw_value)
         set ttw_value to to_text_value_impl(ttw_value)
@@ -138,7 +138,7 @@ module AppSsg
             end
             set ttw_end to ttw_end - 1
         end
-        give back slice_safe(ttw_value, 0, ttw_end)
+        give back slice_safe_impl(ttw_value, 0, ttw_end)
     end
     to normalize_newlines_impl(nn_value)
         set nn_value to to_text_value_impl(nn_value)
@@ -147,7 +147,7 @@ module AppSsg
         set nn_out to text.replace(nn_out, "\t", "    ")
         give back nn_out
     end
-    to list_at_safe(las_items, las_index)
+    to list_at_safe_impl(las_items, las_index)
         if is_list(las_items) is no then
             give back nothing
         end
@@ -201,7 +201,7 @@ module AppSsg
         if length(sww_value) < length(sww_word) then
             give back no
         end
-        if lowercase(slice_safe(sww_value, 0, length(sww_word))) is not lowercase(sww_word) then
+        if lowercase(slice_safe_impl(sww_value, 0, length(sww_word))) is not lowercase(sww_word) then
             give back no
         end
         if length(sww_value) is length(sww_word) then
@@ -217,7 +217,7 @@ module AppSsg
         if fw_index is nothing then
             give back lowercase(fw_trimmed)
         end
-        give back lowercase(slice_safe(fw_trimmed, 0, fw_index))
+        give back lowercase(slice_safe_impl(fw_trimmed, 0, fw_index))
     end
     // ---- HTML escaping ---------------------------------------------------
     to escape_html_impl(eh_value)
@@ -432,14 +432,14 @@ module AppSsg
         set sg_out to accent_fold_impl(sg_out)
         set sg_out to regex.replace(sg_out, "[^a-z0-9]+", "-")
         while starts_with(sg_out, "-")
-            set sg_out to slice_safe(sg_out, 1, length(sg_out) - 1)
+            set sg_out to slice_safe_impl(sg_out, 1, length(sg_out) - 1)
         end
         while ends_with(sg_out, "-")
-            set sg_out to slice_safe(sg_out, 0, length(sg_out) - 1)
+            set sg_out to slice_safe_impl(sg_out, 0, length(sg_out) - 1)
         end
         if sg_out is "" then
             if text_has_non_ascii_impl(sg_source) is yes then
-                give back "page-" + slice_safe(hash_sha256(sg_source), 0, 10)
+                give back "page-" + slice_safe_impl(hash_sha256(sg_source), 0, 10)
             end
             give back "page"
         end
@@ -450,7 +450,7 @@ module AppSsg
         if cw_value is "" then
             give back ""
         end
-        give back uppercase(char_at_impl(cw_value, 0)) + slice_safe(cw_value, 1, length(cw_value) - 1)
+        give back uppercase(char_at_impl(cw_value, 0)) + slice_safe_impl(cw_value, 1, length(cw_value) - 1)
     end
     to derive_title_impl(dt_value)
         set dt_words to text.split(text.replace(text.replace(to_text_value_impl(dt_value), "-", " "), "_", " "), " ")
@@ -480,7 +480,7 @@ module AppSsg
         if uq_first is not "\"" and uq_first is not "'" then
             give back uq_text
         end
-        set uq_inner to slice_safe(uq_text, 1, length(uq_text) - 2)
+        set uq_inner to slice_safe_impl(uq_text, 1, length(uq_text) - 2)
         set uq_out to ""
         set uq_i to 0
         while uq_i < length(uq_inner)
@@ -523,7 +523,7 @@ module AppSsg
                 set sic_quote to sic_ch
                 set sic_i to sic_i + 1
             else if sic_ch is "#" and (sic_i is 0 or is_space_char_impl(char_at_impl(sic_value, sic_i - 1)) is yes) then
-                give back trim(slice_safe(sic_value, 0, sic_i))
+                give back trim(slice_safe_impl(sic_value, 0, sic_i))
             else
                 set sic_i to sic_i + 1
             end
@@ -539,7 +539,7 @@ module AppSsg
         if char_at_impl(pil_text, 0) is not "[" or char_at_impl(pil_text, length(pil_text) - 1) is not "]" then
             give back []
         end
-        set pil_inner to slice_safe(pil_text, 1, length(pil_text) - 2)
+        set pil_inner to slice_safe_impl(pil_text, 1, length(pil_text) - 2)
         if trim(pil_inner) is "" then
             give back []
         end
@@ -581,7 +581,7 @@ module AppSsg
     to parse_frontmatter_impl(pf_source)
         set pf_source to to_text_value_impl(pf_source)
         if starts_with(pf_source, "\uFEFF") is yes then
-            set pf_source to slice_safe(pf_source, 1, length(pf_source) - 1)
+            set pf_source to slice_safe_impl(pf_source, 1, length(pf_source) - 1)
         end
         set pf_normalized to normalize_newlines_impl(pf_source)
         set pf_lines to text.split(pf_normalized, "\n")
@@ -743,7 +743,7 @@ module AppSsg
                     if trim(mb_lines[mb_index]) is "" then
                         set mb_code_lines to push(mb_code_lines, "")
                     else if leading_spaces_impl(mb_lines[mb_index]) >= 4 then
-                        set mb_code_lines to push(mb_code_lines, slice_safe(mb_lines[mb_index], 4, length(mb_lines[mb_index]) - 4))
+                        set mb_code_lines to push(mb_code_lines, slice_safe_impl(mb_lines[mb_index], 4, length(mb_lines[mb_index]) - 4))
                     else
                         break
                     end
@@ -797,7 +797,7 @@ module AppSsg
                 set mb_parts to mb_frame.parts
                 set mb_parts to push(mb_parts, mb_list.html)
                 set mb_index to mb_list.next
-            else if regex.is_match(to_text_value_impl(list_at_safe(mb_lines, mb_index + 1)), "^[ ]*(=+|-+)[ ]*$") is yes then
+            else if regex.is_match(to_text_value_impl(list_at_safe_impl(mb_lines, mb_index + 1)), "^[ ]*(=+|-+)[ ]*$") is yes then
                 set mb_underline to trim(mb_lines[mb_index + 1])
                 set mb_level to 1
                 if starts_with(mb_underline, "-") is yes then
@@ -893,7 +893,7 @@ module AppSsg
                 if cl_strip > cl_lead then
                     set cl_strip to cl_lead
                 end
-                set cl_item_lines to push(cl_item_lines, slice_safe(cl_next, cl_strip, length(cl_next) - cl_strip))
+                set cl_item_lines to push(cl_item_lines, slice_safe_impl(cl_next, cl_strip, length(cl_next) - cl_strip))
                 set cl_index to cl_index + 1
             end
             set cl_items to push(cl_items, cl_item_lines)
@@ -928,10 +928,10 @@ module AppSsg
                     if starts_with(cl_html, "<p>") is yes then
                         set cl_tight_end to text.index_of(cl_html, "</p>")
                         if cl_tight_end is not nothing then
-                            set cl_tight_inline to slice_safe(cl_html, 3, cl_tight_end - 3)
-                            set cl_tight_tail to slice_safe(cl_html, cl_tight_end + 4, length(cl_html) - cl_tight_end - 4)
+                            set cl_tight_inline to slice_safe_impl(cl_html, 3, cl_tight_end - 3)
+                            set cl_tight_tail to slice_safe_impl(cl_html, cl_tight_end + 4, length(cl_html) - cl_tight_end - 4)
                             if starts_with(cl_tight_tail, "\n") is yes then
-                                set cl_tight_tail to slice_safe(cl_tight_tail, 1, length(cl_tight_tail) - 1)
+                                set cl_tight_tail to slice_safe_impl(cl_tight_tail, 1, length(cl_tight_tail) - 1)
                             end
                             set cl_tight_html to cl_tight_inline
                             set cl_tight_close to "</li>"
@@ -962,7 +962,7 @@ module AppSsg
         give back {html: cl_open + "\n" + join(cl_parts, "\n") + "\n</" + cl_tag + ">", next: cl_index}
     end
     // ---- Markdown inline rendering --------------------------------------
-    to delim_closeable(dc_value)
+    to delim_closeable_impl(dc_value)
         if is_record(dc_value) is no then
             give back no
         end
@@ -1025,7 +1025,7 @@ module AppSsg
             set em_index to 0
             while em_index < length(em_nodes) and em_changed is no
                 set em_node to em_nodes[em_index]
-                if delim_closeable(em_node) is yes then
+                if delim_closeable_impl(em_node) is yes then
                     set em_opener_index to em_find_opener_impl(em_nodes, em_index)
                     if em_opener_index is not nothing then
                         set em_opener to em_nodes[em_opener_index]
@@ -1128,15 +1128,15 @@ module AppSsg
             set plt_first to text.index_of(plt_text, "\"")
             set plt_last to text.last_index_of(plt_text, "\"")
             if plt_last > plt_first then
-                set plt_url to trim(slice_safe(plt_text, 0, plt_first))
-                set plt_title to slice_safe(plt_text, plt_first + 1, plt_last - plt_first - 1)
+                set plt_url to trim(slice_safe_impl(plt_text, 0, plt_first))
+                set plt_title to slice_safe_impl(plt_text, plt_first + 1, plt_last - plt_first - 1)
             end
         else if contains(plt_text, "'") is yes then
             set plt_first to text.index_of(plt_text, "'")
             set plt_last to text.last_index_of(plt_text, "'")
             if plt_last > plt_first then
-                set plt_url to trim(slice_safe(plt_text, 0, plt_first))
-                set plt_title to slice_safe(plt_text, plt_first + 1, plt_last - plt_first - 1)
+                set plt_url to trim(slice_safe_impl(plt_text, 0, plt_first))
+                set plt_title to slice_safe_impl(plt_text, plt_first + 1, plt_last - plt_first - 1)
             end
         end
         give back {url: plt_url, title: plt_title}
@@ -1210,9 +1210,9 @@ module AppSsg
         if pil_target_close is nothing then
             give back nothing
         end
-        set pil_target_raw to slice_safe(pil_text, pil_close + 2, pil_target_close - pil_close - 2)
+        set pil_target_raw to slice_safe_impl(pil_text, pil_close + 2, pil_target_close - pil_close - 2)
         set pil_target to parse_link_target_impl(pil_target_raw)
-        set pil_label to slice_safe(pil_text, pil_open + 1, pil_close - pil_open - 1)
+        set pil_label to slice_safe_impl(pil_text, pil_open + 1, pil_close - pil_open - 1)
         set pil_html to ""
         if pil_is_image is yes then
             set pil_html to "<img src=\"" + escape_attr_impl(pil_target.url) + "\" alt=\"" + escape_attr_impl(pil_label) + "\""
@@ -1252,16 +1252,16 @@ module AppSsg
                 while ri_i + ri_run < length(ri_source) and char_at_impl(ri_source, ri_i + ri_run) is "`"
                     set ri_run to ri_run + 1
                 end
-                set ri_rest to slice_safe(ri_source, ri_i + ri_run, length(ri_source) - ri_i - ri_run)
+                set ri_rest to slice_safe_impl(ri_source, ri_i + ri_run, length(ri_source) - ri_i - ri_run)
                 set ri_close to text.index_of(ri_rest, repeat_text_impl("`", ri_run))
                 if ri_close is nothing then
                     set ri_buffer to ri_buffer + repeat_text_impl("`", ri_run)
                     set ri_i to ri_i + ri_run
                 else
-                    set ri_code to slice_safe(ri_rest, 0, ri_close)
+                    set ri_code to slice_safe_impl(ri_rest, 0, ri_close)
                     set ri_code to text.replace(ri_code, "\n", " ")
                     if length(ri_code) >= 2 and starts_with(ri_code, " ") is yes and ends_with(ri_code, " ") is yes and trim(ri_code) is not "" then
-                        set ri_code to slice_safe(ri_code, 1, length(ri_code) - 2)
+                        set ri_code to slice_safe_impl(ri_code, 1, length(ri_code) - 2)
                     end
                     set ri_protected to ri_protect_value_impl(ri_protected, "<code>" + escape_html_impl(ri_code) + "</code>")
                     set ri_buffer to ri_buffer + ri_marker_impl(length(ri_protected) - 1)
@@ -1288,10 +1288,10 @@ module AppSsg
                     set ri_i to ri_link.next
                 end
             else if ri_ch is "<" then
-                set ri_rest to slice_safe(ri_source, ri_i + 1, length(ri_source) - ri_i - 1)
+                set ri_rest to slice_safe_impl(ri_source, ri_i + 1, length(ri_source) - ri_i - 1)
                 set ri_close to text.index_of(ri_rest, ">")
                 if ri_close is not nothing then
-                    set ri_inside to slice_safe(ri_rest, 0, ri_close)
+                    set ri_inside to slice_safe_impl(ri_rest, 0, ri_close)
                     if contains(ri_inside, " ") is no and contains(ri_inside, "<") is no and (contains(ri_inside, "://") is yes or contains(ri_inside, "@") is yes) then
                         if contains(ri_inside, "://") is yes then
                             set ri_protected to ri_protect_value_impl(ri_protected, "<a href=\"" + escape_attr_impl(ri_inside) + "\">" + escape_html_impl(ri_inside) + "</a>")
@@ -1313,7 +1313,7 @@ module AppSsg
                     set ri_buffer to trim_trailing_spaces_impl(ri_buffer)
                     set ri_buffer to ri_buffer + "<br />\n"
                 else if ends_with(ri_buffer, "\\") is yes then
-                    set ri_buffer to slice_safe(ri_buffer, 0, length(ri_buffer) - 1) + "<br />\n"
+                    set ri_buffer to slice_safe_impl(ri_buffer, 0, length(ri_buffer) - 1) + "<br />\n"
                 else
                     set ri_buffer to ri_buffer + "\n"
                 end
@@ -1393,7 +1393,7 @@ module AppSsg
                 set stl_brackets to stl_brackets - 1
                 set stl_current to stl_current + stl_ch
                 set stl_i to stl_i + 1
-            else if stl_parens is 0 and stl_brackets is 0 and length(stl_sep) > 0 and slice_safe(stl_source, stl_i, length(stl_sep)) is stl_sep then
+            else if stl_parens is 0 and stl_brackets is 0 and length(stl_sep) > 0 and slice_safe_impl(stl_source, stl_i, length(stl_sep)) is stl_sep then
                 set stl_parts to push(stl_parts, stl_current)
                 set stl_current to ""
                 set stl_i to stl_i + length(stl_sep)
@@ -1560,14 +1560,14 @@ module AppSsg
                 while et_i < length(et_source) and (is_digit_char_impl(char_at_impl(et_source, et_i)) is yes or char_at_impl(et_source, et_i) is ".")
                     set et_i to et_i + 1
                 end
-                set et_tokens to push(et_tokens, {kind: "number", value: slice_safe(et_source, et_start, et_i - et_start)})
+                set et_tokens to push(et_tokens, {kind: "number", value: slice_safe_impl(et_source, et_start, et_i - et_start)})
             else if is_ident_start_impl(et_ch) is yes then
                 set et_start to et_i
                 set et_i to et_i + 1
                 while et_i < length(et_source) and is_ident_char_impl(char_at_impl(et_source, et_i)) is yes
                     set et_i to et_i + 1
                 end
-                set et_tokens to push(et_tokens, {kind: "ident", value: slice_safe(et_source, et_start, et_i - et_start)})
+                set et_tokens to push(et_tokens, {kind: "ident", value: slice_safe_impl(et_source, et_start, et_i - et_start)})
             else if et_ch is "=" and et_i + 1 < length(et_source) and char_at_impl(et_source, et_i + 1) is "=" then
                 set et_tokens to push(et_tokens, {kind: "op", value: "=="})
                 set et_i to et_i + 2
@@ -1611,7 +1611,7 @@ module AppSsg
                     else if et_list_ch is "]" then
                         set et_depth to et_depth - 1
                         if et_depth is 0 then
-                            set et_tokens to push(et_tokens, {kind: "list", value: slice_safe(et_source, et_list_start, et_i - et_list_start)})
+                            set et_tokens to push(et_tokens, {kind: "list", value: slice_safe_impl(et_source, et_list_start, et_i - et_list_start)})
                         end
                         set et_i to et_i + 1
                     else
@@ -1926,7 +1926,7 @@ module AppSsg
         set fni_name to fni_text
         set fni_open to text.index_of(fni_text, "(")
         if fni_open is not nothing and ends_with(fni_text, ")") is yes then
-            set fni_name to trim(slice_safe(fni_text, 0, fni_open))
+            set fni_name to trim(slice_safe_impl(fni_text, 0, fni_open))
         end
         give back lowercase(fni_name)
     end
@@ -1959,8 +1959,8 @@ module AppSsg
         set af_args to []
         set af_open to text.index_of(af_spec, "(")
         if af_open is not nothing and ends_with(af_spec, ")") is yes then
-            set af_name to trim(slice_safe(af_spec, 0, af_open))
-            set af_arg_text to slice_safe(af_spec, af_open + 1, length(af_spec) - af_open - 2)
+            set af_name to trim(slice_safe_impl(af_spec, 0, af_open))
+            set af_arg_text to slice_safe_impl(af_spec, af_open + 1, length(af_spec) - af_open - 2)
             if trim(af_arg_text) is not "" then
                 set af_args to split_top_level_impl(af_arg_text, ",")
             end
@@ -2029,21 +2029,21 @@ module AppSsg
         set tt_buffer to ""
         set tt_i to 0
         while tt_i < length(tt_source)
-            if slice_safe(tt_source, tt_i, 3) is "{{{" then
-                set tt_rest to slice_safe(tt_source, tt_i + 3, length(tt_source) - tt_i - 3)
+            if slice_safe_impl(tt_source, tt_i, 3) is "{{{" then
+                set tt_rest to slice_safe_impl(tt_source, tt_i + 3, length(tt_source) - tt_i - 3)
                 set tt_close to text.index_of(tt_rest, "}}}")
                 if tt_close is nothing then
                     set tt_buffer to tt_buffer + "{"
                     set tt_i to tt_i + 1
                 else
-                    set tt_inner to slice_safe(tt_rest, 0, tt_close)
+                    set tt_inner to slice_safe_impl(tt_rest, 0, tt_close)
                     if starts_with(tt_inner, "-") then
                         set tt_buffer to trim_trailing_whitespace_impl(tt_buffer)
-                        set tt_inner to slice_safe(tt_inner, 1, length(tt_inner) - 1)
+                        set tt_inner to slice_safe_impl(tt_inner, 1, length(tt_inner) - 1)
                     end
                     set tt_skip to no
                     if ends_with(tt_inner, "-") then
-                        set tt_inner to slice_safe(tt_inner, 0, length(tt_inner) - 1)
+                        set tt_inner to slice_safe_impl(tt_inner, 0, length(tt_inner) - 1)
                         set tt_skip to yes
                     end
                     if tt_buffer is not "" then
@@ -2058,21 +2058,21 @@ module AppSsg
                         end
                     end
                 end
-            else if slice_safe(tt_source, tt_i, 2) is "{{" then
-                set tt_rest to slice_safe(tt_source, tt_i + 2, length(tt_source) - tt_i - 2)
+            else if slice_safe_impl(tt_source, tt_i, 2) is "{{" then
+                set tt_rest to slice_safe_impl(tt_source, tt_i + 2, length(tt_source) - tt_i - 2)
                 set tt_close to text.index_of(tt_rest, "}}")
                 if tt_close is nothing then
                     set tt_buffer to tt_buffer + "{"
                     set tt_i to tt_i + 1
                 else
-                    set tt_inner to slice_safe(tt_rest, 0, tt_close)
+                    set tt_inner to slice_safe_impl(tt_rest, 0, tt_close)
                     if starts_with(tt_inner, "-") then
                         set tt_buffer to trim_trailing_whitespace_impl(tt_buffer)
-                        set tt_inner to slice_safe(tt_inner, 1, length(tt_inner) - 1)
+                        set tt_inner to slice_safe_impl(tt_inner, 1, length(tt_inner) - 1)
                     end
                     set tt_skip to no
                     if ends_with(tt_inner, "-") then
-                        set tt_inner to slice_safe(tt_inner, 0, length(tt_inner) - 1)
+                        set tt_inner to slice_safe_impl(tt_inner, 0, length(tt_inner) - 1)
                         set tt_skip to yes
                     end
                     if tt_buffer is not "" then
@@ -2087,21 +2087,21 @@ module AppSsg
                         end
                     end
                 end
-            else if slice_safe(tt_source, tt_i, 2) is "{%" then
-                set tt_rest to slice_safe(tt_source, tt_i + 2, length(tt_source) - tt_i - 2)
+            else if slice_safe_impl(tt_source, tt_i, 2) is "{%" then
+                set tt_rest to slice_safe_impl(tt_source, tt_i + 2, length(tt_source) - tt_i - 2)
                 set tt_close to text.index_of(tt_rest, "%}")
                 if tt_close is nothing then
                     set tt_buffer to tt_buffer + "{"
                     set tt_i to tt_i + 1
                 else
-                    set tt_inner to slice_safe(tt_rest, 0, tt_close)
+                    set tt_inner to slice_safe_impl(tt_rest, 0, tt_close)
                     if starts_with(tt_inner, "-") then
                         set tt_buffer to trim_trailing_whitespace_impl(tt_buffer)
-                        set tt_inner to slice_safe(tt_inner, 1, length(tt_inner) - 1)
+                        set tt_inner to slice_safe_impl(tt_inner, 1, length(tt_inner) - 1)
                     end
                     set tt_skip to no
                     if ends_with(tt_inner, "-") then
-                        set tt_inner to slice_safe(tt_inner, 0, length(tt_inner) - 1)
+                        set tt_inner to slice_safe_impl(tt_inner, 0, length(tt_inner) - 1)
                         set tt_skip to yes
                     end
                     if tt_buffer is not "" then
@@ -2116,8 +2116,8 @@ module AppSsg
                         end
                     end
                 end
-            else if slice_safe(tt_source, tt_i, 2) is "{#" then
-                set tt_rest to slice_safe(tt_source, tt_i + 2, length(tt_source) - tt_i - 2)
+            else if slice_safe_impl(tt_source, tt_i, 2) is "{#" then
+                set tt_rest to slice_safe_impl(tt_source, tt_i + 2, length(tt_source) - tt_i - 2)
                 set tt_close to text.index_of(tt_rest, "#}")
                 if tt_close is nothing then
                     set tt_buffer to tt_buffer + "{"
@@ -2244,7 +2244,7 @@ module AppSsg
                         if rt_link is nothing then
                             give back {ok: no, output: "", message: "Unclosed if tag."}
                         end
-                        set rt_condition to trim(slice_safe(rt_tag, 2, length(rt_tag) - 2))
+                        set rt_condition to trim(slice_safe_impl(rt_tag, 2, length(rt_tag) - 2))
                         set rt_next to rt_link.end_index + 1
                         set rt_condition_eval to template_eval_expr_impl(rt_condition, rt_frame.context)
                         if rt_condition_eval.ok is no then
@@ -2264,13 +2264,13 @@ module AppSsg
                         if rt_link is nothing then
                             give back {ok: no, output: "", message: "Unclosed for tag."}
                         end
-                        set rt_rest to trim(slice_safe(rt_tag, 3, length(rt_tag) - 3))
+                        set rt_rest to trim(slice_safe_impl(rt_tag, 3, length(rt_tag) - 3))
                         set rt_in_pos to text.index_of(rt_rest, " in ")
                         if rt_in_pos is nothing then
                             give back {ok: no, output: "", message: "for tag needs 'name in expression'."}
                         end
-                        set rt_var to trim(slice_safe(rt_rest, 0, rt_in_pos))
-                        set rt_expr to trim(slice_safe(rt_rest, rt_in_pos + 4, length(rt_rest) - rt_in_pos - 4))
+                        set rt_var to trim(slice_safe_impl(rt_rest, 0, rt_in_pos))
+                        set rt_expr to trim(slice_safe_impl(rt_rest, rt_in_pos + 4, length(rt_rest) - rt_in_pos - 4))
                         set rt_next to rt_link.end_index + 1
                         set rt_items_eval to template_eval_expr_impl(rt_expr, rt_frame.context)
                         if rt_items_eval.ok is no then
@@ -2286,7 +2286,7 @@ module AppSsg
                             set rt_children to push(rt_children, {kind: "block", tokens: rt_frame.tokens, links: rt_frame.links, index: rt_frame.index + 1, stop: rt_link.end_index, context: rt_loop_ctx, depth: rt_frame.depth})
                         end
                     else if rt_name is "include" then
-                        set rt_include_expr to trim(slice_safe(rt_tag, 7, length(rt_tag) - 7))
+                        set rt_include_expr to trim(slice_safe_impl(rt_tag, 7, length(rt_tag) - 7))
                         set rt_include_eval to template_eval_expr_impl(rt_include_expr, rt_frame.context)
                         if rt_include_eval.ok is no then
                             give back {ok: no, output: "", message: rt_include_eval.message}
@@ -2611,7 +2611,7 @@ module AppSsg
         if length(tru_text) <= tru_limit then
             give back tru_text
         end
-        give back slice_safe(tru_text, 0, tru_limit) + "..."
+        give back slice_safe_impl(tru_text, 0, tru_limit) + "..."
     end
     to days_in_month_impl(dim_year, dim_month)
         if dim_month is 2 then
@@ -2630,13 +2630,13 @@ module AppSsg
         if length(dti_text) < 10 then
             give back ""
         end
-        set dti_candidate to slice_safe(dti_text, 0, 10)
+        set dti_candidate to slice_safe_impl(dti_text, 0, 10)
         if regex.is_match(dti_candidate, "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$") is no then
             give back ""
         end
-        set dti_year to to_number(slice_safe(dti_candidate, 0, 4))
-        set dti_month to to_number(slice_safe(dti_candidate, 5, 2))
-        set dti_day to to_number(slice_safe(dti_candidate, 8, 2))
+        set dti_year to to_number(slice_safe_impl(dti_candidate, 0, 4))
+        set dti_month to to_number(slice_safe_impl(dti_candidate, 5, 2))
+        set dti_day to to_number(slice_safe_impl(dti_candidate, 8, 2))
         if dti_year < 1 or dti_month < 1 or dti_month > 12 then
             give back ""
         end
@@ -2664,7 +2664,7 @@ module AppSsg
         end
         set uab_root to trim(to_text_value_impl(uab_base))
         while ends_with(uab_root, "/") and uab_root is not "/" and uab_root is not ""
-            set uab_root to slice_safe(uab_root, 0, length(uab_root) - 1)
+            set uab_root to slice_safe_impl(uab_root, 0, length(uab_root) - 1)
         end
         if uab_root is "/" then
             set uab_root to ""
@@ -2985,7 +2985,7 @@ module AppSsg
                 if tin_token.kind is "tag" then
                     set tin_name to first_word_impl(tin_token.value)
                     if tin_name is "include" then
-                        set tin_expr to trim(slice_safe(tin_token.value, 7, length(tin_token.value) - 7))
+                        set tin_expr to trim(slice_safe_impl(tin_token.value, 7, length(tin_token.value) - 7))
                         set tin_parts to split_top_level_impl(tin_expr, "|")
                         set tin_tokens2 to expr_tokenize_impl(trim(tin_parts[0]))
                         set tin_resolved to []
@@ -4872,8 +4872,8 @@ module AppSsg
                 set exa_sep to text.index_of(exa_arg, "=")
                 if exa_sep is not nothing then
                     if exa_sep > 2 then
-                        set exa_out to push(exa_out, slice_safe(exa_arg, 0, exa_sep))
-                        set exa_out to push(exa_out, slice_safe(exa_arg, exa_sep + 1, length(exa_arg) - exa_sep - 1))
+                        set exa_out to push(exa_out, slice_safe_impl(exa_arg, 0, exa_sep))
+                        set exa_out to push(exa_out, slice_safe_impl(exa_arg, exa_sep + 1, length(exa_arg) - exa_sep - 1))
                         set exa_expanded to yes
                     end
                 end
@@ -4984,7 +4984,7 @@ module AppSsg
                 set psv_pair to psv_arguments[psv_index + 1]
                 set psv_sep to text.index_of(psv_pair, "=")
                 if psv_sep is not nothing then
-                    set psv_site to map_put_impl(psv_site, slice_safe(psv_pair, 0, psv_sep), slice_safe(psv_pair, psv_sep + 1, length(psv_pair) - psv_sep - 1))
+                    set psv_site to map_put_impl(psv_site, slice_safe_impl(psv_pair, 0, psv_sep), slice_safe_impl(psv_pair, psv_sep + 1, length(psv_pair) - psv_sep - 1))
                 end
                 set psv_index to psv_index + 2
             else
@@ -5153,7 +5153,7 @@ module AppSsg
                 set pbo_pair to pbo_arguments[pbo_i + 1]
                 set pbo_sep to text.index_of(pbo_pair, "=")
                 if pbo_sep is not nothing then
-                    set pbo_options.site to map_put_impl(pbo_options.site, slice_safe(pbo_pair, 0, pbo_sep), slice_safe(pbo_pair, pbo_sep + 1, length(pbo_pair) - pbo_sep - 1))
+                    set pbo_options.site to map_put_impl(pbo_options.site, slice_safe_impl(pbo_pair, 0, pbo_sep), slice_safe_impl(pbo_pair, pbo_sep + 1, length(pbo_pair) - pbo_sep - 1))
                 end
                 set pbo_i to pbo_i + 2
             else if pbo_arg is "--cache" then
@@ -5477,6 +5477,15 @@ module AppSsg
     end
     to char_at(ca_value, ca_index)
         give back char_at_impl(ca_value, ca_index)
+    end
+    to slice_safe(ss_value, ss_start, ss_count)
+        give back slice_safe_impl(ss_value, ss_start, ss_count)
+    end
+    to list_at_safe(las_items, las_index)
+        give back list_at_safe_impl(las_items, las_index)
+    end
+    to delim_closeable(dc_value)
+        give back delim_closeable_impl(dc_value)
     end
     to repeat_text(rtx_value, rtx_count)
         give back repeat_text_impl(rtx_value, rtx_count)

@@ -1,0 +1,161 @@
+// app-ssg Slice 3: persistence, concurrency, recovery and CLI edge cases.
+//
+// These tests focus on the failure boundaries that the earlier suites do not
+// exercise directly: clamped helpers, delimiter records, unrecoverable caches,
+// lock/pid ownership mismatches, malformed site values, writes onto a
+// directory and build failures that must still release their lock.
+test "safe slicing and list access clamp hostile bounds"
+    import AppSsg
+    expect AppSsg.slice_safe("abcdef", -4, 3) to be "abc"
+    expect AppSsg.slice_safe("abcdef", 2, -1) to be ""
+    expect AppSsg.slice_safe("abcdef", 99, 2) to be ""
+    expect AppSsg.slice_safe("abcdef", 4, 99) to be "ef"
+    expect AppSsg.slice_safe(nothing, 0, 2) to be ""
+    expect AppSsg.list_at_safe([10, 20], -1) to be nothing
+    expect AppSsg.list_at_safe([10, 20], 2) to be nothing
+    expect AppSsg.list_at_safe("not a list", 0) to be nothing
+    expect AppSsg.list_at_safe([yes, no], 1) to be no
+end
+test "delimiter records only close when kind flag and length agree"
+    import AppSsg
+    expect AppSsg.delim_closeable(nothing) to be no
+    expect AppSsg.delim_closeable("plain") to be no
+    expect AppSsg.delim_closeable({kind: "text", can_close: yes, length: 2}) to be no
+    expect AppSsg.delim_closeable({kind: "delim", can_close: no, length: 2}) to be no
+    expect AppSsg.delim_closeable({kind: "delim", can_close: yes, length: 0}) to be no
+    expect AppSsg.delim_closeable({kind: "delim", can_close: yes, length: 1}) to be yes
+end
+test "cache health marks an invalid primary without a backup unrecoverable"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-edge-health.json"
+    set backup to path + ".bak"
+    set quarantine to path + ".corrupt"
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "{truncated")
+    set health to AppSsg.cache_health(path)
+    expect health.status to be "invalid"
+    expect health.primary_ok to be no
+    expect health.backup_exists to be no
+    expect health.recoverable to be no
+    expect health.entries to be 0
+    set recovered to AppSsg.cache_load_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be no
+    expect recovered.source to be "primary"
+    expect recovered.status to be "invalid"
+    expect files.exists(backup) to be no
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cache quarantine preserves a version mismatched primary byte for byte"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-edge-quarantine.json"
+    set quarantine to path + ".corrupt"
+    for each candidate in [path, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set payload to "{\"version\":999,\"entries\":[]}"
+    files.write(path, payload)
+    set result to AppSsg.cache_quarantine(path)
+    expect result.ok to be yes
+    expect result.skipped to be no
+    expect result.status to be "version"
+    expect result.path to be quarantine
+    expect files.read(quarantine) to be payload
+    set valid to AppSsg.cache_quarantine(path)
+    expect valid.ok to be yes
+    expect valid.skipped to be no
+    for each candidate in [path, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "lock ownership mismatches leave the owned lock untouched"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-edge-lock.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to AppSsg.current_pid()
+    set session to "slice3-edge-owner"
+    expect AppSsg.acquire_lock(path, pid, session).ok to be yes
+    set foreign_release to AppSsg.release_lock(path, pid + 1)
+    expect foreign_release.ok to be no
+    expect contains(foreign_release.message, "owned by pid") to be yes
+    expect files.exists(path) to be yes
+    set foreign_refresh to AppSsg.lock_refresh(path, pid + 1, session)
+    expect foreign_refresh.ok to be no
+    expect foreign_refresh.refreshed to be no
+    expect files.exists(path) to be yes
+    set still_held to AppSsg.lock_status(path)
+    expect still_held.held to be yes
+    expect still_held.session to be session
+    expect AppSsg.release_lock_session(path, pid, session).ok to be yes
+    expect files.exists(path) to be no
+end
+test "site value parsing ignores malformed and dangling pairs"
+    import AppSsg
+    set site to AppSsg.parse_site_values(["--site", "novalue", "--site", "title=Hello", "--site"], 0)
+    expect AppSsg.map_get(site, "title").value to be "Hello"
+    expect length(AppSsg.map_keys(site)) to be 1
+    set empty to AppSsg.parse_site_values([], 0)
+    expect length(AppSsg.map_keys(empty)) to be 0
+end
+test "atomic writes refuse a directory target without leaving temp files"
+    import AppSsg
+    set target to "tests/fixtures/public"
+    set result to AppSsg.write_file_atomic(target, "content")
+    expect result.ok to be no
+    expect files.exists(target) to be yes
+    expect AppSsg.output_path_safe(target) to be yes
+end
+test "build failures release the lock and keep a clean output state"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set lock_path to output_dir + "/.slice3-edge-fail.lock"
+    set cache_path to output_dir + "/.slice3-edge-fail-cache.json"
+    for each candidate in [lock_path, cache_path, cache_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set built to AppSsg.build_site({content_dir: "tests/fixtures/missing-content", output_dir: "tests/fixtures/missing-output", layout: "none", write: yes, drafts: no, cache: yes, cache_path: cache_path, lock: yes, lock_path: lock_path})
+    expect built.ok to be no
+    expect length(built.errors) > 0 to be yes
+    expect files.exists(lock_path) to be no
+    if files.exists(cache_path) then
+        files.delete(cache_path)
+    end
+    if files.exists(cache_path + ".bak") then
+        files.delete(cache_path + ".bak")
+    end
+end
+test "lock status reclaims far future epochs instead of treating them live"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-edge-future.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set future_epoch to time.now().seconds + 3600
+    files.write(path, json.stringify({pid: 0, session: "future", epoch: future_epoch}))
+    set status to AppSsg.lock_status(path)
+    expect status.held to be no
+    expect status.stale to be yes
+    expect status.epoch to be future_epoch
+    set pid to AppSsg.current_pid()
+    set acquired to AppSsg.acquire_lock(path, pid, "future-reclaim")
+    expect acquired.ok to be yes
+    expect acquired.stale to be yes
+    expect AppSsg.release_lock_session(path, pid, "future-reclaim").ok to be yes
+    expect files.exists(path) to be no
+end

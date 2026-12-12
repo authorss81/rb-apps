@@ -91,6 +91,10 @@ and wraps each page in a template.
   every public helper not exercised directly by the other suites, including
   malformed expressions, empty maps, taxonomy fallbacks, cache/artifact
   replacement, watch aliases and CLI option errors.
+- `tests/app-ssg_slice3_persistence_cli_edges_test.rbl` - clamped helper
+  boundaries, delimiter records, unrecoverable cache health, byte-preserving
+  quarantine, foreign lock ownership, malformed site values, directory write
+  failures and failed builds that must still release their lock.
 - `tests/fixtures/` - content, layout and output fixtures used by the tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
