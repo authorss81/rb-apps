@@ -609,6 +609,25 @@ module AppKv
         end
         give back {ok: yes, path: ck_path, exists: yes, records: ck_records, next_seq: ck_expected, dropped: ck_dropped, epoch: ck_epoch, keys: length(ck_entries.entries), bytes: length(ck_raw), terminated: ck_terminated, normalized: ck_normalized, needs_repair: ck_needs_repair, message: ""}
     end
+    to same_history(sh_left, sh_right)
+        if not is_list(sh_left) then
+            give back no
+        end
+        if not is_list(sh_right) then
+            give back no
+        end
+        if length(sh_left) is not length(sh_right) then
+            give back no
+        end
+        set sh_index to 0
+        while sh_index < length(sh_left)
+            if json.stringify(sh_left[sh_index]) is not json.stringify(sh_right[sh_index]) then
+                give back no
+            end
+            set sh_index to sh_index + 1
+        end
+        give back yes
+    end
     to synchronize_state(sy_state)
         if not is_text(sy_state.path) then
             give back {ok: no, state: sy_state, reconciled: no, message: "Store path must be text."}
@@ -622,7 +641,9 @@ module AppKv
         end
         if sy_opened.state.next_seq is sy_state.next_seq then
             if sy_opened.state.epoch is sy_state.epoch then
-                give back {ok: yes, state: sy_state, reconciled: no, message: ""}
+                if same_history(sy_opened.state.history, sy_state.history) is yes then
+                    give back {ok: yes, state: sy_state, reconciled: no, message: ""}
+                end
             end
         end
         give back {ok: yes, state: sy_opened.state, reconciled: yes, message: ""}

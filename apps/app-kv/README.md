@@ -56,6 +56,11 @@ backup can be taken while writes continue.
   concurrent handles, lease heartbeat refresh, blank lease-option and path
   rejection, empty snapshot/identifier boundaries, restore safety, and
   compaction path validation.
+- `tests/app-kv_slice7_hardening_test.rbl` (mirrored as `.rb`) - batch-write
+  validation, WAL helper failure paths, temporary-path/removal safety,
+  same-sequence history rebasing, version/batch helper coverage, direct
+  transaction conflict checks, internal lease validation, and CLI entry-point
+  behavior.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
