@@ -1,0 +1,397 @@
+// app-hexyl slice 3 edge coverage: failure and boundary paths for public
+// helpers that earlier suites only exercised indirectly. File-backed cases use
+// unique /tmp paths and remove every artifact afterwards.
+
+// ---- Low-level text and byte helpers --------------------------------------
+test "hexyl coverage: unsafe codepoints reject non-numbers and control ranges"
+    import hexyl_core as hx
+    expect hx.hx_is_unsafe_codepoint(nothing) to be yes
+    expect hx.hx_is_unsafe_codepoint("x") to be yes
+    expect hx.hx_is_unsafe_codepoint(31) to be yes
+    expect hx.hx_is_unsafe_codepoint(127) to be yes
+    expect hx.hx_is_unsafe_codepoint(128) to be yes
+    expect hx.hx_is_unsafe_codepoint(159) to be yes
+    expect hx.hx_is_unsafe_codepoint(65) to be no
+    expect hx.hx_is_unsafe_codepoint(32) to be no
+end
+test "hexyl coverage: byte predicates reject out-of-range values"
+    import hexyl_core as hx
+    expect hx.hx_is_byte(nothing) to be no
+    expect hx.hx_is_byte(-1) to be no
+    expect hx.hx_is_byte(256) to be no
+    expect hx.hx_is_byte(0) to be yes
+    expect hx.hx_is_byte(255) to be yes
+end
+test "hexyl coverage: fitting, splitting and unescaping text"
+    import hexyl_core as hx
+    expect hx.hx_fit("abc", 0) to be ""
+    expect hx.hx_fit("abcdef", 3) to be "abc"
+    expect hx.hx_fit("ab", 5) to be "ab   "
+    expect hx.hx_split_words(" a\tb\r\nc  ") to be ["a", "b", "c"]
+    expect hx.hx_split_words("") to be []
+    expect hx.hx_unescape_char("n") to be "\n"
+    expect hx.hx_unescape_char("t") to be "\t"
+    expect hx.hx_unescape_char("r") to be "\r"
+    expect hx.hx_unescape_char("x") to be "x"
+end
+test "hexyl coverage: ANSI, byte and offset case helpers"
+    import hexyl_core as hx
+    expect hx.hx_ansi(31) to be bytes.text([27]) + "[31m"
+    expect hx.hx_hex_byte_case(255, yes) to be "FF"
+    expect hx.hx_hex_byte_case(255, no) to be "ff"
+    expect hx.hx_hex_byte_case(256, yes) to be "??"
+    expect hx.hx_hex_offset_case(255, 8, yes) to be "000000FF"
+    expect hx.hx_hex_offset_case(255, 8, no) to be "000000ff"
+end
+test "hexyl coverage: resolving relative offsets and bounded byte lookup"
+    import hexyl_core as hx
+    expect hx.hx_resolve_offset("+4", 10) to be 14
+    expect hx.hx_resolve_offset("-4", 10) to be 6
+    expect hx.hx_resolve_offset("0x10", 10) to be 16
+    expect hx.hx_resolve_offset("nope", 10) is nothing to be yes
+    expect hx.hx_byte_or_nothing([10, 20, 30], -1, 3) is nothing to be yes
+    expect hx.hx_byte_or_nothing([10, 20, 30], 3, 3) is nothing to be yes
+    expect hx.hx_byte_or_nothing([10, 20, 30], 1, 1) is nothing to be yes
+    expect hx.hx_byte_or_nothing([10, 20, 30], 1, 2) to be 20
+end
+
+// ---- Borders, windows and views -------------------------------------------
+test "hexyl coverage: border marks and sidebar rendering for every style"
+    import hexyl_core as hx
+    expect hx.hx_border_mark("none") to be ""
+    expect hx.hx_border_mark("unicode") to be bytes.text([226, 148, 130])
+    expect hx.hx_border_mark("ascii") to be "|"
+    expect hx.hx_border_mark("bogus") to be "|"
+    expect hx.hx_sidebar_text("row", "ascii", "AB") to be "row  |AB|"
+    expect hx.hx_sidebar_text("row", "none", "AB") to be "row  AB"
+end
+test "hexyl coverage: state border falls back on missing or invalid values"
+    import hexyl_core as hx
+    expect hx.hx_state_border(nothing) to be "ascii"
+    expect hx.hx_state_border({border: "unicode"}) to be "unicode"
+    expect hx.hx_state_border({border: "bogus"}) to be "ascii"
+    expect hx.hx_state_border({border: "off"}) to be "none"
+end
+test "hexyl coverage: window bounds clamp negative and oversized values"
+    import hexyl_core as hx
+    set full to hx.hx_window_bounds([1, 2, 3, 4], -5, nothing)
+    expect full.start to be 0
+    expect full.finish to be 4
+    expect full.size to be 4
+    set window to hx.hx_window_bounds([1, 2, 3, 4], 2, 10)
+    expect window.start to be 2
+    expect window.finish to be 4
+    set far to hx.hx_window_bounds([1, 2, 3, 4], 99, 2)
+    expect far.start to be 4
+    expect far.finish to be 4
+    set empty to hx.hx_window_bounds([1, 2, 3, 4], 1, -5)
+    expect empty.start to be 1
+    expect empty.finish to be 1
+end
+test "hexyl coverage: default view and copied state are independent"
+    import hexyl_core as hx
+    set view to hx.hx_default_view()
+    expect view.uppercase to be no
+    expect view.group_size to be 8
+    expect view.show_ascii to be yes
+    expect view.squeeze to be no
+    expect view.border to be "ascii"
+    set state to hx.hx_initial_state(hx.hx_default_options(), [1, 2, 3])
+    set copy to hx.hx_copy_state(state)
+    expect copy.size to be 3
+    expect copy.border to be "ascii"
+    set copy.offset to 2
+    expect state.offset to be 0
+end
+
+// ---- Line, stream and page rendering --------------------------------------
+test "hexyl coverage: single line rendering handles empty and partial widths"
+    import hexyl_core as hx
+    expect hx.hx_render_line([65, 66], 0, 2, no, 2) to be "00000000  41 42  |AB|"
+    expect hx.hx_render_line([65, 66], 0, 0, no, 2) to be "00000000    ||"
+    set partial to hx.hx_render_line([65, 66], 0, 4, no, 2)
+    expect text.contains(partial, "41 42") to be yes
+    expect text.contains(partial, "|AB  |") to be yes
+end
+test "hexyl coverage: line range highlights a match only when color is on"
+    import hexyl_core as hx
+    set plain to hx.hx_render_line_range([65, 66], 0, 2, no, 2, 0, 1)
+    expect plain to be "00000000  41 42  |AB|"
+    set colored to hx.hx_render_line_range([65, 66], 0, 2, yes, 2, 0, 1)
+    expect text.contains(colored, hx.hx_ansi(hx.hx_class_code("printable"))) to be yes
+end
+test "hexyl coverage: stream finish clamps to size and offset"
+    import hexyl_core as hx
+    expect hx.hx_stream_finish({size: nothing, limit: nothing, offset: 0}) to be 0
+    expect hx.hx_stream_finish({size: 10, limit: nothing, offset: 4}) to be 10
+    expect hx.hx_stream_finish({size: 10, limit: 3, offset: 4}) to be 7
+    expect hx.hx_stream_finish({size: 10, limit: 50, offset: 4}) to be 10
+    expect hx.hx_stream_finish({size: 10, limit: 3, offset: 20}) to be 20
+end
+test "hexyl coverage: stream byte lookup rejects missing rows and ranges"
+    import hexyl_core as hx
+    set row to {offset: 0, data: [65, 66]}
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, 2, 0, row) to be 65
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, 2, 2, row) is nothing to be yes
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, 1, 1, row) is nothing to be yes
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, 2, 0, {offset: 5, data: []}) is nothing to be yes
+    expect hx.hx_stream_byte_at([65, 66], 2, 0, 2, 0, {offset: 0, data: nothing}) is nothing to be yes
+end
+test "hexyl coverage: stream rows and pages render bounded data"
+    import hexyl_core as hx
+    set view to hx.hx_default_view()
+    set row to hx.hx_stream_render_row([65, 66, 67], 0, 2, no, 3, nothing, 0, view, 3, 2)
+    expect row to be "00000000  41 42  |AB|"
+    set lines to hx.hx_stream_lines([65, 66, 67, 68, 69], 0, 2, 4, no, 5, nothing, 0, view, 5, 2)
+    expect length(lines) to be 2
+    expect text.contains(lines[0], "41 42 43 44") to be yes
+    expect text.contains(lines[1], "45") to be yes
+    set options to hx.hx_default_options()
+    set options.width to 4
+    set options.rows to 2
+    set state to hx.hx_initial_state(options, [65, 66, 67, 68, 69])
+    set page to hx.hx_stream_page_lines(state, 0)
+    expect length(page) to be 2
+    expect text.contains(page[0], "41") to be yes
+end
+test "hexyl coverage: pager page state clamps the visible limit"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.width to 4
+    set options.rows to 2
+    set state to hx.hx_initial_state(options, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    set first to hx.hx_pager_page_state(state, 0, 10)
+    expect first.offset to be 0
+    expect first.limit to be 8
+    set middle to hx.hx_pager_page_state(state, 8, 9)
+    expect middle.limit to be 1
+    set backwards to hx.hx_pager_page_state(state, 5, 3)
+    expect backwards.offset to be 5
+    expect backwards.limit to be 0
+end
+test "hexyl coverage: column headers and page slices stop at the finish"
+    import hexyl_core as hx
+    set header to hx.hx_column_header_sized(2, 8)
+    expect text.contains(header, "Offset") to be yes
+    expect text.contains(header, "00 01") to be yes
+    set data to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    expect length(hx.hx_page_slice(data, 0, 2, 4, no, 10, nothing, 0)) to be 2
+    expect length(hx.hx_page_slice(data, 8, 4, 4, no, 10, nothing, 0)) to be 1
+    expect length(hx.hx_page_slice(data, 0, 4, 4, no, 0, nothing, 0)) to be 0
+end
+
+// ---- Search and status helpers -------------------------------------------
+test "hexyl coverage: state needles and patterns cover text, hex and empty"
+    import hexyl_core as hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), [65, 66])
+    set state.search_kind to "hex"
+    set state.search_hex to "4142"
+    expect hx.hx_state_needle(state) to be [65, 66]
+    expect hx.hx_state_pattern(state) to be "4142"
+    set state.search_hex to "zz"
+    expect hx.hx_state_needle(state) is nothing to be yes
+    set state.search_kind to "text"
+    set state.search to "AB"
+    expect hx.hx_state_needle(state) to be [65, 66]
+    set state.search to ""
+    expect hx.hx_state_needle(state) is nothing to be yes
+end
+test "hexyl coverage: found and missing messages sanitize patterns"
+    import hexyl_core as hx
+    expect hx.hx_found_message(16, 2, 256) to be "found 2 byte(s) at 00000010"
+    expect hx.hx_missing_message("hex", "0xzz") to be "hex pattern not found: 0xzz"
+    expect hx.hx_missing_message("text", "abc") to be "text not found: abc"
+    set dirty to bytes.text([27]) + "x"
+    expect hx.hx_missing_message("text", dirty) to be "text not found: ?x"
+end
+test "hexyl coverage: search command reports missing and invalid patterns"
+    import hexyl_core as hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), bytes.from_text("abcabc"))
+    set noHex to hx.hx_run_search(state, "hex", yes, nothing)
+    expect noHex.message to be "find-hex needs a hex pattern"
+    set noText to hx.hx_run_search(state, "text", yes, nothing)
+    expect noText.message to be "find needs a text pattern"
+    set badHex to hx.hx_run_search(state, "hex", yes, "zz")
+    expect text.starts_with(badHex.message, "invalid hex pattern") to be yes
+    set emptyText to hx.hx_run_search(state, "text", yes, "")
+    expect emptyText.message to be "invalid text pattern"
+    set found to hx.hx_run_search(state, "text", yes, "bc")
+    expect found.offset to be 1
+    expect found.search to be "bc"
+    set missing to hx.hx_run_search(state, "text", yes, "zzz")
+    expect missing.message to be "text not found: zzz"
+end
+test "hexyl coverage: page message, footer and legend stay deterministic"
+    import hexyl_core as hx
+    set empty to hx.hx_initial_state(hx.hx_default_options(), [])
+    expect hx.hx_page_message(empty) to be "empty file"
+    expect hx.hx_footer(empty) to be "empty file"
+    set empty.message to "load failed"
+    expect hx.hx_footer(empty) to be "empty file  load failed"
+    set options to hx.hx_default_options()
+    set options.width to 4
+    set options.rows to 2
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    expect hx.hx_page_message(state) to be "page 1/2  offset 00000000"
+    expect hx.hx_footer(state) to be "bytes 0-8 of 9  [n]ext [p]rev [s]earch [g]oto [q]uit"
+    expect length(hx.hx_help_lines()) to be 5
+    expect text.contains(hx.hx_help_lines()[0], "Keys:") to be yes
+    expect hx.hx_legend(no) to be "classes: NUL CTL WS TXT HI"
+    expect text.contains(hx.hx_legend(yes), hx.hx_ansi("92")) to be yes
+end
+test "hexyl coverage: toggle flips only the boolean yes value"
+    import hexyl_core as hx
+    expect hx.hx_toggle(yes) to be no
+    expect hx.hx_toggle(no) to be yes
+    expect hx.hx_toggle(nothing) to be yes
+end
+
+// ---- File-backed status and CLI paths ------------------------------------
+test "hexyl coverage: reload picks up a shrunk file and clamps the offset"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-coverage-reload.bin"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    files.write(path, "ABCDEF")
+    set options to hx.hx_default_options()
+    set options.path to path
+    set options.offset to 5
+    set loaded to hx.hx_load_file(path)
+    set state to hx.hx_initial_state(options, loaded.data)
+    files.write(path, "ABC")
+    set reloaded to hx.hx_reload_state(state)
+    expect reloaded.size to be 3
+    expect reloaded.offset to be 2
+    expect reloaded.message to be "reloaded 3 bytes"
+    files.delete(path)
+    set missing to hx.hx_reload_state(state)
+    expect text.contains(missing.message, "cannot read") to be yes
+end
+test "hexyl coverage: list bookmarks handles present, missing and corrupt stores"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-coverage-list.json"
+    store.hs_store_delete(path)
+    set saved to store.hs_bookmark_set(store.hs_default(), "f", "start", 8, 1).store
+    expect store.hs_store_write(path, saved).ok to be yes
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set options.path to "f"
+    expect hx.hx_list_bookmarks(options) to be nothing
+    set options.path to "other"
+    expect hx.hx_list_bookmarks(options) to be nothing
+    files.write(path, "{not json")
+    expect hx.hx_list_bookmarks(options) to be nothing
+    store.hs_store_delete(path)
+end
+test "hexyl coverage: main handles help, version and bad arguments without throwing"
+    import hexyl_core as hx
+    expect hx.main(["--version"]) to be nothing
+    expect hx.main(["--help"]) to be nothing
+    expect hx.main(["--bogus-flag"]) to be nothing
+end
+test "hexyl coverage: run loop exits immediately when running is already false"
+    import hexyl_core as hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), [])
+    set state.running to no
+    expect hx.hx_run_tui(state) to be nothing
+end
+
+// ---- Store helper failure paths ------------------------------------------
+test "hexyl coverage: store field, color and stamp validators"
+    import hexyl_store as store
+    set record to {version: 1, bookmarks: [], path: "p"}
+    expect store.hs_record_field(nothing, "path", "fallback") to be "fallback"
+    expect store.hs_record_field(record, "path", "fallback") to be "p"
+    expect store.hs_record_field(record, "missing", "fallback") to be "fallback"
+    expect store.hs_valid_color("auto") to be yes
+    expect store.hs_valid_color("always") to be yes
+    expect store.hs_valid_color("never") to be yes
+    expect store.hs_valid_color("AUTO") to be no
+    expect store.hs_valid_color(nothing) to be no
+    expect store.hs_stamp(nothing) to be 0
+    expect store.hs_stamp(-4) to be 0
+    expect store.hs_stamp(3.9) to be 3
+end
+test "hexyl coverage: bookmark parsing rejects malformed entries and truncates names"
+    import hexyl_store as store
+    expect store.hs_parse_bookmark(nothing) is nothing to be yes
+    expect store.hs_parse_bookmark({path: "p", name: "n", offset: -1}) is nothing to be yes
+    expect store.hs_parse_bookmark({path: "", name: "n", offset: 1}) is nothing to be yes
+    expect store.hs_parse_bookmark({path: "p", name: "   ", offset: 1}) is nothing to be yes
+    set longName to "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij"
+    set parsed to store.hs_parse_bookmark({path: "p", name: longName, offset: 3.9, updated: 4})
+    expect length(parsed.name) to be 128
+    expect parsed.offset to be 3
+    expect parsed.updated to be 4
+end
+test "hexyl coverage: view parsing clamps invalid width, rows and color"
+    import hexyl_store as store
+    expect store.hs_parse_view(nothing) is nothing to be yes
+    expect store.hs_parse_view({path: "", offset: 0, width: 8, rows: 2}) is nothing to be yes
+    expect store.hs_parse_view({path: "p", offset: -1, width: 8, rows: 2}) is nothing to be yes
+    expect store.hs_parse_view({path: "p", offset: 0, width: "x", rows: 2}) is nothing to be yes
+    expect store.hs_parse_view({path: "p", offset: 0, width: 0, rows: 2}) is nothing to be yes
+    expect store.hs_parse_view({path: "p", offset: 0, width: 65, rows: 2}) is nothing to be yes
+    expect store.hs_parse_view({path: "p", offset: 0, width: 8, rows: 0}) is nothing to be yes
+    expect store.hs_parse_view({path: "p", offset: 0, width: 8, rows: 201}) is nothing to be yes
+    set parsed to store.hs_parse_view({path: "p", offset: 2, width: 8, rows: 2, color: "bogus"})
+    expect parsed.color to be "auto"
+    expect parsed.width to be 8
+    expect parsed.rows to be 2
+end
+test "hexyl coverage: normalize filters invalid entries and ignores bad lists"
+    import hexyl_store as store
+    expect store.hs_store_counts(store.hs_normalize(nothing)).bookmarks to be 0
+    set raw to {version: 1, bookmarks: "no", views: [{path: "", offset: 0, width: 8, rows: 2}]}
+    expect store.hs_store_counts(store.hs_normalize(raw)).views to be 0
+    set mixed to {version: 1, bookmarks: [{path: "p", name: "ok", offset: 1}, {path: "p", name: "", offset: 2}], views: []}
+    expect store.hs_store_counts(store.hs_normalize(mixed)).bookmarks to be 1
+end
+test "hexyl coverage: backup path and backup recovery branches"
+    import hexyl_store as store
+    expect store.hs_store_backup_path(nothing) is nothing to be yes
+    expect store.hs_store_backup_path("") is nothing to be yes
+    expect store.hs_store_backup_path("x") to be "x.bak"
+    set path to "/tmp/app-hexyl-coverage-backup.json"
+    store.hs_store_delete(path)
+    set missing to store.hs_store_read_backup(path, "primary failed")
+    expect missing.ok to be no
+    expect missing.recovered to be yes
+    expect missing.message to be "primary failed"
+    set saved to store.hs_bookmark_set(store.hs_default(), "p", "n", 4, 1).store
+    files.write(path + ".bak", store.hs_store_json(saved))
+    set recovered to store.hs_store_read_backup(path, "primary failed")
+    expect recovered.ok to be yes
+    expect recovered.backup to be yes
+    expect store.hs_bookmark_get(recovered.store, "p", "n") to be 4
+    files.write(path + ".bak", "{broken")
+    set broken to store.hs_store_read_backup(path, "primary failed")
+    expect broken.ok to be no
+    expect text.contains(broken.message, "backup is also invalid") to be yes
+    store.hs_store_delete(path)
+end
+test "hexyl coverage: bookmark and view upserts keep the newest entry"
+    import hexyl_store as store
+    set existing to [{path: "p", name: "n", offset: 1, updated: 5}]
+    set older to {path: "p", name: "n", offset: 2, updated: 3}
+    set kept to store.hs_bookmark_upsert(existing, older)
+    expect length(kept) to be 1
+    expect kept[0].offset to be 1
+    set newer to {path: "p", name: "n", offset: 9, updated: 6}
+    set replaced to store.hs_bookmark_upsert(kept, newer)
+    expect length(replaced) to be 1
+    expect replaced[0].offset to be 9
+    set other to {path: "p", name: "m", offset: 7, updated: 7}
+    expect length(store.hs_bookmark_upsert(replaced, other)) to be 2
+    set views to [{path: "p", offset: 1, width: 8, rows: 2, color: "auto", updated: 5}]
+    set oldView to {path: "p", offset: 2, width: 8, rows: 2, color: "auto", updated: 4}
+    set viewKept to store.hs_view_upsert(views, oldView)
+    expect viewKept[0].offset to be 1
+    set newView to {path: "p", offset: 3, width: 8, rows: 2, color: "auto", updated: 8}
+    set viewReplaced to store.hs_view_upsert(viewKept, newView)
+    expect viewReplaced[0].offset to be 3
+    set otherView to {path: "q", offset: 4, width: 8, rows: 2, color: "auto", updated: 9}
+    expect length(store.hs_view_upsert(viewReplaced, otherView)) to be 2
+end

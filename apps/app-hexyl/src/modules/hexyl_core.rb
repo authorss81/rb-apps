@@ -1049,9 +1049,6 @@ module Hexyl
         end
         give back no
     end
-    to hx_render_line(data, offset, width, use_color, finish)
-        give back hx_render_line_range(data, offset, width, use_color, finish, nothing, 0)
-    end
     to hx_cell_in_match(index, match, match_length)
         if match is nothing then
             give back no
@@ -1102,6 +1099,9 @@ module Hexyl
             set hx_render_line_range__rl_index to hx_render_line_range__rl_index + 1
         end
         give back hx_hex_offset(offset, hx_offset_field_width(length(data))) + "  " + text.join(hx_render_line_range__rl_cells, " ") + "  |" + text.join(hx_render_line_range__rl_ascii, "") + "|"
+    end
+    to hx_render_line(data, offset, width, use_color, finish)
+        give back hx_render_line_range(data, offset, width, use_color, finish, nothing, 0)
     end
     to hx_render_line_view(data, offset, width, use_color, finish, match, match_length, view)
         set hx_render_line_view__lv_cells to []
@@ -1284,6 +1284,9 @@ module Hexyl
         end
         give back text.join(hx_render_stream__rs_lines, "\n")
     end
+    to hx_copy_state(state)
+        give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, border: hx_state_border(state), chunk_size: state.chunk_size, store_file: state.store_file, store: state.store, store_digest: state.store_digest}
+    end
     to hx_pager_page_state(state, offset, finish)
         set hx_pager_page_state__ps_page to hx_copy_state(state)
         set hx_pager_page_state__ps_page.offset to offset
@@ -1421,9 +1424,6 @@ module Hexyl
     // ---- Viewer state ----------------------------------------------------
     to hx_default_options()
         give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, border: DEFAULT_BORDER, chunk_size: DEFAULT_CHUNK_SIZE, store_file: nothing, bookmark: nothing, goto_bookmark: nothing, list_bookmarks: no, save_session: no, restore_session: no, reverse: no, output: nothing, stats: no, check_store: no, repair_store: no, prune_store: no, merge_store: nothing, hex_input: nothing, pager: no, stream: no, errors: []}
-    end
-    to hx_copy_state(state)
-        give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, border: hx_state_border(state), chunk_size: state.chunk_size, store_file: state.store_file, store: state.store, store_digest: state.store_digest}
     end
     to hx_state_needle(state)
         if state.search_kind is "hex" then
@@ -2874,6 +2874,12 @@ module Hexyl
         end
         if hx_parse_args__pa_options.path is nothing and hx_parse_args__pa_options.hex_input is not nothing then
             set hx_parse_args__pa_options.path to hx_parse_args__pa_options.hex_input
+        end
+        if hx_parse_args__pa_options.path is nothing and hx_parse_args__pa_options.list_bookmarks is yes then
+            set hx_parse_args__pa_options.path to "-"
+        end
+        if length(hx_parse_args__pa_positional) is 0 and hx_parse_args__pa_options.merge_store is nothing and hx_parse_args__pa_options.prune_store is no and hx_parse_args__pa_options.check_store is no and hx_parse_args__pa_options.repair_store is no and (hx_parse_args__pa_options.bookmark is not nothing or hx_parse_args__pa_options.goto_bookmark is not nothing) then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--bookmark and --goto-bookmark require a FILE")
         end
         if hx_parse_args__pa_options.merge_store is not nothing and hx_parse_args__pa_options.path is nothing then
             if hx_parse_args__pa_options.stats is yes or hx_parse_args__pa_options.json is yes or hx_parse_args__pa_options.reverse is yes or hx_parse_args__pa_options.interactive is yes then
