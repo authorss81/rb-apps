@@ -42,7 +42,14 @@ constant FZ_STREAM_PREVIEW_INTERRUPTED to "(preview interrupted)"
 to fz_ph(fz_ph__ph_name)
     give back FZ_LBRACE + fz_ph__ph_name + FZ_RBRACE
 end
+to fz_text_value(fz_text_value__value)
+    if fz_text_value__value is nothing then
+        give back ""
+    end
+    give back to_text(fz_text_value__value)
+end
 to fz_char_at(fz_char_at__fca_text, fz_char_at__fca_index)
+    set fz_char_at__fca_text to fz_text_value(fz_char_at__fca_text)
     if fz_char_at__fca_index < 0 then
         give back ""
     end
@@ -52,6 +59,7 @@ to fz_char_at(fz_char_at__fca_text, fz_char_at__fca_index)
     give back text.slice(fz_char_at__fca_text, fz_char_at__fca_index, 1)
 end
 to fz_repeat(fz_repeat__frp_text, fz_repeat__frp_count)
+    set fz_repeat__frp_text to fz_text_value(fz_repeat__frp_text)
     set fz_repeat__frp_out to ""
     set fz_repeat__frp_i to 0
     while fz_repeat__frp_i < fz_repeat__frp_count
@@ -113,6 +121,9 @@ to fz_remove_at(fz_remove_at__fra_values, fz_remove_at__fra_index)
     give back fz_remove_at__fra_out
 end
 to fz_list_has(fz_list_has__flh_values, fz_list_has__flh_value)
+    if is_list(fz_list_has__flh_values) is no then
+        give back no
+    end
     for each fz_list_has__flh_item in fz_list_has__flh_values
         if fz_list_has__flh_item is fz_list_has__flh_value then
             give back yes
@@ -122,6 +133,9 @@ to fz_list_has(fz_list_has__flh_values, fz_list_has__flh_value)
 end
 to fz_unique_values(fz_unique_values__fuv_values)
     set fz_unique_values__fuv_out to []
+    if is_list(fz_unique_values__fuv_values) is no then
+        give back fz_unique_values__fuv_out
+    end
     for each fz_unique_values__fuv_value in fz_unique_values__fuv_values
         if fz_list_has(fz_unique_values__fuv_out, fz_unique_values__fuv_value) is no then
             set fz_unique_values__fuv_out to push(fz_unique_values__fuv_out, fz_unique_values__fuv_value)
@@ -158,6 +172,7 @@ to fz_is_space_char(fz_is_space_char__fsc_char)
     give back no
 end
 to fz_has_upper(fz_has_upper__fhu_text)
+    set fz_has_upper__fhu_text to fz_text_value(fz_has_upper__fhu_text)
     set fz_has_upper__fhu_i to 0
     while fz_has_upper__fhu_i < length(fz_has_upper__fhu_text)
         set fz_has_upper__fhu_char to fz_char_at(fz_has_upper__fhu_text, fz_has_upper__fhu_i)
@@ -182,12 +197,16 @@ to fz_slice(fz_slice__fsl_values, fz_slice__fsl_start, fz_slice__fsl_count)
 end
 to fz_reverse_values(fz_reverse_values__frv_values)
     set fz_reverse_values__frv_out to []
+    if is_list(fz_reverse_values__frv_values) is no then
+        give back fz_reverse_values__frv_out
+    end
     for each fz_reverse_values__frv_value in fz_reverse_values__frv_values
         set fz_reverse_values__frv_out to fz_prepend(fz_reverse_values__frv_out, fz_reverse_values__frv_value)
     end
     give back fz_reverse_values__frv_out
 end
 to fz_is_boundary_char(fz_is_boundary_char__fbc_char)
+    set fz_is_boundary_char__fbc_char to fz_text_value(fz_is_boundary_char__fbc_char)
     if fz_is_boundary_char__fbc_char is "" then
         give back no
     end
@@ -237,6 +256,7 @@ to fz_has_field(fz_has_field__hfl_record, fz_has_field__hfl_name)
     give back no
 end
 to fz_case_sensitive(fz_case_sensitive__fcs_text, fz_case_sensitive__fcs_options)
+    set fz_case_sensitive__fcs_text to fz_text_value(fz_case_sensitive__fcs_text)
     set fz_case_sensitive__fcs_mode to fz_get_field(fz_case_sensitive__fcs_options, "case_mode", "smart")
     if fz_case_sensitive__fcs_mode is "sensitive" then
         give back yes
@@ -297,7 +317,7 @@ to fz_materialize_all(fz_materialize_all__fma_state)
     end
     set fz_materialize_all__fma_total to fz_matched_count(fz_materialize_all__fma_state)
     set fz_materialize_all__fma_source to fz_materialize_all__fma_state.candidates
-    if fz_materialize_all__fma_total > 0 and fz_materialize_all__fma_total < length(fz_materialize_all__fma_source) then
+    if fz_materialize_all__fma_total < length(fz_materialize_all__fma_source) then
         set fz_materialize_all__fma_source to fz_slice(fz_materialize_all__fma_source, 0, fz_materialize_all__fma_total)
     end
     set fz_materialize_all__fma_state.filtered to map(enumerate(fz_materialize_all__fma_source), to(fz_materialize_all__fma_pair) give back {item: fz_materialize_all__fma_pair[1], score: 0, positions: [], index: fz_materialize_all__fma_pair[0], length: length(to_text(fz_materialize_all__fma_pair[1]))} end)
@@ -498,6 +518,9 @@ to fz_term_match_options(fz_term_match__ftm_term, fz_term_match__ftm_candidate, 
         set fz_term_match__ftm_haystack to text.lowercase(fz_term_match__ftm_haystack)
     end
     if fz_term_match__ftm_mode is "exact" then
+        if fz_term_match__ftm_needle is "" then
+            give back {matched: yes, score: 120, positions: [], mode: "exact"}
+        end
         set fz_term_match__ftm_index to text.index_of(fz_term_match__ftm_haystack, fz_term_match__ftm_needle)
         if fz_term_match__ftm_index is nothing then
             give back {matched: no, score: 0, positions: [], mode: "exact"}
@@ -600,7 +623,8 @@ to fz_resort(fz_resort__frs_results, fz_resort__frs_mode)
     give back fz_sort_results(fz_resort__frs_results)
 end
 to fz_term_match_fast(fz_term_match_fast__ftmf_term, fz_term_match_fast__ftmf_candidate, fz_term_match_fast__ftmf_options)
-    set fz_term_match_fast__ftmf_text to fz_term_match_fast__ftmf_term.text
+    set fz_term_match_fast__ftmf_text to to_text(fz_term_match_fast__ftmf_term.text)
+    set fz_term_match_fast__ftmf_candidate to to_text(fz_term_match_fast__ftmf_candidate)
     set fz_term_match_fast__ftmf_sensitive to fz_case_sensitive(fz_term_match_fast__ftmf_text, fz_term_match_fast__ftmf_options)
     set fz_term_match_fast__ftmf_needle to fz_term_match_fast__ftmf_text
     set fz_term_match_fast__ftmf_haystack to fz_term_match_fast__ftmf_candidate
@@ -609,7 +633,13 @@ to fz_term_match_fast(fz_term_match_fast__ftmf_term, fz_term_match_fast__ftmf_ca
         set fz_term_match_fast__ftmf_haystack to text.lowercase(fz_term_match_fast__ftmf_haystack)
     end
     set fz_term_match_fast__ftmf_mode to fz_term_match_fast__ftmf_term.mode
+    if fz_get_field(fz_term_match_fast__ftmf_options, "exact", no) is yes and fz_term_match_fast__ftmf_mode is "fuzzy" then
+        set fz_term_match_fast__ftmf_mode to "exact"
+    end
     if fz_term_match_fast__ftmf_mode is "exact" then
+        if fz_term_match_fast__ftmf_needle is "" then
+            give back {matched: yes, score: 120, positions: [], mode: "exact"}
+        end
         if text.index_of(fz_term_match_fast__ftmf_haystack, fz_term_match_fast__ftmf_needle) is not nothing then
             give back {matched: yes, score: 120 + length(fz_term_match_fast__ftmf_text), positions: [], mode: "exact"}
         end
@@ -863,6 +893,7 @@ to fz_ansi_end(fz_ansi_end__fae_text, fz_ansi_end__fae_start)
     give back length(fz_ansi_end__fae_text)
 end
 to fz_visible_length(fz_visible_length__fvl_text)
+    set fz_visible_length__fvl_text to fz_text_value(fz_visible_length__fvl_text)
     set fz_visible_length__fvl_i to 0
     set fz_visible_length__fvl_count to 0
     while fz_visible_length__fvl_i < length(fz_visible_length__fvl_text)
@@ -882,6 +913,7 @@ to fz_visible_length(fz_visible_length__fvl_text)
     give back fz_visible_length__fvl_count
 end
 to fz_truncate_unterminated_ansi(fz_truncate_unterminated_ansi__tua_text)
+    set fz_truncate_unterminated_ansi__tua_text to fz_text_value(fz_truncate_unterminated_ansi__tua_text)
     set fz_truncate_unterminated_ansi__tua_i to 0
     while fz_truncate_unterminated_ansi__tua_i < length(fz_truncate_unterminated_ansi__tua_text)
         if fz_char_at(fz_truncate_unterminated_ansi__tua_text, fz_truncate_unterminated_ansi__tua_i) is FZ_ESC then
@@ -953,7 +985,7 @@ to fz_fit_right(fz_fit_right__ffr_text, fz_fit_right__ffr_width)
 end
 // ---- Files and preview ---------------------------------------------------
 to fz_split_text_lines(fz_split_text_lines__stl_text)
-    set fz_split_text_lines__stl_value to fz_split_text_lines__stl_text
+    set fz_split_text_lines__stl_value to fz_text_value(fz_split_text_lines__stl_text)
     if fz_split_text_lines__stl_value is "" then
         give back []
     end
@@ -982,6 +1014,7 @@ to fz_read_lines(fz_read_lines__frl_path)
     give back fz_split_text_lines(files.read(fz_read_lines__frl_path))
 end
 to fz_split_records(fz_split_records__fsr_text, fz_split_records__fsr_read0)
+    set fz_split_records__fsr_text to fz_text_value(fz_split_records__fsr_text)
     if fz_split_records__fsr_read0 is no then
         give back fz_split_text_lines(fz_split_records__fsr_text)
     end
@@ -1012,12 +1045,17 @@ to fz_is_directory(fz_is_directory__fid_path)
     end
 end
 to fz_regex_escape_char(fz_regex_escape_char__rec_char)
+    set fz_regex_escape_char__rec_char to fz_text_value(fz_regex_escape_char__rec_char)
+    if fz_regex_escape_char__rec_char is "" then
+        give back ""
+    end
     if text.contains(".^$*+?()[]{}|\\", fz_regex_escape_char__rec_char) then
         give back "\\" + fz_regex_escape_char__rec_char
     end
     give back fz_regex_escape_char__rec_char
 end
 to fz_glob_to_regex(fz_glob_to_regex__gtr_pattern)
+    set fz_glob_to_regex__gtr_pattern to fz_text_value(fz_glob_to_regex__gtr_pattern)
     set fz_glob_to_regex__gtr_out to "^"
     set fz_glob_to_regex__gtr_i to 0
     set fz_glob_to_regex__gtr_n to length(fz_glob_to_regex__gtr_pattern)
@@ -1049,16 +1087,18 @@ to fz_glob_to_regex(fz_glob_to_regex__gtr_pattern)
     give back fz_glob_to_regex__gtr_out + "$"
 end
 to fz_glob_match(fz_glob_match__gma_pattern, fz_glob_match__gma_value)
+    set fz_glob_match__gma_pattern to fz_text_value(fz_glob_match__gma_pattern)
     if fz_glob_match__gma_pattern is "" then
         give back no
     end
     try
-        give back regex.is_match(fz_glob_match__gma_value, fz_glob_to_regex(fz_glob_match__gma_pattern))
+        give back regex.is_match(fz_text_value(fz_glob_match__gma_value), fz_glob_to_regex(fz_glob_match__gma_pattern))
     catch fz_glob_match__gma_error
         give back no
     end
 end
 to fz_walk_hidden_name(fz_walk_hidden_name__whn_name)
+    set fz_walk_hidden_name__whn_name to fz_text_value(fz_walk_hidden_name__whn_name)
     if fz_walk_hidden_name__whn_name is "" then
         give back no
     end
@@ -1687,12 +1727,15 @@ to fz_binding_for(fz_binding_for__fbf_bindings, fz_binding_for__fbf_key)
     give back nothing
 end
 to fz_shell_quote(fz_shell_quote__fsq_text)
-    set fz_shell_quote__fsq_value to to_text(fz_shell_quote__fsq_text)
+    set fz_shell_quote__fsq_value to fz_text_value(fz_shell_quote__fsq_text)
     set fz_shell_quote__fsq_escaped to text.replace(fz_shell_quote__fsq_value, "'", "'\\''")
     give back "'" + fz_shell_quote__fsq_escaped + "'"
 end
 to fz_shell_quote_list(fz_shell_quote_list__fql_items)
     set fz_shell_quote_list__fql_parts to []
+    if is_list(fz_shell_quote_list__fql_items) is no then
+        give back ""
+    end
     for each fz_shell_quote_list__fql_item in fz_shell_quote_list__fql_items
         set fz_shell_quote_list__fql_parts to push(fz_shell_quote_list__fql_parts, fz_shell_quote(fz_shell_quote_list__fql_item))
     end
@@ -2021,7 +2064,7 @@ to fz_control_char_table()
     give back fz_control_char_table__table
 end
 to fz_sanitize_screen_text(fz_sanitize_screen_text__fst_text)
-    set fz_sanitize_screen_text__fst_value to to_text(fz_sanitize_screen_text__fst_text)
+    set fz_sanitize_screen_text__fst_value to fz_text_value(fz_sanitize_screen_text__fst_text)
     set fz_sanitize_screen_text__fst_controls to fz_control_char_table()
     set fz_sanitize_screen_text__fst_out to ""
     set fz_sanitize_screen_text__fst_i to 0
@@ -2558,10 +2601,11 @@ to fz_default_options(fz_default_options__fdo_value)
     give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, unique: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_input_bytes: 0, max_results: 0, walk: [], walk_depth: FZ_WALK_DEFAULT_DEPTH, walk_hidden: no, walk_dirs: no, walk_exclude: [], debounce_ms: FZ_DEFAULT_DEBOUNCE_MS, tui_mode: "line", history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no, history_recover: no, candidate_limit: FZ_DEFAULT_CANDIDATE_LIMIT, candidates_dropped: 0, preview_command: "", stream: no, redraw_ms: FZ_DEFAULT_REDRAW_MS}
 end
 to fz_parse_uint(fz_parse_uint__fpu_text)
-    if regex.is_match(fz_parse_uint__fpu_text, "^[0-9]+$") is no then
+    set fz_parse_uint__fpu_value to to_text(fz_parse_uint__fpu_text)
+    if regex.is_match(fz_parse_uint__fpu_value, "^[0-9]+$") is no then
         give back nothing
     end
-    set fz_parse_uint__fpu_number to to_number(fz_parse_uint__fpu_text)
+    set fz_parse_uint__fpu_number to to_number(fz_parse_uint__fpu_value)
     if is_number(fz_parse_uint__fpu_number) is no then
         give back nothing
     end
@@ -2840,6 +2884,10 @@ to fz_parse_args(fz_parse_args__fpa_arguments)
                 set fz_parse_args__fpa_number to fz_parse_uint(fz_parse_args__fpa_take.value)
                 if fz_parse_args__fpa_number is nothing then
                     set fz_parse_args__fpa_options.error to fz_parse_args__fpa_name + " needs a non-negative number."
+                    give back fz_parse_args__fpa_options
+                end
+                if fz_parse_args__fpa_number > FZ_MAX_LAYOUT_NUMBER then
+                    set fz_parse_args__fpa_options.error to fz_parse_args__fpa_name + " must be at most " + to_text(FZ_MAX_LAYOUT_NUMBER) + "."
                     give back fz_parse_args__fpa_options
                 end
                 set fz_parse_args__fpa_options.preview_offset to fz_parse_args__fpa_number
@@ -3428,6 +3476,7 @@ to fz_history_bounded(fz_history_bounded__fhb_entries, fz_history_bounded__fhb_l
     give back fz_history_bounded__fhb_entries
 end
 to fz_history_parse(fz_history_parse__fhp_text)
+    set fz_history_parse__fhp_text to fz_text_value(fz_history_parse__fhp_text)
     set fz_history_parse__fhp_entries to []
     set fz_history_parse__fhp_invalid to 0
     set fz_history_parse__fhp_oversized to 0

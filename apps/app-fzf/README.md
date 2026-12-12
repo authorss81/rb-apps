@@ -162,7 +162,7 @@ rb run src/app-fzf.rb --stream --preview-command 'bat --color=always {r}' --filt
 | `--preview` | Show the preview pane (default). |
 | `--no-preview` | Hide the preview pane. |
 | `--preview-lines N` | Number of preview lines, maximum 10000. |
-| `--preview-offset N` | Start the preview at line `N`. |
+| `--preview-offset N` | Start the preview at line `N`, at most 10000. |
 | `--preview-command CMD` / `--preview-cmd CMD` | Expand `CMD` placeholders into a preview-command request; output is applied only for the current generation/item. |
 | `--candidate-limit N` / `--candidate-history-limit N` | Keep at most `N` recent streaming candidates; `0` keeps all (default 0). Aliases: `--stream-limit`, `--memory-limit`. |
 | `--redraw-ms N` | Coalesce streaming redraws to at most one per `N` milliseconds (default 30). |
