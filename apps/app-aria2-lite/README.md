@@ -34,7 +34,17 @@ retry/backoff and a single-connection fallback.
 - **Fallback** (`download_single`) is used when the probe returns `200` instead
   of `206`, when the server reports no range support, or when a later request
   returns the full representation. Redirects (`301/302/303/307/308`) and
-  relative `Location` values are resolved before probing and fetching.
+  relative `Location` values—including root-relative, scheme-relative,
+  query-only and fragment-only forms—are resolved before probing and fetching.
+  Weak `ETag` values are not sent in `If-Range`; `Last-Modified` is used instead.
+- **Request validation** rejects malformed URLs, empty output paths, a state
+  path that aliases the output, and malformed expected digests before any
+  transport request is made. Response `Content-Length` values that are absent
+  or unusable fall back to the measured body size.
+- **Failure reporting** includes the failed segment count, last failing segment
+  index and last error message so callers can surface a precise final status.
+  Corrupt state and stale plan changes also sweep old part files, preventing
+  orphaned fragments from leaking into later runs.
 
 ## CLI
 
@@ -56,6 +66,7 @@ Options:
     --max-retries N        transient retry budget (default 5)
     --base-delay MS        initial backoff delay (default 100)
     --max-delay MS         maximum backoff delay (default 8000)
+    --max-redirects N      redirect hop limit (default 8)
     --source FILE          local origin for the deterministic transport
     --expected-sha256 HEX  verify the assembled output digest
     --ignore-range         simulate no Range support
@@ -72,9 +83,10 @@ contains `transport`, `connections`, `min_segment_size`, `state_path`,
 
 The result reports `ok`, `status`, `code`, `message`, `mode`
 (`range`/`single`), `total`, `downloaded`, `percent`, segment counts, `attempts`,
-`retries`, `delays`, `workers`, `state_path`, and `resumed`. A failed ranged run
-keeps its sidecar and part files so a later call with the same URL and output
-resumes from the persisted per-segment offsets.
+`retries`, `delays`, `workers`, `state_path`, `resumed`, `failed_segments`,
+`last_error`, and `last_failed_index`. A failed ranged run keeps its sidecar and
+part files so a later call with the same URL and output resumes from the
+persisted per-segment offsets.
 
 ## Tests
 
@@ -88,7 +100,10 @@ fallback, transient retry/backoff, permanent failure reporting, non-retryable
 errors, interrupted-download resume, partial-write trimming, checksum
 protection, corrupt-state recovery, redirects, empty files, structural sidecar
 validation, per-segment digest recovery, inconsistent `Content-Range` rejection,
-missing-range-header rejection, `Retry-After` parsing, and CLI option parsing.
+missing-range-header rejection, `Retry-After` clamping, strong/weak `If-Range`
+selection, URL/port/fragment hardening, request-validation guards, orphan part
+cleanup, later-request fallback, failure-detail reporting, stale-`ETag` resume
+discarding, and CLI option parsing.
 
 ## Core limitation
 

@@ -314,10 +314,39 @@ module AppAria2Lite
         if pu_scheme is "https" then
             set pu_port to 443
         end
-        set pu_colon to text.last_index_of(pu_authority, ":")
-        if pu_colon is not nothing then
-            set pu_host to text.slice(pu_authority, 0, pu_colon)
-            set pu_port to int_or(text.slice(pu_authority, pu_colon + 1, length(pu_authority) - pu_colon - 1), pu_port)
+        if starts_with(pu_authority, "[") then
+            set pu_bracket to text.index_of(pu_authority, "]")
+            if pu_bracket is nothing then
+                give back {ok: no, message: "url has an invalid ipv6 host"}
+            end
+            set pu_host to text.slice(pu_authority, 0, pu_bracket + 1)
+            set pu_after to text.slice(pu_authority, pu_bracket + 1, length(pu_authority) - pu_bracket - 1)
+            if starts_with(pu_after, ":") then
+                set pu_port_text to text.slice(pu_after, 1, length(pu_after) - 1)
+                if pu_port_text is not "" then
+                    set pu_port to int_or(pu_port_text, -1)
+                end
+            else if pu_after is not "" then
+                give back {ok: no, message: "url has an invalid ipv6 authority"}
+            end
+        else
+            set pu_colon to text.last_index_of(pu_authority, ":")
+            if pu_colon is not nothing then
+                set pu_host to text.slice(pu_authority, 0, pu_colon)
+                set pu_port to int_or(text.slice(pu_authority, pu_colon + 1, length(pu_authority) - pu_colon - 1), -1)
+            end
+        end
+        if pu_host is "" then
+            give back {ok: no, message: "url has no host"}
+        end
+        if pu_port < 1 or pu_port > 65535 then
+            give back {ok: no, message: "url has an invalid port"}
+        end
+        set pu_fragment to ""
+        set pu_hash to text.index_of(pu_path, "#")
+        if pu_hash is not nothing then
+            set pu_fragment to text.slice(pu_path, pu_hash + 1, length(pu_path) - pu_hash - 1)
+            set pu_path to text.slice(pu_path, 0, pu_hash)
         end
         set pu_query to ""
         set pu_qmark to text.index_of(pu_path, "?")
@@ -328,7 +357,7 @@ module AppAria2Lite
         if pu_path is "" then
             set pu_path to "/"
         end
-        give back {ok: yes, scheme: pu_scheme, host: pu_host, port: pu_port, authority: pu_authority, path: pu_path, query: pu_query, url: pu_clean, message: ""}
+        give back {ok: yes, scheme: pu_scheme, host: pu_host, port: pu_port, authority: pu_authority, path: pu_path, query: pu_query, fragment: pu_fragment, url: pu_clean, message: ""}
     end
 
     to origin_of(oo_url)
@@ -351,6 +380,29 @@ module AppAria2Lite
         end
         give back lwl_out
     end
+    to normalize_path(np_path)
+        set np_parts to []
+        for each np_part in split(np_path, "/")
+            if np_part is "" or np_part is "." then
+                set np_part to np_part
+            else if np_part is ".." then
+                if length(np_parts) > 0 then
+                    set np_parts to list_without_last(np_parts)
+                end
+            else
+                set np_parts to push(np_parts, np_part)
+            end
+        end
+        set np_out to join(np_parts, "/")
+        if starts_with(np_path, "/") then
+            set np_out to "/" + np_out
+        end
+        if np_out is "" then
+            set np_out to "/"
+        end
+        give back np_out
+    end
+
     to resolve_location(rl_base_url, rl_location)
         set rl_location_clean to trim(rl_location)
         if rl_location_clean is "" then
@@ -364,8 +416,34 @@ module AppAria2Lite
         if rl_base.ok is no then
             give back ""
         end
-        if starts_with(rl_location_clean, "/") then
-            give back rl_base.scheme + "://" + rl_base.authority + rl_location_clean
+        set rl_origin to rl_base.scheme + "://" + rl_base.authority
+        if starts_with(rl_location_clean, "//") then
+            give back rl_base.scheme + ":" + rl_location_clean
+        end
+        if starts_with(rl_location_clean, "?") then
+            give back rl_origin + rl_base.path + rl_location_clean
+        end
+        if starts_with(rl_location_clean, "#") then
+            set rl_with_query to rl_origin + rl_base.path
+            if rl_base.query is not "" then
+                set rl_with_query to rl_with_query + "?" + rl_base.query
+            end
+            give back rl_with_query + rl_location_clean
+        end
+        set rl_target to rl_location_clean
+        set rl_suffix to ""
+        set rl_hash to text.index_of(rl_target, "#")
+        if rl_hash is not nothing then
+            set rl_suffix to text.slice(rl_target, rl_hash, length(rl_target) - rl_hash)
+            set rl_target to text.slice(rl_target, 0, rl_hash)
+        end
+        set rl_qmark to text.index_of(rl_target, "?")
+        if rl_qmark is not nothing then
+            set rl_suffix to text.slice(rl_target, rl_qmark, length(rl_target) - rl_qmark) + rl_suffix
+            set rl_target to text.slice(rl_target, 0, rl_qmark)
+        end
+        if starts_with(rl_target, "/") then
+            give back rl_origin + normalize_path(rl_target) + rl_suffix
         end
         set rl_path to rl_base.path
         set rl_slash to text.last_index_of(rl_path, "/")
@@ -373,21 +451,7 @@ module AppAria2Lite
         if rl_slash is not nothing then
             set rl_dir to text.slice(rl_path, 0, rl_slash + 1)
         end
-        set rl_joined to rl_dir + rl_location_clean
-        set rl_parts to split(rl_joined, "/")
-        set rl_out to []
-        for each rl_part in rl_parts
-            if rl_part is "" or rl_part is "." then
-                set rl_part to rl_part
-            else if rl_part is ".." then
-                if length(rl_out) > 0 then
-                    set rl_out to list_without_last(rl_out)
-                end
-            else
-                set rl_out to push(rl_out, rl_part)
-            end
-        end
-        give back rl_base.scheme + "://" + rl_base.authority + "/" + join(rl_out, "/")
+        give back rl_origin + normalize_path(rl_dir + rl_target) + rl_suffix
     end
 
 
@@ -508,6 +572,19 @@ module AppAria2Lite
             give back {ok: no, message: "content-range bounds are invalid"}
         end
         give back {ok: yes, start: pcr_start, stop: pcr_end, total: pcr_total, message: ""}
+    end
+
+    to response_total(rt_headers, rt_body)
+        set rt_body_length to byte_length(rt_body)
+        set rt_header to header_get(rt_headers, "content-length", "")
+        if rt_header is "" then
+            give back rt_body_length
+        end
+        set rt_parsed to int_or(rt_header, -1)
+        if rt_parsed < 0 then
+            give back rt_body_length
+        end
+        give back rt_parsed
     end
 
     to parse_retry_after(pra_headers)
@@ -895,7 +972,7 @@ module AppAria2Lite
         set pu_final_url to pu_send.final_url
         set pu_result to {ok: no, transport: pu_transport, code: "http_error", message: "probe returned status " + to_text(pu_status), status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url}
         if pu_status is 200 then
-            set pu_total to int_or(header_get(pu_response.headers, "content-length", to_text(byte_length(pu_response.body))), byte_length(pu_response.body))
+            set pu_total to response_total(pu_response.headers, pu_response.body)
             give back {ok: yes, transport: pu_transport, supports_ranges: no, total: pu_total, etag: header_get(pu_response.headers, "etag", ""), last_modified: header_get(pu_response.headers, "last-modified", ""), body: pu_response.body, status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url, message: ""}
         end
         if pu_status is 206 then
@@ -921,7 +998,7 @@ module AppAria2Lite
             end
         end
         if pu_status >= 200 and pu_status < 300 then
-            set pu_total to int_or(header_get(pu_response.headers, "content-length", to_text(byte_length(pu_response.body))), byte_length(pu_response.body))
+            set pu_total to response_total(pu_response.headers, pu_response.body)
             give back {ok: yes, transport: pu_transport, supports_ranges: no, total: pu_total, etag: header_get(pu_response.headers, "etag", ""), last_modified: header_get(pu_response.headers, "last-modified", ""), body: pu_response.body, status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url, message: ""}
         end
         give back pu_result
@@ -1236,6 +1313,20 @@ module AppAria2Lite
         give back sd_out
     end
 
+    to if_range_value(irv_state)
+        set irv_etag to text_or(option_value(irv_state, "etag", ""), "")
+        if irv_etag is not "" then
+            if starts_with(lowercase(irv_etag), "w/") is no then
+                give back irv_etag
+            end
+        end
+        set irv_modified to text_or(option_value(irv_state, "last_modified", ""), "")
+        if irv_modified is not "" then
+            give back irv_modified
+        end
+        give back ""
+    end
+
     to fetch_segment(fs_transport, fs_state, fs_state_path, fs_index, fs_options)
         set fs_segment to fs_state.segments[fs_index]
         set fs_stalls to 0
@@ -1254,9 +1345,9 @@ module AppAria2Lite
                 set fs_end to fs_segment.stop - 1
                 set fs_headers to []
                 set fs_headers to header_add(fs_headers, "User-Agent", text_or(option_value(fs_options, "user_agent", APP_NAME + "/" + APP_VERSION), APP_NAME + "/" + APP_VERSION))
-                set fs_etag to text_or(option_value(fs_state, "etag", ""), "")
-                if fs_etag is not "" then
-                    set fs_headers to header_add(fs_headers, "If-Range", fs_etag)
+                set fs_if_range to if_range_value(fs_state)
+                if fs_if_range is not "" then
+                    set fs_headers to header_add(fs_headers, "If-Range", fs_if_range)
                 end
                 set fs_request to make_range_request(fs_state.final_url, fs_start, fs_end, fs_headers)
                 set fs_send to request_follow(fs_transport, fs_request, fs_options)
@@ -1380,6 +1471,9 @@ module AppAria2Lite
         set rwp_failed to no
         set rwp_fallback to no
         set rwp_fallback_body to ""
+        set rwp_failed_index to -1
+        set rwp_failed_code to ""
+        set rwp_failed_message to ""
         set rwp_state.status to "downloading"
         while rwp_cursor < length(rwp_state.segments) and rwp_fallback is no
             set rwp_segment to rwp_state.segments[rwp_cursor]
@@ -1395,6 +1489,9 @@ module AppAria2Lite
                         set rwp_fallback_body to rwp_result.body
                     else
                         set rwp_failed to yes
+                        set rwp_failed_index to rwp_segment.index
+                        set rwp_failed_code to rwp_result.code
+                        set rwp_failed_message to rwp_result.message
                         set rwp_state.status to "failed"
                     end
                 end
@@ -1408,7 +1505,7 @@ module AppAria2Lite
             set rwp_state.status to "failed"
         end
         save_state(rwp_state, rwp_state_path)
-        give back {ok: rwp_failed is no and rwp_fallback is no, failed: rwp_failed, fallback: rwp_fallback, fallback_body: rwp_fallback_body, state: rwp_state, transport: rwp_transport}
+        give back {ok: rwp_failed is no and rwp_fallback is no, failed: rwp_failed, fallback: rwp_fallback, fallback_body: rwp_fallback_body, failed_index: rwp_failed_index, failed_code: rwp_failed_code, failed_message: rwp_failed_message, state: rwp_state, transport: rwp_transport}
     end
 
     to assemble_output(ao_state, ao_state_path, ao_output, ao_options)
@@ -1453,10 +1550,30 @@ module AppAria2Lite
         give back {ok: yes, code: "", message: "", text: ao_text, size: ao_size}
     end
 
-    to cleanup_parts(cp_state, cp_state_path)
-        for each cp_segment in cp_state.segments
-            remove_quiet(segment_part_path(cp_state_path, cp_segment.index))
+    to remove_all_parts(rap_state_path)
+        set rap_index to 0
+        while rap_index < MAX_CONNECTIONS
+            remove_quiet(segment_part_path(rap_state_path, rap_index))
+            set rap_index to rap_index + 1
         end
+        give back yes
+    end
+
+    to cleanup_parts(cp_state, cp_state_path)
+        if is_record(cp_state) then
+            set cp_segments to option_value(cp_state, "segments", [])
+            if is_list(cp_segments) then
+                for each cp_segment in cp_segments
+                    if is_record(cp_segment) then
+                        set cp_index to int_or(option_value(cp_segment, "index", -1), -1)
+                        if cp_index >= 0 and cp_index < MAX_CONNECTIONS then
+                            remove_quiet(segment_part_path(cp_state_path, cp_index))
+                        end
+                    end
+                end
+            end
+        end
+        remove_all_parts(cp_state_path)
         remove_quiet(cp_state_path)
         give back yes
     end
@@ -1532,6 +1649,12 @@ module AppAria2Lite
             set srf_report.percent to srf_value
         else if srf_name is "transport" then
             set srf_report.transport to srf_value
+        else if srf_name is "failed_segments" then
+            set srf_report.failed_segments to srf_value
+        else if srf_name is "last_error" then
+            set srf_report.last_error to srf_value
+        else if srf_name is "last_failed_index" then
+            set srf_report.last_failed_index to srf_value
         end
         give back srf_report
     end
@@ -1556,7 +1679,10 @@ module AppAria2Lite
             delays: segment_delays(br_state),
             workers: br_state.connections,
             state_path: "",
-            resumed: no
+            resumed: no,
+            failed_segments: 0,
+            last_error: "",
+            last_failed_index: -1
         }
         if br_state.total > 0 then
             set br_report.percent to floor(br_downloaded * 100 / br_state.total)
@@ -1574,6 +1700,47 @@ module AppAria2Lite
         give back br_report
     end
 
+
+    to is_sha256_hex(ish_value)
+        if not is_text(ish_value) then
+            give back no
+        end
+        set ish_text to lowercase(trim(ish_value))
+        if length(ish_text) is not 64 then
+            give back no
+        end
+        set ish_i to 0
+        while ish_i < 64
+            set ish_char to text.slice(ish_text, ish_i, 1)
+            if text.index_of("0123456789abcdef", ish_char) is nothing then
+                give back no
+            end
+            set ish_i to ish_i + 1
+        end
+        give back yes
+    end
+
+    to validate_download_request(vd_url, vd_output, vd_state_path, vd_options)
+        if parse_url(vd_url).ok is no then
+            give back {ok: no, code: "invalid_url", message: "url must be a valid http or https url"}
+        end
+        if not is_text(vd_output) or trim(vd_output) is "" then
+            give back {ok: no, code: "missing_output", message: "an output path is required"}
+        end
+        if not is_text(vd_state_path) or trim(vd_state_path) is "" then
+            give back {ok: no, code: "missing_state", message: "a state path is required"}
+        end
+        if vd_state_path is vd_output then
+            give back {ok: no, code: "state_conflicts_output", message: "the state path must differ from the output path"}
+        end
+        set vd_expected to text_or(option_value(vd_options, "expected_sha256", ""), "")
+        if vd_expected is not "" then
+            if is_sha256_hex(vd_expected) is no then
+                give back {ok: no, code: "invalid_checksum", message: "expected_sha256 must be 64 hexadecimal characters"}
+            end
+        end
+        give back {ok: yes, code: "", message: ""}
+    end
 
     to return_cleanup_state(rcp_state_path)
         remove_quiet(rcp_state_path)
@@ -1597,6 +1764,10 @@ module AppAria2Lite
         end
         if dl_state_path is "" then
             set dl_state_path to dl_output + ".aria2"
+        end
+        set dl_validation to validate_download_request(dl_url, dl_output, dl_state_path, dl_options)
+        if dl_validation.ok is no then
+            give back {ok: no, status: "failed", code: dl_validation.code, message: dl_validation.message, url: dl_url, output: dl_output, attempts: 0, retries: 0, delays: [], mode: "", total: 0, downloaded: 0, state_path: dl_state_path}
         end
         set dl_probe to probe_url(dl_transport, dl_url, dl_options)
         set dl_transport to dl_probe.transport
@@ -1636,12 +1807,11 @@ module AppAria2Lite
             if dl_loaded.ok is yes then
                 cleanup_parts(dl_loaded.state, dl_state_path)
             else
+                remove_all_parts(dl_state_path)
                 remove_quiet(dl_state_path)
             end
             set dl_state to new_state(dl_url, dl_output, dl_probe, dl_options, dl_state_path)
-            for each dl_new_segment in dl_state.segments
-                remove_quiet(segment_part_path(dl_state_path, dl_new_segment.index))
-            end
+            remove_all_parts(dl_state_path)
         end
         set dl_state.final_url to dl_probe.final_url
         set dl_state.updated to now_seconds(dl_options)
@@ -1672,6 +1842,9 @@ module AppAria2Lite
             set dl_report.status to "failed"
             set dl_report.code to "segment_failed"
             set dl_report.message to "one or more segments failed; run again to resume"
+            set dl_report.failed_segments to length(dl_state.segments) - dl_report.completed_segments
+            set dl_report.last_error to dl_run.failed_message
+            set dl_report.last_failed_index to dl_run.failed_index
             give back dl_report
         end
         set dl_assembled to assemble_output(dl_state, dl_state_path, dl_output, dl_options)
@@ -1717,7 +1890,7 @@ module AppAria2Lite
     end
 
     to parse_arguments(pa_args)
-        set pa_options to {connections: DEFAULT_CONNECTIONS, min_segment_size: DEFAULT_MIN_SEGMENT, max_retries: DEFAULT_MAX_RETRIES, base_delay_ms: DEFAULT_BASE_DELAY_MS, max_delay_ms: DEFAULT_MAX_DELAY_MS, state_path: "", output: "", source: "", expected_sha256: "", help: no, version: no}
+        set pa_options to {connections: DEFAULT_CONNECTIONS, min_segment_size: DEFAULT_MIN_SEGMENT, max_retries: DEFAULT_MAX_RETRIES, base_delay_ms: DEFAULT_BASE_DELAY_MS, max_delay_ms: DEFAULT_MAX_DELAY_MS, max_redirects: DEFAULT_MAX_REDIRECTS, state_path: "", output: "", source: "", expected_sha256: "", help: no, version: no}
         set pa_url to ""
         set pa_i to 0
         while pa_i < length(pa_args)
@@ -1761,6 +1934,11 @@ module AppAria2Lite
                 if pa_i < length(pa_args) then
                     set pa_options.max_delay_ms to non_negative_int(pa_args[pa_i], DEFAULT_MAX_DELAY_MS)
                 end
+            else if pa_arg is "--max-redirects" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.max_redirects to non_negative_int(pa_args[pa_i], DEFAULT_MAX_REDIRECTS)
+                end
             else if pa_arg is "--source" then
                 set pa_i to pa_i + 1
                 if pa_i < length(pa_args) then
@@ -1800,6 +1978,7 @@ module AppAria2Lite
             "      --max-retries N        transient retry budget (default 5)",
             "      --base-delay MS        initial backoff delay (default 100)",
             "      --max-delay MS         maximum backoff delay (default 8000)",
+            "      --max-redirects N      redirect hop limit (default 8)",
             "      --source FILE          local origin used by the deterministic transport",
             "      --expected-sha256 HEX  verify the assembled output digest",
             "      --ignore-range         simulate a server without Range support",

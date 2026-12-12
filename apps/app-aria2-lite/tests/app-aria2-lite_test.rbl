@@ -488,3 +488,186 @@ test "retry-after and expected digest options are parsed deterministically"
     expect t20_unknown.ok to be no
     expect text.contains(t20_unknown.message, "unknown option") to be yes
 end
+
+test "url parsing rejects invalid ports and resolves modern redirect forms"
+    import AppAria2Lite
+    set t21_url to AppAria2Lite.parse_url("https://[::1]:8443/a/b?x=1#frag")
+    expect t21_url.ok to be yes
+    expect t21_url.host to be "[::1]"
+    expect t21_url.port to be 8443
+    expect t21_url.path to be "/a/b"
+    expect t21_url.query to be "x=1"
+    expect t21_url.fragment to be "frag"
+    expect AppAria2Lite.parse_url("http://example.test:0/x").ok to be no
+    expect AppAria2Lite.parse_url("http://example.test:70000/x").ok to be no
+    expect AppAria2Lite.parse_url("http://[::1/x").ok to be no
+    expect AppAria2Lite.resolve_location("http://example.test/a/b?old=1#z", "?new=2") to be "http://example.test/a/b?new=2"
+    expect AppAria2Lite.resolve_location("http://example.test/a/b?old=1#z", "#f2") to be "http://example.test/a/b?old=1#f2"
+    expect AppAria2Lite.resolve_location("http://example.test/a/b.txt", "//cdn.test/z?q=1") to be "http://cdn.test/z?q=1"
+    expect AppAria2Lite.resolve_location("http://example.test/a/b.txt", "../c.txt?x=1#f") to be "http://example.test/c.txt?x=1#f"
+    expect AppAria2Lite.if_range_value({etag: "\"strong\"", last_modified: "Mon"}) to be "\"strong\""
+    expect AppAria2Lite.if_range_value({etag: "W/\"weak\"", last_modified: "Mon"}) to be "Mon"
+    expect AppAria2Lite.if_range_value({etag: "", last_modified: ""}) to be ""
+end
+
+test "download validates url output state and digest before touching the transport"
+    import AppAria2Lite
+    set t22_output to "tests/.aria2_t22.out"
+    AppAria2Lite.remove_quiet(t22_output)
+    set t22_transport to AppAria2Lite.transport_local("tests/.aria2_t22.missing", {})
+    set t22_url to AppAria2Lite.download("ftp://example.test/x", t22_output, {transport: t22_transport})
+    expect t22_url.ok to be no
+    expect t22_url.code to be "invalid_url"
+    set t22_output_missing to AppAria2Lite.download("http://example.test/x", "", {transport: t22_transport})
+    expect t22_output_missing.code to be "missing_output"
+    set t22_conflict to AppAria2Lite.download("http://example.test/x", t22_output, {transport: t22_transport, state_path: t22_output})
+    expect t22_conflict.code to be "state_conflicts_output"
+    set t22_checksum to AppAria2Lite.download("http://example.test/x", t22_output, {transport: t22_transport, expected_sha256: "abc"})
+    expect t22_checksum.code to be "invalid_checksum"
+    expect files.exists(t22_output) to be no
+    AppAria2Lite.remove_quiet(t22_output + ".aria2")
+end
+
+test "invalid content-length falls back to the actual body size"
+    import AppAria2Lite
+    set t23_output to "tests/.aria2_t23.out"
+    set t23_state to "tests/.aria2_t23.state"
+    AppAria2Lite.remove_quiet(t23_output)
+    AppAria2Lite.remove_quiet(t23_state)
+    set t23_body to "no-range-body-0123456789"
+    set t23_responses to [
+        {status: 200, headers: [{name: "Content-Length", value: "-99"}], body: t23_body}
+    ]
+    set t23_result to AppAria2Lite.download("http://origin.test/file", t23_output, {transport: AppAria2Lite.transport_scripted(t23_responses), connections: 4, min_segment_size: 1, state_path: t23_state, sleep: no})
+    expect t23_result.ok to be yes
+    expect t23_result.mode to be "single"
+    expect t23_result.total to be AppAria2Lite.byte_length(t23_body)
+    expect files.read(t23_output) to be t23_body
+    expect files.exists(t23_state) to be no
+    AppAria2Lite.remove_quiet(t23_output)
+end
+
+test "corrupt state still cleans stale orphan part files"
+    import AppAria2Lite
+    set t24_origin to "tests/.aria2_t24.origin"
+    set t24_output to "tests/.aria2_t24.out"
+    set t24_state to "tests/.aria2_t24.state"
+    set t24_text to "orphan-cleanup-payload\nsecond-line\n"
+    files.write(t24_origin, t24_text)
+    AppAria2Lite.remove_quiet(t24_output)
+    AppAria2Lite.remove_quiet(t24_state)
+    set t24_i to 0
+    while t24_i < 6
+        files.write(AppAria2Lite.segment_part_path(t24_state, t24_i), "orphan")
+        set t24_i to t24_i + 1
+    end
+    files.write(t24_state, "not-json-at-all\n")
+    set t24_result to AppAria2Lite.download("http://origin.test/file", t24_output, {transport: AppAria2Lite.transport_local(t24_origin, {}), connections: 2, min_segment_size: 1, state_path: t24_state, sleep: no})
+    expect t24_result.ok to be yes
+    expect t24_result.resumed to be no
+    expect files.read(t24_output) to be t24_text
+    set t24_j to 0
+    while t24_j < 6
+        expect files.exists(AppAria2Lite.segment_part_path(t24_state, t24_j)) to be no
+        set t24_j to t24_j + 1
+    end
+    expect files.exists(t24_state) to be no
+    AppAria2Lite.remove_quiet(t24_origin)
+    AppAria2Lite.remove_quiet(t24_output)
+end
+
+test "a later full response falls back to a single connection"
+    import AppAria2Lite
+    set t25_output to "tests/.aria2_t25.out"
+    set t25_state to "tests/.aria2_t25.state"
+    AppAria2Lite.remove_quiet(t25_output)
+    AppAria2Lite.remove_quiet(t25_state)
+    set t25_responses to [
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-0/6"}, {name: "Content-Length", value: "1"}], body: "A"},
+        {status: 200, headers: [{name: "Content-Length", value: "3"}], body: "ABC"},
+        {status: 200, headers: [{name: "Content-Length", value: "6"}], body: "ABCDEF"}
+    ]
+    set t25_result to AppAria2Lite.download("http://origin.test/file", t25_output, {transport: AppAria2Lite.transport_scripted(t25_responses), connections: 2, min_segment_size: 1, state_path: t25_state, sleep: no})
+    expect t25_result.ok to be yes
+    expect t25_result.mode to be "single"
+    expect t25_result.status to be "complete"
+    expect t25_result.total to be 6
+    expect files.read(t25_output) to be "ABCDEF"
+    expect files.exists(t25_state) to be no
+    AppAria2Lite.remove_quiet(t25_output)
+end
+
+test "failed segment reports the last failure details"
+    import AppAria2Lite
+    set t26_output to "tests/.aria2_t26.out"
+    set t26_state to "tests/.aria2_t26.state"
+    AppAria2Lite.remove_quiet(t26_output)
+    AppAria2Lite.remove_quiet(t26_state)
+    set t26_responses to [
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-0/8"}, {name: "Content-Length", value: "1"}], body: "A"},
+        {status: 503, headers: [{name: "Content-Length", value: "0"}], body: ""}
+    ]
+    set t26_result to AppAria2Lite.download("http://origin.test/file", t26_output, {transport: AppAria2Lite.transport_scripted(t26_responses), connections: 1, min_segment_size: 1, max_retries: 0, state_path: t26_state, sleep: no})
+    expect t26_result.ok to be no
+    expect t26_result.status to be "failed"
+    expect t26_result.code to be "segment_failed"
+    expect t26_result.failed_segments to be 1
+    expect t26_result.last_failed_index to be 0
+    expect text.contains(t26_result.last_error, "503") to be yes
+    expect files.exists(t26_output) to be no
+    set t26_loaded to AppAria2Lite.load_state(t26_state)
+    AppAria2Lite.cleanup_parts(t26_loaded.state, t26_state)
+    AppAria2Lite.remove_quiet(t26_output)
+end
+
+test "retry-after is honored but clamped to the maximum delay"
+    import AppAria2Lite
+    set t27_output to "tests/.aria2_t27.out"
+    set t27_state to "tests/.aria2_t27.state"
+    AppAria2Lite.remove_quiet(t27_output)
+    AppAria2Lite.remove_quiet(t27_state)
+    set t27_responses to [
+        {status: 503, headers: [{name: "Retry-After", value: "999"}, {name: "Content-Length", value: "0"}], body: ""},
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-0/4"}, {name: "Content-Length", value: "1"}], body: "A"},
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-3/4"}, {name: "Content-Length", value: "4"}], body: "WXYZ"}
+    ]
+    set t27_result to AppAria2Lite.download("http://origin.test/file", t27_output, {transport: AppAria2Lite.transport_scripted(t27_responses), connections: 1, min_segment_size: 1, max_retries: 1, base_delay_ms: 10, max_delay_ms: 50, state_path: t27_state, sleep: no})
+    expect t27_result.ok to be yes
+    expect t27_result.retries to be 1
+    expect t27_result.delays[0] to be 50
+    expect files.read(t27_output) to be "WXYZ"
+    AppAria2Lite.remove_quiet(t27_output)
+    AppAria2Lite.remove_quiet(t27_state)
+end
+
+test "resume state with a changed etag discards stale parts"
+    import AppAria2Lite
+    set t28_origin to "tests/.aria2_t28.origin"
+    set t28_output to "tests/.aria2_t28.out"
+    set t28_state to "tests/.aria2_t28.state"
+    set t28_text to "fresh-etag-content-after-change\n"
+    files.write(t28_origin, t28_text)
+    AppAria2Lite.remove_quiet(t28_output)
+    AppAria2Lite.remove_quiet(t28_state)
+    set t28_total to AppAria2Lite.byte_length(t28_text)
+    set t28_segments to AppAria2Lite.plan_ranges(t28_total, 2, 1)
+    set t28_index to 0
+    while t28_index < 2
+        set t28_seg to t28_segments[t28_index]
+        files.write(AppAria2Lite.segment_part_path(t28_state, t28_seg.index), "X")
+        set t28_seg.offset to t28_seg.length
+        set t28_seg.complete to yes
+        set t28_segments to AppAria2Lite.list_set_at(t28_segments, t28_index, t28_seg)
+        set t28_index to t28_index + 1
+    end
+    set t28_saved to {format: "app-aria2-lite-state", version: 1, url: "http://origin.test/file", final_url: "http://origin.test/file", output: t28_output, total: t28_total, etag: "\"old\"", last_modified: "", mode: "range", connections: 2, segment_size: t28_segments[0].length, created: 1, updated: 1, status: "downloading", completed_bytes: t28_total, segments: t28_segments}
+    files.write(t28_state, json.stringify(t28_saved))
+    set t28_transport to AppAria2Lite.transport_local(t28_origin, {etag: "\"new\""})
+    set t28_result to AppAria2Lite.download("http://origin.test/file", t28_output, {transport: t28_transport, connections: 2, min_segment_size: 1, state_path: t28_state, sleep: no})
+    expect t28_result.ok to be yes
+    expect t28_result.resumed to be no
+    expect files.read(t28_output) to be t28_text
+    expect files.exists(t28_state) to be no
+    AppAria2Lite.remove_quiet(t28_origin)
+    AppAria2Lite.remove_quiet(t28_output)
+end
