@@ -881,11 +881,30 @@ to fz_visible_length(fz_visible_length__fvl_text)
     end
     give back fz_visible_length__fvl_count
 end
+to fz_truncate_unterminated_ansi(fz_truncate_unterminated_ansi__tua_text)
+    set fz_truncate_unterminated_ansi__tua_i to 0
+    while fz_truncate_unterminated_ansi__tua_i < length(fz_truncate_unterminated_ansi__tua_text)
+        if fz_char_at(fz_truncate_unterminated_ansi__tua_text, fz_truncate_unterminated_ansi__tua_i) is FZ_ESC then
+            set fz_truncate_unterminated_ansi__tua_end to fz_ansi_end(fz_truncate_unterminated_ansi__tua_text, fz_truncate_unterminated_ansi__tua_i)
+            if fz_truncate_unterminated_ansi__tua_end > fz_truncate_unterminated_ansi__tua_i then
+                if fz_truncate_unterminated_ansi__tua_end >= length(fz_truncate_unterminated_ansi__tua_text) and fz_char_at(fz_truncate_unterminated_ansi__tua_text, length(fz_truncate_unterminated_ansi__tua_text) - 1) is not "m" then
+                    give back text.slice(fz_truncate_unterminated_ansi__tua_text, 0, fz_truncate_unterminated_ansi__tua_i)
+                end
+                set fz_truncate_unterminated_ansi__tua_i to fz_truncate_unterminated_ansi__tua_end
+            else
+                set fz_truncate_unterminated_ansi__tua_i to fz_truncate_unterminated_ansi__tua_i + 1
+            end
+        else
+            set fz_truncate_unterminated_ansi__tua_i to fz_truncate_unterminated_ansi__tua_i + 1
+        end
+    end
+    give back fz_truncate_unterminated_ansi__tua_text
+end
 to fz_fit(fz_fit__fft_text, fz_fit__fft_width)
     if fz_fit__fft_width <= 0 then
         give back ""
     end
-    set fz_fit__fft_value to to_text(fz_fit__fft_text)
+    set fz_fit__fft_value to fz_truncate_unterminated_ansi(to_text(fz_fit__fft_text))
     set fz_fit__fft_visible to fz_visible_length(fz_fit__fft_value)
     if fz_fit__fft_visible <= fz_fit__fft_width then
         set fz_fit__fft_out to fz_fit__fft_value
