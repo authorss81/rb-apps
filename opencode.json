@@ -6,24 +6,5 @@
     "bash": "allow",
     "edit": "allow",
     "webfetch": "allow"
-  },
-  "agent": {
-    "reviewer": {
-      "mode": "primary",
-      "permission": {
-        "edit": "deny",
-        "write": "deny",
-        "bash": "deny",
-        "task": "deny",
-        "webfetch": "deny",
-        "websearch": "deny",
-        "external_directory": "deny",
-        "todowrite": "deny",
-        "skill": "deny",
-        "lsp": "deny",
-        "question": "deny",
-        "doom_loop": "deny"
-      }
-    }
   }
 }
