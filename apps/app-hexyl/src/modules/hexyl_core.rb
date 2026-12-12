@@ -625,6 +625,7 @@ module Hexyl
         if offset < 0 then
             give back no
         end
+        set offset to math.floor(offset)
         if offset + length(needle) > length(data) then
             give back no
         end

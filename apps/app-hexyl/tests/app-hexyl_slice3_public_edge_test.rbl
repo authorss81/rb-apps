@@ -1,0 +1,162 @@
+// app-hexyl slice 3 public edge coverage: direct failure and boundary tests for
+// exported helpers that earlier suites only exercised indirectly. Every test
+// is deterministic and file-backed cases clean up their own /tmp artifacts.
+
+// ---- Text, UTF-8 and sanitising helpers -----------------------------------
+test "hexyl public edge: UTF-8 codepoint decoding rejects empty and oversized groups"
+    import hexyl_core as hx
+    expect hx.hx_utf8_codepoint(nothing) to be 0
+    expect hx.hx_utf8_codepoint([]) to be 0
+    expect hx.hx_utf8_codepoint([65]) to be 65
+    expect hx.hx_utf8_codepoint([195, 169]) to be 233
+    expect hx.hx_utf8_codepoint([226, 130, 172]) to be 8364
+    expect hx.hx_utf8_codepoint([240, 159, 146, 169]) to be 128169
+    expect hx.hx_utf8_codepoint([65, 66, 67, 68, 69]) to be 0
+end
+test "hexyl public edge: sanitize replaces control bytes and keeps safe Unicode"
+    import hexyl_core as hx
+    expect hx.hx_sanitize("ab") to be "ab"
+    expect hx.hx_sanitize(bytes.text([65, 7, 66])) to be "A?B"
+    expect hx.hx_sanitize(bytes.text([65, 127, 66])) to be "A?B"
+    expect hx.hx_sanitize("é") to be "é"
+    expect hx.hx_sanitize(123) to be "123"
+end
+test "hexyl public edge: splitting quoted commands handles escapes and open quotes"
+    import hexyl_core as hx
+    expect hx.hx_split_quoted("") to be []
+    expect hx.hx_split_quoted("a b") to be ["a", "b"]
+    expect hx.hx_split_quoted("\"a b\" c") to be ["a b", "c"]
+    expect hx.hx_split_quoted("'a b'") to be ["a b"]
+    expect hx.hx_split_quoted("a\\ b") to be ["a b"]
+    expect hx.hx_split_quoted("\"unterminated") to be ["unterminated"]
+    expect hx.hx_split_quoted("a \"\" b") to be ["a", "", "b"]
+end
+
+// ---- Byte formatting and styling ------------------------------------------
+test "hexyl public edge: hex bytes reject invalid values and truncate decimals"
+    import hexyl_core as hx
+    expect hx.hx_hex_byte(0) to be "00"
+    expect hx.hx_hex_byte(10) to be "0a"
+    expect hx.hx_hex_byte(255) to be "ff"
+    expect hx.hx_hex_byte(65.9) to be "41"
+    expect hx.hx_hex_byte(-1) to be "??"
+    expect hx.hx_hex_byte(256) to be "??"
+    expect hx.hx_hex_byte(nothing) to be "??"
+end
+test "hexyl public edge: printable predicates cover the full byte range"
+    import hexyl_core as hx
+    expect hx.hx_is_printable(31) to be no
+    expect hx.hx_is_printable(32) to be yes
+    expect hx.hx_is_printable(126) to be yes
+    expect hx.hx_is_printable(127) to be no
+    expect hx.hx_is_printable(255) to be no
+    expect hx.hx_is_printable(nothing) to be no
+    expect hx.hx_printable(31) to be "."
+    expect hx.hx_printable(32) to be " "
+    expect hx.hx_printable(65) to be "A"
+    expect hx.hx_printable(126) to be "~"
+    expect hx.hx_printable(127) to be "."
+    expect hx.hx_printable("x") to be "."
+end
+test "hexyl public edge: class labels, color codes and styled cells fall back safely"
+    import hexyl_core as hx
+    expect hx.hx_class_label("nul") to be "NUL"
+    expect hx.hx_class_label("control") to be "CTL"
+    expect hx.hx_class_label("whitespace") to be "WS"
+    expect hx.hx_class_label("printable") to be "TXT"
+    expect hx.hx_class_label("high") to be "HI"
+    expect hx.hx_class_label("bogus") to be "??"
+    expect hx.hx_class_label(nothing) to be "??"
+    expect hx.hx_colorize("X", "printable") to be hx.hx_ansi(hx.hx_class_code("printable")) + "X" + hx.hx_ansi(0)
+    expect hx.hx_colorize("X", "bogus") to be hx.hx_ansi(0) + "X" + hx.hx_ansi(0)
+    expect hx.hx_style_cell("A", "printable", no, no) to be "A"
+    expect hx.hx_style_cell("A", "printable", no, yes) to be "A"
+    expect hx.hx_style_cell("A", "printable", yes, no) to be hx.hx_ansi(92) + "A" + hx.hx_ansi(0)
+    expect hx.hx_style_cell("A", "printable", yes, yes) to be hx.hx_ansi(7) + hx.hx_ansi(92) + "A" + hx.hx_ansi(0) + hx.hx_ansi(27)
+end
+test "hexyl public edge: match helpers reject bad input and respect boundaries"
+    import hexyl_core as hx
+    expect hx.hx_cell_in_match(0, nothing, 1) to be no
+    expect hx.hx_cell_in_match(0, 0, 0) to be no
+    expect hx.hx_cell_in_match(-1, 0, 1) to be no
+    expect hx.hx_cell_in_match(0, 0, 1) to be yes
+    expect hx.hx_cell_in_match(1, 0, 2) to be yes
+    expect hx.hx_cell_in_match(2, 0, 2) to be no
+    expect hx.hx_cell_in_match(4, 2, 3) to be yes
+    expect hx.hx_cell_in_match(5, 2, 3) to be no
+    expect hx.hx_match_at(nothing, 0, [1]) to be no
+    expect hx.hx_match_at([1], 0, nothing) to be no
+    expect hx.hx_match_at([1], "x", [1]) to be no
+    expect hx.hx_match_at([1], -1, [1]) to be no
+    expect hx.hx_match_at([1, 2], 1, [1, 2]) to be no
+    expect hx.hx_match_at([1, 2, 3], 1, [2, 3]) to be yes
+    expect hx.hx_match_at([1, 2, 3], 1.9, [2, 3]) to be yes
+end
+
+// ---- Headers and row wrappers ---------------------------------------------
+test "hexyl public edge: column header wrappers handle empty and narrow widths"
+    import hexyl_core as hx
+    set wide to hx.hx_column_header(2)
+    expect text.contains(wide, "Offset") to be yes
+    expect text.contains(wide, "00 01") to be yes
+    expect text.contains(hx.hx_column_header(0), "Offset") to be yes
+    expect text.contains(hx.hx_column_header(1), "|A|") to be yes
+end
+test "hexyl public edge: row and page wrappers render partial and empty data"
+    import hexyl_core as hx
+    expect hx.hx_render_row([65, 66], 0, 2) to be "00000000  41 42  |AB|"
+    expect text.contains(hx.hx_render_colored_row([65, 66], 0, 2), hx.hx_ansi(hx.hx_class_code("printable"))) to be yes
+    expect hx.hx_render_page([65, 66, 67], 0, 2, 2, no) to be "00000000  41 42  |AB|\n00000002  43     |C |"
+    expect hx.hx_render_page([], 0, 2, 2, no) to be ""
+end
+test "hexyl public edge: headers sanitize unsafe paths and report empty files"
+    import hexyl_core as hx
+    set empty to hx.hx_initial_state(hx.hx_default_options(), [])
+    expect hx.hx_header(empty) to be "app-hexyl 0.1.0  -  0 bytes  offset 00000000  page 0/0"
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/" + bytes.text([27]) + "evil.bin"
+    set dirty to hx.hx_initial_state(options, [65])
+    set header to hx.hx_header(dirty)
+    expect text.contains(header, "?evil.bin") to be yes
+    expect text.contains(header, bytes.text([27])) to be no
+    expect text.contains(header, "page 1/1") to be yes
+end
+test "hexyl public edge: long help text documents every output and store mode"
+    import hexyl_core as hx
+    set help to hx.hx_help_text()
+    expect text.contains(help, "app-hexyl 0.1.0") to be yes
+    expect text.contains(help, "Usage:") to be yes
+    expect text.contains(help, "--interactive") to be yes
+    expect text.contains(help, "--check-store") to be yes
+    expect text.contains(help, "--repair-store") to be yes
+    expect text.contains(help, "--prune-store") to be yes
+    expect text.contains(help, "--merge-store") to be yes
+    expect text.contains(help, "--from-hex") to be yes
+    expect text.contains(help, "Keys in interactive mode:") to be yes
+end
+
+// ---- Persistence failure paths --------------------------------------------
+test "hexyl public edge: writing a store into a missing directory fails cleanly"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-public-missing-dir/never-created/store.json"
+    if files.exists("/tmp/app-hexyl-public-missing-dir") is yes then
+        files.delete("/tmp/app-hexyl-public-missing-dir")
+    end
+    set written to store.hs_store_write(path, store.hs_default())
+    expect written.ok to be no
+    expect text.contains(written.message, "cannot save bookmarks") to be yes
+    expect files.exists(path) to be no
+end
+test "hexyl public edge: invalid store writes leave the previous on-disk state intact"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-public-invalid-write.json"
+    store.hs_store_delete(path)
+    set saved to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "keep", 7, 1).store
+    expect store.hs_store_write(path, saved).ok to be yes
+    set rejected to store.hs_bookmark_set(store.hs_default(), "", "bad", 1, 1)
+    expect rejected.ok to be no
+    set unchanged to store.hs_store_read(path)
+    expect unchanged.ok to be yes
+    expect store.hs_bookmark_get(unchanged.store, "/tmp/a.bin", "keep") to be 7
+    store.hs_store_delete(path)
+end
