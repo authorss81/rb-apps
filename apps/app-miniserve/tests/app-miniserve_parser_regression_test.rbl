@@ -1,0 +1,67 @@
+test "parser regression tolerates non-numeric bounds and helpers"
+    import MiniServeHttp
+    import MiniServeText
+    set unbounded to MiniServeHttp.parse_request_bounded("GET / HTTP/1.1\r\nHost: x\r\n\r\n", nothing, nothing)
+    expect unbounded.ok to be yes
+    expect unbounded.request.path to be "/"
+    set chunked to MiniServeHttp.parse_request_bounded("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", nothing, nothing)
+    expect chunked.ok to be yes
+    expect chunked.request.body to be "hello"
+    set non_text to MiniServeHttp.parse_request_bounded(42, 1, 1)
+    expect non_text.ok to be no
+    expect non_text.fatal to be yes
+    expect MiniServeText.slice_safe("abc", nothing, 2) to be ""
+    expect MiniServeText.slice_safe("abc", 1, nothing) to be ""
+    expect MiniServeText.char_at("abc", nothing) to be ""
+    set taken to MiniServeText.take_bytes_checked("abc", nothing)
+    expect taken.ok to be yes
+    expect taken.text to be ""
+end
+
+test "parser regression handles absolute targets queries and byte lengths"
+    import MiniServeHttp
+    import MiniServeText
+    set bare to MiniServeHttp.parse_request("GET http://example.test HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect bare.ok to be yes
+    expect bare.request.path to be "/"
+    expect bare.request.query to be ""
+    set query_only to MiniServeHttp.parse_request("GET http://example.test?q=a+b HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect query_only.ok to be yes
+    expect query_only.request.path to be "/"
+    expect MiniServeHttp.query_value(query_only.request.query_params, "q") to be "a b"
+    set asterisk to MiniServeHttp.parse_request("OPTIONS * HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect asterisk.ok to be yes
+    expect asterisk.request.path to be "*"
+    set payload to "héllo"
+    set raw to "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: " + to_text(MiniServeText.byte_length(payload)) + "\r\n\r\n" + payload
+    set parsed to MiniServeHttp.parse_request(raw)
+    expect parsed.ok to be yes
+    expect parsed.request.body to be payload
+    expect parsed.consumed to be length(raw)
+end
+
+test "parser regression rejects smuggled framing and bare carriage returns"
+    import MiniServeHttp
+    set both to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    expect both.ok to be no
+    expect both.fatal to be yes
+    expect both.message to be "conflicting content-length and transfer-encoding"
+    set conflicting to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
+    expect conflicting.ok to be no
+    expect conflicting.fatal to be yes
+    expect conflicting.message to be "conflicting content-length"
+    set folded to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\r\n\tb\r\n\r\n")
+    expect folded.ok to be no
+    expect folded.fatal to be yes
+    expect folded.message to be "obsolete line folding"
+    set plus_cl to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\nhello")
+    expect plus_cl.ok to be no
+    expect plus_cl.fatal to be yes
+    set minus_cl to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: -0\r\n\r\n")
+    expect minus_cl.ok to be no
+    expect minus_cl.fatal to be yes
+    set bare_cr to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: x\rX-Test: injected\r\n\r\n")
+    expect bare_cr.ok to be no
+    expect bare_cr.fatal to be yes
+    expect bare_cr.message to be "invalid line ending"
+end

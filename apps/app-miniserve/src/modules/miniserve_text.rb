@@ -10,6 +10,9 @@ module MiniServeText
         if not is_text(ts_value) then
             give back ""
         end
+        if not is_number(ts_start) or not is_number(ts_count) then
+            give back ""
+        end
         set ts_start_ok to floor(ts_start)
         if ts_start_ok < 0 then
             set ts_start_ok to 0
@@ -33,6 +36,9 @@ module MiniServeText
 
     to char_at(tc_value, tc_index)
         if not is_text(tc_value) then
+            give back ""
+        end
+        if not is_number(tc_index) then
             give back ""
         end
         if tc_index < 0 or tc_index >= length(tc_value) then
@@ -60,7 +66,10 @@ module MiniServeText
 
     to take_bytes_checked(tbc_value, tbc_count)
         set tbc_bytes to bytes_of(tbc_value)
-        set tbc_size to floor(tbc_count)
+        set tbc_size to 0
+        if is_number(tbc_count) then
+            set tbc_size to floor(tbc_count)
+        end
         if tbc_size < 0 then
             set tbc_size to 0
         end
