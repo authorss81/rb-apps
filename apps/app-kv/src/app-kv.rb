@@ -216,7 +216,14 @@ module AppKv
         if not is_record(vs_snapshot) then
             give back no
         end
-        if not is_number(field_or(vs_snapshot, "seq", nothing)) then
+        set vs_seq to field_or(vs_snapshot, "seq", nothing)
+        if not is_number(vs_seq) then
+            give back no
+        end
+        if vs_seq < 0 then
+            give back no
+        end
+        if floor(vs_seq) is not vs_seq then
             give back no
         end
         if not is_record(field_or(vs_snapshot, "entries", nothing)) then
@@ -228,13 +235,13 @@ module AppKv
         if not is_record(vt_tx) then
             give back no
         end
-        if not is_record(field_or(vt_tx, "snapshot", nothing)) then
+        if not valid_snapshot(field_or(vt_tx, "snapshot", nothing)) then
             give back no
         end
         if not is_list(field_or(vt_tx, "ops", nothing)) then
             give back no
         end
-        if not is_record(field_or(vt_tx, "state", nothing)) then
+        if not valid_store_state(field_or(vt_tx, "state", nothing)) then
             give back no
         end
         give back yes
@@ -452,6 +459,9 @@ module AppKv
         give back hash_sha256(fr_payload) + " " + fr_payload + "\n"
     end
     to parse_record_line(pl_line)
+        if not is_text(pl_line) then
+            give back {ok: no, record: nothing, message: "record line must be text"}
+        end
         if trim(pl_line) is "" then
             give back {ok: no, record: nothing, message: "blank line"}
         end
@@ -891,6 +901,9 @@ module AppKv
         end
         if not is_number(ms_seq) then
             give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a number."}
+        end
+        if ms_seq < 0 then
+            give back {ok: no, snapshot: nothing, message: "Snapshot sequence must not be negative."}
         end
         if floor(ms_seq) is not ms_seq then
             give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a whole number."}
@@ -1683,7 +1696,11 @@ module AppKv
         if not is_text(rb_header.body_sha256) then
             give back backup_failure("Backup manifest has no body checksum.")
         end
-        if not is_text(field_or(rb_header, "source", nothing)) then
+        set rb_source to field_or(rb_header, "source", nothing)
+        if not is_text(rb_source) then
+            give back backup_failure("Backup manifest has no source.")
+        end
+        if trim(rb_source) is "" then
             give back backup_failure("Backup manifest has no source.")
         end
         set rb_created to field_or(rb_header, "created", nothing)

@@ -450,6 +450,9 @@ module HexylStore
         if is_number(hs_store_parse__sp_version) is no then
             give back {ok: no, store: hs_default(), message: "bookmark store has no numeric version", recovered: yes, skipped: 0}
         end
+        if math.floor(hs_store_parse__sp_version) is not hs_store_parse__sp_version then
+            give back {ok: no, store: hs_default(), message: "unsupported bookmark store version " + to_text(hs_store_parse__sp_version), recovered: yes, skipped: 0}
+        end
         if math.floor(hs_store_parse__sp_version) is not HS_STORE_VERSION then
             give back {ok: no, store: hs_default(), message: "unsupported bookmark store version " + to_text(hs_store_parse__sp_version), recovered: yes, skipped: 0}
         end

@@ -1,0 +1,273 @@
+test "page size clamps every degenerate terminal height"
+    import app_fzf_core
+    expect app_fzf_core.fz_page_size(24) to be 21
+    expect app_fzf_core.fz_page_size(5) to be 2
+    expect app_fzf_core.fz_page_size(4) to be 1
+    expect app_fzf_core.fz_page_size(3) to be 1
+    expect app_fzf_core.fz_page_size(0) to be 1
+    expect app_fzf_core.fz_page_size(-99) to be 1
+end
+test "collect raw keys returns the first key and tolerates empty input"
+    import app_fzf_core
+    set keys to app_fzf_core.fz_collect_raw_keys("j")
+    expect keys[0] to be "j"
+    expect length(keys) >= 1 to be yes
+    set empty to app_fzf_core.fz_collect_raw_keys("")
+    expect empty[0] to be ""
+    expect length(empty) >= 1 to be yes
+end
+test "filter output preserves order limits separators and empty queries"
+    import app_fzf_core
+    set limited to app_fzf_core.fz_filter_output_with_options(["b", "a", "c"], "", no, no, {max_results: 2})
+    expect limited.ok to be yes
+    expect limited.count to be 2
+    expect limited.items to be ["b", "a"]
+    expect limited.output to be "b\na"
+    set query to app_fzf_core.fz_filter_output_with_options(["b", "a"], "", yes, no, {max_results: 1})
+    expect query.output to be "\nb"
+    expect query.count to be 1
+    set nul to app_fzf_core.fz_filter_output_with_options(["b", "a"], "", no, yes, {})
+    expect nul.output to be "b" + bytes.text([0]) + "a"
+    set scored to app_fzf_core.fz_filter_output_with_options(["beta", "alpha"], "b", yes, no, {})
+    expect scored.output to be "b\nbeta"
+    expect scored.count to be 1
+    set missing to app_fzf_core.fz_filter_output_with_options(["alpha"], "zzz", yes, no, {})
+    expect missing.count to be 0
+    expect missing.items to be []
+    expect missing.output to be "zzz"
+end
+test "usage and version text are stable for callers and scripts"
+    import app_fzf_core
+    set usage to app_fzf_core.fz_usage()
+    expect text.starts_with(usage, "app-fzf 0.1.0") to be yes
+    expect text.contains(usage, "Usage:") to be yes
+    expect text.contains(usage, "Binding syntax:") to be yes
+    expect text.contains(usage, "--history-import") to be yes
+    expect app_fzf_core.fz_version_text("ignored") to be "app-fzf 0.1.0"
+    expect app_fzf_core.fz_version_text("") to be app_fzf_core.fz_version_text("x")
+end
+test "interactive loops terminate when the state is already finished"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta"], {multi: yes, output_file: ""}, [])
+    set state to app_fzf_core.fz_set_query(state, "al")
+    set state to app_fzf_core.fz_accept(state)
+    set options to app_fzf_core.fz_parse_args(["--input", "tests/unused.txt"])
+    set line to app_fzf_core.fz_interactive_loop(state, options)
+    expect line.ok to be yes
+    expect line.accepted to be yes
+    expect line.count to be 1
+    expect line.output to be "alpha"
+    set raw_options to app_fzf_core.fz_parse_args(["--input", "tests/unused.txt", "--tui", "raw"])
+    set raw to app_fzf_core.fz_interactive_loop_raw(state, raw_options)
+    expect raw.ok to be yes
+    expect raw.accepted to be yes
+    expect raw.output to be "alpha"
+end
+test "main runs a filter result without printing and persists an empty file"
+    import app_fzf_core
+    set input to "tests/app_fzf_recovery_main_in.txt"
+    set output to "tests/app_fzf_recovery_main_out.txt"
+    for each candidate in [input, output, output + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(input, "alpha\nbeta\n")
+    app_fzf_core.fz_main(["--filter", "zzz", "--input", input, "--output", output])
+    expect files.exists(output) to be yes
+    expect files.read(output) to be ""
+    for each candidate in [input, output, output + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "slice and lazy ranges clamp negative starts and counts"
+    import app_fzf_core
+    expect app_fzf_core.fz_slice([1, 2, 3], -2, 2) to be [1, 2]
+    expect app_fzf_core.fz_slice([1, 2, 3], 0, -5) to be []
+    expect app_fzf_core.fz_slice([1, 2, 3], -2, -1) to be []
+    set ranged to app_fzf_core.fz_make_result_range(["a", "b", "c"], -1, 2)
+    expect length(ranged) to be 2
+    expect ranged[0].item to be "a"
+    expect ranged[0].index to be 0
+    expect ranged[1].item to be "b"
+    expect app_fzf_core.fz_make_result_range(["a"], 0, -3) to be []
+end
+test "unsigned parsing rejects malformed numbers and accepts leading zeroes"
+    import app_fzf_core
+    expect app_fzf_core.fz_parse_uint("0") to be 0
+    expect app_fzf_core.fz_parse_uint("007") to be 7
+    expect app_fzf_core.fz_parse_uint("42") to be 42
+    expect app_fzf_core.fz_parse_uint("") to be nothing
+    expect app_fzf_core.fz_parse_uint("+1") to be nothing
+    expect app_fzf_core.fz_parse_uint("-1") to be nothing
+    expect app_fzf_core.fz_parse_uint(" 1") to be nothing
+    expect app_fzf_core.fz_parse_uint("1 ") to be nothing
+    expect app_fzf_core.fz_parse_uint("1.5") to be nothing
+    expect app_fzf_core.fz_parse_uint("1e3") to be nothing
+end
+test "take value reports missing operands and supports inline values"
+    import app_fzf_core
+    set args to ["--input", "file.txt"]
+    set inline to app_fzf_core.fz_take_value(args, 0, "inline.txt", "--input")
+    expect inline.value to be "inline.txt"
+    expect inline.next to be 1
+    expect inline.error to be nothing
+    set separated to app_fzf_core.fz_take_value(args, 0, nothing, "--input")
+    expect separated.value to be "file.txt"
+    expect separated.next to be 2
+    expect separated.error to be nothing
+    set missing to app_fzf_core.fz_take_value(args, 1, nothing, "--input")
+    expect missing.value to be ""
+    expect missing.next to be 2
+    expect text.contains(missing.error, "--input needs a value") to be yes
+end
+test "history snapshot recover clear and export handle missing and unsafe files"
+    import app_fzf_core
+    set path to "tests/app_fzf_recovery_history.txt"
+    set backup to path + ".bak"
+    set missing to "tests/app_fzf_recovery_history_missing.txt"
+    for each candidate in [path, backup, missing, missing + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set nul to bytes.text([0])
+    expect app_fzf_core.fz_history_snapshot("").ok to be no
+    set fresh to app_fzf_core.fz_history_snapshot(missing)
+    expect fresh.ok to be yes
+    expect fresh.fresh to be yes
+    expect fresh.entries to be []
+    expect app_fzf_core.fz_history_verify("").ok to be no
+    expect app_fzf_core.fz_history_export("", 5).ok to be no
+    set empty_export to app_fzf_core.fz_history_export(missing, 5)
+    expect empty_export.ok to be yes
+    expect empty_export.count to be 0
+    expect empty_export.total to be 0
+    expect empty_export.text to be ""
+    expect app_fzf_core.fz_history_recover("").ok to be no
+    set fresh_recover to app_fzf_core.fz_history_recover(missing)
+    expect fresh_recover.ok to be yes
+    expect fresh_recover.fresh to be yes
+    set missing_backup to missing + ".bak"
+    files.write(missing_backup, "one\ntwo\n")
+    set restored to app_fzf_core.fz_history_recover(missing)
+    expect restored.ok to be yes
+    expect restored.recovered to be yes
+    expect restored.restored to be yes
+    expect restored.backup_used to be yes
+    expect restored.entries to be ["one", "two"]
+    expect files.read(missing) to be "one\ntwo"
+    files.delete(missing)
+    files.write(missing_backup, "bad" + nul + "line")
+    set unusable to app_fzf_core.fz_history_recover(missing)
+    expect unusable.ok to be no
+    expect unusable.backup_used to be yes
+    expect text.contains(unusable.message, "unusable") to be yes
+    files.write(missing_backup, "x")
+    set cleared to app_fzf_core.fz_history_clear(missing)
+    expect cleared.ok to be yes
+    expect cleared.cleared to be 0
+    expect cleared.fresh to be yes
+    expect cleared.backup to be yes
+    expect files.exists(missing_backup) to be no
+    for each candidate in [path, backup, missing, missing + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "history writes fail safely for unwritable targets and invalid inputs"
+    import app_fzf_core
+    set missing_dir to "tests/app_fzf_recovery_missing_dir/out.txt"
+    set failed to app_fzf_core.fz_history_append(missing_dir, "x", 5, no)
+    expect failed.ok to be no
+    expect failed.wrote to be no
+    expect text.contains(failed.message, "Cannot write") to be yes
+    expect files.exists(missing_dir) to be no
+    set no_path to app_fzf_core.fz_history_append("", "x", 5, no)
+    expect no_path.ok to be yes
+    expect no_path.wrote to be no
+    set no_query to app_fzf_core.fz_history_append("tests/app_fzf_recovery_history_empty.txt", "", 5, no)
+    expect no_query.ok to be yes
+    expect no_query.wrote to be no
+    set bad_newline to app_fzf_core.fz_history_append("tests/app_fzf_recovery_history_empty.txt", "bad\nline", 5, no)
+    expect bad_newline.ok to be no
+    expect bad_newline.wrote to be no
+    expect text.contains(bad_newline.message, "single line") to be yes
+    expect files.exists("tests/app_fzf_recovery_history_empty.txt") to be no
+end
+test "argument validation rejects missing values conflicting actions and bad counts"
+    import app_fzf_core
+    expect text.contains(app_fzf_core.fz_parse_args(["--input"]).error, "needs a value") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--workers", "0"]).error, "between 1 and 64") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--workers", "65"]).error, "between 1 and 64") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--workers", "many"]).error, "between 1 and 64") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--preview-lines", "10001"]).error, "at most") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--history", "h", "--history-clear", "--history-verify"]).error, "Only one history action") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--history-clear"]).error, "need --history") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--history", "h", "--history-import", "h"]).error, "different files") to be yes
+    expect app_fzf_core.fz_parse_args(["--input=file.txt"]).input to be "file.txt"
+    expect app_fzf_core.fz_parse_args(["--filter="]).filter to be ""
+    expect app_fzf_core.fz_parse_args(["--limit", "0"]).max_results to be 0
+end
+test "candidate loading handles missing inputs and ignore-missing skips"
+    import app_fzf_core
+    set none to app_fzf_core.fz_load_candidates(app_fzf_core.fz_default_options(nothing))
+    expect none.ok to be no
+    expect text.contains(none.message, "No input file") to be yes
+    set missing to "tests/app_fzf_recovery_no_such_input.txt"
+    if files.exists(missing) then
+        files.delete(missing)
+    end
+    set strict to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", missing]))
+    expect strict.ok to be no
+    expect text.contains(strict.message, "Cannot read") to be yes
+    set relaxed_options to app_fzf_core.fz_parse_args(["--input", missing, "--ignore-missing"])
+    set relaxed to app_fzf_core.fz_load_candidates(relaxed_options)
+    expect relaxed.ok to be yes
+    expect relaxed.candidates to be []
+    expect relaxed.skipped to be 1
+    expect length(relaxed.warnings) to be 1
+end
+test "batch planning and bounding tolerate degenerate counts and limits"
+    import app_fzf_core
+    expect app_fzf_core.fz_batch_sizes(0, 4) to be []
+    expect app_fzf_core.fz_batch_sizes(-3, 4) to be []
+    expect app_fzf_core.fz_batch_sizes(5, 0) to be [5]
+    expect app_fzf_core.fz_batch_sizes(5, 2) to be [3, 2]
+    expect app_fzf_core.fz_batch_sizes(10, 64) to be [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    set scheduled to app_fzf_core.fz_schedule_batches([1, 2, 3], 0)
+    expect length(scheduled) to be 1
+    expect scheduled[0] to be [1, 2, 3]
+    set parallel to app_fzf_core.fz_schedule_batches([1, 2, 3], 3)
+    expect length(parallel) to be 3
+    expect parallel[0] to be [1]
+    expect parallel[2] to be [3]
+    expect app_fzf_core.fz_schedule_batches([], 8) to be []
+    set unbounded to app_fzf_core.fz_bound_candidates(["a", "b"], -1)
+    expect unbounded.candidates to be ["a", "b"]
+    expect unbounded.dropped to be 0
+    set bounded to app_fzf_core.fz_bound_candidates(["a", "b", "c"], 2)
+    expect bounded.candidates to be ["b", "c"]
+    expect bounded.dropped to be 1
+end
+test "safe writes report failures without leaving partial or temporary files"
+    import app_fzf_core
+    set target to "tests/app_fzf_recovery_missing_dir/out.txt"
+    set failed to app_fzf_core.fz_write_file_safe(target, "content", no)
+    expect failed.ok to be no
+    expect failed.wrote to be no
+    expect failed.restored to be no
+    expect text.contains(failed.message, "Cannot write") to be yes
+    expect files.exists(target) to be no
+    expect files.exists(target + ".tmp") to be no
+    set state to app_fzf_core.fz_initial_state(["alpha"], {multi: yes}, [])
+    set state to app_fzf_core.fz_accept(state)
+    set options to app_fzf_core.fz_parse_args(["--output", target])
+    set persisted to app_fzf_core.fz_persist_output(state, options)
+    expect persisted.ok to be no
+    expect persisted.wrote to be no
+    expect persisted.output to be "alpha"
+end

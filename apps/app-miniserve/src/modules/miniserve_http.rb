@@ -305,6 +305,24 @@ module MiniServeHttp
         give back no
     end
 
+    to has_bare_cr(hbc_text)
+        import MiniServeText
+        if not is_text(hbc_text) then
+            give back no
+        end
+        set hbc_i to 0
+        while hbc_i < length(hbc_text)
+            if MiniServeText.char_at(hbc_text, hbc_i) is "\r" then
+                if MiniServeText.char_at(hbc_text, hbc_i + 1) is not "\n" then
+                    give back yes
+                end
+                set hbc_i to hbc_i + 1
+            end
+            set hbc_i to hbc_i + 1
+        end
+        give back no
+    end
+
     to find_header_end(fh_text)
         import MiniServeText
         set fh_crlf to text.index_of(fh_text, "\r\n\r\n")
@@ -614,6 +632,9 @@ module MiniServeHttp
             end
         end
         set pr_header_text to MiniServeText.slice_safe(pr_raw, 0, pr_head.index)
+        if has_bare_cr(pr_header_text) is yes then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid line ending", fatal: yes}
+        end
         set pr_lines to split_header_lines(pr_header_text)
         if length(pr_lines) is 0 then
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "empty request", fatal: yes}

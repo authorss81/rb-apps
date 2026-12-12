@@ -1,0 +1,388 @@
+// app-markdown Slice 9 public API edge-case coverage.
+//
+// Every public helper that was previously exercised only through the parser or
+// CLI is called directly here with malformed, empty or boundary input. The
+// tests are deterministic and clean up all generated artifacts.
+test "block helpers cover empty malformed and unterminated input"
+    import AppMarkdown
+
+    expect AppMarkdown.parse_blocks([]).blocks to be []
+    expect AppMarkdown.parse_blocks([]).defs to be []
+
+    set s9a_atx to AppMarkdown.parse_atx_heading("   ### Edge ###  ")
+    expect s9a_atx.ok to be yes
+    expect s9a_atx.level to be 3
+    expect s9a_atx.text to be "Edge"
+    expect AppMarkdown.parse_atx_heading("####### too deep").ok to be no
+    expect AppMarkdown.parse_atx_heading("#nospace").ok to be no
+    expect AppMarkdown.parse_atx_heading("    # indented").ok to be no
+    expect AppMarkdown.parse_atx_heading("######").ok to be yes
+    expect AppMarkdown.parse_atx_heading("######").level to be 6
+
+    expect AppMarkdown.setext_level("===") to be 1
+    expect AppMarkdown.setext_level("---") to be 2
+    expect AppMarkdown.setext_level("= =") to be 0
+    expect AppMarkdown.setext_level("===x") to be 0
+    expect AppMarkdown.setext_level("    ===") to be 0
+    expect AppMarkdown.setext_level("") to be 0
+
+    expect AppMarkdown.is_thematic_break("***") to be yes
+    expect AppMarkdown.is_thematic_break("* * *") to be yes
+    expect AppMarkdown.is_thematic_break("___") to be yes
+    expect AppMarkdown.is_thematic_break("- - -") to be yes
+    expect AppMarkdown.is_thematic_break("--") to be no
+    expect AppMarkdown.is_thematic_break("*-*") to be no
+    expect AppMarkdown.is_thematic_break("    ***") to be no
+
+    expect AppMarkdown.is_blockquote_line("> quoted") to be yes
+    expect AppMarkdown.is_blockquote_line("   > quoted") to be yes
+    expect AppMarkdown.is_blockquote_line("    > indented") to be no
+    expect AppMarkdown.is_blockquote_line("plain") to be no
+    expect AppMarkdown.strip_blockquote_marker("> a") to be "a"
+    expect AppMarkdown.strip_blockquote_marker(">a") to be "a"
+    expect AppMarkdown.strip_blockquote_marker(">") to be ""
+    expect AppMarkdown.strip_blockquote_marker("plain") to be "plain"
+
+    expect AppMarkdown.can_lazy_continue("plain") to be yes
+    expect AppMarkdown.can_lazy_continue("") to be no
+    expect AppMarkdown.can_lazy_continue("# heading") to be no
+    expect AppMarkdown.can_lazy_continue("```") to be no
+    expect AppMarkdown.can_lazy_continue("---") to be no
+    expect AppMarkdown.can_lazy_continue("    code") to be no
+    expect AppMarkdown.can_lazy_continue("[a]: /u") to be no
+    expect AppMarkdown.can_lazy_continue("<div>") to be no
+
+    expect AppMarkdown.interrupts_paragraph("") to be yes
+    expect AppMarkdown.interrupts_paragraph("# heading") to be yes
+    expect AppMarkdown.interrupts_paragraph("```") to be yes
+    expect AppMarkdown.interrupts_paragraph("***") to be yes
+    expect AppMarkdown.interrupts_paragraph("> quote") to be yes
+    expect AppMarkdown.interrupts_paragraph("- item") to be yes
+    expect AppMarkdown.interrupts_paragraph("1. item") to be yes
+    expect AppMarkdown.interrupts_paragraph("2. item") to be no
+    expect AppMarkdown.interrupts_paragraph("<!-- raw -->") to be yes
+    expect AppMarkdown.interrupts_paragraph("plain") to be no
+end
+
+test "fence and indented code helpers handle unclosed blocks"
+    import AppMarkdown
+
+    set s9b_fence to AppMarkdown.parse_fence_open("```js extra")
+    expect s9b_fence.ok to be yes
+    expect s9b_fence.char to be "`"
+    expect s9b_fence.length to be 3
+    expect s9b_fence.info to be "js extra"
+    expect AppMarkdown.parse_fence_open("``").ok to be no
+    expect AppMarkdown.parse_fence_open("`a`").ok to be no
+    expect AppMarkdown.parse_fence_open("```a`b").ok to be no
+    expect AppMarkdown.parse_fence_open("    ```").ok to be no
+
+    expect AppMarkdown.is_closing_fence("```", "`", 3) to be yes
+    expect AppMarkdown.is_closing_fence("  ```   ", "`", 3) to be yes
+    expect AppMarkdown.is_closing_fence("``", "`", 3) to be no
+    expect AppMarkdown.is_closing_fence("``` still", "`", 3) to be no
+    expect AppMarkdown.is_closing_fence("~~~", "`", 3) to be no
+
+    set s9b_closed to AppMarkdown.collect_fence(["```js", "a", "```", "after"], 0, s9b_fence)
+    expect s9b_closed.block.kind to be "code_block"
+    expect s9b_closed.block.info to be "js extra"
+    expect s9b_closed.block.text to be "a"
+    expect s9b_closed.next to be 3
+
+    set s9b_open_fence to AppMarkdown.parse_fence_open("~~~")
+    set s9b_unclosed to AppMarkdown.collect_fence(["~~~", "x", "y"], 0, s9b_open_fence)
+    expect s9b_unclosed.block.text to be "x\ny"
+    expect s9b_unclosed.next to be 3
+
+    set s9b_code to AppMarkdown.collect_indented_code(["    a", "", "    b", "out", "    ignored"], 0)
+    expect s9b_code.text to be "a\n\nb"
+    expect s9b_code.next to be 3
+    set s9b_trailing to AppMarkdown.collect_indented_code(["    a", "    ", ""], 0)
+    expect s9b_trailing.text to be "a"
+    expect s9b_trailing.next to be 3
+end
+
+test "list and paragraph collectors handle boundaries"
+    import AppMarkdown
+
+    set s9c_bare to AppMarkdown.parse_list_marker("-")
+    expect s9c_bare.ok to be yes
+    expect s9c_bare.ordered to be no
+    expect s9c_bare.content to be ""
+    expect AppMarkdown.parse_list_marker("-nospace").ok to be no
+    expect AppMarkdown.parse_list_marker("    - indented").ok to be no
+    set s9c_ordered to AppMarkdown.parse_list_marker("12) twelve")
+    expect s9c_ordered.ok to be yes
+    expect s9c_ordered.ordered to be yes
+    expect s9c_ordered.start to be 12
+    expect s9c_ordered.content to be "twelve"
+    expect AppMarkdown.parse_list_marker("1234567890. wide").ok to be no
+
+    set s9c_first to AppMarkdown.parse_list_marker("- a")
+    set s9c_list to AppMarkdown.collect_list(["- a", "- b", "# stop"], 0, s9c_first)
+    expect s9c_list.block.kind to be "list"
+    expect s9c_list.block.ordered to be no
+    expect s9c_list.block.tight to be yes
+    expect length(s9c_list.block.items) to be 2
+    expect s9c_list.next to be 2
+
+    set s9c_para to AppMarkdown.collect_paragraph(["a", "b", "# h"], 0)
+    expect s9c_para.text to be "a\nb"
+    expect s9c_para.next to be 2
+    expect s9c_para.setext to be 0
+    set s9c_setext to AppMarkdown.collect_paragraph(["Title", "---"], 0)
+    expect s9c_setext.text to be "Title"
+    expect s9c_setext.next to be 2
+    expect s9c_setext.setext to be 2
+
+    set s9c_quote to AppMarkdown.collect_blockquote(["> a", "> b", "", "after"], 0)
+    expect s9c_quote.lines to be ["a", "b"]
+    expect s9c_quote.next to be 2
+
+    set s9c_mixed to AppMarkdown.parse_blocks(["# H", "", "para", "", "[x]: /u \"T\""])
+    expect length(s9c_mixed.blocks) to be 2
+    expect s9c_mixed.blocks[0].kind to be "heading"
+    expect s9c_mixed.blocks[1].kind to be "paragraph"
+    expect length(s9c_mixed.defs) to be 1
+    expect s9c_mixed.defs[0].label to be "x"
+end
+
+test "html block helpers classify and terminate every block kind"
+    import AppMarkdown
+
+    expect AppMarkdown.is_html_block_start("<!-- x -->").kind to be "comment"
+    expect AppMarkdown.is_html_block_start("<?php").kind to be "processing"
+    expect AppMarkdown.is_html_block_start("<![CDATA[x]]>").kind to be "cdata"
+    expect AppMarkdown.is_html_block_start("<!DOCTYPE html>").kind to be "declaration"
+    expect AppMarkdown.is_html_block_start("<script>").kind to be "raw"
+    expect AppMarkdown.is_html_block_start("<div>").kind to be "blank"
+    expect AppMarkdown.is_html_block_start("<custom-tag data-x=\"1\">").kind to be "tag"
+    expect AppMarkdown.is_html_block_start("<span bad@attr>").ok to be no
+    expect AppMarkdown.is_html_block_start("    <div>").ok to be no
+    expect AppMarkdown.is_html_block_start("plain").ok to be no
+
+    set s9d_comment_info to AppMarkdown.is_html_block_start("<!-- hi -->")
+    set s9d_comment to AppMarkdown.collect_html_block(["<!-- hi -->", "after"], 0, s9d_comment_info)
+    expect s9d_comment.text to be "<!-- hi -->"
+    expect s9d_comment.next to be 1
+
+    set s9d_script_info to AppMarkdown.is_html_block_start("<script>")
+    set s9d_script to AppMarkdown.collect_html_block(["<script>", "x"], 0, s9d_script_info)
+    expect s9d_script.text to be "<script>\nx"
+    expect s9d_script.next to be 2
+
+    set s9d_div_info to AppMarkdown.is_html_block_start("<div>")
+    set s9d_div to AppMarkdown.collect_html_block(["<div>", "", "after"], 0, s9d_div_info)
+    expect s9d_div.text to be "<div>"
+    expect s9d_div.next to be 1
+end
+
+test "inline delimiter and bracket helpers reject malformed spans"
+    import AppMarkdown
+
+    expect AppMarkdown.find_backtick_close("x``y`", 0, 1) to be 4
+    expect AppMarkdown.find_backtick_close("``x`", 2, 2) to be nothing
+    expect AppMarkdown.find_simple_bracket("[a\\]b]", 0) to be 5
+    expect AppMarkdown.find_simple_bracket("[unclosed", 0) to be nothing
+    expect AppMarkdown.find_closing_bracket("[a [b] c]", 0) to be 8
+    expect AppMarkdown.find_closing_bracket("[unclosed", 0) to be nothing
+    expect AppMarkdown.find_tag_end("<a title='>'>", 0) to be 12
+    expect AppMarkdown.find_tag_end("<a\nb>", 0) to be nothing
+
+    expect AppMarkdown.is_left_flanking("", "a") to be yes
+    expect AppMarkdown.is_left_flanking("", " ") to be no
+    expect AppMarkdown.is_left_flanking("a", ".") to be no
+    expect AppMarkdown.is_left_flanking(" ", ".") to be yes
+    expect AppMarkdown.is_right_flanking("a", "") to be yes
+    expect AppMarkdown.is_right_flanking("", "a") to be no
+    expect AppMarkdown.is_right_flanking(".", "a") to be no
+
+    set s9e_open to {can_close: no, length: 1}
+    set s9e_close to {can_open: no, length: 1}
+    expect AppMarkdown.emphasis_rule_ok(s9e_open, s9e_close) to be yes
+    expect AppMarkdown.emphasis_rule_ok({can_close: yes, length: 1}, {can_open: no, length: 2}) to be no
+    expect AppMarkdown.emphasis_rule_ok({can_close: yes, length: 3}, {can_open: yes, length: 3}) to be yes
+
+    set s9e_nodes to [{kind: "delim", char: "*", length: 1, can_open: yes, can_close: no}, {kind: "text", value: "x"}, {kind: "delim", char: "*", length: 1, can_open: no, can_close: yes}]
+    set s9e_processed to AppMarkdown.process_emphasis(s9e_nodes)
+    expect length(s9e_processed) to be 1
+    expect s9e_processed[0].kind to be "em"
+    expect AppMarkdown.process_emphasis([{kind: "delim", char: "_", length: 2, can_open: yes, can_close: no}])[0].kind to be "delim"
+
+    expect AppMarkdown.find_opener(s9e_nodes, 2) to be 0
+    expect AppMarkdown.find_opener(s9e_nodes, 0) to be nothing
+    set s9e_final to AppMarkdown.finalize_inline([{kind: "delim", char: "*", length: 2}])
+    expect s9e_final[0].kind to be "text"
+    expect s9e_final[0].value to be "**"
+    set s9e_nested to AppMarkdown.finalize_inline([{kind: "em", children: [{kind: "delim", char: "_", length: 1}]}])
+    expect s9e_nested[0].kind to be "em"
+    expect s9e_nested[0].children[0].value to be "_"
+end
+
+test "entity angle and link helpers decode and reject malformed forms"
+    import AppMarkdown
+
+    expect AppMarkdown.parse_entity("&amp;", 0).value to be "&"
+    expect AppMarkdown.parse_entity("&#65;", 0).value to be "A"
+    expect AppMarkdown.parse_entity("&#x41;", 0).value to be "A"
+    expect AppMarkdown.parse_entity("&#xZZ;", 0).ok to be no
+    expect AppMarkdown.parse_entity("&missing;", 0).ok to be no
+    expect AppMarkdown.parse_entity("&;", 0).ok to be no
+    expect AppMarkdown.decode_link_text("a\\*b &amp;") to be "a*b &"
+    expect AppMarkdown.normalize_label("  A\t\n B  ") to be "a b"
+    expect AppMarkdown.normalize_label("") to be ""
+
+    expect AppMarkdown.is_uri_autolink("https://x.test/a") to be yes
+    expect AppMarkdown.is_uri_autolink("a+b:c") to be yes
+    expect AppMarkdown.is_uri_autolink("a:b") to be no
+    expect AppMarkdown.is_uri_autolink("a_b:c") to be no
+    expect AppMarkdown.is_uri_autolink("a b:c") to be no
+    expect AppMarkdown.is_uri_autolink("1a:b") to be no
+
+    set s9f_angle to AppMarkdown.parse_angle("<https://x.test>", 0)
+    expect s9f_angle.ok to be yes
+    expect s9f_angle.node.kind to be "link"
+    expect s9f_angle.node.url to be "https://x.test"
+    expect AppMarkdown.parse_angle("<me@example.com>", 0).node.url to be "mailto:me@example.com"
+    expect AppMarkdown.parse_angle("<!-- x -->", 0).node.kind to be "html"
+    expect AppMarkdown.parse_angle("<a b@c>", 0).ok to be no
+    expect AppMarkdown.parse_angle("<>", 0).ok to be no
+
+    set s9f_def to AppMarkdown.parse_link_definition("[Foo]: <a b> \"Title\"")
+    expect s9f_def.ok to be yes
+    expect s9f_def.def.label to be "foo"
+    expect s9f_def.def.url to be "a b"
+    expect s9f_def.def.title to be "Title"
+    expect AppMarkdown.parse_link_definition("[]: /u").ok to be no
+    expect AppMarkdown.parse_link_definition("[a]:").ok to be no
+    expect AppMarkdown.parse_link_definition("plain").ok to be no
+    expect AppMarkdown.parse_definition_target("<unclosed").ok to be no
+    expect AppMarkdown.parse_definition_target("url \"t\" extra").ok to be no
+    expect AppMarkdown.parse_definition_target("").ok to be no
+
+    set s9f_dest to AppMarkdown.parse_inline_destination("(/a(b)c 'T')", 0)
+    expect s9f_dest.ok to be yes
+    expect s9f_dest.url to be "/a(b)c"
+    expect s9f_dest.title to be "T"
+    expect AppMarkdown.parse_inline_destination("(<unclosed)", 0).ok to be no
+    expect AppMarkdown.parse_inline_destination("(/u", 0).ok to be no
+
+    expect AppMarkdown.find_reference([{label: "x", url: "/u", title: nothing}], "x").url to be "/u"
+    expect AppMarkdown.find_reference([], "x") to be nothing
+
+    set s9f_link to AppMarkdown.parse_link_at("[a [b]](u)", 0, [], no)
+    expect s9f_link.ok to be yes
+    expect s9f_link.kind to be "link"
+    expect s9f_link.url to be "u"
+    expect AppMarkdown.parse_link_at("[a](u)", 0, [], yes).kind to be "image"
+    expect AppMarkdown.parse_link_at("[a](u)", 0, [{label: "a", url: "/r", title: nothing}], no).url to be "u"
+    expect AppMarkdown.parse_link_at("[a]", 0, [{label: "a", url: "/r", title: nothing}], no).url to be "/r"
+    expect AppMarkdown.parse_link_at("[unclosed", 0, [], no).ok to be no
+
+    set s9f_children to AppMarkdown.parse_link_children("**x**", [], "link", "/u", nothing, 5)
+    expect s9f_children.ok to be yes
+    expect s9f_children.kind to be "link"
+    expect s9f_children.url to be "/u"
+    expect s9f_children.next_index to be 5
+    expect s9f_children.children[0].kind to be "strong"
+end
+
+test "inline parsing and rendering helpers cover empty and mixed nodes"
+    import AppMarkdown
+    AppMarkdown.render("")
+
+    expect AppMarkdown.parse_inlines("", []) to be []
+    set s9g_text to AppMarkdown.parse_inlines("plain", [])
+    expect length(s9g_text) to be 1
+    expect s9g_text[0].kind to be "text"
+    expect s9g_text[0].value to be "plain"
+    set s9g_strong to AppMarkdown.parse_inlines("**x**", [])
+    expect s9g_strong[0].kind to be "strong"
+    expect s9g_strong[0].children[0].value to be "x"
+
+    expect AppMarkdown.render_inlines("**x**", []) to be "<strong>x</strong>"
+    expect AppMarkdown.render_inlines("![*x*](u)", []) to be "<img src=\"u\" alt=\"x\" />"
+    expect AppMarkdown.render_inline_nodes([]) to be ""
+    expect AppMarkdown.render_inline_nodes([{kind: "text", value: "<&>"}]) to be "&lt;&amp;&gt;"
+    expect AppMarkdown.render_inline_nodes([{kind: "code", value: "<x>"}]) to be "<code>&lt;x&gt;</code>"
+    expect AppMarkdown.render_inline_nodes([{kind: "softbreak"}]) to be "\n"
+    expect AppMarkdown.render_inline_nodes([{kind: "hardbreak"}]) to be "<br />\n"
+    expect AppMarkdown.render_inline_nodes([{kind: "html", value: "<b>x</b>"}]) to be "<b>x</b>"
+
+    expect AppMarkdown.render_plain([]) to be ""
+    set s9g_plain to [{kind: "text", value: "a"}, {kind: "softbreak"}, {kind: "code", value: "b"}, {kind: "em", children: [{kind: "text", value: "c"}]}, {kind: "hardbreak"}]
+    expect AppMarkdown.render_plain(s9g_plain) to be "a bc "
+    expect AppMarkdown.heading_plain("**bold** [x]", [{label: "x", url: "/u", title: nothing}]) to be "bold x"
+end
+
+test "block rendering helpers cover empty tight and ordered lists"
+    import AppMarkdown
+    AppMarkdown.render("")
+
+    expect AppMarkdown.render_blocks([], [], no) to be ""
+    expect AppMarkdown.render_blocks([{kind: "paragraph", text: "x"}], [], yes) to be "x"
+    expect AppMarkdown.render_blocks([{kind: "unknown"}, {kind: "paragraph", text: "x"}], [], no) to be "<p>x</p>"
+    expect AppMarkdown.render_block({kind: "paragraph", text: "x"}, [], no) to be "<p>x</p>"
+    expect AppMarkdown.render_block({kind: "paragraph", text: "x"}, [], yes) to be "x"
+    expect AppMarkdown.render_block({kind: "block_quote", children: []}, [], no) to be "<blockquote>\n</blockquote>"
+    expect AppMarkdown.render_block({kind: "code_block", info: "", text: ""}, [], no) to be "<pre><code></code></pre>"
+    expect AppMarkdown.render_block({kind: "unknown"}, [], no) to be ""
+
+    expect AppMarkdown.render_list({ordered: no, start: 1, tight: yes, items: [[]]}, []) to be "<ul>\n<li></li>\n</ul>"
+    expect AppMarkdown.render_list({ordered: yes, start: 5, tight: yes, items: [[{kind: "paragraph", text: "x"}]]}, []) to be "<ol start=\"5\">\n<li>x</li>\n</ol>"
+    expect AppMarkdown.render_list({ordered: no, start: 1, tight: no, items: [[{kind: "paragraph", text: "x"}]]}, []) to be "<ul>\n<li>\n<p>x</p>\n</li>\n</ul>"
+end
+
+test "outline collectors and cli result helpers handle nested and empty input"
+    import AppMarkdown
+
+    set s9i_empty to AppMarkdown.collect_headings([], [], [], [])
+    expect s9i_empty.out to be []
+    expect s9i_empty.used to be []
+    set s9i_blocks to [{kind: "heading", level: 1, text: "A"}, {kind: "list", items: [[{kind: "heading", level: 2, text: "A"}]]}]
+    set s9i_headings to AppMarkdown.collect_headings(s9i_blocks, [], [], [])
+    expect length(s9i_headings.out) to be 2
+    expect s9i_headings.out[0].slug to be "a"
+    expect s9i_headings.out[1].slug to be "a-2"
+    expect contains(s9i_headings.used, "a-2") to be yes
+
+    expect AppMarkdown.cli_success("ok").ok to be yes
+    expect AppMarkdown.cli_success("ok").output to be "ok"
+    expect AppMarkdown.cli_success("ok").message to be ""
+    expect AppMarkdown.cli_error("bad").ok to be no
+    expect AppMarkdown.cli_error("bad").output to be ""
+    expect AppMarkdown.cli_error("bad").message to be "bad"
+end
+
+test "strip helpers and backup persistence handle boundary values"
+    import AppMarkdown
+    import MarkdownStore
+
+    expect AppMarkdown.strip_closing_hashes("") to be ""
+    expect AppMarkdown.strip_closing_hashes("###") to be ""
+    expect AppMarkdown.strip_closing_hashes("a ###") to be "a"
+    expect AppMarkdown.strip_closing_hashes("a#") to be "a#"
+
+    set s9j_doc to "tests/fixtures/.slice9-backup.md"
+    for each s9j_candidate in [s9j_doc, s9j_doc + ".bak"]
+        if files.exists(s9j_candidate) then
+            files.delete(s9j_candidate)
+        end
+    end
+    files.write(s9j_doc, "old\n")
+    set s9j_saved to MarkdownStore.save_document_with_backup(s9j_doc, "new\n")
+    expect s9j_saved.ok to be yes
+    expect s9j_saved.path to be s9j_doc
+    expect s9j_saved.backup to be s9j_doc + ".bak"
+    expect files.read(s9j_doc) to be "new\n"
+    expect files.exists(s9j_doc + ".bak") to be yes
+    expect files.read(s9j_doc + ".bak") to be "old\n"
+    set s9j_dir to MarkdownStore.save_document_with_backup("tests/fixtures", "x")
+    expect s9j_dir.ok to be no
+    expect contains(s9j_dir.error, "directory") to be yes
+    for each s9j_candidate in [s9j_doc, s9j_doc + ".bak"]
+        if files.exists(s9j_candidate) then
+            files.delete(s9j_candidate)
+        end
+    end
+end

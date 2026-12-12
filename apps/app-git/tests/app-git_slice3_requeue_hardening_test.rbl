@@ -122,7 +122,7 @@ test "object serialization and validation helpers reject malformed records"
     expect AppGit.parse_object_line(first_line).ok to be yes
     expect AppGit.parse_object_line("").ok to be no
     expect AppGit.parse_object_line("nospace").ok to be no
-    expect AppGit.parse_object_line(" id {not json}").ok to be no
+    expect AppGit.parse_object_line(" id not-json").ok to be no
     expect AppGit.parse_object_line("deadbeef {\"type\":\"blob\",\"content\":\"x\"}").ok to be no
     expect AppGit.object_exists(repo, "") to be no
     AppGit.remove_repo(root)
