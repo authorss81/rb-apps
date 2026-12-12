@@ -1,0 +1,307 @@
+// app-markdown Slice 7 edge-case coverage.
+//
+// These tests exercise the public entry points that were not yet covered
+// directly: render modes and file writers, build_execute, version/main, the
+// cache and lock helper primitives, path containment and artifact cleanup.
+// Every generated artifact lives under tests/fixtures and is removed again.
+test "render modes source blocks version and main handle degenerate input"
+    import AppMarkdown
+    expect AppMarkdown.render_mode("**x**", no) to be "<p><strong>x</strong></p>"
+    expect AppMarkdown.render_mode("<b>x</b>", yes) to be "<p>&lt;b&gt;x&lt;/b&gt;</p>"
+    expect AppMarkdown.render_safe(nothing) to be ""
+    expect AppMarkdown.render(nothing) to be ""
+    expect AppMarkdown.source_blocks(nothing).blocks to be []
+    expect length(AppMarkdown.source_blocks("# One\n").blocks) to be 1
+    expect AppMarkdown.version() to be "app-markdown 0.2.0"
+    expect AppMarkdown.main(["version"]) to be nothing
+    expect AppMarkdown.run_command(["VERSION"]).ok to be yes
+    expect contains(AppMarkdown.run_command(["VERSION"]).output, "0.2.0") to be yes
+end
+
+test "render writers reject unsafe targets and enforce byte limits"
+    import AppMarkdown
+    set rw_src to "tests/fixtures/.slice7-render.md"
+    set rw_out to "tests/fixtures/slice2-output/.slice7-render.html"
+    for each rw_candidate in [rw_src, rw_out, rw_out + ".tmp"]
+        if files.exists(rw_candidate) then
+            files.delete(rw_candidate)
+        end
+    end
+    files.write(rw_src, "# Render\n\nBody\n")
+    expect AppMarkdown.render_to(rw_src, "").ok to be no
+    expect contains(AppMarkdown.render_to(rw_src, "").message, "file path") to be yes
+    expect AppMarkdown.render_to(rw_src, rw_src).ok to be no
+    expect contains(AppMarkdown.render_to(rw_src, rw_src).message, "differ") to be yes
+    expect AppMarkdown.render_to("tests/fixtures/.slice7-missing.md", rw_out).ok to be no
+    expect contains(AppMarkdown.render_to("tests/fixtures/.slice7-missing.md", rw_out).message, "not found") to be yes
+    expect AppMarkdown.render_to(rw_src, "tests/fixtures/.slice7-missing-dir/out.html").ok to be no
+    set rw_plain to AppMarkdown.render_to(rw_src, rw_out)
+    expect rw_plain.ok to be yes
+    expect files.read(rw_out) to be "<h1>Render</h1>\n<p>Body</p>"
+    set rw_mode to AppMarkdown.render_to_mode(rw_src, rw_out, {safe: yes})
+    expect rw_mode.ok to be yes
+    expect contains(files.read(rw_out), "<h1>Render</h1>") to be yes
+    expect AppMarkdown.render_to_mode(rw_src, "", {}).ok to be no
+    expect AppMarkdown.render_to_mode(rw_src, rw_src, {}).ok to be no
+    expect AppMarkdown.render_to_mode(rw_src, rw_out, {max_bytes: 2}).ok to be no
+    expect contains(AppMarkdown.render_to_mode(rw_src, rw_out, {max_bytes: 2}).message, "too large") to be yes
+    expect AppMarkdown.render_document_to(rw_src, "", {}).ok to be no
+    expect AppMarkdown.render_document_to(rw_src, rw_src, {}).ok to be no
+    expect AppMarkdown.render_document_to(rw_src, rw_out, {title: "T", max_bytes: 2}).ok to be no
+    set rw_doc to AppMarkdown.render_document_to(rw_src, rw_out, {title: "T"})
+    expect rw_doc.ok to be yes
+    expect starts_with(files.read(rw_out), "<!DOCTYPE html>") to be yes
+    for each rw_candidate in [rw_src, rw_out]
+        if files.exists(rw_candidate) then
+            files.delete(rw_candidate)
+        end
+    end
+end
+
+test "cache helpers tolerate malformed values and prune records"
+    import MarkdownStore
+    set ch_one to {source: "a.md", fingerprint: "f", source_hash: "s", output: "a.html", output_hash: "o"}
+    set ch_two to {source: "b.md", fingerprint: "g", source_hash: "t", output: "b.html", output_hash: "p"}
+    expect MarkdownStore.empty_cache(nothing).entries to be []
+    expect MarkdownStore.cache_entry_valid(nothing) to be no
+    expect MarkdownStore.cache_entry_valid({source: ""}) to be no
+    expect MarkdownStore.cache_entry_valid(ch_one) to be yes
+    expect length(MarkdownStore.cache_put(nothing, ch_one)) to be 1
+    expect MarkdownStore.cache_put([], {fingerprint: "no-source"}) to be []
+    set ch_entries to MarkdownStore.cache_put([], ch_one)
+    set ch_entries to MarkdownStore.cache_put(ch_entries, ch_two)
+    expect length(ch_entries) to be 2
+    set ch_replaced to MarkdownStore.cache_put(ch_entries, {source: "a.md", fingerprint: "h", source_hash: "u", output: "a.html", output_hash: "q"})
+    expect length(ch_replaced) to be 2
+    expect MarkdownStore.cache_find({entries: ch_replaced}, "a.md").fingerprint to be "h"
+    set ch_kept to MarkdownStore.cache_remove(ch_replaced, "a.md")
+    expect length(ch_kept) to be 1
+    expect MarkdownStore.cache_find({entries: ch_kept}, "a.md") to be nothing
+    expect MarkdownStore.cache_find({entries: ch_kept}, "b.md").fingerprint to be "g"
+    expect MarkdownStore.cache_remove(nothing, "a.md") to be []
+    expect MarkdownStore.cache_remove([ch_one, "junk"], "a.md") to be ["junk"]
+    expect MarkdownStore.field_get(nothing, "source").found to be no
+    expect MarkdownStore.field_get(ch_one, "source").value to be "a.md"
+    expect MarkdownStore.canonical_value({b: yes, a: [1, "x", nothing]}) to be "{a=[1,x,null];b=true}"
+    set ch_cache to "tests/fixtures/.slice7-cache.json"
+    if files.exists(ch_cache + ".bak") then
+        files.delete(ch_cache + ".bak")
+    end
+    if files.exists(ch_cache) then
+        files.delete(ch_cache)
+    end
+    files.write(ch_cache, "{broken")
+    set ch_backup to MarkdownStore.cache_backup(ch_cache)
+    expect ch_backup.ok to be yes
+    expect contains(ch_backup.message, "Skipped") to be yes
+    expect files.exists(ch_cache + ".bak") to be no
+    expect MarkdownStore.cache_backup("").ok to be no
+    files.delete(ch_cache)
+end
+
+test "store primitives reject special paths and bad values"
+    import MarkdownStore
+    set sp_file to "tests/fixtures/.slice7-primitives.txt"
+    if files.exists(sp_file) then
+        files.delete(sp_file)
+    end
+    files.write(sp_file, "abc")
+    expect MarkdownStore.blank(nothing) to be yes
+    expect MarkdownStore.blank(" \t") to be yes
+    expect MarkdownStore.blank("x") to be no
+    expect MarkdownStore.number_or_nothing("nope") to be nothing
+    expect MarkdownStore.number_or_nothing("12") to be 12
+    expect MarkdownStore.text_size(nothing) to be 0
+    expect MarkdownStore.text_size("abc") to be 3
+    expect MarkdownStore.path_is_special("/proc/self/stat") to be yes
+    expect MarkdownStore.path_is_special("tests/fixtures") to be no
+    expect MarkdownStore.path_is_directory("tests/fixtures") to be yes
+    expect MarkdownStore.path_is_directory("tests/fixtures/.slice7-none") to be no
+    expect MarkdownStore.read_status("tests/fixtures/.slice7-none").ok to be no
+    expect MarkdownStore.read_bounded("tests/fixtures/.slice7-none", 10).ok to be no
+    expect MarkdownStore.read_bounded(sp_file, 2).ok to be no
+    expect MarkdownStore.read_bounded(sp_file, 3).ok to be yes
+    expect MarkdownStore.read_regular("tests/fixtures", 10).ok to be no
+    expect MarkdownStore.read_regular("/proc/self/stat", 10).ok to be no
+    expect MarkdownStore.remove_quiet("") to be nothing
+    expect MarkdownStore.remove_quiet("tests/fixtures/.slice7-none") to be nothing
+    expect MarkdownStore.path_within("tests/fixtures/a", "tests/fixtures") to be yes
+    expect MarkdownStore.path_within("tests/other", "tests/fixtures") to be no
+    expect MarkdownStore.path_within(nothing, "x") to be no
+    expect MarkdownStore.paths_equal("", "") to be no
+    expect MarkdownStore.paths_equal("tests/fixtures", "tests/fixtures/.") to be yes
+    expect MarkdownStore.pid_alive(0) to be no
+    expect MarkdownStore.pid_alive(-1) to be no
+    expect MarkdownStore.current_pid(0) > 0 to be yes
+    set sp_unique to MarkdownStore.unique_path("tests/fixtures/.slice7-unique", ".tmp")
+    expect is_text(sp_unique) to be yes
+    expect files.exists(sp_unique) to be no
+    if files.exists(sp_file) then
+        files.delete(sp_file)
+    end
+end
+
+test "lock primitives reject malformed state and stale owners"
+    import MarkdownStore
+    set lp_lock to "tests/fixtures/.slice7-lifecycle.lock"
+    if files.exists(lp_lock) then
+        files.delete(lp_lock)
+    end
+    set lp_now to time.now().seconds
+    set lp_pid to MarkdownStore.current_pid(0)
+    expect MarkdownStore.default_lock_path("") to be ""
+    expect MarkdownStore.default_lock_path("a") to be "a.lock"
+    expect MarkdownStore.read_lock(lp_lock).ok to be no
+    set lp_payload to MarkdownStore.lock_payload(lp_pid, "session")
+    expect lp_payload.app to be "app-markdown"
+    expect lp_payload.pid to be lp_pid
+    expect lp_payload.session to be "session"
+    expect lp_payload.epoch > 0 to be yes
+    expect MarkdownStore.lock_owner_stale({pid: 0, epoch: 0}, lp_now) to be yes
+    expect MarkdownStore.lock_owner_stale({pid: lp_pid, epoch: lp_now}, lp_now) to be no
+    expect MarkdownStore.lock_owner_stale({pid: 0, epoch: lp_now - 3600}, lp_now) to be yes
+    expect MarkdownStore.lock_owner_stale({pid: 0, epoch: lp_now + 3600}, lp_now) to be yes
+    files.write(lp_lock, "{not json")
+    expect MarkdownStore.read_lock(lp_lock).ok to be no
+    expect MarkdownStore.lock_status(lp_lock).stale to be yes
+    expect MarkdownStore.acquire_lock(lp_lock, lp_pid, "fresh").ok to be yes
+    expect MarkdownStore.refresh_lock(lp_lock, lp_pid, "wrong").ok to be no
+    expect MarkdownStore.refresh_lock(lp_lock, 1, "fresh").ok to be no
+    expect MarkdownStore.refresh_lock(lp_lock, lp_pid, "fresh").ok to be yes
+    expect MarkdownStore.release_lock_token(lp_lock, lp_pid, "wrong").ok to be no
+    expect MarkdownStore.release_lock_token(lp_lock, lp_pid, "fresh").ok to be yes
+    expect MarkdownStore.lock_status("").ok to be no
+    expect MarkdownStore.remove_stale_lock(lp_lock).ok to be yes
+    expect MarkdownStore.remove_stale_lock(lp_lock).removed to be no
+    expect MarkdownStore.remove_stale_lock("").ok to be no
+    if files.exists(lp_lock) then
+        files.delete(lp_lock)
+    end
+end
+
+test "quarantine and artifact cleanup preserve unrelated files"
+    import MarkdownStore
+    set qa_base to "tests/fixtures/.slice7-artifact"
+    set qa_corrupt to qa_base + ".corrupt.111"
+    set qa_temp to qa_base + ".tmp.222"
+    set qa_keep to qa_base + ".keep"
+    for each qa_candidate in [qa_base, qa_corrupt, qa_temp, qa_keep]
+        if files.exists(qa_candidate) then
+            files.delete(qa_candidate)
+        end
+    end
+    files.write(qa_base, "primary")
+    files.write(qa_corrupt, "corrupt")
+    files.write(qa_temp, "temp")
+    files.write(qa_keep, "keep")
+    expect MarkdownStore.document_kind_recoverable("missing") to be yes
+    expect MarkdownStore.document_kind_recoverable("io") to be yes
+    expect MarkdownStore.document_kind_recoverable("too_large") to be yes
+    expect MarkdownStore.document_kind_recoverable("ok") to be no
+    expect MarkdownStore.quarantine_file("tests/fixtures/.slice7-none", ".corrupt") to be ""
+    expect MarkdownStore.quarantine_file("tests/fixtures", ".corrupt") to be ""
+    set qa_moved to MarkdownStore.quarantine_file(qa_base, ".corrupt")
+    expect is_text(qa_moved) to be yes
+    expect starts_with(qa_moved, qa_base + ".corrupt.") to be yes
+    expect files.exists(qa_base) to be no
+    expect files.exists(qa_moved) to be yes
+    set qa_clean to MarkdownStore.cleanup_artifacts(qa_base)
+    expect qa_clean.ok to be yes
+    expect qa_clean.removed >= 2 to be yes
+    expect files.exists(qa_keep) to be yes
+    expect MarkdownStore.cleanup_artifacts("").ok to be no
+    expect MarkdownStore.cleanup_temporary_files("").ok to be no
+    for each qa_candidate in [qa_moved, qa_corrupt, qa_temp, qa_keep]
+        if files.exists(qa_candidate) then
+            files.delete(qa_candidate)
+        end
+    end
+end
+
+test "build_execute validates paths and caches single-file builds"
+    import AppMarkdown
+    set be_src to "tests/fixtures/.slice7-build.md"
+    set be_out to "tests/fixtures/slice2-output/.slice7-build.html"
+    set be_cache to "tests/fixtures/slice2-output/.slice7-build-cache.json"
+    for each be_candidate in [be_src, be_out, be_cache, be_cache + ".bak"]
+        if files.exists(be_candidate) then
+            files.delete(be_candidate)
+        end
+    end
+    files.write(be_src, "# Build\n")
+    set be_no_source to AppMarkdown.build_execute({source: "", output: be_out})
+    expect be_no_source.ok to be no
+    expect contains(be_no_source.message, "needs --source") to be yes
+    set be_no_output to AppMarkdown.build_execute({source: be_src, output: ""})
+    expect be_no_output.ok to be no
+    expect contains(be_no_output.message, "needs --output") to be yes
+    set be_missing to AppMarkdown.build_execute({source: "tests/fixtures/.slice7-none", output: be_out})
+    expect be_missing.ok to be no
+    expect contains(be_missing.message, "Source not found") to be yes
+    set be_same to AppMarkdown.build_execute({source: be_src, output: be_src, cache: no})
+    expect be_same.ok to be no
+    expect contains(be_same.message, "differ") to be yes
+    set be_first to AppMarkdown.build_execute({source: be_src, output: be_out, cache: no})
+    expect be_first.ok to be yes
+    expect be_first.built to be 1
+    expect files.read(be_out) to be "<h1>Build</h1>"
+    set be_second to AppMarkdown.build_execute({source: be_src, output: be_out, cache: yes, cache_file: be_cache})
+    expect be_second.ok to be yes
+    expect be_second.built to be 1
+    set be_cached to AppMarkdown.build_execute({source: be_src, output: be_out, cache: yes, cache_file: be_cache})
+    expect be_cached.ok to be yes
+    expect be_cached.built to be 0
+    expect be_cached.skipped to be 1
+    expect AppMarkdown.build(nothing).ok to be no
+    for each be_candidate in [be_src, be_out, be_cache, be_cache + ".bak"]
+        if files.exists(be_candidate) then
+            files.delete(be_candidate)
+        end
+    end
+end
+
+test "cli document maintenance handles missing files and restores backups"
+    import AppMarkdown
+    import MarkdownStore
+    set cm_doc to "tests/fixtures/.slice7-cli-doc.md"
+    set cm_backup to cm_doc + ".bak"
+    for each cm_candidate in [cm_doc, cm_backup]
+        if files.exists(cm_candidate) then
+            files.delete(cm_candidate)
+        end
+    end
+    expect MarkdownStore.cleanup_artifacts(cm_doc).ok to be yes
+    set cm_status_missing to AppMarkdown.run_command(["doc-status", cm_doc])
+    expect cm_status_missing.ok to be yes
+    expect contains(cm_status_missing.output, "missing") to be yes
+    set cm_backup_missing to AppMarkdown.run_command(["doc-backup", cm_doc])
+    expect cm_backup_missing.ok to be yes
+    expect contains(cm_backup_missing.output, "No document to back up") to be yes
+    set cm_restore_missing to AppMarkdown.run_command(["doc-restore", cm_doc])
+    expect cm_restore_missing.ok to be no
+    expect contains(cm_restore_missing.message, "no backup") to be yes
+    set cm_quarantine_missing to AppMarkdown.run_command(["doc-quarantine", cm_doc])
+    expect cm_quarantine_missing.ok to be yes
+    expect contains(cm_quarantine_missing.output, "No document to quarantine") to be yes
+    expect AppMarkdown.run_command(["doc-recover", cm_doc]).ok to be no
+    files.write(cm_doc, "# Doc\n")
+    set cm_status_ok to AppMarkdown.run_command(["doc-status", cm_doc])
+    expect cm_status_ok.ok to be yes
+    expect contains(cm_status_ok.output, "Document ok") to be yes
+    set cm_backed to AppMarkdown.run_command(["doc-backup", cm_doc])
+    expect cm_backed.ok to be yes
+    expect contains(cm_backed.output, "Backed up") to be yes
+    files.write(cm_doc, "# Changed\n")
+    expect AppMarkdown.run_command(["doc-restore", cm_doc]).ok to be yes
+    expect files.read(cm_doc) to be "# Doc\n"
+    expect AppMarkdown.run_command(["doc-recover", cm_doc]).ok to be yes
+    set cm_quarantined to AppMarkdown.run_command(["doc-quarantine", cm_doc])
+    expect cm_quarantined.ok to be yes
+    expect contains(cm_quarantined.output, "Quarantined") to be yes
+    expect files.exists(cm_doc) to be no
+    expect AppMarkdown.main([]) to be nothing
+    if files.exists(cm_backup) then
+        files.delete(cm_backup)
+    end
+    MarkdownStore.cleanup_artifacts(cm_doc)
+end

@@ -603,9 +603,23 @@ module MarkdownStore
 
     to cache_put(mscp_entries, mscp_entry)
         set mscp_out to []
+        set mscp_source_field to MarkdownStore.field_get(mscp_entry, "source")
+        if is_record(mscp_entry) is no or mscp_source_field.found is no or is_text(mscp_source_field.value) is no or mscp_source_field.value is "" then
+            if is_list(mscp_entries) is yes then
+                for each mscp_invalid_item in mscp_entries
+                    set mscp_out to push(mscp_out, mscp_invalid_item)
+                end
+            end
+            give back mscp_out
+        end
+        set mscp_source to mscp_source_field.value
+        if is_list(mscp_entries) is no then
+            give back [mscp_entry]
+        end
         set mscp_found to no
         for each mscp_item in mscp_entries
-            if mscp_item.source is mscp_entry.source then
+            set mscp_item_source to MarkdownStore.field_get(mscp_item, "source")
+            if is_record(mscp_item) is yes and mscp_item_source.found is yes and mscp_item_source.value is mscp_source then
                 if mscp_found is no then
                     set mscp_out to push(mscp_out, mscp_entry)
                     set mscp_found to yes
@@ -622,8 +636,14 @@ module MarkdownStore
 
     to cache_remove(mscr_entries, mscr_source)
         set mscr_out to []
+        if is_list(mscr_entries) is no then
+            give back mscr_out
+        end
         for each mscr_item in mscr_entries
-            if mscr_item.source is not mscr_source then
+            set mscr_item_source to MarkdownStore.field_get(mscr_item, "source")
+            if is_record(mscr_item) is yes and mscr_item_source.found is yes and mscr_item_source.value is mscr_source then
+                // drop the matching record
+            else
                 set mscr_out to push(mscr_out, mscr_item)
             end
         end
@@ -808,6 +828,9 @@ module MarkdownStore
     end
 
     to cache_backup(mscb_path)
+        if MarkdownStore.blank(mscb_path) then
+            give back {ok: no, path: "", message: "No cache path given."}
+        end
         if files.exists(mscb_path) is no then
             give back {ok: yes, path: MarkdownStore.cache_backup_path(mscb_path), message: ""}
         end
