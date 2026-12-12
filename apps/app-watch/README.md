@@ -57,6 +57,9 @@ non-option argument starts the command. Supported options:
 - Trailing blank lines are ignored, CRLF and CR are normalized, and command
   output is sanitized before rendering. Terminal escape sequences and C0
   controls cannot move the cursor, clear the screen, or inject colors.
+- Every repaint erases each row's tail before moving on, so a shorter new line
+  leaves no stale characters from the previous frame. Retained output and
+  permanent highlight memory are both bounded for long-running sessions.
 - The scheduler never overlaps runs. Without `--precise`, the next run starts
   after the command finishes. With `--precise`, the original cadence is kept and
   skipped slots are counted.

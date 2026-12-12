@@ -505,3 +505,177 @@ test "app-watch: non-title render clamps small terminals and sanitizes controls"
     expect crlf.current[1].text to be "B"
     expect crlf.changed_count to be 1
 end
+
+test "app-watch: captured output is bounded and truncation is explicit"
+    import watch_diff
+    import watch_terminal
+    import watch_scheduler
+    import watch_core
+    set capped to watch_core.wc_cap_output("abcdef", 3)
+    expect text.contains(capped, "abc") to be yes
+    expect text.contains(capped, "truncated") to be yes
+    expect watch_core.wc_cap_output("abc", 10) to be "abc"
+    expect watch_core.wc_cap_output("", 10) to be ""
+    expect watch_core.wc_cap_output(nothing, 10) to be ""
+    set tiny to watch_core.wc_cap_output("abcdef", 0)
+    expect text.contains(tiny, "a") to be yes
+    expect text.contains(tiny, "truncated") to be yes
+    set options to watch_core.wc_parse_args(["--max-runs", "1", "--", "big"])
+    set options.output_limit to 8
+    set engine to watch_core.wc_engine_new(options, 0)
+    set engine to watch_core.wc_engine_start(engine).engine
+    set tick to watch_core.wc_engine_tick(engine, 0, {outcomes: [{exit_code: 0, stdout: "abcdefghijklm\n"}]})
+    expect tick.ran to be yes
+    expect text.contains(tick.engine.last_output, "truncated") to be yes
+    expect text.contains(tick.engine.last_output, "abcdefgh") to be yes
+    expect text.contains(tick.engine.last_output, "ijklm") to be no
+    expect watch_core.wc_output_limit({output_limit: 4}) to be 4
+    expect watch_core.wc_output_limit({output_limit: 0}) to be 1
+    expect watch_core.wc_output_limit({}) to be 8388608
+end
+
+test "app-watch: resize after teardown never repaints or consumes runs"
+    import watch_diff
+    import watch_terminal
+    import watch_scheduler
+    import watch_core
+    set options to watch_core.wc_parse_args(["-n", "1", "--", "demo"])
+    set engine to watch_core.wc_engine_start(watch_core.wc_engine_new(options, 0)).engine
+    set stopped to watch_core.wc_engine_shutdown(engine, "SIGTERM", 1)
+    expect stopped.engine.terminal.active to be no
+    set resized to watch_core.wc_engine_resize(stopped.engine, 50, 12)
+    expect resized.output to be ""
+    expect resized.engine.terminal.active to be no
+    expect resized.engine.terminal.columns to be 50
+    expect resized.engine.terminal.rows to be 12
+    set tick to watch_core.wc_engine_tick(resized.engine, 2, {outcomes: [{exit_code: 0, stdout: "late"}]})
+    expect tick.ran to be no
+    expect tick.stopped to be yes
+    expect tick.output to be ""
+    expect text.contains(tick.frame, "Every 1s: demo") to be yes
+end
+
+test "app-watch: consecutive failures continue until the run limit"
+    import watch_diff
+    import watch_terminal
+    import watch_scheduler
+    import watch_core
+    set options to watch_core.wc_parse_args(["-n", "2", "--max-runs", "3", "--", "flaky"])
+    set engine to watch_core.wc_engine_start(watch_core.wc_engine_new(options, 0)).engine
+    set runner to {outcomes: [
+        {exit_code: 1, stdout: "first\n", stderr: "warn one\n"},
+        {exit_code: 2, stdout: "second\n"},
+        {exit_code: 0, stdout: "third\n"}
+    ]}
+    set tick1 to watch_core.wc_engine_tick(engine, 0, runner)
+    expect tick1.engine.failures to be 1
+    expect tick1.stopped to be no
+    expect text.contains(tick1.engine.last_output, "warn one") to be yes
+    set tick2 to watch_core.wc_engine_tick(tick1.engine, 2, runner)
+    expect tick2.engine.failures to be 2
+    expect tick2.stopped to be no
+    expect tick2.result.exit_code to be 2
+    set tick3 to watch_core.wc_engine_tick(tick2.engine, 4, runner)
+    expect tick3.engine.failures to be 2
+    expect tick3.result.ok to be yes
+    expect tick3.engine.last_error to be ""
+    expect tick3.stopped to be yes
+    set stopped to watch_core.wc_engine_shutdown(tick3.engine, "EXIT", 5)
+    expect stopped.engine.terminal.active to be no
+    expect watch_core.wc_engine_summary(stopped.engine).runs to be 3
+end
+
+test "app-watch: append insert and duplicate line diffs are exact"
+    import watch_diff
+    set appended to watch_diff.wd_diff("a\nb\n", "a\nb\nc\n")
+    expect appended.added_count to be 1
+    expect appended.removed_count to be 0
+    expect appended.changed_count to be 1
+    expect appended.current[2].text to be "c"
+    expect appended.current[2].changed to be yes
+    set inserted to watch_diff.wd_diff("b\nc\n", "a\nb\nc\n")
+    expect inserted.added_count to be 1
+    expect inserted.removed_count to be 0
+    expect inserted.current[0].text to be "a"
+    expect inserted.current[0].changed to be yes
+    expect inserted.current[1].changed to be no
+    set duplicates to watch_diff.wd_diff("x\nx\n", "x\ny\n")
+    expect duplicates.current_count to be 2
+    expect duplicates.current[0].text to be "x"
+    expect duplicates.current[0].changed to be no
+    expect duplicates.current[1].text to be "y"
+    expect duplicates.current[1].changed to be yes
+    expect duplicates.added_count to be 1
+    expect duplicates.removed_count to be 1
+end
+
+test "app-watch: repaint clears row tails and teardown resets attributes"
+    import watch_terminal
+    set term to watch_terminal.wt_terminal_new(40, 10)
+    set entered to watch_terminal.wt_terminal_enter(term)
+    set painted to watch_terminal.wt_terminal_paint(entered.terminal, "long line\nshort")
+    expect painted.painted to be yes
+    expect text.contains(painted.output, "[H") to be yes
+    expect text.contains(painted.output, "[K") to be yes
+    expect text.contains(painted.output, "long line") to be yes
+    set left to watch_terminal.wt_terminal_teardown(painted.terminal, "SIGTERM")
+    expect text.contains(left.output, "[0m") to be yes
+    expect text.contains(left.output, "[?25h") to be yes
+    expect text.contains(left.output, "[?1049l") to be yes
+end
+
+test "app-watch: permanent highlight memory is bounded"
+    import watch_diff
+    set limit to watch_diff.wd_permanent_limit()
+    expect limit to be 10000
+    set values to []
+    set i to 0
+    while i < limit + 5
+        set values to push(values, "line " + to_text(i))
+        set i to i + 1
+    end
+    set remembered to watch_diff.wd_remember_lines([], values)
+    expect length(remembered) to be limit
+    expect watch_diff.wd_list_has(remembered, "line 0") to be no
+    expect watch_diff.wd_list_has(remembered, "line 4") to be no
+    expect watch_diff.wd_list_has(remembered, "line 5") to be yes
+    expect watch_diff.wd_list_has(remembered, "line " + to_text(limit + 4)) to be yes
+end
+
+test "app-watch: a stopped engine cannot re-enter the alternate screen"
+    import watch_diff
+    import watch_terminal
+    import watch_scheduler
+    import watch_core
+    set options to watch_core.wc_parse_args(["-n", "1", "--", "demo"])
+    set engine to watch_core.wc_engine_new(options, 0)
+    set engine to watch_core.wc_engine_start(engine).engine
+    expect engine.terminal.active to be yes
+    set stopped to watch_core.wc_engine_shutdown(engine, "SIGINT", 1)
+    expect stopped.engine.terminal.active to be no
+    set restart to watch_core.wc_engine_start(stopped.engine)
+    expect restart.ok to be no
+    expect restart.entered to be no
+    expect restart.output to be ""
+    expect restart.engine.terminal.active to be no
+    expect text.contains(restart.message, "stopped") to be yes
+end
+
+test "app-watch: huge output renders only the visible tail with highlight"
+    import watch_diff
+    import watch_terminal
+    set lines to []
+    set i to 0
+    while i < 5000
+        set lines to push(lines, "row " + to_text(i))
+        set i to i + 1
+    end
+    set diff to watch_diff.wd_diff(text.join(lines, "\n"), text.join(lines, "\n") + "\nlast")
+    expect diff.current_count to be 5001
+    set options to {command_text: "big", interval: 1, no_title: yes}
+    set view to {columns: 30, rows: 6, run: 2, exit_code: 0, duration: 0, summary: diff.summary, diff: yes}
+    set frame to watch_terminal.wt_render_frame(diff, options, view)
+    expect text.contains(frame, "last") to be yes
+    expect text.contains(frame, "row 0") to be no
+    expect text.contains(frame, bytes.text([27]) + "[7m") to be yes
+end

@@ -15,6 +15,8 @@ module WatchCore
     constant WATCH_BLOCKED_MESSAGE to "command execution is unavailable in this Redblue build; inject a runner with watch_main_with_runner"
     constant WC_EXIT_OK to 0
     constant WC_EXIT_USAGE to 2
+    constant WC_MAX_OUTPUT_CHARS to 8388608
+    constant WC_TRUNCATION_MARKER to "\n[app-watch: output truncated]"
 
     to wc_text_or(value, fallback)
         if is_text(value) then
@@ -349,6 +351,31 @@ module WatchCore
         give back wc_options
     end
 
+    // Bound the memory retained for a single run. A watched command can emit
+    // an arbitrarily large stream; without a cap the engine would keep the
+    // whole sanitized copy for both the current and previous frame.
+    to wc_cap_output(value, limit)
+        if is_text(value) is no then
+            give back ""
+        end
+        set wc_cap to wc_integer_or(limit, WC_MAX_OUTPUT_CHARS)
+        if wc_cap < 1 then
+            set wc_cap to 1
+        end
+        if length(value) <= wc_cap then
+            give back value
+        end
+        give back text.slice(value, 0, wc_cap) + WC_TRUNCATION_MARKER
+    end
+
+    to wc_output_limit(options)
+        set wc_lim to wc_integer_or(wc_field(options, "output_limit", WC_MAX_OUTPUT_CHARS), WC_MAX_OUTPUT_CHARS)
+        if wc_lim < 1 then
+            set wc_lim to 1
+        end
+        give back wc_lim
+    end
+
     // ---- runner boundary ----------------------------------------------------
 
     to wc_normalize_outcome(raw)
@@ -500,6 +527,9 @@ module WatchCore
     end
 
     to wc_engine_start(engine)
+        if engine.stopped is yes then
+            give back {ok: no, engine: engine, output: "", frame: engine.last_frame, entered: no, message: "engine is stopped"}
+        end
         set ws_entered to watch_terminal.wt_terminal_enter(engine.terminal)
         set ws_engine to engine
         set ws_engine.terminal to ws_entered.terminal
@@ -538,7 +568,7 @@ module WatchCore
         set wt_finish to wt_now + wt_result.duration
         set wt_completed to watch_scheduler.ws_complete(wt_engine.scheduler, wt_finish, wt_result.exit_code)
         set wt_engine.scheduler to wt_completed.scheduler
-        set wt_clean to watch_terminal.wt_sanitize_text(wt_result.output)
+        set wt_clean to watch_terminal.wt_sanitize_text(wc_cap_output(wt_result.output, wc_output_limit(engine.options)))
         set wt_diff to watch_diff.wd_unchanged(wt_clean)
         set wt_permanent to engine.permanent
         if engine.options.diff is yes then

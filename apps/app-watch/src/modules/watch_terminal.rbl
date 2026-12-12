@@ -23,7 +23,9 @@ module WatchTerminal
 
     to wt_leave_alternate()
         set wt_e to wt_esc()
-        give back wt_e + "[?25h" + wt_e + "[?1049l"
+        // Reset attributes before leaving so a frame interrupted mid-highlight
+        // cannot strand the normal screen in reverse video.
+        give back wt_e + "[0m" + wt_e + "[?25h" + wt_e + "[?1049l"
     end
 
     to wt_clear_screen()
@@ -33,6 +35,10 @@ module WatchTerminal
 
     to wt_clear_to_end()
         give back wt_esc() + "[J"
+    end
+
+    to wt_clear_line()
+        give back wt_esc() + "[K"
     end
 
     to wt_reset()
@@ -310,13 +316,22 @@ module WatchTerminal
         give back {terminal: wt_term, output: wt_output, left: wt_result.left, signal: wt_name}
     end
 
+    // Erase each row's tail before moving to the next row. Without this a
+    // shorter new line leaves stale characters from the previous frame visible
+    // where the old line was longer.
+    to wt_erase_frame_lines(frame)
+        give back text.replace(frame, "\n", wt_clear_line() + "\n")
+    end
+
     to wt_terminal_paint(term, frame)
         set wt_term to term
         if term.active is no then
-            give back {terminal: wt_term, output: frame, painted: no}
+            // Never emit a frame after teardown: a late resize or tick must not
+            // paint over the restored normal screen.
+            give back {terminal: wt_term, output: "", painted: no}
         end
         set wt_term.paints to term.paints + 1
-        give back {terminal: wt_term, output: wt_esc() + "[H" + frame + wt_clear_to_end(), painted: yes}
+        give back {terminal: wt_term, output: wt_reset() + wt_esc() + "[H" + wt_erase_frame_lines(frame) + wt_clear_to_end(), painted: yes}
     end
 
     to wt_terminal_summary(term)

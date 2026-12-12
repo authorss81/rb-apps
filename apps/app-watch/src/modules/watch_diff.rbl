@@ -7,6 +7,7 @@
 module WatchDiff
     constant WD_MAX_LCS_LINES to 900
     constant WD_MAX_LINES to 100000
+    constant WD_MAX_PERMANENT_LINES to 10000
 
     to wd_text_or(value, fallback)
         if is_text(value) then
@@ -302,14 +303,40 @@ module WatchDiff
         give back no
     end
 
-    to wd_remember_lines(values, additions)
-        set wd_out to values
-        for each wd_line in additions
-            if wd_list_has(wd_out, wd_line) is no then
-                set wd_out to push(wd_out, wd_line)
-            end
+    to wd_permanent_limit()
+        give back WD_MAX_PERMANENT_LINES
+    end
+
+    to wd_bound_permanent(values)
+        if length(values) <= WD_MAX_PERMANENT_LINES then
+            give back values
+        end
+        set wd_out to []
+        set wd_t to length(values) - WD_MAX_PERMANENT_LINES
+        while wd_t < length(values)
+            set wd_out to push(wd_out, values[wd_t])
+            set wd_t to wd_t + 1
         end
         give back wd_out
+    end
+
+    // Permanent mode keeps every changed line for the whole session. Bound the
+    // set so a command that emits endless unique output cannot grow without
+    // limit; the oldest remembered lines are forgotten first.
+    to wd_remember_lines(values, additions)
+        set wd_out to values
+        set wd_seen to collections.defaultdict(no)
+        for each wd_old in wd_out
+            set wd_seen to collections.put(wd_seen, wd_old, yes)
+        end
+        for each wd_line in additions
+            set wd_found to collections.get(wd_seen, wd_line)
+            if wd_found.value is no then
+                set wd_out to push(wd_out, wd_line)
+                set wd_seen to collections.put(wd_found.dict, wd_line, yes)
+            end
+        end
+        give back wd_bound_permanent(wd_out)
     end
 
     to wd_apply_permanent(diff, permanent_lines, permanent_mode)
