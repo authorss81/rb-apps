@@ -95,6 +95,9 @@ module MarkdownStore
     end
 
     to read_bounded(msrb_path, msrb_limit)
+        if is_number(msrb_limit) is no then
+            give back {ok: no, text: "", error: "byte limit must be a number"}
+        end
         set msrb_result to MarkdownStore.read_status(msrb_path)
         if msrb_result.ok is no then
             give back msrb_result
@@ -148,6 +151,12 @@ module MarkdownStore
     end
 
     to unique_path(msup_path, msup_suffix)
+        if is_text(msup_path) is no or is_text(msup_suffix) is no then
+            give back nothing
+        end
+        if trim(msup_path) is "" then
+            give back nothing
+        end
         set msup_now to time.now()
         set msup_base to msup_path + msup_suffix + "." + to_text(MarkdownStore.current_pid(0)) + "." + to_text(msup_now.seconds) + "." + to_text(msup_now.nanoseconds)
         set msup_candidate to msup_base
@@ -326,6 +335,9 @@ module MarkdownStore
         if is_text(mssdl_content) is no then
             give back {ok: no, path: "", error: "cannot save document: content is not text"}
         end
+        if is_number(mssdl_limit) is no then
+            give back {ok: no, path: "", error: "cannot save document: byte limit must be a number"}
+        end
         if mssdl_limit > 0 and MarkdownStore.text_size(mssdl_content) > mssdl_limit then
             give back {ok: no, path: "", error: "cannot save document: content is too large (limit " + to_text(mssdl_limit) + " bytes)"}
         end
@@ -341,6 +353,9 @@ module MarkdownStore
     end
 
     to save_document_checked_limited(mssdcl_path, mssdcl_content, mssdcl_expected_hash, mssdcl_limit)
+        if is_number(mssdcl_limit) is no then
+            give back {ok: no, path: "", conflict: no, error: "cannot save document: byte limit must be a number"}
+        end
         if mssdcl_expected_hash is nothing or MarkdownStore.blank(to_text(mssdcl_expected_hash)) then
             give back MarkdownStore.save_document_limited(mssdcl_path, mssdcl_content, mssdcl_limit)
         end
@@ -391,6 +406,9 @@ module MarkdownStore
         if is_text(mssdbl_content) is no then
             give back {ok: no, path: "", backup: "", error: "cannot save document: content is not text"}
         end
+        if is_number(mssdbl_limit) is no then
+            give back {ok: no, path: "", backup: "", error: "cannot save document: byte limit must be a number"}
+        end
         if mssdbl_limit > 0 and MarkdownStore.text_size(mssdbl_content) > mssdbl_limit then
             give back {ok: no, path: "", backup: "", error: "cannot save document: content is too large (limit " + to_text(mssdbl_limit) + " bytes)"}
         end
@@ -410,6 +428,9 @@ module MarkdownStore
     end
 
     to save_document_checked_with_backup_limited(msdcbl_path, msdcbl_content, msdcbl_expected_hash, msdcbl_limit)
+        if is_number(msdcbl_limit) is no then
+            give back {ok: no, path: "", backup: "", conflict: no, error: "cannot save document: byte limit must be a number"}
+        end
         if msdcbl_expected_hash is nothing or MarkdownStore.blank(to_text(msdcbl_expected_hash)) then
             set msdcbl_unchecked to MarkdownStore.save_document_with_backup_limited(msdcbl_path, msdcbl_content, msdcbl_limit)
             if msdcbl_unchecked.ok is no then
@@ -759,6 +780,9 @@ module MarkdownStore
         if trim(mscs_path) is "" then
             give back {ok: no, message: "no cache path given"}
         end
+        if is_record(mscs_cache) is no then
+            give back {ok: no, message: "cache must be an object"}
+        end
         set mscs_body to json.stringify(mscs_cache)
         set mscs_written to MarkdownStore.write_atomic(mscs_path, mscs_body)
         if mscs_written.ok is no then
@@ -768,7 +792,10 @@ module MarkdownStore
     end
 
     to cache_backup_path(mscbp_path)
-        give back to_text(mscbp_path) + CACHE_BACKUP_SUFFIX
+        if is_text(mscbp_path) is no then
+            give back ""
+        end
+        give back mscbp_path + CACHE_BACKUP_SUFFIX
     end
 
     to cache_load_with_recovery(msclr_path)

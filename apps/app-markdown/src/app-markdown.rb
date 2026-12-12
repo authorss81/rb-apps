@@ -2033,6 +2033,9 @@ module AppMarkdown
     end
 
     to render_plain(md65_nodes)
+        if is_list(md65_nodes) is no then
+            give back ""
+        end
         set md65_out to ""
         set md65_i to 0
         while md65_i < length(md65_nodes)
@@ -2058,6 +2061,9 @@ module AppMarkdown
     end
 
     to render_inline_nodes(md66_nodes)
+        if is_list(md66_nodes) is no then
+            give back ""
+        end
         set md66_out to ""
         set md66_i to 0
         while md66_i < length(md66_nodes)
@@ -2127,6 +2133,12 @@ module AppMarkdown
     end
 
     to render_list(md68_block, md68_refs)
+        if is_record(md68_block) is no then
+            give back ""
+        end
+        if is_list(md68_refs) is no then
+            set md68_refs to []
+        end
         set md68_tag to "ul"
         if md68_block.ordered is yes then
             set md68_tag to "ol"
@@ -2172,6 +2184,12 @@ module AppMarkdown
     end
 
     to render_block(md69_block, md69_refs, md69_tight)
+        if is_record(md69_block) is no then
+            give back ""
+        end
+        if is_list(md69_refs) is no then
+            set md69_refs to []
+        end
         if md69_block.kind is "paragraph" then
             set md69_content to render_inlines(md69_block.text, md69_refs)
             if md69_tight is yes then
@@ -2228,6 +2246,12 @@ module AppMarkdown
     end
 
     to render_blocks(md70_blocks, md70_refs, md70_tight)
+        if is_list(md70_blocks) is no then
+            give back ""
+        end
+        if is_list(md70_refs) is no then
+            set md70_refs to []
+        end
         set md70_parts to []
         set md70_i to 0
         while md70_i < length(md70_blocks)
@@ -2388,6 +2412,18 @@ module AppMarkdown
     end
 
     to collect_headings(ach_blocks, ach_defs, ach_out, ach_used)
+        if is_list(ach_blocks) is no then
+            set ach_blocks to []
+        end
+        if is_list(ach_defs) is no then
+            set ach_defs to []
+        end
+        if is_list(ach_out) is no then
+            set ach_out to []
+        end
+        if is_list(ach_used) is no then
+            set ach_used to []
+        end
         set ach_i to 0
         while ach_i < length(ach_blocks)
             set ach_block to ach_blocks[ach_i]
@@ -3082,6 +3118,9 @@ module AppMarkdown
         end
         set art_full_text to text.replace(art_full, "\\", "/")
         set art_root_text to text.replace(art_root, "\\", "/")
+        while length(art_root_text) > 1 and ends_with(art_root_text, "/") is yes
+            set art_root_text to text.slice(art_root_text, 0, length(art_root_text) - 1)
+        end
         if art_root_text is "." or art_root_text is "" then
             give back art_full_text
         end

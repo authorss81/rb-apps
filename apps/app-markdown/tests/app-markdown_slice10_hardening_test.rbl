@@ -1,0 +1,241 @@
+// app-markdown Slice 10 hardening tests.
+//
+// These tests target failure paths that the earlier slices did not exercise:
+// non-text/non-list helper arguments, invalid byte limits, cache files with an
+// unexpected shape, path helpers with trailing separators, and builds invoked
+// with trailing source/output separators. Every generated artifact lives under
+// tests/fixtures and is removed again.
+test "store value and file helpers reject non-text arguments safely"
+    import AppMarkdown
+    import MarkdownStore
+
+    expect MarkdownStore.unique_path(nothing, ".tmp") to be nothing
+    expect MarkdownStore.unique_path("", ".tmp") to be nothing
+    expect MarkdownStore.unique_path("tests/fixtures/.slice10-unique", nothing) to be nothing
+    set s10a_unique to MarkdownStore.unique_path("tests/fixtures/.slice10-unique", ".tmp")
+    expect is_text(s10a_unique) to be yes
+    expect files.exists(s10a_unique) to be no
+
+    expect MarkdownStore.cache_backup_path(nothing) to be ""
+    expect MarkdownStore.cache_backup_path("cache.json") to be "cache.json.bak"
+    expect MarkdownStore.cache_save("tests/fixtures/.slice10-cache.json", nothing).ok to be no
+    expect contains(MarkdownStore.cache_save("tests/fixtures/.slice10-cache.json", nothing).message, "object") to be yes
+    expect files.exists("tests/fixtures/.slice10-cache.json") to be no
+
+    set s10a_file to "tests/fixtures/.slice10-read.md"
+    if files.exists(s10a_file) then
+        files.delete(s10a_file)
+    end
+    files.write(s10a_file, "12345")
+    expect MarkdownStore.read_bounded(s10a_file, nothing).ok to be no
+    expect contains(MarkdownStore.read_bounded(s10a_file, nothing).error, "byte limit") to be yes
+    expect MarkdownStore.read_bounded(s10a_file, 5).ok to be yes
+    expect MarkdownStore.read_bounded(s10a_file, 4).ok to be no
+    if files.exists(s10a_file) then
+        files.delete(s10a_file)
+    end
+end
+
+test "limited document saves reject non-number limits before touching the file"
+    import MarkdownStore
+
+    set s10b_file to "tests/fixtures/.slice10-save.md"
+    set s10b_backup to s10b_file + ".bak"
+    for each s10b_candidate in [s10b_file, s10b_backup]
+        if files.exists(s10b_candidate) then
+            files.delete(s10b_candidate)
+        end
+    end
+    files.write(s10b_file, "old\n")
+    set s10b_hash to MarkdownStore.document_hash("old\n")
+
+    set s10b_plain to MarkdownStore.save_document_limited(s10b_file, "new\n", nothing)
+    expect s10b_plain.ok to be no
+    expect contains(s10b_plain.error, "byte limit") to be yes
+    set s10b_backup_save to MarkdownStore.save_document_with_backup_limited(s10b_file, "new\n", nothing)
+    expect s10b_backup_save.ok to be no
+    expect s10b_backup_save.backup to be ""
+    set s10b_checked to MarkdownStore.save_document_checked_limited(s10b_file, "new\n", s10b_hash, nothing)
+    expect s10b_checked.ok to be no
+    expect s10b_checked.conflict to be no
+    set s10b_checked_backup to MarkdownStore.save_document_checked_with_backup_limited(s10b_file, "new\n", s10b_hash, nothing)
+    expect s10b_checked_backup.ok to be no
+    expect s10b_checked_backup.backup to be ""
+
+    expect files.read(s10b_file) to be "old\n"
+    expect files.exists(s10b_backup) to be no
+
+    expect MarkdownStore.save_document_limited(s10b_file, "new\n", 100).ok to be yes
+    expect files.read(s10b_file) to be "new\n"
+    for each s10b_candidate in [s10b_file, s10b_backup]
+        if files.exists(s10b_candidate) then
+            files.delete(s10b_candidate)
+        end
+    end
+end
+
+test "relative_to normalizes trailing separators and build handles them"
+    import AppMarkdown
+
+    expect AppMarkdown.relative_to("root/a/b.md", "root/") to be "a/b.md"
+    expect AppMarkdown.relative_to("root/a/b.md", "root///") to be "a/b.md"
+    expect AppMarkdown.relative_to("root/a.md", "root") to be "a.md"
+    expect AppMarkdown.relative_to("root/a.md", ".") to be "root/a.md"
+    expect AppMarkdown.relative_to("root/a.md", "other") to be "a.md"
+
+    set s10c_source to "tests/fixtures/slice10-source/"
+    set s10c_output to "tests/fixtures/slice10-output/"
+    set s10c_doc to s10c_source + "nested/trailing.md"
+    set s10c_flat to s10c_output + "nested-trailing.html"
+    set s10c_nested to s10c_output + "nested/trailing.html"
+    for each s10c_candidate in [s10c_doc, s10c_flat, s10c_nested]
+        if files.exists(s10c_candidate) then
+            files.delete(s10c_candidate)
+        end
+    end
+    files.write(s10c_doc, "# Trailing\n")
+
+    set s10c_flat_build to AppMarkdown.build({source: s10c_source, output: s10c_output, cache: no, flat: yes})
+    expect s10c_flat_build.ok to be yes
+    expect s10c_flat_build.built to be 1
+    expect files.exists(s10c_flat) to be yes
+    expect files.read(s10c_flat) to be "<h1>Trailing</h1>"
+
+    if files.exists(s10c_flat) then
+        files.delete(s10c_flat)
+    end
+    set s10c_nested_build to AppMarkdown.build({source: s10c_source, output: s10c_output, cache: no})
+    expect s10c_nested_build.ok to be yes
+    expect s10c_nested_build.built to be 1
+    expect files.exists(s10c_nested) to be yes
+    expect files.read(s10c_nested) to be "<h1>Trailing</h1>"
+
+    for each s10c_candidate in [s10c_doc, s10c_flat, s10c_nested]
+        if files.exists(s10c_candidate) then
+            files.delete(s10c_candidate)
+        end
+    end
+end
+
+test "render and heading collectors tolerate non-list and non-record input"
+    import AppMarkdown
+
+    set s10d_headings to AppMarkdown.collect_headings(nothing, nothing, nothing, nothing)
+    expect s10d_headings.out to be []
+    expect s10d_headings.used to be []
+
+    expect AppMarkdown.render_plain(nothing) to be ""
+    expect AppMarkdown.render_inline_nodes(nothing) to be ""
+    expect AppMarkdown.render_blocks(nothing, nothing, no) to be ""
+    expect AppMarkdown.render_block(nothing, nothing, no) to be ""
+    expect AppMarkdown.render_list(nothing, nothing) to be ""
+    expect AppMarkdown.render_block({kind: "paragraph", text: "x"}, nothing, no) to be "<p>x</p>"
+    expect AppMarkdown.render_list({ordered: no, start: 1, tight: yes, items: []}, nothing) to be "<ul>\n\n</ul>"
+end
+
+test "cache loading and sealing handle unexpected shapes and legacy files"
+    import MarkdownStore
+
+    set s10e_cache to "tests/fixtures/.slice10-cache.json"
+    for each s10e_candidate in [s10e_cache, s10e_cache + ".bak", s10e_cache + ".corrupt"]
+        if files.exists(s10e_candidate) then
+            files.delete(s10e_candidate)
+        end
+    end
+
+    files.write(s10e_cache, "42")
+    expect MarkdownStore.cache_load(s10e_cache).status to be "invalid"
+
+    files.write(s10e_cache, json.stringify({version: 1, entries: "not-a-list"}))
+    set s10e_shape to MarkdownStore.cache_load(s10e_cache)
+    expect s10e_shape.status to be "ok"
+    expect s10e_shape.cache.entries to be []
+
+    set s10e_entry to {source: "a.md", fingerprint: "fp", source_hash: "sh", output: "a.html", output_hash: "oh"}
+    files.write(s10e_cache, json.stringify({version: 1, entries: [s10e_entry]}))
+    set s10e_legacy to MarkdownStore.cache_load(s10e_cache)
+    expect s10e_legacy.status to be "ok"
+    expect MarkdownStore.cache_find(s10e_legacy.cache, "a.md").fingerprint to be "fp"
+
+    files.write(s10e_cache, json.stringify({version: 1, entries: [], checksum: 7}))
+    expect MarkdownStore.cache_load(s10e_cache).status to be "checksum"
+
+    expect MarkdownStore.cache_checksum({version: 1, entries: "not-a-list"}) to be MarkdownStore.cache_checksum({version: 1})
+    set s10e_sealed to MarkdownStore.cache_seal({entries: "not-a-list"})
+    expect s10e_sealed.entries to be []
+    expect MarkdownStore.hash_format_ok(s10e_sealed.checksum) to be yes
+
+    for each s10e_candidate in [s10e_cache, s10e_cache + ".bak", s10e_cache + ".corrupt"]
+        if files.exists(s10e_candidate) then
+            files.delete(s10e_candidate)
+        end
+    end
+end
+
+test "lock path and containment helpers handle degenerate values"
+    import MarkdownStore
+
+    set s10f_now to time.now().seconds
+    set s10f_payload to MarkdownStore.lock_payload(nothing, nothing)
+    expect s10f_payload.app to be "app-markdown"
+    expect s10f_payload.pid to be nothing
+    expect s10f_payload.session to be nothing
+    expect s10f_payload.epoch > 0 to be yes
+
+    expect MarkdownStore.lock_owner_stale(nothing, s10f_now) to be yes
+    expect MarkdownStore.lock_owner_stale({epoch: s10f_now, pid: 99999999}, s10f_now) to be yes
+    expect MarkdownStore.lock_owner_stale({epoch: s10f_now + 10000, pid: 0}, s10f_now) to be yes
+    expect MarkdownStore.read_lock("tests/fixtures").ok to be no
+    expect MarkdownStore.default_lock_path(nothing) to be ""
+    expect MarkdownStore.release_lock_token(nothing, 1, "session").ok to be no
+    expect MarkdownStore.lock_status(nothing).ok to be no
+    expect MarkdownStore.remove_stale_lock(nothing).ok to be no
+
+    expect MarkdownStore.path_within("tests/fixtures/a", "tests/fixtures") to be yes
+    expect MarkdownStore.path_within("tests/fixtures-a", "tests/fixtures") to be no
+    expect MarkdownStore.path_within("tests/fixtures/", "tests/fixtures") to be yes
+    expect MarkdownStore.path_within(nothing, "tests/fixtures") to be no
+    expect MarkdownStore.paths_equal("tests/fixtures", "tests/fixtures/.") to be yes
+    expect MarkdownStore.paths_equal("", "") to be no
+end
+
+test "document recovery helpers reject blank and missing inputs"
+    import MarkdownStore
+
+    set s10g_missing to "tests/fixtures/.slice10-missing.md"
+    if files.exists(s10g_missing) then
+        files.delete(s10g_missing)
+    end
+    expect MarkdownStore.load_document_with_recovery("").ok to be no
+    expect MarkdownStore.load_document_with_recovery("").kind to be "missing"
+    expect MarkdownStore.quarantine_document("").ok to be no
+    expect MarkdownStore.quarantine_document(s10g_missing).ok to be yes
+    expect MarkdownStore.quarantine_document(s10g_missing).path to be ""
+    expect MarkdownStore.restore_document_backup("").ok to be no
+    expect MarkdownStore.backup_document("").ok to be no
+    expect MarkdownStore.backup_document(s10g_missing).ok to be yes
+    expect MarkdownStore.backup_document(s10g_missing).path to be ""
+    expect MarkdownStore.document_kind_recoverable("missing") to be yes
+    expect MarkdownStore.document_kind_recoverable("io") to be yes
+    expect MarkdownStore.document_kind_recoverable("collision") to be no
+    expect MarkdownStore.document_kind_recoverable(nothing) to be no
+end
+
+test "cli failure paths report missing values and conflicting options"
+    import AppMarkdown
+
+    expect AppMarkdown.run_command(["render", "--output"]).ok to be no
+    expect contains(AppMarkdown.run_command(["render", "--output"]).message, "needs a value") to be yes
+    expect AppMarkdown.run_command(["build", "--source"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--source"]).message, "needs a value") to be yes
+    expect AppMarkdown.run_command(["build", "--max-bytes=0"]).ok to be no
+    expect AppMarkdown.run_command(["build", "--max-depth=-1"]).ok to be no
+    expect AppMarkdown.run_command(["cache-status", "--help"]).ok to be yes
+    expect contains(AppMarkdown.run_command(["cache-status", "--help"]).output, "Usage:") to be yes
+    expect AppMarkdown.run_command(["doc-save", "x", "--text=a", "--text-file=b"]).ok to be no
+    expect contains(AppMarkdown.run_command(["doc-save", "x", "--text=a", "--text-file=b"]).message, "not both") to be yes
+    expect AppMarkdown.run_command(["doc-save", "x"]).ok to be no
+    expect contains(AppMarkdown.run_command(["doc-save", "x"]).message, "needs --text") to be yes
+    expect AppMarkdown.run_command(["--not-real"]).ok to be no
+    expect contains(AppMarkdown.run_command(["--not-real"]).message, "Unknown option") to be yes
+end
