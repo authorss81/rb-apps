@@ -434,6 +434,7 @@ module AppKv
             files.rename(rw_temporary, rw_path)
             give back {ok: yes, message: ""}
         catch error of Error rw_problem
+            remove_file_quiet(rw_temporary)
             give back {ok: no, message: rw_problem.message}
         end
     end
@@ -955,6 +956,7 @@ module AppKv
             files.write(cp_temporary, cp_content)
             files.rename(cp_temporary, cp_state.path)
         catch error of Error cp_problem
+            remove_file_quiet(cp_temporary)
             give back {ok: no, state: cp_state, before_records: cp_before, after_records: cp_before, message: "Cannot compact store: " + cp_problem.message}
         end
         set cp_next_state to {path: cp_state.path, entries: cp_state.entries, versions: cp_versions, history: cp_history, next_seq: cp_next_seq, records: cp_after, repaired: no, dropped: 0, recovered: cp_state.recovered, epoch: cp_epoch}
@@ -1013,11 +1015,31 @@ module AppKv
         if lv_beats < 0 then
             give back no
         end
+        if floor(lv_beats) is not lv_beats then
+            give back no
+        end
         set lv_heartbeat to field_or(lv_owner, "heartbeat", 0)
         if not is_number(lv_heartbeat) then
             give back no
         end
         if lv_heartbeat < 0 then
+            give back no
+        end
+        if floor(lv_heartbeat) is not lv_heartbeat then
+            give back no
+        end
+        set lv_started to field_or(lv_owner, "started_epoch", 0)
+        if not is_number(lv_started) then
+            give back no
+        end
+        if lv_started < 0 then
+            give back no
+        end
+        if floor(lv_started) is not lv_started then
+            give back no
+        end
+        set lv_version to field_or(lv_owner, "version", "")
+        if not is_text(lv_version) then
             give back no
         end
         give back yes
@@ -1240,6 +1262,7 @@ module AppKv
             files.write(bk_temporary, bk_content)
             files.rename(bk_temporary, bk_path)
         catch error of Error bk_problem
+            remove_file_quiet(bk_temporary)
             give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Cannot write backup: " + bk_problem.message}
         end
         give back {ok: yes, backup_path: bk_path, seq: bk_header.seq, records: bk_header.records, keys: bk_header.keys, bytes: length(bk_content), checksum: bk_header.body_sha256, message: ""}
@@ -1298,8 +1321,12 @@ module AppKv
         if not is_text(field_or(rb_header, "source", nothing)) then
             give back backup_failure("Backup manifest has no source.")
         end
-        if not is_number(field_or(rb_header, "created", nothing)) then
+        set rb_created to field_or(rb_header, "created", nothing)
+        if not is_number(rb_created) then
             give back backup_failure("Backup manifest has no creation time.")
+        end
+        if rb_created < 0 or floor(rb_created) is not rb_created then
+            give back backup_failure("Backup manifest creation time must be a non-negative whole number.")
         end
         if rb_header.seq < 0 or floor(rb_header.seq) is not rb_header.seq then
             give back backup_failure("Backup manifest sequence must be a non-negative whole number.")
@@ -1803,12 +1830,21 @@ module AppKv
                     give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--db needs a path."}
                 end
                 set psa_path to psa_arguments[psa_index + 1]
+                if trim(psa_path) is "" then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--db needs a path."}
+                end
                 set psa_index to psa_index + 2
             else if starts_with(psa_token, "--db=") then
                 set psa_path to text.slice(psa_token, length("--db="), length(psa_token) - length("--db="))
+                if trim(psa_path) is "" then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--db needs a path."}
+                end
                 set psa_index to psa_index + 1
             else if starts_with(psa_token, "-f=") then
                 set psa_path to text.slice(psa_token, length("-f="), length(psa_token) - length("-f="))
+                if trim(psa_path) is "" then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--db needs a path."}
+                end
                 set psa_index to psa_index + 1
             else if psa_token is "--lock" then
                 if psa_index + 1 >= length(psa_arguments) then

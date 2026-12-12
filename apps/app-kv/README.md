@@ -48,6 +48,10 @@ backup can be taken while writes continue.
   compaction-epoch validation, internal temp-path alias protection,
   snapshot/version bounds, WAL integrity edge cases, CLI argument coverage,
   lease validation, and transaction write-set conflicts.
+- `tests/app-kv_slice5_hardening_test.rbl` (mirrored as `.rb`) - lease payload
+  and PID validation, deterministic helper edge cases, temporary-file cleanup
+  after rename failures, manifest creation-time/count/sequence validation,
+  empty-path option parsing, aged lease reclamation, and CLI alias coverage.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -385,3 +389,9 @@ version clamping at zero and past the end, BOM-only and duplicate-sequence WALs,
 unsupported versions and zero sequences, read-only command argument coverage,
 malformed writer-lease payloads and paths, and write-set conflicts for delete
 and rename transactions.
+
+The Slice 5 hardening suite adds strict lease payload/PID validation, direct
+coverage of deterministic helper functions and their malformed inputs,
+temporary-file cleanup when rewrite, backup, or compaction renames fail,
+manifest creation-time validation, empty and whitespace-only store option
+rejection, aged lease reclamation, and the remaining CLI aliases.
