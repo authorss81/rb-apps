@@ -1,0 +1,7 @@
+// app-rsync-lite entry point. The implementation lives in src/modules/.
+import rsync_lite_core
+
+set rl_entry_result to rsync_lite_core.rl_main(sys.argv())
+if rl_entry_result.ok is no then
+    assert("app-rsync-lite exited with status " + to_text(rl_entry_result.status), "app-rsync-lite completed successfully")
+end

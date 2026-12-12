@@ -1,0 +1,1850 @@
+// app-rsync-lite: an incremental file synchronizer with size/mtime comparison,
+// optional checksum verification, excludes, dry-run planning, mode-aware copy
+// plans, symlink entries, and a resumable state file.
+//
+// Redblue v0.16 has no mkdir/chmod/stat/readlink API. The engine therefore
+// builds a complete, deterministic plan from entries that may be supplied by an
+// injected metadata provider, and the filesystem adapter uses every capability
+// the runtime does expose. The missing OS setters are recorded as core blockers
+// in docs/ledger/app-rsync-lite.md; tests exercise those paths through hooks.
+module rsync_lite_core
+
+    constant RL_APP_NAME to "app-rsync-lite"
+    constant RL_APP_VERSION to "1.0.0"
+    constant RL_STATE_NAME to ".rsync-lite-state.json"
+    constant RL_STATE_VERSION to 1
+    constant RL_MAX_DEPTH to 256
+    constant RL_MAX_GLOB_EXPANSIONS to 4096
+    constant RL_MAX_SAFE_INTEGER to 9007199254740991
+    constant RL_FILE_MODE to 420
+    constant RL_DIR_MODE to 493
+    constant RL_TEMP_SUFFIX to ".rsync-lite-tmp"
+    constant RL_REGEX_SPECIALS to "\\.^$|()[]{}+*?"
+
+    // ---- scalar helpers ----------------------------------------------------
+
+    to rl_text(value)
+        if value is nothing then
+            give back ""
+        end
+        give back to_text(value)
+    end
+
+    to rl_field(record, name, fallback)
+        if is_record(record) is no then
+            give back fallback
+        end
+        for each rl_field__field_name in keys(record)
+            if rl_field__field_name is name then
+                give back collections.field(record, name)
+            end
+        end
+        give back fallback
+    end
+
+    to rl_option(options, name, fallback)
+        give back rl_field(options, name, fallback)
+    end
+
+    to rl_yes(value, fallback)
+        if value is yes then
+            give back yes
+        end
+        if value is no then
+            give back no
+        end
+        if value is "yes" or value is "true" or value is "1" then
+            give back yes
+        end
+        if value is "no" or value is "false" or value is "0" then
+            give back no
+        end
+        give back fallback
+    end
+
+    to rl_number(value, fallback)
+        if is_number(value) then
+            give back value
+        end
+        if is_text(value) then
+            try
+                give back to_number(value)
+            catch rl_number__conversion_problem
+                give back fallback
+            end
+        end
+        give back fallback
+    end
+
+    to rl_min(left, right)
+        if left < right then
+            give back left
+        end
+        give back right
+    end
+
+    to rl_max(left, right)
+        if left > right then
+            give back left
+        end
+        give back right
+    end
+
+    to rl_char(value, index)
+        if index < 0 then
+            give back ""
+        end
+        if index >= length(value) then
+            give back ""
+        end
+        give back text.slice(value, index, 1)
+    end
+
+    to rl_list_contains(values, wanted)
+        for each rl_list_contains__value in values
+            if rl_list_contains__value is wanted then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to rl_add_unique(values, wanted)
+        if rl_list_contains(values, wanted) then
+            give back values
+        end
+        give back push(values, wanted)
+    end
+
+    to rl_is_safe_number(value)
+        if is_number(value) is no then
+            give back no
+        end
+        if value != value then
+            give back no
+        end
+        if value > RL_MAX_SAFE_INTEGER or value < 0 - RL_MAX_SAFE_INTEGER then
+            give back no
+        end
+        give back yes
+    end
+
+    // ---- path and tree-name helpers ---------------------------------------
+
+    to rl_has_trailing_slash(value)
+        set rl_has_trailing_slash__text_value to rl_text(value)
+        if rl_has_trailing_slash__text_value is "" then
+            give back no
+        end
+        if text.ends_with(rl_has_trailing_slash__text_value, "/") then
+            give back yes
+        end
+        if text.ends_with(rl_has_trailing_slash__text_value, "\\") then
+            give back yes
+        end
+        give back no
+    end
+
+    to rl_trim_slashes(value)
+        set rl_trim_slashes__trimmed to rl_text(value)
+        while length(rl_trim_slashes__trimmed) > 1 and (text.ends_with(rl_trim_slashes__trimmed, "/") or text.ends_with(rl_trim_slashes__trimmed, "\\"))
+            set rl_trim_slashes__trimmed to text.slice(rl_trim_slashes__trimmed, 0, length(rl_trim_slashes__trimmed) - 1)
+        end
+        give back rl_trim_slashes__trimmed
+    end
+
+    to rl_basename(value)
+        set rl_basename__result to path.filename(rl_trim_slashes(value))
+        if rl_basename__result is nothing then
+            give back rl_text(value)
+        end
+        give back rl_text(rl_basename__result)
+    end
+
+    to rl_parent(value)
+        set rl_parent__result to path.parent(rl_trim_slashes(value))
+        if rl_parent__result is nothing then
+            give back "."
+        end
+        give back rl_text(rl_parent__result)
+    end
+
+    to rl_join_path(left, right)
+        set rl_join_path__left_text to rl_text(left)
+        set rl_join_path__right_text to rl_text(right)
+        if rl_join_path__left_text is "" then
+            give back rl_join_path__right_text
+        end
+        if rl_join_path__right_text is "" then
+            give back rl_join_path__left_text
+        end
+        give back rl_text(path.join(rl_join_path__left_text, rl_join_path__right_text))
+    end
+
+    to rl_normalize_rel(value)
+        set rl_normalize_rel__source to text.replace(rl_text(value), "\\", "/")
+        set rl_normalize_rel__absolute to text.starts_with(rl_normalize_rel__source, "/")
+        set rl_normalize_rel__parts to text.split(rl_normalize_rel__source, "/")
+        set rl_normalize_rel__stack to []
+        for each rl_normalize_rel__part in rl_normalize_rel__parts
+            if rl_normalize_rel__part is not "" and rl_normalize_rel__part is not "." then
+                if rl_normalize_rel__part is ".." then
+                    if length(rl_normalize_rel__stack) > 0 and rl_normalize_rel__stack[length(rl_normalize_rel__stack) - 1] is not ".." then
+                        set rl_normalize_rel__stack to take(rl_normalize_rel__stack, length(rl_normalize_rel__stack) - 1)
+                    else if rl_normalize_rel__absolute is no then
+                        set rl_normalize_rel__stack to push(rl_normalize_rel__stack, rl_normalize_rel__part)
+                    end
+                else
+                    set rl_normalize_rel__stack to push(rl_normalize_rel__stack, rl_normalize_rel__part)
+                end
+            end
+        end
+        set rl_normalize_rel__joined to text.join(rl_normalize_rel__stack, "/")
+        if rl_normalize_rel__absolute is yes then
+            give back "/" + rl_normalize_rel__joined
+        end
+        give back rl_normalize_rel__joined
+    end
+
+    to rl_join_rel(base, name)
+        set rl_join_rel__base_text to rl_normalize_rel(base)
+        set rl_join_rel__name_text to rl_normalize_rel(name)
+        if rl_join_rel__base_text is "" or rl_join_rel__base_text is "." then
+            give back rl_join_rel__name_text
+        end
+        if rl_join_rel__name_text is "" then
+            give back rl_join_rel__base_text
+        end
+        give back rl_join_rel__base_text + "/" + rl_join_rel__name_text
+    end
+
+    to rl_path_is_directory(file_path, options)
+        set rl_path_is_directory__provider to rl_option(options, "metadata", nothing)
+        if rl_path_is_directory__provider is not nothing then
+            set rl_path_is_directory__raw to provider(file_path)
+            if rl_path_is_directory__raw is not nothing then
+                set rl_path_is_directory__kind to rl_text(rl_field(rl_path_is_directory__raw, "kind", ""))
+                if rl_path_is_directory__kind is "directory" then
+                    give back yes
+                end
+                if rl_yes(rl_field(rl_path_is_directory__raw, "is_dir", no), no) is yes then
+                    give back yes
+                end
+                give back no
+            end
+        end
+        try
+            path.list(file_path)
+            give back yes
+        catch rl_path_is_directory__listing_problem
+            if files.exists(file_path + "/") is yes and files.exists(file_path) is yes then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to rl_list_slice(values, start, count)
+        set rl_list_slice__result to []
+        set rl_list_slice__index to start
+        set rl_list_slice__end to start + count
+        while rl_list_slice__index < rl_list_slice__end and rl_list_slice__index < length(values)
+            set rl_list_slice__result to push(rl_list_slice__result, values[rl_list_slice__index])
+            set rl_list_slice__index to rl_list_slice__index + 1
+        end
+        give back rl_list_slice__result
+    end
+
+    // ---- glob and exclude helpers -----------------------------------------
+
+    to rl_glob_class_end(pattern, start)
+        set rl_glob_class_end__index to start + 1
+        if rl_glob_class_end__index < length(pattern) and (rl_char(pattern, rl_glob_class_end__index) is "!" or rl_char(pattern, rl_glob_class_end__index) is "^") then
+            set rl_glob_class_end__index to rl_glob_class_end__index + 1
+        end
+        if rl_glob_class_end__index < length(pattern) and rl_char(pattern, rl_glob_class_end__index) is "]" then
+            set rl_glob_class_end__index to rl_glob_class_end__index + 1
+        end
+        while rl_glob_class_end__index < length(pattern)
+            set rl_glob_class_end__current to rl_char(pattern, rl_glob_class_end__index)
+            if rl_glob_class_end__current is "\\" then
+                set rl_glob_class_end__index to rl_glob_class_end__index + 2
+            else if rl_glob_class_end__current is "]" then
+                give back rl_glob_class_end__index
+            else
+                set rl_glob_class_end__index to rl_glob_class_end__index + 1
+            end
+        end
+        give back 0 - 1
+    end
+
+    to rl_glob_class_contains(content, character)
+        if content is "" then
+            give back no
+        end
+        set rl_glob_class_contains__negate to no
+        set rl_glob_class_contains__index to 0
+        if rl_char(content, rl_glob_class_contains__index) is "!" or rl_char(content, rl_glob_class_contains__index) is "^" then
+            set rl_glob_class_contains__negate to yes
+            set rl_glob_class_contains__index to rl_glob_class_contains__index + 1
+        end
+        set rl_glob_class_contains__matched to no
+        while rl_glob_class_contains__index < length(content)
+            set rl_glob_class_contains__current to rl_char(content, rl_glob_class_contains__index)
+            if rl_glob_class_contains__current is "\\" and rl_glob_class_contains__index + 1 < length(content) then
+                if character is rl_char(content, rl_glob_class_contains__index + 1) then
+                    set rl_glob_class_contains__matched to yes
+                end
+                set rl_glob_class_contains__index to rl_glob_class_contains__index + 2
+            else if rl_glob_class_contains__current is "[" and rl_glob_class_contains__index + 1 < length(content) and rl_char(content, rl_glob_class_contains__index + 1) is ":" then
+                set rl_glob_class_contains__close_index to rl_glob_class_contains__index + 2
+                while rl_glob_class_contains__close_index + 1 < length(content)
+                    if rl_char(content, rl_glob_class_contains__close_index) is ":" and rl_char(content, rl_glob_class_contains__close_index + 1) is "]" then
+                        break
+                    end
+                    set rl_glob_class_contains__close_index to rl_glob_class_contains__close_index + 1
+                end
+                set rl_glob_class_contains__class_name to text.slice(content, rl_glob_class_contains__index + 2, rl_glob_class_contains__close_index - rl_glob_class_contains__index - 2)
+                if rl_glob_class_contains__class_name is "alpha" then
+                    if rl_char("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", 0) is character then
+                        set rl_glob_class_contains__matched to yes
+                    end
+                    if text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", character) then
+                        set rl_glob_class_contains__matched to yes
+                    end
+                else if rl_glob_class_contains__class_name is "digit" then
+                    if text.contains("0123456789", character) then
+                        set rl_glob_class_contains__matched to yes
+                    end
+                else if rl_glob_class_contains__class_name is "alnum" then
+                    if text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", character) then
+                        set rl_glob_class_contains__matched to yes
+                    end
+                else if rl_glob_class_contains__class_name is "space" then
+                    if character is " " or character is "\t" or character is "\n" or character is "\r" then
+                        set rl_glob_class_contains__matched to yes
+                    end
+                else if rl_glob_class_contains__class_name is "upper" then
+                    if text.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", character) then
+                        set rl_glob_class_contains__matched to yes
+                    end
+                else if rl_glob_class_contains__class_name is "lower" then
+                    if text.contains("abcdefghijklmnopqrstuvwxyz", character) then
+                        set rl_glob_class_contains__matched to yes
+                    end
+                else if rl_glob_class_contains__class_name is "punct" then
+                    if text.contains("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", character) then
+                        set rl_glob_class_contains__matched to yes
+                    end
+                end
+                set rl_glob_class_contains__index to rl_glob_class_contains__close_index + 2
+            else if rl_glob_class_contains__index + 2 < length(content) and rl_char(content, rl_glob_class_contains__index + 1) is "-" then
+                set rl_glob_class_contains__lower to rl_glob_class_contains__current
+                set rl_glob_class_contains__upper to rl_char(content, rl_glob_class_contains__index + 2)
+                if character >= rl_glob_class_contains__lower and character <= rl_glob_class_contains__upper then
+                    set rl_glob_class_contains__matched to yes
+                end
+                set rl_glob_class_contains__index to rl_glob_class_contains__index + 3
+            else
+                if character is rl_glob_class_contains__current then
+                    set rl_glob_class_contains__matched to yes
+                end
+                set rl_glob_class_contains__index to rl_glob_class_contains__index + 1
+            end
+        end
+        if rl_glob_class_contains__negate is yes then
+            give back not rl_glob_class_contains__matched
+        end
+        give back rl_glob_class_contains__matched
+    end
+
+    to rl_glob_match_from(pattern, pattern_index, value, value_index)
+        while pattern_index < length(pattern)
+            set rl_glob_match_from__current to rl_char(pattern, pattern_index)
+            if rl_glob_match_from__current is "*" then
+                set rl_glob_match_from__star_end to pattern_index
+                while rl_char(pattern, rl_glob_match_from__star_end) is "*"
+                    set rl_glob_match_from__star_end to rl_glob_match_from__star_end + 1
+                end
+                set rl_glob_match_from__star_count to rl_glob_match_from__star_end - pattern_index
+                if rl_glob_match_from__star_count >= 2 and rl_char(pattern, rl_glob_match_from__star_end) is "/" then
+                    set rl_glob_match_from__after_slash to rl_glob_match_from__star_end + 1
+                    if rl_glob_match_from(pattern, rl_glob_match_from__after_slash, value, value_index) then
+                        give back yes
+                    end
+                    set rl_glob_match_from__probe to value_index
+                    while rl_glob_match_from__probe < length(value)
+                        if rl_char(value, rl_glob_match_from__probe) is "/" then
+                            if rl_glob_match_from(pattern, rl_glob_match_from__after_slash, value, rl_glob_match_from__probe + 1) then
+                                give back yes
+                            end
+                        end
+                        set rl_glob_match_from__probe to rl_glob_match_from__probe + 1
+                    end
+                    give back no
+                end
+                if rl_glob_match_from__star_count >= 2 then
+                    set rl_glob_match_from__probe to value_index
+                    while rl_glob_match_from__probe <= length(value)
+                        if rl_glob_match_from(pattern, rl_glob_match_from__star_end, value, rl_glob_match_from__probe) then
+                            give back yes
+                        end
+                        set rl_glob_match_from__probe to rl_glob_match_from__probe + 1
+                    end
+                    give back no
+                end
+                set rl_glob_match_from__probe to value_index
+                while rl_glob_match_from__probe <= length(value)
+                    if rl_glob_match_from(pattern, rl_glob_match_from__star_end, value, rl_glob_match_from__probe) then
+                        give back yes
+                    end
+                    if rl_glob_match_from__probe < length(value) and rl_char(value, rl_glob_match_from__probe) is "/" then
+                        break
+                    end
+                    set rl_glob_match_from__probe to rl_glob_match_from__probe + 1
+                end
+                give back no
+            else if rl_glob_match_from__current is "?" then
+                if value_index >= length(value) then
+                    give back no
+                end
+                if rl_char(value, value_index) is "/" then
+                    give back no
+                end
+                set pattern_index to pattern_index + 1
+                set value_index to value_index + 1
+            else if rl_glob_match_from__current is "[" then
+                set rl_glob_match_from__class_end to rl_glob_class_end(pattern, pattern_index)
+                if rl_glob_match_from__class_end < 0 then
+                    if value_index >= length(value) or rl_char(value, value_index) is not "[" then
+                        give back no
+                    end
+                    set pattern_index to pattern_index + 1
+                    set value_index to value_index + 1
+                else
+                    if value_index >= length(value) then
+                        give back no
+                    end
+                    set rl_glob_match_from__class_content to text.slice(pattern, pattern_index + 1, rl_glob_match_from__class_end - pattern_index - 1)
+                    if rl_glob_class_contains(rl_glob_match_from__class_content, rl_char(value, value_index)) is no then
+                        give back no
+                    end
+                    set pattern_index to rl_glob_match_from__class_end + 1
+                    set value_index to value_index + 1
+                end
+            else if rl_glob_match_from__current is "\\" then
+                if pattern_index + 1 < length(pattern) then
+                    set rl_glob_match_from__literal to rl_char(pattern, pattern_index + 1)
+                    if value_index >= length(value) or rl_char(value, value_index) is not rl_glob_match_from__literal then
+                        give back no
+                    end
+                    set pattern_index to pattern_index + 2
+                    set value_index to value_index + 1
+                else
+                    if value_index >= length(value) or rl_char(value, value_index) is not "\\" then
+                        give back no
+                    end
+                    set pattern_index to pattern_index + 1
+                    set value_index to value_index + 1
+                end
+            else
+                if value_index >= length(value) then
+                    give back no
+                end
+                if rl_char(value, value_index) is not rl_glob_match_from__current then
+                    give back no
+                end
+                set pattern_index to pattern_index + 1
+                set value_index to value_index + 1
+            end
+        end
+        if value_index is length(value) then
+            give back yes
+        end
+        give back no
+    end
+
+    to rl_glob_split_braces(value)
+        set rl_glob_split_braces__parts to []
+        set rl_glob_split_braces__current to ""
+        set rl_glob_split_braces__index to 0
+        set rl_glob_split_braces__depth to 0
+        set rl_glob_split_braces__in_class to no
+        while rl_glob_split_braces__index < length(value)
+            set rl_glob_split_braces__character to rl_char(value, rl_glob_split_braces__index)
+            if rl_glob_split_braces__character is "\\" and rl_glob_split_braces__index + 1 < length(value) then
+                set rl_glob_split_braces__current to rl_glob_split_braces__current + rl_glob_split_braces__character + rl_char(value, rl_glob_split_braces__index + 1)
+                set rl_glob_split_braces__index to rl_glob_split_braces__index + 2
+            else if rl_glob_split_braces__character is "[" and rl_glob_split_braces__in_class is no then
+                set rl_glob_split_braces__in_class to yes
+                set rl_glob_split_braces__current to rl_glob_split_braces__current + rl_glob_split_braces__character
+                set rl_glob_split_braces__index to rl_glob_split_braces__index + 1
+            else if rl_glob_split_braces__character is "]" and rl_glob_split_braces__in_class is yes then
+                set rl_glob_split_braces__in_class to no
+                set rl_glob_split_braces__current to rl_glob_split_braces__current + rl_glob_split_braces__character
+                set rl_glob_split_braces__index to rl_glob_split_braces__index + 1
+            else if rl_glob_split_braces__character is "{" and rl_glob_split_braces__in_class is no then
+                set rl_glob_split_braces__depth to rl_glob_split_braces__depth + 1
+                set rl_glob_split_braces__current to rl_glob_split_braces__current + rl_glob_split_braces__character
+                set rl_glob_split_braces__index to rl_glob_split_braces__index + 1
+            else if rl_glob_split_braces__character is "}" and rl_glob_split_braces__in_class is no then
+                set rl_glob_split_braces__depth to rl_glob_split_braces__depth - 1
+                set rl_glob_split_braces__current to rl_glob_split_braces__current + rl_glob_split_braces__character
+                set rl_glob_split_braces__index to rl_glob_split_braces__index + 1
+            else if rl_glob_split_braces__character is "," and rl_glob_split_braces__depth is 0 and rl_glob_split_braces__in_class is no then
+                set rl_glob_split_braces__parts to push(rl_glob_split_braces__parts, rl_glob_split_braces__current)
+                set rl_glob_split_braces__current to ""
+                set rl_glob_split_braces__index to rl_glob_split_braces__index + 1
+            else
+                set rl_glob_split_braces__current to rl_glob_split_braces__current + rl_glob_split_braces__character
+                set rl_glob_split_braces__index to rl_glob_split_braces__index + 1
+            end
+        end
+        give back push(rl_glob_split_braces__parts, rl_glob_split_braces__current)
+    end
+
+    to rl_glob_first_brace(pattern)
+        set rl_glob_first_brace__index to 0
+        set rl_glob_first_brace__in_class to no
+        while rl_glob_first_brace__index < length(pattern)
+            set rl_glob_first_brace__character to rl_char(pattern, rl_glob_first_brace__index)
+            if rl_glob_first_brace__character is "\\" then
+                set rl_glob_first_brace__index to rl_glob_first_brace__index + 2
+            else if rl_glob_first_brace__character is "[" then
+                set rl_glob_first_brace__class_end to rl_glob_class_end(pattern, rl_glob_first_brace__index)
+                if rl_glob_first_brace__class_end < 0 then
+                    set rl_glob_first_brace__index to rl_glob_first_brace__index + 1
+                else
+                    set rl_glob_first_brace__index to rl_glob_first_brace__class_end + 1
+                end
+            else if rl_glob_first_brace__character is "{" and rl_glob_first_brace__in_class is no then
+                set rl_glob_first_brace__depth to 0
+                set rl_glob_first_brace__probe to rl_glob_first_brace__index
+                while rl_glob_first_brace__probe < length(pattern)
+                    set rl_glob_first_brace__inner to rl_char(pattern, rl_glob_first_brace__probe)
+                    if rl_glob_first_brace__inner is "\\" then
+                        set rl_glob_first_brace__probe to rl_glob_first_brace__probe + 2
+                    else if rl_glob_first_brace__inner is "{" then
+                        set rl_glob_first_brace__depth to rl_glob_first_brace__depth + 1
+                        set rl_glob_first_brace__probe to rl_glob_first_brace__probe + 1
+                    else if rl_glob_first_brace__inner is "}" then
+                        set rl_glob_first_brace__depth to rl_glob_first_brace__depth - 1
+                        if rl_glob_first_brace__depth is 0 then
+                            give back {open: rl_glob_first_brace__index, close: rl_glob_first_brace__probe}
+                        end
+                        set rl_glob_first_brace__probe to rl_glob_first_brace__probe + 1
+                    else
+                        set rl_glob_first_brace__probe to rl_glob_first_brace__probe + 1
+                    end
+                end
+                give back nothing
+            else
+                set rl_glob_first_brace__index to rl_glob_first_brace__index + 1
+            end
+        end
+        give back nothing
+    end
+
+    to rl_glob_expand(pattern)
+        set rl_glob_expand__work to [pattern]
+        set rl_glob_expand__work_index to 0
+        set rl_glob_expand__expanded to []
+        set rl_glob_expand__generated to 0
+        while rl_glob_expand__work_index < length(rl_glob_expand__work)
+            set rl_glob_expand__current to rl_glob_expand__work[rl_glob_expand__work_index]
+            set rl_glob_expand__work_index to rl_glob_expand__work_index + 1
+            set rl_glob_expand__brace to rl_glob_first_brace(rl_glob_expand__current)
+            if rl_glob_expand__brace is nothing then
+                set rl_glob_expand__expanded to push(rl_glob_expand__expanded, rl_glob_expand__current)
+            else
+                set rl_glob_expand__prefix to text.slice(rl_glob_expand__current, 0, rl_glob_expand__brace.open)
+                set rl_glob_expand__suffix to text.slice(rl_glob_expand__current, rl_glob_expand__brace.close + 1, length(rl_glob_expand__current) - rl_glob_expand__brace.close - 1)
+                set rl_glob_expand__content to text.slice(rl_glob_expand__current, rl_glob_expand__brace.open + 1, rl_glob_expand__brace.close - rl_glob_expand__brace.open - 1)
+                for each rl_glob_expand__part in rl_glob_split_braces(rl_glob_expand__content)
+                    set rl_glob_expand__generated to rl_glob_expand__generated + 1
+                    if rl_glob_expand__generated > RL_MAX_GLOB_EXPANSIONS then
+                        give back rl_glob_expand__expanded
+                    end
+                    set rl_glob_expand__work to push(rl_glob_expand__work, rl_glob_expand__prefix + rl_glob_expand__part + rl_glob_expand__suffix)
+                end
+            end
+        end
+        give back rl_glob_expand__expanded
+    end
+
+    to rl_glob_escape_literal(value)
+        set rl_glob_escape_literal__result to ""
+        set rl_glob_escape_literal__index to 0
+        while rl_glob_escape_literal__index < length(value)
+            set rl_glob_escape_literal__char to rl_char(value, rl_glob_escape_literal__index)
+            if text.contains(RL_REGEX_SPECIALS, rl_glob_escape_literal__char) then
+                set rl_glob_escape_literal__result to rl_glob_escape_literal__result + "\\" + rl_glob_escape_literal__char
+            else
+                set rl_glob_escape_literal__result to rl_glob_escape_literal__result + rl_glob_escape_literal__char
+            end
+            set rl_glob_escape_literal__index to rl_glob_escape_literal__index + 1
+        end
+        give back rl_glob_escape_literal__result
+    end
+
+    to rl_glob_fragment(pattern)
+        set rl_glob_fragment__result to ""
+        set rl_glob_fragment__index to 0
+        while rl_glob_fragment__index < length(pattern)
+            set rl_glob_fragment__char to rl_char(pattern, rl_glob_fragment__index)
+            if rl_glob_fragment__char is "*" then
+                if rl_char(pattern, rl_glob_fragment__index + 1) is "*" then
+                    set rl_glob_fragment__end to rl_glob_fragment__index
+                    while rl_char(pattern, rl_glob_fragment__end) is "*"
+                        set rl_glob_fragment__end to rl_glob_fragment__end + 1
+                    end
+                    if rl_char(pattern, rl_glob_fragment__end) is "/" then
+                        set rl_glob_fragment__result to rl_glob_fragment__result + "(?:.*/)?"
+                        set rl_glob_fragment__index to rl_glob_fragment__end + 1
+                    else
+                        set rl_glob_fragment__result to rl_glob_fragment__result + ".*"
+                        set rl_glob_fragment__index to rl_glob_fragment__end
+                    end
+                else
+                    set rl_glob_fragment__result to rl_glob_fragment__result + "[^/]*"
+                    set rl_glob_fragment__index to rl_glob_fragment__index + 1
+                end
+            else if rl_glob_fragment__char is "?" then
+                set rl_glob_fragment__result to rl_glob_fragment__result + "[^/]"
+                set rl_glob_fragment__index to rl_glob_fragment__index + 1
+            else if rl_glob_fragment__char is "[" then
+                set rl_glob_fragment__end to rl_glob_class_end(pattern, rl_glob_fragment__index)
+                if rl_glob_fragment__end < 0 then
+                    set rl_glob_fragment__result to rl_glob_fragment__result + "\\["
+                    set rl_glob_fragment__index to rl_glob_fragment__index + 1
+                else
+                    set rl_glob_fragment__content to text.slice(pattern, rl_glob_fragment__index + 1, rl_glob_fragment__end - rl_glob_fragment__index - 1)
+                    if text.starts_with(rl_glob_fragment__content, "!") then
+                        set rl_glob_fragment__content to "^" + text.slice(rl_glob_fragment__content, 1, length(rl_glob_fragment__content) - 1)
+                    end
+                    set rl_glob_fragment__result to rl_glob_fragment__result + "[" + rl_glob_fragment__content + "]"
+                    set rl_glob_fragment__index to rl_glob_fragment__end + 1
+                end
+            else if rl_glob_fragment__char is "\\" then
+                if rl_glob_fragment__index + 1 < length(pattern) then
+                    set rl_glob_fragment__result to rl_glob_fragment__result + rl_glob_escape_literal(rl_char(pattern, rl_glob_fragment__index + 1))
+                    set rl_glob_fragment__index to rl_glob_fragment__index + 2
+                else
+                    set rl_glob_fragment__result to rl_glob_fragment__result + "\\\\"
+                    set rl_glob_fragment__index to rl_glob_fragment__index + 1
+                end
+            else
+                set rl_glob_fragment__result to rl_glob_fragment__result + rl_glob_escape_literal(rl_glob_fragment__char)
+                set rl_glob_fragment__index to rl_glob_fragment__index + 1
+            end
+        end
+        give back rl_glob_fragment__result
+    end
+
+    to rl_glob_regex(pattern)
+        set rl_glob_regex__expanded to rl_glob_expand(pattern)
+        if length(rl_glob_regex__expanded) is 1 then
+            give back "^" + rl_glob_fragment(rl_glob_regex__expanded[0]) + "$"
+        end
+        set rl_glob_regex__group to ""
+        for each rl_glob_regex__branch in rl_glob_regex__expanded
+            if rl_glob_regex__group is not "" then
+                set rl_glob_regex__group to rl_glob_regex__group + "|"
+            end
+            set rl_glob_regex__group to rl_glob_regex__group + rl_glob_fragment(rl_glob_regex__branch)
+        end
+        give back "^(?:" + rl_glob_regex__group + ")$"
+    end
+
+    to rl_glob_match(pattern, value, sensitive)
+        set rl_glob_match__regex to rl_glob_regex(pattern)
+        if sensitive is no then
+            set rl_glob_match__regex to "(?i)" + rl_glob_match__regex
+        end
+        try
+            give back regex.is_match(value, rl_glob_match__regex)
+        catch rl_glob_match__problem
+            give back no
+        end
+    end
+
+    to rl_compile_excludes(patterns, sensitive)
+        set rl_compile_excludes__rules to []
+        for each rl_compile_excludes__raw_pattern in patterns
+            set rl_compile_excludes__rule_text to text.trim(rl_text(rl_compile_excludes__raw_pattern))
+            if rl_compile_excludes__rule_text is not "" and text.starts_with(rl_compile_excludes__rule_text, "#") is no then
+                set rl_compile_excludes__negate to no
+                if text.starts_with(rl_compile_excludes__rule_text, "!") then
+                    set rl_compile_excludes__negate to yes
+                    set rl_compile_excludes__rule_text to text.slice(rl_compile_excludes__rule_text, 1, length(rl_compile_excludes__rule_text) - 1)
+                end
+                if text.starts_with(rl_compile_excludes__rule_text, "\\#") or text.starts_with(rl_compile_excludes__rule_text, "\\!") then
+                    set rl_compile_excludes__rule_text to text.slice(rl_compile_excludes__rule_text, 1, length(rl_compile_excludes__rule_text) - 1)
+                end
+                set rl_compile_excludes__dir_only to no
+                if text.ends_with(rl_compile_excludes__rule_text, "/") then
+                    set rl_compile_excludes__dir_only to yes
+                    set rl_compile_excludes__rule_text to text.slice(rl_compile_excludes__rule_text, 0, length(rl_compile_excludes__rule_text) - 1)
+                end
+                set rl_compile_excludes__anchored to no
+                if text.starts_with(rl_compile_excludes__rule_text, "/") then
+                    set rl_compile_excludes__anchored to yes
+                    set rl_compile_excludes__rule_text to text.slice(rl_compile_excludes__rule_text, 1, length(rl_compile_excludes__rule_text) - 1)
+                end
+                if rl_compile_excludes__rule_text is not "" then
+                    set rl_compile_excludes__rules to push(rl_compile_excludes__rules, {pattern: rl_compile_excludes__rule_text, negate: rl_compile_excludes__negate, dir_only: rl_compile_excludes__dir_only, anchored: rl_compile_excludes__anchored, has_slash: text.contains(rl_compile_excludes__rule_text, "/"), sensitive: sensitive})
+                end
+            end
+        end
+        give back rl_compile_excludes__rules
+    end
+
+    to rl_rule_matches(rule, rel_path, is_dir)
+        set rl_rule_matches__rel to rl_normalize_rel(rel_path)
+        if rl_rule_matches__rel is "" or rl_rule_matches__rel is "." then
+            give back no
+        end
+        set rl_rule_matches__segments to text.split(rl_rule_matches__rel, "/")
+        set rl_rule_matches__pattern to rule.pattern
+        if rule.has_slash is yes or rule.anchored is yes then
+            if rule.anchored is yes then
+                set rl_rule_matches__end_index to 1
+                while rl_rule_matches__end_index <= length(rl_rule_matches__segments)
+                    set rl_rule_matches__prefix_path to text.join(rl_list_slice(rl_rule_matches__segments, 0, rl_rule_matches__end_index), "/")
+                    if rl_glob_match(rl_rule_matches__pattern, rl_rule_matches__prefix_path, rule.sensitive) then
+                        if rule.dir_only is no or rl_rule_matches__end_index < length(rl_rule_matches__segments) or is_dir is yes then
+                            give back yes
+                        end
+                    end
+                    set rl_rule_matches__end_index to rl_rule_matches__end_index + 1
+                end
+                give back no
+            end
+            set rl_rule_matches__start_index to 0
+            while rl_rule_matches__start_index < length(rl_rule_matches__segments)
+                set rl_rule_matches__end_index to rl_rule_matches__start_index + 1
+                while rl_rule_matches__end_index <= length(rl_rule_matches__segments)
+                    set rl_rule_matches__candidate to text.join(rl_list_slice(rl_rule_matches__segments, rl_rule_matches__start_index, rl_rule_matches__end_index - rl_rule_matches__start_index), "/")
+                    if rl_glob_match(rl_rule_matches__pattern, rl_rule_matches__candidate, rule.sensitive) then
+                        if rule.dir_only is no or rl_rule_matches__end_index < length(rl_rule_matches__segments) or is_dir is yes then
+                            give back yes
+                        end
+                    end
+                    set rl_rule_matches__end_index to rl_rule_matches__end_index + 1
+                end
+                set rl_rule_matches__start_index to rl_rule_matches__start_index + 1
+            end
+            give back no
+        end
+        set rl_rule_matches__index to 0
+        while rl_rule_matches__index < length(rl_rule_matches__segments)
+            if rl_glob_match(rl_rule_matches__pattern, rl_rule_matches__segments[rl_rule_matches__index], rule.sensitive) then
+                if rule.dir_only is no then
+                    give back yes
+                end
+                if rl_rule_matches__index < length(rl_rule_matches__segments) - 1 then
+                    give back yes
+                end
+                if is_dir is yes then
+                    give back yes
+                end
+            end
+            set rl_rule_matches__index to rl_rule_matches__index + 1
+        end
+        give back no
+    end
+
+    to rl_excluded(rel_path, is_dir, rules)
+        set rl_excluded__state to no
+        for each rl_excluded__rule in rules
+            if rl_rule_matches(rl_excluded__rule, rel_path, is_dir) then
+                if rl_excluded__rule.negate is yes then
+                    set rl_excluded__state to no
+                else
+                    set rl_excluded__state to yes
+                end
+            end
+        end
+        give back rl_excluded__state
+    end
+
+    // ---- entries and filesystem metadata ----------------------------------
+
+    to rl_entry(path_value, kind, size, mtime, mode, checksum, link_target, exists)
+        set rl_entry__normalized to rl_normalize_rel(path_value)
+        set rl_entry__is_dir to no
+        set rl_entry__is_file to no
+        set rl_entry__is_symlink to no
+        if kind is "directory" then
+            set rl_entry__is_dir to yes
+        else if kind is "file" then
+            set rl_entry__is_file to yes
+        else if kind is "symlink" then
+            set rl_entry__is_symlink to yes
+        end
+        give back {path: rl_entry__normalized, abs: "", kind: kind, size: size, mtime: mtime, mode: mode, checksum: checksum, link_target: link_target, exists: exists, is_dir: rl_entry__is_dir, is_file: rl_entry__is_file, is_symlink: rl_entry__is_symlink, readable: yes, error: ""}
+    end
+
+    to rl_entry_from_raw(path_value, raw)
+        set rl_entry_from_raw__kind to rl_text(rl_field(raw, "kind", ""))
+        if rl_entry_from_raw__kind is "" then
+            if rl_yes(rl_field(raw, "is_symlink", no), no) is yes then
+                set rl_entry_from_raw__kind to "symlink"
+            else if rl_yes(rl_field(raw, "is_dir", no), no) is yes then
+                set rl_entry_from_raw__kind to "directory"
+            else if rl_yes(rl_field(raw, "is_file", no), no) is yes then
+                set rl_entry_from_raw__kind to "file"
+            else
+                set rl_entry_from_raw__kind to "file"
+            end
+        end
+        set rl_entry_from_raw__entry to rl_entry(path_value, rl_entry_from_raw__kind, rl_field(raw, "size", nothing), rl_field(raw, "mtime", nothing), rl_field(raw, "mode", nothing), rl_text(rl_field(raw, "checksum", "")), rl_text(rl_field(raw, "link_target", "")), rl_yes(rl_field(raw, "exists", yes), yes))
+        set rl_entry_from_raw__entry.abs to rl_text(rl_field(raw, "abs", ""))
+        set rl_entry_from_raw__entry.readable to rl_yes(rl_field(raw, "readable", yes), yes)
+        set rl_entry_from_raw__entry.error to rl_text(rl_field(raw, "error", ""))
+        give back rl_entry_from_raw__entry
+    end
+
+    to rl_missing_entry(path_value)
+        set rl_missing_entry__entry to rl_entry(path_value, "missing", nothing, nothing, nothing, "", "", no)
+        give back rl_missing_entry__entry
+    end
+
+    to rl_metadata(path_value, options)
+        set rl_metadata__provider to rl_option(options, "metadata", nothing)
+        if rl_metadata__provider is not nothing then
+            set rl_metadata__raw to provider(path_value)
+            if rl_metadata__raw is not nothing then
+                set rl_metadata__supplied to rl_entry_from_raw(path_value, rl_metadata__raw)
+                set rl_metadata__supplied.abs to path_value
+                if rl_metadata__supplied.kind is "missing" then
+                    set rl_metadata__supplied.exists to no
+                end
+                give back rl_metadata__supplied
+            end
+        end
+        if files.exists(path_value) is no then
+            give back rl_missing_entry(path_value)
+        end
+        if rl_path_is_directory(path_value, options) is yes then
+            set rl_metadata__directory_entry to rl_entry(path_value, "directory", 0, rl_field(options, "mtime", nothing), rl_field(options, "default_dir_mode", RL_DIR_MODE), "", "", yes)
+            set rl_metadata__directory_entry.abs to path_value
+            give back rl_metadata__directory_entry
+        end
+        set rl_metadata__want_checksum to rl_yes(rl_option(options, "compute_checksum", no), no)
+        set rl_metadata__content to ""
+        set rl_metadata__readable to yes
+        set rl_metadata__read_error to ""
+        try
+            set rl_metadata__reader to rl_option(options, "read_file", nothing)
+            if rl_metadata__reader is nothing then
+                set rl_metadata__content to files.read(path_value)
+            else
+                set rl_metadata__content to reader(path_value)
+            end
+        catch rl_metadata__read_problem
+            set rl_metadata__readable to no
+            set rl_metadata__read_error to to_text(rl_metadata__read_problem)
+        end
+        set rl_metadata__file_size to nothing
+        set rl_metadata__checksum to ""
+        if rl_metadata__readable is yes then
+            set rl_metadata__file_size to length(bytes.from_text(rl_metadata__content))
+            if rl_metadata__want_checksum is yes then
+                set rl_metadata__checksum to hash.sha256(rl_metadata__content)
+            end
+        end
+        set rl_metadata__file_entry to rl_entry(path_value, "file", rl_metadata__file_size, rl_field(options, "mtime", nothing), rl_field(options, "default_file_mode", RL_FILE_MODE), rl_metadata__checksum, "", yes)
+        set rl_metadata__file_entry.abs to path_value
+        set rl_metadata__file_entry.readable to rl_metadata__readable
+        set rl_metadata__file_entry.error to rl_metadata__read_error
+        give back rl_metadata__file_entry
+    end
+
+    to rl_list_directory(directory, options)
+        set rl_list_directory__lister to rl_option(options, "list_directory", nothing)
+        if rl_list_directory__lister is not nothing then
+            give back lister(directory)
+        end
+        give back path.list(directory)
+    end
+
+    to rl_skip_name(name, options)
+        set rl_skip_name__skip_names to rl_option(options, "skip_names", [])
+        if rl_list_contains(rl_skip_name__skip_names, name) then
+            give back yes
+        end
+        if text.ends_with(name, RL_TEMP_SUFFIX) then
+            give back yes
+        end
+        give back no
+    end
+
+    to rl_scan_tree(root, options)
+        set rl_scan_tree__entries to []
+        set rl_scan_tree__errors to []
+        set rl_scan_tree__root_entry to rl_metadata(root, options)
+        if rl_scan_tree__root_entry.exists is no and rl_scan_tree__root_entry.kind is not "missing" then
+            set rl_scan_tree__root_entry to rl_missing_entry(root)
+        end
+        if rl_scan_tree__root_entry.exists is no then
+            set rl_scan_tree__errors to push(rl_scan_tree__errors, {path: root, message: "no such file or directory"})
+            give back {ok: no, entries: rl_scan_tree__entries, errors: rl_scan_tree__errors, root: rl_scan_tree__root_entry, root_is_dir: no}
+        end
+        if rl_scan_tree__root_entry.kind is not "directory" then
+            set rl_scan_tree__single to rl_scan_tree__root_entry
+            set rl_scan_tree__single.path to rl_basename(root)
+            set rl_scan_tree__single.abs to root
+            give back {ok: yes, entries: [rl_scan_tree__single], errors: rl_scan_tree__errors, root: rl_scan_tree__root_entry, root_is_dir: no}
+        end
+        set rl_scan_tree__queue to [{path: root, rel: "", depth: 0}]
+        set rl_scan_tree__queue_index to 0
+        set rl_scan_tree__max_depth to rl_number(rl_option(options, "max_depth", RL_MAX_DEPTH), RL_MAX_DEPTH)
+        while rl_scan_tree__queue_index < length(rl_scan_tree__queue)
+            set rl_scan_tree__frame to rl_scan_tree__queue[rl_scan_tree__queue_index]
+            set rl_scan_tree__queue_index to rl_scan_tree__queue_index + 1
+            set rl_scan_tree__listing to nothing
+            try
+                set rl_scan_tree__listing to rl_list_directory(rl_scan_tree__frame.path, options)
+            catch rl_scan_tree__listing_problem
+                set rl_scan_tree__errors to push(rl_scan_tree__errors, {path: rl_scan_tree__frame.path, message: "cannot read directory: " + to_text(rl_scan_tree__listing_problem)})
+            end
+            if rl_scan_tree__listing is not nothing then
+                for each rl_scan_tree__name in rl_scan_tree__listing
+                    if rl_scan_tree__name is not "." and rl_scan_tree__name is not ".." and rl_skip_name(rl_scan_tree__name, options) is no then
+                        set rl_scan_tree__child_path to rl_join_path(rl_scan_tree__frame.path, rl_scan_tree__name)
+                        set rl_scan_tree__child_rel to rl_join_rel(rl_scan_tree__frame.rel, rl_scan_tree__name)
+                        set rl_scan_tree__child_entry to rl_metadata(rl_scan_tree__child_path, options)
+                        set rl_scan_tree__child_entry.path to rl_scan_tree__child_rel
+                        set rl_scan_tree__child_entry.abs to rl_scan_tree__child_path
+                        if rl_scan_tree__child_entry.error is not "" then
+                            set rl_scan_tree__errors to push(rl_scan_tree__errors, {path: rl_scan_tree__child_path, message: rl_scan_tree__child_entry.error})
+                        end
+                        set rl_scan_tree__entries to push(rl_scan_tree__entries, rl_scan_tree__child_entry)
+                        if rl_scan_tree__child_entry.kind is "directory" then
+                            if rl_scan_tree__frame.depth + 1 < rl_scan_tree__max_depth then
+                                set rl_scan_tree__queue to push(rl_scan_tree__queue, {path: rl_scan_tree__child_path, rel: rl_scan_tree__child_rel, depth: rl_scan_tree__frame.depth + 1})
+                            else
+                                set rl_scan_tree__errors to push(rl_scan_tree__errors, {path: rl_scan_tree__child_path, message: "maximum walk depth reached"})
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        set rl_scan_tree__sorted_entries to sort(rl_scan_tree__entries, "path")
+        give back {ok: length(rl_scan_tree__errors) is 0, entries: rl_scan_tree__sorted_entries, errors: rl_scan_tree__errors, root: rl_scan_tree__root_entry, root_is_dir: yes}
+    end
+
+    to rl_find_entry(entries, rel_path)
+        set rl_find_entry__wanted to rl_normalize_rel(rel_path)
+        for each rl_find_entry__entry in entries
+            if rl_find_entry__entry.path is rl_find_entry__wanted then
+                give back rl_find_entry__entry
+            end
+        end
+        give back nothing
+    end
+
+    to rl_entry_mode(entry, fallback)
+        set rl_entry_mode__mode_value to rl_field(entry, "mode", nothing)
+        if rl_entry_mode__mode_value is nothing then
+            give back fallback
+        end
+        give back rl_entry_mode__mode_value
+    end
+
+    to rl_checksum_of(entry, options)
+        set rl_checksum_of__checksum to rl_text(rl_field(entry, "checksum", ""))
+        if rl_checksum_of__checksum is not "" then
+            give back rl_checksum_of__checksum
+        end
+        set rl_checksum_of__abs_path to rl_text(rl_field(entry, "abs", ""))
+        if rl_checksum_of__abs_path is "" then
+            give back ""
+        end
+        try
+            set rl_checksum_of__reader to rl_option(options, "read_file", nothing)
+            if rl_checksum_of__reader is nothing then
+                give back hash.sha256(files.read(rl_checksum_of__abs_path))
+            end
+            give back hash.sha256(reader(rl_checksum_of__abs_path))
+        catch rl_checksum_of__checksum_problem
+            give back ""
+        end
+    end
+
+    // ---- plan construction -------------------------------------------------
+
+    to rl_reason_copy(source_entry, dest_entry, options)
+        if dest_entry is nothing then
+            give back {copy: yes, reason: "missing"}
+        end
+        if dest_entry.kind is "directory" then
+            give back {copy: no, reason: "conflict"}
+        end
+        if rl_option(options, "checksum", no) is yes then
+            set rl_reason_copy__source_checksum to rl_checksum_of(source_entry, options)
+            set rl_reason_copy__dest_checksum to rl_checksum_of(dest_entry, options)
+            if rl_reason_copy__source_checksum is not "" and rl_reason_copy__dest_checksum is not "" and rl_reason_copy__source_checksum is rl_reason_copy__dest_checksum then
+                give back {copy: no, reason: "checksum-equal"}
+            end
+            give back {copy: yes, reason: "checksum"}
+        end
+        set rl_reason_copy__source_size to rl_field(source_entry, "size", nothing)
+        set rl_reason_copy__dest_size to rl_field(dest_entry, "size", nothing)
+        if rl_reason_copy__source_size is not nothing and rl_reason_copy__dest_size is not nothing and rl_reason_copy__source_size is not rl_reason_copy__dest_size then
+            give back {copy: yes, reason: "size"}
+        end
+        set rl_reason_copy__source_mtime to rl_field(source_entry, "mtime", nothing)
+        set rl_reason_copy__dest_mtime to rl_field(dest_entry, "mtime", nothing)
+        if rl_reason_copy__source_mtime is not nothing and rl_reason_copy__dest_mtime is not nothing and rl_reason_copy__source_mtime is not rl_reason_copy__dest_mtime then
+            give back {copy: yes, reason: "mtime"}
+        end
+        if rl_reason_copy__source_mtime is nothing or rl_reason_copy__dest_mtime is nothing then
+            set rl_reason_copy__source_checksum to rl_checksum_of(source_entry, options)
+            set rl_reason_copy__dest_checksum to rl_checksum_of(dest_entry, options)
+            if rl_reason_copy__source_checksum is not "" and rl_reason_copy__dest_checksum is not "" then
+                if rl_reason_copy__source_checksum is not rl_reason_copy__dest_checksum then
+                    give back {copy: yes, reason: "checksum"}
+                end
+                give back {copy: no, reason: "checksum-equal"}
+            end
+            if rl_option(options, "auto_checksum", yes) is yes then
+                give back {copy: yes, reason: "unverified"}
+            end
+        end
+        give back {copy: no, reason: "unchanged"}
+    end
+
+    to rl_copy_operation(source_entry, dest_entry, options, reason)
+        set rl_copy_operation__rel to source_entry.path
+        set rl_copy_operation__target_rel to rl_join_rel(rl_option(options, "target_prefix", ""), rl_copy_operation__rel)
+        set rl_copy_operation__source_abs to rl_text(rl_field(source_entry, "abs", ""))
+        if rl_copy_operation__source_abs is "" then
+            set rl_copy_operation__source_abs to rl_join_path(rl_text(rl_option(options, "source_root", "")), rl_copy_operation__rel)
+        end
+        set rl_copy_operation__dest_abs to rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_copy_operation__target_rel)
+        set rl_copy_operation__mode_value to rl_entry_mode(source_entry, rl_option(options, "default_file_mode", RL_FILE_MODE))
+        if dest_entry is not nothing then
+            if rl_field(dest_entry, "mode", nothing) is not nothing and options.perms is no then
+                set rl_copy_operation__mode_value to dest_entry.mode
+            end
+        end
+        give back {action: "copy", path: rl_copy_operation__target_rel, source_rel: rl_copy_operation__rel, source: rl_copy_operation__source_abs, destination: rl_copy_operation__dest_abs, size: rl_field(source_entry, "size", 0), mtime: rl_field(source_entry, "mtime", nothing), mode: rl_copy_operation__mode_value, checksum: rl_checksum_of(source_entry, options), reason: reason}
+    end
+
+    to rl_build_plan(source_entries, dest_entries, options)
+        set rl_build_plan__rules to rl_compile_excludes(rl_option(options, "excludes", []), rl_option(options, "case_sensitive", yes))
+        set rl_build_plan__copies to []
+        set rl_build_plan__deletes to []
+        set rl_build_plan__directories to []
+        set rl_build_plan__links to []
+        set rl_build_plan__chmods to []
+        set rl_build_plan__unchanged to []
+        set rl_build_plan__errors to []
+        set rl_build_plan__source_sorted to sort(source_entries, "path")
+        set rl_build_plan__dest_sorted to sort(dest_entries, "path")
+        for each rl_build_plan__source_entry in rl_build_plan__source_sorted
+            set rl_build_plan__rel to rl_build_plan__source_entry.path
+            if rl_excluded(rl_build_plan__rel, rl_build_plan__source_entry.kind is "directory", rl_build_plan__rules) then
+                set rl_build_plan__unchanged to push(rl_build_plan__unchanged, rl_build_plan__rel)
+            else
+                set rl_build_plan__dest_entry to rl_find_entry(rl_build_plan__dest_sorted, rl_build_plan__rel)
+                if rl_build_plan__source_entry.kind is "directory" then
+                    if rl_build_plan__dest_entry is nothing then
+                        set rl_build_plan__target_rel to rl_join_rel(rl_option(options, "target_prefix", ""), rl_build_plan__rel)
+                        set rl_build_plan__directories to push(rl_build_plan__directories, {action: "mkdir", path: rl_build_plan__target_rel, source_rel: rl_build_plan__rel, source: rl_text(rl_field(rl_build_plan__source_entry, "abs", "")), destination: rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_build_plan__target_rel), mode: rl_entry_mode(rl_build_plan__source_entry, rl_option(options, "default_dir_mode", RL_DIR_MODE)), reason: "missing"})
+                    else if rl_build_plan__dest_entry.kind is not "directory" then
+                        set rl_build_plan__target_rel to rl_join_rel(rl_option(options, "target_prefix", ""), rl_build_plan__rel)
+                        set rl_build_plan__deletes to push(rl_build_plan__deletes, {action: "delete", path: rl_build_plan__target_rel, source_rel: rl_build_plan__rel, destination: rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_build_plan__target_rel), size: rl_field(rl_build_plan__dest_entry, "size", 0), kind: rl_build_plan__dest_entry.kind, reason: "type-conflict"})
+                        set rl_build_plan__directories to push(rl_build_plan__directories, {action: "mkdir", path: rl_build_plan__target_rel, source_rel: rl_build_plan__rel, source: rl_text(rl_field(rl_build_plan__source_entry, "abs", "")), destination: rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_build_plan__target_rel), mode: rl_entry_mode(rl_build_plan__source_entry, rl_option(options, "default_dir_mode", RL_DIR_MODE)), reason: "type-conflict"})
+                    else
+                        if rl_option(options, "perms", yes) is yes and rl_field(rl_build_plan__source_entry, "mode", nothing) is not nothing and rl_field(rl_build_plan__dest_entry, "mode", nothing) is not nothing and rl_build_plan__source_entry.mode is not rl_build_plan__dest_entry.mode then
+                            set rl_build_plan__target_rel to rl_join_rel(rl_option(options, "target_prefix", ""), rl_build_plan__rel)
+                            set rl_build_plan__chmods to push(rl_build_plan__chmods, {action: "chmod", path: rl_build_plan__target_rel, source_rel: rl_build_plan__rel, destination: rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_build_plan__target_rel), mode: rl_build_plan__source_entry.mode, reason: "mode"})
+                        end
+                        set rl_build_plan__unchanged to push(rl_build_plan__unchanged, rl_build_plan__rel)
+                    end
+                else if rl_build_plan__source_entry.kind is "symlink" and rl_option(options, "links", yes) is yes then
+                    set rl_build_plan__source_target to rl_text(rl_field(rl_build_plan__source_entry, "link_target", ""))
+                    set rl_build_plan__target_rel to rl_join_rel(rl_option(options, "target_prefix", ""), rl_build_plan__rel)
+                    set rl_build_plan__link_changed to yes
+                    if rl_build_plan__dest_entry is not nothing then
+                        if rl_build_plan__dest_entry.kind is "symlink" then
+                            if rl_text(rl_field(rl_build_plan__dest_entry, "link_target", "")) is rl_build_plan__source_target then
+                                set rl_build_plan__link_changed to no
+                            end
+                        end
+                    end
+                    if rl_build_plan__link_changed is yes then
+                        set rl_build_plan__source_abs to rl_text(rl_field(rl_build_plan__source_entry, "abs", ""))
+                        if rl_build_plan__source_abs is "" then
+                            set rl_build_plan__source_abs to rl_join_path(rl_text(rl_option(options, "source_root", "")), rl_build_plan__rel)
+                        end
+                        set rl_build_plan__links to push(rl_build_plan__links, {action: "link", path: rl_build_plan__target_rel, source_rel: rl_build_plan__rel, source: rl_build_plan__source_abs, destination: rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_build_plan__target_rel), target: rl_build_plan__source_target, mode: rl_entry_mode(rl_build_plan__source_entry, RL_FILE_MODE), reason: "link"})
+                    else
+                        set rl_build_plan__unchanged to push(rl_build_plan__unchanged, rl_build_plan__rel)
+                    end
+                else if rl_build_plan__source_entry.kind is "file" or rl_build_plan__source_entry.kind is "other" then
+                    set rl_build_plan__decision to rl_reason_copy(rl_build_plan__source_entry, rl_build_plan__dest_entry, options)
+                    if rl_build_plan__decision.copy is yes then
+                        set rl_build_plan__copies to push(rl_build_plan__copies, rl_copy_operation(rl_build_plan__source_entry, rl_build_plan__dest_entry, options, rl_build_plan__decision.reason))
+                    else
+                        if rl_build_plan__decision.reason is "conflict" then
+                            set rl_build_plan__target_rel to rl_join_rel(rl_option(options, "target_prefix", ""), rl_build_plan__rel)
+                            set rl_build_plan__errors to push(rl_build_plan__errors, {path: rl_build_plan__target_rel, message: "destination path is a directory"})
+                        else
+                            set rl_build_plan__unchanged to push(rl_build_plan__unchanged, rl_build_plan__rel)
+                        end
+                        if rl_build_plan__dest_entry is not nothing then
+                            if rl_option(options, "perms", yes) is yes and rl_field(rl_build_plan__source_entry, "mode", nothing) is not nothing and rl_field(rl_build_plan__dest_entry, "mode", nothing) is not nothing then
+                                if rl_build_plan__source_entry.mode is not rl_build_plan__dest_entry.mode then
+                                    set rl_build_plan__target_rel to rl_join_rel(rl_option(options, "target_prefix", ""), rl_build_plan__rel)
+                                    set rl_build_plan__chmods to push(rl_build_plan__chmods, {action: "chmod", path: rl_build_plan__target_rel, source_rel: rl_build_plan__rel, destination: rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_build_plan__target_rel), mode: rl_build_plan__source_entry.mode, reason: "mode"})
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if rl_option(options, "delete", no) is yes then
+            for each rl_build_plan__dest_entry in rl_build_plan__dest_sorted
+                set rl_build_plan__rel to rl_build_plan__dest_entry.path
+                set rl_build_plan__source_entry to rl_find_entry(rl_build_plan__source_sorted, rl_build_plan__rel)
+                set rl_build_plan__protected to rl_build_plan__source_entry is not nothing
+                if rl_option(options, "delete_excluded", no) is no and rl_excluded(rl_build_plan__rel, rl_build_plan__dest_entry.kind is "directory", rl_build_plan__rules) then
+                    set rl_build_plan__protected to yes
+                end
+                if rl_build_plan__protected is no then
+                    if rl_build_plan__dest_entry.kind is "directory" then
+                        set rl_build_plan__deletes to push(rl_build_plan__deletes, {action: "delete_dir", path: rl_build_plan__rel, source_rel: rl_build_plan__rel, destination: rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_build_plan__rel), size: 0, kind: rl_build_plan__dest_entry.kind, reason: "absent"})
+                    else
+                        set rl_build_plan__deletes to push(rl_build_plan__deletes, {action: "delete", path: rl_build_plan__rel, source_rel: rl_build_plan__rel, destination: rl_join_path(rl_text(rl_option(options, "dest_root", "")), rl_build_plan__rel), size: rl_field(rl_build_plan__dest_entry, "size", 0), kind: rl_build_plan__dest_entry.kind, reason: "absent"})
+                    end
+                end
+            end
+        end
+        set rl_build_plan__copies to sort(rl_build_plan__copies, "path")
+        set rl_build_plan__deletes to sort(rl_build_plan__deletes, "path")
+        set rl_build_plan__directories to sort(rl_build_plan__directories, "path")
+        set rl_build_plan__links to sort(rl_build_plan__links, "path")
+        set rl_build_plan__chmods to sort(rl_build_plan__chmods, "path")
+        set rl_build_plan__files_copied to length(rl_build_plan__copies) + length(rl_build_plan__links)
+        set rl_build_plan__bytes_transferred to 0
+        for each rl_build_plan__operation in rl_build_plan__copies
+            set rl_build_plan__bytes_transferred to rl_build_plan__bytes_transferred + rl_number(rl_field(rl_build_plan__operation, "size", 0), 0)
+        end
+        set rl_build_plan__files_deleted to 0
+        set rl_build_plan__dirs_deleted to 0
+        set rl_build_plan__bytes_deleted to 0
+        for each rl_build_plan__operation in rl_build_plan__deletes
+            if rl_build_plan__operation.action is "delete_dir" then
+                set rl_build_plan__dirs_deleted to rl_build_plan__dirs_deleted + 1
+            else
+                set rl_build_plan__files_deleted to rl_build_plan__files_deleted + 1
+                set rl_build_plan__bytes_deleted to rl_build_plan__bytes_deleted + rl_number(rl_field(rl_build_plan__operation, "size", 0), 0)
+            end
+        end
+        set rl_build_plan__summary to {files_copied: rl_build_plan__files_copied, files_deleted: rl_build_plan__files_deleted, dirs_deleted: rl_build_plan__dirs_deleted, directories_created: length(rl_build_plan__directories), mode_changes: length(rl_build_plan__chmods), bytes_transferred: rl_build_plan__bytes_transferred, bytes_deleted: rl_build_plan__bytes_deleted, unchanged: length(rl_build_plan__unchanged), source_entries: length(source_entries), destination_entries: length(dest_entries), errors: length(rl_build_plan__errors)}
+        give back {ok: length(rl_build_plan__errors) is 0, errors: rl_build_plan__errors, source: rl_text(rl_option(options, "source", "")), destination: rl_text(rl_option(options, "destination", "")), source_root: rl_text(rl_option(options, "source_root", "")), dest_root: rl_text(rl_option(options, "dest_root", "")), target_prefix: rl_text(rl_option(options, "target_prefix", "")), source_slash: rl_option(options, "source_slash", yes), source_entries: rl_build_plan__source_sorted, dest_entries: rl_build_plan__dest_sorted, copies: rl_build_plan__copies, deletes: rl_build_plan__deletes, directories: rl_build_plan__directories, links: rl_build_plan__links, chmods: rl_build_plan__chmods, unchanged: rl_build_plan__unchanged, summary: rl_build_plan__summary}
+    end
+
+    // ---- plan formatting ---------------------------------------------------
+
+    to rl_summary_text(summary)
+        give back "sent " + to_text(rl_number(rl_field(summary, "bytes_transferred", 0), 0)) + " bytes, copied " + to_text(rl_number(rl_field(summary, "files_copied", 0), 0)) + " files, deleted " + to_text(rl_number(rl_field(summary, "files_deleted", 0), 0)) + " files, removed " + to_text(rl_number(rl_field(summary, "dirs_deleted", 0), 0)) + " directories, created " + to_text(rl_number(rl_field(summary, "directories_created", 0), 0)) + " directories, changed modes " + to_text(rl_number(rl_field(summary, "mode_changes", 0), 0)) + ", unchanged " + to_text(rl_number(rl_field(summary, "unchanged", 0), 0))
+    end
+
+    to rl_reason_marker(reason)
+        if reason is "missing" then
+            give back "+++++++++"
+        end
+        if reason is "size" then
+            give back ".s......."
+        end
+        if reason is "mtime" then
+            give back "..t......"
+        end
+        if reason is "checksum" then
+            give back ".c......."
+        end
+        if reason is "unverified" then
+            give back "?........"
+        end
+        give back "........."
+    end
+
+    to rl_format_plan(plan, options)
+        set rl_format_plan__lines to []
+        if rl_option(options, "dry_run", no) is yes then
+            set rl_format_plan__lines to push(rl_format_plan__lines, "dry-run: no destination files will be changed")
+        end
+        for each rl_format_plan__operation in plan.deletes
+            if rl_format_plan__operation.action is "delete_dir" then
+                set rl_format_plan__lines to push(rl_format_plan__lines, "*deleting   " + rl_format_plan__operation.path + "/")
+            else
+                set rl_format_plan__lines to push(rl_format_plan__lines, "*deleting   " + rl_format_plan__operation.path)
+            end
+        end
+        for each rl_format_plan__operation in plan.directories
+            set rl_format_plan__lines to push(rl_format_plan__lines, "*creating   " + rl_format_plan__operation.path + "/")
+        end
+        for each rl_format_plan__operation in plan.copies
+            set rl_format_plan__lines to push(rl_format_plan__lines, ">f" + rl_reason_marker(rl_format_plan__operation.reason) + " " + rl_format_plan__operation.path)
+        end
+        for each rl_format_plan__operation in plan.links
+            set rl_format_plan__lines to push(rl_format_plan__lines, ">l+++++++++ " + rl_format_plan__operation.path + " -> " + rl_format_plan__operation.target)
+        end
+        for each rl_format_plan__operation in plan.chmods
+            set rl_format_plan__lines to push(rl_format_plan__lines, "*chmod      " + rl_format_plan__operation.path + " " + to_text(rl_format_plan__operation.mode))
+        end
+        for each rl_format_plan__problem in plan.errors
+            set rl_format_plan__lines to push(rl_format_plan__lines, "error: " + rl_format_plan__problem.path + ": " + rl_format_plan__problem.message)
+        end
+        give back text.join(rl_format_plan__lines, "\n")
+    end
+
+    // ---- state and apply ---------------------------------------------------
+
+    to rl_default_state()
+        give back {version: RL_STATE_VERSION, fingerprint: "", completed: [], bytes: 0, copies: 0, deletes: 0, done: no, updated: 0, pending: []}
+    end
+
+    to rl_read_state(state_path)
+        if state_path is "" or files.exists(state_path) is no then
+            give back {ok: yes, state: rl_default_state(), message: ""}
+        end
+        try
+            set rl_read_state__parsed to json.parse(files.read(state_path))
+            if is_record(rl_read_state__parsed) is no then
+                give back {ok: no, state: rl_default_state(), message: "state file is not an object"}
+            end
+            set rl_read_state__state to rl_default_state()
+            set rl_read_state__state.version to rl_number(rl_field(rl_read_state__parsed, "version", RL_STATE_VERSION), RL_STATE_VERSION)
+            set rl_read_state__state.fingerprint to rl_text(rl_field(rl_read_state__parsed, "fingerprint", ""))
+            set rl_read_state__state.completed to rl_field(rl_read_state__parsed, "completed", [])
+            if is_list(rl_read_state__state.completed) is no then
+                set rl_read_state__state.completed to []
+            end
+            set rl_read_state__state.bytes to rl_number(rl_field(rl_read_state__parsed, "bytes", 0), 0)
+            set rl_read_state__state.copies to rl_number(rl_field(rl_read_state__parsed, "copies", 0), 0)
+            set rl_read_state__state.deletes to rl_number(rl_field(rl_read_state__parsed, "deletes", 0), 0)
+            set rl_read_state__state.done to rl_yes(rl_field(rl_read_state__parsed, "done", no), no)
+            set rl_read_state__state.updated to rl_number(rl_field(rl_read_state__parsed, "updated", 0), 0)
+            set rl_read_state__state.pending to rl_field(rl_read_state__parsed, "pending", [])
+            if is_list(rl_read_state__state.pending) is no then
+                set rl_read_state__state.pending to []
+            end
+            give back {ok: yes, state: rl_read_state__state, message: ""}
+        catch rl_read_state__state_problem
+            give back {ok: no, state: rl_default_state(), message: "cannot read state: " + to_text(rl_read_state__state_problem)}
+        end
+    end
+
+    to rl_state_snapshot_text(state)
+        give back json.stringify({version: state.version, fingerprint: state.fingerprint, completed: state.completed, bytes: state.bytes, copies: state.copies, deletes: state.deletes, done: state.done, updated: state.updated, pending: state.pending})
+    end
+
+    to rl_write_state(state_path, state)
+        if state_path is "" then
+            give back {ok: no, message: "no state path"}
+        end
+        set rl_write_state__parent to rl_parent(state_path)
+        if rl_write_state__parent is not "." and rl_write_state__parent is not "" then
+            if files.exists(rl_write_state__parent) is no then
+                give back {ok: no, message: "state directory does not exist"}
+            end
+        end
+        set rl_write_state__temp_path to state_path + RL_TEMP_SUFFIX
+        try
+            files.write(rl_write_state__temp_path, rl_state_snapshot_text(state) + "\n")
+            files.rename(rl_write_state__temp_path, state_path)
+            give back {ok: yes, message: ""}
+        catch rl_write_state__write_problem
+            if files.exists(rl_write_state__temp_path) then
+                try
+                    files.delete(rl_write_state__temp_path)
+                catch rl_write_state__cleanup_problem
+                    set rl_write_state__cleanup_problem to rl_write_state__cleanup_problem
+                end
+            end
+            give back {ok: no, message: "cannot write state: " + to_text(rl_write_state__write_problem)}
+        end
+    end
+
+    to rl_plan_fingerprint(plan)
+        set rl_plan_fingerprint__parts to []
+        set rl_plan_fingerprint__parts to push(rl_plan_fingerprint__parts, plan.source_root)
+        set rl_plan_fingerprint__parts to push(rl_plan_fingerprint__parts, plan.dest_root)
+        set rl_plan_fingerprint__parts to push(rl_plan_fingerprint__parts, plan.target_prefix)
+        for each rl_plan_fingerprint__entry in plan.source_entries
+            set rl_plan_fingerprint__parts to push(rl_plan_fingerprint__parts, rl_plan_fingerprint__entry.path + "|" + rl_text(rl_field(rl_plan_fingerprint__entry, "kind", "")) + "|" + rl_text(rl_field(rl_plan_fingerprint__entry, "size", "")) + "|" + rl_text(rl_field(rl_plan_fingerprint__entry, "mtime", "")) + "|" + rl_text(rl_field(rl_plan_fingerprint__entry, "mode", "")) + "|" + rl_text(rl_field(rl_plan_fingerprint__entry, "checksum", "")))
+        end
+        give back hash.sha256(text.join(rl_plan_fingerprint__parts, "\n"))
+    end
+
+    to rl_state_add_completed(state, rel, bytes_delta, copy_delta)
+        if rl_list_contains(state.completed, rel) is no then
+            set state.completed to push(state.completed, rel)
+        end
+        set state.bytes to state.bytes + bytes_delta
+        set state.copies to state.copies + copy_delta
+    end
+
+    to rl_ensure_parent(path_value)
+        set rl_ensure_parent__parent to rl_parent(path_value)
+        if rl_ensure_parent__parent is "." or rl_ensure_parent__parent is "" then
+            give back yes
+        end
+        if files.exists(rl_ensure_parent__parent) then
+            give back yes
+        end
+        give back no
+    end
+
+    to rl_apply_hook(hook, first, second)
+        if hook is nothing then
+            give back no
+        end
+        if second is nothing then
+            hook(first)
+            give back yes
+        end
+        hook(first, second)
+        give back yes
+    end
+
+    to rl_apply_plan(plan, options)
+        set rl_apply_plan__state_path to rl_text(rl_option(options, "state_path", ""))
+        set rl_apply_plan__loaded to rl_read_state(rl_apply_plan__state_path)
+        set rl_apply_plan__state to rl_apply_plan__loaded.state
+        set rl_apply_plan__fingerprint to rl_plan_fingerprint(plan)
+        set rl_apply_plan__resume_completed to no
+        if rl_apply_plan__loaded.ok is yes and rl_apply_plan__state.fingerprint is rl_apply_plan__fingerprint and rl_apply_plan__state.done is no then
+            set rl_apply_plan__resume_completed to yes
+        else
+            set rl_apply_plan__state to rl_default_state()
+            set rl_apply_plan__state.fingerprint to rl_apply_plan__fingerprint
+        end
+        set rl_apply_plan__dry_run to rl_option(options, "dry_run", no)
+        set rl_apply_plan__summary to {files_copied: 0, files_deleted: 0, dirs_deleted: 0, directories_created: 0, mode_changes: 0, bytes_transferred: 0, bytes_deleted: 0, unchanged: rl_number(rl_field(plan.summary, "unchanged", 0), 0), source_entries: rl_number(rl_field(plan.summary, "source_entries", 0), 0), destination_entries: rl_number(rl_field(plan.summary, "destination_entries", 0), 0), errors: 0}
+        set rl_apply_plan__errors to []
+        set rl_apply_plan__warnings to []
+        set rl_apply_plan__interrupted to no
+        set rl_apply_plan__applied_count to 0
+        set rl_apply_plan__max_ops to rl_number(rl_option(options, "max_ops", nothing), 0 - 1)
+        set rl_apply_plan__mkdir_hook to rl_option(options, "mkdir", nothing)
+        set rl_apply_plan__chmod_hook to rl_option(options, "chmod", nothing)
+        set rl_apply_plan__symlink_hook to rl_option(options, "symlink", nothing)
+        set rl_apply_plan__rmdir_hook to rl_option(options, "rmdir", nothing)
+        if rl_apply_plan__dry_run is yes then
+            set rl_apply_plan__summary.files_copied to rl_number(rl_field(plan.summary, "files_copied", 0), 0)
+            set rl_apply_plan__summary.files_deleted to rl_number(rl_field(plan.summary, "files_deleted", 0), 0)
+            set rl_apply_plan__summary.dirs_deleted to rl_number(rl_field(plan.summary, "dirs_deleted", 0), 0)
+            set rl_apply_plan__summary.directories_created to rl_number(rl_field(plan.summary, "directories_created", 0), 0)
+            set rl_apply_plan__summary.mode_changes to rl_number(rl_field(plan.summary, "mode_changes", 0), 0)
+            set rl_apply_plan__summary.bytes_transferred to rl_number(rl_field(plan.summary, "bytes_transferred", 0), 0)
+            set rl_apply_plan__summary.bytes_deleted to rl_number(rl_field(plan.summary, "bytes_deleted", 0), 0)
+            give back {ok: plan.ok, applied: no, interrupted: no, state_path: rl_apply_plan__state_path, state: rl_apply_plan__state, summary: rl_apply_plan__summary, errors: plan.errors, warnings: rl_apply_plan__warnings}
+        end
+        if rl_apply_plan__state_path is not "" then
+            set rl_apply_plan__pending to []
+            for each rl_apply_plan__operation in plan.copies
+                set rl_apply_plan__pending to push(rl_apply_plan__pending, rl_apply_plan__operation.path)
+            end
+            set rl_apply_plan__state.pending to rl_apply_plan__pending
+            set rl_apply_plan__state.updated to time.now().seconds
+            set rl_apply_plan__write_result to rl_write_state(rl_apply_plan__state_path, rl_apply_plan__state)
+            if rl_apply_plan__write_result.ok is no then
+                set rl_apply_plan__warnings to push(rl_apply_plan__warnings, rl_apply_plan__write_result.message)
+            end
+        end
+        set rl_apply_plan__delete_index to 0
+        while rl_apply_plan__delete_index < length(plan.deletes)
+            set rl_apply_plan__operation to plan.deletes[rl_apply_plan__delete_index]
+            if rl_apply_plan__max_ops >= 0 and rl_apply_plan__applied_count >= rl_apply_plan__max_ops then
+                set rl_apply_plan__interrupted to yes
+                break
+            end
+            if rl_apply_plan__operation.action is "delete_dir" then
+                if rl_apply_plan__rmdir_hook is not nothing then
+                    try
+                        rmdir_hook(rl_apply_plan__operation.destination)
+                        set rl_apply_plan__summary.dirs_deleted to rl_apply_plan__summary.dirs_deleted + 1
+                    catch rl_apply_plan__rmdir_problem
+                        set rl_apply_plan__warnings to push(rl_apply_plan__warnings, "cannot remove directory " + rl_apply_plan__operation.path + ": " + to_text(rl_apply_plan__rmdir_problem))
+                    end
+                else if files.exists(rl_apply_plan__operation.destination) then
+                    set rl_apply_plan__warnings to push(rl_apply_plan__warnings, "cannot remove directory " + rl_apply_plan__operation.path + " (no rmdir API)")
+                end
+            else if files.exists(rl_apply_plan__operation.destination) then
+                try
+                    files.delete(rl_apply_plan__operation.destination)
+                    set rl_apply_plan__summary.files_deleted to rl_apply_plan__summary.files_deleted + 1
+                    set rl_apply_plan__summary.bytes_deleted to rl_apply_plan__summary.bytes_deleted + rl_number(rl_field(rl_apply_plan__operation, "size", 0), 0)
+                catch rl_apply_plan__delete_problem
+                    set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "cannot delete: " + to_text(rl_apply_plan__delete_problem)})
+                end
+            end
+            set rl_apply_plan__applied_count to rl_apply_plan__applied_count + 1
+            set rl_apply_plan__delete_index to rl_apply_plan__delete_index + 1
+        end
+        set rl_apply_plan__directory_index to 0
+        while rl_apply_plan__directory_index < length(plan.directories)
+            if rl_apply_plan__interrupted is no then
+                set rl_apply_plan__operation to plan.directories[rl_apply_plan__directory_index]
+                if rl_apply_plan__max_ops >= 0 and rl_apply_plan__applied_count >= rl_apply_plan__max_ops then
+                    set rl_apply_plan__interrupted to yes
+                else if files.exists(rl_apply_plan__operation.destination) is no then
+                    if rl_apply_plan__mkdir_hook is not nothing then
+                        try
+                            rl_apply_hook(rl_apply_plan__mkdir_hook, rl_apply_plan__operation.destination, rl_apply_plan__operation.mode)
+                            set rl_apply_plan__summary.directories_created to rl_apply_plan__summary.directories_created + 1
+                        catch rl_apply_plan__mkdir_problem
+                            set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "cannot create directory: " + to_text(rl_apply_plan__mkdir_problem)})
+                        end
+                    else
+                        set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "cannot create directory (files.mkdir unavailable)"})
+                    end
+                    set rl_apply_plan__applied_count to rl_apply_plan__applied_count + 1
+                end
+            end
+            set rl_apply_plan__directory_index to rl_apply_plan__directory_index + 1
+        end
+        set rl_apply_plan__link_index to 0
+        while rl_apply_plan__link_index < length(plan.links)
+            if rl_apply_plan__interrupted is no then
+                set rl_apply_plan__operation to plan.links[rl_apply_plan__link_index]
+                if rl_apply_plan__max_ops >= 0 and rl_apply_plan__applied_count >= rl_apply_plan__max_ops then
+                    set rl_apply_plan__interrupted to yes
+                else
+                    set rl_apply_plan__already_done to rl_apply_plan__resume_completed is yes and rl_list_contains(rl_apply_plan__state.completed, rl_apply_plan__operation.path) and files.exists(rl_apply_plan__operation.destination)
+                    if rl_apply_plan__already_done is no then
+                        if rl_ensure_parent(rl_apply_plan__operation.destination) is no then
+                            set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "parent directory does not exist"})
+                        else if rl_apply_plan__symlink_hook is not nothing then
+                            try
+                                rl_apply_hook(rl_apply_plan__symlink_hook, rl_apply_plan__operation.target, rl_apply_plan__operation.destination)
+                                rl_state_add_completed(rl_apply_plan__state, rl_apply_plan__operation.path, 0, 1)
+                                set rl_apply_plan__summary.files_copied to rl_apply_plan__summary.files_copied + 1
+                                set rl_apply_plan__applied_count to rl_apply_plan__applied_count + 1
+                            catch rl_apply_plan__symlink_problem
+                                set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "cannot create link: " + to_text(rl_apply_plan__symlink_problem)})
+                            end
+                        else if files.exists(rl_apply_plan__operation.source) then
+                            set rl_apply_plan__temp_path to rl_apply_plan__operation.destination + RL_TEMP_SUFFIX
+                            try
+                                if files.exists(rl_apply_plan__temp_path) then
+                                    files.delete(rl_apply_plan__temp_path)
+                                end
+                                files.copy(rl_apply_plan__operation.source, rl_apply_plan__temp_path)
+                                files.rename(rl_apply_plan__temp_path, rl_apply_plan__operation.destination)
+                                rl_state_add_completed(rl_apply_plan__state, rl_apply_plan__operation.path, 0, 1)
+                                set rl_apply_plan__summary.files_copied to rl_apply_plan__summary.files_copied + 1
+                                set rl_apply_plan__warnings to push(rl_apply_plan__warnings, "link " + rl_apply_plan__operation.path + " copied as a regular file (no path.readlink/symlink API)")
+                                set rl_apply_plan__applied_count to rl_apply_plan__applied_count + 1
+                            catch rl_apply_plan__link_copy_problem
+                                set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "cannot copy link target: " + to_text(rl_apply_plan__link_copy_problem)})
+                            end
+                        else
+                            set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "cannot read symbolic link target (path.readlink unavailable)"})
+                        end
+                    end
+                end
+            end
+            set rl_apply_plan__link_index to rl_apply_plan__link_index + 1
+        end
+        set rl_apply_plan__copy_index to 0
+        while rl_apply_plan__copy_index < length(plan.copies)
+            if rl_apply_plan__interrupted is no then
+                set rl_apply_plan__operation to plan.copies[rl_apply_plan__copy_index]
+                if rl_apply_plan__max_ops >= 0 and rl_apply_plan__applied_count >= rl_apply_plan__max_ops then
+                    set rl_apply_plan__interrupted to yes
+                else
+                    set rl_apply_plan__already_done to rl_apply_plan__resume_completed is yes and rl_list_contains(rl_apply_plan__state.completed, rl_apply_plan__operation.path) and files.exists(rl_apply_plan__operation.destination)
+                    if rl_apply_plan__already_done is no then
+                        if rl_ensure_parent(rl_apply_plan__operation.destination) is no then
+                            set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "parent directory does not exist"})
+                        else if files.exists(rl_apply_plan__operation.destination) and rl_path_is_directory(rl_apply_plan__operation.destination, options) is yes then
+                            set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "destination is a directory"})
+                        else
+                            set rl_apply_plan__temp_path to rl_apply_plan__operation.destination + RL_TEMP_SUFFIX
+                            try
+                                if files.exists(rl_apply_plan__temp_path) then
+                                    files.delete(rl_apply_plan__temp_path)
+                                end
+                                files.copy(rl_apply_plan__operation.source, rl_apply_plan__temp_path)
+                                files.rename(rl_apply_plan__temp_path, rl_apply_plan__operation.destination)
+                                rl_state_add_completed(rl_apply_plan__state, rl_apply_plan__operation.path, rl_number(rl_field(rl_apply_plan__operation, "size", 0), 0), 1)
+                                set rl_apply_plan__summary.files_copied to rl_apply_plan__summary.files_copied + 1
+                                set rl_apply_plan__summary.bytes_transferred to rl_apply_plan__summary.bytes_transferred + rl_number(rl_field(rl_apply_plan__operation, "size", 0), 0)
+                                set rl_apply_plan__applied_count to rl_apply_plan__applied_count + 1
+                                if rl_apply_plan__chmod_hook is not nothing and rl_field(rl_apply_plan__operation, "mode", nothing) is not nothing then
+                                    try
+                                        rl_apply_hook(rl_apply_plan__chmod_hook, rl_apply_plan__operation.destination, rl_apply_plan__operation.mode)
+                                    catch rl_apply_plan__chmod_problem
+                                        set rl_apply_plan__warnings to push(rl_apply_plan__warnings, "cannot preserve mode for " + rl_apply_plan__operation.path + ": " + to_text(rl_apply_plan__chmod_problem))
+                                    end
+                                end
+                            catch rl_apply_plan__copy_problem
+                                set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "cannot copy: " + to_text(rl_apply_plan__copy_problem)})
+                            end
+                        end
+                    end
+                end
+            end
+            set rl_apply_plan__copy_index to rl_apply_plan__copy_index + 1
+        end
+        set rl_apply_plan__chmod_index to 0
+        while rl_apply_plan__chmod_index < length(plan.chmods)
+            if rl_apply_plan__interrupted is no then
+                set rl_apply_plan__operation to plan.chmods[rl_apply_plan__chmod_index]
+                if rl_apply_plan__chmod_hook is not nothing then
+                    try
+                        rl_apply_hook(rl_apply_plan__chmod_hook, rl_apply_plan__operation.destination, rl_apply_plan__operation.mode)
+                        set rl_apply_plan__summary.mode_changes to rl_apply_plan__summary.mode_changes + 1
+                    catch rl_apply_plan__chmod_problem
+                        set rl_apply_plan__warnings to push(rl_apply_plan__warnings, "cannot change mode for " + rl_apply_plan__operation.path + ": " + to_text(rl_apply_plan__chmod_problem))
+                    end
+                else if files.exists(rl_apply_plan__operation.destination) then
+                    set rl_apply_plan__warnings to push(rl_apply_plan__warnings, "cannot change mode for " + rl_apply_plan__operation.path + " (no chmod API)")
+                end
+            end
+            set rl_apply_plan__chmod_index to rl_apply_plan__chmod_index + 1
+        end
+        if rl_apply_plan__interrupted is no then
+            set rl_apply_plan__state.done to yes
+        end
+        set rl_apply_plan__state.updated to time.now().seconds
+        if rl_apply_plan__state_path is not "" then
+            set rl_apply_plan__write_result to rl_write_state(rl_apply_plan__state_path, rl_apply_plan__state)
+            if rl_apply_plan__write_result.ok is no then
+                set rl_apply_plan__warnings to push(rl_apply_plan__warnings, rl_apply_plan__write_result.message)
+            end
+        end
+        set rl_apply_plan__summary.errors to length(rl_apply_plan__errors)
+        give back {ok: length(rl_apply_plan__errors) is 0 and rl_apply_plan__interrupted is no, applied: yes, interrupted: rl_apply_plan__interrupted, state_path: rl_apply_plan__state_path, state: rl_apply_plan__state, summary: rl_apply_plan__summary, errors: rl_apply_plan__errors, warnings: rl_apply_plan__warnings}
+    end
+
+    // ---- synchronization driver -------------------------------------------
+
+    to rl_default_options()
+        give back {help: no, version: no, dry_run: no, checksum: no, delete: no, delete_excluded: no, verbose: no, quiet: no, perms: yes, links: yes, auto_checksum: yes, case_sensitive: yes, excludes: [], exclude_files: [], source: "", destination: "", state_path: "", target_prefix: "", source_root: "", dest_root: "", source_slash: yes, source_entries: [], dest_entries: [], max_depth: RL_MAX_DEPTH, max_ops: nothing, compute_checksum: no, default_file_mode: RL_FILE_MODE, default_dir_mode: RL_DIR_MODE, mtime: nothing, metadata: nothing, read_file: nothing, list_directory: nothing, mkdir: nothing, chmod: nothing, symlink: nothing, rmdir: nothing, errors: []}
+    end
+
+    to rl_resolve_layout(source, destination, options)
+        set rl_resolve_layout__source_text to rl_text(source)
+        set rl_resolve_layout__destination_text to rl_text(destination)
+        set rl_resolve_layout__source_slash to rl_has_trailing_slash(rl_resolve_layout__source_text)
+        set rl_resolve_layout__source_trimmed to rl_trim_slashes(rl_resolve_layout__source_text)
+        set rl_resolve_layout__destination_trimmed to rl_trim_slashes(rl_resolve_layout__destination_text)
+        if files.exists(rl_resolve_layout__source_trimmed) is no then
+            give back {ok: no, message: "source does not exist: " + rl_resolve_layout__source_text, source_slash: rl_resolve_layout__source_slash, source_root: rl_resolve_layout__source_trimmed, dest_root: rl_resolve_layout__destination_trimmed, target_prefix: "", file_source: no}
+        end
+        if rl_path_is_directory(rl_resolve_layout__source_trimmed, options) is yes then
+            if rl_resolve_layout__source_slash is yes then
+                give back {ok: yes, message: "", source_slash: yes, source_root: rl_resolve_layout__source_trimmed, dest_root: rl_resolve_layout__destination_trimmed, target_prefix: "", file_source: no, source_is_dir: yes}
+            end
+            set rl_resolve_layout__base_name to rl_basename(rl_resolve_layout__source_trimmed)
+            give back {ok: yes, message: "", source_slash: no, source_root: rl_resolve_layout__source_trimmed, dest_root: rl_join_path(rl_resolve_layout__destination_trimmed, rl_resolve_layout__base_name), target_prefix: "", file_source: no, source_is_dir: yes}
+        end
+        if rl_path_is_directory(rl_resolve_layout__destination_trimmed, options) is yes then
+            give back {ok: yes, message: "", source_slash: rl_resolve_layout__source_slash, source_root: rl_resolve_layout__source_trimmed, dest_root: rl_resolve_layout__destination_trimmed, target_prefix: "", file_source: yes, source_is_dir: no, source_file_rel: rl_basename(rl_resolve_layout__source_trimmed), dest_file_rel: rl_basename(rl_resolve_layout__source_trimmed)}
+        end
+        give back {ok: yes, message: "", source_slash: rl_resolve_layout__source_slash, source_root: rl_resolve_layout__source_trimmed, dest_root: rl_parent(rl_resolve_layout__destination_trimmed), target_prefix: "", file_source: yes, source_is_dir: no, source_file_rel: rl_basename(rl_resolve_layout__source_trimmed), dest_file_rel: rl_basename(rl_resolve_layout__destination_trimmed)}
+    end
+
+    to rl_sync(source, destination, options)
+        set rl_sync__layout to rl_resolve_layout(source, destination, options)
+        if rl_sync__layout.ok is no then
+            give back {ok: no, status: 1, message: rl_sync__layout.message, plan: nothing, summary: nothing, applied: no}
+        end
+        set options.source to rl_text(source)
+        set options.destination to rl_text(destination)
+        set options.source_slash to rl_sync__layout.source_slash
+        set options.source_root to rl_sync__layout.source_root
+        set options.dest_root to rl_sync__layout.dest_root
+        set options.target_prefix to rl_sync__layout.target_prefix
+        if rl_option(options, "compute_checksum", no) is no and (rl_option(options, "checksum", no) is yes or rl_option(options, "mtime", nothing) is nothing) then
+            set options.compute_checksum to yes
+        end
+        if rl_option(options, "state_path", "") is "" then
+            set options.state_path to rl_join_path(rl_sync__layout.dest_root, RL_STATE_NAME)
+        end
+        set rl_sync__source_scan to rl_scan_tree(rl_sync__layout.source_root, options)
+        set rl_sync__source_entries to rl_sync__source_scan.entries
+        if rl_sync__layout.file_source is yes then
+            set rl_sync__rel_name to rl_sync__layout.source_file_rel
+            set rl_sync__rewired to []
+            for each rl_sync__entry in rl_sync__source_entries
+                set rl_sync__entry.path to rl_sync__rel_name
+                set rl_sync__rewired to push(rl_sync__rewired, rl_sync__entry)
+            end
+            set rl_sync__source_entries to rl_sync__rewired
+            if rl_sync__layout.source_file_rel is not rl_sync__layout.dest_file_rel then
+                set options.target_prefix to ""
+                set options.dest_root to rl_parent(rl_join_path(rl_sync__layout.dest_root, rl_sync__layout.dest_file_rel))
+                set rl_sync__source_entries to rl_sync__source_entries
+            end
+        end
+        set rl_sync__skip_names to [RL_STATE_NAME]
+        set options.skip_names to rl_sync__skip_names
+        set rl_sync__dest_entries to []
+        set rl_sync__dest_errors to []
+        if files.exists(rl_sync__layout.dest_root) is yes then
+            set rl_sync__dest_scan to rl_scan_tree(rl_sync__layout.dest_root, options)
+            set rl_sync__dest_entries to rl_sync__dest_scan.entries
+            set rl_sync__dest_errors to rl_sync__dest_scan.errors
+        end
+        set rl_sync__plan_options to options
+        set rl_sync__plan to rl_build_plan(rl_sync__source_entries, rl_sync__dest_entries, rl_sync__plan_options)
+        if rl_sync__layout.file_source is yes and rl_sync__layout.source_file_rel is not rl_sync__layout.dest_file_rel then
+            set rl_sync__adjusted_copies to []
+            for each rl_sync__operation in rl_sync__plan.copies
+                set rl_sync__operation.path to rl_sync__layout.dest_file_rel
+                set rl_sync__operation.destination to rl_join_path(rl_sync__layout.dest_root, rl_sync__layout.dest_file_rel)
+                set rl_sync__adjusted_copies to push(rl_sync__adjusted_copies, rl_sync__operation)
+            end
+            set rl_sync__plan.copies to rl_sync__adjusted_copies
+        end
+        if length(rl_sync__source_scan.errors) > 0 or length(rl_sync__dest_errors) > 0 then
+            set rl_sync__combined_errors to rl_sync__plan.errors
+            for each rl_sync__problem in rl_sync__source_scan.errors
+                set rl_sync__combined_errors to push(rl_sync__combined_errors, rl_sync__problem)
+            end
+            for each rl_sync__problem in rl_sync__dest_errors
+                set rl_sync__combined_errors to push(rl_sync__combined_errors, rl_sync__problem)
+            end
+            set rl_sync__plan.errors to rl_sync__combined_errors
+            set rl_sync__plan.ok to length(rl_sync__combined_errors) is 0
+        end
+        if rl_option(options, "dry_run", no) is yes then
+            set rl_sync__summary to rl_sync__plan.summary
+            give back {ok: rl_sync__plan.ok, status: 0, message: "", plan: rl_sync__plan, summary: rl_sync__summary, applied: no, interrupted: no, state_path: rl_option(options, "state_path", "")}
+        end
+        set rl_sync__applied to rl_apply_plan(rl_sync__plan, options)
+        set rl_sync__status to 0
+        if rl_sync__applied.ok is no then
+            set rl_sync__status to 1
+        end
+        give back {ok: rl_sync__applied.ok, status: rl_sync__status, message: "", plan: rl_sync__plan, summary: rl_sync__applied.summary, applied: rl_sync__applied.applied, interrupted: rl_sync__applied.interrupted, errors: rl_sync__applied.errors, warnings: rl_sync__applied.warnings, state_path: rl_sync__applied.state_path, state: rl_sync__applied.state}
+    end
+
+    // ---- command line ------------------------------------------------------
+
+    to rl_add_error(options, message)
+        set options.errors to push(options.errors, message)
+        give back options
+    end
+
+    to rl_parse_args(arguments)
+        set rl_parse_args__options to rl_default_options()
+        set rl_parse_args__index to 0
+        set rl_parse_args__end_options to no
+        set rl_parse_args__positional to []
+        while rl_parse_args__index < length(arguments)
+            set rl_parse_args__argument to rl_text(arguments[rl_parse_args__index])
+            if rl_parse_args__end_options is yes then
+                set rl_parse_args__positional to push(rl_parse_args__positional, rl_parse_args__argument)
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--" then
+                set rl_parse_args__end_options to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "-h" or rl_parse_args__argument is "--help" then
+                set rl_parse_args__options.help to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "-V" or rl_parse_args__argument is "--version" then
+                set rl_parse_args__options.version to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "-n" or rl_parse_args__argument is "--dry-run" then
+                set rl_parse_args__options.dry_run to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "-c" or rl_parse_args__argument is "--checksum" then
+                set rl_parse_args__options.checksum to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--delete" then
+                set rl_parse_args__options.delete to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--delete-excluded" then
+                set rl_parse_args__options.delete to yes
+                set rl_parse_args__options.delete_excluded to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "-a" or rl_parse_args__argument is "--archive" then
+                set rl_parse_args__options.perms to yes
+                set rl_parse_args__options.links to yes
+                set rl_parse_args__options.delete to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "-v" or rl_parse_args__argument is "--verbose" then
+                set rl_parse_args__options.verbose to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "-q" or rl_parse_args__argument is "--quiet" then
+                set rl_parse_args__options.quiet to yes
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--no-perms" then
+                set rl_parse_args__options.perms to no
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--no-links" or rl_parse_args__argument is "--copy-links" then
+                set rl_parse_args__options.links to no
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--no-auto-checksum" then
+                set rl_parse_args__options.auto_checksum to no
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--exclude" or rl_parse_args__argument is "-E" then
+                if rl_parse_args__index + 1 >= length(arguments) then
+                    set rl_parse_args__options to rl_add_error(rl_parse_args__options, rl_parse_args__argument + " needs a pattern")
+                    set rl_parse_args__index to rl_parse_args__index + 1
+                else
+                    set rl_parse_args__options.excludes to push(rl_parse_args__options.excludes, rl_text(arguments[rl_parse_args__index + 1]))
+                    set rl_parse_args__index to rl_parse_args__index + 2
+                end
+            else if text.starts_with(rl_parse_args__argument, "--exclude=") then
+                set rl_parse_args__options.excludes to push(rl_parse_args__options.excludes, text.slice(rl_parse_args__argument, 10, length(rl_parse_args__argument) - 10))
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--exclude-from" then
+                if rl_parse_args__index + 1 >= length(arguments) then
+                    set rl_parse_args__options to rl_add_error(rl_parse_args__options, "--exclude-from needs a file")
+                    set rl_parse_args__index to rl_parse_args__index + 1
+                else
+                    set rl_parse_args__options.exclude_files to push(rl_parse_args__options.exclude_files, rl_text(arguments[rl_parse_args__index + 1]))
+                    set rl_parse_args__index to rl_parse_args__index + 2
+                end
+            else if text.starts_with(rl_parse_args__argument, "--exclude-from=") then
+                set rl_parse_args__options.exclude_files to push(rl_parse_args__options.exclude_files, text.slice(rl_parse_args__argument, 15, length(rl_parse_args__argument) - 15))
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--state" then
+                if rl_parse_args__index + 1 >= length(arguments) then
+                    set rl_parse_args__options to rl_add_error(rl_parse_args__options, "--state needs a file")
+                    set rl_parse_args__index to rl_parse_args__index + 1
+                else
+                    set rl_parse_args__options.state_path to rl_text(arguments[rl_parse_args__index + 1])
+                    set rl_parse_args__index to rl_parse_args__index + 2
+                end
+            else if text.starts_with(rl_parse_args__argument, "--state=") then
+                set rl_parse_args__options.state_path to text.slice(rl_parse_args__argument, 8, length(rl_parse_args__argument) - 8)
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else if rl_parse_args__argument is "--max-depth" then
+                if rl_parse_args__index + 1 >= length(arguments) then
+                    set rl_parse_args__options to rl_add_error(rl_parse_args__options, "--max-depth needs a number")
+                    set rl_parse_args__index to rl_parse_args__index + 1
+                else
+                    set rl_parse_args__depth_value to rl_number(arguments[rl_parse_args__index + 1], nothing)
+                    if rl_parse_args__depth_value is nothing or rl_is_safe_number(rl_parse_args__depth_value) is no or rl_parse_args__depth_value < 0 then
+                        set rl_parse_args__options to rl_add_error(rl_parse_args__options, "--max-depth needs a non-negative number")
+                    else
+                        set rl_parse_args__options.max_depth to floor(rl_parse_args__depth_value)
+                    end
+                    set rl_parse_args__index to rl_parse_args__index + 2
+                end
+            else if rl_parse_args__argument is "--max-ops" then
+                if rl_parse_args__index + 1 >= length(arguments) then
+                    set rl_parse_args__options to rl_add_error(rl_parse_args__options, "--max-ops needs a number")
+                    set rl_parse_args__index to rl_parse_args__index + 1
+                else
+                    set rl_parse_args__ops_value to rl_number(arguments[rl_parse_args__index + 1], nothing)
+                    if rl_parse_args__ops_value is nothing or rl_parse_args__ops_value < 0 then
+                        set rl_parse_args__options to rl_add_error(rl_parse_args__options, "--max-ops needs a non-negative number")
+                    else
+                        set rl_parse_args__options.max_ops to floor(rl_parse_args__ops_value)
+                    end
+                    set rl_parse_args__index to rl_parse_args__index + 2
+                end
+            else if text.starts_with(rl_parse_args__argument, "-") and rl_parse_args__argument is not "-" then
+                set rl_parse_args__options to rl_add_error(rl_parse_args__options, "unknown option: " + rl_parse_args__argument)
+                set rl_parse_args__index to rl_parse_args__index + 1
+            else
+                set rl_parse_args__positional to push(rl_parse_args__positional, rl_parse_args__argument)
+                set rl_parse_args__index to rl_parse_args__index + 1
+            end
+        end
+        if length(rl_parse_args__positional) > 0 then
+            set rl_parse_args__options.source to rl_parse_args__positional[0]
+        end
+        if length(rl_parse_args__positional) > 1 then
+            set rl_parse_args__options.destination to rl_parse_args__positional[1]
+        end
+        if length(rl_parse_args__positional) > 2 then
+            set rl_parse_args__options to rl_add_error(rl_parse_args__options, "expected SOURCE and DESTINATION only")
+        end
+        for each rl_parse_args__exclude_file in rl_parse_args__options.exclude_files
+            try
+                for each rl_parse_args__line in text.split(files.read(rl_parse_args__exclude_file), "\n")
+                    set rl_parse_args__clean_line to text.trim(rl_parse_args__line)
+                    if rl_parse_args__clean_line is not "" and text.starts_with(rl_parse_args__clean_line, "#") is no then
+                        set rl_parse_args__options.excludes to push(rl_parse_args__options.excludes, rl_parse_args__clean_line)
+                    end
+                end
+            catch rl_parse_args__exclude_problem
+                set rl_parse_args__options to rl_add_error(rl_parse_args__options, "cannot read exclude file " + rl_parse_args__exclude_file + ": " + to_text(rl_parse_args__exclude_problem))
+            end
+        end
+        give back rl_parse_args__options
+    end
+
+    to rl_help_text()
+        give back RL_APP_NAME + " " + RL_APP_VERSION + " - incremental file synchronizer\n\nUsage:\n  rb run src/app-rsync-lite.rbl [options] SOURCE DESTINATION\n\nOptions:\n  -n, --dry-run          list planned copies and deletions without writing\n  -c, --checksum         compare SHA-256 checksums instead of size/mtime\n      --delete           delete destination entries absent from the source\n      --delete-excluded  also delete destination entries hidden by --exclude\n      --exclude PATTERN  skip matching paths (repeatable)\n      --exclude-from F   read exclude patterns from a file\n      --state FILE       resumable state path (default DEST/.rsync-lite-state.json)\n  -a, --archive          preserve modes and links and enable --delete\n      --no-perms         do not plan mode updates\n      --copy-links       copy link targets as regular files\n      --max-depth N      limit source and destination traversal\n      --max-ops N        stop after N operations (for resumable tests)\n  -v, --verbose          accepted for rsync compatibility\n  -q, --quiet            print only errors and the summary\n  -h, --help             show this help\n  -V, --version          show the version\n\nTrailing source slash copies the source contents into DEST; without it the\nsource directory itself is copied to DEST/SOURCE_BASENAME. Redblue v0.16 has no\nmkdir, chmod, stat, readlink, or symlink API, so directory creation, true mode\npreservation, and true link creation require the hooks documented in\ndocs/ledger/app-rsync-lite.md. The planner and dry-run paths remain complete."
+    end
+
+    to rl_run_command(arguments)
+        set rl_run_command__options to rl_parse_args(arguments)
+        if rl_run_command__options.help is yes then
+            give back {ok: yes, status: 0, output: rl_help_text(), message: "", plan: nothing, summary: nothing, options: rl_run_command__options}
+        end
+        if rl_run_command__options.version is yes then
+            give back {ok: yes, status: 0, output: RL_APP_NAME + " " + RL_APP_VERSION, message: "", plan: nothing, summary: nothing, options: rl_run_command__options}
+        end
+        if length(rl_run_command__options.errors) > 0 then
+            give back {ok: no, status: 2, output: "", message: text.join(rl_run_command__options.errors, "; "), plan: nothing, summary: nothing, options: rl_run_command__options}
+        end
+        if rl_run_command__options.source is "" or rl_run_command__options.destination is "" then
+            give back {ok: no, status: 2, output: "", message: "SOURCE and DESTINATION are required", plan: nothing, summary: nothing, options: rl_run_command__options}
+        end
+        set rl_run_command__synced to rl_sync(rl_run_command__options.source, rl_run_command__options.destination, rl_run_command__options)
+        if rl_run_command__synced.ok is no then
+            set rl_run_command__output to ""
+            if rl_run_command__synced.plan is not nothing then
+                set rl_run_command__output to rl_format_plan(rl_run_command__synced.plan, rl_run_command__options)
+            end
+            give back {ok: no, status: rl_run_command__synced.status, output: rl_run_command__output, message: rl_run_command__synced.message, plan: rl_run_command__synced.plan, summary: rl_run_command__synced.summary, options: rl_run_command__options}
+        end
+        set rl_run_command__output_lines to []
+        if rl_run_command__options.quiet is no then
+            set rl_run_command__formatted to rl_format_plan(rl_run_command__synced.plan, rl_run_command__options)
+            if rl_run_command__formatted is not "" then
+                set rl_run_command__output_lines to push(rl_run_command__output_lines, rl_run_command__formatted)
+            end
+        end
+        set rl_run_command__output_lines to push(rl_run_command__output_lines, rl_summary_text(rl_run_command__synced.summary))
+        set rl_run_command__warning_lines to []
+        set rl_run_command__warnings to rl_field(rl_run_command__synced, "warnings", [])
+        for each rl_run_command__warning in rl_run_command__warnings
+            set rl_run_command__warning_lines to push(rl_run_command__warning_lines, "warning: " + rl_run_command__warning)
+        end
+        if length(rl_run_command__warning_lines) > 0 and rl_run_command__options.quiet is no then
+            set rl_run_command__output_lines to push(rl_run_command__output_lines, text.join(rl_run_command__warning_lines, "\n"))
+        end
+        give back {ok: yes, status: 0, output: text.join(rl_run_command__output_lines, "\n"), message: "", plan: rl_run_command__synced.plan, summary: rl_run_command__synced.summary, options: rl_run_command__options}
+    end
+
+    to rl_main(arguments)
+        set rl_main__result to rl_run_command(arguments)
+        if rl_main__result.output is not "" then
+            print rl_main__result.output
+            if text.ends_with(rl_main__result.output, "\n") is no then
+                print "\n"
+            end
+        end
+        if rl_main__result.ok is no then
+            if rl_main__result.message is not "" then
+                console.error("Error: " + rl_main__result.message)
+            end
+            for each rl_main__problem in rl_main__result.options.errors
+                console.error("Error: " + rl_main__problem)
+            end
+        end
+        give back rl_main__result
+    end
+
+    export all
+end

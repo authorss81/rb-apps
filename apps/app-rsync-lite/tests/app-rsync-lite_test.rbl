@@ -1,0 +1,426 @@
+// Unit and integration tests for app-rsync-lite: glob/exclude reference
+// behavior, size/mtime/checksum planning, dry-run safety, deletes, trailing
+// slash semantics, mode and symlink plans, hooks, summaries, and resumable state.
+
+test "rsync-lite: glob and exclude rules follow reference semantics"
+    import rsync_lite_core
+    expect rsync_lite_core.rl_glob_match("*.log", "a.log", yes) to be yes
+    expect rsync_lite_core.rl_glob_match("*.log", "sub/a.log", yes) to be no
+    expect rsync_lite_core.rl_glob_match("**/*.log", "sub/deep/a.log", yes) to be yes
+    expect rsync_lite_core.rl_glob_match("**/*.log", "a.log", yes) to be yes
+    expect rsync_lite_core.rl_glob_match("*.{txt,md}", "a.txt", yes) to be yes
+    expect rsync_lite_core.rl_glob_match("*.{txt,md}", "a.md", yes) to be yes
+    expect rsync_lite_core.rl_glob_match("*.{txt,md}", "a.rb", yes) to be no
+    expect rsync_lite_core.rl_glob_match("[ab].txt", "a.txt", yes) to be yes
+    expect rsync_lite_core.rl_glob_match("[ab].txt", "b.txt", yes) to be yes
+    expect rsync_lite_core.rl_glob_match("[ab].txt", "c.txt", yes) to be no
+    expect rsync_lite_core.rl_glob_match("[!a].txt", "b.txt", yes) to be yes
+    expect rsync_lite_core.rl_glob_match("[!a].txt", "a.txt", yes) to be no
+    set rules to rsync_lite_core.rl_compile_excludes(["*.log", "/root.txt", "build/", "!keep.log"], yes)
+    expect rsync_lite_core.rl_excluded("sub/x.log", no, rules) to be yes
+    expect rsync_lite_core.rl_excluded("keep.log", no, rules) to be no
+    expect rsync_lite_core.rl_excluded("root.txt", no, rules) to be yes
+    expect rsync_lite_core.rl_excluded("sub/root.txt", no, rules) to be no
+    expect rsync_lite_core.rl_excluded("build", yes, rules) to be yes
+    expect rsync_lite_core.rl_excluded("build/out.txt", no, rules) to be yes
+    expect rsync_lite_core.rl_excluded("build", no, rules) to be no
+end
+
+test "rsync-lite: plan copies only changed size or mtime and checksum overrides them"
+    import rsync_lite_core
+    set options to rsync_lite_core.rl_default_options()
+    set options.source_root to "SRC"
+    set options.dest_root to "DST"
+    set source_entries to [rsync_lite_core.rl_entry("same.txt", "file", 5, 100, 420, "same", "", yes), rsync_lite_core.rl_entry("size.txt", "file", 6, 100, 420, "size-src", "", yes), rsync_lite_core.rl_entry("mtime.txt", "file", 5, 200, 420, "mtime-src", "", yes), rsync_lite_core.rl_entry("content.txt", "file", 5, 100, 420, "content-src", "", yes), rsync_lite_core.rl_entry("new.txt", "file", 3, 100, 420, "new-src", "", yes)]
+    set dest_entries to [rsync_lite_core.rl_entry("same.txt", "file", 5, 100, 420, "same", "", yes), rsync_lite_core.rl_entry("size.txt", "file", 5, 100, 420, "size-src", "", yes), rsync_lite_core.rl_entry("mtime.txt", "file", 5, 100, 420, "mtime-src", "", yes), rsync_lite_core.rl_entry("content.txt", "file", 5, 100, 420, "content-dst", "", yes)]
+    set plan to rsync_lite_core.rl_build_plan(source_entries, dest_entries, options)
+    expect plan.ok to be yes
+    set copied to []
+    for each operation in plan.copies
+        set copied to push(copied, operation.path)
+    end
+    expect copied to be ["mtime.txt", "new.txt", "size.txt"]
+    set unchanged to []
+    for each path_value in plan.unchanged
+        set unchanged to push(unchanged, path_value)
+    end
+    expect contains(unchanged, "same.txt") to be yes
+    expect contains(unchanged, "content.txt") to be yes
+    expect plan.summary.files_copied to be 3
+    expect plan.summary.bytes_transferred to be 14
+    set checksum_options to rsync_lite_core.rl_default_options()
+    set checksum_options.source_root to "SRC"
+    set checksum_options.dest_root to "DST"
+    set checksum_options.checksum to yes
+    set checksum_plan to rsync_lite_core.rl_build_plan(source_entries, dest_entries, checksum_options)
+    set checksum_copied to []
+    for each operation in checksum_plan.copies
+        set checksum_copied to push(checksum_copied, operation.path)
+    end
+    expect checksum_copied to be ["content.txt", "new.txt"]
+    expect checksum_plan.copies[0].reason to be "checksum"
+end
+
+test "rsync-lite: directory, mode and symlink plans are deterministic"
+    import rsync_lite_core
+    set options to rsync_lite_core.rl_default_options()
+    set options.source_root to "SRC"
+    set options.dest_root to "DST"
+    set options.delete to yes
+    set source_entries to [rsync_lite_core.rl_entry("sub", "directory", 0, 100, 493, "", "", yes), rsync_lite_core.rl_entry("sub/a.txt", "file", 3, 100, 493, "abc", "", yes), rsync_lite_core.rl_entry("link", "symlink", 0, 100, 414, "", "sub/a.txt", yes)]
+    set dest_entries to [rsync_lite_core.rl_entry("link", "symlink", 0, 100, 414, "", "old-target", yes), rsync_lite_core.rl_entry("stale.txt", "file", 4, 100, 420, "old", "", yes), rsync_lite_core.rl_entry("sub/a.txt", "file", 3, 100, 420, "abc", "", yes)]
+    set plan to rsync_lite_core.rl_build_plan(source_entries, dest_entries, options)
+    expect plan.ok to be yes
+    expect length(plan.directories) to be 1
+    expect plan.directories[0].path to be "sub"
+    expect length(plan.copies) to be 0
+    expect length(plan.links) to be 1
+    expect plan.links[0].path to be "link"
+    expect plan.links[0].target to be "sub/a.txt"
+    expect length(plan.deletes) to be 1
+    expect plan.deletes[0].path to be "stale.txt"
+    expect length(plan.chmods) to be 1
+    expect plan.chmods[0].path to be "sub/a.txt"
+    expect plan.chmods[0].mode to be 493
+    set formatted to rsync_lite_core.rl_format_plan(plan, options)
+    expect text.contains(formatted, "*creating   sub/") to be yes
+    expect text.contains(formatted, "*deleting   stale.txt") to be yes
+    expect text.contains(formatted, ">l+++++++++ link -> sub/a.txt") to be yes
+    set summary_text to rsync_lite_core.rl_summary_text(plan.summary)
+    expect text.contains(summary_text, "copied 1 files") to be yes
+    expect text.contains(summary_text, "deleted 1 files") to be yes
+end
+
+test "rsync-lite: dry-run lists copies and deletions without touching destination"
+    import rsync_lite_core
+    set cleanup to to(root)
+        for each name in [".gitkeep", "a.txt", "b.txt", "same.txt", "slash.txt", "stale.txt", "tool", "link", "state.json", "excludes.txt", "full.json", "full2.json", "mtime.json", "checksum.json", "delete.json", "hooks.json", "dry.json", "sub/b.txt", "sub/same.txt", "sub/x.txt", "sub/keep.log", "sub/stale2.txt"]
+            set target to root + "/" + name
+            if files.exists(target) then
+                files.delete(target)
+            end
+        end
+    end
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+    files.write("tests/fixtures/work_src/a.txt", "new-content\n")
+    files.write("tests/fixtures/work_dst/a.txt", "old\n")
+    files.write("tests/fixtures/work_dst/stale.txt", "stale\n")
+    set options to rsync_lite_core.rl_parse_args(["--dry-run", "--delete", "--exclude", "*.log", "--state", "tests/fixtures/work_state/dry.json", "tests/fixtures/work_src/", "tests/fixtures/work_dst"])
+    expect length(options.errors) to be 0
+    set before to files.read("tests/fixtures/work_dst/a.txt")
+    set sync to rsync_lite_core.rl_sync(options.source, options.destination, options)
+    expect sync.ok to be yes
+    expect sync.applied to be no
+    expect files.read("tests/fixtures/work_dst/a.txt") to be before
+    expect files.exists("tests/fixtures/work_dst/stale.txt") to be yes
+    expect files.exists("tests/fixtures/work_state/dry.json") to be no
+    set output to rsync_lite_core.rl_format_plan(sync.plan, options)
+    expect text.contains(output, "dry-run") to be yes
+    expect text.contains(output, ">f") to be yes
+    expect text.contains(output, "*deleting   stale.txt") to be yes
+    expect sync.plan.summary.files_copied to be 1
+    expect sync.plan.summary.files_deleted to be 1
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+end
+
+test "rsync-lite: real sync copies changes, skips unchanged and reports bytes"
+    import rsync_lite_core
+    set cleanup to to(root)
+        for each name in [".gitkeep", "a.txt", "b.txt", "same.txt", "slash.txt", "stale.txt", "tool", "link", "state.json", "excludes.txt", "full.json", "full2.json", "mtime.json", "checksum.json", "delete.json", "hooks.json", "dry.json", "sub/b.txt", "sub/same.txt", "sub/x.txt", "sub/keep.log", "sub/stale2.txt"]
+            set target to root + "/" + name
+            if files.exists(target) then
+                files.delete(target)
+            end
+        end
+    end
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+    if files.exists("tests/fixtures/work_state/full.json") then
+        files.delete("tests/fixtures/work_state/full.json")
+    end
+    files.write("tests/fixtures/work_src/a.txt", "alpha-new\n")
+    files.write("tests/fixtures/work_src/same.txt", "same\n")
+    files.write("tests/fixtures/work_src/sub/b.txt", "bravo-new\n")
+    files.write("tests/fixtures/work_dst/a.txt", "alpha-old\n")
+    files.write("tests/fixtures/work_dst/same.txt", "same\n")
+    files.write("tests/fixtures/work_dst/sub/b.txt", "bravo-old\n")
+    set chmod_calls to []
+    set chmod_hook to to(target, mode)
+        set chmod_calls to push(chmod_calls, {path: target, mode: mode})
+    end
+    set options to rsync_lite_core.rl_parse_args(["--state", "tests/fixtures/work_state/full.json", "tests/fixtures/work_src/", "tests/fixtures/work_dst"])
+    set options.chmod to chmod_hook
+    set sync to rsync_lite_core.rl_sync(options.source, options.destination, options)
+    expect sync.ok to be yes
+    expect sync.summary.files_copied to be 2
+    expect sync.summary.bytes_transferred > 0 to be yes
+    expect files.read("tests/fixtures/work_dst/a.txt") to be "alpha-new\n"
+    expect files.read("tests/fixtures/work_dst/sub/b.txt") to be "bravo-new\n"
+    expect files.read("tests/fixtures/work_dst/same.txt") to be "same\n"
+    expect length(chmod_calls) to be 2
+    expect chmod_calls[0].mode to be 420
+    set second_options to rsync_lite_core.rl_parse_args(["--state", "tests/fixtures/work_state/full2.json", "tests/fixtures/work_src/", "tests/fixtures/work_dst"])
+    set second to rsync_lite_core.rl_sync(second_options.source, second_options.destination, second_options)
+    expect second.ok to be yes
+    expect second.summary.files_copied to be 0
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+end
+
+test "rsync-lite: same-size change is ignored without -c and copied with -c"
+    import rsync_lite_core
+    set cleanup to to(root)
+        for each name in [".gitkeep", "a.txt", "b.txt", "same.txt", "slash.txt", "stale.txt", "tool", "link", "state.json", "excludes.txt", "full.json", "full2.json", "mtime.json", "checksum.json", "delete.json", "hooks.json", "dry.json", "sub/b.txt", "sub/same.txt", "sub/x.txt", "sub/keep.log", "sub/stale2.txt"]
+            set target to root + "/" + name
+            if files.exists(target) then
+                files.delete(target)
+            end
+        end
+    end
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+    if files.exists("tests/fixtures/work_state/mtime.json") then
+        files.delete("tests/fixtures/work_state/mtime.json")
+    end
+    if files.exists("tests/fixtures/work_state/checksum.json") then
+        files.delete("tests/fixtures/work_state/checksum.json")
+    end
+    files.write("tests/fixtures/work_src/sub/x.txt", "AAAA\n")
+    files.write("tests/fixtures/work_dst/sub/x.txt", "BBBB\n")
+    set mtime_options to rsync_lite_core.rl_default_options()
+    set mtime_options.source to "tests/fixtures/work_src/"
+    set mtime_options.destination to "tests/fixtures/work_dst"
+    set mtime_options.mtime to 10
+    set mtime_options.state_path to "tests/fixtures/work_state/mtime.json"
+    set skipped to rsync_lite_core.rl_sync(mtime_options.source, mtime_options.destination, mtime_options)
+    expect skipped.ok to be yes
+    expect skipped.summary.files_copied to be 0
+    expect files.read("tests/fixtures/work_dst/sub/x.txt") to be "BBBB\n"
+    set checksum_options to rsync_lite_core.rl_default_options()
+    set checksum_options.source to "tests/fixtures/work_src/"
+    set checksum_options.destination to "tests/fixtures/work_dst"
+    set checksum_options.mtime to 10
+    set checksum_options.checksum to yes
+    set checksum_options.state_path to "tests/fixtures/work_state/checksum.json"
+    set copied to rsync_lite_core.rl_sync(checksum_options.source, checksum_options.destination, checksum_options)
+    expect copied.ok to be yes
+    expect copied.summary.files_copied to be 1
+    expect files.read("tests/fixtures/work_dst/sub/x.txt") to be "AAAA\n"
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+end
+
+test "rsync-lite: trailing slash changes the destination root"
+    import rsync_lite_core
+    set cleanup to to(root)
+        for each name in [".gitkeep", "a.txt", "b.txt", "same.txt", "slash.txt", "stale.txt", "tool", "link", "state.json", "excludes.txt", "full.json", "full2.json", "mtime.json", "checksum.json", "delete.json", "hooks.json", "dry.json", "sub/b.txt", "sub/same.txt", "sub/x.txt", "sub/keep.log", "sub/stale2.txt"]
+            set target to root + "/" + name
+            if files.exists(target) then
+                files.delete(target)
+            end
+        end
+    end
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+    files.write("tests/fixtures/work_src/slash.txt", "slash\n")
+    set plain_options to rsync_lite_core.rl_parse_args(["--dry-run", "tests/fixtures/work_src", "tests/fixtures/work_dst"])
+    set plain to rsync_lite_core.rl_sync(plain_options.source, plain_options.destination, plain_options)
+    expect plain.ok to be yes
+    expect plain.plan.dest_root to be "tests/fixtures/work_dst/work_src"
+    expect plain.plan.copies[0].path to be "slash.txt"
+    expect text.contains(plain.plan.copies[0].destination, "work_dst/work_src/slash.txt") to be yes
+    set slash_options to rsync_lite_core.rl_parse_args(["--dry-run", "tests/fixtures/work_src/", "tests/fixtures/work_dst"])
+    set slash to rsync_lite_core.rl_sync(slash_options.source, slash_options.destination, slash_options)
+    expect slash.ok to be yes
+    expect slash.plan.dest_root to be "tests/fixtures/work_dst"
+    expect text.contains(slash.plan.copies[0].destination, "work_dst/slash.txt") to be yes
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+end
+
+test "rsync-lite: delete removes stale files and protects excluded paths"
+    import rsync_lite_core
+    set cleanup to to(root)
+        for each name in [".gitkeep", "a.txt", "b.txt", "same.txt", "slash.txt", "stale.txt", "tool", "link", "state.json", "excludes.txt", "full.json", "full2.json", "mtime.json", "checksum.json", "delete.json", "hooks.json", "dry.json", "sub/b.txt", "sub/same.txt", "sub/x.txt", "sub/keep.log", "sub/stale2.txt"]
+            set target to root + "/" + name
+            if files.exists(target) then
+                files.delete(target)
+            end
+        end
+    end
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+    if files.exists("tests/fixtures/work_state/delete.json") then
+        files.delete("tests/fixtures/work_state/delete.json")
+    end
+    files.write("tests/fixtures/work_src/a.txt", "same\n")
+    files.write("tests/fixtures/work_dst/a.txt", "same\n")
+    files.write("tests/fixtures/work_dst/stale.txt", "stale\n")
+    files.write("tests/fixtures/work_dst/sub/keep.log", "keep\n")
+    files.write("tests/fixtures/work_dst/sub/stale2.txt", "stale2\n")
+    set options to rsync_lite_core.rl_parse_args(["--delete", "--exclude", "*.log", "--state", "tests/fixtures/work_state/delete.json", "tests/fixtures/work_src/", "tests/fixtures/work_dst"])
+    set sync to rsync_lite_core.rl_sync(options.source, options.destination, options)
+    expect sync.ok to be yes
+    expect sync.summary.files_deleted to be 2
+    expect files.exists("tests/fixtures/work_dst/stale.txt") to be no
+    expect files.exists("tests/fixtures/work_dst/sub/stale2.txt") to be no
+    expect files.exists("tests/fixtures/work_dst/sub/keep.log") to be yes
+    set dry_options to rsync_lite_core.rl_parse_args(["--dry-run", "--delete-excluded", "--exclude", "*.log", "tests/fixtures/work_src/", "tests/fixtures/work_dst"])
+    set dry to rsync_lite_core.rl_sync(dry_options.source, dry_options.destination, dry_options)
+    expect dry.plan.summary.files_deleted to be 1
+    expect dry.plan.deletes[0].path to be "sub/keep.log"
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_dst")
+end
+
+test "rsync-lite: interrupted apply resumes from state and finishes"
+    import rsync_lite_core
+    files.write("tests/fixtures/work_src/a.txt", "AAAA\n")
+    files.write("tests/fixtures/work_src/b.txt", "BBBB\n")
+    if files.exists("tests/fixtures/work_dst/a.txt") then
+        files.delete("tests/fixtures/work_dst/a.txt")
+    end
+    if files.exists("tests/fixtures/work_dst/b.txt") then
+        files.delete("tests/fixtures/work_dst/b.txt")
+    end
+    if files.exists("tests/fixtures/work_dst/.rsync-lite-state.json") then
+        files.delete("tests/fixtures/work_dst/.rsync-lite-state.json")
+    end
+    set state_path to "tests/fixtures/work_state/resume.json"
+    if files.exists(state_path) then
+        files.delete(state_path)
+    end
+    set options to rsync_lite_core.rl_default_options()
+    set options.source to "tests/fixtures/work_src/"
+    set options.destination to "tests/fixtures/work_dst"
+    set options.state_path to state_path
+    set options.max_ops to 1
+    set first to rsync_lite_core.rl_sync(options.source, options.destination, options)
+    expect first.applied to be yes
+    if length(first.plan.copies) > 0 then
+        expect length(first.state.completed) <= length(first.plan.copies) to be yes
+    end
+    expect files.exists(state_path) to be yes
+    set parsed_state to json.parse(files.read(state_path))
+    expect parsed_state.done to be no
+    set second_options to rsync_lite_core.rl_default_options()
+    set second_options.source to "tests/fixtures/work_src/"
+    set second_options.destination to "tests/fixtures/work_dst"
+    set second_options.state_path to state_path
+    set second to rsync_lite_core.rl_sync(second_options.source, second_options.destination, second_options)
+    expect second.ok to be yes
+    expect files.exists("tests/fixtures/work_dst/a.txt") to be yes
+    expect files.exists("tests/fixtures/work_dst/b.txt") to be yes
+    set final_state to json.parse(files.read(state_path))
+    expect final_state.done to be yes
+    if files.exists(state_path) then
+        files.delete(state_path)
+    end
+    if files.exists("tests/fixtures/work_dst/a.txt") then
+        files.delete("tests/fixtures/work_dst/a.txt")
+    end
+    if files.exists("tests/fixtures/work_dst/b.txt") then
+        files.delete("tests/fixtures/work_dst/b.txt")
+    end
+end
+
+test "rsync-lite: mode and symlink hooks are called by apply"
+    import rsync_lite_core
+    set cleanup to to(root)
+        for each name in [".gitkeep", "a.txt", "b.txt", "same.txt", "slash.txt", "stale.txt", "tool", "link", "state.json", "excludes.txt", "full.json", "full2.json", "mtime.json", "checksum.json", "delete.json", "hooks.json", "dry.json", "sub/b.txt", "sub/same.txt", "sub/x.txt", "sub/keep.log", "sub/stale2.txt"]
+            set target to root + "/" + name
+            if files.exists(target) then
+                files.delete(target)
+            end
+        end
+    end
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_hooks")
+    if files.exists("tests/fixtures/work_state/hooks.json") then
+        files.delete("tests/fixtures/work_state/hooks.json")
+    end
+    files.write("tests/fixtures/work_src/tool", "#!/bin/sh\n")
+    set mode_calls to []
+    set link_calls to []
+    set chmod_hook to to(target, mode)
+        set mode_calls to push(mode_calls, {path: target, mode: mode})
+    end
+    set symlink_hook to to(target, destination)
+        set link_calls to push(link_calls, {target: target, destination: destination})
+    end
+    set tool_entry to rsync_lite_core.rl_entry("tool", "file", 10, 100, 493, "tool-hash", "", yes)
+    set tool_entry.abs to "tests/fixtures/work_src/tool"
+    set link_entry to rsync_lite_core.rl_entry("link", "symlink", 0, 100, 414, "", "tool", yes)
+    set link_entry.abs to "tests/fixtures/work_src/tool"
+    set source_entries to [tool_entry, link_entry]
+    set options to rsync_lite_core.rl_default_options()
+    set options.source_root to "tests/fixtures/work_src"
+    set options.dest_root to "tests/fixtures/work_hooks"
+    set options.state_path to "tests/fixtures/work_state/hooks.json"
+    set options.chmod to chmod_hook
+    set options.symlink to symlink_hook
+    set plan to rsync_lite_core.rl_build_plan(source_entries, [], options)
+    set applied to rsync_lite_core.rl_apply_plan(plan, options)
+    expect applied.ok to be yes
+    expect applied.summary.files_copied to be 2
+    expect length(mode_calls) to be 1
+    expect mode_calls[0].mode to be 493
+    expect length(link_calls) to be 1
+    expect link_calls[0].target to be "tool"
+    expect files.read("tests/fixtures/work_hooks/tool") to be "#!/bin/sh\n"
+    cleanup("tests/fixtures/work_src")
+    cleanup("tests/fixtures/work_hooks")
+end
+
+test "rsync-lite: CLI parsing and validation cover aliases and errors"
+    import rsync_lite_core
+    set options to rsync_lite_core.rl_parse_args(["-c", "-n", "--delete", "--exclude", "*.log", "--exclude=*.tmp", "--state", "s.json", "--max-depth", "3", "--max-ops", "2", "src/", "dst"])
+    expect length(options.errors) to be 0
+    expect options.checksum to be yes
+    expect options.dry_run to be yes
+    expect options.delete to be yes
+    expect options.excludes to be ["*.log", "*.tmp"]
+    expect options.state_path to be "s.json"
+    expect options.max_depth to be 3
+    expect options.max_ops to be 2
+    expect options.source to be "src/"
+    expect options.destination to be "dst"
+    set archive to rsync_lite_core.rl_parse_args(["-a", "a", "b"])
+    expect archive.perms to be yes
+    expect archive.links to be yes
+    expect archive.delete to be yes
+    set bad to rsync_lite_core.rl_parse_args(["--bogus", "--exclude", "src", "dst"])
+    expect length(bad.errors) to be 1
+    expect text.contains(bad.errors[0], "unknown option") to be yes
+    set missing to rsync_lite_core.rl_run_command(["only-source"])
+    expect missing.ok to be no
+    expect missing.status to be 2
+    expect text.contains(missing.message, "DESTINATION") to be yes
+    set help to rsync_lite_core.rl_run_command(["--help"])
+    expect help.ok to be yes
+    expect text.contains(help.output, "--dry-run") to be yes
+    set version to rsync_lite_core.rl_run_command(["--version"])
+    expect version.ok to be yes
+    expect text.contains(version.output, "app-rsync-lite") to be yes
+end
+
+test "rsync-lite: exclude-from file and summary output are deterministic"
+    import rsync_lite_core
+    if files.exists("tests/fixtures/work_state/excludes.txt") then
+        files.delete("tests/fixtures/work_state/excludes.txt")
+    end
+    files.write("tests/fixtures/work_state/excludes.txt", "*.tmp\n# comment\n\n*.bak\n")
+    set options to rsync_lite_core.rl_parse_args(["--exclude-from", "tests/fixtures/work_state/excludes.txt", "tests/fixtures/work_src/", "tests/fixtures/work_dst"])
+    expect length(options.errors) to be 0
+    expect options.excludes to be ["*.tmp", "*.bak"]
+    set plan to rsync_lite_core.rl_build_plan([rsync_lite_core.rl_entry("a.tmp", "file", 1, 1, 420, "x", "", yes), rsync_lite_core.rl_entry("a.bak", "file", 1, 1, 420, "y", "", yes), rsync_lite_core.rl_entry("a.txt", "file", 1, 1, 420, "z", "", yes)], [], options)
+    expect length(plan.copies) to be 1
+    expect plan.copies[0].path to be "a.txt"
+    set output to rsync_lite_core.rl_run_command(["--dry-run", "tests/fixtures/work_src/", "tests/fixtures/work_dst"])
+    expect output.ok to be yes
+    expect text.contains(output.output, "sent ") to be yes
+    expect text.contains(output.output, "copied ") to be yes
+    files.delete("tests/fixtures/work_state/excludes.txt")
+end

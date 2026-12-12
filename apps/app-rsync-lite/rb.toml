@@ -1,0 +1,4 @@
+[package]
+name = "app-rsync-lite"
+version = "1.0.0"
+description = "Incremental file synchronizer with checksum, exclude, dry-run, mode and resumable-state support"
