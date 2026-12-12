@@ -1,0 +1,125 @@
+// app-ssg Slice 3 completeness and hardening tests.
+//
+// These cases focus on areas the existing suites only exercise on the happy
+// path: non-text input to the primitive helpers, lock ownership turnover,
+// legacy cache persistence, refusing destructive clean operations, build lock
+// failures and the remaining render command error envelopes.
+test "text primitives coerce hostile values instead of failing"
+    import AppSsg
+    expect AppSsg.char_at(nothing, 0) to be ""
+    expect AppSsg.char_at("abc", "1") to be "b"
+    expect AppSsg.repeat_text(nothing, 3) to be ""
+    expect AppSsg.repeat_text(3, 2) to be "33"
+    expect AppSsg.leading_spaces(nothing) to be 0
+    expect AppSsg.trim_trailing_spaces(nothing) to be ""
+    expect AppSsg.trim_trailing_whitespace(nothing) to be ""
+    expect AppSsg.normalize_newlines(nothing) to be ""
+    expect AppSsg.split_lines(nothing) to be []
+    expect AppSsg.starts_with_word(nothing, "a") to be no
+    expect AppSsg.first_word(nothing) to be ""
+    expect AppSsg.capitalize_word(nothing) to be ""
+    expect AppSsg.unquote(nothing) to be ""
+    expect AppSsg.strip_inline_comment(nothing) to be ""
+    expect AppSsg.parse_inline_list(nothing) to be []
+    expect AppSsg.parse_value(nothing) to be ""
+    expect AppSsg.is_digit_char(nothing) to be no
+    expect AppSsg.is_ident_start(nothing) to be no
+    expect AppSsg.is_punct_char(nothing) to be no
+    expect AppSsg.is_space_char(nothing) to be yes
+    expect AppSsg.list_slice(nothing, 0, 2) to be []
+    expect AppSsg.list_slice([1, 2, 3], -2, 2) to be [1, 2]
+    expect AppSsg.list_slice([1, 2, 3], 1, -1) to be []
+    expect AppSsg.list_drop_last(nothing) to be []
+    expect AppSsg.render_markdown(nothing) to be ""
+    expect AppSsg.render_blocks(nothing) to be ""
+    expect AppSsg.render_emphasis(nothing) to be ""
+    expect AppSsg.render_inline(nothing) to be ""
+    expect AppSsg.split_top_level(nothing, ",") to be [""]
+    expect AppSsg.page_excerpt(nothing) to be ""
+end
+test "clean refuses when the output directory resolves to the content directory"
+    import AppSsg
+    set refused to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/content", write: no})
+    expect refused.ok to be no
+    expect length(refused.removed) to be 0
+    expect contains(refused.message, "Refusing to clean") to be yes
+    set relative to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/content/./", write: no})
+    expect relative.ok to be no
+    expect contains(relative.message, "Refusing to clean") to be yes
+end
+test "build lock failure in a missing directory leaves no state behind"
+    import AppSsg
+    set lock_path to "tests/fixtures/missing-lock-dir/app-ssg.lock"
+    set result to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout: "none", write: no, lock: yes, lock_path: lock_path})
+    expect result.ok to be no
+    expect result.lock_path to be lock_path
+    expect contains(result.message, "does not exist") to be yes
+    expect files.exists("tests/fixtures/missing-lock-dir") to be no
+end
+test "cache load keeps legacy unsealed caches but rejects future and tampered files"
+    import AppSsg
+    set path to "tests/fixtures/public/.completeness-legacy-cache.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, json.stringify({version: 1, entries: [{source: "legacy.md", fingerprint: "fp", output_hash: "hash"}], artifacts: [], sources: []}))
+    set legacy to AppSsg.cache_load(path)
+    expect legacy.status to be "ok"
+    expect legacy.ok to be yes
+    expect length(legacy.cache.entries) to be 1
+    expect legacy.cache.entries[0].source to be "legacy.md"
+    files.write(path, json.stringify({version: 99, entries: []}))
+    expect AppSsg.cache_load(path).status to be "version"
+    files.write(path, json.stringify({version: 1, entries: [], checksum: "tampered"}))
+    expect AppSsg.cache_load(path).status to be "checksum"
+    files.delete(path)
+end
+test "lock sessions cannot release a newer owner acquired by the same process"
+    import AppSsg
+    set path to "tests/fixtures/public/.completeness-session.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to AppSsg.current_pid()
+    set first to AppSsg.acquire_lock(path, pid, "first-session")
+    expect first.ok to be yes
+    set second to AppSsg.acquire_lock(path, pid, "second-session")
+    expect second.ok to be yes
+    set stale_release to AppSsg.release_lock_session(path, pid, "first-session")
+    expect stale_release.ok to be no
+    expect contains(stale_release.message, "another session") to be yes
+    expect files.exists(path) to be yes
+    set final_release to AppSsg.release_lock_session(path, pid, "second-session")
+    expect final_release.ok to be yes
+    expect files.exists(path) to be no
+end
+test "render command handles missing layout values and no-layout output"
+    import AppSsg
+    set missing to AppSsg.run_command(["render", "tests/fixtures/content/index.md", "--layout"])
+    expect missing.ok to be no
+    expect missing.message to be "Missing value for --layout"
+    set unknown to AppSsg.run_command(["render", "tests/fixtures/content/index.md", "--bogus"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown render option") to be yes
+    set absent to AppSsg.run_command(["render", "tests/fixtures/missing-page.md"])
+    expect absent.ok to be no
+    expect contains(absent.message, "Cannot read") to be yes
+    set plain to AppSsg.run_command(["render", "tests/fixtures/content/index.md", "--layout", "none"])
+    expect plain.ok to be yes
+    expect contains(plain.output, "<h1>Welcome</h1>") to be yes
+    expect contains(plain.output, "<html>") to be no
+    set wrapped to AppSsg.run_command(["render", "tests/fixtures/content/index.md", "--layout=tests/fixtures/layout.html"])
+    expect wrapped.ok to be yes
+    expect contains(wrapped.output, "<h1>Home</h1>") to be yes
+    expect contains(wrapped.output, "<strong>home</strong>") to be yes
+end
+test "atomic writes reject blank paths and missing parents without partial files"
+    import AppSsg
+    set blank to AppSsg.write_file_atomic("   ", "body")
+    expect blank.ok to be no
+    expect contains(blank.message, "No file path given") to be yes
+    set missing to AppSsg.write_file_atomic("tests/fixtures/missing-atomic-dir/file.txt", "body")
+    expect missing.ok to be no
+    expect contains(missing.message, "does not exist") to be yes
+    expect files.exists("tests/fixtures/missing-atomic-dir/file.txt") to be no
+end

@@ -28,6 +28,9 @@ module AppSsg
     constant LOCK_STALE_SECONDS to 300
     // ---- Small text helpers ----------------------------------------------
     to slice_safe(ss_value, ss_start, ss_count)
+        set ss_value to to_text_value_impl(ss_value)
+        set ss_start to number_value_impl(ss_start, 0)
+        set ss_count to number_value_impl(ss_count, 0)
         if ss_start < 0 then
             set ss_start to 0
         end
@@ -50,12 +53,16 @@ module AppSsg
         give back trim(ib_value) is ""
     end
     to char_at_impl(ca_value, ca_index)
+        set ca_value to to_text_value_impl(ca_value)
+        set ca_index to number_value_impl(ca_index, -1)
         if ca_index < 0 or ca_index >= length(ca_value) then
             give back ""
         end
         give back slice_safe(ca_value, ca_index, 1)
     end
     to repeat_text_impl(rtx_value, rtx_count)
+        set rtx_value to to_text_value_impl(rtx_value)
+        set rtx_count to number_value_impl(rtx_count, 0)
         set rtx_out to ""
         set rtx_i to 0
         while rtx_i < rtx_count
@@ -65,12 +72,14 @@ module AppSsg
         give back rtx_out
     end
     to is_digit_char_impl(idc_value)
+        set idc_value to to_text_value_impl(idc_value)
         if length(idc_value) is not 1 then
             give back no
         end
         give back text.index_of("0123456789", idc_value) is not nothing
     end
     to is_ident_start_impl(iis_value)
+        set iis_value to to_text_value_impl(iis_value)
         if length(iis_value) is not 1 then
             give back no
         end
@@ -90,18 +99,21 @@ module AppSsg
         give back iic_value is "." or iic_value is "-"
     end
     to is_space_char_impl(isc_value)
+        set isc_value to to_text_value_impl(isc_value)
         if isc_value is "" then
             give back yes
         end
         give back isc_value is " " or isc_value is "\t" or isc_value is "\n" or isc_value is "\r"
     end
     to is_punct_char_impl(ipc_value)
+        set ipc_value to to_text_value_impl(ipc_value)
         if ipc_value is "" then
             give back no
         end
         give back text.index_of(PUNCTUATION, ipc_value) is not nothing
     end
     to leading_spaces_impl(ls_value)
+        set ls_value to to_text_value_impl(ls_value)
         set ls_i to 0
         while ls_i < length(ls_value) and char_at_impl(ls_value, ls_i) is " "
             set ls_i to ls_i + 1
@@ -109,6 +121,7 @@ module AppSsg
         give back ls_i
     end
     to trim_trailing_spaces_impl(tts_value)
+        set tts_value to to_text_value_impl(tts_value)
         set tts_end to length(tts_value)
         while tts_end > 0 and char_at_impl(tts_value, tts_end - 1) is " "
             set tts_end to tts_end - 1
@@ -116,6 +129,7 @@ module AppSsg
         give back slice_safe(tts_value, 0, tts_end)
     end
     to trim_trailing_whitespace_impl(ttw_value)
+        set ttw_value to to_text_value_impl(ttw_value)
         set ttw_end to length(ttw_value)
         while ttw_end > 0
             set ttw_ch to char_at_impl(ttw_value, ttw_end - 1)
@@ -127,18 +141,24 @@ module AppSsg
         give back slice_safe(ttw_value, 0, ttw_end)
     end
     to normalize_newlines_impl(nn_value)
+        set nn_value to to_text_value_impl(nn_value)
         set nn_out to text.replace(nn_value, "\r\n", "\n")
         set nn_out to text.replace(nn_out, "\r", "\n")
         set nn_out to text.replace(nn_out, "\t", "    ")
         give back nn_out
     end
     to list_at_safe(las_items, las_index)
+        if is_list(las_items) is no then
+            give back nothing
+        end
+        set las_index to number_value_impl(las_index, -1)
         if las_index < 0 or las_index >= length(las_items) then
             give back nothing
         end
         give back las_items[las_index]
     end
     to split_lines_impl(sl_value)
+        set sl_value to to_text_value_impl(sl_value)
         set sl_lines to text.split(sl_value, "\n")
         if length(sl_lines) > 0 and sl_lines[length(sl_lines) - 1] is "" then
             set sl_lines to list_drop_last_impl(sl_lines)
@@ -147,6 +167,17 @@ module AppSsg
     end
     to list_slice_impl(lsl_items, lsl_start, lsl_count)
         set lsl_out to []
+        if is_list(lsl_items) is no then
+            give back lsl_out
+        end
+        set lsl_start to number_value_impl(lsl_start, 0)
+        set lsl_count to number_value_impl(lsl_count, 0)
+        if lsl_start < 0 then
+            set lsl_start to 0
+        end
+        if lsl_count < 0 then
+            set lsl_count to 0
+        end
         set lsl_i to lsl_start
         set lsl_stop to lsl_start + lsl_count
         while lsl_i < lsl_stop and lsl_i < length(lsl_items)
@@ -156,12 +187,17 @@ module AppSsg
         give back lsl_out
     end
     to list_drop_last_impl(ldl_items)
+        if is_list(ldl_items) is no then
+            give back []
+        end
         if length(ldl_items) is 0 then
             give back []
         end
         give back list_slice_impl(ldl_items, 0, length(ldl_items) - 1)
     end
     to starts_with_word_impl(sww_value, sww_word)
+        set sww_value to to_text_value_impl(sww_value)
+        set sww_word to to_text_value_impl(sww_word)
         if length(sww_value) < length(sww_word) then
             give back no
         end
@@ -175,6 +211,7 @@ module AppSsg
         give back is_space_char_impl(sww_next)
     end
     to first_word_impl(fw_value)
+        set fw_value to to_text_value_impl(fw_value)
         set fw_trimmed to trim(fw_value)
         set fw_index to text.index_of(fw_trimmed, " ")
         if fw_index is nothing then
@@ -409,6 +446,7 @@ module AppSsg
         give back sg_out
     end
     to capitalize_word_impl(cw_value)
+        set cw_value to to_text_value_impl(cw_value)
         if cw_value is "" then
             give back ""
         end
@@ -429,6 +467,7 @@ module AppSsg
     end
     // ---- Frontmatter -----------------------------------------------------
     to unquote_impl(uq_value)
+        set uq_value to to_text_value_impl(uq_value)
         set uq_text to trim(uq_value)
         if length(uq_text) < 2 then
             give back uq_text
@@ -466,6 +505,7 @@ module AppSsg
         give back uq_out
     end
     to strip_inline_comment_impl(sic_value)
+        set sic_value to to_text_value_impl(sic_value)
         set sic_quote to ""
         set sic_i to 0
         while sic_i < length(sic_value)
@@ -491,6 +531,7 @@ module AppSsg
         give back trim(sic_value)
     end
     to parse_inline_list_impl(pil_value)
+        set pil_value to to_text_value_impl(pil_value)
         set pil_text to trim(pil_value)
         if length(pil_text) < 2 then
             give back []
@@ -510,6 +551,7 @@ module AppSsg
         give back pil_items
     end
     to parse_value_impl(pv_value)
+        set pv_value to to_text_value_impl(pv_value)
         set pv_text to trim(pv_value)
         if pv_text is "" then
             give back ""
@@ -652,11 +694,15 @@ module AppSsg
         give back {fence: mf_match.groups[1], info: trim(mf_match.groups[2])}
     end
     to render_markdown_impl(rm_source)
+        set rm_source to to_text_value_impl(rm_source)
         set rm_normalized to normalize_newlines_impl(rm_source)
         set rm_lines to split_lines_impl(rm_normalized)
         give back render_blocks_impl(rm_lines)
     end
     to render_blocks_impl(mb_lines)
+        if is_list(mb_lines) is no then
+            give back ""
+        end
         set mb_parts to []
         set mb_index to 0
         while mb_index < length(mb_lines)
@@ -932,6 +978,7 @@ module AppSsg
         give back yes
     end
     to render_emphasis_impl(em_text)
+        set em_text to to_text_value_impl(em_text)
         set em_nodes to []
         set em_buffer to ""
         set em_i to 0
@@ -1183,6 +1230,7 @@ module AppSsg
         give back {html: pil_html, next: pil_target_close + 1}
     end
     to render_inline_impl(ri_text)
+        set ri_text to to_text_value_impl(ri_text)
         set ri_source to normalize_newlines_impl(ri_text)
         set ri_protected to []
         set ri_buffer to ""
@@ -1304,6 +1352,8 @@ module AppSsg
     end
     // ---- Expression evaluation -------------------------------------------
     to split_top_level_impl(stl_source, stl_sep)
+        set stl_source to to_text_value_impl(stl_source)
+        set stl_sep to to_text_value_impl(stl_sep)
         set stl_parts to []
         set stl_current to ""
         set stl_quote to ""
@@ -2349,6 +2399,7 @@ module AppSsg
         give back pwc_count
     end
     to page_excerpt_impl(pex_body)
+        set pex_body to to_text_value_impl(pex_body)
         set pex_lines to split_lines_impl(normalize_newlines_impl(pex_body))
         set pex_block to []
         set pex_started to no
@@ -5368,9 +5419,13 @@ module AppSsg
             set rc_layout to ""
             set rc_i to 2
             while rc_i < length(rc_arguments)
-                if rc_arguments[rc_i] is "--layout" and rc_i + 1 < length(rc_arguments) then
-                    set rc_layout to rc_arguments[rc_i + 1]
-                    set rc_i to rc_i + 2
+                if rc_arguments[rc_i] is "--layout" then
+                    if rc_i + 1 < length(rc_arguments) then
+                        set rc_layout to rc_arguments[rc_i + 1]
+                        set rc_i to rc_i + 2
+                    else
+                        give back cli_error_impl("Missing value for --layout")
+                    end
                 else
                     give back cli_error_impl("Unknown render option: " + rc_arguments[rc_i])
                 end
@@ -5384,6 +5439,9 @@ module AppSsg
                 set rc_layout_read to read_layout_source_impl({layout_source: nothing}, rc_layout)
                 if rc_layout_read.ok is no then
                     give back cli_error_impl(rc_layout_read.message)
+                end
+                if rc_layout_read.source is "" then
+                    give back cli_success_impl(rc_html)
                 end
                 set rc_context to map_new_impl(nothing)
                 set rc_context to map_put_impl(rc_context, "page", map_put_impl(rc_loaded.page, "content", rc_html))

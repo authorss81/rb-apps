@@ -20,7 +20,8 @@ test "lock heartbeats preserve the original acquisition time"
     // carry a larger epoch than the acquisition.
     set probe_start to time.now().seconds
     set probe_guard to 0
-    while time.now().seconds <= probe_start and probe_guard < 100000000
+    while time.now().seconds <= probe_start and probe_guard < 5
+        time.sleep(1)
         set probe_guard to probe_guard + 1
     end
     set refreshed to AppSsg.lock_refresh(path, pid, session)
