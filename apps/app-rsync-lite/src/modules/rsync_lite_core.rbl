@@ -1086,7 +1086,7 @@ module rsync_lite_core
                     else
                         set rl_build_plan__unchanged to push(rl_build_plan__unchanged, rl_build_plan__rel)
                     end
-                else if rl_build_plan__source_entry.kind is "file" or rl_build_plan__source_entry.kind is "other" then
+                else if rl_build_plan__source_entry.kind is "file" or rl_build_plan__source_entry.kind is "other" or (rl_build_plan__source_entry.kind is "symlink" and rl_option(options, "links", yes) is no) then
                     set rl_build_plan__decision to rl_reason_copy(rl_build_plan__source_entry, rl_build_plan__dest_entry, options)
                     if rl_build_plan__decision.copy is yes then
                         set rl_build_plan__copies to push(rl_build_plan__copies, rl_copy_operation(rl_build_plan__source_entry, rl_build_plan__dest_entry, options, rl_build_plan__decision.reason))
@@ -1402,6 +1402,13 @@ module rsync_lite_core
                         try
                             rl_apply_hook(rl_apply_plan__mkdir_hook, rl_apply_plan__operation.destination, rl_apply_plan__operation.mode)
                             set rl_apply_plan__summary.directories_created to rl_apply_plan__summary.directories_created + 1
+                            if rl_apply_plan__chmod_hook is not nothing and rl_field(rl_apply_plan__operation, "mode", nothing) is not nothing then
+                                try
+                                    rl_apply_hook(rl_apply_plan__chmod_hook, rl_apply_plan__operation.destination, rl_apply_plan__operation.mode)
+                                catch rl_apply_plan__mkdir_chmod_problem
+                                    set rl_apply_plan__warnings to push(rl_apply_plan__warnings, "cannot preserve directory mode for " + rl_apply_plan__operation.path + ": " + to_text(rl_apply_plan__mkdir_chmod_problem))
+                                end
+                            end
                         catch rl_apply_plan__mkdir_problem
                             set rl_apply_plan__errors to push(rl_apply_plan__errors, {path: rl_apply_plan__operation.path, message: "cannot create directory: " + to_text(rl_apply_plan__mkdir_problem)})
                         end
@@ -1516,6 +1523,7 @@ module rsync_lite_core
         end
         if rl_apply_plan__interrupted is no then
             set rl_apply_plan__state.done to yes
+            set rl_apply_plan__state.pending to []
         end
         set rl_apply_plan__state.updated to time.now().seconds
         if rl_apply_plan__state_path is not "" then

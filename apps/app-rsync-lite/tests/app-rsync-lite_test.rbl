@@ -315,6 +315,7 @@ test "rsync-lite: interrupted apply resumes from state and finishes"
     expect files.exists("tests/fixtures/work_dst/b.txt") to be yes
     set final_state to json.parse(files.read(state_path))
     expect final_state.done to be yes
+    expect length(final_state.pending) to be 0
     if files.exists(state_path) then
         files.delete(state_path)
     end
@@ -423,4 +424,81 @@ test "rsync-lite: exclude-from file and summary output are deterministic"
     expect text.contains(output.output, "sent ") to be yes
     expect text.contains(output.output, "copied ") to be yes
     files.delete("tests/fixtures/work_state/excludes.txt")
+end
+
+test "rsync-lite: checksum mode overrides size and mtime in both directions"
+    import rsync_lite_core
+    set options to rsync_lite_core.rl_default_options()
+    set options.source_root to "SRC"
+    set options.dest_root to "DST"
+    set options.checksum to yes
+    set equal_source to [rsync_lite_core.rl_entry("same.txt", "file", 8, 900, 420, "shared-hash", "", yes)]
+    set equal_dest to [rsync_lite_core.rl_entry("same.txt", "file", 3, 100, 493, "shared-hash", "", yes)]
+    set equal_plan to rsync_lite_core.rl_build_plan(equal_source, equal_dest, options)
+    expect length(equal_plan.copies) to be 0
+    expect contains(equal_plan.unchanged, "same.txt") to be yes
+    set changed_source to [rsync_lite_core.rl_entry("same.txt", "file", 8, 100, 420, "source-hash", "", yes)]
+    set changed_dest to [rsync_lite_core.rl_entry("same.txt", "file", 8, 100, 420, "dest-hash", "", yes)]
+    set changed_plan to rsync_lite_core.rl_build_plan(changed_source, changed_dest, options)
+    expect length(changed_plan.copies) to be 1
+    expect changed_plan.copies[0].reason to be "checksum"
+end
+
+test "rsync-lite: copy-links plans symlinks as regular file copies"
+    import rsync_lite_core
+    if files.exists("tests/fixtures/work_src/target.txt") then
+        files.delete("tests/fixtures/work_src/target.txt")
+    end
+    if files.exists("tests/fixtures/work_dst/link.txt") then
+        files.delete("tests/fixtures/work_dst/link.txt")
+    end
+    if files.exists("tests/fixtures/work_state/copylinks.json") then
+        files.delete("tests/fixtures/work_state/copylinks.json")
+    end
+    files.write("tests/fixtures/work_src/target.txt", "target-data\n")
+    set link_entry to rsync_lite_core.rl_entry("link.txt", "symlink", 12, 100, 420, "", "target.txt", yes)
+    set link_entry.abs to "tests/fixtures/work_src/target.txt"
+    set options to rsync_lite_core.rl_default_options()
+    set options.source_root to "tests/fixtures/work_src"
+    set options.dest_root to "tests/fixtures/work_dst"
+    set options.state_path to "tests/fixtures/work_state/copylinks.json"
+    set options.links to no
+    set plan to rsync_lite_core.rl_build_plan([link_entry], [], options)
+    expect length(plan.links) to be 0
+    expect length(plan.copies) to be 1
+    set applied to rsync_lite_core.rl_apply_plan(plan, options)
+    expect applied.ok to be yes
+    expect files.read("tests/fixtures/work_dst/link.txt") to be "target-data\n"
+    expect applied.summary.bytes_transferred to be 12
+    files.delete("tests/fixtures/work_dst/link.txt")
+    files.delete("tests/fixtures/work_src/target.txt")
+    files.delete("tests/fixtures/work_state/copylinks.json")
+end
+
+test "rsync-lite: directory creation preserves mode through chmod hook"
+    import rsync_lite_core
+    set mkdir_calls to []
+    set chmod_calls to []
+    set mkdir_hook to to(target, mode)
+        set mkdir_calls to push(mkdir_calls, {path: target, mode: mode})
+    end
+    set chmod_hook to to(target, mode)
+        set chmod_calls to push(chmod_calls, {path: target, mode: mode})
+    end
+    set options to rsync_lite_core.rl_default_options()
+    set options.source_root to "tests/fixtures/work_src"
+    set options.dest_root to "tests/fixtures/work_hooks"
+    set options.state_path to ""
+    set options.mkdir to mkdir_hook
+    set options.chmod to chmod_hook
+    set directory_entry to rsync_lite_core.rl_entry("newdir", "directory", 0, 100, 493, "", "", yes)
+    set plan to rsync_lite_core.rl_build_plan([directory_entry], [], options)
+    expect length(plan.directories) to be 1
+    set applied to rsync_lite_core.rl_apply_plan(plan, options)
+    expect applied.ok to be yes
+    expect applied.summary.directories_created to be 1
+    expect length(mkdir_calls) to be 1
+    expect length(chmod_calls) to be 1
+    expect chmod_calls[0].mode to be 493
+    expect text.ends_with(chmod_calls[0].path, "work_hooks/newdir") to be yes
 end
