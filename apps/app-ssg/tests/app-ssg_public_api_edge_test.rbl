@@ -1,0 +1,630 @@
+// app-ssg public API edge-case coverage.
+//
+// Every test below targets a public AppSsg helper that the existing suites did
+// not call directly. Inputs are deliberately empty, malformed, out of range or
+// on the failure path so the assertions exercise hardening behaviour instead of
+// the happy path already covered elsewhere.
+test "text helpers reject non-text and out of range input"
+    import AppSsg
+    expect AppSsg.is_blank(nothing) to be no
+    expect AppSsg.is_blank(" \t\n") to be yes
+    expect AppSsg.char_at("abc", 9) to be ""
+    expect AppSsg.char_at("abc", -1) to be ""
+    expect AppSsg.repeat_text("x", 0) to be ""
+    expect AppSsg.repeat_text("x", -3) to be ""
+    expect AppSsg.is_digit_char("12") to be no
+    expect AppSsg.is_digit_char("7") to be yes
+    expect AppSsg.is_ident_start("1") to be no
+    expect AppSsg.is_ident_start("_") to be yes
+    expect AppSsg.is_ident_char("!") to be no
+    expect AppSsg.is_ident_char(".") to be yes
+    expect AppSsg.is_space_char("\n") to be yes
+    expect AppSsg.is_space_char("x") to be no
+    expect AppSsg.is_punct_char("") to be no
+    expect AppSsg.is_punct_char("?") to be yes
+end
+test "line helpers handle empty trailing and indentation edge cases"
+    import AppSsg
+    expect AppSsg.leading_spaces("  x") to be 2
+    expect AppSsg.leading_spaces("\tx") to be 0
+    expect AppSsg.trim_trailing_spaces("a \t") to be "a \t"
+    expect AppSsg.trim_trailing_spaces("a   ") to be "a"
+    expect AppSsg.trim_trailing_whitespace("a \t\n") to be "a"
+    expect AppSsg.normalize_newlines("a\r\nb\rc\td") to be "a\nb\nc    d"
+    expect length(AppSsg.split_lines("")) to be 0
+    expect AppSsg.split_lines("a\n") to be ["a"]
+    expect AppSsg.list_slice([1, 2, 3], 1, 99) to be [2, 3]
+    expect AppSsg.list_slice([1, 2, 3], 3, 1) to be []
+    expect AppSsg.list_drop_last([]) to be []
+end
+test "word and truthiness helpers handle boundaries"
+    import AppSsg
+    expect AppSsg.starts_with_word("HelloWorld", "hello") to be no
+    expect AppSsg.starts_with_word("hello world", "HELLO") to be yes
+    expect AppSsg.starts_with_word("hi", "hello") to be no
+    expect AppSsg.first_word("  Hello World  ") to be "hello"
+    expect AppSsg.first_word("Solo") to be "solo"
+    expect AppSsg.truthy(0) to be no
+    expect AppSsg.truthy("") to be no
+    expect AppSsg.truthy([]) to be no
+    expect AppSsg.truthy(AppSsg.map_new(nothing)) to be yes
+    expect AppSsg.is_map(AppSsg.map_new(nothing)) to be yes
+    expect AppSsg.is_map({name: "record"}) to be no
+    expect AppSsg.is_map(nothing) to be no
+    expect AppSsg.map_keys("not a map") to be []
+end
+test "dynamic map helpers normalize hostile contexts"
+    import AppSsg
+    expect length(AppSsg.normalize_context("text").entries) to be 0
+    set record_context to AppSsg.normalize_context({title: "T"})
+    expect AppSsg.map_get(record_context, "title").value to be "T"
+    expect length(AppSsg.normalize_partials(42).entries) to be 0
+    expect AppSsg.field_get(nothing, "title").found to be no
+    expect AppSsg.field_get({title: "T"}, "missing").found to be no
+    expect AppSsg.lookup_segment([10, 20], "1") to be 20
+    expect AppSsg.lookup_segment([10, 20], "9") to be nothing
+    set nested to AppSsg.map_put(AppSsg.map_new(nothing), "child", AppSsg.map_put(AppSsg.map_new(nothing), "name", "N"))
+    expect AppSsg.lookup_path(nested, "child.name") to be "N"
+    expect AppSsg.lookup_path(nested, "child.missing") to be nothing
+    expect AppSsg.lookup_path(nothing, "missing") to be nothing
+    set replaced to AppSsg.context_put(AppSsg.context_put(AppSsg.map_new(nothing), "k", "old"), "k", "new")
+    expect AppSsg.map_get(replaced, "k").value to be "new"
+    expect length(AppSsg.map_keys(AppSsg.map_new(nothing))) to be 0
+end
+test "quoting capitalization and comment helpers handle malformed input"
+    import AppSsg
+    expect AppSsg.capitalize_word("") to be ""
+    expect AppSsg.capitalize_word("hello") to be "Hello"
+    expect AppSsg.unquote("\"a\\tb\"") to be "a\tb"
+    expect AppSsg.unquote("\"unterminated") to be "\"unterminated"
+    expect AppSsg.unquote("'x'") to be "x"
+    expect AppSsg.strip_inline_comment("\"a # b\" # tail") to be "\"a # b\""
+    expect AppSsg.strip_inline_comment("a#b") to be "a#b"
+    expect AppSsg.strip_inline_comment("value # comment") to be "value"
+    expect AppSsg.parse_inline_list("a, b") to be []
+    expect AppSsg.parse_inline_list("[]") to be []
+    set parsed_list to AppSsg.parse_inline_list("[1, 'a, b', [2, 3]]")
+    expect length(parsed_list) to be 3
+    expect parsed_list[1] to be "a, b"
+    expect AppSsg.parse_value("   ") to be ""
+    expect AppSsg.parse_value("value # comment") to be "value"
+    expect AppSsg.parse_value("~") to be nothing
+    expect AppSsg.parse_value("TRUE") to be yes
+    expect AppSsg.parse_value("1.5") to be 1.5
+end
+test "markdown block detection rejects ordinary text"
+    import AppSsg
+    expect AppSsg.markdown_block_start("plain text") to be no
+    expect AppSsg.markdown_block_start("   ") to be yes
+    expect AppSsg.markdown_block_start("#### hi") to be yes
+    expect AppSsg.markdown_block_start("    indented code") to be no
+    expect AppSsg.markdown_heading("plain text") to be nothing
+    expect AppSsg.markdown_heading("####### too deep") to be nothing
+    set heading to AppSsg.markdown_heading("## Hi ##")
+    expect heading.level to be 2
+    expect heading.text to be "Hi"
+    expect AppSsg.markdown_fence("plain") to be nothing
+    expect AppSsg.markdown_fence("~~~js").info to be "js"
+end
+test "block rendering and list collection handle empty and ordered input"
+    import AppSsg
+    expect AppSsg.render_blocks([]) to be ""
+    expect AppSsg.render_blocks(["plain"]) to be "<p>plain</p>"
+    set bullet to AppSsg.collect_list(["- a"], 0)
+    expect bullet.next to be 1
+    expect contains(bullet.html, "<ul>") to be yes
+    set ordered to AppSsg.collect_list(["3. three", "4. four"], 0)
+    expect contains(ordered.html, "start=\"3\"") to be yes
+    expect contains(ordered.html, "<li>four</li>") to be yes
+end
+test "emphasis helpers leave unmatched delimiters intact"
+    import AppSsg
+    expect AppSsg.render_emphasis("**a**") to be "<strong>a</strong>"
+    expect AppSsg.render_emphasis("*a") to be "*a"
+    set text_node to {kind: "text", value: "x"}
+    set closer_only to [{kind: "text", value: "x"}, {kind: "delim", char: "*", length: 1, can_open: no, can_close: yes}]
+    expect AppSsg.em_find_opener(closer_only, 1) to be nothing
+    set opener to {kind: "delim", char: "*", length: 1, can_open: yes, can_close: no}
+    set closer to {kind: "delim", char: "*", length: 1, can_open: no, can_close: yes}
+    expect AppSsg.em_find_opener([opener, closer], 1) to be 0
+    expect AppSsg.em_rule_ok(opener, closer) to be yes
+    expect AppSsg.em_rule_ok({kind: "delim", char: "*", length: 1, can_open: yes, can_close: yes}, {kind: "delim", char: "*", length: 2, can_open: no, can_close: yes}) to be no
+    expect AppSsg.render_emphasis_nodes([text_node, {kind: "delim", char: "*", length: 2}]) to be "x**"
+    expect AppSsg.render_emphasis_nodes([{kind: "em", children: [text_node]}]) to be "<em>x</em>"
+    expect AppSsg.render_emphasis_nodes([{kind: "strong", children: [text_node]}]) to be "<strong>x</strong>"
+end
+test "link parsing rejects broken targets and renders images"
+    import AppSsg
+    set plain to AppSsg.parse_link_target("url")
+    expect plain.url to be "url"
+    expect plain.title to be ""
+    set titled to AppSsg.parse_link_target("url \"title\"")
+    expect titled.url to be "url"
+    expect titled.title to be "title"
+    expect AppSsg.find_bracket_close("[unclosed", 0) to be nothing
+    expect AppSsg.find_bracket_close("[a[b]c]", 0) to be 6
+    expect AppSsg.parse_inline_link("[x] (y)", 0, no) to be nothing
+    set link to AppSsg.parse_inline_link("[label](url)", 0, no)
+    expect link.html to be "<a href=\"url\">label</a>"
+    expect link.next to be 12
+    set image to AppSsg.parse_inline_link("![alt](src \"t\")", 1, yes)
+    expect image.html to be "<img src=\"src\" alt=\"alt\" title=\"t\" />"
+end
+test "inline rendering escapes and tolerates unfinished constructs"
+    import AppSsg
+    expect AppSsg.render_inline("a & b") to be "a &amp; b"
+    expect AppSsg.render_inline("`unclosed") to be "`unclosed"
+    expect AppSsg.render_inline("[x](y)") to be "<a href=\"y\">x</a>"
+    expect AppSsg.render_inline("<https://example.com>") to be "<a href=\"https://example.com\">https://example.com</a>"
+    expect AppSsg.ri_marker(0) to be "@@SSGPROTECT0@@"
+    set protected_list to AppSsg.ri_protect(["a"], "b")
+    expect protected_list to be ["a", "b"]
+    expect AppSsg.ri_protect_value(["a"], "b") to be ["a", "b"]
+end
+test "top level splitting ignores separators inside quotes and brackets"
+    import AppSsg
+    expect AppSsg.split_top_level("a,(b,c),[d,e]", ",") to be ["a", "(b,c)", "[d,e]"]
+    expect AppSsg.split_top_level("a, b", ",") to be ["a", " b"]
+    expect AppSsg.split_top_level("plain", ",") to be ["plain"]
+end
+test "expression tokenizing rejection and precedence edges"
+    import AppSsg
+    expect length(AppSsg.expr_tokenize("")) to be 0
+    set tokens to AppSsg.expr_tokenize("a == 1 and not b")
+    expect length(tokens) to be 6
+    expect tokens[0].kind to be "ident"
+    expect tokens[1].value to be "=="
+    expect AppSsg.expr_tokenize("\"a\\n\"")[0].value to be "a\n"
+    expect AppSsg.expr_precedence("???") to be 0
+    expect AppSsg.expr_precedence("OR") to be 1
+    expect AppSsg.expr_to_rpn("") to be []
+    expect AppSsg.expr_literal("maybe") to be "not-a-literal"
+    expect AppSsg.expr_literal("NULL") to be nothing
+end
+test "expression comparison rejects mismatched types and unknown operators"
+    import AppSsg
+    expect AppSsg.expr_equal(1, "1") to be no
+    expect AppSsg.expr_equal(nothing, nothing) to be yes
+    expect AppSsg.expr_compare(1, "<", 2) to be yes
+    expect AppSsg.expr_compare("a", "<", "b") to be no
+    expect AppSsg.expr_compare(2, "in", [1, 2]) to be yes
+    expect AppSsg.expr_compare("ell", "in", "hello") to be yes
+    expect AppSsg.expr_compare("a", "is not", "b") to be yes
+    expect AppSsg.expr_compare(1, "??", 1) to be no
+end
+test "rpn and core evaluation fail safely on malformed stacks"
+    import AppSsg
+    expect AppSsg.rpn_eval([{kind: "op", value: "and", unary: no}], nothing) to be nothing
+    expect AppSsg.rpn_eval([], nothing) to be nothing
+    expect AppSsg.rpn_eval([{kind: "number", value: "2"}, {kind: "number", value: "3"}, {kind: "op", value: "<", unary: no}], nothing) to be yes
+    expect AppSsg.rpn_eval([{kind: "number", value: "5"}, {kind: "op", value: "-", unary: yes}], nothing) to be -5
+    expect AppSsg.eval_core("", nothing) to be nothing
+    expect AppSsg.eval_core("2 < 3", nothing) to be yes
+end
+test "filters handle unknown names and empty values"
+    import AppSsg
+    expect AppSsg.apply_filter(3, "does-not-exist", nothing) to be nothing
+    expect AppSsg.apply_filter("", "default(\"fallback\")", nothing) to be "fallback"
+    expect AppSsg.apply_filter([1, 2], "join(\"-\")", nothing) to be "1-2"
+    set tiny_map to AppSsg.map_put(AppSsg.map_new(nothing), "a", 1)
+    expect AppSsg.apply_filter(tiny_map, "length", nothing) to be 1
+    expect AppSsg.apply_filter("  x  ", "trim", nothing) to be "x"
+    expect AppSsg.apply_filter(nothing, "upper", nothing) to be ""
+    expect AppSsg.apply_filter([1, 2, 3], "first", nothing) to be 1
+    expect AppSsg.apply_filter([1, 2, 3], "last", nothing) to be 3
+    expect AppSsg.apply_filter([1, 2, 3], "reverse", nothing) to be [3, 2, 1]
+end
+test "template tokenizer tolerates unclosed markup and strips comments"
+    import AppSsg
+    set unclosed to AppSsg.template_tokenize("{{{ x")
+    expect length(unclosed) to be 1
+    expect unclosed[0].kind to be "text"
+    set commented to AppSsg.template_tokenize("a{# hidden #}b")
+    expect length(commented) to be 1
+    expect commented[0].value to be "ab"
+end
+test "template linking records else branches and misses safely"
+    import AppSsg
+    set tokens to AppSsg.template_tokenize("{% if x %}a{% else %}b{% endif %}")
+    set links to AppSsg.template_link(tokens)
+    expect length(links) to be 1
+    expect links[0].index to be 0
+    expect links[0].else_index to be 2
+    expect links[0].end_index to be 4
+    expect AppSsg.template_link_find(links, 99) to be nothing
+    expect AppSsg.template_link_find(links, 0).kind to be "if"
+    expect AppSsg.template_link([{kind: "text", value: "x"}]) to be []
+end
+test "loop context exposes metadata for the last item"
+    import AppSsg
+    set context to AppSsg.loop_context(AppSsg.map_new(nothing), "item", "v", 1, 3)
+    expect AppSsg.map_get(context, "item").value to be "v"
+    expect AppSsg.map_get(AppSsg.map_get(context, "loop").value, "index").value to be 2
+    expect AppSsg.map_get(AppSsg.map_get(context, "loop").value, "index0").value to be 1
+    expect AppSsg.map_get(AppSsg.map_get(context, "loop").value, "first").value to be no
+    expect AppSsg.map_get(AppSsg.map_get(context, "loop").value, "last").value to be no
+    set last to AppSsg.loop_context(AppSsg.map_new(nothing), "item", "v", 2, 3)
+    expect AppSsg.map_get(AppSsg.map_get(last, "loop").value, "last").value to be yes
+end
+test "option lookup falls back for non-maps and missing keys"
+    import AppSsg
+    expect AppSsg.option_get(nothing, "x", 5) to be 5
+    expect AppSsg.option_get("text", "x", 5) to be 5
+    expect AppSsg.option_get({a: 1}, "a", 0) to be 1
+    expect AppSsg.option_get({a: 1}, "b", 7) to be 7
+end
+test "content collection ignores missing dirs and case insensitive extensions"
+    import AppSsg
+    expect AppSsg.content_file("NOTE.MD") to be yes
+    expect AppSsg.content_file("note.txt") to be no
+    expect AppSsg.collect_content_files("tests/fixtures/missing-content") to be []
+    expect AppSsg.partial_file("CARD.HTML") to be yes
+    expect AppSsg.partial_file("card.txt") to be no
+    expect AppSsg.collect_all_files("tests/fixtures/missing-content") to be []
+end
+test "layout loading distinguishes inline empty and missing layouts"
+    import AppSsg
+    set inline to AppSsg.read_layout_source({layout_source: ""}, "layout.html")
+    expect inline.ok to be yes
+    expect inline.source to be ""
+    set disabled to AppSsg.read_layout_source(nothing, "none")
+    expect disabled.ok to be yes
+    expect disabled.source to be ""
+    set missing to AppSsg.read_layout_source(nothing, "tests/fixtures/missing-layout.html")
+    expect missing.ok to be no
+    expect contains(missing.message, "Layout not found") to be yes
+    expect AppSsg.path_parent_exists("tests/fixtures/content/about.md") to be yes
+    expect AppSsg.path_parent_exists("tests/fixtures/missing-dir/page.md") to be no
+end
+test "cli result helpers and site parsing keep error envelopes"
+    import AppSsg
+    set failure to AppSsg.cli_error("boom")
+    expect failure.ok to be no
+    expect failure.message to be "boom"
+    set success to AppSsg.cli_success("hi")
+    expect success.ok to be yes
+    expect success.output to be "hi"
+    set site to AppSsg.parse_site_values(["--site", "a=1", "--site", "bad", "--site"], 0)
+    expect AppSsg.map_get(site, "a").value to be "1"
+    expect AppSsg.map_get(site, "bad").found to be no
+    expect length(AppSsg.map_keys(site)) to be 1
+end
+test "main survives an unknown command"
+    import AppSsg
+    expect AppSsg.main(["definitely-not-a-command"]) to be nothing
+end
+test "base url fallbacks and text comparison handle empty values"
+    import AppSsg
+    expect AppSsg.options_base_url({base_url: " https://a.example "}) to be "https://a.example"
+    expect AppSsg.options_base_url({site: {base_url: "https://c.example"}}) to be "https://c.example"
+    expect AppSsg.options_base_url({site: {url: "https://b.example"}}) to be "https://b.example"
+    expect AppSsg.options_base_url({}) to be ""
+    expect AppSsg.options_base_url({base_url: ""}) to be ""
+    expect AppSsg.compare_text("A", "a") to be 0
+    expect AppSsg.compare_text("a", "b") to be -1
+    expect AppSsg.compare_text("b", "a") to be 1
+end
+test "page sort comparison puts undated and older pages last"
+    import AppSsg
+    set older to {slug: "older", date: "2024-01-01"}
+    set newer to {slug: "newer", date: "2024-01-02"}
+    set undated to {slug: "undated", date: ""}
+    expect AppSsg.page_sort_compare(older, newer) to be 1
+    expect AppSsg.page_sort_compare(newer, older) to be -1
+    expect AppSsg.page_sort_compare(undated, newer) to be 1
+    set recent to AppSsg.sort_pages_recent([older, undated, newer])
+    expect recent[0].slug to be "newer"
+    expect recent[1].slug to be "older"
+    expect recent[2].slug to be "undated"
+    expect AppSsg.append_unique(["a"], "a") to be ["a"]
+    expect AppSsg.append_unique(["a"], "b") to be ["a", "b"]
+end
+test "taxonomy terms merge duplicate pages and duplicate slugs"
+    import AppSsg
+    set page_one to AppSsg.map_put(AppSsg.map_new(nothing), "source", "one.md")
+    set page_two to AppSsg.map_put(AppSsg.map_new(nothing), "source", "two.md")
+    set terms to AppSsg.taxonomy_add_page([], "tags", "A", "a", page_one)
+    expect length(terms) to be 1
+    expect length(terms[0].pages) to be 1
+    set terms to AppSsg.taxonomy_add_page(terms, "tags", "A", "a", page_one)
+    expect length(terms) to be 1
+    expect length(terms[0].pages) to be 1
+    set terms to AppSsg.taxonomy_add_page(terms, "tags", "A", "a", page_two)
+    expect length(terms[0].pages) to be 2
+    set terms to AppSsg.taxonomy_add_page(terms, "tags", "B", "b", page_two)
+    expect length(terms) to be 2
+end
+test "taxonomy layout loading and output URL escaping handle failure paths"
+    import AppSsg
+    set inline to AppSsg.taxonomy_layout_source({taxonomy_layout_source: "inline"})
+    expect inline.ok to be yes
+    expect inline.source to be "inline"
+    set disabled to AppSsg.taxonomy_layout_source({taxonomy_layout: "none"})
+    expect disabled.ok to be yes
+    expect disabled.source to be ""
+    set missing to AppSsg.taxonomy_layout_source({taxonomy_layout: "tests/fixtures/missing-taxonomy.html"})
+    expect missing.ok to be no
+    expect contains(missing.message, "Taxonomy layout not found") to be yes
+    expect AppSsg.taxonomy_url_for_output("a\\b.html") to be "/a/b.html"
+    expect AppSsg.taxonomy_url_for_output("/already.html") to be "/already.html"
+    expect AppSsg.taxonomy_url_for_output("relative.html") to be "/relative.html"
+end
+test "built-in taxonomy pages escape labels and optional dates"
+    import AppSsg
+    set terms to [{taxonomy: "tags", label: "A&B", slug: "a-b", pages: [{source: "a.md"}]}]
+    set index_html to AppSsg.render_taxonomy_builtin_index("tags", terms, {})
+    expect contains(index_html, "A&amp;B") to be yes
+    expect contains(index_html, "(1)") to be yes
+    set page_one to AppSsg.map_put(AppSsg.map_new(nothing), "url", "/a")
+    set page_one to AppSsg.map_put(page_one, "title", "A")
+    set page_one to AppSsg.map_put(page_one, "date", "2024-01-02")
+    set term_page to {label: "A&B", slug: "a-b", pages: [page_one]}
+    set term_html to AppSsg.render_taxonomy_builtin_term("tags", term_page)
+    expect contains(term_html, "href=\"/a\"") to be yes
+    expect contains(term_html, "<time>2024-01-02</time>") to be yes
+    expect contains(term_html, "A&amp;B") to be yes
+    set page_two to AppSsg.map_put(AppSsg.map_put(AppSsg.map_new(nothing), "url", "/b"), "title", "B")
+    set no_date to AppSsg.render_taxonomy_builtin_term("tags", {label: "B", slug: "b", pages: [page_two]})
+    expect contains(no_date, "<time>") to be no
+end
+test "taxonomy rendering falls back to built-in markup and reports missing layouts"
+    import AppSsg
+    set builtin to AppSsg.taxonomy_render_page({taxonomy_layout_source: ""}, "tags", "", "tags", "tags/index.html", "/tags/", [], [], "BUILTIN", AppSsg.map_new(nothing), yes)
+    expect builtin.ok to be yes
+    expect builtin.output to be "BUILTIN"
+    set missing to AppSsg.taxonomy_render_page({taxonomy_layout: "tests/fixtures/missing-taxonomy.html"}, "tags", "", "tags", "tags/index.html", "/tags/", [], [], "BUILTIN", AppSsg.map_new(nothing), yes)
+    expect missing.ok to be no
+    set tlb to "{"
+    set trb to "}"
+    set rendered to AppSsg.taxonomy_render_page({taxonomy_layout_source: tlb + tlb + " term " + trb + trb}, "tags", "Term", "term", "tags/term.html", "/tags/term.html", [], [], "BUILTIN", AppSsg.map_new(nothing), no)
+    expect rendered.ok to be yes
+    expect rendered.output to be "Term"
+end
+test "number coercion and feed summaries fall back safely"
+    import AppSsg
+    expect AppSsg.number_value("12", 0) to be 12
+    expect AppSsg.number_value("nope", 7) to be 7
+    expect AppSsg.number_value("", 7) to be 7
+    expect AppSsg.number_value(nothing, 7) to be 7
+    expect AppSsg.number_value(yes, 7) to be 7
+    expect AppSsg.feed_page_summary({summary: "  Short  "}) to be "Short"
+    expect AppSsg.feed_page_summary({description: "Desc"}) to be "Desc"
+    expect AppSsg.feed_page_summary({content: "<p>Hello <b>world</b></p>"}) to be "Hello world"
+    expect AppSsg.feed_page_summary({}) to be ""
+end
+test "cache entry and artifact helpers replace duplicates in place"
+    import AppSsg
+    set entries to [{source: "a.md", fingerprint: "one", output_hash: "h"}]
+    set entries to AppSsg.cache_put_entry(entries, {source: "a.md", fingerprint: "two", output_hash: "h"})
+    expect length(entries) to be 1
+    expect entries[0].fingerprint to be "two"
+    set entries to AppSsg.cache_put_entry(entries, {source: "b.md", fingerprint: "three", output_hash: "h"})
+    expect length(entries) to be 2
+    expect length(AppSsg.cache_remove_entry(entries, "missing.md")) to be 2
+    set artifacts to [{path: "public/feed.xml", hash: "one"}]
+    expect AppSsg.cache_artifact_find(artifacts, "public/missing.xml") to be nothing
+    expect AppSsg.cache_artifact_find(["junk", {path: "public/feed.xml", hash: "one"}], "public/feed.xml").hash to be "one"
+    set artifacts to AppSsg.cache_artifact_put(artifacts, "public/feed.xml", "two")
+    expect length(artifacts) to be 1
+    expect artifacts[0].hash to be "two"
+    set artifacts to AppSsg.cache_artifact_put(artifacts, "public/sitemap.xml", "s")
+    expect length(artifacts) to be 2
+end
+test "snapshot helpers deduplicate paths and detect missing files"
+    import AppSsg
+    set entry to AppSsg.snapshot_entry("a.md", "h1", "content")
+    expect entry.path to be "a.md"
+    expect entry.hash to be "h1"
+    expect entry.kind to be "content"
+    set snapshot to AppSsg.snapshot_put([], "a.md", "h1", "content")
+    set snapshot to AppSsg.snapshot_put(snapshot, "a.md", "h2", "content")
+    expect length(snapshot) to be 1
+    expect snapshot[0].hash to be "h2"
+    expect AppSsg.snapshot_find(snapshot, "missing.md") to be nothing
+    expect AppSsg.snapshot_find(snapshot, "a.md").hash to be "h2"
+    expect AppSsg.file_hash_or_missing("tests/fixtures/missing-hash-file") to be "@missing"
+end
+test "artifact flags and paths reject explicit false values"
+    import AppSsg
+    expect AppSsg.artifact_enabled({feed: no}, "feed") to be no
+    expect AppSsg.artifact_enabled({feed: "false"}, "feed") to be no
+    expect AppSsg.artifact_enabled({feed: "no"}, "feed") to be no
+    expect AppSsg.artifact_enabled({feed: ""}, "feed") to be no
+    expect AppSsg.artifact_enabled({feed: "feed.xml"}, "feed") to be yes
+    expect AppSsg.artifact_enabled({}, "feed") to be no
+    expect AppSsg.artifact_path({feed: "custom.xml"}, ["feed"], "feed.xml") to be "custom.xml"
+    expect AppSsg.artifact_path({feed: yes}, ["feed"], "feed.xml") to be "feed.xml"
+    expect AppSsg.artifact_path({rss: "rss.xml"}, ["feed", "rss"], "feed.xml") to be "rss.xml"
+    expect AppSsg.artifact_path({}, ["feed"], "feed.xml") to be "feed.xml"
+end
+test "option updates are immutable and watch change paths are stable"
+    import AppSsg
+    set original to AppSsg.map_put(AppSsg.map_new(nothing), "a", 1)
+    set updated to AppSsg.options_with(original, "b", 2)
+    expect AppSsg.map_get(original, "b").found to be no
+    expect AppSsg.map_get(updated, "b").value to be 2
+    expect AppSsg.changes_paths([]) to be []
+    expect AppSsg.changes_paths([{path: "a.md", kind: "content", status: "added"}]) to be ["a.md"]
+end
+test "canonical values sort keys and encode scalar types"
+    import AppSsg
+    expect AppSsg.canonical_value(nothing) to be "null"
+    expect AppSsg.canonical_value(yes) to be "true"
+    expect AppSsg.canonical_value(no) to be "false"
+    expect AppSsg.canonical_value(3) to be "3"
+    expect AppSsg.canonical_value([1, "x", yes]) to be "[1,x,true]"
+    set dynamic to AppSsg.map_put(AppSsg.map_put(AppSsg.map_new(nothing), "b", 2), "a", 1)
+    expect AppSsg.canonical_value(dynamic) to be "{a=1;b=2}"
+    expect AppSsg.canonical_value({z: 1, a: 2}) to be "{a=2;z=1}"
+end
+test "taxonomy option and page value parsing deduplicate names"
+    import AppSsg
+    expect AppSsg.taxonomy_names({}) to be ["tags", "categories"]
+    expect AppSsg.taxonomy_names({taxonomy: no}) to be []
+    expect AppSsg.taxonomy_names({taxonomies: ["a", "a", "b"]}) to be ["a", "b"]
+    expect AppSsg.taxonomy_names({taxonomy: "x, x, y"}) to be ["x", "y"]
+    expect AppSsg.taxonomy_names({taxonomy: yes}) to be ["tags", "categories"]
+    expect AppSsg.taxonomy_values({tags: ["a", "b"]}, "tags") to be ["a", "b"]
+    expect AppSsg.taxonomy_values({tags: "a, b, ,c"}, "tags") to be ["a", "b", "c"]
+    expect AppSsg.taxonomy_values({tags: nothing}, "tags") to be []
+    expect AppSsg.taxonomy_values({}, "tags") to be []
+end
+test "taxonomy aliases build direct pages"
+    import AppSsg
+    set pages to [{slug: "a", date: "2024-01-01", tags: ["red", "blue"]}]
+    set terms to AppSsg.build_taxonomies(pages, {taxonomy: "tags"})
+    expect length(terms) to be 2
+    set options to {taxonomy: "tags", output_dir: "tests/fixtures/public"}
+    set built to AppSsg.build_taxonomy_pages(pages, options)
+    expect built.ok to be yes
+    expect length(built.pages) to be 3
+    expect contains(AppSsg.render_taxonomy_index("tags", terms, options), "red") to be yes
+end
+test "feed sitemap aliases work with and without a base url"
+    import AppSsg
+    set pages to [{slug: "a", title: "A", url: "/a.html", date: "2024-01-02", content: "<p>A</p>"}]
+    expect AppSsg.render_rss(pages, {base_url: "https://example.com"}).ok to be yes
+    expect AppSsg.build_feed(pages, {base_url: "https://example.com"}).ok to be yes
+    expect AppSsg.build_rss(pages, {base_url: "https://example.com"}).ok to be yes
+    expect AppSsg.build_sitemap(pages, {base_url: "https://example.com"}).ok to be yes
+    expect AppSsg.render_rss(pages, {}).ok to be no
+    expect AppSsg.build_sitemap(pages, {}).ok to be no
+    set term to {label: "A", slug: "a", pages: pages}
+    expect contains(AppSsg.render_taxonomy_term("tags", term), "A") to be yes
+end
+test "cache enablement and path selection cover explicit and default modes"
+    import AppSsg
+    expect AppSsg.cache_enabled({cache: yes}) to be yes
+    expect AppSsg.cache_enabled({incremental: "yes"}) to be yes
+    expect AppSsg.cache_enabled({cache_path: "x.json"}) to be yes
+    expect AppSsg.cache_enabled({cache: "custom.json"}) to be yes
+    expect AppSsg.cache_enabled({cache: no}) to be no
+    expect AppSsg.cache_enabled({}) to be no
+    expect AppSsg.cache_path({cache_path: "x.json"}) to be "x.json"
+    expect AppSsg.cache_path({cache_file: "y.json"}) to be "y.json"
+    expect AppSsg.cache_path({cache: "z.json"}) to be "z.json"
+    expect AppSsg.cache_path({cache: yes}) to be "public/.ssg-cache.json"
+    expect AppSsg.cache_path({}) to be "public/.ssg-cache.json"
+end
+test "fingerprints change with flags and watch snapshots always include config"
+    import AppSsg
+    set first to AppSsg.page_fingerprint("s", "l", "lh", "ph", "sh", "mh", "drafts=no")
+    set second to AppSsg.page_fingerprint("s", "l", "lh", "ph", "sh", "mh", "drafts=no")
+    set third to AppSsg.page_fingerprint("s", "l", "lh", "ph", "sh", "mh", "drafts=yes")
+    expect first to be second
+    expect first is not third to be yes
+    set snapshot to AppSsg.collect_watch_snapshot({content_dir: "tests/fixtures/missing-content", layout: "none", site: {name: "S"}})
+    expect AppSsg.snapshot_find(snapshot, "@site") is not nothing to be yes
+    expect AppSsg.snapshot_find(snapshot, "@config") is not nothing to be yes
+end
+test "snapshot comparison orders added and removed entries"
+    import AppSsg
+    set old_snapshot to [AppSsg.snapshot_entry("a.md", "same", "content"), AppSsg.snapshot_entry("b.md", "old", "content")]
+    set new_snapshot to [AppSsg.snapshot_entry("a.md", "same", "content"), AppSsg.snapshot_entry("c.md", "new", "content")]
+    set changes to AppSsg.snapshot_compare(old_snapshot, new_snapshot)
+    expect length(changes) to be 2
+    expect changes[0].path to be "b.md"
+    expect changes[0].status to be "removed"
+    expect changes[1].path to be "c.md"
+    expect changes[1].status to be "added"
+    expect AppSsg.snapshot_compare([], []) to be []
+end
+test "watch aliases fail cleanly for a missing content directory"
+    import AppSsg
+    set once to AppSsg.watch_once({content_dir: "tests/fixtures/missing-content", output_dir: "tests/fixtures/public", layout: "none", write: no}, nothing)
+    expect once.ok to be no
+    set watched to AppSsg.watch_site({content_dir: "tests/fixtures/missing-content", output_dir: "tests/fixtures/public", layout: "none", write: no, iterations: 0})
+    expect watched.ok to be no
+    expect watched.iterations to be 1
+end
+test "artifact writing skips matching output and rejects missing parents"
+    import AppSsg
+    set path to "tests/fixtures/public/.public-api-artifact.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set missing_parent to AppSsg.write_artifact("tests/fixtures/missing-dir/artifact.txt", "x", yes, [])
+    expect missing_parent.ok to be no
+    files.write(path, "body")
+    set artifacts to AppSsg.cache_artifact_put([], path, hash_sha256("body"))
+    set skipped to AppSsg.write_artifact(path, "body", yes, artifacts)
+    expect skipped.ok to be yes
+    expect skipped.skipped to be yes
+    expect files.read(path) to be "body"
+    files.delete(path)
+end
+test "artifact emission reports unsafe paths without writing"
+    import AppSsg
+    set emitted to AppSsg.emit_artifacts([], {feed: "../escape.xml", base_url: "https://example.com", write: no}, "tests/fixtures/public", no, nothing)
+    expect emitted.ok to be no
+    expect length(emitted.errors) to be 1
+    expect contains(emitted.errors[0], "Unsafe feed output path") to be yes
+    set quiet to AppSsg.emit_artifacts([], {write: no}, "tests/fixtures/public", no, nothing)
+    expect quiet.ok to be yes
+    expect quiet.outputs to be []
+end
+test "build option parsing rejects unknown flags and missing values"
+    import AppSsg
+    set unknown to AppSsg.parse_build_options(["build", "--bogus"], 1)
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown build option") to be yes
+    set missing to AppSsg.parse_build_options(["build", "--content"], 1)
+    expect missing.ok to be no
+    expect contains(missing.message, "Missing value for --content") to be yes
+    set invalid_number to AppSsg.parse_build_options(["build", "--interval=soon"], 1)
+    expect invalid_number.ok to be no
+    set valid to AppSsg.parse_build_options(["build", "--content=notes", "--drafts=no"], 1)
+    expect valid.ok to be yes
+    expect valid.options.content_dir to be "notes"
+    expect valid.options.drafts to be no
+end
+test "cached build aliases surface missing content failures"
+    import AppSsg
+    set incremental to AppSsg.build_site_incremental({content_dir: "tests/fixtures/missing-content", output_dir: "tests/fixtures/public", layout: "none", write: no})
+    expect incremental.ok to be no
+    set cached to AppSsg.build_site_cached({content_dir: "tests/fixtures/missing-content", output_dir: "tests/fixtures/public", layout: "none", write: no})
+    expect cached.ok to be no
+end
+test "version and argument expansion keep index boundaries"
+    import AppSsg
+    expect contains(AppSsg.version(), "app-ssg") to be yes
+    expect AppSsg.expand_arguments(["--a=b"], 0) to be ["--a", "b"]
+    expect AppSsg.expand_arguments(["cmd", "--a=b"], 1) to be ["cmd", "--a", "b"]
+    expect AppSsg.expand_arguments(["--a=b"], 1) to be ["--a=b"]
+    expect AppSsg.expand_arguments(["--=x"], 0) to be ["--=x"]
+end
+test "pid liveness rejects invalid and accepts the current process"
+    import AppSsg
+    expect AppSsg.pid_alive(0) to be no
+    expect AppSsg.pid_alive(-1) to be no
+    expect AppSsg.pid_alive(AppSsg.current_pid()) to be yes
+end
+test "cache backup and lock reading report missing or malformed state"
+    import AppSsg
+    set missing_cache to "tests/fixtures/public/.public-api-missing-cache.json"
+    set missing_backup to AppSsg.cache_backup(missing_cache)
+    expect missing_backup.ok to be yes
+    expect missing_backup.path to be missing_cache + ".bak"
+    set lock_path to "tests/fixtures/public/.public-api-read.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    expect AppSsg.lock_read(lock_path).ok to be no
+    files.write(lock_path, "")
+    expect AppSsg.lock_read(lock_path).ok to be no
+    files.write(lock_path, "not json")
+    expect AppSsg.lock_read(lock_path).ok to be no
+    files.write(lock_path, "[1, 2]")
+    expect AppSsg.lock_read(lock_path).ok to be no
+    files.write(lock_path, json.stringify({pid: 1, session: "s"}))
+    set read to AppSsg.lock_read(lock_path)
+    expect read.ok to be yes
+    expect read.owner.session to be "s"
+    files.delete(lock_path)
+end
+test "excerpt extraction skips headings and code blocks"
+    import AppSsg
+    expect AppSsg.page_excerpt("# Heading\n\nFirst paragraph.\n\nSecond.") to be "First paragraph."
+    expect AppSsg.page_excerpt("```\ncode only\n```\n") to be ""
+    expect AppSsg.page_excerpt("# Only heading\n") to be ""
+end

@@ -87,6 +87,10 @@ and wraps each page in a template.
   cache record normalization, persistence failure handling, missing-primary
   recovery, quarantine of empty/truncated caches, CLI alias coverage and
   repeated atomic replacement tests.
+- `tests/app-ssg_public_api_edge_test.rbl` - edge-case and failure coverage for
+  every public helper not exercised directly by the other suites, including
+  malformed expressions, empty maps, taxonomy fallbacks, cache/artifact
+  replacement, watch aliases and CLI option errors.
 - `tests/fixtures/` - content, layout and output fixtures used by the tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
