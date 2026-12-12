@@ -908,6 +908,10 @@ module AppAria2Lite
                 set pu_result.message to "partial probe does not report a total size"
                 give back pu_result
             end
+            if pu_range.start is nothing or pu_range.start is not 0 then
+                set pu_result.message to "partial probe returned an unexpected range start"
+                give back pu_result
+            end
             give back {ok: yes, transport: pu_transport, supports_ranges: yes, total: pu_range.total, etag: header_get(pu_response.headers, "etag", ""), last_modified: header_get(pu_response.headers, "last-modified", ""), body: pu_response.body, status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url, message: ""}
         end
         if pu_status is 416 then
@@ -925,6 +929,33 @@ module AppAria2Lite
 
     to segment_part_path(spp_state_path, spp_index)
         give back spp_state_path + ".part" + to_text(spp_index)
+    end
+
+    to part_digest(pd_path, pd_length)
+        if files.exists(pd_path) is no then
+            give back ""
+        end
+        set pd_text to ""
+        try
+            set pd_text to files.read(pd_path)
+        catch pd_error
+            give back ""
+        end
+        if byte_length(pd_text) < pd_length then
+            give back ""
+        end
+        give back lowercase(hash.sha256(take_text_bytes(pd_text, pd_length)))
+    end
+
+    to part_digest_matches(pdm_path, pdm_length, pdm_digest)
+        if pdm_digest is "" then
+            give back yes
+        end
+        set pdm_actual to part_digest(pdm_path, pdm_length)
+        if pdm_actual is "" then
+            give back no
+        end
+        give back pdm_actual is lowercase(pdm_digest)
     end
 
     to new_state(ns_url, ns_output, ns_probe, ns_options, ns_state_path)
@@ -959,6 +990,60 @@ module AppAria2Lite
         give back ss_result
     end
 
+    to state_is_valid(vs_state)
+        set vs_total to int_or(option_value(vs_state, "total", -1), -1)
+        if vs_total < 0 then
+            give back no
+        end
+        set vs_segments to option_value(vs_state, "segments", nothing)
+        if not is_list(vs_segments) then
+            give back no
+        end
+        if vs_total is 0 then
+            if length(vs_segments) is 0 then
+                give back yes
+            end
+            give back no
+        end
+        if length(vs_segments) is 0 then
+            give back no
+        end
+        set vs_cursor to 0
+        set vs_expected_index to 0
+        for each vs_segment in vs_segments
+            if not is_record(vs_segment) then
+                give back no
+            end
+            set vs_index to int_or(option_value(vs_segment, "index", -1), -1)
+            set vs_start to int_or(option_value(vs_segment, "start", -1), -1)
+            set vs_stop to int_or(option_value(vs_segment, "stop", -1), -1)
+            set vs_length to int_or(option_value(vs_segment, "length", -1), -1)
+            set vs_offset to int_or(option_value(vs_segment, "offset", 0), 0)
+            if vs_index is not vs_expected_index then
+                give back no
+            end
+            if vs_start is not vs_cursor then
+                give back no
+            end
+            if vs_length <= 0 or vs_stop is not vs_start + vs_length then
+                give back no
+            end
+            if vs_offset < 0 or vs_offset > vs_length then
+                give back no
+            end
+            set vs_cursor to vs_cursor + vs_length
+            set vs_expected_index to vs_expected_index + 1
+        end
+        if vs_cursor is not vs_total then
+            give back no
+        end
+        set vs_completed to int_or(option_value(vs_state, "completed_bytes", 0), 0)
+        if vs_completed < 0 or vs_completed > vs_total then
+            give back no
+        end
+        give back yes
+    end
+
     to load_state(ls_state_path)
         if not is_text(ls_state_path) then
             give back {ok: no, state: nothing, message: "no state path"}
@@ -989,6 +1074,9 @@ module AppAria2Lite
         end
         if not is_list(option_value(ls_value, "segments", nothing)) then
             give back {ok: no, state: nothing, message: "state file has no segments"}
+        end
+        if state_is_valid(ls_value) is no then
+            give back {ok: no, state: nothing, message: "state file is structurally invalid"}
         end
         give back {ok: yes, state: ls_value, message: ""}
     end
@@ -1038,6 +1126,15 @@ module AppAria2Lite
                     set rp_actual to 0
                 end
             end
+            set rp_digest to text_or(option_value(rp_seg, "sha256", ""), "")
+            if rp_digest is not "" and rp_length > 0 then
+                if part_digest_matches(rp_path, rp_length, rp_digest) is no then
+                    set rp_offset to 0
+                    set rp_actual to 0
+                    set rp_seg.sha256 to ""
+                    atomic_write(rp_path, "")
+                end
+            end
             if rp_actual < rp_offset then
                 set rp_offset to rp_actual
             end
@@ -1051,6 +1148,9 @@ module AppAria2Lite
             end
             if rp_offset > rp_length then
                 set rp_offset to rp_length
+            end
+            if rp_offset < rp_length then
+                set rp_seg.sha256 to ""
             end
             set rp_seg.offset to rp_offset
             if rp_offset >= rp_length then
@@ -1182,12 +1282,18 @@ module AppAria2Lite
                         set fs_message to "server ignored the Range header"
                     else if fs_status is 206 then
                         set fs_range to parse_content_range(header_get(fs_response.headers, "content-range", ""))
-                        if fs_range.ok is yes and fs_range.start is not nothing then
-                            if fs_range.start is not fs_start then
-                                set fs_ok to no
-                                set fs_code to "content_range_mismatch"
-                                set fs_message to "server returned a different range start"
-                            end
+                        if fs_range.ok is no or fs_range.start is nothing then
+                            set fs_ok to no
+                            set fs_code to "content_range_missing"
+                            set fs_message to "partial response has no usable Content-Range"
+                        else if fs_range.start is not fs_start then
+                            set fs_ok to no
+                            set fs_code to "content_range_mismatch"
+                            set fs_message to "server returned a different range start"
+                        else if fs_range.total >= 0 and fs_range.total is not fs_state.total then
+                            set fs_ok to no
+                            set fs_code to "content_range_total_mismatch"
+                            set fs_message to "server reported a different total size"
                         end
                         if fs_ok is yes then
                             set fs_remaining to fs_length - fs_offset
@@ -1217,7 +1323,9 @@ module AppAria2Lite
                                     set fs_segment.offset to fs_offset + fs_piece_length
                                     if fs_segment.offset >= fs_length then
                                         set fs_segment.complete to yes
+                                        set fs_segment.sha256 to lowercase(hash.sha256(take_text_bytes(fs_existing + fs_piece, fs_length)))
                                     else
+                                        set fs_segment.sha256 to ""
                                         set fs_stalls to fs_stalls + 1
                                     end
                                 end
@@ -1225,8 +1333,9 @@ module AppAria2Lite
                         end
                     else if fs_status is 416 then
                         set fs_range to parse_content_range(header_get(fs_response.headers, "content-range", ""))
-                        if fs_range.ok is yes and fs_range.total is fs_length and fs_offset >= fs_length then
+                        if fs_range.ok is yes and fs_range.total is fs_state.total and fs_offset >= fs_length then
                             set fs_segment.complete to yes
+                            set fs_segment.sha256 to part_digest(segment_part_path(fs_state_path, fs_segment.index), fs_length)
                         else
                             set fs_ok to no
                             set fs_code to "range_not_satisfiable"
@@ -1318,6 +1427,12 @@ module AppAria2Lite
                 give back {ok: no, code: "short_part", message: "segment part is short: " + ao_part, text: "", size: 0}
             end
             set ao_piece to take_text_bytes(ao_piece, ao_segment.length)
+            set ao_part_digest to text_or(option_value(ao_segment, "sha256", ""), "")
+            if ao_part_digest is not "" then
+                if lowercase(hash.sha256(ao_piece)) is not lowercase(ao_part_digest) then
+                    give back {ok: no, code: "part_checksum_mismatch", message: "segment part checksum does not match: " + to_text(ao_segment.index), text: "", size: 0}
+                end
+            end
             set ao_text to ao_text + ao_piece
         end
         set ao_size to byte_length(ao_text)
@@ -1602,7 +1717,7 @@ module AppAria2Lite
     end
 
     to parse_arguments(pa_args)
-        set pa_options to {connections: DEFAULT_CONNECTIONS, min_segment_size: DEFAULT_MIN_SEGMENT, max_retries: DEFAULT_MAX_RETRIES, base_delay_ms: DEFAULT_BASE_DELAY_MS, max_delay_ms: DEFAULT_MAX_DELAY_MS, state_path: "", output: "", source: "", help: no, version: no}
+        set pa_options to {connections: DEFAULT_CONNECTIONS, min_segment_size: DEFAULT_MIN_SEGMENT, max_retries: DEFAULT_MAX_RETRIES, base_delay_ms: DEFAULT_BASE_DELAY_MS, max_delay_ms: DEFAULT_MAX_DELAY_MS, state_path: "", output: "", source: "", expected_sha256: "", help: no, version: no}
         set pa_url to ""
         set pa_i to 0
         while pa_i < length(pa_args)
@@ -1651,6 +1766,11 @@ module AppAria2Lite
                 if pa_i < length(pa_args) then
                     set pa_options.source to pa_args[pa_i]
                 end
+            else if pa_arg is "--expected-sha256" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.expected_sha256 to lowercase(trim(pa_args[pa_i]))
+                end
             else if pa_arg is "--ignore-range" then
                 set pa_options.ignore_range to yes
             else if starts_with(pa_arg, "-") then
@@ -1681,6 +1801,7 @@ module AppAria2Lite
             "      --base-delay MS        initial backoff delay (default 100)",
             "      --max-delay MS         maximum backoff delay (default 8000)",
             "      --source FILE          local origin used by the deterministic transport",
+            "      --expected-sha256 HEX  verify the assembled output digest",
             "      --ignore-range         simulate a server without Range support",
             "      --version              print the version",
             "      --help                 show this help",
@@ -1723,7 +1844,9 @@ module AppAria2Lite
         if mn_parsed.options.ignore_range is yes then
             set mn_transport to transport_local(mn_parsed.options.source, {range_support: no})
         end
-        set mn_result to download(mn_parsed.url, mn_output, mn_parsed.options)
+        set mn_options to mn_parsed.options
+        set mn_options.transport to mn_transport
+        set mn_result to download(mn_parsed.url, mn_output, mn_options)
         set mn_result.transport to mn_transport
         print(json.stringify({ok: mn_result.ok, status: mn_result.status, code: mn_result.code, message: mn_result.message, output: mn_result.output, mode: mn_result.mode, total: mn_result.total, downloaded: mn_result.downloaded, segments: mn_result.segments, attempts: mn_result.attempts, retries: mn_result.retries}))
         if mn_result.ok is yes then
@@ -1736,4 +1859,7 @@ module AppAria2Lite
 end
 
 
-AppAria2Lite.main(sys.argv())
+set arl_entry_result to AppAria2Lite.main(sys.argv())
+if arl_entry_result.ok is no then
+    assert("app-aria2-lite exited with status " + to_text(arl_entry_result.exit_code), "app-aria2-lite completed successfully")
+end

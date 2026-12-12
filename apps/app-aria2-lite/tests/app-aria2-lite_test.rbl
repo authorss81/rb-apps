@@ -360,3 +360,131 @@ test "range requests and state helpers expose deterministic contracts"
     expect AppAria2Lite.take_text_bytes("abcdef", 3) to be "abc"
     expect AppAria2Lite.slice_bytes_text("abcdef", 2, 3) to be "cde"
 end
+
+test "structural sidecar validation rejects gaps overlapping ranges and bad indexes"
+    import AppAria2Lite
+    set t16_state_path to "tests/.aria2_t16.state"
+    set t16_probe to {final_url: "http://origin.test/file", total: 40, etag: "", last_modified: ""}
+    set t16_state to AppAria2Lite.new_state("http://origin.test/file", "tests/.aria2_t16.out", t16_probe, {connections: 4, min_segment_size: 1, clock: 1}, t16_state_path)
+    expect AppAria2Lite.state_is_valid(t16_state) to be yes
+    set t16_gap to AppAria2Lite.new_state("http://origin.test/file", "tests/.aria2_t16.out", t16_probe, {connections: 4, min_segment_size: 1, clock: 1}, t16_state_path)
+    set t16_seg to t16_gap.segments[1]
+    set t16_seg.start to t16_seg.start + 1
+    set t16_seg.stop to t16_seg.stop + 1
+    set t16_gap.segments to AppAria2Lite.list_set_at(t16_gap.segments, 1, t16_seg)
+    expect AppAria2Lite.state_is_valid(t16_gap) to be no
+    files.write(t16_state_path, json.stringify(t16_gap) + "\n")
+    expect AppAria2Lite.load_state(t16_state_path).ok to be no
+    set t16_overlap to AppAria2Lite.new_state("http://origin.test/file", "tests/.aria2_t16.out", t16_probe, {connections: 4, min_segment_size: 1, clock: 1}, t16_state_path)
+    set t16_seg2 to t16_overlap.segments[2]
+    set t16_seg2.start to t16_overlap.segments[1].start
+    set t16_seg2.stop to t16_seg2.start + t16_seg2.length
+    set t16_overlap.segments to AppAria2Lite.list_set_at(t16_overlap.segments, 2, t16_seg2)
+    expect AppAria2Lite.state_is_valid(t16_overlap) to be no
+    set t16_bad_index to AppAria2Lite.new_state("http://origin.test/file", "tests/.aria2_t16.out", t16_probe, {connections: 2, min_segment_size: 1, clock: 1}, t16_state_path)
+    set t16_bad_seg to t16_bad_index.segments[1]
+    set t16_bad_seg.index to "1/../../escape"
+    set t16_bad_index.segments to AppAria2Lite.list_set_at(t16_bad_index.segments, 1, t16_bad_seg)
+    expect AppAria2Lite.state_is_valid(t16_bad_index) to be no
+    AppAria2Lite.remove_quiet(t16_state_path)
+end
+
+test "resume detects a corrupted part digest and refetches the segment"
+    import AppAria2Lite
+    set t17_origin to "tests/.aria2_t17.origin"
+    set t17_output to "tests/.aria2_t17.out"
+    set t17_state_path to "tests/.aria2_t17.state"
+    set t17_text to ""
+    set t17_i to 0
+    while t17_i < 20
+        set t17_text to t17_text + "digest-check-" + to_text(t17_i) + "\n"
+        set t17_i to t17_i + 1
+    end
+    files.write(t17_origin, t17_text)
+    AppAria2Lite.remove_quiet(t17_output)
+    AppAria2Lite.remove_quiet(t17_state_path)
+    set t17_total to AppAria2Lite.byte_length(t17_text)
+    set t17_segments to AppAria2Lite.plan_ranges(t17_total, 3, 1)
+    set t17_i to 0
+    while t17_i < 3
+        set t17_seg to t17_segments[t17_i]
+        set t17_piece to AppAria2Lite.slice_bytes_text(t17_text, t17_seg.start, t17_seg.length)
+        if t17_i is 1 then
+            files.write(AppAria2Lite.segment_part_path(t17_state_path, t17_seg.index), "X" + AppAria2Lite.take_text_bytes(t17_piece, t17_seg.length - 1))
+        else
+            files.write(AppAria2Lite.segment_part_path(t17_state_path, t17_seg.index), t17_piece)
+        end
+        set t17_seg.offset to t17_seg.length
+        set t17_seg.complete to yes
+        set t17_seg.sha256 to lowercase(hash.sha256(t17_piece))
+        set t17_segments to AppAria2Lite.list_set_at(t17_segments, t17_i, t17_seg)
+        set t17_i to t17_i + 1
+    end
+    set t17_saved to {format: "app-aria2-lite-state", version: 1, url: "http://origin.test/file", final_url: "http://origin.test/file", output: t17_output, total: t17_total, etag: "", last_modified: "", mode: "range", connections: 3, segment_size: t17_segments[0].length, created: 1, updated: 1, status: "downloading", completed_bytes: t17_total, segments: t17_segments}
+    files.write(t17_state_path, json.stringify(t17_saved))
+    set t17_transport to AppAria2Lite.transport_local(t17_origin, {})
+    set t17_result to AppAria2Lite.download("http://origin.test/file", t17_output, {transport: t17_transport, connections: 3, min_segment_size: 1, state_path: t17_state_path, sleep: no})
+    expect t17_result.ok to be yes
+    expect t17_result.resumed to be yes
+    expect t17_result.attempts >= 2 to be yes
+    expect files.read(t17_output) to be t17_text
+    expect files.exists(t17_state_path) to be no
+    AppAria2Lite.remove_quiet(t17_origin)
+    AppAria2Lite.remove_quiet(t17_output)
+end
+
+test "probe and segment fetch reject inconsistent Content-Range without touching output"
+    import AppAria2Lite
+    set t18_output to "tests/.aria2_t18.out"
+    files.write(t18_output, "sentinel\n")
+    set t18_probe_bad to [{status: 206, headers: [{name: "Content-Range", value: "bytes 5-5/10"}], body: "X"}]
+    set t18_probe_result to AppAria2Lite.download("http://origin.test/file", t18_output, {transport: AppAria2Lite.transport_scripted(t18_probe_bad), connections: 1, min_segment_size: 1, sleep: no})
+    expect t18_probe_result.ok to be no
+    expect t18_probe_result.code to be "http_error"
+    expect text.contains(t18_probe_result.message, "unexpected range start") to be yes
+    expect files.read(t18_output) to be "sentinel\n"
+    set t18_responses to [
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-0/10"}], body: "A"},
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-9/999"}], body: "0123456789"}
+    ]
+    set t18_result to AppAria2Lite.download("http://origin.test/file", t18_output, {transport: AppAria2Lite.transport_scripted(t18_responses), connections: 1, min_segment_size: 1, state_path: "tests/.aria2_t18.state", sleep: no})
+    expect t18_result.ok to be no
+    expect t18_result.code to be "segment_failed"
+    expect files.read(t18_output) to be "sentinel\n"
+    AppAria2Lite.cleanup_parts(AppAria2Lite.load_state("tests/.aria2_t18.state").state, "tests/.aria2_t18.state")
+    AppAria2Lite.remove_quiet(t18_output)
+    AppAria2Lite.remove_quiet("tests/.aria2_t18.state")
+end
+
+test "missing Content-Range on a 206 response fails the run cleanly"
+    import AppAria2Lite
+    set t19_output to "tests/.aria2_t19.out"
+    files.write(t19_output, "keep-me\n")
+    set t19_responses to [
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-0/8"}], body: "A"},
+        {status: 206, headers: [{name: "Content-Length", value: "8"}], body: "abcdefgh"}
+    ]
+    set t19_result to AppAria2Lite.download("http://origin.test/file", t19_output, {transport: AppAria2Lite.transport_scripted(t19_responses), connections: 1, min_segment_size: 1, state_path: "tests/.aria2_t19.state", sleep: no})
+    expect t19_result.ok to be no
+    expect t19_result.status to be "failed"
+    expect files.read(t19_output) to be "keep-me\n"
+    AppAria2Lite.cleanup_parts(AppAria2Lite.load_state("tests/.aria2_t19.state").state, "tests/.aria2_t19.state")
+    AppAria2Lite.remove_quiet(t19_output)
+    AppAria2Lite.remove_quiet("tests/.aria2_t19.state")
+end
+
+test "retry-after and expected digest options are parsed deterministically"
+    import AppAria2Lite
+    expect AppAria2Lite.parse_retry_after([{name: "Retry-After", value: "2"}]) to be 2000
+    expect AppAria2Lite.parse_retry_after([{name: "Retry-After", value: "later"}]) to be 0
+    expect AppAria2Lite.header_has_token([{name: "Accept-Ranges", value: "bytes, none"}], "accept-ranges", "none") to be yes
+    set t20_parsed to AppAria2Lite.parse_arguments(["http://example.test/file", "--expected-sha256", "ABCDEF", "--max-retries", "3", "--connections", "2"])
+    expect t20_parsed.ok to be yes
+    expect t20_parsed.url to be "http://example.test/file"
+    expect t20_parsed.options.expected_sha256 to be "abcdef"
+    expect t20_parsed.options.max_retries to be 3
+    expect t20_parsed.options.connections to be 2
+    set t20_unknown to AppAria2Lite.parse_arguments(["http://example.test/file", "--bogus"])
+    expect t20_unknown.ok to be no
+    expect text.contains(t20_unknown.message, "unknown option") to be yes
+end

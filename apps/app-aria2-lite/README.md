@@ -23,7 +23,10 @@ retry/backoff and a single-connection fallback.
   updated atomically after every segment write. Each part file is rewritten
   atomically from its recorded offset, so a crash that leaves extra bytes is
   trimmed back to the last committed offset instead of corrupting the final
-  file.
+  file. Loaded state is structurally validated (contiguous indexes and byte
+  ranges, integer offsets, no overlap/gap, no path-like indexes) before it is
+  trusted. Completed segments also carry a SHA-256 digest; a resumed part whose
+  bytes no longer match is discarded and refetched.
 - **Assembler** (`assemble_output`) only creates the destination after every
   segment is complete. It verifies total length and an optional SHA-256 before
   renaming a temporary file into place. A failed run never truncates an
@@ -54,6 +57,7 @@ Options:
     --base-delay MS        initial backoff delay (default 100)
     --max-delay MS         maximum backoff delay (default 8000)
     --source FILE          local origin for the deterministic transport
+    --expected-sha256 HEX  verify the assembled output digest
     --ignore-range         simulate no Range support
     --version              print version
     --help                 print help
@@ -82,7 +86,9 @@ The suite covers URL/redirect parsing, HTTP response and `Content-Range`
 parsing, planner boundaries, ordered reassembly with four workers, no-range
 fallback, transient retry/backoff, permanent failure reporting, non-retryable
 errors, interrupted-download resume, partial-write trimming, checksum
-protection, corrupt-state recovery, redirects, and empty files.
+protection, corrupt-state recovery, redirects, empty files, structural sidecar
+validation, per-segment digest recovery, inconsistent `Content-Range` rejection,
+missing-range-header rejection, `Retry-After` parsing, and CLI option parsing.
 
 ## Core limitation
 
