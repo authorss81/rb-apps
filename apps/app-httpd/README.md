@@ -100,6 +100,8 @@ apps/app-httpd/
   tests/app-httpd_slice3_persistence_edge_test.rb   `.rb` mirror for `rb test` discovery
   tests/app-httpd_slice3_recovery_edge_test.rbl  state recovery edge tests (canonical)
   tests/app-httpd_slice3_recovery_edge_test.rb   `.rb` mirror for `rb test` discovery
+  tests/app-httpd_slice3_completeness_test.rbl   unmatched-helper and non-text guard tests
+  tests/app-httpd_slice3_completeness_test.rb    `.rb` mirror for `rb test` discovery
   tests/fixtures/public/        static assets used by the tests
 ```
 
@@ -532,6 +534,16 @@ are reported as invalid while valid entries still load, disabled journals stay
 in memory, rotated journals repair idempotently, pipelines stop cleanly at a
 malformed request, and the CLI verifies and repairs both empty and rotated
 journals.
+
+`tests/app-httpd_slice3_completeness_test.rbl` and its `.rb` mirror close the
+remaining helper gaps. They cover greedy wildcard backtracking and empty
+parameter captures through route matching, and assert that byte, text, header,
+target, MIME, chunk-decoding, method-token, and reason-phrase helpers reject or
+neutralize non-text arguments rather than raising. The same tests pinned the
+defensive guards now present in `take_bytes`, `take_bytes_checked`,
+`hex_value`, `split_whitespace`, `split_header_lines`, `find_header_end`,
+`absolute_target_tail`, `parse_header_line`, `header_declared_length`,
+`decode_chunked_limited`, and `mime_type`.
 
 ## Core limitations
 
