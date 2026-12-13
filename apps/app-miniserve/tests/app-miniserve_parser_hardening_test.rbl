@@ -1,0 +1,77 @@
+test "parser hardening resolves absolute-form and query-only targets"
+    import MiniServeHttp
+    set bare to MiniServeHttp.parse_request("GET http://example.test HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect bare.ok to be yes
+    expect bare.request.path to be "/"
+    expect bare.request.query to be ""
+    set secure to MiniServeHttp.parse_request("GET https://example.test/dir/a%20b?x=one%20two#frag HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect secure.ok to be yes
+    expect secure.request.path to be "/dir/a b"
+    expect secure.request.query to be "x=one%20two"
+    expect MiniServeHttp.query_value(secure.request.query_params, "x") to be "one two"
+    set query_only to MiniServeHttp.parse_request("GET http://example.test?q=a+b HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect query_only.ok to be yes
+    expect query_only.request.path to be "/"
+    expect MiniServeHttp.query_value(query_only.request.query_params, "q") to be "a b"
+    set asterisk to MiniServeHttp.parse_request("OPTIONS * HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect asterisk.ok to be yes
+    expect asterisk.request.path to be "*"
+end
+
+test "parser hardening enforces transfer framing and forbidden trailers"
+    import MiniServeHttp
+    set gzip to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
+    expect gzip.ok to be no
+    expect gzip.fatal to be yes
+    expect gzip.message to be "unsupported transfer-encoding"
+    set doubled to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n")
+    expect doubled.ok to be no
+    expect doubled.fatal to be yes
+    expect doubled.message to be "unsupported transfer-encoding"
+    set empty_te to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: , \r\n\r\n")
+    expect empty_te.ok to be no
+    expect empty_te.fatal to be yes
+    set forbidden to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 1\r\n\r\n")
+    expect forbidden.ok to be no
+    expect forbidden.fatal to be yes
+    expect forbidden.message to be "forbidden trailer header"
+    set allowed to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trace: ok\r\n\r\n")
+    expect allowed.ok to be yes
+    expect allowed.request.body to be ""
+end
+
+test "parser hardening accepts chunk extensions and rejects bad chunk sizes"
+    import MiniServeHttp
+    set extended to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nA;name=value\r\n0123456789\r\n0\r\n\r\n")
+    expect extended.ok to be yes
+    expect extended.request.body to be "0123456789"
+    set bad_size to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n")
+    expect bad_size.ok to be no
+    expect bad_size.fatal to be yes
+    expect bad_size.message to be "invalid chunk size"
+    set bad_terminator to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloX\r\n0\r\n\r\n")
+    expect bad_terminator.ok to be no
+    expect bad_terminator.fatal to be yes
+    expect bad_terminator.message to be "invalid chunk terminator"
+end
+
+test "parser hardening rejects folded headers and control characters"
+    import MiniServeHttp
+    import MiniServeText
+    set folded to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\r\n\tb\r\n\r\n")
+    expect folded.ok to be no
+    expect folded.fatal to be yes
+    expect folded.message to be "obsolete line folding"
+    set padded_name to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost : x\r\n\r\n")
+    expect padded_name.ok to be no
+    expect padded_name.fatal to be yes
+    expect padded_name.message to be "whitespace before header colon"
+    set del_value to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: x\r\nX-Test: a" + bytes_text([127]) + "b\r\n\r\n")
+    expect del_value.ok to be no
+    expect del_value.fatal to be yes
+    expect del_value.message to be "invalid control character in header"
+    set nul_target to MiniServeHttp.parse_request("GET /a" + bytes_text([0]) + "b HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect nul_target.ok to be no
+    expect nul_target.fatal to be yes
+    expect nul_target.message to be "invalid control character in request target"
+end
