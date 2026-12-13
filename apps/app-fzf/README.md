@@ -117,12 +117,6 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
   preview/history internals, argv validation, matching internals, bindings,
   atomic writes, CLI status codes, persistence, import failures, and file
   collisions.
-- `tests/app-fzf_recovery_edge_test.rbl` - recovery coverage for degenerate
-  terminal heights, raw-key collection, filter-output separators, usage/version
-  text, finished interactive loops, `fz_main`, clamped slices, unsigned parsing,
-  missing operands, history snapshot/recover/clear/export failures, unwritable
-  writes, argv conflicts, missing inputs, batch scheduling, and safe-write
-  cleanup.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Usage
@@ -162,7 +156,7 @@ rb run src/app-fzf.rb --stream --preview-command 'bat --color=always {r}' --filt
 | `--preview` | Show the preview pane (default). |
 | `--no-preview` | Hide the preview pane. |
 | `--preview-lines N` | Number of preview lines, maximum 10000. |
-| `--preview-offset N` | Start the preview at line `N`, at most 10000. |
+| `--preview-offset N` | Start the preview at line `N`. |
 | `--preview-command CMD` / `--preview-cmd CMD` | Expand `CMD` placeholders into a preview-command request; output is applied only for the current generation/item. |
 | `--candidate-limit N` / `--candidate-history-limit N` | Keep at most `N` recent streaming candidates; `0` keeps all (default 0). Aliases: `--stream-limit`, `--memory-limit`. |
 | `--redraw-ms N` | Coalesce streaming redraws to at most one per `N` milliseconds (default 30). |
@@ -383,8 +377,4 @@ adds chunk/worker ranking parity above the lazy threshold, the recover-history C
 action, empty-file persistence, invalid import recovery, and degenerate batch
 planning. The edge suite adds fast/full scoring parity, true subsequence
 semantics above the lazy threshold, lazy first/last bindings, and maximum-result
-selection on lazy states. The recovery edge suite adds coverage for degenerate
-heights, raw-key collection, output separators, finished loops, `fz_main`,
-clamped ranges, malformed unsigned values, missing operands, history recovery
-failures, unwritable writes, argv conflicts, missing inputs, batch planning, and
-safe-write cleanup.
+selection on lazy states.

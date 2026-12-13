@@ -82,9 +82,6 @@ module AppHttpd
     end
 
     to take_bytes(tb_value, tb_count)
-        if not is_text(tb_value) then
-            give back ""
-        end
         set tb_bytes to bytes_from_text(tb_value)
         set tb_size to tb_count
         if tb_size < 0 then
@@ -97,9 +94,6 @@ module AppHttpd
     end
 
     to take_bytes_checked(tbc_value, tbc_count)
-        if not is_text(tbc_value) then
-            give back {ok: no, text: "", message: "invalid body encoding"}
-        end
         set tbc_bytes to bytes_from_text(tbc_value)
         set tbc_size to tbc_count
         if tbc_size < 0 then
@@ -170,9 +164,6 @@ module AppHttpd
     end
 
     to hex_value(hv_char)
-        if not is_text(hv_char) then
-            give back nothing
-        end
         if length(hv_char) is not 1 then
             give back nothing
         end
@@ -293,9 +284,6 @@ module AppHttpd
     // ---- target, query and header helpers ----------------------------------
 
     to absolute_target_tail(att_rest)
-        if not is_text(att_rest) then
-            give back "/"
-        end
         set att_slash to text.index_of(att_rest, "/")
         set att_question to text.index_of(att_rest, "?")
         set att_cut to att_slash
@@ -659,9 +647,6 @@ module AppHttpd
     // ---- HTTP/1.1 request parsing ------------------------------------------
 
     to find_header_end(fh_text)
-        if not is_text(fh_text) then
-            give back {found: no, index: 0, width: 0}
-        end
         set fh_crlf to text.index_of(fh_text, "\r\n\r\n")
         set fh_lf to text.index_of(fh_text, "\n\n")
         set fh_pos to nothing
@@ -686,9 +671,6 @@ module AppHttpd
     end
 
     to split_header_lines(sh_text)
-        if not is_text(sh_text) then
-            give back []
-        end
         set sh_value to text.replace(sh_text, "\r\n", "\n")
         set sh_value to text.replace(sh_value, "\r", "\n")
         give back text.split(sh_value, "\n")
@@ -696,9 +678,6 @@ module AppHttpd
 
     to split_whitespace(sw_text)
         set sw_result to []
-        if not is_text(sw_text) then
-            give back sw_result
-        end
         set sw_current to ""
         set sw_i to 0
         while sw_i < length(sw_text)
@@ -744,9 +723,6 @@ module AppHttpd
     end
 
     to parse_header_line(ph_line)
-        if not is_text(ph_line) then
-            give back {ok: no, message: "malformed header"}
-        end
         set ph_colon to text.index_of(ph_line, ":")
         if ph_colon is nothing then
             give back {ok: no, message: "malformed header"}
@@ -775,9 +751,6 @@ module AppHttpd
         set hdl_result to nothing
         set hdl_seen to no
         set hdl_conflict to no
-        if not is_text(hdl_text) then
-            give back nothing
-        end
         for each hdl_line in split_header_lines(hdl_text)
             if trim(hdl_line) is not "" then
                 set hdl_first to char_at(hdl_line, 0)
@@ -812,9 +785,6 @@ module AppHttpd
     end
 
     to decode_chunked_limited(dc_text, dc_max, dc_max_header, dc_framing)
-        if not is_text(dc_text) then
-            give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: "", consumed: 0, message: "chunked body is not text"}
-        end
         set dc_pos to 0
         set dc_body to ""
         while yes
@@ -1522,9 +1492,6 @@ module AppHttpd
     // ---- static asset server ------------------------------------------------
 
     to mime_type(mt_path)
-        if not is_text(mt_path) then
-            give back "application/octet-stream"
-        end
         set mt_ext to path.extension(mt_path)
         if mt_ext is nothing then
             give back "application/octet-stream"

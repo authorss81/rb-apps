@@ -101,11 +101,10 @@ module Hexyl
         if is_number(value) is no then
             give back no
         end
-        set hx_is_byte__ib_number to math.floor(value)
-        if hx_is_byte__ib_number < 0 then
+        if value < 0 then
             give back no
         end
-        if hx_is_byte__ib_number > 255 then
+        if value > 255 then
             give back no
         end
         give back yes
@@ -1178,12 +1177,6 @@ module Hexyl
         give back hx_stream_finish__sf_finish
     end
     to hx_stream_byte_at(data, source_size, offset, finish, index, row)
-        if is_number(source_size) is no or is_number(offset) is no or is_number(finish) is no or is_number(index) is no then
-            give back nothing
-        end
-        if is_record(row) is no then
-            give back nothing
-        end
         set hx_stream_byte_at__sba_at to offset + index
         if hx_stream_byte_at__sba_at >= source_size then
             give back nothing
@@ -1360,13 +1353,6 @@ module Hexyl
         give back hx_render_line(data, offset, width, yes, length(data))
     end
     to hx_column_header_sized(width, offset_width)
-        if is_number(width) is no then
-            set width to 0
-        end
-        set width to math.floor(width)
-        if width < 0 then
-            set width to 0
-        end
         set hx_column_header_sized__chs_cells to []
         set hx_column_header_sized__chs_index to 0
         while hx_column_header_sized__chs_index < width
@@ -1379,16 +1365,6 @@ module Hexyl
         give back hx_fit("Offset", offset_width) + "  " + text.join(hx_column_header_sized__chs_cells, " ") + "  |" + hx_fit("ASCII", width) + "|"
     end
     to hx_column_header_view(width, offset_width, view)
-        if is_number(width) is no then
-            set width to 0
-        end
-        set width to math.floor(width)
-        if width < 0 then
-            set width to 0
-        end
-        if is_record(view) is no then
-            set view to hx_default_view()
-        end
         set hx_column_header_view__cv_cells to []
         set hx_column_header_view__cv_index to 0
         while hx_column_header_view__cv_index < width
@@ -1410,20 +1386,6 @@ module Hexyl
         give back hx_column_header_sized(width, OFFSET_DIGITS)
     end
     to hx_page_slice(data, offset, rows, width, use_color, finish, match, match_length)
-        if is_number(rows) is no or is_number(width) is no then
-            give back []
-        end
-        set rows to math.floor(rows)
-        set width to math.floor(width)
-        if rows < 1 or width < 1 then
-            give back []
-        end
-        if is_number(offset) is no then
-            give back []
-        end
-        if is_number(finish) is no then
-            set finish to length(data)
-        end
         set hx_page_slice__ps_lines to []
         set hx_page_slice__ps_row to 0
         while hx_page_slice__ps_row < rows
@@ -1440,23 +1402,6 @@ module Hexyl
         give back hx_page_slice__ps_lines
     end
     to hx_page_slice_view(data, offset, rows, width, use_color, finish, match, match_length, view)
-        if is_number(rows) is no or is_number(width) is no then
-            give back []
-        end
-        set rows to math.floor(rows)
-        set width to math.floor(width)
-        if rows < 1 or width < 1 then
-            give back []
-        end
-        if is_number(offset) is no then
-            give back []
-        end
-        if is_number(finish) is no then
-            set finish to length(data)
-        end
-        if is_record(view) is no then
-            set view to hx_default_view()
-        end
         set hx_page_slice_view__pv_lines to []
         set hx_page_slice_view__pv_row to 0
         set hx_page_slice_view__pv_last to offset
