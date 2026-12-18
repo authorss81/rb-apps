@@ -9,8 +9,8 @@
 ## [BLOCKED_BY_CORE] REDIS-006 - Native keyed MAC / HMAC unavailable
 - Impact: Snapshots cannot use a core-provided standard HMAC for keyed integrity.
 - Evidence: `crypto.hmac_sha256` fails with `Unknown function 'bytes_hex'` in Redblue v0.8.0, and no other keyed MAC primitive is exposed.
-- Current behavior: Unkeyed snapshots use SHA-256 as a corruption-only checksum with constant-time comparison. Setting `snapshot_key` / `--snapshot-key` switches to `keyed-sha256-v1`, a deterministic double SHA-256 construction over the key and payload, and rejects missing or mismatched keys. The README documents that this is not a formally standardized HMAC.
-- Needed from core: a working HMAC-SHA256 or other keyed MAC API.
+- Current behavior: Unkeyed snapshots use SHA-256 as a corruption-only checksum with constant-time comparison. Setting `snapshot_key` / `--snapshot-key` writes `integrity: "hmac-sha256-v1"` with an `integrity_profile: "keyed-sha256-v1"` marker and verifies a pure-Redblue HMAC-SHA256 over the `rb-redis-snapshot-v1:` domain prefix plus the encoded body, rejecting missing, oversized, or mismatched keys.
+- Needed from core: a working native HMAC-SHA256 or other keyed MAC API.
 
 ## Notes
 - Slice 2 CLI durability hardening made `--aof` share the automatic AOF write
@@ -35,3 +35,15 @@
   millisecond deadline are rejected before mutating a key, and `COMMAND
   GETKEYS FLUSHALL` now reports a keyless command. Added
   `rb-redis_slice3_final_hardening_test.rbl`. No new core blockers.
+
+## [BLOCKED_BY_CORE] REDIS-007 - Native symlink canonicalization unavailable
+- Impact: Persistence paths cannot be canonicalized through `realpath`/`lstat`/`readlink`/`is_symlink`; a pre-existing symlink inside the base directory can still redirect I/O outside it between validation and the file operation.
+- Evidence: Redblue v0.8.0 exposes no `files.realpath`, `files.lstat`, `files.readlink`, or `files.is_symlink` API.
+- Current behavior: `path_is_safe` and `path_target_ok` enforce lexical safety plus `path.resolve` containment under `persistence_base`, reject components detected as symlinks with opportunistic `files.lstat`/`files.realpath`/`path.realpath` probes and parent-listing comparisons, and use temp-file rename writes. Rejections cover absolute paths, traversal, backslashes, control characters, empty segments, and detected symlink components before any read or write; a validation-to-write race remains.
+- Needed from core: a canonical path/symlink inspection API with `O_NOFOLLOW`-style atomic open.
+
+## [BLOCKED_BY_CORE] REDIS-008 - Pre-read stat and durable fsync unavailable
+- Impact: Oversized persistence files can be fully read before `MAX_SNAPSHOT_BYTES`/`aof_byte_limit` can be enforced, and AOF appends cannot be flushed or locked before replying.
+- Evidence: Redblue exposes no `files.stat`/`files.size`, `files.read_chunk`, `fsync`, or advisory file-lock API; `files.lstat` is opportunistically probed in try/catch when available.
+- Current behavior: `read_file_capped` checks any numeric size returned by `files.lstat` before reading when available and always checks `byte_length` after reading; AOF writes use append/temp-rename and cap byte counts before writing or logging.
+- Needed from core: pre-read file metadata/streaming reads and an fsync/lock primitive.

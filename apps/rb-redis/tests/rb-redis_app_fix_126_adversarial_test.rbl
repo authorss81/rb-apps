@@ -1,0 +1,149 @@
+test "app-fix-126 adversarial: canonicalization and permission failures fail closed"
+    import RbRedis
+    set invalid_canon to RbRedis.path_canonical_best_effort(nothing)
+    expect invalid_canon.ok to be no
+    set invalid_resolved to RbRedis.path_resolve_under(".", nothing)
+    expect invalid_resolved.ok to be no
+    set absolute_resolved to RbRedis.path_resolve_under(".", "/tmp/rb_redis_escape")
+    expect absolute_resolved.ok to be no
+    expect contains(absolute_resolved.message, "safe relative path") to be yes
+end
+
+test "app-fix-126 adversarial: symlink target swaps are refused by save and AOF append"
+    import RbRedis
+    set symlink_path to "tests/fixtures/escape_dir/rb_redis_app_fix_126_target"
+    set outside_path to "/tmp/rb_redis_app_fix_126_target"
+    expect RbRedis.path_is_symlink("tests/fixtures/escape_dir") to be yes
+    expect RbRedis.path_has_symlink_component(symlink_path) to be yes
+    expect files.exists(outside_path) to be no
+
+    set saved to RbRedis.save_snapshot(RbRedis.new_server(0), symlink_path)
+    expect saved.ok to be no
+    expect contains(saved.message, "symlink") to be yes
+    expect files.exists(outside_path) to be no
+
+    set appended to RbRedis.aof_append(symlink_path, ["SET", "a", "1"])
+    expect appended.ok to be no
+    expect contains(appended.message, "symlink") to be yes
+    expect files.exists(outside_path) to be no
+
+    set atomic to RbRedis.write_file_atomic(symlink_path, "payload", "test file")
+    expect atomic.ok to be no
+    expect contains(atomic.message, "symlink") to be yes
+    expect files.exists(outside_path) to be no
+end
+
+test "app-fix-126 adversarial: secrets longer than 4096 bytes compare over every byte"
+    import RbRedis
+    set secret_a to text.pad("", 5000, "a")
+    set secret_b to secret_a + "b"
+    set secret_c to "b" + secret_a
+    expect RbRedis.constant_time_equal(secret_a, secret_a) to be yes
+    expect RbRedis.constant_time_equal(secret_a, secret_b) to be no
+    expect RbRedis.constant_time_equal(secret_a, secret_c) to be no
+    expect RbRedis.constant_time_equal("", "") to be yes
+    expect RbRedis.constant_time_equal("", secret_a) to be no
+end
+
+test "app-fix-126 adversarial: 10k-element arrays respect output budgets without quadratic encoding"
+    import RbRedis
+    set values to []
+    set i to 0
+    while i < 10000
+        set values to push(values, to_text(i))
+        set i to i + 1
+    end
+    set full to RbRedis.encode_array(values)
+    expect starts_with(full, "*10000\r\n") to be yes
+    expect RbRedis.byte_length(full) > 30000 to be yes
+
+    set limited to RbRedis.configure_server(RbRedis.new_server(0), {max_output: 128})
+    expect limited.ok to be yes
+    set bounded to RbRedis.encode_array_for(limited.server, values)
+    expect starts_with(bounded, "-ERR ") to be yes
+    expect contains(bounded, "maximum output size") to be yes
+end
+
+test "app-fix-126 adversarial: RANDOMKEY reaches more than 1632 distinct keys"
+    import RbRedis
+    set entries to []
+    set i to 0
+    while i < 2048
+        set entries to push(entries, {key: "k" + to_text(i), value: to_text(i)})
+        set i to i + 1
+    end
+    set seen to []
+    set nonce to 0
+    while nonce < 5000
+        set picked to RbRedis.random_choice_with_nonce(entries, nonce)
+        set seen to RbRedis.store_set(seen, picked.key, 1)
+        set nonce to nonce + 1
+    end
+    expect length(seen) > 1632 to be yes
+    expect RbRedis.random_choice_with_nonce([], 1) to be nothing
+end
+
+test "app-fix-126 adversarial: multibyte KEYS brackets and response byte boundaries are exact"
+    import RbRedis
+    expect RbRedis.glob_match("[é]", "é") to be yes
+    expect RbRedis.glob_match("[é]", "è") to be no
+    expect RbRedis.glob_match("[a-z]", "é") to be no
+    expect RbRedis.encode_bulk("é") to be "$2\r\né\r\n"
+    expect RbRedis.byte_length(RbRedis.encode_bulk("é")) to be 8
+
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET é one\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET è two\r\n").server
+    set matched to RbRedis.execute_text(server, 1, "KEYS [é]\r\n")
+    expect matched.response to be "*1\r\n$2\r\né\r\n"
+end
+
+test "app-fix-126 adversarial: decimal divisors reject zero negative and non-finite values"
+    import RbRedis
+    expect RbRedis.divide_decimal_small("1234", 1000) to be "1"
+    expect RbRedis.divide_decimal_small("1234", 0) to be nothing
+    expect RbRedis.divide_decimal_small("1234", -100) to be nothing
+    set huge_divisor to 1e300
+    expect RbRedis.divide_decimal_small("1234", huge_divisor) to be nothing
+    expect RbRedis.divide_decimal_small("1234", 9007199254740992) to be nothing
+    expect RbRedis.divide_decimal_small("1234", 1.5) to be nothing
+end
+
+test "app-fix-126 adversarial: non-finite and 1e300 configuration values are rejected"
+    import RbRedis
+    set infinity_caught to no
+    try
+        set infinity to to_number("Infinity")
+    catch error
+        set infinity_caught to yes
+    end
+    expect infinity_caught to be yes
+    set huge to 1e300
+    set above_safe to 9007199254740992
+    expect RbRedis.is_whole_number(huge) to be no
+    expect RbRedis.is_whole_number(above_safe) to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_input: huge}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_output: huge}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_clients: above_safe}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {idle_timeout: huge}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_keys: above_safe}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_store_bytes: huge}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_queued: above_safe}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_watched: huge}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_aof_bytes: above_safe}).ok to be no
+
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set key_config to RbRedis.execute_text(server, 1, "CONFIG SET max-keys 1000001\r\n")
+    expect starts_with(key_config.response, "-ERR ") to be yes
+    expect contains(key_config.response, "within bounds") to be yes
+    set huge_config to RbRedis.execute_text(server, 1, "CONFIG SET max-keys 9007199254740992\r\n")
+    expect starts_with(huge_config.response, "-ERR ") to be yes
+    set input_config to RbRedis.execute_text(server, 1, "CONFIG SET max-input-bytes 134217729\r\n")
+    expect starts_with(input_config.response, "-ERR ") to be yes
+    expect contains(input_config.response, "within bounds") to be yes
+    set timeout_config to RbRedis.execute_text(server, 1, "CONFIG SET timeout 86401\r\n")
+    expect starts_with(timeout_config.response, "-ERR ") to be yes
+    expect contains(timeout_config.response, "within bounds") to be yes
+end

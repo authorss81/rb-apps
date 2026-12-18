@@ -1,0 +1,253 @@
+test "app-fix-126: whitespace-only requirepass cannot silently enable or disable auth"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set configured to RbRedis.configure_server(RbRedis.new_server(0), {requirepass: "   "})
+    expect configured.ok to be yes
+    expect RbRedis.auth_configured(configured.server) to be no
+
+    set set_pass to RbRedis.execute_text(server, 1, "CONFIG SET requirepass \"   \"\r\n")
+    expect set_pass.response to be "+OK\r\n"
+    expect RbRedis.auth_configured(set_pass.server) to be no
+    expect contains(RbRedis.execute_text(set_pass.server, 1, "CONFIG GET requirepass\r\n").response, "requirepass") to be yes
+    set allowed to RbRedis.execute_text(set_pass.server, 1, "SET after_ws 1\r\n")
+    expect allowed.response to be "+OK\r\n"
+    expect RbRedis.store_get(allowed.server.store, "after_ws").value to be "1"
+
+    set long_pass to RbRedis.execute_text(allowed.server, 1, "CONFIG SET requirepass " + text.pad("", 5000, "x") + "\r\n")
+    expect starts_with(long_pass.response, "-ERR ") to be yes
+    expect contains(long_pass.response, "too long") to be yes
+end
+
+test "app-fix-126: requirepass gates every data command and queued writes"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET original value\r\n").server
+    set secured to RbRedis.execute_text(server, 1, "CONFIG SET requirepass secret\r\n")
+    expect secured.response to be "+OK\r\n"
+    set server to secured.server
+
+    set get_denied to RbRedis.execute_text(server, 1, "GET original\r\n")
+    expect starts_with(get_denied.response, "-NOAUTH") to be yes
+    set set_denied to RbRedis.execute_text(get_denied.server, 1, "SET injected 1\r\n")
+    expect starts_with(set_denied.response, "-NOAUTH") to be yes
+    expect RbRedis.store_get(set_denied.server.store, "injected").found to be no
+    set multi_denied to RbRedis.execute_text(set_denied.server, 1, "MULTI\r\nSET queued 1\r\nEXEC\r\n")
+    expect starts_with(multi_denied.response, "-NOAUTH") to be yes
+    expect RbRedis.store_get(multi_denied.server.store, "queued").found to be no
+    set ping_ok to RbRedis.execute_text(multi_denied.server, 1, "PING\r\n")
+    expect ping_ok.response to be "+PONG\r\n"
+
+    set authed to RbRedis.execute_text(ping_ok.server, 1, "AUTH secret\r\n")
+    expect authed.response to be "+OK\r\n"
+    expect RbRedis.execute_text(authed.server, 1, "GET original\r\n").response to be "$5\r\nvalue\r\n"
+    expect RbRedis.execute_text(authed.server, 1, "SET injected 1\r\n").response to be "+OK\r\n"
+end
+
+test "app-fix-126: auth and snapshot comparisons are byte exact for Unicode"
+    import RbRedis
+    expect RbRedis.constant_time_equal("secret", "secret") to be yes
+    expect RbRedis.constant_time_equal("héllo", "héllo") to be yes
+    expect RbRedis.constant_time_equal("héllo", "hello") to be no
+    expect RbRedis.constant_time_equal("é", "e") to be no
+    expect RbRedis.constant_time_equal("secret", "secre") to be no
+    expect RbRedis.constant_time_equal("secret", "secrets") to be no
+end
+
+test "app-fix-126: keyed snapshot rejects non-hex checksums and oversized keys"
+    import RbRedis
+    set server to RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: "snapshot-secret"})
+    expect server.ok to be yes
+    set encoded to RbRedis.snapshot_encode(server.server).text
+    set checksum to RbRedis.slice_safe(encoded, 0, 64)
+    set body to RbRedis.slice_safe(encoded, 65, length(encoded) - 65)
+    set tampered to "ZZ" + RbRedis.slice_safe(checksum, 2, 62) + " " + body
+    set decoded to RbRedis.snapshot_decode_keyed(tampered, "snapshot-secret")
+    expect decoded.ok to be no
+    expect contains(decoded.message, "hexadecimal") to be yes
+    set oversized to RbRedis.snapshot_decode_keyed(encoded, text.pad("", 5000, "k"))
+    expect oversized.ok to be no
+    expect contains(oversized.message, "too long") to be yes
+    expect RbRedis.snapshot_decode_keyed(encoded, "snapshot-secret").ok to be yes
+end
+
+test "app-fix-126: store queue and watch limits are enforced and observable"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set limited to RbRedis.execute_text(server, 1, "CONFIG SET max-keys 2\r\n")
+    expect limited.response to be "+OK\r\n"
+    set server to limited.server
+    set server to RbRedis.execute_text(server, 1, "SET a 1\r\nSET b 2\r\n").server
+    set key_failed to RbRedis.execute_text(server, 1, "SET c 3\r\n")
+    expect starts_with(key_failed.response, "-ERR ") to be yes
+    expect contains(key_failed.response, "keys") to be yes
+    expect RbRedis.execute_text(key_failed.server, 1, "DBSIZE\r\n").response to be ":2\r\n"
+
+    set byte_limited to RbRedis.execute_text(key_failed.server, 1, "CONFIG SET max-store-bytes 8\r\n")
+    expect byte_limited.response to be "+OK\r\n"
+    set byte_failed to RbRedis.execute_text(byte_limited.server, 1, "SET a 123456789\r\n")
+    expect starts_with(byte_failed.response, "-ERR ") to be yes
+    expect contains(byte_failed.response, "byte limit") to be yes
+
+    set queue_limited to RbRedis.execute_text(byte_failed.server, 1, "CONFIG SET max-queued 1\r\n")
+    set server to queue_limited.server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\nSET q1 1\r\n").server
+    set queue_failed to RbRedis.execute_text(server, 1, "SET q2 2\r\n")
+    expect starts_with(queue_failed.response, "-ERR ") to be yes
+    expect contains(queue_failed.response, "queue is full") to be yes
+    set server to RbRedis.execute_text(queue_failed.server, 1, "DISCARD\r\n").server
+
+    set watch_limited to RbRedis.execute_text(server, 1, "CONFIG SET max-watched 1\r\n")
+    set watch_failed to RbRedis.execute_text(watch_limited.server, 1, "WATCH a b\r\n")
+    expect starts_with(watch_failed.response, "-ERR ") to be yes
+    expect contains(watch_failed.response, "watched keys") to be yes
+    set watch_dup to RbRedis.execute_text(watch_failed.server, 1, "WATCH a a\r\n")
+    expect watch_dup.response to be "+OK\r\n"
+end
+
+test "app-fix-126: array responses honor output caps and item bounds"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set capped to RbRedis.execute_text(server, 1, "CONFIG SET max-output-bytes 16\r\n")
+    expect capped.response to be "+OK\r\n"
+    set server to RbRedis.accept_client(capped.server, 2).server
+    set server to RbRedis.execute_text(server, 2, "MSET a 1 b 2 c 3 d 4 e 5\r\n").server
+    set keys_result to RbRedis.execute_text(server, 2, "KEYS *\r\n")
+    expect starts_with(keys_result.response, "-ERR ") to be yes
+    set huge to []
+    set j to 0
+    while j < 10001
+        set huge to push(huge, "a")
+        set j to j + 1
+    end
+    expect starts_with(RbRedis.encode_array_for(nothing, huge), "-ERR ") to be yes
+end
+
+test "app-fix-126: offset based RESP parsing handles large multibyte arrays"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set raw to "*101\r\n$4\r\nMSET\r\n"
+    set i to 0
+    while i < 50
+        set raw to raw + "$1\r\nk\r\n$2\r\né\r\n"
+        set i to i + 1
+    end
+    set parsed to RbRedis.parse_command(raw)
+    expect parsed.ok to be yes
+    expect length(parsed.command) to be 101
+    expect parsed.consumed to be length(raw)
+    set executed to RbRedis.execute_text(server, 1, raw)
+    expect executed.response to be "+OK\r\n"
+    expect RbRedis.store_get(executed.server.store, "k").value to be "é"
+    set bad_crlf to RbRedis.parse_command("*1\r\n$3\r\nSET\n")
+    expect bad_crlf.ok to be no
+end
+
+test "app-fix-126: file reads are capped and rewrites are atomic"
+    import RbRedis
+    set path to "tests/.rb_redis_appfix126_capped.aof"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(path, "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n")
+    set small to RbRedis.new_server(0)
+    set small.max_aof_bytes to 4
+    set rejected to RbRedis.aof_replay(small, path)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "exceeds maximum size") to be yes
+    expect RbRedis.read_file_capped(path, 4, "test file").ok to be no
+
+    set atomic_path to "tests/.rb_redis_appfix126_atomic.txt"
+    if files.exists(atomic_path) then
+        files.delete(atomic_path)
+    end
+    set written to RbRedis.write_file_atomic(atomic_path, "payload", "test file")
+    expect written.ok to be yes
+    expect files.read(atomic_path) to be "payload"
+    expect files.exists(atomic_path + ".tmp") to be no
+    files.delete(atomic_path)
+    files.delete(path)
+end
+
+test "app-fix-126: paths are canonicalized under the configured base directory"
+    import RbRedis
+    expect RbRedis.path_resolve_under(".", "tests/allowed.txt").ok to be yes
+    expect RbRedis.path_resolve_under("tests", "../outside.txt").ok to be no
+    expect RbRedis.path_resolve_under("tests", "sub/../../outside.txt").ok to be no
+    expect RbRedis.path_is_safe("tests/../outside.txt") to be no
+    expect RbRedis.path_is_safe("tests/allowed.txt") to be yes
+end
+
+test "app-fix-126: persistence paths are confined to the configured base directory"
+    import RbRedis
+    set base_server to RbRedis.configure_server(RbRedis.new_server(0), {persistence_base: "tests"})
+    expect base_server.ok to be yes
+    expect RbRedis.path_target_ok(base_server.server, "tests/allowed.snapshot").ok to be yes
+    expect RbRedis.path_target_ok(base_server.server, "tests/../outside.snapshot").ok to be no
+    set escaped to RbRedis.save_snapshot(base_server.server, "tests/../outside.snapshot")
+    expect escaped.ok to be no
+    set bad_name to RbRedis.config_set(base_server.server, "dbfilename", "../outside.snapshot")
+    expect bad_name.ok to be no
+    expect RbRedis.config_set(base_server.server, "dbfilename", "allowed.snapshot").ok to be yes
+end
+
+test "app-fix-126: AOF transaction rollback is atomic and restores prior bytes"
+    import RbRedis
+    set path to "tests/.rb_redis_appfix126_tx.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set named to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n")
+    expect named.response to be "+OK\r\n"
+    set server to RbRedis.execute_text(named.server, 1, "CONFIG SET appendonly yes\r\n").server
+    set seeded to RbRedis.execute_text(server, 1, "SET seed value\r\n")
+    expect seeded.response to be "+OK\r\n"
+    set server to seeded.server
+    set before to files.read(path)
+    set first_frame to "*3\r\n$3\r\nSET\r\n$5\r\ntxone\r\n$1\r\n1\r\n"
+    set cap to length(before) + length(first_frame)
+    set capped to RbRedis.execute_text(server, 1, "CONFIG SET max-aof-bytes " + to_text(cap) + "\r\n")
+    expect capped.response to be "+OK\r\n"
+    set tx to RbRedis.execute_text(capped.server, 1, "MULTI\r\nSET txone 1\r\nSET txtwo 2\r\nEXEC\r\n")
+    expect contains(tx.response, "append-only persistence failed") to be yes
+    expect RbRedis.store_get(tx.server.store, "txone").found to be no
+    expect RbRedis.store_get(tx.server.store, "txtwo").found to be no
+    expect files.read(path) to be before
+    expect files.exists(path + ".tmp") to be no
+    expect tx.server.shutting_down to be no
+    files.delete(path)
+end
+
+test "app-fix-126: AOF rollback failures are surfaced and fail closed"
+    import RbRedis
+    set path to "tests/.rb_redis_appfix126_failclose.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp", "tests.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set named to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n")
+    set server to RbRedis.execute_text(named.server, 1, "CONFIG SET appendonly yes\r\n").server
+    set seeded to RbRedis.execute_text(server, 1, "SET seed value\r\n")
+    set server to seeded.server
+    set tx to RbRedis.execute_text(seeded.server, 1, "MULTI\r\nSET txone 1\r\nCONFIG SET appendfilename tests\r\nSET txtwo 2\r\nEXEC\r\n")
+    expect contains(tx.response, "append-only rollback failed") to be yes
+    expect contains(tx.response, "fail-closed") to be yes
+    expect tx.server.shutting_down to be yes
+    expect RbRedis.store_get(tx.server.store, "txone").found to be no
+    expect RbRedis.store_get(tx.server.store, "txtwo").found to be no
+    expect files.exists("tests.tmp") to be no
+    files.delete(path)
+end

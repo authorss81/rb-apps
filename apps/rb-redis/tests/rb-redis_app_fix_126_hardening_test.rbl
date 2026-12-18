@@ -1,0 +1,342 @@
+test "app-fix-126: INCR/APPEND/SETRANGE/SETEX reject capacity atomically"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET max-keys 1\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET k 1\r\n").server
+
+    set incr_fail to RbRedis.execute_text(server, 1, "INCR other\r\n")
+    expect starts_with(incr_fail.response, "-ERR ") to be yes
+    expect RbRedis.store_get(incr_fail.server.store, "other").found to be no
+    expect RbRedis.store_get(incr_fail.server.store, "k").value to be "1"
+
+    set append_fail to RbRedis.execute_text(incr_fail.server, 1, "APPEND other x\r\n")
+    expect starts_with(append_fail.response, "-ERR ") to be yes
+    expect RbRedis.store_get(append_fail.server.store, "other").found to be no
+
+    set setrange_fail to RbRedis.execute_text(append_fail.server, 1, "SETRANGE other 0 x\r\n")
+    expect starts_with(setrange_fail.response, "-ERR ") to be yes
+    expect RbRedis.store_get(setrange_fail.server.store, "other").found to be no
+
+    set setex_fail to RbRedis.execute_text(setrange_fail.server, 1, "SETEX other 10 v\r\n")
+    expect starts_with(setex_fail.response, "-ERR ") to be yes
+    expect RbRedis.store_get(setex_fail.server.store, "other").found to be no
+    expect RbRedis.store_get(setex_fail.server.store, "k").value to be "1"
+end
+
+test "app-fix-126: MSET is atomic on capacity failure"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET max-keys 2\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET a 1\r\n").server
+    set failed to RbRedis.execute_text(server, 1, "MSET b 2 c 3\r\n")
+    expect starts_with(failed.response, "-ERR ") to be yes
+    expect RbRedis.store_get(failed.server.store, "a").value to be "1"
+    expect RbRedis.store_get(failed.server.store, "b").found to be no
+    expect RbRedis.store_get(failed.server.store, "c").found to be no
+    expect RbRedis.execute_text(failed.server, 1, "DBSIZE\r\n").response to be ":1\r\n"
+end
+
+test "app-fix-126: COPY and RENAME fail atomically on capacity/size limits"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET src value\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET max-keys 1\r\n").server
+
+    set copy_fail to RbRedis.execute_text(server, 1, "COPY src dst\r\n")
+    expect starts_with(copy_fail.response, "-ERR ") to be yes
+    expect RbRedis.store_get(copy_fail.server.store, "src").value to be "value"
+    expect RbRedis.store_get(copy_fail.server.store, "dst").found to be no
+
+    set rename_fail to RbRedis.execute_text(copy_fail.server, 1, "RENAME src dst\r\n")
+    expect starts_with(rename_fail.response, "-ERR ") to be yes
+    expect RbRedis.store_get(rename_fail.server.store, "src").value to be "value"
+    expect RbRedis.store_get(rename_fail.server.store, "dst").found to be no
+end
+
+test "app-fix-126: dispatch_event rejects invalid clock values"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set bad_neg to RbRedis.dispatch_event(server, {kind: "tick", now: -1})
+    expect bad_neg.ok to be no
+    expect contains(bad_neg.message, "clock") to be yes
+
+    set bad_frac to RbRedis.dispatch_event(server, {kind: "tick", now: 1.5})
+    expect bad_frac.ok to be no
+    expect contains(bad_frac.message, "clock") to be yes
+
+    set bad_huge to RbRedis.dispatch_event(server, {kind: "tick", now: 9007199254740992})
+    expect bad_huge.ok to be no
+
+    set ok to RbRedis.dispatch_event(server, {kind: "tick", now: 5})
+    expect ok.ok to be yes
+    expect ok.server.clock to be 5
+end
+
+test "app-fix-126: parser rejects oversized bulk lengths early"
+    import RbRedis
+    set parsed to RbRedis.parse_command("*1\r\n$9007199254740991\r\n")
+    expect parsed.ok to be no
+    expect parsed.need_more to be no
+    expect contains(parsed.message, "maximum allowed size") to be yes
+    set just_under to RbRedis.parse_command("*1\r\n$536870911\r\n")
+    expect just_under.ok to be no
+    expect just_under.need_more to be yes
+end
+
+test "app-fix-126: AOF replay allows only RESP write frames and reports errors"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_replay.aof"
+    try
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    catch error
+    end
+    files.write(path, "SET injected yes\r\n")
+    set server to RbRedis.new_server(0)
+    set replay_inline to RbRedis.aof_replay(server, path)
+    expect replay_inline.ok to be no
+    expect contains(replay_inline.message, "RESP") to be yes
+    expect RbRedis.store_get(replay_inline.server.store, "injected").found to be no
+
+    files.write(path, "*1\r\n$4\r\nSAVE\r\n")
+    set replay_admin to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replay_admin.ok to be no
+    expect contains(replay_admin.message, "non-write") to be yes
+
+    files.write(path, "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*3\r\n$6\r\nINCRBY\r\n$1\r\na\r\n$1\r\nx\r\n")
+    set replay_err to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replay_err.ok to be no
+    expect replay_err.applied to be 1
+    expect contains(replay_err.message, "rejected") to be yes
+
+    files.write(path, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+    set replay_ok to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replay_ok.ok to be yes
+    expect replay_ok.applied to be 1
+    expect RbRedis.store_get(replay_ok.server.store, "k").value to be "v"
+
+    try
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    catch error
+    end
+end
+
+test "app-fix-126: aof_verify rejects inline/non-write frames"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_verify.aof"
+    try
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    catch error
+    end
+    files.write(path, "CONFIG SET dir /tmp\r\n")
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be no
+    expect contains(verified.message, "RESP array") to be yes
+    try
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    catch error
+    end
+end
+
+test "app-fix-126: keyed snapshots use HMAC-SHA256 with domain separation"
+    import RbRedis
+    set key to "sécret-日本"
+    set server to RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: key})
+    expect server.ok to be yes
+    set server_state to RbRedis.execute_text(RbRedis.accept_client(server.server, 1).server, 1, "SET k v\r\n").server
+    set encoded to RbRedis.snapshot_encode(server_state).text
+    set clean to trim(encoded)
+    set body to RbRedis.slice_safe(clean, 65, length(clean) - 65)
+    set expected to RbRedis.hmac_sha256(key, "rb-redis-snapshot-v1:hmac-sha256-v1:" + body)
+    set actual to RbRedis.slice_safe(clean, 0, 64)
+    expect actual to be expected
+    set decoded to RbRedis.snapshot_decode_keyed(encoded, key)
+    expect decoded.ok to be yes
+    expect contains(encoded, "\"integrity\":\"hmac-sha256-v1\"") to be yes
+    expect contains(encoded, "\"integrity_profile\":\"keyed-sha256-v1\"") to be yes
+    expect RbRedis.snapshot_decode_keyed(encoded, "wrong-key").ok to be no
+    expect RbRedis.snapshot_decode_keyed(encoded, nothing).ok to be no
+
+    set wrong_payload to {format: "rb-redis-snapshot", version: 1, integrity: "keyed-sha256-v1", integrity_profile: "keyed-sha256-v1", entries: [], expires: [], clock: 0}
+    set wrong_body to json.stringify(wrong_payload)
+    set wrong_digest to RbRedis.hmac_sha256(key, "rb-redis-snapshot-v1:hmac-sha256-v1:" + wrong_body)
+    set wrong_mode to RbRedis.snapshot_decode_keyed(wrong_digest + " " + wrong_body, key)
+    expect wrong_mode.ok to be no
+    expect contains(wrong_mode.message, "checksum") to be yes
+
+    set unknown_payload to {format: "rb-redis-snapshot", version: 1, integrity: "future-mode-v9", entries: [], expires: [], clock: 0}
+    set unknown_body to json.stringify(unknown_payload)
+    set unknown_checksum to hash_sha256(unknown_body)
+    set unknown_mode to RbRedis.snapshot_decode_keyed(unknown_checksum + " " + unknown_body, nothing)
+    expect unknown_mode.ok to be no
+    expect contains(unknown_mode.message, "unknown snapshot integrity mode") to be yes
+
+    set unkeyed to RbRedis.snapshot_encode(RbRedis.new_server(0)).text
+    set unkeyed_with_key to RbRedis.snapshot_decode_keyed(unkeyed, key)
+    expect unkeyed_with_key.ok to be no
+    expect contains(unkeyed_with_key.message, "unkeyed") to be yes
+end
+
+test "app-fix-126: HMAC-SHA256 matches standard vectors for ASCII, Unicode, and long keys"
+    import RbRedis
+    expect RbRedis.hmac_sha256("key", "The quick brown fox jumps over the lazy dog") to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    expect RbRedis.hmac_sha256("sécret", "payload") to be "a64654cd90eba7c9bcbd4d4b87c07837243536af8cecca23e56bc9e8619fa357"
+    expect RbRedis.hmac_sha256("日本", "abc") to be "e486d207cb63525a40f5ca1ff47e10148f2b5d2c30f74097a505174e5faf0437"
+    set long_key to text.pad("", 65, "a")
+    expect RbRedis.hmac_sha256(long_key, "payload") to be "baeeb6cfa661ef79bc35c37bfe74f21e9474b6d3ba20137065b348cc03491b3a"
+end
+
+test "app-fix-126: feed_client rejects input that would exceed max_input before buffering"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set limited to RbRedis.configure_server(server, {max_input: 8})
+    expect limited.ok to be yes
+    set fed to RbRedis.feed_client(limited.server, 1, "*1\r\n$9007199254740991\r\n")
+    expect fed.ok to be yes
+    expect length(fed.errors) to be 1
+    set client to RbRedis.client_find(fed.server, 1)
+    expect client.input to be ""
+    expect client.closing to be yes
+end
+
+test "app-fix-126: max input and null bulk frames are rejected before execution"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set fed to RbRedis.feed_client(server, 1, "*1\r\n$536870911\r\n")
+    expect fed.ok to be yes
+    expect length(fed.errors) to be 1
+    expect contains(fed.errors[0], "input size") to be yes
+    set client to RbRedis.client_find(fed.server, 1)
+    expect client.closing to be yes
+    expect client.input to be ""
+
+    set frame to RbRedis.parse_command_frame("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$-1\r\n", yes)
+    expect frame.ok to be no
+    expect contains(frame.message, "null bulk") to be yes
+
+    set path to "tests/.rb_redis_fix126_null_bulk.aof"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set raw_null to "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$-1\r\n"
+    files.write(path, raw_null)
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be no
+    expect verified.invalid to be yes
+    expect verified.frames to be 0
+    expect contains(verified.message, "null bulk") to be yes
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be no
+    expect replayed.applied to be 0
+    expect contains(replayed.message, "null bulk") to be yes
+    expect RbRedis.store_get(replayed.server.store, "a").found to be no
+    files.delete(path)
+end
+
+test "app-fix-126: symlink parent components and oversized persistence reads are rejected"
+    import RbRedis
+    expect RbRedis.path_is_symlink("tests/fixtures/escape_dir") to be yes
+    expect RbRedis.path_has_symlink_component("tests/fixtures/escape_dir/target.txt") to be yes
+    set resolved to RbRedis.path_resolve_under(".", "tests/fixtures/escape_dir/target.txt")
+    expect resolved.ok to be no
+    expect contains(resolved.message, "symlink") to be yes
+    set escaped_path to "tests/fixtures/escape_dir/.rb_redis_escape_test"
+    set server to RbRedis.new_server(0)
+    set saved to RbRedis.save_snapshot(server, escaped_path)
+    expect saved.ok to be no
+    expect contains(saved.message, "symlink") to be yes
+    set loaded to RbRedis.load_snapshot(server, escaped_path)
+    expect loaded.ok to be no
+    expect contains(loaded.message, "symlink") to be yes
+    set appended to RbRedis.aof_append(escaped_path, ["SET", "a", "1"])
+    expect appended.ok to be no
+    expect contains(appended.message, "symlink") to be yes
+    set atomic to RbRedis.write_file_atomic(escaped_path, "x", "test file")
+    expect atomic.ok to be no
+    expect contains(atomic.message, "symlink") to be yes
+    expect files.exists("tests/fixtures/escape_dir/.rb_redis_escape_test") to be no
+
+    set capped_path to "tests/.rb_redis_fix126_oversized_read.txt"
+    files.write(capped_path, text.pad("", 2048, "z"))
+    set too_large to RbRedis.read_file_capped(capped_path, 1024, "test file")
+    expect too_large.ok to be no
+    expect contains(too_large.message, "exceeds maximum size") to be yes
+    set within_limit to RbRedis.read_file_capped(capped_path, 4096, "test file")
+    expect within_limit.ok to be yes
+    files.delete(capped_path)
+end
+
+test "app-fix-126: aof_verify and repair stay linear over many frames"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_many_frames.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set frame to "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+    set parts to []
+    set i to 0
+    while i < 2000
+        set parts to push(parts, frame)
+        set i to i + 1
+    end
+    set content to join(parts, "")
+    files.write(path, content)
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 2000
+    expect verified.bytes to be length(content)
+    expect verified.valid_bytes to be length(content)
+    expect verified.truncated to be no
+    expect verified.invalid to be no
+
+    set tail to "*1\r\n$4\r\nSE"
+    files.write(path, content + tail)
+    set truncated to RbRedis.aof_verify(path)
+    expect truncated.ok to be yes
+    expect truncated.frames to be 2000
+    expect truncated.truncated to be yes
+    expect truncated.bytes to be length(content) + length(tail)
+    set repaired to RbRedis.aof_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.frames to be 2000
+    expect files.read(path) to be content
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "app-fix-126: SETRANGE rejects large offsets before allocating and hex digits are numeric"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set limited to RbRedis.execute_text(server, 1, "CONFIG SET max-value-size 16\r\n")
+    expect limited.response to be "+OK\r\n"
+    set setrange_fail to RbRedis.execute_text(limited.server, 1, "SETRANGE key 500000000 x\r\n")
+    expect starts_with(setrange_fail.response, "-ERR ") to be yes
+    expect contains(setrange_fail.response, "maximum allowed size") to be yes
+    expect RbRedis.store_get(setrange_fail.server, "key").found to be no
+    expect RbRedis.hex_nibble("0") to be 0
+    expect RbRedis.hex_nibble("9") to be 9
+    expect RbRedis.hex_nibble("a") to be nothing
+    expect RbRedis.is_hex_text("0123456789abcdef", 16) to be yes
+    expect RbRedis.is_hex_text("0123456789abcdeg", 16) to be no
+end

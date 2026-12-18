@@ -49,7 +49,8 @@ timing-dependent sleeps.
   size/entry/clock/deadline validation bounds, and an optional keyed integrity
   mode (`snapshot_key` / `--snapshot-key`). Unkeyed mode remains a
   corruption-only SHA-256 checksum; keyed mode writes
-  `integrity: "keyed-sha256-v1"` and refuses mismatched or missing keys.
+  `integrity: "hmac-sha256-v1"` with a `keyed-sha256-v1` profile marker and
+  refuses mismatched or missing keys.
 - Append-only persistence: RESP command logs replay deterministically and
   recover from truncated tails, while `aof_rewrite` produces a compact log
   from the current keyspace.
@@ -109,10 +110,10 @@ apps/rb-redis/
   README.md
   rb.toml
   redblue.manifest
-  src/rb-redis.rbl             canonical entry point for new runs
-  src/rb-redis.rb              protocol, store, persistence, transactions, event loop, CLI
-  modules/RbRedis.rb           mirror of src/rb-redis.rb for `rb test` (keep in sync)
-  src/modules/RbRedis.rb       mirror of src/rb-redis.rb for `src/` imports (keep in sync)
+  src/modules/RbRedis.rbl             canonical entry point for new runs
+  src/modules/RbRedis.rb              protocol, store, persistence, transactions, event loop, CLI
+  src/modules/RbRedis.rb           mirror of src/modules/RbRedis.rb for `rb test` (keep in sync)
+  src/src/modules/RbRedis.rb       mirror of src/modules/RbRedis.rb for `src/` imports (keep in sync)
   tests/rb-redis_test.rb       deterministic unit and integration tests
   tests/rb-redis_slice2_hardening_test.rbl
                                persistence, transaction, and CLI edge cases
@@ -156,10 +157,10 @@ apps/rb-redis/
 From `apps/rb-redis`:
 
 ```sh
-rb run src/rb-redis.rb --help
-rb run src/rb-redis.rb --command PING
-rb run src/rb-redis.rb --events events.json
-rb run src/rb-redis.rb --listen 6379
+rb run src/modules/RbRedis.rb --help
+rb run src/modules/RbRedis.rb --command PING
+rb run src/modules/RbRedis.rb --events events.json
+rb run src/modules/RbRedis.rb --listen 6379
 ```
 
 `--command TEXT` accepts either one shell argument or several. A single
@@ -168,9 +169,9 @@ directly as one RESP multibulk command, so spaces and empty values are
 preserved. Repeating `--command` pipelines several commands against one server:
 
 ```sh
-rb run src/rb-redis.rb --command SET greeting "hello world"
-rb run src/rb-redis.rb --command SET blank ""
-rb run src/rb-redis.rb --command SET greeting "hello world" --command GET greeting
+rb run src/modules/RbRedis.rb --command SET greeting "hello world"
+rb run src/modules/RbRedis.rb --command SET blank ""
+rb run src/modules/RbRedis.rb --command SET greeting "hello world" --command GET greeting
 ```
 
 Each invocation starts a fresh in-memory server, so separate invocations do not
@@ -220,25 +221,29 @@ and reports `recovered` as `yes`. A snapshot stores the full keyspace and the
 logical clock, so replay after a restart keeps idle-time accounting stable.
 
 Paths are sandboxed to safe relative paths (see Features); absolute paths,
-traversal segments, and malformed paths are rejected before any read or write.
+traversal segments, malformed paths, and detected symlink components are
+rejected before any read or write, with best-effort lstat/realpath and
+parent-listing probes (`REDIS-007`). Persistence reads apply size caps before
+decoding and check post-read byte length (`REDIS-008`); writes use a temporary
+file plus rename.
 Decoding rejects snapshots larger than 4 MiB or with more than 10,000 entries,
 validates int64 deadline and safe clock ranges, and compares checksums in
 constant time. Setting `snapshot_key` (or CLI `--snapshot-key`) enables
-`keyed-sha256-v1` integrity; a keyed snapshot requires the matching key and an
+`hmac-sha256-v1` integrity; a keyed snapshot requires the matching key and an
 unkeyed snapshot cannot be loaded by a keyed server. Because Redblue exposes no
-working native HMAC API (`REDIS-006`), the keyed digest is a deterministic
-double SHA-256 construction over the key and payload and should be treated as a
-keyed corruption/integrity check rather than a formally standardized HMAC.
+working native HMAC API (`REDIS-006`), `hmac_sha256` is implemented in pure
+Redblue over `hash_sha256` with ipad/opad blocks and computes the MAC over the
+`rb-redis-snapshot-v1:` domain prefix plus the encoded payload body.
 
 ```sh
-rb run src/rb-redis.rbl --command SET greeting hello --save data.snapshot
-rb run src/rb-redis.rbl --load data.snapshot --command GET greeting
-rb run src/rb-redis.rbl --aof data.aof --appendonly yes --command SET counter 1
-rb run src/rb-redis.rbl --verify-aof data.aof
-rb run src/rb-redis.rbl --repair-aof data.aof
-rb run src/rb-redis.rbl --verify-snapshot data.snapshot --snapshot-key secret
-rb run src/rb-redis.rbl --print-config --max-clients 64 --idle-timeout 30
-rb run src/rb-redis.rbl --command CONFIG GET requirepass --requirepass secret
+rb run src/modules/RbRedis.rbl --command SET greeting hello --save data.snapshot
+rb run src/modules/RbRedis.rbl --load data.snapshot --command GET greeting
+rb run src/modules/RbRedis.rbl --aof data.aof --appendonly yes --command SET counter 1
+rb run src/modules/RbRedis.rbl --verify-aof data.aof
+rb run src/modules/RbRedis.rbl --repair-aof data.aof
+rb run src/modules/RbRedis.rbl --verify-snapshot data.snapshot --snapshot-key secret
+rb run src/modules/RbRedis.rbl --print-config --max-clients 64 --idle-timeout 30
+rb run src/modules/RbRedis.rbl --command CONFIG GET requirepass --requirepass secret
 ```
 
 Append-only files are raw RESP command frames. `aof_replay` applies every
@@ -474,6 +479,6 @@ file-locking or `fsync` primitive, so automatic append-only logging is
 single-process and cannot force the append to stable storage before replying.
 No native keyed MAC or HMAC function is usable in Redblue v0.8.0
 (`crypto.hmac_sha256` fails with `Unknown function 'bytes_hex'`), so keyed
-snapshot integrity uses a documented deterministic SHA-256 keyed construction
-rather than standard HMAC. All core gaps are recorded in
-`docs/ledger/rb-redis.md` (`REDIS-001` through `REDIS-006`).
+snapshot integrity uses a pure-Redblue HMAC-SHA256 implementation built from
+`hash_sha256` and byte-level XOR. All core gaps are recorded in
+`docs/ledger/rb-redis.md` (`REDIS-001` through `REDIS-008`).
