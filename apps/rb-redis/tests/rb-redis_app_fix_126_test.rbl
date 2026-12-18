@@ -36,11 +36,16 @@ test "app-fix-126: requirepass gates every data command and queued writes"
     set multi_denied to RbRedis.execute_text(set_denied.server, 1, "MULTI\r\nSET queued 1\r\nEXEC\r\n")
     expect starts_with(multi_denied.response, "-NOAUTH") to be yes
     expect RbRedis.store_get(multi_denied.server.store, "queued").found to be no
-    set ping_ok to RbRedis.execute_text(multi_denied.server, 1, "PING\r\n")
-    expect ping_ok.response to be "+PONG\r\n"
+    set ping_denied to RbRedis.execute_text(multi_denied.server, 1, "PING\r\n")
+    expect starts_with(ping_denied.response, "-NOAUTH") to be yes
+    set ping_arg_denied to RbRedis.execute_text(ping_denied.server, 1, "PING attacker-controlled\r\n")
+    expect starts_with(ping_arg_denied.response, "-NOAUTH") to be yes
+    expect contains(ping_arg_denied.response, "attacker-controlled") to be no
 
-    set authed to RbRedis.execute_text(ping_ok.server, 1, "AUTH secret\r\n")
+    set authed to RbRedis.execute_text(ping_arg_denied.server, 1, "AUTH secret\r\n")
     expect authed.response to be "+OK\r\n"
+    expect RbRedis.execute_text(authed.server, 1, "PING\r\n").response to be "+PONG\r\n"
+    expect RbRedis.execute_text(authed.server, 1, "PING hello\r\n").response to be "$5\r\nhello\r\n"
     expect RbRedis.execute_text(authed.server, 1, "GET original\r\n").response to be "$5\r\nvalue\r\n"
     expect RbRedis.execute_text(authed.server, 1, "SET injected 1\r\n").response to be "+OK\r\n"
 end

@@ -1,0 +1,143 @@
+test "app-fix-126 final review: PING and PING argument require authentication"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set secured to RbRedis.execute_text(server, 1, "CONFIG SET requirepass secret\r\n")
+    expect secured.response to be "+OK\r\n"
+    set ping_plain to RbRedis.execute_text(secured.server, 1, "PING\r\n")
+    expect starts_with(ping_plain.response, "-NOAUTH") to be yes
+    set ping_reflect to RbRedis.execute_text(ping_plain.server, 1, "PING reflected-payload\r\n")
+    expect starts_with(ping_reflect.response, "-NOAUTH") to be yes
+    expect contains(ping_reflect.response, "reflected-payload") to be no
+    set authed to RbRedis.execute_text(ping_reflect.server, 1, "AUTH secret\r\n")
+    expect authed.response to be "+OK\r\n"
+    expect RbRedis.execute_text(authed.server, 1, "PING\r\n").response to be "+PONG\r\n"
+    expect RbRedis.execute_text(authed.server, 1, "PING reflected-payload\r\n").response to be "$17\r\nreflected-payload\r\n"
+end
+
+test "app-fix-126 final review: constant-time comparison rejects empties and fixed-size digests"
+    import RbRedis
+    expect RbRedis.constant_time_equal("", "") to be no
+    expect RbRedis.constant_time_equal("", "a") to be no
+    expect RbRedis.constant_time_equal("a", "") to be no
+    expect RbRedis.constant_time_equal("secret", "secret") to be yes
+    expect RbRedis.constant_time_equal("secret", "secreT") to be no
+    expect RbRedis.constant_time_equal(text.pad("", 6000, "a") + "x", text.pad("", 6000, "a") + "y") to be no
+end
+
+test "app-fix-126 final review: unverifiable filesystem probes fail closed"
+    import RbRedis
+    set blocker to "tests/.rb_redis_fix126_not_a_dir"
+    files.write(blocker, "x")
+    expect RbRedis.path_is_symlink(blocker + "/child") to be yes
+    expect RbRedis.path_resolve_under(".", blocker + "/child").ok to be no
+    files.delete(blocker)
+end
+
+test "app-fix-126 final review: first snapshot save rewrites stale backup generation"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_final_stale.snapshot"
+    set backup to path + ".bak"
+    for each stale in [path, backup]
+        if files.exists(stale) is yes then
+            files.delete(stale)
+        end
+    end
+    set old_server to RbRedis.new_server(0)
+    set old_server to RbRedis.accept_client(old_server, 1).server
+    set old_server to RbRedis.execute_text(old_server, 1, "SET generation old\r\n").server
+    set old_save to RbRedis.save_snapshot(old_server, path)
+    expect old_save.ok to be yes
+    expect files.exists(backup) to be yes
+    files.delete(path)
+    files.write(backup, files.read(backup))
+
+    set new_server to RbRedis.new_server(0)
+    set new_server to RbRedis.accept_client(new_server, 1).server
+    set new_server to RbRedis.execute_text(new_server, 1, "SET generation new\r\n").server
+    set new_save to RbRedis.save_snapshot(new_server, path)
+    expect new_save.ok to be yes
+    files.write(path, "corrupt")
+    set loaded to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect loaded.ok to be yes
+    expect loaded.recovered to be yes
+    expect RbRedis.store_get(loaded.server.store, "generation").value to be "new"
+    for each stale in [path, backup]
+        if files.exists(stale) is yes then
+            files.delete(stale)
+        end
+    end
+end
+
+test "app-fix-126 final review: glob budget counts bracket scanning and is global across KEYS"
+    import RbRedis
+    set pattern to "[" + text.pad("", 4000, "a") + "]"
+    expect RbRedis.glob_match(pattern, text.pad("", 1000, "a")) to be no
+    expect RbRedis.glob_match_budgeted(pattern, "a", 10).exhausted to be yes
+    expect RbRedis.glob_match_budgeted(pattern, "a", 5000).matched to be yes
+
+    set server to RbRedis.new_server(0)
+    set entries to []
+    set i to 0
+    while i < 600
+        set entries to push(entries, {key: "k" + to_text(i), value: "v"})
+        set i to i + 1
+    end
+    set server.store to entries
+    set server.store_bytes_count to length(entries)
+    set server.store_bytes to 0
+    set server to RbRedis.accept_client(server, 1).server
+    set keys_result to RbRedis.execute_text(server, 1, "KEYS " + pattern + "\r\n")
+    expect starts_with(keys_result.response, "-ERR ") to be yes
+    expect contains(keys_result.response, "step budget") to be yes
+end
+
+test "app-fix-126 final review: versions and transaction queue are byte and entry bounded"
+    import RbRedis
+    set versions to []
+    set i to 0
+    while i < 10005
+        set versions to push(versions, {key: "k" + to_text(i), version: 1})
+        set i to i + 1
+    end
+    set holder to {versions: versions}
+    set bounded to RbRedis.version_set(holder, "fresh", 2)
+    expect length(bounded.versions) <= 10000 to be yes
+    expect RbRedis.version_get(bounded, "fresh") to be 2
+
+    set huge_versions to []
+    set big_key to text.pad("", 30000, "x")
+    set j to 0
+    while j < 200
+        set huge_versions to push(huge_versions, {key: big_key + to_text(j), version: 1})
+        set j to j + 1
+    end
+    set bytes_holder to {versions: huge_versions}
+    set byte_bounded to RbRedis.version_set(bytes_holder, "fresh2", 3)
+    expect length(byte_bounded.versions) < 200 to be yes
+    expect RbRedis.version_get(byte_bounded, "fresh2") to be 3
+
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\n").server
+    set huge to text.pad("", 600000, "q")
+    set first_queued to RbRedis.execute_command(server, 1, ["SET", "huge1", huge])
+    expect first_queued.response to be "+QUEUED\r\n"
+    set queued to RbRedis.execute_command(first_queued.server, 1, ["SET", "huge2", huge])
+    expect starts_with(queued.response, "-ERR ") to be yes
+    expect contains(queued.response, "byte limit") to be yes
+    expect length(RbRedis.client_find(queued.server, 1).queued) to be 1
+end
+
+test "app-fix-126 final review: temporary paths are randomized and unique"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_final_temp.txt"
+    set first to RbRedis.temp_path_unique(path, "atomic", "payload")
+    set second to RbRedis.temp_path_unique(path, "atomic", "payload")
+    expect first.ok to be yes
+    expect second.ok to be yes
+    expect first.path is not second.path to be yes
+    expect first.path is not (path + ".tmp.atomic") to be yes
+    expect files.exists(first.path) to be no
+    expect files.exists(second.path) to be no
+end

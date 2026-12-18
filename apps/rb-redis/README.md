@@ -72,11 +72,16 @@ timing-dependent sleeps.
   client metadata through `CLIENT SETINFO LIB-NAME`/`LIB-VER`.
 - Optional authentication with `AUTH` (single password or `AUTH default PW`)
   and `CONFIG SET requirepass PW` / `--requirepass PW`. Servers are open by
-  default; when a password is configured, admin and persistence commands
-  (`CONFIG`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `FLUSHDB`,
-  `FLUSHALL`, `CLIENT`, and queued `EXEC` equivalents) require an authenticated
-  client and otherwise return `-NOAUTH Authentication required.`. Password
-  checks use a constant-time comparison.
+  default; when a password is configured, every command except `AUTH` and
+  `QUIT` (including `PING`, `PING <payload>`, admin and persistence commands,
+  and queued `EXEC` equivalents) requires an authenticated client and otherwise
+  returns `-NOAUTH Authentication required.`. Password and snapshot MAC checks
+  reject empty inputs, compare fixed-size SHA-256 digests in constant time,
+  and never reflect attacker-controlled payloads before authentication.
+- Atomic persistence writes use randomized unique temporary siblings and
+  re-check symlink targets before rename; the first snapshot save rewrites any
+  stale `.bak` generation so corrupt-primary recovery cannot resurrect unrelated
+  data. Filesystem probe errors fail closed instead of disabling containment.
 - Safe relative persistence paths: `CONFIG SET dbfilename`/`appendfilename`,
   explicit `SAVE`/`BGSAVE`/`BGREWRITEAOF` arguments, snapshot/AOF helpers, and
   CLI `--load`/`--save`/`--aof` reject absolute paths, `~`, backslashes,

@@ -18,12 +18,17 @@ module RbRedis
     constant DEFAULT_MAX_AOF_BYTES to 67108864
     constant MAX_SECRET_BYTES to 4096
     constant MAX_GLOB_BYTES to 1048576
+    constant MAX_GLOB_STEPS to 200000
+    constant MAX_GLOB_BRACKET_CHARS to 4096
     constant MAX_DIGEST_HEX_LENGTH to 64
     constant INT64_MAX_DIGITS to "9223372036854775807"
     constant INT64_MIN_MAG to "9223372036854775808"
     constant MAX_SAFE_INTEGER_DIGITS to "9007199254740991"
     constant MAX_SNAPSHOT_BYTES to 4194304
     constant MAX_SNAPSHOT_ENTRIES to 10000
+    constant MAX_VERSION_ENTRIES to 10000
+    constant MAX_VERSION_BYTES to 4194304
+    constant MAX_QUEUE_BYTES to 1048576
     constant SNAPSHOT_FORMAT to "rb-redis-snapshot"
     constant SNAPSHOT_VERSION to 1
     constant BACKUP_SUFFIX to ".bak"
@@ -39,6 +44,80 @@ module RbRedis
         end
         set chc_bytes to bytes_from_text(chc_value)
         give back chc_bytes[0]
+    end
+    to utf8_char_ord(uoc_value)
+        if not is_text(uoc_value) then
+            give back nothing
+        end
+        if length(uoc_value) is not 1 then
+            give back nothing
+        end
+        set uoc_bytes to []
+        try
+            set uoc_bytes to bytes_from_text(uoc_value)
+        catch error
+            give back nothing
+        end
+        set uoc_len to length(uoc_bytes)
+        if uoc_len < 1 or uoc_len > 4 then
+            give back nothing
+        end
+        set uoc_b0 to uoc_bytes[0]
+        if uoc_len is 1 then
+            if uoc_b0 >= 128 then
+                give back nothing
+            end
+            give back uoc_b0
+        end
+        set uoc_ord to 0
+        set uoc_min to 0
+        if uoc_len is 2 then
+            if uoc_b0 < 194 or uoc_b0 > 223 then
+                give back nothing
+            end
+            set uoc_ord to uoc_b0 - 192
+            set uoc_min to 128
+        else if uoc_len is 3 then
+            if uoc_b0 < 224 or uoc_b0 > 239 then
+                give back nothing
+            end
+            set uoc_ord to uoc_b0 - 224
+            set uoc_min to 2048
+        else
+            if uoc_b0 < 240 or uoc_b0 > 244 then
+                give back nothing
+            end
+            set uoc_ord to uoc_b0 - 240
+            set uoc_min to 65536
+        end
+        set uoc_i to 1
+        while uoc_i < uoc_len
+            set uoc_b to uoc_bytes[uoc_i]
+            if uoc_b < 128 or uoc_b > 191 then
+                give back nothing
+            end
+            set uoc_ord to uoc_ord * 64 + (uoc_b - 128)
+            set uoc_i to uoc_i + 1
+        end
+        if uoc_ord < uoc_min then
+            give back nothing
+        end
+        if uoc_ord >= 55296 and uoc_ord <= 57343 then
+            give back nothing
+        end
+        if uoc_ord > 1114111 then
+            give back nothing
+        end
+        give back uoc_ord
+    end
+    to codepoint_at(cpa_value, cpa_index)
+        if not is_text(cpa_value) then
+            give back nothing
+        end
+        if cpa_index < 0 or cpa_index >= length(cpa_value) then
+            give back nothing
+        end
+        give back utf8_char_ord(char_at(cpa_value, cpa_index))
     end
     to slice_safe(ssl_value, ssl_start, ssl_count)
         if not is_text(ssl_value) then
@@ -218,11 +297,14 @@ module RbRedis
         if not is_text(pis_path) then
             give back yes
         end
-        set pis_exists to no
+        if trim(pis_path) is "" then
+            give back yes
+        end
+        set pis_exists to yes
         try
             set pis_exists to files.exists(pis_path)
-        catch error
-            set pis_exists to yes
+        catch error of Error pis_exists_error
+            give back yes
         end
         try
             set pis_meta to files.lstat(pis_path)
@@ -247,7 +329,11 @@ module RbRedis
                 end
             end
         catch error of Error pis_meta_error
-            set pis_meta_error to pis_meta_error
+            if contains(lowercase(pis_meta_error.message), "no function") is no then
+                if pis_exists is yes then
+                    give back yes
+                end
+            end
         end
         try
             set pis_real to files.realpath(pis_path)
@@ -258,12 +344,47 @@ module RbRedis
                 end
             end
         catch error of Error pis_real_error
-            set pis_real_error to pis_real_error
+            if contains(lowercase(pis_real_error.message), "no function") is no then
+                if pis_exists is yes then
+                    give back yes
+                end
+            end
+        end
+        if pis_exists is no then
+            set pis_missing_parent to path.parent(pis_path)
+            if pis_missing_parent is nothing then
+                set pis_missing_parent to "."
+            end
+            try
+                set pis_missing_list to path.list(to_text(pis_missing_parent))
+            catch error of Error pis_missing_error
+                if starts_with(lowercase(pis_missing_error.message), "failed to list") is yes then
+                    if contains(lowercase(pis_missing_error.message), "no such file") is yes then
+                        give back no
+                    end
+                end
+                give back yes
+            end
+            give back no
         end
         try
-            if files.exists(pis_path) is no then
-                give back no
+            set pis_is_dir to files.exists(pis_path + "/")
+        catch error of Error pis_dir_error
+            give back yes
+        end
+        if pis_is_dir is no then
+            set pis_file_parent to path.parent(pis_path)
+            if pis_file_parent is nothing then
+                set pis_file_parent to "."
             end
+            try
+                set pis_file_list to path.list(to_text(pis_file_parent))
+            catch error of Error pis_file_probe_error
+                give back yes
+            end
+            give back no
+        end
+        try
             set pis_name to path.filename(pis_path)
             set pis_parent to path.parent(pis_path)
             if pis_name is nothing then
@@ -281,19 +402,24 @@ module RbRedis
                 give back yes
             end
         catch error of Error pis_probe_error
-            give back no
+            give back yes
         end
         give back no
     end
     to path_has_symlink_component(phs_path)
         if not is_text(phs_path) then
-            give back no
+            give back yes
         end
         set phs_prefix to ""
+        if starts_with(phs_path, "/") then
+            set phs_prefix to "/"
+        end
         for each phs_part in split(phs_path, "/")
             if phs_part is not "" and phs_part is not "." then
                 if phs_prefix is "" then
                     set phs_prefix to phs_part
+                else if phs_prefix is "/" then
+                    set phs_prefix to "/" + phs_part
                 else
                     set phs_prefix to phs_prefix + "/" + phs_part
                 end
@@ -314,7 +440,9 @@ module RbRedis
                 give back {ok: yes, path: pcb_files, message: ""}
             end
         catch error of Error pcb_files_error
-            set pcb_files to ""
+            if contains(lowercase(pcb_files_error.message), "no function") is no then
+                give back {ok: no, path: "", message: "cannot canonicalize path: " + pcb_files_error.message}
+            end
         end
         try
             set pcb_paths to path.realpath(pcb_path)
@@ -322,9 +450,18 @@ module RbRedis
                 give back {ok: yes, path: pcb_paths, message: ""}
             end
         catch error of Error pcb_paths_error
-            set pcb_paths to ""
+            if contains(lowercase(pcb_paths_error.message), "no function") is no then
+                give back {ok: no, path: "", message: "cannot canonicalize path: " + pcb_paths_error.message}
+            end
         end
-        give back {ok: no, path: to_text(path.resolve(pcb_path)), message: "cannot canonicalize path"}
+        if path_has_symlink_component(pcb_path) is yes then
+            give back {ok: no, path: "", message: "path must not traverse symlink components"}
+        end
+        try
+            give back {ok: yes, path: to_text(path.resolve(pcb_path)), message: ""}
+        catch error of Error pcb_resolve_problem
+            give back {ok: no, path: "", message: "cannot resolve path: " + pcb_resolve_problem.message}
+        end
     end
     to path_resolve_under(prs_base, prs_path)
         if path_is_safe_lexical(prs_path) is no then
@@ -344,23 +481,27 @@ module RbRedis
                 set prs_root_text to prs_base
             end
         end
-        set prs_root to to_text(path.resolve(prs_root_text))
-        set prs_target to to_text(path.resolve(prs_root_text + "/" + prs_path))
+        set prs_root to ""
+        set prs_target to ""
+        try
+            set prs_root to to_text(path.resolve(prs_root_text))
+            set prs_target to to_text(path.resolve(prs_root_text + "/" + prs_path))
+        catch error of Error prs_resolve_problem
+            give back {ok: no, resolved: "", message: "cannot resolve path: " + prs_resolve_problem.message}
+        end
         set prs_prefix to prs_root + "/"
         if starts_with(prs_target, prs_prefix) is no then
             give back {ok: no, resolved: prs_target, message: "path escapes the configured base directory"}
         end
         set prs_canon_root to path_canonical_best_effort(prs_root_text)
         set prs_canon_target to path_canonical_best_effort(prs_root_text + "/" + prs_path)
-        if prs_canon_root.ok is yes and prs_canon_target.ok is yes then
-            set prs_canon_prefix to prs_canon_root.path + "/"
-            if starts_with(prs_canon_target.path, prs_canon_prefix) is no then
-                give back {ok: no, resolved: prs_canon_target.path, message: "path escapes the configured base directory after canonicalization"}
-            end
-        else
-            if prs_canon_root.message is not "cannot canonicalize path" or prs_canon_target.message is not "cannot canonicalize path" then
-                give back {ok: no, resolved: prs_target, message: "cannot verify canonical containment: " + prs_canon_root.message + "/" + prs_canon_target.message}
-            end
+        if prs_canon_root.ok is no or prs_canon_target.ok is no then
+            set prs_canon_message to prs_canon_root.message + "/" + prs_canon_target.message
+            give back {ok: no, resolved: prs_target, message: "cannot verify canonical containment: " + prs_canon_message}
+        end
+        set prs_canon_prefix to prs_canon_root.path + "/"
+        if starts_with(prs_canon_target.path, prs_canon_prefix) is no then
+            give back {ok: no, resolved: prs_canon_target.path, message: "path escapes the configured base directory after canonicalization"}
         end
         give back {ok: yes, resolved: prs_target, message: ""}
     end
@@ -498,41 +639,55 @@ module RbRedis
         give back nsc_value
     end
     to constant_time_equal(cte_a, cte_b)
-        if not is_text(cte_a) or not is_text(cte_b) then
-            give back no
+        set cte_a_ok to is_text(cte_a)
+        set cte_b_ok to is_text(cte_b)
+        set cte_a_text to ""
+        set cte_b_text to ""
+        if cte_a_ok is yes then
+            set cte_a_text to cte_a
         end
-        set cte_bytes_a to bytes_from_text(cte_a)
-        set cte_bytes_b to bytes_from_text(cte_b)
-        set cte_len_a to length(cte_bytes_a)
-        set cte_len_b to length(cte_bytes_b)
-        set cte_len to cte_len_a
-        if cte_len_b > cte_len then
-            set cte_len to cte_len_b
+        if cte_b_ok is yes then
+            set cte_b_text to cte_b
         end
-        if cte_len_a is 0 or cte_len_b is 0 then
-            if cte_len_a is cte_len_b then
-                give back yes
-            end
-            give back no
+        set cte_bytes_a to bytes_from_text(cte_a_text)
+        set cte_bytes_b to bytes_from_text(cte_b_text)
+        set cte_len to length(cte_bytes_a)
+        if length(cte_bytes_b) > cte_len then
+            set cte_len to length(cte_bytes_b)
         end
-        set cte_diff to 0
-        if cte_len_a is not cte_len_b then
-            set cte_diff to 1
+        if cte_len < MAX_SECRET_BYTES then
+            set cte_len to MAX_SECRET_BYTES
         end
+        set cte_pad_a to []
+        set cte_pad_b to []
         set cte_i to 0
         while cte_i < cte_len
-            set cte_ca to cte_bytes_a[cte_i % cte_len_a]
-            set cte_cb to cte_bytes_b[cte_i % cte_len_b]
-            set cte_delta to cte_ca - cte_cb
-            if cte_delta < 0 then
-                set cte_delta to -cte_delta
+            set cte_byte_a to 0
+            set cte_byte_b to 0
+            if cte_i < length(cte_bytes_a) then
+                set cte_byte_a to cte_bytes_a[cte_i]
             end
-            if cte_i < cte_len_a and cte_i < cte_len_b then
-                set cte_diff to cte_diff + cte_delta
+            if cte_i < length(cte_bytes_b) then
+                set cte_byte_b to cte_bytes_b[cte_i]
             end
+            set cte_pad_a to push(cte_pad_a, cte_byte_a)
+            set cte_pad_b to push(cte_pad_b, cte_byte_b)
             set cte_i to cte_i + 1
         end
-        if cte_diff is 0 then
+        set cte_diff to 0
+        set cte_i to 0
+        while cte_i < cte_len
+            set cte_delta to cte_pad_a[cte_i] - cte_pad_b[cte_i]
+            set cte_diff to cte_diff + cte_delta * cte_delta
+            set cte_i to cte_i + 1
+        end
+        set cte_inputs_ok to no
+        if cte_a_ok is yes and cte_b_ok is yes then
+            if length(cte_a_text) > 0 and length(cte_b_text) > 0 then
+                set cte_inputs_ok to yes
+            end
+        end
+        if cte_diff is 0 and cte_len >= MAX_SECRET_BYTES and cte_inputs_ok is yes then
             give back yes
         end
         give back no
@@ -1202,20 +1357,25 @@ module RbRedis
             end
         end
         set eaf_output to "*" + to_text(eaf_count) + CRLF
+        set eaf_parts to [eaf_output]
         set eaf_out_bytes to byte_length(eaf_output)
         if eaf_out_bytes > eaf_limit then
             give back encode_error("array response exceeds maximum output size")
         end
         for each eaf_value in eaf_values
-            set eaf_item to encode_bulk(eaf_value)
-            set eaf_item_bytes to byte_length(eaf_item)
+            set eaf_item_bytes to 5
+            if eaf_value is not nothing then
+                set eaf_text to to_text(eaf_value)
+                set eaf_value_bytes to byte_length(eaf_text)
+                set eaf_item_bytes to 1 + byte_length(to_text(eaf_value_bytes)) + 2 + eaf_value_bytes + 2
+            end
             if eaf_out_bytes + eaf_item_bytes > eaf_limit then
                 give back encode_error("array response exceeds maximum output size")
             end
-            set eaf_output to eaf_output + eaf_item
+            set eaf_parts to push(eaf_parts, encode_bulk(eaf_value))
             set eaf_out_bytes to eaf_out_bytes + eaf_item_bytes
         end
-        give back eaf_output
+        give back join(eaf_parts, "")
     end
     to encode_array(ena_values)
         give back encode_array_for(nothing, ena_values)
@@ -1224,11 +1384,11 @@ module RbRedis
         if not is_list(enc_arguments) then
             give back ""
         end
-        set enc_output to "*" + to_text(length(enc_arguments)) + CRLF
+        set enc_parts to ["*" + to_text(length(enc_arguments)) + CRLF]
         for each enc_argument in enc_arguments
-            set enc_output to enc_output + encode_bulk(arg_text(enc_argument))
+            set enc_parts to push(enc_parts, encode_bulk(arg_text(enc_argument)))
         end
-        give back enc_output
+        give back join(enc_parts, "")
     end
     to command_specs()
         give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "auth", arity: -2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "setex", arity: 4, flags: ["write", "denyoom"]}, {name: "psetex", arity: 4, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "getset", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "getdel", arity: 2, flags: ["write", "fast"]}, {name: "setnx", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "flushall", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "config", arity: -2, flags: ["admin", "loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "save", arity: -1, flags: ["admin", "write"]}, {name: "bgsave", arity: -1, flags: ["admin", "write"]}, {name: "lastsave", arity: 1, flags: ["admin", "fast"]}, {name: "bgrewriteaof", arity: -1, flags: ["admin", "write"]}, {name: "multi", arity: 1, flags: ["fast"]}, {name: "exec", arity: 1, flags: ["slow"]}, {name: "discard", arity: 1, flags: ["fast"]}, {name: "watch", arity: -2, flags: ["fast"]}, {name: "unwatch", arity: 1, flags: ["fast"]}, {name: "getex", arity: -2, flags: ["write", "fast"]}, {name: "rename", arity: 3, flags: ["write"]}, {name: "renamenx", arity: 3, flags: ["write", "fast"]}, {name: "copy", arity: -3, flags: ["write"]}, {name: "touch", arity: -2, flags: ["readonly", "fast"]}, {name: "unlink", arity: -2, flags: ["write"]}, {name: "randomkey", arity: 1, flags: ["readonly", "fast"]}, {name: "scan", arity: -2, flags: ["readonly"]}, {name: "getrange", arity: 4, flags: ["readonly"]}, {name: "setrange", arity: 4, flags: ["write", "denyoom"]}, {name: "substr", arity: 4, flags: ["readonly"]}, {name: "expire", arity: -3, flags: ["write", "fast"]}, {name: "pexpire", arity: -3, flags: ["write", "fast"]}, {name: "expireat", arity: -3, flags: ["write", "fast"]}, {name: "pexpireat", arity: -3, flags: ["write", "fast"]}, {name: "ttl", arity: 2, flags: ["readonly", "fast"]}, {name: "pttl", arity: 2, flags: ["readonly", "fast"]}, {name: "persist", arity: 2, flags: ["write", "fast"]}, {name: "expiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "pexpiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "quit", arity: 1, flags: ["fast"]}]
@@ -2005,69 +2165,143 @@ module RbRedis
         end
         give back {server: exa_server, response: encode_integer(1)}
     end
-    to bracket_match(brm_pattern, brm_start, brm_char)
+    to bracket_parse_atom(bpa_pattern, bpa_index, bpa_plen)
+        if bpa_index < 0 or bpa_index >= bpa_plen then
+            give back {ok: no, char: "", next: bpa_index, ord: nothing}
+        end
+        set bpa_char to char_at(bpa_pattern, bpa_index)
+        set bpa_next to bpa_index + 1
+        if bpa_char is "\\" then
+            if bpa_next >= bpa_plen then
+                give back {ok: no, char: "", next: bpa_plen, ord: nothing}
+            end
+            set bpa_char to char_at(bpa_pattern, bpa_next)
+            set bpa_next to bpa_next + 1
+        end
+        give back {ok: yes, char: bpa_char, next: bpa_next, ord: utf8_char_ord(bpa_char)}
+    end
+    to bracket_match_budgeted(brm_pattern, brm_start, brm_char, brm_budget)
+        set brm_steps to 0
+        set brm_limit to MAX_GLOB_STEPS
+        if is_number(brm_budget) then
+            if brm_budget < 0 then
+                set brm_limit to 0
+            else if brm_budget < brm_limit then
+                set brm_limit to floor(brm_budget)
+            end
+        end
+        if brm_limit <= 0 then
+            give back {matched: no, next: brm_start, invalid: no, steps: 0, exhausted: yes}
+        end
+        set brm_plen to length(brm_pattern)
+        if brm_start < 0 or brm_start >= brm_plen then
+            give back {matched: no, next: brm_start, invalid: yes, steps: 0, exhausted: no}
+        end
+        if char_at(brm_pattern, brm_start) is not "[" then
+            give back {matched: no, next: brm_start, invalid: yes, steps: 0, exhausted: no}
+        end
         set brm_i to brm_start + 1
         set brm_negate to no
-        if char_at(brm_pattern, brm_i) is "^" then
-            set brm_negate to yes
-            set brm_i to brm_i + 1
+        if brm_i < brm_plen then
+            set brm_neg to char_at(brm_pattern, brm_i)
+            if brm_neg is "^" or brm_neg is "!" then
+                set brm_negate to yes
+                set brm_i to brm_i + 1
+            end
         end
         set brm_found to no
         set brm_closed to no
-        set brm_code to char_code(brm_char)
-        set brm_plen to length(brm_pattern)
+        set brm_members to 0
+        set brm_target_ord to utf8_char_ord(brm_char)
         set brm_guard to 0
-        while brm_i < brm_plen and brm_guard < MAX_GLOB_BYTES
+        while brm_i < brm_plen and brm_guard < MAX_GLOB_BRACKET_CHARS
+            set brm_guard to brm_guard + 1
+            set brm_steps to brm_steps + 1
+            if brm_steps > brm_limit then
+                give back {matched: no, next: brm_start, invalid: no, steps: brm_steps, exhausted: yes}
+            end
             set brm_c to char_at(brm_pattern, brm_i)
-            if brm_c is "]" then
+            if brm_c is "]" and brm_members > 0 then
                 set brm_closed to yes
                 set brm_i to brm_i + 1
                 break
             end
-            if brm_c is "\\" and brm_i + 1 < brm_plen then
-                set brm_i to brm_i + 1
-                if char_at(brm_pattern, brm_i) is brm_char then
-                    set brm_found to yes
-                end
-                set brm_i to brm_i + 1
-                set brm_guard to brm_guard + 2
-                skip
+            set brm_atom to bracket_parse_atom(brm_pattern, brm_i, brm_plen)
+            if brm_atom.ok is no then
+                give back {matched: no, next: brm_plen, invalid: yes, steps: brm_steps, exhausted: no}
             end
-            if brm_i + 2 < brm_plen and char_at(brm_pattern, brm_i + 1) is "-" and char_at(brm_pattern, brm_i + 2) is not "]" then
-                set brm_low to char_code(brm_c)
-                set brm_high to char_code(char_at(brm_pattern, brm_i + 2))
-                if brm_low > brm_high then
-                    set brm_swap to brm_low
-                    set brm_low to brm_high
-                    set brm_high to brm_swap
+            set brm_atom_end to brm_atom.next
+            set brm_range_end to nothing
+            set brm_has_dash to no
+            if brm_atom_end < brm_plen then
+                if char_at(brm_pattern, brm_atom_end) is "-" then
+                    set brm_has_dash to yes
                 end
-                if brm_code >= brm_low and brm_code <= brm_high then
-                    set brm_found to yes
-                end
-                set brm_i to brm_i + 3
-                set brm_guard to brm_guard + 3
-                skip
             end
-            if brm_c is brm_char then
+            if brm_has_dash is yes then
+                set brm_range_ok to no
+                if brm_atom_end + 1 < brm_plen then
+                    if char_at(brm_pattern, brm_atom_end + 1) is not "]" then
+                        set brm_range_ok to yes
+                    end
+                end
+                if brm_range_ok is yes then
+                    set brm_high to bracket_parse_atom(brm_pattern, brm_atom_end + 1, brm_plen)
+                    if brm_high.ok is yes then
+                        set brm_range_end to brm_high.next
+                        set brm_low_ord to brm_atom.ord
+                        set brm_high_ord to brm_high.ord
+                        if brm_low_ord is not nothing and brm_high_ord is not nothing and brm_target_ord is not nothing then
+                            if brm_low_ord > brm_high_ord then
+                                set brm_swap to brm_low_ord
+                                set brm_low_ord to brm_high_ord
+                                set brm_high_ord to brm_swap
+                            end
+                            if brm_target_ord >= brm_low_ord and brm_target_ord <= brm_high_ord then
+                                set brm_found to yes
+                            end
+                        end
+                        set brm_members to brm_members + 1
+                        set brm_i to brm_range_end
+                        skip
+                    end
+                end
+            end
+            if brm_atom.char is brm_char then
                 set brm_found to yes
             end
-            set brm_i to brm_i + 1
-            set brm_guard to brm_guard + 1
+            set brm_members to brm_members + 1
+            set brm_i to brm_atom_end
         end
         if brm_closed is no then
-            set brm_i to brm_plen
+            give back {matched: no, next: brm_plen, invalid: yes, steps: brm_steps, exhausted: no}
+        end
+        if brm_members is 0 then
+            give back {matched: no, next: brm_i, invalid: yes, steps: brm_steps, exhausted: no}
         end
         if brm_negate is yes then
             set brm_found to not brm_found
         end
-        give back {matched: brm_found, next: brm_i}
+        give back {matched: brm_found, next: brm_i, invalid: no, steps: brm_steps, exhausted: no}
     end
-    to glob_match(glm_pattern, glm_text)
+    to bracket_match(brm_pattern, brm_start, brm_char)
+        set brm_result to bracket_match_budgeted(brm_pattern, brm_start, brm_char, MAX_GLOB_STEPS)
+        give back {matched: brm_result.matched, next: brm_result.next, invalid: brm_result.invalid}
+    end
+    to glob_match_budgeted(glm_pattern, glm_text, glm_budget)
         if not is_text(glm_pattern) or not is_text(glm_text) then
-            give back no
+            give back {matched: no, steps: 0, exhausted: no}
         end
         if byte_length(glm_pattern) > MAX_GLOB_BYTES or byte_length(glm_text) > MAX_GLOB_BYTES then
-            give back no
+            give back {matched: no, steps: 0, exhausted: yes}
+        end
+        set glm_limit to MAX_GLOB_STEPS
+        if is_number(glm_budget) then
+            if glm_budget < 0 then
+                set glm_limit to 0
+            else if glm_budget < glm_limit then
+                set glm_limit to floor(glm_budget)
+            end
         end
         set glm_p to 0
         set glm_t to 0
@@ -2075,23 +2309,57 @@ module RbRedis
         set glm_mark to 0
         set glm_plen to length(glm_pattern)
         set glm_tlen to length(glm_text)
+        set glm_steps to 0
         while glm_t < glm_tlen
+            set glm_steps to glm_steps + 1
+            if glm_steps > glm_limit then
+                give back {matched: no, steps: glm_steps, exhausted: yes}
+            end
             set glm_matched to no
             set glm_advance to 1
             if glm_p < glm_plen then
                 set glm_char to char_at(glm_pattern, glm_p)
                 if glm_char is "*" then
-                    set glm_star to glm_p
+                    while glm_p < glm_plen
+                        if char_at(glm_pattern, glm_p) is not "*" then
+                            break
+                        end
+                        set glm_steps to glm_steps + 1
+                        if glm_steps > glm_limit then
+                            give back {matched: no, steps: glm_steps, exhausted: yes}
+                        end
+                        set glm_p to glm_p + 1
+                    end
+                    if glm_p >= glm_plen then
+                        give back {matched: yes, steps: glm_steps, exhausted: no}
+                    end
+                    set glm_star to glm_p - 1
                     set glm_mark to glm_t
-                    set glm_p to glm_p + 1
                     skip
                 else if glm_char is "?" then
                     set glm_matched to yes
                 else if glm_char is "[" then
-                    set glm_class to bracket_match(glm_pattern, glm_p, char_at(glm_text, glm_t))
+                    set glm_bracket_budget to glm_limit - glm_steps
+                    if glm_bracket_budget < 0 then
+                        set glm_bracket_budget to 0
+                    end
+                    set glm_class to bracket_match_budgeted(glm_pattern, glm_p, char_at(glm_text, glm_t), glm_bracket_budget)
+                    set glm_steps to glm_steps + glm_class.steps
+                    if glm_class.exhausted is yes or glm_steps > glm_limit then
+                        give back {matched: no, steps: glm_steps, exhausted: yes}
+                    end
+                    if glm_class.invalid is yes then
+                        give back {matched: no, steps: glm_steps, exhausted: no}
+                    end
                     set glm_matched to glm_class.matched
                     set glm_advance to glm_class.next - glm_p
-                else if glm_char is "\\" and glm_p + 1 < glm_plen then
+                    if glm_advance < 1 then
+                        set glm_advance to 1
+                    end
+                else if glm_char is "\\" then
+                    if glm_p + 1 >= glm_plen then
+                        give back {matched: no, steps: glm_steps, exhausted: no}
+                    end
                     set glm_p to glm_p + 1
                     if char_at(glm_pattern, glm_p) is char_at(glm_text, glm_t) then
                         set glm_matched to yes
@@ -2110,16 +2378,27 @@ module RbRedis
                 set glm_mark to glm_mark + 1
                 set glm_t to glm_mark
             else
-                give back no
+                give back {matched: no, steps: glm_steps, exhausted: no}
             end
         end
-        while glm_p < glm_plen and char_at(glm_pattern, glm_p) is "*"
+        while glm_p < glm_plen
+            if char_at(glm_pattern, glm_p) is not "*" then
+                break
+            end
+            set glm_steps to glm_steps + 1
+            if glm_steps > glm_limit then
+                give back {matched: no, steps: glm_steps, exhausted: yes}
+            end
             set glm_p to glm_p + 1
         end
         if glm_p is glm_plen then
-            give back yes
+            give back {matched: yes, steps: glm_steps, exhausted: no}
         end
-        give back no
+        give back {matched: no, steps: glm_steps, exhausted: no}
+    end
+    to glob_match(glm_pattern, glm_text)
+        set glm_result to glob_match_budgeted(glm_pattern, glm_text, MAX_GLOB_STEPS)
+        give back glm_result.matched
     end
     to version_get(vgt_server, vgt_key)
         if not is_record(vgt_server) or not is_list(vgt_server.versions) then
@@ -2152,6 +2431,25 @@ module RbRedis
         end
         if vst_done is no then
             set vst_versions to push(vst_versions, {key: vst_key, version: vst_version})
+        end
+        set vst_total_bytes to 0
+        set vst_start to length(vst_versions)
+        set vst_kept to 0
+        while vst_start > 0
+            set vst_candidate to vst_versions[vst_start - 1]
+            set vst_candidate_bytes to byte_length(arg_text(vst_candidate.key)) + 32
+            if vst_kept >= MAX_VERSION_ENTRIES then
+                break
+            end
+            if vst_kept > 0 and vst_total_bytes + vst_candidate_bytes > MAX_VERSION_BYTES then
+                break
+            end
+            set vst_total_bytes to vst_total_bytes + vst_candidate_bytes
+            set vst_kept to vst_kept + 1
+            set vst_start to vst_start - 1
+        end
+        if vst_start > 0 then
+            set vst_versions to skip(vst_versions, vst_start)
         end
         set vst_server.versions to vst_versions
         give back vst_server
@@ -2264,6 +2562,29 @@ module RbRedis
             give back DEFAULT_MAX_QUEUED
         end
         give back bounded_limit(qli_server.max_queued, DEFAULT_MAX_QUEUED)
+    end
+    to command_queued_bytes(cqb_command)
+        set cqb_total to 0
+        if not is_list(cqb_command) then
+            give back 0
+        end
+        for each cqb_arg in cqb_command
+            set cqb_total to cqb_total + byte_length(arg_text(cqb_arg)) + 16
+        end
+        give back cqb_total
+    end
+    to client_queued_bytes(clb_client)
+        set clb_total to 0
+        if not is_record(clb_client) then
+            give back 0
+        end
+        if not is_list(clb_client.queued) then
+            give back 0
+        end
+        for each clb_command in clb_client.queued
+            set clb_total to clb_total + command_queued_bytes(clb_command)
+        end
+        give back clb_total
     end
     to watch_limit(wli_server)
         if not is_record(wli_server) then
@@ -2756,7 +3077,7 @@ module RbRedis
         give back yes
     end
     to command_requires_auth(cra_name)
-        if cra_name is "AUTH" or cra_name is "PING" or cra_name is "QUIT" then
+        if cra_name is "AUTH" or cra_name is "QUIT" then
             give back no
         end
         give back yes
@@ -3064,6 +3385,39 @@ module RbRedis
         end
         give back tpf_path + tpf_suffix
     end
+    to temp_path_unique(tpu_path, tpu_kind, tpu_payload)
+        set tpu_payload_text to ""
+        if is_text(tpu_payload) then
+            set tpu_payload_text to tpu_payload
+        end
+        set tpu_entropy to to_text(random())
+        try
+            set tpu_now to time.now()
+            set tpu_entropy to tpu_entropy + ":" + to_text(tpu_now.seconds) + ":" + to_text(tpu_now.nanoseconds)
+        catch error
+            set tpu_entropy to tpu_entropy + ":" + to_text(random())
+        end
+        set tpu_i to 0
+        while tpu_i < 64
+            set tpu_seed to to_text(tpu_i) + "\n" + tpu_kind + "\n" + to_text(length(tpu_payload_text)) + "\n" + tpu_entropy + "\n" + tpu_payload_text
+            set tpu_digest to hash_sha256(tpu_seed)
+            set tpu_candidate to tpu_path + TEMP_SUFFIX + "." + tpu_kind + "." + slice_safe(tpu_digest, 0, 24)
+            if path_is_symlink(tpu_candidate) is yes or path_has_symlink_component(tpu_candidate) is yes then
+                give back {ok: no, path: "", message: "refuses symlink temporary target"}
+            end
+            set tpu_taken to yes
+            try
+                set tpu_taken to files.exists(tpu_candidate)
+            catch error
+                set tpu_taken to yes
+            end
+            if tpu_taken is no then
+                give back {ok: yes, path: tpu_candidate, message: ""}
+            end
+            set tpu_i to tpu_i + 1
+        end
+        give back {ok: no, path: "", message: "cannot allocate a unique temporary path"}
+    end
     to remove_quiet(rqm_path)
         if not is_text(rqm_path) then
             give back no
@@ -3097,11 +3451,30 @@ module RbRedis
         end
         give back {ok: yes, message: ""}
     end
+    to path_exists_safe(pex_path)
+        if not is_text(pex_path) or trim(pex_path) is "" then
+            give back {ok: yes, exists: no, message: ""}
+        end
+        set pex_exists to no
+        try
+            set pex_exists to files.exists(pex_path)
+        catch error of Error pex_problem
+            give back {ok: no, exists: no, message: "cannot probe path: " + pex_problem.message}
+        end
+        if pex_exists is yes then
+            give back {ok: yes, exists: yes, message: ""}
+        end
+        give back {ok: yes, exists: no, message: ""}
+    end
     to read_file_capped(rfc_path, rfc_limit, rfc_label)
         if path_is_symlink(rfc_path) is yes or path_has_symlink_component(rfc_path) is yes then
             give back {ok: no, existed: yes, text: "", message: "refuses to read symlink " + rfc_label}
         end
-        if files.exists(rfc_path) is no then
+        set rfc_probe to path_exists_safe(rfc_path)
+        if rfc_probe.ok is no then
+            give back {ok: no, existed: no, text: "", message: "cannot read " + rfc_label + ": " + rfc_probe.message}
+        end
+        if rfc_probe.exists is no then
             give back {ok: yes, existed: no, text: "", message: ""}
         end
         try
@@ -3129,7 +3502,15 @@ module RbRedis
         if wfa_safe.ok is no then
             give back {ok: no, message: wfa_safe.message}
         end
-        set wfa_temporary to temp_path_for(wfa_path, "atomic")
+        set wfa_payload to ""
+        if is_text(wfa_text) then
+            set wfa_payload to wfa_text
+        end
+        set wfa_temp_choice to temp_path_unique(wfa_path, "atomic", wfa_payload)
+        if wfa_temp_choice.ok is no then
+            give back {ok: no, message: "unsafe " + wfa_label + " temp path: " + wfa_temp_choice.message}
+        end
+        set wfa_temporary to wfa_temp_choice.path
         try
             if path_is_symlink(wfa_temporary) is yes or path_has_symlink_component(wfa_temporary) is yes then
                 give back {ok: no, message: "unsafe " + wfa_label + " temp path: refuses symlink target"}
@@ -3297,6 +3678,32 @@ module RbRedis
             give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot checksum must be 64 hexadecimal characters"}
         end
         set snd_body to slice_safe(snd_clean, 65, length(snd_clean) - 65)
+        if is_text(snd_key) then
+            if byte_length(snd_key) > MAX_SECRET_BYTES then
+                give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot key is too long"}
+            end
+        end
+        set snd_checksum_lower to lowercase(snd_checksum)
+        set snd_preverified to no
+        set snd_sha_candidate to hash_sha256(snd_body)
+        if constant_time_equal(snd_sha_candidate, snd_checksum_lower) is yes then
+            set snd_preverified to yes
+        end
+        if is_text(snd_key) then
+            if trim(snd_key) is not "" and byte_length(snd_key) <= MAX_SECRET_BYTES then
+                set snd_hmac_candidate to snapshot_mac_mode(snd_key, "hmac-sha256-v1", snd_body)
+                if constant_time_equal(snd_hmac_candidate, snd_checksum_lower) is yes then
+                    set snd_preverified to yes
+                end
+                set snd_keyed_candidate to snapshot_mac_mode(snd_key, "keyed-sha256-v1", snd_body)
+                if constant_time_equal(snd_keyed_candidate, snd_checksum_lower) is yes then
+                    set snd_preverified to yes
+                end
+            end
+        end
+        if snd_preverified is no then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot checksum mismatch"}
+        end
         set snd_payload to nothing
         try
             set snd_payload to json.parse(snd_body)
@@ -3323,10 +3730,6 @@ module RbRedis
             set snd_actual to snapshot_mac_mode(snd_key, "keyed-sha256-v1", snd_body)
             set snd_matched to constant_time_equal(lowercase(snd_actual), lowercase(snd_checksum))
             if snd_matched is no then
-                set snd_legacy to snapshot_mac(snd_key, snd_body)
-                set snd_matched to constant_time_equal(lowercase(snd_legacy), lowercase(snd_checksum))
-            end
-            if snd_matched is no then
                 give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot checksum mismatch"}
             end
         else if snd_integrity is "hmac-sha256-v1" then
@@ -3341,10 +3744,6 @@ module RbRedis
             end
             set snd_actual to snapshot_mac_mode(snd_key, "hmac-sha256-v1", snd_body)
             set snd_matched to constant_time_equal(lowercase(snd_actual), lowercase(snd_checksum))
-            if snd_matched is no then
-                set snd_legacy to hmac_sha256(snd_key, "rb-redis-snapshot-v1:" + snd_body + "\n")
-                set snd_matched to constant_time_equal(lowercase(snd_legacy), lowercase(snd_checksum))
-            end
             if snd_matched is no then
                 give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot checksum mismatch"}
             end
@@ -3455,26 +3854,54 @@ module RbRedis
         if byte_length(sav_encoded.text) > MAX_SNAPSHOT_BYTES then
             give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "snapshot exceeds maximum size"}
         end
-        set sav_temporary to temp_path_for(sav_path, "save")
-        set sav_backup_temporary to temp_path_for(sav_backup, "save")
+        set sav_temp_choice to temp_path_unique(sav_path, "snapshot", sav_encoded.text)
+        if sav_temp_choice.ok is no then
+            give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "unsafe snapshot temp path: " + sav_temp_choice.message}
+        end
+        set sav_temporary to sav_temp_choice.path
+        set sav_backup_temp_choice to temp_path_unique(sav_backup, "snapshot-backup", sav_encoded.text)
+        if sav_backup_temp_choice.ok is no then
+            remove_quiet(sav_temporary)
+            give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "unsafe snapshot backup temp path: " + sav_backup_temp_choice.message}
+        end
+        set sav_backup_temporary to sav_backup_temp_choice.path
         try
-            if files.exists(sav_path) is yes then
+            set sav_probe to path_exists_safe(sav_path)
+            if sav_probe.ok is no then
+                remove_quiet(sav_temporary)
+                remove_quiet(sav_backup_temporary)
+                give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "cannot probe snapshot: " + sav_probe.message}
+            end
+            if sav_probe.exists is yes then
                 if path_is_symlink(sav_path) is yes or path_has_symlink_component(sav_path) is yes then
+                    remove_quiet(sav_temporary)
+                    remove_quiet(sav_backup_temporary)
                     give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "unsafe snapshot path: refuses symlink target"}
                 end
                 set sav_current_read to read_file_capped(sav_path, MAX_SNAPSHOT_BYTES, "snapshot")
                 if sav_current_read.ok is no then
+                    remove_quiet(sav_temporary)
+                    remove_quiet(sav_backup_temporary)
                     give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: sav_current_read.message}
                 end
                 set sav_current to sav_current_read.text
                 files.write(sav_backup_temporary, sav_current)
                 if path_is_symlink(sav_backup) is yes or path_has_symlink_component(sav_backup) is yes then
+                    remove_quiet(sav_temporary)
+                    remove_quiet(sav_backup_temporary)
+                    give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "unsafe snapshot backup path: refuses symlink target"}
+                end
+                files.rename(sav_backup_temporary, sav_backup)
+            else
+                files.write(sav_backup_temporary, sav_encoded.text)
+                if path_is_symlink(sav_backup) is yes or path_has_symlink_component(sav_backup) is yes then
+                    remove_quiet(sav_temporary)
                     remove_quiet(sav_backup_temporary)
                     give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "unsafe snapshot backup path: refuses symlink target"}
                 end
                 files.rename(sav_backup_temporary, sav_backup)
             end
-            if path_is_symlink(sav_temporary) is yes or path_has_symlink_component(sav_temporary) is yes or path_is_symlink(sav_backup_temporary) is yes then
+            if path_is_symlink(sav_temporary) is yes or path_has_symlink_component(sav_temporary) is yes then
                 remove_quiet(sav_temporary)
                 remove_quiet(sav_backup_temporary)
                 give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "unsafe snapshot temp path: refuses symlink target"}
@@ -3514,11 +3941,19 @@ module RbRedis
             give back {ok: no, server: loa_server, path: loa_path, entries: 0, recovered: no, message: "unsafe snapshot path: " + loa_target.message}
         end
         set loa_backup_path to loa_path + BACKUP_SUFFIX
+        set loa_probe_main to path_exists_safe(loa_path)
+        if loa_probe_main.ok is no then
+            give back {ok: no, server: loa_server, path: loa_path, entries: 0, recovered: no, message: "cannot read snapshot: " + loa_probe_main.message}
+        end
+        set loa_probe_backup to path_exists_safe(loa_backup_path)
+        if loa_probe_backup.ok is no then
+            give back {ok: no, server: loa_server, path: loa_path, entries: 0, recovered: no, message: "cannot read snapshot: " + loa_probe_backup.message}
+        end
         set loa_candidates to []
-        if files.exists(loa_path) is yes then
+        if loa_probe_main.exists is yes then
             set loa_candidates to push(loa_candidates, loa_path)
         end
-        if files.exists(loa_backup_path) is yes then
+        if loa_probe_backup.exists is yes then
             set loa_candidates to push(loa_candidates, loa_backup_path)
         end
         if length(loa_candidates) is 0 then
@@ -3582,7 +4017,11 @@ module RbRedis
                 give back {ok: yes, server: acl_server, message: ""}
             end
             set acl_total to 0
-            if files.exists(acl_server.aof_path) is yes then
+            set acl_probe to path_exists_safe(acl_server.aof_path)
+            if acl_probe.ok is no then
+                give back {ok: no, server: acl_server, message: "cannot probe append-only file: " + acl_probe.message}
+            end
+            if acl_probe.exists is yes then
                 set acl_read to read_file_capped(acl_server.aof_path, aof_byte_limit(acl_server), "append-only file")
                 if acl_read.ok is no then
                     give back {ok: no, server: acl_server, message: acl_read.message}
@@ -3594,7 +4033,7 @@ module RbRedis
         end
         give back {ok: yes, server: acl_server, message: ""}
     end
-    to aof_append(aof_path, aof_command)
+    to aof_append_limited(aof_path, aof_command, aof_limit)
         if not is_text(aof_path) then
             give back {ok: no, path: aof_path, bytes: 0, message: "append-only file path must not be empty"}
         end
@@ -3603,6 +4042,12 @@ module RbRedis
         end
         if path_is_safe(aof_path) is no then
             give back {ok: no, path: aof_path, bytes: 0, message: "unsafe append-only file path: " + path_safety_message(aof_path)}
+        end
+        set aof_eff_limit to DEFAULT_MAX_AOF_BYTES
+        if is_whole_number(aof_limit) then
+            if aof_limit > 0 then
+                set aof_eff_limit to floor(aof_limit)
+            end
         end
         set aof_append_safe to ensure_safe_target(aof_path, "append-only file")
         if aof_append_safe.ok is no then
@@ -3615,23 +4060,52 @@ module RbRedis
         if aof_encoded is "" then
             give back {ok: no, path: aof_path, bytes: 0, message: "cannot encode append-only command"}
         end
-        set aof_existing to ""
-        if files.exists(aof_path) is yes then
-            set aof_read to read_file_capped(aof_path, DEFAULT_MAX_AOF_BYTES, "append-only file")
-            if aof_read.ok is no then
-                give back {ok: no, path: aof_path, bytes: 0, message: aof_read.message}
-            end
-            set aof_existing to aof_read.text
+        set aof_existing_bytes to 0
+        set aof_probe to path_exists_safe(aof_path)
+        if aof_probe.ok is no then
+            give back {ok: no, path: aof_path, bytes: 0, message: "cannot probe append-only file: " + aof_probe.message}
         end
-        set aof_updated to aof_existing + aof_encoded
-        if byte_length(aof_updated) > DEFAULT_MAX_AOF_BYTES then
+        if aof_probe.exists is yes then
+            set aof_meta_ok to no
+            try
+                set aof_meta to files.lstat(aof_path)
+                if is_record(aof_meta) and is_number(aof_meta.size) then
+                    if aof_meta.size < 0 then
+                        give back {ok: no, path: aof_path, bytes: 0, message: "append-only file size is invalid"}
+                    end
+                    set aof_existing_bytes to aof_meta.size
+                    set aof_meta_ok to yes
+                end
+            catch error
+                set aof_meta_ok to no
+            end
+            if aof_meta_ok is no then
+                set aof_read to read_file_capped(aof_path, aof_eff_limit, "append-only file")
+                if aof_read.ok is no then
+                    give back {ok: no, path: aof_path, bytes: 0, message: aof_read.message}
+                end
+                set aof_existing_bytes to byte_length(aof_read.text)
+            end
+        end
+        set aof_encoded_bytes to byte_length(aof_encoded)
+        if aof_existing_bytes + aof_encoded_bytes > aof_eff_limit then
             give back {ok: no, path: aof_path, bytes: 0, message: "append-only file exceeds maximum size"}
         end
-        set aof_written to write_file_atomic(aof_path, aof_updated, "append-only file")
-        if aof_written.ok is no then
-            give back {ok: no, path: aof_path, bytes: 0, message: aof_written.message}
+        try
+            if path_is_symlink(aof_path) is yes or path_has_symlink_component(aof_path) is yes then
+                give back {ok: no, path: aof_path, bytes: 0, message: "unsafe append-only file path: refuses symlink target"}
+            end
+            files.append(aof_path, aof_encoded)
+            if path_is_symlink(aof_path) is yes or path_has_symlink_component(aof_path) is yes then
+                give back {ok: no, path: aof_path, bytes: 0, message: "unsafe append-only file path: refuses symlink target"}
+            end
+        catch error of Error aof_append_problem
+            give back {ok: no, path: aof_path, bytes: 0, message: "cannot append append-only file: " + aof_append_problem.message}
         end
-        give back {ok: yes, path: aof_path, bytes: byte_length(aof_encoded), message: ""}
+        give back {ok: yes, path: aof_path, bytes: aof_encoded_bytes, message: ""}
+    end
+    to aof_append(aof_path, aof_command)
+        give back aof_append_limited(aof_path, aof_command, DEFAULT_MAX_AOF_BYTES)
     end
     to aof_rewrite(aof_server, aof_path)
         if not is_record(aof_server) then
@@ -3674,7 +4148,11 @@ module RbRedis
         if byte_length(aof_content) > aof_byte_limit(aof_server) then
             give back {ok: no, server: aof_server, path: aof_path, commands: 0, bytes: 0, message: "append-only file exceeds maximum size"}
         end
-        set aof_temporary to temp_path_for(aof_path, "rewrite")
+        set aof_temp_choice to temp_path_unique(aof_path, "rewrite", aof_content)
+        if aof_temp_choice.ok is no then
+            give back {ok: no, server: aof_server, path: aof_path, commands: 0, bytes: 0, message: "unsafe append-only file temp path: " + aof_temp_choice.message}
+        end
+        set aof_temporary to aof_temp_choice.path
         try
             if path_is_symlink(aof_temporary) is yes or path_has_symlink_component(aof_temporary) is yes then
                 give back {ok: no, server: aof_server, path: aof_path, commands: 0, bytes: 0, message: "unsafe append-only file temp path: refuses symlink target"}
@@ -3695,6 +4173,35 @@ module RbRedis
         set aof_server to bump_stat(aof_server, "aof_appends", aof_count)
         give back {ok: yes, server: aof_server, path: aof_path, commands: aof_count, bytes: byte_length(aof_content), message: ""}
     end
+    to aof_clock_millis(acm_clock)
+        set acm_text to decimal_from_value(acm_clock)
+        if acm_text is nothing then
+            give back nothing
+        end
+        give back multiply_decimal_small(acm_text, 1000)
+    end
+    to aof_deadline_relative(adr_mode, adr_value_text, adr_now)
+        set adr_value to parse_int64_text(arg_text(adr_value_text))
+        set adr_now_text to decimal_from_value(adr_now)
+        if adr_value is nothing or adr_now_text is nothing then
+            give back {ok: no, text: "0", message: "invalid deadline value"}
+        end
+        if adr_mode is "EX" then
+            set adr_added to signed_add(adr_now_text, adr_value)
+            if adr_added.overflow is yes then
+                give back {ok: no, text: "0", message: "deadline overflow"}
+            end
+            give back {ok: yes, text: adr_added.text, message: ""}
+        end
+        if adr_mode is "PX" then
+            set adr_now_ms to aof_clock_millis(adr_now)
+            if adr_now_ms is nothing then
+                give back {ok: no, text: "0", message: "invalid clock value"}
+            end
+            give back deadline_from_mode("PX", adr_value, adr_now_ms)
+        end
+        give back {ok: no, text: "0", message: "invalid deadline mode"}
+    end
     to aof_rewrite_expiry_options(aro_command, aro_start, aro_now)
         set aro_out to []
         if not is_list(aro_command) then
@@ -3704,19 +4211,21 @@ module RbRedis
         while aro_i < length(aro_command)
             set aro_arg to aro_command[aro_i]
             set aro_opt to uppercase(arg_text(aro_arg))
-            if aro_i >= aro_start and (aro_opt is "EX" or aro_opt is "PX" or aro_opt is "EXAT" or aro_opt is "PXAT") then
+            if aro_i >= aro_start and (aro_opt is "EX" or aro_opt is "PX") then
                 if aro_i + 1 < length(aro_command) then
-                    set aro_number to parse_int(arg_text(aro_command[aro_i + 1]))
+                    set aro_exp_text to arg_text(aro_command[aro_i + 1])
+                    set aro_number to parse_int64_text(aro_exp_text)
                     if aro_number is not nothing then
-                        if aro_opt is "EX" then
-                            set aro_out to push(aro_out, "EXAT")
-                            set aro_out to push(aro_out, to_text(floor(aro_now + aro_number)))
-                            set aro_i to aro_i + 2
-                            skip
-                        end
+                        set aro_mode to "EX"
+                        set aro_target to "EXAT"
                         if aro_opt is "PX" then
-                            set aro_out to push(aro_out, "PXAT")
-                            set aro_out to push(aro_out, to_text(floor(aro_now * 1000 + aro_number)))
+                            set aro_mode to "PX"
+                            set aro_target to "PXAT"
+                        end
+                        set aro_built to aof_deadline_relative(aro_mode, aro_exp_text, aro_now)
+                        if aro_built.ok is yes then
+                            set aro_out to push(aro_out, aro_target)
+                            set aro_out to push(aro_out, aro_built.text)
                             set aro_i to aro_i + 2
                             skip
                         end
@@ -3737,33 +4246,46 @@ module RbRedis
             if length(anw_command) is not 4 then
                 give back anw_command
             end
-            set anw_expire to parse_int(arg_text(anw_command[2]))
+            set anw_exp_text to arg_text(anw_command[2])
+            set anw_expire to parse_int64_text(anw_exp_text)
             if anw_expire is nothing then
                 give back anw_command
             end
-            if anw_expire <= 0 then
+            if int_text_positive(anw_expire) is no then
                 give back anw_command
             end
-            if anw_name is "SETEX" then
-                give back ["SET", anw_command[1], anw_command[3], "EXAT", to_text(floor(anw_now + anw_expire))]
+            set anw_mode to "EX"
+            set anw_header to "EXAT"
+            if anw_name is "PSETEX" then
+                set anw_mode to "PX"
+                set anw_header to "PXAT"
             end
-            give back ["SET", anw_command[1], anw_command[3], "PXAT", to_text(floor(anw_now * 1000 + anw_expire))]
+            set anw_built to aof_deadline_relative(anw_mode, anw_exp_text, anw_now)
+            if anw_built.ok is no then
+                give back anw_command
+            end
+            give back ["SET", anw_command[1], anw_command[3], anw_header, anw_built.text]
         end
         if anw_name is "EXPIRE" or anw_name is "PEXPIRE" then
             if length(anw_command) < 3 then
                 give back anw_command
             end
-            set anw_expire to parse_int(arg_text(anw_command[2]))
+            set anw_exp_text to arg_text(anw_command[2])
+            set anw_expire to parse_int64_text(anw_exp_text)
             if anw_expire is nothing then
                 give back anw_command
             end
-            set anw_at to floor(anw_now + anw_expire)
+            set anw_mode to "EX"
             set anw_header to "EXPIREAT"
             if anw_name is "PEXPIRE" then
-                set anw_at to floor(anw_now * 1000 + anw_expire)
+                set anw_mode to "PX"
                 set anw_header to "PEXPIREAT"
             end
-            set anw_out to [anw_header, anw_command[1], to_text(anw_at)]
+            set anw_built to aof_deadline_relative(anw_mode, anw_exp_text, anw_now)
+            if anw_built.ok is no then
+                give back anw_command
+            end
+            set anw_out to [anw_header, anw_command[1], anw_built.text]
             set anw_i to 3
             while anw_i < length(anw_command)
                 set anw_out to push(anw_out, anw_command[anw_i])
@@ -3834,7 +4356,7 @@ module RbRedis
             set log_server to bump_stat(log_server, "errors", 1)
             give back {ok: no, server: log_server, appended: 0, message: "append-only file exceeds maximum size"}
         end
-        set log_result to aof_append(log_server.aof_path, log_durable)
+        set log_result to aof_append_limited(log_server.aof_path, log_durable, aof_byte_limit(log_server))
         if log_result.ok is no then
             set log_server to bump_stat(log_server, "errors", 1)
             give back {ok: no, server: log_server, appended: 0, message: log_result.message}
@@ -3854,7 +4376,11 @@ module RbRedis
         if path_is_safe(svp_path) is no then
             give back {ok: no, path: svp_path, entries: 0, clock: 0, duplicates: 0, skipped: 0, message: "unsafe snapshot path: " + path_safety_message(svp_path)}
         end
-        if files.exists(svp_path) is no then
+        set svp_probe to path_exists_safe(svp_path)
+        if svp_probe.ok is no then
+            give back {ok: no, path: svp_path, entries: 0, clock: 0, duplicates: 0, skipped: 0, message: "cannot probe snapshot: " + svp_probe.message}
+        end
+        if svp_probe.exists is no then
             give back {ok: no, path: svp_path, entries: 0, clock: 0, duplicates: 0, skipped: 0, message: "snapshot not found: " + svp_path}
         end
         set svp_read to read_file_capped(svp_path, MAX_SNAPSHOT_BYTES, "snapshot")
@@ -3878,7 +4404,11 @@ module RbRedis
         if path_is_safe(vfy_path) is no then
             give back {ok: no, path: vfy_path, frames: 0, bytes: 0, valid_bytes: 0, truncated: no, invalid: no, message: "unsafe append-only file path: " + path_safety_message(vfy_path)}
         end
-        if files.exists(vfy_path) is no then
+        set vfy_probe to path_exists_safe(vfy_path)
+        if vfy_probe.ok is no then
+            give back {ok: no, path: vfy_path, frames: 0, bytes: 0, valid_bytes: 0, truncated: no, invalid: no, message: "cannot probe append-only file: " + vfy_probe.message}
+        end
+        if vfy_probe.exists is no then
             give back {ok: no, path: vfy_path, frames: 0, bytes: 0, valid_bytes: 0, truncated: no, invalid: no, message: "append-only file not found: " + vfy_path}
         end
         set vfy_read to read_file_capped(vfy_path, DEFAULT_MAX_AOF_BYTES, "append-only file")
@@ -3896,6 +4426,17 @@ module RbRedis
             set vfy_is_array to no
             if char_at(vfy_text, vfy_offset) is "*" then
                 set vfy_is_array to yes
+            end
+            if vfy_is_array is no then
+                set vfy_lead to char_at(vfy_text, vfy_offset)
+                if vfy_lead is "\r" or vfy_lead is "\n" or vfy_lead is " " or vfy_lead is "\t" then
+                    set vfy_truncated to yes
+                    set vfy_message to "truncated append-only tail"
+                    break
+                end
+                set vfy_invalid to yes
+                set vfy_message to "AOF/replay requires RESP array frames"
+                break
             end
             set vfy_parsed to parse_command_at(vfy_text, vfy_offset)
             if vfy_parsed.need_more is yes then
@@ -3956,7 +4497,11 @@ module RbRedis
         if rpr_verified.invalid is not yes and rpr_verified.truncated is not yes then
             give back {ok: rpr_verified.ok, path: rpr_path, repaired: no, frames: rpr_verified.frames, bytes: rpr_verified.bytes, dropped: 0, backup: "", message: rpr_verified.message}
         end
-        if files.exists(rpr_path) is no then
+        set rpr_probe to path_exists_safe(rpr_path)
+        if rpr_probe.ok is no then
+            give back {ok: no, path: rpr_path, repaired: no, frames: 0, bytes: 0, dropped: 0, backup: "", message: "cannot probe append-only file: " + rpr_probe.message}
+        end
+        if rpr_probe.exists is no then
             give back {ok: no, path: rpr_path, repaired: no, frames: 0, bytes: 0, dropped: 0, backup: "", message: rpr_verified.message}
         end
         set rpr_read to read_file_capped(rpr_path, DEFAULT_MAX_AOF_BYTES, "append-only file")
@@ -3966,13 +4511,24 @@ module RbRedis
         set rpr_text to rpr_read.text
         set rpr_prefix to take_bytes(rpr_text, rpr_verified.valid_bytes)
         set rpr_backup to rpr_path + BACKUP_SUFFIX
-        set rpr_temporary to rpr_path + TEMP_SUFFIX
-        set rpr_backup_temporary to rpr_backup + TEMP_SUFFIX
         set rpr_backup_safe to ensure_safe_target(rpr_backup, "append-only backup")
         if rpr_backup_safe.ok is no then
             give back {ok: no, path: rpr_path, repaired: no, frames: 0, bytes: 0, dropped: 0, backup: "", message: rpr_backup_safe.message}
         end
+        set rpr_temp_choice to temp_path_unique(rpr_path, "repair", rpr_prefix)
+        if rpr_temp_choice.ok is no then
+            give back {ok: no, path: rpr_path, repaired: no, frames: 0, bytes: 0, dropped: 0, backup: "", message: "unsafe append-only file temp path: " + rpr_temp_choice.message}
+        end
+        set rpr_temporary to rpr_temp_choice.path
+        set rpr_backup_temp_choice to temp_path_unique(rpr_backup, "repair-backup", rpr_text)
+        if rpr_backup_temp_choice.ok is no then
+            remove_quiet(rpr_temporary)
+            give back {ok: no, path: rpr_path, repaired: no, frames: 0, bytes: 0, dropped: 0, backup: "", message: "unsafe append-only backup temp path: " + rpr_backup_temp_choice.message}
+        end
+        set rpr_backup_temporary to rpr_backup_temp_choice.path
         if path_is_symlink(rpr_temporary) is yes or path_is_symlink(rpr_backup_temporary) is yes then
+            remove_quiet(rpr_temporary)
+            remove_quiet(rpr_backup_temporary)
             give back {ok: no, path: rpr_path, repaired: no, frames: 0, bytes: 0, dropped: 0, backup: "", message: "unsafe append-only file temp path: refuses symlink target"}
         end
         try
@@ -4210,6 +4766,10 @@ module RbRedis
         if exc_client is not nothing and exc_client.multi is yes then
             if length(exc_client.queued) >= queue_limit(exc_server) then
                 give back {server: exc_server, response: encode_error("transaction queue is full"), close: no}
+            end
+            set exc_queue_new_bytes to command_queued_bytes(exc_command)
+            if client_queued_bytes(exc_client) + exc_queue_new_bytes > MAX_QUEUE_BYTES then
+                give back {server: exc_server, response: encode_error("transaction queue byte limit exceeded"), close: no}
             end
             set exc_client.queued to push(exc_client.queued, exc_command)
             set exc_server to replace_client(exc_server, exc_id, exc_client)
@@ -4683,8 +5243,17 @@ module RbRedis
             set exc_pattern to arg_text(exc_command[1])
             set exc_matches to []
             set exc_keys_bytes to 0
+            set exc_glob_remaining to MAX_GLOB_STEPS
             for each exc_entry in exc_server.store
-                if glob_match(exc_pattern, exc_entry.key) is yes then
+                if exc_glob_remaining <= 0 then
+                    give back {server: exc_server, response: encode_error("glob pattern exceeds step budget"), close: no}
+                end
+                set exc_glob_result to glob_match_budgeted(exc_pattern, exc_entry.key, exc_glob_remaining)
+                set exc_glob_remaining to exc_glob_remaining - exc_glob_result.steps
+                if exc_glob_result.exhausted is yes then
+                    give back {server: exc_server, response: encode_error("glob pattern exceeds step budget"), close: no}
+                end
+                if exc_glob_result.matched is yes then
                     set exc_matches to push(exc_matches, exc_entry.key)
                     set exc_keys_bytes to exc_keys_bytes + byte_length(arg_text(exc_entry.key)) + 32
                     if length(exc_matches) > MAX_ARRAY_ITEMS or exc_keys_bytes > MAX_GLOB_BYTES * 4 then
@@ -4940,9 +5509,18 @@ module RbRedis
                 end
             end
             set exc_scan_matches to []
+            set exc_scan_glob_remaining to MAX_GLOB_STEPS
             if is_list(exc_server.store) then
                 for each exc_scan_entry in exc_server.store
-                    if glob_match(exc_scan_pattern, exc_scan_entry.key) is yes then
+                    if exc_scan_glob_remaining <= 0 then
+                        give back {server: exc_server, response: encode_error("glob pattern exceeds step budget"), close: no}
+                    end
+                    set exc_scan_glob_result to glob_match_budgeted(exc_scan_pattern, exc_scan_entry.key, exc_scan_glob_remaining)
+                    set exc_scan_glob_remaining to exc_scan_glob_remaining - exc_scan_glob_result.steps
+                    if exc_scan_glob_result.exhausted is yes then
+                        give back {server: exc_server, response: encode_error("glob pattern exceeds step budget"), close: no}
+                    end
+                    if exc_scan_glob_result.matched is yes then
                         if exc_scan_type is "" or exc_scan_type is "string" then
                             set exc_scan_matches to push(exc_scan_matches, exc_scan_entry.key)
                         end
@@ -5689,7 +6267,12 @@ module RbRedis
             set aof_unsafe_message to "unsafe append-only file path: " + path_safety_message(aof_path)
             give back {ok: no, server: aof_server, path: aof_path, applied: 0, errors: [aof_unsafe_message], recovered: no, message: aof_unsafe_message}
         end
-        if files.exists(aof_path) is no then
+        set aof_probe to path_exists_safe(aof_path)
+        if aof_probe.ok is no then
+            set aof_probe_message to "cannot probe append-only file: " + aof_probe.message
+            give back {ok: no, server: aof_server, path: aof_path, applied: 0, errors: [aof_probe_message], recovered: no, message: aof_probe_message}
+        end
+        if aof_probe.exists is no then
             set aof_server.aof_path to aof_path
             set aof_server.aof_bytes_path to aof_path
             set aof_server.aof_bytes to 0
@@ -5705,16 +6288,12 @@ module RbRedis
         set aof_errors to []
         set aof_recovered to no
         set aof_hard_error to no
-        set aof_allow_inline to no
-        if files.exists(aof_path + BACKUP_SUFFIX) is yes then
-            set aof_allow_inline to yes
-        end
         while aof_offset < length(aof_text)
             set aof_is_array to no
             if char_at(aof_text, aof_offset) is "*" then
                 set aof_is_array to yes
             end
-            if aof_is_array is no and aof_allow_inline is no then
+            if aof_is_array is no then
                 set aof_recovered to yes
                 set aof_hard_error to yes
                 set aof_errors to push(aof_errors, "invalid append-only command: AOF/replay requires RESP array frames")
@@ -6647,7 +7226,11 @@ module RbRedis
             if rcf_trailing.index < length(rmc_arguments) then
                 give back {ok: no, output: "", message: "unexpected argument: " + rmc_arguments[rcf_trailing.index], server: nothing, transcript: []}
             end
-            if files.exists(rcf_path) is no then
+            set rcf_probe to path_exists_safe(rcf_path)
+            if rcf_probe.ok is no then
+                give back {ok: no, output: "", message: "cannot probe command file: " + rcf_probe.message, server: nothing, transcript: []}
+            end
+            if rcf_probe.exists is no then
                 give back {ok: no, output: "", message: "command file not found: " + rcf_path, server: nothing, transcript: []}
             end
             set rcf_read to read_file_text(rcf_path)
@@ -6771,7 +7354,11 @@ module RbRedis
             if rmc_trailing.index < length(rmc_arguments) then
                 give back {ok: no, output: "", message: "unexpected argument: " + rmc_arguments[rmc_trailing.index], server: nothing, transcript: []}
             end
-            if files.exists(rmc_path) is no then
+            set rmc_probe to path_exists_safe(rmc_path)
+            if rmc_probe.ok is no then
+                give back {ok: no, output: "", message: "cannot probe event file: " + rmc_probe.message, server: nothing, transcript: []}
+            end
+            if rmc_probe.exists is no then
                 give back {ok: no, output: "", message: "event file not found: " + rmc_path, server: nothing, transcript: []}
             end
             set rmc_read to read_file_text(rmc_path)

@@ -41,7 +41,7 @@ test "app-fix-126 adversarial: secrets longer than 4096 bytes compare over every
     expect RbRedis.constant_time_equal(secret_a, secret_a) to be yes
     expect RbRedis.constant_time_equal(secret_a, secret_b) to be no
     expect RbRedis.constant_time_equal(secret_a, secret_c) to be no
-    expect RbRedis.constant_time_equal("", "") to be yes
+    expect RbRedis.constant_time_equal("", "") to be no
     expect RbRedis.constant_time_equal("", secret_a) to be no
 end
 

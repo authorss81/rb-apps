@@ -1,0 +1,155 @@
+test "app-fix-126 security: snapshot MAC is verified before JSON parsing"
+    import RbRedis
+    set encoded to RbRedis.snapshot_encode(RbRedis.new_server(0)).text
+    set clean to trim(encoded)
+    set body to RbRedis.slice_safe(clean, 65, length(clean) - 65)
+    set tampered to "0" + RbRedis.slice_safe(clean, 1, 63) + " {not valid json"
+    set rejected to RbRedis.snapshot_decode(tampered)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "checksum mismatch") to be yes
+    expect contains(rejected.message, "not valid JSON") to be no
+
+    set invalid_body to "{not valid json"
+    set valid_checksum to hash_sha256(invalid_body)
+    set parse_after_mac to RbRedis.snapshot_decode(valid_checksum + " " + invalid_body)
+    expect parse_after_mac.ok to be no
+    expect contains(parse_after_mac.message, "not valid JSON") to be yes
+
+    set keyed to RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: "k"}).server
+    set keyed_encoded to trim(RbRedis.snapshot_encode(keyed).text)
+    set keyed_bad to RbRedis.slice_safe(keyed_encoded, 0, 64) + " {broken"
+    set keyed_rejected to RbRedis.snapshot_decode_keyed(keyed_bad, "k")
+    expect keyed_rejected.ok to be no
+    expect contains(keyed_rejected.message, "checksum mismatch") to be yes
+end
+
+test "app-fix-126 security: AOF replay rejects inline frames even when a backup exists"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_sec_inline.aof"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+    files.write(path, "SET injected yes\r\n")
+    files.write(path + ".bak", "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n")
+    set replay to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replay.ok to be no
+    expect contains(replay.message, "RESP") to be yes
+    expect RbRedis.store_get(replay.server.store, "injected").found to be no
+    set verify to RbRedis.aof_verify(path)
+    expect verify.ok to be no
+    expect verify.invalid to be yes
+    expect contains(verify.message, "RESP array") to be yes
+    for each stale in [path, path + ".bak"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+end
+
+test "app-fix-126 security: AOF append streams through files.append without temp rewrite"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_sec_stream.aof"
+    for each stale in [path, path + ".tmp", path + ".bak"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+    set i to 0
+    while i < 50
+        set appended to RbRedis.aof_append(path, ["SET", "k" + to_text(i), to_text(i)])
+        expect appended.ok to be yes
+        set i to i + 1
+    end
+    expect files.exists(path + ".tmp") to be no
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 50
+    expect RbRedis.store_get(replayed.server.store, "k49").value to be "49"
+    for each stale in [path, path + ".tmp", path + ".bak"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+end
+
+test "app-fix-126 security: output budget rejects oversized item before encoding"
+    import RbRedis
+    set server to RbRedis.configure_server(RbRedis.new_server(0), {max_output: 64}).ok
+    expect server to be yes
+    set limited to RbRedis.configure_server(RbRedis.new_server(0), {max_output: 64}).server
+    set huge to text.pad("", 100000, "x")
+    set encoded to RbRedis.encode_array_for(limited, [huge])
+    expect starts_with(encoded, "-ERR ") to be yes
+    expect contains(encoded, "maximum output size") to be yes
+    set small to RbRedis.encode_array_for(limited, ["a", "b"])
+    expect small to be "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+end
+
+test "app-fix-126 security: filesystem probe faults fail closed instead of throwing"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set loaded to RbRedis.load_snapshot(server, "tests")
+    expect loaded.ok to be no
+    expect loaded.message is not "" to be yes
+    set verified to RbRedis.snapshot_verify("tests")
+    expect verified.ok to be no
+    expect verified.message is not "" to be yes
+    set aof to RbRedis.aof_verify("tests")
+    expect aof.ok to be no
+    expect aof.message is not "" to be yes
+    set replayed to RbRedis.aof_replay(server, "tests")
+    expect replayed.ok to be no
+    expect replayed.message is not "" to be yes
+end
+
+test "app-fix-126 security: GETRANGE and SETRANGE use byte offsets for multibyte values"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET k héllo\r\n").server
+    expect RbRedis.byte_length("héllo") to be 6
+    expect RbRedis.execute_text(server, 1, "GETRANGE k 0 0\r\n").response to be "$1\r\nh\r\n"
+    expect RbRedis.execute_text(server, 1, "GETRANGE k 1 2\r\n").response to be "$2\r\né\r\n"
+    expect RbRedis.execute_text(server, 1, "GETRANGE k -1 -1\r\n").response to be "$1\r\no\r\n"
+    set mutated to RbRedis.execute_text(server, 1, "SETRANGE k 3 X\r\n")
+    expect mutated.response to be ":6\r\n"
+    expect RbRedis.store_get(mutated.server.store, "k").value to be "héXlo"
+    set appended to RbRedis.execute_text(mutated.server, 1, "SETRANGE k 6 !\r\n")
+    expect appended.response to be ":7\r\n"
+    expect RbRedis.store_get(appended.server.store, "k").value to be "héXlo!"
+    set unchanged to RbRedis.execute_text(appended.server, 1, "SETRANGE k 0 \"\"\r\n")
+    expect unchanged.response to be ":7\r\n"
+end
+
+test "app-fix-126 security: base-relative resolution rejects symlink escapes"
+    import RbRedis
+    expect RbRedis.path_resolve_under("tests/fixtures", "escape_dir/x").ok to be no
+    expect contains(RbRedis.path_resolve_under("tests/fixtures", "escape_dir/x").message, "symlink") to be yes
+    expect RbRedis.path_resolve_under(".", "tests/fixtures/escape_dir/x").ok to be no
+    expect RbRedis.path_resolve_under("tests/fixtures", "../rb-redis_test.rb").ok to be no
+end
+
+test "app-fix-126 security: long secrets compare every byte and reject empties"
+    import RbRedis
+    set base to text.pad("", 4096, "z")
+    expect RbRedis.constant_time_equal(base, base) to be yes
+    expect RbRedis.constant_time_equal(base, base + "!") to be no
+    expect RbRedis.constant_time_equal("!" + base, base) to be no
+    expect RbRedis.constant_time_equal(base + "a", base + "b") to be no
+    expect RbRedis.constant_time_equal("", base) to be no
+    expect RbRedis.constant_time_equal(12, 12) to be no
+end

@@ -124,7 +124,8 @@ test "slice2 recovery edge: aof repair truncates at the first malformed middle f
     set empty to RbRedis.aof_verify(path)
     expect empty.ok to be yes
     expect empty.frames to be 0
-    files.write(path, "SET a 1\r\n*1\r\n$-2\r\nSET c 3\r\n")
+    set first_frame to "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
+    files.write(path, first_frame + "*1\r\n$-2\r\nSET c 3\r\n")
     set bad to RbRedis.aof_verify(path)
     expect bad.ok to be no
     expect bad.invalid to be yes
@@ -134,7 +135,7 @@ test "slice2 recovery edge: aof repair truncates at the first malformed middle f
     expect repaired.repaired to be yes
     expect repaired.frames to be 1
     expect files.exists(path + ".bak") to be yes
-    expect files.read(path) to be "SET a 1\r\n"
+    expect files.read(path) to be first_frame
     set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
     expect replayed.ok to be yes
     expect replayed.applied to be 1

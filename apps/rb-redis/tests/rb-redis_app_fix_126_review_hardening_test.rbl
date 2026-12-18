@@ -1,0 +1,151 @@
+test "app-fix-126 review: constant_time_equal validates types and handles empties uniformly"
+    import RbRedis
+    expect RbRedis.constant_time_equal("", "") to be no
+    expect RbRedis.constant_time_equal("", "x") to be no
+    expect RbRedis.constant_time_equal(nothing, nothing) to be no
+    expect RbRedis.constant_time_equal("", nothing) to be no
+    expect RbRedis.constant_time_equal(123, 123) to be no
+    expect RbRedis.constant_time_equal("é", "é") to be yes
+    expect RbRedis.constant_time_equal("é", "e") to be no
+end
+
+test "app-fix-126 review: snapshot integrity modes reject legacy domain MACs"
+    import RbRedis
+    set key to "cross-mode-key"
+    set legacy_payload to {format: "rb-redis-snapshot", version: 1, integrity: "keyed-sha256-v1", integrity_profile: "keyed-sha256-v1", entries: [], expires: [], clock: 0}
+    set legacy_body to json.stringify(legacy_payload)
+    set legacy_checksum to RbRedis.hmac_sha256(key, "rb-redis-snapshot-v1:" + legacy_body)
+    set legacy_decoded to RbRedis.snapshot_decode_keyed(legacy_checksum + " " + legacy_body, key)
+    expect legacy_decoded.ok to be no
+    expect contains(legacy_decoded.message, "checksum") to be yes
+
+    set hmac_payload to {format: "rb-redis-snapshot", version: 1, integrity: "hmac-sha256-v1", integrity_profile: "keyed-sha256-v1", entries: [], expires: [], clock: 0}
+    set hmac_body to json.stringify(hmac_payload)
+    set old_hmac_checksum to RbRedis.hmac_sha256(key, "rb-redis-snapshot-v1:" + hmac_body + "\n")
+    set old_hmac_decoded to RbRedis.snapshot_decode_keyed(old_hmac_checksum + " " + hmac_body, key)
+    expect old_hmac_decoded.ok to be no
+    expect contains(old_hmac_decoded.message, "checksum") to be yes
+
+    set good_checksum to RbRedis.hmac_sha256(key, "rb-redis-snapshot-v1:hmac-sha256-v1:" + hmac_body)
+    set good_decoded to RbRedis.snapshot_decode_keyed(good_checksum + " " + hmac_body, key)
+    expect good_decoded.ok to be yes
+
+    set cross_hmac_checksum to RbRedis.hmac_sha256(key, "rb-redis-snapshot-v1:hmac-sha256-v1:" + legacy_body)
+    set cross_hmac_decoded to RbRedis.snapshot_decode_keyed(cross_hmac_checksum + " " + legacy_body, key)
+    expect cross_hmac_decoded.ok to be no
+    expect contains(cross_hmac_decoded.message, "checksum") to be yes
+    set cross_keyed_checksum to RbRedis.hmac_sha256(key, "rb-redis-snapshot-v1:keyed-sha256-v1:" + hmac_body)
+    set cross_keyed_decoded to RbRedis.snapshot_decode_keyed(cross_keyed_checksum + " " + hmac_body, key)
+    expect cross_keyed_decoded.ok to be no
+    expect contains(cross_keyed_decoded.message, "checksum") to be yes
+end
+
+test "app-fix-126 review: AOF append honors explicit limits and streams without temp files"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_review_limit.aof"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set frame to "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
+    set first to RbRedis.aof_append_limited(path, ["SET", "a", "1"], 40)
+    expect first.ok to be yes
+    set too_small to RbRedis.aof_append_limited(path, ["SET", "b", "22222222222222222222"], 40)
+    expect too_small.ok to be no
+    expect contains(too_small.message, "exceeds maximum size") to be yes
+    expect files.read(path) to be frame
+    expect files.exists(path + ".tmp") to be no
+    set second to RbRedis.aof_append_limited(path, ["SET", "b", "2"], 100)
+    expect second.ok to be yes
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 2
+    expect RbRedis.store_get(replayed.server.store, "a").value to be "1"
+    expect RbRedis.store_get(replayed.server.store, "b").value to be "2"
+
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET max-aof-bytes 100\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set capped to RbRedis.execute_text(server, 1, "SET c " + text.pad("", 200, "x") + "\r\n")
+    expect RbRedis.store_get(capped.server.store, "c").found to be no
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "app-fix-126 review: AOF relative deadlines use exact int64 decimal math"
+    import RbRedis
+    set huge_now to 9007199254740991
+    set pexpire to RbRedis.aof_normalize_write(huge_now, ["PEXPIRE", "k", "1"])
+    expect pexpire[0] to be "PEXPIREAT"
+    expect pexpire[2] to be "9007199254740991001"
+    set setpx to RbRedis.aof_normalize_write(huge_now, ["SET", "k", "v", "PX", "1"])
+    expect setpx[3] to be "PXAT"
+    expect setpx[4] to be "9007199254740991001"
+    set setex to RbRedis.aof_normalize_write(huge_now, ["SETEX", "k", "1", "v"])
+    expect setex[3] to be "EXAT"
+    expect setex[4] to be "9007199254740992"
+    set negative to RbRedis.aof_normalize_write(10, ["EXPIRE", "k", "-3"])
+    expect negative[0] to be "EXPIREAT"
+    expect negative[2] to be "7"
+    set wide_ex to RbRedis.aof_normalize_write(10, ["EXPIRE", "k", "9007199254740992"])
+    expect wide_ex[2] to be "9007199254741002"
+    set wide_px to RbRedis.aof_normalize_write(10, ["PEXPIRE", "k", "9007199254740992"])
+    expect wide_px[2] to be "9007199254750992"
+    set wide_setex to RbRedis.aof_normalize_write(10, ["SETEX", "k", "9007199254740992", "v"])
+    expect wide_setex[4] to be "9007199254741002"
+    set wide_psetex to RbRedis.aof_normalize_write(10, ["PSETEX", "k", "9007199254740992", "v"])
+    expect wide_psetex[4] to be "9007199254750992"
+    set overflow to RbRedis.aof_normalize_write(huge_now, ["PEXPIRE", "k", "9007199254740992000"])
+    expect overflow[0] to be "PEXPIRE"
+    expect overflow[2] to be "9007199254740992000"
+end
+
+test "app-fix-126 review: glob matching rejects malformed patterns and compares Unicode ranges"
+    import RbRedis
+    expect RbRedis.glob_match("[", "[") to be no
+    expect RbRedis.glob_match("[a", "a") to be no
+    expect RbRedis.glob_match("[]", "]") to be no
+    expect RbRedis.glob_match("[é-ê]", "é") to be yes
+    expect RbRedis.glob_match("[é-ê]", "ê") to be yes
+    expect RbRedis.glob_match("[é-ê]", "è") to be no
+    expect RbRedis.glob_match("[é-ê]", "ë") to be no
+    expect RbRedis.glob_match("[a\\-z]", "-") to be yes
+    expect RbRedis.glob_match("[a\\-z]", "b") to be no
+    expect RbRedis.glob_match("[^a]", "b") to be yes
+    expect RbRedis.glob_match("[^a]", "a") to be no
+    expect RbRedis.glob_match("a\\", "a\\") to be no
+    expect RbRedis.glob_match("*a*a*a*b", "aaaaaaaaaaaaaaaaac") to be no
+    expect RbRedis.glob_match("*a*a*a*b", "aaaaaaaaaaaaaaaaab") to be yes
+    expect RbRedis.glob_match("a*", "a") to be yes
+    expect RbRedis.glob_match("a**b", "ab") to be yes
+    expect RbRedis.glob_match("[é-", "é") to be no
+    expect RbRedis.glob_match("[" + text.pad("", 5000, "a") + "]", "a") to be no
+end
+
+test "app-fix-126 review: atomic writes refuse symlink targets and leave no temp residue"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_review_atomic.txt"
+    for each stale in [path, path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set choice to RbRedis.temp_path_unique(path, "review", "payload")
+    expect choice.ok to be yes
+    expect choice.path is not (path + ".tmp.review") to be yes
+    set written to RbRedis.write_file_atomic(path, "payload", "review file")
+    expect written.ok to be yes
+    expect files.read(path) to be "payload"
+    expect files.exists(choice.path) to be no
+    expect files.exists(path + ".tmp") to be no
+    set escaped to RbRedis.write_file_atomic("tests/fixtures/escape_dir/.rb_redis_review_escape", "payload", "review file")
+    expect escaped.ok to be no
+    expect contains(escaped.message, "symlink") to be yes
+    files.delete(path)
+end
