@@ -105,7 +105,7 @@ test "gc refuses unsafe runs against broken refs or corrupt databases"
     set root to "tests/.app_git_gc_guards"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
-    expect AppGit.ref_set(repo, "refs/heads/broken", "deadbeef").ok to be yes
+    expect AppGit.save_refs(repo, [{name: "refs/heads/broken", id: "deadbeef"}]).ok to be yes
     set broken to AppGit.gc_repo(repo, no)
     expect broken.ok to be no
     expect contains(broken.message, "Cannot reach object") to be yes
@@ -265,7 +265,7 @@ test "fsck rejects branch refs and detached HEAD that are not commits"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
     set blob to AppGit.write_blob(repo, "not a commit").id
-    expect AppGit.ref_set(repo, "refs/heads/notcommit", blob).ok to be yes
+    expect AppGit.save_refs(repo, [{name: "refs/heads/notcommit", id: blob}]).ok to be yes
     set branch_check to AppGit.verify_repo(repo)
     expect branch_check.ok to be no
     expect contains(branch_check.message, "Branch ref refs/heads/notcommit") to be yes

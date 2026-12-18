@@ -1,7 +1,12 @@
 // app-git canonical-Redblue entry point.
 //
-// The production implementation lives in src/app-git.rb, which remains the
-// importable module used by the CLI entry, the compatibility .rb entry, and the
-// deterministic test suite. This .rbl entry is the canonical path for new runs.
+// The implementation lives in src/modules/AppGit.rb; this entry only invokes
+// the CLI. Importing the module does not execute main(). A deliberate assertion
+// on a failed result gives automation a nonzero process status because Redblue
+// has no process-exit API.
 import AppGit
-AppGit.main(sys.argv())
+
+set ag_result to AppGit.main(sys.argv())
+if ag_result.ok is no then
+    assert("app-git failed: " + ag_result.message, "app-git succeeded")
+end

@@ -90,11 +90,14 @@ Redblue does not expose SHA-1 or zlib compression.
 
 ## Layout
 
-- `src/app-git.rbl` - canonical Redblue entry point.
-- `src/app-git.rb` - object store, trees, commits, refs, HEAD, checkout, status,
-  history, repair, locking, and CLI. This file is the importable module.
-- `modules/AppGit.rb` and `src/modules/AppGit.rb` - import copies so
-  `import AppGit` resolves from the project root and from `src/`.
+- `src/app-git.rbl` - canonical Redblue entry point; invokes the CLI and turns
+  a failed result into a nonzero process status via a deliberate assertion.
+- `src/app-git.rb` - compatibility entry point that imports `AppGit` and runs
+  the same CLI entry.
+- `modules/AppGit.rb` and `src/modules/AppGit.rb` - import copies of the full
+  object store, trees, commits, refs, HEAD, checkout, status, history, repair,
+  locking, and CLI module so `import AppGit` resolves from the project root and
+  from `src/`.
 - `tests/app-git_test.rb` - deterministic unit and integration tests.
 - `tests/app-git_hardening_test.rbl` - persistence, repair, locking, CLI
   completeness, and edge-case tests.
@@ -153,7 +156,8 @@ repository root. Use `--stale-lock-age SECONDS` with a mutating command to
 reclaim a lock whose recorded time is older than that many seconds.
 When the root is an existing directory, metadata is stored inside it as
 `.app-git-objects`, `.app-git-refs`, `.app-git-head`, and `.app-git-index`. When
-the root does not exist yet, the same names are used as a path prefix.
+the root does not exist yet, the same names are appended to it (for example
+`<root>.app-git-objects`).
 
 The repository root and any checkout target must already exist because Redblue
 has no directory-creation API.
@@ -291,6 +295,10 @@ the object if the stored id does not match its content.
   the operating system writeback policy.
 - Work-tree scanning reads UTF-8 text; binary or invalid-UTF-8 files are reported
   as errors rather than stored byte-for-byte.
+- Tree and index names reject platform-reserved device names and trailing dots or
+  spaces. Checkout rejects symlink (`120000`) entries because Redblue has no
+  symlink-creation API, and records executable (`100755`) modes in trees/indexes
+  without being able to chmod work-tree files.
 - Redblue exposes no process-exit API, so CLI failures are reported through the
   result record and stderr instead of a non-zero process status.
 

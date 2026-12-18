@@ -150,8 +150,9 @@ test "ref and HEAD writers reject invalid names ids and empty targets"
     expect AppGit.ref_set(repo, "refs/heads/a//b", blob.id).ok to be no
     expect AppGit.ref_set(repo, "refs/heads/a/../b", blob.id).ok to be no
     expect AppGit.ref_set(repo, "refs/heads/" + "bad" + to_text(1), "").ok to be no
-    expect AppGit.ref_set(repo, "refs/heads/ok", blob.id).ok to be yes
-    expect AppGit.ref_get(repo, "refs/heads/ok").id to be blob.id
+    expect AppGit.ref_set(repo, "refs/tags/ok", blob.id).ok to be yes
+    expect AppGit.ref_get(repo, "refs/tags/ok").id to be blob.id
+    expect AppGit.ref_set(repo, "refs/heads/ok", blob.id).ok to be no
     set missing to AppGit.ref_delete(repo, "refs/heads/missing")
     expect missing.ok to be yes
     expect missing.found to be no

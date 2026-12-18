@@ -1,0 +1,110 @@
+// Symlink and checkout-target hardening regressions.
+
+test "add refuses symlinked file in work tree"
+    import AppGit
+    set root to "tests/.app_git_sym_add"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    // fixtures_symlink/work contains symlinks created by test setup in source tree
+    set repo to AppGit.open_repo(root).repo
+    // simulate by pointing at fixture work tree through direct API
+    set sym_root to "tests/fixtures_symlink/work"
+    if files.exists(sym_root + "/leak.txt") then
+        set sym_repo to {root: sym_root, work_tree: sym_root, base: sym_root + ".app-git", objects_path: sym_root + ".app-git-objects", refs_path: sym_root + ".app-git-refs", head_path: sym_root + ".app-git-head", index_path: sym_root + ".app-git-index", lock_path: sym_root + ".app-git-lock", object_index_path: sym_root + ".app-git-objects.idx"}
+        AppGit.remove_repo(sym_root)
+        expect AppGit.init(sym_root).ok to be yes
+        set add_leak to AppGit.run_command(sym_root, ["add", "leak.txt"])
+        expect add_leak.ok to be no
+        expect contains(add_leak.message, "symlink") to be yes
+        set add_up to AppGit.run_command(sym_root, ["add", "sub/up.txt"])
+        expect add_up.ok to be no
+        expect contains(add_up.message, "symlink") to be yes
+        // safe file can still be added
+        set add_ok to AppGit.run_command(sym_root, ["add", "sub/ok.txt"])
+        expect add_ok.ok to be yes
+        AppGit.remove_repo(sym_root)
+        // cleanup any staged files created by init in fixture dir
+        if files.exists(sym_root + "/.app-git-objects") then
+            files.delete(sym_root + "/.app-git-objects")
+        end
+        if files.exists(sym_root + "/.app-git-refs") then
+            files.delete(sym_root + "/.app-git-refs")
+        end
+        if files.exists(sym_root + "/.app-git-head") then
+            files.delete(sym_root + "/.app-git-head")
+        end
+        if files.exists(sym_root + "/.app-git-index") then
+            files.delete(sym_root + "/.app-git-index")
+        end
+        if files.exists(sym_root + "/.app-git-objects.idx") then
+            files.delete(sym_root + "/.app-git-objects.idx")
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "commit refuses work tree containing symlink"
+    import AppGit
+    set sym_root to "tests/fixtures_symlink/work"
+    if files.exists(sym_root + "/leak.txt") then
+        AppGit.remove_repo(sym_root)
+        expect AppGit.run_command(sym_root, ["init"]).ok to be yes
+        set committed to AppGit.run_command(sym_root, ["commit", "-m", "bad", "--time", "1"])
+        expect committed.ok to be no
+        expect contains(committed.message, "symlink") to be yes
+        AppGit.remove_repo(sym_root)
+    end
+end
+
+test "checkout refuses to overwrite symlinked target file"
+    import AppGit
+    set root to "tests/.app_git_sym_checkout"
+    set target to "tests/fixtures_symlink/out"
+    AppGit.remove_repo(root)
+    if files.exists(target + "/targetlink.txt") then
+        expect AppGit.run_command(root, ["init"]).ok to be yes
+        set repo to AppGit.open_repo(root).repo
+        set built to AppGit.write_tree_from_files(repo, [{path: "targetlink.txt", content: "pwned\n"}])
+        expect built.ok to be yes
+        set commit_id to AppGit.write_commit(repo, built.id, [], "Ada <a@b.c>", "c", 1).id
+        // checkout to target dir should refuse because targetlink.txt is a symlink
+        set checked to AppGit.checkout(repo, commit_id, target)
+        expect checked.ok to be no
+        expect contains(checked.message, "symlink") to be yes
+        // ensure original symlink target not overwritten
+        expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+        AppGit.remove_repo(root)
+    end
+end
+
+test "checkout rejects target outside work tree"
+    import AppGit
+    set root to "tests/.app_git_sym_target"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "a\n"}])
+    expect built.ok to be yes
+    set commit_id to AppGit.write_commit(repo, built.id, [], "Ada <a@b.c>", "c", 1).id
+    expect AppGit.run_command(root, ["checkout", commit_id, "--target", "/tmp/app-git-escape"]).ok to be no
+    expect AppGit.run_command(root, ["checkout", commit_id, "--target", "../escape"]).ok to be no
+    expect AppGit.run_command(root, ["checkout", commit_id, "--target", "foo/../../escape"]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "unlock refuses active valid lock"
+    import AppGit
+    set root to "tests/.app_git_sym_unlock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    set unlocked to AppGit.run_command(root, ["unlock"])
+    expect unlocked.ok to be no
+    expect contains(unlocked.message, "active lock") to be yes
+    expect files.exists(repo.lock_path) to be yes
+    AppGit.release_lock_owned(repo, acquired.token)
+    set unlocked2 to AppGit.run_command(root, ["unlock"])
+    expect unlocked2.ok to be yes
+    AppGit.remove_repo(root)
+end

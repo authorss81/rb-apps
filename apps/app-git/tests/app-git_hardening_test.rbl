@@ -52,7 +52,8 @@ test "flatten_tree refuses nesting deeper than the maximum depth"
     end
     set deep_path to join(parts, "/")
     set built to AppGit.write_tree_from_paths(repo, [{path: deep_path, id: blob, mode: "100644"}])
-    expect built.ok to be yes
+    expect built.ok to be no
+    expect contains(built.message, "maximum depth") to be yes
     set flat to AppGit.flatten_tree(repo, built.id)
     expect flat.ok to be no
     expect contains(flat.message, "maximum depth") to be yes
@@ -226,11 +227,18 @@ test "CLI log max-count limits history and validates its argument"
     expect contains(limited.output, "gamma") to be yes
     expect contains(limited.output, "beta") to be yes
     expect contains(limited.output, "alpha") to be no
-    set unlimited to AppGit.run_command(root, ["log", "--max-count", "0"])
-    expect contains(unlimited.output, "alpha") to be yes
+    set zero to AppGit.run_command(root, ["log", "--max-count", "0"])
+    expect zero.ok to be yes
+    expect contains(zero.output, "alpha") to be no
+    expect contains(zero.output, "No commits.") to be yes
+    set zero_rev to AppGit.run_command(root, ["rev-list", "-n", "0"])
+    expect zero_rev.ok to be yes
+    expect zero_rev.output to be ""
     expect AppGit.run_command(root, ["log", "-n", "-1"]).ok to be no
     expect AppGit.run_command(root, ["log", "-n", "nope"]).ok to be no
     expect AppGit.run_command(root, ["log", "--bad"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "-n", "-1"]).ok to be no
+    expect AppGit.run_command(root, ["log", "-n", "1.5"]).ok to be no
     if files.exists("tests/fixtures/hardening/log.txt") then
         files.delete("tests/fixtures/hardening/log.txt")
     end
@@ -269,9 +277,10 @@ end
 
 test "CLI repair and fsck repair recover torn object databases"
     import AppGit
-    set root to "tests/.app_git_hard_cli_repair"
+    set root to "tests/fixtures/hardening"
     AppGit.remove_repo(root)
     expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "base", "--time", "1"]).ok to be yes
     set first to AppGit.run_command(root, ["hash-object", "-w", "--text", "one"])
     set second to AppGit.run_command(root, ["hash-object", "-w", "--text", "two"])
     expect first.ok to be yes
@@ -283,13 +292,13 @@ test "CLI repair and fsck repair recover torn object databases"
     expect AppGit.run_command(root, ["fsck"]).ok to be no
     set repaired to AppGit.run_command(root, ["repair"])
     expect repaired.ok to be yes
-    expect contains(repaired.output, "kept 2") to be yes
+    expect contains(repaired.output, "kept 4") to be yes
     expect AppGit.run_command(root, ["fsck"]).ok to be yes
     files.append(repo.objects_path, "broken record\n")
     set fsck_repair to AppGit.run_command(root, ["fsck", "--repair"])
     expect fsck_repair.ok to be yes
     expect contains(fsck_repair.output, "repaired") to be yes
-    expect contains(fsck_repair.output, "ok 2 objects verified") to be yes
+    expect contains(fsck_repair.output, "ok 4 objects verified") to be yes
     expect AppGit.run_command(root, ["fsck", "--bad"]).ok to be no
     expect AppGit.run_command(root, ["repair", "extra"]).ok to be no
     AppGit.remove_repo(root)

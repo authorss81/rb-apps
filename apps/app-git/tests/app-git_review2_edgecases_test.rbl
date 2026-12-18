@@ -1,0 +1,115 @@
+// Second review pass: platform-safe names, checkout mode handling, byte-based
+// caps, PID-reuse lock detection, symlinked metadata refusal, and rollback.
+
+test "tree and index reject reserved names trailing dots spaces and byte-limit bypasses"
+    import AppGit
+    set root to "tests/.app_git_review2_names"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    for each bad_name in ["CON", "con.txt", "PRN.log", "aux", "NUL", "COM1", "com9.txt", "LPT1", "CLOCK$", "bad.", "bad ", "double.."]
+        set rejected to AppGit.write_tree(repo, [{mode: "100644", name: bad_name, id: blob}])
+        expect rejected.ok to be no
+    end
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "notes..txt", id: blob}]).ok to be yes
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "console.txt", id: blob}]).ok to be yes
+    set long_name to ""
+    set index to 0
+    while index < 2050
+        set long_name to long_name + "é"
+        set index to index + 1
+    end
+    set too_long to AppGit.write_tree(repo, [{mode: "100644", name: long_name, id: blob}])
+    expect too_long.ok to be no
+    expect contains(too_long.message, "too long") to be yes
+    expect AppGit.text_byte_length("é") to be 2
+    expect AppGit.text_exceeds_bytes("ééé", 4) to be yes
+    expect AppGit.text_exceeds_bytes("abc", 4) to be no
+    expect AppGit.write_index(repo, [{path: "sub/CON.txt", id: blob, mode: "100644"}]).ok to be no
+    expect AppGit.write_index(repo, [{path: "sub/trailing./x", id: blob, mode: "100644"}]).ok to be no
+    expect AppGit.write_index(repo, [{path: "good/notes..txt", id: blob, mode: "100644"}]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "checkout refuses symlink entries transactionally and preserves executable mode in index"
+    import AppGit
+    set root to "tests/.app_git_review2_checkout"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    for each name in ["modes-ok.txt", "modes-link.txt", "modes-run.sh"]
+        if files.exists(target + "/" + name) then
+            files.delete(target + "/" + name)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "content\n").id
+    set link_blob to AppGit.write_blob(repo, "modes-ok.txt").id
+    set linked to AppGit.write_tree(repo, [{mode: "100644", name: "modes-ok.txt", id: blob}, {mode: "120000", name: "modes-link.txt", id: link_blob}])
+    expect linked.ok to be yes
+    set linked_checkout to AppGit.checkout(repo, linked.id, target)
+    expect linked_checkout.ok to be no
+    expect contains(linked_checkout.message, "symlink") to be yes
+    expect files.exists(target + "/modes-ok.txt") to be no
+    expect files.exists(target + "/modes-link.txt") to be no
+    set executable to AppGit.write_tree(repo, [{mode: "100755", name: "modes-run.sh", id: blob}])
+    expect executable.ok to be yes
+    expect AppGit.checkout(repo, executable.id, target).ok to be yes
+    expect files.read(target + "/modes-run.sh") to be "content\n"
+    set saved_index to AppGit.read_index(repo)
+    expect saved_index.ok to be yes
+    expect saved_index.entries[0].mode to be "100755"
+    files.delete(target + "/modes-run.sh")
+    AppGit.remove_repo(root)
+end
+
+test "oversized lock records and reused pids are not trusted as live owners"
+    import AppGit
+    set root to "tests/.app_git_review2_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set huge to ""
+    set index to 0
+    while index < 7000
+        set huge to huge + "xxxxxxxxxx"
+        set index to index + 1
+    end
+    files.write(repo.lock_path, huge)
+    set oversized to AppGit.lock_status(repo, 0)
+    expect oversized.exists to be yes
+    expect oversized.valid to be no
+    expect contains(oversized.message, "maximum size") to be yes
+    files.delete(repo.lock_path)
+    set live_pid to AppGit.current_pid("/proc")
+    set payload to json.stringify({pid: live_pid, time: floor(time_now().seconds), app: "app-git", version: "0.3.0", token: "old-owner", start: "bogus-reused-pid-start"}) + "\n"
+    files.write(repo.lock_path, payload)
+    set reused to AppGit.lock_status(repo, 0)
+    expect reused.exists to be yes
+    expect reused.valid to be yes
+    expect reused.alive to be no
+    expect reused.stale to be yes
+    set reclaimed to AppGit.acquire_lock(repo)
+    expect reclaimed.ok to be yes
+    expect reclaimed.token is not "old-owner" to be yes
+    expect AppGit.release_lock_owned(repo, reclaimed.token).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "symlinked metadata is refused and bundle restore rolls back on a later write failure"
+    import AppGit
+    set meta_root to "tests/fixtures_symlink/meta-root"
+    set init_try to AppGit.init(meta_root)
+    expect init_try.ok to be no
+    expect contains(init_try.message, "symlink") to be yes
+    expect files.exists(meta_root + "/.app-git-objects") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+
+    set rollback_root to "tests/fixtures_symlink/bundle-rollback"
+    set rollback_repo to AppGit.store_paths(rollback_root)
+    set before_objects to files.read(rollback_repo.objects_path)
+    set bundle_text to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    set restored to AppGit.restore_bundle_text(rollback_repo, bundle_text, yes)
+    expect restored.ok to be no
+    expect contains(restored.message, "symlink") to be yes
+    expect files.read(rollback_repo.objects_path) to be before_objects
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+end

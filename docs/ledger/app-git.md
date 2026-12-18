@@ -12,6 +12,9 @@ edited by the app-git slice.
 | GIT-004 | [BLOCKED_BY_CORE] | app-git / core concurrency | No atomic exclusive-create, file-locking, thread, or async API exists. The cooperative lock records a JSON owner with pid and time, detects stale and unreadable locks, and can reclaim aged leases, but a check-then-rename race remains between two processes. |
 | GIT-005 | [BLOCKED_BY_CORE] | app-git / stdlib files | No binary-safe reader or `stat`/size API exists. Work-tree scanning calls `files.read` and therefore supports UTF-8 text blobs only; binary or invalid-UTF-8 files are reported as errors instead of being preserved byte-for-byte. |
 | GIT-006 | [BLOCKED_BY_CORE] | app-git / CLI exit status | No process-exit or status-code API exists. `run_command` returns `{ok: no, message: ...}` and `main` prints a descriptive `Error: ...`, but the process still exits 0, so automation must inspect stderr or the result record. |
+| GIT-007 | [BLOCKED_BY_CORE] | app-git / stdlib files | No `lstat`, `readlink`, `realpath`, `is_symlink`, or canonical file-identity API exists. Directory symlinks are detected with a `path/..` listing probe, and relative file symlinks use a best-effort fail-closed rename probe outside the tree that is restored immediately; absolute symlinks and hardlink aliases remain undetectable, and the probe cannot be atomic against concurrent filesystem changes. |
+| GIT-008 | [BLOCKED_BY_CORE] | app-git / stdlib files | No pre-read size, `stat`, or streaming-read API exists. Object database and index caps are enforced after `files.read` returns, so a very large or special-file target is fully read into memory before the 64 MiB guard rejects it; symlink refusal and special-file preflight remain bounded by GIT-007. |
+| GIT-009 | [BLOCKED_BY_CORE] | app-git / stdlib files | No symlink-creation or chmod API exists. Checkout rejects `120000` symlink entries during whole-tree preflight so a link target is never silently written as a regular file, and keeps executable `100755` mode in the tree/index while writing ordinary work-tree text without changing filesystem permission bits. |
 
 Slice 2 hardening added no new core-language blockers beyond these existing
 file, crypto, concurrency, and exit-status gaps. Repair, durable rewrite
@@ -99,3 +102,14 @@ before `commit --staged` writes history, and lets `add` stage directories,
 still rejecting `..` escapes. These reuse existing text, record, JSON, file,
 hashing, list, and time APIs and add no new `[BLOCKED_BY_CORE]` entries beyond
 GIT-001 through GIT-006.
+
+Final review hardening consumes the persisted object index with validated
+length/offset records and falls back to a full tolerant or strict scan for
+stale or corrupt indexes, bounds `history`, `rev-list`, and `log` traversal
+with explicit limits, validates ref/HEAD metadata consistently, and reports
+lock-release/removal failures instead of claiming success. Checkout stale-file
+pruning is limited to tracked paths inside the repository work tree so
+untracked files and external checkout targets are preserved. These checks use
+existing text, record, JSON, list, file, hashing, and time APIs and add only
+GIT-007 and GIT-008 as new `[BLOCKED_BY_CORE]` entries; atomic exclusive lock
+creation remains covered by GIT-004.

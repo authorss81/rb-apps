@@ -1,0 +1,121 @@
+// Final review hardening: persisted index use, bounded API limits, strict
+// ref/HEAD metadata, and checkout preservation of untracked files.
+
+test "object index is consumed and stale or corrupt indexes fall back safely"
+    import AppGit
+    set root to "tests/.app_git_review_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set first to AppGit.write_blob(repo, "indexed one\n")
+    expect first.ok to be yes
+    expect files.exists(repo.object_index_path) to be yes
+    set index_text to files.read(repo.object_index_path)
+    expect contains(index_text, first.id) to be yes
+    expect AppGit.read_blob(repo, first.id).content to be "indexed one\n"
+    // A stale index naming no records must not hide real objects.
+    files.write(repo.object_index_path, "000000000000 0 1\n")
+    expect AppGit.read_blob(repo, first.id).content to be "indexed one\n"
+    // A corrupt index must not break reads or writes.
+    files.write(repo.object_index_path, "not a valid index\n")
+    expect AppGit.read_blob(repo, first.id).content to be "indexed one\n"
+    set second to AppGit.write_blob(repo, "indexed two\n")
+    expect second.ok to be yes
+    expect AppGit.read_blob(repo, second.id).content to be "indexed two\n"
+    // Stale index shorter than the database falls back and still finds data.
+    files.write(repo.object_index_path, first.id + " 0 1\n")
+    expect AppGit.object_exists(repo, second.id) to be yes
+    expect AppGit.read_blob(repo, second.id).content to be "indexed two\n"
+    AppGit.remove_repo(root)
+end
+
+test "history rev-list and CLI log bound and validate requested limits"
+    import AppGit
+    set root to "tests/.app_git_review_limits"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "limit\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "f.txt", id: blob.id}])
+    set first to AppGit.write_commit(repo, tree.id, [], "Ada <a@b.c>", "one", 1)
+    set second to AppGit.write_commit(repo, tree.id, [first.id], "Ada <a@b.c>", "two", 2)
+    expect AppGit.set_head(repo, second.id).ok to be yes
+    expect AppGit.rev_list(repo, nothing, 1).ids to be [second.id]
+    expect AppGit.rev_list(repo, nothing, 99999999).ok to be no
+    expect AppGit.history_limited(repo, nothing, 1).commits[0].id to be second.id
+    expect length(AppGit.history_limited(repo, nothing, 1).commits) to be 1
+    expect AppGit.history_limited(repo, nothing, 99999999).ok to be no
+    expect AppGit.run_command(root, ["log", "-n", "99999999"]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "ref and HEAD writers reject malformed ids names and detached targets"
+    import AppGit
+    set root to "tests/.app_git_review_refs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "ref data\n")
+    expect AppGit.ref_set(repo, "refs/tags/ok", blob.id).ok to be yes
+    expect AppGit.ref_set(repo, "refs/heads/ok", blob.id).ok to be no
+    expect AppGit.ref_set(repo, "refs/tags/ok", "").ok to be no
+    expect AppGit.ref_set(repo, "refs/tags/ok", 7).ok to be no
+    expect AppGit.ref_set(repo, "refs/tags/ok", "bad\nid").ok to be no
+    expect AppGit.ref_set(repo, "refs/tags/ok", "bad\u0301id").ok to be no
+    expect AppGit.set_head(repo, "").ok to be no
+    expect AppGit.set_head(repo, 7).ok to be no
+    expect AppGit.set_head(repo, " refs/heads/ok").ok to be no
+    expect AppGit.set_head(repo, "refs/heads/bad name").ok to be no
+    expect AppGit.set_head(repo, "blob\n").ok to be no
+    expect AppGit.set_head(repo, "dead beef").ok to be no
+    expect AppGit.set_head(repo, blob.id).ok to be yes
+    expect AppGit.head_ref(repo) to be blob.id
+    AppGit.remove_repo(root)
+end
+
+test "checkout preserves untracked files and does not prune external targets"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/review-keep.txt") then
+        files.delete(root + "/review-keep.txt")
+    end
+    if files.exists(root + "/review-untracked.txt") then
+        files.delete(root + "/review-untracked.txt")
+    end
+    if files.exists(target + "/review-keep.txt") then
+        files.delete(target + "/review-keep.txt")
+    end
+    if files.exists(target + "/review-untracked.txt") then
+        files.delete(target + "/review-untracked.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/review-keep.txt", "tracked\n")
+    expect AppGit.run_command(root, ["add", "review-keep.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "base", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set base to AppGit.head_commit(repo).id
+    files.write(root + "/review-untracked.txt", "keep me\n")
+    set checked to AppGit.checkout(repo, base, root)
+    expect checked.ok to be yes
+    expect files.exists(root + "/review-untracked.txt") to be yes
+    expect files.read(root + "/review-untracked.txt") to be "keep me\n"
+    // An external checkout target does not have a repository index, so files
+    // outside the checked-out tree are never pruned.
+    files.write(target + "/review-untracked.txt", "external keep\n")
+    set external to AppGit.checkout(repo, base, target)
+    expect external.ok to be yes
+    expect files.exists(target + "/review-keep.txt") to be yes
+    expect files.read(target + "/review-untracked.txt") to be "external keep\n"
+    if files.exists(root + "/review-keep.txt") then
+        files.delete(root + "/review-keep.txt")
+    end
+    if files.exists(root + "/review-untracked.txt") then
+        files.delete(root + "/review-untracked.txt")
+    end
+    if files.exists(target + "/review-keep.txt") then
+        files.delete(target + "/review-keep.txt")
+    end
+    if files.exists(target + "/review-untracked.txt") then
+        files.delete(target + "/review-untracked.txt")
+    end
+    AppGit.remove_repo(root)
+end

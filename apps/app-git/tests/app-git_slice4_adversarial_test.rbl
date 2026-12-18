@@ -1,0 +1,83 @@
+// Slice 4 adversarial regression: identity/header injection, strict numbers,
+// corrupt object DB writes, lock ownership serialization, path validation.
+
+test "identity control characters and header injection are rejected"
+    import AppGit
+    set root to "tests/.app_git_s4_identity"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set base to AppGit.write_blob(repo, "x")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "f", id: base.id}])
+    expect AppGit.write_commit(repo, tree.id, [], "Redblue\nparent forged", "msg", 1).ok to be no
+    expect AppGit.write_commit(repo, tree.id, [], "A <red@example.invalid>\ncommitter evil <e@x> 0 +0000", "msg", 1).ok to be no
+    expect AppGit.write_commit(repo, tree.id, [], "A <red@example.invalid>", "msg", 1).ok to be yes
+    expect AppGit.object_valid({type: "commit", tree: tree.id, parents: [], author: {name: "A\nB", email: "e@x", time: 1}, committer: {name: "A", email: "e@x", time: 1}, message: "m"}).ok to be no
+    expect AppGit.object_valid({type: "commit", tree: tree.id, parents: [], author: {name: "A", email: "e\n@x", time: 1}, committer: {name: "A", email: "e@x", time: 1}, message: "m"}).ok to be no
+    expect AppGit.object_valid({type: "commit", tree: "t\nparent x", parents: [], author: {name: "A", email: "e@x", time: 1}, committer: {name: "A", email: "e@x", time: 1}, message: "m"}).ok to be no
+    expect AppGit.object_valid({type: "commit", tree: tree.id, parents: [], author: {name: 5, email: "e@x", time: 1}, committer: {name: "A", email: "e@x", time: 1}, message: "m"}).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "strict numeric parsing rejects non-finite oversized and whitespace inputs"
+    import AppGit
+    expect AppGit.number_or_nothing("NaN") to be nothing
+    expect AppGit.number_or_nothing("Infinity") to be nothing
+    expect AppGit.number_or_nothing("-Infinity") to be nothing
+    expect AppGit.number_or_nothing("1e309") to be nothing
+    expect AppGit.number_or_nothing("") to be nothing
+    expect AppGit.number_or_nothing("   ") to be nothing
+    expect AppGit.number_or_nothing(" 1") to be nothing
+    expect AppGit.number_or_nothing("1 ") to be nothing
+    expect AppGit.number_or_nothing("abc") to be nothing
+    expect AppGit.number_or_nothing("1.5.2") to be nothing
+    expect AppGit.number_or_nothing("123") to be 123
+    expect AppGit.number_or_nothing("0") to be 0
+end
+
+test "object writes refuse a corrupt database and lock protects writes"
+    import AppGit
+    set root to "tests/.app_git_s4_corrupt"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    files.write(repo.objects_path, "corrupt-line-without-a-separator\n")
+    set attempted to AppGit.write_blob(repo, "x")
+    expect attempted.ok to be no
+    expect contains(attempted.message, "Corrupt object database") to be yes
+    expect AppGit.list_objects(repo).ok to be no
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+
+    set lock_root to "tests/.app_git_s4_lock"
+    AppGit.remove_repo(lock_root)
+    set lock_repo to AppGit.init(lock_root).repo
+    set acquired to AppGit.acquire_lock(lock_repo)
+    expect acquired.ok to be yes
+    set blocked to AppGit.write_blob(lock_repo, "while-locked")
+    expect blocked.ok to be no
+    set released to AppGit.release_lock_owned(lock_repo, acquired.token)
+    expect released.ok to be yes
+    expect AppGit.write_blob(lock_repo, "after-unlock").ok to be yes
+    AppGit.remove_repo(lock_root)
+end
+
+test "cli rejects author injection and hostile numeric limits"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/s4.txt", "a\n")
+    expect AppGit.run_command(root, ["add", "s4.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "ok", "--time", "1"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "bad", "--author", "A\nparent forged", "--time", "2"]).ok to be no
+    expect AppGit.run_command(root, ["log", "-n", "NaN"]).ok to be no
+    expect AppGit.run_command(root, ["log", "-n", "Infinity"]).ok to be no
+    expect AppGit.run_command(root, ["log", "-n", "1e309"]).ok to be no
+    expect AppGit.run_command(root, ["log", "-n", " 1"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "-n", "NaN"]).ok to be no
+    expect AppGit.run_command(root, ["commit", "-m", "bad", "--time", "NaN"]).ok to be no
+    expect AppGit.run_command(root, ["commit", "-m", "bad", "--time", "1e309"]).ok to be no
+    AppGit.remove_repo(root)
+    if files.exists(root + "/s4.txt") then
+        files.delete(root + "/s4.txt")
+    end
+end

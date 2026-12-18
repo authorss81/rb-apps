@@ -103,7 +103,7 @@ test "rev-list walks commits counts and limits"
     set oldest to AppGit.run_command(root, ["rev-list", first, "--count"])
     expect oldest.ok to be yes
     expect oldest.output to be "1"
-    set api_all to AppGit.rev_list(repo, nothing, 0)
+    set api_all to AppGit.rev_list(repo, nothing, nothing)
     expect api_all.ok to be yes
     expect length(api_all.ids) to be 3
     set api_limited to AppGit.rev_list(repo, second, 1)
