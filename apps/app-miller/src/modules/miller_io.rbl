@@ -223,6 +223,47 @@ module miller_io
         give back json.stringify(lf_mi_value_text_value)
     end
 
+    to mi_char_code(lf_mi_char_code_value)
+        if is_text(lf_mi_char_code_value) is no then
+            give back 0
+        end
+        set lf_mi_char_code_codes to bytes.from_text(lf_mi_char_code_value)
+        if is_list(lf_mi_char_code_codes) is no or length(lf_mi_char_code_codes) is 0 then
+            give back 0
+        end
+        give back lf_mi_char_code_codes[0]
+    end
+
+    // Redblue's comparison operators only compare numbers, so text ordering is
+    // defined explicitly over UTF-8 bytes (equivalently, code point order).
+    to mi_compare_text(lf_mi_compare_text_left, lf_mi_compare_text_right)
+        set lf_mi_compare_text_left_text to mi_value_text(lf_mi_compare_text_left)
+        set lf_mi_compare_text_right_text to mi_value_text(lf_mi_compare_text_right)
+        set lf_mi_compare_text_limit to length(lf_mi_compare_text_left_text)
+        if length(lf_mi_compare_text_right_text) < lf_mi_compare_text_limit then
+            set lf_mi_compare_text_limit to length(lf_mi_compare_text_right_text)
+        end
+        set lf_mi_compare_text_i to 0
+        while lf_mi_compare_text_i < lf_mi_compare_text_limit
+            set lf_mi_compare_text_left_code to mi_char_code(text.slice(lf_mi_compare_text_left_text, lf_mi_compare_text_i, 1))
+            set lf_mi_compare_text_right_code to mi_char_code(text.slice(lf_mi_compare_text_right_text, lf_mi_compare_text_i, 1))
+            if lf_mi_compare_text_left_code < lf_mi_compare_text_right_code then
+                give back -1
+            end
+            if lf_mi_compare_text_left_code > lf_mi_compare_text_right_code then
+                give back 1
+            end
+            set lf_mi_compare_text_i to lf_mi_compare_text_i + 1
+        end
+        if length(lf_mi_compare_text_left_text) < length(lf_mi_compare_text_right_text) then
+            give back -1
+        end
+        if length(lf_mi_compare_text_left_text) > length(lf_mi_compare_text_right_text) then
+            give back 1
+        end
+        give back 0
+    end
+
     to mi_convert_explicit(lf_mi_convert_explicit_value, lf_mi_convert_explicit_kind)
         if lf_mi_convert_explicit_value is "" or lf_mi_convert_explicit_value is nothing then
             if lf_mi_convert_explicit_kind is "int" or lf_mi_convert_explicit_kind is "integer" or lf_mi_convert_explicit_kind is "float" or lf_mi_convert_explicit_kind is "number" then

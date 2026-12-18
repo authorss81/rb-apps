@@ -218,3 +218,82 @@ test "unknown fields bad delimiters and empty inputs are actionable"
     expect empty_json.ok to be yes
     expect empty_json.output to be "[]"
 end
+
+test "put nested expressions and sequential assignments keep their own state"
+    import app_miller
+    set path to "tests/.am_nested.csv"
+    files.write(path, "a,b\n2,3\n4,5\n")
+    set res to app_miller.run_command(["put", "-e", "x = (a + b) * 2; y = \"n\" . string(a + b); z = if(a > b, \"hi\" . a, \"lo\" . b)", path])
+    expect res.ok to be yes
+    expect res.output to be "a,b,x,y,z\n2,3,10,n5,lo3\n4,5,18,n9,lo5"
+    set chained to app_miller.run_command(["put", "-e", "sum = a + b; double = sum * 2; tag = upper(trim(\"  ok  \")) . \":\" . string(double)", path])
+    expect chained.ok to be yes
+    expect chained.output to be "a,b,sum,double,tag\n2,3,5,10,OK:10\n4,5,9,18,OK:18"
+    set unary to app_miller.run_command(["put", "-e", "neg = -(-a); diff = -a + b", path])
+    expect unary.ok to be yes
+    expect unary.output to be "a,b,neg,diff\n2,3,2,1\n4,5,4,1"
+end
+
+test "put expression errors are deterministic for modulo zero and bad syntax"
+    import app_miller
+    set path to "tests/.am_nested.csv"
+    files.write(path, "a,b\n2,3\n")
+    set mod_zero to app_miller.run_command(["put", "-e", "x = a % 0", path])
+    expect mod_zero.ok to be no
+    expect contains(mod_zero.message, "division by zero") to be yes
+    set div_zero to app_miller.run_command(["put", "-e", "x = (a + 1) / (b - 3)", path])
+    expect div_zero.ok to be no
+    expect contains(div_zero.message, "division by zero") to be yes
+    set empty_expr to app_miller.run_command(["put", "-e", "", path])
+    expect empty_expr.ok to be no
+    expect contains(empty_expr.message, "put needs an expression") to be yes
+    set bad_syntax to app_miller.run_command(["put", "-e", "x = (a + b", path])
+    expect bad_syntax.ok to be no
+    expect contains(bad_syntax.message, "expected ')'") to be yes
+end
+
+test "put preserves UTF-8 text and non-mutated rows across runs"
+    import app_miller
+    set path to "tests/.am_utf8.csv"
+    files.write(path, "name,note\nÅsa,naïve\n")
+    set res to app_miller.run_command(["put", "-e", "tag = upper(name) . \":\" . note; size = length(name)", path])
+    expect res.ok to be yes
+    expect res.output to be "name,note,tag,size\nÅsa,naïve,ÅSA:naïve,3"
+    set again to app_miller.run_command(["put", "-e", "name = \"X\" . name", path])
+    expect again.ok to be yes
+    expect again.output to be "name,note\nXÅsa,naïve"
+    set original to app_miller.run_command(["cut", "-f", "name", path])
+    expect original.ok to be yes
+    expect original.output to be "name\nÅsa"
+end
+
+test "put with empty input and jsonl input is stable"
+    import app_miller
+    set empty_csv to "tests/.am_put_empty.csv"
+    files.write(empty_csv, "")
+    set empty_res to app_miller.run_command(["put", "-e", "x = 1", empty_csv])
+    expect empty_res.ok to be yes
+    expect empty_res.output to be ""
+    set jsonl to "tests/.am_put.jsonl"
+    files.write(jsonl, "{\"a\": 2, \"b\": 3}\n{\"a\": 4, \"b\": 5}\n")
+    set json_res to app_miller.run_command(["--ijsonl", "--ojson", "put", "-e", "total = (a + b) * 2", jsonl])
+    expect json_res.ok to be yes
+    expect json_res.output to be "[{\"a\": 2, \"b\": 3, \"total\": 10}, {\"a\": 4, \"b\": 5, \"total\": 18}]"
+end
+
+test "text ordering works for sort and put comparisons"
+    import app_miller
+    set path to "tests/.am_textorder.csv"
+    files.write(path, "name,rank\nCarol,2\nAlice,1\nBob,3\n")
+    set sorted to app_miller.run_command(["sort", "-f", "name", path])
+    expect sorted.ok to be yes
+    expect sorted.output to be "name,rank\nAlice,1\nBob,3\nCarol,2"
+    set ci to app_miller.run_command(["sort", "-f", "name", "--ignore-case", path])
+    expect ci.ok to be yes
+    expect ci.output to be "name,rank\nAlice,1\nBob,3\nCarol,2"
+    set json_path to "tests/.am_textorder.json"
+    files.write(json_path, "[{\"a\": \"alpha\", \"b\": 2}, {\"a\": \"beta\", \"b\": 1}]")
+    set cmp_res to app_miller.run_command(["--ijson", "--ojson", "put", "-e", "is_low = if(a < \"beta\", 1, 0); pair = a . \"-\" . string(b)", json_path])
+    expect cmp_res.ok to be yes
+    expect cmp_res.output to be "[{\"a\": \"alpha\", \"b\": 2, \"is_low\": 1, \"pair\": \"alpha-2\"}, {\"a\": \"beta\", \"b\": 1, \"is_low\": 0, \"pair\": \"beta-1\"}]"
+end

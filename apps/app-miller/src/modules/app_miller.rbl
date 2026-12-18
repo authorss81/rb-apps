@@ -369,6 +369,8 @@ module app_miller
                 set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
                 if lf_am_handle_verb_option_got.ok is no then
                     set lf_am_handle_verb_option_options.errors to push(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
+                else if lf_am_handle_verb_option_got.value is "" then
+                    set lf_am_handle_verb_option_options.errors to push(lf_am_handle_verb_option_options.errors, "put needs an expression: use -e 'field = value'")
                 else
                     set lf_am_handle_verb_option_current.expression to lf_am_handle_verb_option_got.value
                 end
@@ -750,6 +752,9 @@ module app_miller
         if lf_am_apply_put_parsed.ok is no then
             give back {ok: no, table: lf_am_apply_put_table, message: "put: " + lf_am_apply_put_parsed.message}
         end
+        if length(lf_am_apply_put_table.rows) is 0 and length(lf_am_apply_put_table.headers) is 0 then
+            give back {ok: yes, table: lf_am_apply_put_table, message: ""}
+        end
         set lf_am_apply_put_headers to am_register_put_headers(lf_am_apply_put_table.headers, lf_am_apply_put_parsed.assignments)
         set lf_am_apply_put_rows to []
         set lf_am_apply_put_record_no to 0
@@ -875,11 +880,7 @@ module app_miller
                     set lf_am_compare_rows_left_text to lowercase(lf_am_compare_rows_left_text)
                     set lf_am_compare_rows_right_text to lowercase(lf_am_compare_rows_right_text)
                 end
-                if lf_am_compare_rows_left_text < lf_am_compare_rows_right_text then
-                    set lf_am_compare_rows_comparison to -1
-                else if lf_am_compare_rows_left_text > lf_am_compare_rows_right_text then
-                    set lf_am_compare_rows_comparison to 1
-                end
+                set lf_am_compare_rows_comparison to miller_io.mi_compare_text(lf_am_compare_rows_left_text, lf_am_compare_rows_right_text)
             end
             if lf_am_compare_rows_comparison is not 0 then
                 if lf_am_compare_rows_reverse is yes then

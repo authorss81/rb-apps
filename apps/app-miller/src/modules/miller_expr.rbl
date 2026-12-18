@@ -7,6 +7,38 @@
 module miller_expr
     import miller_io
 
+    // Explicit recursion support: Redblue variables are dynamically scoped by
+    // name, so a recursive call overwrites the caller's same-named locals.
+    // Recursive parser/evaluator frames save and restore their live state
+    // through this LIFO stack.
+    set lf_me_state_stack to []
+
+    to me_without_last(lf_me_without_last_values)
+        set lf_me_without_last_out to []
+        set lf_me_without_last_i to 0
+        while lf_me_without_last_i < length(lf_me_without_last_values) - 1
+            set lf_me_without_last_out to push(lf_me_without_last_out, lf_me_without_last_values[lf_me_without_last_i])
+            set lf_me_without_last_i to lf_me_without_last_i + 1
+        end
+        give back lf_me_without_last_out
+    end
+
+    to me_state_push(lf_me_state_push_value)
+        set lf_me_state_stack to push(lf_me_state_stack, lf_me_state_push_value)
+    end
+
+    to me_state_pop()
+        set lf_me_state_pop_value to lf_me_state_stack[length(lf_me_state_stack) - 1]
+        set lf_me_state_stack to me_without_last(lf_me_state_stack)
+        give back lf_me_state_pop_value
+    end
+
+    to me_eval_restore(lf_me_eval_restore_frame)
+        set lf_me_eval_node to lf_me_eval_restore_frame.node
+        set lf_me_eval_headers to lf_me_eval_restore_frame.headers
+        set lf_me_eval_row to lf_me_eval_restore_frame.row
+    end
+
     to me_char_at(lf_me_char_at_text_value, lf_me_char_at_index)
         if lf_me_char_at_index < 0 or lf_me_char_at_index >= length(lf_me_char_at_text_value) then
             give back ""
@@ -188,13 +220,23 @@ module miller_expr
     end
 
     to me_parse_or(lf_me_parse_or_tokens, lf_me_parse_or_index)
+        me_state_push({tokens: lf_me_parse_or_tokens, index: lf_me_parse_or_index})
         set lf_me_parse_or_left to miller_expr.me_parse_and(lf_me_parse_or_tokens, lf_me_parse_or_index)
+        set lf_me_parse_or_frame to me_state_pop()
+        set lf_me_parse_or_tokens to lf_me_parse_or_frame.tokens
+        set lf_me_parse_or_index to lf_me_parse_or_frame.index
         if lf_me_parse_or_left.ok is no then
             give back lf_me_parse_or_left
         end
         set lf_me_parse_or_at to lf_me_parse_or_left.next
         while me_is_op(lf_me_parse_or_tokens, lf_me_parse_or_at, "||") is yes or me_is_word(lf_me_parse_or_tokens, lf_me_parse_or_at, "or") is yes
+            me_state_push({tokens: lf_me_parse_or_tokens, index: lf_me_parse_or_index, left: lf_me_parse_or_left, at: lf_me_parse_or_at})
             set lf_me_parse_or_right to miller_expr.me_parse_and(lf_me_parse_or_tokens, lf_me_parse_or_at + 1)
+            set lf_me_parse_or_frame to me_state_pop()
+            set lf_me_parse_or_tokens to lf_me_parse_or_frame.tokens
+            set lf_me_parse_or_index to lf_me_parse_or_frame.index
+            set lf_me_parse_or_left to lf_me_parse_or_frame.left
+            set lf_me_parse_or_at to lf_me_parse_or_frame.at
             if lf_me_parse_or_right.ok is no then
                 give back lf_me_parse_or_right
             end
@@ -205,13 +247,23 @@ module miller_expr
     end
 
     to me_parse_and(lf_me_parse_and_tokens, lf_me_parse_and_index)
+        me_state_push({tokens: lf_me_parse_and_tokens, index: lf_me_parse_and_index})
         set lf_me_parse_and_left to miller_expr.me_parse_compare(lf_me_parse_and_tokens, lf_me_parse_and_index)
+        set lf_me_parse_and_frame to me_state_pop()
+        set lf_me_parse_and_tokens to lf_me_parse_and_frame.tokens
+        set lf_me_parse_and_index to lf_me_parse_and_frame.index
         if lf_me_parse_and_left.ok is no then
             give back lf_me_parse_and_left
         end
         set lf_me_parse_and_at to lf_me_parse_and_left.next
         while me_is_op(lf_me_parse_and_tokens, lf_me_parse_and_at, "&&") is yes or me_is_word(lf_me_parse_and_tokens, lf_me_parse_and_at, "and") is yes
+            me_state_push({tokens: lf_me_parse_and_tokens, index: lf_me_parse_and_index, left: lf_me_parse_and_left, at: lf_me_parse_and_at})
             set lf_me_parse_and_right to miller_expr.me_parse_compare(lf_me_parse_and_tokens, lf_me_parse_and_at + 1)
+            set lf_me_parse_and_frame to me_state_pop()
+            set lf_me_parse_and_tokens to lf_me_parse_and_frame.tokens
+            set lf_me_parse_and_index to lf_me_parse_and_frame.index
+            set lf_me_parse_and_left to lf_me_parse_and_frame.left
+            set lf_me_parse_and_at to lf_me_parse_and_frame.at
             if lf_me_parse_and_right.ok is no then
                 give back lf_me_parse_and_right
             end
@@ -222,14 +274,25 @@ module miller_expr
     end
 
     to me_parse_compare(lf_me_parse_compare_tokens, lf_me_parse_compare_index)
+        me_state_push({tokens: lf_me_parse_compare_tokens, index: lf_me_parse_compare_index})
         set lf_me_parse_compare_left to miller_expr.me_parse_add(lf_me_parse_compare_tokens, lf_me_parse_compare_index)
+        set lf_me_parse_compare_frame to me_state_pop()
+        set lf_me_parse_compare_tokens to lf_me_parse_compare_frame.tokens
+        set lf_me_parse_compare_index to lf_me_parse_compare_frame.index
         if lf_me_parse_compare_left.ok is no then
             give back lf_me_parse_compare_left
         end
         set lf_me_parse_compare_at to lf_me_parse_compare_left.next
         while me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, "==") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, "!=") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, "<") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, "<=") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, ">") is yes or me_is_op(lf_me_parse_compare_tokens, lf_me_parse_compare_at, ">=") is yes
             set lf_me_parse_compare_op to me_peek(lf_me_parse_compare_tokens, lf_me_parse_compare_at).value
+            me_state_push({tokens: lf_me_parse_compare_tokens, index: lf_me_parse_compare_index, left: lf_me_parse_compare_left, at: lf_me_parse_compare_at, op: lf_me_parse_compare_op})
             set lf_me_parse_compare_right to miller_expr.me_parse_add(lf_me_parse_compare_tokens, lf_me_parse_compare_at + 1)
+            set lf_me_parse_compare_frame to me_state_pop()
+            set lf_me_parse_compare_tokens to lf_me_parse_compare_frame.tokens
+            set lf_me_parse_compare_index to lf_me_parse_compare_frame.index
+            set lf_me_parse_compare_left to lf_me_parse_compare_frame.left
+            set lf_me_parse_compare_at to lf_me_parse_compare_frame.at
+            set lf_me_parse_compare_op to lf_me_parse_compare_frame.op
             if lf_me_parse_compare_right.ok is no then
                 give back lf_me_parse_compare_right
             end
@@ -240,14 +303,25 @@ module miller_expr
     end
 
     to me_parse_add(lf_me_parse_add_tokens, lf_me_parse_add_index)
+        me_state_push({tokens: lf_me_parse_add_tokens, index: lf_me_parse_add_index})
         set lf_me_parse_add_left to miller_expr.me_parse_mul(lf_me_parse_add_tokens, lf_me_parse_add_index)
+        set lf_me_parse_add_frame to me_state_pop()
+        set lf_me_parse_add_tokens to lf_me_parse_add_frame.tokens
+        set lf_me_parse_add_index to lf_me_parse_add_frame.index
         if lf_me_parse_add_left.ok is no then
             give back lf_me_parse_add_left
         end
         set lf_me_parse_add_at to lf_me_parse_add_left.next
         while me_is_op(lf_me_parse_add_tokens, lf_me_parse_add_at, "+") is yes or me_is_op(lf_me_parse_add_tokens, lf_me_parse_add_at, "-") is yes or me_is_op(lf_me_parse_add_tokens, lf_me_parse_add_at, ".") is yes
             set lf_me_parse_add_op to me_peek(lf_me_parse_add_tokens, lf_me_parse_add_at).value
+            me_state_push({tokens: lf_me_parse_add_tokens, index: lf_me_parse_add_index, left: lf_me_parse_add_left, at: lf_me_parse_add_at, op: lf_me_parse_add_op})
             set lf_me_parse_add_right to miller_expr.me_parse_mul(lf_me_parse_add_tokens, lf_me_parse_add_at + 1)
+            set lf_me_parse_add_frame to me_state_pop()
+            set lf_me_parse_add_tokens to lf_me_parse_add_frame.tokens
+            set lf_me_parse_add_index to lf_me_parse_add_frame.index
+            set lf_me_parse_add_left to lf_me_parse_add_frame.left
+            set lf_me_parse_add_at to lf_me_parse_add_frame.at
+            set lf_me_parse_add_op to lf_me_parse_add_frame.op
             if lf_me_parse_add_right.ok is no then
                 give back lf_me_parse_add_right
             end
@@ -258,14 +332,25 @@ module miller_expr
     end
 
     to me_parse_mul(lf_me_parse_mul_tokens, lf_me_parse_mul_index)
+        me_state_push({tokens: lf_me_parse_mul_tokens, index: lf_me_parse_mul_index})
         set lf_me_parse_mul_left to miller_expr.me_parse_unary(lf_me_parse_mul_tokens, lf_me_parse_mul_index)
+        set lf_me_parse_mul_frame to me_state_pop()
+        set lf_me_parse_mul_tokens to lf_me_parse_mul_frame.tokens
+        set lf_me_parse_mul_index to lf_me_parse_mul_frame.index
         if lf_me_parse_mul_left.ok is no then
             give back lf_me_parse_mul_left
         end
         set lf_me_parse_mul_at to lf_me_parse_mul_left.next
         while me_is_op(lf_me_parse_mul_tokens, lf_me_parse_mul_at, "*") is yes or me_is_op(lf_me_parse_mul_tokens, lf_me_parse_mul_at, "/") is yes or me_is_op(lf_me_parse_mul_tokens, lf_me_parse_mul_at, "%") is yes
             set lf_me_parse_mul_op to me_peek(lf_me_parse_mul_tokens, lf_me_parse_mul_at).value
+            me_state_push({tokens: lf_me_parse_mul_tokens, index: lf_me_parse_mul_index, left: lf_me_parse_mul_left, at: lf_me_parse_mul_at, op: lf_me_parse_mul_op})
             set lf_me_parse_mul_right to miller_expr.me_parse_unary(lf_me_parse_mul_tokens, lf_me_parse_mul_at + 1)
+            set lf_me_parse_mul_frame to me_state_pop()
+            set lf_me_parse_mul_tokens to lf_me_parse_mul_frame.tokens
+            set lf_me_parse_mul_index to lf_me_parse_mul_frame.index
+            set lf_me_parse_mul_left to lf_me_parse_mul_frame.left
+            set lf_me_parse_mul_at to lf_me_parse_mul_frame.at
+            set lf_me_parse_mul_op to lf_me_parse_mul_frame.op
             if lf_me_parse_mul_right.ok is no then
                 give back lf_me_parse_mul_right
             end
@@ -277,14 +362,22 @@ module miller_expr
 
     to me_parse_unary(lf_me_parse_unary_tokens, lf_me_parse_unary_index)
         if me_is_op(lf_me_parse_unary_tokens, lf_me_parse_unary_index, "-") is yes then
+            me_state_push({tokens: lf_me_parse_unary_tokens, index: lf_me_parse_unary_index})
             set lf_me_parse_unary_operand to miller_expr.me_parse_unary(lf_me_parse_unary_tokens, lf_me_parse_unary_index + 1)
+            set lf_me_parse_unary_frame to me_state_pop()
+            set lf_me_parse_unary_tokens to lf_me_parse_unary_frame.tokens
+            set lf_me_parse_unary_index to lf_me_parse_unary_frame.index
             if lf_me_parse_unary_operand.ok is no then
                 give back lf_me_parse_unary_operand
             end
             give back {ok: yes, node: {kind: "unary", op: "-", operand: lf_me_parse_unary_operand.node}, next: lf_me_parse_unary_operand.next, message: ""}
         end
         if me_is_op(lf_me_parse_unary_tokens, lf_me_parse_unary_index, "!") is yes then
+            me_state_push({tokens: lf_me_parse_unary_tokens, index: lf_me_parse_unary_index})
             set lf_me_parse_unary_operand to miller_expr.me_parse_unary(lf_me_parse_unary_tokens, lf_me_parse_unary_index + 1)
+            set lf_me_parse_unary_frame to me_state_pop()
+            set lf_me_parse_unary_tokens to lf_me_parse_unary_frame.tokens
+            set lf_me_parse_unary_index to lf_me_parse_unary_frame.index
             if lf_me_parse_unary_operand.ok is no then
                 give back lf_me_parse_unary_operand
             end
@@ -301,11 +394,18 @@ module miller_expr
         end
         set lf_me_parse_args_go to yes
         while lf_me_parse_args_go
+            me_state_push({tokens: lf_me_parse_args_tokens, index: lf_me_parse_args_index, args: lf_me_parse_args_args, at: lf_me_parse_args_at, go: lf_me_parse_args_go})
             set lf_me_parse_args_parsed to miller_expr.me_parse_expr(lf_me_parse_args_tokens, lf_me_parse_args_at)
+            set lf_me_parse_args_frame to me_state_pop()
+            set lf_me_parse_args_tokens to lf_me_parse_args_frame.tokens
+            set lf_me_parse_args_index to lf_me_parse_args_frame.index
+            set lf_me_parse_args_args to lf_me_parse_args_frame.args
+            set lf_me_parse_args_at to lf_me_parse_args_frame.at
+            set lf_me_parse_args_go to lf_me_parse_args_frame.go
             if lf_me_parse_args_parsed.ok is no then
                 give back {ok: no, args: [], next: lf_me_parse_args_at, message: lf_me_parse_args_parsed.message}
             end
-            append("lf_me_parse_args_args", lf_me_parse_args_parsed.node)
+            set lf_me_parse_args_args to push(lf_me_parse_args_args, lf_me_parse_args_parsed.node)
             set lf_me_parse_args_at to lf_me_parse_args_parsed.next
             if me_is_op(lf_me_parse_args_tokens, lf_me_parse_args_at, ",") is yes then
                 set lf_me_parse_args_at to lf_me_parse_args_at + 1
@@ -342,7 +442,13 @@ module miller_expr
             end
             if me_is_op(lf_me_parse_primary_tokens, lf_me_parse_primary_index + 1, "(") is yes then
                 set lf_me_parse_primary_fname to to_text(lf_me_parse_primary_token.value)
+                me_state_push({tokens: lf_me_parse_primary_tokens, index: lf_me_parse_primary_index, token: lf_me_parse_primary_token, fname: lf_me_parse_primary_fname})
                 set lf_me_parse_primary_args to miller_expr.me_parse_args(lf_me_parse_primary_tokens, lf_me_parse_primary_index + 2)
+                set lf_me_parse_primary_frame to me_state_pop()
+                set lf_me_parse_primary_tokens to lf_me_parse_primary_frame.tokens
+                set lf_me_parse_primary_index to lf_me_parse_primary_frame.index
+                set lf_me_parse_primary_token to lf_me_parse_primary_frame.token
+                set lf_me_parse_primary_fname to lf_me_parse_primary_frame.fname
                 if lf_me_parse_primary_args.ok is no then
                     give back lf_me_parse_primary_args
                 end
@@ -351,7 +457,12 @@ module miller_expr
             give back {ok: yes, node: {kind: "field", ident: lf_me_parse_primary_token.value}, next: lf_me_parse_primary_index + 1, message: ""}
         end
         if me_is_op(lf_me_parse_primary_tokens, lf_me_parse_primary_index, "(") is yes then
+            me_state_push({tokens: lf_me_parse_primary_tokens, index: lf_me_parse_primary_index, token: lf_me_parse_primary_token})
             set lf_me_parse_primary_parsed to miller_expr.me_parse_expr(lf_me_parse_primary_tokens, lf_me_parse_primary_index + 1)
+            set lf_me_parse_primary_frame to me_state_pop()
+            set lf_me_parse_primary_tokens to lf_me_parse_primary_frame.tokens
+            set lf_me_parse_primary_index to lf_me_parse_primary_frame.index
+            set lf_me_parse_primary_token to lf_me_parse_primary_frame.token
             if lf_me_parse_primary_parsed.ok is no then
                 give back lf_me_parse_primary_parsed
             end
@@ -471,15 +582,7 @@ module miller_expr
             end
             give back 0
         end
-        set lf_me_compare_left_text to miller_io.mi_value_text(lf_me_compare_left)
-        set lf_me_compare_right_text to miller_io.mi_value_text(lf_me_compare_right)
-        if lf_me_compare_left_text < lf_me_compare_right_text then
-            give back -1
-        end
-        if lf_me_compare_left_text > lf_me_compare_right_text then
-            give back 1
-        end
-        give back 0
+        give back miller_io.mi_compare_text(lf_me_compare_left, lf_me_compare_right)
     end
 
     to me_eval(lf_me_eval_node, lf_me_eval_headers, lf_me_eval_row)
@@ -499,7 +602,10 @@ module miller_expr
             give back {ok: yes, value: lf_me_eval_row[lf_me_eval_index], message: ""}
         end
         if lf_me_eval_kind is "unary" then
+            me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
             set lf_me_eval_operand to miller_expr.me_eval(lf_me_eval_node.operand, lf_me_eval_headers, lf_me_eval_row)
+            set lf_me_eval_frame to me_state_pop()
+            me_eval_restore(lf_me_eval_frame)
             if lf_me_eval_operand.ok is no then
                 give back lf_me_eval_operand
             end
@@ -514,38 +620,57 @@ module miller_expr
         end
         if lf_me_eval_kind is "binary" then
             if lf_me_eval_node.op is "and" then
+                me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
                 set lf_me_eval_left_bool to miller_expr.me_eval(lf_me_eval_node.left, lf_me_eval_headers, lf_me_eval_row)
+                set lf_me_eval_frame to me_state_pop()
+                me_eval_restore(lf_me_eval_frame)
                 if lf_me_eval_left_bool.ok is no then
                     give back lf_me_eval_left_bool
                 end
                 if me_truthy(lf_me_eval_left_bool.value) is no then
                     give back {ok: yes, value: no, message: ""}
                 end
+                me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
                 set lf_me_eval_right_bool to miller_expr.me_eval(lf_me_eval_node.right, lf_me_eval_headers, lf_me_eval_row)
+                set lf_me_eval_frame to me_state_pop()
+                me_eval_restore(lf_me_eval_frame)
                 if lf_me_eval_right_bool.ok is no then
                     give back lf_me_eval_right_bool
                 end
                 give back {ok: yes, value: me_truthy(lf_me_eval_right_bool.value), message: ""}
             end
             if lf_me_eval_node.op is "or" then
+                me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
                 set lf_me_eval_left_bool to miller_expr.me_eval(lf_me_eval_node.left, lf_me_eval_headers, lf_me_eval_row)
+                set lf_me_eval_frame to me_state_pop()
+                me_eval_restore(lf_me_eval_frame)
                 if lf_me_eval_left_bool.ok is no then
                     give back lf_me_eval_left_bool
                 end
                 if me_truthy(lf_me_eval_left_bool.value) is yes then
                     give back {ok: yes, value: yes, message: ""}
                 end
+                me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
                 set lf_me_eval_right_bool to miller_expr.me_eval(lf_me_eval_node.right, lf_me_eval_headers, lf_me_eval_row)
+                set lf_me_eval_frame to me_state_pop()
+                me_eval_restore(lf_me_eval_frame)
                 if lf_me_eval_right_bool.ok is no then
                     give back lf_me_eval_right_bool
                 end
                 give back {ok: yes, value: me_truthy(lf_me_eval_right_bool.value), message: ""}
             end
+            me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
             set lf_me_eval_left to miller_expr.me_eval(lf_me_eval_node.left, lf_me_eval_headers, lf_me_eval_row)
+            set lf_me_eval_frame to me_state_pop()
+            me_eval_restore(lf_me_eval_frame)
             if lf_me_eval_left.ok is no then
                 give back lf_me_eval_left
             end
+            me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row, left: lf_me_eval_left})
             set lf_me_eval_right to miller_expr.me_eval(lf_me_eval_node.right, lf_me_eval_headers, lf_me_eval_row)
+            set lf_me_eval_frame to me_state_pop()
+            me_eval_restore(lf_me_eval_frame)
+            set lf_me_eval_left to lf_me_eval_frame.left
             if lf_me_eval_right.ok is no then
                 give back lf_me_eval_right
             end
@@ -616,18 +741,32 @@ module miller_expr
                 if length(lf_me_eval_node.call_args) is not 3 then
                     give back {ok: no, value: 0, message: "if() needs three arguments"}
                 end
+                me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
                 set lf_me_eval_condition to miller_expr.me_eval(lf_me_eval_node.call_args[0], lf_me_eval_headers, lf_me_eval_row)
+                set lf_me_eval_frame to me_state_pop()
+                me_eval_restore(lf_me_eval_frame)
                 if lf_me_eval_condition.ok is no then
                     give back lf_me_eval_condition
                 end
                 if me_truthy(lf_me_eval_condition.value) is yes then
-                    give back miller_expr.me_eval(lf_me_eval_node.call_args[1], lf_me_eval_headers, lf_me_eval_row)
+                    me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
+                    set lf_me_eval_branch to miller_expr.me_eval(lf_me_eval_node.call_args[1], lf_me_eval_headers, lf_me_eval_row)
+                    set lf_me_eval_frame to me_state_pop()
+                    me_eval_restore(lf_me_eval_frame)
+                    give back lf_me_eval_branch
                 end
-                give back miller_expr.me_eval(lf_me_eval_node.call_args[2], lf_me_eval_headers, lf_me_eval_row)
+                me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
+                set lf_me_eval_branch to miller_expr.me_eval(lf_me_eval_node.call_args[2], lf_me_eval_headers, lf_me_eval_row)
+                set lf_me_eval_frame to me_state_pop()
+                me_eval_restore(lf_me_eval_frame)
+                give back lf_me_eval_branch
             end
             if lf_me_eval_node.callee is "coalesce" then
                 for each lf_me_eval_arg in lf_me_eval_node.call_args
+                    me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row})
                     set lf_me_eval_value to miller_expr.me_eval(lf_me_eval_arg, lf_me_eval_headers, lf_me_eval_row)
+                    set lf_me_eval_frame to me_state_pop()
+                    me_eval_restore(lf_me_eval_frame)
                     if lf_me_eval_value.ok is no then
                         give back lf_me_eval_value
                     end
@@ -639,11 +778,15 @@ module miller_expr
             end
             set lf_me_eval_values to []
             for each lf_me_eval_arg in lf_me_eval_node.call_args
+                me_state_push({node: lf_me_eval_node, headers: lf_me_eval_headers, row: lf_me_eval_row, values: lf_me_eval_values})
                 set lf_me_eval_evaluated to miller_expr.me_eval(lf_me_eval_arg, lf_me_eval_headers, lf_me_eval_row)
+                set lf_me_eval_frame to me_state_pop()
+                me_eval_restore(lf_me_eval_frame)
+                set lf_me_eval_values to lf_me_eval_frame.values
                 if lf_me_eval_evaluated.ok is no then
                     give back lf_me_eval_evaluated
                 end
-                append("lf_me_eval_values", lf_me_eval_evaluated.value)
+                set lf_me_eval_values to push(lf_me_eval_values, lf_me_eval_evaluated.value)
             end
             if lf_me_eval_node.callee is "int" or lf_me_eval_node.callee is "integer" then
                 if length(lf_me_eval_values) is not 1 then
@@ -752,6 +895,9 @@ module miller_expr
                 end
                 if lf_me_eval_start > length(lf_me_eval_source) then
                     set lf_me_eval_start to length(lf_me_eval_source)
+                end
+                if lf_me_eval_take_len < 0 then
+                    set lf_me_eval_take_len to 0
                 end
                 if lf_me_eval_start + lf_me_eval_take_len > length(lf_me_eval_source) then
                     set lf_me_eval_take_len to length(lf_me_eval_source) - lf_me_eval_start
