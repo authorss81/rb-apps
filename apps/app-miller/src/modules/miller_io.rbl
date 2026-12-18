@@ -6,6 +6,21 @@
 // so duplicate CSV headers survive a projection instead of collapsing into a
 // record.
 module miller_io
+    constant MI_MAX_FIELD_CHARS to 262144
+    constant MI_MAX_RECORD_CHARS to 1048576
+    constant MI_MAX_FIELDS to 4096
+    constant MI_MAX_RECORDS to 1000000
+    constant MI_MAX_NUMBER_CHARS to 64
+    constant MI_MAX_INPUT_BYTES to 16777216
+
+    to mi_check_input_size(lf_mi_check_input_size_body)
+        set lf_mi_check_input_size_bytes to length(bytes.from_text(to_text(lf_mi_check_input_size_body)))
+        if lf_mi_check_input_size_bytes > MI_MAX_INPUT_BYTES then
+            give back {ok: no, bytes: lf_mi_check_input_size_bytes, message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+        end
+        give back {ok: yes, bytes: lf_mi_check_input_size_bytes, message: ""}
+    end
+
     to mi_char_at(lf_mi_char_at_text_value, lf_mi_char_at_index)
         if lf_mi_char_at_index < 0 or lf_mi_char_at_index >= length(lf_mi_char_at_text_value) then
             give back ""
@@ -80,55 +95,81 @@ module miller_io
 
     to mi_parse_quoted_line(lf_mi_parse_quoted_line_line, lf_mi_parse_quoted_line_delimiter)
         set lf_mi_parse_quoted_line_out to []
-        set lf_mi_parse_quoted_line_current to ""
+        set lf_mi_parse_quoted_line_parts to []
+        set lf_mi_parse_quoted_line_len to 0
+        set lf_mi_parse_quoted_line_total to 0
         set lf_mi_parse_quoted_line_in_quotes to no
         set lf_mi_parse_quoted_line_at_start to yes
         set lf_mi_parse_quoted_line_closed to no
         set lf_mi_parse_quoted_line_problem to ""
         set lf_mi_parse_quoted_line_i to 0
-        while lf_mi_parse_quoted_line_i < length(lf_mi_parse_quoted_line_line)
+        while lf_mi_parse_quoted_line_i < length(lf_mi_parse_quoted_line_line) and lf_mi_parse_quoted_line_problem is ""
             set lf_mi_parse_quoted_line_ch to text.slice(lf_mi_parse_quoted_line_line, lf_mi_parse_quoted_line_i, 1)
             if lf_mi_parse_quoted_line_in_quotes is yes then
                 if lf_mi_parse_quoted_line_ch is "\"" then
                     if mi_char_at(lf_mi_parse_quoted_line_line, lf_mi_parse_quoted_line_i + 1) is "\"" then
-                        set lf_mi_parse_quoted_line_current to lf_mi_parse_quoted_line_current + "\""
+                        set lf_mi_parse_quoted_line_parts to push(lf_mi_parse_quoted_line_parts, "\"")
+                        set lf_mi_parse_quoted_line_len to lf_mi_parse_quoted_line_len + 1
+                        set lf_mi_parse_quoted_line_total to lf_mi_parse_quoted_line_total + 1
                         set lf_mi_parse_quoted_line_i to lf_mi_parse_quoted_line_i + 1
                     else
                         set lf_mi_parse_quoted_line_in_quotes to no
                         set lf_mi_parse_quoted_line_closed to yes
                     end
                 else
-                    set lf_mi_parse_quoted_line_current to lf_mi_parse_quoted_line_current + lf_mi_parse_quoted_line_ch
+                    set lf_mi_parse_quoted_line_parts to push(lf_mi_parse_quoted_line_parts, lf_mi_parse_quoted_line_ch)
+                    set lf_mi_parse_quoted_line_len to lf_mi_parse_quoted_line_len + 1
+                    set lf_mi_parse_quoted_line_total to lf_mi_parse_quoted_line_total + 1
                 end
             else
                 if lf_mi_parse_quoted_line_closed is yes then
                     if lf_mi_parse_quoted_line_ch is lf_mi_parse_quoted_line_delimiter then
-                        append("lf_mi_parse_quoted_line_out", lf_mi_parse_quoted_line_current)
-                        set lf_mi_parse_quoted_line_current to ""
+                        append("lf_mi_parse_quoted_line_out", text.join(lf_mi_parse_quoted_line_parts, ""))
+                        set lf_mi_parse_quoted_line_parts to []
+                        set lf_mi_parse_quoted_line_len to 0
                         set lf_mi_parse_quoted_line_closed to no
                         set lf_mi_parse_quoted_line_at_start to yes
+                        if length(lf_mi_parse_quoted_line_out) > MI_MAX_FIELDS then
+                            set lf_mi_parse_quoted_line_problem to "record has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"
+                        end
                     else
                         set lf_mi_parse_quoted_line_problem to "unexpected text after a closing quote"
-                        set lf_mi_parse_quoted_line_i to length(lf_mi_parse_quoted_line_line)
                     end
                 else if lf_mi_parse_quoted_line_ch is lf_mi_parse_quoted_line_delimiter then
-                    append("lf_mi_parse_quoted_line_out", lf_mi_parse_quoted_line_current)
-                    set lf_mi_parse_quoted_line_current to ""
+                    append("lf_mi_parse_quoted_line_out", text.join(lf_mi_parse_quoted_line_parts, ""))
+                    set lf_mi_parse_quoted_line_parts to []
+                    set lf_mi_parse_quoted_line_len to 0
                     set lf_mi_parse_quoted_line_at_start to yes
+                    if length(lf_mi_parse_quoted_line_out) > MI_MAX_FIELDS then
+                        set lf_mi_parse_quoted_line_problem to "record has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"
+                    end
                 else if lf_mi_parse_quoted_line_ch is "\"" and lf_mi_parse_quoted_line_at_start is yes then
                     set lf_mi_parse_quoted_line_in_quotes to yes
                     set lf_mi_parse_quoted_line_at_start to no
                 else
-                    set lf_mi_parse_quoted_line_current to lf_mi_parse_quoted_line_current + lf_mi_parse_quoted_line_ch
+                    set lf_mi_parse_quoted_line_parts to push(lf_mi_parse_quoted_line_parts, lf_mi_parse_quoted_line_ch)
+                    set lf_mi_parse_quoted_line_len to lf_mi_parse_quoted_line_len + 1
+                    set lf_mi_parse_quoted_line_total to lf_mi_parse_quoted_line_total + 1
                     set lf_mi_parse_quoted_line_at_start to no
                 end
+            end
+            if lf_mi_parse_quoted_line_problem is "" and lf_mi_parse_quoted_line_len > MI_MAX_FIELD_CHARS then
+                set lf_mi_parse_quoted_line_problem to "field exceeds maximum size (" + to_text(MI_MAX_FIELD_CHARS) + " characters)"
+            end
+            if lf_mi_parse_quoted_line_problem is "" and lf_mi_parse_quoted_line_total > MI_MAX_RECORD_CHARS then
+                set lf_mi_parse_quoted_line_problem to "record exceeds maximum size (" + to_text(MI_MAX_RECORD_CHARS) + " characters)"
             end
             set lf_mi_parse_quoted_line_i to lf_mi_parse_quoted_line_i + 1
         end
         if lf_mi_parse_quoted_line_problem is "" and lf_mi_parse_quoted_line_in_quotes is yes then
             set lf_mi_parse_quoted_line_problem to "unterminated quoted field"
         end
-        append("lf_mi_parse_quoted_line_out", lf_mi_parse_quoted_line_current)
+        if lf_mi_parse_quoted_line_problem is "" then
+            append("lf_mi_parse_quoted_line_out", text.join(lf_mi_parse_quoted_line_parts, ""))
+            if length(lf_mi_parse_quoted_line_out) > MI_MAX_FIELDS then
+                set lf_mi_parse_quoted_line_problem to "record has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"
+            end
+        end
         if lf_mi_parse_quoted_line_problem is not "" then
             give back {ok: no, fields: [], message: lf_mi_parse_quoted_line_problem}
         end
@@ -140,51 +181,264 @@ module miller_io
         set lf_mi_collect_rows_total to length(lf_mi_collect_rows_lines)
         set lf_mi_collect_rows_i to 0
         set lf_mi_collect_rows_logical to 0
+        set lf_mi_collect_rows_in_quotes to no
+        set lf_mi_collect_rows_at_start to yes
+        set lf_mi_collect_rows_closed to no
+        set lf_mi_collect_rows_parts to []
+        set lf_mi_collect_rows_fields to []
+        set lf_mi_collect_rows_field_len to 0
+        set lf_mi_collect_rows_record_chars to 0
+        set lf_mi_collect_rows_record_line to 1
         while lf_mi_collect_rows_i < lf_mi_collect_rows_total
             set lf_mi_collect_rows_line_no to lf_mi_collect_rows_i + 1
             set lf_mi_collect_rows_line to mi_strip_cr(lf_mi_collect_rows_lines[lf_mi_collect_rows_i])
             if lf_mi_collect_rows_i is 0 then
                 set lf_mi_collect_rows_line to mi_strip_bom(lf_mi_collect_rows_line)
             end
-            if lf_mi_collect_rows_line is "" then
-                set lf_mi_collect_rows_i to lf_mi_collect_rows_i + 1
-            else
-                set lf_mi_collect_rows_combined to lf_mi_collect_rows_line
-                set lf_mi_collect_rows_next_index to lf_mi_collect_rows_i + 1
-                while mi_line_quote_state(lf_mi_collect_rows_combined, lf_mi_collect_rows_delimiter) is yes
-                    if lf_mi_collect_rows_next_index >= lf_mi_collect_rows_total then
-                        give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_line_no) + "): unterminated quoted field"}
-                    end
-                    set lf_mi_collect_rows_combined to lf_mi_collect_rows_combined + "\n" + mi_strip_cr(lf_mi_collect_rows_lines[lf_mi_collect_rows_next_index])
-                    set lf_mi_collect_rows_next_index to lf_mi_collect_rows_next_index + 1
+            set lf_mi_collect_rows_scan to no
+            if lf_mi_collect_rows_in_quotes is yes then
+                set lf_mi_collect_rows_scan to yes
+                set lf_mi_collect_rows_parts to push(lf_mi_collect_rows_parts, "\n")
+                set lf_mi_collect_rows_field_len to lf_mi_collect_rows_field_len + 1
+                set lf_mi_collect_rows_record_chars to lf_mi_collect_rows_record_chars + 1
+                if lf_mi_collect_rows_field_len > MI_MAX_FIELD_CHARS then
+                    give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_record_line) + "): field exceeds maximum size (" + to_text(MI_MAX_FIELD_CHARS) + " characters)"}
                 end
-                if text.contains(lf_mi_collect_rows_combined, "\"") then
-                    set lf_mi_collect_rows_parsed to mi_parse_quoted_line(lf_mi_collect_rows_combined, lf_mi_collect_rows_delimiter)
-                    if lf_mi_collect_rows_parsed.ok is no then
-                        give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_line_no) + "): " + lf_mi_collect_rows_parsed.message}
+                if lf_mi_collect_rows_record_chars > MI_MAX_RECORD_CHARS then
+                    give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_record_line) + "): record exceeds maximum size (" + to_text(MI_MAX_RECORD_CHARS) + " characters)"}
+                end
+            else if lf_mi_collect_rows_line is "" then
+                set lf_mi_collect_rows_i to lf_mi_collect_rows_i + 1
+            else if text.contains(lf_mi_collect_rows_line, "\"") is no then
+                if length(lf_mi_collect_rows_line) > MI_MAX_RECORD_CHARS then
+                    give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_line_no) + "): record exceeds maximum size (" + to_text(MI_MAX_RECORD_CHARS) + " characters)"}
+                end
+                set lf_mi_collect_rows_fields to text.split(lf_mi_collect_rows_line, lf_mi_collect_rows_delimiter)
+                if length(lf_mi_collect_rows_fields) > MI_MAX_FIELDS then
+                    give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_line_no) + "): record has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"}
+                end
+                for each lf_mi_collect_rows_fast_field in lf_mi_collect_rows_fields
+                    if length(lf_mi_collect_rows_fast_field) > MI_MAX_FIELD_CHARS then
+                        give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_line_no) + "): field exceeds maximum size (" + to_text(MI_MAX_FIELD_CHARS) + " characters)"}
                     end
-                    set lf_mi_collect_rows_fields to lf_mi_collect_rows_parsed.fields
-                else
-                    set lf_mi_collect_rows_fields to text.split(lf_mi_collect_rows_combined, lf_mi_collect_rows_delimiter)
+                end
+                if lf_mi_collect_rows_logical + 1 > MI_MAX_RECORDS then
+                    give back {ok: no, rows: [], message: "input has too many records (max " + to_text(MI_MAX_RECORDS) + ")"}
                 end
                 append("lf_mi_collect_rows_rows", {fields: lf_mi_collect_rows_fields, line: lf_mi_collect_rows_line_no, record: lf_mi_collect_rows_logical + 1})
                 set lf_mi_collect_rows_logical to lf_mi_collect_rows_logical + 1
-                set lf_mi_collect_rows_i to lf_mi_collect_rows_next_index
+                set lf_mi_collect_rows_i to lf_mi_collect_rows_i + 1
+            else
+                set lf_mi_collect_rows_scan to yes
+                set lf_mi_collect_rows_in_quotes to no
+                set lf_mi_collect_rows_at_start to yes
+                set lf_mi_collect_rows_closed to no
+                set lf_mi_collect_rows_parts to []
+                set lf_mi_collect_rows_fields to []
+                set lf_mi_collect_rows_field_len to 0
+                set lf_mi_collect_rows_record_chars to 0
+                set lf_mi_collect_rows_record_line to lf_mi_collect_rows_line_no
+            end
+            if lf_mi_collect_rows_scan is yes then
+                set lf_mi_collect_rows_j to 0
+                set lf_mi_collect_rows_line_len to length(lf_mi_collect_rows_line)
+                set lf_mi_collect_rows_problem to ""
+                while lf_mi_collect_rows_j < lf_mi_collect_rows_line_len and lf_mi_collect_rows_problem is ""
+                    set lf_mi_collect_rows_ch to text.slice(lf_mi_collect_rows_line, lf_mi_collect_rows_j, 1)
+                    if lf_mi_collect_rows_in_quotes is yes then
+                        if lf_mi_collect_rows_ch is "\"" then
+                            if mi_char_at(lf_mi_collect_rows_line, lf_mi_collect_rows_j + 1) is "\"" then
+                                set lf_mi_collect_rows_parts to push(lf_mi_collect_rows_parts, "\"")
+                                set lf_mi_collect_rows_field_len to lf_mi_collect_rows_field_len + 1
+                                set lf_mi_collect_rows_record_chars to lf_mi_collect_rows_record_chars + 1
+                                set lf_mi_collect_rows_j to lf_mi_collect_rows_j + 1
+                            else
+                                set lf_mi_collect_rows_in_quotes to no
+                                set lf_mi_collect_rows_closed to yes
+                            end
+                        else
+                            set lf_mi_collect_rows_parts to push(lf_mi_collect_rows_parts, lf_mi_collect_rows_ch)
+                            set lf_mi_collect_rows_field_len to lf_mi_collect_rows_field_len + 1
+                            set lf_mi_collect_rows_record_chars to lf_mi_collect_rows_record_chars + 1
+                        end
+                    else
+                        if lf_mi_collect_rows_closed is yes then
+                            if lf_mi_collect_rows_ch is lf_mi_collect_rows_delimiter then
+                                append("lf_mi_collect_rows_fields", text.join(lf_mi_collect_rows_parts, ""))
+                                set lf_mi_collect_rows_parts to []
+                                set lf_mi_collect_rows_field_len to 0
+                                set lf_mi_collect_rows_closed to no
+                                set lf_mi_collect_rows_at_start to yes
+                                if length(lf_mi_collect_rows_fields) > MI_MAX_FIELDS then
+                                    set lf_mi_collect_rows_problem to "record has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"
+                                end
+                            else
+                                set lf_mi_collect_rows_problem to "unexpected text after a closing quote"
+                            end
+                        else if lf_mi_collect_rows_ch is lf_mi_collect_rows_delimiter then
+                            append("lf_mi_collect_rows_fields", text.join(lf_mi_collect_rows_parts, ""))
+                            set lf_mi_collect_rows_parts to []
+                            set lf_mi_collect_rows_field_len to 0
+                            set lf_mi_collect_rows_at_start to yes
+                            if length(lf_mi_collect_rows_fields) > MI_MAX_FIELDS then
+                                set lf_mi_collect_rows_problem to "record has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"
+                            end
+                        else if lf_mi_collect_rows_ch is "\"" and lf_mi_collect_rows_at_start is yes then
+                            set lf_mi_collect_rows_in_quotes to yes
+                            set lf_mi_collect_rows_at_start to no
+                        else
+                            set lf_mi_collect_rows_parts to push(lf_mi_collect_rows_parts, lf_mi_collect_rows_ch)
+                            set lf_mi_collect_rows_field_len to lf_mi_collect_rows_field_len + 1
+                            set lf_mi_collect_rows_record_chars to lf_mi_collect_rows_record_chars + 1
+                            set lf_mi_collect_rows_at_start to no
+                        end
+                    end
+                    if lf_mi_collect_rows_problem is "" and lf_mi_collect_rows_field_len > MI_MAX_FIELD_CHARS then
+                        set lf_mi_collect_rows_problem to "field exceeds maximum size (" + to_text(MI_MAX_FIELD_CHARS) + " characters)"
+                    end
+                    if lf_mi_collect_rows_problem is "" and lf_mi_collect_rows_record_chars > MI_MAX_RECORD_CHARS then
+                        set lf_mi_collect_rows_problem to "record exceeds maximum size (" + to_text(MI_MAX_RECORD_CHARS) + " characters)"
+                    end
+                    set lf_mi_collect_rows_j to lf_mi_collect_rows_j + 1
+                end
+                if lf_mi_collect_rows_problem is not "" then
+                    give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_record_line) + "): " + lf_mi_collect_rows_problem}
+                end
+                if lf_mi_collect_rows_in_quotes is yes then
+                    if lf_mi_collect_rows_i + 1 >= lf_mi_collect_rows_total then
+                        give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_record_line) + "): unterminated quoted field"}
+                    end
+                    set lf_mi_collect_rows_i to lf_mi_collect_rows_i + 1
+                else
+                    append("lf_mi_collect_rows_fields", text.join(lf_mi_collect_rows_parts, ""))
+                    if length(lf_mi_collect_rows_fields) > MI_MAX_FIELDS then
+                        give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_logical + 1) + " (line " + to_text(lf_mi_collect_rows_record_line) + "): record has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"}
+                    end
+                    if lf_mi_collect_rows_logical + 1 > MI_MAX_RECORDS then
+                        give back {ok: no, rows: [], message: "input has too many records (max " + to_text(MI_MAX_RECORDS) + ")"}
+                    end
+                    append("lf_mi_collect_rows_rows", {fields: lf_mi_collect_rows_fields, line: lf_mi_collect_rows_record_line, record: lf_mi_collect_rows_logical + 1})
+                    set lf_mi_collect_rows_logical to lf_mi_collect_rows_logical + 1
+                    set lf_mi_collect_rows_i to lf_mi_collect_rows_i + 1
+                    set lf_mi_collect_rows_in_quotes to no
+                    set lf_mi_collect_rows_at_start to yes
+                    set lf_mi_collect_rows_closed to no
+                    set lf_mi_collect_rows_parts to []
+                    set lf_mi_collect_rows_fields to []
+                    set lf_mi_collect_rows_field_len to 0
+                    set lf_mi_collect_rows_record_chars to 0
+                end
             end
         end
         give back {ok: yes, rows: lf_mi_collect_rows_rows, message: ""}
     end
 
     // ---- numeric inference ----------------------------------------------
+    to mi_is_finite_number(lf_mi_is_finite_number_value)
+        if is_number(lf_mi_is_finite_number_value) is no then
+            give back no
+        end
+        if lf_mi_is_finite_number_value is not lf_mi_is_finite_number_value then
+            give back no
+        end
+        if lf_mi_is_finite_number_value > 1.7976931348623157e308 then
+            give back no
+        end
+        if lf_mi_is_finite_number_value < -1.7976931348623157e308 then
+            give back no
+        end
+        give back yes
+    end
+
     to mi_is_integer_text(lf_mi_is_integer_text_value)
+        if is_text(lf_mi_is_integer_text_value) is no then
+            give back no
+        end
+        if length(lf_mi_is_integer_text_value) > MI_MAX_NUMBER_CHARS then
+            give back no
+        end
         give back regex.is_match(lf_mi_is_integer_text_value, "^-?[0-9]+$")
     end
 
     to mi_is_number_text(lf_mi_is_number_text_value)
+        if is_text(lf_mi_is_number_text_value) is no then
+            give back no
+        end
+        if length(lf_mi_is_number_text_value) > MI_MAX_NUMBER_CHARS then
+            give back no
+        end
         if mi_is_integer_text(lf_mi_is_number_text_value) then
             give back yes
         end
-        give back regex.is_match(lf_mi_is_number_text_value, "^-?([0-9]+[.][0-9]*|[0-9]*[.][0-9]+)([eE][-+]?[0-9]+)?$")
+        give back regex.is_match(lf_mi_is_number_text_value, "^-?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$")
+    end
+
+    to mi_normalize_integer_text(lf_mi_normalize_integer_text_value)
+        set lf_mi_normalize_integer_text_negative to no
+        set lf_mi_normalize_integer_text_digits to lf_mi_normalize_integer_text_value
+        if starts_with(lf_mi_normalize_integer_text_digits, "-") then
+            set lf_mi_normalize_integer_text_negative to yes
+            set lf_mi_normalize_integer_text_digits to text.slice(lf_mi_normalize_integer_text_digits, 1, length(lf_mi_normalize_integer_text_digits) - 1)
+        end
+        while length(lf_mi_normalize_integer_text_digits) > 1 and starts_with(lf_mi_normalize_integer_text_digits, "0")
+            set lf_mi_normalize_integer_text_digits to text.slice(lf_mi_normalize_integer_text_digits, 1, length(lf_mi_normalize_integer_text_digits) - 1)
+        end
+        if lf_mi_normalize_integer_text_negative is yes and lf_mi_normalize_integer_text_digits is not "0" then
+            set lf_mi_normalize_integer_text_digits to "-" + lf_mi_normalize_integer_text_digits
+        end
+        give back lf_mi_normalize_integer_text_digits
+    end
+
+    to mi_integer_text_is_exact(lf_mi_integer_text_is_exact_value)
+        if mi_is_integer_text(lf_mi_integer_text_is_exact_value) is no then
+            give back no
+        end
+        set lf_mi_integer_text_is_exact_number to 0
+        try
+            set lf_mi_integer_text_is_exact_number to to_number(lf_mi_integer_text_is_exact_value)
+        catch error of Error lf_mi_integer_text_is_exact_problem
+            give back no
+        end
+        if mi_is_finite_number(lf_mi_integer_text_is_exact_number) is no then
+            give back no
+        end
+        try
+            if math.floor(lf_mi_integer_text_is_exact_number) is not lf_mi_integer_text_is_exact_number then
+                give back no
+            end
+        catch error of Error lf_mi_integer_text_is_exact_floor_problem
+            give back no
+        end
+        set lf_mi_integer_text_is_exact_normal to mi_normalize_integer_text(lf_mi_integer_text_is_exact_value)
+        if lf_mi_integer_text_is_exact_number is 0 and lf_mi_integer_text_is_exact_normal is "0" then
+            give back yes
+        end
+        give back to_text(lf_mi_integer_text_is_exact_number) is lf_mi_integer_text_is_exact_normal
+    end
+
+    to mi_parse_number_text(lf_mi_parse_number_text_value)
+        if is_text(lf_mi_parse_number_text_value) is no then
+            give back {ok: no, value: 0, message: "number must be text"}
+        end
+        if length(lf_mi_parse_number_text_value) > MI_MAX_NUMBER_CHARS then
+            give back {ok: no, value: 0, message: "cannot read '" + lf_mi_parse_number_text_value + "' as a number (too long)"}
+        end
+        if mi_is_number_text(lf_mi_parse_number_text_value) is no then
+            give back {ok: no, value: 0, message: "cannot read '" + lf_mi_parse_number_text_value + "' as a number"}
+        end
+        if mi_is_integer_text(lf_mi_parse_number_text_value) is yes and mi_integer_text_is_exact(lf_mi_parse_number_text_value) is no then
+            give back {ok: no, value: 0, message: "cannot read '" + lf_mi_parse_number_text_value + "' as an exact integer"}
+        end
+        set lf_mi_parse_number_text_number to 0
+        try
+            set lf_mi_parse_number_text_number to to_number(lf_mi_parse_number_text_value)
+        catch error of Error lf_mi_parse_number_text_problem
+            give back {ok: no, value: 0, message: "cannot read '" + lf_mi_parse_number_text_value + "' as a number"}
+        end
+        if mi_is_finite_number(lf_mi_parse_number_text_number) is no then
+            give back {ok: no, value: 0, message: "cannot read '" + lf_mi_parse_number_text_value + "' as a finite number"}
+        end
+        give back {ok: yes, value: lf_mi_parse_number_text_number, message: ""}
     end
 
     to mi_infer_value(lf_mi_infer_value_value, lf_mi_infer_value_infer)
@@ -195,10 +449,9 @@ module miller_io
             give back lf_mi_infer_value_value
         end
         if mi_is_number_text(lf_mi_infer_value_value) then
-            try
-                give back to_number(lf_mi_infer_value_value)
-            catch error of Error lf_mi_infer_value_problem
-                give back lf_mi_infer_value_value
+            set lf_mi_infer_value_parsed to mi_parse_number_text(lf_mi_infer_value_value)
+            if lf_mi_infer_value_parsed.ok is yes then
+                give back lf_mi_infer_value_parsed.value
             end
         end
         give back lf_mi_infer_value_value
@@ -212,6 +465,9 @@ module miller_io
             give back lf_mi_value_text_value
         end
         if is_number(lf_mi_value_text_value) then
+            if mi_is_finite_number(lf_mi_value_text_value) is no then
+                give back "null"
+            end
             give back to_text(lf_mi_value_text_value)
         end
         if lf_mi_value_text_value is yes then
@@ -228,37 +484,49 @@ module miller_io
             give back 0
         end
         set lf_mi_char_code_codes to bytes.from_text(lf_mi_char_code_value)
-        if is_list(lf_mi_char_code_codes) is no or length(lf_mi_char_code_codes) is 0 then
+        set lf_mi_char_code_len to length(lf_mi_char_code_codes)
+        if is_list(lf_mi_char_code_codes) is no or lf_mi_char_code_len is 0 then
             give back 0
         end
-        give back lf_mi_char_code_codes[0]
+        set lf_mi_char_code_b0 to lf_mi_char_code_codes[0]
+        if lf_mi_char_code_b0 < 128 then
+            give back lf_mi_char_code_b0
+        end
+        if lf_mi_char_code_b0 >= 194 and lf_mi_char_code_b0 <= 223 and lf_mi_char_code_len >= 2 then
+            give back (lf_mi_char_code_b0 - 192) * 64 + (lf_mi_char_code_codes[1] - 128)
+        end
+        if lf_mi_char_code_b0 >= 224 and lf_mi_char_code_b0 <= 239 and lf_mi_char_code_len >= 3 then
+            give back (lf_mi_char_code_b0 - 224) * 4096 + (lf_mi_char_code_codes[1] - 128) * 64 + (lf_mi_char_code_codes[2] - 128)
+        end
+        if lf_mi_char_code_b0 >= 240 and lf_mi_char_code_b0 <= 244 and lf_mi_char_code_len >= 4 then
+            give back (lf_mi_char_code_b0 - 240) * 262144 + (lf_mi_char_code_codes[1] - 128) * 4096 + (lf_mi_char_code_codes[2] - 128) * 64 + (lf_mi_char_code_codes[3] - 128)
+        end
+        give back lf_mi_char_code_b0
     end
 
-    // Redblue's comparison operators only compare numbers, so text ordering is
-    // defined explicitly over UTF-8 bytes (equivalently, code point order).
+    // UTF-8 byte order is identical to Unicode code point order, so comparing
+    // the complete byte sequence gives a total order over distinct characters.
     to mi_compare_text(lf_mi_compare_text_left, lf_mi_compare_text_right)
-        set lf_mi_compare_text_left_text to mi_value_text(lf_mi_compare_text_left)
-        set lf_mi_compare_text_right_text to mi_value_text(lf_mi_compare_text_right)
-        set lf_mi_compare_text_limit to length(lf_mi_compare_text_left_text)
-        if length(lf_mi_compare_text_right_text) < lf_mi_compare_text_limit then
-            set lf_mi_compare_text_limit to length(lf_mi_compare_text_right_text)
+        set lf_mi_compare_text_left_bytes to bytes.from_text(mi_value_text(lf_mi_compare_text_left))
+        set lf_mi_compare_text_right_bytes to bytes.from_text(mi_value_text(lf_mi_compare_text_right))
+        set lf_mi_compare_text_limit to length(lf_mi_compare_text_left_bytes)
+        if length(lf_mi_compare_text_right_bytes) < lf_mi_compare_text_limit then
+            set lf_mi_compare_text_limit to length(lf_mi_compare_text_right_bytes)
         end
         set lf_mi_compare_text_i to 0
         while lf_mi_compare_text_i < lf_mi_compare_text_limit
-            set lf_mi_compare_text_left_code to mi_char_code(text.slice(lf_mi_compare_text_left_text, lf_mi_compare_text_i, 1))
-            set lf_mi_compare_text_right_code to mi_char_code(text.slice(lf_mi_compare_text_right_text, lf_mi_compare_text_i, 1))
-            if lf_mi_compare_text_left_code < lf_mi_compare_text_right_code then
+            if lf_mi_compare_text_left_bytes[lf_mi_compare_text_i] < lf_mi_compare_text_right_bytes[lf_mi_compare_text_i] then
                 give back -1
             end
-            if lf_mi_compare_text_left_code > lf_mi_compare_text_right_code then
+            if lf_mi_compare_text_left_bytes[lf_mi_compare_text_i] > lf_mi_compare_text_right_bytes[lf_mi_compare_text_i] then
                 give back 1
             end
             set lf_mi_compare_text_i to lf_mi_compare_text_i + 1
         end
-        if length(lf_mi_compare_text_left_text) < length(lf_mi_compare_text_right_text) then
+        if length(lf_mi_compare_text_left_bytes) < length(lf_mi_compare_text_right_bytes) then
             give back -1
         end
-        if length(lf_mi_compare_text_left_text) > length(lf_mi_compare_text_right_text) then
+        if length(lf_mi_compare_text_left_bytes) > length(lf_mi_compare_text_right_bytes) then
             give back 1
         end
         give back 0
@@ -266,7 +534,7 @@ module miller_io
 
     to mi_convert_explicit(lf_mi_convert_explicit_value, lf_mi_convert_explicit_kind)
         if lf_mi_convert_explicit_value is "" or lf_mi_convert_explicit_value is nothing then
-            if lf_mi_convert_explicit_kind is "int" or lf_mi_convert_explicit_kind is "integer" or lf_mi_convert_explicit_kind is "float" or lf_mi_convert_explicit_kind is "number" then
+            if lf_mi_convert_explicit_kind is "int" or lf_mi_convert_explicit_kind is "integer" or lf_mi_convert_explicit_kind is "float" or lf_mi_convert_explicit_kind is "number" or lf_mi_convert_explicit_kind is "double" then
                 give back nothing
             end
             if lf_mi_convert_explicit_kind is "bool" or lf_mi_convert_explicit_kind is "boolean" then
@@ -278,15 +546,53 @@ module miller_io
             give back mi_value_text(lf_mi_convert_explicit_value)
         end
         if lf_mi_convert_explicit_kind is "int" or lf_mi_convert_explicit_kind is "integer" then
-            set lf_mi_convert_explicit_number to to_number(mi_value_text(lf_mi_convert_explicit_value))
-            set lf_mi_convert_explicit_floored to math.floor(lf_mi_convert_explicit_number)
-            if lf_mi_convert_explicit_floored is not lf_mi_convert_explicit_number then
-                assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as an integer", "")
+            if is_number(lf_mi_convert_explicit_value) then
+                if mi_is_finite_number(lf_mi_convert_explicit_value) is no then
+                    assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as an integer", "")
+                end
+                set lf_mi_convert_explicit_floored to 0
+                try
+                    set lf_mi_convert_explicit_floored to math.floor(lf_mi_convert_explicit_value)
+                catch error of Error lf_mi_convert_explicit_int_problem
+                    assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as an integer", "")
+                end
+                if lf_mi_convert_explicit_floored is not lf_mi_convert_explicit_value then
+                    assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as an integer", "")
+                end
+                give back lf_mi_convert_explicit_floored
+            end
+            set lf_mi_convert_explicit_raw to mi_value_text(lf_mi_convert_explicit_value)
+            if mi_integer_text_is_exact(lf_mi_convert_explicit_raw) is no then
+                assert("cannot read " + lf_mi_convert_explicit_raw + " as an integer", "")
+            end
+            set lf_mi_convert_explicit_parsed to mi_parse_number_text(lf_mi_convert_explicit_raw)
+            if lf_mi_convert_explicit_parsed.ok is no then
+                assert("cannot read " + lf_mi_convert_explicit_raw + " as an integer", "")
+            end
+            set lf_mi_convert_explicit_floored to 0
+            try
+                set lf_mi_convert_explicit_floored to math.floor(lf_mi_convert_explicit_parsed.value)
+            catch error of Error lf_mi_convert_explicit_int_problem
+                assert("cannot read " + lf_mi_convert_explicit_raw + " as an integer", "")
+            end
+            if lf_mi_convert_explicit_floored is not lf_mi_convert_explicit_parsed.value then
+                assert("cannot read " + lf_mi_convert_explicit_raw + " as an integer", "")
             end
             give back lf_mi_convert_explicit_floored
         end
         if lf_mi_convert_explicit_kind is "float" or lf_mi_convert_explicit_kind is "number" or lf_mi_convert_explicit_kind is "double" then
-            give back to_number(mi_value_text(lf_mi_convert_explicit_value))
+            if is_number(lf_mi_convert_explicit_value) then
+                if mi_is_finite_number(lf_mi_convert_explicit_value) is no then
+                    assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as a finite number", "")
+                end
+                give back lf_mi_convert_explicit_value
+            end
+            set lf_mi_convert_explicit_raw to mi_value_text(lf_mi_convert_explicit_value)
+            set lf_mi_convert_explicit_parsed to mi_parse_number_text(lf_mi_convert_explicit_raw)
+            if lf_mi_convert_explicit_parsed.ok is no then
+                assert("cannot read " + lf_mi_convert_explicit_raw + " as a number", "")
+            end
+            give back lf_mi_convert_explicit_parsed.value
         end
         if lf_mi_convert_explicit_kind is "bool" or lf_mi_convert_explicit_kind is "boolean" then
             set lf_mi_convert_explicit_lowered to lowercase(mi_value_text(lf_mi_convert_explicit_value))
@@ -299,7 +605,13 @@ module miller_io
             assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as boolean", "")
         end
         if lf_mi_convert_explicit_kind is "json" then
-            give back json.parse(mi_value_text(lf_mi_convert_explicit_value))
+            set lf_mi_convert_explicit_json to nothing
+            try
+                set lf_mi_convert_explicit_json to json.parse(mi_value_text(lf_mi_convert_explicit_value))
+            catch error of Error lf_mi_convert_explicit_json_problem
+                assert("cannot read " + mi_value_text(lf_mi_convert_explicit_value) + " as JSON", "")
+            end
+            give back lf_mi_convert_explicit_json
         end
         assert("unknown type '" + to_text(lf_mi_convert_explicit_kind) + "'", "")
     end
@@ -372,7 +684,11 @@ module miller_io
     end
 
     to mi_parse_csv_text(lf_mi_parse_csv_text_body, lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
-        give back mi_parse_csv_lines(text.split(to_text(lf_mi_parse_csv_text_body), "\n"), lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
+        set lf_mi_parse_csv_text_text to to_text(lf_mi_parse_csv_text_body)
+        if length(bytes.from_text(lf_mi_parse_csv_text_text)) > MI_MAX_INPUT_BYTES then
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_parse_csv_text_has_headers, delimiter: lf_mi_parse_csv_text_delimiter, message: "input is too large: " + to_text(length(bytes.from_text(lf_mi_parse_csv_text_text))) + " bytes (max " + to_text(MI_MAX_INPUT_BYTES) + ")"}
+        end
+        give back mi_parse_csv_lines(text.split(lf_mi_parse_csv_text_text, "\n"), lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
     end
 
     to mi_read_csv_file(lf_mi_read_csv_file_path, lf_mi_read_csv_file_delimiter, lf_mi_read_csv_file_has_headers, lf_mi_read_csv_file_ragged, lf_mi_read_csv_file_infer)
@@ -382,19 +698,36 @@ module miller_io
         catch error of Error lf_mi_read_csv_file_problem
             give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_read_csv_file_has_headers, delimiter: lf_mi_read_csv_file_delimiter, message: "cannot read " + to_text(lf_mi_read_csv_file_path) + ": " + to_text(lf_mi_read_csv_file_problem)}
         end
+        set lf_mi_read_csv_file_bytes to 0
+        for each lf_mi_read_csv_file_line in lf_mi_read_csv_file_lines
+            set lf_mi_read_csv_file_bytes to lf_mi_read_csv_file_bytes + length(bytes.from_text(lf_mi_read_csv_file_line)) + 1
+            if lf_mi_read_csv_file_bytes > MI_MAX_INPUT_BYTES then
+                give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_read_csv_file_has_headers, delimiter: lf_mi_read_csv_file_delimiter, message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+            end
+        end
         give back mi_parse_csv_lines(lf_mi_read_csv_file_lines, lf_mi_read_csv_file_delimiter, lf_mi_read_csv_file_has_headers, lf_mi_read_csv_file_ragged, lf_mi_read_csv_file_infer)
     end
 
     // ---- JSON input ------------------------------------------------------
     to mi_parse_json_lines(lf_mi_parse_json_lines_body, lf_mi_parse_json_lines_infer)
+        set lf_mi_parse_json_lines_text to mi_strip_bom(to_text(lf_mi_parse_json_lines_body))
+        if length(bytes.from_text(lf_mi_parse_json_lines_text)) > MI_MAX_INPUT_BYTES then
+            give back {ok: no, records: [], message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+        end
         set lf_mi_parse_json_lines_records to []
         set lf_mi_parse_json_lines_line_no to 0
         set lf_mi_parse_json_lines_record_no to 0
-        for each lf_mi_parse_json_lines_raw in text.split(to_text(lf_mi_parse_json_lines_body), "\n")
+        for each lf_mi_parse_json_lines_raw in text.split(lf_mi_parse_json_lines_text, "\n")
             set lf_mi_parse_json_lines_line_no to lf_mi_parse_json_lines_line_no + 1
             set lf_mi_parse_json_lines_line to text.trim(mi_strip_cr(lf_mi_parse_json_lines_raw))
             if lf_mi_parse_json_lines_line is not "" then
+                if length(lf_mi_parse_json_lines_line) > MI_MAX_RECORD_CHARS then
+                    give back {ok: no, records: [], message: "record " + to_text(lf_mi_parse_json_lines_record_no + 1) + " (line " + to_text(lf_mi_parse_json_lines_line_no) + "): record exceeds maximum size (" + to_text(MI_MAX_RECORD_CHARS) + " characters)"}
+                end
                 set lf_mi_parse_json_lines_record_no to lf_mi_parse_json_lines_record_no + 1
+                if lf_mi_parse_json_lines_record_no > MI_MAX_RECORDS then
+                    give back {ok: no, records: [], message: "input has too many records (max " + to_text(MI_MAX_RECORDS) + ")"}
+                end
                 set lf_mi_parse_json_lines_parsed to nothing
                 try
                     set lf_mi_parse_json_lines_parsed to json.parse(lf_mi_parse_json_lines_line)
@@ -437,12 +770,16 @@ module miller_io
     end
 
     to mi_parse_json_text(lf_mi_parse_json_text_body, lf_mi_parse_json_text_format)
-        set lf_mi_parse_json_text_trimmed to text.trim(to_text(lf_mi_parse_json_text_body))
+        set lf_mi_parse_json_text_raw to mi_strip_bom(to_text(lf_mi_parse_json_text_body))
+        if length(bytes.from_text(lf_mi_parse_json_text_raw)) > MI_MAX_INPUT_BYTES then
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+        end
+        set lf_mi_parse_json_text_trimmed to text.trim(lf_mi_parse_json_text_raw)
         if lf_mi_parse_json_text_trimmed is "" then
             give back {ok: yes, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: ""}
         end
         if lf_mi_parse_json_text_format is "jsonl" or lf_mi_parse_json_text_format is "ndjson" then
-            set lf_mi_parse_json_text_parsed_lines to mi_parse_json_lines(lf_mi_parse_json_text_body, no)
+            set lf_mi_parse_json_text_parsed_lines to mi_parse_json_lines(lf_mi_parse_json_text_raw, no)
             if lf_mi_parse_json_text_parsed_lines.ok is no then
                 give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: lf_mi_parse_json_text_parsed_lines.message}
             end
@@ -450,11 +787,14 @@ module miller_io
         end
         set lf_mi_parse_json_text_parsed to nothing
         try
-            set lf_mi_parse_json_text_parsed to json.parse(lf_mi_parse_json_text_body)
+            set lf_mi_parse_json_text_parsed to json.parse(lf_mi_parse_json_text_raw)
         catch error of Error lf_mi_parse_json_text_problem
             give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: "malformed JSON: " + to_text(lf_mi_parse_json_text_problem)}
         end
         if is_list(lf_mi_parse_json_text_parsed) then
+            if length(lf_mi_parse_json_text_parsed) > MI_MAX_RECORDS then
+                give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: "input has too many records (max " + to_text(MI_MAX_RECORDS) + ")"}
+            end
             set lf_mi_parse_json_text_record_no to 0
             for each lf_mi_parse_json_text_item in lf_mi_parse_json_text_parsed
                 set lf_mi_parse_json_text_record_no to lf_mi_parse_json_text_record_no + 1
@@ -479,6 +819,9 @@ module miller_io
             give back json.stringify(lf_mi_value_json_value)
         end
         if is_number(lf_mi_value_json_value) then
+            if mi_is_finite_number(lf_mi_value_json_value) is no then
+                give back "null"
+            end
             give back to_text(lf_mi_value_json_value)
         end
         if lf_mi_value_json_value is yes then
@@ -576,7 +919,10 @@ module miller_io
         if lf_mi_render_table_format is "jsonl" or lf_mi_render_table_format is "ndjson" then
             give back mi_json_array(lf_mi_render_table_headers, lf_mi_render_table_rows, yes)
         end
-        give back mi_encode_table(lf_mi_render_table_headers, lf_mi_render_table_rows, lf_mi_render_table_delimiter, lf_mi_render_table_write_headers)
+        if lf_mi_render_table_format is "csv" or lf_mi_render_table_format is "tsv" then
+            give back mi_encode_table(lf_mi_render_table_headers, lf_mi_render_table_rows, lf_mi_render_table_delimiter, lf_mi_render_table_write_headers)
+        end
+        assert("unknown output format '" + to_text(lf_mi_render_table_format) + "'", "")
     end
 
     export all

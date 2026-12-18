@@ -252,6 +252,21 @@ test "put expression errors are deterministic for modulo zero and bad syntax"
     expect contains(bad_syntax.message, "expected ')'") to be yes
 end
 
+test "put malformed numeric literals and missing function arguments fail cleanly"
+    import app_miller
+    set path to "tests/.am_put_edge.csv"
+    files.write(path, "a,b\n2,3\n")
+    set bad_num to app_miller.run_command(["put", "-e", "x = 1e", path])
+    expect bad_num.ok to be no
+    expect contains(bad_num.message, "invalid number") to be yes
+    set no_args to app_miller.run_command(["put", "-e", "x = abs()", path])
+    expect no_args.ok to be no
+    expect contains(no_args.message, "abs() needs one argument") to be yes
+    set ok_abs to app_miller.run_command(["put", "-e", "x = abs(-4) + floor(1.9) + ceil(1.1) + round(2.6)", path])
+    expect ok_abs.ok to be yes
+    expect ok_abs.output to be "a,b,x\n2,3,10"
+end
+
 test "put preserves UTF-8 text and non-mutated rows across runs"
     import app_miller
     set path to "tests/.am_utf8.csv"

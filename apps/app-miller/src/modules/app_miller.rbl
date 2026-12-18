@@ -31,6 +31,63 @@ module app_miller
         give back lf_am_is_verb_value is "cut" or lf_am_is_verb_value is "select" or lf_am_is_verb_value is "sort" or lf_am_is_verb_value is "put" or lf_am_is_verb_value is "cat"
     end
 
+    to am_error_text(lf_am_error_text_problem)
+        try
+            give back to_text(lf_am_error_text_problem.message)
+        catch error of Error lf_am_error_text_problem_error
+            give back to_text(lf_am_error_text_problem)
+        end
+    end
+
+    to am_is_format_value(lf_am_is_format_value_value)
+        give back lf_am_is_format_value_value is "auto" or lf_am_is_format_value_value is "csv" or lf_am_is_format_value_value is "tsv" or lf_am_is_format_value_value is "json" or lf_am_is_format_value_value is "jsonl" or lf_am_is_format_value_value is "ndjson"
+    end
+
+    to am_is_type_kind(lf_am_is_type_kind_value)
+        give back lf_am_is_type_kind_value is "int" or lf_am_is_type_kind_value is "integer" or lf_am_is_type_kind_value is "number" or lf_am_is_type_kind_value is "float" or lf_am_is_type_kind_value is "double" or lf_am_is_type_kind_value is "bool" or lf_am_is_type_kind_value is "boolean" or lf_am_is_type_kind_value is "string" or lf_am_is_type_kind_value is "text" or lf_am_is_type_kind_value is "str" or lf_am_is_type_kind_value is "json"
+    end
+
+    to am_validate_delimiter(lf_am_validate_delimiter_value)
+        if length(lf_am_validate_delimiter_value) is not 1 then
+            give back "delimiter must be exactly one character"
+        end
+        if lf_am_validate_delimiter_value is "\"" or lf_am_validate_delimiter_value is "\n" or lf_am_validate_delimiter_value is "\r" then
+            give back "delimiter cannot be a quote or newline"
+        end
+        give back ""
+    end
+
+    to am_validate_options(lf_am_validate_options_options)
+        set lf_am_validate_options_errors to []
+        if lf_am_validate_options_options.delimiter_set is yes then
+            set lf_am_validate_options_delimiter_error to am_validate_delimiter(lf_am_validate_options_options.delimiter)
+            if lf_am_validate_options_delimiter_error is not "" then
+                append("lf_am_validate_options_errors", lf_am_validate_options_delimiter_error)
+            end
+        end
+        if am_is_format_value(lf_am_validate_options_options.input_format) is no then
+            append("lf_am_validate_options_errors", "unknown input format '" + to_text(lf_am_validate_options_options.input_format) + "' (use csv, tsv, json, or jsonl)")
+        end
+        if am_is_format_value(lf_am_validate_options_options.output_format) is no then
+            append("lf_am_validate_options_errors", "unknown output format '" + to_text(lf_am_validate_options_options.output_format) + "' (use csv, tsv, json, or jsonl)")
+        end
+        for each lf_am_validate_options_raw in lf_am_validate_options_options.type_specs
+            for each lf_am_validate_options_part in text.split(lf_am_validate_options_raw, ",")
+                if text.trim(lf_am_validate_options_part) is not "" then
+                    set lf_am_validate_options_pair to am_type_pair(lf_am_validate_options_part)
+                    if lf_am_validate_options_pair.name is "" then
+                        append("lf_am_validate_options_errors", "type annotation needs a field name")
+                    else if lf_am_validate_options_pair.kind is "" then
+                        append("lf_am_validate_options_errors", "type annotation '" + lf_am_validate_options_pair.name + "' needs a kind")
+                    else if am_is_type_kind(lf_am_validate_options_pair.kind) is no then
+                        append("lf_am_validate_options_errors", "unknown type '" + lf_am_validate_options_pair.kind + "' for field '" + lf_am_validate_options_pair.name + "'")
+                    end
+                end
+            end
+        end
+        give back lf_am_validate_options_errors
+    end
+
     to am_new_verb(lf_am_new_verb_name)
         give back {name: lf_am_new_verb_name, fields: "", exclude: "", expression: "", reverse: no, numeric: no, ignore_case: no}
     end
@@ -99,7 +156,7 @@ module app_miller
             "  --types a:int,b:number comma-separated explicit types",
             "  --ragged MODE          error (default), pad, or truncate",
             "  --pad / --truncate     shorthands for --ragged pad / truncate",
-            "  --stream / --no-stream force streaming where the core permits it",
+            "  --stream / --no-stream request incremental row processing",
             "  -h, --help             show this help",
             "  -V, --version          show the version",
             "",
@@ -107,7 +164,7 @@ module app_miller
             "parsed losslessly. Ragged rows report the data record number and the",
             "physical line. Put supports + - * / %, dotted concatenation, parentheses,",
             "comparisons, if/coalesce, and int/number/string/upper/lower/trim/length.",
-            "Non-sorting pipelines process rows one at a time; only sort buffers."
+            "Non-sorting pipelines walk rows once; the core file reader still materializes input (see BLOCKED_BY_CORE)."
         ], "\n")
     end
 
@@ -269,8 +326,8 @@ module app_miller
                 end
             end
         end
-        if lf_am_parse_args_options.delimiter_set is yes and length(lf_am_parse_args_options.delimiter) is not 1 then
-            set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, "delimiter must be exactly one character")
+        for each lf_am_parse_args_option_error in am_validate_options(lf_am_parse_args_options)
+            set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, lf_am_parse_args_option_error)
         end
         give back lf_am_parse_args_options
     end
@@ -585,7 +642,11 @@ module app_miller
             give back {ok: yes, indexes: lf_am_range_indexes_out, message: ""}
         end
         if regex.is_match(lf_am_range_indexes_token, "^[0-9]+$") then
-            set lf_am_range_indexes_number to to_number(lf_am_range_indexes_token)
+            set lf_am_range_indexes_parsed to miller_io.mi_parse_number_text(lf_am_range_indexes_token)
+            if lf_am_range_indexes_parsed.ok is no then
+                give back {ok: no, indexes: [], message: "column " + lf_am_range_indexes_token + " is out of range (1-" + to_text(lf_am_range_indexes_width) + ")"}
+            end
+            set lf_am_range_indexes_number to lf_am_range_indexes_parsed.value
             if lf_am_range_indexes_number < 1 or lf_am_range_indexes_number > lf_am_range_indexes_width then
                 give back {ok: no, indexes: [], message: "column " + lf_am_range_indexes_token + " is out of range (1-" + to_text(lf_am_range_indexes_width) + ")"}
             end
@@ -593,19 +654,26 @@ module app_miller
         end
         if regex.is_match(lf_am_range_indexes_token, "^[0-9]+-[0-9]*$") then
             set lf_am_range_indexes_dash to text.index_of(lf_am_range_indexes_token, "-")
-            set lf_am_range_indexes_left to to_number(text.slice(lf_am_range_indexes_token, 0, lf_am_range_indexes_dash))
+            set lf_am_range_indexes_left_parsed to miller_io.mi_parse_number_text(text.slice(lf_am_range_indexes_token, 0, lf_am_range_indexes_dash))
             set lf_am_range_indexes_right_text to text.slice(lf_am_range_indexes_token, lf_am_range_indexes_dash + 1, length(lf_am_range_indexes_token) - lf_am_range_indexes_dash - 1)
-            set lf_am_range_indexes_out to []
-            if lf_am_range_indexes_right_text is "" then
-                set lf_am_range_indexes_right to lf_am_range_indexes_width
-            else
-                set lf_am_range_indexes_right to to_number(lf_am_range_indexes_right_text)
+            if lf_am_range_indexes_left_parsed.ok is no then
+                give back {ok: no, indexes: [], message: "range " + lf_am_range_indexes_token + " is out of range (1-" + to_text(lf_am_range_indexes_width) + ")"}
+            end
+            set lf_am_range_indexes_left to lf_am_range_indexes_left_parsed.value
+            set lf_am_range_indexes_right to lf_am_range_indexes_width
+            if lf_am_range_indexes_right_text is not "" then
+                set lf_am_range_indexes_right_parsed to miller_io.mi_parse_number_text(lf_am_range_indexes_right_text)
+                if lf_am_range_indexes_right_parsed.ok is no then
+                    give back {ok: no, indexes: [], message: "range " + lf_am_range_indexes_token + " is out of range (1-" + to_text(lf_am_range_indexes_width) + ")"}
+                end
+                set lf_am_range_indexes_right to lf_am_range_indexes_right_parsed.value
             end
             if lf_am_range_indexes_left < 1 or lf_am_range_indexes_left > lf_am_range_indexes_width or lf_am_range_indexes_right < 1 or lf_am_range_indexes_right > lf_am_range_indexes_width then
                 give back {ok: no, indexes: [], message: "range " + lf_am_range_indexes_token + " is out of range (1-" + to_text(lf_am_range_indexes_width) + ")"}
             end
             set lf_am_range_indexes_left_index to math.floor(lf_am_range_indexes_left) - 1
             set lf_am_range_indexes_right_index to math.floor(lf_am_range_indexes_right) - 1
+            set lf_am_range_indexes_out to []
             if lf_am_range_indexes_left_index <= lf_am_range_indexes_right_index then
                 set lf_am_range_indexes_at to lf_am_range_indexes_left_index
                 while lf_am_range_indexes_at <= lf_am_range_indexes_right_index
@@ -727,7 +795,19 @@ module app_miller
             give back lf_am_lookup_index_index
         end
         if regex.is_match(lf_am_lookup_index_name, "^[0-9]+$") then
-            set lf_am_lookup_index_number to math.floor(to_number(lf_am_lookup_index_name)) - 1
+            set lf_am_lookup_index_parsed to miller_io.mi_parse_number_text(lf_am_lookup_index_name)
+            if lf_am_lookup_index_parsed.ok is no then
+                give back -1
+            end
+            set lf_am_lookup_index_number to lf_am_lookup_index_parsed.value
+            try
+                if math.floor(lf_am_lookup_index_number) is not lf_am_lookup_index_number then
+                    give back -1
+                end
+            catch error of Error lf_am_lookup_index_floor_problem
+                give back -1
+            end
+            set lf_am_lookup_index_number to lf_am_lookup_index_number - 1
             if lf_am_lookup_index_number >= 0 and lf_am_lookup_index_number < length(lf_am_lookup_index_headers) then
                 give back lf_am_lookup_index_number
             end
@@ -794,12 +874,30 @@ module app_miller
     to am_value_numeric(lf_am_value_numeric_value)
         import miller_io
         if is_number(lf_am_value_numeric_value) then
-            give back yes
+            give back miller_io.mi_is_finite_number(lf_am_value_numeric_value)
         end
         if is_text(lf_am_value_numeric_value) then
-            give back miller_io.mi_is_number_text(lf_am_value_numeric_value)
+            set lf_am_value_numeric_parsed to miller_io.mi_parse_number_text(lf_am_value_numeric_value)
+            give back lf_am_value_numeric_parsed.ok
         end
         give back no
+    end
+
+    to am_value_number(lf_am_value_number_value)
+        import miller_io
+        if is_number(lf_am_value_number_value) then
+            if miller_io.mi_is_finite_number(lf_am_value_number_value) is yes then
+                give back lf_am_value_number_value
+            end
+            give back 0
+        end
+        if is_text(lf_am_value_number_value) then
+            set lf_am_value_number_parsed to miller_io.mi_parse_number_text(lf_am_value_number_value)
+            if lf_am_value_number_parsed.ok is yes then
+                give back lf_am_value_number_parsed.value
+            end
+        end
+        give back 0
     end
 
     to am_detect_numeric(lf_am_detect_numeric_table, lf_am_detect_numeric_indexes, lf_am_detect_numeric_forced)
@@ -863,10 +961,10 @@ module app_miller
                 set lf_am_compare_rows_left_number to 0
                 set lf_am_compare_rows_right_number to 0
                 if lf_am_compare_rows_left_value is not nothing and miller_io.mi_value_text(lf_am_compare_rows_left_value) is not "" then
-                    set lf_am_compare_rows_left_number to to_number(miller_io.mi_value_text(lf_am_compare_rows_left_value))
+                    set lf_am_compare_rows_left_number to am_value_number(lf_am_compare_rows_left_value)
                 end
                 if lf_am_compare_rows_right_value is not nothing and miller_io.mi_value_text(lf_am_compare_rows_right_value) is not "" then
-                    set lf_am_compare_rows_right_number to to_number(miller_io.mi_value_text(lf_am_compare_rows_right_value))
+                    set lf_am_compare_rows_right_number to am_value_number(lf_am_compare_rows_right_value)
                 end
                 if lf_am_compare_rows_left_number < lf_am_compare_rows_right_number then
                     set lf_am_compare_rows_comparison to -1
@@ -1024,11 +1122,19 @@ module app_miller
         if length(lf_am_apply_types_specs) is 0 then
             give back {ok: yes, table: lf_am_apply_types_table, message: ""}
         end
-        set lf_am_apply_types_rows to lf_am_apply_types_table.rows
         for each lf_am_apply_types_spec in lf_am_apply_types_specs
+            if lf_am_apply_types_spec.name is "" then
+                give back {ok: no, table: lf_am_apply_types_table, message: "type annotation needs a field name"}
+            end
             if lf_am_apply_types_spec.kind is "" then
                 give back {ok: no, table: lf_am_apply_types_table, message: "type annotation '" + lf_am_apply_types_spec.name + "' needs a kind"}
             end
+            if am_is_type_kind(lf_am_apply_types_spec.kind) is no then
+                give back {ok: no, table: lf_am_apply_types_table, message: "unknown type '" + lf_am_apply_types_spec.kind + "' for field '" + lf_am_apply_types_spec.name + "'"}
+            end
+        end
+        set lf_am_apply_types_rows to lf_am_apply_types_table.rows
+        for each lf_am_apply_types_spec in lf_am_apply_types_specs
             set lf_am_apply_types_matches to []
             set lf_am_apply_types_col to 0
             while lf_am_apply_types_col < length(lf_am_apply_types_table.headers)
@@ -1049,15 +1155,25 @@ module app_miller
                     try
                         set lf_am_apply_types_value to miller_io.mi_convert_explicit(miller_io.mi_cell(lf_am_apply_types_row, lf_am_apply_types_col), lf_am_apply_types_spec.kind)
                     catch error of Error lf_am_apply_types_problem
-                        give back {ok: no, table: lf_am_apply_types_table, message: "record " + to_text(lf_am_apply_types_record_no) + " field " + lf_am_apply_types_spec.name + ": " + to_text(lf_am_apply_types_problem)}
+                        give back {ok: no, table: lf_am_apply_types_table, message: "record " + to_text(lf_am_apply_types_record_no) + " field " + lf_am_apply_types_spec.name + ": " + am_error_text(lf_am_apply_types_problem)}
                     end
                     append("lf_am_apply_types_converted", am_set_cell(lf_am_apply_types_row, lf_am_apply_types_col, lf_am_apply_types_value))
                 end
                 set lf_am_apply_types_rows to lf_am_apply_types_converted
             end
         end
-        set lf_am_apply_types_table.rows to lf_am_apply_types_rows
-        give back {ok: yes, table: lf_am_apply_types_table, message: ""}
+        give back {
+            ok: yes,
+            table: {
+                headers: lf_am_apply_types_table.headers,
+                rows: lf_am_apply_types_rows,
+                width: lf_am_apply_types_table.width,
+                has_headers: lf_am_apply_types_table.has_headers,
+                delimiter: lf_am_apply_types_table.delimiter,
+                message: ""
+            },
+            message: ""
+        }
     end
 
     // ---- input and output ------------------------------------------------
@@ -1077,22 +1193,55 @@ module app_miller
     end
 
     to am_sniff_format(lf_am_sniff_format_body)
-        set lf_am_sniff_format_trimmed to text.trim(lf_am_sniff_format_body)
+        import miller_io
+        set lf_am_sniff_format_clean to miller_io.mi_strip_bom(to_text(lf_am_sniff_format_body))
+        if miller_io.mi_check_input_size(lf_am_sniff_format_clean).ok is no then
+            give back "csv"
+        end
+        set lf_am_sniff_format_trimmed to text.trim(lf_am_sniff_format_clean)
+        if lf_am_sniff_format_trimmed is "" then
+            give back "csv"
+        end
         if starts_with(lf_am_sniff_format_trimmed, "[") then
             give back "json"
         end
-        if starts_with(lf_am_sniff_format_trimmed, "{") then
-            if text.contains(lf_am_sniff_format_trimmed, "\n{") then
-                set lf_am_sniff_format_parsed to nothing
-                try
-                    set lf_am_sniff_format_parsed to json.parse(lf_am_sniff_format_trimmed)
-                catch error of Error lf_am_sniff_format_problem
-                    give back "jsonl"
-                end
-            end
+        if starts_with(lf_am_sniff_format_trimmed, "{") is no then
+            give back "csv"
+        end
+        set lf_am_sniff_format_whole_parsed to nothing
+        try
+            set lf_am_sniff_format_whole_parsed to json.parse(lf_am_sniff_format_trimmed)
+        catch error of Error lf_am_sniff_format_whole_problem
+            set lf_am_sniff_format_whole_parsed to nothing
+        end
+        if lf_am_sniff_format_whole_parsed is not nothing then
             give back "json"
         end
-        give back "csv"
+        set lf_am_sniff_format_nonempty to 0
+        set lf_am_sniff_format_first_line to ""
+        for each lf_am_sniff_format_raw in text.split(lf_am_sniff_format_clean, "\n")
+            set lf_am_sniff_format_line to text.trim(miller_io.mi_strip_cr(lf_am_sniff_format_raw))
+            if lf_am_sniff_format_line is not "" then
+                set lf_am_sniff_format_nonempty to lf_am_sniff_format_nonempty + 1
+                if lf_am_sniff_format_nonempty is 1 then
+                    set lf_am_sniff_format_first_line to lf_am_sniff_format_line
+                end
+            end
+        end
+        if lf_am_sniff_format_nonempty >= 2 and lf_am_sniff_format_first_line is not "" then
+            set lf_am_sniff_format_first_parsed to nothing
+            set lf_am_sniff_format_first_ok to no
+            try
+                set lf_am_sniff_format_first_parsed to json.parse(lf_am_sniff_format_first_line)
+                set lf_am_sniff_format_first_ok to yes
+            catch error of Error lf_am_sniff_format_first_problem
+                set lf_am_sniff_format_first_ok to no
+            end
+            if lf_am_sniff_format_first_ok is yes and is_record(lf_am_sniff_format_first_parsed) then
+                give back "jsonl"
+            end
+        end
+        give back "json"
     end
 
     to am_input_delimiter(lf_am_input_delimiter_options, lf_am_input_delimiter_format)
@@ -1128,6 +1277,10 @@ module app_miller
             set lf_am_load_table_read_first to am_read_text(lf_am_load_table_options.input)
             if lf_am_load_table_read_first.ok is no then
                 give back {ok: no, table: nothing, format: "csv", message: lf_am_load_table_read_first.message}
+            end
+            set lf_am_load_table_size_check to miller_io.mi_check_input_size(lf_am_load_table_read_first.text)
+            if lf_am_load_table_size_check.ok is no then
+                give back {ok: no, table: nothing, format: "csv", message: lf_am_load_table_size_check.message}
             end
             set lf_am_load_table_format to am_sniff_format(lf_am_load_table_read_first.text)
             if lf_am_load_table_format is "json" or lf_am_load_table_format is "jsonl" then
@@ -1215,7 +1368,7 @@ module app_miller
     end
 
     // ---- entry points ----------------------------------------------------
-    to run_command(lf_run_command_args)
+    to am_run_command_inner(lf_run_command_args)
         set lf_run_command_options to am_parse_args(lf_run_command_args)
         if length(lf_run_command_options.errors) > 0 then
             give back {ok: no, output: "", message: text.join(lf_run_command_options.errors, "; ")}
@@ -1253,11 +1406,27 @@ module app_miller
         give back {ok: yes, output: lf_run_command_finished.output, message: "", table: lf_run_command_table, format: lf_run_command_output_format}
     end
 
-    to process_text(lf_process_text_body, lf_process_text_verbs, lf_process_text_options)
+    to run_command(lf_run_command_args)
+        try
+            give back am_run_command_inner(lf_run_command_args)
+        catch error of Error lf_run_command_problem
+            give back {ok: no, output: "", message: am_error_text(lf_run_command_problem)}
+        end
+    end
+
+    to am_process_text_inner(lf_process_text_body, lf_process_text_verbs, lf_process_text_options)
         import miller_io
+        set lf_process_text_option_errors to am_validate_options(lf_process_text_options)
+        if length(lf_process_text_option_errors) > 0 then
+            give back {ok: no, output: "", message: text.join(lf_process_text_option_errors, "; ")}
+        end
         set lf_process_text_table_state to nothing
         set lf_process_text_format to lf_process_text_options.input_format
         if lf_process_text_format is "auto" then
+            set lf_process_text_size_check to miller_io.mi_check_input_size(lf_process_text_body)
+            if lf_process_text_size_check.ok is no then
+                give back {ok: no, output: "", message: lf_process_text_size_check.message}
+            end
             set lf_process_text_format to am_sniff_format(lf_process_text_body)
         end
         if lf_process_text_format is "json" or lf_process_text_format is "jsonl" or lf_process_text_format is "ndjson" then
@@ -1289,6 +1458,14 @@ module app_miller
         set lf_process_text_output_format to am_output_format(lf_process_text_options, lf_process_text_format)
         set lf_process_text_rendered to miller_io.mi_render_table(lf_process_text_table_state.headers, lf_process_text_table_state.rows, lf_process_text_output_format, app_miller.am_output_delimiter(lf_process_text_options, lf_process_text_output_format), lf_process_text_options.has_headers)
         give back {ok: yes, output: lf_process_text_rendered, message: "", table: lf_process_text_table_state, format: lf_process_text_output_format}
+    end
+
+    to process_text(lf_process_text_body, lf_process_text_verbs, lf_process_text_options)
+        try
+            give back am_process_text_inner(lf_process_text_body, lf_process_text_verbs, lf_process_text_options)
+        catch error of Error lf_process_text_problem
+            give back {ok: no, output: "", message: am_error_text(lf_process_text_problem)}
+        end
     end
 
     to pipeline(lf_pipeline_body, lf_pipeline_verbs)
