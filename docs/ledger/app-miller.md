@@ -35,8 +35,9 @@ a directory `fsync` handle (`files.lstat`/`files.realpath` calls fail with
 The core `files.write` cannot atomically create-exclusive (`O_EXCL`), so a
 same-user attacker who can write the destination directory could still race
 the temporary filename between the pre-write existence check and `files.write`;
-the unpredictable sibling name and repeated checks mitigate but do not
-eliminate that TOCTOU race. Likewise, final-component symlink metadata checks
+the unpredictable sibling name, repeated pre/post-write checks, and temporary
+content read-back verification mitigate but do not eliminate that TOCTOU
+race. Likewise, final-component symlink metadata checks
 and crash-durable directory fsync require core `lstat`/`readlink`/`realpath`,
 exclusive-create/no-follow open/rename, and a file/directory sync primitive.
 Callers should still sandbox untrusted callers and select trusted output
@@ -56,6 +57,10 @@ directories.
 - `put` comparisons use an explicit numeric domain for numbers, booleans and
   finite numeric text; mixed text/number ordering fails with an actionable
   diagnostic, and unrelated types compare unequal.
-- Input/output byte caps, cell/record limits, JSON depth and exact-number
-  validation fail closed before unbounded buffering, and diagnostics are
-  control-character-escaped and truncated.
+- Input/output byte caps, cell/record limits, JSON depth, lexical JSON number
+  syntax, JSON value counts, and exact-number validation fail closed before
+  unbounded buffering, and diagnostics are control-character-escaped and
+  truncated. All field, record, table, and output limits compare UTF-8 byte
+  lengths rather than character counts. Known unbounded input devices are
+  rejected before reading; `files.read` still materialises a path before
+  post-read caps until core exposes file-size or chunked reads.

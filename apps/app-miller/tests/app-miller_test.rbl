@@ -840,6 +840,89 @@ test "quoted CRLF inside fields round-trips without losing bytes"
     expect contains(json_res.output, "line1\\r\\nline2") to be yes
 end
 
+test "newline-only oversize record count is rejected before split amplification"
+    import app_miller
+    set chunk to text.pad("", 1000000, "\n")
+    set parts to []
+    set i to 0
+    while i < 17
+        append("parts", chunk)
+        set i to i + 1
+    end
+    set oversized to text.join(parts, "")
+    set options to app_miller.am_default_options()
+    set res to app_miller.process_text(oversized, [], options)
+    expect res.ok to be no
+    expect contains(res.message, "too many records") or contains(res.message, "input is too large") to be yes
+end
+
+test "multi-row multi-column put amplification is bounded"
+    import app_miller
+    set rows to []
+    set i to 0
+    while i < 2000
+        append("rows", text.pad("", 100, "a"))
+        set i to i + 1
+    end
+    set body to "a\n" + text.join(rows, "\n") + "\n"
+    set path to "tests/.am_put_multi_amp.csv"
+    files.write(path, body)
+    set res to app_miller.run_command(["put", "-e", "b = a . a; c = b . b; d = c . c; e = d . d; f = e . e; g = f . f; h = g . g", path])
+    expect res.ok to be no
+    expect contains(res.message, "too large") or contains(res.message, "too many values") or contains(res.message, "maximum cell size") to be yes
+    files.delete(path)
+end
+
+test "auto-sniff does not downgrade invalid-precision JSON to CSV"
+    import app_miller
+    set path to "tests/.am_bad_precision.jsonish"
+    files.write(path, "[{\"n\": 9007199254740993}]")
+    set res to app_miller.run_command([path, "--ojson"])
+    expect res.ok to be no
+    expect contains(res.message, "not an exact finite number") to be yes
+    expect contains(res.message, "column") to be no
+    set path2 to "tests/.am_bad_precision2.jsonish"
+    files.write(path2, "[{\"n\": 1e309}]")
+    set res2 to app_miller.run_command([path2, "--ojson"])
+    expect res2.ok to be no
+    expect contains(res2.message, "not an exact finite number") or contains(res2.message, "too large") or contains(res2.message, "JSON") to be yes
+    files.delete(path)
+    files.delete(path2)
+end
+
+test "mi_validate_table enforces UTF-8 byte limits, not character counts"
+    import miller_io
+    set cell to text.pad("", 90000, "€")
+    set table to {headers: ["h"], rows: [[cell]]}
+    set res to miller_io.mi_validate_table(table)
+    expect res.ok to be no
+    expect contains(res.message, "maximum cell size") or contains(res.message, "too large") to be yes
+end
+
+test "JSON value cap is enforced before materialization on compact arrays"
+    import miller_io
+    set chunk_parts to []
+    set i to 0
+    while i < 10000
+        append("chunk_parts", "1")
+        set i to i + 1
+    end
+    set chunk to text.join(chunk_parts, ",")
+    set chunks to []
+    set j to 0
+    while j < 120
+        append("chunks", chunk)
+        set j to j + 1
+    end
+    set body to "[" + text.join(chunks, ",") + "]"
+    set checked to miller_io.mi_json_validate_text(body)
+    expect checked.ok to be no
+    expect contains(checked.message, "too many values") to be yes
+    set small to miller_io.mi_parse_json_text("[{\"a\":1},{\"a\":2}]", "json")
+    expect small.ok to be yes
+    expect length(small.rows) to be 2
+end
+
 test "double dash treats verb-like and dash-like names as input files"
     import app_miller
     files.write("sort", "a,b\n1,2\n")
@@ -929,4 +1012,169 @@ test "null and empty sort keys order before finite numbers deterministically"
     set nan_text to app_miller.run_command(["sort", "-f", "n", nan_path])
     expect nan_text.ok to be yes
     expect nan_text.output to be "name,n\nempty,\none,1\nnan,NaN"
+end
+
+test "ignore-case sort folds ASCII letters only and preserves non-ASCII order"
+    import app_miller
+    set path to "tests/.am_case_ascii.csv"
+    files.write(path, "name\nä\nÄ\nZ\na\n")
+    set res to app_miller.run_command(["sort", "-f", "name", "--ignore-case", path])
+    expect res.ok to be yes
+    expect res.output to be "name\na\nZ\nÄ\nä"
+end
+
+test "output paths reject C1 control characters and empty values"
+    import app_miller
+    set path to "tests/.am_atomic_policy_in.csv"
+    files.write(path, "a\n1\n")
+    set c1 to "tests/.am_c1_\u0085.csv"
+    if files.exists(c1) is yes then
+        files.delete(c1)
+    end
+    set c1_res to app_miller.run_command(["cut", "-f", "a", path, "-o", c1])
+    expect c1_res.ok to be no
+    expect contains(c1_res.message, "unsafe output path") to be yes
+    expect files.exists(c1) to be no
+    set empty_res to app_miller.run_command(["cut", "-f", "a", path, "-o", ""])
+    expect empty_res.ok to be no
+    expect contains(empty_res.message, "unsafe output path") to be yes
+    set empty_inline to app_miller.run_command(["cut", "-f", "a", path, "--output="])
+    expect empty_inline.ok to be no
+    expect contains(empty_inline.message, "unsafe output path") to be yes
+end
+
+test "special input devices are rejected before reading"
+    import app_miller
+    import miller_io
+    set csv_dev to app_miller.run_command(["--icsv", "/dev/zero"])
+    expect csv_dev.ok to be no
+    expect contains(csv_dev.message, "special input device") to be yes
+    set json_dev to app_miller.run_command(["--ijson", "/dev/urandom"])
+    expect json_dev.ok to be no
+    expect contains(json_dev.message, "special input device") to be yes
+    expect miller_io.mi_path_is_unbounded_device("/dev/zero") to be yes
+    expect miller_io.mi_path_is_unbounded_device("tests/.am_sniff_json") to be no
+end
+
+test "newline-only large CSV and JSONL inputs reject before split amplification"
+    import app_miller
+    import miller_io
+    set chunks to []
+    set i to 0
+    while i < 16
+        append("chunks", text.pad("", 1000000, "\n"))
+        set i to i + 1
+    end
+    append("chunks", text.pad("", 777216, "\n"))
+    set blob to text.join(chunks, "")
+    set options to app_miller.am_default_options()
+    set csv_res to app_miller.process_text(blob, [], options)
+    expect csv_res.ok to be no
+    expect contains(csv_res.message, "too many records") to be yes
+    set json_res to miller_io.mi_parse_json_text(blob, "jsonl")
+    expect json_res.ok to be no
+    expect contains(json_res.message, "too many records") to be yes
+end
+
+test "put rejects planned multi-row multi-column and rendered byte amplification"
+    import app_miller
+    set headers to []
+    set i to 0
+    while i < 2000
+        append("headers", "c" + to_text(i))
+        set i to i + 1
+    end
+    set source_row to []
+    set i to 0
+    while i < 2000
+        append("source_row", "v")
+        set i to i + 1
+    end
+    set rows to []
+    set i to 0
+    while i < 501
+        append("rows", source_row)
+        set i to i + 1
+    end
+    set too_wide to app_miller.am_apply_put({headers: headers, rows: rows, width: 2000, has_headers: yes, delimiter: ","}, {name: "put", fields: ["x"], exclude: [], expression: "x = 1", reverse: no, numeric: no, ignore_case: no})
+    expect too_wide.ok to be no
+    expect contains(too_wide.message, "too many values") to be yes
+    set cell to text.pad("", 100000, "a")
+    set byte_rows to []
+    set i to 0
+    while i < 50
+        append("byte_rows", [cell, cell])
+        set i to i + 1
+    end
+    set too_big to app_miller.am_apply_put({headers: ["a", "b"], rows: byte_rows, width: 2, has_headers: yes, delimiter: ","}, {name: "put", fields: ["x"], exclude: [], expression: "x = a . a", reverse: no, numeric: no, ignore_case: no})
+    expect too_big.ok to be no
+    expect contains(too_big.message, "put: output is too large") to be yes
+end
+
+test "auto sniff never downgrades inexact or malformed JSON to CSV"
+    import app_miller
+    set inexact_path to "tests/.am_sniff_inexact_json"
+    files.write(inexact_path, "[{\"n\": 9007199254740993}]")
+    set inexact to app_miller.run_command([inexact_path])
+    expect inexact.ok to be no
+    expect contains(inexact.message, "not an exact finite number") to be yes
+    set lines_path to "tests/.am_sniff_inexact_jsonl"
+    files.write(lines_path, "{\"n\": 9007199254740993}\n{\"n\": 1}\n")
+    set inexact_lines to app_miller.run_command([lines_path])
+    expect inexact_lines.ok to be no
+    expect contains(inexact_lines.message, "record 1") to be yes
+    expect contains(inexact_lines.message, "not an exact finite number") to be yes
+    set bad_path to "tests/.am_sniff_bad_json"
+    files.write(bad_path, "[{\"n\": 01}]")
+    set bad to app_miller.run_command([bad_path])
+    expect bad.ok to be no
+    expect contains(bad.message, "malformed JSON number") to be yes
+    set bad_lines_path to "tests/.am_sniff_bad_jsonl"
+    files.write(bad_lines_path, "{\"n\": }\n{\"n\": 1}\n")
+    set bad_lines to app_miller.run_command([bad_lines_path])
+    expect bad_lines.ok to be no
+    expect contains(bad_lines.message, "record 1") to be yes
+    expect contains(bad_lines.message, "malformed JSON") to be yes
+    set synth_path to "tests/.am_sniff_synth_json"
+    files.write(synth_path, "[{\"n\": 1},]")
+    set synth to app_miller.run_command([synth_path])
+    expect synth.ok to be no
+    expect contains(synth.message, "malformed JSON") to be yes
+    files.delete(inexact_path)
+    files.delete(lines_path)
+    files.delete(bad_path)
+    files.delete(bad_lines_path)
+    files.delete(synth_path)
+end
+
+test "table validation enforces UTF-8 byte limits rather than character counts"
+    import app_miller
+    import miller_io
+    set cell to text.pad("", 150000, "é")
+    expect length(cell) to be 150000
+    expect length(bytes.from_text(cell)) to be 300000
+    set bad_header to miller_io.mi_validate_table({headers: [cell], rows: []})
+    expect bad_header.ok to be no
+    expect contains(bad_header.message, "maximum cell size") to be yes
+    set bad_cell to miller_io.mi_validate_table({headers: ["a"], rows: [[cell]]})
+    expect bad_cell.ok to be no
+    expect contains(bad_cell.message, "maximum cell size") to be yes
+    set chunk to text.pad("", 120000, "é")
+    set record_table to miller_io.mi_validate_table({headers: ["a", "b", "c", "d", "e"], rows: [[chunk, chunk, chunk, chunk, chunk]]})
+    expect record_table.ok to be no
+    expect contains(record_table.message, "maximum record size") to be yes
+    set total_cell to text.pad("", 100000, "é")
+    set many_rows to []
+    set i to 0
+    while i < 90
+        append("many_rows", [total_cell])
+        set i to i + 1
+    end
+    set total_table to miller_io.mi_validate_table({headers: ["a"], rows: many_rows})
+    expect total_table.ok to be no
+    expect contains(total_table.message, "output is too large") to be yes
+    set options to app_miller.am_default_options()
+    set csv_res to app_miller.process_text("a\n" + cell + "\n", [], options)
+    expect csv_res.ok to be no
+    expect contains(csv_res.message, "maximum size") to be yes
 end

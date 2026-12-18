@@ -109,8 +109,11 @@ components and detectable symlink targets are refused; because Redblue does
 not currently expose `lstat`/`readlink`/`realpath`, exclusive temp creation,
 or no-follow open/rename primitives, final-component symlink detection and
 exclusive temp creation are best-effort and recorded as `[BLOCKED_BY_CORE]` in
-`docs/ledger/app-miller.md`. The atomic rename replaces a symlink entry itself
-rather than writing through it. Callers remain responsible for choosing
+`docs/ledger/app-miller.md`. Temporary outputs are checked for existence,
+symlink components, and read-back content before rename, and a same-user
+attacker with write access to the destination directory could still win the
+non-exclusive-create race window. The atomic rename replaces a symlink entry
+itself rather than writing through it. Callers remain responsible for choosing
 trusted output directories and for sandboxing untrusted inputs; app-miller is
 not a sandbox and does not prevent reading files the process is allowed to
 read.
@@ -121,10 +124,18 @@ inject terminal escapes.
 
 ## Limits
 
-Inputs are bounded at 16 MiB, fields at 262,144 characters, records at
-1,048,576 characters, JSON depth at 64, and rendered output at 16 MiB. Output
-amplification from `put` expressions is checked before writing. Testing proves
-these limits fail closed with clear errors.
+Inputs are bounded at 16 MiB (measured in UTF-8 bytes), fields at 262,144
+bytes, records at 1,048,576 bytes, JSON depth at 64, and rendered output at
+16 MiB. CSV/JSON field and record limits compare UTF-8 byte lengths so
+multibyte text cannot exceed a cap by character count. Output amplification
+from `put` expressions is checked before writing, including cumulative
+multi-row and multi-column value/byte budgets. Known unbounded devices such as
+`/dev/zero`, `/dev/random`, and `/dev/urandom` are rejected before reading.
+Testing proves these limits fail closed with clear errors. Because Redblue
+currently exposes only whole-file `files.read`, large-file and special-file
+caps are enforced after the runtime reads a path until core provides file-size
+or chunked-read APIs; this is recorded as `[BLOCKED_BY_CORE]` in
+`docs/ledger/app-miller.md` and `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 
 ## Processing model
 

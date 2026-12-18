@@ -10,6 +10,8 @@ module app_miller
 
     constant APP_NAME to "app-miller"
     constant APP_VERSION to "0.1.0"
+    constant AM_MAX_PUT_BYTES to 16777216
+    constant AM_MAX_PUT_VALUES to 1000000
 
     to am_list_contains(lf_am_list_contains_values, lf_am_list_contains_wanted)
         for each lf_am_list_contains_value in lf_am_list_contains_values
@@ -221,11 +223,23 @@ module app_miller
     end
 
     to am_validate_delimiter(lf_am_validate_delimiter_value)
-        if length(lf_am_validate_delimiter_value) is not 1 then
+        import miller_io
+        if is_text(lf_am_validate_delimiter_value) is no or length(lf_am_validate_delimiter_value) is not 1 then
             give back "delimiter must be exactly one character"
         end
-        if lf_am_validate_delimiter_value is "\"" or lf_am_validate_delimiter_value is "\n" or lf_am_validate_delimiter_value is "\r" then
+        if lf_am_validate_delimiter_value is "\"" then
             give back "delimiter cannot be a quote or newline"
+        end
+        // Reject every control character except TAB (the TSV delimiter) so a
+        // delimiter can never inject escapes or line breaks into output.
+        set lf_am_validate_delimiter_code to miller_io.mi_char_code(lf_am_validate_delimiter_value)
+        if lf_am_validate_delimiter_code is not 9 then
+            if lf_am_validate_delimiter_code < 32 or lf_am_validate_delimiter_code == 127 then
+                give back "delimiter cannot be a control character"
+            end
+            if lf_am_validate_delimiter_code >= 128 and lf_am_validate_delimiter_code <= 159 then
+                give back "delimiter cannot be a control character"
+            end
         end
         give back ""
     end
@@ -516,6 +530,11 @@ module app_miller
         for each lf_am_parse_args_option_error in am_validate_options(lf_am_parse_args_options)
             set lf_am_parse_args_options.errors to push(lf_am_parse_args_options.errors, lf_am_parse_args_option_error)
         end
+        set lf_am_parse_args_sanitized to []
+        for each lf_am_parse_args_error in lf_am_parse_args_options.errors
+            append("lf_am_parse_args_sanitized", am_sanitize_message(lf_am_parse_args_error))
+        end
+        set lf_am_parse_args_options.errors to lf_am_parse_args_sanitized
         give back lf_am_parse_args_options
     end
 
@@ -638,6 +657,9 @@ module app_miller
             set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
                 give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
+            end
+            if lf_am_handle_global_option_got.value is "" then
+                give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: "unsafe output path: path must not be empty"}
             end
             set lf_am_handle_global_option_options.output to lf_am_handle_global_option_got.value
             give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
@@ -1004,7 +1026,12 @@ module app_miller
     end
 
     to am_register_put_headers(lf_am_register_put_headers_headers, lf_am_register_put_headers_assignments)
-        set lf_am_register_put_headers_out to lf_am_register_put_headers_headers
+        // Copy the header list so registering put assignments never mutates
+        // the input table's headers through aliasing.
+        set lf_am_register_put_headers_out to []
+        for each lf_am_register_put_headers_existing in lf_am_register_put_headers_headers
+            append("lf_am_register_put_headers_out", lf_am_register_put_headers_existing)
+        end
         for each lf_am_register_put_headers_assignment in lf_am_register_put_headers_assignments
             set lf_am_register_put_headers_name to lf_am_register_put_headers_assignment.name
             if app_miller.am_lookup_index(lf_am_register_put_headers_out, lf_am_register_put_headers_name) < 0 then
@@ -1016,6 +1043,7 @@ module app_miller
 
     to am_apply_put(lf_am_apply_put_table, lf_am_apply_put_verb)
         import miller_expr
+        import miller_io
         set lf_am_apply_put_parsed to miller_expr.me_parse_program(lf_am_apply_put_verb.expression)
         if lf_am_apply_put_parsed.ok is no then
             give back {ok: no, table: lf_am_apply_put_table, message: "put: " + lf_am_apply_put_parsed.message}
@@ -1024,11 +1052,32 @@ module app_miller
             give back {ok: yes, table: lf_am_apply_put_table, message: ""}
         end
         set lf_am_apply_put_headers to am_register_put_headers(lf_am_apply_put_table.headers, lf_am_apply_put_parsed.assignments)
+        if length(lf_am_apply_put_headers) > 4096 then
+            give back {ok: no, table: lf_am_apply_put_table, message: "put: output table has too many fields (max 4096)"}
+        end
+        set lf_am_apply_put_planned_values to (length(lf_am_apply_put_table.rows) + 1) * length(lf_am_apply_put_headers)
+        if lf_am_apply_put_planned_values > AM_MAX_PUT_VALUES then
+            give back {ok: no, table: lf_am_apply_put_table, message: "put: output has too many values (max " + to_text(AM_MAX_PUT_VALUES) + ")"}
+        end
+        set lf_am_apply_put_output_bytes to 0
+        for each lf_am_apply_put_header in lf_am_apply_put_headers
+            set lf_am_apply_put_output_bytes to lf_am_apply_put_output_bytes + length(bytes.from_text(miller_io.mi_value_text(lf_am_apply_put_header))) + 3
+            if lf_am_apply_put_output_bytes > AM_MAX_PUT_BYTES then
+                give back {ok: no, table: lf_am_apply_put_table, message: "put: output is too large: exceeds " + to_text(AM_MAX_PUT_BYTES) + " bytes"}
+            end
+        end
         set lf_am_apply_put_rows to []
         set lf_am_apply_put_record_no to 0
+        set lf_am_apply_put_produced_bytes to 0
+        set lf_am_apply_put_produced_values to 0
         for each lf_am_apply_put_source_row in lf_am_apply_put_table.rows
             set lf_am_apply_put_record_no to lf_am_apply_put_record_no + 1
-            set lf_am_apply_put_row to lf_am_apply_put_source_row
+            // Copy the source row explicitly so put never aliases or mutates
+            // rows belonging to the caller's input table.
+            set lf_am_apply_put_row to []
+            for each lf_am_apply_put_source_cell in lf_am_apply_put_source_row
+                append("lf_am_apply_put_row", lf_am_apply_put_source_cell)
+            end
             while length(lf_am_apply_put_row) < length(lf_am_apply_put_headers)
                 set lf_am_apply_put_row to push(lf_am_apply_put_row, nothing)
             end
@@ -1041,7 +1090,22 @@ module app_miller
                 if lf_am_apply_put_index < 0 then
                     give back {ok: no, table: lf_am_apply_put_table, message: "record " + to_text(lf_am_apply_put_record_no) + " put: cannot resolve field '" + lf_am_apply_put_assignment.name + "'"}
                 end
+                set lf_am_apply_put_value_text to miller_io.mi_value_text(lf_am_apply_put_evaluated.value)
+                set lf_am_apply_put_produced_bytes to lf_am_apply_put_produced_bytes + length(bytes.from_text(lf_am_apply_put_value_text))
+                set lf_am_apply_put_produced_values to lf_am_apply_put_produced_values + 1
+                if lf_am_apply_put_produced_values > AM_MAX_PUT_VALUES then
+                    give back {ok: no, table: lf_am_apply_put_table, message: "record " + to_text(lf_am_apply_put_record_no) + " put: output has too many values (max " + to_text(AM_MAX_PUT_VALUES) + ")"}
+                end
+                if lf_am_apply_put_produced_bytes > AM_MAX_PUT_BYTES then
+                    give back {ok: no, table: lf_am_apply_put_table, message: "record " + to_text(lf_am_apply_put_record_no) + " put: output is too large: exceeds " + to_text(AM_MAX_PUT_BYTES) + " bytes"}
+                end
                 set lf_am_apply_put_row to am_set_cell(lf_am_apply_put_row, lf_am_apply_put_index, lf_am_apply_put_evaluated.value)
+            end
+            for each lf_am_apply_put_cell in lf_am_apply_put_row
+                set lf_am_apply_put_output_bytes to lf_am_apply_put_output_bytes + length(bytes.from_text(miller_io.mi_value_text(lf_am_apply_put_cell))) + 3
+                if lf_am_apply_put_output_bytes > AM_MAX_PUT_BYTES then
+                    give back {ok: no, table: lf_am_apply_put_table, message: "record " + to_text(lf_am_apply_put_record_no) + " put: output is too large: exceeds " + to_text(AM_MAX_PUT_BYTES) + " bytes"}
+                end
             end
             append("lf_am_apply_put_rows", lf_am_apply_put_row)
         end
@@ -1191,8 +1255,8 @@ module app_miller
                 set lf_am_compare_rows_left_text to miller_io.mi_value_text(lf_am_compare_rows_left_value)
                 set lf_am_compare_rows_right_text to miller_io.mi_value_text(lf_am_compare_rows_right_value)
                 if lf_am_compare_rows_ignore_case is yes then
-                    set lf_am_compare_rows_left_text to lowercase(lf_am_compare_rows_left_text)
-                    set lf_am_compare_rows_right_text to lowercase(lf_am_compare_rows_right_text)
+                    set lf_am_compare_rows_left_text to miller_io.mi_fold_ascii_case(lf_am_compare_rows_left_text)
+                    set lf_am_compare_rows_right_text to miller_io.mi_fold_ascii_case(lf_am_compare_rows_right_text)
                 end
                 set lf_am_compare_rows_comparison to miller_io.mi_compare_text(lf_am_compare_rows_left_text, lf_am_compare_rows_right_text)
             end
@@ -1382,12 +1446,16 @@ module app_miller
 
     // ---- input and output ------------------------------------------------
     to am_read_text(lf_am_read_text_path)
+        import miller_io
+        if is_text(lf_am_read_text_path) is no then
+            give back {ok: no, text: "", message: "cannot read input path: path must be text"}
+        end
         if lf_am_read_text_path is "" or lf_am_read_text_path is "-" then
             set lf_am_read_text_text to ""
             try
                 set lf_am_read_text_text to files.read("/dev/stdin")
             catch error of Error lf_am_read_text_problem
-                give back {ok: no, text: "", message: "cannot read standard input: " + to_text(lf_am_read_text_problem)}
+                give back {ok: no, text: "", message: "cannot read standard input: " + am_sanitize_message(am_error_text(lf_am_read_text_problem))}
             end
             set lf_am_read_text_size to miller_io.mi_check_input_size(lf_am_read_text_text)
             if lf_am_read_text_size.ok is no then
@@ -1395,17 +1463,72 @@ module app_miller
             end
             give back {ok: yes, text: lf_am_read_text_text, message: ""}
         end
+        set lf_am_read_text_display to miller_io.mi_path_diagnostic(lf_am_read_text_path)
+        if miller_io.mi_path_is_unbounded_device(lf_am_read_text_path) is yes then
+            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": special input device is not allowed"}
+        end
+        if miller_io.mi_path_is_special_input(lf_am_read_text_path) is yes then
+            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": special input device is not allowed"}
+        end
+        if miller_io.mi_path_is_directory(lf_am_read_text_path) is yes then
+            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": input is a directory"}
+        end
         set lf_am_read_text_text to ""
         try
             set lf_am_read_text_text to files.read(lf_am_read_text_path)
         catch error of Error lf_am_read_text_problem
-            give back {ok: no, text: "", message: "cannot read " + to_text(lf_am_read_text_path) + ": " + to_text(lf_am_read_text_problem)}
+            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": " + am_sanitize_message(am_error_text(lf_am_read_text_problem))}
         end
         set lf_am_read_text_size to miller_io.mi_check_input_size(lf_am_read_text_text)
         if lf_am_read_text_size.ok is no then
             give back {ok: no, text: "", message: lf_am_read_text_size.message}
         end
         give back {ok: yes, text: lf_am_read_text_text, message: ""}
+    end
+
+    to am_sniff_plausible_json(lf_am_sniff_plausible_json_value)
+        if is_text(lf_am_sniff_plausible_json_value) is no then
+            give back no
+        end
+        if length(lf_am_sniff_plausible_json_value) is 0 then
+            give back no
+        end
+        set lf_am_sniff_plausible_json_first to text.slice(lf_am_sniff_plausible_json_value, 0, 1)
+        if lf_am_sniff_plausible_json_first is not "{" and lf_am_sniff_plausible_json_first is not "[" then
+            give back no
+        end
+        set lf_am_sniff_plausible_json_head to regex.match(lf_am_sniff_plausible_json_value, "^[\\[\u007b][ \\t\\r\\n]*")
+        if lf_am_sniff_plausible_json_head is nothing then
+            give back no
+        end
+        set lf_am_sniff_plausible_json_i to lf_am_sniff_plausible_json_head.finish
+        if lf_am_sniff_plausible_json_i >= length(lf_am_sniff_plausible_json_value) then
+            give back no
+        end
+        set lf_am_sniff_plausible_json_next to text.slice(lf_am_sniff_plausible_json_value, lf_am_sniff_plausible_json_i, 1)
+        if lf_am_sniff_plausible_json_first is "{" then
+            if lf_am_sniff_plausible_json_next is "\"" or lf_am_sniff_plausible_json_next is "}" then
+                give back yes
+            end
+            give back no
+        end
+        if lf_am_sniff_plausible_json_next is "{" or lf_am_sniff_plausible_json_next is "[" or lf_am_sniff_plausible_json_next is "\"" or lf_am_sniff_plausible_json_next is "]" or lf_am_sniff_plausible_json_next is "-" then
+            give back yes
+        end
+        if text.contains("0123456789", lf_am_sniff_plausible_json_next) then
+            give back yes
+        end
+        set lf_am_sniff_plausible_json_tail to text.slice(lf_am_sniff_plausible_json_value, lf_am_sniff_plausible_json_i, 5)
+        if starts_with(lf_am_sniff_plausible_json_tail, "true") then
+            give back yes
+        end
+        if starts_with(lf_am_sniff_plausible_json_tail, "null") then
+            give back yes
+        end
+        if starts_with(lf_am_sniff_plausible_json_tail, "false") then
+            give back yes
+        end
+        give back no
     end
 
     to am_sniff_format(lf_am_sniff_format_body)
@@ -1421,62 +1544,24 @@ module app_miller
         if starts_with(lf_am_sniff_format_trimmed, "[") is no and starts_with(lf_am_sniff_format_trimmed, "{") is no then
             give back "csv"
         end
-        // Never hand untrusted text to the recursive core JSON parser until
-        // the bounded lexical validator has checked size, numbers and depth.
-        set lf_am_sniff_format_whole_checked to miller_io.mi_json_validate_text(lf_am_sniff_format_trimmed)
-        if lf_am_sniff_format_whole_checked.ok is no then
-            if lf_am_sniff_format_whole_checked.kind is "depth" then
-                give back "json"
-            end
-        else
-            set lf_am_sniff_format_whole_parsed to nothing
-            set lf_am_sniff_format_whole_ok to no
-            try
-                set lf_am_sniff_format_whole_parsed to json.parse(lf_am_sniff_format_trimmed)
-                set lf_am_sniff_format_whole_ok to yes
-            catch error of Error lf_am_sniff_format_whole_problem
-                set lf_am_sniff_format_whole_ok to no
-            end
-            if lf_am_sniff_format_whole_ok is yes then
-                if is_list(lf_am_sniff_format_whole_parsed) is yes or is_record(lf_am_sniff_format_whole_parsed) is yes then
-                    give back "json"
-                end
-            end
+        if app_miller.am_sniff_plausible_json(lf_am_sniff_format_trimmed) is no then
+            give back "csv"
         end
-        if starts_with(lf_am_sniff_format_trimmed, "{") is yes then
-            set lf_am_sniff_format_nonempty to 0
-            set lf_am_sniff_format_first_line to ""
-            for each lf_am_sniff_format_raw in text.split(lf_am_sniff_format_clean, "\n")
-                set lf_am_sniff_format_line to text.trim(miller_io.mi_strip_cr(lf_am_sniff_format_raw))
-                if lf_am_sniff_format_line is not "" then
-                    set lf_am_sniff_format_nonempty to lf_am_sniff_format_nonempty + 1
-                    if lf_am_sniff_format_nonempty is 1 then
-                        set lf_am_sniff_format_first_line to lf_am_sniff_format_line
-                    end
-                end
-            end
-            if lf_am_sniff_format_nonempty >= 2 and lf_am_sniff_format_first_line is not "" then
-                set lf_am_sniff_format_first_checked to miller_io.mi_json_validate_text(lf_am_sniff_format_first_line)
-                if lf_am_sniff_format_first_checked.ok is no then
-                    if lf_am_sniff_format_first_checked.kind is "depth" then
-                        give back "jsonl"
-                    end
-                else
-                    set lf_am_sniff_format_first_parsed to nothing
-                    set lf_am_sniff_format_first_ok to no
-                    try
-                        set lf_am_sniff_format_first_parsed to json.parse(lf_am_sniff_format_first_line)
-                        set lf_am_sniff_format_first_ok to yes
-                    catch error of Error lf_am_sniff_format_first_problem
-                        set lf_am_sniff_format_first_ok to no
-                    end
-                    if lf_am_sniff_format_first_ok is yes and is_record(lf_am_sniff_format_first_parsed) then
+        // Arrays/objects that look like JSON are treated as JSON even when a
+        // later lexical/precision check rejects them; never downgrade to CSV.
+        if starts_with(lf_am_sniff_format_trimmed, "{") is yes and starts_with(lf_am_sniff_format_trimmed, "[") is no then
+            set lf_am_sniff_format_nl to text.index_of(lf_am_sniff_format_trimmed, "\n")
+            if lf_am_sniff_format_nl >= 0 then
+                set lf_am_sniff_format_first_line to text.trim(miller_io.mi_strip_cr(text.slice(lf_am_sniff_format_trimmed, 0, lf_am_sniff_format_nl)))
+                if lf_am_sniff_format_first_line is not "" and ends_with(lf_am_sniff_format_first_line, "}") is yes and app_miller.am_sniff_plausible_json(lf_am_sniff_format_first_line) is yes then
+                    set lf_am_sniff_format_rest to text.slice(lf_am_sniff_format_trimmed, lf_am_sniff_format_nl + 1, length(lf_am_sniff_format_trimmed) - lf_am_sniff_format_nl - 1)
+                    if regex.match(lf_am_sniff_format_rest, "[^ \t\r\n]") is not nothing then
                         give back "jsonl"
                     end
                 end
             end
         end
-        give back "csv"
+        give back "json"
     end
 
     to am_input_delimiter(lf_am_input_delimiter_options, lf_am_input_delimiter_format)
@@ -1508,57 +1593,29 @@ module app_miller
                 set lf_am_load_table_format to lf_am_load_table_from_path
             end
         end
+        // Read the input exactly once. Sniffing and parsing both consume this
+        // immutable snapshot, so a concurrently swapped path or symlink cannot
+        // make the parser see bytes different from the validated content.
+        set lf_am_load_table_read to am_read_text(lf_am_load_table_options.input)
+        if lf_am_load_table_read.ok is no then
+            give back {ok: no, table: nothing, format: "csv", message: am_sanitize_message(lf_am_load_table_read.message)}
+        end
+        set lf_am_load_table_text to lf_am_load_table_read.text
         if lf_am_load_table_format is "auto" then
-            set lf_am_load_table_read_first to am_read_text(lf_am_load_table_options.input)
-            if lf_am_load_table_read_first.ok is no then
-                give back {ok: no, table: nothing, format: "csv", message: lf_am_load_table_read_first.message}
-            end
-            set lf_am_load_table_size_check to miller_io.mi_check_input_size(lf_am_load_table_read_first.text)
-            if lf_am_load_table_size_check.ok is no then
-                give back {ok: no, table: nothing, format: "csv", message: lf_am_load_table_size_check.message}
-            end
-            set lf_am_load_table_format to am_sniff_format(lf_am_load_table_read_first.text)
-            if lf_am_load_table_format is "json" or lf_am_load_table_format is "jsonl" then
-                set lf_am_load_table_parsed_json to miller_io.mi_parse_json_text(lf_am_load_table_read_first.text, lf_am_load_table_format)
-                if lf_am_load_table_parsed_json.ok is no then
-                    give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed_json.message}
-                end
-                set lf_am_load_table_parsed_json.has_headers to yes
-                give back {ok: yes, table: lf_am_load_table_parsed_json, format: lf_am_load_table_format, message: ""}
-            end
-            set lf_am_load_table_parsed_csv to miller_io.mi_parse_csv_text(lf_am_load_table_read_first.text, app_miller.am_input_delimiter(lf_am_load_table_options, lf_am_load_table_format), lf_am_load_table_options.has_headers, lf_am_load_table_options.ragged, lf_am_load_table_options.infer)
-            if lf_am_load_table_parsed_csv.ok is no then
-                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed_csv.message}
-            end
-            give back {ok: yes, table: lf_am_load_table_parsed_csv, format: lf_am_load_table_format, message: ""}
+            set lf_am_load_table_format to am_sniff_format(lf_am_load_table_text)
         end
         if lf_am_load_table_format is "json" or lf_am_load_table_format is "jsonl" or lf_am_load_table_format is "ndjson" then
-            set lf_am_load_table_read_json to am_read_text(lf_am_load_table_options.input)
-            if lf_am_load_table_read_json.ok is no then
-                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_read_json.message}
-            end
-            set lf_am_load_table_parsed to miller_io.mi_parse_json_text(lf_am_load_table_read_json.text, lf_am_load_table_format)
+            set lf_am_load_table_parsed to miller_io.mi_parse_json_text(lf_am_load_table_text, lf_am_load_table_format)
             if lf_am_load_table_parsed.ok is no then
-                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed.message}
+                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: am_sanitize_message(lf_am_load_table_parsed.message)}
             end
             set lf_am_load_table_parsed.has_headers to yes
             give back {ok: yes, table: lf_am_load_table_parsed, format: lf_am_load_table_format, message: ""}
         end
         set lf_am_load_table_delimiter to am_input_delimiter(lf_am_load_table_options, lf_am_load_table_format)
-        if (lf_am_load_table_format is "csv" or lf_am_load_table_format is "tsv") and lf_am_load_table_options.input is not "" and lf_am_load_table_options.input is not "-" then
-            set lf_am_load_table_parsed_file to miller_io.mi_read_csv_file(lf_am_load_table_options.input, lf_am_load_table_delimiter, lf_am_load_table_options.has_headers, lf_am_load_table_options.ragged, lf_am_load_table_options.infer)
-            if lf_am_load_table_parsed_file.ok is no then
-                give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed_file.message}
-            end
-            give back {ok: yes, table: lf_am_load_table_parsed_file, format: lf_am_load_table_format, message: ""}
-        end
-        set lf_am_load_table_read_text to am_read_text(lf_am_load_table_options.input)
-        if lf_am_load_table_read_text.ok is no then
-            give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_read_text.message}
-        end
-        set lf_am_load_table_parsed_text to miller_io.mi_parse_csv_text(lf_am_load_table_read_text.text, lf_am_load_table_delimiter, lf_am_load_table_options.has_headers, lf_am_load_table_options.ragged, lf_am_load_table_options.infer)
+        set lf_am_load_table_parsed_text to miller_io.mi_parse_csv_text(lf_am_load_table_text, lf_am_load_table_delimiter, lf_am_load_table_options.has_headers, lf_am_load_table_options.ragged, lf_am_load_table_options.infer)
         if lf_am_load_table_parsed_text.ok is no then
-            give back {ok: no, table: nothing, format: lf_am_load_table_format, message: lf_am_load_table_parsed_text.message}
+            give back {ok: no, table: nothing, format: lf_am_load_table_format, message: am_sanitize_message(lf_am_load_table_parsed_text.message)}
         end
         give back {ok: yes, table: lf_am_load_table_parsed_text, format: lf_am_load_table_format, message: ""}
     end
@@ -1617,7 +1674,7 @@ module app_miller
     to am_run_command_inner(lf_run_command_args)
         set lf_run_command_options to am_parse_args(lf_run_command_args)
         if length(lf_run_command_options.errors) > 0 then
-            give back {ok: no, output: "", message: text.join(lf_run_command_options.errors, "; ")}
+            give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_options.errors, "; "))}
         end
         if lf_run_command_options.help is yes then
             give back {ok: yes, output: app_miller.am_usage(), message: ""}
@@ -1671,7 +1728,7 @@ module app_miller
             append("lf_process_text_option_errors", lf_process_text_verb_error)
         end
         if length(lf_process_text_option_errors) > 0 then
-            give back {ok: no, output: "", message: text.join(lf_process_text_option_errors, "; ")}
+            give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_process_text_option_errors, "; "))}
         end
         set lf_process_text_table_state to nothing
         set lf_process_text_format to lf_process_text_options.input_format
