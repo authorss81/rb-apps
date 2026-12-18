@@ -63,7 +63,7 @@ test "btop slice2: backup rotation restores a corrupt primary"
     set rec_second to btop_core.update_history(rec_first, 11, 21, 31, [{name: "cpu0", usage: 11}])
     expect BtopState.save_checkpoint(rec_path, rec_second, rec_options).ok to be yes
     expect files.exists(rec_path + ".bak") to be yes
-    files.write(rec_path, "corrupt\n")
+    files.write(rec_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
     set rec_loaded to BtopState.load_or_recover_checkpoint(rec_path, 3)
     expect rec_loaded.ok to be yes
     expect rec_loaded.recovered to be yes
@@ -122,8 +122,8 @@ test "btop slice2: corrupt primary and backup fall back to fresh history"
         end
     end
     set cb_path to "tests/fixtures/tmp-btop-s2-double.ckpt"
-    files.write(cb_path, "not a checkpoint\n")
-    files.write(cb_path + ".bak", "also not a checkpoint\n")
+    files.write(cb_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
+    files.write(cb_path + ".bak", "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
     set cb_loaded to BtopState.load_or_recover_checkpoint(cb_path, 5)
     expect cb_loaded.ok to be yes
     expect cb_loaded.recovered to be yes
@@ -301,7 +301,7 @@ test "btop slice2: stale and aged locks are reclaimed safely"
     BtopState.remove_file_quiet(st_path)
 end
 
-test "btop slice2: lock heartbeats never move backwards and corrupt locks are stale"
+test "btop slice2: lock heartbeats never move backwards and corrupt locks require force"
     import BtopState
     set hb_path to "tests/fixtures/tmp-btop-s2-heartbeat.lock"
     BtopState.remove_file_quiet(hb_path)
@@ -323,7 +323,13 @@ test "btop slice2: lock heartbeats never move backwards and corrupt locks are st
     files.write(hb_path, "not json\n")
     expect BtopState.read_lock(hb_path).ok to be no
     expect BtopState.lock_stale(hb_path, hb_root) to be yes
-    expect BtopState.acquire_lock(hb_path, hb_pid, "new-session", hb_root).ok to be yes
+    set hb_refused to BtopState.acquire_lock(hb_path, hb_pid, "new-session", hb_root)
+    expect hb_refused.ok to be no
+    expect text.contains(hb_refused.message, "--force") to be yes
+    expect files.read(hb_path) to be "not json\n"
+    set hb_forced to BtopState.acquire_lock_with_force(hb_path, hb_pid, "new-session", hb_root, 0, yes)
+    expect hb_forced.ok to be yes
+    expect hb_forced.acquired to be yes
     BtopState.remove_file_quiet(hb_path)
 end
 
@@ -493,7 +499,7 @@ test "btop slice2: one-shot output recovers a corrupt history without crashing"
     expect BtopState.save_checkpoint(or_path, or_first, or_options).ok to be yes
     set or_second to btop_core.update_history(or_first, 11, 21, 31, [])
     expect BtopState.save_checkpoint(or_path, or_second, or_options).ok to be yes
-    files.write(or_path, "corrupt\n")
+    files.write(or_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
     set or_once to btop_core.parse_args(["--json", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + or_path, "--capacity=3"])
     set or_output to btop_core.once_output(or_once)
     set or_decoded to json.parse(or_output)
@@ -524,7 +530,7 @@ test "btop slice2: reset and repair commands operate on persisted files"
     set rr_second to btop_core.update_history(rr_first, 11, 21, 31, [])
     expect BtopState.save_checkpoint(rr_path, rr_second, rr_options).ok to be yes
     expect files.exists(rr_path + ".bak") to be yes
-    files.write(rr_path, "corrupt\n")
+    files.write(rr_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
     set rr_loaded to BtopState.load_or_recover_checkpoint(rr_path, 3)
     expect rr_loaded.recovered to be yes
     set rr_repair to btop_core.repair_history(btop_core.parse_args(["--history=" + rr_path, "--repair"]), rr_loaded)

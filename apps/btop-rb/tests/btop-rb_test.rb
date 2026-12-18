@@ -45,6 +45,7 @@ test "btop: parse_cpu_line fills missing counters with zero"
     expect cpu.user to be 5
     expect cpu.idle to be 0
     expect cpu.total to be 5
+    expect cpu.invalid to be yes
 end
 test "btop: cpu_usage measures busy time between two samples"
     import btop_core
@@ -805,6 +806,7 @@ test "btop: render_screen fits every line to the configured width"
         set screen to btop_core.render_screen(view, state)
         for each line in btop_core.split_lines(screen)
             expect length(line) <= width to be yes
+            expect btop_core.has_control_chars(line) to be no
         end
     end
 end

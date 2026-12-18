@@ -10,6 +10,12 @@ import BtopState
 constant APP_NAME to "btop-rb"
 constant APP_VERSION to "0.2.0"
 constant MAX_FINITE_NUMBER to 1.7976931348623157e308
+constant MAX_SANE_PROC_NUMBER to 1e18
+constant CORE_MAX_CORES to 1024
+constant CORE_MAX_PROC_BYTES to 1000000
+constant CORE_MAX_HISTORY_CAPACITY to 10000
+constant RENDER_MAX_WIDTH to 400
+constant RENDER_MAX_PAGE to 500
 constant SPARK_LEVELS to ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 constant ASCII_LEVELS to [".", ":", "-", "=", "+", "*", "#", "@"]
 // ---- Shared helpers ------------------------------------------------------
@@ -22,8 +28,410 @@ to is_digits(idg_value)
     end
     give back regex.is_match(idg_value, "^[0-9]+$")
 end
+to finite_or(fin_value, fin_fallback)
+    if is_number(fin_value) is no then
+        give back fin_fallback
+    end
+    if fin_value is not fin_value then
+        give back fin_fallback
+    end
+    if fin_value > MAX_FINITE_NUMBER then
+        give back fin_fallback
+    end
+    if fin_value < -MAX_FINITE_NUMBER then
+        give back fin_fallback
+    end
+    give back fin_value
+end
+to saturated_add(sad_left, sad_right)
+    set sad_a to finite_or(sad_left, 0)
+    set sad_b to finite_or(sad_right, 0)
+    if sad_a > 0 and sad_b > 0 then
+        if sad_a > MAX_FINITE_NUMBER - sad_b then
+            give back MAX_FINITE_NUMBER
+        end
+    end
+    if sad_a < 0 and sad_b < 0 then
+        if sad_a < -MAX_FINITE_NUMBER - sad_b then
+            give back -MAX_FINITE_NUMBER
+        end
+    end
+    set sad_sum to sad_a + sad_b
+    if sad_sum is not sad_sum then
+        give back 0
+    end
+    if sad_sum > MAX_FINITE_NUMBER then
+        give back MAX_FINITE_NUMBER
+    end
+    if sad_sum < -MAX_FINITE_NUMBER then
+        give back -MAX_FINITE_NUMBER
+    end
+    give back sad_sum
+end
+to saturated_multiply(smu_left, smu_right)
+    set smu_a to finite_or(smu_left, 0)
+    set smu_b to finite_or(smu_right, 0)
+    if smu_a is 0 or smu_b is 0 then
+        give back 0
+    end
+    set smu_abs_a to smu_a
+    if smu_abs_a < 0 then
+        set smu_abs_a to -smu_abs_a
+    end
+    set smu_abs_b to smu_b
+    if smu_abs_b < 0 then
+        set smu_abs_b to -smu_abs_b
+    end
+    set smu_negative to no
+    if smu_a < 0 and smu_b > 0 then
+        set smu_negative to yes
+    end
+    if smu_a > 0 and smu_b < 0 then
+        set smu_negative to yes
+    end
+    if smu_abs_a > MAX_FINITE_NUMBER / smu_abs_b then
+        if smu_negative is yes then
+            give back -MAX_FINITE_NUMBER
+        end
+        give back MAX_FINITE_NUMBER
+    end
+    set smu_product to smu_a * smu_b
+    if smu_product is not smu_product then
+        give back 0
+    end
+    if smu_product > MAX_FINITE_NUMBER then
+        give back MAX_FINITE_NUMBER
+    end
+    if smu_product < -MAX_FINITE_NUMBER then
+        give back -MAX_FINITE_NUMBER
+    end
+    give back smu_product
+end
+to is_unsafe_control_byte(iucb_byte)
+    if iucb_byte < 32 then
+        give back yes
+    end
+    if iucb_byte is 127 then
+        give back yes
+    end
+    // C1 controls (UTF-8 encoded as C2 80..9F)
+    // handled at byte-sequence level by caller; single-byte check covers ASCII/Latin-1 range
+    give back no
+end
+to is_core_name(icn_value)
+    if is_text(icn_value) is no then
+        give back no
+    end
+    give back regex.is_match(icn_value, "^cpu[0-9]{1,4}$")
+end
+to path_has_traversal(pht_value)
+    if is_text(pht_value) is no then
+        give back yes
+    end
+    set pht_normalized to text.replace(pht_value, "\\", "/")
+    for each pht_segment in text.split(pht_normalized, "/")
+        if pht_segment is ".." then
+            give back yes
+        end
+    end
+    give back no
+end
+to path_is_safe(pis_value)
+    if is_text(pis_value) is no then
+        give back no
+    end
+    set pis_clean to text.trim(pis_value)
+    if pis_clean is "" then
+        give back no
+    end
+    if has_control_chars(pis_clean) is yes then
+        give back no
+    end
+    if path_has_traversal(pis_clean) is yes then
+        give back no
+    end
+    give back yes
+end
+to utf8_sequence_length(usl_byte)
+    if usl_byte < 128 then
+        give back 1
+    end
+    if usl_byte >= 194 and usl_byte <= 223 then
+        give back 2
+    end
+    if usl_byte >= 224 and usl_byte <= 239 then
+        give back 3
+    end
+    if usl_byte >= 240 and usl_byte <= 244 then
+        give back 4
+    end
+    give back 0
+end
+to utf8_valid_at(uva_bytes, uva_index)
+    if uva_index < 0 or uva_index >= length(uva_bytes) then
+        give back no
+    end
+    set uva_first to uva_bytes[uva_index]
+    set uva_length to utf8_sequence_length(uva_first)
+    if uva_length is 0 then
+        give back no
+    end
+    if uva_index + uva_length > length(uva_bytes) then
+        give back no
+    end
+    if uva_length is 1 then
+        give back yes
+    end
+    set uva_b2 to uva_bytes[uva_index + 1]
+    if uva_b2 < 128 or uva_b2 > 191 then
+        give back no
+    end
+    if uva_first is 224 and uva_b2 < 160 then
+        give back no
+    end
+    if uva_first is 237 and uva_b2 > 159 then
+        give back no
+    end
+    if uva_first is 240 and uva_b2 < 144 then
+        give back no
+    end
+    if uva_first is 244 and uva_b2 > 143 then
+        give back no
+    end
+    if uva_length is 2 then
+        give back yes
+    end
+    set uva_b3 to uva_bytes[uva_index + 2]
+    if uva_b3 < 128 or uva_b3 > 191 then
+        give back no
+    end
+    if uva_length is 3 then
+        give back yes
+    end
+    set uva_b4 to uva_bytes[uva_index + 3]
+    if uva_b4 < 128 or uva_b4 > 191 then
+        give back no
+    end
+    give back yes
+end
+to has_control_chars(hcc_value)
+    if is_text(hcc_value) is no then
+        give back no
+    end
+    set hcc_bytes to bytes.from_text(hcc_value)
+    set hcc_index to 0
+    while hcc_index < length(hcc_bytes)
+        set hcc_byte to hcc_bytes[hcc_index]
+        if hcc_byte < 32 or hcc_byte is 127 then
+            give back yes
+        end
+        // C1 control block in UTF-8: 0xC2 0x80..0x9F
+        if hcc_byte is 194 then
+            if hcc_index + 1 < length(hcc_bytes) then
+                set hcc_next to hcc_bytes[hcc_index + 1]
+                if hcc_next >= 128 and hcc_next <= 159 then
+                    give back yes
+                end
+            end
+        end
+        // Bidi override/embedding/isolates: U+202A..U+202E, U+2066..U+2069 => E2 80 AA..AE, E2 81 A6..A9
+        if hcc_byte is 226 then
+            if hcc_index + 2 < length(hcc_bytes) then
+                set hcc_b2 to hcc_bytes[hcc_index + 1]
+                set hcc_b3 to hcc_bytes[hcc_index + 2]
+                if hcc_b2 is 128 then
+                    if hcc_b3 >= 170 and hcc_b3 <= 174 then
+                        give back yes
+                    end
+                end
+                if hcc_b2 is 129 then
+                    if hcc_b3 >= 166 and hcc_b3 <= 169 then
+                        give back yes
+                    end
+                end
+            end
+        end
+        if hcc_byte >= 128 then
+            if utf8_valid_at(hcc_bytes, hcc_index) is no then
+                give back yes
+            end
+            set hcc_index to hcc_index + utf8_sequence_length(hcc_byte)
+        else
+            set hcc_index to hcc_index + 1
+        end
+    end
+    give back no
+end
+to sanitize_display_text(sdt_value)
+    if is_text(sdt_value) is no then
+        give back ""
+    end
+    set sdt_bytes to bytes.from_text(sdt_value)
+    set sdt_out to []
+    set sdt_index to 0
+    while sdt_index < length(sdt_bytes)
+        set sdt_byte to sdt_bytes[sdt_index]
+        if sdt_byte < 32 or sdt_byte is 127 then
+            set sdt_out to push(sdt_out, 63)
+            set sdt_index to sdt_index + 1
+        else if sdt_byte is 194 then
+            set sdt_next to 0
+            if sdt_index + 1 < length(sdt_bytes) then
+                set sdt_next to sdt_bytes[sdt_index + 1]
+            end
+            if sdt_index + 1 < length(sdt_bytes) and sdt_next >= 128 and sdt_next <= 159 then
+                set sdt_out to push(sdt_out, 63)
+                set sdt_index to sdt_index + 2
+            else if utf8_valid_at(sdt_bytes, sdt_index) is yes then
+                set sdt_length to utf8_sequence_length(sdt_byte)
+                set sdt_seq to 0
+                while sdt_seq < sdt_length
+                    set sdt_out to push(sdt_out, sdt_bytes[sdt_index + sdt_seq])
+                    set sdt_seq to sdt_seq + 1
+                end
+                set sdt_index to sdt_index + sdt_length
+            else
+                set sdt_out to push(sdt_out, 63)
+                set sdt_index to sdt_index + 1
+            end
+        else if sdt_byte is 226 and sdt_index + 2 < length(sdt_bytes) then
+            set sdt_b2 to sdt_bytes[sdt_index + 1]
+            set sdt_b3 to sdt_bytes[sdt_index + 2]
+            set sdt_bidi to no
+            if sdt_b2 is 128 then
+                if sdt_b3 >= 170 and sdt_b3 <= 174 then
+                    set sdt_bidi to yes
+                end
+            end
+            if sdt_b2 is 129 then
+                if sdt_b3 >= 166 and sdt_b3 <= 169 then
+                    set sdt_bidi to yes
+                end
+            end
+            if sdt_bidi is yes then
+                set sdt_out to push(sdt_out, 63)
+                set sdt_index to sdt_index + 3
+            else if utf8_valid_at(sdt_bytes, sdt_index) is yes then
+                set sdt_length to utf8_sequence_length(sdt_byte)
+                set sdt_seq to 0
+                while sdt_seq < sdt_length
+                    set sdt_out to push(sdt_out, sdt_bytes[sdt_index + sdt_seq])
+                    set sdt_seq to sdt_seq + 1
+                end
+                set sdt_index to sdt_index + sdt_length
+            else
+                set sdt_out to push(sdt_out, 63)
+                set sdt_index to sdt_index + 1
+            end
+        else if sdt_byte >= 128 then
+            if utf8_valid_at(sdt_bytes, sdt_index) is yes then
+                set sdt_length to utf8_sequence_length(sdt_byte)
+                set sdt_seq to 0
+                while sdt_seq < sdt_length
+                    set sdt_out to push(sdt_out, sdt_bytes[sdt_index + sdt_seq])
+                    set sdt_seq to sdt_seq + 1
+                end
+                set sdt_index to sdt_index + sdt_length
+            else
+                set sdt_out to push(sdt_out, 63)
+                set sdt_index to sdt_index + 1
+            end
+        else
+            set sdt_out to push(sdt_out, sdt_byte)
+            set sdt_index to sdt_index + 1
+        end
+    end
+    give back bytes.text(sdt_out)
+end
+to sanitize_csv_text(sct_value)
+    if is_text(sct_value) is no then
+        give back ""
+    end
+    set sct_bytes to bytes.from_text(sct_value)
+    set sct_out to []
+    set sct_index to 0
+    while sct_index < length(sct_bytes)
+        set sct_byte to sct_bytes[sct_index]
+        if sct_byte is 9 or sct_byte is 10 or sct_byte is 13 then
+            set sct_out to push(sct_out, sct_byte)
+            set sct_index to sct_index + 1
+        else if sct_byte < 32 or sct_byte is 127 then
+            set sct_out to push(sct_out, 63)
+            set sct_index to sct_index + 1
+        else if sct_byte is 194 then
+            set sct_next to 0
+            if sct_index + 1 < length(sct_bytes) then
+                set sct_next to sct_bytes[sct_index + 1]
+            end
+            if sct_index + 1 < length(sct_bytes) and sct_next >= 128 and sct_next <= 159 then
+                set sct_out to push(sct_out, 63)
+                set sct_index to sct_index + 2
+            else if utf8_valid_at(sct_bytes, sct_index) is yes then
+                set sct_length to utf8_sequence_length(sct_byte)
+                set sct_seq to 0
+                while sct_seq < sct_length
+                    set sct_out to push(sct_out, sct_bytes[sct_index + sct_seq])
+                    set sct_seq to sct_seq + 1
+                end
+                set sct_index to sct_index + sct_length
+            else
+                set sct_out to push(sct_out, 63)
+                set sct_index to sct_index + 1
+            end
+        else if sct_byte is 226 and sct_index + 2 < length(sct_bytes) then
+            set sct_b2 to sct_bytes[sct_index + 1]
+            set sct_b3 to sct_bytes[sct_index + 2]
+            set sct_bidi to no
+            if sct_b2 is 128 then
+                if sct_b3 >= 170 and sct_b3 <= 174 then
+                    set sct_bidi to yes
+                end
+            end
+            if sct_b2 is 129 then
+                if sct_b3 >= 166 and sct_b3 <= 169 then
+                    set sct_bidi to yes
+                end
+            end
+            if sct_bidi is yes then
+                set sct_out to push(sct_out, 63)
+                set sct_index to sct_index + 3
+            else if utf8_valid_at(sct_bytes, sct_index) is yes then
+                set sct_length to utf8_sequence_length(sct_byte)
+                set sct_seq to 0
+                while sct_seq < sct_length
+                    set sct_out to push(sct_out, sct_bytes[sct_index + sct_seq])
+                    set sct_seq to sct_seq + 1
+                end
+                set sct_index to sct_index + sct_length
+            else
+                set sct_out to push(sct_out, 63)
+                set sct_index to sct_index + 1
+            end
+        else if sct_byte >= 128 then
+            if utf8_valid_at(sct_bytes, sct_index) is yes then
+                set sct_length to utf8_sequence_length(sct_byte)
+                set sct_seq to 0
+                while sct_seq < sct_length
+                    set sct_out to push(sct_out, sct_bytes[sct_index + sct_seq])
+                    set sct_seq to sct_seq + 1
+                end
+                set sct_index to sct_index + sct_length
+            else
+                set sct_out to push(sct_out, 63)
+                set sct_index to sct_index + 1
+            end
+        else
+            set sct_out to push(sct_out, sct_byte)
+            set sct_index to sct_index + 1
+        end
+    end
+    give back bytes.text(sct_out)
+end
 to number_or(nor_value, nor_fallback)
     if is_number(nor_value) then
+        if nor_value is not nor_value then
+            give back nor_fallback
+        end
         if nor_value > MAX_FINITE_NUMBER or nor_value < -MAX_FINITE_NUMBER then
             give back nor_fallback
         end
@@ -41,6 +449,9 @@ to number_or(nor_value, nor_fallback)
             set nor_number to nothing
         end
         if nor_number is nothing then
+            give back nor_fallback
+        end
+        if nor_number is not nor_number then
             give back nor_fallback
         end
         if nor_number > MAX_FINITE_NUMBER or nor_number < -MAX_FINITE_NUMBER then
@@ -149,23 +560,39 @@ to drop_first(dfr_values)
 end
 to repeat_text(rpt_character, rpt_count)
     set rpt_out to ""
+    set rpt_character_safe to rpt_character
+    if is_text(rpt_character_safe) is no then
+        set rpt_character_safe to ""
+    end
+    set rpt_count_safe to clamp(math.floor(finite_or(rpt_count, 0)), 0, RENDER_MAX_WIDTH)
     set rpt_index to 0
-    while rpt_index < rpt_count
-        set rpt_out to rpt_out + rpt_character
+    while rpt_index < rpt_count_safe
+        set rpt_out to rpt_out + rpt_character_safe
         set rpt_index to rpt_index + 1
     end
     give back rpt_out
 end
 // ---- Formatting ----------------------------------------------------------
 to format_decimal(fdc_value, fdc_places)
+    set fdc_safe to finite_or(fdc_value, 0)
+    set fdc_places_safe to math.floor(clamp(finite_or(fdc_places, 0), 0, 8))
     set fdc_factor to 1
-    repeat fdc_places times
+    repeat fdc_places_safe times
         set fdc_factor to fdc_factor * 10
     end
-    give back to_text(math.round(fdc_value * fdc_factor) / fdc_factor)
+    if fdc_factor > MAX_FINITE_NUMBER then
+        give back to_text(fdc_safe)
+    end
+    set fdc_scaled to saturated_multiply(fdc_safe, fdc_factor)
+    set fdc_scaled to finite_or(fdc_scaled, 0)
+    set fdc_rounded to math.round(fdc_scaled)
+    set fdc_rounded to finite_or(fdc_rounded, 0)
+    set fdc_result to fdc_rounded / fdc_factor
+    set fdc_result to finite_or(fdc_result, 0)
+    give back to_text(fdc_result)
 end
 to format_size(fsz_kilobytes)
-    set fsz_amount to clamp(fsz_kilobytes, 0, 1000000000000)
+    set fsz_amount to clamp(finite_or(fsz_kilobytes, 0), 0, 1000000000000)
     if fsz_amount >= 1048576 then
         give back format_decimal(fsz_amount / 1048576, 1) + " GB"
     end
@@ -175,7 +602,14 @@ to format_size(fsz_kilobytes)
     give back to_text(math.floor(fsz_amount)) + " kB"
 end
 to format_duration(fdu_seconds)
-    set fdu_total to math.floor(clamp(fdu_seconds, 0, 1000000000))
+    set fdu_safe to finite_or(fdu_seconds, 0)
+    if fdu_safe < 0 then
+        set fdu_safe to 0
+    end
+    if fdu_safe > 315360000000 then
+        set fdu_safe to 315360000000
+    end
+    set fdu_total to math.floor(fdu_safe)
     set fdu_days to math.floor(fdu_total / 86400)
     set fdu_hours to math.floor(fdu_total % 86400 / 3600)
     set fdu_minutes to math.floor(fdu_total % 3600 / 60)
@@ -194,31 +628,86 @@ end
 // ---- /proc/stat and CPU usage -------------------------------------------
 to parse_cpu_line(pcl_line)
     set pcl_words to split_words(pcl_line)
-    set pcl_cpu to {name: text_at(pcl_words, 0, "cpu"), user: nonnegative(number_at(pcl_words, 1)), nice: nonnegative(number_at(pcl_words, 2)), system: nonnegative(number_at(pcl_words, 3)), idle: nonnegative(number_at(pcl_words, 4)), iowait: nonnegative(number_at(pcl_words, 5)), irq: nonnegative(number_at(pcl_words, 6)), softirq: nonnegative(number_at(pcl_words, 7)), steal: nonnegative(number_at(pcl_words, 8)), guest: nonnegative(number_at(pcl_words, 9)), guest_nice: nonnegative(number_at(pcl_words, 10)), total: 0, busy: 0}
-    set pcl_cpu.total to pcl_cpu.user + pcl_cpu.nice + pcl_cpu.system + pcl_cpu.idle + pcl_cpu.iowait + pcl_cpu.irq + pcl_cpu.softirq + pcl_cpu.steal
-    set pcl_cpu.busy to pcl_cpu.user + pcl_cpu.nice + pcl_cpu.system + pcl_cpu.irq + pcl_cpu.softirq + pcl_cpu.steal
+    set pcl_invalid to no
+    if length(pcl_words) < 11 then
+        set pcl_invalid to yes
+    end
+    set pcl_counts to []
+    set pcl_index to 1
+    while pcl_index <= 10
+        set pcl_value to 0
+        if pcl_index < length(pcl_words) then
+            set pcl_parsed to number_or(pcl_words[pcl_index], nothing)
+            if pcl_parsed is nothing then
+                set pcl_invalid to yes
+            else if pcl_parsed < 0 then
+                set pcl_invalid to yes
+            else if pcl_parsed >= MAX_SANE_PROC_NUMBER then
+                set pcl_invalid to yes
+            else
+                set pcl_value to pcl_parsed
+            end
+        else
+            set pcl_invalid to yes
+        end
+        set pcl_counts to push(pcl_counts, pcl_value)
+        set pcl_index to pcl_index + 1
+    end
+    set pcl_cpu to {name: sanitize_display_text(text_at(pcl_words, 0, "cpu")), user: pcl_counts[0], nice: pcl_counts[1], system: pcl_counts[2], idle: pcl_counts[3], iowait: pcl_counts[4], irq: pcl_counts[5], softirq: pcl_counts[6], steal: pcl_counts[7], guest: pcl_counts[8], guest_nice: pcl_counts[9], total: 0, busy: 0, invalid: pcl_invalid}
+    set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.user)
+    set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.nice)
+    set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.system)
+    set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.idle)
+    set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.iowait)
+    set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.irq)
+    set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.softirq)
+    set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.steal)
+    set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.user)
+    set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.nice)
+    set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.system)
+    set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.irq)
+    set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.softirq)
+    set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.steal)
+    if pcl_cpu.total >= MAX_SANE_PROC_NUMBER or pcl_cpu.busy >= MAX_SANE_PROC_NUMBER then
+        set pcl_cpu.invalid to yes
+    end
     give back pcl_cpu
 end
 to cpu_usage(cus_previous, cus_current)
-    set cus_total_delta to cus_current.total - cus_previous.total
+    set cus_total_delta to finite_or(cus_current.total, 0) - finite_or(cus_previous.total, 0)
     if cus_total_delta <= 0 then
         give back 0
     end
-    set cus_idle_before to cus_previous.idle + cus_previous.iowait
-    set cus_idle_after to cus_current.idle + cus_current.iowait
+    set cus_idle_before to finite_or(cus_previous.idle, 0) + finite_or(cus_previous.iowait, 0)
+    set cus_idle_after to finite_or(cus_current.idle, 0) + finite_or(cus_current.iowait, 0)
     set cus_idle_delta to cus_idle_after - cus_idle_before
     if cus_idle_delta < 0 then
         set cus_idle_delta to 0
     end
-    give back clamp((cus_total_delta - cus_idle_delta) / cus_total_delta * 100, 0, 100)
+    give back clamp(finite_or((cus_total_delta - cus_idle_delta) / cus_total_delta * 100, 0), 0, 100)
 end
 to zero_cpu(zcp_name)
-    give back {name: zcp_name, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0}
+    give back {name: zcp_name, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0, invalid: no}
 end
 to add_cpu(acp_left, acp_right)
-    set acp_out to {name: acp_left.name, user: acp_left.user + acp_right.user, nice: acp_left.nice + acp_right.nice, system: acp_left.system + acp_right.system, idle: acp_left.idle + acp_right.idle, iowait: acp_left.iowait + acp_right.iowait, irq: acp_left.irq + acp_right.irq, softirq: acp_left.softirq + acp_right.softirq, steal: acp_left.steal + acp_right.steal, guest: acp_left.guest + acp_right.guest, guest_nice: acp_left.guest_nice + acp_right.guest_nice, total: 0, busy: 0}
-    set acp_out.total to acp_out.user + acp_out.nice + acp_out.system + acp_out.idle + acp_out.iowait + acp_out.irq + acp_out.softirq + acp_out.steal
-    set acp_out.busy to acp_out.user + acp_out.nice + acp_out.system + acp_out.irq + acp_out.softirq + acp_out.steal
+    set acp_out to {name: acp_left.name, user: saturated_add(acp_left.user, acp_right.user), nice: saturated_add(acp_left.nice, acp_right.nice), system: saturated_add(acp_left.system, acp_right.system), idle: saturated_add(acp_left.idle, acp_right.idle), iowait: saturated_add(acp_left.iowait, acp_right.iowait), irq: saturated_add(acp_left.irq, acp_right.irq), softirq: saturated_add(acp_left.softirq, acp_right.softirq), steal: saturated_add(acp_left.steal, acp_right.steal), guest: saturated_add(acp_left.guest, acp_right.guest), guest_nice: saturated_add(acp_left.guest_nice, acp_right.guest_nice), total: 0, busy: 0, invalid: no}
+    if acp_left.invalid is yes or acp_right.invalid is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_out.total to saturated_add(acp_out.total, acp_out.user)
+    set acp_out.total to saturated_add(acp_out.total, acp_out.nice)
+    set acp_out.total to saturated_add(acp_out.total, acp_out.system)
+    set acp_out.total to saturated_add(acp_out.total, acp_out.idle)
+    set acp_out.total to saturated_add(acp_out.total, acp_out.iowait)
+    set acp_out.total to saturated_add(acp_out.total, acp_out.irq)
+    set acp_out.total to saturated_add(acp_out.total, acp_out.softirq)
+    set acp_out.total to saturated_add(acp_out.total, acp_out.steal)
+    set acp_out.busy to saturated_add(acp_out.busy, acp_out.user)
+    set acp_out.busy to saturated_add(acp_out.busy, acp_out.nice)
+    set acp_out.busy to saturated_add(acp_out.busy, acp_out.system)
+    set acp_out.busy to saturated_add(acp_out.busy, acp_out.irq)
+    set acp_out.busy to saturated_add(acp_out.busy, acp_out.softirq)
+    set acp_out.busy to saturated_add(acp_out.busy, acp_out.steal)
     give back acp_out
 end
 to find_core(fcr_cores, fcr_name)
@@ -231,12 +720,15 @@ to find_core(fcr_cores, fcr_name)
 end
 to parse_cpu_lines(pcs_lines)
     if is_list(pcs_lines) is no then
-        give back {aggregate: zero_cpu("cpu"), cores: [], duplicate_aggregate: no, duplicate_cores: no}
+        give back {aggregate: zero_cpu("cpu"), cores: [], duplicate_aggregate: no, duplicate_cores: no, cores_truncated: no, sanitized_names: no, malformed_names: no}
     end
     set pcs_aggregate to nothing
     set pcs_cores to []
     set pcs_duplicate_aggregate to no
     set pcs_duplicate_cores to no
+    set pcs_cores_truncated to no
+    set pcs_sanitized_names to no
+    set pcs_malformed_names to no
     for each pcs_line in pcs_lines
         set pcs_words to split_words(pcs_line)
         if length(pcs_words) > 0 then
@@ -247,10 +739,21 @@ to parse_cpu_lines(pcs_lines)
                     end
                     set pcs_aggregate to parse_cpu_line(pcs_line)
                 else
-                    if find_core(pcs_cores, pcs_words[0]) is not nothing then
-                        set pcs_duplicate_cores to yes
+                    set pcs_clean_name to sanitize_display_text(pcs_words[0])
+                    if pcs_clean_name is not pcs_words[0] then
+                        set pcs_sanitized_names to yes
                     end
-                    set pcs_cores to push(pcs_cores, parse_cpu_line(pcs_line))
+                    if is_core_name(pcs_clean_name) is no then
+                        set pcs_malformed_names to yes
+                    else if length(pcs_cores) >= CORE_MAX_CORES then
+                        set pcs_cores_truncated to yes
+                    else
+                        if find_core(pcs_cores, pcs_clean_name) is not nothing then
+                            set pcs_duplicate_cores to yes
+                        else
+                            set pcs_cores to push(pcs_cores, parse_cpu_line(pcs_line))
+                        end
+                    end
                 end
             end
         end
@@ -261,7 +764,7 @@ to parse_cpu_lines(pcs_lines)
             set pcs_aggregate to add_cpu(pcs_aggregate, pcs_core)
         end
     end
-    give back {aggregate: pcs_aggregate, cores: pcs_cores, duplicate_aggregate: pcs_duplicate_aggregate, duplicate_cores: pcs_duplicate_cores}
+    give back {aggregate: pcs_aggregate, cores: pcs_cores, duplicate_aggregate: pcs_duplicate_aggregate, duplicate_cores: pcs_duplicate_cores, cores_truncated: pcs_cores_truncated, sanitized_names: pcs_sanitized_names, malformed_names: pcs_malformed_names}
 end
 to core_usages(cusg_previous, cusg_current)
     set cusg_out to []
@@ -277,62 +780,126 @@ to core_usages(cusg_previous, cusg_current)
 end
 // ---- /proc/meminfo -------------------------------------------------------
 to parse_meminfo(pmi_value)
-    set pmi_memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0, cache: 0, swap_used: 0, swap_percent: 0}
+    set pmi_memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0, cache: 0, swap_used: 0, swap_percent: 0, invalid: no}
+    set pmi_invalid to no
+    if is_text(pmi_value) is no then
+        give back pmi_memory
+    end
+    if length(bytes.from_text(pmi_value)) > CORE_MAX_PROC_BYTES then
+        set pmi_memory.invalid to yes
+        give back pmi_memory
+    end
+    set pmi_seen to []
     for each pmi_line in split_lines(pmi_value)
         set pmi_pair to split_key_value(pmi_line)
         set pmi_key to pmi_pair.key
         set pmi_words to split_words(pmi_pair.value)
-        if length(pmi_words) > 0 then
-            set pmi_amount to nonnegative(number_or(pmi_words[0], 0))
-            if pmi_key is "MemTotal" then
-                set pmi_memory.total to pmi_amount
-            else if pmi_key is "MemFree" then
-                set pmi_memory.free to pmi_amount
-            else if pmi_key is "MemAvailable" then
-                set pmi_memory.available to pmi_amount
-            else if pmi_key is "Buffers" then
-                set pmi_memory.buffers to pmi_amount
-            else if pmi_key is "Cached" then
-                set pmi_memory.cached to pmi_amount
-            else if pmi_key is "SReclaimable" then
-                set pmi_memory.sreclaimable to pmi_amount
-            else if pmi_key is "Shmem" then
-                set pmi_memory.shmem to pmi_amount
-            else if pmi_key is "SwapTotal" then
-                set pmi_memory.swap_total to pmi_amount
-            else if pmi_key is "SwapFree" then
-                set pmi_memory.swap_free to pmi_amount
+        if pmi_key is not "" and has_control_chars(pmi_key) is yes then
+            set pmi_invalid to yes
+        end
+        if pmi_key is not "" then
+            set pmi_known to no
+            if pmi_key is "MemTotal" or pmi_key is "MemFree" or pmi_key is "MemAvailable" or pmi_key is "Buffers" or pmi_key is "Cached" or pmi_key is "SReclaimable" or pmi_key is "Shmem" or pmi_key is "SwapTotal" or pmi_key is "SwapFree" then
+                set pmi_known to yes
+            end
+            if pmi_known is yes then
+                for each pmi_prior in pmi_seen
+                    if pmi_prior is pmi_key then
+                        set pmi_invalid to yes
+                    end
+                end
+                set pmi_seen to push(pmi_seen, pmi_key)
+                set pmi_amount to 0
+                if length(pmi_words) is 0 then
+                    set pmi_invalid to yes
+                else if length(pmi_words) > 2 then
+                    set pmi_invalid to yes
+                else
+                    if length(pmi_words) is 2 then
+                        if text.lowercase(pmi_words[1]) is not "kb" then
+                            set pmi_invalid to yes
+                        end
+                    end
+                    set pmi_parsed to number_or(pmi_words[0], nothing)
+                    if pmi_parsed is nothing then
+                        set pmi_invalid to yes
+                    else if pmi_parsed < 0 or pmi_parsed >= MAX_SANE_PROC_NUMBER then
+                        set pmi_invalid to yes
+                    else
+                        set pmi_amount to nonnegative(pmi_parsed)
+                    end
+                end
+                if pmi_key is "MemTotal" then
+                    set pmi_memory.total to pmi_amount
+                else if pmi_key is "MemFree" then
+                    set pmi_memory.free to pmi_amount
+                else if pmi_key is "MemAvailable" then
+                    set pmi_memory.available to pmi_amount
+                else if pmi_key is "Buffers" then
+                    set pmi_memory.buffers to pmi_amount
+                else if pmi_key is "Cached" then
+                    set pmi_memory.cached to pmi_amount
+                else if pmi_key is "SReclaimable" then
+                    set pmi_memory.sreclaimable to pmi_amount
+                else if pmi_key is "Shmem" then
+                    set pmi_memory.shmem to pmi_amount
+                else if pmi_key is "SwapTotal" then
+                    set pmi_memory.swap_total to pmi_amount
+                else if pmi_key is "SwapFree" then
+                    set pmi_memory.swap_free to pmi_amount
+                end
             end
         end
     end
     if pmi_memory.available <= 0 then
         set pmi_memory.available to pmi_memory.free
     end
-    set pmi_memory.used to pmi_memory.total - pmi_memory.available
+    set pmi_memory.used to saturated_add(pmi_memory.total, -pmi_memory.available)
     if pmi_memory.used < 0 then
         set pmi_memory.used to 0
     end
-    set pmi_memory.cache to pmi_memory.buffers + pmi_memory.cached + pmi_memory.sreclaimable - pmi_memory.shmem
+    set pmi_memory.cache to saturated_add(pmi_memory.buffers, pmi_memory.cached)
+    set pmi_memory.cache to saturated_add(pmi_memory.cache, pmi_memory.sreclaimable)
+    set pmi_memory.cache to saturated_add(pmi_memory.cache, -pmi_memory.shmem)
     if pmi_memory.cache < 0 then
         set pmi_memory.cache to 0
     end
-    set pmi_memory.swap_used to pmi_memory.swap_total - pmi_memory.swap_free
+    set pmi_memory.swap_used to saturated_add(pmi_memory.swap_total, -pmi_memory.swap_free)
     if pmi_memory.swap_used < 0 then
         set pmi_memory.swap_used to 0
     end
     if pmi_memory.total > 0 then
-        set pmi_memory.used_percent to clamp(pmi_memory.used / pmi_memory.total * 100, 0, 100)
-        set pmi_memory.available_percent to clamp(pmi_memory.available / pmi_memory.total * 100, 0, 100)
+        set pmi_memory.used_percent to clamp(finite_or(saturated_multiply(pmi_memory.used / pmi_memory.total, 100), 0), 0, 100)
+        set pmi_memory.available_percent to clamp(finite_or(saturated_multiply(pmi_memory.available / pmi_memory.total, 100), 0), 0, 100)
     end
     if pmi_memory.swap_total > 0 then
-        set pmi_memory.swap_percent to clamp(pmi_memory.swap_used / pmi_memory.swap_total * 100, 0, 100)
+        set pmi_memory.swap_percent to clamp(finite_or(saturated_multiply(pmi_memory.swap_used / pmi_memory.swap_total, 100), 0), 0, 100)
+    end
+    if pmi_invalid is yes then
+        // Invalid entries are ignored (clamped to zero) while valid fields remain
+        // usable so a single corrupt line does not discard all memory telemetry.
+        set pmi_memory.invalid to yes
     end
     give back pmi_memory
 end
 // ---- /proc/loadavg and /proc/uptime -------------------------------------
 to parse_loadavg(pla_value)
     set pla_words to split_words(pla_value)
-    set pla_load to {one: number_at(pla_words, 0), five: number_at(pla_words, 1), fifteen: number_at(pla_words, 2), running: 0, total_tasks: 0, last_pid: number_at(pla_words, 4)}
+    set pla_last_pid to 0
+    if length(pla_words) > 4 then
+        set pla_last_text to pla_words[4]
+        if is_digits(pla_last_text) then
+            set pla_last_number to number_or(pla_last_text, nothing)
+            if pla_last_number is not nothing then
+                if pla_last_number >= 0 and pla_last_number < MAX_SANE_PROC_NUMBER then
+                    if math.floor(pla_last_number) is pla_last_number then
+                        set pla_last_pid to pla_last_number
+                    end
+                end
+            end
+        end
+    end
+    set pla_load to {one: number_at(pla_words, 0), five: number_at(pla_words, 1), fifteen: number_at(pla_words, 2), running: 0, total_tasks: 0, last_pid: pla_last_pid}
     set pla_counts to []
     if length(pla_words) > 3 then
         set pla_counts to text.split(pla_words[3], "/")
@@ -363,30 +930,52 @@ to initial_history(ihs_capacity)
     give back {capacity: larger(1, ihs_capacity), cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), saves: 0, errors: 0, loads: 0, corruptions: 0}
 end
 to append_sample(asp_values, asp_value, asp_capacity)
-    set asp_capacity to larger(1, asp_capacity)
-    set asp_out to asp_values
+    set asp_values_safe to asp_values
+    if is_list(asp_values_safe) is no then
+        set asp_values_safe to []
+    end
+    set asp_capacity_safe to clamp(math.floor(finite_or(asp_capacity, 1)), 1, CORE_MAX_HISTORY_CAPACITY)
+    set asp_out to asp_values_safe
     set asp_out to push(asp_out, asp_value)
-    while length(asp_out) > asp_capacity
+    while length(asp_out) > asp_capacity_safe
         set asp_out to drop_first(asp_out)
     end
     give back asp_out
 end
 to update_core_history(uch_previous, uch_cores, uch_capacity)
+    import BtopState
+    set uch_previous_safe to uch_previous
+    if is_list(uch_previous_safe) is no then
+        set uch_previous_safe to []
+    end
+    set uch_cores_safe to uch_cores
+    if is_list(uch_cores_safe) is no then
+        set uch_cores_safe to []
+    end
     set uch_out to []
-    for each uch_core in uch_cores
-        set uch_values to []
-        set uch_prior to find_core(uch_previous, uch_core.name)
-        if uch_prior is not nothing then
-            set uch_values to uch_prior.values
+    for each uch_core in uch_cores_safe
+        if is_record(uch_core) then
+            set uch_name to BtopState.field(uch_core, "name", "cpu0")
+            if is_text(uch_name) is no then
+                set uch_name to "cpu0"
+            end
+            set uch_values to []
+            set uch_prior to find_core(uch_previous_safe, uch_name)
+            if uch_prior is not nothing then
+                set uch_prior_values to BtopState.field(uch_prior, "values", nothing)
+                if is_record(uch_prior) and is_list(uch_prior_values) then
+                    set uch_values to uch_prior_values
+                end
+            end
+            set uch_next to append_sample(uch_values, BtopState.field(uch_core, "usage", 0), uch_capacity)
+            set uch_out to push(uch_out, {name: uch_name, values: uch_next})
         end
-        set uch_next to append_sample(uch_values, uch_core.usage, uch_capacity)
-        set uch_out to push(uch_out, {name: uch_core.name, values: uch_next})
     end
     give back uch_out
 end
 to update_history_with_baseline(uhb_history, uhb_cpu, uhb_mem, uhb_swap, uhb_cores, uhb_baseline)
     import BtopState
-    set uhb_capacity to larger(1, BtopState.field(uhb_history, "capacity", 1))
+    set uhb_capacity to clamp(math.floor(finite_or(BtopState.field(uhb_history, "capacity", 1), 1)), 1, CORE_MAX_HISTORY_CAPACITY)
     give back {capacity: uhb_capacity, cpu: append_sample(BtopState.field(uhb_history, "cpu", []), uhb_cpu, uhb_capacity), mem: append_sample(BtopState.field(uhb_history, "mem", []), uhb_mem, uhb_capacity), swap: append_sample(BtopState.field(uhb_history, "swap", []), uhb_swap, uhb_capacity), cores: update_core_history(BtopState.field(uhb_history, "cores", []), uhb_cores, uhb_capacity), baseline: uhb_baseline, session: BtopState.field(uhb_history, "session", ""), started_at: BtopState.field(uhb_history, "started_at", ""), saves: BtopState.field(uhb_history, "saves", 0), errors: BtopState.field(uhb_history, "errors", 0), loads: BtopState.field(uhb_history, "loads", 0), corruptions: BtopState.field(uhb_history, "corruptions", 0)}
 end
 to update_history(uhs_history, uhs_cpu, uhs_mem, uhs_swap, uhs_cores)
@@ -410,6 +999,11 @@ to read_text_status(rts_path)
     catch error of Error problem
         set rts_result to {ok: no, text: "", message: problem.message}
     end
+    if rts_result.ok is yes then
+        if length(bytes.from_text(rts_result.text)) > CORE_MAX_PROC_BYTES then
+            set rts_result to {ok: no, text: "", message: "file is too large (limit " + to_text(CORE_MAX_PROC_BYTES) + " bytes)"}
+        end
+    end
     give back rts_result
 end
 to proc_root_path(prp_root)
@@ -419,6 +1013,12 @@ to proc_root_path(prp_root)
     set prp_clean to text.trim(prp_root)
     if prp_clean is "" then
         set prp_clean to "/proc"
+    end
+    if has_control_chars(prp_clean) is yes then
+        give back "/proc"
+    end
+    if path_has_traversal(prp_clean) is yes then
+        give back "/proc"
     end
     while length(prp_clean) > 1 and text.ends_with(prp_clean, "/")
         set prp_clean to text.slice(prp_clean, 0, length(prp_clean) - 1)
@@ -456,13 +1056,36 @@ to collect_snapshot_from(csf_root)
     if csf_stat_text is not "" and csf_parsed.aggregate.total <= 0 then
         set csf_degraded to yes
     end
+    if csf_stat_text is not "" and csf_parsed.aggregate.invalid is yes then
+        set csf_degraded to yes
+    end
     if csf_stat_text is not "" and length(csf_parsed.cores) is 0 then
         set csf_degraded to yes
+    end
+    for each csf_core in csf_parsed.cores
+        if csf_core.invalid is yes then
+            set csf_degraded to yes
+        end
     end
     if csf_stat_text is not "" and csf_parsed.duplicate_aggregate is yes then
         set csf_degraded to yes
     end
     if csf_stat_text is not "" and csf_parsed.duplicate_cores is yes then
+        set csf_degraded to yes
+    end
+    if csf_stat_text is not "" and csf_parsed.cores_truncated is yes then
+        set csf_degraded to yes
+    end
+    if csf_stat_text is not "" and csf_parsed.sanitized_names is yes then
+        set csf_degraded to yes
+    end
+    if csf_stat_text is not "" and csf_parsed.malformed_names is yes then
+        set csf_degraded to yes
+    end
+    if csf_memory.invalid is yes then
+        set csf_degraded to yes
+    end
+    if finite_or(csf_parsed.aggregate.total, -1) < 0 or finite_or(csf_parsed.aggregate.busy, -1) < 0 then
         set csf_degraded to yes
     end
     if csf_meminfo_text is not "" then
@@ -473,30 +1096,79 @@ to collect_snapshot_from(csf_root)
             set csf_degraded to yes
         end
     end
+    if finite_or(csf_memory.total, -1) < 0 or finite_or(csf_memory.used, -1) < 0 or finite_or(csf_memory.swap_total, -1) < 0 or finite_or(csf_memory.swap_used, -1) < 0 then
+        set csf_degraded to yes
+    end
+    if finite_or(csf_load.one, -1) < 0 or finite_or(csf_load.five, -1) < 0 or finite_or(csf_load.fifteen, -1) < 0 then
+        set csf_degraded to yes
+    end
+    if csf_load.one >= MAX_SANE_PROC_NUMBER or csf_load.five >= MAX_SANE_PROC_NUMBER or csf_load.fifteen >= MAX_SANE_PROC_NUMBER then
+        set csf_degraded to yes
+    end
+    if csf_uptime.seconds >= MAX_SANE_PROC_NUMBER then
+        set csf_degraded to yes
+    end
     if has_negative_number(csf_stat_text) is yes or has_negative_number(csf_meminfo_text) is yes then
         set csf_degraded to yes
     end
     set csf_load_words to split_words(csf_load_file.text)
-    if length(csf_load_words) < 4 then
+    if length(csf_load_words) is not 5 then
         set csf_degraded to yes
     else
-        if number_or(csf_load_words[0], nothing) is nothing then
-            set csf_degraded to yes
-        end
-        if not is_task_counts(csf_load_words[3]) then
-            set csf_degraded to yes
-        end
-        if length(csf_load_words) > 4 then
-            if number_or(csf_load_words[4], nothing) is nothing then
+        for each csf_load_index in [0, 1, 2]
+            set csf_load_token to number_or(csf_load_words[csf_load_index], nothing)
+            if csf_load_token is nothing then
+                set csf_degraded to yes
+            else if csf_load_token < 0 or csf_load_token >= MAX_SANE_PROC_NUMBER then
                 set csf_degraded to yes
             end
         end
+        if not is_task_counts(csf_load_words[3]) then
+            set csf_degraded to yes
+        else
+            set csf_task_parts to text.split(csf_load_words[3], "/")
+            set csf_task_running to number_or(text_at(csf_task_parts, 0, ""), nothing)
+            set csf_task_total to number_or(text_at(csf_task_parts, 1, ""), nothing)
+            if csf_task_running is nothing or csf_task_total is nothing then
+                set csf_degraded to yes
+            else if csf_task_running < 0 or csf_task_total < 0 then
+                set csf_degraded to yes
+            else if csf_task_running >= MAX_SANE_PROC_NUMBER or csf_task_total >= MAX_SANE_PROC_NUMBER then
+                set csf_degraded to yes
+            else if math.floor(csf_task_running) is not csf_task_running or math.floor(csf_task_total) is not csf_task_total then
+                set csf_degraded to yes
+            end
+        end
+        set csf_last_pid_token to number_or(csf_load_words[4], nothing)
+        if csf_last_pid_token is nothing then
+            set csf_degraded to yes
+        else if csf_last_pid_token < 0 or csf_last_pid_token >= MAX_SANE_PROC_NUMBER then
+            set csf_degraded to yes
+        else if math.floor(csf_last_pid_token) is not csf_last_pid_token then
+            set csf_degraded to yes
+        end
+    end
+    if finite_or(csf_load.running, -1) < 0 or finite_or(csf_load.total_tasks, -1) < 0 or finite_or(csf_load.last_pid, -1) < 0 then
+        set csf_degraded to yes
+    end
+    if csf_load.running >= MAX_SANE_PROC_NUMBER or csf_load.total_tasks >= MAX_SANE_PROC_NUMBER or csf_load.last_pid >= MAX_SANE_PROC_NUMBER then
+        set csf_degraded to yes
+    end
+    if math.floor(csf_load.running) is not csf_load.running or math.floor(csf_load.total_tasks) is not csf_load.total_tasks or math.floor(csf_load.last_pid) is not csf_load.last_pid then
+        set csf_degraded to yes
     end
     set csf_uptime_words to split_words(csf_uptime_file.text)
     if length(csf_uptime_words) < 2 then
         set csf_degraded to yes
-    else if number_or(csf_uptime_words[0], nothing) is nothing then
-        set csf_degraded to yes
+    else
+        for each csf_uptime_index in [0, 1]
+            set csf_uptime_token to number_or(csf_uptime_words[csf_uptime_index], nothing)
+            if csf_uptime_token is nothing then
+                set csf_degraded to yes
+            else if csf_uptime_token < 0 or csf_uptime_token >= MAX_SANE_PROC_NUMBER then
+                set csf_degraded to yes
+            end
+        end
     end
     set csf_errors to []
     if csf_stat_file.ok is no then
@@ -511,11 +1183,37 @@ to collect_snapshot_from(csf_root)
     if csf_uptime_file.ok is no then
         set csf_errors to push(csf_errors, "uptime unavailable: " + csf_uptime_file.message)
     end
+    if csf_parsed.aggregate.invalid is yes then
+        set csf_errors to push(csf_errors, "invalid aggregate cpu counters in stat")
+    end
+    for each csf_core in csf_parsed.cores
+        if csf_core.invalid is yes then
+            set csf_errors to push(csf_errors, "invalid per-core cpu counters in stat")
+        end
+    end
     if csf_parsed.duplicate_aggregate is yes then
         set csf_errors to push(csf_errors, "duplicate aggregate cpu rows in stat")
     end
     if csf_parsed.duplicate_cores is yes then
         set csf_errors to push(csf_errors, "duplicate per-core rows in stat")
+    end
+    if csf_parsed.cores_truncated is yes then
+        set csf_errors to push(csf_errors, "core count exceeded " + to_text(CORE_MAX_CORES) + " limit in stat")
+    end
+    if csf_parsed.sanitized_names is yes then
+        set csf_errors to push(csf_errors, "control characters sanitized in core names")
+    end
+    if csf_parsed.malformed_names is yes then
+        set csf_errors to push(csf_errors, "malformed per-core cpu names in stat")
+    end
+    if csf_memory.invalid is yes then
+        set csf_errors to push(csf_errors, "meminfo contains invalid entries")
+    end
+    if finite_or(csf_memory.total, -1) < 0 or finite_or(csf_memory.used, -1) < 0 or finite_or(csf_memory.swap_total, -1) < 0 or finite_or(csf_memory.swap_used, -1) < 0 then
+        set csf_errors to push(csf_errors, "meminfo contains non-finite values")
+    end
+    if finite_or(csf_load.one, -1) < 0 or finite_or(csf_load.five, -1) < 0 or finite_or(csf_load.fifteen, -1) < 0 then
+        set csf_errors to push(csf_errors, "loadavg contains non-finite values")
     end
     if csf_degraded is yes and length(csf_errors) is 0 then
         set csf_errors to push(csf_errors, "proc data is incomplete or malformed")
@@ -568,23 +1266,36 @@ to collect_view(cvw_history, cvw_interval)
 end
 // ---- Sparklines and layout helpers --------------------------------------
 to level_for(lvf_value)
-    set lvf_index to math.floor(clamp(lvf_value, 0, 100) / 100 * length(SPARK_LEVELS))
+    set lvf_index to math.floor(clamp(finite_or(lvf_value, 0), 0, 100) / 100 * length(SPARK_LEVELS))
     give back clamp(lvf_index, 0, length(SPARK_LEVELS) - 1)
 end
 to render_spark(rsp_values, rsp_width, rsp_levels)
-    if rsp_width <= 0 then
+    set rsp_width_safe to clamp(math.floor(finite_or(rsp_width, 0)), 0, RENDER_MAX_WIDTH)
+    if rsp_width_safe <= 0 then
         give back ""
     end
-    set rsp_start to larger(0, length(rsp_values) - rsp_width)
-    set rsp_shown to length(rsp_values) - rsp_start
-    set rsp_padding to rsp_width - rsp_shown
+    set rsp_values_safe to rsp_values
+    if is_list(rsp_values_safe) is no then
+        set rsp_values_safe to []
+    end
+    set rsp_levels_safe to rsp_levels
+    if is_list(rsp_levels_safe) is no or length(rsp_levels_safe) is 0 then
+        set rsp_levels_safe to SPARK_LEVELS
+    end
+    set rsp_start to larger(0, length(rsp_values_safe) - rsp_width_safe)
+    set rsp_shown to length(rsp_values_safe) - rsp_start
+    set rsp_padding to rsp_width_safe - rsp_shown
     if rsp_padding < 0 then
         set rsp_padding to 0
     end
     set rsp_out to repeat_text(" ", rsp_padding)
     set rsp_index to rsp_start
-    while rsp_index < length(rsp_values)
-        set rsp_out to rsp_out + rsp_levels[level_for(rsp_values[rsp_index])]
+    while rsp_index < length(rsp_values_safe)
+        set rsp_level to level_for(rsp_values_safe[rsp_index])
+        if rsp_level >= length(rsp_levels_safe) then
+            set rsp_level to length(rsp_levels_safe) - 1
+        end
+        set rsp_out to rsp_out + rsp_levels_safe[rsp_level]
         set rsp_index to rsp_index + 1
     end
     give back rsp_out
@@ -602,13 +1313,14 @@ to sparkline_for(spf_values, spf_width, spf_style)
     give back sparkline(spf_values, spf_width)
 end
 to bar(bar_percent, bar_width)
-    if bar_width <= 0 then
+    set bar_width_safe to clamp(math.floor(finite_or(bar_width, 0)), 0, RENDER_MAX_WIDTH)
+    if bar_width_safe <= 0 then
         give back ""
     end
-    set bar_filled to math.floor(clamp(bar_percent, 0, 100) / 100 * bar_width)
+    set bar_filled to math.floor(clamp(finite_or(bar_percent, 0), 0, 100) / 100 * bar_width_safe)
     set bar_out to ""
     set bar_index to 0
-    while bar_index < bar_width
+    while bar_index < bar_width_safe
         if bar_index < bar_filled then
             set bar_out to bar_out + "="
         else
@@ -619,27 +1331,39 @@ to bar(bar_percent, bar_width)
     give back bar_out
 end
 to fit(fit_value, fit_width)
-    if fit_width <= 0 then
+    set fit_width_safe to clamp(math.floor(finite_or(fit_width, 0)), 0, RENDER_MAX_WIDTH)
+    if fit_width_safe <= 0 then
         give back ""
     end
-    if length(fit_value) > fit_width then
-        give back text.slice(fit_value, 0, fit_width)
+    set fit_text to fit_value
+    if is_text(fit_text) is no then
+        set fit_text to ""
     end
-    give back text.pad(fit_value, fit_width, " ")
+    if length(fit_text) > fit_width_safe then
+        give back text.slice(fit_text, 0, fit_width_safe)
+    end
+    give back text.pad(fit_text, fit_width_safe, " ")
 end
 to fit_right(frt_value, frt_width)
-    if frt_width <= 0 then
+    set frt_width_safe to clamp(math.floor(finite_or(frt_width, 0)), 0, RENDER_MAX_WIDTH)
+    if frt_width_safe <= 0 then
         give back ""
     end
-    set frt_shortened to frt_value
-    if length(frt_value) > frt_width then
-        set frt_shortened to text.slice(frt_value, 0, frt_width)
+    set frt_text to frt_value
+    if is_text(frt_text) is no then
+        set frt_text to ""
     end
-    give back text.align(frt_shortened, frt_width, "right")
+    set frt_shortened to frt_text
+    if length(frt_text) > frt_width_safe then
+        set frt_shortened to text.slice(frt_text, 0, frt_width_safe)
+    end
+    give back text.align(frt_shortened, frt_width_safe, "right")
 end
 // ---- Navigation state ----------------------------------------------------
 to initial_state(ist_width, ist_page_size)
-    give back {focus: "cpu", show_help: no, paused: no, running: yes, width: larger(20, ist_width), page_size: larger(1, ist_page_size), core_offset: 0, message: "", style: "block"}
+    set ist_width_safe to clamp(math.floor(finite_or(ist_width, 52)), 20, 400)
+    set ist_page_safe to clamp(math.floor(finite_or(ist_page_size, 8)), 1, 500)
+    give back {focus: "cpu", show_help: no, paused: no, running: yes, width: ist_width_safe, page_size: ist_page_safe, core_offset: 0, message: "", style: "block"}
 end
 to cycle_focus(cfc_focus)
     if cfc_focus is "cpu" then
@@ -659,7 +1383,11 @@ to keep_cores_visible(kcv_state, kcv_count)
     give back kcv_state
 end
 to apply_key(aky_state, aky_key, aky_core_count)
-    set aky_command to text.lowercase(text.trim(aky_key))
+    set aky_key_safe to aky_key
+    if is_text(aky_key_safe) is no then
+        set aky_key_safe to "q"
+    end
+    set aky_command to text.lowercase(text.trim(aky_key_safe))
     if aky_command is "q" or aky_command is "quit" or aky_command is "exit" or aky_command is "" then
         set aky_state.running to no
         give back aky_state
@@ -712,30 +1440,184 @@ to apply_key(aky_state, aky_key, aky_core_count)
     give back keep_cores_visible(aky_state, aky_core_count)
 end
 // ---- Rendering -----------------------------------------------------------
+to safe_render_state(srs_state)
+    import BtopState
+    set srs_width to clamp(math.floor(finite_or(BtopState.field(srs_state, "width", 52), 52)), 20, RENDER_MAX_WIDTH)
+    set srs_page_size to clamp(math.floor(finite_or(BtopState.field(srs_state, "page_size", 8), 8)), 1, RENDER_MAX_PAGE)
+    set srs_focus to BtopState.field(srs_state, "focus", "cpu")
+    if srs_focus is not "cpu" and srs_focus is not "memory" and srs_focus is not "system" then
+        set srs_focus to "cpu"
+    end
+    set srs_style to BtopState.field(srs_state, "style", "block")
+    if srs_style is not "ascii" then
+        set srs_style to "block"
+    end
+    set srs_show_help to no
+    if BtopState.field(srs_state, "show_help", no) is yes then
+        set srs_show_help to yes
+    end
+    set srs_paused to no
+    if BtopState.field(srs_state, "paused", no) is yes then
+        set srs_paused to yes
+    end
+    set srs_running to no
+    if BtopState.field(srs_state, "running", yes) is yes then
+        set srs_running to yes
+    end
+    set srs_message to BtopState.field(srs_state, "message", "")
+    if is_text(srs_message) is no then
+        set srs_message to ""
+    end
+    set srs_core_offset to clamp(math.floor(finite_or(BtopState.field(srs_state, "core_offset", 0), 0)), 0, 1000000)
+    give back {focus: srs_focus, show_help: srs_show_help, paused: srs_paused, running: srs_running, width: srs_width, page_size: srs_page_size, core_offset: srs_core_offset, message: srs_message, style: srs_style}
+end
+to safe_render_view(srv_view)
+    import BtopState
+    set srv_cpu_usage to clamp(finite_or(BtopState.field(srv_view, "cpu_usage", 0), 0), 0, 100)
+    set srv_cores_input to BtopState.field(srv_view, "cores", [])
+    if is_list(srv_cores_input) is no then
+        set srv_cores_input to []
+    end
+    set srv_cores to []
+    for each srv_core in srv_cores_input
+        if is_record(srv_core) and length(srv_cores) < CORE_MAX_CORES then
+            set srv_core_name to BtopState.field(srv_core, "name", "cpu0")
+            if is_text(srv_core_name) is no then
+                set srv_core_name to "cpu0"
+            else
+                set srv_core_name to sanitize_display_text(srv_core_name)
+            end
+            if srv_core_name is "" then
+                set srv_core_name to "cpu0"
+            end
+            set srv_core_usage to clamp(finite_or(BtopState.field(srv_core, "usage", 0), 0), 0, 100)
+            set srv_cores to push(srv_cores, {name: srv_core_name, usage: srv_core_usage})
+        end
+    end
+    set srv_mem_input to BtopState.field(srv_view, "memory", {})
+    if is_record(srv_mem_input) is no then
+        set srv_mem_input to {}
+    end
+    set srv_memory to {total: clamp(finite_or(BtopState.field(srv_mem_input, "total", 0), 0), 0, 1000000000000000), free: clamp(finite_or(BtopState.field(srv_mem_input, "free", 0), 0), 0, 1000000000000000), available: clamp(finite_or(BtopState.field(srv_mem_input, "available", 0), 0), 0, 1000000000000000), buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: clamp(finite_or(BtopState.field(srv_mem_input, "swap_total", 0), 0), 0, 1000000000000000), swap_free: 0, used: clamp(finite_or(BtopState.field(srv_mem_input, "used", 0), 0), 0, 1000000000000000), used_percent: clamp(finite_or(BtopState.field(srv_mem_input, "used_percent", 0), 0), 0, 100), available_percent: clamp(finite_or(BtopState.field(srv_mem_input, "available_percent", 0), 0), 0, 100), cache: clamp(finite_or(BtopState.field(srv_mem_input, "cache", 0), 0), 0, 1000000000000000), swap_used: clamp(finite_or(BtopState.field(srv_mem_input, "swap_used", 0), 0), 0, 1000000000000000), swap_percent: clamp(finite_or(BtopState.field(srv_mem_input, "swap_percent", 0), 0), 0, 100)}
+    set srv_load_input to BtopState.field(srv_view, "load", {})
+    if is_record(srv_load_input) is no then
+        set srv_load_input to {}
+    end
+    set srv_load to {one: clamp(finite_or(BtopState.field(srv_load_input, "one", 0), 0), 0, 1000000000), five: clamp(finite_or(BtopState.field(srv_load_input, "five", 0), 0), 0, 1000000000), fifteen: clamp(finite_or(BtopState.field(srv_load_input, "fifteen", 0), 0), 0, 1000000000), running: clamp(math.floor(finite_or(BtopState.field(srv_load_input, "running", 0), 0)), 0, 1000000000), total_tasks: clamp(math.floor(finite_or(BtopState.field(srv_load_input, "total_tasks", 0), 0)), 0, 1000000000), last_pid: clamp(math.floor(finite_or(BtopState.field(srv_load_input, "last_pid", 0), 0)), 0, 1000000000)}
+    set srv_uptime_input to BtopState.field(srv_view, "uptime", {})
+    if is_record(srv_uptime_input) is no then
+        set srv_uptime_input to {}
+    end
+    set srv_uptime_seconds to clamp(finite_or(BtopState.field(srv_uptime_input, "seconds", 0), 0), 0, 315360000000)
+    set srv_uptime_text to BtopState.field(srv_uptime_input, "text", format_duration(srv_uptime_seconds))
+    if is_text(srv_uptime_text) is no then
+        set srv_uptime_text to format_duration(srv_uptime_seconds)
+    end
+    set srv_uptime to {seconds: srv_uptime_seconds, text: srv_uptime_text}
+    set srv_cpu_count to clamp(math.floor(finite_or(BtopState.field(srv_view, "cpu_count", 1), 1)), 1, CORE_MAX_CORES)
+    set srv_time_text to BtopState.field(srv_view, "time_text", "00:00:00")
+    if is_text(srv_time_text) is no then
+        set srv_time_text to "00:00:00"
+    end
+    set srv_history_input to BtopState.field(srv_view, "history", {})
+    if is_record(srv_history_input) is no then
+        set srv_history_input to {}
+    end
+    set srv_capacity to clamp(math.floor(finite_or(BtopState.field(srv_history_input, "capacity", 60), 60)), 1, CORE_MAX_HISTORY_CAPACITY)
+    set srv_hist_cpu to BtopState.field(srv_history_input, "cpu", [])
+    if is_list(srv_hist_cpu) is no then
+        set srv_hist_cpu to []
+    end
+    set srv_hist_mem to BtopState.field(srv_history_input, "mem", [])
+    if is_list(srv_hist_mem) is no then
+        set srv_hist_mem to []
+    end
+    set srv_hist_swap to BtopState.field(srv_history_input, "swap", [])
+    if is_list(srv_hist_swap) is no then
+        set srv_hist_swap to []
+    end
+    set srv_hist_cores_input to BtopState.field(srv_history_input, "cores", [])
+    if is_list(srv_hist_cores_input) is no then
+        set srv_hist_cores_input to []
+    end
+    set srv_hist_cores to []
+    for each srv_hist_core in srv_hist_cores_input
+        if is_record(srv_hist_core) and length(srv_hist_cores) < CORE_MAX_CORES then
+            set srv_hist_name to BtopState.field(srv_hist_core, "name", "cpu0")
+            if is_text(srv_hist_name) is no then
+                set srv_hist_name to "cpu0"
+            else
+                set srv_hist_name to sanitize_display_text(srv_hist_name)
+            end
+            if srv_hist_name is "" then
+                set srv_hist_name to "cpu0"
+            end
+            set srv_hist_values to BtopState.field(srv_hist_core, "values", [])
+            if is_list(srv_hist_values) is no then
+                set srv_hist_values to []
+            end
+            set srv_hist_cores to push(srv_hist_cores, {name: srv_hist_name, values: srv_hist_values})
+        end
+    end
+    set srv_history to {capacity: srv_capacity, cpu: srv_hist_cpu, mem: srv_hist_mem, swap: srv_hist_swap, cores: srv_hist_cores}
+    set srv_degraded to no
+    if BtopState.field(srv_view, "degraded", no) is yes then
+        set srv_degraded to yes
+    end
+    set srv_errors_input to BtopState.field(srv_view, "errors", [])
+    if is_list(srv_errors_input) is no then
+        set srv_errors_input to []
+    end
+    set srv_errors to []
+    for each srv_error in srv_errors_input
+        if is_text(srv_error) then
+            set srv_errors to push(srv_errors, srv_error)
+        end
+    end
+    set srv_proc_root to BtopState.field(srv_view, "proc_root", "/proc")
+    if is_text(srv_proc_root) is no then
+        set srv_proc_root to "/proc"
+    end
+    give back {cpu_usage: srv_cpu_usage, cores: srv_cores, memory: srv_memory, load: srv_load, uptime: srv_uptime, cpu_count: srv_cpu_count, time_text: srv_time_text, history: srv_history, total_cores: length(srv_cores), proc_root: srv_proc_root, degraded: srv_degraded, errors: srv_errors}
+end
 to panel_label(pnl_title, pnl_state, pnl_focus)
-    if pnl_state.focus is pnl_focus then
-        give back "> " + pnl_title
+    if is_record(pnl_state) is yes then
+        if pnl_state.focus is pnl_focus then
+            give back "> " + pnl_title
+        end
     end
     give back "  " + pnl_title
 end
 to panel_rule(prl_title, prl_width)
-    if prl_width < 6 then
-        give back prl_title
+    set prl_width_safe to clamp(math.floor(finite_or(prl_width, 0)), 0, RENDER_MAX_WIDTH)
+    set prl_title_safe to prl_title
+    if is_text(prl_title_safe) is no then
+        set prl_title_safe to ""
     end
-    set prl_inner to prl_width - 2
-    set prl_label to " " + prl_title + " "
+    if prl_width_safe < 6 then
+        give back prl_title_safe
+    end
+    set prl_inner to prl_width_safe - 2
+    set prl_label to " " + prl_title_safe + " "
     if length(prl_label) > prl_inner then
         set prl_label to text.slice(prl_label, 0, prl_inner)
     end
     give back "+" + prl_label + repeat_text("-", prl_inner - length(prl_label)) + "+"
 end
 to panel_line(pln_content, pln_width)
-    if pln_width < 6 then
-        give back pln_content
+    set pln_width_safe to clamp(math.floor(finite_or(pln_width, 0)), 0, RENDER_MAX_WIDTH)
+    set pln_content_safe to pln_content
+    if is_text(pln_content_safe) is no then
+        set pln_content_safe to ""
     end
-    give back "| " + fit(pln_content, pln_width - 4) + " |"
+    if pln_width_safe < 6 then
+        give back pln_content_safe
+    end
+    give back "| " + fit(pln_content_safe, pln_width_safe - 4) + " |"
 end
 to render_cpu_panel(rcp_view, rcp_state)
+    set rcp_view to safe_render_view(rcp_view)
+    set rcp_state to safe_render_state(rcp_state)
     set rcp_width to rcp_state.width
     set rcp_spark_width to larger(8, rcp_width - 4)
     set rcp_lines to []
@@ -751,7 +1633,7 @@ to render_cpu_panel(rcp_view, rcp_state)
         for each rcp_index from rcp_offset to rcp_last
             set rcp_core to rcp_cores[rcp_index]
             set rcp_values to core_values(rcp_view.history.cores, rcp_core.name)
-            set rcp_prefix to fit(rcp_core.name, 8) + " " + fit_right(format_decimal(rcp_core.usage, 1) + "%", 6) + " "
+            set rcp_prefix to fit(sanitize_display_text(rcp_core.name), 8) + " " + fit_right(format_decimal(rcp_core.usage, 1) + "%", 6) + " "
             set rcp_row_width to larger(1, rcp_spark_width - length(rcp_prefix))
             set rcp_lines to push(rcp_lines, panel_line(rcp_prefix + sparkline_for(rcp_values, rcp_row_width, rcp_state.style), rcp_width))
         end
@@ -762,6 +1644,8 @@ to render_cpu_panel(rcp_view, rcp_state)
     give back rcp_lines
 end
 to render_mem_panel(rmp_view, rmp_state)
+    set rmp_view to safe_render_view(rmp_view)
+    set rmp_state to safe_render_state(rmp_state)
     set rmp_width to rmp_state.width
     set rmp_spark_width to larger(8, rmp_width - 4)
     set rmp_memory to rmp_view.memory
@@ -778,6 +1662,8 @@ to render_mem_panel(rmp_view, rmp_state)
     give back rmp_lines
 end
 to render_system_panel(rspn_view, rspn_state)
+    set rspn_view to safe_render_view(rspn_view)
+    set rspn_state to safe_render_state(rspn_state)
     set rspn_width to rspn_state.width
     set rspn_load to rspn_view.load
     set rspn_lines to []
@@ -796,6 +1682,8 @@ to ansi_clear()
     give back anc_escape + "[2J" + anc_escape + "[H"
 end
 to render_screen(rsc_view, rsc_state)
+    set rsc_view to safe_render_view(rsc_view)
+    set rsc_state to safe_render_state(rsc_state)
     set rsc_lines to []
     set rsc_header to "BT-TOP-RB  " + rsc_view.time_text + "  " + to_text(rsc_view.cpu_count) + " CPUs  up " + format_duration(rsc_view.uptime.seconds)
     if rsc_view.degraded is yes then
@@ -822,7 +1710,11 @@ to render_screen(rsc_view, rsc_state)
     end
     set rsc_status to rsc_status + rsc_state.message
     set rsc_lines to push(rsc_lines, fit(rsc_status, rsc_state.width))
-    give back text.join(rsc_lines, "\n")
+    set rsc_clean_lines to []
+    for each rsc_clean_line in rsc_lines
+        set rsc_clean_lines to push(rsc_clean_lines, sanitize_display_text(rsc_clean_line))
+    end
+    give back text.join(rsc_clean_lines, "\n")
 end
 // ---- CLI -----------------------------------------------------------------
 to equals_value(eqv_argument, eqv_prefix)
@@ -878,6 +1770,10 @@ to parse_proc_root_option(ppr_options, ppr_value)
     set ppr_clean to text.trim(ppr_value)
     if ppr_clean is "" then
         set ppr_options.errors to push(ppr_options.errors, "proc root must not be empty")
+    else if has_control_chars(ppr_clean) is yes then
+        set ppr_options.errors to push(ppr_options.errors, "proc root must not contain control characters")
+    else if path_has_traversal(ppr_clean) is yes then
+        set ppr_options.errors to push(ppr_options.errors, "proc root must not contain '..' path components")
     else
         set ppr_options.proc_root to ppr_clean
     end
@@ -902,6 +1798,12 @@ to sanitize_options(sop_options)
         if sop_options.history is "" then
             set sop_options.errors to push(sop_options.errors, "--history must not be empty")
             set sop_options.history to nothing
+        else if has_control_chars(sop_options.history) is yes then
+            set sop_options.errors to push(sop_options.errors, "--history must not contain control characters")
+            set sop_options.history to nothing
+        else if path_has_traversal(sop_options.history) is yes then
+            set sop_options.errors to push(sop_options.errors, "--history must not contain '..' path components")
+            set sop_options.history to nothing
         end
     end
     if sop_options.no_history is yes then
@@ -912,6 +1814,28 @@ to sanitize_options(sop_options)
         if sop_options.lock_path is "" then
             set sop_options.errors to push(sop_options.errors, "--lock must not be empty")
             set sop_options.lock_path to nothing
+        else
+            if sop_options.use_lock is yes and is_text(sop_options.history) then
+                if BtopState.paths_collide(sop_options.history, sop_options.lock_path) is yes then
+                    set sop_options.errors to push(sop_options.errors, "--lock must differ from --history")
+                    set sop_options.lock_path to nothing
+                end
+            end
+            if sop_options.use_lock is yes and is_text(sop_options.history) and is_text(sop_options.lock_path) then
+                if BtopState.paths_collide(BtopState.backup_path(sop_options.history), sop_options.lock_path) is yes then
+                    set sop_options.errors to push(sop_options.errors, "--lock must differ from the checkpoint backup")
+                    set sop_options.lock_path to nothing
+                end
+            end
+            if is_text(sop_options.lock_path) then
+                if has_control_chars(sop_options.lock_path) is yes then
+                    set sop_options.errors to push(sop_options.errors, "--lock must not contain control characters")
+                    set sop_options.lock_path to nothing
+                else if path_has_traversal(sop_options.lock_path) is yes then
+                    set sop_options.errors to push(sop_options.errors, "--lock must not contain '..' path components")
+                    set sop_options.lock_path to nothing
+                end
+            end
         end
     end
     if sop_options.use_lock is yes and sop_options.lock_explicit is no and is_text(sop_options.history) and sop_options.lock_path is nothing then
@@ -932,18 +1856,10 @@ to sanitize_options(sop_options)
     else if sop_options.format_explicit is yes then
         set sop_options.once to yes
     end
-    if sop_options.use_lock is yes and is_text(sop_options.history) and is_text(sop_options.lock_path) then
-        if BtopState.paths_collide(sop_options.history, sop_options.lock_path) is yes then
-            set sop_options.errors to push(sop_options.errors, "--lock must differ from --history")
-        end
-        if BtopState.paths_collide(BtopState.backup_path(sop_options.history), sop_options.lock_path) is yes then
-            set sop_options.errors to push(sop_options.errors, "--lock must differ from the checkpoint backup")
-        end
-    end
     give back sop_options
 end
 to parse_args(par_arg)
-    set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, summary: no, dump_config: no, repair: no, check_state: no, clean_temps: no, errors: []}
+    set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, force: no, use_lock: yes, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, summary: no, dump_config: no, repair: no, check_state: no, clean_temps: no, errors: []}
     set par_index to 0
     while par_index < length(par_arg)
         set par_argument to par_arg[par_index]
@@ -1003,6 +1919,8 @@ to parse_args(par_arg)
             set par_options.history to nothing
         else if par_argument is "--reset-history" then
             set par_options.reset_history to yes
+        else if par_argument is "--force" then
+            set par_options.force to yes
         else if par_argument is "--persist" then
             set par_options.history to ".btop-rb.ckpt"
         else if text.starts_with(par_argument, "--history=") then
@@ -1100,7 +2018,8 @@ to parse_args(par_arg)
     give back sanitize_options(par_options)
 end
 to help_text()
-    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rbl                 interactive monitor\n  rb run src/btop-rb.rbl --once          print one snapshot\n  rb run src/btop-rb.rbl --json          print one snapshot as JSON\n  rb run src/btop-rb.rbl --format=csv    print one snapshot as CSV\n  rb run src/btop-rb.rbl --ascii         use ASCII sparklines\n  rb run src/btop-rb.rbl --interval=2    seconds between samples\n  rb run src/btop-rb.rbl --width=60      panel width\n  rb run src/btop-rb.rbl --page-size=8   visible core rows\n  rb run src/btop-rb.rbl --capacity=60   sparkline history length\n  rb run src/btop-rb.rbl --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rbl --history FILE  persist history across runs\n  rb run src/btop-rb.rbl --persist       use .btop-rb.ckpt\n  rb run src/btop-rb.rbl --reset-history discard saved history\n  rb run src/btop-rb.rbl --repair        restore a corrupt history from backup\n  rb run src/btop-rb.rbl --no-history    disable persistence\n  rb run src/btop-rb.rbl --lock FILE     single-instance lock path\n  rb run src/btop-rb.rbl --lock-stale-age=N reclaim an old live lock\n  rb run src/btop-rb.rbl --no-lock       bypass the instance lock\n  rb run src/btop-rb.rbl --max-refreshes=N stop after N sample refreshes\n  rb run src/btop-rb.rbl --csv           print one snapshot as CSV\n  rb run src/btop-rb.rbl --summary       append history summary\n  rb run src/btop-rb.rbl --dump-config   print the effective configuration\n  rb run src/btop-rb.rbl --check-state   validate checkpoint, backup and lock\n  rb run src/btop-rb.rbl --clean-temps   remove orphaned write temp files\n  rb run src/btop-rb.rbl --version       print the version\n\nOptions accept both --flag=value and --flag value forms. A bare -- ends option\nparsing; btop-rb accepts no positional arguments, so trailing values are errors.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)\n\nHistory files are checksummed and written through a temp-file rename. The\nprevious good file is kept as FILE.bak, and a corrupt primary is quarantined\nand restored from the backup when possible."
+    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rbl                 interactive monitor\n  rb run src/btop-rb.rbl --once          print one snapshot\n  rb run src/btop-rb.rbl --json          print one snapshot as JSON\n  rb run src/btop-rb.rbl --format=csv    print one snapshot as CSV\n  rb run src/btop-rb.rbl --ascii         use ASCII sparklines\n  rb run src/btop-rb.rbl --interval=2    seconds between samples\n  rb run src/btop-rb.rbl --width=60      panel width\n  rb run src/btop-rb.rbl --page-size=8   visible core rows\n  rb run src/btop-rb.rbl --capacity=60   sparkline history length\n  rb run src/btop-rb.rbl --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rbl --history FILE  persist history across runs\n  rb run src/btop-rb.rbl --persist       use .btop-rb.ckpt\n  rb run src/btop-rb.rbl --reset-history discard saved history
+  rb run src/btop-rb.rbl --force         replace/delete non-checkpoint files\n  rb run src/btop-rb.rbl --repair        restore a corrupt history from backup\n  rb run src/btop-rb.rbl --no-history    disable persistence\n  rb run src/btop-rb.rbl --lock FILE     single-instance lock path\n  rb run src/btop-rb.rbl --lock-stale-age=N reclaim an old live lock\n  rb run src/btop-rb.rbl --no-lock       bypass the instance lock\n  rb run src/btop-rb.rbl --max-refreshes=N stop after N sample refreshes\n  rb run src/btop-rb.rbl --csv           print one snapshot as CSV\n  rb run src/btop-rb.rbl --summary       append history summary\n  rb run src/btop-rb.rbl --dump-config   print the effective configuration\n  rb run src/btop-rb.rbl --check-state   validate checkpoint, backup and lock\n  rb run src/btop-rb.rbl --clean-temps   remove orphaned write temp files\n  rb run src/btop-rb.rbl --version       print the version\n\nOptions accept both --flag=value and --flag value forms. A bare -- ends option\nparsing; btop-rb accepts no positional arguments, so trailing values are errors.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)\n\nHistory files are checksummed and written through a temp-file rename. The\nprevious good file is kept as FILE.bak, and a corrupt primary is quarantined\nand restored from the backup when possible."
 end
 to version_text()
     give back APP_NAME + " " + APP_VERSION
@@ -1118,7 +2037,7 @@ to state_for(stf_options)
 end
 to trim_history_capacity(thc_history, thc_capacity)
     import BtopState
-    set thc_cap to larger(1, math.floor(thc_capacity))
+    set thc_cap to clamp(math.floor(finite_or(thc_capacity, 1)), 1, CORE_MAX_HISTORY_CAPACITY)
     set thc_history.capacity to thc_cap
     set thc_cpu to BtopState.field(thc_history, "cpu", [])
     set thc_mem to BtopState.field(thc_history, "mem", [])
@@ -1151,7 +2070,15 @@ to open_history(oh_options)
     set oh_history to initial_history(oh_options.capacity)
     set oh_loaded to {ok: yes, history: oh_history, recovered: no, fresh: yes, backup: "", backup_used: no, message: ""}
     if is_text(oh_options.history) then
-        set oh_loaded to BtopState.load_or_recover_checkpoint(oh_options.history, oh_options.capacity)
+        set oh_force to no
+        if BtopState.field(oh_options, "force", no) is yes then
+            set oh_force to yes
+        end
+        set oh_root to BtopState.field(oh_options, "proc_root", "/proc")
+        if is_text(oh_root) is no then
+            set oh_root to "/proc"
+        end
+        set oh_loaded to BtopState.load_or_recover_checkpoint_for_root(oh_options.history, oh_options.capacity, oh_force, oh_root)
         if oh_loaded.history is not nothing then
             set oh_history to oh_loaded.history
         end
@@ -1169,6 +2096,10 @@ to apply_recovery_errors(are_view, are_loaded)
     if is_list(are_errors) is no then
         set are_errors to []
     end
+    if BtopState.field(are_loaded, "read_error", no) is yes then
+        set are_view.degraded to yes
+        set are_errors to push(are_errors, "checkpoint read error (left untouched): " + are_loaded.message)
+    end
     if are_loaded.recovered is yes then
         set are_view.degraded to yes
         if BtopState.field(are_loaded, "backup_used", no) is yes then
@@ -1178,7 +2109,12 @@ to apply_recovery_errors(are_view, are_loaded)
         end
     end
     if BtopState.field(are_loaded, "backup_used", no) is yes and are_loaded.recovered is no then
-        set are_errors to push(are_errors, "restored a missing checkpoint from its backup")
+        if text.trim(are_loaded.message) is "" then
+            set are_errors to push(are_errors, "restored a missing checkpoint from its backup")
+        else
+            set are_view.degraded to yes
+            set are_errors to push(are_errors, "checkpoint backup restore failed: " + are_loaded.message)
+        end
     end
     set are_view.errors to are_errors
     give back are_view
@@ -1219,7 +2155,27 @@ to persist_warning(pw_view)
     give back ""
 end
 to csv_escape(csv_value)
-    set csv_text to to_text(csv_value)
+    set csv_text to sanitize_csv_text(to_text(csv_value))
+    // Neutralize spreadsheet formula injection after leading whitespace or
+    // control characters, which spreadsheet importers may discard.
+    set csv_bytes to bytes.from_text(csv_text)
+    set csv_index to 0
+    set csv_check_index to nothing
+    while csv_index < length(csv_bytes)
+        set csv_byte to csv_bytes[csv_index]
+        if csv_byte > 32 and csv_byte is not 127 then
+            set csv_check_index to csv_index
+            set csv_index to length(csv_bytes)
+        else
+            set csv_index to csv_index + 1
+        end
+    end
+    if csv_check_index is not nothing then
+        set csv_trigger to csv_bytes[csv_check_index]
+        if csv_trigger is 61 or csv_trigger is 43 or csv_trigger is 45 or csv_trigger is 64 then
+            set csv_text to "'" + csv_text
+        end
+    end
     set csv_text to text.replace(csv_text, "\"", "\"\"")
     if text.contains(csv_text, ",") or text.contains(csv_text, "\"") or text.contains(csv_text, "\n") or text.contains(csv_text, "\r") then
         give back "\"" + csv_text + "\""
@@ -1227,6 +2183,7 @@ to csv_escape(csv_value)
     give back csv_text
 end
 to render_csv(rcsv_view)
+    set rcsv_view to safe_render_view(rcsv_view)
     set rcsv_lines to ["name,cpu_percent,mem_percent,swap_percent,degraded"]
     set rcsv_mem to rcsv_view.memory
     set rcsv_degraded to "no"
@@ -1244,7 +2201,7 @@ to config_payload(cfp_options)
     if cfp_options.ascii then
         set cfp_style to "ascii"
     end
-    give back {app: APP_NAME, version: APP_VERSION, interval: cfp_options.interval, width: cfp_options.width, page_size: cfp_options.page_size, capacity: cfp_options.capacity, capacity_explicit: cfp_options.capacity_explicit, ascii: cfp_options.ascii, style: cfp_style, proc_root: cfp_options.proc_root, history: cfp_options.history, no_history: cfp_options.no_history, reset_history: cfp_options.reset_history, repair: cfp_options.repair, check_state: cfp_options.check_state, clean_temps: cfp_options.clean_temps, summary: cfp_options.summary, once: cfp_options.once, use_lock: cfp_options.use_lock, lock_path: cfp_options.lock_path, lock_stale_age: cfp_options.lock_stale_age, max_refreshes: cfp_options.max_refreshes, format: cfp_options.format}
+    give back {app: APP_NAME, version: APP_VERSION, interval: cfp_options.interval, width: cfp_options.width, page_size: cfp_options.page_size, capacity: cfp_options.capacity, capacity_explicit: cfp_options.capacity_explicit, ascii: cfp_options.ascii, style: cfp_style, proc_root: cfp_options.proc_root, history: cfp_options.history, no_history: cfp_options.no_history, reset_history: cfp_options.reset_history, repair: cfp_options.repair, check_state: cfp_options.check_state, clean_temps: cfp_options.clean_temps, force: cfp_options.force, summary: cfp_options.summary, once: cfp_options.once, use_lock: cfp_options.use_lock, lock_path: cfp_options.lock_path, lock_stale_age: cfp_options.lock_stale_age, max_refreshes: cfp_options.max_refreshes, format: cfp_options.format}
 end
 to dump_config(dcf_options)
     give back json.stringify(config_payload(dcf_options))
@@ -1257,17 +2214,45 @@ to reset_history(rsh_options)
     if is_text(rsh_options.history) is no then
         give back {ok: no, deleted: no, message: "--reset-history requires --history FILE"}
     end
-    if files.exists(rsh_options.history) is no then
-        BtopState.remove_file_quiet(BtopState.backup_path(rsh_options.history))
+    set rsh_force to no
+    if BtopState.field(rsh_options, "force", no) is yes then
+        set rsh_force to yes
+    end
+    set rsh_primary_exists to files.exists(rsh_options.history)
+    set rsh_backup_path to BtopState.backup_path(rsh_options.history)
+    set rsh_backup_exists to no
+    if is_text(rsh_backup_path) then
+        set rsh_backup_exists to files.exists(rsh_backup_path)
+    end
+    if rsh_primary_exists is yes and rsh_force is no then
+        if BtopState.checkpoint_path_managed(rsh_options.history) is no then
+            give back {ok: no, deleted: no, message: "refusing to delete non-checkpoint file " + rsh_options.history + " without --force"}
+        end
+    end
+    if rsh_backup_exists is yes and rsh_force is no then
+        if BtopState.checkpoint_path_managed(rsh_backup_path) is no then
+            give back {ok: no, deleted: no, message: "refusing to delete non-checkpoint backup " + rsh_backup_path + " without --force"}
+        end
+    end
+    if rsh_primary_exists is no and rsh_backup_exists is no then
         give back {ok: yes, deleted: no, message: ""}
     end
-    try
-        files.delete(rsh_options.history)
-    catch rsh_error of Error rsh_problem
-        give back {ok: no, deleted: no, message: "cannot reset history " + rsh_options.history + ": " + rsh_problem.message}
+    set rsh_deleted to no
+    if rsh_primary_exists is yes then
+        try
+            files.delete(rsh_options.history)
+            set rsh_deleted to yes
+        catch rsh_error of Error rsh_problem
+            give back {ok: no, deleted: no, message: "cannot reset history " + rsh_options.history + ": " + rsh_problem.message}
+        end
     end
-    BtopState.remove_file_quiet(BtopState.backup_path(rsh_options.history))
-    give back {ok: yes, deleted: yes, message: ""}
+    if rsh_backup_exists is yes then
+        set rsh_backup_now to files.exists(rsh_backup_path)
+        if rsh_backup_now is yes then
+            BtopState.remove_file_quiet(rsh_backup_path)
+        end
+    end
+    give back {ok: yes, deleted: rsh_deleted, message: ""}
 end
 to cleanup_state_temps(cst_options)
     import BtopState
@@ -1383,42 +2368,64 @@ to repair_history(rph_options, rph_loaded)
             give back {ok: yes, restored: no, message: "primary checkpoint is valid"}
         end
     end
-    give back BtopState.restore_backup(rph_options.history)
+    set rph_force to no
+    if BtopState.field(rph_options, "force", no) is yes then
+        set rph_force to yes
+    end
+    set rph_root to BtopState.field(rph_options, "proc_root", "/proc")
+    if is_text(rph_root) is no then
+        set rph_root to "/proc"
+    end
+    give back BtopState.restore_backup_for_root(rph_options.history, rph_force, rph_root)
+end
+to once_result(ocr_options)
+    import BtopState
+    set ocr_opened to open_history(ocr_options)
+    set ocr_view to collect_view_from(ocr_opened.history, ocr_options.interval, ocr_options.proc_root)
+    set ocr_view to apply_recovery_errors(ocr_view, ocr_opened.loaded)
+    set ocr_view to persist_view(ocr_options, ocr_view)
+    set ocr_warning to persist_warning(ocr_view)
+    set ocr_ok to yes
+    if BtopState.field(ocr_view, "save_ok", yes) is no then
+        set ocr_ok to no
+    end
+    if ocr_options.summary then
+        set ocr_summary to BtopState.history_summary(ocr_view.history)
+        if ocr_options.json then
+            set ocr_view.summary to ocr_summary
+        else if ocr_options.format is "csv" then
+            set ocr_view.csv_summary to ocr_summary
+        end
+    end
+    set ocr_output to ""
+    if ocr_options.json then
+        set ocr_output to json.stringify(ocr_view)
+    else if ocr_options.format is "csv" then
+        set ocr_csv to render_csv(ocr_view)
+        if ocr_options.summary then
+            set ocr_json_summary to json.stringify(BtopState.history_summary(ocr_view.history))
+            set ocr_csv to ocr_csv + "\n# summary " + ocr_json_summary
+        end
+        set ocr_output to ocr_csv
+    else
+        set ocr_text to render_screen(ocr_view, state_for(ocr_options))
+        if ocr_options.summary then
+            set ocr_text to ocr_text + "\nsummary " + json.stringify(BtopState.history_summary(ocr_view.history))
+        end
+        set ocr_output to ocr_text
+    end
+    set ocr_status to 0
+    if ocr_ok is no then
+        set ocr_status to 1
+    end
+    give back {ok: ocr_ok, status: ocr_status, output: ocr_output, message: ocr_warning}
 end
 to once_output(oco_options)
-    import BtopState
-    set oco_opened to open_history(oco_options)
-    set oco_view to collect_view_from(oco_opened.history, oco_options.interval, oco_options.proc_root)
-    set oco_view to apply_recovery_errors(oco_view, oco_opened.loaded)
-    set oco_view to persist_view(oco_options, oco_view)
-    set oco_warning to persist_warning(oco_view)
-    if oco_warning is not "" then
-        console.error(oco_warning)
+    set oco_result to once_result(oco_options)
+    if oco_result.message is not "" then
+        console.error(oco_result.message)
     end
-    if oco_options.summary then
-        set oco_summary to BtopState.history_summary(oco_view.history)
-        if oco_options.json then
-            set oco_view.summary to oco_summary
-        else if oco_options.format is "csv" then
-            set oco_view.csv_summary to oco_summary
-        end
-    end
-    if oco_options.json then
-        give back json.stringify(oco_view)
-    end
-    if oco_options.format is "csv" then
-        set oco_csv to render_csv(oco_view)
-        if oco_options.summary then
-            set oco_json_summary to json.stringify(BtopState.history_summary(oco_view.history))
-            set oco_csv to oco_csv + "\n# summary " + oco_json_summary
-        end
-        give back oco_csv
-    end
-    set oco_text to render_screen(oco_view, state_for(oco_options))
-    if oco_options.summary then
-        set oco_text to oco_text + "\nsummary " + json.stringify(BtopState.history_summary(oco_view.history))
-    end
-    give back oco_text
+    give back oco_result.output
 end
 to run_once(ron_options)
     say once_output(ron_options)
@@ -1459,27 +2466,31 @@ to run_tui(rtu_options)
         console.error(rtu_warning)
     end
     say "Goodbye."
-    give back {ok: yes, history: rtu_view.history, refreshes: rtu_refreshes}
+    if BtopState.field(rtu_view, "save_ok", yes) is no then
+        give back {ok: no, status: 1, history: rtu_view.history, refreshes: rtu_refreshes, message: rtu_warning}
+    end
+    give back {ok: yes, status: 0, history: rtu_view.history, refreshes: rtu_refreshes, message: ""}
 end
-to main()
+to main_with_args(mwa_args)
     import BtopState
-    set mnt_options to parse_args(sys.argv())
+    set mnt_options to parse_args(mwa_args)
     if mnt_options.help then
         say help_text()
-        give back nothing
+        give back {ok: yes, status: 0, message: ""}
     end
     if mnt_options.version then
         say version_text()
-        give back nothing
+        give back {ok: yes, status: 0, message: ""}
     end
     if length(mnt_options.errors) > 0 then
-        say "Error: " + text.join(mnt_options.errors, "; ")
-        say "Run with --help for usage."
-        give back nothing
+        set mnt_error_text to text.join(mnt_options.errors, "; ")
+        console.error("Error: " + mnt_error_text)
+        console.error("Run with --help for usage.")
+        give back {ok: no, status: 2, message: mnt_error_text}
     end
     if mnt_options.dump_config then
         say dump_config(mnt_options)
-        give back nothing
+        give back {ok: yes, status: 0, message: ""}
     end
     if mnt_options.check_state is yes or mnt_options.clean_temps is yes then
         set mnt_cleanup to nothing
@@ -1492,7 +2503,17 @@ to main()
         else
             say check_state_text(mnt_options, mnt_report)
         end
-        give back nothing
+        if mnt_cleanup is not nothing then
+            if BtopState.field(mnt_cleanup, "ok", yes) is no then
+                set mnt_cleanup_message to text.join(BtopState.field(mnt_cleanup, "messages", []), "; ")
+                if text.trim(mnt_cleanup_message) is "" then
+                    set mnt_cleanup_message to "cleanup failed"
+                end
+                console.error("Error: " + mnt_cleanup_message)
+                give back {ok: no, status: 1, message: mnt_cleanup_message}
+            end
+        end
+        give back {ok: yes, status: 0, message: ""}
     end
     set mnt_pid to BtopState.current_pid(mnt_options.proc_root)
     set mnt_session to BtopState.new_session(mnt_pid)
@@ -1501,49 +2522,76 @@ to main()
     set mnt_acquired to nothing
     if mnt_options.use_lock is yes and is_text(mnt_options.lock_path) then
         if text.trim(mnt_options.lock_path) is not "" then
-            if mnt_options.lock_stale_age > 0 then
-                set mnt_acquired to BtopState.acquire_lock_aged(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root, mnt_options.lock_stale_age)
-            else
-                set mnt_acquired to BtopState.acquire_lock(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
+            set mnt_force to no
+            if BtopState.field(mnt_options, "force", no) is yes then
+                set mnt_force to yes
             end
+            set mnt_acquired to BtopState.acquire_lock_with_force(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root, mnt_options.lock_stale_age, mnt_force)
             if mnt_acquired.ok is no then
-                say "Error: " + mnt_acquired.message
-                give back nothing
+                console.error("Error: " + mnt_acquired.message)
+                give back {ok: no, status: 1, message: mnt_acquired.message}
             end
         end
     end
     set mnt_repair to repair_history(mnt_options, nothing)
     if mnt_repair.ok is no then
-        say "Error: " + mnt_repair.message
+        console.error("Error: " + mnt_repair.message)
         if mnt_acquired is not nothing then
             if mnt_acquired.acquired is yes then
                 BtopState.release_lock_session(mnt_options.lock_path, mnt_pid, mnt_session)
             end
         end
-        give back nothing
+        give back {ok: no, status: 1, message: mnt_repair.message}
     end
     set mnt_reset to reset_history(mnt_options)
     if mnt_reset.ok is no then
-        say "Error: " + mnt_reset.message
+        console.error("Error: " + mnt_reset.message)
         if mnt_acquired is not nothing then
             if mnt_acquired.acquired is yes then
                 BtopState.release_lock_session(mnt_options.lock_path, mnt_pid, mnt_session)
             end
         end
-        give back nothing
+        give back {ok: no, status: 1, message: mnt_reset.message}
     end
+    set mnt_run_result to {ok: yes, status: 0, message: ""}
     try
         if mnt_options.once then
-            run_once(mnt_options)
+            set mnt_once_result to once_result(mnt_options)
+            if mnt_once_result.message is not "" then
+                console.error(mnt_once_result.message)
+            end
+            say mnt_once_result.output
+            set mnt_run_result to {ok: mnt_once_result.ok, status: mnt_once_result.status, message: mnt_once_result.message}
         else
-            run_tui(mnt_options)
+            set mnt_tui_result to run_tui(mnt_options)
+            set mnt_run_result to {ok: mnt_tui_result.ok, status: BtopState.field(mnt_tui_result, "status", 0), message: BtopState.field(mnt_tui_result, "message", "")}
         end
     catch mnt_error of Error mnt_problem
-        say "Error: " + mnt_problem.message
+        console.error("Error: " + mnt_problem.message)
+        set mnt_run_result to {ok: no, status: 1, message: mnt_problem.message}
     end
     if mnt_acquired is not nothing then
         if mnt_acquired.acquired is yes then
             BtopState.release_lock_session(mnt_options.lock_path, mnt_pid, mnt_session)
         end
     end
+    give back mnt_run_result
+end
+to main()
+    give back main_with_args(sys.argv())
+end
+to exit_code(exc_result)
+    import BtopState
+    if is_record(exc_result) is yes then
+        if BtopState.field(exc_result, "ok", yes) is no then
+            set exc_message to BtopState.field(exc_result, "message", "failed")
+            if is_text(exc_message) is no then
+                set exc_message to "command failed"
+            else if text.trim(exc_message) is "" then
+                set exc_message to "command failed"
+            end
+            assert("btop-rb: " + exc_message, "btop-rb exited successfully")
+        end
+    end
+    give back 0
 end

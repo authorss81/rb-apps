@@ -1,0 +1,412 @@
+// Btop-rb state hardening regressions: recovery failure propagation,
+// non-finite/overflow handling, baseline schema bounds, real-PID temp cleanup,
+// and adversarial checkpoint/lock validation.
+
+test "btop slice6: primary recovery is verified before claiming a restore"
+    import btop_core
+    import BtopState
+    set fr_path to "tests/fixtures/tmp-btop-s6-recovery.ckpt"
+    set fr_backup to fr_path + ".bak"
+    BtopState.remove_file_quiet(fr_path)
+    BtopState.remove_file_quiet(fr_backup)
+    set fr_history to btop_core.initial_history(3)
+    set fr_history.session to "recovery-session"
+    set fr_history to btop_core.update_history(fr_history, 11, 22, 33, [])
+    set fr_options to btop_core.parse_args(["--capacity=3", "--history=" + fr_path, "--interval=0", "--no-lock"])
+    expect BtopState.save_checkpoint(fr_path, fr_history, fr_options).ok to be yes
+    set fr_backup_content to files.read(fr_path)
+    files.write(fr_backup, fr_backup_content)
+    BtopState.remove_file_quiet(fr_path)
+    set fr_loaded to BtopState.load_or_recover_checkpoint(fr_path, 3)
+    expect fr_loaded.ok to be yes
+    expect fr_loaded.history.session to be "recovery-session"
+    expect files.exists(fr_path) to be yes
+    expect BtopState.read_checkpoint(fr_path).ok to be yes
+    expect BtopState.recover_missing_primary("tests/fixtures", fr_backup) to be no
+    BtopState.remove_file_quiet(fr_path)
+    BtopState.remove_file_quiet(fr_backup)
+end
+
+test "btop slice6: finite formatting and CPU/memory aggregates cannot become infinite"
+    import btop_core
+    set ov_max to 1.7976931348623157e308
+    set ov_text to btop_core.format_decimal(ov_max, 8)
+    expect text.contains(ov_text, "inf") to be no
+    expect text.contains(ov_text, "NaN") to be no
+    expect btop_core.format_decimal(ov_max, 8) to be btop_core.format_decimal(ov_max / 2, 8)
+    expect btop_core.finite_or(btop_core.saturated_add(ov_max, ov_max), 0) to be ov_max
+    set ov_cpu to btop_core.zero_cpu("cpu")
+    set ov_cpu.user to ov_max
+    set ov_cpu.nice to ov_max
+    set ov_added to btop_core.add_cpu(ov_cpu, ov_cpu)
+    expect btop_core.finite_or(ov_added.total, -1) >= 0 to be yes
+    expect text.contains(btop_core.format_decimal(ov_added.total, 1), "inf") to be no
+    set ov_mem to btop_core.parse_meminfo("MemTotal: " + to_text(ov_max) + " kB\nMemFree: 1 kB\n")
+    expect btop_core.finite_or(ov_mem.used, -1) >= 0 to be yes
+    expect btop_core.finite_or(ov_mem.used, -1) <= ov_max to be yes
+end
+
+test "btop slice6: huge finite proc values degrade instead of overflowing output"
+    import btop_core
+    set hg_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-huge")
+    expect hg_snapshot.degraded to be yes
+    expect hg_snapshot.cpu.total >= 0 to be yes
+    expect text.contains(btop_core.format_decimal(hg_snapshot.load.one, 4), "inf") to be no
+    expect text.contains(btop_core.format_decimal(hg_snapshot.cpu.total, 4), "inf") to be no
+    expect text.contains(btop_core.format_decimal(hg_snapshot.memory.used_percent, 4), "inf") to be no
+    set hg_view to btop_core.build_view(hg_snapshot, hg_snapshot, btop_core.initial_history(2))
+    set hg_screen to btop_core.render_screen(hg_view, btop_core.initial_state(52, 8))
+    expect text.contains(hg_screen, "inf") to be no
+end
+
+test "btop slice6: checkpoint baseline rejects oversized, duplicated, and non-finite cores"
+    import btop_core
+    import BtopState
+    set bl_path to "tests/fixtures/tmp-btop-s6-baseline.ckpt"
+    set bl_lock to "tests/fixtures/tmp-btop-s6-baseline.lock"
+    BtopState.remove_file_quiet(bl_path)
+    BtopState.remove_file_quiet(bl_path + ".bak")
+    set bl_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set bl_history to btop_core.initial_history(2)
+    set bl_history to btop_core.update_history_with_baseline(bl_history, 12, 34, 56, [], bl_snapshot)
+    set bl_options to btop_core.parse_args(["--capacity=2", "--history=" + bl_path, "--interval=0", "--no-lock"])
+    expect BtopState.save_checkpoint(bl_path, bl_history, bl_options).ok to be yes
+    set bl_payload to json.parse(text.slice(files.read(bl_path), text.index_of(files.read(bl_path), " ") + 1, length(files.read(bl_path)) - text.index_of(files.read(bl_path), " ") - 1))
+    set bl_base to bl_payload.payload.baseline
+    set bl_core to btop_core.zero_cpu("cpu0")
+    set bl_core.user to 1
+    set bl_core.system to 1
+    set bl_core.idle to 2
+    set bl_core.total to 4
+    set bl_core.busy to 2
+    set bl_many to []
+    repeat 1025 times
+        set bl_many to push(bl_many, bl_core)
+    end
+    set bl_check_baseline to bl_base
+    set bl_check_baseline.cores to bl_many
+    set bl_payload_inner to bl_payload.payload
+    set bl_payload_inner.baseline to bl_check_baseline
+    set bl_payload.payload to bl_payload_inner
+    expect BtopState.checkpoint_valid(bl_payload) to be no
+    set bl_check_baseline.cores to [bl_core, bl_core]
+    set bl_payload_inner to bl_payload.payload
+    set bl_payload_inner.baseline to bl_check_baseline
+    set bl_payload.payload to bl_payload_inner
+    expect BtopState.checkpoint_valid(bl_payload) to be no
+    set bl_bad_core to bl_core
+    set bl_bad_core.total to 1.7976931348623157e308
+    set bl_check_baseline.cores to [bl_bad_core]
+    set bl_payload_inner to bl_payload.payload
+    set bl_payload_inner.baseline to bl_check_baseline
+    set bl_payload.payload to bl_payload_inner
+    expect BtopState.checkpoint_valid(bl_payload) to be no
+    set bl_bad_cpu to bl_base.cpu
+    set bl_bad_cpu.total to 1.7976931348623157e308
+    set bl_check_baseline.cores to [bl_core]
+    set bl_check_baseline.cpu to bl_bad_cpu
+    set bl_payload_inner to bl_payload.payload
+    set bl_payload_inner.baseline to bl_check_baseline
+    set bl_payload.payload to bl_payload_inner
+    expect BtopState.checkpoint_valid(bl_payload) to be no
+    set bl_payload_inner.baseline to nothing
+    set bl_payload.payload to bl_payload_inner
+    expect BtopState.checkpoint_valid(bl_payload) to be yes
+    BtopState.remove_file_quiet(bl_path)
+end
+
+test "btop slice6: temp cleanup uses configured proc-root PID liveness"
+    import btop_core
+    import BtopState
+    for each lc_clean_name in path.list("tests/fixtures")
+        if text.starts_with(lc_clean_name, "tmp-btop-s6-clean") then
+            files.delete("tests/fixtures/" + lc_clean_name)
+        end
+    end
+    set lc_path to "tests/fixtures/tmp-btop-s6-clean.ckpt"
+    set lc_lock to "tests/fixtures/tmp-btop-s6-clean.lock"
+    set lc_dead to lc_path + ".tmp.99999999.1.1.0123456789abcdef"
+    set lc_live_pid to BtopState.current_pid("/proc")
+    set lc_live to lc_path + ".tmp." + to_text(lc_live_pid) + ".1.1.0123456789abcdef"
+    set lc_fixture_live to lc_path + ".tmp.11111.1.1.0123456789abcdef"
+    BtopState.remove_file_quiet(lc_dead)
+    BtopState.remove_file_quiet(lc_live)
+    BtopState.remove_file_quiet(lc_fixture_live)
+    files.write(lc_dead, "orphan\n")
+    files.write(lc_live, "host-live\n")
+    files.write(lc_fixture_live, "fixture-live\n")
+    set lc_options to btop_core.parse_args(["--clean-temps", "--history=" + lc_path, "--lock=" + lc_lock, "--proc-root=tests/fixtures/fake-proc"])
+    set lc_clean to btop_core.cleanup_state_temps(lc_options)
+    expect lc_clean.ok to be yes
+    expect lc_clean.removed to be 2
+    expect lc_clean.skipped to be 1
+    expect files.exists(lc_dead) to be no
+    expect files.exists(lc_live) to be no
+    expect files.exists(lc_fixture_live) to be yes
+    for each lc_clean_name in path.list("tests/fixtures")
+        if text.starts_with(lc_clean_name, "tmp-btop-s6-clean") then
+            files.delete("tests/fixtures/" + lc_clean_name)
+        end
+    end
+end
+
+test "btop slice6: oversize proc reads degrade without mutating the fixture"
+    import btop_core
+    set os_stat to "tests/fixtures/proc-oversize-huge/stat"
+    set os_before to files.read(os_stat)
+    set os_check to btop_core.read_text_status(os_stat)
+    expect os_check.ok to be no
+    expect text.contains(os_check.message, "too large") to be yes
+    set os_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-oversize-huge")
+    expect os_snapshot.degraded to be yes
+    expect os_snapshot.cpu.total to be 0
+    expect files.read(os_stat) to be os_before
+    // The pre-read OOM/FIFO case cannot be fully prevented without a stat/size or streaming API;
+    // this verifies the post-read cap and degraded collection path (see BTOP-008).
+end
+
+test "btop slice6: adversarial checkpoint and lock payloads are rejected"
+    import btop_core
+    import BtopState
+    set ac_path to "tests/fixtures/tmp-btop-s6-adversarial.ckpt"
+    set ac_lock to "tests/fixtures/tmp-btop-s6-adversarial.lock"
+    BtopState.remove_file_quiet(ac_path)
+    BtopState.remove_file_quiet(ac_path + ".bak")
+    BtopState.remove_file_quiet(ac_lock)
+    set ac_history to btop_core.initial_history(2)
+    expect BtopState.save_checkpoint(ac_path, ac_history, btop_core.parse_args(["--capacity=2", "--history=" + ac_path, "--interval=0", "--no-lock"])).ok to be yes
+    set ac_body to text.slice(files.read(ac_path), text.index_of(files.read(ac_path), " ") + 1, length(files.read(ac_path)) - text.index_of(files.read(ac_path), " ") - 1)
+    set ac_bad to json.parse(ac_body)
+    set ac_inner to ac_bad.payload
+    set ac_inner.cpu to [1.7976931348623157e308]
+    set ac_bad.payload to ac_inner
+    expect BtopState.checkpoint_valid(ac_bad) to be no
+    set ac_inner.cpu to []
+    set ac_bad.payload to ac_inner
+    set ac_bad.epoch to 1.7976931348623157e308
+    expect BtopState.checkpoint_valid(ac_bad) to be no
+    set ac_lock_text to "{\"pid\":0,\"session\":\"\",\"app\":\"btop-rb\",\"beats\":-1,\"heartbeat\":-1}\n"
+    files.write(ac_lock, ac_lock_text)
+    expect BtopState.read_lock(ac_lock).ok to be no
+    set ac_repaired to BtopState.save_checkpoint(ac_path, ac_history, btop_core.parse_args(["--capacity=2", "--history=" + ac_path, "--interval=0", "--force", "--no-lock"]))
+    expect ac_repaired.ok to be yes
+    expect BtopState.read_checkpoint(ac_path).ok to be yes
+    BtopState.remove_file_quiet(ac_path)
+    BtopState.remove_file_quiet(ac_path + ".bak")
+    BtopState.remove_file_quiet(ac_lock)
+end
+
+test "btop slice6: malformed proc counters and loadavg values degrade"
+    import btop_core
+    set tc_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-truncated-cpu")
+    expect tc_snapshot.degraded to be yes
+    expect tc_snapshot.cpu.invalid to be yes
+    expect text.contains(text.join(tc_snapshot.errors, "; "), "invalid aggregate cpu") to be yes
+    set tk_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-truncated-core")
+    expect tk_snapshot.degraded to be yes
+    expect tk_snapshot.cores[0].invalid to be yes
+    expect text.contains(text.join(tk_snapshot.errors, "; "), "invalid per-core cpu") to be yes
+    set bl_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-bad-loadavg")
+    expect bl_snapshot.degraded to be yes
+    expect bl_snapshot.load.one to be 0.1
+    expect bl_snapshot.load.last_pid to be 0
+    set nl_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-negative-lastpid")
+    expect nl_snapshot.degraded to be yes
+    set fl_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-fractional-lastpid")
+    expect fl_snapshot.degraded to be yes
+    set hl_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-huge-lastpid")
+    expect hl_snapshot.degraded to be yes
+    expect text.contains(text.join(hl_snapshot.errors, "; "), "incomplete or malformed") to be yes
+end
+
+test "btop slice6: checkpoint config rejects wrong types and mismatched state"
+    import btop_core
+    import BtopState
+    set cfg_path to "tests/fixtures/tmp-btop-s6-config.ckpt"
+    BtopState.remove_file_quiet(cfg_path)
+    BtopState.remove_file_quiet(cfg_path + ".bak")
+    set cfg_history to btop_core.initial_history(2)
+    set cfg_options to btop_core.parse_args(["--capacity=2", "--history=" + cfg_path, "--interval=0", "--width=60", "--page-size=8", "--style=ascii", "--no-lock"])
+    expect BtopState.save_checkpoint(cfg_path, cfg_history, cfg_options).ok to be yes
+    set cfg_text to files.read(cfg_path)
+    set cfg_body to text.slice(cfg_text, text.index_of(cfg_text, " ") + 1, length(cfg_text) - text.index_of(cfg_text, " ") - 1)
+    set cfg_payload to json.parse(cfg_body)
+    expect BtopState.checkpoint_valid(cfg_payload) to be yes
+    set cfg_original to cfg_payload.config
+    set cfg_payload.config to nothing
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: "60", page_size: 8, capacity: 2, style: "ascii", interval: 0}
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: 60, page_size: yes, capacity: 2, style: "ascii", interval: 0}
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: 60, page_size: 8, capacity: "2", style: "ascii", interval: 0}
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: 60, page_size: 8, capacity: 2, style: yes, interval: 0}
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: 60, page_size: 8, capacity: 2, style: "fancy", interval: 0}
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: 60, page_size: 8, capacity: 2, style: "ascii", interval: "0"}
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: 60, page_size: 8, capacity: 3, style: "ascii", interval: 0}
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: 60, page_size: 8, capacity: 2, style: "ascii", interval: 1}
+    expect BtopState.checkpoint_valid(cfg_payload) to be no
+    set cfg_payload.config to {width: 60, page_size: 8, capacity: 2, style: "ascii"}
+    expect BtopState.checkpoint_valid(cfg_payload) to be yes
+    set cfg_payload.config to cfg_original
+    expect BtopState.checkpoint_valid(cfg_payload) to be yes
+    BtopState.remove_file_quiet(cfg_path)
+    BtopState.remove_file_quiet(cfg_path + ".bak")
+end
+
+test "btop slice6: checkpoint rejects oversized history sample counts"
+    import btop_core
+    import BtopState
+    set cap_path to "tests/fixtures/tmp-btop-s6-cap.ckpt"
+    BtopState.remove_file_quiet(cap_path)
+    BtopState.remove_file_quiet(cap_path + ".bak")
+    // Stay under MAX_CORES and keep unique core names so only the aggregate
+    // history sample cap (cores * capacity) rejects this checkpoint.
+    set cap_history to btop_core.initial_history(10000)
+    set cap_cores to []
+    set cap_index to 0
+    while cap_index < 200
+        set cap_cores to push(cap_cores, {name: "cpu" + to_text(cap_index), values: [1, 2]})
+        set cap_index to cap_index + 1
+    end
+    set cap_history.cores to cap_cores
+    set cap_options to btop_core.parse_args(["--capacity=10000", "--history=" + cap_path, "--interval=0", "--no-lock", "--force"])
+    set cap_saved to BtopState.save_checkpoint(cap_path, cap_history, cap_options)
+    expect cap_saved.ok to be no
+    expect text.contains(cap_saved.message, "refusing to write an invalid checkpoint") to be yes
+    expect files.exists(cap_path) to be no
+    BtopState.remove_file_quiet(cap_path)
+    BtopState.remove_file_quiet(cap_path + ".bak")
+end
+
+test "btop slice6: checkpoint read rejects empty/irregular content as corrupt"
+    import BtopState
+    set ir_path to "tests/fixtures/tmp-btop-s6-irregular.ckpt"
+    BtopState.remove_file_quiet(ir_path)
+    files.write(ir_path, "")
+    set ir_loaded to BtopState.read_checkpoint(ir_path)
+    expect ir_loaded.ok to be no
+    expect ir_loaded.kind to be "corrupt"
+    BtopState.remove_file_quiet(ir_path)
+end
+
+test "btop slice6: lock heartbeat rejects non-owned and corrupt lock"
+    import BtopState
+    set hb_path to "tests/fixtures/tmp-btop-s6-lock.lock"
+    BtopState.remove_file_quiet(hb_path)
+    set hb_acquired to BtopState.acquire_lock(hb_path, 12345, "sess-a", "/proc")
+    expect hb_acquired.ok to be yes
+    set hb_other to BtopState.heartbeat_lock(hb_path, 99999, "sess-b")
+    expect hb_other.ok to be no
+    expect text.contains(hb_other.message, "another session") to be yes
+    files.write(hb_path, "not json\n")
+    set hb_bad to BtopState.read_lock(hb_path)
+    expect hb_bad.ok to be no
+    BtopState.remove_file_quiet(hb_path)
+end
+
+test "btop slice6: lock payload validation rejects malformed and future heartbeats"
+    import BtopState
+    set lv_path to "tests/fixtures/tmp-btop-s6-lockvalid.lock"
+    BtopState.remove_file_quiet(lv_path)
+    set lv_base to BtopState.lock_payload(12345, "sess-lock")
+    expect BtopState.lock_valid(lv_base) to be yes
+    expect BtopState.lock_valid({pid: 12345, session: "minimal"}) to be yes
+    set lv_now to time.now().seconds
+    expect BtopState.lock_valid({pid: 12345, session: "future-ok", heartbeat: lv_now + 1000}) to be yes
+    set lv_malformed to []
+    set lv_malformed to push(lv_malformed, {pid: "12345", session: "s"})
+    set lv_malformed to push(lv_malformed, {pid: 12.5, session: "s"})
+    set lv_malformed to push(lv_malformed, {pid: 0, session: "s"})
+    set lv_malformed to push(lv_malformed, {pid: 1.7976931348623157e308, session: "s"})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: yes})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "   "})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", app: "other"})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", app: yes})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", beats: "1"})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", beats: 1.5})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", beats: -1})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", beats: 1.7976931348623157e308})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", heartbeat: "0"})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", heartbeat: -1})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", heartbeat: 1.7976931348623157e308})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", heartbeat: lv_now + 7200})
+    for each lv_bad in lv_malformed
+        expect BtopState.lock_valid(lv_bad) to be no
+    end
+    files.write(lv_path, json.stringify({pid: 12345, session: "future-file", heartbeat: lv_now + 7200}) + "\n")
+    expect BtopState.read_lock(lv_path).ok to be no
+    files.write(lv_path, json.stringify({pid: 12345, session: "fractional-file", beats: 0.5, heartbeat: lv_now}) + "\n")
+    expect BtopState.read_lock(lv_path).ok to be no
+    BtopState.remove_file_quiet(lv_path)
+end
+
+test "btop slice6: CLI cleanup failures propagate non-zero status"
+    import btop_core
+    set cf_result to btop_core.main_with_args(["--clean-temps", "--history=tests/fixtures/no-such-dir/state.ckpt", "--no-lock"])
+    expect cf_result.ok to be no
+    expect cf_result.status to be 1
+    expect text.contains(cf_result.message, "cannot list") to be yes
+end
+
+test "btop slice6: reset-history refuses non-checkpoint target without force"
+    import btop_core
+    import BtopState
+    set rs_path to "tests/fixtures/tmp-btop-s6-reset.txt"
+    BtopState.remove_file_quiet(rs_path)
+    files.write(rs_path, "hello\n")
+    set rs_options to btop_core.parse_args(["--reset-history", "--history=" + rs_path])
+    set rs_result to btop_core.reset_history(rs_options)
+    expect rs_result.ok to be no
+    expect files.exists(rs_path) to be yes
+    set rs_force to btop_core.parse_args(["--reset-history", "--history=" + rs_path, "--force"])
+    set rs_result2 to btop_core.reset_history(rs_force)
+    expect rs_result2.ok to be yes
+    expect files.exists(rs_path) to be no
+    BtopState.remove_file_quiet(rs_path)
+end
+
+test "btop slice6: save refuses to overwrite non-checkpoint without force"
+    import btop_core
+    import BtopState
+    set nf_path to "tests/fixtures/tmp-btop-s6-nonckpt.txt"
+    BtopState.remove_file_quiet(nf_path)
+    BtopState.remove_file_quiet(nf_path + ".bak")
+    files.write(nf_path, "not a checkpoint\n")
+    set nf_history to btop_core.initial_history(2)
+    set nf_options to btop_core.parse_args(["--capacity=2", "--history=" + nf_path, "--interval=0", "--no-lock"])
+    set nf_saved to BtopState.save_checkpoint(nf_path, nf_history, nf_options)
+    expect nf_saved.ok to be no
+    expect text.contains(nf_saved.message, "refusing to overwrite") to be yes
+    expect files.read(nf_path) to be "not a checkpoint\n"
+    set nf_force to btop_core.parse_args(["--capacity=2", "--history=" + nf_path, "--interval=0", "--no-lock", "--force"])
+    set nf_saved2 to BtopState.save_checkpoint(nf_path, nf_history, nf_force)
+    expect nf_saved2.ok to be yes
+    expect BtopState.read_checkpoint(nf_path).ok to be yes
+    BtopState.remove_file_quiet(nf_path)
+    BtopState.remove_file_quiet(nf_path + ".bak")
+end
+
+test "btop slice6: concurrent lock acquisition rejects live other owner"
+    import BtopState
+    set cl_path to "tests/fixtures/tmp-btop-s6-concurrent.lock"
+    BtopState.remove_file_quiet(cl_path)
+    set cl_pid to BtopState.current_pid("/proc")
+    set cl_first to BtopState.acquire_lock(cl_path, cl_pid, "sess-one", "/proc")
+    expect cl_first.ok to be yes
+    expect cl_first.acquired to be yes
+    // Same PID but different session: treated as same owner process (best-effort PID lock).
+    set cl_second to BtopState.acquire_lock(cl_path, cl_pid, "sess-two", "/proc")
+    expect cl_second.ok to be yes
+    // A different live PID must not take over.
+    set cl_foreign to BtopState.acquire_lock(cl_path, 1, "sess-foreign", "/proc")
+    expect cl_foreign.ok to be no
+    expect text.contains(cl_foreign.message, "already running") to be yes
+    BtopState.release_lock_session(cl_path, cl_pid, "sess-two")
+    BtopState.remove_file_quiet(cl_path)
+end

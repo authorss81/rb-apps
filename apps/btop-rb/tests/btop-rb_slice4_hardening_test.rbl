@@ -6,6 +6,7 @@ test "btop slice4: once output degrades gracefully for missing proc root"
     set output to btop_core.once_output(options)
     expect text.contains(output, "DEGRADED") to be yes
     expect text.contains(output, "focus cpu") to be yes
+    expect text.contains(output, "proc data is incomplete or malformed") to be no
 end
 
 test "btop slice4: once json includes errors and proc_root for missing proc root"
@@ -92,4 +93,36 @@ test "btop slice4: reset-history missing file is a no-op success"
     set result to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--history=tests/fixtures/nope-reset.ckpt"]))
     expect result.ok to be yes
     expect result.deleted to be no
+end
+
+test "btop slice4: csv output neutralizes formula injection"
+    import btop_core
+    set view to {cpu_usage: 1.2, cores: [{name: "=HYPERLINK(\"http://x\")", usage: 1.2}, {name: "+cmd", usage: 2.3}, {name: "-1+1", usage: 3.4}, {name: "@SUM(A1)", usage: 4.5}], memory: {used_percent: 3.4, swap_percent: 5.6}, degraded: no}
+    set csv to btop_core.render_csv(view)
+    expect text.contains(csv, "'=HYPERLINK") to be yes
+    expect text.contains(csv, "'+cmd") to be yes
+    expect text.contains(csv, "'-1+1") to be yes
+    expect text.contains(csv, "'@SUM") to be yes
+end
+
+test "btop slice4: sanitize_display_text strips C1 and bidi controls"
+    import btop_core
+    set c1 to bytes.text([67, 194, 133, 80, 85]) // C1 NEL U+0085
+    set cleaned to btop_core.sanitize_display_text(c1)
+    expect cleaned to be "C?PU"
+    expect btop_core.has_control_chars(c1) to be yes
+    expect btop_core.has_control_chars(cleaned) to be no
+    set bidi to bytes.text([65, 226, 128, 174, 66]) // U+202E RLO
+    set cleaned2 to btop_core.sanitize_display_text(bidi)
+    expect cleaned2 to be "A?B"
+    expect btop_core.has_control_chars(bidi) to be yes
+    expect btop_core.has_control_chars(cleaned2) to be no
+end
+
+test "btop slice4: csv sanitization strips control bytes and preserves tabs/newlines safely"
+    import btop_core
+    set view to {cpu_usage: 1.0, cores: [{name: bytes.text([99, 112, 117, 7, 48]), usage: 1.0}], memory: {used_percent: 1.0, swap_percent: 1.0}, degraded: no}
+    set csv to btop_core.render_csv(view)
+    expect text.contains(csv, "cpu?0") to be yes
+    expect text.contains(csv, bytes.text([7])) to be no
 end

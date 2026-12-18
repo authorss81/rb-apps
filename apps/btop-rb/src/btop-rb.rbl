@@ -4,4 +4,5 @@
 // existing .rb entry and both module import links keep working. New runs use
 // this .rbl entry, which delegates to the same implementation.
 import btop_core
-btop_core.main()
+set entry_result to btop_core.main()
+btop_core.exit_code(entry_result)

@@ -22,6 +22,9 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
   checked release, stale-owner detection, and optional age-based takeover for a
   live but frozen owner. The interactive loop refreshes the heartbeat on every
   sample, so a long-running monitor does not look frozen while it is active.
+  Lock/temp names include PID, nanoseconds, and entropy; Redblue lacks atomic
+  exclusive-create and file-type preflight APIs, so TOCTOU/special-file races
+  are narrowed but not fully eliminable (see ledger BTOP-008/009/010).
 - `--repair` is applied before the monitor starts: a corrupt or missing primary
   is restored from `FILE.bak`, while a valid primary is left untouched.
   `--reset-history` requires an explicit `--history FILE` so a mistyped flag
@@ -33,9 +36,11 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
   leave unbounded `.tmp.`/`.restore.` debris behind.
 - Configurable `--proc-root` so the monitor can read a mounted or fixture proc
   tree instead of hard-coding `/proc`.
-- Defensive `/proc` parsing: corrupt counters, malformed memory fields, missing
-  files, and partial mounts degrade to zeroes and a visible `DEGRADED` header
-  instead of crashing.
+- Defensive `/proc` parsing: corrupt counters, malformed or non-finite memory
+  fields (`NaN`/`Infinity`), missing files, oversize proc files, and partial
+  mounts degrade to zeroes and a visible `DEGRADED` header instead of
+  crashing. Core counts are bounded, core names are stripped of control
+  characters, and rendered/CSV output is sanitized before display.
 - Bounded CLI validation for interval, width, page size, and history capacity,
   with descriptive errors for invalid or unknown options.
 - No third-party dependencies and no network access.
@@ -85,7 +90,8 @@ Persistence and locking flags:
 | `--history=FILE`, `--checkpoint=FILE`, `-H FILE` | persist history in `FILE` |
 | `--persist` | use `.btop-rb.ckpt` in the current directory |
 | `--no-history` | disable persistence for this run |
-| `--reset-history` | delete the primary checkpoint and its backup; requires `--history FILE` |
+| `--reset-history` | delete the primary checkpoint and its backup; requires `--history FILE`, and requires `--force` for non-checkpoint files |
+| `--force` | allow replacing/deleting non-checkpoint files during checkpoint writes or reset |
 | `--repair` | restore a corrupt or missing primary checkpoint from `FILE.bak` before running |
 | `--lock=FILE`, `-L FILE` | use an explicit instance lock path |
 | `--no-lock` | bypass the cooperative instance lock |
@@ -144,6 +150,11 @@ edited by this app slice.
   paths, automatic primary restoration, schema tightening, end-of-options CLI
   handling, option normalization, quarantine pruning, malformed-lock rejection,
   backup rotation hygiene, and CSV escaping tests.
+- `tests/btop-rb_slice5_hardening_test.rbl` — non-checkpoint clobber
+  protection, forced reset, symlink lock/checkpoint guards, bounded quarantine
+  and core counts, oversize checkpoint/proc reads, non-finite metrics,
+  control-character sanitization, read-error recovery ordering, and
+  `--clean-temps` with a fixture `--proc-root`.
 - `tests/btop-rb_slice3_state_health_test.rbl` — checkpoint/backup health
   inspection, lock live/stale/invalid diagnostics, state report text/JSON,
   dead-writer orphan cleanup (including live-writer preservation), and the
@@ -158,6 +169,11 @@ edited by this app slice.
   to assert `DEGRADED` handling.
 - `tests/fixtures/fake-proc` — numeric PID directories used by the lock tests
   so live-owner, dead-owner, and aged-owner cases stay deterministic.
+- `tests/fixtures/proc-nonfinite`, `proc-control`, `proc-many-cores`, and
+  `proc-oversize` — non-finite counters, control-character core names, bounded
+  core counts, and oversize stat files used by the slice 5 hardening tests.
+- `tests/fixtures/symlink-state.ckpt` — a symlinked checkpoint fixture proving
+  non-checkpoint overwrite refusal on symlink targets.
 - `redblue.manifest` — project name, version, and language range used by `rb`.
 - `rb.toml` — package metadata for repository tooling.
 - `modules` and `tests/modules` — links to `src/modules` so the entry point and

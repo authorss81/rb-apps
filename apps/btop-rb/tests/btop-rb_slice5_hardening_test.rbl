@@ -1,0 +1,318 @@
+// Btop-rb Slice 5 hardening: clobber protection, size caps, non-finite
+// values, control-character sanitization, bounded cores/quarantine, symlink
+// safety, read-error ordering, and CLI clean-temps with fixture proc roots.
+
+test "btop slice5: checkpoint writes refuse to clobber non-checkpoint files"
+    import btop_core
+    import BtopState
+    for each cl_name in path.list("tests/fixtures")
+        if text.starts_with(cl_name, "tmp-btop-s5-clobber") then
+            files.delete("tests/fixtures/" + cl_name)
+        end
+    end
+    set cl_path to "tests/fixtures/tmp-btop-s5-clobber.ckpt"
+    files.write(cl_path, "precious user data\n")
+    set cl_history to btop_core.initial_history(2)
+    set cl_history to btop_core.update_history(cl_history, 10, 20, 30, [])
+    set cl_options to btop_core.parse_args(["--capacity=2", "--history=" + cl_path, "--interval=0"])
+    set cl_refused to BtopState.save_checkpoint(cl_path, cl_history, cl_options)
+    expect cl_refused.ok to be no
+    expect text.contains(cl_refused.message, "refusing to overwrite non-checkpoint") to be yes
+    expect files.read(cl_path) to be "precious user data\n"
+    set cl_forced_options to btop_core.parse_args(["--capacity=2", "--history=" + cl_path, "--interval=0", "--force"])
+    expect cl_forced_options.force to be yes
+    set cl_forced to BtopState.save_checkpoint(cl_path, cl_history, cl_forced_options)
+    expect cl_forced.ok to be yes
+    expect BtopState.read_checkpoint(cl_path).ok to be yes
+    files.delete(cl_path)
+end
+
+test "btop slice5: reset-history protects non-checkpoint files unless forced"
+    import btop_core
+    for each rn_name in path.list("tests/fixtures")
+        if text.starts_with(rn_name, "tmp-btop-s5-reset") then
+            files.delete("tests/fixtures/" + rn_name)
+        end
+    end
+    set rn_path to "tests/fixtures/tmp-btop-s5-reset.ckpt"
+    files.write(rn_path, "ordinary file\n")
+    files.write(rn_path + ".bak", "ordinary backup\n")
+    set rn_refused to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--history=" + rn_path]))
+    expect rn_refused.ok to be no
+    expect text.contains(rn_refused.message, "--force") to be yes
+    expect files.exists(rn_path) to be yes
+    expect files.exists(rn_path + ".bak") to be yes
+    set rn_forced to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--history=" + rn_path, "--force"]))
+    expect rn_forced.ok to be yes
+    expect rn_forced.deleted to be yes
+    expect files.exists(rn_path) to be no
+    expect files.exists(rn_path + ".bak") to be no
+    set rn_backup_only to "tests/fixtures/tmp-btop-s5-reset-backup.ckpt"
+    files.write(rn_backup_only + ".bak", "ordinary backup\n")
+    set rn_backup_refused to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--history=" + rn_backup_only]))
+    expect rn_backup_refused.ok to be no
+    expect files.exists(rn_backup_only + ".bak") to be yes
+    set rn_backup_forced to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--history=" + rn_backup_only, "--force"]))
+    expect rn_backup_forced.ok to be yes
+    expect files.exists(rn_backup_only + ".bak") to be no
+    for each rn_name in path.list("tests/fixtures")
+        if text.starts_with(rn_name, "tmp-btop-s5-reset") then
+            files.delete("tests/fixtures/" + rn_name)
+        end
+    end
+end
+
+test "btop slice5: symlink checkpoint paths are treated as non-checkpoint files"
+    import BtopState
+    expect files.exists("tests/fixtures/symlink-state.ckpt") to be yes
+    expect files.exists("tests/fixtures/proc/stat") to be yes
+    set sy_history to {capacity: 2, cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: "", saves: 0, errors: 0, loads: 0, corruptions: 0}
+    set sy_payload to BtopState.checkpoint_payload(sy_history, {capacity: 2, interval: 0, width: 52, page_size: 8, style: "block"})
+    set sy_result to BtopState.write_checkpoint("tests/fixtures/symlink-state.ckpt", sy_payload)
+    expect sy_result.ok to be no
+    expect text.contains(sy_result.message, "refusing to overwrite non-checkpoint") to be yes
+    expect files.exists("tests/fixtures/symlink-state.ckpt") to be yes
+    expect files.exists("tests/fixtures/proc/stat") to be yes
+end
+
+test "btop slice5: lock path holding a checkpoint is never overwritten"
+    import btop_core
+    import BtopState
+    for each lc_name in path.list("tests/fixtures")
+        if text.starts_with(lc_name, "tmp-btop-s5-lockcp") then
+            files.delete("tests/fixtures/" + lc_name)
+        end
+    end
+    set lc_ckpt to "tests/fixtures/tmp-btop-s5-lockcp.ckpt"
+    set lc_lock to "tests/fixtures/tmp-btop-s5-lockcp.lock"
+    set lc_options to btop_core.parse_args(["--capacity=2", "--history=" + lc_ckpt, "--interval=0"])
+    set lc_history to btop_core.initial_history(2)
+    set lc_history to btop_core.update_history(lc_history, 10, 20, 30, [])
+    expect BtopState.save_checkpoint(lc_ckpt, lc_history, lc_options).ok to be yes
+    files.copy(lc_ckpt, lc_lock)
+    set lc_acquired to BtopState.acquire_lock(lc_lock, 4245, "mine", "tests/fixtures/fake-proc")
+    expect lc_acquired.ok to be no
+    expect text.contains(lc_acquired.message, "checkpoint") to be yes
+    expect BtopState.read_checkpoint(lc_lock).ok to be yes
+    expect BtopState.read_checkpoint(lc_ckpt).ok to be yes
+    for each lc_name in path.list("tests/fixtures")
+        if text.starts_with(lc_name, "tmp-btop-s5-lockcp") then
+            files.delete("tests/fixtures/" + lc_name)
+        end
+    end
+end
+
+test "btop slice5: quarantine_target stays bounded under suffix collisions"
+    import BtopState
+    for each qb_name in path.list("tests/fixtures")
+        if text.starts_with(qb_name, "tmp-btop-s5-quar") then
+            files.delete("tests/fixtures/" + qb_name)
+        end
+    end
+    set qb_path to "tests/fixtures/tmp-btop-s5-quar.ckpt"
+    set qb_epoch to time.now().seconds
+    for each qb_second in [qb_epoch, qb_epoch + 1, qb_epoch + 2]
+        set qb_base to qb_path + ".corrupt." + to_text(qb_second)
+        files.write(qb_base, "occupied\n")
+        for each qb_suffix from 1 to 64
+            files.write(qb_base + "." + to_text(qb_suffix), "occupied\n")
+        end
+    end
+    set qb_target to BtopState.quarantine_target(qb_path)
+    expect qb_target is not "" to be yes
+    expect qb_target is not qb_path to be yes
+    expect files.exists(qb_target) to be no
+    for each qb_name in path.list("tests/fixtures")
+        if text.starts_with(qb_name, "tmp-btop-s5-quar") then
+            files.delete("tests/fixtures/" + qb_name)
+        end
+    end
+end
+
+test "btop slice5: oversize checkpoint files are rejected without parsing"
+    import btop_core
+    import BtopState
+    for each os_name in path.list("tests/fixtures")
+        if text.starts_with(os_name, "tmp-btop-s5-oversize") then
+            files.delete("tests/fixtures/" + os_name)
+        end
+    end
+    set os_chunk to ""
+    repeat 1000 times
+        set os_chunk to os_chunk + "x"
+    end
+    set os_big to ""
+    repeat 100 times
+        set os_big to os_big + os_chunk
+    end
+    set os_path to "tests/fixtures/tmp-btop-s5-oversize.ckpt"
+    files.write(os_path, os_big)
+    repeat 50 times
+        files.append(os_path, os_big)
+    end
+    set os_loaded to BtopState.read_checkpoint(os_path)
+    expect os_loaded.ok to be no
+    expect os_loaded.kind to be "corrupt"
+    expect text.contains(os_loaded.message, "too large") to be yes
+    set os_health to BtopState.checkpoint_health(os_path)
+    expect os_health.found to be yes
+    expect os_health.valid to be no
+    expect text.contains(os_health.message, "too large") to be yes
+    set os_history to btop_core.initial_history(2)
+    set os_options to btop_core.parse_args(["--capacity=2", "--history=" + os_path, "--interval=0"])
+    set os_refused to BtopState.save_checkpoint(os_path, os_history, os_options)
+    expect os_refused.ok to be no
+    set os_forced to BtopState.save_checkpoint(os_path, os_history, btop_core.parse_args(["--capacity=2", "--history=" + os_path, "--interval=0", "--force"]))
+    expect os_forced.ok to be yes
+    expect BtopState.read_checkpoint(os_path).ok to be yes
+    files.delete(os_path)
+end
+
+test "btop slice5: oversize proc files degrade instead of parsing"
+    import btop_core
+    set op_path to "tests/fixtures/proc-oversize-huge/stat"
+    set op_original to files.read(op_path)
+    set op_status to btop_core.read_text_status(op_path)
+    expect op_status.ok to be no
+    expect text.contains(op_status.message, "too large") to be yes
+    set op_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-oversize-huge")
+    expect op_snapshot.degraded to be yes
+    expect text.contains(text.join(op_snapshot.errors, "; "), "unavailable") to be yes
+    expect op_snapshot.cpu.total to be 0
+    expect files.read(op_path) to be op_original
+end
+
+test "btop slice5: non-finite proc values degrade with finite zeroed metrics"
+    import btop_core
+    import BtopState
+    set nf_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-nonfinite")
+    expect nf_snapshot.degraded to be yes
+    expect nf_snapshot.memory.total to be 0
+    expect nf_snapshot.memory.used_percent to be 0
+    expect nf_snapshot.load.one to be 0
+    expect nf_snapshot.load.five to be 0
+    expect nf_snapshot.uptime.seconds to be 0
+    expect nf_snapshot.cpu.total >= 0 to be yes
+    set nf_options to btop_core.parse_args(["--once", "--proc-root=tests/fixtures/proc-nonfinite", "--no-lock", "--no-history"])
+    set nf_output to btop_core.once_output(nf_options)
+    expect text.contains(nf_output, "DEGRADED") to be yes
+    expect btop_core.number_or("NaN", 7) to be 7
+    expect btop_core.number_or("Infinity", 7) to be 7
+    expect btop_core.number_or("1e999", 7) to be 7
+    expect BtopState.number_or_value("NaN", 7) to be 7
+    expect BtopState.number_or_value("Inf", 7) to be 7
+    expect BtopState.number_or_value("1e999", 7) to be 7
+end
+
+test "btop slice5: control characters are sanitized in render and checkpoints"
+    import btop_core
+    import BtopState
+    set cc_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-control")
+    expect cc_snapshot.degraded to be yes
+    expect btop_core.has_control_chars(cc_snapshot.cores[0].name) to be no
+    set cc_options to btop_core.parse_args(["--once", "--proc-root=tests/fixtures/proc-control", "--no-lock", "--no-history"])
+    set cc_output to btop_core.once_output(cc_options)
+    set cc_has_esc to no
+    for each cc_byte in bytes.from_text(cc_output)
+        if cc_byte is 27 then
+            set cc_has_esc to yes
+        end
+    end
+    expect cc_has_esc to be no
+    set cc_esc to bytes.text([27])
+    set cc_view to {cpu_usage: 1, cores: [{name: "evil" + cc_esc + "[2J", usage: 5}], memory: {used_percent: 1, used: 1, total: 2, cache: 0, available: 1, swap_percent: 0, swap_used: 0, swap_total: 0}, load: {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 1}, uptime: {seconds: 0, text: "0s"}, cpu_count: 1, time_text: "00:00:00", history: {cpu: [1], mem: [1], swap: [0], cores: [{name: "evil", values: [1]}]}, degraded: no}
+    set cc_screen to btop_core.render_screen(cc_view, btop_core.initial_state(52, 4))
+    set cc_screen_esc to no
+    for each cc_byte in bytes.from_text(cc_screen)
+        if cc_byte is 27 then
+            set cc_screen_esc to yes
+        end
+    end
+    expect cc_screen_esc to be no
+    expect text.contains(cc_screen, "evil?[2J") to be yes
+    set cc_csv to btop_core.render_csv(cc_view)
+    set cc_csv_esc to no
+    for each cc_byte in bytes.from_text(cc_csv)
+        if cc_byte is 27 then
+            set cc_csv_esc to yes
+        end
+    end
+    expect cc_csv_esc to be no
+    set cc_history to btop_core.initial_history(2)
+    set cc_payload to BtopState.checkpoint_payload(cc_history, btop_core.parse_args(["--capacity=2"]))
+    set cc_payload_payload to cc_payload.payload
+    set cc_payload_payload.cores to [{name: "cpu" + cc_esc + "[31m", values: [1]}]
+    set cc_payload.payload to cc_payload_payload
+    expect BtopState.checkpoint_valid(cc_payload) to be no
+end
+
+test "btop slice5: core counts are bounded in snapshots and checkpoints"
+    import btop_core
+    import BtopState
+    set mc_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-many-cores")
+    expect mc_snapshot.degraded to be yes
+    expect length(mc_snapshot.cores) to be 1024
+    expect text.contains(text.join(mc_snapshot.errors, "; "), "core count exceeded 1024") to be yes
+    set mc_history to btop_core.initial_history(2)
+    set mc_payload to BtopState.checkpoint_payload(mc_history, btop_core.parse_args(["--capacity=2"]))
+    set mc_cores to []
+    for each mc_index from 0 to 1024
+        set mc_cores to push(mc_cores, {name: "cpu" + to_text(mc_index), values: [1]})
+    end
+    set mc_payload_payload to mc_payload.payload
+    set mc_payload_payload.cores to mc_cores
+    set mc_payload.payload to mc_payload_payload
+    expect BtopState.checkpoint_valid(mc_payload) to be no
+end
+
+test "btop slice5: read errors are not treated as checkpoint corruption"
+    import BtopState
+    set re_loaded to BtopState.read_checkpoint("tests/fixtures/proc")
+    expect re_loaded.ok to be no
+    expect re_loaded.kind to be "read_error"
+    expect text.contains(re_loaded.message, "cannot read checkpoint") to be yes
+    set re_recovered to BtopState.load_or_recover_checkpoint("tests/fixtures/proc", 3)
+    expect re_recovered.ok to be yes
+    expect re_recovered.recovered to be no
+    expect re_recovered.read_error to be yes
+    expect re_recovered.history.corruptions to be 0
+    expect files.exists("tests/fixtures/proc/stat") to be yes
+    set re_quarantined to 0
+    for each re_name in path.list("tests/fixtures")
+        if text.starts_with(re_name, "proc.corrupt.") then
+            set re_quarantined to re_quarantined + 1
+        end
+    end
+    expect re_quarantined to be 0
+end
+
+test "btop slice5: clean-temps uses configured proc-root liveness"
+    import btop_core
+    import BtopState
+    for each ct_name in path.list("tests/fixtures")
+        if text.starts_with(ct_name, "tmp-btop-s5-clean") then
+            files.delete("tests/fixtures/" + ct_name)
+        end
+    end
+    set ct_path to "tests/fixtures/tmp-btop-s5-clean.ckpt"
+    set ct_lock to "tests/fixtures/tmp-btop-s5-clean.lock"
+    set ct_dead to "tests/fixtures/tmp-btop-s5-clean.ckpt.tmp.99999999.1.1.0123456789abcdef"
+    set ct_live_pid to 11111
+    set ct_live to "tests/fixtures/tmp-btop-s5-clean.ckpt.tmp." + to_text(ct_live_pid) + ".1.1.0123456789abcdef"
+    files.write(ct_dead, "orphan\n")
+    files.write(ct_live, "live\n")
+    set ct_options to btop_core.parse_args(["--clean-temps", "--history=" + ct_path, "--lock=" + ct_lock, "--proc-root=tests/fixtures/fake-proc"])
+    set ct_clean to btop_core.cleanup_state_temps(ct_options)
+    expect ct_clean.ok to be yes
+    expect ct_clean.removed to be 1
+    expect ct_clean.skipped to be 1
+    expect files.exists(ct_dead) to be no
+    expect files.exists(ct_live) to be yes
+    set ct_report to btop_core.check_state_report(ct_options, ct_clean)
+    expect text.contains(btop_core.check_state_text(ct_options, ct_report), "cleanup removed 1 orphan temp file(s), skipped 1") to be yes
+    for each ct_name in path.list("tests/fixtures")
+        if text.starts_with(ct_name, "tmp-btop-s5-clean") then
+            files.delete("tests/fixtures/" + ct_name)
+        end
+    end
+end

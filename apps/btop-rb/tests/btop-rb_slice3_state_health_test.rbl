@@ -107,13 +107,13 @@ test "btop slice3 health: orphan temp cleanup removes only dead writers"
     set ot_path to "tests/fixtures/tmp-btop-s3-health.ckpt"
     set ot_dead to 99999999
     set ot_live to 11111
-    set ot_dead_names to [ot_path + ".tmp." + to_text(ot_dead) + ".1.1", ot_path + ".bak.tmp." + to_text(ot_dead) + ".1.1", ot_path + ".restore." + to_text(ot_dead) + ".1.1"]
+    set ot_dead_names to [ot_path + ".tmp." + to_text(ot_dead) + ".1.1.0123456789abcdef", ot_path + ".bak.tmp." + to_text(ot_dead) + ".1.1.0123456789abcdef", ot_path + ".restore." + to_text(ot_dead) + ".1.1.0123456789abcdef"]
     for each ot_name in ot_dead_names
         files.write(ot_name, "orphan\n")
     end
-    set ot_live_name to ot_path + ".tmp." + to_text(ot_live) + ".1.1"
-    set ot_bad_name to ot_path + ".tmp.not-a-pid.1.1"
-    set ot_other_name to "tests/fixtures/tmp-btop-s3-other.ckpt.tmp." + to_text(ot_dead) + ".1.1"
+    set ot_live_name to ot_path + ".tmp." + to_text(ot_live) + ".1.1.0123456789abcdef"
+    set ot_bad_name to ot_path + ".tmp.not-a-pid.1.1.0123456789abcdef"
+    set ot_other_name to "tests/fixtures/tmp-btop-s3-other.ckpt.tmp." + to_text(ot_dead) + ".1.1.0123456789abcdef"
     files.write(ot_live_name, "active\n")
     files.write(ot_bad_name, "unrelated\n")
     files.write(ot_other_name, "unrelated\n")
@@ -128,8 +128,8 @@ test "btop slice3 health: orphan temp cleanup removes only dead writers"
     expect files.exists(ot_bad_name) to be yes
     expect files.exists(ot_other_name) to be yes
     set ot_lock to ot_path + ".lock"
-    set ot_lock_temp to ot_lock + ".lock." + to_text(ot_dead) + ".1.1"
-    set ot_live_lock_temp to ot_lock + ".lock." + to_text(ot_live) + ".1.1"
+    set ot_lock_temp to ot_lock + ".lock." + to_text(ot_dead) + ".1.1.0123456789abcdef"
+    set ot_live_lock_temp to ot_lock + ".lock." + to_text(ot_live) + ".1.1.0123456789abcdef"
     files.write(ot_lock_temp, "orphan\n")
     files.write(ot_live_lock_temp, "active\n")
     set ot_lock_cleaned to BtopState.cleanup_lock_temps(ot_lock, ot_root)
@@ -201,8 +201,9 @@ test "btop slice3 health: cleanup report supports dry diagnostics and safe remov
     set cr_history to btop_core.initial_history(3)
     set cr_history to btop_core.update_history(cr_history, 10, 20, 30, [])
     expect BtopState.save_checkpoint(cr_path, cr_history, cr_options).ok to be yes
-    set cr_orphan to cr_path + ".tmp.99999999.1.1"
-    set cr_live to cr_path + ".tmp.11111.1.1"
+    set cr_orphan to cr_path + ".tmp.99999999.1.1.0123456789abcdef"
+    set cr_live_pid to 11111
+    set cr_live to cr_path + ".tmp." + to_text(cr_live_pid) + ".1.1.0123456789abcdef"
     files.write(cr_orphan, "orphan\n")
     files.write(cr_live, "active\n")
     set cr_clean to btop_core.cleanup_state_temps(cr_options)

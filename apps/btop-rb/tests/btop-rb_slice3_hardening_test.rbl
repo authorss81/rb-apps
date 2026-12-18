@@ -54,7 +54,7 @@ test "btop slice3: repair command restores a corrupt primary from backup"
     expect BtopState.save_checkpoint(rp_path, rp_first, rp_options).ok to be yes
     set rp_second to btop_core.update_history(rp_first, 11, 21, 31, [])
     expect BtopState.save_checkpoint(rp_path, rp_second, rp_options).ok to be yes
-    files.write(rp_path, "corrupt\n")
+    files.write(rp_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
     set rp_repair to btop_core.repair_history(btop_core.parse_args(["--history=" + rp_path, "--repair"]), nothing)
     expect rp_repair.ok to be yes
     expect rp_repair.restored to be yes
@@ -128,7 +128,7 @@ test "btop slice3: recovery restores a corrupt primary from its backup"
     expect BtopState.save_checkpoint(rr_path, rr_first, rr_options).ok to be yes
     set rr_second to btop_core.update_history(rr_first, 11, 21, 31, [])
     expect BtopState.save_checkpoint(rr_path, rr_second, rr_options).ok to be yes
-    files.write(rr_path, "corrupt\n")
+    files.write(rr_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
     set rr_loaded to BtopState.load_or_recover_checkpoint(rr_path, 3)
     expect rr_loaded.ok to be yes
     expect rr_loaded.recovered to be yes
@@ -278,7 +278,10 @@ test "btop slice3: lock validation rejects malformed owners and write failures"
     files.write(lv_path, json.stringify({pid: 11111, session: "s", app: "other"}) + "\n")
     expect BtopState.read_lock(lv_path).ok to be no
     expect BtopState.lock_stale(lv_path, lv_root) to be yes
-    set lv_acquired to BtopState.acquire_lock(lv_path, 4245, "mine", lv_root)
+    set lv_refused to BtopState.acquire_lock(lv_path, 4245, "mine", lv_root)
+    expect lv_refused.ok to be no
+    expect text.contains(lv_refused.message, "--force") to be yes
+    set lv_acquired to BtopState.acquire_lock_with_force(lv_path, 4245, "mine", lv_root, 0, yes)
     expect lv_acquired.ok to be yes
     expect lv_acquired.stale to be yes
     BtopState.remove_file_quiet(lv_path)
@@ -317,7 +320,7 @@ test "btop slice3: checkpoint writes rotate backups and leave no temp files"
     set cw_second_saved to BtopState.save_checkpoint(cw_path, cw_second, cw_options)
     expect cw_second_saved.ok to be yes
     set cw_backup_before to files.read(cw_path + ".bak")
-    files.write(cw_path, "corrupt\n")
+    files.write(cw_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
     set cw_third to btop_core.update_history(cw_second_saved.history, 12, 22, 32, [])
     set cw_saved to BtopState.save_checkpoint(cw_path, cw_third, cw_options)
     expect cw_saved.ok to be yes
