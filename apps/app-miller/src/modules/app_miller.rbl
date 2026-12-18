@@ -703,18 +703,19 @@ module app_miller
     to am_resolve_fields(lf_am_resolve_fields_headers, lf_am_resolve_fields_spec)
         set lf_am_resolve_fields_out to []
         if text.trim(lf_am_resolve_fields_spec) is "" then
-            give back {ok: yes, indexes: lf_am_resolve_fields_out, message: ""}
+            give back {ok: no, indexes: [], message: "field list is empty"}
         end
         for each lf_am_resolve_fields_raw in text.split(lf_am_resolve_fields_spec, ",")
             set lf_am_resolve_fields_token to text.trim(lf_am_resolve_fields_raw)
-            if lf_am_resolve_fields_token is not "" then
-                set lf_am_resolve_fields_resolved to am_resolve_one(lf_am_resolve_fields_headers, lf_am_resolve_fields_token)
-                if lf_am_resolve_fields_resolved.ok is no then
-                    give back {ok: no, indexes: [], message: lf_am_resolve_fields_resolved.message}
-                end
-                for each lf_am_resolve_fields_index in lf_am_resolve_fields_resolved.indexes
-                    append("lf_am_resolve_fields_out", lf_am_resolve_fields_index)
-                end
+            if lf_am_resolve_fields_token is "" then
+                give back {ok: no, indexes: [], message: "empty field in field list"}
+            end
+            set lf_am_resolve_fields_resolved to am_resolve_one(lf_am_resolve_fields_headers, lf_am_resolve_fields_token)
+            if lf_am_resolve_fields_resolved.ok is no then
+                give back {ok: no, indexes: [], message: lf_am_resolve_fields_resolved.message}
+            end
+            for each lf_am_resolve_fields_index in lf_am_resolve_fields_resolved.indexes
+                append("lf_am_resolve_fields_out", lf_am_resolve_fields_index)
             end
         end
         give back {ok: yes, indexes: lf_am_resolve_fields_out, message: ""}
@@ -1100,10 +1101,6 @@ module app_miller
             set lf_am_type_pair_at to text.index_of(lf_am_type_pair_raw, ":")
             set lf_am_type_pair_left to text.trim(text.slice(lf_am_type_pair_raw, 0, lf_am_type_pair_at))
             set lf_am_type_pair_right to text.trim(text.slice(lf_am_type_pair_raw, lf_am_type_pair_at + 1, length(lf_am_type_pair_raw) - lf_am_type_pair_at - 1))
-            set lf_am_type_pair_kinds to ["int", "integer", "number", "float", "double", "bool", "boolean", "string", "text", "str", "json"]
-            if app_miller.am_list_contains(lf_am_type_pair_kinds, lf_am_type_pair_left) then
-                give back {name: lf_am_type_pair_right, kind: lf_am_type_pair_left}
-            end
             give back {name: lf_am_type_pair_left, kind: lf_am_type_pair_right}
         end
         give back {name: lf_am_type_pair_raw, kind: ""}
@@ -1179,17 +1176,29 @@ module app_miller
     // ---- input and output ------------------------------------------------
     to am_read_text(lf_am_read_text_path)
         if lf_am_read_text_path is "" or lf_am_read_text_path is "-" then
+            set lf_am_read_text_text to ""
             try
-                give back {ok: yes, text: files.read("/dev/stdin"), message: ""}
+                set lf_am_read_text_text to files.read("/dev/stdin")
             catch error of Error lf_am_read_text_problem
                 give back {ok: no, text: "", message: "cannot read standard input: " + to_text(lf_am_read_text_problem)}
             end
+            set lf_am_read_text_size to miller_io.mi_check_input_size(lf_am_read_text_text)
+            if lf_am_read_text_size.ok is no then
+                give back {ok: no, text: "", message: lf_am_read_text_size.message}
+            end
+            give back {ok: yes, text: lf_am_read_text_text, message: ""}
         end
+        set lf_am_read_text_text to ""
         try
-            give back {ok: yes, text: files.read(lf_am_read_text_path), message: ""}
+            set lf_am_read_text_text to files.read(lf_am_read_text_path)
         catch error of Error lf_am_read_text_problem
             give back {ok: no, text: "", message: "cannot read " + to_text(lf_am_read_text_path) + ": " + to_text(lf_am_read_text_problem)}
         end
+        set lf_am_read_text_size to miller_io.mi_check_input_size(lf_am_read_text_text)
+        if lf_am_read_text_size.ok is no then
+            give back {ok: no, text: "", message: lf_am_read_text_size.message}
+        end
+        give back {ok: yes, text: lf_am_read_text_text, message: ""}
     end
 
     to am_sniff_format(lf_am_sniff_format_body)
@@ -1202,46 +1211,49 @@ module app_miller
         if lf_am_sniff_format_trimmed is "" then
             give back "csv"
         end
-        if starts_with(lf_am_sniff_format_trimmed, "[") then
-            give back "json"
-        end
-        if starts_with(lf_am_sniff_format_trimmed, "{") is no then
+        if starts_with(lf_am_sniff_format_trimmed, "[") is no and starts_with(lf_am_sniff_format_trimmed, "{") is no then
             give back "csv"
         end
         set lf_am_sniff_format_whole_parsed to nothing
+        set lf_am_sniff_format_whole_ok to no
         try
             set lf_am_sniff_format_whole_parsed to json.parse(lf_am_sniff_format_trimmed)
+            set lf_am_sniff_format_whole_ok to yes
         catch error of Error lf_am_sniff_format_whole_problem
-            set lf_am_sniff_format_whole_parsed to nothing
+            set lf_am_sniff_format_whole_ok to no
         end
-        if lf_am_sniff_format_whole_parsed is not nothing then
-            give back "json"
+        if lf_am_sniff_format_whole_ok is yes then
+            if is_list(lf_am_sniff_format_whole_parsed) is yes or is_record(lf_am_sniff_format_whole_parsed) is yes then
+                give back "json"
+            end
         end
-        set lf_am_sniff_format_nonempty to 0
-        set lf_am_sniff_format_first_line to ""
-        for each lf_am_sniff_format_raw in text.split(lf_am_sniff_format_clean, "\n")
-            set lf_am_sniff_format_line to text.trim(miller_io.mi_strip_cr(lf_am_sniff_format_raw))
-            if lf_am_sniff_format_line is not "" then
-                set lf_am_sniff_format_nonempty to lf_am_sniff_format_nonempty + 1
-                if lf_am_sniff_format_nonempty is 1 then
-                    set lf_am_sniff_format_first_line to lf_am_sniff_format_line
+        if starts_with(lf_am_sniff_format_trimmed, "{") is yes then
+            set lf_am_sniff_format_nonempty to 0
+            set lf_am_sniff_format_first_line to ""
+            for each lf_am_sniff_format_raw in text.split(lf_am_sniff_format_clean, "\n")
+                set lf_am_sniff_format_line to text.trim(miller_io.mi_strip_cr(lf_am_sniff_format_raw))
+                if lf_am_sniff_format_line is not "" then
+                    set lf_am_sniff_format_nonempty to lf_am_sniff_format_nonempty + 1
+                    if lf_am_sniff_format_nonempty is 1 then
+                        set lf_am_sniff_format_first_line to lf_am_sniff_format_line
+                    end
+                end
+            end
+            if lf_am_sniff_format_nonempty >= 2 and lf_am_sniff_format_first_line is not "" then
+                set lf_am_sniff_format_first_parsed to nothing
+                set lf_am_sniff_format_first_ok to no
+                try
+                    set lf_am_sniff_format_first_parsed to json.parse(lf_am_sniff_format_first_line)
+                    set lf_am_sniff_format_first_ok to yes
+                catch error of Error lf_am_sniff_format_first_problem
+                    set lf_am_sniff_format_first_ok to no
+                end
+                if lf_am_sniff_format_first_ok is yes and is_record(lf_am_sniff_format_first_parsed) then
+                    give back "jsonl"
                 end
             end
         end
-        if lf_am_sniff_format_nonempty >= 2 and lf_am_sniff_format_first_line is not "" then
-            set lf_am_sniff_format_first_parsed to nothing
-            set lf_am_sniff_format_first_ok to no
-            try
-                set lf_am_sniff_format_first_parsed to json.parse(lf_am_sniff_format_first_line)
-                set lf_am_sniff_format_first_ok to yes
-            catch error of Error lf_am_sniff_format_first_problem
-                set lf_am_sniff_format_first_ok to no
-            end
-            if lf_am_sniff_format_first_ok is yes and is_record(lf_am_sniff_format_first_parsed) then
-                give back "jsonl"
-            end
-        end
-        give back "json"
+        give back "csv"
     end
 
     to am_input_delimiter(lf_am_input_delimiter_options, lf_am_input_delimiter_format)

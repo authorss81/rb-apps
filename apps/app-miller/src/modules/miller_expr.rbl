@@ -70,8 +70,10 @@ module miller_expr
                     set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "\"")
                 else if lf_me_decode_string_esc is "'" then
                     set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "'")
+                else if lf_me_decode_string_esc is "/" then
+                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "/")
                 else
-                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, lf_me_decode_string_esc)
+                    give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unknown escape sequence '\\" + lf_me_decode_string_esc + "'"}
                 end
                 set lf_me_decode_string_i to lf_me_decode_string_i + 2
             else
@@ -145,6 +147,9 @@ module miller_expr
                     end
                     if lf_me_tokenize_i >= length(lf_me_tokenize_text) then
                         give back {ok: no, tokens: [], message: "unterminated brace field reference"}
+                    end
+                    if lf_me_tokenize_i <= lf_me_tokenize_start then
+                        give back {ok: no, tokens: [], message: "empty brace field reference"}
                     end
                     set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "field", text.slice(lf_me_tokenize_text, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
                     set lf_me_tokenize_i to lf_me_tokenize_i + 1
@@ -677,12 +682,12 @@ module miller_expr
     end
 
     to me_numeric_unary(lf_me_numeric_unary_op, lf_me_numeric_unary_value)
+        if lf_me_numeric_unary_op is "!" then
+            give back {ok: yes, value: not me_truthy(lf_me_numeric_unary_value), message: ""}
+        end
         set lf_me_numeric_unary_number to me_as_number(lf_me_numeric_unary_value)
         if lf_me_numeric_unary_number.ok is no then
             give back lf_me_numeric_unary_number
-        end
-        if lf_me_numeric_unary_op is "!" then
-            give back {ok: yes, value: not me_truthy(lf_me_numeric_unary_value), message: ""}
         end
         set lf_me_numeric_unary_result to 0
         try

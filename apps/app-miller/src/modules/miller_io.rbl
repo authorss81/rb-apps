@@ -105,6 +105,7 @@ module miller_io
         set lf_mi_parse_quoted_line_i to 0
         while lf_mi_parse_quoted_line_i < length(lf_mi_parse_quoted_line_line) and lf_mi_parse_quoted_line_problem is ""
             set lf_mi_parse_quoted_line_ch to text.slice(lf_mi_parse_quoted_line_line, lf_mi_parse_quoted_line_i, 1)
+            set lf_mi_parse_quoted_line_total to lf_mi_parse_quoted_line_total + 1
             if lf_mi_parse_quoted_line_in_quotes is yes then
                 if lf_mi_parse_quoted_line_ch is "\"" then
                     if mi_char_at(lf_mi_parse_quoted_line_line, lf_mi_parse_quoted_line_i + 1) is "\"" then
@@ -119,7 +120,6 @@ module miller_io
                 else
                     set lf_mi_parse_quoted_line_parts to push(lf_mi_parse_quoted_line_parts, lf_mi_parse_quoted_line_ch)
                     set lf_mi_parse_quoted_line_len to lf_mi_parse_quoted_line_len + 1
-                    set lf_mi_parse_quoted_line_total to lf_mi_parse_quoted_line_total + 1
                 end
             else
                 if lf_mi_parse_quoted_line_closed is yes then
@@ -149,7 +149,6 @@ module miller_io
                 else
                     set lf_mi_parse_quoted_line_parts to push(lf_mi_parse_quoted_line_parts, lf_mi_parse_quoted_line_ch)
                     set lf_mi_parse_quoted_line_len to lf_mi_parse_quoted_line_len + 1
-                    set lf_mi_parse_quoted_line_total to lf_mi_parse_quoted_line_total + 1
                     set lf_mi_parse_quoted_line_at_start to no
                 end
             end
@@ -245,6 +244,7 @@ module miller_io
                 set lf_mi_collect_rows_problem to ""
                 while lf_mi_collect_rows_j < lf_mi_collect_rows_line_len and lf_mi_collect_rows_problem is ""
                     set lf_mi_collect_rows_ch to text.slice(lf_mi_collect_rows_line, lf_mi_collect_rows_j, 1)
+                    set lf_mi_collect_rows_record_chars to lf_mi_collect_rows_record_chars + 1
                     if lf_mi_collect_rows_in_quotes is yes then
                         if lf_mi_collect_rows_ch is "\"" then
                             if mi_char_at(lf_mi_collect_rows_line, lf_mi_collect_rows_j + 1) is "\"" then
@@ -259,7 +259,6 @@ module miller_io
                         else
                             set lf_mi_collect_rows_parts to push(lf_mi_collect_rows_parts, lf_mi_collect_rows_ch)
                             set lf_mi_collect_rows_field_len to lf_mi_collect_rows_field_len + 1
-                            set lf_mi_collect_rows_record_chars to lf_mi_collect_rows_record_chars + 1
                         end
                     else
                         if lf_mi_collect_rows_closed is yes then
@@ -289,7 +288,6 @@ module miller_io
                         else
                             set lf_mi_collect_rows_parts to push(lf_mi_collect_rows_parts, lf_mi_collect_rows_ch)
                             set lf_mi_collect_rows_field_len to lf_mi_collect_rows_field_len + 1
-                            set lf_mi_collect_rows_record_chars to lf_mi_collect_rows_record_chars + 1
                             set lf_mi_collect_rows_at_start to no
                         end
                     end
@@ -416,6 +414,109 @@ module miller_io
         give back to_text(lf_mi_integer_text_is_exact_number) is lf_mi_integer_text_is_exact_normal
     end
 
+    to mi_canonical_decimal_text(lf_mi_canonical_decimal_text_value)
+        if is_text(lf_mi_canonical_decimal_text_value) is no then
+            give back {ok: no, canonical: "", message: "number must be text"}
+        end
+        set lf_mi_canonical_decimal_text_raw to lf_mi_canonical_decimal_text_value
+        set lf_mi_canonical_decimal_text_negative to no
+        if starts_with(lf_mi_canonical_decimal_text_raw, "-") then
+            set lf_mi_canonical_decimal_text_negative to yes
+            set lf_mi_canonical_decimal_text_raw to text.slice(lf_mi_canonical_decimal_text_raw, 1, length(lf_mi_canonical_decimal_text_raw) - 1)
+        end
+        set lf_mi_canonical_decimal_text_exp to 0
+        if text.contains(lf_mi_canonical_decimal_text_raw, "e") or text.contains(lf_mi_canonical_decimal_text_raw, "E") then
+            set lf_mi_canonical_decimal_text_e_at to -1
+            if text.contains(lf_mi_canonical_decimal_text_raw, "e") then
+                set lf_mi_canonical_decimal_text_e_at to text.index_of(lf_mi_canonical_decimal_text_raw, "e")
+            else
+                set lf_mi_canonical_decimal_text_e_at to text.index_of(lf_mi_canonical_decimal_text_raw, "E")
+            end
+            if lf_mi_canonical_decimal_text_e_at <= 0 then
+                give back {ok: no, canonical: "", message: "invalid exponent"}
+            end
+            set lf_mi_canonical_decimal_text_exp_text to text.slice(lf_mi_canonical_decimal_text_raw, lf_mi_canonical_decimal_text_e_at + 1, length(lf_mi_canonical_decimal_text_raw) - lf_mi_canonical_decimal_text_e_at - 1)
+            set lf_mi_canonical_decimal_text_raw to text.slice(lf_mi_canonical_decimal_text_raw, 0, lf_mi_canonical_decimal_text_e_at)
+            set lf_mi_canonical_decimal_text_exp_negative to no
+            if starts_with(lf_mi_canonical_decimal_text_exp_text, "+") then
+                set lf_mi_canonical_decimal_text_exp_text to text.slice(lf_mi_canonical_decimal_text_exp_text, 1, length(lf_mi_canonical_decimal_text_exp_text) - 1)
+            else if starts_with(lf_mi_canonical_decimal_text_exp_text, "-") then
+                set lf_mi_canonical_decimal_text_exp_negative to yes
+                set lf_mi_canonical_decimal_text_exp_text to text.slice(lf_mi_canonical_decimal_text_exp_text, 1, length(lf_mi_canonical_decimal_text_exp_text) - 1)
+            end
+            while length(lf_mi_canonical_decimal_text_exp_text) > 1 and starts_with(lf_mi_canonical_decimal_text_exp_text, "0")
+                set lf_mi_canonical_decimal_text_exp_text to text.slice(lf_mi_canonical_decimal_text_exp_text, 1, length(lf_mi_canonical_decimal_text_exp_text) - 1)
+            end
+            if length(lf_mi_canonical_decimal_text_exp_text) is 0 or length(lf_mi_canonical_decimal_text_exp_text) > 4 then
+                give back {ok: no, canonical: "", message: "exponent is out of range"}
+            end
+            set lf_mi_canonical_decimal_text_exp_num to 0
+            try
+                set lf_mi_canonical_decimal_text_exp_num to to_number(lf_mi_canonical_decimal_text_exp_text)
+            catch error of Error lf_mi_canonical_decimal_text_exp_problem
+                give back {ok: no, canonical: "", message: "invalid exponent"}
+            end
+            if lf_mi_canonical_decimal_text_exp_negative is yes then
+                set lf_mi_canonical_decimal_text_exp to 0 - lf_mi_canonical_decimal_text_exp_num
+            else
+                set lf_mi_canonical_decimal_text_exp to lf_mi_canonical_decimal_text_exp_num
+            end
+        end
+        set lf_mi_canonical_decimal_text_int to lf_mi_canonical_decimal_text_raw
+        set lf_mi_canonical_decimal_text_frac to ""
+        if text.contains(lf_mi_canonical_decimal_text_raw, ".") then
+            set lf_mi_canonical_decimal_text_dot to text.index_of(lf_mi_canonical_decimal_text_raw, ".")
+            set lf_mi_canonical_decimal_text_int to text.slice(lf_mi_canonical_decimal_text_raw, 0, lf_mi_canonical_decimal_text_dot)
+            set lf_mi_canonical_decimal_text_frac to text.slice(lf_mi_canonical_decimal_text_raw, lf_mi_canonical_decimal_text_dot + 1, length(lf_mi_canonical_decimal_text_raw) - lf_mi_canonical_decimal_text_dot - 1)
+        end
+        set lf_mi_canonical_decimal_text_combined to lf_mi_canonical_decimal_text_int + lf_mi_canonical_decimal_text_frac
+        set lf_mi_canonical_decimal_text_k to lf_mi_canonical_decimal_text_exp - length(lf_mi_canonical_decimal_text_frac)
+        set lf_mi_canonical_decimal_text_first to 0
+        while lf_mi_canonical_decimal_text_first < length(lf_mi_canonical_decimal_text_combined)
+            if text.slice(lf_mi_canonical_decimal_text_combined, lf_mi_canonical_decimal_text_first, 1) is not "0" then
+                break
+            end
+            set lf_mi_canonical_decimal_text_first to lf_mi_canonical_decimal_text_first + 1
+        end
+        if lf_mi_canonical_decimal_text_first >= length(lf_mi_canonical_decimal_text_combined) then
+            give back {ok: yes, canonical: "0", message: ""}
+        end
+        set lf_mi_canonical_decimal_text_digits to text.slice(lf_mi_canonical_decimal_text_combined, lf_mi_canonical_decimal_text_first, length(lf_mi_canonical_decimal_text_combined) - lf_mi_canonical_decimal_text_first)
+        while length(lf_mi_canonical_decimal_text_digits) > 1 and ends_with(lf_mi_canonical_decimal_text_digits, "0")
+            set lf_mi_canonical_decimal_text_digits to text.slice(lf_mi_canonical_decimal_text_digits, 0, length(lf_mi_canonical_decimal_text_digits) - 1)
+            set lf_mi_canonical_decimal_text_k to lf_mi_canonical_decimal_text_k + 1
+        end
+        set lf_mi_canonical_decimal_text_sign to ""
+        if lf_mi_canonical_decimal_text_negative is yes then
+            set lf_mi_canonical_decimal_text_sign to "-"
+        end
+        give back {ok: yes, canonical: lf_mi_canonical_decimal_text_sign + lf_mi_canonical_decimal_text_digits + "e" + to_text(lf_mi_canonical_decimal_text_k), message: ""}
+    end
+
+    to mi_decimal_text_is_exact(lf_mi_decimal_text_is_exact_value)
+        if mi_is_number_text(lf_mi_decimal_text_is_exact_value) is no then
+            give back no
+        end
+        set lf_mi_decimal_text_is_exact_number to 0
+        try
+            set lf_mi_decimal_text_is_exact_number to to_number(lf_mi_decimal_text_is_exact_value)
+        catch error of Error lf_mi_decimal_text_is_exact_problem
+            give back no
+        end
+        if mi_is_finite_number(lf_mi_decimal_text_is_exact_number) is no then
+            give back no
+        end
+        set lf_mi_decimal_text_is_exact_typed to mi_canonical_decimal_text(lf_mi_decimal_text_is_exact_value)
+        if lf_mi_decimal_text_is_exact_typed.ok is no then
+            give back no
+        end
+        set lf_mi_decimal_text_is_exact_roundtrip to mi_canonical_decimal_text(to_text(lf_mi_decimal_text_is_exact_number))
+        if lf_mi_decimal_text_is_exact_roundtrip.ok is no then
+            give back no
+        end
+        give back lf_mi_decimal_text_is_exact_typed.canonical is lf_mi_decimal_text_is_exact_roundtrip.canonical
+    end
+
     to mi_parse_number_text(lf_mi_parse_number_text_value)
         if is_text(lf_mi_parse_number_text_value) is no then
             give back {ok: no, value: 0, message: "number must be text"}
@@ -437,6 +538,9 @@ module miller_io
         end
         if mi_is_finite_number(lf_mi_parse_number_text_number) is no then
             give back {ok: no, value: 0, message: "cannot read '" + lf_mi_parse_number_text_value + "' as a finite number"}
+        end
+        if mi_is_integer_text(lf_mi_parse_number_text_value) is no and mi_decimal_text_is_exact(lf_mi_parse_number_text_value) is no then
+            give back {ok: no, value: 0, message: "cannot read '" + lf_mi_parse_number_text_value + "' as an exact number"}
         end
         give back {ok: yes, value: lf_mi_parse_number_text_number, message: ""}
     end
@@ -685,27 +789,25 @@ module miller_io
 
     to mi_parse_csv_text(lf_mi_parse_csv_text_body, lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
         set lf_mi_parse_csv_text_text to to_text(lf_mi_parse_csv_text_body)
-        if length(bytes.from_text(lf_mi_parse_csv_text_text)) > MI_MAX_INPUT_BYTES then
-            give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_parse_csv_text_has_headers, delimiter: lf_mi_parse_csv_text_delimiter, message: "input is too large: " + to_text(length(bytes.from_text(lf_mi_parse_csv_text_text))) + " bytes (max " + to_text(MI_MAX_INPUT_BYTES) + ")"}
+        set lf_mi_parse_csv_text_bytes to length(bytes.from_text(lf_mi_parse_csv_text_text))
+        if lf_mi_parse_csv_text_bytes > MI_MAX_INPUT_BYTES then
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_parse_csv_text_has_headers, delimiter: lf_mi_parse_csv_text_delimiter, message: "input is too large: " + to_text(lf_mi_parse_csv_text_bytes) + " bytes (max " + to_text(MI_MAX_INPUT_BYTES) + ")"}
         end
         give back mi_parse_csv_lines(text.split(lf_mi_parse_csv_text_text, "\n"), lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
     end
 
     to mi_read_csv_file(lf_mi_read_csv_file_path, lf_mi_read_csv_file_delimiter, lf_mi_read_csv_file_has_headers, lf_mi_read_csv_file_ragged, lf_mi_read_csv_file_infer)
-        set lf_mi_read_csv_file_lines to []
+        set lf_mi_read_csv_file_text to ""
         try
-            set lf_mi_read_csv_file_lines to files.lines(lf_mi_read_csv_file_path)
+            set lf_mi_read_csv_file_text to files.read(lf_mi_read_csv_file_path)
         catch error of Error lf_mi_read_csv_file_problem
             give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_read_csv_file_has_headers, delimiter: lf_mi_read_csv_file_delimiter, message: "cannot read " + to_text(lf_mi_read_csv_file_path) + ": " + to_text(lf_mi_read_csv_file_problem)}
         end
-        set lf_mi_read_csv_file_bytes to 0
-        for each lf_mi_read_csv_file_line in lf_mi_read_csv_file_lines
-            set lf_mi_read_csv_file_bytes to lf_mi_read_csv_file_bytes + length(bytes.from_text(lf_mi_read_csv_file_line)) + 1
-            if lf_mi_read_csv_file_bytes > MI_MAX_INPUT_BYTES then
-                give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_read_csv_file_has_headers, delimiter: lf_mi_read_csv_file_delimiter, message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
-            end
+        set lf_mi_read_csv_file_size_check to mi_check_input_size(lf_mi_read_csv_file_text)
+        if lf_mi_read_csv_file_size_check.ok is no then
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_read_csv_file_has_headers, delimiter: lf_mi_read_csv_file_delimiter, message: lf_mi_read_csv_file_size_check.message}
         end
-        give back mi_parse_csv_lines(lf_mi_read_csv_file_lines, lf_mi_read_csv_file_delimiter, lf_mi_read_csv_file_has_headers, lf_mi_read_csv_file_ragged, lf_mi_read_csv_file_infer)
+        give back mi_parse_csv_text(lf_mi_read_csv_file_text, lf_mi_read_csv_file_delimiter, lf_mi_read_csv_file_has_headers, lf_mi_read_csv_file_ragged, lf_mi_read_csv_file_infer)
     end
 
     // ---- JSON input ------------------------------------------------------
@@ -744,10 +846,32 @@ module miller_io
     end
 
     to mi_json_records_table(lf_mi_json_records_table_records)
+        set lf_mi_json_records_table_bad to {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: ""}
+        if length(lf_mi_json_records_table_records) > MI_MAX_RECORDS then
+            set lf_mi_json_records_table_bad.message to "input has too many records (max " + to_text(MI_MAX_RECORDS) + ")"
+            give back lf_mi_json_records_table_bad
+        end
         set lf_mi_json_records_table_headers to []
+        set lf_mi_json_records_table_seen to collections.defaultdict(no)
+        set lf_mi_json_records_table_record_no to 0
         for each lf_mi_json_records_table_record in lf_mi_json_records_table_records
-            for each lf_mi_json_records_table_key in keys(lf_mi_json_records_table_record)
-                if mi_contains(lf_mi_json_records_table_headers, lf_mi_json_records_table_key) is no then
+            set lf_mi_json_records_table_record_no to lf_mi_json_records_table_record_no + 1
+            if is_record(lf_mi_json_records_table_record) is no then
+                set lf_mi_json_records_table_bad.message to "record " + to_text(lf_mi_json_records_table_record_no) + ": expected a JSON object"
+                give back lf_mi_json_records_table_bad
+            end
+            set lf_mi_json_records_table_record_keys to keys(lf_mi_json_records_table_record)
+            if length(lf_mi_json_records_table_record_keys) > MI_MAX_FIELDS then
+                set lf_mi_json_records_table_bad.message to "record " + to_text(lf_mi_json_records_table_record_no) + ": record has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"
+                give back lf_mi_json_records_table_bad
+            end
+            for each lf_mi_json_records_table_key in lf_mi_json_records_table_record_keys
+                if collections.get(lf_mi_json_records_table_seen, lf_mi_json_records_table_key).value is no then
+                    if length(lf_mi_json_records_table_headers) >= MI_MAX_FIELDS then
+                        set lf_mi_json_records_table_bad.message to "table has too many columns (max " + to_text(MI_MAX_FIELDS) + ")"
+                        give back lf_mi_json_records_table_bad
+                    end
+                    set lf_mi_json_records_table_seen to collections.put(lf_mi_json_records_table_seen, lf_mi_json_records_table_key, yes)
                     append("lf_mi_json_records_table_headers", lf_mi_json_records_table_key)
                 end
             end
@@ -756,9 +880,13 @@ module miller_io
         set lf_mi_json_records_table_record_no to 0
         for each lf_mi_json_records_table_record in lf_mi_json_records_table_records
             set lf_mi_json_records_table_record_no to lf_mi_json_records_table_record_no + 1
+            set lf_mi_json_records_table_present to collections.defaultdict(no)
+            for each lf_mi_json_records_table_key in keys(lf_mi_json_records_table_record)
+                set lf_mi_json_records_table_present to collections.put(lf_mi_json_records_table_present, lf_mi_json_records_table_key, yes)
+            end
             set lf_mi_json_records_table_row to []
             for each lf_mi_json_records_table_key in lf_mi_json_records_table_headers
-                if mi_contains(keys(lf_mi_json_records_table_record), lf_mi_json_records_table_key) is yes then
+                if collections.get(lf_mi_json_records_table_present, lf_mi_json_records_table_key).value is yes then
                     append("lf_mi_json_records_table_row", collections.field(lf_mi_json_records_table_record, lf_mi_json_records_table_key))
                 else
                     append("lf_mi_json_records_table_row", nothing)
@@ -869,17 +997,25 @@ module miller_io
     end
 
     to mi_unique_headers(lf_mi_unique_headers_headers)
-        set lf_mi_unique_headers_used to []
+        set lf_mi_unique_headers_used to collections.defaultdict(no)
+        set lf_mi_unique_headers_next to collections.defaultdict(2)
         set lf_mi_unique_headers_out to []
         for each lf_mi_unique_headers_header in lf_mi_unique_headers_headers
             set lf_mi_unique_headers_name to to_text(lf_mi_unique_headers_header)
             set lf_mi_unique_headers_candidate to lf_mi_unique_headers_name
-            set lf_mi_unique_headers_suffix to 2
-            while mi_contains(lf_mi_unique_headers_used, lf_mi_unique_headers_candidate) is yes
+            if collections.get(lf_mi_unique_headers_used, lf_mi_unique_headers_candidate).value is yes then
+                set lf_mi_unique_headers_suffix to collections.get(lf_mi_unique_headers_next, lf_mi_unique_headers_name).value
+                if lf_mi_unique_headers_suffix < 2 then
+                    set lf_mi_unique_headers_suffix to 2
+                end
                 set lf_mi_unique_headers_candidate to lf_mi_unique_headers_name + "_" + to_text(lf_mi_unique_headers_suffix)
-                set lf_mi_unique_headers_suffix to lf_mi_unique_headers_suffix + 1
+                while collections.get(lf_mi_unique_headers_used, lf_mi_unique_headers_candidate).value is yes
+                    set lf_mi_unique_headers_suffix to lf_mi_unique_headers_suffix + 1
+                    set lf_mi_unique_headers_candidate to lf_mi_unique_headers_name + "_" + to_text(lf_mi_unique_headers_suffix)
+                end
+                set lf_mi_unique_headers_next to collections.put(lf_mi_unique_headers_next, lf_mi_unique_headers_name, lf_mi_unique_headers_suffix + 1)
             end
-            append("lf_mi_unique_headers_used", lf_mi_unique_headers_candidate)
+            set lf_mi_unique_headers_used to collections.put(lf_mi_unique_headers_used, lf_mi_unique_headers_candidate, yes)
             append("lf_mi_unique_headers_out", lf_mi_unique_headers_candidate)
         end
         give back lf_mi_unique_headers_out
