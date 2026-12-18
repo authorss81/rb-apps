@@ -1,7 +1,8 @@
 # app-miller
 
-A streaming CSV/TSV/JSON record processor with chainable verbs. The
-implementation is pure Redblue. Every table is a header list plus row lists, so
+A CSV/TSV/JSON record processor with chainable verbs. Inputs are buffered by
+the core file reader, and non-sorting verbs walk the in-memory row list once.
+The implementation is pure Redblue. Every table is a header list plus row lists, so
 field order is stable and duplicate CSV headers survive a passthrough instead of
 collapsing into a map.
 
@@ -20,17 +21,23 @@ rb run src/app-miller.rbl put -e 'total = a + b' then cut -f id,total data.csv
 rb run src/app-miller.rbl --itsv --ocsv cut -f id,value data.tsv
 ```
 
-`FILE` may be omitted or `-` to read standard input.
+`FILE` may be omitted or `-` to read standard input. `-o -` is the output
+equivalent: it writes the rendered result to standard output and never creates
+a file named `-`. Use `--` to treat remaining arguments as literal input paths,
+including names that look like verbs or options (`-- sort`).
 
 ## Verbs
 
-- `cut -f a,b` keeps named columns, 1-based indexes, ranges (`2-4`, `2-`, `4-2`)
-  and `*`. Repeated names and duplicate headers are preserved. `select` is an
-  alias. `-x/--exclude` removes columns instead.
+- `cut -f a,b` keeps named columns, 1-based indexes, ranges (`2-4`, `2-`,
+  `4-2`) and `*`. Repeated names and duplicate headers are preserved. `select`
+  is an alias. `-x/--exclude` removes columns instead.
 - `sort -f a,b` performs a stable multi-key sort. `-r/--reverse` reverses the
   comparison; `-n/--numeric` forces numeric comparison; numeric values are
   detected automatically when every non-empty key is a number. `--ignore-case`
-  folds ASCII case for text keys.
+  folds ASCII case for text keys. Under numeric sort, null/empty keys order
+  first and non-numeric values (including a literal `NaN` string) fail with a
+  record diagnostic; non-finite numeric values cannot enter from JSON/CSV.
+  Under text sort, null renders as empty text and all keys order bytewise.
 - `put -e 'a = b + c'` evaluates assignments per record. Expressions support
   field names or `$name`, `+ - * / %` (including unary `+`/`-`), dotted string
   concatenation, parentheses, comparisons, `and`/`or`, boolean-to-number
@@ -41,6 +48,19 @@ rb run src/app-miller.rbl --itsv --ocsv cut -f id,value data.tsv
 Multiple verbs are separated by `then`. Known verbs also start the next stage
 when the current stage is complete. Global `--cut`, `--sort-by` and `--put`
 aliases add a stage for simple invocations.
+
+## Comparison and coercion rules
+
+`put` comparison and arithmetic use explicit, deterministic cross-type rules:
+
+- Numbers, booleans (`true`/`false` as `1`/`0`) and finite numeric text form one
+  ordered numeric domain for `==`, `!=`, `<`, `<=`, `>`, `>=` and `+ - * / %`.
+  For example, `1 == "1"` and `"2" < "10"` are true, and `"02" == "2"` is true.
+- Two non-numeric text values compare bytewise; mixed text/number ordering (for
+  example `1 < "abc"`) fails with a diagnostic instead of silently falling back
+  to textual order. Equality involving unrelated types is false.
+- Non-finite numeric results and exactness-lossy numeric literals fail closed.
+- Use `string()` or `number()` when an explicit conversion is wanted.
 
 ## Formats and types
 
@@ -55,11 +75,20 @@ aliases add a stage for simple invocations.
   JSON and empty cells in CSV.
 - JSON output uses stable object key order. Duplicate CSV headers are emitted
   as `name`, `name_2`, `name_3` in JSON because JSON keys are unique.
+- JSON nesting deeper than 64 levels, values failing exact finite-number
+  parsing, and inputs exceeding the byte/cell/record limits fail with a bounded
+  diagnostic rather than truncating or panicking.
 
-## CSV edge cases
+## CSV edge cases and safe export
 
 - RFC-4180 quoting: delimiters, embedded newlines, CRLF and doubled quotes all
-  round-trip.
+  round-trip, including CRLF inside quoted fields.
+- Spreadsheet formula injection is neutralized by default: text cells beginning
+  with `=`, `+`, `-`, `@`, tab, CR or LF are prefixed with `'` when rendering
+  CSV/TSV. Numeric cells are never prefixed. `--csv-escape` explicitly enables
+  this default, while `--no-csv-escape` (alias `--raw-csv`) opts out for trusted
+  machine-to-machine pipelines. Formula escaping applies to headers and data
+  cells alike.
 - `--ragged=error` (default) rejects a width mismatch with the data record
   number and physical line. `--ragged=pad` pads short rows and rejects extra
   fields; `--ragged=truncate` pads short rows and drops extra fields.
@@ -68,14 +97,44 @@ aliases add a stage for simple invocations.
 - `-n/--no-headers` treats input as headerless and omits the output header;
   generated names are `column_1`, `column_2`, and so on.
 
-## Streaming
+## Output safety and trust boundary
+
+`-o FILE` writes through a unique sibling temporary file and renames it over the
+target only after the complete content and size checks succeed. Failures remove
+the temporary file and preserve any existing target. Output paths must be
+non-empty, relative, and free of control characters, backslashes, drive
+prefixes, and `..` path segments. Absolute and traversal output paths are
+rejected (there is currently no absolute-path allowlist). Symlinked path
+components and detectable symlink targets are refused; because Redblue does
+not currently expose `lstat`/`readlink`/`realpath`, exclusive temp creation,
+or no-follow open/rename primitives, final-component symlink detection and
+exclusive temp creation are best-effort and recorded as `[BLOCKED_BY_CORE]` in
+`docs/ledger/app-miller.md`. The atomic rename replaces a symlink entry itself
+rather than writing through it. Callers remain responsible for choosing
+trusted output directories and for sandboxing untrusted inputs; app-miller is
+not a sandbox and does not prevent reading files the process is allowed to
+read.
+
+Diagnostics are single-line, control-character-escaped and truncated to a
+bounded length, so untrusted field or path bytes cannot forge log lines or
+inject terminal escapes.
+
+## Limits
+
+Inputs are bounded at 16 MiB, fields at 262,144 characters, records at
+1,048,576 characters, JSON depth at 64, and rendered output at 16 MiB. Output
+amplification from `put` expressions is checked before writing. Testing proves
+these limits fail closed with clear errors.
+
+## Processing model
 
 `cut`, `select` and `put` walk rows once and do not copy the table unless a verb
 changes its shape. Only `sort` buffers. The core runtime currently exposes
 `files.read`/`files.lines`, which materialise the input file, so truly bounded
 memory chunked I/O is recorded as `[BLOCKED_BY_CORE]` in
-`docs/ledger/app-miller.md`. `--stream`/`--no-stream` are accepted so callers can
-state their intent.
+`docs/ledger/app-miller.md`. There is no streaming mode: `--stream` and
+`--no-stream` are intentionally rejected as unknown options rather than
+accepted as no-op intent flags.
 
 ## Verification
 

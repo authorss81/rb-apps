@@ -11,6 +11,7 @@ module miller_expr
     constant ME_MAX_PARSE_DEPTH to 64
     constant ME_MAX_EVAL_DEPTH to 2048
     constant ME_MAX_EVAL_STEPS to 100000
+    constant ME_MAX_VALUE_BYTES to 1048576
 
     to me_char_at(lf_me_char_at_text_value, lf_me_char_at_index)
         if lf_me_char_at_index < 0 or lf_me_char_at_index >= length(lf_me_char_at_text_value) then
@@ -644,17 +645,48 @@ module miller_expr
         give back yes
     end
 
+    // Explicit cross-type rules:
+    // - Numbers, booleans (1/0) and finite numeric text form one ordered
+    //   numeric domain for equality and ordering, matching arithmetic coercion.
+    // - Two text values that are not both numeric compare bytewise.
+    // - Other mixed-type orderings are rejected instead of falling back to
+    //   surprising textual order; equality on them is false unless identical.
+    to me_compare_pair(lf_me_compare_pair_left, lf_me_compare_pair_right)
+        set lf_me_compare_pair_left_num to me_as_number(lf_me_compare_pair_left)
+        set lf_me_compare_pair_right_num to me_as_number(lf_me_compare_pair_right)
+        if lf_me_compare_pair_left_num.ok is yes and lf_me_compare_pair_right_num.ok is yes then
+            if lf_me_compare_pair_left_num.value < lf_me_compare_pair_right_num.value then
+                give back {ok: yes, cmp: -1, message: ""}
+            end
+            if lf_me_compare_pair_left_num.value > lf_me_compare_pair_right_num.value then
+                give back {ok: yes, cmp: 1, message: ""}
+            end
+            give back {ok: yes, cmp: 0, message: ""}
+        end
+        if is_text(lf_me_compare_pair_left) and is_text(lf_me_compare_pair_right) then
+            give back {ok: yes, cmp: miller_io.mi_compare_text(lf_me_compare_pair_left, lf_me_compare_pair_right), message: ""}
+        end
+        give back {ok: no, cmp: 0, message: "cannot order mixed or unsupported value types; convert with string() or number()"}
+    end
+
     to me_compare(lf_me_compare_left, lf_me_compare_right)
-        if is_number(lf_me_compare_left) and is_number(lf_me_compare_right) then
-            if lf_me_compare_left < lf_me_compare_right then
-                give back -1
-            end
-            if lf_me_compare_left > lf_me_compare_right then
-                give back 1
-            end
+        set lf_me_compare_pair to me_compare_pair(lf_me_compare_left, lf_me_compare_right)
+        if lf_me_compare_pair.ok is no then
             give back 0
         end
-        give back miller_io.mi_compare_text(lf_me_compare_left, lf_me_compare_right)
+        give back lf_me_compare_pair.cmp
+    end
+
+    to me_equals_pair(lf_me_equals_pair_left, lf_me_equals_pair_right)
+        set lf_me_equals_pair_left_num to me_as_number(lf_me_equals_pair_left)
+        set lf_me_equals_pair_right_num to me_as_number(lf_me_equals_pair_right)
+        if lf_me_equals_pair_left_num.ok is yes and lf_me_equals_pair_right_num.ok is yes then
+            give back lf_me_equals_pair_left_num.value is lf_me_equals_pair_right_num.value
+        end
+        if is_text(lf_me_equals_pair_left) and is_text(lf_me_equals_pair_right) then
+            give back lf_me_equals_pair_left is lf_me_equals_pair_right
+        end
+        give back lf_me_equals_pair_left is lf_me_equals_pair_right
     end
 
     to me_numeric_binary(lf_me_numeric_binary_op, lf_me_numeric_binary_left, lf_me_numeric_binary_right)
@@ -755,6 +787,13 @@ module miller_expr
         give back {ok: yes, value: lf_me_math_call_result, message: ""}
     end
 
+    to me_check_value_size(lf_me_check_value_size_value)
+        if length(bytes.from_text(to_text(lf_me_check_value_size_value))) > ME_MAX_VALUE_BYTES then
+            give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+        end
+        give back {ok: yes, value: lf_me_check_value_size_value, message: ""}
+    end
+
     to me_apply_call(lf_me_apply_call_name, lf_me_apply_call_args)
         if lf_me_apply_call_name is "int" or lf_me_apply_call_name is "integer" or lf_me_apply_call_name is "float" or lf_me_apply_call_name is "number" or lf_me_apply_call_name is "floor" or lf_me_apply_call_name is "ceil" or lf_me_apply_call_name is "round" or lf_me_apply_call_name is "abs" then
             give back me_math_call(lf_me_apply_call_name, lf_me_apply_call_args)
@@ -763,25 +802,42 @@ module miller_expr
             if length(lf_me_apply_call_args) is not 1 then
                 give back {ok: no, value: "", message: "string() needs one argument"}
             end
-            give back {ok: yes, value: miller_io.mi_value_text(lf_me_apply_call_args[0]), message: ""}
+            set lf_me_apply_call_text to miller_io.mi_value_text(lf_me_apply_call_args[0])
+            set lf_me_apply_call_checked to me_check_value_size(lf_me_apply_call_text)
+            if lf_me_apply_call_checked.ok is no then
+                give back lf_me_apply_call_checked
+            end
+            give back {ok: yes, value: lf_me_apply_call_text, message: ""}
         end
         if lf_me_apply_call_name is "upper" or lf_me_apply_call_name is "uppercase" then
             if length(lf_me_apply_call_args) is not 1 then
                 give back {ok: no, value: "", message: "upper() needs one argument"}
             end
-            give back {ok: yes, value: uppercase(miller_io.mi_value_text(lf_me_apply_call_args[0])), message: ""}
+            set lf_me_apply_call_checked to me_check_value_size(uppercase(miller_io.mi_value_text(lf_me_apply_call_args[0])))
+            if lf_me_apply_call_checked.ok is no then
+                give back lf_me_apply_call_checked
+            end
+            give back {ok: yes, value: lf_me_apply_call_checked.value, message: ""}
         end
         if lf_me_apply_call_name is "lower" or lf_me_apply_call_name is "lowercase" then
             if length(lf_me_apply_call_args) is not 1 then
                 give back {ok: no, value: "", message: "lower() needs one argument"}
             end
-            give back {ok: yes, value: lowercase(miller_io.mi_value_text(lf_me_apply_call_args[0])), message: ""}
+            set lf_me_apply_call_checked to me_check_value_size(lowercase(miller_io.mi_value_text(lf_me_apply_call_args[0])))
+            if lf_me_apply_call_checked.ok is no then
+                give back lf_me_apply_call_checked
+            end
+            give back {ok: yes, value: lf_me_apply_call_checked.value, message: ""}
         end
         if lf_me_apply_call_name is "trim" then
             if length(lf_me_apply_call_args) is not 1 then
                 give back {ok: no, value: "", message: "trim() needs one argument"}
             end
-            give back {ok: yes, value: text.trim(miller_io.mi_value_text(lf_me_apply_call_args[0])), message: ""}
+            set lf_me_apply_call_checked to me_check_value_size(text.trim(miller_io.mi_value_text(lf_me_apply_call_args[0])))
+            if lf_me_apply_call_checked.ok is no then
+                give back lf_me_apply_call_checked
+            end
+            give back {ok: yes, value: lf_me_apply_call_checked.value, message: ""}
         end
         if lf_me_apply_call_name is "length" then
             if length(lf_me_apply_call_args) is not 1 then
@@ -794,8 +850,14 @@ module miller_expr
         end
         if lf_me_apply_call_name is "concat" then
             set lf_me_apply_call_parts to []
+            set lf_me_apply_call_bytes to 0
             for each lf_me_apply_call_part in lf_me_apply_call_args
-                append("lf_me_apply_call_parts", miller_io.mi_value_text(lf_me_apply_call_part))
+                set lf_me_apply_call_text to miller_io.mi_value_text(lf_me_apply_call_part)
+                set lf_me_apply_call_bytes to lf_me_apply_call_bytes + length(bytes.from_text(lf_me_apply_call_text))
+                if lf_me_apply_call_bytes > ME_MAX_VALUE_BYTES then
+                    give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+                end
+                append("lf_me_apply_call_parts", lf_me_apply_call_text)
             end
             give back {ok: yes, value: text.join(lf_me_apply_call_parts, ""), message: ""}
         end
@@ -844,32 +906,63 @@ module miller_expr
             if length(lf_me_apply_call_args) is not 3 then
                 give back {ok: no, value: "", message: "replace() needs three arguments"}
             end
-            give back {ok: yes, value: text.replace(miller_io.mi_value_text(lf_me_apply_call_args[0]), miller_io.mi_value_text(lf_me_apply_call_args[1]), miller_io.mi_value_text(lf_me_apply_call_args[2])), message: ""}
+            set lf_me_apply_call_source to miller_io.mi_value_text(lf_me_apply_call_args[0])
+            set lf_me_apply_call_needle to miller_io.mi_value_text(lf_me_apply_call_args[1])
+            set lf_me_apply_call_repl to miller_io.mi_value_text(lf_me_apply_call_args[2])
+            set lf_me_apply_call_source_bytes to length(bytes.from_text(lf_me_apply_call_source))
+            set lf_me_apply_call_needle_bytes to length(bytes.from_text(lf_me_apply_call_needle))
+            set lf_me_apply_call_repl_bytes to length(bytes.from_text(lf_me_apply_call_repl))
+            set lf_me_apply_call_projected to lf_me_apply_call_source_bytes
+            if lf_me_apply_call_needle_bytes is 0 then
+                set lf_me_apply_call_projected to lf_me_apply_call_source_bytes + (length(lf_me_apply_call_source) + 1) * lf_me_apply_call_repl_bytes
+            else if lf_me_apply_call_repl_bytes > lf_me_apply_call_needle_bytes then
+                set lf_me_apply_call_occurrences to length(text.split(lf_me_apply_call_source, lf_me_apply_call_needle)) - 1
+                set lf_me_apply_call_projected to lf_me_apply_call_source_bytes + lf_me_apply_call_occurrences * (lf_me_apply_call_repl_bytes - lf_me_apply_call_needle_bytes)
+            end
+            if lf_me_apply_call_projected > ME_MAX_VALUE_BYTES then
+                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+            end
+            set lf_me_apply_call_replaced to text.replace(lf_me_apply_call_source, lf_me_apply_call_needle, lf_me_apply_call_repl)
+            set lf_me_apply_call_checked to me_check_value_size(lf_me_apply_call_replaced)
+            if lf_me_apply_call_checked.ok is no then
+                give back lf_me_apply_call_checked
+            end
+            give back {ok: yes, value: lf_me_apply_call_replaced, message: ""}
         end
         give back {ok: no, value: 0, message: "unknown function '" + lf_me_apply_call_name + "'"}
     end
 
     to me_apply_binary(lf_me_apply_binary_op, lf_me_apply_binary_left, lf_me_apply_binary_right)
         if lf_me_apply_binary_op is "==" then
-            give back {ok: yes, value: lf_me_apply_binary_left is lf_me_apply_binary_right, message: ""}
+            give back {ok: yes, value: me_equals_pair(lf_me_apply_binary_left, lf_me_apply_binary_right), message: ""}
         end
         if lf_me_apply_binary_op is "!=" then
-            give back {ok: yes, value: lf_me_apply_binary_left is not lf_me_apply_binary_right, message: ""}
+            give back {ok: yes, value: not me_equals_pair(lf_me_apply_binary_left, lf_me_apply_binary_right), message: ""}
         end
-        if lf_me_apply_binary_op is "<" then
-            give back {ok: yes, value: me_compare(lf_me_apply_binary_left, lf_me_apply_binary_right) < 0, message: ""}
-        end
-        if lf_me_apply_binary_op is "<=" then
-            give back {ok: yes, value: me_compare(lf_me_apply_binary_left, lf_me_apply_binary_right) <= 0, message: ""}
-        end
-        if lf_me_apply_binary_op is ">" then
-            give back {ok: yes, value: me_compare(lf_me_apply_binary_left, lf_me_apply_binary_right) > 0, message: ""}
-        end
-        if lf_me_apply_binary_op is ">=" then
-            give back {ok: yes, value: me_compare(lf_me_apply_binary_left, lf_me_apply_binary_right) >= 0, message: ""}
+        if lf_me_apply_binary_op is "<" or lf_me_apply_binary_op is "<=" or lf_me_apply_binary_op is ">" or lf_me_apply_binary_op is ">=" then
+            set lf_me_apply_binary_compared to me_compare_pair(lf_me_apply_binary_left, lf_me_apply_binary_right)
+            if lf_me_apply_binary_compared.ok is no then
+                give back {ok: no, value: no, message: lf_me_apply_binary_compared.message}
+            end
+            if lf_me_apply_binary_op is "<" then
+                give back {ok: yes, value: lf_me_apply_binary_compared.cmp < 0, message: ""}
+            end
+            if lf_me_apply_binary_op is "<=" then
+                give back {ok: yes, value: lf_me_apply_binary_compared.cmp <= 0, message: ""}
+            end
+            if lf_me_apply_binary_op is ">" then
+                give back {ok: yes, value: lf_me_apply_binary_compared.cmp > 0, message: ""}
+            end
+            give back {ok: yes, value: lf_me_apply_binary_compared.cmp >= 0, message: ""}
         end
         if lf_me_apply_binary_op is "." then
-            give back {ok: yes, value: miller_io.mi_value_text(lf_me_apply_binary_left) + miller_io.mi_value_text(lf_me_apply_binary_right), message: ""}
+            set lf_me_apply_binary_left_text to miller_io.mi_value_text(lf_me_apply_binary_left)
+            set lf_me_apply_binary_right_text to miller_io.mi_value_text(lf_me_apply_binary_right)
+            set lf_me_apply_binary_bytes to length(bytes.from_text(lf_me_apply_binary_left_text)) + length(bytes.from_text(lf_me_apply_binary_right_text))
+            if lf_me_apply_binary_bytes > ME_MAX_VALUE_BYTES then
+                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+            end
+            give back {ok: yes, value: lf_me_apply_binary_left_text + lf_me_apply_binary_right_text, message: ""}
         end
         if lf_me_apply_binary_op is "+" then
             set lf_me_apply_binary_left_num to me_as_number(lf_me_apply_binary_left)
@@ -895,6 +988,10 @@ module miller_expr
             end
             set lf_me_apply_binary_left_text to miller_io.mi_value_text(lf_me_apply_binary_left)
             set lf_me_apply_binary_right_text to miller_io.mi_value_text(lf_me_apply_binary_right)
+            set lf_me_apply_binary_bytes to length(bytes.from_text(lf_me_apply_binary_left_text)) + length(bytes.from_text(lf_me_apply_binary_right_text))
+            if lf_me_apply_binary_bytes > ME_MAX_VALUE_BYTES then
+                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+            end
             give back {ok: yes, value: lf_me_apply_binary_left_text + lf_me_apply_binary_right_text, message: ""}
         end
         if lf_me_apply_binary_op is "-" or lf_me_apply_binary_op is "*" or lf_me_apply_binary_op is "/" or lf_me_apply_binary_op is "%" then
