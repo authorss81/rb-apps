@@ -33,6 +33,7 @@ module BtopState
     constant MAX_STATE_PATH_LENGTH to 4096
     constant MAX_STATE_ERRORS to 128
     constant MAX_STATE_ERROR_LENGTH to 512
+    constant MAX_LOCK_RECORDS to 1024
 
     // ---- Small defensive helpers -----------------------------------------
 
@@ -80,6 +81,18 @@ module BtopState
         give back no
     end
 
+    to number_text_has_controls(ntc_value)
+        if is_text(ntc_value) is no then
+            give back no
+        end
+        for each ntc_byte in bytes.from_text(ntc_value)
+            if ntc_byte < 32 or ntc_byte is 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     to number_or_value(number_or_value_value, number_or_value_fallback)
         if is_number(number_or_value_value) then
             if number_or_value_value is not number_or_value_value then
@@ -93,8 +106,11 @@ module BtopState
         if is_text(number_or_value_value) is no then
             give back number_or_value_fallback
         end
+        if number_text_has_controls(number_or_value_value) is yes then
+            give back number_or_value_fallback
+        end
         set number_or_value_text to text.trim(number_or_value_value)
-        if not regex.is_match(number_or_value_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
+        if not regex.is_match(number_or_value_text, "\\A[+-]?[0-9]+(\\.[0-9]+)?\\z") then
             give back number_or_value_fallback
         end
         set number_or_value_parsed to nothing
@@ -113,6 +129,191 @@ module BtopState
             give back number_or_value_fallback
         end
         give back number_or_value_parsed
+    end
+
+    to integer_or_value(iov_value, iov_fallback)
+        if is_number(iov_value) then
+            if iov_value is not iov_value then
+                give back iov_fallback
+            end
+            if iov_value > STATE_MAX_SAFE_INTEGER or iov_value < -STATE_MAX_SAFE_INTEGER then
+                give back iov_fallback
+            end
+            if math.floor(iov_value) is not iov_value then
+                give back iov_fallback
+            end
+            give back iov_value
+        end
+        if is_text(iov_value) is no then
+            give back iov_fallback
+        end
+        if number_text_has_controls(iov_value) is yes then
+            give back iov_fallback
+        end
+        set iov_text to text.trim(iov_value)
+        if not regex.is_match(iov_text, "\\A[+-]?[0-9]+\\z") then
+            give back iov_fallback
+        end
+        if length(iov_text) > 16 then
+            give back iov_fallback
+        end
+        set iov_parsed to number_or_value(iov_text, nothing)
+        if iov_parsed is nothing then
+            give back iov_fallback
+        end
+        if math.floor(iov_parsed) is not iov_parsed then
+            give back iov_fallback
+        end
+        give back iov_parsed
+    end
+
+    to is_format_control_at(fca_bytes, fca_index)
+        if fca_index < 0 or fca_index >= length(fca_bytes) then
+            give back no
+        end
+        set fca_byte to fca_bytes[fca_index]
+        set fca_b2 to 0
+        set fca_b3 to 0
+        set fca_b4 to 0
+        if fca_index + 1 < length(fca_bytes) then
+            set fca_b2 to fca_bytes[fca_index + 1]
+        end
+        if fca_index + 2 < length(fca_bytes) then
+            set fca_b3 to fca_bytes[fca_index + 2]
+        end
+        if fca_index + 3 < length(fca_bytes) then
+            set fca_b4 to fca_bytes[fca_index + 3]
+        end
+        if fca_byte is 194 and fca_b2 is 173 then
+            give back yes
+        end
+        if fca_byte is 216 and fca_b2 >= 128 and fca_b2 <= 133 then
+            give back yes
+        end
+        if fca_byte is 216 and fca_b2 is 156 then
+            give back yes
+        end
+        if fca_byte is 219 and fca_b2 is 157 then
+            give back yes
+        end
+        if fca_byte is 220 and fca_b2 is 143 then
+            give back yes
+        end
+        if fca_byte is 224 and fca_b2 is 162 and fca_b3 >= 144 and fca_b3 <= 145 then
+            give back yes
+        end
+        if fca_byte is 224 and fca_b2 is 163 and fca_b3 is 162 then
+            give back yes
+        end
+        if fca_byte is 225 and fca_b2 is 160 and fca_b3 is 142 then
+            give back yes
+        end
+        if fca_byte is 226 and fca_b2 is 128 and fca_b3 >= 139 and fca_b3 <= 143 then
+            give back yes
+        end
+        if fca_byte is 226 and fca_b2 is 128 and fca_b3 >= 168 and fca_b3 <= 174 then
+            give back yes
+        end
+        if fca_byte is 226 and fca_b2 is 129 and fca_b3 >= 160 and fca_b3 <= 175 then
+            give back yes
+        end
+        if fca_byte is 239 and fca_b2 is 187 and fca_b3 is 191 then
+            give back yes
+        end
+        if fca_byte is 239 and fca_b2 is 191 and fca_b3 >= 185 and fca_b3 <= 187 then
+            give back yes
+        end
+        if fca_byte is 240 and fca_b2 is 145 and fca_b3 is 130 and fca_b4 is 189 then
+            give back yes
+        end
+        if fca_byte is 240 and fca_b2 is 145 and fca_b3 is 131 and fca_b4 is 141 then
+            give back yes
+        end
+        // U+E0000..U+E007F full Unicode tag-character block (4-byte UTF-8)
+        if fca_byte is 243 and fca_b2 is 160 then
+            if fca_b3 is 128 and fca_b4 >= 128 and fca_b4 <= 191 then
+                give back yes
+            end
+            if fca_b3 is 129 and fca_b4 >= 128 and fca_b4 <= 191 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to json_structure_bounded(jsb_text)
+        if is_text(jsb_text) is no then
+            give back no
+        end
+        set jsb_bytes to bytes.from_text(jsb_text)
+        set jsb_index to 0
+        set jsb_depth to 0
+        set jsb_nodes to 0
+        set jsb_in_string to no
+        set jsb_escape to no
+        while jsb_index < length(jsb_bytes)
+            set jsb_byte to jsb_bytes[jsb_index]
+            if jsb_in_string is yes then
+                if jsb_escape is yes then
+                    set jsb_escape to no
+                else if jsb_byte is 92 then
+                    set jsb_escape to yes
+                else if jsb_byte is 34 then
+                    set jsb_in_string to no
+                else if jsb_byte < 32 then
+                    give back no
+                end
+            else
+                if jsb_byte is 34 then
+                    set jsb_in_string to yes
+                    set jsb_nodes to jsb_nodes + 1
+                else if jsb_byte is 123 or jsb_byte is 91 then
+                    set jsb_depth to jsb_depth + 1
+                    set jsb_nodes to jsb_nodes + 1
+                    if jsb_depth > 32 then
+                        give back no
+                    end
+                else if jsb_byte is 125 or jsb_byte is 93 then
+                    set jsb_depth to jsb_depth - 1
+                    if jsb_depth < 0 then
+                        give back no
+                    end
+                else if jsb_byte is 44 or jsb_byte is 58 then
+                    set jsb_nodes to jsb_nodes + 1
+                end
+                if jsb_nodes > 100000 then
+                    give back no
+                end
+            end
+            set jsb_index to jsb_index + 1
+        end
+        if jsb_in_string is yes or jsb_escape is yes or jsb_depth is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to bounded_counter_increment(bci_value)
+        set bci_current to 0
+        if is_text(bci_value) then
+            set bci_current to integer_or_value(bci_value, 0)
+        else
+            set bci_current to number_or_value(bci_value, 0)
+        end
+        if bci_current < 0 then
+            give back 0
+        end
+        if math.floor(bci_current) is not bci_current then
+            set bci_current to math.floor(bci_current)
+        end
+        if bci_current >= STATE_MAX_SAFE_INTEGER then
+            give back STATE_MAX_SAFE_INTEGER
+        end
+        set bci_next to bci_current + 1
+        if bci_next > STATE_MAX_SAFE_INTEGER then
+            give back STATE_MAX_SAFE_INTEGER
+        end
+        give back bci_next
     end
 
     to clamp_value(clamp_value_value, clamp_value_low, clamp_value_high)
@@ -216,6 +417,9 @@ module BtopState
             if has_control_chars_byte < 32 or has_control_chars_byte is 127 then
                 give back yes
             end
+            if is_format_control_at(has_control_chars_bytes, has_control_chars_index) is yes then
+                give back yes
+            end
             if has_control_chars_byte is 194 then
                 if has_control_chars_index + 1 < length(has_control_chars_bytes) then
                     set has_control_chars_next to has_control_chars_bytes[has_control_chars_index + 1]
@@ -229,7 +433,7 @@ module BtopState
                     set has_control_chars_b2 to has_control_chars_bytes[has_control_chars_index + 1]
                     set has_control_chars_b3 to has_control_chars_bytes[has_control_chars_index + 2]
                     if has_control_chars_b2 is 128 then
-                        if has_control_chars_b3 >= 170 and has_control_chars_b3 <= 174 then
+                        if has_control_chars_b3 >= 168 and has_control_chars_b3 <= 174 then
                             give back yes
                         end
                     end
@@ -269,7 +473,7 @@ module BtopState
         if is_text(csn_name) is no then
             give back no
         end
-        give back regex.is_match(csn_name, "^cpu[0-9]{1,4}$")
+        give back regex.is_match(csn_name, "\\Acpu[0-9]{1,4}\\z")
     end
 
     to core_or_aggregate_name_valid(con_name)
@@ -295,21 +499,29 @@ module BtopState
         give back no
     end
 
+    to path_is_safe(pis_value)
+        if is_text(pis_value) is no then
+            give back no
+        end
+        set pis_clean to text.trim(pis_value)
+        if pis_clean is "" then
+            give back no
+        end
+        if has_control_chars(pis_clean) is yes then
+            give back no
+        end
+        if path_has_traversal(pis_clean) is yes then
+            give back no
+        end
+        give back yes
+    end
+
     to path_valid(pv_value)
-        if is_text(pv_value) is no then
+        if path_is_safe(pv_value) is no then
             give back no
         end
         set pv_clean to text.trim(pv_value)
-        if pv_clean is "" then
-            give back no
-        end
         if length(bytes.from_text(pv_clean)) > MAX_STATE_PATH_LENGTH then
-            give back no
-        end
-        if has_control_chars(pv_clean) is yes then
-            give back no
-        end
-        if path_has_traversal(pv_clean) is yes then
             give back no
         end
         if pv_clean is "." or pv_clean is ".." then
@@ -330,18 +542,42 @@ module BtopState
         set sanitize_state_text_index to 0
         while sanitize_state_text_index < length(sanitize_state_text_bytes)
             set sanitize_state_text_byte to sanitize_state_text_bytes[sanitize_state_text_index]
-            if sanitize_state_text_byte < 32 or sanitize_state_text_byte is 127 then
+            if is_format_control_at(sanitize_state_text_bytes, sanitize_state_text_index) is yes then
+                set sanitize_state_text_out to push(sanitize_state_text_out, 63)
+                set sanitize_state_text_len to utf8_sequence_length(sanitize_state_text_byte)
+                if sanitize_state_text_len < 1 then
+                    set sanitize_state_text_len to 1
+                end
+                set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_len
+            else if sanitize_state_text_byte < 32 or sanitize_state_text_byte is 127 then
                 set sanitize_state_text_out to push(sanitize_state_text_out, 63)
                 set sanitize_state_text_index to sanitize_state_text_index + 1
-            else if sanitize_state_text_byte is 194 and sanitize_state_text_index + 1 < length(sanitize_state_text_bytes) and sanitize_state_text_bytes[sanitize_state_text_index + 1] >= 128 and sanitize_state_text_bytes[sanitize_state_text_index + 1] <= 159 then
-                set sanitize_state_text_out to push(sanitize_state_text_out, 63)
-                set sanitize_state_text_index to sanitize_state_text_index + 2
+            else if sanitize_state_text_byte is 194 then
+                set sanitize_state_text_next to 0
+                if sanitize_state_text_index + 1 < length(sanitize_state_text_bytes) then
+                    set sanitize_state_text_next to sanitize_state_text_bytes[sanitize_state_text_index + 1]
+                end
+                if sanitize_state_text_index + 1 < length(sanitize_state_text_bytes) and sanitize_state_text_next >= 128 and sanitize_state_text_next <= 159 then
+                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
+                    set sanitize_state_text_index to sanitize_state_text_index + 2
+                else if utf8_valid_at(sanitize_state_text_bytes, sanitize_state_text_index) is yes then
+                    set sanitize_state_text_length to utf8_sequence_length(sanitize_state_text_byte)
+                    set sanitize_state_text_seq to 0
+                    while sanitize_state_text_seq < sanitize_state_text_length
+                        set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_bytes[sanitize_state_text_index + sanitize_state_text_seq])
+                        set sanitize_state_text_seq to sanitize_state_text_seq + 1
+                    end
+                    set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_length
+                else
+                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
+                    set sanitize_state_text_index to sanitize_state_text_index + 1
+                end
             else if sanitize_state_text_byte is 226 and sanitize_state_text_index + 2 < length(sanitize_state_text_bytes) then
                 set sanitize_state_text_b2 to sanitize_state_text_bytes[sanitize_state_text_index + 1]
                 set sanitize_state_text_b3 to sanitize_state_text_bytes[sanitize_state_text_index + 2]
                 set sanitize_state_text_bidi to no
                 if sanitize_state_text_b2 is 128 then
-                    if sanitize_state_text_b3 >= 170 and sanitize_state_text_b3 <= 174 then
+                    if sanitize_state_text_b3 >= 168 and sanitize_state_text_b3 <= 174 then
                         set sanitize_state_text_bidi to yes
                     end
                 end
@@ -527,29 +763,43 @@ module BtopState
         if is_text(ces_value) is no then
             give back no
         end
-        set ces_lines to split_lines(ces_value)
-        if length(ces_lines) < 1 then
+        set ces_clean to strip_encoding_noise(ces_value)
+        if text.contains(ces_clean, "\n") or text.contains(ces_clean, "\r") then
             give back no
         end
-        set ces_line to strip_encoding_noise(ces_lines[0])
-        if length(ces_line) <= 65 then
+        if length(ces_clean) <= 66 then
             give back no
         end
-        set ces_prefix to text.slice(ces_line, 0, 64)
+        set ces_prefix to text.slice(ces_clean, 0, 64)
         if length(ces_prefix) is not 64 then
             give back no
         end
-        if not regex.is_match(ces_prefix, "^[0-9a-f]+$") then
+        if not regex.is_match(ces_prefix, "\\A[0-9a-f]+\\z") then
             give back no
         end
-        if text.slice(ces_line, 64, 1) is not " " then
+        if text.slice(ces_clean, 64, 1) is not " " then
             give back no
         end
-        set ces_body to text.trim(text.slice(ces_line, 65, length(ces_line) - 65))
+        set ces_body to text.slice(ces_clean, 65, length(ces_clean) - 65)
         if ces_body is "" then
             give back no
         end
-        if not text.starts_with(ces_body, "{") then
+        if not text.starts_with(ces_body, "{") or not text.ends_with(ces_body, "}") then
+            give back no
+        end
+        if text_too_large(ces_body) is yes then
+            give back no
+        end
+        if json_structure_bounded(ces_body) is no then
+            give back no
+        end
+        set ces_parsed to nothing
+        try
+            set ces_parsed to json.parse(ces_body)
+        catch ces_error
+            set ces_parsed to nothing
+        end
+        if ces_parsed is nothing or is_record(ces_parsed) is no then
             give back no
         end
         give back yes
@@ -591,6 +841,26 @@ module BtopState
                 set read_text_status_result.text to ""
                 set read_text_status_result.too_large to yes
                 set read_text_status_result.message to "file is too large (limit " + to_text(MAX_STATE_BYTES) + " bytes)"
+            end
+        end
+        if read_text_status_result.ok is yes then
+            // Reject binary/NUL content as irregular before any parsing; a checkpoint,
+            // lock, or proc text file is valid UTF-8 text without NUL bytes.
+            set read_text_status_bytes to bytes.from_text(read_text_status_result.text)
+            set read_text_status_nul to no
+            set read_text_status_scan to 0
+            while read_text_status_scan < length(read_text_status_bytes)
+                if read_text_status_bytes[read_text_status_scan] is 0 then
+                    set read_text_status_nul to yes
+                    break
+                end
+                set read_text_status_scan to read_text_status_scan + 1
+            end
+            if read_text_status_nul is yes then
+                set read_text_status_result.ok to no
+                set read_text_status_result.text to ""
+                set read_text_status_result.irregular to yes
+                set read_text_status_result.message to "file contains binary NUL bytes and is not a regular text file"
             end
         end
         give back read_text_status_result
@@ -635,8 +905,8 @@ module BtopState
             set current_pid_words to text.split(text.replace(current_pid_status.text, "\t", " "), " ")
             if length(current_pid_words) > 0 then
                 set current_pid_token to text.trim(current_pid_words[0])
-                if regex.is_match(current_pid_token, "^[0-9]+$") then
-                    set current_pid_parsed to number_or_value(current_pid_token, 0)
+                if regex.is_match(current_pid_token, "\\A[0-9]+\\z") then
+                    set current_pid_parsed to integer_or_value(current_pid_token, 0)
                     if current_pid_parsed > 0 and current_pid_parsed <= STATE_MAX_SAFE_INTEGER then
                         if math.floor(current_pid_parsed) is current_pid_parsed then
                             set current_pid_pid to current_pid_parsed
@@ -649,7 +919,7 @@ module BtopState
     end
 
     to proc_pid_path(ppp_pid, ppp_root)
-        set ppp_number to number_or_value(ppp_pid, 0)
+        set ppp_number to integer_or_value(ppp_pid, 0)
         if ppp_number <= 0 or ppp_number > STATE_MAX_SAFE_INTEGER then
             give back ""
         end
@@ -737,7 +1007,7 @@ module BtopState
                     set pi_result.alive to no
                 end
                 set pi_start to pi_fields[19]
-                if regex.is_match(pi_start, "^[0-9]+$") and length(pi_start) <= 16 then
+                if regex.is_match(pi_start, "\\A[0-9]+\\z") and length(pi_start) <= 16 then
                     set pi_result.start_time to pi_start
                 end
             end
@@ -751,7 +1021,7 @@ module BtopState
     end
 
     to new_session(new_session_pid)
-        set new_session_pid_number to number_or_value(new_session_pid, 0)
+        set new_session_pid_number to integer_or_value(new_session_pid, 0)
         if new_session_pid_number < 0 or new_session_pid_number > STATE_MAX_SAFE_INTEGER then
             set new_session_pid_number to 0
         end
@@ -1258,6 +1528,9 @@ module BtopState
         if hash.sha256(load_payload_body) is not load_payload_checksum then
             give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
         end
+        if json_structure_bounded(load_payload_body) is no then
+            give back {ok: no, payload: nothing, message: "checkpoint JSON exceeds structural limits"}
+        end
         set load_payload_payload to nothing
         try
             set load_payload_payload to json.parse(load_payload_body)
@@ -1416,7 +1689,7 @@ module BtopState
     to history_from_payload(history_from_payload_payload)
         set history_from_payload_inner to field(history_from_payload_payload, "payload", {})
         set history_from_payload_stats to field(history_from_payload_inner, "stats", {})
-        give back {capacity: number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_from_payload_inner, "cpu", []), mem: field(history_from_payload_inner, "mem", []), swap: field(history_from_payload_inner, "swap", []), cores: field(history_from_payload_inner, "cores", []), baseline: field(history_from_payload_inner, "baseline", nothing), session: text_field(history_from_payload_inner, "session", ""), started_at: text_field(history_from_payload_inner, "started_at", ""), saves: number_field(history_from_payload_stats, "saves", 0), errors: number_field(history_from_payload_stats, "errors", 0), loads: number_field(history_from_payload_stats, "loads", 0) + 1, corruptions: number_field(history_from_payload_stats, "corruptions", 0)}
+        give back {capacity: number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_from_payload_inner, "cpu", []), mem: field(history_from_payload_inner, "mem", []), swap: field(history_from_payload_inner, "swap", []), cores: field(history_from_payload_inner, "cores", []), baseline: field(history_from_payload_inner, "baseline", nothing), session: text_field(history_from_payload_inner, "session", ""), started_at: text_field(history_from_payload_inner, "started_at", ""), saves: number_field(history_from_payload_stats, "saves", 0), errors: number_field(history_from_payload_stats, "errors", 0), loads: bounded_counter_increment(number_field(history_from_payload_stats, "loads", 0)), corruptions: number_field(history_from_payload_stats, "corruptions", 0)}
     end
 
     to history_summary(history_summary_history)
@@ -1522,7 +1795,7 @@ module BtopState
                 give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "checkpoint is too large"}
             end
             if read_checkpoint_content.irregular is yes then
-                give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "checkpoint is empty or irregular"}
+                give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "checkpoint is empty or irregular: " + read_checkpoint_content.message}
             end
             give back {ok: no, kind: "read_error", payload: nothing, history: nothing, message: "cannot read checkpoint: " + read_checkpoint_content.message}
         end
@@ -1651,9 +1924,52 @@ module BtopState
                     end
                 end
             end
-            if checkpoint_envelope_shaped(managed_read.text) is yes then
+        end
+        give back no
+    end
+
+    to checkpoint_path_recoverable(managed_path)
+        if checkpoint_path_managed(managed_path) is yes then
+            give back yes
+        end
+        if is_text(managed_path) is no then
+            give back no
+        end
+        if text.trim(managed_path) is "" then
+            give back no
+        end
+        if path_valid(managed_path) is no then
+            give back no
+        end
+        if files.exists(managed_path) is no then
+            give back no
+        end
+        set managed_rec_read to read_text_status(managed_path)
+        if managed_rec_read.ok is yes then
+            if checkpoint_envelope_shaped(managed_rec_read.text) is yes then
                 give back yes
             end
+        end
+        give back no
+    end
+
+    to checkpoint_path_rotatable(managed_path)
+        if checkpoint_path_managed(managed_path) is yes then
+            give back yes
+        end
+        if checkpoint_path_recoverable(managed_path) is no then
+            give back no
+        end
+        if is_text(managed_path) is no then
+            give back no
+        end
+        set managed_rot_backup to managed_path + BACKUP_SUFFIX
+        if files.exists(managed_rot_backup) is no then
+            give back no
+        end
+        set managed_rot_valid to read_checkpoint(managed_rot_backup)
+        if managed_rot_valid.ok is yes then
+            give back yes
         end
         give back no
     end
@@ -1677,7 +1993,7 @@ module BtopState
         end
         if files.exists(write_checkpoint_path) is yes then
             if write_checkpoint_force is not yes then
-                if checkpoint_path_managed(write_checkpoint_path) is no then
+                if checkpoint_path_rotatable(write_checkpoint_path) is no then
                     give back {ok: no, message: "refusing to overwrite non-checkpoint file " + write_checkpoint_path + " without --force"}
                 end
             end
@@ -1714,7 +2030,7 @@ module BtopState
             end
             if files.exists(write_checkpoint_path) is yes then
                 if write_checkpoint_force is not yes then
-                    if checkpoint_path_managed(write_checkpoint_path) is no then
+                    if checkpoint_path_rotatable(write_checkpoint_path) is no then
                         remove_file_quiet(write_checkpoint_temporary)
                         give back {ok: no, message: "refusing to overwrite non-checkpoint file " + write_checkpoint_path + " without --force"}
                     end
@@ -1749,7 +2065,7 @@ module BtopState
         set save_checkpoint_payload to checkpoint_payload(save_checkpoint_history, save_checkpoint_options)
         if checkpoint_valid(save_checkpoint_payload) is no then
             set save_checkpoint_invalid to save_checkpoint_history
-            set save_checkpoint_invalid.errors to number_field(save_checkpoint_history, "errors", 0) + 1
+            set save_checkpoint_invalid.errors to bounded_counter_increment(number_field(save_checkpoint_history, "errors", 0))
             give back {ok: no, history: save_checkpoint_invalid, message: "refusing to write an invalid checkpoint"}
         end
         set save_checkpoint_force to no
@@ -1759,11 +2075,11 @@ module BtopState
         set save_checkpoint_saved to write_checkpoint_with_force(save_checkpoint_path, save_checkpoint_payload, save_checkpoint_force)
         if save_checkpoint_saved.ok is no then
             set save_checkpoint_failed to save_checkpoint_history
-            set save_checkpoint_failed.errors to number_field(save_checkpoint_history, "errors", 0) + 1
+            set save_checkpoint_failed.errors to bounded_counter_increment(number_field(save_checkpoint_history, "errors", 0))
             give back {ok: no, history: save_checkpoint_failed, message: save_checkpoint_saved.message}
         end
         set save_checkpoint_next to save_checkpoint_history
-        set save_checkpoint_next.saves to number_field(save_checkpoint_history, "saves", 0) + 1
+        set save_checkpoint_next.saves to bounded_counter_increment(number_field(save_checkpoint_history, "saves", 0))
         give back {ok: yes, history: save_checkpoint_next, message: ""}
     end
 
@@ -1799,7 +2115,7 @@ module BtopState
             give back ""
         end
         if quarantine_checkpoint_force is not yes then
-            if checkpoint_path_managed(quarantine_checkpoint_path) is no then
+            if checkpoint_path_recoverable(quarantine_checkpoint_path) is no then
                 give back ""
             end
         end
@@ -1811,7 +2127,7 @@ module BtopState
             give back ""
         end
         if quarantine_checkpoint_force is not yes then
-            if checkpoint_path_managed(quarantine_checkpoint_path) is no then
+            if checkpoint_path_recoverable(quarantine_checkpoint_path) is no then
                 give back ""
             end
         end
@@ -1841,40 +2157,40 @@ module BtopState
         set qnv_tokens to text.split(qnv_rest, ".")
         set qnv_count to length(qnv_tokens)
         if qnv_count is 1 or qnv_count is 2 then
-            if not regex.is_match(qnv_tokens[0], "^[0-9]+$") then
+            if not regex.is_match(qnv_tokens[0], "\\A[0-9]+\\z") then
                 give back no
             end
             if qnv_count is 2 then
-                if not regex.is_match(qnv_tokens[1], "^[0-9]+$") then
+                if not regex.is_match(qnv_tokens[1], "\\A[0-9]+\\z") then
                     give back no
                 end
             end
             give back yes
         end
         if qnv_count is 6 or qnv_count is 7 then
-            if not regex.is_match(qnv_tokens[0], "^[0-9]+$") then
+            if not regex.is_match(qnv_tokens[0], "\\A[0-9]+\\z") then
                 give back no
             end
             if qnv_tokens[1] is not "quarantine" then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[2], "^[0-9]+$") then
+            if not regex.is_match(qnv_tokens[2], "\\A[0-9]+\\z") then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[3], "^[0-9]+$") then
+            if not regex.is_match(qnv_tokens[3], "\\A[0-9]+\\z") then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[4], "^[0-9]+$") then
+            if not regex.is_match(qnv_tokens[4], "\\A[0-9]+\\z") then
                 give back no
             end
             if length(qnv_tokens[5]) is not 16 then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[5], "^[0-9a-f]+$") then
+            if not regex.is_match(qnv_tokens[5], "\\A[0-9a-f]+\\z") then
                 give back no
             end
             if qnv_count is 7 then
-                if not regex.is_match(qnv_tokens[6], "^[0-9]+$") then
+                if not regex.is_match(qnv_tokens[6], "\\A[0-9]+\\z") then
                     give back no
                 end
             end
@@ -1893,7 +2209,7 @@ module BtopState
         if quarantine_epoch_dot is not nothing then
             set quarantine_epoch_digits to text.slice(quarantine_epoch_rest, 0, quarantine_epoch_dot)
         end
-        give back number_or_value(quarantine_epoch_digits, 0)
+        give back integer_or_value(quarantine_epoch_digits, 0)
     end
 
     to prune_quarantine(prune_quarantine_path, prune_quarantine_keep)
@@ -1906,7 +2222,7 @@ module BtopState
         if path_valid(prune_quarantine_path) is no then
             give back {ok: no, removed: 0, message: "invalid path"}
         end
-        set prune_quarantine_keep_count to math.floor(clamp_value(number_or_value(prune_quarantine_keep, 0), 0, MAX_HISTORY_CAPACITY))
+        set prune_quarantine_keep_count to math.floor(clamp_value(integer_or_value(prune_quarantine_keep, 0), 0, MAX_HISTORY_CAPACITY))
         set prune_quarantine_directory to parent_dir(prune_quarantine_path)
         set prune_quarantine_prefix to base_name(prune_quarantine_path) + QUARANTINE_MARK
         set prune_quarantine_names to []
@@ -2004,7 +2320,7 @@ module BtopState
         end
         if files.exists(restore_backup_path) is yes then
             if restore_backup_force is not yes then
-                if checkpoint_path_managed(restore_backup_path) is no then
+                if checkpoint_path_recoverable(restore_backup_path) is no then
                     give back {ok: no, restored: no, quarantined: "", message: "refusing to replace non-checkpoint file " + restore_backup_path + " without --force"}
                 end
             end
@@ -2025,7 +2341,7 @@ module BtopState
         end
         if files.exists(restore_backup_path) is yes then
             if restore_backup_force is not yes then
-                if checkpoint_path_managed(restore_backup_path) is no then
+                if checkpoint_path_recoverable(restore_backup_path) is no then
                     remove_file_quiet(restore_backup_temporary)
                     give back {ok: no, restored: no, quarantined: "", message: "refusing to replace non-checkpoint file " + restore_backup_path + " without --force"}
                 end
@@ -2059,7 +2375,7 @@ module BtopState
     end
 
     to load_or_recover_checkpoint_with_force(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity, load_or_recover_checkpoint_force)
-        set load_or_recover_checkpoint_fresh_capacity to clamp_value(math.floor(number_or_value(load_or_recover_checkpoint_capacity, MIN_HISTORY_CAPACITY)), MIN_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY)
+        set load_or_recover_checkpoint_fresh_capacity to clamp_value(math.floor(integer_or_value(load_or_recover_checkpoint_capacity, MIN_HISTORY_CAPACITY)), MIN_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY)
         set load_or_recover_checkpoint_fresh to {capacity: load_or_recover_checkpoint_fresh_capacity, cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: "", saves: 0, errors: 0, loads: 0, corruptions: 0}
         if is_text(load_or_recover_checkpoint_path) is no then
             give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: no, message: "no checkpoint path given"}
@@ -2083,17 +2399,17 @@ module BtopState
                         give back {ok: yes, history: load_or_recover_checkpoint_backup.history, recovered: no, fresh: no, backup: "", backup_used: yes, read_error: no, message: ""}
                     end
                     set load_or_recover_checkpoint_restore_failed to load_or_recover_checkpoint_backup.history
-                    set load_or_recover_checkpoint_restore_failed.errors to number_field(load_or_recover_checkpoint_restore_failed, "errors", 0) + 1
+                    set load_or_recover_checkpoint_restore_failed.errors to bounded_counter_increment(number_field(load_or_recover_checkpoint_restore_failed, "errors", 0))
                     give back {ok: yes, history: load_or_recover_checkpoint_restore_failed, recovered: yes, fresh: no, backup: "", backup_used: no, read_error: no, message: "could not restore missing checkpoint from backup"}
                 end
                 if load_or_recover_checkpoint_backup.kind is "read_error" then
                     give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: load_or_recover_checkpoint_backup_path, backup_used: no, read_error: yes, message: load_or_recover_checkpoint_backup.message}
                 end
-                if checkpoint_path_managed(load_or_recover_checkpoint_backup_path) is yes or load_or_recover_checkpoint_force is yes then
+                if checkpoint_path_recoverable(load_or_recover_checkpoint_backup_path) is yes or load_or_recover_checkpoint_force is yes then
                     set load_or_recover_checkpoint_quarantined to quarantine_checkpoint_with_force(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_force)
                     prune_quarantine(load_or_recover_checkpoint_backup_path, QUARANTINE_KEEP)
                     set load_or_recover_checkpoint_recovered to load_or_recover_checkpoint_fresh
-                    set load_or_recover_checkpoint_recovered.corruptions to load_or_recover_checkpoint_recovered.corruptions + 1
+                    set load_or_recover_checkpoint_recovered.corruptions to bounded_counter_increment(load_or_recover_checkpoint_recovered.corruptions)
                     give back {ok: yes, history: load_or_recover_checkpoint_recovered, recovered: yes, fresh: yes, backup: load_or_recover_checkpoint_quarantined, backup_used: no, read_error: no, message: load_or_recover_checkpoint_backup.message}
                 end
                 give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: yes, message: "refusing to quarantine non-checkpoint backup " + load_or_recover_checkpoint_backup_path + " without --force"}
@@ -2107,7 +2423,7 @@ module BtopState
         if load_or_recover_checkpoint_loaded.kind is "read_error" then
             give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: yes, message: load_or_recover_checkpoint_loaded.message}
         end
-        if checkpoint_path_managed(load_or_recover_checkpoint_path) is no and load_or_recover_checkpoint_force is not yes then
+        if checkpoint_path_recoverable(load_or_recover_checkpoint_path) is no and load_or_recover_checkpoint_force is not yes then
             give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: yes, message: "refusing to replace non-checkpoint file " + load_or_recover_checkpoint_path + " without --force"}
         end
         set load_or_recover_checkpoint_backup_path to load_or_recover_checkpoint_path + BACKUP_SUFFIX
@@ -2117,17 +2433,17 @@ module BtopState
         if load_or_recover_checkpoint_backup_loaded.ok is yes then
             set load_or_recover_checkpoint_restore_ok to recover_missing_primary(load_or_recover_checkpoint_path, load_or_recover_checkpoint_backup_path)
             set load_or_recover_checkpoint_restored to load_or_recover_checkpoint_backup_loaded.history
-            set load_or_recover_checkpoint_restored.corruptions to load_or_recover_checkpoint_restored.corruptions + 1
+            set load_or_recover_checkpoint_restored.corruptions to bounded_counter_increment(load_or_recover_checkpoint_restored.corruptions)
             if load_or_recover_checkpoint_restore_ok is yes then
                 give back {ok: yes, history: load_or_recover_checkpoint_restored, recovered: yes, fresh: no, backup: load_or_recover_checkpoint_backup, backup_used: yes, read_error: no, message: load_or_recover_checkpoint_loaded.message}
             end
-            set load_or_recover_checkpoint_restored.errors to number_field(load_or_recover_checkpoint_restored, "errors", 0) + 1
+            set load_or_recover_checkpoint_restored.errors to bounded_counter_increment(number_field(load_or_recover_checkpoint_restored, "errors", 0))
             give back {ok: yes, history: load_or_recover_checkpoint_restored, recovered: yes, fresh: no, backup: load_or_recover_checkpoint_backup, backup_used: no, read_error: no, message: load_or_recover_checkpoint_loaded.message + "; could not restore checkpoint backup to primary"}
         end
         set load_or_recover_checkpoint_backup_quarantine to ""
         if files.exists(load_or_recover_checkpoint_backup_path) is yes then
             if load_or_recover_checkpoint_backup_loaded.kind is not "read_error" then
-                if checkpoint_path_managed(load_or_recover_checkpoint_backup_path) is yes or load_or_recover_checkpoint_force is yes then
+                if checkpoint_path_recoverable(load_or_recover_checkpoint_backup_path) is yes or load_or_recover_checkpoint_force is yes then
                     set load_or_recover_checkpoint_backup_quarantine to quarantine_checkpoint_with_force(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_force)
                     prune_quarantine(load_or_recover_checkpoint_backup_path, QUARANTINE_KEEP)
                 end
@@ -2137,7 +2453,7 @@ module BtopState
             set load_or_recover_checkpoint_backup to load_or_recover_checkpoint_backup_quarantine
         end
         set load_or_recover_checkpoint_recovered to load_or_recover_checkpoint_fresh
-        set load_or_recover_checkpoint_recovered.corruptions to load_or_recover_checkpoint_recovered.corruptions + 1
+        set load_or_recover_checkpoint_recovered.corruptions to bounded_counter_increment(load_or_recover_checkpoint_recovered.corruptions)
         give back {ok: yes, history: load_or_recover_checkpoint_recovered, recovered: yes, fresh: yes, backup: load_or_recover_checkpoint_backup, backup_used: no, read_error: no, message: load_or_recover_checkpoint_loaded.message}
     end
 
@@ -2153,7 +2469,7 @@ module BtopState
 
     to lock_payload(lock_payload_pid, lock_payload_session)
         set lock_payload_now to time.now().seconds
-        set lock_payload_pid_number to number_or_value(lock_payload_pid, 0)
+        set lock_payload_pid_number to integer_or_value(lock_payload_pid, 0)
         if lock_payload_pid_number < 0 or lock_payload_pid_number > STATE_MAX_SAFE_INTEGER then
             set lock_payload_pid_number to 0
         end
@@ -2288,7 +2604,7 @@ module BtopState
                 give back no
             end
             if text.trim(lock_valid_proc_start) is not "" then
-                if not regex.is_match(lock_valid_proc_start, "^[0-9]+$") then
+                if not regex.is_match(lock_valid_proc_start, "\\A[0-9]+\\z") then
                     give back no
                 end
                 if length(lock_valid_proc_start) > 16 then
@@ -2314,24 +2630,59 @@ module BtopState
         give back yes
     end
 
+    to read_lock_records(read_lock_records_path)
+        // A lock is an append-ordered log. Normal locks contain one JSON record;
+        // a concurrent acquisition may briefly append a second claim. Every
+        // non-empty line must be a valid lock record.
+        set read_lock_records_result to {ok: no, records: [], message: ""}
+        set read_lock_records_read to read_text_status(read_lock_records_path)
+        if read_lock_records_read.ok is no then
+            set read_lock_records_result.message to read_lock_records_read.message
+            give back read_lock_records_result
+        end
+        for each read_lock_records_line in split_lines(read_lock_records_read.text)
+            set read_lock_records_trimmed to text.trim(read_lock_records_line)
+            if read_lock_records_trimmed is not "" then
+                if length(read_lock_records_result.records) >= MAX_LOCK_RECORDS then
+                    set read_lock_records_result.message to "lock has too many records"
+                    give back read_lock_records_result
+                end
+                if json_structure_bounded(read_lock_records_trimmed) is no then
+                    set read_lock_records_result.message to "lock JSON exceeds structural limits"
+                    give back read_lock_records_result
+                end
+                set read_lock_records_owner to nothing
+                try
+                    set read_lock_records_owner to json.parse(read_lock_records_trimmed)
+                catch read_lock_records_error
+                    set read_lock_records_result.message to "lock is not valid JSON"
+                    give back read_lock_records_result
+                end
+                if is_record(read_lock_records_owner) is no then
+                    set read_lock_records_result.message to "lock payload is not an object"
+                    give back read_lock_records_result
+                end
+                if lock_valid(read_lock_records_owner) is no then
+                    set read_lock_records_result.message to "lock payload is invalid"
+                    give back read_lock_records_result
+                end
+                set read_lock_records_result.records to push(read_lock_records_result.records, read_lock_records_owner)
+            end
+        end
+        if length(read_lock_records_result.records) is 0 then
+            set read_lock_records_result.message to "lock is empty"
+            give back read_lock_records_result
+        end
+        set read_lock_records_result.ok to yes
+        give back read_lock_records_result
+    end
+
     to read_lock(read_lock_path)
-        set read_lock_read to read_text_status(read_lock_path)
-        if read_lock_read.ok is no then
-            give back {ok: no, owner: nothing, message: read_lock_read.message}
+        set read_lock_records_result to read_lock_records(read_lock_path)
+        if read_lock_records_result.ok is no then
+            give back {ok: no, owner: nothing, message: read_lock_records_result.message}
         end
-        set read_lock_owner to nothing
-        try
-            set read_lock_owner to json.parse(text.trim(read_lock_read.text))
-        catch read_lock_error
-            give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
-        end
-        if is_record(read_lock_owner) is no then
-            give back {ok: no, owner: nothing, message: "lock payload is not an object"}
-        end
-        if lock_valid(read_lock_owner) is no then
-            give back {ok: no, owner: nothing, message: "lock payload is invalid"}
-        end
-        give back {ok: yes, owner: read_lock_owner, message: ""}
+        give back {ok: yes, owner: read_lock_records_result.records[0], message: ""}
     end
 
     to lock_owned_by(lock_owned_by_path, lock_owned_by_pid, lock_owned_by_session)
@@ -2378,6 +2729,60 @@ module BtopState
             end
         end
         give back yes
+    end
+
+    to lock_active_record(lock_active_record_records, lock_active_record_root, lock_active_record_max_age)
+        if is_list(lock_active_record_records) is no then
+            give back nothing
+        end
+        for each lock_active_record_record in lock_active_record_records
+            if lock_owner_live(lock_active_record_record, lock_active_record_root) is yes then
+                set lock_active_record_aged to no
+                if number_or_value(lock_active_record_max_age, 0) > 0 then
+                    set lock_active_record_heartbeat to number_field(lock_active_record_record, "heartbeat", nothing)
+                    if lock_active_record_heartbeat is not nothing then
+                        if time.now().seconds - lock_active_record_heartbeat > number_or_value(lock_active_record_max_age, 0) then
+                            set lock_active_record_aged to yes
+                        end
+                    end
+                end
+                if lock_active_record_aged is no then
+                    give back lock_active_record_record
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to lock_claim_won(lock_claim_won_records, lock_claim_won_pid, lock_claim_won_session, lock_claim_won_root, lock_claim_won_max_age)
+        // First append wins. Scan in append order and accept our own record only
+        // when no earlier live, non-aged record belongs to another owner.
+        if is_list(lock_claim_won_records) is no then
+            give back no
+        end
+        for each lock_claim_won_record in lock_claim_won_records
+            if number_field(lock_claim_won_record, "pid", 0) is lock_claim_won_pid then
+                if text_field(lock_claim_won_record, "session", "") is lock_claim_won_session then
+                    give back yes
+                end
+                // An older record from the same process (for example a previous
+                // session in this run) is superseded by our new claim.
+            else if lock_owner_live(lock_claim_won_record, lock_claim_won_root) is yes then
+                set lock_claim_won_aged to no
+                if number_or_value(lock_claim_won_max_age, 0) > 0 then
+                    set lock_claim_won_heartbeat to number_field(lock_claim_won_record, "heartbeat", nothing)
+                    if lock_claim_won_heartbeat is not nothing then
+                        if time.now().seconds - lock_claim_won_heartbeat > number_or_value(lock_claim_won_max_age, 0) then
+                            set lock_claim_won_aged to yes
+                        end
+                    end
+                end
+                if lock_claim_won_aged is no then
+                    give back no
+                end
+            end
+        end
+        give back no
     end
 
     to lock_stale(lock_stale_path, lock_stale_root)
@@ -2470,49 +2875,111 @@ module BtopState
         if path_valid(acquire_lock_internal_path) is no then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "invalid path"}
         end
-        set acquire_lock_internal_stale to no
-        set acquire_lock_internal_initial to acquire_lock_candidate(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_root, acquire_lock_internal_max_age, acquire_lock_internal_force)
-        if acquire_lock_internal_initial.conflict is yes then
-            give back {ok: no, acquired: no, stale: no, owner: acquire_lock_internal_initial.owner, message: acquire_lock_internal_initial.message}
+        set ali_stale to no
+        set ali_payload to lock_payload_for_root(acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root)
+        if files.exists(acquire_lock_internal_path) is yes then
+            set ali_existing to read_lock_records(acquire_lock_internal_path)
+            if ali_existing.ok is yes then
+                set ali_active to lock_active_record(ali_existing.records, acquire_lock_internal_root, acquire_lock_internal_max_age)
+                if ali_active is not nothing then
+                    set ali_active_pid to number_field(ali_active, "pid", 0)
+                    if ali_active_pid is not acquire_lock_internal_pid then
+                        give back {ok: no, acquired: no, stale: no, owner: ali_active, message: "another btop-rb is already running (pid " + to_text(ali_active_pid) + ")"}
+                    end
+                    // Same process: retire the old record before appending a new session.
+                    set ali_rotate to unique_temp_path(acquire_lock_internal_path, "reclaim")
+                    if ali_rotate is not "" then
+                        try
+                            files.rename(acquire_lock_internal_path, ali_rotate)
+                        catch error of Error ali_rotate_problem
+                            set ali_rotate to ""
+                        end
+                        if ali_rotate is not "" then
+                            remove_file_quiet(ali_rotate)
+                        end
+                    else
+                        remove_file_quiet(acquire_lock_internal_path)
+                    end
+                else
+                    set ali_stale to yes
+                end
+            else
+                if checkpoint_path_managed(acquire_lock_internal_path) is yes then
+                    give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock path contains a btop-rb checkpoint; refusing to overwrite " + acquire_lock_internal_path}
+                end
+                if acquire_lock_internal_force is not yes then
+                    give back {ok: no, acquired: no, stale: no, owner: nothing, message: "refusing to overwrite non-lock file " + acquire_lock_internal_path + " without --force"}
+                end
+                set ali_stale to yes
+                set ali_rotate to unique_temp_path(acquire_lock_internal_path, "reclaim")
+                if ali_rotate is not "" then
+                    try
+                        files.rename(acquire_lock_internal_path, ali_rotate)
+                    catch error of Error ali_rotate_problem
+                        set ali_rotate to ""
+                    end
+                    if ali_rotate is not "" then
+                        remove_file_quiet(ali_rotate)
+                    end
+                else
+                    remove_file_quiet(acquire_lock_internal_path)
+                end
+            end
         end
-        if acquire_lock_internal_initial.stale is yes then
-            set acquire_lock_internal_stale to yes
-        end
-        set acquire_lock_internal_payload to lock_payload_for_root(acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root)
-        set acquire_lock_internal_temporary to unique_temp_path(acquire_lock_internal_path, "lock")
-        if acquire_lock_internal_temporary is "" then
-            give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: "cannot choose a lock temporary path for " + acquire_lock_internal_path}
-        end
+        // O_APPEND gives a first-writer-wins claim: concurrent acquirers append
+        // complete JSON lines, and the earliest live record owns the lock.
         try
-            files.write(acquire_lock_internal_temporary, json.stringify(acquire_lock_internal_payload) + "\n")
-        catch error of Error acquire_lock_internal_write_problem
-            remove_file_quiet(acquire_lock_internal_temporary)
-            give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + acquire_lock_internal_write_problem.message}
+            files.append(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
+        catch error of Error ali_append_problem
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_append_problem.message}
         end
-        set acquire_lock_internal_recheck to acquire_lock_candidate(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_root, acquire_lock_internal_max_age, acquire_lock_internal_force)
-        if acquire_lock_internal_recheck.conflict is yes then
-            remove_file_quiet(acquire_lock_internal_temporary)
-            give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_recheck.owner, message: acquire_lock_internal_recheck.message}
+        set ali_after to read_lock_records(acquire_lock_internal_path)
+        if ali_after.ok is no then
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot verify lock " + acquire_lock_internal_path + ": " + ali_after.message}
         end
-        if acquire_lock_internal_recheck.stale is yes then
-            set acquire_lock_internal_stale to yes
+        if lock_claim_won(ali_after.records, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age) is no then
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_after.records[0], message: "another btop-rb won the lock claim"}
         end
-        try
-            files.rename(acquire_lock_internal_temporary, acquire_lock_internal_path)
-        catch error of Error acquire_lock_internal_problem
-            remove_file_quiet(acquire_lock_internal_temporary)
-            give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + acquire_lock_internal_problem.message}
+        // Compact the transient claim log to one canonical record. A loser that
+        // appended after us already observed our earlier record and backs off.
+        set ali_temporary to unique_temp_path(acquire_lock_internal_path, "lock")
+        if ali_temporary is "" then
+            try
+                files.write(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
+            catch error of Error ali_compact_problem
+                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_compact_problem.message}
+            end
+        else
+            try
+                files.write(ali_temporary, json.stringify(ali_payload) + "\n")
+            catch error of Error ali_write_problem
+                remove_file_quiet(ali_temporary)
+                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_write_problem.message}
+            end
+            set ali_pre to read_lock_records(acquire_lock_internal_path)
+            if ali_pre.ok is no then
+                remove_file_quiet(ali_temporary)
+                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock changed during acquisition: " + ali_pre.message}
+            end
+            if lock_claim_won(ali_pre.records, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age) is no then
+                remove_file_quiet(ali_temporary)
+                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_pre.records[0], message: "lock changed during acquisition"}
+            end
+            try
+                files.rename(ali_temporary, acquire_lock_internal_path)
+            catch error of Error ali_rename_problem
+                remove_file_quiet(ali_temporary)
+                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_rename_problem.message}
+            end
         end
-        set acquire_lock_internal_verify to read_lock(acquire_lock_internal_path)
-        if acquire_lock_internal_verify.ok is no then
-            give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: "lock changed during acquisition: " + acquire_lock_internal_verify.message}
+        set ali_verify to read_lock(acquire_lock_internal_path)
+        if ali_verify.ok is no then
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock changed during acquisition: " + ali_verify.message}
         end
-        set acquire_lock_internal_verify_pid to number_field(acquire_lock_internal_verify.owner, "pid", 0)
-        set acquire_lock_internal_verify_session to text_field(acquire_lock_internal_verify.owner, "session", "")
-        if acquire_lock_internal_verify_pid is not acquire_lock_internal_pid or acquire_lock_internal_verify_session is not acquire_lock_internal_session then
-            give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_verify.owner, message: "lock changed during acquisition"}
+        if number_field(ali_verify.owner, "pid", 0) is not acquire_lock_internal_pid or text_field(ali_verify.owner, "session", "") is not acquire_lock_internal_session then
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_verify.owner, message: "lock changed during acquisition"}
         end
-        give back {ok: yes, acquired: yes, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: ""}
+        give back {ok: yes, acquired: yes, stale: ali_stale, owner: ali_payload, message: ""}
     end
 
     to acquire_lock(acquire_lock_path, acquire_lock_pid, acquire_lock_session, acquire_lock_root)
@@ -2549,7 +3016,7 @@ module BtopState
         else
             set heartbeat_lock_next.heartbeat to heartbeat_lock_previous_heartbeat
         end
-        set heartbeat_lock_next.beats to heartbeat_lock_previous_beats + 1
+        set heartbeat_lock_next.beats to bounded_counter_increment(heartbeat_lock_previous_beats)
         set heartbeat_lock_temporary to unique_temp_path(heartbeat_lock_path, "lock")
         if heartbeat_lock_temporary is "" then
             give back {ok: no, updated: no, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_next, message: "cannot choose a lock temporary path for " + heartbeat_lock_path}
@@ -2783,51 +3250,51 @@ module BtopState
         set temp_file_pid_count to length(temp_file_pid_tokens)
         set temp_file_pid_digits to ""
         if temp_file_pid_count is 4 or temp_file_pid_count is 5 then
-            if not regex.is_match(temp_file_pid_tokens[0], "^[0-9]+$") then
+            if not regex.is_match(temp_file_pid_tokens[0], "\\A[0-9]+\\z") then
                 give back nothing
             end
-            if not regex.is_match(temp_file_pid_tokens[1], "^[0-9]+$") then
+            if not regex.is_match(temp_file_pid_tokens[1], "\\A[0-9]+\\z") then
                 give back nothing
             end
-            if not regex.is_match(temp_file_pid_tokens[2], "^[0-9]+$") then
+            if not regex.is_match(temp_file_pid_tokens[2], "\\A[0-9]+\\z") then
                 give back nothing
             end
             if length(temp_file_pid_tokens[3]) is not 16 then
                 give back nothing
             end
-            if not regex.is_match(temp_file_pid_tokens[3], "^[0-9a-f]+$") then
+            if not regex.is_match(temp_file_pid_tokens[3], "\\A[0-9a-f]+\\z") then
                 give back nothing
             end
             if temp_file_pid_count is 5 then
-                if not regex.is_match(temp_file_pid_tokens[4], "^[0-9]+$") then
+                if not regex.is_match(temp_file_pid_tokens[4], "\\A[0-9]+\\z") then
                     give back nothing
                 end
             end
             set temp_file_pid_digits to temp_file_pid_tokens[0]
         else if temp_file_pid_count is 6 or temp_file_pid_count is 7 then
-            if not regex.is_match(temp_file_pid_tokens[0], "^[0-9]+$") then
+            if not regex.is_match(temp_file_pid_tokens[0], "\\A[0-9]+\\z") then
                 give back nothing
             end
             if temp_file_pid_tokens[1] is not "quarantine" then
                 give back nothing
             end
-            if not regex.is_match(temp_file_pid_tokens[2], "^[0-9]+$") then
+            if not regex.is_match(temp_file_pid_tokens[2], "\\A[0-9]+\\z") then
                 give back nothing
             end
-            if not regex.is_match(temp_file_pid_tokens[3], "^[0-9]+$") then
+            if not regex.is_match(temp_file_pid_tokens[3], "\\A[0-9]+\\z") then
                 give back nothing
             end
-            if not regex.is_match(temp_file_pid_tokens[4], "^[0-9]+$") then
+            if not regex.is_match(temp_file_pid_tokens[4], "\\A[0-9]+\\z") then
                 give back nothing
             end
             if length(temp_file_pid_tokens[5]) is not 16 then
                 give back nothing
             end
-            if not regex.is_match(temp_file_pid_tokens[5], "^[0-9a-f]+$") then
+            if not regex.is_match(temp_file_pid_tokens[5], "\\A[0-9a-f]+\\z") then
                 give back nothing
             end
             if temp_file_pid_count is 7 then
-                if not regex.is_match(temp_file_pid_tokens[6], "^[0-9]+$") then
+                if not regex.is_match(temp_file_pid_tokens[6], "\\A[0-9]+\\z") then
                     give back nothing
                 end
             end

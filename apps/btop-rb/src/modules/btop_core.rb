@@ -14,8 +14,11 @@ constant MAX_SANE_PROC_NUMBER to 9007199254740991
 constant CORE_MAX_CORES to 1024
 constant CORE_MAX_PROC_BYTES to 1000000
 constant CORE_MAX_HISTORY_CAPACITY to 10000
+constant CORE_MAX_HISTORY_SAMPLES to 200000
 constant RENDER_MAX_WIDTH to 400
 constant RENDER_MAX_PAGE to 500
+constant MAX_KEY_TEXT_LENGTH to 128
+constant MAX_MESSAGE_TEXT_LENGTH to 256
 constant SPARK_LEVELS to ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 constant ASCII_LEVELS to [".", ":", "-", "=", "+", "*", "#", "@"]
 // ---- Shared helpers ------------------------------------------------------
@@ -26,7 +29,7 @@ to is_digits(idg_value)
     if is_text(idg_value) is no then
         give back no
     end
-    give back regex.is_match(idg_value, "^[0-9]+$")
+    give back regex.is_match(idg_value, "\\A[0-9]+\\z")
 end
 to finite_or(fin_value, fin_fallback)
     if is_number(fin_value) is no then
@@ -122,145 +125,257 @@ to is_core_name(icn_value)
     if is_text(icn_value) is no then
         give back no
     end
-    give back regex.is_match(icn_value, "^cpu[0-9]{1,4}$")
+    give back regex.is_match(icn_value, "\\Acpu[0-9]{1,4}\\z")
 end
 to path_has_traversal(pht_value)
-    if is_text(pht_value) is no then
-        give back yes
-    end
-    set pht_normalized to text.replace(pht_value, "\\", "/")
-    for each pht_segment in text.split(pht_normalized, "/")
-        if pht_segment is ".." then
-            give back yes
-        end
-    end
-    give back no
+    // Path normalization lives in one place: BtopState.
+    import BtopState
+    give back BtopState.path_has_traversal(pht_value)
 end
 to path_is_safe(pis_value)
-    if is_text(pis_value) is no then
-        give back no
-    end
-    set pis_clean to text.trim(pis_value)
-    if pis_clean is "" then
-        give back no
-    end
-    if has_control_chars(pis_clean) is yes then
-        give back no
-    end
-    if path_has_traversal(pis_clean) is yes then
-        give back no
-    end
-    give back yes
+    // Path validation lives in one place: BtopState.path_is_safe.
+    import BtopState
+    give back BtopState.path_is_safe(pis_value)
 end
 to utf8_sequence_length(usl_byte)
-    if usl_byte < 128 then
-        give back 1
+    // Shared UTF-8 helpers live in BtopState so both modules stay in lockstep.
+    import BtopState
+    give back BtopState.utf8_sequence_length(usl_byte)
+end
+to utf8_valid_at(uva_bytes, uva_index)
+    import BtopState
+    give back BtopState.utf8_valid_at(uva_bytes, uva_index)
+end
+to is_format_control_at(fca_bytes, fca_index)
+    import BtopState
+    give back BtopState.is_format_control_at(fca_bytes, fca_index)
+end
+to utf8_codepoint_at(uca_bytes, uca_index)
+    if uca_index < 0 or uca_index >= length(uca_bytes) then
+        give back 0
     end
-    if usl_byte >= 194 and usl_byte <= 223 then
-        give back 2
+    set uca_b1 to uca_bytes[uca_index]
+    if uca_b1 < 128 then
+        give back uca_b1
     end
-    if usl_byte >= 224 and usl_byte <= 239 then
-        give back 3
+    set uca_b2 to 0
+    set uca_b3 to 0
+    set uca_b4 to 0
+    if uca_index + 1 < length(uca_bytes) then
+        set uca_b2 to uca_bytes[uca_index + 1]
     end
-    if usl_byte >= 240 and usl_byte <= 244 then
-        give back 4
+    if uca_index + 2 < length(uca_bytes) then
+        set uca_b3 to uca_bytes[uca_index + 2]
+    end
+    if uca_index + 3 < length(uca_bytes) then
+        set uca_b4 to uca_bytes[uca_index + 3]
+    end
+    if uca_b1 >= 194 and uca_b1 <= 223 then
+        give back (uca_b1 - 192) * 64 + (uca_b2 - 128)
+    end
+    if uca_b1 >= 224 and uca_b1 <= 239 then
+        give back (uca_b1 - 224) * 4096 + (uca_b2 - 128) * 64 + (uca_b3 - 128)
+    end
+    if uca_b1 >= 240 and uca_b1 <= 244 then
+        give back (uca_b1 - 240) * 262144 + (uca_b2 - 128) * 4096 + (uca_b3 - 128) * 64 + (uca_b4 - 128)
     end
     give back 0
 end
-to utf8_valid_at(uva_bytes, uva_index)
-    if uva_index < 0 or uva_index >= length(uva_bytes) then
+to is_unicode_whitespace_at(uwa_bytes, uwa_index)
+    if uwa_index < 0 or uwa_index >= length(uwa_bytes) then
         give back no
     end
-    set uva_first to uva_bytes[uva_index]
-    set uva_length to utf8_sequence_length(uva_first)
-    if uva_length is 0 then
-        give back no
+    set uwa_b1 to uwa_bytes[uwa_index]
+    set uwa_b2 to 0
+    set uwa_b3 to 0
+    if uwa_index + 1 < length(uwa_bytes) then
+        set uwa_b2 to uwa_bytes[uwa_index + 1]
     end
-    if uva_index + uva_length > length(uva_bytes) then
-        give back no
+    if uwa_index + 2 < length(uwa_bytes) then
+        set uwa_b3 to uwa_bytes[uwa_index + 2]
     end
-    if uva_length is 1 then
+    if uwa_b1 is 32 or (uwa_b1 >= 9 and uwa_b1 <= 13) then
         give back yes
     end
-    set uva_b2 to uva_bytes[uva_index + 1]
-    if uva_b2 < 128 or uva_b2 > 191 then
-        give back no
-    end
-    if uva_first is 224 and uva_b2 < 160 then
-        give back no
-    end
-    if uva_first is 237 and uva_b2 > 159 then
-        give back no
-    end
-    if uva_first is 240 and uva_b2 < 144 then
-        give back no
-    end
-    if uva_first is 244 and uva_b2 > 143 then
-        give back no
-    end
-    if uva_length is 2 then
+    if uwa_b1 is 194 and (uwa_b2 is 133 or uwa_b2 is 160) then
         give back yes
     end
-    set uva_b3 to uva_bytes[uva_index + 2]
-    if uva_b3 < 128 or uva_b3 > 191 then
-        give back no
-    end
-    if uva_length is 3 then
+    if uwa_b1 is 225 and uwa_b2 is 154 and uwa_b3 is 128 then
         give back yes
     end
-    set uva_b4 to uva_bytes[uva_index + 3]
-    if uva_b4 < 128 or uva_b4 > 191 then
-        give back no
+    if uwa_b1 is 226 and uwa_b2 is 128 and uwa_b3 >= 128 and uwa_b3 <= 138 then
+        give back yes
     end
-    give back yes
-end
-to has_control_chars(hcc_value)
-    if is_text(hcc_value) is no then
-        give back no
+    if uwa_b1 is 226 and uwa_b2 is 128 and (uwa_b3 is 168 or uwa_b3 is 169 or uwa_b3 is 175) then
+        give back yes
     end
-    set hcc_bytes to bytes.from_text(hcc_value)
-    set hcc_index to 0
-    while hcc_index < length(hcc_bytes)
-        set hcc_byte to hcc_bytes[hcc_index]
-        if hcc_byte < 32 or hcc_byte is 127 then
-            give back yes
-        end
-        // C1 control block in UTF-8: 0xC2 0x80..0x9F
-        if hcc_byte is 194 then
-            if hcc_index + 1 < length(hcc_bytes) then
-                set hcc_next to hcc_bytes[hcc_index + 1]
-                if hcc_next >= 128 and hcc_next <= 159 then
-                    give back yes
-                end
-            end
-        end
-        // Bidi override/embedding/isolates: U+202A..U+202E, U+2066..U+2069 => E2 80 AA..AE, E2 81 A6..A9
-        if hcc_byte is 226 then
-            if hcc_index + 2 < length(hcc_bytes) then
-                set hcc_b2 to hcc_bytes[hcc_index + 1]
-                set hcc_b3 to hcc_bytes[hcc_index + 2]
-                if hcc_b2 is 128 then
-                    if hcc_b3 >= 170 and hcc_b3 <= 174 then
-                        give back yes
-                    end
-                end
-                if hcc_b2 is 129 then
-                    if hcc_b3 >= 166 and hcc_b3 <= 169 then
-                        give back yes
-                    end
-                end
-            end
-        end
-        if hcc_byte >= 128 then
-            if utf8_valid_at(hcc_bytes, hcc_index) is no then
-                give back yes
-            end
-            set hcc_index to hcc_index + utf8_sequence_length(hcc_byte)
-        else
-            set hcc_index to hcc_index + 1
-        end
+    if uwa_b1 is 226 and uwa_b2 is 129 and uwa_b3 is 159 then
+        give back yes
+    end
+    if uwa_b1 is 227 and uwa_b2 is 128 and uwa_b3 is 128 then
+        give back yes
     end
     give back no
+end
+to codepoint_cell_width(ccw_cp)
+    if ccw_cp < 32 or ccw_cp is 127 then
+        give back 0
+    end
+    // Format/control-style zero-width characters occupy no terminal cells.
+    if ccw_cp is 173 or ccw_cp is 1564 or ccw_cp is 6158 then
+        give back 0
+    end
+    if ccw_cp >= 8203 and ccw_cp <= 8207 then
+        give back 0
+    end
+    if ccw_cp >= 8234 and ccw_cp <= 8238 then
+        give back 0
+    end
+    if ccw_cp >= 8288 and ccw_cp <= 8303 then
+        give back 0
+    end
+    if ccw_cp is 65279 then
+        give back 0
+    end
+    if ccw_cp >= 917504 and ccw_cp <= 917631 then
+        give back 0
+    end
+    // Combining marks and variation selectors occupy zero terminal cells.
+    if ccw_cp >= 768 and ccw_cp <= 879 then
+        give back 0
+    end
+    if ccw_cp >= 1155 and ccw_cp <= 1161 then
+        give back 0
+    end
+    if ccw_cp >= 1425 and ccw_cp <= 1479 then
+        give back 0
+    end
+    if ccw_cp >= 1536 and ccw_cp <= 1541 then
+        give back 0
+    end
+    if ccw_cp >= 1552 and ccw_cp <= 1647 then
+        give back 0
+    end
+    if ccw_cp >= 1750 and ccw_cp <= 1805 then
+        give back 0
+    end
+    if ccw_cp >= 1840 and ccw_cp <= 1866 then
+        give back 0
+    end
+    if ccw_cp >= 2027 and ccw_cp <= 2037 then
+        give back 0
+    end
+    if ccw_cp >= 2276 and ccw_cp <= 2302 then
+        give back 0
+    end
+    if ccw_cp >= 2364 and ccw_cp <= 2381 then
+        give back 0
+    end
+    if ccw_cp >= 6832 and ccw_cp <= 6911 then
+        give back 0
+    end
+    if ccw_cp >= 7616 and ccw_cp <= 7679 then
+        give back 0
+    end
+    if ccw_cp >= 8400 and ccw_cp <= 8432 then
+        give back 0
+    end
+    if ccw_cp >= 12330 and ccw_cp <= 12335 then
+        give back 0
+    end
+    if ccw_cp >= 65024 and ccw_cp <= 65039 then
+        give back 0
+    end
+    if ccw_cp >= 65056 and ccw_cp <= 65071 then
+        give back 0
+    end
+    if ccw_cp >= 917760 and ccw_cp <= 917999 then
+        give back 0
+    end
+    // East Asian wide and emoji ranges occupy two terminal cells.
+    if ccw_cp >= 4352 and ccw_cp <= 4447 then
+        give back 2
+    end
+    if ccw_cp >= 9001 and ccw_cp <= 9002 then
+        give back 2
+    end
+    if ccw_cp >= 11904 and ccw_cp <= 42191 then
+        give back 2
+    end
+    if ccw_cp >= 44032 and ccw_cp <= 55203 then
+        give back 2
+    end
+    if ccw_cp >= 63744 and ccw_cp <= 64255 then
+        give back 2
+    end
+    if ccw_cp >= 65040 and ccw_cp <= 65076 then
+        give back 2
+    end
+    if ccw_cp >= 65280 and ccw_cp <= 65519 then
+        give back 2
+    end
+    if ccw_cp >= 127744 and ccw_cp <= 129791 then
+        give back 2
+    end
+    if ccw_cp >= 131072 and ccw_cp <= 196605 then
+        give back 2
+    end
+    if ccw_cp >= 196608 and ccw_cp <= 262141 then
+        give back 2
+    end
+    give back 1
+end
+to display_text_width(dtw_value)
+    if is_text(dtw_value) is no then
+        give back 0
+    end
+    set dtw_bytes to bytes.from_text(dtw_value)
+    set dtw_index to 0
+    set dtw_width to 0
+    while dtw_index < length(dtw_bytes)
+        set dtw_cp to utf8_codepoint_at(dtw_bytes, dtw_index)
+        set dtw_len to utf8_sequence_length(dtw_bytes[dtw_index])
+        if dtw_len < 1 then
+            set dtw_len to 1
+        end
+        set dtw_width to dtw_width + codepoint_cell_width(dtw_cp)
+        set dtw_index to dtw_index + dtw_len
+    end
+    give back dtw_width
+end
+to digits_to_number(dtn_text, dtn_max)
+    if is_text(dtn_text) is no then
+        give back nothing
+    end
+    if not regex.is_match(dtn_text, "\\A[0-9]+\\z") then
+        give back nothing
+    end
+    if length(dtn_text) > 16 then
+        give back nothing
+    end
+    set dtn_number to nothing
+    try
+        set dtn_number to to_number(dtn_text)
+    catch dtn_error
+        set dtn_number to nothing
+    end
+    if dtn_number is nothing then
+        give back nothing
+    end
+    if dtn_number is not dtn_number then
+        give back nothing
+    end
+    if dtn_number < 0 or dtn_number > dtn_max then
+        give back nothing
+    end
+    if math.floor(dtn_number) is not dtn_number then
+        give back nothing
+    end
+    give back dtn_number
+end
+to has_control_chars(hcc_value)
+    import BtopState
+    give back BtopState.has_control_chars(hcc_value)
 end
 to sanitize_display_text(sdt_value)
     if is_text(sdt_value) is no then
@@ -271,7 +386,14 @@ to sanitize_display_text(sdt_value)
     set sdt_index to 0
     while sdt_index < length(sdt_bytes)
         set sdt_byte to sdt_bytes[sdt_index]
-        if sdt_byte < 32 or sdt_byte is 127 then
+        if is_format_control_at(sdt_bytes, sdt_index) is yes then
+            set sdt_out to push(sdt_out, 63)
+            set sdt_len to utf8_sequence_length(sdt_byte)
+            if sdt_len < 1 then
+                set sdt_len to 1
+            end
+            set sdt_index to sdt_index + sdt_len
+        else if sdt_byte < 32 or sdt_byte is 127 then
             set sdt_out to push(sdt_out, 63)
             set sdt_index to sdt_index + 1
         else if sdt_byte is 194 then
@@ -299,7 +421,7 @@ to sanitize_display_text(sdt_value)
             set sdt_b3 to sdt_bytes[sdt_index + 2]
             set sdt_bidi to no
             if sdt_b2 is 128 then
-                if sdt_b3 >= 170 and sdt_b3 <= 174 then
+                if sdt_b3 >= 168 and sdt_b3 <= 174 then
                     set sdt_bidi to yes
                 end
             end
@@ -352,7 +474,14 @@ to sanitize_csv_text(sct_value)
     set sct_index to 0
     while sct_index < length(sct_bytes)
         set sct_byte to sct_bytes[sct_index]
-        if sct_byte is 9 or sct_byte is 10 or sct_byte is 13 then
+        if is_format_control_at(sct_bytes, sct_index) is yes then
+            set sct_out to push(sct_out, 63)
+            set sct_len to utf8_sequence_length(sct_byte)
+            if sct_len < 1 then
+                set sct_len to 1
+            end
+            set sct_index to sct_index + sct_len
+        else if sct_byte is 9 or sct_byte is 10 or sct_byte is 13 then
             set sct_out to push(sct_out, sct_byte)
             set sct_index to sct_index + 1
         else if sct_byte < 32 or sct_byte is 127 then
@@ -383,7 +512,7 @@ to sanitize_csv_text(sct_value)
             set sct_b3 to sct_bytes[sct_index + 2]
             set sct_bidi to no
             if sct_b2 is 128 then
-                if sct_b3 >= 170 and sct_b3 <= 174 then
+                if sct_b3 >= 168 and sct_b3 <= 174 then
                     set sct_bidi to yes
                 end
             end
@@ -440,8 +569,11 @@ to number_or(nor_value, nor_fallback)
     if is_text(nor_value) is no then
         give back nor_fallback
     end
+    if has_control_chars(nor_value) is yes then
+        give back nor_fallback
+    end
     set nor_text to text.trim(nor_value)
-    if regex.is_match(nor_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
+    if regex.is_match(nor_text, "\\A[+-]?[0-9]+(\\.[0-9]+)?\\z") then
         set nor_number to nothing
         try
             set nor_number to to_number(nor_text)
@@ -468,7 +600,7 @@ to nonnegative(nng_value)
     give back nng_value
 end
 to is_task_counts(itc_value)
-    give back regex.is_match(itc_value, "^[0-9]+/[0-9]+$")
+    give back regex.is_match(itc_value, "\\A[0-9]+/[0-9]+\\z")
 end
 to split_lines(sln_value)
     if is_text(sln_value) is no then
@@ -546,6 +678,28 @@ to refresh_limit_reached(rlr_refreshes, rlr_max)
         give back no
     end
     give back rlr_refreshes >= rlr_max
+end
+to list_tail(lta_values, lta_capacity)
+    if is_list(lta_values) is no then
+        give back []
+    end
+    set lta_cap to clamp(math.floor(finite_or(lta_capacity, 0)), 0, CORE_MAX_HISTORY_CAPACITY)
+    if lta_cap <= 0 then
+        give back []
+    end
+    if length(lta_values) <= lta_cap then
+        give back lta_values
+    end
+    set lta_start to length(lta_values) - lta_cap
+    set lta_out to []
+    set lta_index to 0
+    for each lta_item in lta_values
+        if lta_index >= lta_start then
+            set lta_out to push(lta_out, lta_item)
+        end
+        set lta_index to lta_index + 1
+    end
+    give back lta_out
 end
 to drop_first(dfr_values)
     set dfr_out to []
@@ -637,14 +791,8 @@ to parse_cpu_line(pcl_line)
     while pcl_index <= 10
         set pcl_value to 0
         if pcl_index < length(pcl_words) then
-            set pcl_parsed to number_or(pcl_words[pcl_index], nothing)
+            set pcl_parsed to digits_to_number(pcl_words[pcl_index], MAX_SANE_PROC_NUMBER)
             if pcl_parsed is nothing then
-                set pcl_invalid to yes
-            else if pcl_parsed < 0 then
-                set pcl_invalid to yes
-            else if pcl_parsed > MAX_SANE_PROC_NUMBER then
-                set pcl_invalid to yes
-            else if math.floor(pcl_parsed) is not pcl_parsed then
                 set pcl_invalid to yes
             else
                 set pcl_value to pcl_parsed
@@ -827,12 +975,8 @@ to parse_meminfo(pmi_value)
                 else if text.lowercase(pmi_words[1]) is not "kb" then
                     set pmi_entry_ok to no
                 else
-                    set pmi_parsed to number_or(pmi_words[0], nothing)
+                    set pmi_parsed to digits_to_number(pmi_words[0], MAX_SANE_PROC_NUMBER)
                     if pmi_parsed is nothing then
-                        set pmi_entry_ok to no
-                    else if pmi_parsed < 0 or pmi_parsed > MAX_SANE_PROC_NUMBER then
-                        set pmi_entry_ok to no
-                    else if math.floor(pmi_parsed) is not pmi_parsed then
                         set pmi_entry_ok to no
                     else
                         set pmi_amount to nonnegative(pmi_parsed)
@@ -910,15 +1054,9 @@ to parse_loadavg(pla_value)
     set pla_last_pid to 0
     if length(pla_words) > 4 then
         set pla_last_text to pla_words[4]
-        if is_digits(pla_last_text) then
-            set pla_last_number to number_or(pla_last_text, nothing)
-            if pla_last_number is not nothing then
-                if pla_last_number >= 0 and pla_last_number <= MAX_SANE_PROC_NUMBER then
-                    if math.floor(pla_last_number) is pla_last_number then
-                        set pla_last_pid to pla_last_number
-                    end
-                end
-            end
+        set pla_last_number to digits_to_number(pla_last_text, MAX_SANE_PROC_NUMBER)
+        if pla_last_number is not nothing then
+            set pla_last_pid to pla_last_number
         end
     end
     set pla_load to {one: number_at(pla_words, 0), five: number_at(pla_words, 1), fifteen: number_at(pla_words, 2), running: 0, total_tasks: 0, last_pid: pla_last_pid}
@@ -927,27 +1065,15 @@ to parse_loadavg(pla_value)
         set pla_counts to text.split(pla_words[3], "/")
     end
     if length(pla_counts) > 0 then
-        if is_digits(pla_counts[0]) then
-            set pla_running to number_or(pla_counts[0], nothing)
-            if pla_running is not nothing then
-                if pla_running >= 0 and pla_running <= MAX_SANE_PROC_NUMBER then
-                    if math.floor(pla_running) is pla_running then
-                        set pla_load.running to pla_running
-                    end
-                end
-            end
+        set pla_running to digits_to_number(pla_counts[0], MAX_SANE_PROC_NUMBER)
+        if pla_running is not nothing then
+            set pla_load.running to pla_running
         end
     end
     if length(pla_counts) > 1 then
-        if is_digits(pla_counts[1]) then
-            set pla_total to number_or(pla_counts[1], nothing)
-            if pla_total is not nothing then
-                if pla_total >= 0 and pla_total <= MAX_SANE_PROC_NUMBER then
-                    if math.floor(pla_total) is pla_total then
-                        set pla_load.total_tasks to pla_total
-                    end
-                end
-            end
+        set pla_total to digits_to_number(pla_counts[1], MAX_SANE_PROC_NUMBER)
+        if pla_total is not nothing then
+            set pla_load.total_tasks to pla_total
         end
     end
     give back pla_load
@@ -971,12 +1097,35 @@ to append_sample(asp_values, asp_value, asp_capacity)
         set asp_values_safe to []
     end
     set asp_capacity_safe to clamp(math.floor(finite_or(asp_capacity, 1)), 1, CORE_MAX_HISTORY_CAPACITY)
-    set asp_out to asp_values_safe
-    set asp_out to push(asp_out, asp_value)
-    while length(asp_out) > asp_capacity_safe
-        set asp_out to drop_first(asp_out)
+    set asp_start to 0
+    if length(asp_values_safe) >= asp_capacity_safe then
+        set asp_start to length(asp_values_safe) - asp_capacity_safe + 1
     end
+    set asp_out to []
+    set asp_index to 0
+    for each asp_item in asp_values_safe
+        if asp_index >= asp_start then
+            set asp_out to push(asp_out, asp_item)
+        end
+        set asp_index to asp_index + 1
+    end
+    set asp_out to push(asp_out, asp_value)
     give back asp_out
+end
+to max_history_cores(mhc_capacity)
+    set mhc_cap to clamp(math.floor(finite_or(mhc_capacity, 1)), 1, CORE_MAX_HISTORY_CAPACITY)
+    set mhc_remaining to CORE_MAX_HISTORY_SAMPLES - (mhc_cap * 3)
+    if mhc_remaining <= 0 then
+        give back 0
+    end
+    set mhc_count to math.floor(mhc_remaining / mhc_cap)
+    if mhc_count > CORE_MAX_CORES then
+        give back CORE_MAX_CORES
+    end
+    if mhc_count < 0 then
+        give back 0
+    end
+    give back mhc_count
 end
 to update_core_history(uch_previous, uch_cores, uch_capacity)
     import BtopState
@@ -989,8 +1138,9 @@ to update_core_history(uch_previous, uch_cores, uch_capacity)
         set uch_cores_safe to []
     end
     set uch_out to []
+    set uch_max_cores to max_history_cores(uch_capacity)
     for each uch_core in uch_cores_safe
-        if is_record(uch_core) then
+        if length(uch_out) < uch_max_cores and is_record(uch_core) then
             set uch_name to BtopState.field(uch_core, "name", "cpu0")
             if is_text(uch_name) is no then
                 set uch_name to "cpu0"
@@ -1163,24 +1313,14 @@ to collect_snapshot_from(csf_root)
             set csf_degraded to yes
         else
             set csf_task_parts to text.split(csf_load_words[3], "/")
-            set csf_task_running to number_or(text_at(csf_task_parts, 0, ""), nothing)
-            set csf_task_total to number_or(text_at(csf_task_parts, 1, ""), nothing)
+            set csf_task_running to digits_to_number(text_at(csf_task_parts, 0, ""), MAX_SANE_PROC_NUMBER)
+            set csf_task_total to digits_to_number(text_at(csf_task_parts, 1, ""), MAX_SANE_PROC_NUMBER)
             if csf_task_running is nothing or csf_task_total is nothing then
-                set csf_degraded to yes
-            else if csf_task_running < 0 or csf_task_total < 0 then
-                set csf_degraded to yes
-            else if csf_task_running > MAX_SANE_PROC_NUMBER or csf_task_total > MAX_SANE_PROC_NUMBER then
-                set csf_degraded to yes
-            else if math.floor(csf_task_running) is not csf_task_running or math.floor(csf_task_total) is not csf_task_total then
                 set csf_degraded to yes
             end
         end
-        set csf_last_pid_token to number_or(csf_load_words[4], nothing)
+        set csf_last_pid_token to digits_to_number(csf_load_words[4], MAX_SANE_PROC_NUMBER)
         if csf_last_pid_token is nothing then
-            set csf_degraded to yes
-        else if csf_last_pid_token < 0 or csf_last_pid_token > MAX_SANE_PROC_NUMBER then
-            set csf_degraded to yes
-        else if math.floor(csf_last_pid_token) is not csf_last_pid_token then
             set csf_degraded to yes
         end
     end
@@ -1366,34 +1506,76 @@ to bar(bar_percent, bar_width)
     end
     give back bar_out
 end
+to truncate_display_text(tdt_value, tdt_limit)
+    set tdt_limit_safe to clamp(math.floor(finite_or(tdt_limit, 0)), 0, 1024)
+    set tdt_text to sanitize_display_text(tdt_value)
+    set tdt_bytes to bytes.from_text(tdt_text)
+    set tdt_out to []
+    set tdt_index to 0
+    set tdt_width to 0
+    set tdt_emitted to 0
+    set tdt_zero_run to 0
+    set tdt_full to no
+    // Bound output even when a small cell width is paired with an unbounded
+    // stream of combining marks or format characters (amplification defense).
+    set tdt_max_codepoints to tdt_limit_safe * 16 + 16
+    while tdt_index < length(tdt_bytes) and tdt_full is no
+        set tdt_byte to tdt_bytes[tdt_index]
+        set tdt_len to utf8_sequence_length(tdt_byte)
+        if tdt_len < 1 then
+            set tdt_len to 1
+        end
+        set tdt_cp to utf8_codepoint_at(tdt_bytes, tdt_index)
+        set tdt_cell to codepoint_cell_width(tdt_cp)
+        if tdt_emitted >= tdt_max_codepoints then
+            set tdt_full to yes
+        else if tdt_cell is 0 and (tdt_emitted is 0 or tdt_zero_run >= 8) then
+            // Drop leading zero-width marks and cap combining runs; keep
+            // scanning for the next visible base character.
+            set tdt_index to tdt_index + tdt_len
+        else if tdt_width + tdt_cell > tdt_limit_safe then
+            set tdt_full to yes
+        else
+            set tdt_seq to 0
+            while tdt_seq < tdt_len and tdt_index + tdt_seq < length(tdt_bytes)
+                set tdt_out to push(tdt_out, tdt_bytes[tdt_index + tdt_seq])
+                set tdt_seq to tdt_seq + 1
+            end
+            set tdt_width to tdt_width + tdt_cell
+            set tdt_emitted to tdt_emitted + 1
+            if tdt_cell is 0 then
+                set tdt_zero_run to tdt_zero_run + 1
+            else
+                set tdt_zero_run to 0
+            end
+            set tdt_index to tdt_index + tdt_len
+        end
+    end
+    give back bytes.text(tdt_out)
+end
 to fit(fit_value, fit_width)
     set fit_width_safe to clamp(math.floor(finite_or(fit_width, 0)), 0, RENDER_MAX_WIDTH)
     if fit_width_safe <= 0 then
         give back ""
     end
-    set fit_text to fit_value
-    if is_text(fit_text) is no then
-        set fit_text to ""
+    set fit_text to truncate_display_text(fit_value, fit_width_safe)
+    set fit_used to display_text_width(fit_text)
+    if fit_used >= fit_width_safe then
+        give back fit_text
     end
-    if length(fit_text) > fit_width_safe then
-        give back text.slice(fit_text, 0, fit_width_safe)
-    end
-    give back text.pad(fit_text, fit_width_safe, " ")
+    give back fit_text + repeat_text(" ", fit_width_safe - fit_used)
 end
 to fit_right(frt_value, frt_width)
     set frt_width_safe to clamp(math.floor(finite_or(frt_width, 0)), 0, RENDER_MAX_WIDTH)
     if frt_width_safe <= 0 then
         give back ""
     end
-    set frt_text to frt_value
-    if is_text(frt_text) is no then
-        set frt_text to ""
+    set frt_text to truncate_display_text(frt_value, frt_width_safe)
+    set frt_used to display_text_width(frt_text)
+    if frt_used >= frt_width_safe then
+        give back frt_text
     end
-    set frt_shortened to frt_text
-    if length(frt_text) > frt_width_safe then
-        set frt_shortened to text.slice(frt_text, 0, frt_width_safe)
-    end
-    give back text.align(frt_shortened, frt_width_safe, "right")
+    give back repeat_text(" ", frt_width_safe - frt_used) + frt_text
 end
 // ---- Navigation state ----------------------------------------------------
 to initial_state(ist_width, ist_page_size)
@@ -1422,6 +1604,10 @@ to apply_key(aky_state, aky_key, aky_core_count)
     set aky_key_safe to aky_key
     if is_text(aky_key_safe) is no then
         set aky_key_safe to "q"
+    end
+    set aky_key_safe to sanitize_display_text(aky_key_safe)
+    if length(aky_key_safe) > MAX_KEY_TEXT_LENGTH then
+        set aky_key_safe to text.slice(aky_key_safe, 0, MAX_KEY_TEXT_LENGTH)
     end
     set aky_command to text.lowercase(text.trim(aky_key_safe))
     if aky_command is "q" or aky_command is "quit" or aky_command is "exit" or aky_command is "" then
@@ -1471,7 +1657,7 @@ to apply_key(aky_state, aky_key, aky_core_count)
     else if aky_command is "r" or aky_command is "refresh" then
         set aky_state.message to "Refreshed"
     else
-        set aky_state.message to "Unknown key: " + aky_command
+        set aky_state.message to truncate_display_text("Unknown key: " + aky_command, MAX_MESSAGE_TEXT_LENGTH)
     end
     give back keep_cores_visible(aky_state, aky_core_count)
 end
@@ -1503,6 +1689,8 @@ to safe_render_state(srs_state)
     set srs_message to BtopState.field(srs_state, "message", "")
     if is_text(srs_message) is no then
         set srs_message to ""
+    else
+        set srs_message to truncate_display_text(srs_message, MAX_MESSAGE_TEXT_LENGTH)
     end
     set srs_core_offset to clamp(math.floor(finite_or(BtopState.field(srs_state, "core_offset", 0), 0)), 0, 1000000)
     give back {focus: srs_focus, show_help: srs_show_help, paused: srs_paused, running: srs_running, width: srs_width, page_size: srs_page_size, core_offset: srs_core_offset, message: srs_message, style: srs_style}
@@ -2083,24 +2271,15 @@ to trim_history_capacity(thc_history, thc_capacity)
     set thc_cpu to BtopState.field(thc_history, "cpu", [])
     set thc_mem to BtopState.field(thc_history, "mem", [])
     set thc_swap to BtopState.field(thc_history, "swap", [])
-    while length(thc_cpu) > thc_cap
-        set thc_cpu to drop_first(thc_cpu)
-    end
-    while length(thc_mem) > thc_cap
-        set thc_mem to drop_first(thc_mem)
-    end
-    while length(thc_swap) > thc_cap
-        set thc_swap to drop_first(thc_swap)
-    end
+    set thc_cpu to list_tail(thc_cpu, thc_cap)
+    set thc_mem to list_tail(thc_mem, thc_cap)
+    set thc_swap to list_tail(thc_swap, thc_cap)
     set thc_history.cpu to thc_cpu
     set thc_history.mem to thc_mem
     set thc_history.swap to thc_swap
     set thc_cores to []
     for each thc_core in BtopState.field(thc_history, "cores", [])
-        set thc_values to BtopState.field(thc_core, "values", [])
-        while length(thc_values) > thc_cap
-            set thc_values to drop_first(thc_values)
-        end
+        set thc_values to list_tail(BtopState.field(thc_core, "values", []), thc_cap)
         set thc_cores to push(thc_cores, {name: BtopState.field(thc_core, "name", "cpu"), values: thc_values})
     end
     set thc_history.cores to thc_cores
@@ -2196,24 +2375,52 @@ to persist_warning(pw_view)
     give back ""
 end
 to csv_escape(csv_value)
-    set csv_text to sanitize_csv_text(to_text(csv_value))
-    // Neutralize spreadsheet formula injection after leading whitespace or
-    // control characters, which spreadsheet importers may discard.
+    // Strip leading Unicode whitespace/BOM/format controls before checking
+    // spreadsheet formula triggers, then sanitize remaining controls.
+    set csv_raw_bytes to bytes.from_text(to_text(csv_value))
+    set csv_start to 0
+    set csv_scan to 0
+    set csv_leading to yes
+    while csv_scan < length(csv_raw_bytes) and csv_leading is yes
+        set csv_scan_byte to csv_raw_bytes[csv_scan]
+        if is_format_control_at(csv_raw_bytes, csv_scan) is yes or is_unicode_whitespace_at(csv_raw_bytes, csv_scan) is yes then
+            set csv_len to utf8_sequence_length(csv_scan_byte)
+            if csv_len < 1 then
+                set csv_len to 1
+            end
+            set csv_scan to csv_scan + csv_len
+            set csv_start to csv_scan
+        else
+            set csv_leading to no
+        end
+    end
+    set csv_trimmed_bytes to []
+    set csv_trim_index to csv_start
+    while csv_trim_index < length(csv_raw_bytes)
+        set csv_trimmed_bytes to push(csv_trimmed_bytes, csv_raw_bytes[csv_trim_index])
+        set csv_trim_index to csv_trim_index + 1
+    end
+    set csv_text to sanitize_csv_text(bytes.text(csv_trimmed_bytes))
     set csv_bytes to bytes.from_text(csv_text)
-    set csv_index to 0
     set csv_check_index to nothing
+    set csv_index to 0
     while csv_index < length(csv_bytes)
-        set csv_byte to csv_bytes[csv_index]
-        if csv_byte > 32 and csv_byte is not 127 then
+        if is_unicode_whitespace_at(csv_bytes, csv_index) is yes then
+            set csv_len to utf8_sequence_length(csv_bytes[csv_index])
+            if csv_len < 1 then
+                set csv_len to 1
+            end
+            set csv_index to csv_index + csv_len
+        else
             set csv_check_index to csv_index
             set csv_index to length(csv_bytes)
-        else
-            set csv_index to csv_index + 1
         end
     end
     if csv_check_index is not nothing then
-        set csv_trigger to csv_bytes[csv_check_index]
-        if csv_trigger is 61 or csv_trigger is 43 or csv_trigger is 45 or csv_trigger is 64 then
+        set csv_trigger to utf8_codepoint_at(csv_bytes, csv_check_index)
+        // Spreadsheet formula triggers and their fullwidth/sign variants:
+        // = + - @ | U+2212 minus, U+FF0B/FF0D/FF1D/FF20/FF5C.
+        if csv_trigger is 61 or csv_trigger is 43 or csv_trigger is 45 or csv_trigger is 64 or csv_trigger is 124 or csv_trigger is 8722 or csv_trigger is 65291 or csv_trigger is 65293 or csv_trigger is 65309 or csv_trigger is 65312 or csv_trigger is 65372 then
             set csv_text to "'" + csv_text
         end
     end

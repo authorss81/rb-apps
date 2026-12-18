@@ -1,0 +1,157 @@
+// Btop-rb Slice 10 review hardening: full Unicode tag-character block,
+// bounded combining-mark/zero-width truncation, NUL-binary and directory
+// read rejection, append-ordered lock claim serialization, shared path
+// validation, and extended CSV formula triggers.
+
+test "btop slice10: full U+E0000..E007F tag block is sanitized everywhere"
+    import btop_core
+    import BtopState
+    // U+E0000, U+E0001, U+E001F, U+E0020, U+E007F encoded as UTF-8.
+    set tag_start to bytes.text([243, 160, 128, 128])
+    set tag_one to bytes.text([243, 160, 128, 129])
+    set tag_mid to bytes.text([243, 160, 128, 159])
+    set tag_cancel to bytes.text([243, 160, 129, 160])
+    set tag_end to bytes.text([243, 160, 129, 191])
+    for each tag_char in [tag_start, tag_one, tag_mid, tag_cancel, tag_end]
+        expect btop_core.has_control_chars("A" + tag_char + "B") to be yes
+        expect btop_core.sanitize_display_text("A" + tag_char + "B") to be "A?B"
+        expect btop_core.sanitize_csv_text("A" + tag_char + "B") to be "A?B"
+        expect BtopState.has_control_chars("A" + tag_char + "B") to be yes
+        expect BtopState.sanitize_state_text("A" + tag_char + "B") to be "A?B"
+        expect btop_core.csv_escape(tag_char + "=1+1") to be "'=1+1"
+    end
+    // Neighboring non-tag private-use code points are not format controls.
+    set private_use to bytes.text([238, 128, 128])
+    expect btop_core.has_control_chars("A" + private_use + "B") to be no
+    expect BtopState.has_control_chars("A" + private_use + "B") to be no
+end
+
+test "btop slice10: combining marks and zero-width runs cannot amplify output"
+    import btop_core
+    set combining to bytes.text([204, 129])
+    set long_combining to ""
+    repeat 5000 times
+        set long_combining to long_combining + combining
+    end
+    set amplified to "e" + long_combining
+    expect btop_core.display_text_width(amplified) to be 1
+    set truncated to btop_core.truncate_display_text(amplified, 1)
+    expect btop_core.display_text_width(truncated) to be 1
+    expect length(bytes.from_text(truncated)) <= 1 + 8 * 2 to be yes
+    expect btop_core.fit(amplified, 4) to be truncated + "   "
+    expect btop_core.fit_right(amplified, 4) to be "   " + truncated
+    set tag_end to bytes.text([243, 160, 129, 191])
+    set many_tags to ""
+    repeat 2000 times
+        set many_tags to many_tags + tag_end
+    end
+    set tag_truncated to btop_core.truncate_display_text("A" + many_tags, 1)
+    expect tag_truncated to be "A"
+    expect btop_core.display_text_width(tag_truncated) <= 1 to be yes
+    expect btop_core.truncate_display_text(long_combining, 1) to be ""
+end
+
+test "btop slice10: NUL binary, directories, and trailing lock data are rejected"
+    import btop_core
+    import BtopState
+    set nonce to text.replace(uuid.generate(), "-", "")
+    set binary_path to "tests/fixtures/tmp-btop-s10-" + nonce + "-nul.ckpt"
+    BtopState.remove_file_quiet(binary_path)
+    files.write(binary_path, "abc" + bytes.text([0]) + "def\n")
+    set binary_load to BtopState.read_checkpoint(binary_path)
+    expect binary_load.ok to be no
+    expect binary_load.kind to be "corrupt"
+    expect text.contains(binary_load.message, "NUL") to be yes
+    BtopState.remove_file_quiet(binary_path)
+    set dir_load to BtopState.read_checkpoint("tests/fixtures")
+    expect dir_load.ok to be no
+    expect dir_load.kind to be "read_error"
+    set bad_lock_path to "tests/fixtures/tmp-btop-s10-" + nonce + ".lock"
+    BtopState.remove_file_quiet(bad_lock_path)
+    files.write(bad_lock_path, "{\"pid\": 123, \"session\": \"ok\"}\nnot-json\n")
+    expect BtopState.read_lock(bad_lock_path).ok to be no
+    expect BtopState.read_lock_records(bad_lock_path).ok to be no
+    BtopState.remove_file_quiet(bad_lock_path)
+end
+
+test "btop slice10: append-ordered lock claims pick exactly one live winner"
+    import btop_core
+    import BtopState
+    set nonce to text.replace(uuid.generate(), "-", "")
+    set live_path to "tests/fixtures/tmp-btop-s10-" + nonce + ".lock"
+    BtopState.remove_file_quiet(live_path)
+    set live_pid to BtopState.current_pid("/proc")
+    set ha to BtopState.acquire_lock(live_path, live_pid, "sess-ha", "/proc")
+    expect ha.ok to be yes
+    expect ha.acquired to be yes
+    // A second different live owner is rejected without changing the file.
+    set before to files.read(live_path)
+    set hb to BtopState.acquire_lock(live_path, 1, "sess-hb", "/proc")
+    expect hb.ok to be no
+    expect text.contains(hb.message, "already running") to be yes
+    expect files.read(live_path) to be before
+    // Same process with a new session rotates the old record cleanly.
+    set hc to BtopState.acquire_lock(live_path, live_pid, "sess-hc", "/proc")
+    expect hc.ok to be yes
+    expect BtopState.read_lock(live_path).owner.session to be "sess-hc"
+    BtopState.release_lock_session(live_path, live_pid, "sess-hc")
+    // Simulate two concurrent claim lines after a dead stale owner: the first
+    // appended live claim wins and the later one is rejected.
+    set a_owner to BtopState.lock_payload_for_root(live_pid, "claim-a", "/proc")
+    set b_owner to BtopState.lock_payload_for_root(1, "claim-b", "/proc")
+    set dead_owner to BtopState.lock_payload_for_root(99999999, "dead-claim", "/proc")
+    set dead_other to BtopState.lock_payload_for_root(99999998, "dead-other", "/proc")
+    set records to [dead_owner, a_owner, b_owner]
+    expect BtopState.lock_active_record(records, "/proc", 0).session to be "claim-a"
+    expect BtopState.lock_claim_won(records, live_pid, "claim-a", "/proc", 0) to be yes
+    expect BtopState.lock_claim_won(records, 1, "claim-b", "/proc", 0) to be no
+    files.write(live_path, json.stringify(dead_owner) + "\n" + json.stringify(a_owner) + "\n" + json.stringify(b_owner) + "\n")
+    expect BtopState.read_lock_records(live_path).ok to be yes
+    expect length(BtopState.read_lock_records(live_path).records) to be 3
+    files.write(live_path, json.stringify(dead_owner) + "\n" + json.stringify(dead_other) + "\n")
+    set take to BtopState.acquire_lock(live_path, live_pid, "claim-take", "/proc")
+    expect take.ok to be yes
+    expect take.stale to be yes
+    // Winning compacts the transient log to one canonical record.
+    expect BtopState.read_lock_records(live_path).ok to be yes
+    expect length(BtopState.read_lock_records(live_path).records) to be 1
+    expect BtopState.read_lock(live_path).owner.session to be "claim-take"
+    expect BtopState.release_lock_session(live_path, live_pid, "claim-take").ok to be yes
+    // Stale aged live owner can be reclaimed only with an age limit.
+    set aged_owner to BtopState.lock_payload_for_root(live_pid, "aged-owner", "/proc")
+    set aged_owner.heartbeat to time.now().seconds - 1000
+    files.write(live_path, json.stringify(aged_owner) + "\n")
+    expect BtopState.acquire_lock(live_path, 1, "no-age", "/proc").ok to be no
+    set aged_take to BtopState.acquire_lock_aged(live_path, 1, "aged-take", "/proc", 60)
+    expect aged_take.ok to be yes
+    expect BtopState.release_lock_session(live_path, 1, "aged-take").ok to be yes
+    BtopState.remove_file_quiet(live_path)
+end
+
+test "btop slice10: path validation helpers agree across modules"
+    import btop_core
+    import BtopState
+    for each path_sample in ["tests/fixtures/proc", "/tmp/btop", "a/../b", "a\\..\\b", "", "  ", "bad" + bytes.text([226, 128, 142])]
+        expect btop_core.path_is_safe(path_sample) to be BtopState.path_is_safe(path_sample)
+        expect btop_core.path_has_traversal(path_sample) to be BtopState.path_has_traversal(path_sample)
+    end
+    expect btop_core.path_is_safe("tests/fixtures/proc") to be yes
+    expect btop_core.path_is_safe("a/../b") to be no
+end
+
+test "btop slice10: CSV formula protection covers pipe and fullwidth triggers"
+    import btop_core
+    expect btop_core.csv_escape("|cmd") to be "'|cmd"
+    expect btop_core.csv_escape(bytes.text([239, 188, 155]) + "x") to be bytes.text([239, 188, 155]) + "x"
+    set full_eq to bytes.text([239, 188, 157])
+    set full_plus to bytes.text([239, 188, 139])
+    set full_minus to bytes.text([239, 188, 141])
+    set full_at to bytes.text([239, 188, 160])
+    set full_bar to bytes.text([239, 189, 156])
+    expect btop_core.csv_escape(full_eq + "1") to be "'" + full_eq + "1"
+    expect btop_core.csv_escape(full_plus + "1") to be "'" + full_plus + "1"
+    expect btop_core.csv_escape(full_minus + "1") to be "'" + full_minus + "1"
+    expect btop_core.csv_escape(full_at + "x") to be "'" + full_at + "x"
+    expect btop_core.csv_escape(full_bar + "x") to be "'" + full_bar + "x"
+    expect btop_core.csv_escape("plain") to be "plain"
+end

@@ -1,0 +1,150 @@
+// Btop-rb Slice 8 review fixes: safe-integer counter saturation, strict
+// full-string validators, bounded TUI key/message text, runtime history
+// budget alignment, and Unicode line-separator sanitization.
+
+test "btop slice8: counters saturate at the safe integer cap"
+    import btop_core
+    import BtopState
+    set max_safe to 9007199254740991
+    expect BtopState.bounded_counter_increment(max_safe) to be max_safe
+    expect BtopState.bounded_counter_increment(max_safe - 1) to be max_safe
+    expect BtopState.bounded_counter_increment(0) to be 1
+    expect BtopState.bounded_counter_increment(-5) to be 0
+    set sat_history to btop_core.initial_history(2)
+    set sat_history.saves to max_safe
+    set sat_history.errors to max_safe
+    set sat_history.loads to max_safe
+    set sat_history.corruptions to max_safe
+    set sat_options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
+    set sat_saved to BtopState.save_checkpoint("tests/fixtures/tmp-btop-s8-sat.ckpt", sat_history, sat_options)
+    expect sat_saved.ok to be yes
+    expect sat_saved.history.saves to be max_safe
+    set sat_loaded to BtopState.read_checkpoint("tests/fixtures/tmp-btop-s8-sat.ckpt")
+    expect sat_loaded.ok to be yes
+    expect sat_loaded.history.loads to be max_safe
+    expect sat_loaded.history.saves to be max_safe
+    expect sat_loaded.history.errors to be max_safe
+    expect sat_loaded.history.corruptions to be max_safe
+    set sat_bad_history to sat_history
+    set sat_bad_history.cpu to [123.5]
+    set sat_bad to BtopState.save_checkpoint("tests/fixtures/tmp-btop-s8-sat.ckpt", sat_bad_history, sat_options)
+    expect sat_bad.ok to be no
+    expect sat_bad.history.errors to be max_safe
+    BtopState.remove_file_quiet("tests/fixtures/tmp-btop-s8-sat.ckpt")
+    BtopState.remove_file_quiet("tests/fixtures/tmp-btop-s8-sat.ckpt.bak")
+end
+
+test "btop slice8: lock heartbeat counters saturate without invalidating the lock"
+    import BtopState
+    set hb_path to "tests/fixtures/tmp-btop-s8-hb.lock"
+    set hb_root to "tests/fixtures/fake-proc"
+    set max_safe to 9007199254740991
+    BtopState.remove_file_quiet(hb_path)
+    set hb_pid to BtopState.current_pid("/proc")
+    set hb_session to BtopState.new_session(hb_pid)
+    expect BtopState.acquire_lock(hb_path, hb_pid, hb_session, hb_root).ok to be yes
+    set hb_owner to BtopState.read_lock(hb_path).owner
+    set hb_owner.beats to max_safe
+    files.write(hb_path, json.stringify(hb_owner) + "\n")
+    set hb_beat to BtopState.heartbeat_lock(hb_path, hb_pid, hb_session)
+    expect hb_beat.ok to be yes
+    expect hb_beat.beats to be max_safe
+    expect BtopState.read_lock(hb_path).ok to be yes
+    expect BtopState.read_lock(hb_path).owner.beats to be max_safe
+    expect BtopState.release_lock_session(hb_path, hb_pid, hb_session).ok to be yes
+    BtopState.remove_file_quiet(hb_path)
+end
+
+test "btop slice8: digit and token validators reject trailing newlines"
+    import btop_core
+    import BtopState
+    expect btop_core.is_digits("123") to be yes
+    expect btop_core.is_digits("123\n") to be no
+    expect btop_core.is_digits("123\r\n") to be no
+    expect btop_core.is_core_name("cpu12") to be yes
+    expect btop_core.is_core_name("cpu12\n") to be no
+    expect btop_core.is_task_counts("2/3") to be yes
+    expect btop_core.is_task_counts("2/3\n") to be no
+    expect btop_core.number_or("12", -1) to be 12
+    expect btop_core.number_or("12\n", -1) to be -1
+    expect btop_core.number_or("12\t", -1) to be -1
+    expect BtopState.number_or_value("12", -1) to be 12
+    expect BtopState.number_or_value("12\n", -1) to be -1
+    expect BtopState.core_slot_name_valid("cpu0") to be yes
+    expect BtopState.core_slot_name_valid("cpu0\n") to be no
+    expect BtopState.core_or_aggregate_name_valid("cpu\n") to be no
+    set nl_args to btop_core.parse_args(["--width=60\n", "--capacity=5\r"])
+    expect length(nl_args.errors) >= 2 to be yes
+    expect nl_args.width to be 52
+    expect nl_args.capacity to be 60
+    expect BtopState.temp_file_pid("tmp.123.1.1.0123456789abcdef\n", "tmp.") to be nothing
+end
+
+test "btop slice8: TUI key and message text is bounded and sanitized"
+    import btop_core
+    set long_text to ""
+    repeat 5000 times
+        set long_text to long_text + "A"
+    end
+    set state to btop_core.initial_state(60, 8)
+    set state to btop_core.apply_key(state, long_text, 0)
+    expect state.message to be "Unknown key: " + text.lowercase(text.slice(long_text, 0, 128))
+    expect length(state.message) to be 141
+    set esc to bytes.text([27])
+    set state to btop_core.initial_state(60, 8)
+    set state to btop_core.apply_key(state, esc + "[31m" + long_text, 0)
+    expect btop_core.has_control_chars(state.message) to be no
+    expect length(state.message) <= 256 to be yes
+    set memory to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
+    set history to btop_core.initial_history(4)
+    set history to btop_core.update_history(history, 10, 20, 30, [])
+    set view to {cpu_usage: 10, cores: [], memory: memory, load: {one: 0.1, five: 0.2, fifteen: 0.3, running: 1, total_tasks: 1, last_pid: 1}, uptime: {seconds: 10, text: "10s"}, cpu_count: 1, time_text: "00:00:00", history: history, total_cores: 0}
+    set huge_state to btop_core.initial_state(52, 8)
+    set huge_state.message to long_text + "\n" + esc + "[2J"
+    set safe_state to btop_core.safe_render_state(huge_state)
+    expect length(safe_state.message) <= 256 to be yes
+    expect btop_core.has_control_chars(safe_state.message) to be no
+    set screen to btop_core.render_screen(view, huge_state)
+    for each line in btop_core.split_lines(screen)
+        expect length(line) <= 52 to be yes
+        expect btop_core.has_control_chars(line) to be no
+    end
+end
+
+test "btop slice8: runtime per-core history stays within checkpoint sample budget"
+    import btop_core
+    import BtopState
+    set budget_cores to []
+    set budget_index to 0
+    while budget_index < 1024
+        set budget_cores to push(budget_cores, {name: "cpu" + to_text(budget_index), usage: 1.5})
+        set budget_index to budget_index + 1
+    end
+    set budget_history to btop_core.initial_history(10000)
+    set budget_history to btop_core.update_history(budget_history, 10, 20, 30, budget_cores)
+    expect length(budget_history.cores) <= btop_core.max_history_cores(10000) to be yes
+    expect length(budget_history.cores) >= 1 to be yes
+    set budget_path to "tests/fixtures/tmp-btop-s8-budget.ckpt"
+    BtopState.remove_file_quiet(budget_path)
+    BtopState.remove_file_quiet(budget_path + ".bak")
+    set budget_options to btop_core.parse_args(["--capacity=10000", "--history=" + budget_path, "--interval=0", "--no-lock", "--force"])
+    set budget_saved to BtopState.save_checkpoint(budget_path, budget_history, budget_options)
+    expect budget_saved.ok to be yes
+    expect BtopState.read_checkpoint(budget_path).ok to be yes
+    BtopState.remove_file_quiet(budget_path)
+    BtopState.remove_file_quiet(budget_path + ".bak")
+end
+
+test "btop slice8: Unicode line separators are sanitized in text and CSV"
+    import btop_core
+    import BtopState
+    set sep2028 to bytes.text([226, 128, 168])
+    set sep2029 to bytes.text([226, 128, 169])
+    set mixed to "A" + sep2028 + "B" + sep2029 + "C"
+    expect btop_core.has_control_chars(sep2028) to be yes
+    expect btop_core.has_control_chars(sep2029) to be yes
+    expect btop_core.sanitize_display_text(mixed) to be "A?B?C"
+    expect btop_core.csv_escape(mixed) to be "A?B?C"
+    expect BtopState.has_control_chars(mixed) to be yes
+    expect BtopState.sanitize_state_text(mixed) to be "A?B?C"
+end

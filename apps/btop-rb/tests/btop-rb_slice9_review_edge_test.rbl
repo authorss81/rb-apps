@@ -1,0 +1,145 @@
+// Btop-rb Slice 9 review hardening: bounded JSON structure pre-scan,
+// complete Unicode/CSV sanitization, terminal-cell width truncation, strict
+// digit-only /proc integers, strict managed-file detection, and linear
+// history trimming.
+
+test "btop slice9: deeply nested JSON is rejected before parsing"
+    import btop_core
+    import BtopState
+    set d_nonce to text.replace(uuid.generate(), "-", "")
+    set d_path to "tests/fixtures/tmp-btop-s9-" + d_nonce + "-deep.ckpt"
+    set d_lock to "tests/fixtures/tmp-btop-s9-" + d_nonce + "-deep.lock"
+    BtopState.remove_file_quiet(d_path)
+    BtopState.remove_file_quiet(d_lock)
+    set d_body to "{}"
+    set d_index to 0
+    while d_index < 40
+        set d_body to "{\"a\":" + d_body + "}"
+        set d_index to d_index + 1
+    end
+    expect BtopState.json_structure_bounded(d_body) to be no
+    files.write(d_path, hash.sha256(d_body) + " " + d_body + "\n")
+    set d_loaded to BtopState.read_checkpoint(d_path)
+    expect d_loaded.ok to be no
+    expect d_loaded.kind to be "corrupt"
+    expect text.contains(d_loaded.message, "structural limits") to be yes
+    files.write(d_lock, d_body + "\n")
+    set d_lock_read to BtopState.read_lock(d_lock)
+    expect d_lock_read.ok to be no
+    expect text.contains(d_lock_read.message, "structural limits") to be yes
+    BtopState.remove_file_quiet(d_path)
+    BtopState.remove_file_quiet(d_lock)
+end
+
+test "btop slice9: Unicode format controls and separators are sanitized everywhere"
+    import btop_core
+    import BtopState
+    set lrm to bytes.text([226, 128, 142])
+    set rlm to bytes.text([226, 128, 143])
+    set alm to bytes.text([216, 156])
+    set zwsp to bytes.text([226, 128, 139])
+    set lsep to bytes.text([226, 128, 168])
+    set psep to bytes.text([226, 128, 169])
+    set bom to bytes.text([239, 187, 191])
+    set shy to bytes.text([194, 173])
+    set wj to bytes.text([226, 129, 160])
+    for each u_seq in [lrm, rlm, alm, zwsp, lsep, psep, bom, shy, wj]
+        expect btop_core.has_control_chars("A" + u_seq + "B") to be yes
+        expect btop_core.sanitize_display_text("A" + u_seq + "B") to be "A?B"
+        expect btop_core.sanitize_csv_text("A" + u_seq + "B") to be "A?B"
+        expect BtopState.sanitize_state_text("A" + u_seq + "B") to be "A?B"
+        expect BtopState.has_control_chars("A" + u_seq + "B") to be yes
+    end
+    set nbsp to bytes.text([194, 160])
+    set emsp to bytes.text([226, 128, 131])
+    expect btop_core.csv_escape(nbsp + "=1+1") to be "'=1+1"
+    expect btop_core.csv_escape(bom + "=cmd") to be "'=cmd"
+    expect btop_core.csv_escape(emsp + "@x") to be "'@x"
+    expect btop_core.csv_escape(lsep + "-2") to be "'-2"
+    expect btop_core.csv_escape("plain") to be "plain"
+end
+
+test "btop slice9: display truncation and padding use terminal cell width"
+    import btop_core
+    set wide to bytes.text([231, 149, 140])
+    set combining to bytes.text([204, 129])
+    expect btop_core.display_text_width("ab" + wide) to be 4
+    expect btop_core.truncate_display_text("ab" + wide + "cd", 4) to be "ab" + wide
+    expect btop_core.display_text_width("e" + combining) to be 1
+    expect btop_core.truncate_display_text("e" + combining, 1) to be "e" + combining
+    expect btop_core.fit(wide, 3) to be wide + " "
+    expect btop_core.fit(wide + "xy", 3) to be wide + "x"
+    expect btop_core.fit_right(wide, 3) to be " " + wide
+end
+
+test "btop slice9: strict digit validation rejects decimal and rounded proc integers"
+    import btop_core
+    import BtopState
+    set cpu_decimal to btop_core.parse_cpu_line("cpu 1.0 0 0 0 0 0 0 0 0 0")
+    expect cpu_decimal.invalid to be yes
+    expect cpu_decimal.user to be 0
+    set cpu_rounded to btop_core.parse_cpu_line("cpu 9007199254740991.0000000001 0 0 0 0 0 0 0 0 0")
+    expect cpu_rounded.invalid to be yes
+    expect cpu_rounded.user to be 0
+    set mem_decimal to btop_core.parse_meminfo("MemTotal: 100.0 kB\nMemFree: 10 kB\n")
+    expect mem_decimal.invalid to be yes
+    expect mem_decimal.total to be 0
+    expect mem_decimal.free to be 10
+    set mem_rounded to btop_core.parse_meminfo("MemTotal: 9007199254740991.0000000001 kB\n")
+    expect mem_rounded.invalid to be yes
+    expect mem_rounded.total to be 0
+    set load_decimal to btop_core.parse_loadavg("1 2 3 1.0/2 3.0")
+    expect load_decimal.running to be 0
+    expect load_decimal.total_tasks to be 2
+    expect load_decimal.last_pid to be 0
+    set load_both_decimal to btop_core.parse_loadavg("1 2 3 1.0/2.0 3.0")
+    expect load_both_decimal.running to be 0
+    expect load_both_decimal.total_tasks to be 0
+    expect BtopState.bounded_counter_increment("1.5") to be 1
+    expect BtopState.bounded_counter_increment("9007199254740991.0000000001") to be 1
+end
+
+test "btop slice9: forged or malformed checkpoint envelopes need explicit force"
+    import btop_core
+    import BtopState
+    set f_nonce to text.replace(uuid.generate(), "-", "")
+    set f_path to "tests/fixtures/tmp-btop-s9-" + f_nonce + "-forged.ckpt"
+    BtopState.remove_file_quiet(f_path)
+    BtopState.remove_file_quiet(f_path + ".bak")
+    set f_history to btop_core.initial_history(2)
+    set f_options to btop_core.parse_args(["--capacity=2", "--history=" + f_path, "--interval=0", "--no-lock"])
+    set f_prefix to "0000000000000000000000000000000000000000000000000000000000000000"
+    files.write(f_path, f_prefix + " " + json.stringify({kind: "evil"}) + "\n")
+    set f_refused to BtopState.save_checkpoint(f_path, f_history, f_options)
+    expect f_refused.ok to be no
+    expect text.contains(f_refused.message, "refusing to overwrite non-checkpoint") to be yes
+    files.write(f_path, f_prefix + " {not-json\n")
+    set f_bad_refused to BtopState.save_checkpoint(f_path, f_history, f_options)
+    expect f_bad_refused.ok to be no
+    expect text.contains(f_bad_refused.message, "refusing to overwrite non-checkpoint") to be yes
+    set f_forced to BtopState.save_checkpoint(f_path, f_history, btop_core.parse_args(["--capacity=2", "--history=" + f_path, "--interval=0", "--no-lock", "--force"]))
+    expect f_forced.ok to be yes
+    BtopState.remove_file_quiet(f_path)
+    BtopState.remove_file_quiet(f_path + ".bak")
+end
+
+test "btop slice9: history trimming is linear and keeps the newest samples"
+    import btop_core
+    import BtopState
+    expect btop_core.list_tail([1, 2, 3, 4], 2) to be [3, 4]
+    expect btop_core.list_tail([1, 2], 5) to be [1, 2]
+    expect btop_core.append_sample([1, 2, 3], 4, 3) to be [2, 3, 4]
+    set t_history to btop_core.initial_history(5)
+    set t_history.cpu to [1, 2, 3, 4, 5]
+    set t_history.mem to [1, 2, 3, 4, 5]
+    set t_history.swap to [1, 2, 3, 4, 5]
+    set t_history.cores to [{name: "cpu0", values: [1, 2, 3, 4, 5]}]
+    set t_trimmed to btop_core.trim_history_capacity(t_history, 2)
+    expect t_trimmed.cpu to be [4, 5]
+    expect t_trimmed.mem to be [4, 5]
+    expect t_trimmed.swap to be [4, 5]
+    expect t_trimmed.cores[0].values to be [4, 5]
+    set t_payload to BtopState.checkpoint_payload(btop_core.initial_history(2), btop_core.parse_args(["--capacity=2", "--interval=0"]))
+    set t_core to {name: "cpu0" + bytes.text([226, 128, 142]), values: []}
+    expect BtopState.cores_valid([t_core], 2) to be no
+end

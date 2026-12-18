@@ -159,6 +159,12 @@ edited by this app slice.
   inspection, lock live/stale/invalid diagnostics, state report text/JSON,
   dead-writer orphan cleanup (including live-writer preservation), and the
   `--check-state`/`--clean-temps` CLI tests.
+- `tests/btop-rb_slice8_review_fixes_test.rbl`,
+  `tests/btop-rb_slice9_review_edge_test.rbl`, and
+  `tests/btop-rb_slice10_review_hardening_test.rbl` — safe-integer saturation,
+  bounded JSON/display sanitization, bounded parsing and history trimming,
+  unique test paths, full Unicode tag-block rejection, bounded combining-mark
+  truncation, NUL/directory read rejection, and append-ordered lock claims.
 - `tests/fixtures/proc` — deterministic `/proc/stat`, `/proc/meminfo`,
   `/proc/loadavg`, and `/proc/uptime` snapshots used by the collector tests.
 - `tests/fixtures/proc-partial`, `proc-corrupt`, `proc-memtotal-only`,
@@ -211,7 +217,13 @@ assert machine-specific values.
 
 The collector reads `/proc` directly because Redblue has no portable process or
 resource API. Raw single-key input, terminal-size detection, a portable metrics
-API, and a process-exit status API remain upstream core gaps. `fsync` and
-advisory file locking are also unavailable, so durability depends on OS
-writeback and lock takeover is cooperative. These gaps are logged in
-`docs/ledger/btop-rb.md`.
+API, and a process-exit status API remain upstream core gaps. `fsync`,
+directory sync, `stat`/`lstat` metadata checks, atomic exclusive-create,
+bounded pre-read I/O, and keyed-integrity secret access are also unavailable,
+so durability depends on OS writeback, checkpoints are trusted local state,
+and lock takeover is cooperative. Lock acquisition serializes concurrent
+startup through an atomic `files.append` first-record-wins claim (and compacts
+the transient log), while full tag-character stripping, NUL/binary rejection,
+bounded combining-run truncation, shared path validation, and extended CSV
+formula guards harden parsing and rendering. These gaps are logged in
+`docs/ledger/btop-rb.md` and `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
