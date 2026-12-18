@@ -12,6 +12,31 @@ module MiniServe
     constant MS_DEFAULT_INDEX to "index.html"
     constant MS_DEFAULT_MAX_BODY_BYTES to 16777216
     constant MS_DEFAULT_MAX_HEADER_BYTES to 65536
+    constant MS_MAX_SAFE_INTEGER to 9007199254740991
+    constant MS_MAX_CONFIG_BYTES to 1073741824
+    constant MS_MAX_HEADER_BYTES to 1048576
+    constant MS_MAX_REQUESTS to 1000000
+    constant MS_MAX_LOG_BACKUPS to 32
+    constant MS_MAX_LOG_LINE to 1048576
+    constant MS_MAX_LOG_MEMORY to 100000
+    constant MS_MAX_SCHEDULER_QUEUE to 100000
+
+    to ms_option_number(on_value, on_fallback, on_maximum)
+        if not is_number(on_value) then
+            give back on_fallback
+        end
+        if on_value is not on_value then
+            give back on_fallback
+        end
+        if on_value < -9007199254740991 or on_value > 9007199254740991 then
+            give back on_fallback
+        end
+        set on_floor to floor(on_value)
+        if on_floor > on_maximum then
+            give back on_maximum
+        end
+        give back on_floor
+    end
 
     to default_options(do_marker)
         import MiniServeText
@@ -90,41 +115,31 @@ module MiniServe
         if is_text(no_options.public_host) then
             set no_result.public_host to trim(no_options.public_host)
         end
-        if is_number(no_options.listing_size_limit) then
-            set no_limit to floor(no_options.listing_size_limit)
-            if no_limit < 0 then
-                set no_limit to 0
-            end
-            set no_result.listing_size_limit to no_limit
+        set no_limit to ms_option_number(no_options.listing_size_limit, no_result.listing_size_limit, MSF_MAX_LISTING_SIZE_ENTRIES)
+        if no_limit < 0 then
+            set no_limit to 0
         end
-        if is_number(no_options.max_upload) then
-            set no_limit to floor(no_options.max_upload)
-            if no_limit < 0 then
-                set no_limit to 0
-            end
-            set no_result.max_upload to no_limit
+        set no_result.listing_size_limit to no_limit
+        set no_limit to ms_option_number(no_options.max_upload, no_result.max_upload, MS_MAX_CONFIG_BYTES)
+        if no_limit < 0 then
+            set no_limit to 0
         end
-        if is_number(no_options.max_body) then
-            set no_limit to floor(no_options.max_body)
-            if no_limit < 0 then
-                set no_limit to 0
-            end
-            set no_result.max_body to no_limit
+        set no_result.max_upload to no_limit
+        set no_limit to ms_option_number(no_options.max_body, no_result.max_body, MS_MAX_CONFIG_BYTES)
+        if no_limit < 0 then
+            set no_limit to 0
         end
-        if is_number(no_options.max_header) then
-            set no_limit to floor(no_options.max_header)
-            if no_limit < 0 then
-                set no_limit to 0
-            end
-            set no_result.max_header to no_limit
+        set no_result.max_body to no_limit
+        set no_limit to ms_option_number(no_options.max_header, no_result.max_header, MS_MAX_HEADER_BYTES)
+        if no_limit < 0 then
+            set no_limit to 0
         end
-        if is_number(no_options.max_requests) then
-            set no_limit to floor(no_options.max_requests)
-            if no_limit < 0 then
-                set no_limit to 0
-            end
-            set no_result.max_requests to no_limit
+        set no_result.max_header to no_limit
+        set no_limit to ms_option_number(no_options.max_requests, no_result.max_requests, MS_MAX_REQUESTS)
+        if no_limit < 0 then
+            set no_limit to 0
         end
+        set no_result.max_requests to no_limit
         if is_text(no_options.journal) then
             set no_result.journal to trim(no_options.journal)
         else if is_text(no_options.state) then
@@ -147,76 +162,56 @@ module MiniServe
         if is_text(no_options.state_path) then
             set no_result.state_path to trim(no_options.state_path)
         end
-        if is_number(no_options.log_limit) then
-            set no_limit to floor(no_options.log_limit)
-            if no_limit < 0 then
-                set no_limit to 0
-            end
-            set no_result.log_limit to no_limit
+        set no_limit to ms_option_number(no_options.log_limit, no_result.log_limit, MS_MAX_CONFIG_BYTES)
+        if no_limit < 0 then
+            set no_limit to 0
         end
-        if is_number(no_options.log_backups) then
-            set no_limit to floor(no_options.log_backups)
-            if no_limit < 0 then
-                set no_limit to 0
-            end
-            set no_result.log_backups to no_limit
+        set no_result.log_limit to no_limit
+        set no_limit to ms_option_number(no_options.log_backups, no_result.log_backups, MS_MAX_LOG_BACKUPS)
+        if no_limit < 0 then
+            set no_limit to 0
         end
-        if is_number(no_options.log_max_line) then
-            set no_limit to floor(no_options.log_max_line)
-            if no_limit < 1 then
-                set no_limit to 1
-            end
-            set no_result.log_max_line to no_limit
+        set no_result.log_backups to no_limit
+        set no_limit to ms_option_number(no_options.log_max_line, no_result.log_max_line, MS_MAX_LOG_LINE)
+        if no_limit < 1 then
+            set no_limit to 1
         end
-        if is_number(no_options.log_max_memory) then
-            set no_limit to floor(no_options.log_max_memory)
-            if no_limit < 1 then
-                set no_limit to 1
-            end
-            set no_result.log_max_memory to no_limit
+        set no_result.log_max_line to no_limit
+        set no_limit to ms_option_number(no_options.log_max_memory, no_result.log_max_memory, MS_MAX_LOG_MEMORY)
+        if no_limit < 1 then
+            set no_limit to 1
         end
-        if is_number(no_options.recovery_attempts) then
-            set no_limit to floor(no_options.recovery_attempts)
-            if no_limit < 1 then
-                set no_limit to 1
-            end
-            set no_result.recovery_attempts to no_limit
+        set no_result.log_max_memory to no_limit
+        set no_limit to ms_option_number(no_options.recovery_attempts, no_result.recovery_attempts, 16)
+        if no_limit < 1 then
+            set no_limit to 1
         end
-        if is_number(no_options.scheduler_concurrency) then
-            set no_limit to floor(no_options.scheduler_concurrency)
-            if no_limit < 1 then
-                set no_limit to 1
-            end
-            set no_result.scheduler_concurrency to no_limit
+        set no_result.recovery_attempts to no_limit
+        set no_limit to ms_option_number(no_options.scheduler_concurrency, no_result.scheduler_concurrency, 64)
+        if no_limit < 1 then
+            set no_limit to 1
         end
-        if is_number(no_options.scheduler_queue) then
-            set no_limit to floor(no_options.scheduler_queue)
-            if no_limit < 1 then
-                set no_limit to 1
-            end
-            set no_result.scheduler_queue to no_limit
+        set no_result.scheduler_concurrency to no_limit
+        set no_limit to ms_option_number(no_options.scheduler_queue, no_result.scheduler_queue, MS_MAX_SCHEDULER_QUEUE)
+        if no_limit < 1 then
+            set no_limit to 1
         end
-        if is_number(no_options.scheduler_attempts) then
-            set no_limit to floor(no_options.scheduler_attempts)
-            if no_limit < 1 then
-                set no_limit to 1
-            end
-            set no_result.scheduler_attempts to no_limit
+        set no_result.scheduler_queue to no_limit
+        set no_limit to ms_option_number(no_options.scheduler_attempts, no_result.scheduler_attempts, 10)
+        if no_limit < 1 then
+            set no_limit to 1
         end
-        if is_number(no_options.breaker_threshold) then
-            set no_limit to floor(no_options.breaker_threshold)
-            if no_limit < 1 then
-                set no_limit to 1
-            end
-            set no_result.breaker_threshold to no_limit
+        set no_result.scheduler_attempts to no_limit
+        set no_limit to ms_option_number(no_options.breaker_threshold, no_result.breaker_threshold, 1000)
+        if no_limit < 1 then
+            set no_limit to 1
         end
-        if is_number(no_options.breaker_reset) then
-            set no_limit to floor(no_options.breaker_reset)
-            if no_limit < 0 then
-                set no_limit to 0
-            end
-            set no_result.breaker_reset to no_limit
+        set no_result.breaker_threshold to no_limit
+        set no_limit to ms_option_number(no_options.breaker_reset, no_result.breaker_reset, MS_MAX_CONFIG_BYTES)
+        if no_limit < 0 then
+            set no_limit to 0
         end
+        set no_result.breaker_reset to no_limit
         if is_record(no_options.tls) then
             set no_tls to no_result.tls
             if is_text(no_options.tls.cert) then
@@ -430,7 +425,7 @@ module MiniServe
         give back {ok: yes, need_more: no, consumed: pr_parsed.consumed, request: pr_parsed.request, response: pr_response, output: pr_output, message: ""}
     end
 
-    to drain_buffer(db_buffer, db_options)
+    to drain_buffer(db_buffer, db_options, db_used)
         import MiniServeText
         import MiniServeHttp
         import MiniServeFiles
@@ -438,20 +433,24 @@ module MiniServe
         set db_rest to db_buffer
         set db_output to ""
         set db_count to 0
+        set db_used_base to 0
+        if is_number(db_used) then
+            if db_used > 0 and db_used <= 9007199254740991 then
+                set db_used_base to floor(db_used)
+            end
+        end
         set db_errors to []
         set db_limited to no
         set db_limit to MSH_DEFAULT_MAX_REQUESTS
         if is_record(db_options) then
-            if is_number(db_options.max_requests) then
-                set db_limit to floor(db_options.max_requests)
-            end
+            set db_limit to ms_option_number(db_options.max_requests, db_limit, MS_MAX_REQUESTS)
         end
         set db_running to yes
         while db_running is yes
             if trim(db_rest) is "" then
                 set db_rest to ""
                 set db_running to no
-            else if db_limit >= 0 and db_count >= db_limit then
+            else if db_limit >= 0 and db_used_base + db_count >= db_limit then
                 set db_limited to yes
                 set db_running to no
             else
@@ -481,7 +480,7 @@ module MiniServe
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
-        set st_feed to drain_buffer(st_raw, st_options)
+        set st_feed to drain_buffer(st_raw, st_options, 0)
         set st_errors to st_feed.errors
         if st_feed.limited is yes then
             set st_errors to push(st_errors, "request limit reached")
@@ -510,12 +509,16 @@ module MiniServe
         set sl_count to 0
         set sl_errors to []
         set sl_limited to no
+        set sl_limit to MSH_DEFAULT_MAX_REQUESTS
+        if is_record(sl_options) then
+            set sl_limit to ms_option_number(sl_options.max_requests, sl_limit, MS_MAX_REQUESTS)
+        end
         for each sl_line in sl_lines
             if sl_limited is no then
                 if is_text(sl_line) then
-                    set sl_buffer to sl_buffer + sl_line + "\n"
+                    set sl_buffer to sl_buffer + sl_line + "\r\n"
                 end
-                set sl_feed to drain_buffer(sl_buffer, sl_options)
+                set sl_feed to drain_buffer(sl_buffer, sl_options, sl_count)
                 set sl_buffer to sl_feed.buffer
                 set sl_output to sl_output + sl_feed.output
                 set sl_count to sl_count + sl_feed.count
@@ -525,20 +528,25 @@ module MiniServe
                 if sl_feed.limited is yes then
                     set sl_limited to yes
                     set sl_errors to push(sl_errors, "request limit reached")
-                else if sl_count >= sl_feed.limit and trim(sl_buffer) is not "" then
+                else if sl_limit >= 0 and sl_count >= sl_limit and trim(sl_buffer) is not "" then
                     set sl_limited to yes
                     set sl_errors to push(sl_errors, "request limit reached")
                 end
             end
         end
         if sl_limited is no and trim(sl_buffer) is not "" then
-            set sl_final to process_request(sl_buffer, sl_options)
-            if sl_final.need_more is no then
-                set sl_output to sl_output + sl_final.output
-                set sl_count to sl_count + 1
-                set sl_buffer to ""
+            if sl_limit >= 0 and sl_count >= sl_limit then
+                set sl_limited to yes
+                set sl_errors to push(sl_errors, "request limit reached")
             else
-                set sl_errors to push(sl_errors, "incomplete request")
+                set sl_final to process_request(sl_buffer, sl_options)
+                if sl_final.need_more is no then
+                    set sl_output to sl_output + sl_final.output
+                    set sl_count to sl_count + 1
+                    set sl_buffer to ""
+                else
+                    set sl_errors to push(sl_errors, "incomplete request")
+                end
             end
         end
         give back {output: sl_output, count: sl_count, errors: sl_errors, buffered: sl_buffer, limited: sl_limited}
@@ -553,6 +561,10 @@ module MiniServe
         set ss_running to yes
         set ss_limited to no
         set ss_count to 0
+        set ss_limit to MSH_DEFAULT_MAX_REQUESTS
+        if is_record(ss_options) then
+            set ss_limit to ms_option_number(ss_options.max_requests, ss_limit, MS_MAX_REQUESTS)
+        end
         while ss_running is yes
             set ss_line to ""
             set ss_eof to no
@@ -564,8 +576,8 @@ module MiniServe
             if ss_eof is yes then
                 set ss_running to no
             else
-                set ss_buffer to ss_buffer + ss_line + "\n"
-                set ss_feed to drain_buffer(ss_buffer, ss_options)
+                set ss_buffer to ss_buffer + ss_line + "\r\n"
+                set ss_feed to drain_buffer(ss_buffer, ss_options, ss_count)
                 set ss_buffer to ss_feed.buffer
                 set ss_count to ss_count + ss_feed.count
                 if ss_feed.output is not "" then
@@ -574,7 +586,7 @@ module MiniServe
                 if ss_feed.limited is yes then
                     set ss_limited to yes
                     set ss_running to no
-                else if ss_count >= ss_feed.limit and trim(ss_buffer) is not "" then
+                else if ss_limit >= 0 and ss_count >= ss_limit and trim(ss_buffer) is not "" then
                     set ss_limited to yes
                     set ss_running to no
                 else if ss_line is "" and trim(ss_buffer) is "" and ss_feed.count is 0 then
@@ -583,9 +595,11 @@ module MiniServe
             end
         end
         if ss_limited is no and trim(ss_buffer) is not "" then
-            set ss_final to process_request(ss_buffer, ss_options)
-            if ss_final.output is not "" then
-                console.log(ss_final.output)
+            if ss_limit < 0 or ss_count < ss_limit then
+                set ss_final to process_request(ss_buffer, ss_options)
+                if ss_final.output is not "" then
+                    console.log(ss_final.output)
+                end
             end
         end
         give back nothing

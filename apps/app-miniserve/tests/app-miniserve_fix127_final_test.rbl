@@ -1,0 +1,142 @@
+test "fix127 final rejects LF-only and mixed line endings end to end"
+    import MiniServeHttp
+    import MiniServeFiles
+    set lf_headers to MiniServeHttp.parse_request("GET / HTTP/1.1\nHost: x\n\n")
+    expect lf_headers.ok to be no
+    expect lf_headers.fatal to be yes
+    expect lf_headers.message to be "invalid line ending"
+    set mixed_line to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: x\nX-Test: y\r\n\r\n")
+    expect mixed_line.ok to be no
+    expect mixed_line.fatal to be yes
+    expect mixed_line.message to be "invalid line ending"
+    set mixed_end to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: x\n\r\n")
+    expect mixed_end.ok to be no
+    expect mixed_end.fatal to be yes
+    expect mixed_end.message to be "invalid line ending"
+    set lf_chunk to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\n0\n\n")
+    expect lf_chunk.ok to be no
+    expect lf_chunk.fatal to be yes
+    expect lf_chunk.message to be "invalid line ending"
+    set mixed_chunk to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\n0\r\n\r\n")
+    expect mixed_chunk.ok to be no
+    expect mixed_chunk.fatal to be yes
+    set lf_trailer to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: y\n\r\n")
+    expect lf_trailer.ok to be no
+    expect lf_trailer.fatal to be yes
+    expect lf_trailer.message to be "invalid line ending"
+    set lf_chunk_fn to MiniServeHttp.decode_chunked_limited("1\nx\n0\n\n", 100, 100, 4)
+    expect lf_chunk_fn.ok to be no
+    expect lf_chunk_fn.message to be "invalid line ending"
+    set lf_framing to MiniServeHttp.decode_chunked_limited("1\r\nx\r\n0\r\n\r\n", 100, 100, 2)
+    expect lf_framing.ok to be no
+    expect lf_framing.message to be "invalid line ending"
+    expect MiniServeFiles.parse_multipart("--A\nContent-Disposition: form-data; name=\"x\"\n\nbody\n--A--\n", "A").ok to be no
+    expect MiniServeFiles.parse_multipart("--A\r\nContent-Disposition: form-data; name=\"x\"\n\r\nbody\r\n--A--\r\n", "A").ok to be no
+    expect MiniServeFiles.parse_multipart("--A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nbody\n--A--\r\n", "A").ok to be no
+end
+
+test "fix127 final multipart delimiter scan handles near misses linearly"
+    import MiniServeFiles
+    set noise to ""
+    set i to 0
+    while i < 3000
+        set noise to noise + "body--A-not-a-delimiter\r\n"
+        set i to i + 1
+    end
+    set body to "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"near.txt\"\r\n\r\n" + noise + "tail\r\n--A--\r\n"
+    set started to time.now()
+    set parsed to MiniServeFiles.parse_multipart(body, "A")
+    set ended to time.now()
+    expect parsed.ok to be yes
+    expect length(parsed.parts) to be 1
+    expect contains(parsed.parts[0].body, "tail") to be yes
+    expect ended.seconds - started.seconds < 10 to be yes
+    set large to "--A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n"
+    set i to 0
+    while i < 2000
+        set large to large + "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+        set i to i + 1
+    end
+    set large to large + "\r\n--A--\r\n"
+    set started_large to time.now()
+    set parsed_large to MiniServeFiles.parse_multipart(large, "A")
+    set ended_large to time.now()
+    expect parsed_large.ok to be yes
+    expect ended_large.seconds - started_large.seconds < 10 to be yes
+end
+
+test "fix127 final multibyte bodies keep byte-accurate consumed offsets"
+    import MiniServeHttp
+    import MiniServeText
+    set body to "caf" + bytes_text([195, 169])
+    set first to "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: " + to_text(MiniServeText.byte_length(body)) + "\r\n\r\n" + body
+    set second to "GET /about.html HTTP/1.1\r\nHost: x\r\n\r\n"
+    set stream to first + second
+    set parsed to MiniServeHttp.parse_request_bounded(stream, nothing, nothing)
+    expect parsed.ok to be yes
+    expect parsed.request.body to be body
+    expect parsed.consumed to be length(first)
+    set rest to MiniServeText.slice_safe(stream, parsed.consumed, length(stream) - parsed.consumed)
+    expect rest to be second
+    set next to MiniServeHttp.parse_request_bounded(rest, nothing, nothing)
+    expect next.ok to be yes
+    expect next.request.path to be "/about.html"
+    set chunked_first to "POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + to_text(MiniServeText.byte_length(body)) + "\r\n" + body + "\r\n0\r\n\r\n"
+    set chunk_stream to chunked_first + second
+    set chunk_parsed to MiniServeHttp.parse_request_bounded(chunk_stream, nothing, nothing)
+    expect chunk_parsed.ok to be yes
+    expect chunk_parsed.request.body to be body
+    expect chunk_parsed.consumed to be length(chunked_first)
+    set chunk_rest to MiniServeText.slice_safe(chunk_stream, chunk_parsed.consumed, length(chunk_stream) - chunk_parsed.consumed)
+    expect chunk_rest to be second
+end
+
+test "fix127 final corrupt oversized locks fail closed to atomic recovery"
+    import MiniServeState
+    set lock_path to "tests/fixtures/public/uploads/fix127-final-lock.json"
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    files.write(lock_path, "corrupt-lock\n")
+    set status to MiniServeState.lock_status(lock_path, 0)
+    expect status.exists to be yes
+    expect status.stale to be yes
+    expect status.alive to be no
+    set acquired to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect acquired.ok to be yes
+    expect acquired.recovered to be yes
+    expect files.exists(lock_path) to be yes
+    set released to MiniServeState.release_lock(lock_path, acquired.lock.token)
+    expect released.released to be yes
+    files.write(lock_path, text.pad("x", 70000, "x"))
+    set oversized to MiniServeState.lock_read(lock_path)
+    expect oversized.ok to be no
+    expect contains(oversized.message, "too large") to be yes
+    set reclaimed to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect reclaimed.ok to be yes
+    expect reclaimed.recovered to be yes
+    MiniServeState.release_lock(lock_path, reclaimed.lock.token)
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+end
+
+test "fix127 final temp recovery is root confined and rejects symlink escapes"
+    import MiniServeState
+    import MiniServeFiles
+    set root to "tests/fixtures/public"
+    set outside_temp to "tests/fixtures/outside/fix127-escape.ms-tmp-write.77"
+    files.write(outside_temp, "outside")
+    set escaped to MiniServeState.recover_temps(root, {max_entries: 10000})
+    expect escaped.ok to be no
+    expect escaped.failed > 0 to be yes
+    expect files.exists(outside_temp) to be yes
+    set symlink_root to MiniServeState.recover_temps(root + "/leakdir", {})
+    expect symlink_root.ok to be no
+    expect contains(symlink_root.message, "unsafe recovery directory") to be yes
+    expect MiniServeFiles.path_appears_directory_link(root + "/no-such-directory") to be yes
+    expect MiniServeFiles.path_appears_directory_link(root + "/about.html") to be yes
+    expect MiniServeFiles.static_path_confined(root, root + "/no-such-file") to be yes
+    expect MiniServeFiles.static_path_confined(root, "tests/fixtures/outside/secret.txt") to be no
+    files.delete(outside_temp)
+end

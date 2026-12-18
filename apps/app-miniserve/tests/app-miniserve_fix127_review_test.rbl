@@ -1,0 +1,291 @@
+test "fix127 stream-wide request limits track connection count across drains"
+    import MiniServe
+    set options to {root: "tests/fixtures/public", max_requests: 2}
+    set lines to ["GET /about.html HTTP/1.1", "Host: x", "", "GET /about.html HTTP/1.1", "Host: x", "", "GET /about.html HTTP/1.1", "Host: x", ""]
+    set served to MiniServe.serve_lines(lines, options)
+    expect served.count to be 2
+    expect served.limited to be yes
+    expect served.errors to be ["request limit reached"]
+    expect text.count(served.output, "HTTP/1.1 200 OK") to be 2
+    set pipelined to "GET /about.html HTTP/1.1\r\nHost: x\r\n\r\nGET /about.html HTTP/1.1\r\nHost: x\r\n\r\nGET /about.html HTTP/1.1\r\nHost: x\r\n\r\n"
+    set text_served to MiniServe.serve_text(pipelined, options)
+    expect text_served.count to be 2
+    expect text_served.limited to be yes
+    expect contains(text_served.errors[0], "request limit reached") to be yes
+    set one to MiniServe.serve_lines(["GET /about.html HTTP/1.1", "Host: x", "", "GET /about.html HTTP/1.1", "Host: x", ""], {root: "tests/fixtures/public", max_requests: 1})
+    expect one.count to be 1
+    expect one.limited to be yes
+    expect text.count(one.output, "HTTP/1.1 200 OK") to be 1
+end
+
+test "fix127 malformed percent escapes fail closed in paths and queries"
+    import MiniServeHttp
+    set cases to ["GET /bad% HTTP/1.1\r\nHost: x\r\n\r\n", "GET /bad%2 HTTP/1.1\r\nHost: x\r\n\r\n", "GET /bad%ZZ HTTP/1.1\r\nHost: x\r\n\r\n", "GET /?x=% HTTP/1.1\r\nHost: x\r\n\r\n", "GET /?x=%2G HTTP/1.1\r\nHost: x\r\n\r\n"]
+    for each raw_case in cases
+        set parsed to MiniServeHttp.parse_request(raw_case)
+        expect parsed.ok to be no
+        expect parsed.message to be "invalid percent-encoding"
+        expect parsed.fatal to be yes
+    end
+    set valid to MiniServeHttp.parse_request("GET /ok%41?x=%42 HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect valid.ok to be yes
+    expect valid.request.path to be "/okA"
+    expect MiniServeHttp.query_value(valid.request.query_params, "x") to be "B"
+end
+
+test "fix127 response serialization rejects duplicate framing headers"
+    import MiniServeHttp
+    set response to MiniServeHttp.make_response(200, [{name: "Content-Length", value: "1"}, {name: "Content-Length", value: "9"}, {name: "Transfer-Encoding", value: "chunked"}, {name: "Transfer-Encoding", value: "gzip"}, {name: "X-Keep", value: "yes"}], "hello")
+    set wire to MiniServeHttp.serialize_response(response, "GET")
+    expect text.count(wire, "Content-Length:") to be 1
+    expect contains(wire, "Content-Length: 5\r\n") to be yes
+    expect contains(wire, "Transfer-Encoding") to be no
+    expect contains(wire, "X-Keep: yes\r\n") to be yes
+    set head to MiniServeHttp.make_response(200, [{name: "Content-Length", value: "5"}, {name: "Content-Length", value: "7"}, {name: "Transfer-Encoding", value: "chunked"}], "hello")
+    set head_wire to MiniServeHttp.serialize_response(head, "HEAD")
+    expect text.count(head_wire, "Content-Length:") to be 1
+    expect text.count(head_wire, "Transfer-Encoding") to be 0
+end
+
+test "fix127 multipart rejects malformed framing and delimiter injection"
+    import MiniServeFiles
+    set injected to "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.txt\"\r\n\r\nAAA--A\r\nBBBB\r\n--A--\r\n"
+    set parsed to MiniServeFiles.parse_multipart(injected, "A")
+    expect parsed.ok to be yes
+    expect length(parsed.parts) to be 1
+    expect contains(parsed.parts[0].body, "AAA--A") to be yes
+    expect contains(parsed.parts[0].body, "BBBB") to be yes
+    set binary_body to "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.bin\"\r\n\r\n" + bytes_text([0, 1, 2]) + "--A\r\nstill body\r\n--A--\r\n"
+    set binary_parsed to MiniServeFiles.parse_multipart(binary_body, "A")
+    expect binary_parsed.ok to be yes
+    expect length(binary_parsed.parts) to be 1
+    expect contains(binary_parsed.parts[0].body, "still body") to be yes
+    expect MiniServeFiles.parse_multipart("--A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nbody", "A").ok to be no
+    expect MiniServeFiles.parse_multipart("pre\r\n--A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nbody\r\n--A--\r\n", "A").ok to be no
+    expect MiniServeFiles.parse_multipart("--A\r\nBad Header\r\n\r\nbody\r\n--A--\r\n", "A").ok to be no
+    expect MiniServeFiles.parse_multipart("--A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nbody\r\n--A--\r\ntrailing", "A").ok to be no
+    expect MiniServeFiles.parse_multipart("--A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nbody\r\n--A--\r\n", "A\r\nX: y").ok to be no
+    expect MiniServeFiles.parse_multipart("--A\r\n Content-Disposition: form-data; name=\"x\"\r\n\r\nbody\r\n--A--\r\n", "A").ok to be no
+end
+
+test "fix127 strict TLS rejects duplicate extensions length mismatches and trailing data"
+    import MiniServeTls
+    set raw to [22, 3, 1, 0, 81, 1, 0, 0, 77, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 1, 1, 0, 0, 34, 0, 0, 0, 21, 0, 19, 0, 0, 16, 97, 112, 105, 46, 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 0, 43, 0, 5, 4, 3, 4, 3, 3]
+    expect MiniServeTls.parse_client_hello_strict(raw).ok to be yes
+    set trailing to push(raw, 0)
+    set trailing_parsed to MiniServeTls.parse_client_hello_strict(trailing)
+    expect trailing_parsed.ok to be no
+    expect contains(trailing_parsed.message, "trailing") to be yes
+    set dup to []
+    set index to 0
+    while index < length(raw)
+        set value to raw[index]
+        if index is 4 then
+            set value to 90
+        end
+        if index is 8 then
+            set value to 86
+        end
+        if index is 51 then
+            set value to 43
+        end
+        set dup to push(dup, value)
+        set index to index + 1
+    end
+    for each extra_byte in [0, 43, 0, 5, 4, 3, 4, 3, 3]
+        set dup to push(dup, extra_byte)
+    end
+    set dup_parsed to MiniServeTls.parse_client_hello_strict(dup)
+    expect dup_parsed.ok to be no
+    expect dup_parsed.message to be "duplicate TLS extension"
+    expect MiniServeTls.parse_client_hello(dup).ok to be yes
+    set bad_sni to []
+    set index to 0
+    while index < length(raw)
+        set value to raw[index]
+        if index is 57 then
+            set value to 18
+        end
+        set bad_sni to push(bad_sni, value)
+        set index to index + 1
+    end
+    set bad_sni_parsed to MiniServeTls.parse_client_hello_strict(bad_sni)
+    expect bad_sni_parsed.ok to be no
+    expect contains(bad_sni_parsed.message, "length") to be yes
+    set odd_versions to []
+    set index to 0
+    while index < length(raw)
+        set value to raw[index]
+        if index is 81 then
+            set value to 3
+        end
+        set odd_versions to push(odd_versions, value)
+        set index to index + 1
+    end
+    set odd_parsed to MiniServeTls.parse_client_hello_strict(odd_versions)
+    expect odd_parsed.ok to be no
+    expect odd_parsed.message to be "odd supported versions length"
+end
+
+test "fix127 journal maintenance locks contend and appends avoid blank lines"
+    import MiniServeState
+    import MiniServe
+    set journal to "tests/fixtures/public/uploads/fix127-review-journal.txt"
+    set backup to journal + ".bak"
+    set lock_path to journal + ".lock"
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(backup) is yes then
+        files.delete(backup)
+    end
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    set first to MiniServeState.journal_record("put", "/uploads/fix127-review-a.txt", "one")
+    set second to MiniServeState.journal_record("put", "/uploads/fix127-review-b.txt", "two")
+    set first_line to MiniServeState.journal_encode(first.record).line
+    set second_line to MiniServeState.journal_encode(second.record).line
+    expect MiniServeState.journal_append(journal, first.record).ok to be yes
+    expect MiniServeState.journal_append(journal, second.record).ok to be yes
+    set raw to files.read(journal)
+    expect contains(raw, "\n\n") to be no
+    expect length(text.split(trim(raw), "\n")) to be 2
+    files.write(journal, "orphan-without-newline")
+    expect MiniServeState.journal_append(journal, first.record).ok to be yes
+    set raw_tail to files.read(journal)
+    expect starts_with(raw_tail, "orphan-without-newline\n") to be yes
+    expect contains(raw_tail, "\n\n") to be no
+    files.write(journal, first_line + "\nbroken-line\n")
+    set live_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: MiniServeState.current_pid(), token: "maintenance-held", created: 1})
+    files.write(lock_path, hash_sha256(live_payload) + " " + live_payload + "\n")
+    set blocked_repair to MiniServeState.journal_repair(journal, {})
+    expect blocked_repair.ok to be no
+    expect contains(blocked_repair.message, "locked") to be yes
+    set blocked_compact to MiniServeState.journal_compact(journal, {})
+    expect blocked_compact.ok to be no
+    expect contains(blocked_compact.message, "locked") to be yes
+    expect files.exists(lock_path) to be yes
+    expect files.exists(backup) to be no
+    files.delete(lock_path)
+    set stale_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 999999999, token: "maintenance-stale", created: 1})
+    files.write(lock_path, hash_sha256(stale_payload) + " " + stale_payload + "\n")
+    set repaired to MiniServeState.journal_repair(journal, {})
+    expect repaired.ok to be yes
+    expect repaired.valid to be 1
+    expect repaired.dropped to be 1
+    expect files.exists(lock_path) to be no
+    expect files.exists(backup) to be yes
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(backup) is yes then
+        files.delete(backup)
+    end
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+end
+
+test "fix127 upload journal failure rolls back staged mutations"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set old_target to root + "/uploads/fix127-review-old.txt"
+    set new_target to root + "/uploads/fix127-review-new.txt"
+    set delete_target to root + "/uploads/fix127-review-del.txt"
+    set mp_a to root + "/uploads/fix127-review-mp-a.txt"
+    set mp_b to root + "/uploads/fix127-review-mp-b.txt"
+    set cleanup to [old_target, new_target, delete_target, mp_a, mp_b]
+    for each target in cleanup
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set bad_journal to root + "/uploads/fix127-review-missing/journal.txt"
+    set options to MiniServe.new_options({uploads: yes, journal: bad_journal})
+    set put_new to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/fix127-review-new.txt", raw_path: "/uploads/fix127-review-new.txt", headers: [], body: "new", params: []}, root, options)
+    expect put_new.status to be 500
+    expect contains(put_new.body, "journal write failed") to be yes
+    expect files.exists(new_target) to be no
+    files.write(old_target, "old")
+    set put_old to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/fix127-review-old.txt", raw_path: "/uploads/fix127-review-old.txt", headers: [], body: "new", params: []}, root, options)
+    expect put_old.status to be 500
+    expect files.read(old_target) to be "old"
+    files.write(delete_target, "keep")
+    set deleted to MiniServeFiles.handle_upload({method: "DELETE", path: "/uploads/fix127-review-del.txt", raw_path: "/uploads/fix127-review-del.txt", headers: [], body: "", params: []}, root, options)
+    expect deleted.status to be 500
+    expect files.read(delete_target) to be "keep"
+    set mp_body to "--R\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fix127-review-mp-a.txt\"\r\n\r\nAAA\r\n--R\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fix127-review-mp-b.txt\"\r\n\r\nBBB\r\n--R--\r\n"
+    set multiplied to MiniServeFiles.handle_upload({method: "POST", path: "/uploads/", raw_path: "/uploads/", headers: [{name: "Content-Type", value: "multipart/form-data; boundary=R"}], body: mp_body, params: []}, root, options)
+    expect multiplied.status to be 500
+    expect contains(multiplied.body, "journal write failed") to be yes
+    expect files.exists(mp_a) to be no
+    expect files.exists(mp_b) to be no
+    set names to path.list(root + "/uploads")
+    set temp_count to 0
+    for each name in names
+        if contains(name, ".ms-tmp-") is yes then
+            set temp_count to temp_count + 1
+        end
+    end
+    expect temp_count to be 0
+    set direct_options to MiniServe.new_options({uploads: yes})
+    set direct to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/fix127-review-new.txt", raw_path: "/uploads/fix127-review-new.txt", headers: [], body: "direct", params: []}, root, direct_options)
+    expect direct.status to be 201
+    expect files.read(new_target) to be "direct"
+    for each target in cleanup
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "fix127 symlink read-through and directory escapes document TOCTOU core limits"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir/secret.txt") to be no
+    set blocked_dir to MiniServeFiles.serve_static({method: "GET", path: "/leakdir/secret.txt", raw_path: "/leakdir/secret.txt", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect blocked_dir.status to be 403
+    set read_through to MiniServeFiles.serve_static({method: "GET", path: "/leakfile", raw_path: "/leakfile", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect read_through.status to be 200
+    expect contains(read_through.body, "SYMLINK-SECRET") to be yes
+    // Without lstat/readlink or fd-relative opens a final-component symlink
+    // swap between validation and use cannot be observed (MS-004).
+    set final_target to MiniServeFiles.upload_target_options(root, "/leakwrite", MiniServe.new_options({uploads: yes}))
+    expect final_target.ok to be yes
+end
+
+test "fix127 large directory listings cap size probes deterministically"
+    import MiniServeFiles
+    set root to "tests/fixtures/public/uploads"
+    set created to []
+    set index to 0
+    while index < 130
+        set target to root + "/fix127-bulk-" + to_text(index) + ".txt"
+        files.write(target, "x")
+        set created to push(created, target)
+        set index to index + 1
+    end
+    set listing to MiniServeFiles.listing_entries(root, "", {listing_size_limit: 2})
+    expect listing.ok to be yes
+    set bulk_count to 0
+    set sized to 0
+    for each entry in listing.entries
+        if starts_with(entry.name, "fix127-bulk-") is yes then
+            set bulk_count to bulk_count + 1
+            if entry.size >= 0 then
+                set sized to sized + 1
+            end
+        end
+    end
+    expect bulk_count to be 130
+    expect sized to be 0
+    for each target in created
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end

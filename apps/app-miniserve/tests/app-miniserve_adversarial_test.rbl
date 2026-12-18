@@ -1,0 +1,99 @@
+test "adversarial numeric parsing rejects precision overflow"
+    import MiniServeText
+    import MiniServeHttp
+    expect MiniServeText.parse_uint("9007199254740991") to be 9007199254740991
+    expect MiniServeText.parse_uint("9007199254740992") to be nothing
+    expect MiniServeText.parse_uint("9999999999999999") to be nothing
+    expect MiniServeText.hex_to_number("1FFFFFFFFFFFFF") to be 9007199254740991
+    expect MiniServeText.hex_to_number("20000000000000") to be nothing
+    set chunk to MiniServeHttp.decode_chunked_limited("20000000000000\r\n\r\n", 100, 100, 4)
+    expect chunk.ok to be no
+    expect chunk.message to be "invalid chunk size"
+    set framing to MiniServeHttp.parse_request_bounded("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9007199254740991\r\nContent-Length: 9007199254740992\r\n\r\n", nothing, nothing)
+    expect framing.ok to be no
+    expect framing.message to be "invalid content-length"
+end
+
+test "adversarial percent encoding fails closed on paths and queries"
+    import MiniServeHttp
+    set path_request to MiniServeHttp.parse_request_bounded("GET /bad%FF HTTP/1.1\r\nHost: x\r\n\r\n", nothing, nothing)
+    expect path_request.ok to be no
+    expect path_request.message to be "invalid percent-encoding"
+    expect path_request.fatal to be yes
+    set query_request to MiniServeHttp.parse_request_bounded("GET /?x=%FF HTTP/1.1\r\nHost: x\r\n\r\n", nothing, nothing)
+    expect query_request.ok to be no
+    expect query_request.message to be "invalid percent-encoding"
+    expect MiniServeHttp.parse_query("x=ok%41") to be [{name: "x", value: "okA"}]
+    expect MiniServeHttp.parse_query("x=%FF") to be nothing
+end
+
+test "adversarial hidden paths and filenames use one strict policy"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set default_options to MiniServe.new_options(nothing)
+    set hidden to MiniServeFiles.serve_static({method: "GET", path: "/listing/.hidden", raw_path: "/listing/.hidden", headers: [], body: "", params: []}, root, default_options)
+    expect hidden.status to be 404
+    set shown to MiniServeFiles.serve_static({method: "GET", path: "/listing/.hidden", raw_path: "/listing/.hidden", headers: [], body: "", params: []}, root, MiniServe.new_options({show_hidden: yes}))
+    expect shown.status to be 200
+    set hidden_upload to MiniServeFiles.upload_target(root, "/uploads/.secret")
+    expect hidden_upload.ok to be no
+    expect hidden_upload.status to be 404
+    set shown_upload to MiniServeFiles.upload_target_options(root, "/uploads/.secret", MiniServe.new_options({show_hidden: yes}))
+    expect shown_upload.ok to be yes
+    expect MiniServeFiles.filename_is_safe("ok-file.txt") to be yes
+    expect MiniServeFiles.filename_is_safe("bad\tname.txt") to be no
+    expect MiniServeFiles.filename_is_safe("bad\nname.txt") to be no
+    expect MiniServeFiles.filename_is_safe(bytes_text([98, 97, 100, 0, 46, 116, 120, 116])) to be no
+    expect MiniServeFiles.filename_is_safe("café.txt") to be no
+    expect MiniServeFiles.sanitize_filename("sub/ok.txt") to be "ok.txt"
+    expect MiniServeFiles.sanitize_filename("café.txt") to be ""
+end
+
+test "adversarial headers statuses and boundary values are validated"
+    import MiniServeHttp
+    import MiniServeFiles
+    expect length(MiniServeHttp.header_add([], "Bad Name", "x")) to be 0
+    expect length(MiniServeHttp.header_add([], "X-Test", "a\r\nX-Injected: yes")) to be 0
+    expect length(MiniServeHttp.header_set([], "X-Test", "a\tb")) to be 0
+    expect MiniServeHttp.make_response(999, [], "x").status to be 500
+    set bad_wire to MiniServeHttp.serialize_response({status: 42, reason: "Weird", headers: [], body: "x"}, "GET")
+    expect starts_with(bad_wire, "HTTP/1.1 500 ") to be yes
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=OK-1") to be "OK-1"
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=\"bad boundary\"") to be nothing
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=") to be nothing
+end
+
+test "adversarial checksum comparison is order sensitive"
+    import MiniServeState
+    expect MiniServeState.safe_checksum_match("az", "za") to be no
+    expect MiniServeState.safe_checksum_match("az", "az") to be yes
+end
+
+test "adversarial TLS material and client hello bounds are strict"
+    import MiniServeTls
+    expect MiniServeTls.host_is_safe("") to be no
+    expect MiniServeTls.host_is_safe("example.test") to be yes
+    set cert to "tests/fixtures/tls/cert.pem"
+    set key to "tests/fixtures/tls/key.pem"
+    set doubled_path to "tests/fixtures/public/uploads/adversarial-double.pem"
+    files.write(doubled_path, files.read(cert) + files.read(cert))
+    set doubled to MiniServeTls.tls_config({cert: doubled_path, key: key})
+    expect doubled.ok to be no
+    expect contains(doubled.message, "trailing or extra blocks") to be yes
+    files.delete(doubled_path)
+    set raw to [22, 3, 1, 0, 81, 1, 0, 0, 77, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 1, 1, 0, 0, 34, 0, 0, 0, 21, 0, 19, 0, 0, 16, 97, 112, 105, 46, 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 0, 43, 0, 5, 4, 3, 4, 3, 3]
+    set bleed to []
+    set index to 0
+    while index < length(raw)
+        set value to raw[index]
+        if index is 54 then
+            set value to 200
+        end
+        set bleed to push(bleed, value)
+        set index to index + 1
+    end
+    set parsed to MiniServeTls.parse_client_hello(bleed)
+    expect parsed.ok to be yes
+    expect parsed.sni to be ""
+end

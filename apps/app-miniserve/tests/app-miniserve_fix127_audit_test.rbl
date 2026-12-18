@@ -1,0 +1,147 @@
+test "fix127 dedupe fingerprints are length framed and collision free"
+    import MiniServeResilience
+    set first to MiniServeResilience.dedupe_fingerprint("ab", "c", "d")
+    expect length(first) to be 64
+    expect first is not MiniServeResilience.dedupe_fingerprint("a", "bc", "d") to be yes
+    expect first is not MiniServeResilience.dedupe_fingerprint("ab", "c\n", "d") to be yes
+    expect MiniServeResilience.dedupe_fingerprint("p|q", "r:s", "x\ny") is not MiniServeResilience.dedupe_fingerprint("p", "q|r:s", "x\ny") to be yes
+    expect MiniServeResilience.dedupe_fingerprint(42, nothing, 7) to be MiniServeResilience.dedupe_fingerprint("", "", "")
+end
+
+test "fix127 non finite numeric values fail closed across module APIs"
+    import MiniServeResilience
+    import MiniServeState
+    import MiniServeOps
+    import MiniServe
+    expect MiniServeResilience.mres_number("NaN", 0) to be nothing
+    expect MiniServeResilience.mres_number("Infinity", 0) to be nothing
+    expect MiniServeResilience.mres_number(9007199254740992, 0) to be nothing
+    expect MiniServeResilience.mres_ceil("NaN") to be 0
+    expect MiniServeResilience.mres_finite("Infinity", 0) to be nothing
+    set limiter to MiniServeResilience.new_limiter({burst: "NaN", rate: "Infinity", clock: "NaN"})
+    expect limiter.enabled to be no
+    expect limiter.burst to be 0
+    set normalized to MiniServeResilience.limiter_normalize({burst: "NaN", rate: "Infinity", tokens: "NaN", clock: "NaN", last_refill: "NaN"})
+    expect normalized.enabled to be no
+    expect normalized.tokens to be 0
+    expect MiniServeState.mss_option_integer({max_records: "NaN"}, "max_records", 100, 10000) to be 100
+    expect MiniServeState.mss_option_integer({max_records: 9007199254740992}, "max_records", 100, 10000) to be 100
+    expect MiniServeOps.mops_number("NaN", 0) to be nothing
+    expect MiniServeOps.mops_number("Infinity", 0) to be nothing
+    expect MiniServe.new_options({max_upload: "Infinity"}).max_upload to be 16777216
+end
+
+test "fix127 strict TLS parsing rejects truncated extensions odd ciphers and weak EC points"
+    import MiniServeTls
+    set raw to [22, 3, 1, 0, 81, 1, 0, 0, 77, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 1, 1, 0, 0, 34, 0, 0, 0, 21, 0, 19, 0, 0, 16, 97, 112, 105, 46, 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 0, 43, 0, 5, 4, 3, 4, 3, 3]
+    set bleed to []
+    set i to 0
+    while i < length(raw)
+        set value to raw[i]
+        if i is 54 then
+            set value to 200
+        end
+        set bleed to push(bleed, value)
+        set i to i + 1
+    end
+    // Lenient parsing keeps best-effort compatibility but reports its bounds.
+    expect MiniServeTls.parse_client_hello(bleed).ok to be yes
+    set strict to MiniServeTls.parse_client_hello_strict(bleed)
+    expect strict.ok to be no
+    expect strict.message to be "truncated TLS extension data"
+    expect MiniServeTls.parse_client_hello_strict(raw).ok to be yes
+    set odd to []
+    set i to 0
+    while i < length(raw)
+        set value to raw[i]
+        if i is 45 then
+            set value to 3
+        end
+        set odd to push(odd, value)
+        set i to i + 1
+    end
+    set odd_parsed to MiniServeTls.parse_client_hello(odd)
+    expect odd_parsed.ok to be no
+    expect odd_parsed.message to be "odd cipher suite length"
+    expect MiniServeTls.msl_ec_point_strong([4, 1, 2, 3]) to be no
+    set strong to []
+    set i to 0
+    while i < 65
+        set strong to push(strong, 4)
+        set i to i + 1
+    end
+    expect MiniServeTls.msl_ec_point_strong(strong) to be yes
+end
+
+test "fix127 journal line counts truncated tails and forged checksums fail closed"
+    import MiniServeState
+    set journal to "tests/fixtures/public/uploads/fix127-audit-journal.txt"
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    set encoded to MiniServeState.journal_encode(MiniServeState.journal_record("put", "/uploads/forged.txt", "original").record)
+    set parts to text.split(encoded.line, " ")
+    set forged to parts[0] + " " + text.replace(parts[1], "original", "forged")
+    set forged_decoded to MiniServeState.journal_decode(forged)
+    expect forged_decoded.ok to be no
+    expect forged_decoded.message to be "checksum mismatch"
+    files.write(journal, encoded.line + "\n")
+    expect MiniServeState.journal_verify(journal, {}).ok to be yes
+    files.append(journal, "tail-without-newline")
+    set truncated to MiniServeState.journal_load(journal, {})
+    expect truncated.truncated to be yes
+    set strict to MiniServeState.journal_verify(journal, {})
+    expect strict.ok to be no
+    expect strict.truncated to be yes
+    expect contains(strict.message, "truncated") to be yes
+    files.delete(journal)
+    files.write(journal, text.pad("\n", 200001, "\n"))
+    set scanned to MiniServeState.journal_load(journal, {})
+    expect scanned.ok to be yes
+    expect scanned.truncated to be yes
+    files.delete(journal)
+end
+
+test "fix127 malformed multipart boundaries are rejected strictly"
+    import MiniServeFiles
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=bad\r\nX: y") to be nothing
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=" + text.pad("x", 200, "x")) to be nothing
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=\"a b\"") to be nothing
+    expect MiniServeFiles.parse_multipart("--A\r\n\r\nx\r\n--A--\r\n", "A").ok to be yes
+    expect MiniServeFiles.parse_multipart("no delimiter here", "A").ok to be no
+    expect MiniServeFiles.parse_multipart("", "").ok to be no
+end
+
+test "fix127 directory symlink escapes are rejected and final link limits are documented"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir/secret.txt") to be no
+    set served to MiniServeFiles.serve_static({method: "GET", path: "/leakdir/secret.txt", raw_path: "/leakdir/secret.txt", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect served.status to be 403
+    set uploaded to MiniServeFiles.upload_target_options(root, "/leakdir/new.txt", MiniServe.new_options({uploads: yes}))
+    expect uploaded.ok to be no
+    // Final-component file symlinks (leakfile/leakwrite) cannot be
+    // distinguished from regular files without fd-relative APIs; see MS-004.
+end
+
+test "fix127 journal failure surfaces an error without committing a journal record"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set journal to root + "/uploads/fix127-no-dir/journal.txt"
+    set target to root + "/uploads/fix127-txn.txt"
+    if files.exists(target) is yes then
+        files.delete(target)
+    end
+    set options to MiniServe.new_options({uploads: yes, atomic_uploads: yes, journal: journal})
+    set request to {method: "PUT", path: "/uploads/fix127-txn.txt", raw_path: "/uploads/fix127-txn.txt", headers: [], body: "payload", params: []}
+    set responded to MiniServeFiles.handle_upload(request, root, options)
+    expect responded.status to be 500
+    expect contains(responded.body, "journal write failed") to be yes
+    expect files.exists(journal) to be no
+    if files.exists(target) is yes then
+        files.delete(target)
+    end
+end

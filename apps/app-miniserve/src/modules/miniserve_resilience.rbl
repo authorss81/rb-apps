@@ -22,10 +22,36 @@ module MiniServeResilience
         if not is_number(mn_value) then
             give back nothing
         end
+        // A non-finite value can reach the module API even though the core
+        // numeric parser refuses to create one. Self-comparison is the only
+        // portable finite check; also bound the magnitude so callers cannot
+        // smuggle an unsafe integer past floor().
+        if mn_value is not mn_value then
+            give back nothing
+        end
+        if mn_value < -9007199254740991 or mn_value > 9007199254740991 then
+            give back nothing
+        end
         if mn_value < mn_minimum then
             give back nothing
         end
         give back floor(mn_value)
+    end
+
+    to mres_finite(mf_value, mf_minimum)
+        if not is_number(mf_value) then
+            give back nothing
+        end
+        if mf_value is not mf_value then
+            give back nothing
+        end
+        if mf_value < -9007199254740991 or mf_value > 9007199254740991 then
+            give back nothing
+        end
+        if mf_value < mf_minimum then
+            give back nothing
+        end
+        give back mf_value
     end
 
     to mres_nonblank(mb_value)
@@ -37,6 +63,12 @@ module MiniServeResilience
 
     to mres_ceil(mc_value)
         if not is_number(mc_value) then
+            give back 0
+        end
+        if mc_value is not mc_value then
+            give back 0
+        end
+        if mc_value < -9007199254740991 or mc_value > 9007199254740991 then
             give back 0
         end
         if mc_value <= 0 then
@@ -66,13 +98,15 @@ module MiniServeResilience
                 set nl_limiter.burst to floor(nl_burst_value)
             end
             set nl_rate_value to mres_get(nl_options, "rate", nl_limiter.rate)
-            if is_number(nl_rate_value) and nl_rate_value >= 0 then
-                set nl_limiter.rate to nl_rate_value
+            set nl_rate_checked to mres_finite(nl_rate_value, 0)
+            if nl_rate_checked is not nothing then
+                set nl_limiter.rate to nl_rate_checked
             end
             set nl_clock_value to mres_get(nl_options, "clock", nl_limiter.clock)
-            if is_number(nl_clock_value) and nl_clock_value >= 0 then
-                set nl_limiter.clock to nl_clock_value
-                set nl_limiter.last_refill to nl_clock_value
+            set nl_clock_checked to mres_finite(nl_clock_value, 0)
+            if nl_clock_checked is not nothing then
+                set nl_limiter.clock to nl_clock_checked
+                set nl_limiter.last_refill to nl_clock_checked
             end
             if nl_limiter.burst > 0 and nl_limiter.rate > 0 then
                 set nl_limiter.enabled to yes
@@ -92,20 +126,24 @@ module MiniServeResilience
             set ln_limiter.burst to floor(ln_burst_value)
         end
         set ln_rate_value to mres_get(ln_value, "rate", ln_limiter.rate)
-        if is_number(ln_rate_value) and ln_rate_value >= 0 then
-            set ln_limiter.rate to ln_rate_value
+        set ln_rate_checked to mres_finite(ln_rate_value, 0)
+        if ln_rate_checked is not nothing then
+            set ln_limiter.rate to ln_rate_checked
         end
         set ln_tokens_value to mres_get(ln_value, "tokens", ln_limiter.tokens)
-        if is_number(ln_tokens_value) and ln_tokens_value >= 0 then
-            set ln_limiter.tokens to ln_tokens_value
+        set ln_tokens_checked to mres_finite(ln_tokens_value, 0)
+        if ln_tokens_checked is not nothing then
+            set ln_limiter.tokens to ln_tokens_checked
         end
         set ln_clock_value to mres_get(ln_value, "clock", ln_limiter.clock)
-        if is_number(ln_clock_value) and ln_clock_value >= 0 then
-            set ln_limiter.clock to ln_clock_value
+        set ln_clock_checked to mres_finite(ln_clock_value, 0)
+        if ln_clock_checked is not nothing then
+            set ln_limiter.clock to ln_clock_checked
         end
         set ln_refill_value to mres_get(ln_value, "last_refill", ln_limiter.last_refill)
-        if is_number(ln_refill_value) and ln_refill_value >= 0 then
-            set ln_limiter.last_refill to ln_refill_value
+        set ln_refill_checked to mres_finite(ln_refill_value, 0)
+        if ln_refill_checked is not nothing then
+            set ln_limiter.last_refill to ln_refill_checked
         end
         set ln_allowed_value to mres_get(ln_value, "allowed", ln_limiter.allowed)
         if mres_number(ln_allowed_value, 0) is not nothing then
@@ -207,7 +245,13 @@ module MiniServeResilience
         if is_text(dp_body) then
             set dp_body_text to dp_body
         end
-        give back hash_sha256(dp_method_text + " " + dp_target_text + "\n" + dp_body_text)
+        // Length-frame every component. Plain concatenation with separators is
+        // ambiguous: ("ab", "c", "d") and ("a", "bc", "d") hash identically,
+        // and an exported caller can pass control or separator characters that
+        // a parsed HTTP target would have rejected. A length prefix makes the
+        // triple uniquely decodable for every possible text value.
+        set dp_framed to to_text(length(dp_method_text)) + ":" + dp_method_text + "|" + to_text(length(dp_target_text)) + ":" + dp_target_text + "|" + to_text(length(dp_body_text)) + ":" + dp_body_text
+        give back hash_sha256(dp_framed)
     end
 
     to new_dedupe(nd_options)
@@ -235,8 +279,9 @@ module MiniServeResilience
                 set nd_cache.ttl_seconds to floor(nd_ttl_value)
             end
             set nd_clock_value to mres_get(nd_options, "clock", nd_cache.clock)
-            if is_number(nd_clock_value) and nd_clock_value >= 0 then
-                set nd_cache.clock to nd_clock_value
+            set nd_clock_checked to mres_finite(nd_clock_value, 0)
+            if nd_clock_checked is not nothing then
+                set nd_cache.clock to nd_clock_checked
             end
         end
         give back nd_cache
@@ -263,8 +308,9 @@ module MiniServeResilience
             set dn_cache.ttl_seconds to floor(dn_ttl_value)
         end
         set dn_clock_value to mres_get(dn_value, "clock", dn_cache.clock)
-        if is_number(dn_clock_value) and dn_clock_value >= 0 then
-            set dn_cache.clock to dn_clock_value
+        set dn_clock_checked to mres_finite(dn_clock_value, 0)
+        if dn_clock_checked is not nothing then
+            set dn_cache.clock to dn_clock_checked
         end
         set dn_hits_value to mres_get(dn_value, "hits", dn_cache.hits)
         if mres_number(dn_hits_value, 0) is not nothing then
@@ -405,8 +451,9 @@ module MiniServeResilience
                 set ns_guard.accepting to ns_accepting_value
             end
             set ns_clock_value to mres_get(ns_options, "clock", ns_guard.clock)
-            if is_number(ns_clock_value) and ns_clock_value >= 0 then
-                set ns_guard.clock to ns_clock_value
+            set ns_clock_checked to mres_finite(ns_clock_value, 0)
+            if ns_clock_checked is not nothing then
+                set ns_guard.clock to ns_clock_checked
             end
         end
         if ns_guard.accepting is no then
@@ -454,12 +501,14 @@ module MiniServeResilience
             end
         end
         set sn_clock_value to mres_get(sn_value, "clock", sn_guard.clock)
-        if is_number(sn_clock_value) and sn_clock_value >= 0 then
-            set sn_guard.clock to sn_clock_value
+        set sn_clock_checked to mres_finite(sn_clock_value, 0)
+        if sn_clock_checked is not nothing then
+            set sn_guard.clock to sn_clock_checked
         end
         set sn_drained_value to mres_get(sn_value, "drained_at", sn_guard.drained_at)
-        if is_number(sn_drained_value) and sn_drained_value >= 0 then
-            set sn_guard.drained_at to sn_drained_value
+        set sn_drained_checked to mres_finite(sn_drained_value, 0)
+        if sn_drained_checked is not nothing then
+            set sn_guard.drained_at to sn_drained_checked
         end
         if sn_guard.active < 0 then
             set sn_guard.active to 0

@@ -117,6 +117,9 @@ module MiniServeText
         if hn_clean is "" then
             give back nothing
         end
+        if length(hn_clean) > 14 then
+            give back nothing
+        end
         set hn_value to 0
         set hn_i to 0
         while hn_i < length(hn_clean)
@@ -126,6 +129,9 @@ module MiniServeText
             end
             set hn_value to hn_value * 16 + hn_digit
             set hn_i to hn_i + 1
+        end
+        if hn_value < 0 or hn_value > 9007199254740991 then
+            give back nothing
         end
         give back hn_value
     end
@@ -149,6 +155,11 @@ module MiniServeText
         if pi_start >= length(pi_clean) then
             give back nothing
         end
+        // Guard digit count and magnitude exactly like parse_uint so Range and
+        // offset math never silently loses precision above 2^53 - 1.
+        if length(pi_clean) - pi_start > 16 then
+            give back nothing
+        end
         set pi_value to 0
         set pi_i to pi_start
         while pi_i < length(pi_clean)
@@ -158,6 +169,9 @@ module MiniServeText
             end
             set pi_value to pi_value * 10 + pi_digit
             set pi_i to pi_i + 1
+        end
+        if pi_value < 0 or pi_value > 9007199254740991 then
+            give back nothing
         end
         give back pi_sign * pi_value
     end
@@ -170,6 +184,9 @@ module MiniServeText
         if pu_clean is "" then
             give back nothing
         end
+        if length(pu_clean) > 16 then
+            give back nothing
+        end
         set pu_value to 0
         set pu_i to 0
         while pu_i < length(pu_clean)
@@ -180,29 +197,31 @@ module MiniServeText
             set pu_value to pu_value * 10 + pu_digit
             set pu_i to pu_i + 1
         end
+        if pu_value < 0 or pu_value > 9007199254740991 then
+            give back nothing
+        end
         give back pu_value
     end
 
-    to percent_decode(pd_text, pd_plus)
+    to percent_decode_checked(pd_text, pd_plus)
         if not is_text(pd_text) then
-            give back ""
+            give back {ok: yes, text: "", message: ""}
         end
         set pd_bytes to []
         set pd_i to 0
         while pd_i < length(pd_text)
             set pd_ch to char_at(pd_text, pd_i)
-            if pd_ch is "%" and pd_i + 2 < length(pd_text) then
+            if pd_ch is "%" then
+                if pd_i + 2 >= length(pd_text) then
+                    give back {ok: no, text: "", message: "invalid percent-encoding"}
+                end
                 set pd_hi to hex_value(char_at(pd_text, pd_i + 1))
                 set pd_lo to hex_value(char_at(pd_text, pd_i + 2))
-                if pd_hi is not nothing and pd_lo is not nothing then
-                    set pd_bytes to push(pd_bytes, pd_hi * 16 + pd_lo)
-                    set pd_i to pd_i + 3
-                else
-                    for each pd_raw in bytes_from_text(pd_ch)
-                        set pd_bytes to push(pd_bytes, pd_raw)
-                    end
-                    set pd_i to pd_i + 1
+                if pd_hi is nothing or pd_lo is nothing then
+                    give back {ok: no, text: "", message: "invalid percent-encoding"}
                 end
+                set pd_bytes to push(pd_bytes, pd_hi * 16 + pd_lo)
+                set pd_i to pd_i + 3
             else if pd_ch is "+" and pd_plus is yes then
                 set pd_bytes to push(pd_bytes, 32)
                 set pd_i to pd_i + 1
@@ -217,9 +236,20 @@ module MiniServeText
         try
             set pd_decoded to bytes_text(pd_bytes)
         catch error
+            give back {ok: no, text: "", message: "invalid percent-encoding"}
+        end
+        give back {ok: yes, text: pd_decoded, message: ""}
+    end
+
+    to percent_decode(pd_text, pd_plus)
+        set pd_result to percent_decode_checked(pd_text, pd_plus)
+        if pd_result.ok is yes then
+            give back pd_result.text
+        end
+        if is_text(pd_text) then
             give back pd_text
         end
-        give back pd_decoded
+        give back ""
     end
 
     to normalize_path(np_path)

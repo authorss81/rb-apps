@@ -50,7 +50,7 @@ module MiniServeHttp
             set pt_value to "/"
         end
         if pt_value is "*" then
-            give back {path: "*", query: "", target: "*", raw_path: "*"}
+            give back {ok: yes, path: "*", query: "", target: "*", raw_path: "*"}
         end
         set pt_lower to lowercase(pt_value)
         if starts_with(pt_lower, "http://") then
@@ -71,14 +71,21 @@ module MiniServeHttp
             set pt_raw_path to MiniServeText.slice_safe(pt_value, 0, pt_question)
             set pt_query to MiniServeText.slice_safe(pt_value, pt_question + 1, length(pt_value) - pt_question - 1)
         end
-        set pt_decoded_path to MiniServeText.percent_decode(pt_raw_path, no)
+        set pt_decoded to MiniServeText.percent_decode_checked(pt_raw_path, no)
+        if pt_decoded.ok is no then
+            give back {ok: no, path: "/", query: "", target: pt_value, raw_path: ""}
+        end
+        set pt_decoded_path to pt_decoded.text
         set pt_path to MiniServeText.normalize_path(pt_decoded_path)
-        give back {path: pt_path, query: pt_query, target: pt_value, raw_path: pt_decoded_path}
+        give back {ok: yes, path: pt_path, query: pt_query, target: pt_value, raw_path: pt_decoded_path}
     end
 
     to target_has_parent(tp_target)
         import MiniServeText
         set tp_parsed to parse_target(tp_target)
+        if tp_parsed.ok is no then
+            give back yes
+        end
         give back MiniServeText.has_parent_segment(tp_parsed.raw_path)
     end
 
@@ -98,7 +105,12 @@ module MiniServeHttp
                     set pq_name to MiniServeText.slice_safe(pq_part, 0, pq_equal)
                     set pq_value to MiniServeText.slice_safe(pq_part, pq_equal + 1, length(pq_part) - pq_equal - 1)
                 end
-                set pq_result to push(pq_result, {name: MiniServeText.percent_decode(pq_name, yes), value: MiniServeText.percent_decode(pq_value, yes)})
+                set pq_name_dec to MiniServeText.percent_decode_checked(pq_name, yes)
+                set pq_value_dec to MiniServeText.percent_decode_checked(pq_value, yes)
+                if pq_name_dec.ok is no or pq_value_dec.ok is no then
+                    give back nothing
+                end
+                set pq_result to push(pq_result, {name: pq_name_dec.text, value: pq_value_dec.text})
             end
         end
         give back pq_result
@@ -135,11 +147,43 @@ module MiniServeHttp
         give back nothing
     end
 
+    to header_name_is_valid(hn_value)
+        import MiniServeText
+        if not is_text(hn_value) or hn_value is "" then
+            give back no
+        end
+        set hn_i to 0
+        while hn_i < length(hn_value)
+            set hn_char to MiniServeText.char_at(hn_value, hn_i)
+            if text.index_of(MSH_HEADER_TOKEN_CHARS, hn_char) is nothing then
+                give back no
+            end
+            set hn_i to hn_i + 1
+        end
+        give back yes
+    end
+
+    to header_value_is_valid(hv_value)
+        import MiniServeText
+        if not is_text(hv_value) then
+            give back no
+        end
+        for each hv_byte in bytes_from_text(hv_value)
+            if hv_byte < 32 or hv_byte is 127 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to header_add(ha_headers, ha_name, ha_value)
         import MiniServeText
         set ha_result to ha_headers
         if not is_list(ha_result) then
             set ha_result to []
+        end
+        if header_name_is_valid(ha_name) is no or header_value_is_valid(ha_value) is no then
+            give back ha_result
         end
         give back push(ha_result, {name: ha_name, value: ha_value})
     end
@@ -148,6 +192,12 @@ module MiniServeHttp
         import MiniServeText
         set hs_result to []
         if not is_text(hs_name) then
+            if is_list(hs_headers) then
+                give back hs_headers
+            end
+            give back hs_result
+        end
+        if header_name_is_valid(hs_name) is no or header_value_is_valid(hs_value) is no then
             if is_list(hs_headers) then
                 give back hs_headers
             end
@@ -295,57 +345,56 @@ module MiniServeHttp
             give back no
         end
         for each hcc_byte in bytes_from_text(hcc_value)
-            if hcc_byte < 32 and hcc_byte is not 9 then
+            if hcc_byte < 32 or hcc_byte is 127 then
                 give back yes
             end
-            if hcc_byte is 127 then
+        end
+        give back no
+    end
+
+    to has_invalid_line_endings(hil_text)
+        import MiniServeText
+        if not is_text(hil_text) then
+            give back no
+        end
+        set hil_bytes to bytes_from_text(hil_text)
+        set hil_i to 0
+        while hil_i < length(hil_bytes)
+            set hil_b to hil_bytes[hil_i]
+            if hil_b is 13 then
+                if hil_i + 1 >= length(hil_bytes) then
+                    give back yes
+                end
+                if hil_bytes[hil_i + 1] is not 10 then
+                    give back yes
+                end
+                set hil_i to hil_i + 2
+            else if hil_b is 10 then
                 give back yes
+            else
+                set hil_i to hil_i + 1
             end
         end
         give back no
     end
 
     to has_bare_cr(hbc_text)
-        import MiniServeText
-        if not is_text(hbc_text) then
-            give back no
-        end
-        set hbc_i to 0
-        while hbc_i < length(hbc_text)
-            if MiniServeText.char_at(hbc_text, hbc_i) is "\r" then
-                if MiniServeText.char_at(hbc_text, hbc_i + 1) is not "\n" then
-                    give back yes
-                end
-                set hbc_i to hbc_i + 1
-            end
-            set hbc_i to hbc_i + 1
-        end
-        give back no
+        give back has_invalid_line_endings(hbc_text)
     end
 
     to find_header_end(fh_text)
         import MiniServeText
         set fh_crlf to text.index_of(fh_text, "\r\n\r\n")
-        set fh_lf to text.index_of(fh_text, "\n\n")
-        set fh_pos to nothing
-        set fh_width to 0
         if fh_crlf is not nothing then
-            set fh_pos to fh_crlf
-            set fh_width to 4
+            give back {found: yes, index: fh_crlf, width: 4}
         end
+        // Keep LF terminator detection so LF-only request smuggling is rejected
+        // as a fatal line-ending error instead of waiting forever for CRLF.
+        set fh_lf to text.index_of(fh_text, "\n\n")
         if fh_lf is not nothing then
-            if fh_pos is nothing then
-                set fh_pos to fh_lf
-                set fh_width to 2
-            else if fh_lf < fh_pos then
-                set fh_pos to fh_lf
-                set fh_width to 2
-            end
+            give back {found: yes, index: fh_lf, width: 2}
         end
-        if fh_pos is nothing then
-            give back {found: no, index: 0, width: 0}
-        end
-        give back {found: yes, index: fh_pos, width: fh_width}
+        give back {found: no, index: 0, width: 0}
     end
 
     to split_header_lines(sh_text)
@@ -455,6 +504,8 @@ module MiniServeHttp
                         end
                     end
                 end
+            else if hdl_line is not "" then
+                give back nothing
             end
         end
         if hdl_conflict is yes or hdl_seen is no then
@@ -463,143 +514,212 @@ module MiniServeHttp
         give back hdl_result
     end
 
+    to chunk_decode_body_text(cdbt_bytes)
+        if length(cdbt_bytes) is 0 then
+            give back {ok: yes, text: "", message: ""}
+        end
+        set cdbt_text to ""
+        try
+            set cdbt_text to bytes_text(cdbt_bytes)
+        catch error
+            give back {ok: no, text: "", message: "invalid body encoding"}
+        end
+        give back {ok: yes, text: cdbt_text, message: ""}
+    end
+
+    to chunk_decode_result(cdr_ok, cdr_need_more, cdr_oversized, cdr_header_oversized, cdr_body_bytes, cdr_all_bytes, cdr_consumed, cdr_message)
+        set cdr_consumed_chars to 0
+        if cdr_consumed > 0 and cdr_consumed <= length(cdr_all_bytes) then
+            try
+                set cdr_consumed_chars to length(bytes_text(take(cdr_all_bytes, cdr_consumed)))
+            catch error
+                set cdr_consumed_chars to cdr_consumed
+            end
+        else if cdr_consumed > length(cdr_all_bytes) then
+            set cdr_consumed_chars to cdr_consumed
+        end
+        set cdr_body_text to chunk_decode_body_text(cdr_body_bytes)
+        if cdr_body_text.ok is no then
+            give back {ok: no, need_more: no, oversized: cdr_oversized, header_oversized: cdr_header_oversized, body: "", body_bytes: cdr_body_bytes, consumed: cdr_consumed_chars, message: cdr_body_text.message}
+        end
+        give back {ok: cdr_ok, need_more: cdr_need_more, oversized: cdr_oversized, header_oversized: cdr_header_oversized, body: cdr_body_text.text, body_bytes: cdr_body_bytes, consumed: cdr_consumed_chars, message: cdr_message}
+    end
+
+    to chunk_find_lf(cfl_bytes, cfl_pos)
+        set cfl_i to cfl_pos
+        while cfl_i < length(cfl_bytes)
+            if cfl_bytes[cfl_i] is 10 then
+                give back cfl_i
+            end
+            set cfl_i to cfl_i + 1
+        end
+        give back nothing
+    end
+
     to decode_chunked_limited(dc_text, dc_max, dc_max_header, dc_framing)
         import MiniServeText
+        if not is_text(dc_text) and not is_list(dc_text) then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: "", consumed: 0, message: "chunked body must be bytes"}
+        end
+        if dc_framing is not 4 then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: "", consumed: 0, message: "invalid line ending"}
+        end
+        set dc_all_bytes to MiniServeText.bytes_of(dc_text)
         set dc_pos to 0
-        set dc_body to ""
+        set dc_body_bytes to []
         while yes
-            set dc_remain to MiniServeText.slice_safe(dc_text, dc_pos, length(dc_text) - dc_pos)
-            set dc_newline to text.index_of(dc_remain, "\n")
-            if dc_newline is nothing then
+            set dc_nl to chunk_find_lf(dc_all_bytes, dc_pos)
+            if dc_nl is nothing then
+                set dc_remain_len to length(dc_all_bytes) - dc_pos
                 if is_number(dc_max_header) then
-                    if MiniServeText.byte_length(dc_remain) > dc_max_header then
-                        give back {ok: no, need_more: no, oversized: no, header_oversized: yes, body: dc_body, consumed: dc_pos, message: "chunk size line too large"}
+                    if dc_remain_len > dc_max_header then
+                        give back chunk_decode_result(no, no, no, yes, dc_body_bytes, dc_all_bytes, dc_pos, "chunk size line too large")
                     end
                 end
-                give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk size"}
+                give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "incomplete chunk size")
             end
-            set dc_line_end to dc_pos + dc_newline
+            set dc_line_len to dc_nl - dc_pos
             if is_number(dc_max_header) then
-                if MiniServeText.byte_length(MiniServeText.slice_safe(dc_text, dc_pos, dc_line_end - dc_pos)) > dc_max_header then
-                    give back {ok: no, need_more: no, oversized: no, header_oversized: yes, body: dc_body, consumed: dc_pos, message: "chunk size line too large"}
+                if dc_line_len > dc_max_header then
+                    give back chunk_decode_result(no, no, no, yes, dc_body_bytes, dc_all_bytes, dc_pos, "chunk size line too large")
                 end
             end
-            set dc_line_raw to MiniServeText.slice_safe(dc_text, dc_pos, dc_line_end - dc_pos)
-            set dc_line_cr to ends_with(dc_line_raw, "\r")
-            if dc_framing is 4 then
-                if dc_line_cr is no then
-                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "mixed line endings"}
+            set dc_line_bytes to take(skip(dc_all_bytes, dc_pos), dc_line_len)
+            set dc_line_cr to no
+            if length(dc_line_bytes) > 0 then
+                if dc_line_bytes[length(dc_line_bytes) - 1] is 13 then
+                    set dc_line_cr to yes
+                    set dc_line_bytes to take(dc_line_bytes, length(dc_line_bytes) - 1)
                 end
-            else if dc_line_cr is yes then
-                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "mixed line endings"}
             end
-            set dc_line to MiniServeText.strip_cr(dc_line_raw)
+            if dc_line_cr is no then
+                give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "invalid line ending")
+            end
+            set dc_line to ""
+            try
+                set dc_line to bytes_text(dc_line_bytes)
+            catch error
+                give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "invalid chunk size")
+            end
             set dc_semi to text.index_of(dc_line, ";")
             if dc_semi is not nothing then
                 set dc_line to MiniServeText.slice_safe(dc_line, 0, dc_semi)
             end
             set dc_size to MiniServeText.hex_to_number(trim(dc_line))
             if dc_size is nothing then
-                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "invalid chunk size"}
+                give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "invalid chunk size")
             end
             if is_number(dc_max) then
-                if MiniServeText.byte_length(dc_body) + dc_size > dc_max then
-                    give back {ok: no, need_more: no, oversized: yes, header_oversized: no, body: dc_body, consumed: dc_pos, message: "payload too large"}
+                if length(dc_body_bytes) + dc_size > dc_max then
+                    give back chunk_decode_result(no, no, yes, no, dc_body_bytes, dc_all_bytes, dc_pos, "payload too large")
                 end
             end
-            set dc_data_start to dc_line_end + 1
+            set dc_data_start to dc_nl + 1
             if dc_size is 0 then
                 set dc_trailer_pos to dc_data_start
                 set dc_trailer_start to dc_data_start
                 while yes
-                    set dc_trailer_remain to MiniServeText.slice_safe(dc_text, dc_trailer_pos, length(dc_text) - dc_trailer_pos)
-                    set dc_trailer_newline to text.index_of(dc_trailer_remain, "\n")
-                    if dc_trailer_newline is nothing then
+                    set dc_trailer_nl to chunk_find_lf(dc_all_bytes, dc_trailer_pos)
+                    if dc_trailer_nl is nothing then
                         if is_number(dc_max_header) then
-                            if MiniServeText.byte_length(dc_trailer_remain) > dc_max_header then
-                                give back {ok: no, need_more: no, oversized: no, header_oversized: yes, body: dc_body, consumed: dc_trailer_pos, message: "trailer too large"}
+                            if length(dc_all_bytes) - dc_trailer_pos > dc_max_header then
+                                give back chunk_decode_result(no, no, no, yes, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "trailer too large")
                             end
                         end
-                        give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "incomplete trailer"}
+                        give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "incomplete trailer")
                     end
-                    set dc_trailer_end to dc_trailer_pos + dc_trailer_newline
-                    set dc_trailer_raw to MiniServeText.slice_safe(dc_text, dc_trailer_pos, dc_trailer_end - dc_trailer_pos)
-                    set dc_trailer_cr to ends_with(dc_trailer_raw, "\r")
-                    if dc_framing is 4 then
-                        if dc_trailer_cr is no then
-                            give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "mixed line endings"}
+                    set dc_trailer_len to dc_trailer_nl - dc_trailer_pos
+                    set dc_trailer_bytes to take(skip(dc_all_bytes, dc_trailer_pos), dc_trailer_len)
+                    set dc_trailer_cr to no
+                    if length(dc_trailer_bytes) > 0 then
+                        if dc_trailer_bytes[length(dc_trailer_bytes) - 1] is 13 then
+                            set dc_trailer_cr to yes
+                            set dc_trailer_bytes to take(dc_trailer_bytes, length(dc_trailer_bytes) - 1)
                         end
-                    else if dc_trailer_cr is yes then
-                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "mixed line endings"}
                     end
-                    set dc_trailer_line to MiniServeText.strip_cr(dc_trailer_raw)
-                    set dc_trailer_pos to dc_trailer_end + 1
+                    if dc_trailer_cr is no then
+                        give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "invalid line ending")
+                    end
+                    set dc_trailer_pos to dc_trailer_nl + 1
                     if is_number(dc_max_header) then
-                        if MiniServeText.byte_length(MiniServeText.slice_safe(dc_text, dc_trailer_start, dc_trailer_pos - dc_trailer_start)) > dc_max_header then
-                            give back {ok: no, need_more: no, oversized: no, header_oversized: yes, body: dc_body, consumed: dc_trailer_pos, message: "trailer too large"}
+                        if dc_trailer_pos - dc_trailer_start > dc_max_header then
+                            give back chunk_decode_result(no, no, no, yes, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "trailer too large")
                         end
+                    end
+                    set dc_trailer_line to ""
+                    try
+                        set dc_trailer_line to bytes_text(dc_trailer_bytes)
+                    catch error
+                        give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "invalid trailer header")
                     end
                     if trim(dc_trailer_line) is "" then
+                        if dc_trailer_line is not "" then
+                            give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "obsolete line folding in trailer")
+                        end
                         break
                     end
                     set dc_trailer_first to MiniServeText.char_at(dc_trailer_line, 0)
                     if dc_trailer_first is " " or dc_trailer_first is "\t" then
-                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "obsolete line folding in trailer"}
+                        give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "obsolete line folding in trailer")
                     end
                     set dc_trailer_header to parse_header_line(dc_trailer_line)
                     if dc_trailer_header.ok is no then
-                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "invalid trailer header"}
+                        give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "invalid trailer header")
                     end
                     set dc_trailer_name to lowercase(dc_trailer_header.header.name)
                     if dc_trailer_name is "content-length" or dc_trailer_name is "transfer-encoding" or dc_trailer_name is "host" or dc_trailer_name is "connection" or dc_trailer_name is "trailer" then
-                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "forbidden trailer header"}
+                        give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "forbidden trailer header")
                     end
                 end
-                give back {ok: yes, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos}
+                give back chunk_decode_result(yes, no, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "")
             end
-            set dc_rest to MiniServeText.slice_safe(dc_text, dc_data_start, length(dc_text) - dc_data_start)
-            if MiniServeText.byte_length(dc_rest) < dc_size then
-                give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_data_start, message: "incomplete chunk"}
+            if length(dc_all_bytes) - dc_data_start < dc_size then
+                give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_data_start, "incomplete chunk")
             end
-            set dc_chunk_result to MiniServeText.take_bytes_checked(dc_rest, dc_size)
-            if dc_chunk_result.ok is no then
-                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: dc_chunk_result.message}
+            set dc_chunk_bytes to take(skip(dc_all_bytes, dc_data_start), dc_size)
+            for each dc_chunk_byte in dc_chunk_bytes
+                set dc_body_bytes to push(dc_body_bytes, dc_chunk_byte)
             end
-            set dc_chunk to dc_chunk_result.text
-            set dc_body to dc_body + dc_chunk
-            set dc_pos to dc_data_start + length(dc_chunk)
+            set dc_pos to dc_data_start + dc_size
             if is_number(dc_max) then
-                if MiniServeText.byte_length(dc_body) > dc_max then
-                    give back {ok: no, need_more: no, oversized: yes, header_oversized: no, body: dc_body, consumed: dc_pos, message: "payload too large"}
+                if length(dc_body_bytes) > dc_max then
+                    give back chunk_decode_result(no, no, yes, no, dc_body_bytes, dc_all_bytes, dc_pos, "payload too large")
                 end
             end
-            set dc_after to MiniServeText.slice_safe(dc_text, dc_pos, length(dc_text) - dc_pos)
-            if dc_framing is 4 then
-                if length(dc_after) is 0 then
-                    give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk terminator"}
-                end
-                if length(dc_after) < 2 and MiniServeText.char_at(dc_after, 0) is "\r" then
-                    give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk terminator"}
-                end
-                if MiniServeText.slice_safe(dc_text, dc_pos, 2) is not "\r\n" then
-                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "invalid chunk terminator"}
-                end
-                set dc_pos to dc_pos + 2
-            else
-                if length(dc_after) is 0 then
-                    give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk terminator"}
-                end
-                if MiniServeText.char_at(dc_text, dc_pos) is not "\n" then
-                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "invalid chunk terminator"}
-                end
-                set dc_pos to dc_pos + 1
+            if length(dc_all_bytes) - dc_pos is 0 then
+                give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "incomplete chunk terminator")
             end
+            if length(dc_all_bytes) - dc_pos < 2 and dc_all_bytes[dc_pos] is 13 then
+                give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "incomplete chunk terminator")
+            end
+            if dc_all_bytes[dc_pos] is not 13 or dc_all_bytes[dc_pos + 1] is not 10 then
+                give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "invalid chunk terminator")
+            end
+            set dc_pos to dc_pos + 2
         end
     end
 
     to decode_chunked(dcw_text, dcw_max)
         import MiniServeText
         give back decode_chunked_limited(dcw_text, dcw_max, MSH_DEFAULT_MAX_HEADER_BYTES, 4)
+    end
+
+    to decode_chunked_bytes_limited(dcb_text, dcb_max, dcb_max_header, dcb_framing)
+        // Byte-preserving chunk decoder for callers that need the raw payload
+        // byte list even when it is not valid UTF-8. The legacy decoder keeps
+        // its text-validating contract; this entry point never rejects a body
+        // merely because it contains arbitrary binary bytes.
+        set dcb_decoded to decode_chunked_limited(dcb_text, dcb_max, dcb_max_header, dcb_framing)
+        set dcb_body_bytes to dcb_decoded.body_bytes
+        if dcb_decoded.ok is yes then
+            give back {ok: yes, need_more: no, oversized: no, header_oversized: no, body_bytes: dcb_body_bytes, consumed: dcb_decoded.consumed, message: ""}
+        end
+        if dcb_decoded.message is "invalid body encoding" then
+            if dcb_decoded.oversized is no and dcb_decoded.header_oversized is no then
+                give back {ok: yes, need_more: no, oversized: no, header_oversized: no, body_bytes: dcb_body_bytes, consumed: dcb_decoded.consumed, message: ""}
+            end
+        end
+        give back {ok: no, need_more: dcb_decoded.need_more, oversized: dcb_decoded.oversized, header_oversized: dcb_decoded.header_oversized, body_bytes: dcb_body_bytes, consumed: dcb_decoded.consumed, message: dcb_decoded.message}
     end
 
     to parse_request_bounded(pr_raw, pr_max_body, pr_max_header)
@@ -619,6 +739,13 @@ module MiniServeHttp
         end
         set pr_head to find_header_end(pr_raw)
         if pr_head.found is no then
+            set pr_incomplete_clean to pr_raw
+            if ends_with(pr_incomplete_clean, "\r") then
+                set pr_incomplete_clean to MiniServeText.slice_safe(pr_incomplete_clean, 0, length(pr_incomplete_clean) - 1)
+            end
+            if has_invalid_line_endings(pr_incomplete_clean) is yes then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid line ending", fatal: yes}
+            end
             if is_number(pr_max_header) then
                 if MiniServeText.byte_length(pr_raw) > pr_max_header then
                     give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
@@ -626,13 +753,16 @@ module MiniServeHttp
             end
             give back {ok: no, need_more: yes, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "incomplete headers", fatal: no}
         end
+        if pr_head.width is not 4 then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid line ending", fatal: yes}
+        end
         if is_number(pr_max_header) then
             if MiniServeText.byte_length(MiniServeText.slice_safe(pr_raw, 0, pr_head.index + pr_head.width)) > pr_max_header then
                 give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
             end
         end
         set pr_header_text to MiniServeText.slice_safe(pr_raw, 0, pr_head.index)
-        if has_bare_cr(pr_header_text) is yes then
+        if has_invalid_line_endings(pr_header_text) is yes then
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid line ending", fatal: yes}
         end
         set pr_lines to split_header_lines(pr_header_text)
@@ -660,6 +790,10 @@ module MiniServeHttp
                     give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: pr_header_result.message, fatal: yes}
                 end
                 set pr_headers to push(pr_headers, pr_header_result.header)
+            else if pr_line is not "" then
+                // Whitespace-only lines are obs-fold continuation lines even
+                // though trim() is empty; reject them instead of skipping.
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "obsolete line folding", fatal: yes}
             end
             set pr_i to pr_i + 1
         end
@@ -696,17 +830,27 @@ module MiniServeHttp
         end
         set pr_transfer_headers to header_values(pr_headers, "transfer-encoding")
         set pr_transfer_tokens to []
+        set pr_transfer_bad to no
         for each pr_transfer_header in pr_transfer_headers
-            if is_text(pr_transfer_header) then
+            if not is_text(pr_transfer_header) then
+                set pr_transfer_bad to yes
+            else if trim(pr_transfer_header) is "" then
+                set pr_transfer_bad to yes
+            else
                 for each pr_transfer_part in text.split(pr_transfer_header, ",")
                     set pr_transfer_token to lowercase(trim(pr_transfer_part))
-                    if pr_transfer_token is not "" then
+                    // Reject empty or whitespace-only list elements (for example
+                    // "chunked," or ",chunked" or "chunked, , chunked"): strict
+                    // proxies treat these differently and they enable smuggling.
+                    if pr_transfer_token is "" then
+                        set pr_transfer_bad to yes
+                    else
                         set pr_transfer_tokens to push(pr_transfer_tokens, pr_transfer_token)
                     end
                 end
             end
         end
-        if length(pr_transfer_headers) > 0 and length(pr_transfer_tokens) is 0 then
+        if length(pr_transfer_headers) > 0 and (pr_transfer_bad is yes or length(pr_transfer_tokens) is 0) then
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
         end
         set pr_chunked to no
@@ -714,14 +858,10 @@ module MiniServeHttp
             if pr_has_length is yes then
                 give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "conflicting content-length and transfer-encoding", fatal: yes}
             end
-            set pr_chunked_count to 0
-            for each pr_transfer_token in pr_transfer_tokens
-                if pr_transfer_token is not "chunked" then
-                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
-                end
-                set pr_chunked_count to pr_chunked_count + 1
+            if length(pr_transfer_tokens) is not 1 then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
             end
-            if pr_chunked_count is not 1 then
+            if pr_transfer_tokens[0] is not "chunked" then
                 give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
             end
             set pr_chunked to yes
@@ -766,7 +906,13 @@ module MiniServeHttp
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid host", fatal: yes}
         end
         set pr_target to parse_target(pr_line_result.target)
+        if pr_target.ok is no then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid percent-encoding", fatal: yes}
+        end
         set pr_query_params to parse_query(pr_target.query)
+        if pr_query_params is nothing then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid percent-encoding", fatal: yes}
+        end
         set pr_request to {method: pr_line_result.method, target: pr_target.target, path: pr_target.path, raw_path: pr_target.raw_path, query: pr_target.query, query_params: pr_query_params, version: pr_line_result.version, headers: pr_headers, body: pr_body, params: []}
         give back {ok: yes, need_more: no, oversized: no, header_oversized: no, consumed: pr_consumed, request: pr_request, message: "", fatal: no}
     end
@@ -883,8 +1029,24 @@ module MiniServeHttp
         give back "Unknown"
     end
 
+    to status_is_valid(sv_status)
+        if not is_number(sv_status) then
+            give back no
+        end
+        if floor(sv_status) is not sv_status then
+            give back no
+        end
+        if sv_status < 100 or sv_status > 599 then
+            give back no
+        end
+        give back yes
+    end
+
     to make_response(mr_status, mr_headers, mr_body)
         import MiniServeText
+        if status_is_valid(mr_status) is no then
+            set mr_status to 500
+        end
         set mr_text to mr_body
         if not is_text(mr_text) then
             if mr_text is nothing then
@@ -951,8 +1113,10 @@ module MiniServeHttp
         import MiniServeText
         set sr_status to 200
         if is_record(sr_response) then
-            if is_number(sr_response.status) then
+            if status_is_valid(sr_response.status) is yes then
                 set sr_status to sr_response.status
+            else
+                set sr_status to 500
             end
         end
         set sr_reason to reason_phrase(sr_status)
@@ -982,11 +1146,25 @@ module MiniServeHttp
             set sr_no_body to yes
         end
         set sr_clean_headers to []
+        set sr_seen_length to no
         for each sr_header in sr_headers
             if is_record(sr_header) then
                 if is_text(sr_header.name) and is_text(sr_header.value) then
                     if is_header_token(sr_header.name) is yes and has_control_char(sr_header.value) is no then
-                        set sr_clean_headers to push(sr_clean_headers, {name: sr_header.name, value: sr_header.value})
+                        set sr_clean_name to lowercase(sr_header.name)
+                        // Responses are always length-framed by this serializer;
+                        // never emit Transfer-Encoding or duplicate Content-Length.
+                        if sr_clean_name is not "transfer-encoding" then
+                            if sr_clean_name is "content-length" then
+                                set sr_length_value to MiniServeText.parse_uint(trim(sr_header.value))
+                                if sr_seen_length is no and sr_length_value is not nothing then
+                                    set sr_clean_headers to push(sr_clean_headers, {name: "Content-Length", value: to_text(sr_length_value)})
+                                    set sr_seen_length to yes
+                                end
+                            else
+                                set sr_clean_headers to push(sr_clean_headers, {name: sr_header.name, value: sr_header.value})
+                            end
+                        end
                     end
                 end
             end

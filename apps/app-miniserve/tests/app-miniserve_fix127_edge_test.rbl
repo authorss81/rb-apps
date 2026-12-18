@@ -1,0 +1,80 @@
+test "fix127 signed integer parsing keeps 2^53 boundaries and rejects overflow"
+    import MiniServeText
+    expect MiniServeText.parse_int("9007199254740991") to be 9007199254740991
+    expect MiniServeText.parse_int("9007199254740992") to be nothing
+    expect MiniServeText.parse_int("-9007199254740991") to be -9007199254740991
+    expect MiniServeText.parse_int("-9007199254740992") to be nothing
+    expect MiniServeText.parse_int("9999999999999999") to be nothing
+    expect MiniServeText.parse_int("  +42 ") to be 42
+    expect MiniServeText.parse_int("-0") to be 0
+    expect MiniServeText.parse_int("12x") to be nothing
+    expect MiniServeText.parse_int("+") to be nothing
+end
+
+test "fix127 request path decoding uses one canonical decoded field"
+    import MiniServeFiles
+    set both to {method: "GET", path: "/a/b", raw_path: "/a/b", headers: [], body: "", params: []}
+    expect MiniServeFiles.decode_request_path(both) to be "/a/b"
+    set encoded to {method: "GET", path: "/a%2Fb", headers: [], body: "", params: []}
+    expect MiniServeFiles.decode_request_path(encoded) to be "/a%2Fb"
+    set canonical to {method: "GET", path: "/a/b", raw_path: "/a%2Fb", headers: [], body: "", params: []}
+    expect MiniServeFiles.decode_request_path(canonical) to be "/a%2Fb"
+    expect MiniServeFiles.decode_request_path(nothing) to be "/"
+end
+
+test "fix127 range framing rejects overflow and slices by byte offset"
+    import MiniServeText
+    import MiniServeHttp
+    expect MiniServeHttp.parse_ranges("bytes=9007199254740992-", 100).ok to be no
+    expect MiniServeHttp.parse_ranges("bytes=-9007199254740992", 100).ok to be no
+    expect MiniServeHttp.parse_ranges("bytes=0-1", 100).ok to be yes
+    set utf8 to bytes_text([99, 97, 102, 195, 169])
+    expect MiniServeText.byte_length(utf8) to be 5
+    expect MiniServeHttp.byte_slice_text(utf8, 3, 4) to be bytes_text([195, 169])
+    set ranged_request to {method: "GET", path: "/cafe", raw_path: "/cafe", headers: [{name: "Range", value: "bytes=3-4"}], body: "", params: []}
+    set ranged to MiniServeHttp.range_response(ranged_request, utf8, "text/plain; charset=utf-8", "\"e\"", no)
+    expect ranged.status to be 206
+    expect ranged.body to be bytes_text([195, 169])
+    expect MiniServeHttp.header_get(ranged.headers, "Content-Range") to be "bytes 3-4/5"
+end
+
+test "fix127 listings skip size work above the cap without dropping entries"
+    import MiniServeFiles
+    set root to "tests/fixtures/public"
+    // listing_size_limit bounds size lookups, not the number of entries:
+    // all three listme entries are still returned, with unknown sizes.
+    set capped to MiniServeFiles.listing_entries(root, "listme", {listing_size_limit: 2})
+    expect capped.ok to be yes
+    expect length(capped.entries) to be 3
+    for each entry in capped.entries
+        expect entry.size to be -1
+    end
+    set full to MiniServeFiles.listing_entries(root, "assets", {listing_size_limit: 100})
+    expect full.ok to be yes
+    expect length(full.entries) to be 2
+    set negative to MiniServeFiles.listing_entries(root, "listme", {listing_size_limit: -1})
+    expect negative.ok to be yes
+    for each entry in negative.entries
+        expect entry.size to be -1
+    end
+end
+
+test "fix127 static confinement holds and oversized responses use clean framing"
+    import MiniServeFiles
+    expect MiniServeFiles.static_path_confined("tests/fixtures/public", "tests/fixtures/public/assets/app.css") to be yes
+    expect MiniServeFiles.static_path_confined("tests/fixtures/public", "tests/fixtures/outside/secret.txt") to be no
+    set too_big to MiniServeFiles.put_upload({method: "PUT", path: "/uploads/big.txt", raw_path: "/uploads/big.txt", headers: [], body: "abcd", params: []}, "tests/fixtures/public", {uploads: yes, max_upload: 3})
+    expect too_big.status to be 413
+    expect too_big.body to be "Payload Too Large\n"
+end
+
+test "fix127 TLS redirects validate hosts and escape unicode paths"
+    import MiniServeTls
+    import MiniServeHttp
+    set injection to MiniServeTls.tls_redirect_response_allowed("example.test\r\nX: y", "/x", nothing)
+    expect injection.status to be 400
+    set unicode to MiniServeTls.tls_redirect_response("example.test", "/" + bytes_text([99, 97, 102, 195, 169]) + "?q=1")
+    expect MiniServeHttp.header_get(unicode.headers, "Location") to be "https://example.test/caf%C3%A9?q=1"
+    expect MiniServeTls.host_allowed("evil.test", "example.test") to be no
+    expect MiniServeTls.host_allowed("example.test", "example.test") to be yes
+end

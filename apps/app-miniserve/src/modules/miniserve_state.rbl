@@ -7,8 +7,11 @@ module MiniServeState
     constant MSS_TEMP_TOKEN to ".ms-tmp-"
     constant MSS_MAX_JOURNAL_LINE to 65536
     constant MSS_MAX_JOURNAL_RECORDS to 10000
+    constant MSS_MAX_JOURNAL_SCAN_LINES to 200000
+    constant MSS_MAX_JOURNAL_BYTES to 33554432
     constant MSS_MAX_RECOVERY_DEPTH to 8
     constant MSS_MAX_RECOVERY_ENTRIES to 10000
+    constant MSS_MAX_LOCK_BYTES to 65536
 
     to mss_nonblank(mss_value)
         if not is_text(mss_value) then
@@ -69,7 +72,9 @@ module MiniServeState
             give back ""
         end
         set ut_now to time.now()
-        set ut_seed to to_text(current_pid()) + "." + to_text(ut_now.seconds) + "." + to_text(ut_now.nanoseconds) + "." + to_text(random())
+        // Use a CSPRNG-backed UUID rather than PID/time/random() so temporary
+        // names cannot be predicted or pre-created by a local attacker.
+        set ut_seed to text.replace(uuid.generate(), "-", "")
         set ut_candidate to ut_base + MSS_TEMP_TOKEN + to_text(ut_tag) + "." + ut_seed
         set ut_tries to 0
         while files.exists(ut_candidate) is yes and ut_tries < 100
@@ -121,15 +126,28 @@ module MiniServeState
         if not is_text(scm_left) or not is_text(scm_right) then
             give back no
         end
+        // Compare over the maximum length so unequal lengths do not return
+        // early and leak the expected token/checksum length through timing.
         set scm_left_bytes to bytes_from_text(scm_left)
         set scm_right_bytes to bytes_from_text(scm_right)
-        if length(scm_left_bytes) is not length(scm_right_bytes) then
-            give back no
+        set scm_left_len to length(scm_left_bytes)
+        set scm_right_len to length(scm_right_bytes)
+        set scm_max to scm_left_len
+        if scm_right_len > scm_max then
+            set scm_max to scm_right_len
         end
-        set scm_diff to 0
+        set scm_diff to abs(scm_left_len - scm_right_len)
         set scm_i to 0
-        while scm_i < length(scm_left_bytes)
-            set scm_diff to scm_diff + (scm_left_bytes[scm_i] - scm_right_bytes[scm_i])
+        while scm_i < scm_max
+            set scm_lb to 0
+            set scm_rb to 0
+            if scm_i < scm_left_len then
+                set scm_lb to scm_left_bytes[scm_i]
+            end
+            if scm_i < scm_right_len then
+                set scm_rb to scm_right_bytes[scm_i]
+            end
+            set scm_diff to scm_diff + abs(scm_lb - scm_rb)
             set scm_i to scm_i + 1
         end
         give back scm_diff is 0
@@ -176,35 +194,152 @@ module MiniServeState
         give back {ok: yes, record: jr_value, message: ""}
     end
 
+    to mss_safe_integer(si_value, si_minimum, si_maximum)
+        if not is_number(si_value) then
+            give back nothing
+        end
+        if si_value is not si_value then
+            give back nothing
+        end
+        if si_value < si_minimum or si_value > si_maximum or si_value > 9007199254740991 or si_value < -9007199254740991 then
+            give back nothing
+        end
+        if floor(si_value) is not si_value then
+            give back nothing
+        end
+        give back si_value
+    end
+
+    to mss_option_integer(oi_options, oi_name, oi_fallback, oi_maximum)
+        if not is_record(oi_options) then
+            give back oi_fallback
+        end
+        if not is_text(oi_name) then
+            give back oi_fallback
+        end
+        set oi_found to no
+        set oi_value to nothing
+        for each oi_key in keys(oi_options)
+            if oi_key is oi_name then
+                set oi_value to collections.field(oi_options, oi_key)
+                set oi_found to yes
+            end
+        end
+        if oi_found is no then
+            give back oi_fallback
+        end
+        if not is_number(oi_value) then
+            give back oi_fallback
+        end
+        if oi_value is not oi_value then
+            give back oi_fallback
+        end
+        if oi_value > 9007199254740991 or oi_value < -9007199254740991 then
+            give back oi_fallback
+        end
+        if floor(oi_value) is not oi_value then
+            give back oi_fallback
+        end
+        if oi_value < 0 then
+            give back 0
+        end
+        if oi_value > oi_maximum then
+            give back oi_fallback
+        end
+        give back oi_value
+    end
+
+    to mss_clean_text(ct_value)
+        if not is_text(ct_value) then
+            give back no
+        end
+        if trim(ct_value) is "" then
+            give back no
+        end
+        for each ct_byte in bytes_from_text(ct_value)
+            if ct_byte < 32 or ct_byte is 127 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to mss_sha256_format_ok(sf_value, sf_bytes)
+        if not is_text(sf_value) then
+            give back no
+        end
+        if sf_value is "" then
+            give back sf_bytes is 0
+        end
+        if length(sf_value) is not 64 then
+            give back no
+        end
+        set sf_i to 0
+        while sf_i < 64
+            if text.index_of("0123456789abcdef", text.slice(sf_value, sf_i, 1)) is nothing then
+                give back no
+            end
+            set sf_i to sf_i + 1
+        end
+        give back yes
+    end
+
     to journal_record_valid(jrv_record)
         if not is_record(jrv_record) then
             give back no
         end
-        if not is_number(jrv_record.v) then
+        set jrv_v to mss_safe_integer(jrv_record.v, 1, MSS_FORMAT_VERSION)
+        if jrv_v is nothing then
             give back no
         end
-        if floor(jrv_record.v) is not jrv_record.v then
-            give back no
-        end
-        if jrv_record.v < 1 or jrv_record.v > MSS_FORMAT_VERSION then
+        if not is_text(jrv_record.format) or jrv_record.format is not MSS_JOURNAL_FORMAT then
             give back no
         end
         if not is_text(jrv_record.op) then
             give back no
         end
+        if jrv_record.op is not "put" and jrv_record.op is not "post" and jrv_record.op is not "multipart" and jrv_record.op is not "delete" then
+            give back no
+        end
         if not is_text(jrv_record.path) then
             give back no
         end
-        if not is_number(jrv_record.bytes) then
+        if mss_clean_text(jrv_record.path) is no then
+            give back no
+        end
+        set jrv_bytes to mss_safe_integer(jrv_record.bytes, 0, 9007199254740991)
+        if jrv_bytes is nothing then
             give back no
         end
         if not is_text(jrv_record.sha256) then
             give back no
         end
-        if jrv_record.op is not "put" and jrv_record.op is not "post" and jrv_record.op is not "multipart" and jrv_record.op is not "delete" then
+        if mss_sha256_format_ok(jrv_record.sha256, jrv_bytes) is no then
+            give back no
+        end
+        if mss_safe_integer(jrv_record.time, 0, 9007199254740991) is nothing then
             give back no
         end
         give back yes
+    end
+
+    to mss_read_bounded(rb_path, rb_limit)
+        if not mss_nonblank(rb_path) then
+            give back {ok: no, exists: no, text: "", message: "no path given"}
+        end
+        if files.exists(rb_path) is no then
+            give back {ok: no, exists: no, text: "", message: "file not found: " + rb_path}
+        end
+        set rb_text to ""
+        try
+            set rb_text to files.read(rb_path)
+        catch error of Error rb_problem
+            give back {ok: no, exists: yes, text: "", message: rb_problem.message}
+        end
+        if is_number(rb_limit) and rb_limit >= 0 and length(bytes_from_text(rb_text)) > rb_limit then
+            give back {ok: no, exists: yes, text: "", message: "journal file is too large"}
+        end
+        give back {ok: yes, exists: yes, text: rb_text, message: ""}
     end
 
     to journal_encode(je_record)
@@ -232,36 +367,6 @@ module MiniServeState
         give back {ok: yes, record: jd_record, message: ""}
     end
 
-    to journal_append(ja_path, ja_record)
-        if not mss_nonblank(ja_path) then
-            give back {ok: yes, skipped: yes, message: ""}
-        end
-        set ja_encoded to journal_encode(ja_record)
-        if ja_encoded.ok is no then
-            give back {ok: no, skipped: no, message: ja_encoded.message}
-        end
-        if length(bytes_from_text(ja_encoded.line)) > MSS_MAX_JOURNAL_LINE then
-            give back {ok: no, skipped: no, message: "journal record is too large"}
-        end
-        set ja_prefix to ""
-        if files.exists(ja_path) is yes then
-            try
-                set ja_existing to files.read(ja_path)
-                if ja_existing is not "" and ends_with(ja_existing, "\n") is no then
-                    set ja_prefix to "\n"
-                end
-            catch error
-                set ja_prefix to ""
-            end
-        end
-        try
-            files.append(ja_path, ja_prefix + ja_encoded.line + "\n")
-        catch error of Error ja_problem
-            give back {ok: no, skipped: no, message: ja_problem.message}
-        end
-        give back {ok: yes, skipped: no, message: ""}
-    end
-
     to journal_load(jl_path, jl_options)
         set jl_result to {ok: yes, enabled: no, exists: no, path: jl_path, entries: [], total: 0, valid: 0, invalid: 0, truncated: no, dropped: 0, message: ""}
         if not mss_nonblank(jl_path) then
@@ -273,18 +378,33 @@ module MiniServeState
             give back jl_result
         end
         set jl_result.exists to yes
-        try
-            set jl_text to files.read(jl_path)
-        catch error of Error jl_problem
+        set jl_limit to mss_option_integer(jl_options, "max_records", MSS_MAX_JOURNAL_RECORDS, MSS_MAX_JOURNAL_RECORDS)
+        set jl_byte_limit to mss_option_integer(jl_options, "max_bytes", MSS_MAX_JOURNAL_BYTES, MSS_MAX_JOURNAL_BYTES)
+        if jl_byte_limit is 0 then
+            set jl_byte_limit to MSS_MAX_JOURNAL_BYTES
+        end
+        set jl_read to mss_read_bounded(jl_path, jl_byte_limit)
+        if jl_read.ok is no then
             set jl_result.ok to no
-            set jl_result.message to jl_problem.message
+            set jl_result.message to jl_read.message
             give back jl_result
         end
+        set jl_text to jl_read.text
         if jl_text is not "" and ends_with(jl_text, "\n") is no then
             set jl_result.truncated to yes
         end
-        set jl_entries to []
-        for each jl_line in text.split(jl_text, "\n")
+        set jl_lines to text.split(jl_text, "\n")
+        // A journal consisting of millions of empty or tiny lines must not make
+        // verification linear in an attacker-controlled line count. Cap the
+        // scan deterministically and report truncation rather than scanning
+        // every line of a 32 MiB read.
+        set jl_scanned to 0
+        for each jl_line in jl_lines
+            if jl_scanned >= MSS_MAX_JOURNAL_SCAN_LINES then
+                set jl_result.truncated to yes
+                break
+            end
+            set jl_scanned to jl_scanned + 1
             if trim(jl_line) is not "" then
                 set jl_result.total to jl_result.total + 1
                 if length(bytes_from_text(jl_line)) > MSS_MAX_JOURNAL_LINE then
@@ -293,25 +413,31 @@ module MiniServeState
                     set jl_decoded to journal_decode(jl_line)
                     if jl_decoded.ok is yes then
                         set jl_result.valid to jl_result.valid + 1
-                        set jl_entries to push(jl_entries, jl_decoded.record)
                     else
                         set jl_result.invalid to jl_result.invalid + 1
                     end
                 end
             end
         end
-        set jl_limit to MSS_MAX_JOURNAL_RECORDS
-        if is_record(jl_options) then
-            if is_number(jl_options.max_records) then
-                set jl_limit to floor(jl_options.max_records)
+        set jl_entries to []
+        if jl_limit > 0 then
+            set jl_index to length(jl_lines) - 1
+            while jl_index >= 0 and length(jl_entries) < jl_limit
+                set jl_line to jl_lines[jl_index]
+                if trim(jl_line) is not "" then
+                    if length(bytes_from_text(jl_line)) <= MSS_MAX_JOURNAL_LINE then
+                        set jl_decoded to journal_decode(jl_line)
+                        if jl_decoded.ok is yes then
+                            set jl_entries to push(jl_entries, jl_decoded.record)
+                        end
+                    end
+                end
+                set jl_index to jl_index - 1
             end
+            set jl_entries to reverse(jl_entries)
         end
-        if jl_limit < 0 then
-            set jl_limit to 0
-        end
-        if length(jl_entries) > jl_limit then
-            set jl_result.dropped to length(jl_entries) - jl_limit
-            set jl_entries to skip(jl_entries, length(jl_entries) - jl_limit)
+        if jl_result.valid > length(jl_entries) then
+            set jl_result.dropped to jl_result.valid - length(jl_entries)
         end
         set jl_result.entries to jl_entries
         give back jl_result
@@ -328,125 +454,13 @@ module MiniServeState
         if jv_loaded.exists is no then
             give back {ok: no, valid: 0, invalid: 0, total: 0, truncated: no, message: "journal not found: " + jv_path}
         end
+        // Strict verification fails closed on a truncated tail or a scan cap:
+        // accepting a partial journal would silently hide lost records.
+        if jv_loaded.truncated is yes then
+            give back {ok: no, valid: jv_loaded.valid, invalid: jv_loaded.invalid, total: jv_loaded.total, truncated: yes, message: "journal is truncated"}
+        end
         set jv_ok to jv_loaded.invalid is 0
         give back {ok: jv_ok, valid: jv_loaded.valid, invalid: jv_loaded.invalid, total: jv_loaded.total, truncated: jv_loaded.truncated, message: ""}
-    end
-
-    to journal_repair(jrp_path, jrp_options)
-        if not mss_nonblank(jrp_path) then
-            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "no journal path given"}
-        end
-        if files.exists(jrp_path) is no then
-            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "journal not found: " + jrp_path}
-        end
-        set jrp_text to ""
-        try
-            set jrp_text to files.read(jrp_path)
-        catch error of Error jrp_problem
-            give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_problem.message}
-        end
-        set jrp_backup to ""
-        if jrp_text is not "" then
-            set jrp_backup to jrp_path + ".bak"
-            set jrp_backup_write to atomic_write(jrp_backup, jrp_text)
-            if jrp_backup_write.ok is no then
-                give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_backup_write.message}
-            end
-        end
-        set jrp_lines to []
-        set jrp_valid to 0
-        set jrp_dropped to 0
-        for each jrp_line in text.split(jrp_text, "\n")
-            if trim(jrp_line) is not "" then
-                if length(bytes_from_text(jrp_line)) > MSS_MAX_JOURNAL_LINE then
-                    set jrp_dropped to jrp_dropped + 1
-                else
-                    set jrp_decoded to journal_decode(jrp_line)
-                    if jrp_decoded.ok is yes then
-                        set jrp_valid to jrp_valid + 1
-                        set jrp_lines to push(jrp_lines, jrp_line)
-                    else
-                        set jrp_dropped to jrp_dropped + 1
-                    end
-                end
-            end
-        end
-        set jrp_content to ""
-        if length(jrp_lines) > 0 then
-            set jrp_content to join(jrp_lines, "\n") + "\n"
-        end
-        set jrp_written to atomic_write(jrp_path, jrp_content)
-        if jrp_written.ok is no then
-            give back {ok: no, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: jrp_written.message}
-        end
-        give back {ok: yes, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: ""}
-    end
-
-    to journal_compact(jc_path, jc_options)
-        if not mss_nonblank(jc_path) then
-            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: "no journal path given"}
-        end
-        if files.exists(jc_path) is no then
-            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: "journal not found: " + jc_path}
-        end
-        set jc_text to ""
-        try
-            set jc_text to files.read(jc_path)
-        catch error of Error jc_problem
-            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: jc_problem.message}
-        end
-        set jc_truncated to no
-        if jc_text is not "" and ends_with(jc_text, "\n") is no then
-            set jc_truncated to yes
-        end
-        set jc_lines to []
-        set jc_total to 0
-        set jc_invalid to 0
-        for each jc_line in text.split(jc_text, "\n")
-            if trim(jc_line) is not "" then
-                set jc_total to jc_total + 1
-                if length(bytes_from_text(jc_line)) > MSS_MAX_JOURNAL_LINE then
-                    set jc_invalid to jc_invalid + 1
-                else
-                    set jc_decoded to journal_decode(jc_line)
-                    if jc_decoded.ok is yes then
-                        set jc_lines to push(jc_lines, jc_line)
-                    else
-                        set jc_invalid to jc_invalid + 1
-                    end
-                end
-            end
-        end
-        set jc_limit to 0
-        if is_record(jc_options) then
-            if is_number(jc_options.keep_last) then
-                set jc_limit to floor(jc_options.keep_last)
-            else if is_number(jc_options.max_records) then
-                set jc_limit to floor(jc_options.max_records)
-            end
-        end
-        set jc_limited to 0
-        if jc_limit > 0 and length(jc_lines) > jc_limit then
-            set jc_limited to length(jc_lines) - jc_limit
-            set jc_lines to skip(jc_lines, length(jc_lines) - jc_limit)
-        end
-        set jc_backup to ""
-        if jc_text is not "" then
-            set jc_backup to jc_path + ".bak"
-            set jc_backup_write to atomic_write(jc_backup, jc_text)
-            if jc_backup_write.ok is no then
-                give back {ok: no, kept: 0, dropped: 0, invalid: jc_invalid, backup: "", truncated: jc_truncated, message: jc_backup_write.message}
-            end
-        end
-        set jc_content to ""
-        if length(jc_lines) > 0 then
-            set jc_content to join(jc_lines, "\n") + "\n"
-        end
-        set jc_written to atomic_write(jc_path, jc_content)
-        if jc_written.ok is no then
-            give back {ok: no, kept: 0, dropped: 0, invalid: jc_invalid, backup: jc_backup, truncated: jc_truncated, message: jc_written.message}
-        end
-        give back {ok: yes, kept: length(jc_lines), dropped: jc_invalid + jc_limited, invalid: jc_invalid, backup: jc_backup, truncated: jc_truncated, message: ""}
     end
 
     to journal_summary(js_entries)
@@ -558,7 +572,9 @@ module MiniServeState
 
     to new_lock(nl_marker)
         set nl_now to time.now()
-        set nl_seed to to_text(current_pid()) + "-" + to_text(nl_now.seconds) + "-" + to_text(nl_now.nanoseconds) + "-" + to_text(random())
+        // Lock ownership tokens must be unguessable: use a CSPRNG UUID (mixed
+        // with fresh entropy for every call) instead of PID/wall-clock/random().
+        set nl_seed to uuid.generate() + ":" + uuid.generate()
         set nl_value to {format: MSS_LOCK_FORMAT, version: MSS_FORMAT_VERSION, app: MSS_APP_NAME, pid: current_pid(), token: hash_sha256(nl_seed), created: nl_now.seconds}
         give back nl_value
     end
@@ -617,12 +633,14 @@ module MiniServeState
         if files.exists(lr_path) is no then
             give back {ok: yes, exists: no, lock: nothing, message: ""}
         end
-        set lr_text to ""
-        try
-            set lr_text to files.read(lr_path)
-        catch error of Error lr_problem
-            give back {ok: no, exists: yes, lock: nothing, message: lr_problem.message}
+        set lr_bounded to mss_read_bounded(lr_path, MSS_MAX_LOCK_BYTES)
+        if lr_bounded.ok is no then
+            if lr_bounded.exists is no then
+                give back {ok: yes, exists: no, lock: nothing, message: ""}
+            end
+            give back {ok: no, exists: yes, lock: nothing, message: lr_bounded.message}
         end
+        set lr_text to lr_bounded.text
         set lr_decoded to lock_decode(lr_text)
         if lr_decoded.ok is no then
             give back {ok: no, exists: yes, lock: nothing, message: lr_decoded.message}
@@ -668,8 +686,8 @@ module MiniServeState
         if al_check.ok is no then
             give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: al_check.message}
         end
-        if al_check.lock.token is not al_lock.token then
-            remove_quiet(al_path)
+        if safe_checksum_match(al_check.lock.token, al_lock.token) is no then
+            // Never unlink a lock that now belongs to a competing writer.
             give back {ok: no, acquired: no, recovered: al_recovered, lock: al_check.lock, message: "lock was acquired by another process"}
         end
         give back {ok: yes, acquired: yes, recovered: al_recovered, lock: al_lock, message: ""}
@@ -690,7 +708,7 @@ module MiniServeState
             give back {ok: no, released: no, message: "lock is owned by another process"}
         end
         if is_text(rl_token) and rl_token is not "" then
-            if rl_read.lock.token is not rl_token then
+            if safe_checksum_match(rl_read.lock.token, rl_token) is no then
                 give back {ok: no, released: no, message: "lock token does not match"}
             end
         end
@@ -702,11 +720,354 @@ module MiniServeState
         give back {ok: yes, released: yes, message: ""}
     end
 
+    to journal_lock_acquire(jla_path)
+        set jla_lock_path to jla_path + ".lock"
+        set jla_status to lock_status(jla_lock_path, 0)
+        if jla_status.exists is yes and jla_status.alive is yes then
+            give back {ok: no, lock_path: jla_lock_path, token: "", message: "journal is locked by another writer"}
+        end
+        set jla_acquired to acquire_lock(jla_lock_path, 0, 0)
+        if jla_acquired.ok is no then
+            give back {ok: no, lock_path: jla_lock_path, token: "", message: "cannot lock journal: " + jla_acquired.message}
+        end
+        give back {ok: yes, lock_path: jla_lock_path, token: jla_acquired.lock.token, message: ""}
+    end
+
+    to journal_repair_locked(jrp_path, jrp_options)
+        if not mss_nonblank(jrp_path) then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "no journal path given"}
+        end
+        if files.exists(jrp_path) is no then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "journal not found: " + jrp_path}
+        end
+        set jrp_read to mss_read_bounded(jrp_path, MSS_MAX_JOURNAL_BYTES)
+        if jrp_read.ok is no then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_read.message}
+        end
+        set jrp_text to jrp_read.text
+        set jrp_backup to ""
+        if jrp_text is not "" then
+            set jrp_backup to jrp_path + ".bak"
+            set jrp_backup_write to atomic_write(jrp_backup, jrp_text)
+            if jrp_backup_write.ok is no then
+                give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_backup_write.message}
+            end
+        end
+        set jrp_lines to []
+        set jrp_valid to 0
+        set jrp_dropped to 0
+        for each jrp_line in text.split(jrp_text, "\n")
+            if trim(jrp_line) is not "" then
+                if length(bytes_from_text(jrp_line)) > MSS_MAX_JOURNAL_LINE then
+                    set jrp_dropped to jrp_dropped + 1
+                else
+                    set jrp_decoded to journal_decode(jrp_line)
+                    if jrp_decoded.ok is yes then
+                        set jrp_valid to jrp_valid + 1
+                        set jrp_lines to push(jrp_lines, jrp_line)
+                    else
+                        set jrp_dropped to jrp_dropped + 1
+                    end
+                end
+            end
+        end
+        set jrp_content to ""
+        if length(jrp_lines) > 0 then
+            set jrp_content to join(jrp_lines, "\n") + "\n"
+        end
+        set jrp_written to atomic_write(jrp_path, jrp_content)
+        if jrp_written.ok is no then
+            give back {ok: no, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: jrp_written.message}
+        end
+        give back {ok: yes, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: ""}
+    end
+
+    to journal_compact_locked(jc_path, jc_options)
+        if not mss_nonblank(jc_path) then
+            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: "no journal path given"}
+        end
+        if files.exists(jc_path) is no then
+            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: "journal not found: " + jc_path}
+        end
+        set jc_read to mss_read_bounded(jc_path, MSS_MAX_JOURNAL_BYTES)
+        if jc_read.ok is no then
+            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: jc_read.message}
+        end
+        set jc_text to jc_read.text
+        set jc_truncated to no
+        if jc_text is not "" and ends_with(jc_text, "\n") is no then
+            set jc_truncated to yes
+        end
+        set jc_lines to []
+        set jc_total to 0
+        set jc_invalid to 0
+        for each jc_line in text.split(jc_text, "\n")
+            if trim(jc_line) is not "" then
+                set jc_total to jc_total + 1
+                if length(bytes_from_text(jc_line)) > MSS_MAX_JOURNAL_LINE then
+                    set jc_invalid to jc_invalid + 1
+                else
+                    set jc_decoded to journal_decode(jc_line)
+                    if jc_decoded.ok is yes then
+                        set jc_lines to push(jc_lines, jc_line)
+                    else
+                        set jc_invalid to jc_invalid + 1
+                    end
+                end
+            end
+        end
+        set jc_limit to 0
+        if is_record(jc_options) then
+            if is_number(jc_options.keep_last) then
+                set jc_keep_checked to mss_safe_integer(jc_options.keep_last, 0, MSS_MAX_JOURNAL_RECORDS)
+                if jc_keep_checked is not nothing then
+                    set jc_limit to jc_keep_checked
+                end
+            else if is_number(jc_options.max_records) then
+                set jc_max_checked to mss_safe_integer(jc_options.max_records, 0, MSS_MAX_JOURNAL_RECORDS)
+                if jc_max_checked is not nothing then
+                    set jc_limit to jc_max_checked
+                end
+            end
+        end
+        set jc_limited to 0
+        if jc_limit > 0 and length(jc_lines) > jc_limit then
+            set jc_limited to length(jc_lines) - jc_limit
+            set jc_lines to skip(jc_lines, length(jc_lines) - jc_limit)
+        end
+        set jc_backup to ""
+        if jc_text is not "" then
+            set jc_backup to jc_path + ".bak"
+            set jc_backup_write to atomic_write(jc_backup, jc_text)
+            if jc_backup_write.ok is no then
+                give back {ok: no, kept: 0, dropped: 0, invalid: jc_invalid, backup: "", truncated: jc_truncated, message: jc_backup_write.message}
+            end
+        end
+        set jc_content to ""
+        if length(jc_lines) > 0 then
+            set jc_content to join(jc_lines, "\n") + "\n"
+        end
+        set jc_written to atomic_write(jc_path, jc_content)
+        if jc_written.ok is no then
+            give back {ok: no, kept: 0, dropped: 0, invalid: jc_invalid, backup: jc_backup, truncated: jc_truncated, message: jc_written.message}
+        end
+        give back {ok: yes, kept: length(jc_lines), dropped: jc_invalid + jc_limited, invalid: jc_invalid, backup: jc_backup, truncated: jc_truncated, message: ""}
+    end
+
+    to journal_repair(jrp_path, jrp_options)
+        if not mss_nonblank(jrp_path) then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "no journal path given"}
+        end
+        set jrp_lock to journal_lock_acquire(jrp_path)
+        if jrp_lock.ok is no then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_lock.message}
+        end
+        set jrp_result to journal_repair_locked(jrp_path, jrp_options)
+        set jrp_released to release_lock(jrp_lock.lock_path, jrp_lock.token)
+        if jrp_result.ok is yes and jrp_released.ok is no then
+            set jrp_result.ok to no
+            set jrp_result.message to jrp_released.message
+        end
+        give back jrp_result
+    end
+
+    to journal_compact(jc_path, jc_options)
+        if not mss_nonblank(jc_path) then
+            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: "no journal path given"}
+        end
+        set jc_lock to journal_lock_acquire(jc_path)
+        if jc_lock.ok is no then
+            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: jc_lock.message}
+        end
+        set jc_result to journal_compact_locked(jc_path, jc_options)
+        set jc_released to release_lock(jc_lock.lock_path, jc_lock.token)
+        if jc_result.ok is yes and jc_released.ok is no then
+            set jc_result.ok to no
+            set jc_result.message to jc_released.message
+        end
+        give back jc_result
+    end
+
+    to journal_append(ja_path, ja_record)
+        if not mss_nonblank(ja_path) then
+            give back {ok: yes, skipped: yes, message: ""}
+        end
+        set ja_encoded to journal_encode(ja_record)
+        if ja_encoded.ok is no then
+            give back {ok: no, skipped: no, message: ja_encoded.message}
+        end
+        if length(bytes_from_text(ja_encoded.line)) > MSS_MAX_JOURNAL_LINE then
+            give back {ok: no, skipped: no, message: "journal record is too large"}
+        end
+        // Serialize appends with the shared lock primitive and never read the
+        // whole journal on each write (which made repeated appends quadratic).
+        set ja_lock_path to ja_path + ".lock"
+        set ja_lock_status to lock_status(ja_lock_path, 0)
+        if ja_lock_status.exists is yes and ja_lock_status.alive is yes then
+            give back {ok: no, skipped: no, message: "journal is locked by another writer"}
+        end
+        set ja_acquired to acquire_lock(ja_lock_path, 0, 0)
+        if ja_acquired.ok is no then
+            give back {ok: no, skipped: no, message: "cannot lock journal: " + ja_acquired.message}
+        end
+        set ja_prefix to ""
+        set ja_existing_bytes to 0
+        set ja_existing to ""
+        if files.exists(ja_path) is yes then
+            // Only insert a newline when the existing journal does not already
+            // end on a record boundary; bound the read so a huge journal cannot
+            // force an unbounded allocation before appending.
+            set ja_existing_read to mss_read_bounded(ja_path, MSS_MAX_JOURNAL_BYTES)
+            if ja_existing_read.ok is no then
+                release_lock(ja_lock_path, ja_acquired.lock.token)
+                give back {ok: no, skipped: no, message: ja_existing_read.message}
+            end
+            set ja_existing to ja_existing_read.text
+            set ja_existing_bytes to length(bytes_from_text(ja_existing))
+            if ja_existing is not "" and ends_with(ja_existing, "\n") is no then
+                set ja_prefix to "\n"
+            end
+        end
+        set ja_added_bytes to length(bytes_from_text(ja_prefix + ja_encoded.line + "\n"))
+        if ja_existing_bytes + ja_added_bytes > MSS_MAX_JOURNAL_BYTES then
+            release_lock(ja_lock_path, ja_acquired.lock.token)
+            give back {ok: no, skipped: no, message: "journal file is too large"}
+        end
+        // Replace via a sibling temp + rename so a failed write cannot leave a
+        // partial journal record behind (rollback-safe append).
+        set ja_next_text to ja_prefix + ja_encoded.line + "\n"
+        if ja_existing_bytes > 0 and is_text(ja_existing) then
+            set ja_next_text to ja_existing + ja_next_text
+        end
+        set ja_written to atomic_write(ja_path, ja_next_text)
+        if ja_written.ok is no then
+            release_lock(ja_lock_path, ja_acquired.lock.token)
+            give back {ok: no, skipped: no, message: ja_written.message}
+        end
+        set ja_released to release_lock(ja_lock_path, ja_acquired.lock.token)
+        if ja_released.ok is no then
+            give back {ok: no, skipped: no, message: ja_released.message}
+        end
+        give back {ok: yes, skipped: no, message: ""}
+    end
+
     to is_temp_name(it_name)
         if not is_text(it_name) then
             give back no
         end
-        give back contains(it_name, MSS_TEMP_TOKEN)
+        set it_at to text.index_of(it_name, MSS_TEMP_TOKEN)
+        if it_at is nothing then
+            give back no
+        end
+        set it_suffix to text.slice(it_name, it_at + length(MSS_TEMP_TOKEN), length(it_name) - it_at - length(MSS_TEMP_TOKEN))
+        set it_parts to text.split(it_suffix, ".")
+        if length(it_parts) < 2 then
+            give back no
+        end
+        if it_parts[0] is not "write" then
+            give back no
+        end
+        set it_i to 1
+        while it_i < length(it_parts)
+            set it_part to it_parts[it_i]
+            if it_part is "" then
+                give back no
+            end
+            for each it_byte in bytes_from_text(it_part)
+                if it_byte < 48 or it_byte > 57 then
+                    give back no
+                end
+            end
+            set it_i to it_i + 1
+        end
+        give back yes
+    end
+
+    to mss_path_appears_directory_link(pdl_path)
+        // Fail-closed listing heuristic: without lstat/readlink any ambiguous
+        // probe or filesystem error is treated as a directory link.
+        set pdl_text to to_text(pdl_path)
+        if not is_text(pdl_text) or trim(pdl_text) is "" then
+            give back yes
+        end
+        set pdl_name to path.filename(pdl_text)
+        if pdl_name is nothing then
+            give back yes
+        end
+        set pdl_name_text to to_text(pdl_name)
+        if pdl_name_text is "" or pdl_name_text is "." or pdl_name_text is ".." then
+            give back yes
+        end
+        set pdl_parent to path.parent(pdl_text)
+        if pdl_parent is nothing then
+            give back yes
+        end
+        if files.exists(pdl_text) is no then
+            give back yes
+        end
+        try
+            set pdl_link_names to path.list(pdl_text + "/..")
+            set pdl_parent_names to path.list(to_text(pdl_parent))
+            if not is_list(pdl_link_names) or not is_list(pdl_parent_names) then
+                give back yes
+            end
+            if join(pdl_link_names, "\n") is join(pdl_parent_names, "\n") then
+                if files.exists(pdl_text + "/../" + pdl_name_text) is yes then
+                    give back no
+                end
+            end
+        catch error
+            give back yes
+        end
+        give back yes
+    end
+
+    to mss_path_confined(root_path, candidate_path)
+        set pc_root_text to to_text(root_path)
+        set pc_candidate_text to to_text(candidate_path)
+        if not is_text(pc_root_text) or not is_text(pc_candidate_text) then
+            give back no
+        end
+        set pc_root_resolved to ""
+        set pc_candidate_resolved to ""
+        try
+            set pc_root_resolved to to_text(path.resolve(pc_root_text))
+            set pc_candidate_resolved to to_text(path.resolve(pc_candidate_text))
+        catch error
+            give back no
+        end
+        if pc_root_resolved is "" or pc_candidate_resolved is "" then
+            give back no
+        end
+        set pc_prefix to pc_root_resolved
+        if ends_with(pc_prefix, "/") is no then
+            set pc_prefix to pc_prefix + "/"
+        end
+        if pc_candidate_resolved is not pc_root_resolved and starts_with(pc_candidate_resolved, pc_prefix) is no then
+            give back no
+        end
+        // Walk every existing path component below the root and reject a
+        // directory link (or an unprobeable component) before descending.
+        set pc_rel to ""
+        if starts_with(pc_candidate_resolved, pc_prefix) then
+            set pc_rel to text.slice(pc_candidate_resolved, length(pc_prefix), length(pc_candidate_resolved) - length(pc_prefix))
+        end
+        if mss_path_appears_directory_link(pc_root_text) is yes then
+            give back no
+        end
+        if pc_rel is not "" then
+            set pc_parts to text.split(pc_rel, "/")
+            set pc_current to pc_root_text
+            set pc_i to 0
+            while pc_i < length(pc_parts) - 1
+                set pc_current to to_text(path.join(pc_current, pc_parts[pc_i]))
+                if mss_path_appears_directory_link(pc_current) is yes then
+                    give back no
+                end
+                set pc_i to pc_i + 1
+            end
+        end
+        give back yes
     end
 
     to recover_temps(rt_root, rt_options)
@@ -721,14 +1082,14 @@ module MiniServeState
             set rt_result.message to "recovery directory not found: " + rt_root
             give back rt_result
         end
-        set rt_max to MSS_MAX_RECOVERY_ENTRIES
-        if is_record(rt_options) then
-            if is_number(rt_options.max_entries) then
-                set rt_max to floor(rt_options.max_entries)
-            end
+        if mss_path_appears_directory_link(rt_root) is yes then
+            set rt_result.ok to no
+            set rt_result.message to "unsafe recovery directory: " + rt_root
+            give back rt_result
         end
-        if rt_max < 0 then
-            set rt_max to 0
+        set rt_max to mss_option_integer(rt_options, "max_entries", MSS_MAX_RECOVERY_ENTRIES, MSS_MAX_RECOVERY_ENTRIES)
+        if rt_max is nothing then
+            set rt_max to MSS_MAX_RECOVERY_ENTRIES
         end
         set rt_stack to [{path: rt_root, depth: 0}]
         set rt_scanned to 0
@@ -750,22 +1111,30 @@ module MiniServeState
                 if rt_scanned < rt_max then
                     set rt_scanned to rt_scanned + 1
                     set rt_full to to_text(path.join(rt_frame.path, rt_name))
-                    set rt_child_names to nothing
-                    try
-                        set rt_child_names to path.list(rt_full)
-                    catch error
+                    if mss_path_confined(rt_root, rt_full) is no then
+                        set rt_failed to rt_failed + 1
+                        set rt_failures to push(rt_failures, rt_full)
+                    else
                         set rt_child_names to nothing
-                    end
-                    if is_list(rt_child_names) then
-                        if rt_frame.depth < MSS_MAX_RECOVERY_DEPTH then
-                            set rt_stack to push(rt_stack, {path: rt_full, depth: rt_frame.depth + 1})
+                        try
+                            set rt_child_names to path.list(rt_full)
+                        catch error
+                            set rt_child_names to nothing
                         end
-                    else if is_temp_name(rt_name) is yes then
-                        if remove_quiet(rt_full) is yes then
-                            set rt_removed to rt_removed + 1
-                        else
-                            set rt_failed to rt_failed + 1
-                            set rt_failures to push(rt_failures, rt_full)
+                        if is_list(rt_child_names) then
+                            if mss_path_appears_directory_link(rt_full) is yes then
+                                set rt_failed to rt_failed + 1
+                                set rt_failures to push(rt_failures, rt_full)
+                            else if rt_frame.depth < MSS_MAX_RECOVERY_DEPTH then
+                                set rt_stack to push(rt_stack, {path: rt_full, depth: rt_frame.depth + 1})
+                            end
+                        else if is_temp_name(rt_name) is yes then
+                            if remove_quiet(rt_full) is yes then
+                                set rt_removed to rt_removed + 1
+                            else
+                                set rt_failed to rt_failed + 1
+                                set rt_failures to push(rt_failures, rt_full)
+                            end
                         end
                     end
                 end

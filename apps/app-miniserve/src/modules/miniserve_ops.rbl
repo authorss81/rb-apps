@@ -19,6 +19,11 @@ module MiniServeOps
     constant MOPS_DEFAULT_BREAKER_THRESHOLD to 5
     constant MOPS_DEFAULT_BREAKER_RESET to 30
     constant MOPS_DEFAULT_RECOVERY_ATTEMPTS to 2
+    constant MOPS_MAX_LOG_LIMIT to 1073741824
+    constant MOPS_MAX_LOG_BACKUPS to 32
+    constant MOPS_MAX_LOG_LINE to 1048576
+    constant MOPS_MAX_LOG_MEMORY to 100000
+    constant MOPS_MAX_SCHEDULER_QUEUE to 100000
 
     to mops_get(z000_rec, z000_name, z000_fallback)
         if not is_record(z000_rec) then
@@ -47,10 +52,27 @@ module MiniServeOps
         if not is_number(z002_value) then
             give back nothing
         end
+        if z002_value is not z002_value then
+            give back nothing
+        end
+        if z002_value < -9007199254740991 or z002_value > 9007199254740991 then
+            give back nothing
+        end
         if z002_value < z002_minimum then
             give back nothing
         end
         give back floor(z002_value)
+    end
+
+    to mops_number_capped(nc_value, nc_minimum, nc_maximum)
+        set nc_number to mops_number(nc_value, nc_minimum)
+        if nc_number is nothing then
+            give back nothing
+        end
+        if nc_number > nc_maximum then
+            give back nc_maximum
+        end
+        give back nc_number
     end
 
     to mops_tail(z003_items, z003_limit)
@@ -154,20 +176,20 @@ module MiniServeOps
                 set z008_log.format to lowercase(trim(z008_format_value))
             end
             set z008_limit_value to mops_get(z008_options, "limit_bytes", z008_log.limit_bytes)
-            if mops_number(z008_limit_value, 0) is not nothing then
-                set z008_log.limit_bytes to floor(z008_limit_value)
+            if mops_number_capped(z008_limit_value, 0, MOPS_MAX_LOG_LIMIT) is not nothing then
+                set z008_log.limit_bytes to floor(mops_number_capped(z008_limit_value, 0, MOPS_MAX_LOG_LIMIT))
             end
             set z008_backups_value to mops_get(z008_options, "backups", z008_log.backups)
-            if mops_number(z008_backups_value, 0) is not nothing then
-                set z008_log.backups to floor(z008_backups_value)
+            if mops_number_capped(z008_backups_value, 0, MOPS_MAX_LOG_BACKUPS) is not nothing then
+                set z008_log.backups to floor(mops_number_capped(z008_backups_value, 0, MOPS_MAX_LOG_BACKUPS))
             end
             set z008_max_line_value to mops_get(z008_options, "max_line", z008_log.max_line)
-            if mops_number(z008_max_line_value, 1) is not nothing then
-                set z008_log.max_line to floor(z008_max_line_value)
+            if mops_number_capped(z008_max_line_value, 1, MOPS_MAX_LOG_LINE) is not nothing then
+                set z008_log.max_line to floor(mops_number_capped(z008_max_line_value, 1, MOPS_MAX_LOG_LINE))
             end
             set z008_max_memory_value to mops_get(z008_options, "max_memory", z008_log.max_memory)
-            if mops_number(z008_max_memory_value, 1) is not nothing then
-                set z008_log.max_memory to floor(z008_max_memory_value)
+            if mops_number_capped(z008_max_memory_value, 1, MOPS_MAX_LOG_MEMORY) is not nothing then
+                set z008_log.max_memory to floor(mops_number_capped(z008_max_memory_value, 1, MOPS_MAX_LOG_MEMORY))
             end
             set z008_enabled_value to mops_get(z008_options, "enabled", nothing)
             if z008_enabled_value is yes or z008_enabled_value is no then
@@ -198,20 +220,20 @@ module MiniServeOps
             set z009_log.format to lowercase(trim(z009_format_value))
         end
         set z009_limit_value to mops_get(z009_value, "limit_bytes", z009_log.limit_bytes)
-        if mops_number(z009_limit_value, 0) is not nothing then
-            set z009_log.limit_bytes to floor(z009_limit_value)
+        if mops_number_capped(z009_limit_value, 0, MOPS_MAX_LOG_LIMIT) is not nothing then
+            set z009_log.limit_bytes to floor(mops_number_capped(z009_limit_value, 0, MOPS_MAX_LOG_LIMIT))
         end
         set z009_backups_value to mops_get(z009_value, "backups", z009_log.backups)
-        if mops_number(z009_backups_value, 0) is not nothing then
-            set z009_log.backups to floor(z009_backups_value)
+        if mops_number_capped(z009_backups_value, 0, MOPS_MAX_LOG_BACKUPS) is not nothing then
+            set z009_log.backups to floor(mops_number_capped(z009_backups_value, 0, MOPS_MAX_LOG_BACKUPS))
         end
         set z009_max_line_value to mops_get(z009_value, "max_line", z009_log.max_line)
-        if mops_number(z009_max_line_value, 1) is not nothing then
-            set z009_log.max_line to floor(z009_max_line_value)
+        if mops_number_capped(z009_max_line_value, 1, MOPS_MAX_LOG_LINE) is not nothing then
+            set z009_log.max_line to floor(mops_number_capped(z009_max_line_value, 1, MOPS_MAX_LOG_LINE))
         end
         set z009_max_memory_value to mops_get(z009_value, "max_memory", z009_log.max_memory)
-        if mops_number(z009_max_memory_value, 1) is not nothing then
-            set z009_log.max_memory to floor(z009_max_memory_value)
+        if mops_number_capped(z009_max_memory_value, 1, MOPS_MAX_LOG_MEMORY) is not nothing then
+            set z009_log.max_memory to floor(mops_number_capped(z009_max_memory_value, 1, MOPS_MAX_LOG_MEMORY))
         end
         set z009_entries_value to mops_get(z009_value, "entries", z009_log.entries)
         if is_list(z009_entries_value) then
@@ -1033,8 +1055,18 @@ module MiniServeOps
             set z034_now to z034_breaker.clock
         end
         set z034_breaker.clock to z034_now
-        if z034_breaker.state is "closed" or z034_breaker.state is "half-open" then
+        if z034_breaker.state is "closed" then
+            set z034_breaker.probes to 0
             give back {breaker: z034_breaker, allowed: yes}
+        end
+        if z034_breaker.state is "half-open" then
+            // Allow a single concurrent probe while half-open; all other
+            // callers stay fail-fast until the probe records success/failure.
+            if z034_breaker.probes < 1 then
+                set z034_breaker.probes to z034_breaker.probes + 1
+                give back {breaker: z034_breaker, allowed: yes}
+            end
+            give back {breaker: z034_breaker, allowed: no}
         end
         set z034_elapsed to z034_now - z034_breaker.opened_at
         if z034_elapsed < 0 then
@@ -1042,7 +1074,7 @@ module MiniServeOps
         end
         if z034_breaker.reset_seconds <= 0 or z034_elapsed >= z034_breaker.reset_seconds then
             set z034_breaker.state to "half-open"
-            set z034_breaker.probes to z034_breaker.probes + 1
+            set z034_breaker.probes to 1
             give back {breaker: z034_breaker, allowed: yes}
         end
         give back {breaker: z034_breaker, allowed: no}
@@ -1059,12 +1091,14 @@ module MiniServeOps
             set z035_breaker.failures to 0
             set z035_breaker.state to "closed"
             set z035_breaker.opened_at to 0
+            set z035_breaker.probes to 0
             give back z035_breaker
         end
         set z035_breaker.failures to z035_breaker.failures + 1
         if z035_breaker.state is "half-open" or z035_breaker.failures >= z035_breaker.threshold then
             set z035_breaker.state to "open"
             set z035_breaker.opened_at to z035_now
+            set z035_breaker.probes to 0
         end
         give back z035_breaker
     end
@@ -1108,6 +1142,9 @@ module MiniServeOps
             set z037_queue_value to mops_get(z037_options, "max_queue", z037_scheduler.max_queue)
             if mops_number(z037_queue_value, 1) is not nothing then
                 set z037_scheduler.max_queue to floor(z037_queue_value)
+                if z037_scheduler.max_queue > MOPS_MAX_SCHEDULER_QUEUE then
+                    set z037_scheduler.max_queue to MOPS_MAX_SCHEDULER_QUEUE
+                end
             end
             set z037_attempts_value to mops_get(z037_options, "max_attempts", z037_scheduler.max_attempts)
             if mops_number(z037_attempts_value, 1) is not nothing then
@@ -1151,6 +1188,9 @@ module MiniServeOps
         set z038_queue_max_value to mops_get(z038_value, "max_queue", z038_scheduler.max_queue)
         if mops_number(z038_queue_max_value, 1) is not nothing then
             set z038_scheduler.max_queue to floor(z038_queue_max_value)
+            if z038_scheduler.max_queue > MOPS_MAX_SCHEDULER_QUEUE then
+                set z038_scheduler.max_queue to MOPS_MAX_SCHEDULER_QUEUE
+            end
         end
         set z038_attempts_value to mops_get(z038_value, "max_attempts", z038_scheduler.max_attempts)
         if mops_number(z038_attempts_value, 1) is not nothing then

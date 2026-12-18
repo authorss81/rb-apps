@@ -334,19 +334,19 @@ test "serve static returns files conditionals ranges and method errors"
     expect link.status to be 403
 end
 
-test "symlink targets are read and written through as documented limitations"
+test "symlink targets are read through as documented limitations"
     import MiniServeFiles
     import MiniServe
     set root to "tests/fixtures/public"
-    set outside to "tests/fixtures/outside"
-    files.write(outside + "/upload-target.txt", "OUTSIDE-UPLOAD\n")
     set read_through to MiniServeFiles.serve_static({method: "GET", path: "/leakfile", raw_path: "/leakfile", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
     expect read_through.status to be 200
     expect contains(read_through.body, "SYMLINK-SECRET") to be yes
-    set write_through to MiniServeFiles.handle_upload({method: "PUT", path: "/leakwrite", raw_path: "/leakwrite", headers: [], body: "THROUGH", params: []}, root, MiniServe.new_options({uploads: yes}))
-    expect write_through.status to be 204
-    expect files.read(outside + "/upload-target.txt") to be "THROUGH"
-    files.write(outside + "/upload-target.txt", "OUTSIDE-UPLOAD\n")
+    // Final-component symlinks are indistinguishable without lstat/readlink.
+    // Uploads stage into a sibling temp file and rename over the final path, so
+    // they replace the link instead of writing through it; only the target
+    // option remains visible without a core no-follow API (see MS-004).
+    set final_link to MiniServeFiles.upload_target_options(root, "/leakwrite", MiniServe.new_options({uploads: yes}))
+    expect final_link.ok to be yes
 end
 
 test "serve text pipelines requests and reports incomplete buffers"

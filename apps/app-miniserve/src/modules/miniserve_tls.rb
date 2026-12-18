@@ -135,6 +135,18 @@ module MiniServeTls
             give back {ok: no, need_more: yes, sni: "", legacy_version: "", versions: [], cipher_count: 0, message: "incomplete ClientHello body"}
         end
         set pc_pos to 9
+        set pc_strict to yes
+        set pc_strict_reason to ""
+        set pc_record_end to 5 + pc_record_length
+        if pc_record_end > length(pc_bytes) then
+            set pc_record_end to length(pc_bytes)
+            set pc_strict to no
+            set pc_strict_reason to "truncated TLS extension data"
+        end
+        if 9 + pc_hello_length > pc_record_end then
+            set pc_strict to no
+            set pc_strict_reason to "truncated TLS extension data"
+        end
         set pc_client_version to read_u16(pc_bytes, pc_pos)
         if pc_client_version is nothing then
             give back {ok: no, need_more: no, sni: "", legacy_version: "", versions: [], cipher_count: 0, message: "missing ClientHello version"}
@@ -153,6 +165,11 @@ module MiniServeTls
         if pc_cipher_length is nothing then
             give back {ok: no, need_more: yes, sni: "", legacy_version: tls_version_text(pc_client_version), versions: [], cipher_count: 0, message: "missing cipher suites"}
         end
+        // A cipher suite is exactly two bytes; an odd length is a malformed
+        // record and must not be silently floored into a smaller suite count.
+        if pc_cipher_length - 2 * floor(pc_cipher_length / 2) is not 0 then
+            give back {ok: no, need_more: no, sni: "", legacy_version: tls_version_text(pc_client_version), versions: [], cipher_count: 0, message: "odd cipher suite length"}
+        end
         set pc_cipher_count to floor(pc_cipher_length / 2)
         set pc_pos to pc_pos + 2 + pc_cipher_length
         set pc_compression_length to read_u8(pc_bytes, pc_pos)
@@ -160,58 +177,161 @@ module MiniServeTls
             give back {ok: no, need_more: yes, sni: "", legacy_version: tls_version_text(pc_client_version), versions: [], cipher_count: pc_cipher_count, message: "missing compression methods"}
         end
         set pc_pos to pc_pos + 1 + pc_compression_length
-        if pc_pos + 2 > length(pc_bytes) then
-            give back {ok: yes, need_more: no, sni: "", legacy_version: tls_version_text(pc_client_version), versions: [], cipher_count: pc_cipher_count, message: ""}
+        if pc_pos > pc_record_end then
+            set pc_strict to no
+            set pc_strict_reason to "truncated TLS extension data"
+        end
+        if pc_pos + 2 > length(pc_bytes) or pc_pos + 2 > pc_record_end then
+            // A record that ends before a complete extensions length field is
+            // malformed when the handshake length claimed more bytes.
+            if 9 + pc_hello_length > pc_pos then
+                set pc_strict to no
+                if pc_strict_reason is "" then
+                    set pc_strict_reason to "truncated TLS extension data"
+                end
+            end
+            give back {ok: yes, need_more: no, sni: "", legacy_version: tls_version_text(pc_client_version), versions: [], cipher_count: pc_cipher_count, strict_bounds: pc_strict, strict_reason: pc_strict_reason, message: ""}
         end
         set pc_extensions_length to read_u16(pc_bytes, pc_pos)
         if pc_extensions_length is nothing then
-            give back {ok: yes, need_more: no, sni: "", legacy_version: tls_version_text(pc_client_version), versions: [], cipher_count: pc_cipher_count, message: ""}
+            give back {ok: yes, need_more: no, sni: "", legacy_version: tls_version_text(pc_client_version), versions: [], cipher_count: pc_cipher_count, strict_bounds: pc_strict, strict_reason: pc_strict_reason, message: ""}
         end
         set pc_pos to pc_pos + 2
+        set pc_hello_end to 9 + pc_hello_length
         set pc_extensions_end to pc_pos + pc_extensions_length
-        if pc_extensions_end > length(pc_bytes) then
-            set pc_extensions_end to length(pc_bytes)
+        if pc_extensions_end is not pc_hello_end then
+            set pc_strict to no
+            if pc_strict_reason is "" then
+                set pc_strict_reason to "misaligned TLS extensions"
+            end
+        end
+        if pc_extensions_end > pc_record_end or pc_extensions_end > length(pc_bytes) then
+            set pc_extensions_end to pc_record_end
+            if pc_extensions_end > length(pc_bytes) then
+                set pc_extensions_end to length(pc_bytes)
+            end
+            set pc_strict to no
+            if pc_strict_reason is "" then
+                set pc_strict_reason to "truncated TLS extension data"
+            end
+        end
+        if pc_extensions_end > pc_record_end then
+            set pc_extensions_end to pc_record_end
+            set pc_strict to no
         end
         set pc_sni to ""
         set pc_versions to []
+        set pc_seen_extensions to []
         while pc_pos + 4 <= pc_extensions_end
             set pc_ext_type to read_u16(pc_bytes, pc_pos)
             set pc_ext_length to read_u16(pc_bytes, pc_pos + 2)
             if pc_ext_type is nothing or pc_ext_length is nothing then
+                set pc_strict to no
                 break
+            end
+            set pc_ext_seen to no
+            for each pc_seen_type in pc_seen_extensions
+                if pc_seen_type is pc_ext_type then
+                    set pc_ext_seen to yes
+                end
+            end
+            if pc_ext_seen is yes then
+                set pc_strict to no
+                if pc_strict_reason is "" then
+                    set pc_strict_reason to "duplicate TLS extension"
+                end
+            else
+                set pc_seen_extensions to push(pc_seen_extensions, pc_ext_type)
             end
             set pc_data_start to pc_pos + 4
             set pc_data_end to pc_data_start + pc_ext_length
+            if pc_data_end > pc_extensions_end then
+                set pc_strict to no
+                if pc_strict_reason is "" then
+                    set pc_strict_reason to "truncated TLS extension data"
+                end
+                break
+            end
             if pc_ext_type is 0 then
-                if pc_data_start + 2 <= length(pc_bytes) then
+                if pc_data_start + 2 <= pc_data_end then
                     set pc_sni_list_length to read_u16(pc_bytes, pc_data_start)
                     set pc_sni_pos to pc_data_start + 2
+                    set pc_sni_end to pc_data_start + 2 + pc_sni_list_length
+                    if pc_sni_list_length is nothing or pc_sni_end is not pc_data_end then
+                        set pc_strict to no
+                        if pc_strict_reason is "" then
+                            set pc_strict_reason to "malformed TLS extension length"
+                        end
+                    end
+                    if pc_sni_end > pc_data_end then
+                        set pc_sni_end to pc_data_end
+                        set pc_strict to no
+                    end
                     if pc_sni_list_length is not nothing then
-                        while pc_sni_pos + 3 <= length(pc_bytes)
+                        set pc_sni_names to 0
+                        while pc_sni_pos + 3 <= pc_sni_end
                             set pc_name_type to read_u8(pc_bytes, pc_sni_pos)
                             set pc_name_length to read_u16(pc_bytes, pc_sni_pos + 1)
                             if pc_name_type is nothing or pc_name_length is nothing then
+                                set pc_strict to no
                                 break
                             end
                             set pc_name_start to pc_sni_pos + 3
-                            if pc_name_start + pc_name_length > length(pc_bytes) then
+                            if pc_name_start + pc_name_length > pc_sni_end then
+                                set pc_strict to no
+                                if pc_strict_reason is "" then
+                                    set pc_strict_reason to "malformed TLS extension length"
+                                end
                                 break
                             end
+                            set pc_sni_names to pc_sni_names + 1
                             if pc_name_type is 0 then
+                                if pc_sni is not "" then
+                                    set pc_strict to no
+                                    if pc_strict_reason is "" then
+                                        set pc_strict_reason to "duplicate TLS SNI"
+                                    end
+                                end
                                 set pc_sni to read_bytes_text(pc_bytes, pc_name_start, pc_name_length)
-                                break
                             end
                             set pc_sni_pos to pc_name_start + pc_name_length
                         end
+                        if pc_sni_pos is not pc_sni_end then
+                            set pc_strict to no
+                            if pc_strict_reason is "" then
+                                set pc_strict_reason to "malformed TLS extension length"
+                            end
+                        end
+                    end
+                else
+                    set pc_strict to no
+                    if pc_strict_reason is "" then
+                        set pc_strict_reason to "malformed TLS extension length"
                     end
                 end
             else if pc_ext_type is 43 then
                 set pc_versions_pos to pc_data_start
-                if pc_versions_pos + 1 <= length(pc_bytes) then
+                if pc_versions_pos + 1 <= pc_data_end then
                     set pc_versions_length to read_u8(pc_bytes, pc_versions_pos)
                     set pc_versions_pos to pc_versions_pos + 1
                     if pc_versions_length is not nothing then
+                        if pc_versions_length - 2 * floor(pc_versions_length / 2) is not 0 then
+                            set pc_strict to no
+                            if pc_strict_reason is "" then
+                                set pc_strict_reason to "odd supported versions length"
+                            end
+                        end
                         set pc_version_end to pc_versions_pos + pc_versions_length
+                        if pc_version_end > pc_data_end then
+                            set pc_version_end to pc_data_end
+                            set pc_strict to no
+                        end
+                        if pc_versions_pos + pc_versions_length is not pc_data_end then
+                            set pc_strict to no
+                            if pc_strict_reason is "" then
+                                set pc_strict_reason to "malformed TLS extension length"
+                            end
+                        end
                         while pc_versions_pos + 2 <= pc_version_end
                             set pc_version_code to read_u16(pc_bytes, pc_versions_pos)
                             if pc_version_code is nothing then
@@ -220,12 +340,57 @@ module MiniServeTls
                             set pc_versions to push(pc_versions, tls_version_text(pc_version_code))
                             set pc_versions_pos to pc_versions_pos + 2
                         end
+                        if pc_versions_pos is not pc_version_end then
+                            set pc_strict to no
+                        end
+                    end
+                else
+                    set pc_strict to no
+                    if pc_strict_reason is "" then
+                        set pc_strict_reason to "malformed TLS extension length"
                     end
                 end
             end
-            set pc_pos to pc_data_start + pc_ext_length
+            set pc_pos to pc_data_end
         end
-        give back {ok: yes, need_more: no, sni: pc_sni, legacy_version: tls_version_text(pc_client_version), versions: pc_versions, cipher_count: pc_cipher_count, message: ""}
+        if pc_pos is not pc_extensions_end then
+            set pc_strict to no
+            if pc_strict_reason is "" then
+                set pc_strict_reason to "misaligned TLS extensions"
+            end
+        end
+        if length(pc_bytes) > 5 + pc_record_length then
+            set pc_strict to no
+            if pc_strict_reason is "" then
+                set pc_strict_reason to "trailing TLS record data"
+            end
+        end
+        if 9 + pc_hello_length is not 5 + pc_record_length then
+            set pc_strict to no
+            if pc_strict_reason is "" then
+                set pc_strict_reason to "trailing TLS record data"
+            end
+        end
+        give back {ok: yes, need_more: no, sni: pc_sni, legacy_version: tls_version_text(pc_client_version), versions: pc_versions, cipher_count: pc_cipher_count, strict_bounds: pc_strict, strict_reason: pc_strict_reason, message: ""}
+    end
+
+    // Strict variant for callers that must fail closed on truncated or
+    // over-declared extension data instead of best-effort parsing it.
+    to parse_client_hello_strict(pch_data)
+        set pch_parsed to parse_client_hello(pch_data)
+        if pch_parsed.ok is no then
+            give back pch_parsed
+        end
+        if pch_parsed.strict_bounds is no then
+            set pch_parsed.ok to no
+            if is_text(pch_parsed.strict_reason) and pch_parsed.strict_reason is not "" then
+                set pch_parsed.message to pch_parsed.strict_reason
+            else
+                set pch_parsed.message to "truncated TLS extension data"
+            end
+            give back pch_parsed
+        end
+        give back pch_parsed
     end
 
     to read_text_file(rt_path)
@@ -355,6 +520,14 @@ module MiniServeTls
         if pe_end_at is nothing then
             give back {ok: no, der: [], message: pe_label + " PEM is incomplete"}
         end
+        set pe_after_end to pe_after + pe_end_at + length(pe_end)
+        set pe_remaining to trim(MiniServeText.slice_safe(pe_text, pe_after_end, length(pe_text) - pe_after_end))
+        if pe_remaining is not "" then
+            give back {ok: no, der: [], message: pe_label + " PEM has trailing or extra blocks"}
+        end
+        if text.index_of(pe_tail, pe_begin) is not nothing then
+            give back {ok: no, der: [], message: pe_label + " PEM has multiple blocks"}
+        end
         set pe_body to MiniServeText.slice_safe(pe_tail, 0, pe_end_at)
         set pe_compact to ""
         for each pe_line in text.split(pe_body, "\n")
@@ -378,6 +551,52 @@ module MiniServeTls
         give back {ok: yes, der: pe_der, message: ""}
     end
 
+    to msl_der_bits(db_bytes, db_tlv)
+        if db_tlv.length is 0 then
+            give back 0
+        end
+        set db_i to 0
+        while db_i < db_tlv.length and db_bytes[db_tlv.start + db_i] is 0
+            set db_i to db_i + 1
+        end
+        if db_i is db_tlv.length then
+            give back 0
+        end
+        set db_first to db_bytes[db_tlv.start + db_i]
+        set db_lead to 0
+        while db_first < 128 and db_lead < 7
+            set db_first to db_first * 2
+            set db_lead to db_lead + 1
+        end
+        give back (db_tlv.length - db_i) * 8 - db_lead
+    end
+
+    to msl_der_smallint(ds_bytes, ds_tlv)
+        if ds_tlv.length is 0 or ds_tlv.length > 6 then
+            give back 0
+        end
+        set ds_value to 0
+        set ds_i to 0
+        while ds_i < ds_tlv.length
+            set ds_value to ds_value * 256 + ds_bytes[ds_tlv.start + ds_i]
+            set ds_i to ds_i + 1
+        end
+        give back ds_value
+    end
+
+    to msl_ec_point_strong(es_point)
+        if not is_list(es_point) then
+            give back no
+        end
+        set es_length to length(es_point)
+        // Uncompressed points are 1 + 2*coordinate_bytes bytes; P-256 is the
+        // smallest accepted curve. Odd length also rejects compressed points.
+        if es_length < 65 or es_length - 2 * floor(es_length / 2) is not 1 then
+            give back no
+        end
+        give back yes
+    end
+
     to msl_cert_public_key(cp_der)
         import MiniServeText
         import MiniServeHttp
@@ -399,15 +618,20 @@ module MiniServeTls
             give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: cp_tbs_kids.message}
         end
         set cp_spki to nothing
+        set cp_spki_count to 0
         for each cp_child in cp_tbs_kids.children
-            if cp_spki is nothing and cp_child.tag is 48 then
+            if cp_child.tag is 48 then
                 set cp_kids to msl_der_children(cp_der, cp_child.start, cp_child.finish)
                 if cp_kids.ok is yes and length(cp_kids.children) >= 2 then
                     if cp_kids.children[0].tag is 48 and cp_kids.children[1].tag is 3 then
+                        set cp_spki_count to cp_spki_count + 1
                         set cp_spki to cp_child
                     end
                 end
             end
+        end
+        if cp_spki_count is not 1 then
+            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "ambiguous certificate public key info"}
         end
         if cp_spki is nothing then
             give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "certificate public key not found"}
@@ -433,7 +657,7 @@ module MiniServeTls
                 give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key"}
             end
             set cp_rsa_kids to msl_der_children(cp_key, cp_rsa.start, cp_rsa.finish)
-            if cp_rsa_kids.ok is no or length(cp_rsa_kids.children) < 2 then
+            if cp_rsa_kids.ok is no or length(cp_rsa_kids.children) is not 2 then
                 give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key fields"}
             end
             set cp_mod to cp_rsa_kids.children[0]
@@ -441,7 +665,18 @@ module MiniServeTls
             if cp_mod.tag is not 2 or cp_exp.tag is not 2 then
                 give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key integers"}
             end
+            set cp_bits to msl_der_bits(cp_key, cp_mod)
+            set cp_exponent to msl_der_smallint(cp_key, cp_exp)
+            if cp_bits < 2048 or cp_exponent is not 65537 then
+                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "unsupported RSA public key"}
+            end
             give back {ok: yes, kind: "rsa", modulus: msl_bytes_slice(cp_key, cp_mod.start, cp_mod.length), exponent: msl_bytes_slice(cp_key, cp_exp.start, cp_exp.length), point: [], message: ""}
+        end
+        if cp_key[0] is not 4 then
+            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "unsupported certificate public key format"}
+        end
+        if msl_ec_point_strong(cp_key) is no then
+            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "unsupported EC public key strength"}
         end
         give back {ok: yes, kind: "ec", modulus: [], exponent: [], point: cp_key, message: ""}
     end
@@ -531,19 +766,27 @@ module MiniServeTls
         if not is_list(ctle_left) or not is_list(ctle_right) then
             give back no
         end
-        if length(ctle_left) is not length(ctle_right) then
-            give back no
+        set ctle_left_len to length(ctle_left)
+        set ctle_right_len to length(ctle_right)
+        set ctle_max to ctle_left_len
+        if ctle_right_len > ctle_max then
+            set ctle_max to ctle_right_len
         end
-        set ctle_diff to 0
+        set ctle_diff to abs(ctle_left_len - ctle_right_len)
         set ctle_i to 0
-        while ctle_i < length(ctle_left)
-            set ctle_diff to ctle_diff + abs(ctle_left[ctle_i] - ctle_right[ctle_i])
+        while ctle_i < ctle_max
+            set ctle_lv to 0
+            set ctle_rv to 0
+            if ctle_i < ctle_left_len then
+                set ctle_lv to ctle_left[ctle_i]
+            end
+            if ctle_i < ctle_right_len then
+                set ctle_rv to ctle_right[ctle_i]
+            end
+            set ctle_diff to ctle_diff + abs(ctle_lv - ctle_rv)
             set ctle_i to ctle_i + 1
         end
-        if ctle_diff is 0 then
-            give back yes
-        end
-        give back no
+        give back ctle_diff is 0
     end
 
     to msl_public_keys_match(cert_pub, key_pub)
@@ -818,7 +1061,7 @@ module MiniServeTls
         end
         set hs_text to trim(hs_host)
         if hs_text is "" then
-            give back yes
+            give back no
         end
         set hs_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]_"
         set hs_i to 0

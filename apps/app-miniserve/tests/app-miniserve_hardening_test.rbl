@@ -190,14 +190,29 @@ test "locks detect live owners reclaim stale files and release only owners"
     expect recovered.recovered to be yes
     set released_recovered to MiniServeState.release_lock(lock_path, recovered.lock.token)
     expect released_recovered.released to be yes
-    set live_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 1, token: "live", created: 1})
-    files.write(lock_path, hash_sha256(live_payload) + " " + live_payload + "\n")
-    if MiniServeState.process_alive(1) is yes then
-        set blocked to MiniServeState.acquire_lock(lock_path, 0, 0)
-        expect blocked.ok to be no
-        expect blocked.acquired to be no
-        expect contains(blocked.message, "live") to be yes
+    // Discover a live PID instead of assuming pid 1: a hardcoded conditional
+    // silently skipped the assertion in environments where pid 1 is absent.
+    set proc_entries to path.list("/proc")
+    set live_pid to 0
+    for each proc_entry in proc_entries
+        if live_pid is 0 then
+            try
+                set candidate to to_number(proc_entry)
+                if is_number(candidate) and candidate > 0 and candidate is not MiniServeState.current_pid() then
+                    set live_pid to candidate
+                end
+            catch error of Error proc_error
+            end
+        end
     end
+    expect live_pid > 0 to be yes
+    expect MiniServeState.process_alive(live_pid) to be yes
+    set live_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: live_pid, token: "live", created: 1})
+    files.write(lock_path, hash_sha256(live_payload) + " " + live_payload + "\n")
+    set blocked to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect blocked.ok to be no
+    expect blocked.acquired to be no
+    expect contains(blocked.message, "live") to be yes
     files.write(lock_path, "not a valid lock\n")
     set malformed to MiniServeState.lock_status(lock_path, 0)
     expect malformed.exists to be yes
@@ -281,7 +296,7 @@ test "upload journal records put post multipart and delete with atomic writes"
     end
 end
 
-test "journal failure surfaces an error and still cleans up atomically"
+test "journal failure surfaces an error and leaves no unjournaled file"
     import MiniServeFiles
     import MiniServe
     set root to "tests/fixtures/public"
@@ -299,8 +314,10 @@ test "journal failure surfaces an error and still cleans up atomically"
     set responded to MiniServeFiles.handle_upload(request, root, options)
     expect responded.status to be 500
     expect contains(responded.body, "journal write failed") to be yes
-    expect files.read(target) to be "body"
-    files.delete(target)
+    expect files.exists(target) to be no
+    if files.exists(target) is yes then
+        files.delete(target)
+    end
 end
 
 test "CLI completes config journal lock and recovery modes"

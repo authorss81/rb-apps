@@ -42,7 +42,8 @@ performs TLS termination.
   are treated as `403`.
 - Traversal and symlinked-directory rejection using lexical normalization and
   the core path APIs. Final-component file symlinks cannot be detected; reads
-  follow them and writes go through them (see MS-004).
+  follow them, while staged uploads rename over the link path rather than
+  following it (see MS-004).
 - Uploads are disabled by default; enable `PUT`, `POST`, and `DELETE` with
   `--uploads` or `{uploads: yes}`.
 - Pipelined stdin work stops after `max_requests` complete requests (default
@@ -56,15 +57,19 @@ performs TLS termination.
 - Uploads through `PUT`, raw `POST`, `multipart/form-data` `POST`, and
   `DELETE`, with size limits, filename sanitization, incremental multipart
   parsing with a part cap, and lexical document-root containment checks.
-- Optional crash-safe upload writes (`--atomic-uploads`) that stage bytes in a
-  unique sibling `.ms-tmp-*` file and rename it into place after a successful
-  write, so readers never observe a half-written upload.
+- Crash-safe upload writes that stage bytes in a unique sibling `.ms-tmp-*`
+  file, journal the intent when configured, and rename into place so readers
+  never observe a half-written upload (`--atomic-uploads` remains accepted as a
+  compatibility flag). Journal failures surface `500` without committing the
+  staged file, and journal append/repair/compact operations share the sidecar
+  lock and stale-lock recovery.
 - Optional checksummed upload journal (`--journal FILE` / `--state FILE`) that
   appends one SHA-256 record for every `PUT`, raw `POST`, multipart part, and
-  `DELETE`. Journals are verified with `--journal-check`, repaired with
-  `--journal-repair`, summarized with `--journal-summary`, and compacted with
-  `--journal-compact` (optionally retaining only the newest N valid records
-  with `--journal-keep N`). Repair and compaction preserve a `.bak` copy.
+  `DELETE` without inserting blank lines. Journals are verified with
+  `--journal-check`, repaired with `--journal-repair`, summarized with
+  `--journal-summary`, and compacted with `--journal-compact` (optionally
+  retaining only the newest N valid records with `--journal-keep N`). Repair
+  and compaction are sidecar-locked and preserve a `.bak` copy.
 - Durable access journal with `json`, `common`, and `combined` formats,
   size-based rotation with numeric backups, memory caps, missing-primary
   recovery from `FILE.1`, corrupt-line repair with a `.bak` copy, and
@@ -331,3 +336,8 @@ similar functions directly.
 ## Core limitations
 
 See `docs/ledger/app-miniserve.md` for the per-app `[BLOCKED_BY_CORE]` ledger.
+
+HTTP request/header parsing, chunk framing/trailers, and multipart framing
+enforce strict CRLF line endings; LF-only or mixed line endings are rejected.
+Multipart delimiter scanning is linear-time over bytes, static/upload path
+confinement probes fail closed, and temporary-file recovery is root-confined.

@@ -1,0 +1,302 @@
+test "fix127 journal append is locked and recovers stale locks"
+    import MiniServeState
+    import MiniServe
+    set journal to "tests/fixtures/public/uploads/fix127-journal.txt"
+    set lock_path to journal + ".lock"
+    set backup to journal + ".bak"
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    if files.exists(backup) is yes then
+        files.delete(backup)
+    end
+    set first to MiniServeState.journal_record("put", "/uploads/first.txt", "one")
+    set second to MiniServeState.journal_record("put", "/uploads/second.txt", "two")
+    expect MiniServeState.journal_append(journal, first.record).ok to be yes
+    expect MiniServeState.journal_append(journal, second.record).ok to be yes
+    expect files.exists(lock_path) to be no
+    set loaded to MiniServeState.journal_load(journal, {})
+    expect loaded.ok to be yes
+    expect loaded.valid to be 2
+    set held_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: MiniServeState.current_pid(), token: "held-token", created: 1})
+    files.write(lock_path, hash_sha256(held_payload) + " " + held_payload + "\n")
+    set third to MiniServeState.journal_record("delete", "/uploads/first.txt", "")
+    set blocked to MiniServeState.journal_append(journal, third.record)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    expect files.exists(lock_path) to be yes
+    expect MiniServeState.journal_load(journal, {}).valid to be 2
+    files.delete(lock_path)
+    set stale_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 999999999, token: "stale-token", created: 1})
+    files.write(lock_path, hash_sha256(stale_payload) + " " + stale_payload + "\n")
+    set recovered to MiniServeState.journal_append(journal, third.record)
+    expect recovered.ok to be yes
+    expect files.exists(lock_path) to be no
+    expect MiniServeState.journal_load(journal, {}).valid to be 3
+    set acquired to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect acquired.ok to be yes
+    expect MiniServeState.release_lock(lock_path, "wrong-length-token").ok to be no
+    expect MiniServeState.release_lock(lock_path, acquired.lock.token).ok to be yes
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(backup) is yes then
+        files.delete(backup)
+    end
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+end
+
+test "fix127 hidden delete requires show_hidden and stays confined"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set secret to root + "/uploads/.fix127-secret.txt"
+    files.write(secret, "hidden")
+    set request to {method: "DELETE", path: "/uploads/.fix127-secret.txt", raw_path: "/uploads/.fix127-secret.txt", headers: [], body: "", params: []}
+    set denied to MiniServeFiles.handle_upload(request, root, MiniServe.new_options({uploads: yes}))
+    expect denied.status to be 404
+    expect files.exists(secret) to be yes
+    set shown to MiniServeFiles.handle_upload(request, root, MiniServe.new_options({uploads: yes, show_hidden: yes}))
+    expect shown.status to be 204
+    expect files.exists(secret) to be no
+    set escape to MiniServeFiles.handle_upload({method: "DELETE", path: "/leakdir/secret.txt", raw_path: "/leakdir/secret.txt", headers: [], body: "", params: []}, root, MiniServe.new_options({uploads: yes}))
+    expect escape.status to be 403
+    expect files.exists("tests/fixtures/outside/secret.txt") to be yes
+end
+
+test "fix127 symlink escapes are rejected for static upload and delete paths"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir/secret.txt") to be no
+    set served to MiniServeFiles.serve_static({method: "GET", path: "/leakdir/secret.txt", raw_path: "/leakdir/secret.txt", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect served.status to be 403
+    set uploaded to MiniServeFiles.upload_target_options(root, "/leakdir/new.txt", MiniServe.new_options({uploads: yes}))
+    expect uploaded.ok to be no
+    expect uploaded.status to be 403
+    set deleted to MiniServeFiles.delete_upload({method: "DELETE", path: "/leakdir/secret.txt", raw_path: "/leakdir/secret.txt", headers: [], body: "", params: []}, root, MiniServe.new_options({uploads: yes}))
+    expect deleted.status to be 403
+    expect files.exists("tests/fixtures/outside/secret.txt") to be yes
+end
+
+test "fix127 binary chunked bodies handle split UTF-8 and reject invalid bytes"
+    import MiniServeHttp
+    import MiniServeText
+    set split to [52, 13, 10, 99, 97, 102, 195, 13, 10, 49, 13, 10, 169, 13, 10, 48, 13, 10, 13, 10]
+    set decoded to MiniServeHttp.decode_chunked_limited(split, 100, 100, 4)
+    expect decoded.ok to be yes
+    expect decoded.body to be bytes_text([99, 97, 102, 195, 169])
+    set invalid to [49, 13, 10, 255, 13, 10, 48, 13, 10, 13, 10]
+    set rejected to MiniServeHttp.decode_chunked_limited(invalid, 100, 100, 4)
+    expect rejected.ok to be no
+    expect rejected.message to be "invalid body encoding"
+    set utf8_chunked to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n" + bytes_text([99, 97, 102, 195, 169]) + "\r\n0\r\n\r\n")
+    expect utf8_chunked.ok to be yes
+    expect utf8_chunked.request.body to be bytes_text([99, 97, 102, 195, 169])
+    expect MiniServeText.take_bytes_checked([255], 1).ok to be no
+end
+
+test "fix127 numeric options clamp unsafe values and breaker probes once"
+    import MiniServe
+    import MiniServeFiles
+    import MiniServeOps
+    set huge to 9007199254740992
+    set options to MiniServe.new_options({max_upload: huge, max_body: -5, max_requests: huge, listing_size_limit: huge, scheduler_concurrency: 999999, scheduler_queue: 999999999, log_backups: 9999, log_max_line: 99999999999, log_max_memory: 999999999})
+    expect options.max_upload to be 16777216
+    expect options.max_body to be 0
+    expect options.max_requests to be 100
+    expect options.listing_size_limit to be 128
+    expect options.scheduler_concurrency to be 64
+    expect options.scheduler_queue to be 100000
+    expect options.log_backups to be 32
+    expect options.log_max_line to be 1048576
+    expect options.log_max_memory to be 100000
+    set listing to MiniServeFiles.listing_entries("tests/fixtures/public", "listme", {listing_size_limit: huge})
+    expect listing.ok to be yes
+    expect MiniServeFiles.listing_entries("tests/fixtures/public", "listme", {listing_size_limit: 9007199254740991}).ok to be yes
+    set breaker to MiniServeOps.new_breaker({threshold: 1, reset_seconds: 10, clock: 0})
+    set breaker to MiniServeOps.breaker_record(breaker, no, 1)
+    expect breaker.state to be "open"
+    set probe1 to MiniServeOps.breaker_allow(breaker, 12)
+    expect probe1.allowed to be yes
+    expect probe1.breaker.probes to be 1
+    set probe2 to MiniServeOps.breaker_allow(probe1.breaker, 12)
+    expect probe2.allowed to be no
+    expect probe2.breaker.probes to be 1
+    set closed to MiniServeOps.breaker_record(probe2.breaker, yes, 13)
+    expect closed.state to be "closed"
+    expect closed.probes to be 0
+    set log to MiniServeOps.new_access_log({limit_bytes: 9999999999999, backups: 9999, max_line: 999999999, max_memory: 999999999})
+    expect log.limit_bytes to be 1073741824
+    expect log.backups to be 32
+    expect log.max_line to be 1048576
+    expect log.max_memory to be 100000
+    set scheduler to MiniServeOps.new_scheduler({max_queue: 999999999, max_concurrency: 9999, max_attempts: 999})
+    expect scheduler.max_queue to be 100000
+    expect scheduler.max_concurrency to be 64
+    expect scheduler.max_attempts to be 10
+end
+
+test "fix127 recovery removes only generated temp names"
+    import MiniServeState
+    set recovery to "tests/fixtures/state/recovery"
+    set real_temp to recovery + "/fix127.ms-tmp-write.1"
+    set legit_notes to recovery + "/keep.ms-tmp-notes.txt"
+    set legit_nonnum to recovery + "/keep.ms-tmp-write.abc"
+    set legit_plain to recovery + "/keep.ms-tmp-123"
+    files.write(real_temp, "temp")
+    files.write(legit_notes, "keep")
+    files.write(legit_nonnum, "keep")
+    files.write(legit_plain, "keep")
+    set negative to MiniServeState.recover_temps(recovery, {max_entries: -1})
+    expect negative.ok to be yes
+    expect negative.scanned to be 0
+    expect files.exists(real_temp) to be yes
+    set recovered to MiniServeState.recover_temps(recovery, {max_entries: 1000})
+    expect recovered.ok to be yes
+    expect files.exists(real_temp) to be no
+    expect files.exists(legit_notes) to be yes
+    expect files.exists(legit_nonnum) to be yes
+    expect files.exists(legit_plain) to be yes
+    expect MiniServeState.is_temp_name("a.ms-tmp-write.1") to be yes
+    expect MiniServeState.is_temp_name("a.ms-tmp-notes.txt") to be no
+    expect MiniServeState.is_temp_name("a.ms-tmp-write.abc") to be no
+    files.delete(legit_notes)
+    files.delete(legit_nonnum)
+    files.delete(legit_plain)
+end
+
+test "fix127 TLS and DER reject malformed framing and trailing bytes"
+    import MiniServeTls
+    set short to MiniServeTls.parse_client_hello([22, 3, 1])
+    expect short.ok to be no
+    expect short.need_more to be yes
+    set wrong_type to MiniServeTls.parse_client_hello([23, 3, 1, 0, 1, 1])
+    expect wrong_type.ok to be no
+    set empty_hello to MiniServeTls.parse_client_hello([22, 3, 1, 0, 4, 1, 0, 0, 0])
+    expect empty_hello.ok to be no
+    expect MiniServeTls.msl_der_validate_sequence([48, 128, 0, 0]).ok to be no
+    expect MiniServeTls.msl_der_validate_sequence([48, 5, 1, 2]).ok to be no
+    expect MiniServeTls.msl_der_validate_sequence([48, 2, 5, 0, 99]).ok to be no
+    expect MiniServeTls.msl_der_validate_sequence([48, 2, 5, 0]).ok to be yes
+end
+
+test "fix127 strict transfer-encoding rejects empty list elements and whitespace obs-fold"
+    import MiniServeHttp
+    for each te in ["chunked,", ",chunked", "chunked, ", "chunked, , chunked", " ", "gzip, chunked"]
+        set parsed to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: " + te + "\r\n\r\n0\r\n\r\n")
+        expect parsed.ok to be no
+        expect parsed.fatal to be yes
+    end
+    set two_headers to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    expect two_headers.ok to be no
+    expect two_headers.fatal to be yes
+    set ws_line to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: x\r\n   \r\n\r\n")
+    expect ws_line.ok to be no
+    expect ws_line.fatal to be yes
+    expect ws_line.message to be "obsolete line folding"
+    set tab_line to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: x\r\n\t\r\n\r\n")
+    expect tab_line.ok to be no
+    expect tab_line.fatal to be yes
+    expect tab_line.message to be "obsolete line folding"
+    set ws_trailer to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n   \r\n\r\n")
+    expect ws_trailer.ok to be no
+    expect ws_trailer.fatal to be yes
+    expect ws_trailer.message to be "obsolete line folding in trailer"
+    set ok_te to MiniServeHttp.parse_request("POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n")
+    expect ok_te.ok to be yes
+end
+
+test "fix127 upload Location headers escape special characters"
+    import MiniServeFiles
+    import MiniServeHttp
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set options to MiniServe.new_options({uploads: yes})
+    set put to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/a b#c?.txt", raw_path: "/uploads/a b#c?.txt", headers: [], body: "x", params: []}, root, options)
+    expect put.status to be 201
+    expect MiniServeHttp.header_get(put.headers, "Location") to be "/uploads/a%20b%23c%3F.txt"
+    if files.exists(root + "/uploads/a b#c?.txt") is yes then
+        files.delete(root + "/uploads/a b#c?.txt")
+    end
+    set post to MiniServeFiles.handle_upload({method: "POST", path: "/uploads/sp ace.txt", raw_path: "/uploads/sp ace.txt", headers: [], body: "y", params: []}, root, options)
+    expect post.status to be 201
+    expect MiniServeHttp.header_get(post.headers, "Location") to be "/uploads/sp%20ace.txt"
+    if files.exists(root + "/uploads/sp ace.txt") is yes then
+        files.delete(root + "/uploads/sp ace.txt")
+    end
+    set boundary to "Z"
+    set mp_body to "--Z\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mp file.txt\"\r\n\r\nbody\r\n--Z--\r\n"
+    set mp to MiniServeFiles.handle_upload({method: "POST", path: "/uploads/", raw_path: "/uploads/", headers: [{name: "Content-Type", value: "multipart/form-data; boundary=Z"}], body: mp_body, params: []}, root, options)
+    expect mp.status to be 201
+    expect MiniServeHttp.header_get(mp.headers, "Location") to be "/uploads"
+    for each target in ["mp file.txt"]
+        if files.exists(root + "/uploads/" + target) is yes then
+            files.delete(root + "/uploads/" + target)
+        end
+    end
+end
+
+test "fix127 lock tokens use independent CSPRNG material and temp names are unique"
+    import MiniServeState
+    set first to MiniServeState.new_lock(0)
+    set second to MiniServeState.new_lock(0)
+    expect length(first.token) to be 64
+    expect length(second.token) to be 64
+    expect first.token is not second.token to be yes
+    set temp_a to MiniServeState.unique_temp_path("tests/fixtures/public/uploads/probe.txt", "write")
+    set temp_b to MiniServeState.unique_temp_path("tests/fixtures/public/uploads/probe.txt", "write")
+    expect temp_a is not temp_b to be yes
+    expect contains(temp_a, "probe.txt.ms-tmp-write.") to be yes
+end
+
+test "fix127 journal append is rollback safe on invalid records"
+    import MiniServeState
+    set journal to "tests/fixtures/public/uploads/fix127-hardening-rollback.txt"
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    set good to MiniServeState.journal_record("put", "/uploads/a.txt", "one")
+    expect MiniServeState.journal_append(journal, good.record).ok to be yes
+    set before to files.read(journal)
+    set bad to {v: 1, format: "wrong", op: "put", path: "/x", bytes: 0, sha256: "", time: 1}
+    set rejected to MiniServeState.journal_append(journal, bad)
+    expect rejected.ok to be no
+    expect files.read(journal) to be before
+    expect files.exists(journal + ".lock") to be no
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+end
+
+test "fix127 static special filesystem roots are rejected before reading"
+    import MiniServeFiles
+    import MiniServe
+    set options to MiniServe.new_options(nothing)
+    expect MiniServeFiles.static_path_is_special("/dev/zero") to be yes
+    expect MiniServeFiles.static_path_is_special("/proc/self/stat") to be yes
+    expect MiniServeFiles.static_path_is_special("/sys/kernel") to be yes
+    expect MiniServeFiles.static_path_is_special("tests/fixtures/public/hello.txt") to be no
+    set served to MiniServeFiles.serve_static({method: "GET", path: "/dev/zero", raw_path: "/dev/zero", headers: [], body: "", params: []}, "/", options)
+    expect served.status to be 403
+    set served_proc to MiniServeFiles.serve_static({method: "GET", path: "/proc/self/stat", raw_path: "/proc/self/stat", headers: [], body: "", params: []}, "/", options)
+    expect served_proc.status to be 403
+end
+
+test "fix127 byte preserving chunk decoder returns raw bytes for binary payloads"
+    import MiniServeHttp
+    set binary to [47, 0, 1, 2, 255, 48]
+    // Construct the wire bytes as a list so invalid UTF-8 is preserved.
+    set wire to [54, 13, 10, 47, 0, 1, 2, 255, 48, 13, 10, 48, 13, 10, 13, 10]
+    set decoded to MiniServeHttp.decode_chunked_bytes_limited(wire, 100, 100, 4)
+    expect decoded.ok to be yes
+    expect decoded.body_bytes to be [47, 0, 1, 2, 255, 48]
+    set legacy to MiniServeHttp.decode_chunked_limited(wire, 100, 100, 4)
+    expect legacy.ok to be no
+    expect legacy.body_bytes to be [47, 0, 1, 2, 255, 48]
+end
