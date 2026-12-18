@@ -109,6 +109,30 @@ module AppGit
         give back no
     end
 
+    // Git's own repository metadata and this implementation's persisted
+    // .app-git-* files must never be representable as tree/index paths or a
+    // checkout could overwrite the repository database or another tool's
+    // configuration through a crafted tree.
+    to has_internal_path_name(hip_name)
+        if not is_text(hip_name) then
+            give back no
+        end
+        set hip_lower to lowercase(hip_name)
+        if hip_lower is ".git" then
+            give back yes
+        end
+        if hip_lower is ".app-git" then
+            give back yes
+        end
+        if starts_with(hip_lower, ".app-git-") then
+            give back yes
+        end
+        if starts_with(hip_lower, ".app-git.") then
+            give back yes
+        end
+        give back no
+    end
+
     to join_path(jp_left, jp_right)
         if jp_left is "" then
             give back jp_right
@@ -147,6 +171,48 @@ module AppGit
 
     // Linux /proc/<pid>/stat starttime (field 22) distinguishes a reused pid
     // from the process that actually wrote a lock record.
+    to proc_stat_start_time(pss_stat)
+        if not is_text(pss_stat) then
+            give back ""
+        end
+        // `comm` (field 2) is parenthesized but may itself contain ')' and
+        // spaces, so the reliable delimiter is the last ')' in the record.
+        set pss_close to text.last_index_of(pss_stat, ")")
+        if pss_close is nothing then
+            give back ""
+        end
+        set pss_rest to trim(text.slice(pss_stat, pss_close + 1, length(pss_stat) - pss_close - 1))
+        set pss_fields to []
+        for each pss_token in text.split(pss_rest, " ")
+            if pss_token is not "" then
+                set pss_fields to push(pss_fields, pss_token)
+            end
+        end
+        // Fields 3..52 follow the comm; starttime is field 22, i.e. index 19.
+        // Require the full field set so a truncated or shifted record is never
+        // mistaken for a live owner.
+        if length(pss_fields) < 20 then
+            give back ""
+        end
+        set pss_raw to trim(pss_fields[19])
+        if pss_raw is "" then
+            give back ""
+        end
+        set pss_value to nothing
+        try
+            set pss_value to to_number(pss_raw)
+        catch error
+            give back ""
+        end
+        if not is_number(pss_value) or floor(pss_value) is not pss_value then
+            give back ""
+        end
+        if pss_value < 0 or pss_value > 9007199254740991 then
+            give back ""
+        end
+        give back to_text(pss_value)
+    end
+
     to process_start_time(pst_pid)
         if not is_number(pst_pid) or pst_pid <= 0 then
             give back ""
@@ -157,39 +223,51 @@ module AppGit
         catch error
             give back ""
         end
-        set pst_close to text.index_of(pst_stat, ")")
-        if pst_close is nothing then
-            give back ""
+        give back proc_stat_start_time(pst_stat)
+    end
+
+    // Detect whether a directory entry exists (including a dangling symlink)
+    // without following it. Reading the parent listing distinguishes a broken
+    // link from a genuinely absent path when no lstat API is available.
+    to path_entry_exists(pee_path)
+        if not is_text(pee_path) or pee_path is "" then
+            give back no
         end
-        set pst_rest to trim(text.slice(pst_stat, pst_close + 1, length(pst_stat) - pst_close - 1))
-        set pst_fields to text.split(pst_rest, " ")
-        if length(pst_fields) <= 19 then
-            give back ""
+        set pee_name_result to path.filename(pee_path)
+        if pee_name_result is nothing then
+            give back files.exists(pee_path)
         end
-        set pst_raw to trim(pst_fields[19])
-        if pst_raw is "" then
-            give back ""
+        set pee_name to to_text(pee_name_result)
+        if pee_name is "" or pee_name is "." or pee_name is ".." then
+            give back files.exists(pee_path)
         end
-        set pst_value to nothing
+        set pee_parent_result to path.parent(pee_path)
+        if pee_parent_result is nothing then
+            give back files.exists(pee_path)
+        end
+        set pee_parent to to_text(pee_parent_result)
+        if pee_parent is "" then
+            set pee_parent to "."
+        end
+        set pee_names to []
         try
-            set pst_value to to_number(pst_raw)
+            set pee_names to path.list(pee_parent)
         catch error
-            give back ""
+            give back files.exists(pee_path)
         end
-        if not is_number(pst_value) or floor(pst_value) is not pst_value then
-            give back ""
+        for each pee_item in pee_names
+            if pee_item is pee_name then
+                give back yes
+            end
         end
-        if pst_value < 0 or pst_value > 9007199254740991 then
-            give back ""
-        end
-        give back to_text(pst_value)
+        give back no
     end
 
     to path_appears_symlink(pal_path, pal_parent_listing)
         if not is_text(pal_path) then
             give back no
         end
-        if not files.exists(pal_path) then
+        if not path_entry_exists(pal_path) then
             give back no
         end
         set pal_base_result to path.filename(pal_path)
@@ -197,45 +275,15 @@ module AppGit
             give back no
         end
         set pal_base to to_text(pal_base_result)
-        if pal_base is "." or pal_base is ".." then
+        if pal_base is "" or pal_base is "." or pal_base is ".." then
             give back no
         end
-        set pal_parent to to_text(path.parent(pal_path))
-        set pal_is_directory to no
-        try
-            path.list(pal_path)
-            set pal_is_directory to yes
-        catch error
-            set pal_is_directory to no
-        end
-        // Directory link probe: following "link/.." changes the listing when
-        // the entry is a link to another directory.
-        if pal_is_directory is yes then
-            set pal_link_list to nothing
-            set pal_real_list to pal_parent_listing
-            try
-                set pal_link_list to path.list(pal_path + "/..")
-                if pal_real_list is nothing then
-                    set pal_real_list to path.list(pal_parent)
-                end
-            catch error
-                give back no
-            end
-            set pal_separator to bytes.text([0])
-            if text.join(pal_link_list, pal_separator) is text.join(pal_real_list, pal_separator) then
-                set pal_probe to pal_path + "/../" + pal_base
-                if files.exists(pal_probe) is yes then
-                    give back no
-                end
-            end
-            give back yes
-        end
-        // Core Redblue exposes no lstat/readlink/is_symlink API, so a final
-        // file symlink cannot be inspected directly. Best-effort fail-closed
-        // probe for relative links: move the entry to /tmp and restore it; a
-        // relative target that no longer resolves reveals the link without
-        // reading or modifying the target. Absolute links remain a documented
-        // [BLOCKED_BY_CORE] gap (GIT-007).
+        // Move the entry itself aside to a different directory and check
+        // whether it still resolves. This detects relative file links,
+        // relative directory links (including links to a sibling directory),
+        // and dangling links without reading or modifying the link target.
+        // Absolute links remain a documented [BLOCKED_BY_CORE] gap because
+        // the target stays resolvable after the move (GIT-007).
         if starts_with(pal_path, "/tmp/") or pal_path is "/tmp" then
             give back no
         end
@@ -243,11 +291,11 @@ module AppGit
         set pal_seed to to_text(current_pid("/proc")) + "." + to_text(pal_now.seconds) + "." + to_text(pal_now.nanoseconds)
         set pal_probe_path to "/tmp/.app-git-symlink-probe." + pal_seed
         set pal_tries to 0
-        while files.exists(pal_probe_path) and pal_tries < 20
+        while path_entry_exists(pal_probe_path) and pal_tries < 20
             set pal_tries to pal_tries + 1
             set pal_probe_path to "/tmp/.app-git-symlink-probe." + pal_seed + "." + to_text(pal_tries)
         end
-        if files.exists(pal_probe_path) then
+        if path_entry_exists(pal_probe_path) then
             give back no
         end
         set pal_moved to no
@@ -330,49 +378,13 @@ module AppGit
             set hsc_part to hsc_parts[hsc_index]
             if hsc_part is not "" then
                 set hsc_current to join_path(hsc_current, hsc_part)
-                if files.exists(hsc_current) then
-                    if path_appears_symlink(hsc_current, nothing) then
-                        give back {ok: yes, path: hsc_current}
-                    end
+                if path_appears_symlink(hsc_current, nothing) then
+                    give back {ok: yes, path: hsc_current}
                 end
             end
             set hsc_index to hsc_index + 1
         end
         give back {ok: no, path: ""}
-    end
-
-    to safe_target_path(stp_repo, stp_target)
-        set stp_destination to stp_repo.work_tree
-        if is_text(stp_target) then
-            set stp_trimmed to trim(stp_target)
-            if stp_trimmed is not "" then
-                set stp_destination to stp_trimmed
-            end
-        end
-        if not is_text(stp_destination) then
-            give back {ok: no, path: "", message: "Checkout target must be non-empty text."}
-        end
-        if trim(stp_destination) is "" then
-            give back {ok: no, path: "", message: "Checkout target must be non-empty text."}
-        end
-        if has_control_char(stp_destination) then
-            give back {ok: no, path: "", message: "Checkout target must not contain control characters."}
-        end
-        if has_combining_mark(stp_destination) or has_platform_separator(stp_destination) then
-            give back {ok: no, path: "", message: "Checkout target must not contain combining marks, backslashes or drive prefixes."}
-        end
-        if starts_with(stp_destination, "/") then
-            give back {ok: no, path: "", message: "Checkout target must be a relative path inside the work tree: " + stp_destination}
-        end
-        // Reject traversal segments. Allow relative paths (existing CLI behavior)
-        // but never allow .. to escape.
-        set stp_segments to text.split(stp_destination, "/")
-        for each stp_seg in stp_segments
-            if stp_seg is ".." then
-                give back {ok: no, path: "", message: "Checkout target must not contain '..' segments: " + stp_destination}
-            end
-        end
-        give back {ok: yes, path: stp_destination, message: ""}
     end
 
     to store_paths(sps_root)
@@ -388,11 +400,11 @@ module AppGit
     to metadata_path_safe(mps_repo)
         set mps_paths to [mps_repo.objects_path, mps_repo.object_index_path, mps_repo.refs_path, mps_repo.head_path, mps_repo.index_path, mps_repo.lock_path]
         for each mps_path in mps_paths
-            if files.exists(mps_path) and path_appears_symlink(mps_path, nothing) then
+            if path_appears_symlink(mps_path, nothing) then
                 give back {ok: no, message: "Refusing to use symlinked repository metadata path: " + mps_path}
             end
             set mps_parent to to_text(path.parent(mps_path))
-            if files.exists(mps_parent) and is_directory(mps_parent) and path_appears_symlink(mps_parent, nothing) then
+            if path_appears_symlink(mps_parent, nothing) then
                 give back {ok: no, message: "Refusing to use repository metadata through a symlinked parent: " + mps_parent}
             end
         end
@@ -400,7 +412,7 @@ module AppGit
     end
 
     to remove_if_exists(rie_path)
-        if files.exists(rie_path) then
+        if path_entry_exists(rie_path) then
             if path_appears_symlink(rie_path, nothing) then
                 // Never unlink through a symlinked lock/object metadata path.
                 give back no
@@ -410,7 +422,7 @@ module AppGit
             catch error
                 give back no
             end
-            if files.exists(rie_path) then
+            if path_entry_exists(rie_path) then
                 give back no
             end
         end
@@ -419,11 +431,11 @@ module AppGit
 
 
     to atomic_write_text(awt_path, awt_text)
-        if files.exists(awt_path) and path_appears_symlink(awt_path, nothing) then
+        if path_appears_symlink(awt_path, nothing) then
             give back {ok: no, message: "Refusing to write through symlink: " + awt_path}
         end
         set awt_parent to to_text(path.parent(awt_path))
-        if files.exists(awt_parent) and path_appears_symlink(awt_parent, nothing) then
+        if path_appears_symlink(awt_parent, nothing) then
             give back {ok: no, message: "Refusing to write through symlinked parent: " + awt_parent}
         end
         set awt_tmp to unique_temp_path(awt_path, "tmp")
@@ -433,7 +445,7 @@ module AppGit
         try
             files.write(awt_tmp, awt_text)
             // Re-check destination at rename time to narrow race window.
-            if files.exists(awt_path) and path_appears_symlink(awt_path, nothing) then
+            if path_appears_symlink(awt_path, nothing) then
                 if files.exists(awt_tmp) then
                     try
                         files.delete(awt_tmp)
@@ -1026,114 +1038,454 @@ module AppGit
         give back no
     end
 
+    // Decode UTF-8 text into a list of code points. Invalid bytes decode to
+    // their own byte value so callers still see something deterministic; all
+    // name validation below works on code points rather than raw bytes, which
+    // removes the lead/continuation-byte blind spots of the old byte matcher.
+    to utf8_code_points(ucp_value)
+        set ucp_points to []
+        if not is_text(ucp_value) then
+            give back ucp_points
+        end
+        set ucp_bytes to bytes_from_text(ucp_value)
+        set ucp_index to 0
+        while ucp_index < length(ucp_bytes)
+            set ucp_b0 to ucp_bytes[ucp_index]
+            set ucp_cp to ucp_b0
+            set ucp_need to 0
+            if ucp_b0 >= 240 and ucp_b0 <= 244 then
+                set ucp_cp to ucp_b0 - 240
+                set ucp_need to 3
+            else if ucp_b0 >= 224 and ucp_b0 <= 239 then
+                set ucp_cp to ucp_b0 - 224
+                set ucp_need to 2
+            else if ucp_b0 >= 194 and ucp_b0 <= 223 then
+                set ucp_cp to ucp_b0 - 192
+                set ucp_need to 1
+            end
+            set ucp_k to 0
+            while ucp_k < ucp_need and ucp_index + 1 + ucp_k < length(ucp_bytes)
+                set ucp_cont to ucp_bytes[ucp_index + 1 + ucp_k]
+                if ucp_cont >= 128 and ucp_cont <= 191 then
+                    set ucp_cp to ucp_cp * 64 + (ucp_cont - 128)
+                end
+                set ucp_k to ucp_k + 1
+            end
+            set ucp_points to push(ucp_points, ucp_cp)
+            set ucp_index to ucp_index + 1 + ucp_need
+        end
+        give back ucp_points
+    end
+
+    to codepoint_in_ranges(cir_cp, cir_ranges)
+        for each cir_pair in cir_ranges
+            if cir_cp >= cir_pair[0] and cir_cp <= cir_pair[1] then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    // Invisible / format characters that have no place in a file name, ref
+    // name or HEAD target: C0/C1 controls, soft hyphen, grapheme joiner,
+    // bidi marks and isolates, word joiner and the invisible operators,
+    // Mongolian/Tag format characters and Unicode fillers.
+    to invisible_control_ranges()
+        give back [
+            [127, 159],
+            [173, 173],
+            [847, 847],
+            [1564, 1564],
+            [4447, 4448],
+            [6068, 6069],
+            [6155, 6159],
+            [8203, 8207],
+            [8232, 8238],
+            [8288, 8303],
+            [12644, 12644],
+            [65279, 65279],
+            [65440, 65440],
+            [65529, 65531],
+            [917505, 917505],
+            [917536, 917631]
+        ]
+    end
+
     to has_control_char(hcc_value)
         if not is_text(hcc_value) then
             give back no
         end
-        set hcc_bytes to bytes_from_text(hcc_value)
-        set hcc_index to 0
-        while hcc_index < length(hcc_bytes)
-            set hcc_byte to hcc_bytes[hcc_index]
-            if hcc_byte < 32 or hcc_byte is 127 then
+        for each hcc_cp in utf8_code_points(hcc_value)
+            if hcc_cp < 32 then
                 give back yes
             end
-            // C1 controls U+0080..U+009F (C2 80..9F).
-            if hcc_byte is 194 and hcc_index + 1 < length(hcc_bytes) then
-                if hcc_bytes[hcc_index + 1] >= 128 and hcc_bytes[hcc_index + 1] <= 159 then
-                    give back yes
-                end
+            if codepoint_in_ranges(hcc_cp, invisible_control_ranges()) then
+                give back yes
             end
-            // Zero-width and bidi controls U+200B..U+200F / U+2028..U+202E.
-            if hcc_byte is 226 and hcc_index + 2 < length(hcc_bytes) then
-                set hcc_second to hcc_bytes[hcc_index + 1]
-                set hcc_third to hcc_bytes[hcc_index + 2]
-                if hcc_second is 128 and ((hcc_third >= 139 and hcc_third <= 143) or (hcc_third >= 168 and hcc_third <= 174)) then
-                    give back yes
-                end
-                // Bidi isolates U+2066..U+2069.
-                if hcc_second is 129 and hcc_third >= 166 and hcc_third <= 169 then
-                    give back yes
-                end
-            end
-            // BOM / zero-width no-break space U+FEFF and U+FFF9..U+FFFB.
-            if hcc_byte is 239 and hcc_index + 2 < length(hcc_bytes) then
-                if hcc_bytes[hcc_index + 1] is 187 and hcc_bytes[hcc_index + 2] is 191 then
-                    give back yes
-                end
-                if hcc_bytes[hcc_index + 1] is 191 and hcc_bytes[hcc_index + 2] >= 185 and hcc_bytes[hcc_index + 2] <= 187 then
-                    give back yes
-                end
-            end
-            // Arabic letter mark U+061C (D8 9C).
-            if hcc_byte is 216 and hcc_index + 1 < length(hcc_bytes) then
-                if hcc_bytes[hcc_index + 1] is 156 then
-                    give back yes
-                end
-            end
-            set hcc_index to hcc_index + 1
         end
         give back no
+    end
+
+    // Full Unicode Mark (M*) coverage for the scripts a repository is likely
+    // to contain. Decomposed (non-NFC) text always contains a mark, so this
+    // is the load-bearing check behind the NFC boundary enforcement.
+    to combining_mark_ranges()
+        give back [
+            [768, 879],
+            [1155, 1161],
+            [1425, 1469],
+            [1471, 1471],
+            [1473, 1474],
+            [1476, 1477],
+            [1479, 1479],
+            [1552, 1562],
+            [1611, 1631],
+            [1648, 1648],
+            [1750, 1773],
+            [1809, 1809],
+            [1840, 1866],
+            [1958, 1968],
+            [2027, 2037],
+            [2070, 2093],
+            [2137, 2139],
+            [2200, 2220],
+            [2250, 2307],
+            [2364, 2381],
+            [2385, 2391],
+            [2402, 2403],
+            [2433, 2435],
+            [2492, 2500],
+            [2503, 2504],
+            [2507, 2509],
+            [2519, 2519],
+            [2530, 2531],
+            [2558, 2558],
+            [2561, 2563],
+            [2620, 2620],
+            [2622, 2626],
+            [2631, 2632],
+            [2635, 2637],
+            [2641, 2641],
+            [2672, 2673],
+            [2677, 2677],
+            [2689, 2691],
+            [2748, 2757],
+            [2759, 2761],
+            [2763, 2765],
+            [2786, 2787],
+            [2810, 2815],
+            [2817, 2819],
+            [2876, 2884],
+            [2887, 2888],
+            [2891, 2893],
+            [2902, 2903],
+            [2914, 2915],
+            [2946, 2946],
+            [3006, 3010],
+            [3014, 3016],
+            [3018, 3021],
+            [3031, 3031],
+            [3072, 3076],
+            [3134, 3140],
+            [3142, 3144],
+            [3146, 3149],
+            [3157, 3158],
+            [3170, 3171],
+            [3201, 3203],
+            [3260, 3268],
+            [3270, 3272],
+            [3274, 3277],
+            [3285, 3286],
+            [3298, 3299],
+            [3328, 3331],
+            [3387, 3388],
+            [3390, 3396],
+            [3398, 3400],
+            [3402, 3405],
+            [3415, 3415],
+            [3457, 3459],
+            [3530, 3530],
+            [3535, 3540],
+            [3542, 3542],
+            [3544, 3551],
+            [3570, 3571],
+            [3633, 3633],
+            [3636, 3642],
+            [3655, 3662],
+            [3761, 3761],
+            [3764, 3772],
+            [3784, 3790],
+            [3864, 3865],
+            [3893, 3893],
+            [3895, 3895],
+            [3897, 3897],
+            [3902, 3903],
+            [3953, 3972],
+            [3974, 3975],
+            [3981, 3991],
+            [3993, 4028],
+            [4038, 4038],
+            [4139, 4158],
+            [4182, 4185],
+            [4190, 4192],
+            [4194, 4196],
+            [4199, 4205],
+            [4209, 4212],
+            [4226, 4237],
+            [4239, 4239],
+            [4250, 4253],
+            [4352, 4607],
+            [4957, 4959],
+            [5906, 5909],
+            [5938, 5940],
+            [5970, 5971],
+            [6002, 6003],
+            [6068, 6069],
+            [6070, 6099],
+            [6103, 6103],
+            [6108, 6109],
+            [6155, 6159],
+            [6176, 6264],
+            [6277, 6278],
+            [6313, 6313],
+            [6432, 6443],
+            [6448, 6459],
+            [6679, 6683],
+            [6741, 6750],
+            [6752, 6780],
+            [6783, 6793],
+            [6800, 6809],
+            [6832, 6845],
+            [6912, 6916],
+            [6964, 6980],
+            [7019, 7027],
+            [7040, 7042],
+            [7073, 7085],
+            [7204, 7223],
+            [7376, 7378],
+            [7380, 7418],
+            [7616, 7679],
+            [8203, 8203],
+            [8204, 8205],
+            [8239, 8239],
+            [8288, 8288],
+            [8400, 8432],
+            [11503, 11505],
+            [11647, 11647],
+            [11744, 11775],
+            [12330, 12335],
+            [12441, 12442],
+            [42607, 42610],
+            [42612, 42621],
+            [42654, 42655],
+            [42736, 42737],
+            [43010, 43010],
+            [43014, 43014],
+            [43019, 43019],
+            [43045, 43046],
+            [43052, 43052],
+            [43204, 43205],
+            [43232, 43249],
+            [43263, 43263],
+            [43302, 43309],
+            [43335, 43345],
+            [43392, 43394],
+            [43443, 43449],
+            [43493, 43493],
+            [43561, 43574],
+            [43587, 43587],
+            [43596, 43596],
+            [43644, 43644],
+            [43696, 43696],
+            [43698, 43700],
+            [43703, 43704],
+            [43710, 43711],
+            [43713, 43713],
+            [43756, 43757],
+            [43766, 43766],
+            [44005, 44005],
+            [44008, 44008],
+            [44013, 44013],
+            [64286, 64286],
+            [65024, 65039],
+            [65056, 65071],
+            [65438, 65439],
+            [66045, 66045],
+            [66272, 66272],
+            [66422, 66426],
+            [68097, 68099],
+            [68101, 68102],
+            [68108, 68111],
+            [68152, 68154],
+            [68159, 68159],
+            [68325, 68326],
+            [68900, 68903],
+            [69291, 69292],
+            [69373, 69375],
+            [69446, 69456],
+            [69506, 69509],
+            [69633, 69633],
+            [69688, 69702],
+            [69744, 69744],
+            [69747, 69748],
+            [69759, 69761],
+            [69811, 69814],
+            [69817, 69818],
+            [69826, 69826],
+            [69888, 69890],
+            [69927, 69931],
+            [69933, 69940],
+            [70003, 70003],
+            [70016, 70017],
+            [70070, 70078],
+            [70089, 70092],
+            [70095, 70095],
+            [70191, 70193],
+            [70196, 70196],
+            [70198, 70199],
+            [70206, 70206],
+            [70367, 70367],
+            [70371, 70378],
+            [70400, 70401],
+            [70459, 70460],
+            [70464, 70464],
+            [70502, 70508],
+            [70512, 70516],
+            [70712, 70719],
+            [70722, 70724],
+            [70726, 70726],
+            [70750, 70750],
+            [70835, 70840],
+            [70842, 70842],
+            [70847, 70848],
+            [70850, 70851],
+            [71090, 71093],
+            [71100, 71101],
+            [71103, 71104],
+            [71132, 71133],
+            [71219, 71226],
+            [71229, 71229],
+            [71231, 71232],
+            [71339, 71339],
+            [71341, 71341],
+            [71344, 71349],
+            [71351, 71351],
+            [71453, 71455],
+            [71458, 71461],
+            [71463, 71467],
+            [71727, 71735],
+            [71737, 71738],
+            [71995, 71996],
+            [71998, 71998],
+            [72003, 72003],
+            [72148, 72151],
+            [72154, 72155],
+            [72160, 72160],
+            [72193, 72202],
+            [72243, 72248],
+            [72251, 72254],
+            [72263, 72263],
+            [72273, 72278],
+            [72281, 72283],
+            [72330, 72342],
+            [72344, 72345],
+            [72752, 72758],
+            [72760, 72765],
+            [72767, 72767],
+            [72850, 72871],
+            [72874, 72880],
+            [72882, 72883],
+            [72885, 72886],
+            [73009, 73014],
+            [73018, 73018],
+            [73020, 73021],
+            [73023, 73029],
+            [73031, 73031],
+            [73104, 73105],
+            [73109, 73109],
+            [73111, 73111],
+            [73459, 73460],
+            [73472, 73473],
+            [73526, 73530],
+            [73536, 73536],
+            [73538, 73538],
+            [73562, 73562],
+            [78912, 78912],
+            [78919, 78933],
+            [90398, 90409],
+            [90413, 90415],
+            [92912, 92916],
+            [92976, 92982],
+            [94031, 94031],
+            [94033, 94087],
+            [94095, 94098],
+            [94180, 94180],
+            [94192, 94193],
+            [94208, 94208],
+            [113821, 113822],
+            [113824, 113827],
+            [119141, 119145],
+            [119149, 119154],
+            [119163, 119170],
+            [119173, 119179],
+            [119210, 119213],
+            [119362, 119364],
+            [121344, 121398],
+            [121403, 121452],
+            [121461, 121461],
+            [121476, 121476],
+            [121499, 121503],
+            [121505, 121519],
+            [122880, 122886],
+            [122888, 122904],
+            [122907, 122913],
+            [122915, 122916],
+            [122918, 122922],
+            [123184, 123190],
+            [123566, 123566],
+            [123628, 123631],
+            [125136, 125142],
+            [125252, 125258],
+            [917760, 917999]
+        ]
     end
 
     to has_combining_mark(hcm_value)
         if not is_text(hcm_value) then
             give back no
         end
-        set hcm_bytes to bytes_from_text(hcm_value)
-        set hcm_index to 0
-        while hcm_index + 1 < length(hcm_bytes)
-            set hcm_b0 to hcm_bytes[hcm_index]
-            // ASCII is by far the common case; only multi-byte lead bytes can
-            // start a combining mark or variation selector.
-            if hcm_b0 >= 204 then
-                set hcm_b1 to hcm_bytes[hcm_index + 1]
-                // Combining diacritical marks U+0300..U+036F (CC 80..BF, CD 80..AF)
-                // plus the nearby combining half marks block.
-                if hcm_b0 is 204 and hcm_b1 >= 128 then
-                    give back yes
-                end
-                if hcm_b0 is 205 and hcm_b1 <= 191 then
-                    give back yes
-                end
-                // Combining Extended-A U+1AB0..U+1AFF (E1 AA B0..BF, E1 AB 80..BF).
-                if hcm_b0 is 225 and hcm_index + 2 < length(hcm_bytes) then
-                    set hcm_b2 to hcm_bytes[hcm_index + 2]
-                    if hcm_b1 is 170 and hcm_b2 >= 176 then
-                        give back yes
-                    end
-                    if hcm_b1 is 171 then
-                        give back yes
-                    end
-                end
-                // Combining Extended-B U+1DC0..U+1DFF (E1 B7 80..BF).
-                if hcm_b0 is 225 and hcm_b1 is 183 and hcm_index + 2 < length(hcm_bytes) then
-                    if hcm_bytes[hcm_index + 2] >= 128 and hcm_bytes[hcm_index + 2] <= 191 then
-                        give back yes
-                    end
-                end
-                // Combining Diacritical Marks for Symbols U+20D0..U+20FF
-                // (E2 83 90..BF).
-                if hcm_b0 is 226 and hcm_index + 2 < length(hcm_bytes) then
-                    if hcm_b1 is 131 and hcm_bytes[hcm_index + 2] >= 144 then
-                        give back yes
-                    end
-                end
-                // Variation selectors U+FE00..U+FE0F and combining half marks
-                // U+FE20..U+FE2F (EF B8 80..AF).
-                if hcm_b0 is 239 and hcm_b1 is 184 and hcm_index + 2 < length(hcm_bytes) then
-                    if hcm_bytes[hcm_index + 2] >= 128 and hcm_bytes[hcm_index + 2] <= 175 then
-                        give back yes
-                    end
-                end
-                // Variation selectors supplement U+E0100..U+E01EF
-                // (F3 A0 84 80..F3 A0 87 AF).
-                if hcm_b0 is 243 and hcm_index + 3 < length(hcm_bytes) then
-                    if hcm_bytes[hcm_index + 1] is 160 and hcm_bytes[hcm_index + 2] >= 132 and hcm_bytes[hcm_index + 2] <= 135 then
-                        give back yes
-                    end
-                end
+        for each hcm_cp in utf8_code_points(hcm_value)
+            if codepoint_in_ranges(hcm_cp, combining_mark_ranges()) then
+                give back yes
             end
-            set hcm_index to hcm_index + 1
+        end
+        give back no
+    end
+
+    // Reject text that is not in NFC. Composed text never contains a combining
+    // mark, and decomposed Hangul uses conjoining jamo, so those two families
+    // (plus the canonical-equivalence singletons) cover the normalization
+    // collisions that alias paths on macOS and Windows.
+    to has_non_nfc_char(hnc_value)
+        if not is_text(hnc_value) then
+            give back no
+        end
+        if has_combining_mark(hnc_value) then
+            give back yes
+        end
+        for each hnc_cp in utf8_code_points(hnc_value)
+            if hnc_cp >= 4352 and hnc_cp <= 4607 then
+                give back yes
+            end
+            if hnc_cp >= 43360 and hnc_cp <= 43391 then
+                give back yes
+            end
+            if hnc_cp >= 55216 and hnc_cp <= 55243 then
+                give back yes
+            end
+            if hnc_cp is 8486 or hnc_cp is 8490 or hnc_cp is 8491 then
+                give back yes
+            end
         end
         give back no
     end
@@ -1153,6 +1505,43 @@ module AppGit
             end
         end
         give back no
+    end
+
+    // Defined after the Unicode helpers so that the control/combining checks
+    // are resolvable at call time (Redblue resolves module functions in
+    // declaration order).
+    to safe_target_path(stp_repo, stp_target)
+        set stp_destination to stp_repo.work_tree
+        if is_text(stp_target) then
+            set stp_trimmed to trim(stp_target)
+            if stp_trimmed is not "" then
+                set stp_destination to stp_trimmed
+            end
+        end
+        if not is_text(stp_destination) then
+            give back {ok: no, path: "", message: "Checkout target must be non-empty text."}
+        end
+        if trim(stp_destination) is "" then
+            give back {ok: no, path: "", message: "Checkout target must be non-empty text."}
+        end
+        if has_control_char(stp_destination) then
+            give back {ok: no, path: "", message: "Checkout target must not contain control characters."}
+        end
+        if has_non_nfc_char(stp_destination) or has_platform_separator(stp_destination) then
+            give back {ok: no, path: "", message: "Checkout target must not contain combining marks, backslashes or drive prefixes."}
+        end
+        if starts_with(stp_destination, "/") then
+            give back {ok: no, path: "", message: "Checkout target must be a relative path inside the work tree: " + stp_destination}
+        end
+        // Reject traversal segments. Allow relative paths (existing CLI behavior)
+        // but never allow .. to escape.
+        set stp_segments to text.split(stp_destination, "/")
+        for each stp_seg in stp_segments
+            if stp_seg is ".." then
+                give back {ok: no, path: "", message: "Checkout target must not contain '..' segments: " + stp_destination}
+            end
+        end
+        give back {ok: yes, path: stp_destination, message: ""}
     end
 
     to identity_field_valid(ifv_value)
@@ -1318,11 +1707,14 @@ module AppGit
         if has_control_char(tev_entry.name) then
             give back {ok: no, message: "Tree entry name must not contain control characters."}
         end
-        if has_combining_mark(tev_entry.name) then
+        if has_non_nfc_char(tev_entry.name) then
             give back {ok: no, message: "Tree entry name must not contain combining marks or non-NFC text."}
         end
         if has_reserved_platform_name(tev_entry.name) then
             give back {ok: no, message: "Tree entry name is reserved or ends with a dot or space on a supported platform."}
+        end
+        if has_internal_path_name(tev_entry.name) then
+            give back {ok: no, message: "Tree entry name is reserved for repository metadata: " + tev_entry.name}
         end
         if is_blank_text(tev_entry.id) then
             give back {ok: no, message: "Tree entry has no object id."}
@@ -1438,7 +1830,7 @@ module AppGit
         if has_control_char(rns_name) then
             give back no
         end
-        if has_combining_mark(rns_name) then
+        if has_non_nfc_char(rns_name) then
             give back no
         end
         if contains(rns_name, " ") or contains(rns_name, "~") or contains(rns_name, "^") then
@@ -1484,7 +1876,7 @@ module AppGit
         if has_control_char(vrp_path) then
             give back {ok: no, parts: [], message: "path must not contain control characters."}
         end
-        if has_combining_mark(vrp_path) then
+        if has_non_nfc_char(vrp_path) then
             give back {ok: no, parts: [], message: "path must not contain combining marks."}
         end
         if has_platform_separator(vrp_path) then
@@ -1506,6 +1898,9 @@ module AppGit
             end
             if has_reserved_platform_name(vrp_part) then
                 give back {ok: no, parts: [], message: "path has a platform-reserved segment or a trailing dot/space: " + vrp_path}
+            end
+            if has_internal_path_name(vrp_part) then
+                give back {ok: no, parts: [], message: "path has a segment reserved for repository metadata: " + vrp_path}
             end
         end
         give back {ok: yes, parts: vrp_parts, message: ""}
@@ -2771,7 +3166,7 @@ module AppGit
                 give back DEFAULT_HEAD
             end
         else
-            if has_control_char(hrf_text) or has_combining_mark(hrf_text) then
+            if has_control_char(hrf_text) or has_non_nfc_char(hrf_text) then
                 give back DEFAULT_HEAD
             end
             if contains(hrf_text, " ") or contains(hrf_text, "\t") or contains(hrf_text, "\\") then
@@ -2794,7 +3189,7 @@ module AppGit
         if trim(sth_target) is not sth_target then
             give back {ok: no, head: "", message: "HEAD target must not have surrounding whitespace."}
         end
-        if has_control_char(sth_target) or has_combining_mark(sth_target) then
+        if has_control_char(sth_target) or has_non_nfc_char(sth_target) then
             give back {ok: no, head: "", message: "HEAD target must not contain control characters."}
         end
         set sth_clean to sth_target
@@ -3794,6 +4189,38 @@ module AppGit
         end
     end
 
+    // Fail-closed metadata read used by bundle export/restore. A missing file
+    // is an empty repository and yields the fallback, but an unreadable,
+    // oversized or symlinked file is an error the caller must not paper over.
+    to read_metadata_strict(rms_path, rms_fallback, rms_max_bytes)
+        if not is_text(rms_path) then
+            give back {ok: no, text: "", message: "Repository metadata path is invalid."}
+        end
+        if path_appears_symlink(rms_path, nothing) then
+            give back {ok: no, text: "", message: "Refusing to read symlinked repository metadata: " + rms_path}
+        end
+        set rms_parent to to_text(path.parent(rms_path))
+        if path_appears_symlink(rms_parent, nothing) then
+            give back {ok: no, text: "", message: "Refusing to read repository metadata through a symlinked parent: " + rms_parent}
+        end
+        if not files.exists(rms_path) then
+            give back {ok: yes, text: rms_fallback, message: ""}
+        end
+        set rms_text to ""
+        try
+            set rms_text to files.read(rms_path)
+        catch error of Error rms_problem
+            give back {ok: no, text: "", message: "Cannot read repository metadata " + rms_path + ": " + rms_problem.message}
+        end
+        if not is_text(rms_text) then
+            give back {ok: no, text: "", message: "Repository metadata is not text: " + rms_path}
+        end
+        if text_byte_length(rms_text) > rms_max_bytes then
+            give back {ok: no, text: "", message: "Repository metadata exceeds the maximum size: " + rms_path}
+        end
+        give back {ok: yes, text: rms_text, message: ""}
+    end
+
     to bundle_count_objects(bco_text)
         set bco_count to 0
         for each bco_line in text.split(bco_text, "\n")
@@ -3805,20 +4232,31 @@ module AppGit
     end
 
     to export_bundle(exb_repo)
+        set exb_safe to metadata_path_safe(exb_repo)
+        if exb_safe.ok is no then
+            give back {ok: no, text: "", objects: 0, message: exb_safe.message}
+        end
         if not files.exists(exb_repo.objects_path) then
             give back {ok: no, text: "", objects: 0, message: "Object database does not exist."}
         end
-        set exb_objects to ""
-        try
-            set exb_objects to files.read(exb_repo.objects_path)
-        catch error of Error exb_problem
-            give back {ok: no, text: "", objects: 0, message: "Cannot read object database: " + exb_problem.message}
+        set exb_objects to read_metadata_strict(exb_repo.objects_path, "", MAX_OBJECT_DB_BYTES)
+        if exb_objects.ok is no then
+            give back {ok: no, text: "", objects: 0, message: "Cannot read object database: " + exb_objects.message}
         end
-        set exb_refs to read_text_or(exb_repo.refs_path, "[]")
-        set exb_head to read_text_or(exb_repo.head_path, DEFAULT_HEAD)
-        set exb_index to read_text_or(exb_repo.index_path, "[]")
-        set exb_bundle to {format: BUNDLE_FORMAT, version: BUNDLE_VERSION, objects: exb_objects, refs: exb_refs, head: exb_head, index: exb_index}
-        give back {ok: yes, text: json.stringify(exb_bundle), objects: bundle_count_objects(exb_objects), message: ""}
+        set exb_refs to read_metadata_strict(exb_repo.refs_path, "[]", MAX_REF_BYTES)
+        if exb_refs.ok is no then
+            give back {ok: no, text: "", objects: 0, message: "Cannot read refs: " + exb_refs.message}
+        end
+        set exb_head to read_metadata_strict(exb_repo.head_path, DEFAULT_HEAD, MAX_REF_BYTES)
+        if exb_head.ok is no then
+            give back {ok: no, text: "", objects: 0, message: "Cannot read HEAD: " + exb_head.message}
+        end
+        set exb_index to read_metadata_strict(exb_repo.index_path, "[]", MAX_INDEX_BYTES)
+        if exb_index.ok is no then
+            give back {ok: no, text: "", objects: 0, message: "Cannot read index: " + exb_index.message}
+        end
+        set exb_bundle to {format: BUNDLE_FORMAT, version: BUNDLE_VERSION, objects: exb_objects.text, refs: exb_refs.text, head: exb_head.text, index: exb_index.text}
+        give back {ok: yes, text: json.stringify(exb_bundle), objects: bundle_count_objects(exb_objects.text), message: ""}
     end
 
     to bundle_object_type(bot_types, bot_id)
@@ -3919,6 +4357,10 @@ module AppGit
         set vbt_objects to []
         for each vbt_line in text.split(vbt_parsed.objects, "\n")
             if trim(vbt_line) is not "" then
+                if length(vbt_ids) >= MAX_OBJECT_RECORDS then
+                    set vbt_empty.message to "Bundle has too many object records."
+                    give back vbt_empty
+                end
                 set vbt_obj to parse_object_line(vbt_line)
                 if vbt_obj.ok is no then
                     set vbt_empty.message to "Bundle has an invalid object record: " + vbt_obj.message
@@ -3983,9 +4425,18 @@ module AppGit
                 end
             end
         end
-        set vbt_head to trim(vbt_parsed.head)
+        set vbt_head_raw to vbt_parsed.head
+        if trim(vbt_head_raw) is not vbt_head_raw then
+            set vbt_empty.message to "Bundle HEAD must not have surrounding whitespace."
+            give back vbt_empty
+        end
+        set vbt_head to vbt_head_raw
         if vbt_head is "" then
             set vbt_empty.message to "Bundle HEAD is empty."
+            give back vbt_empty
+        end
+        if has_control_char(vbt_head) or has_non_nfc_char(vbt_head) then
+            set vbt_empty.message to "Bundle HEAD is not valid text."
             give back vbt_empty
         end
         if starts_with(vbt_head, "refs/") then
@@ -4065,17 +4516,29 @@ module AppGit
         if rbt_checked.ok is no then
             give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: rbt_checked.message}
         end
-        set rbt_old_objects to read_text_or(rbt_repo.objects_path, "")
-        set rbt_old_refs to read_text_or(rbt_repo.refs_path, "[]")
-        set rbt_old_head to read_text_or(rbt_repo.head_path, DEFAULT_HEAD)
-        set rbt_old_index to read_text_or(rbt_repo.index_path, "[]")
+        set rbt_old_objects to read_metadata_strict(rbt_repo.objects_path, "", MAX_OBJECT_DB_BYTES)
+        if rbt_old_objects.ok is no then
+            give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot read existing object database: " + rbt_old_objects.message}
+        end
+        set rbt_old_refs to read_metadata_strict(rbt_repo.refs_path, "[]", MAX_REF_BYTES)
+        if rbt_old_refs.ok is no then
+            give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot read existing refs: " + rbt_old_refs.message}
+        end
+        set rbt_old_head to read_metadata_strict(rbt_repo.head_path, DEFAULT_HEAD, MAX_REF_BYTES)
+        if rbt_old_head.ok is no then
+            give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot read existing HEAD: " + rbt_old_head.message}
+        end
+        set rbt_old_index to read_metadata_strict(rbt_repo.index_path, "[]", MAX_INDEX_BYTES)
+        if rbt_old_index.ok is no then
+            give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot read existing index: " + rbt_old_index.message}
+        end
         set rbt_empty to yes
-        if trim(rbt_old_objects) is not "" then
+        if trim(rbt_old_objects.text) is not "" then
             set rbt_empty to no
         end
         set rbt_current_refs to nothing
         try
-            set rbt_current_refs to json.parse(rbt_old_refs)
+            set rbt_current_refs to json.parse(rbt_old_refs.text)
         catch error
             set rbt_current_refs to nothing
         end
@@ -4084,12 +4547,12 @@ module AppGit
         else if length(rbt_current_refs) > 0 then
             set rbt_empty to no
         end
-        if trim(rbt_old_head) is not "" and trim(rbt_old_head) is not DEFAULT_HEAD then
+        if trim(rbt_old_head.text) is not "" and trim(rbt_old_head.text) is not DEFAULT_HEAD then
             set rbt_empty to no
         end
         set rbt_current_index to nothing
         try
-            set rbt_current_index to json.parse(rbt_old_index)
+            set rbt_current_index to json.parse(rbt_old_index.text)
         catch error
             set rbt_current_index to nothing
         end
@@ -4102,17 +4565,24 @@ module AppGit
             give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Repository is not empty; use --force to restore over it."}
         end
         set rbt_writes to [
-            {path: rbt_repo.objects_path, text: rbt_checked.bundle.objects, old: rbt_old_objects},
-            {path: rbt_repo.refs_path, text: rbt_checked.bundle.refs, old: rbt_old_refs},
-            {path: rbt_repo.head_path, text: rbt_checked.bundle.head, old: rbt_old_head},
-            {path: rbt_repo.index_path, text: rbt_checked.bundle.index, old: rbt_old_index}
+            {path: rbt_repo.objects_path, text: rbt_checked.bundle.objects, old: rbt_old_objects.text},
+            {path: rbt_repo.refs_path, text: rbt_checked.bundle.refs, old: rbt_old_refs.text},
+            {path: rbt_repo.head_path, text: rbt_checked.bundle.head, old: rbt_old_head.text},
+            {path: rbt_repo.index_path, text: rbt_checked.bundle.index, old: rbt_old_index.text}
         ]
         set rbt_done to []
         for each rbt_write in rbt_writes
             set rbt_written to atomic_write_text(rbt_write.path, rbt_write.text)
             if rbt_written.ok is no then
+                set rbt_rollback_errors to []
                 for each rbt_rollback in rbt_done
-                    atomic_write_text(rbt_rollback.path, rbt_rollback.old)
+                    set rbt_restored to atomic_write_text(rbt_rollback.path, rbt_rollback.old)
+                    if rbt_restored.ok is no then
+                        set rbt_rollback_errors to push(rbt_rollback_errors, rbt_rollback.path)
+                    end
+                end
+                if length(rbt_rollback_errors) > 0 then
+                    give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot restore bundle: " + rbt_written.message + "; rollback failed for " + join(rbt_rollback_errors, ", ")}
                 end
                 give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot restore bundle: " + rbt_written.message}
             end
@@ -4604,7 +5074,7 @@ module AppGit
         if has_control_char(vbn_name) then
             give back no
         end
-        if has_combining_mark(vbn_name) then
+        if has_non_nfc_char(vbn_name) then
             give back no
         end
         if has_platform_separator(vbn_name) then
@@ -5091,6 +5561,13 @@ module AppGit
         if crm_cached is no then
             for each crm_path in crm_paths
                 set crm_full to join_path(crm_repo.work_tree, crm_path)
+                set crm_comp to has_symlink_component(crm_repo.work_tree, crm_path)
+                if crm_comp.ok is yes then
+                    give back command_error("Refusing to remove path through symlink: " + crm_comp.path)
+                end
+                if path_appears_symlink(crm_full, nothing) then
+                    give back command_error("Refusing to remove symlink: " + crm_path)
+                end
                 if files.exists(crm_full) and is_directory(crm_full) then
                     give back command_error("Path is a directory: " + crm_path)
                 end
@@ -5099,6 +5576,9 @@ module AppGit
         for each crm_path in crm_paths
             if crm_cached is no then
                 set crm_full to join_path(crm_repo.work_tree, crm_path)
+                if path_appears_symlink(crm_full, nothing) then
+                    give back command_error("Refusing to remove symlink: " + crm_path)
+                end
                 if files.exists(crm_full) then
                     if is_directory(crm_full) then
                         give back command_error("Path is a directory: " + crm_path)
@@ -5549,7 +6029,7 @@ module AppGit
                 end
             end
         else
-            if has_control_char(vfr_head_raw) or has_combining_mark(vfr_head_raw) or contains(vfr_head_raw, " ") or contains(vfr_head_raw, "\t") then
+            if has_control_char(vfr_head_raw) or has_non_nfc_char(vfr_head_raw) or contains(vfr_head_raw, " ") or contains(vfr_head_raw, "\t") then
                 set vfr_errors to push(vfr_errors, "Detached HEAD target is invalid: " + vfr_head_raw)
             else if not object_exists(vfr_repo, vfr_head_raw) then
                 set vfr_errors to push(vfr_errors, "Detached HEAD points to missing object: " + vfr_head_raw)
@@ -5792,9 +6272,32 @@ module AppGit
             if cbr_saved.ok is no then
                 give back command_error(cbr_saved.message)
             end
-            ref_delete(cbr_repo, "refs/heads/" + cbr_old)
-            if head_ref(cbr_repo) is "refs/heads/" + cbr_old then
-                set_head(cbr_repo, "refs/heads/" + cbr_new)
+            set cbr_old_head to head_ref(cbr_repo)
+            set cbr_was_current to no
+            if cbr_old_head is "refs/heads/" + cbr_old then
+                set cbr_was_current to yes
+            end
+            set cbr_removed to ref_delete(cbr_repo, "refs/heads/" + cbr_old)
+            if cbr_removed.ok is no then
+                set cbr_undo to ref_delete(cbr_repo, "refs/heads/" + cbr_new)
+                if cbr_undo.ok is no then
+                    give back command_error("Cannot remove old branch: " + cbr_removed.message + "; rollback failed: " + cbr_undo.message)
+                end
+                give back command_error("Cannot remove old branch: " + cbr_removed.message)
+            end
+            if cbr_was_current is yes then
+                set cbr_head_set to set_head(cbr_repo, "refs/heads/" + cbr_new)
+                if cbr_head_set.ok is no then
+                    set cbr_restore_ref to ref_set(cbr_repo, "refs/heads/" + cbr_old, cbr_found.id)
+                    set cbr_undo to ref_delete(cbr_repo, "refs/heads/" + cbr_new)
+                    if cbr_restore_ref.ok is no then
+                        give back command_error("Cannot update HEAD for renamed branch: " + cbr_head_set.message + "; rollback failed: " + cbr_restore_ref.message)
+                    end
+                    if cbr_undo.ok is no then
+                        give back command_error("Cannot update HEAD for renamed branch: " + cbr_head_set.message + "; rollback failed: " + cbr_undo.message)
+                    end
+                    give back command_error("Cannot update HEAD for renamed branch: " + cbr_head_set.message)
+                end
             end
             give back command_success("Renamed branch " + cbr_old + " to " + cbr_new + ".", yes)
         end
@@ -6160,7 +6663,16 @@ module AppGit
             set rcm_result to command_error("Unknown command '" + rcm_command + "'. Try 'help'.")
         end
         if rcm_mutating is yes then
-            release_lock_owned(rcm_repo, rcm_lock_token)
+            set rcm_released to release_lock_owned(rcm_repo, rcm_lock_token)
+            if rcm_released.ok is no then
+                if rcm_result is nothing then
+                    set rcm_result to command_error("Cannot release repository lock: " + rcm_released.message)
+                else if rcm_result.ok is yes then
+                    set rcm_result to command_error("Command completed but the repository lock could not be released: " + rcm_released.message)
+                else
+                    set rcm_result.message to rcm_result.message + " (also: lock release failed: " + rcm_released.message + ")"
+                end
+            end
         end
         give back rcm_result
     end

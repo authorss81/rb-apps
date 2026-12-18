@@ -1,0 +1,126 @@
+// Final review hardening: full Unicode category/NFC checks at name
+// boundaries, fail-closed bundle metadata reads, /proc stat parsing from the
+// last comm delimiter, and CLI rename/reporting paths.
+
+test "unicode marks invisibles and decomposed names are rejected at every boundary"
+    import AppGit
+    expect AppGit.has_control_char("a\u00adb") to be yes
+    expect AppGit.has_control_char("a\u2060b") to be yes
+    expect AppGit.has_control_char("a\u034fb") to be yes
+    expect AppGit.has_control_char("a\u180eb") to be yes
+    expect AppGit.has_control_char("a\u3164b") to be yes
+    expect AppGit.has_control_char("a\ufeffb") to be yes
+    expect AppGit.has_control_char("a\u061cb") to be yes
+    expect AppGit.has_control_char("caf\u00e9") to be no
+    expect AppGit.has_control_char("plain.txt") to be no
+
+    expect AppGit.has_combining_mark("a\u0483b") to be yes
+    expect AppGit.has_combining_mark("a\u064bb") to be yes
+    expect AppGit.has_combining_mark("a\u05b0b") to be yes
+    expect AppGit.has_combining_mark("a\u0903b") to be yes
+    expect AppGit.has_combining_mark("a\u1ab0b") to be yes
+    expect AppGit.has_combining_mark("a\ufe0fb") to be yes
+    expect AppGit.has_combining_mark("caf\u00e9") to be no
+
+    expect AppGit.has_non_nfc_char("e\u0301") to be yes
+    expect AppGit.has_non_nfc_char("\u1100\u1161") to be yes
+    expect AppGit.has_non_nfc_char("\u212a") to be yes
+    expect AppGit.has_non_nfc_char("caf\u00e9") to be no
+    expect AppGit.has_non_nfc_char("plain.txt") to be no
+
+    set root to "tests/.app_git_final_unicode"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "soft\u00adhyphen", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "combining\u0483", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "arabic\u064b", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "decomposed e\u0301", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "caf\u00e9.txt", id: blob}]).ok to be yes
+    expect AppGit.write_index(repo, [{path: "dir/e\u0301.txt", id: blob, mode: "100644"}]).ok to be no
+    expect AppGit.write_index(repo, [{path: "dir/caf\u00e9.txt", id: blob, mode: "100644"}]).ok to be yes
+    expect AppGit.valid_branch_name("feat\u0483ure") to be no
+    expect AppGit.valid_branch_name("caf\u00e9") to be yes
+    expect AppGit.ref_name_safe("refs/heads/e\u0301") to be no
+    expect AppGit.valid_relative_path("e\u0301.txt").ok to be no
+    expect AppGit.valid_relative_path("caf\u00e9.txt").ok to be yes
+    expect AppGit.set_head(repo, "refs/heads/e\u0301").ok to be no
+    expect AppGit.safe_target_path(repo, "e\u0301.txt").ok to be no
+    expect AppGit.safe_target_path(repo, "caf\u00e9.txt").ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "bundle metadata reads fail closed on symlinked and missing state"
+    import AppGit
+    set meta_root to "tests/fixtures_symlink/meta-root"
+    set meta_repo to AppGit.store_paths(meta_root)
+    set meta_export to AppGit.export_bundle(meta_repo)
+    expect meta_export.ok to be no
+    expect contains(meta_export.message, "symlink") to be yes
+
+    set rollback_root to "tests/fixtures_symlink/bundle-rollback"
+    set rollback_repo to AppGit.store_paths(rollback_root)
+    set bundle_text to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    set restored to AppGit.restore_bundle_text(rollback_repo, bundle_text, yes)
+    expect restored.ok to be no
+    expect contains(restored.message, "symlink") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+
+    set root to "tests/.app_git_final_bundle"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be yes
+    expect exported.objects to be 0
+    expect AppGit.restore_bundle_text(repo, exported.text, no).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "proc stat parsing uses the last comm delimiter and validates field count"
+    import AppGit
+    set crafted to "42 (worker) pool) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 777 1000 100"
+    expect AppGit.proc_stat_start_time(crafted) to be "777"
+    set plain to "42 (plain) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 1234567 1000 100"
+    expect AppGit.proc_stat_start_time(plain) to be "1234567"
+    expect AppGit.proc_stat_start_time("42 (truncated) S 1 42") to be ""
+    expect AppGit.proc_stat_start_time("no parentheses here") to be ""
+    expect AppGit.proc_stat_start_time("") to be ""
+    expect AppGit.proc_stat_start_time(nothing) to be ""
+    set live_start to AppGit.process_start_time(AppGit.current_pid("/proc"))
+    expect live_start is not "" to be yes
+    expect AppGit.number_or_nothing(live_start) is not nothing to be yes
+end
+
+test "branch rename moves HEAD and leaves detached HEAD alone"
+    import AppGit
+    set root to "tests/.app_git_final_rename"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "f.txt", id: blob}])
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "A <a@b.c>", "msg", 1)
+    expect commit.ok to be yes
+    expect AppGit.ref_set(repo, "refs/heads/main", commit.id).ok to be yes
+    expect AppGit.set_head(repo, "refs/heads/main").ok to be yes
+
+    set renamed to AppGit.run_command(root, ["branch", "-m", "main", "trunk"])
+    expect renamed.ok to be yes
+    expect AppGit.head_ref(repo) to be "refs/heads/trunk"
+    expect AppGit.ref_get(repo, "refs/heads/main").id to be nothing
+    expect AppGit.ref_get(repo, "refs/heads/trunk").id to be commit.id
+
+    set same to AppGit.run_command(root, ["branch", "-m", "trunk", "trunk"])
+    expect same.ok to be yes
+    set missing to AppGit.run_command(root, ["branch", "-m", "nope", "other"])
+    expect missing.ok to be no
+    expect contains(missing.message, "not found") to be yes
+
+    expect AppGit.set_head(repo, commit.id).ok to be yes
+    set detached to AppGit.run_command(root, ["branch", "-m", "trunk", "release"])
+    expect detached.ok to be yes
+    expect AppGit.head_ref(repo) to be commit.id
+    expect AppGit.ref_get(repo, "refs/heads/trunk").id to be nothing
+    expect AppGit.ref_get(repo, "refs/heads/release").id to be commit.id
+    AppGit.remove_repo(root)
+end

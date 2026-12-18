@@ -1,0 +1,98 @@
+// Resume hardening pass: directory/dangling symlink detection, reserved
+// repository metadata names, bundle HEAD strictness, and rm symlink guards.
+
+test "symlink probe detects sibling directory links and dangling links"
+    import AppGit
+    set work to "tests/fixtures_symlink/work"
+    expect AppGit.path_entry_exists(work + "/leak.txt") to be yes
+    expect AppGit.path_appears_symlink(work + "/leak.txt", nothing) to be yes
+    expect AppGit.path_appears_symlink(work + "/sub/up.txt", nothing) to be yes
+    expect AppGit.path_appears_symlink(work + "/sub", nothing) to be no
+    expect AppGit.path_appears_symlink(work + "/sub/ok.txt", nothing) to be no
+    expect AppGit.path_appears_symlink(work + "/missing-entry", nothing) to be no
+    if AppGit.path_entry_exists(work + "/linkdir") then
+        expect AppGit.path_appears_symlink(work + "/linkdir", nothing) to be yes
+    end
+    if AppGit.path_entry_exists(work + "/broken.txt") then
+        expect AppGit.path_entry_exists(work + "/broken.txt") to be yes
+        expect AppGit.path_appears_symlink(work + "/broken.txt", nothing) to be yes
+    end
+    expect AppGit.scan_work_tree(work).ok to be no
+    expect contains(AppGit.scan_work_tree(work).message, "symlink") to be yes
+end
+
+test "tree and index reject repository metadata paths"
+    import AppGit
+    set root to "tests/.app_git_resume_names"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "safe\n")
+    for each bad_name in [".git", ".GIT", ".app-git", ".app-git-objects", ".app-git-refs", ".app-git-head", ".app-git-index", ".app-git-lock", ".app-git-objects.idx"]
+        set bad_tree to AppGit.write_tree(repo, [{mode: "100644", name: bad_name, id: blob.id}])
+        expect bad_tree.ok to be no
+        expect contains(bad_tree.message, "metadata") to be yes
+    end
+    for each bad_path in [".git", "sub/.git", ".app-git-objects", "sub/.app-git-head", ".app-git-lock"]
+        set bad_index to AppGit.write_index(repo, [{path: bad_path, id: blob.id, mode: "100644"}])
+        expect bad_index.ok to be no
+        expect contains(bad_index.message, "metadata") to be yes
+        expect AppGit.path_parts(bad_path).ok to be no
+    end
+    expect AppGit.write_tree(repo, [{mode: "100644", name: ".gitignore", id: blob.id}]).ok to be yes
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "notes..txt", id: blob.id}]).ok to be yes
+    expect AppGit.write_index(repo, [{path: "sub/.gitignore", id: blob.id, mode: "100644"}]).ok to be yes
+    // Valid Greek characters must not be misclassified as combining marks.
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "Ͱgreek.txt", id: blob.id}]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "bundle validation rejects padded HEAD and restores nothing on rejection"
+    import AppGit
+    set root to "tests/.app_git_resume_bundle"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set before_head to files.read(repo.head_path)
+    for each padded in [" refs/heads/main", "refs/heads/main ", "refs/heads/main\n", "\trefs/heads/main"]
+        set text to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: padded, index: "[]"})
+        set checked to AppGit.validate_bundle_text(text)
+        expect checked.ok to be no
+        expect contains(checked.message, "HEAD") to be yes
+        expect AppGit.restore_bundle_text(repo, text, yes).ok to be no
+    end
+    set valid to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    expect AppGit.restore_bundle_text(repo, valid, yes).ok to be yes
+    expect files.read(repo.head_path) to be before_head
+    AppGit.remove_repo(root)
+end
+
+test "rm refuses symlink entries and dangling links without touching the target"
+    import AppGit
+    set work to "tests/fixtures_symlink/work"
+    if AppGit.path_entry_exists(work + "/leak.txt") then
+        AppGit.remove_repo(work)
+        expect AppGit.run_command(work, ["init"]).ok to be yes
+        set repo to AppGit.open_repo(work).repo
+        set blob to AppGit.write_blob(repo, "safe\n")
+        set entries to [{path: "leak.txt", id: blob.id, mode: "100644"}]
+        if AppGit.path_entry_exists(work + "/broken.txt") then
+            set entries to push(entries, {path: "broken.txt", id: blob.id, mode: "100644"})
+        end
+        if AppGit.path_entry_exists(work + "/linkdir") then
+            set entries to push(entries, {path: "linkdir", id: blob.id, mode: "100644"})
+        end
+        files.write(repo.index_path, json.stringify(entries))
+        expect AppGit.run_command(work, ["rm", "leak.txt"]).ok to be no
+        if AppGit.path_entry_exists(work + "/broken.txt") then
+            expect AppGit.run_command(work, ["rm", "broken.txt"]).ok to be no
+            expect AppGit.path_entry_exists(work + "/broken.txt") to be yes
+        end
+        if AppGit.path_entry_exists(work + "/linkdir") then
+            expect AppGit.run_command(work, ["rm", "linkdir"]).ok to be no
+            expect AppGit.path_entry_exists(work + "/linkdir") to be yes
+        end
+        expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+        // --cached only edits the index and does not touch symlinks.
+        expect AppGit.run_command(work, ["rm", "--cached", "leak.txt"]).ok to be yes
+        AppGit.remove_repo(work)
+    end
+end
