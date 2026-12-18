@@ -1,0 +1,191 @@
+// Btop-rb Slice 7 review fixes: safe-integer caps, meminfo entry validation,
+// lock process identity and nonces, public state path validation, and
+// checkpoint payload validation before replacement.
+
+test "btop slice7: proc parsers reject values above the safe integer cap"
+    import btop_core
+    set safe_max to 9007199254740991
+    set too_big to "9007199254740992"
+    set cpu_big to btop_core.parse_cpu_line("cpu " + too_big + " 0 0 0 0 0 0 0 0 0")
+    expect cpu_big.invalid to be yes
+    expect cpu_big.user to be 0
+    set cpu_frac to btop_core.parse_cpu_line("cpu 10.5 0 0 0 0 0 0 0 0 0")
+    expect cpu_frac.invalid to be yes
+    expect cpu_frac.user to be 0
+    set cpu_ok to btop_core.parse_cpu_line("cpu " + to_text(safe_max) + " 0 0 0 0 0 0 0 0 0")
+    expect cpu_ok.invalid to be no
+    expect cpu_ok.user to be safe_max
+    set mem_big to btop_core.parse_meminfo("MemTotal: " + too_big + " kB\nMemFree: 10 kB\n")
+    expect mem_big.invalid to be yes
+    expect mem_big.total to be 0
+    expect mem_big.free to be 10
+    set mem_frac to btop_core.parse_meminfo("MemTotal: 100.5 kB\n")
+    expect mem_frac.invalid to be yes
+    expect mem_frac.total to be 0
+    set load_big to btop_core.parse_loadavg("1 2 3 1/9007199254740992 9007199254740992")
+    expect load_big.running to be 1
+    expect load_big.total_tasks to be 0
+    expect load_big.last_pid to be 0
+    set fixtures_big to btop_core.collect_snapshot_from("tests/fixtures/proc-huge")
+    expect fixtures_big.degraded to be yes
+    expect fixtures_big.load.last_pid to be 12345
+end
+
+test "btop slice7: meminfo only commits fully valid entries and handles duplicates deterministically"
+    import btop_core
+    set no_unit to btop_core.parse_meminfo("MemTotal: 123\nMemFree: 40 kB\n")
+    expect no_unit.invalid to be yes
+    expect no_unit.total to be 0
+    expect no_unit.free to be 40
+    set wrong_unit to btop_core.parse_meminfo("MemTotal: 123 MB\n")
+    expect wrong_unit.invalid to be yes
+    expect wrong_unit.total to be 0
+    set duplicate to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemTotal: 1 kB\nMemFree: 100 kB\n")
+    expect duplicate.invalid to be yes
+    expect duplicate.total to be 1000
+    expect duplicate.free to be 100
+    set invalid_first to btop_core.parse_meminfo("MemTotal: 123\nMemTotal: 900 kB\n")
+    expect invalid_first.invalid to be yes
+    expect invalid_first.total to be 900
+    set clean to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB\n")
+    expect clean.invalid to be no
+    expect clean.total to be 1000
+end
+
+test "btop slice7: CLI errors sanitize control and bidi characters"
+    import btop_core
+    set esc to bytes.text([27])
+    set ctrl to btop_core.parse_args(["--unknown" + esc + "[31m"])
+    expect length(ctrl.errors) to be 1
+    expect btop_core.has_control_chars(text.join(ctrl.errors, "; ")) to be no
+    set fmt to btop_core.parse_args(["--format=bad" + esc + "[0m"])
+    expect btop_core.has_control_chars(text.join(fmt.errors, "; ")) to be no
+    set num to btop_core.parse_args(["--width=bad" + esc + "[0m"])
+    expect btop_core.has_control_chars(text.join(num.errors, "; ")) to be no
+end
+
+test "btop slice7: state rejects invalid paths and unsafe checkpoint integers"
+    import btop_core
+    import BtopState
+    set history to btop_core.initial_history(2)
+    set options to btop_core.parse_args(["--capacity=2", "--interval=0", "--width=52", "--page-size=8"])
+    set payload to BtopState.checkpoint_payload(history, options)
+    set rc_traverse to BtopState.read_checkpoint("../escape.ckpt")
+    expect rc_traverse.kind to be "invalid"
+    set rc_slash to BtopState.read_checkpoint("tests/fixtures/")
+    expect rc_slash.kind to be "invalid"
+    set write_traverse to BtopState.write_checkpoint_with_force("../escape.ckpt", payload, yes)
+    expect write_traverse.ok to be no
+    set backup_traverse to BtopState.backup_checkpoint_with_force("../escape.ckpt", yes)
+    expect backup_traverse.ok to be no
+    set restore_traverse to BtopState.restore_backup_with_force("../escape.ckpt", yes)
+    expect restore_traverse.ok to be no
+    set save_traverse to BtopState.save_checkpoint("../escape.ckpt", history, options)
+    expect save_traverse.ok to be no
+    set q_traverse to BtopState.quarantine_checkpoint_with_force("../escape.ckpt", yes)
+    expect q_traverse to be ""
+    set prune_traverse to BtopState.prune_quarantine("../escape.ckpt", 1)
+    expect prune_traverse.ok to be no
+    set ck_traverse to BtopState.cleanup_checkpoint_temps("../escape.ckpt")
+    expect ck_traverse.ok to be no
+    set lk_traverse to BtopState.cleanup_lock_temps("../escape.ckpt")
+    expect lk_traverse.ok to be no
+    set orph_traverse to BtopState.cleanup_orphan_prefixes("../escape.ckpt", ["tmp"], "/proc")
+    expect orph_traverse.ok to be no
+    set h_traverse to BtopState.checkpoint_health("../escape.ckpt")
+    expect h_traverse.message to be "invalid path"
+    set ls_traverse to BtopState.lock_status("../escape.ckpt", "/proc")
+    expect ls_traverse.message to be "invalid path"
+    set acq_traverse to BtopState.acquire_lock("../escape.ckpt", 123, "s", "/proc")
+    expect acq_traverse.ok to be no
+    set hb_traverse to BtopState.heartbeat_lock("../escape.ckpt", 123, "s")
+    expect hb_traverse.ok to be no
+    set rel_traverse to BtopState.release_lock_session("../escape.ckpt", 123, "s")
+    expect rel_traverse.ok to be no
+    expect BtopState.pulse_lock("../escape.ckpt", 123, "s") to be nothing
+    set bad_epoch to BtopState.checkpoint_payload(history, options)
+    set bad_epoch.epoch to 9007199254740992
+    expect BtopState.checkpoint_valid(bad_epoch) to be no
+    set bad_fraction to BtopState.checkpoint_payload(history, options)
+    set bad_fraction.epoch to 1.5
+    expect BtopState.checkpoint_valid(bad_fraction) to be no
+    set bad_mem_payload to BtopState.checkpoint_payload(history, options)
+    set snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set with_base to btop_core.update_history_with_baseline(history, 10, 20, 30, [], snap)
+    set base_payload to BtopState.checkpoint_payload(with_base, options)
+    set bad_base to base_payload.payload.baseline
+    set bad_mem to bad_base.memory
+    set bad_mem.total to 9007199254740992
+    set bad_base.memory to bad_mem
+    set base_inner to base_payload.payload
+    set base_inner.baseline to bad_base
+    set base_payload.payload to base_inner
+    expect BtopState.checkpoint_valid(base_payload) to be no
+end
+
+test "btop slice7: invalid payload never replaces a valid checkpoint"
+    import btop_core
+    import BtopState
+    set ck_path to "tests/fixtures/tmp-btop-s7-invalid.ckpt"
+    BtopState.remove_file_quiet(ck_path)
+    BtopState.remove_file_quiet(ck_path + ".bak")
+    set history to btop_core.initial_history(2)
+    set history to btop_core.update_history(history, 10, 20, 30, [])
+    set options to btop_core.parse_args(["--capacity=2", "--history=" + ck_path, "--interval=0", "--no-lock"])
+    set saved_one to BtopState.save_checkpoint(ck_path, history, options)
+    expect saved_one.ok to be yes
+    set before to files.read(ck_path)
+    set ck_loaded to BtopState.read_checkpoint(ck_path)
+    set valid_payload to ck_loaded.payload
+    set invalid_payload to valid_payload
+    set invalid_payload.version to 999
+    set replaced to BtopState.write_checkpoint_with_force(ck_path, invalid_payload, yes)
+    expect replaced.ok to be no
+    expect text.contains(replaced.message, "invalid checkpoint") to be yes
+    expect files.read(ck_path) to be before
+    set ck_loaded_again to BtopState.read_checkpoint(ck_path)
+    expect ck_loaded_again.ok to be yes
+    set bad_history to history
+    set bad_history.cpu to [1000]
+    set saved_bad to BtopState.save_checkpoint(ck_path, bad_history, options)
+    expect saved_bad.ok to be no
+    expect files.read(ck_path) to be before
+    BtopState.remove_file_quiet(ck_path)
+    BtopState.remove_file_quiet(ck_path + ".bak")
+end
+
+test "btop slice7: lock identity tracks process start, nonce sessions, and release ownership"
+    import BtopState
+    set lock_path to "tests/fixtures/tmp-btop-s7-identity.lock"
+    BtopState.remove_file_quiet(lock_path)
+    set pid to BtopState.current_pid("/proc")
+    set sess1 to BtopState.new_session(pid)
+    set sess2 to BtopState.new_session(pid)
+    expect sess1 is not sess2 to be yes
+    expect text.contains(sess1, "btop-rb-" + to_text(pid) + "-") to be yes
+    set acquired to BtopState.acquire_lock(lock_path, pid, sess1, "/proc")
+    expect acquired.ok to be yes
+    set lock_read to BtopState.read_lock(lock_path)
+    set owner to lock_read.owner
+    expect owner.proc_start is not "" to be yes
+    set status_live to BtopState.lock_status(lock_path, "/proc")
+    expect status_live.alive to be yes
+    set reused to owner
+    set reused.proc_start to "1"
+    files.write(lock_path, json.stringify(reused) + "\n")
+    expect BtopState.lock_stale(lock_path, "/proc") to be yes
+    set status_reused to BtopState.lock_status(lock_path, "/proc")
+    expect status_reused.alive to be no
+    set reclaimed to BtopState.acquire_lock(lock_path, pid, sess2, "/proc")
+    expect reclaimed.ok to be yes
+    expect reclaimed.acquired to be yes
+    expect reclaimed.stale to be yes
+    set rel_wrong to BtopState.release_lock_session(lock_path, pid, sess1)
+    expect rel_wrong.ok to be no
+    set hb_ok to BtopState.heartbeat_lock(lock_path, pid, sess2)
+    expect hb_ok.ok to be yes
+    set rel_ok to BtopState.release_lock_session(lock_path, pid, sess2)
+    expect rel_ok.ok to be yes
+    expect files.exists(lock_path) to be no
+    BtopState.remove_file_quiet(lock_path)
+end

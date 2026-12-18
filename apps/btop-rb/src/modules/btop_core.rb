@@ -10,7 +10,7 @@ import BtopState
 constant APP_NAME to "btop-rb"
 constant APP_VERSION to "0.2.0"
 constant MAX_FINITE_NUMBER to 1.7976931348623157e308
-constant MAX_SANE_PROC_NUMBER to 1e18
+constant MAX_SANE_PROC_NUMBER to 9007199254740991
 constant CORE_MAX_CORES to 1024
 constant CORE_MAX_PROC_BYTES to 1000000
 constant CORE_MAX_HISTORY_CAPACITY to 10000
@@ -642,7 +642,9 @@ to parse_cpu_line(pcl_line)
                 set pcl_invalid to yes
             else if pcl_parsed < 0 then
                 set pcl_invalid to yes
-            else if pcl_parsed >= MAX_SANE_PROC_NUMBER then
+            else if pcl_parsed > MAX_SANE_PROC_NUMBER then
+                set pcl_invalid to yes
+            else if math.floor(pcl_parsed) is not pcl_parsed then
                 set pcl_invalid to yes
             else
                 set pcl_value to pcl_parsed
@@ -668,7 +670,7 @@ to parse_cpu_line(pcl_line)
     set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.irq)
     set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.softirq)
     set pcl_cpu.busy to saturated_add(pcl_cpu.busy, pcl_cpu.steal)
-    if pcl_cpu.total >= MAX_SANE_PROC_NUMBER or pcl_cpu.busy >= MAX_SANE_PROC_NUMBER then
+    if pcl_cpu.total > MAX_SANE_PROC_NUMBER or pcl_cpu.busy > MAX_SANE_PROC_NUMBER then
         set pcl_cpu.invalid to yes
     end
     give back pcl_cpu
@@ -790,6 +792,7 @@ to parse_meminfo(pmi_value)
         give back pmi_memory
     end
     set pmi_seen to []
+    set pmi_committed to []
     for each pmi_line in split_lines(pmi_value)
         set pmi_pair to split_key_value(pmi_line)
         set pmi_key to pmi_pair.key
@@ -803,50 +806,69 @@ to parse_meminfo(pmi_value)
                 set pmi_known to yes
             end
             if pmi_known is yes then
+                // Track every known key occurrence so duplicates are rejected
+                // deterministically regardless of whether the first entry parsed.
+                set pmi_duplicate to no
                 for each pmi_prior in pmi_seen
                     if pmi_prior is pmi_key then
-                        set pmi_invalid to yes
+                        set pmi_duplicate to yes
                     end
                 end
-                set pmi_seen to push(pmi_seen, pmi_key)
-                set pmi_amount to 0
-                if length(pmi_words) is 0 then
-                    set pmi_invalid to yes
-                else if length(pmi_words) > 2 then
+                if pmi_duplicate is yes then
                     set pmi_invalid to yes
                 else
-                    if length(pmi_words) is 2 then
-                        if text.lowercase(pmi_words[1]) is not "kb" then
-                            set pmi_invalid to yes
-                        end
-                    end
+                    set pmi_seen to push(pmi_seen, pmi_key)
+                end
+                // Validate the complete entry before committing its value.
+                set pmi_entry_ok to yes
+                set pmi_amount to 0
+                if length(pmi_words) is not 2 then
+                    set pmi_entry_ok to no
+                else if text.lowercase(pmi_words[1]) is not "kb" then
+                    set pmi_entry_ok to no
+                else
                     set pmi_parsed to number_or(pmi_words[0], nothing)
                     if pmi_parsed is nothing then
-                        set pmi_invalid to yes
-                    else if pmi_parsed < 0 or pmi_parsed >= MAX_SANE_PROC_NUMBER then
-                        set pmi_invalid to yes
+                        set pmi_entry_ok to no
+                    else if pmi_parsed < 0 or pmi_parsed > MAX_SANE_PROC_NUMBER then
+                        set pmi_entry_ok to no
+                    else if math.floor(pmi_parsed) is not pmi_parsed then
+                        set pmi_entry_ok to no
                     else
                         set pmi_amount to nonnegative(pmi_parsed)
                     end
                 end
-                if pmi_key is "MemTotal" then
-                    set pmi_memory.total to pmi_amount
-                else if pmi_key is "MemFree" then
-                    set pmi_memory.free to pmi_amount
-                else if pmi_key is "MemAvailable" then
-                    set pmi_memory.available to pmi_amount
-                else if pmi_key is "Buffers" then
-                    set pmi_memory.buffers to pmi_amount
-                else if pmi_key is "Cached" then
-                    set pmi_memory.cached to pmi_amount
-                else if pmi_key is "SReclaimable" then
-                    set pmi_memory.sreclaimable to pmi_amount
-                else if pmi_key is "Shmem" then
-                    set pmi_memory.shmem to pmi_amount
-                else if pmi_key is "SwapTotal" then
-                    set pmi_memory.swap_total to pmi_amount
-                else if pmi_key is "SwapFree" then
-                    set pmi_memory.swap_free to pmi_amount
+                if pmi_entry_ok is yes then
+                    set pmi_already to no
+                    for each pmi_committed_key in pmi_committed
+                        if pmi_committed_key is pmi_key then
+                            set pmi_already to yes
+                        end
+                    end
+                    if pmi_already is no then
+                        set pmi_committed to push(pmi_committed, pmi_key)
+                        if pmi_key is "MemTotal" then
+                            set pmi_memory.total to pmi_amount
+                        else if pmi_key is "MemFree" then
+                            set pmi_memory.free to pmi_amount
+                        else if pmi_key is "MemAvailable" then
+                            set pmi_memory.available to pmi_amount
+                        else if pmi_key is "Buffers" then
+                            set pmi_memory.buffers to pmi_amount
+                        else if pmi_key is "Cached" then
+                            set pmi_memory.cached to pmi_amount
+                        else if pmi_key is "SReclaimable" then
+                            set pmi_memory.sreclaimable to pmi_amount
+                        else if pmi_key is "Shmem" then
+                            set pmi_memory.shmem to pmi_amount
+                        else if pmi_key is "SwapTotal" then
+                            set pmi_memory.swap_total to pmi_amount
+                        else if pmi_key is "SwapFree" then
+                            set pmi_memory.swap_free to pmi_amount
+                        end
+                    end
+                else
+                    set pmi_invalid to yes
                 end
             end
         end
@@ -876,8 +898,8 @@ to parse_meminfo(pmi_value)
         set pmi_memory.swap_percent to clamp(finite_or(saturated_multiply(pmi_memory.swap_used / pmi_memory.swap_total, 100), 0), 0, 100)
     end
     if pmi_invalid is yes then
-        // Invalid entries are ignored (clamped to zero) while valid fields remain
-        // usable so a single corrupt line does not discard all memory telemetry.
+        // Invalid entries are ignored while valid fields remain usable so a
+        // single corrupt line does not discard all memory telemetry.
         set pmi_memory.invalid to yes
     end
     give back pmi_memory
@@ -891,7 +913,7 @@ to parse_loadavg(pla_value)
         if is_digits(pla_last_text) then
             set pla_last_number to number_or(pla_last_text, nothing)
             if pla_last_number is not nothing then
-                if pla_last_number >= 0 and pla_last_number < MAX_SANE_PROC_NUMBER then
+                if pla_last_number >= 0 and pla_last_number <= MAX_SANE_PROC_NUMBER then
                     if math.floor(pla_last_number) is pla_last_number then
                         set pla_last_pid to pla_last_number
                     end
@@ -906,12 +928,26 @@ to parse_loadavg(pla_value)
     end
     if length(pla_counts) > 0 then
         if is_digits(pla_counts[0]) then
-            set pla_load.running to nonnegative(number_or(pla_counts[0], 0))
+            set pla_running to number_or(pla_counts[0], nothing)
+            if pla_running is not nothing then
+                if pla_running >= 0 and pla_running <= MAX_SANE_PROC_NUMBER then
+                    if math.floor(pla_running) is pla_running then
+                        set pla_load.running to pla_running
+                    end
+                end
+            end
         end
     end
     if length(pla_counts) > 1 then
         if is_digits(pla_counts[1]) then
-            set pla_load.total_tasks to nonnegative(number_or(pla_counts[1], 0))
+            set pla_total to number_or(pla_counts[1], nothing)
+            if pla_total is not nothing then
+                if pla_total >= 0 and pla_total <= MAX_SANE_PROC_NUMBER then
+                    if math.floor(pla_total) is pla_total then
+                        set pla_load.total_tasks to pla_total
+                    end
+                end
+            end
         end
     end
     give back pla_load
@@ -1102,10 +1138,10 @@ to collect_snapshot_from(csf_root)
     if finite_or(csf_load.one, -1) < 0 or finite_or(csf_load.five, -1) < 0 or finite_or(csf_load.fifteen, -1) < 0 then
         set csf_degraded to yes
     end
-    if csf_load.one >= MAX_SANE_PROC_NUMBER or csf_load.five >= MAX_SANE_PROC_NUMBER or csf_load.fifteen >= MAX_SANE_PROC_NUMBER then
+    if csf_load.one > MAX_SANE_PROC_NUMBER or csf_load.five > MAX_SANE_PROC_NUMBER or csf_load.fifteen > MAX_SANE_PROC_NUMBER then
         set csf_degraded to yes
     end
-    if csf_uptime.seconds >= MAX_SANE_PROC_NUMBER then
+    if csf_uptime.seconds > MAX_SANE_PROC_NUMBER then
         set csf_degraded to yes
     end
     if has_negative_number(csf_stat_text) is yes or has_negative_number(csf_meminfo_text) is yes then
@@ -1119,7 +1155,7 @@ to collect_snapshot_from(csf_root)
             set csf_load_token to number_or(csf_load_words[csf_load_index], nothing)
             if csf_load_token is nothing then
                 set csf_degraded to yes
-            else if csf_load_token < 0 or csf_load_token >= MAX_SANE_PROC_NUMBER then
+            else if csf_load_token < 0 or csf_load_token > MAX_SANE_PROC_NUMBER then
                 set csf_degraded to yes
             end
         end
@@ -1133,7 +1169,7 @@ to collect_snapshot_from(csf_root)
                 set csf_degraded to yes
             else if csf_task_running < 0 or csf_task_total < 0 then
                 set csf_degraded to yes
-            else if csf_task_running >= MAX_SANE_PROC_NUMBER or csf_task_total >= MAX_SANE_PROC_NUMBER then
+            else if csf_task_running > MAX_SANE_PROC_NUMBER or csf_task_total > MAX_SANE_PROC_NUMBER then
                 set csf_degraded to yes
             else if math.floor(csf_task_running) is not csf_task_running or math.floor(csf_task_total) is not csf_task_total then
                 set csf_degraded to yes
@@ -1142,7 +1178,7 @@ to collect_snapshot_from(csf_root)
         set csf_last_pid_token to number_or(csf_load_words[4], nothing)
         if csf_last_pid_token is nothing then
             set csf_degraded to yes
-        else if csf_last_pid_token < 0 or csf_last_pid_token >= MAX_SANE_PROC_NUMBER then
+        else if csf_last_pid_token < 0 or csf_last_pid_token > MAX_SANE_PROC_NUMBER then
             set csf_degraded to yes
         else if math.floor(csf_last_pid_token) is not csf_last_pid_token then
             set csf_degraded to yes
@@ -1151,7 +1187,7 @@ to collect_snapshot_from(csf_root)
     if finite_or(csf_load.running, -1) < 0 or finite_or(csf_load.total_tasks, -1) < 0 or finite_or(csf_load.last_pid, -1) < 0 then
         set csf_degraded to yes
     end
-    if csf_load.running >= MAX_SANE_PROC_NUMBER or csf_load.total_tasks >= MAX_SANE_PROC_NUMBER or csf_load.last_pid >= MAX_SANE_PROC_NUMBER then
+    if csf_load.running > MAX_SANE_PROC_NUMBER or csf_load.total_tasks > MAX_SANE_PROC_NUMBER or csf_load.last_pid > MAX_SANE_PROC_NUMBER then
         set csf_degraded to yes
     end
     if math.floor(csf_load.running) is not csf_load.running or math.floor(csf_load.total_tasks) is not csf_load.total_tasks or math.floor(csf_load.last_pid) is not csf_load.last_pid then
@@ -1165,7 +1201,7 @@ to collect_snapshot_from(csf_root)
             set csf_uptime_token to number_or(csf_uptime_words[csf_uptime_index], nothing)
             if csf_uptime_token is nothing then
                 set csf_degraded to yes
-            else if csf_uptime_token < 0 or csf_uptime_token >= MAX_SANE_PROC_NUMBER then
+            else if csf_uptime_token < 0 or csf_uptime_token > MAX_SANE_PROC_NUMBER then
                 set csf_degraded to yes
             end
         end
@@ -1856,6 +1892,11 @@ to sanitize_options(sop_options)
     else if sop_options.format_explicit is yes then
         set sop_options.once to yes
     end
+    set sop_sanitized_errors to []
+    for each sop_error in sop_options.errors
+        set sop_sanitized_errors to push(sop_sanitized_errors, sanitize_display_text(to_text(sop_error)))
+    end
+    set sop_options.errors to sop_sanitized_errors
     give back sop_options
 end
 to parse_args(par_arg)
@@ -2438,6 +2479,7 @@ to run_tui(rtu_options)
     set rtu_state to state_for(rtu_options)
     set rtu_refreshes to 0
     while rtu_state.running is yes
+        BtopState.pulse_lock(rtu_options.lock_path, rtu_options.pid, rtu_options.session)
         say ansi_clear()
         say render_screen(rtu_view, rtu_state)
         print "> "
@@ -2447,6 +2489,7 @@ to run_tui(rtu_options)
         catch rtu_error
             set rtu_key to "q"
         end
+        BtopState.pulse_lock(rtu_options.lock_path, rtu_options.pid, rtu_options.session)
         set rtu_state to apply_key(rtu_state, rtu_key, length(rtu_view.cores))
         if rtu_state.running is yes then
             if rtu_state.paused is no then
@@ -2483,7 +2526,7 @@ to main_with_args(mwa_args)
         give back {ok: yes, status: 0, message: ""}
     end
     if length(mnt_options.errors) > 0 then
-        set mnt_error_text to text.join(mnt_options.errors, "; ")
+        set mnt_error_text to sanitize_display_text(text.join(mnt_options.errors, "; "))
         console.error("Error: " + mnt_error_text)
         console.error("Run with --help for usage.")
         give back {ok: no, status: 2, message: mnt_error_text}
@@ -2509,6 +2552,7 @@ to main_with_args(mwa_args)
                 if text.trim(mnt_cleanup_message) is "" then
                     set mnt_cleanup_message to "cleanup failed"
                 end
+                set mnt_cleanup_message to sanitize_display_text(mnt_cleanup_message)
                 console.error("Error: " + mnt_cleanup_message)
                 give back {ok: no, status: 1, message: mnt_cleanup_message}
             end
@@ -2528,30 +2572,33 @@ to main_with_args(mwa_args)
             end
             set mnt_acquired to BtopState.acquire_lock_with_force(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root, mnt_options.lock_stale_age, mnt_force)
             if mnt_acquired.ok is no then
-                console.error("Error: " + mnt_acquired.message)
-                give back {ok: no, status: 1, message: mnt_acquired.message}
+                set mnt_acquired_message to sanitize_display_text(mnt_acquired.message)
+                console.error("Error: " + mnt_acquired_message)
+                give back {ok: no, status: 1, message: mnt_acquired_message}
             end
         end
     end
     set mnt_repair to repair_history(mnt_options, nothing)
     if mnt_repair.ok is no then
-        console.error("Error: " + mnt_repair.message)
+        set mnt_repair_message to sanitize_display_text(mnt_repair.message)
+        console.error("Error: " + mnt_repair_message)
         if mnt_acquired is not nothing then
             if mnt_acquired.acquired is yes then
                 BtopState.release_lock_session(mnt_options.lock_path, mnt_pid, mnt_session)
             end
         end
-        give back {ok: no, status: 1, message: mnt_repair.message}
+        give back {ok: no, status: 1, message: mnt_repair_message}
     end
     set mnt_reset to reset_history(mnt_options)
     if mnt_reset.ok is no then
-        console.error("Error: " + mnt_reset.message)
+        set mnt_reset_message to sanitize_display_text(mnt_reset.message)
+        console.error("Error: " + mnt_reset_message)
         if mnt_acquired is not nothing then
             if mnt_acquired.acquired is yes then
                 BtopState.release_lock_session(mnt_options.lock_path, mnt_pid, mnt_session)
             end
         end
-        give back {ok: no, status: 1, message: mnt_reset.message}
+        give back {ok: no, status: 1, message: mnt_reset_message}
     end
     set mnt_run_result to {ok: yes, status: 0, message: ""}
     try
@@ -2564,11 +2611,12 @@ to main_with_args(mwa_args)
             set mnt_run_result to {ok: mnt_once_result.ok, status: mnt_once_result.status, message: mnt_once_result.message}
         else
             set mnt_tui_result to run_tui(mnt_options)
-            set mnt_run_result to {ok: mnt_tui_result.ok, status: BtopState.field(mnt_tui_result, "status", 0), message: BtopState.field(mnt_tui_result, "message", "")}
+            set mnt_run_result to {ok: mnt_tui_result.ok, status: BtopState.field(mnt_tui_result, "status", 0), message: sanitize_display_text(BtopState.field(mnt_tui_result, "message", ""))}
         end
     catch mnt_error of Error mnt_problem
-        console.error("Error: " + mnt_problem.message)
-        set mnt_run_result to {ok: no, status: 1, message: mnt_problem.message}
+        set mnt_problem_message to sanitize_display_text(mnt_problem.message)
+        console.error("Error: " + mnt_problem_message)
+        set mnt_run_result to {ok: no, status: 1, message: mnt_problem_message}
     end
     if mnt_acquired is not nothing then
         if mnt_acquired.acquired is yes then

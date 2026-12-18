@@ -17,6 +17,7 @@ module BtopState
     constant QUARANTINE_MARK to ".corrupt."
     constant MAX_STATE_BYTES to 5000000
     constant STATE_MAX_FINITE_NUMBER to 1.7976931348623157e308
+    constant STATE_MAX_SAFE_INTEGER to 9007199254740991
     constant MIN_HISTORY_CAPACITY to 1
     constant MAX_HISTORY_CAPACITY to 10000
     constant MAX_PAGE_SIZE to 500
@@ -311,6 +312,12 @@ module BtopState
         if path_has_traversal(pv_clean) is yes then
             give back no
         end
+        if pv_clean is "." or pv_clean is ".." then
+            give back no
+        end
+        if text.ends_with(pv_clean, "/") and pv_clean is not "/" then
+            give back no
+        end
         give back yes
     end
 
@@ -596,6 +603,9 @@ module BtopState
         if text.trim(remove_file_quiet_path) is "" then
             give back nothing
         end
+        if path_valid(remove_file_quiet_path) is no then
+            give back nothing
+        end
         if files.exists(remove_file_quiet_path) is no then
             give back nothing
         end
@@ -627,7 +637,7 @@ module BtopState
                 set current_pid_token to text.trim(current_pid_words[0])
                 if regex.is_match(current_pid_token, "^[0-9]+$") then
                     set current_pid_parsed to number_or_value(current_pid_token, 0)
-                    if current_pid_parsed > 0 then
+                    if current_pid_parsed > 0 and current_pid_parsed <= STATE_MAX_SAFE_INTEGER then
                         if math.floor(current_pid_parsed) is current_pid_parsed then
                             set current_pid_pid to current_pid_parsed
                         end
@@ -638,28 +648,115 @@ module BtopState
         give back math.floor(current_pid_pid)
     end
 
-    to pid_alive(pid_alive_pid, pid_alive_root)
-        set pid_alive_number to number_or_value(pid_alive_pid, 0)
-        if pid_alive_number <= 0 then
-            give back no
+    to proc_pid_path(ppp_pid, ppp_root)
+        set ppp_number to number_or_value(ppp_pid, 0)
+        if ppp_number <= 0 or ppp_number > STATE_MAX_SAFE_INTEGER then
+            give back ""
         end
-        set pid_alive_path to "/proc/" + to_text(math.floor(pid_alive_number))
-        if is_text(pid_alive_root) then
-            set pid_alive_root_clean to text.trim(pid_alive_root)
-            if pid_alive_root_clean is not "" and pid_alive_root_clean is not "/proc" then
-                if pid_alive_root_clean is "/" then
-                    set pid_alive_path to "/" + to_text(math.floor(pid_alive_number))
+        if math.floor(ppp_number) is not ppp_number then
+            give back ""
+        end
+        set ppp_pid_text to to_text(math.floor(ppp_number))
+        set ppp_path to "/proc/" + ppp_pid_text
+        if is_text(ppp_root) then
+            set ppp_root_clean to text.trim(ppp_root)
+            if ppp_root_clean is not "" and ppp_root_clean is not "/proc" then
+                if ppp_root_clean is "/" then
+                    set ppp_path to "/" + ppp_pid_text
                 else
-                    set pid_alive_path to pid_alive_root_clean + "/" + to_text(math.floor(pid_alive_number))
+                    set ppp_path to trim_trailing_slashes(ppp_root_clean) + "/" + ppp_pid_text
                 end
             end
         end
-        give back files.exists(pid_alive_path)
+        give back ppp_path
+    end
+
+    to proc_boot_id(pbi_root)
+        set pbi_candidates to ["/proc/sys/kernel/random/boot_id"]
+        if is_text(pbi_root) then
+            set pbi_root_clean to text.trim(pbi_root)
+            if pbi_root_clean is "/" then
+                set pbi_candidates to ["/sys/kernel/random/boot_id"]
+            else if pbi_root_clean is not "" and pbi_root_clean is not "/proc" then
+                set pbi_root_trim to trim_trailing_slashes(pbi_root_clean)
+                set pbi_candidates to [pbi_root_trim + "/sys/kernel/random/boot_id", pbi_root_trim + "/boot_id"]
+            end
+        end
+        for each pbi_candidate in pbi_candidates
+            set pbi_read to read_text_status(pbi_candidate)
+            if pbi_read.ok is yes then
+                set pbi_value to text.trim(pbi_read.text)
+                if pbi_value is not "" and text_within_limit(pbi_value, MAX_STATE_TEXT_LENGTH) is yes and has_control_chars(pbi_value) is no then
+                    give back pbi_value
+                end
+            end
+        end
+        give back ""
+    end
+
+    to split_state_words(ssw_value)
+        if is_text(ssw_value) is no then
+            give back []
+        end
+        set ssw_normalized to text.replace(ssw_value, "\t", " ")
+        set ssw_normalized to text.replace(ssw_normalized, "\r", " ")
+        set ssw_normalized to text.replace(ssw_normalized, "\n", " ")
+        set ssw_out to []
+        for each ssw_word in text.split(ssw_normalized, " ")
+            if ssw_word is not "" then
+                set ssw_out to push(ssw_out, ssw_word)
+            end
+        end
+        give back ssw_out
+    end
+
+    to proc_identity(pi_pid, pi_root)
+        set pi_result to {available: no, alive: no, start_time: "", boot_id: "", zombie: no}
+        set pi_pid_path to proc_pid_path(pi_pid, pi_root)
+        if pi_pid_path is "" then
+            give back pi_result
+        end
+        if files.exists(pi_pid_path) is no then
+            give back pi_result
+        end
+        set pi_result.alive to yes
+        set pi_stat_read to read_text_status(pi_pid_path + "/stat")
+        if pi_stat_read.ok is no then
+            give back pi_result
+        end
+        set pi_result.available to yes
+        set pi_result.boot_id to proc_boot_id(pi_root)
+        set pi_stat_text to pi_stat_read.text
+        set pi_close to text.last_index_of(pi_stat_text, ")")
+        if pi_close is not nothing then
+            set pi_rest to text.slice(pi_stat_text, pi_close + 1, length(pi_stat_text) - pi_close - 1)
+            set pi_fields to split_state_words(pi_rest)
+            if length(pi_fields) > 19 then
+                if pi_fields[0] is "Z" then
+                    set pi_result.zombie to yes
+                    set pi_result.alive to no
+                end
+                set pi_start to pi_fields[19]
+                if regex.is_match(pi_start, "^[0-9]+$") and length(pi_start) <= 16 then
+                    set pi_result.start_time to pi_start
+                end
+            end
+        end
+        give back pi_result
+    end
+
+    to pid_alive(pid_alive_pid, pid_alive_root)
+        set pid_alive_identity to proc_identity(pid_alive_pid, pid_alive_root)
+        give back pid_alive_identity.alive
     end
 
     to new_session(new_session_pid)
-        set new_session_now to time.now()
-        give back "btop-rb-" + to_text(math.floor(new_session_pid)) + "-" + to_text(new_session_now.seconds)
+        set new_session_pid_number to number_or_value(new_session_pid, 0)
+        if new_session_pid_number < 0 or new_session_pid_number > STATE_MAX_SAFE_INTEGER then
+            set new_session_pid_number to 0
+        end
+        set new_session_nonce to text.replace(uuid.generate(), "-", "")
+        give back "btop-rb-" + to_text(math.floor(new_session_pid_number)) + "-" + new_session_nonce
     end
 
     to unique_temp_path(unique_temp_path_base, unique_temp_path_tag)
@@ -669,16 +766,21 @@ module BtopState
         if text.trim(unique_temp_path_base) is "" then
             give back ""
         end
+        if path_valid(unique_temp_path_base) is no then
+            give back ""
+        end
         set unique_temp_path_now to time.now()
         set unique_temp_path_pid to current_pid("/proc")
+        set unique_temp_path_nonce to text.replace(uuid.generate(), "-", "")
         set unique_temp_path_counter to 0
-        set unique_temp_path_entropy to text.replace(to_text(hash.sha256(to_text(unique_temp_path_pid) + ":" + to_text(unique_temp_path_now.seconds) + ":" + to_text(unique_temp_path_now.nanoseconds) + ":" + to_text(unique_temp_path_tag) + ":" + to_text(unique_temp_path_base))), "-", "")
+        set unique_temp_path_entropy to text.replace(to_text(hash.sha256(to_text(unique_temp_path_pid) + ":" + to_text(unique_temp_path_now.seconds) + ":" + to_text(unique_temp_path_now.nanoseconds) + ":" + to_text(unique_temp_path_tag) + ":" + to_text(unique_temp_path_base) + ":" + unique_temp_path_nonce)), "-", "")
         set unique_temp_path_entropy to text.slice(unique_temp_path_entropy, 0, 16)
         set unique_temp_path_candidate to unique_temp_path_base + "." + to_text(unique_temp_path_tag) + "." + to_text(unique_temp_path_pid) + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds) + "." + unique_temp_path_entropy
         while files.exists(unique_temp_path_candidate) and unique_temp_path_counter < 100
             set unique_temp_path_counter to unique_temp_path_counter + 1
             set unique_temp_path_now to time.now()
-            set unique_temp_path_entropy to text.replace(to_text(hash.sha256(to_text(unique_temp_path_pid) + ":" + to_text(unique_temp_path_now.seconds) + ":" + to_text(unique_temp_path_now.nanoseconds) + ":" + to_text(unique_temp_path_counter) + ":" + to_text(unique_temp_path_tag))), "-", "")
+            set unique_temp_path_nonce to text.replace(uuid.generate(), "-", "")
+            set unique_temp_path_entropy to text.replace(to_text(hash.sha256(to_text(unique_temp_path_pid) + ":" + to_text(unique_temp_path_now.seconds) + ":" + to_text(unique_temp_path_now.nanoseconds) + ":" + to_text(unique_temp_path_counter) + ":" + to_text(unique_temp_path_tag) + ":" + unique_temp_path_nonce)), "-", "")
             set unique_temp_path_entropy to text.slice(unique_temp_path_entropy, 0, 16)
             set unique_temp_path_candidate to unique_temp_path_base + "." + to_text(unique_temp_path_tag) + "." + to_text(unique_temp_path_pid) + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds) + "." + unique_temp_path_entropy + "." + to_text(unique_temp_path_counter)
         end
@@ -762,10 +864,10 @@ module BtopState
             if baseline_cpu_valid_value is not baseline_cpu_valid_value then
                 give back no
             end
-            if baseline_cpu_valid_value >= STATE_MAX_FINITE_NUMBER or baseline_cpu_valid_value <= -STATE_MAX_FINITE_NUMBER then
+            if baseline_cpu_valid_value < 0 or baseline_cpu_valid_value > STATE_MAX_SAFE_INTEGER then
                 give back no
             end
-            if baseline_cpu_valid_value < 0 then
+            if math.floor(baseline_cpu_valid_value) is not baseline_cpu_valid_value then
                 give back no
             end
         end
@@ -800,6 +902,18 @@ module BtopState
             if baseline_memory_valid_value < 0 then
                 give back no
             end
+            if baseline_memory_valid_name is "used_percent" or baseline_memory_valid_name is "available_percent" or baseline_memory_valid_name is "swap_percent" then
+                if baseline_memory_valid_value > 100 then
+                    give back no
+                end
+            else
+                if baseline_memory_valid_value > STATE_MAX_SAFE_INTEGER then
+                    give back no
+                end
+                if math.floor(baseline_memory_valid_value) is not baseline_memory_valid_value then
+                    give back no
+                end
+            end
         end
         give back yes
     end
@@ -825,6 +939,14 @@ module BtopState
             if baseline_load_valid_value < 0 then
                 give back no
             end
+            if baseline_load_valid_name is "running" or baseline_load_valid_name is "total_tasks" or baseline_load_valid_name is "last_pid" then
+                if baseline_load_valid_value > STATE_MAX_SAFE_INTEGER then
+                    give back no
+                end
+                if math.floor(baseline_load_valid_value) is not baseline_load_valid_value then
+                    give back no
+                end
+            end
         end
         give back yes
     end
@@ -843,10 +965,7 @@ module BtopState
         if baseline_uptime_valid_seconds is not baseline_uptime_valid_seconds then
             give back no
         end
-        if baseline_uptime_valid_seconds >= STATE_MAX_FINITE_NUMBER or baseline_uptime_valid_seconds <= -STATE_MAX_FINITE_NUMBER then
-            give back no
-        end
-        if baseline_uptime_valid_seconds < 0 then
+        if baseline_uptime_valid_seconds < 0 or baseline_uptime_valid_seconds > STATE_MAX_SAFE_INTEGER then
             give back no
         end
         for each baseline_uptime_valid_name in ["days", "hours", "minutes"]
@@ -860,10 +979,10 @@ module BtopState
             if baseline_uptime_valid_value is not baseline_uptime_valid_value then
                 give back no
             end
-            if baseline_uptime_valid_value >= STATE_MAX_FINITE_NUMBER or baseline_uptime_valid_value <= -STATE_MAX_FINITE_NUMBER then
+            if baseline_uptime_valid_value < 0 or baseline_uptime_valid_value > STATE_MAX_SAFE_INTEGER then
                 give back no
             end
-            if baseline_uptime_valid_value < 0 then
+            if math.floor(baseline_uptime_valid_value) is not baseline_uptime_valid_value then
                 give back no
             end
         end
@@ -1011,7 +1130,7 @@ module BtopState
                 if math.floor(stats_valid_value) is not stats_valid_value then
                     give back no
                 end
-                if stats_valid_value < 0 then
+                if stats_valid_value < 0 or stats_valid_value > STATE_MAX_SAFE_INTEGER then
                     give back no
                 end
             end
@@ -1127,7 +1246,7 @@ module BtopState
         if text.trim(load_payload_line_text) is "" then
             give back {ok: no, payload: nothing, message: "checkpoint is empty"}
         end
-        if length(load_payload_line_text) > MAX_STATE_BYTES then
+        if text_too_large(load_payload_line_text) is yes then
             give back {ok: no, payload: nothing, message: "checkpoint is too large"}
         end
         set load_payload_separator to text.index_of(load_payload_line_text, " ")
@@ -1192,7 +1311,10 @@ module BtopState
         if checkpoint_valid_epoch is not checkpoint_valid_epoch then
             give back no
         end
-        if checkpoint_valid_epoch >= STATE_MAX_FINITE_NUMBER or checkpoint_valid_epoch <= -STATE_MAX_FINITE_NUMBER then
+        if checkpoint_valid_epoch > STATE_MAX_SAFE_INTEGER or checkpoint_valid_epoch < -STATE_MAX_SAFE_INTEGER then
+            give back no
+        end
+        if math.floor(checkpoint_valid_epoch) is not checkpoint_valid_epoch then
             give back no
         end
         set checkpoint_valid_interval to number_field(checkpoint_valid_payload, "interval", nothing)
@@ -1388,6 +1510,9 @@ module BtopState
         if text.trim(read_checkpoint_path) is "" then
             give back {ok: no, kind: "invalid", payload: nothing, history: nothing, message: "no checkpoint path given"}
         end
+        if path_valid(read_checkpoint_path) is no then
+            give back {ok: no, kind: "invalid", payload: nothing, history: nothing, message: "invalid path"}
+        end
         if files.exists(read_checkpoint_path) is no then
             give back {ok: no, kind: "missing", payload: nothing, history: nothing, message: "checkpoint not found: " + read_checkpoint_path}
         end
@@ -1429,6 +1554,12 @@ module BtopState
         end
         if text.trim(backup_checkpoint_path) is "" then
             give back {ok: no, message: "no checkpoint path given"}
+        end
+        if path_valid(backup_checkpoint_path) is no then
+            give back {ok: no, message: "invalid path"}
+        end
+        if path_valid(backup_checkpoint_path + BACKUP_SUFFIX) is no then
+            give back {ok: no, message: "invalid path"}
         end
         if files.exists(backup_checkpoint_path) is no then
             give back {ok: no, message: "checkpoint not found: " + backup_checkpoint_path}
@@ -1503,6 +1634,9 @@ module BtopState
         if text.trim(managed_path) is "" then
             give back no
         end
+        if path_valid(managed_path) is no then
+            give back no
+        end
         if files.exists(managed_path) is no then
             give back yes
         end
@@ -1531,8 +1665,14 @@ module BtopState
         if text.trim(write_checkpoint_path) is "" then
             give back {ok: no, message: "no checkpoint path given"}
         end
+        if path_valid(write_checkpoint_path) is no then
+            give back {ok: no, message: "invalid path"}
+        end
+        if checkpoint_valid(write_checkpoint_payload) is no then
+            give back {ok: no, message: "refusing to write an invalid checkpoint"}
+        end
         set write_checkpoint_text to format_checkpoint(write_checkpoint_payload)
-        if length(write_checkpoint_text) > MAX_STATE_BYTES then
+        if text_too_large(write_checkpoint_text) is yes then
             give back {ok: no, message: "checkpoint is too large to write"}
         end
         if files.exists(write_checkpoint_path) is yes then
@@ -1567,6 +1707,11 @@ module BtopState
         end
         try
             files.write(write_checkpoint_temporary, write_checkpoint_text)
+            set write_checkpoint_staged to read_checkpoint(write_checkpoint_temporary)
+            if write_checkpoint_staged.ok is no then
+                remove_file_quiet(write_checkpoint_temporary)
+                give back {ok: no, message: "refusing to install an unreadable checkpoint staging file: " + write_checkpoint_staged.message}
+            end
             if files.exists(write_checkpoint_path) is yes then
                 if write_checkpoint_force is not yes then
                     if checkpoint_path_managed(write_checkpoint_path) is no then
@@ -1598,6 +1743,9 @@ module BtopState
         if text.trim(save_checkpoint_path) is "" then
             give back {ok: no, history: save_checkpoint_history, message: "no checkpoint path given"}
         end
+        if path_valid(save_checkpoint_path) is no then
+            give back {ok: no, history: save_checkpoint_history, message: "invalid path"}
+        end
         set save_checkpoint_payload to checkpoint_payload(save_checkpoint_history, save_checkpoint_options)
         if checkpoint_valid(save_checkpoint_payload) is no then
             set save_checkpoint_invalid to save_checkpoint_history
@@ -1621,6 +1769,9 @@ module BtopState
 
 
     to quarantine_target(quarantine_target_path)
+        if path_valid(quarantine_target_path) is no then
+            give back ""
+        end
         set quarantine_target_base to quarantine_target_path + QUARANTINE_MARK + to_text(time.now().seconds)
         set quarantine_target_candidate to quarantine_target_base
         set quarantine_target_suffix to 0
@@ -1639,6 +1790,9 @@ module BtopState
             give back ""
         end
         if text.trim(quarantine_checkpoint_path) is "" then
+            give back ""
+        end
+        if path_valid(quarantine_checkpoint_path) is no then
             give back ""
         end
         if files.exists(quarantine_checkpoint_path) is no then
@@ -1749,6 +1903,9 @@ module BtopState
         if text.trim(prune_quarantine_path) is "" then
             give back {ok: no, removed: 0, message: "no checkpoint path given"}
         end
+        if path_valid(prune_quarantine_path) is no then
+            give back {ok: no, removed: 0, message: "invalid path"}
+        end
         set prune_quarantine_keep_count to math.floor(clamp_value(number_or_value(prune_quarantine_keep, 0), 0, MAX_HISTORY_CAPACITY))
         set prune_quarantine_directory to parent_dir(prune_quarantine_path)
         set prune_quarantine_prefix to base_name(prune_quarantine_path) + QUARANTINE_MARK
@@ -1781,6 +1938,12 @@ module BtopState
     end
 
     to recover_missing_primary(recover_missing_primary_target, recover_missing_primary_backup_path)
+        if path_valid(recover_missing_primary_target) is no then
+            give back no
+        end
+        if path_valid(recover_missing_primary_backup_path) is no then
+            give back no
+        end
         if files.exists(recover_missing_primary_target) is yes then
             give back no
         end
@@ -1820,6 +1983,12 @@ module BtopState
         end
         if text.trim(restore_backup_path) is "" then
             give back {ok: no, restored: no, quarantined: "", message: "no checkpoint path given"}
+        end
+        if path_valid(restore_backup_path) is no then
+            give back {ok: no, restored: no, quarantined: "", message: "invalid path"}
+        end
+        if path_valid(restore_backup_path + BACKUP_SUFFIX) is no then
+            give back {ok: no, restored: no, quarantined: "", message: "invalid path"}
         end
         set restore_backup_backup_path to restore_backup_path + BACKUP_SUFFIX
         if files.exists(restore_backup_backup_path) is no then
@@ -1897,6 +2066,12 @@ module BtopState
         end
         if text.trim(load_or_recover_checkpoint_path) is "" then
             give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: no, message: "no checkpoint path given"}
+        end
+        if path_valid(load_or_recover_checkpoint_path) is no then
+            give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: no, message: "invalid path"}
+        end
+        if path_valid(load_or_recover_checkpoint_path + BACKUP_SUFFIX) is no then
+            give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: no, message: "invalid path"}
         end
         if files.exists(load_or_recover_checkpoint_path) is no then
             set load_or_recover_checkpoint_backup_path to load_or_recover_checkpoint_path + BACKUP_SUFFIX
@@ -1978,7 +2153,22 @@ module BtopState
 
     to lock_payload(lock_payload_pid, lock_payload_session)
         set lock_payload_now to time.now().seconds
-        give back {pid: math.floor(lock_payload_pid), session: lock_payload_session, started_at: time.format(lock_payload_now, "%Y-%m-%d %H:%M:%S"), started_epoch: lock_payload_now, heartbeat: lock_payload_now, beats: 0, app: STATE_APP, version: "0.2.0"}
+        set lock_payload_pid_number to number_or_value(lock_payload_pid, 0)
+        if lock_payload_pid_number < 0 or lock_payload_pid_number > STATE_MAX_SAFE_INTEGER then
+            set lock_payload_pid_number to 0
+        end
+        if math.floor(lock_payload_pid_number) is not lock_payload_pid_number then
+            set lock_payload_pid_number to 0
+        end
+        give back {pid: math.floor(lock_payload_pid_number), session: lock_payload_session, started_at: time.format(lock_payload_now, "%Y-%m-%d %H:%M:%S"), started_epoch: lock_payload_now, heartbeat: lock_payload_now, beats: 0, app: STATE_APP, version: "0.2.0", proc_start: "", boot_id: ""}
+    end
+
+    to lock_payload_for_root(lpfr_pid, lpfr_session, lpfr_root)
+        set lpfr_payload to lock_payload(lpfr_pid, lpfr_session)
+        set lpfr_identity to proc_identity(lpfr_pid, lpfr_root)
+        set lpfr_payload.proc_start to lpfr_identity.start_time
+        set lpfr_payload.boot_id to lpfr_identity.boot_id
+        give back lpfr_payload
     end
 
     to lock_valid(lock_valid_owner)
@@ -1995,7 +2185,7 @@ module BtopState
         if math.floor(lock_valid_pid) is not lock_valid_pid then
             give back no
         end
-        if lock_valid_pid <= 0 or lock_valid_pid >= STATE_MAX_FINITE_NUMBER then
+        if lock_valid_pid <= 0 or lock_valid_pid > STATE_MAX_SAFE_INTEGER then
             give back no
         end
         set lock_valid_session to field(lock_valid_owner, "session", nothing)
@@ -2040,7 +2230,10 @@ module BtopState
             if finite_number(lock_valid_started_epoch, nothing) is nothing then
                 give back no
             end
-            if lock_valid_started_epoch < 0 or lock_valid_started_epoch >= STATE_MAX_FINITE_NUMBER then
+            if lock_valid_started_epoch < 0 or lock_valid_started_epoch > STATE_MAX_SAFE_INTEGER then
+                give back no
+            end
+            if math.floor(lock_valid_started_epoch) is not lock_valid_started_epoch then
                 give back no
             end
         end
@@ -2067,7 +2260,7 @@ module BtopState
             if math.floor(lock_valid_beats) is not lock_valid_beats then
                 give back no
             end
-            if lock_valid_beats < 0 or lock_valid_beats >= STATE_MAX_FINITE_NUMBER then
+            if lock_valid_beats < 0 or lock_valid_beats > STATE_MAX_SAFE_INTEGER then
                 give back no
             end
         end
@@ -2079,10 +2272,42 @@ module BtopState
             if finite_number(lock_valid_heartbeat, nothing) is nothing then
                 give back no
             end
-            if lock_valid_heartbeat < 0 or lock_valid_heartbeat >= STATE_MAX_FINITE_NUMBER then
+            if lock_valid_heartbeat < 0 or lock_valid_heartbeat > STATE_MAX_SAFE_INTEGER then
+                give back no
+            end
+            if math.floor(lock_valid_heartbeat) is not lock_valid_heartbeat then
                 give back no
             end
             if lock_valid_heartbeat > time.now().seconds + MAX_HEARTBEAT_SKEW then
+                give back no
+            end
+        end
+        if has_field(lock_valid_owner, "proc_start") is yes then
+            set lock_valid_proc_start to field(lock_valid_owner, "proc_start", nothing)
+            if is_text(lock_valid_proc_start) is no then
+                give back no
+            end
+            if text.trim(lock_valid_proc_start) is not "" then
+                if not regex.is_match(lock_valid_proc_start, "^[0-9]+$") then
+                    give back no
+                end
+                if length(lock_valid_proc_start) > 16 then
+                    give back no
+                end
+            end
+            if text_within_limit(lock_valid_proc_start, MAX_STATE_TEXT_LENGTH) is no then
+                give back no
+            end
+        end
+        if has_field(lock_valid_owner, "boot_id") is yes then
+            set lock_valid_boot_id to field(lock_valid_owner, "boot_id", nothing)
+            if is_text(lock_valid_boot_id) is no then
+                give back no
+            end
+            if has_control_chars(lock_valid_boot_id) is yes then
+                give back no
+            end
+            if text_within_limit(lock_valid_boot_id, MAX_STATE_TEXT_LENGTH) is no then
                 give back no
             end
         end
@@ -2110,6 +2335,9 @@ module BtopState
     end
 
     to lock_owned_by(lock_owned_by_path, lock_owned_by_pid, lock_owned_by_session)
+        if path_valid(lock_owned_by_path) is no then
+            give back no
+        end
         set lock_owned_by_current to read_lock(lock_owned_by_path)
         if lock_owned_by_current.ok is no then
             give back no
@@ -2123,7 +2351,39 @@ module BtopState
         give back yes
     end
 
+    to lock_owner_live(lol_owner, lol_root)
+        set lol_owner_pid to number_field(lol_owner, "pid", 0)
+        if lol_owner_pid <= 0 or lol_owner_pid > STATE_MAX_SAFE_INTEGER then
+            give back no
+        end
+        set lol_identity to proc_identity(lol_owner_pid, lol_root)
+        if lol_identity.alive is no then
+            give back no
+        end
+        set lol_owner_start to text_field(lol_owner, "proc_start", "")
+        if lol_owner_start is not "" then
+            if lol_identity.available is yes then
+                if lol_identity.start_time is "" then
+                    give back no
+                end
+                if lol_identity.start_time is not lol_owner_start then
+                    give back no
+                end
+            end
+        end
+        set lol_owner_boot to text_field(lol_owner, "boot_id", "")
+        if lol_owner_boot is not "" then
+            if lol_identity.boot_id is not "" and lol_identity.boot_id is not lol_owner_boot then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to lock_stale(lock_stale_path, lock_stale_root)
+        if path_valid(lock_stale_path) is no then
+            give back yes
+        end
         set lock_stale_current to read_lock(lock_stale_path)
         if lock_stale_current.ok is no then
             give back yes
@@ -2132,10 +2392,13 @@ module BtopState
         if lock_stale_owner_pid <= 0 then
             give back yes
         end
-        give back not pid_alive(lock_stale_owner_pid, lock_stale_root)
+        give back not lock_owner_live(lock_stale_current.owner, lock_stale_root)
     end
 
     to lock_stale_aged(lock_stale_aged_path, lock_stale_aged_root, lock_stale_aged_max_age)
+        if path_valid(lock_stale_aged_path) is no then
+            give back yes
+        end
         if lock_stale(lock_stale_aged_path, lock_stale_aged_root) is yes then
             give back yes
         end
@@ -2165,7 +2428,7 @@ module BtopState
             set aclc_result.owner to aclc_current.owner
             set aclc_owner_pid to number_field(aclc_current.owner, "pid", 0)
             if aclc_owner_pid > 0 and aclc_owner_pid is not aclc_pid then
-                if pid_alive(aclc_owner_pid, aclc_root) is yes then
+                if lock_owner_live(aclc_current.owner, aclc_root) is yes then
                     set aclc_reclaim to no
                     if number_or_value(aclc_max_age, 0) > 0 then
                         set aclc_reclaim to lock_stale_aged(aclc_path, aclc_root, aclc_max_age)
@@ -2180,6 +2443,9 @@ module BtopState
                     set aclc_result.stale to yes
                 end
             else if aclc_owner_pid is not aclc_pid then
+                set aclc_result.stale to yes
+            else if lock_owner_live(aclc_current.owner, aclc_root) is no then
+                // Same PID but different process start time/boot id: PID reuse.
                 set aclc_result.stale to yes
             end
         else if checkpoint_path_managed(aclc_path) is yes then
@@ -2201,6 +2467,9 @@ module BtopState
         if text.trim(acquire_lock_internal_path) is "" then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
         end
+        if path_valid(acquire_lock_internal_path) is no then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "invalid path"}
+        end
         set acquire_lock_internal_stale to no
         set acquire_lock_internal_initial to acquire_lock_candidate(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_root, acquire_lock_internal_max_age, acquire_lock_internal_force)
         if acquire_lock_internal_initial.conflict is yes then
@@ -2209,7 +2478,7 @@ module BtopState
         if acquire_lock_internal_initial.stale is yes then
             set acquire_lock_internal_stale to yes
         end
-        set acquire_lock_internal_payload to lock_payload(acquire_lock_internal_pid, acquire_lock_internal_session)
+        set acquire_lock_internal_payload to lock_payload_for_root(acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root)
         set acquire_lock_internal_temporary to unique_temp_path(acquire_lock_internal_path, "lock")
         if acquire_lock_internal_temporary is "" then
             give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: "cannot choose a lock temporary path for " + acquire_lock_internal_path}
@@ -2259,6 +2528,9 @@ module BtopState
     end
 
     to heartbeat_lock(heartbeat_lock_path, heartbeat_lock_pid, heartbeat_lock_session)
+        if path_valid(heartbeat_lock_path) is no then
+            give back {ok: no, updated: no, beats: 0, owner: nothing, message: "invalid path"}
+        end
         set heartbeat_lock_current to read_lock(heartbeat_lock_path)
         if heartbeat_lock_current.ok is no then
             give back {ok: no, updated: no, beats: 0, owner: nothing, message: heartbeat_lock_current.message}
@@ -2324,6 +2596,9 @@ module BtopState
         if text.trim(release_lock_session_path) is "" then
             give back {ok: no, released: no, message: "no lock path given"}
         end
+        if path_valid(release_lock_session_path) is no then
+            give back {ok: no, released: no, message: "invalid path"}
+        end
         if files.exists(release_lock_session_path) is no then
             give back {ok: yes, released: no, message: ""}
         end
@@ -2335,6 +2610,13 @@ module BtopState
         set release_lock_session_owner_session to text_field(release_lock_session_current.owner, "session", "")
         if release_lock_session_owner_pid is not release_lock_session_pid or release_lock_session_owner_session is not release_lock_session_session then
             give back {ok: no, released: no, message: "lock is owned by another session"}
+        end
+        set release_lock_session_owner_start to text_field(release_lock_session_current.owner, "proc_start", "")
+        if release_lock_session_owner_start is not "" then
+            set release_lock_session_identity to proc_identity(release_lock_session_owner_pid, "/proc")
+            if release_lock_session_identity.available is yes and release_lock_session_identity.start_time is not "" and release_lock_session_identity.start_time is not release_lock_session_owner_start then
+                give back {ok: no, released: no, message: "lock is owned by another process"}
+            end
         end
         set release_lock_session_recheck to read_lock(release_lock_session_path)
         if release_lock_session_recheck.ok is no then
@@ -2358,6 +2640,9 @@ module BtopState
         if text.trim(pulse_lock_path) is "" then
             give back nothing
         end
+        if path_valid(pulse_lock_path) is no then
+            give back nothing
+        end
         if is_text(pulse_lock_session) is no then
             give back nothing
         end
@@ -2375,6 +2660,9 @@ module BtopState
             give back 0
         end
         if text.trim(quarantine_count_path) is "" then
+            give back 0
+        end
+        if path_valid(quarantine_count_path) is no then
             give back 0
         end
         set quarantine_count_directory to parent_dir(quarantine_count_path)
@@ -2402,6 +2690,10 @@ module BtopState
         end
         if text.trim(checkpoint_health_path) is "" then
             set checkpoint_health_result.message to "no checkpoint path given"
+            give back checkpoint_health_result
+        end
+        if path_valid(checkpoint_health_path) is no then
+            set checkpoint_health_result.message to "invalid path"
             give back checkpoint_health_result
         end
         set checkpoint_health_result.path to checkpoint_health_path
@@ -2441,6 +2733,10 @@ module BtopState
             set lock_status_result.message to "no lock path given"
             give back lock_status_result
         end
+        if path_valid(lock_status_path) is no then
+            set lock_status_result.message to "invalid path"
+            give back lock_status_result
+        end
         set lock_status_result.path to lock_status_path
         set lock_status_result.present to files.exists(lock_status_path)
         if lock_status_result.present is no then
@@ -2455,7 +2751,7 @@ module BtopState
         set lock_status_result.valid to yes
         set lock_status_result.owner to lock_status_current.owner
         set lock_status_result.pid to number_field(lock_status_current.owner, "pid", 0)
-        set lock_status_result.alive to pid_alive(lock_status_result.pid, lock_status_root)
+        set lock_status_result.alive to lock_owner_live(lock_status_current.owner, lock_status_root)
         if lock_status_result.alive is yes then
             set lock_status_result.stale to no
         end
@@ -2540,7 +2836,7 @@ module BtopState
             give back nothing
         end
         set temp_file_pid_value to number_or_value(temp_file_pid_digits, 0)
-        if temp_file_pid_value <= 0 or temp_file_pid_value >= STATE_MAX_FINITE_NUMBER then
+        if temp_file_pid_value <= 0 or temp_file_pid_value > STATE_MAX_SAFE_INTEGER then
             give back nothing
         end
         if math.floor(temp_file_pid_value) is not temp_file_pid_value then
@@ -2557,6 +2853,10 @@ module BtopState
         end
         if text.trim(cleanup_orphan_prefixes_path) is "" then
             set cleanup_orphan_prefixes_result.message to "no path given"
+            give back cleanup_orphan_prefixes_result
+        end
+        if path_valid(cleanup_orphan_prefixes_path) is no then
+            set cleanup_orphan_prefixes_result.message to "invalid path"
             give back cleanup_orphan_prefixes_result
         end
         set cleanup_orphan_prefixes_directory to parent_dir(cleanup_orphan_prefixes_path)
@@ -2595,6 +2895,9 @@ module BtopState
         if text.trim(cleanup_checkpoint_temps_path) is "" then
             give back {ok: no, removed: 0, skipped: 0, message: "no checkpoint path given"}
         end
+        if path_valid(cleanup_checkpoint_temps_path) is no then
+            give back {ok: no, removed: 0, skipped: 0, message: "invalid path"}
+        end
         set cleanup_checkpoint_temps_base to base_name(cleanup_checkpoint_temps_path)
         give back cleanup_orphan_prefixes(cleanup_checkpoint_temps_path, [cleanup_checkpoint_temps_base + ".tmp.", cleanup_checkpoint_temps_base + BACKUP_SUFFIX + ".tmp.", cleanup_checkpoint_temps_base + ".restore.", cleanup_checkpoint_temps_base + QUARANTINE_MARK], cleanup_checkpoint_temps_root)
     end
@@ -2605,6 +2908,9 @@ module BtopState
         end
         if text.trim(cleanup_lock_temps_path) is "" then
             give back {ok: no, removed: 0, skipped: 0, message: "no lock path given"}
+        end
+        if path_valid(cleanup_lock_temps_path) is no then
+            give back {ok: no, removed: 0, skipped: 0, message: "invalid path"}
         end
         set cleanup_lock_temps_base to base_name(cleanup_lock_temps_path)
         give back cleanup_orphan_prefixes(cleanup_lock_temps_path, [cleanup_lock_temps_base + LOCK_SUFFIX + "."], cleanup_lock_temps_root)
