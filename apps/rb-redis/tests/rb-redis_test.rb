@@ -1301,10 +1301,16 @@ test "resp parser handles empty and null boundary frames"
     expect empty_get.response to be "$0\r\n\r\n"
     set server to empty_get.server
     set null_set to RbRedis.execute_text(server, 1, "*3\r\n$3\r\nSET\r\n$1\r\nn\r\n$-1\r\n")
-    expect null_set.response to be "+OK\r\n"
-    set server to null_set.server
-    set null_get to RbRedis.execute_text(server, 1, "*2\r\n$3\r\nGET\r\n$1\r\nn\r\n")
-    expect null_get.response to be "$0\r\n\r\n"
+    expect starts_with(null_set.response, "-ERR ") to be yes
+    expect contains(null_set.response, "null bulk") to be yes
+    expect RbRedis.store_get(null_set.server.store, "n").found to be no
+    set null_get to RbRedis.execute_text(null_set.server, 1, "*2\r\n$3\r\nGET\r\n$-1\r\n")
+    expect starts_with(null_get.response, "-ERR ") to be yes
+    expect contains(null_get.response, "null bulk") to be yes
+    set server to null_get.server
+    set null_del to RbRedis.execute_text(server, 1, "*2\r\n$3\r\nDEL\r\n$-1\r\n")
+    expect starts_with(null_del.response, "-ERR ") to be yes
+    expect contains(null_del.response, "null bulk") to be yes
 end
 test "listener and cli boundaries reject duplicate ports and out-of-range values"
     import RbRedis

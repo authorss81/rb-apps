@@ -1,0 +1,238 @@
+test "app-fix-126 final hardening: CONFIG and print-config never echo requirepass"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set secured to RbRedis.execute_text(server, 1, "CONFIG SET requirepass secret-value\r\n")
+    expect secured.response to be "+OK\r\n"
+    set denied to RbRedis.execute_text(secured.server, 1, "CONFIG GET requirepass\r\n")
+    expect starts_with(denied.response, "-NOAUTH") to be yes
+    set authed to RbRedis.execute_text(denied.server, 1, "AUTH secret-value\r\n")
+    expect authed.response to be "+OK\r\n"
+    set read_back to RbRedis.execute_text(authed.server, 1, "CONFIG GET requirepass\r\n")
+    expect contains(read_back.response, "******") to be yes
+    expect contains(read_back.response, "secret-value") to be no
+    set all to RbRedis.execute_text(read_back.server, 1, "CONFIG GET *\r\n")
+    expect contains(all.response, "******") to be yes
+    expect contains(all.response, "secret-value") to be no
+    expect RbRedis.execute_text(all.server, 1, "PING\r\n").response to be "+PONG\r\n"
+    set cli to RbRedis.run_command(["--requirepass", "secret-value", "--print-config"])
+    expect cli.ok to be yes
+    expect contains(cli.output, "requirepass=******") to be yes
+    expect contains(cli.output, "secret-value") to be no
+end
+
+test "app-fix-126 final hardening: snapshot checksums verify all 256 bits and exact digest length"
+    import RbRedis
+    set encoded to trim(RbRedis.snapshot_encode(RbRedis.new_server(0)).text)
+    set body to RbRedis.slice_safe(encoded, 65, length(encoded) - 65)
+    set digest to RbRedis.slice_safe(encoded, 0, 64)
+    set last to RbRedis.char_at(digest, 63)
+    set replacement to "0"
+    if last is "0" then
+        set replacement to "1"
+    end
+    set flipped to RbRedis.slice_safe(digest, 0, 63) + replacement + " " + body
+    set rejected_flip to RbRedis.snapshot_decode(flipped)
+    expect rejected_flip.ok to be no
+    expect contains(rejected_flip.message, "checksum") to be yes
+    set short_digest to RbRedis.slice_safe(digest, 0, 63) + " " + body
+    expect RbRedis.snapshot_decode(short_digest).ok to be no
+    set long_digest to digest + "0 " + body
+    expect RbRedis.snapshot_decode(long_digest).ok to be no
+    expect RbRedis.snapshot_decode(digest + " " + body).ok to be yes
+end
+
+test "app-fix-126 final hardening: HMAC-SHA256 matches RFC 4231 known answer"
+    import RbRedis
+    set mac to RbRedis.hmac_sha256("Jefe", "what do ya want for nothing?")
+    expect mac to be "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    expect RbRedis.hmac_sha256("key", "The quick brown fox jumps over the lazy dog") to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+end
+
+test "app-fix-126 final hardening: snapshot load enforces configured key byte and value limits"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_limits.snapshot"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+    set source to RbRedis.new_server(0)
+    set source to RbRedis.accept_client(source, 1).server
+    set source to RbRedis.execute_text(source, 1, "SET a aa\r\n").server
+    set source to RbRedis.execute_text(source, 1, "SET b bb\r\n").server
+    files.write(path, RbRedis.snapshot_encode(source).text)
+
+    set key_limited to RbRedis.configure_server(RbRedis.new_server(0), {max_keys: 1})
+    expect key_limited.ok to be yes
+    set key_loaded to RbRedis.load_snapshot(key_limited.server, path)
+    expect key_loaded.ok to be no
+    expect contains(key_loaded.message, "key limit") to be yes
+
+    set byte_limited to RbRedis.configure_server(RbRedis.new_server(0), {max_store_bytes: 5})
+    expect byte_limited.ok to be yes
+    set byte_loaded to RbRedis.load_snapshot(byte_limited.server, path)
+    expect byte_loaded.ok to be no
+    expect contains(byte_loaded.message, "byte limit") to be yes
+
+    set value_limited to RbRedis.configure_server(RbRedis.new_server(0), {max_value_size: 1})
+    expect value_limited.ok to be yes
+    set value_loaded to RbRedis.load_snapshot(value_limited.server, path)
+    expect value_loaded.ok to be no
+    expect contains(value_loaded.message, "value limit") to be yes
+
+    set allowed to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect allowed.ok to be yes
+    expect allowed.entries to be 2
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+end
+
+test "app-fix-126 final hardening: AOF whitespace is no-op between frames and consistent across verify replay repair"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_whitespace.aof"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+    set first to "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
+    set second to "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n2\r\n"
+    set gap to "\r\n \t\r\n"
+    set tail to "\r"
+    files.write(path, first + gap + second + tail)
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.invalid to be no
+    expect verified.frames to be 2
+    expect verified.truncated to be yes
+    expect verified.valid_bytes to be length(first + gap + second)
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 2
+    expect replayed.recovered to be yes
+    expect RbRedis.store_get(replayed.server.store, "a").value to be "1"
+    expect RbRedis.store_get(replayed.server.store, "b").value to be "2"
+    set repaired to RbRedis.aof_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.frames to be 2
+    expect files.read(path) to be first + gap + second
+    set verified_after to RbRedis.aof_verify(path)
+    expect verified_after.ok to be yes
+    expect verified_after.frames to be 2
+    expect verified_after.truncated to be no
+
+    files.write(path, "  \t\r\nSET injected yes\r\n")
+    set invalid_verify to RbRedis.aof_verify(path)
+    set invalid_replay to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect invalid_verify.ok to be no
+    expect invalid_verify.invalid to be yes
+    expect invalid_replay.ok to be no
+    expect RbRedis.store_get(invalid_replay.server.store, "injected").found to be no
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+end
+
+test "app-fix-126 final hardening: WATCH conflicts fail closed when versions are evicted"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET ghost 1\r\n").server
+    set server to RbRedis.execute_text(server, 1, "WATCH ghost\r\n").server
+    set versions to [{key: "ghost", version: RbRedis.version_get(server, "ghost")}]
+    set i to 0
+    while i < 10000
+        set versions to push(versions, {key: "dummy" + to_text(i), version: 1})
+        set i to i + 1
+    end
+    set server.versions to versions
+    set server to RbRedis.version_set(server, "ghost", RbRedis.version_get(server, "ghost") + 1)
+    expect RbRedis.version_present(server, "ghost") to be no
+    set present_conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET x 1\r\nEXEC\r\n")
+    expect present_conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(present_conflict.server.store, "x").found to be no
+
+    set absent to RbRedis.new_server(0)
+    set absent to RbRedis.accept_client(absent, 1).server
+    set absent to RbRedis.execute_text(absent, 1, "WATCH ghost\r\n").server
+    set absent_versions to [{key: "ghost", version: 1}]
+    set j to 0
+    while j < 10000
+        set absent_versions to push(absent_versions, {key: "other" + to_text(j), version: 1})
+        set j to j + 1
+    end
+    set absent.versions to absent_versions
+    set absent to RbRedis.version_set(absent, "ghost", 2)
+    expect RbRedis.version_present(absent, "ghost") to be no
+    set absent_conflict to RbRedis.execute_text(absent, 1, "MULTI\r\nSET y 1\r\nEXEC\r\n")
+    expect absent_conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(absent_conflict.server.store, "y").found to be no
+end
+
+test "app-fix-126 final hardening: client metadata and watched keys have byte budgets"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set oversized to text.pad("", 5000, "n")
+    set long_name to RbRedis.execute_text(server, 1, "CLIENT SETNAME " + oversized + "\r\n")
+    expect contains(long_name.response, "too long") to be yes
+    set long_info to RbRedis.execute_text(long_name.server, 1, "CLIENT SETINFO LIB-NAME " + oversized + "\r\n")
+    expect contains(long_info.response, "too long") to be yes
+
+    set watch_server to RbRedis.new_server(0)
+    set watch_server to RbRedis.accept_client(watch_server, 1).server
+    set long_key to text.pad("", 5000, "k")
+    set long_watch to RbRedis.execute_text(watch_server, 1, "WATCH " + long_key + "\r\n")
+    expect starts_with(long_watch.response, "-ERR ") to be yes
+    expect contains(long_watch.response, "too large") to be yes
+
+    set keys to ["WATCH"]
+    set i to 0
+    while i < 300
+        set keys to push(keys, "w" + text.pad("", 4000, "k") + to_text(i))
+        set i to i + 1
+    end
+    set wide_watch to RbRedis.execute_command(watch_server, 1, keys)
+    expect starts_with(wide_watch.response, "-ERR ") to be yes
+    expect contains(wide_watch.response, "watched key bytes") to be yes
+end
+
+test "app-fix-126 final hardening: path control characters and base validation are rejected"
+    import RbRedis
+    expect RbRedis.path_is_safe("tests/\u0000x") to be no
+    expect RbRedis.path_is_safe("tests/\u007fx") to be no
+    expect RbRedis.path_is_safe("tests/\u0085x") to be no
+    expect RbRedis.path_is_safe("tests/\u009fx") to be no
+    expect RbRedis.path_is_safe("tests/\u2028x") to be no
+    expect RbRedis.path_is_safe("tests/\u2029x") to be no
+    expect RbRedis.path_is_safe("tests/\u202ex") to be no
+    expect RbRedis.path_is_safe("tests/\u2066x") to be no
+    expect RbRedis.path_is_safe("tests/caf\u00e9.txt") to be yes
+    set absolute_base to RbRedis.path_resolve_under("/tmp", "x")
+    expect absolute_base.ok to be no
+    expect contains(absolute_base.message, "base path") to be yes
+    expect RbRedis.path_resolve_under("tests/../tests", "x").ok to be no
+    expect RbRedis.path_resolve_under(".", "tests/allowed.txt").ok to be yes
+    set repaired to RbRedis.aof_repair("tests/fixtures/escape_dir/repair.aof")
+    expect repaired.ok to be no
+    expect contains(repaired.message, "symlink") to be yes
+end

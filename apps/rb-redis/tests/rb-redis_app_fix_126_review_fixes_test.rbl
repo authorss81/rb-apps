@@ -1,0 +1,94 @@
+test "app-fix-126 review: CONFIG SET is atomic across multiple pairs"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set applied to RbRedis.execute_text(server, 1, "CONFIG SET timeout 5 appendonly no\r\n")
+    expect applied.response to be "+OK\r\n"
+    set before to RbRedis.execute_text(applied.server, 1, "CONFIG GET timeout\r\n")
+    expect contains(before.response, "5") to be yes
+    set failed to RbRedis.execute_text(applied.server, 1, "CONFIG SET timeout 10 unknown-param value\r\n")
+    expect starts_with(failed.response, "-ERR ") to be yes
+    expect contains(failed.response, "unknown configuration parameter") to be yes
+    set after to RbRedis.execute_text(failed.server, 1, "CONFIG GET timeout\r\n")
+    expect contains(after.response, "5") to be yes
+    expect contains(after.response, "10") to be no
+    expect failed.server.idle_timeout to be 5
+    expect failed.server.auth_password to be nothing
+end
+
+test "app-fix-126 review: failed multi-pair CONFIG SET restores earlier password and path changes"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set failed to RbRedis.execute_text(server, 1, "CONFIG SET requirepass secret maxclients not-a-number\r\n")
+    expect starts_with(failed.response, "-ERR ") to be yes
+    expect failed.server.auth_password to be nothing
+    expect RbRedis.execute_text(failed.server, 1, "PING\r\n").response to be "+PONG\r\n"
+end
+
+test "app-fix-126 review: random_choice_with_nonce consumes full 53-bit entropy"
+    import RbRedis
+    expect RbRedis.random_index_from_entropy(10, 4503599627370495) is not nothing to be yes
+    expect RbRedis.random_index_from_entropy(10, 9007199254740989) is not nothing to be yes
+    expect RbRedis.random_index_from_entropy(10, 9007199254740990) is nothing to be yes
+    expect RbRedis.random_index_from_entropy(10, 9007199254740991) is nothing to be yes
+    expect RbRedis.random_index_from_entropy(0, 0) is nothing to be yes
+    expect RbRedis.random_index_from_entropy(10, -1) is nothing to be yes
+end
+
+test "app-fix-126 review: RANDOMKEY advances per-call entropy across stable keyspaces"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MSET a 1 b 2 c 3 d 4\r\n").server
+    set seen to []
+    set i to 0
+    while i < 40
+        set reply to RbRedis.execute_text(server, 1, "RANDOMKEY\r\n")
+        expect starts_with(reply.response, "$1\r\n") to be yes
+        set seen to RbRedis.store_set(seen, reply.response, 1)
+        set server to reply.server
+        set i to i + 1
+    end
+    expect server.random_calls to be 40
+    expect length(seen) > 1 to be yes
+end
+
+test "app-fix-126 review: feed_client reports binary limitation consistently"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set rejected to RbRedis.feed_client(server, 1, 12345)
+    expect rejected.ok to be no
+    expect rejected.errors[0] to be "data is not text"
+    expect rejected.message to be "data is not text"
+    expect RbRedis.text_is_utf8("héllo") to be yes
+    expect RbRedis.text_is_utf8(123) to be no
+    set blank to RbRedis.snapshot_decode(nothing)
+    expect blank.ok to be no
+    expect contains(blank.message, "not text") to be yes
+    set missing to RbRedis.read_file_capped("tests/.rb_redis_fix126_absent_file", 1024, "snapshot")
+    expect missing.ok to be yes
+    expect missing.existed to be no
+end
+
+test "app-fix-126 review: INFO reports synchronous background persistence semantics"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set info to RbRedis.execute_text(server, 1, "INFO\r\n")
+    expect contains(info.response, "bgsave_sync:1") to be yes
+    expect contains(info.response, "aof_rewrite_sync:1") to be yes
+    expect contains(info.response, "rdb_bgsave_in_progress:0") to be yes
+    expect contains(info.response, "aof_rewrite_in_progress:0") to be yes
+    expect contains(info.response, "aof_appends:0") to be yes
+end
+
+test "app-fix-126 review: CONFIG RESETSTAT and unknown subcommands stay bounded"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    expect RbRedis.execute_text(server, 1, "CONFIG RESETSTAT\r\n").response to be "+OK\r\n"
+    set bad to RbRedis.execute_text(server, 1, "CONFIG NOPE\r\n")
+    expect starts_with(bad.response, "-ERR ") to be yes
+end

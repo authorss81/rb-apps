@@ -47,3 +47,37 @@
 - Evidence: Redblue exposes no `files.stat`/`files.size`, `files.read_chunk`, `fsync`, or advisory file-lock API; `files.lstat` is opportunistically probed in try/catch when available.
 - Current behavior: `read_file_capped` checks any numeric size returned by `files.lstat` before reading when available and always checks `byte_length` after reading; AOF writes use append/temp-rename and cap byte counts before writing or logging.
 - Needed from core: pre-read file metadata/streaming reads and an fsync/lock primitive.
+
+## [BLOCKED_BY_CORE] REDIS-009 - Arbitrary binary strings unavailable
+- Impact: RESP2 bulk strings are byte-counted on the wire, but Redblue text values can only hold valid UTF-8. Keys and values containing arbitrary non-UTF-8 bytes cannot be stored losslessly.
+- Evidence: Redblue v0.8.0 text literals and `bytes_text`/`bytes_from_text` require valid UTF-8; no first-class byte-string value type or binary-safe string primitive is exposed.
+- Current behavior: `feed_client` validates the UTF-8 round trip and rejects non-UTF-8 input with an explicit error instead of throwing. Wire framing, `strlen`, ranges, and snapshot/AOF byte counts remain byte-exact for valid UTF-8 payloads. Full binary-safe key/value storage requires core support.
+- Needed from core: a first-class byte-string value type (or opaque byte buffer) that can be stored, compared, returned, and serialized without UTF-8 decoding.
+
+## Notes
+- Review app-fix-126 hardening: snapshot decoding now branches strictly on the configured key before any MAC, validates the declared integrity mode before accepting a digest, and never accepts an unkeyed SHA-256 snapshot when a key is configured. Constant-time comparison rejects differing byte lengths (including NUL-padding aliases) and handles invalid or empty input types. Snapshot JSON passes a bounded structural guard (32-level depth limit, key-count cap, 64-byte key-name cap, `__proto__`/`constructor`/`prototype` denylist) before `json.parse`. `purge_expired` uses an `expires_min` minimum-deadline fast path with incremental lower-bound maintenance. `write_file_atomic` re-checks the target and temp path for symlinks before and after writing, and `feed_client` rejects invalid UTF-8 explicitly. README now labels `rb-redis` as an embeddable deterministic engine rather than a live TCP server. Added `rb-redis_app_fix_126_final_edge_cases_test.rbl`.
+
+## Notes - review app-fix-126 minor hardening
+- Whitespace-only `requirepass`/`auth_password`/`snapshot_key` values are now
+  rejected by `configure_server`, `CONFIG SET`, and CLI option parsing instead
+  of silently downgrading auth or snapshot integrity. `auth_configured` fails
+  closed for any text password, and snapshot encode/decode reject whitespace
+  keys explicitly.
+- `constant_time_equal` hashes both inputs to fixed-size SHA-256 digests and
+  compares exactly 32 digest bytes, so comparison loop timing is independent of
+  input length while still rejecting empty, non-text, and NUL-padding inputs.
+- Live command execution rejects null bulk arguments at dispatch (matching
+  AOF/replay frame validation), `sanitize_error_text` caps output at
+  `MAX_INLINE_LENGTH` including the truncation marker, `now_millis` clamps
+  unsafe/fractional clocks to safe-integer bounds, `random_choice_with_nonce`
+  is documented as deterministic non-cryptographic selection for RANDOMKEY and
+  returns nothing instead of an unconditional first-entry fallback, and store
+  byte caches are recomputed on delete / negative drift so capacity checks
+  cannot be undercounted.
+- `remove_quiet` now calls `files.delete` directly (the prior symlink branch was
+  identical dead code). Post-write temporary-path symlink checks were added to
+  atomic write/snapshot paths. Descriptor-relative `O_NOFOLLOW` persistence
+  writes and elimination of the remaining validation-to-write race are still
+  [BLOCKED_BY_CORE] under REDIS-007/REDIS-008; symlink-rejection tests covering
+  write, snapshot save/load, AOF append/rewrite/verify/repair, and reads are in
+  `rb-redis_app_fix_126_minor_hardening_test.rbl`.

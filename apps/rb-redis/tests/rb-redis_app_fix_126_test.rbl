@@ -3,13 +3,21 @@ test "app-fix-126: whitespace-only requirepass cannot silently enable or disable
     set server to RbRedis.new_server(0)
     set server to RbRedis.accept_client(server, 1).server
     set configured to RbRedis.configure_server(RbRedis.new_server(0), {requirepass: "   "})
-    expect configured.ok to be yes
+    expect configured.ok to be no
+    expect contains(configured.message, "whitespace") to be yes
     expect RbRedis.auth_configured(configured.server) to be no
+    set configured_empty to RbRedis.configure_server(RbRedis.new_server(0), {requirepass: ""})
+    expect configured_empty.ok to be no
+    set configured_ws_pw to RbRedis.configure_server(RbRedis.new_server(0), {auth_password: "\t \n"})
+    expect configured_ws_pw.ok to be no
+    set configured_ws_key to RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: "   "})
+    expect configured_ws_key.ok to be no
+    expect contains(configured_ws_key.message, "whitespace") to be yes
 
     set set_pass to RbRedis.execute_text(server, 1, "CONFIG SET requirepass \"   \"\r\n")
-    expect set_pass.response to be "+OK\r\n"
+    expect starts_with(set_pass.response, "-ERR ") to be yes
+    expect contains(set_pass.response, "whitespace") to be yes
     expect RbRedis.auth_configured(set_pass.server) to be no
-    expect contains(RbRedis.execute_text(set_pass.server, 1, "CONFIG GET requirepass\r\n").response, "requirepass") to be yes
     set allowed to RbRedis.execute_text(set_pass.server, 1, "SET after_ws 1\r\n")
     expect allowed.response to be "+OK\r\n"
     expect RbRedis.store_get(allowed.server.store, "after_ws").value to be "1"

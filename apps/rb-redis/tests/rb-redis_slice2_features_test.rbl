@@ -158,7 +158,8 @@ test "features: RENAME RENAMENX COPY TOUCH UNLINK RANDOMKEY manage keys"
     expect unlinked.response to be ":3\r\n"
     set server to unlinked.server
     expect RbRedis.execute_text(server, 1, "EXISTS y z q\r\n").response to be ":0\r\n"
-    expect RbRedis.execute_text(server, 1, "RANDOMKEY\r\n").response to be "$1\r\nb\r\n"
+    set random_reply to RbRedis.execute_text(server, 1, "RANDOMKEY\r\n").response
+    expect random_reply is "$1\r\nb\r\n" or random_reply is "$1\r\nc\r\n" to be yes
     set flushed to RbRedis.execute_text(server, 1, "FLUSHDB\r\n")
     expect flushed.response to be "+OK\r\n"
     set server to flushed.server

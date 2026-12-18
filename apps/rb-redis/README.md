@@ -1,9 +1,13 @@
 # rb-redis
 
-`rb-redis` is a pure-Redblue RESP2 key-value server with a deterministic,
-multi-client event loop. It parses the Redis wire protocol, keeps an in-memory
-keyspace, and multiplexes independent connection buffers through `accept`,
-`data`, `close`, `eof`, `tick`, and `shutdown` events.
+`rb-redis` is a pure-Redblue RESP2 key-value engine packaged as an embeddable,
+deterministic multi-client library. It parses the Redis wire protocol, keeps an
+in-memory keyspace, and multiplexes independent connection buffers through
+`accept`, `data`, `close`, `eof`, `tick`, and `shutdown` events. It does not
+bind a TCP port: Redblue exposes no server-socket API, so production use is
+either in-process embedding through `dispatch_event`/`feed_client` or a
+transport adapter supplied by the host. It must not be presented as a live
+network daemon.
 
 Slice 2 focuses on concurrent client handling and production hardening:
 checksummed snapshot persistence, append-only replay, optimistic transactions,
@@ -76,8 +80,12 @@ timing-dependent sleeps.
   `QUIT` (including `PING`, `PING <payload>`, admin and persistence commands,
   and queued `EXEC` equivalents) requires an authenticated client and otherwise
   returns `-NOAUTH Authentication required.`. Password and snapshot MAC checks
-  reject empty inputs, compare fixed-size SHA-256 digests in constant time,
-  and never reflect attacker-controlled payloads before authentication.
+  reject empty or whitespace-only secrets at configuration time instead of
+  silently disabling auth/integrity, reject empty inputs at comparison time,
+  compare full 256-bit SHA-256 digests in constant time independent of input
+  length, and never reflect attacker-controlled payloads before authentication.
+  `CONFIG GET requirepass` and `--print-config` return `******` instead of the
+  shared secret, so an authenticated client cannot recover the password.
 - Atomic persistence writes use randomized unique temporary siblings and
   re-check symlink targets before rename; the first snapshot save rewrites any
   stale `.bak` generation so corrupt-primary recovery cannot resurrect unrelated
@@ -91,11 +99,14 @@ timing-dependent sleeps.
   configure the maximum string value size (default 1 MiB, capped at
   `MAX_STRING_SIZE`). `SET`, `SETEX`, `PSETEX`, `GETSET`, `SETNX`, `MSET`,
   `APPEND`, and `SETRANGE` enforce the limit before mutating state.
-- Protocol hardening: RESP error messages strip CR/LF and control characters,
-  inline commands cap token length and argument count, each `data` event runs a
-  bounded number of commands (`DEFAULT_MAX_COMMANDS`), bulk payloads are framed
-  byte-exactly for multibyte text, and integer/TTL/deadline arithmetic uses
-  exact decimal-string helpers at int64 boundaries.
+- Protocol hardening: RESP error messages strip CR/LF and control characters
+  and are capped at `MAX_INLINE_LENGTH`, live commands reject null bulk
+  arguments (as do AOF/replay frames), inline commands cap token length and
+  argument count, glob commands share a per-command step budget, each `data`
+  event runs a bounded number of commands (`DEFAULT_MAX_COMMANDS`), bulk
+  payloads are framed byte-exactly for multibyte text, and integer/TTL/deadline
+  arithmetic uses exact decimal-string helpers at int64 boundaries with
+  safe-integer clock clamping.
 - AOF append failures roll back the in-memory mutation; transactional `EXEC`
   also restores the AOF file contents and in-memory state when logging fails.
 - Persistence commands `SAVE`, `BGSAVE`, `LASTSAVE`, and `BGREWRITEAOF`, plus
@@ -253,8 +264,13 @@ rb run src/modules/RbRedis.rbl --command CONFIG GET requirepass --requirepass se
 
 Append-only files are raw RESP command frames. `aof_replay` applies every
 complete frame and tolerates a truncated final frame (reporting `recovered`),
-while a malformed frame stops replay and returns `ok` as `no`. `aof_rewrite`
-writes one `SET` per live key through a temporary file and rename.
+while a malformed frame stops replay and returns `ok` as `no`. Whitespace
+between frames is ignored as a no-op consistently by `aof_verify`,
+`aof_replay`, and `aof_repair`; a whitespace-only tail is reported as a
+truncated tail. `aof_rewrite` writes one `SET` per live key through a temporary
+file and rename using a linear chunk join. Snapshot loads enforce the
+configured key, store-byte, and value-size limits, and WATCH conflicts fail
+closed if its key version is evicted.
 
 `--appendonly yes` enables server-level write logging. Every accepted write is
 appended after it succeeds, so failed commands and aborted `EXEC` blocks never
@@ -469,6 +485,13 @@ clean AOF is a no-op that leaves the original prefix intact.
 
 ## Core limitations
 
+Binary safety: Redblue text values are UTF-8 strings and the runtime exposes no
+first-class arbitrary-byte string type, so RESP bulk payloads are byte-counted
+but must remain valid UTF-8 while stored. `feed_client` validates the UTF-8
+round trip and rejects invalid data with a clear error instead of throwing;
+non-UTF-8 Redis keys/values require core byte-string support (logged as
+`REDIS-009`).
+
 Redblue v0.8.0 exposes HTTP client calls such as `network.get` and
 `network.post`, but no TCP bind, listen, accept, socket-readiness, select, or
 poll API. `rb-redis` therefore implements the protocol and a complete
@@ -487,3 +510,28 @@ No native keyed MAC or HMAC function is usable in Redblue v0.8.0
 snapshot integrity uses a pure-Redblue HMAC-SHA256 implementation built from
 `hash_sha256` and byte-level XOR. All core gaps are recorded in
 `docs/ledger/rb-redis.md` (`REDIS-001` through `REDIS-008`).
+
+## Protocol Limitations and Semantics
+
+- **Binary payloads (REDIS-004)**: Redblue text is UTF-8, so rb-redis stores
+  text values only. `feed_client` rejects non-text data with `data is not
+  text` and invalid UTF-8 payloads with `binary payloads are not supported:
+  rb-redis stores UTF-8 text only (REDIS-004)`. AOF replay, snapshot loading,
+  and the CLI reject non-UTF-8 files through `read_file_capped` with the same
+  binary-unsupported message, so ingest paths fail consistently rather than
+  accepting partially decoded bytes.
+- **`RANDOMKEY` entropy**: selection derives 53 bits from a SHA-256 digest
+  (13 hex digits plus one parity bit) and rejects out-of-range draws against
+  the modulo limit. The nonce advances on every call through a per-server
+  monotonic counter, so repeated `RANDOMKEY` calls over a stable keyspace do
+  not return a fixed key. This is deterministic and not a cryptographic RNG.
+- **`SAVE`/`BGSAVE`/`BGREWRITEAOF` are synchronous**: Redblue has no threads,
+  timers, or background jobs (REDIS-002), so these commands block the
+  cooperative event loop while writing. Their work is bounded to
+  `MAX_SYNC_BACKGROUND_ENTRIES` (250000) entries per call, larger stores are
+  refused, and `INFO` reports `bgsave_sync:1` / `aof_rewrite_sync:1` with
+  `_in_progress:0` instead of pretending real asynchronous execution.
+- **`CONFIG SET` is atomic for multi-pair commands**: all pairs are validated
+  and applied in order; if any pair fails, the earlier configuration fields
+  (`aof_*`, paths, password, limits, timeouts) are restored before the error
+  reply is returned.

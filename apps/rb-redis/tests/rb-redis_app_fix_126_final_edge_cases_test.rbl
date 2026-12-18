@@ -1,0 +1,141 @@
+test "app-fix-126 edge: constant_time_equal rejects length and NUL padding aliases"
+    import RbRedis
+    expect RbRedis.constant_time_equal("abc", "abc") to be yes
+    expect RbRedis.constant_time_equal("abc", "abc\u0000") to be no
+    expect RbRedis.constant_time_equal("abc\u0000", "abc") to be no
+    expect RbRedis.constant_time_equal("a\u0000b", "a\u0000b") to be yes
+    expect RbRedis.constant_time_equal("a\u0000b", "a\u0000c") to be no
+    expect RbRedis.constant_time_equal("a\u0000b", "a\u0000b\u0000") to be no
+    expect RbRedis.constant_time_equal("secret", "secret ") to be no
+    expect RbRedis.constant_time_equal("secret ", "secret") to be no
+end
+
+test "app-fix-126 edge: keyed snapshot decode never accepts unkeyed SHA-256"
+    import RbRedis
+    set key to "downgrade-key"
+    set keyed_server to RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: key}).server
+    set keyed_server to RbRedis.accept_client(keyed_server, 1).server
+    set keyed_server to RbRedis.execute_text(keyed_server, 1, "SET k v\r\n").server
+    set encoded to trim(RbRedis.snapshot_encode(keyed_server).text)
+    set body to RbRedis.slice_safe(encoded, 65, length(encoded) - 65)
+
+    // Valid keyed snapshot still loads.
+    expect RbRedis.snapshot_decode_keyed(encoded, key).ok to be yes
+
+    // Swap the MAC for a valid unkeyed SHA-256 of the same body: must fail.
+    set sha_downgrade to hash_sha256(body) + " " + body
+    set downgrade to RbRedis.snapshot_decode_keyed(sha_downgrade, key)
+    expect downgrade.ok to be no
+    expect contains(downgrade.message, "checksum") to be yes
+
+    // A body declaring hmac but carrying a SHA-256 digest must fail.
+    set fake_payload to {format: "rb-redis-snapshot", version: 1, integrity: "hmac-sha256-v1", integrity_profile: "keyed-sha256-v1", entries: [], expires: [], clock: 0}
+    set fake_body to json.stringify(fake_payload)
+    set fake_decoded to RbRedis.snapshot_decode_keyed(hash_sha256(fake_body) + " " + fake_body, key)
+    expect fake_decoded.ok to be no
+    expect contains(fake_decoded.message, "checksum") to be yes
+
+    // A valid unkeyed snapshot cannot load when a key is configured.
+    set unkeyed to RbRedis.snapshot_encode(RbRedis.new_server(0)).text
+    set unkeyed_with_key to RbRedis.snapshot_decode_keyed(unkeyed, key)
+    expect unkeyed_with_key.ok to be no
+    expect contains(unkeyed_with_key.message, "unkeyed") to be yes
+
+    // Keyed snapshots and keyed-mode payloads require a key when none is given.
+    expect contains(RbRedis.snapshot_decode_keyed(encoded, nothing).message, "requires a key") to be yes
+    expect contains(RbRedis.snapshot_decode(sha_downgrade).message, "requires a key") to be yes
+end
+
+test "app-fix-126 edge: snapshot JSON structure guard rejects prototype keys, deep nesting, and oversized keys"
+    import RbRedis
+    set proto_body to "{\"format\":\"rb-redis-snapshot\",\"version\":1,\"__proto__\":{\"polluted\":true},\"integrity\":\"\",\"entries\":[],\"expires\":[]}"
+    set proto_decode to RbRedis.snapshot_decode(hash_sha256(proto_body) + " " + proto_body)
+    expect proto_decode.ok to be no
+    expect contains(proto_decode.message, "forbidden key") to be yes
+
+    set ctor_body to "{\"format\":\"rb-redis-snapshot\",\"version\":1,\"constructor\":1,\"entries\":[]}"
+    set ctor_decode to RbRedis.snapshot_decode(hash_sha256(ctor_body) + " " + ctor_body)
+    expect ctor_decode.ok to be no
+    expect contains(ctor_decode.message, "forbidden key") to be yes
+
+    set open to ""
+    set close to ""
+    set depth_i to 0
+    while depth_i < 40
+        set open to open + "["
+        set close to close + "]"
+        set depth_i to depth_i + 1
+    end
+    set deep_body to "{\"format\":\"rb-redis-snapshot\",\"version\":1,\"integrity\":\"\",\"deep\":" + open + close + ",\"entries\":[]}"
+    set deep_decode to RbRedis.snapshot_decode(hash_sha256(deep_body) + " " + deep_body)
+    expect deep_decode.ok to be no
+    expect contains(deep_decode.message, "not valid JSON") to be yes
+
+    set unbalanced to "{\"format\":\"rb-redis-snapshot\",\"version\":1,\"integrity\":\"\",\"entries\":["
+    set unbalanced_decode to RbRedis.snapshot_decode(hash_sha256(unbalanced) + " " + unbalanced)
+    expect unbalanced_decode.ok to be no
+    expect contains(unbalanced_decode.message, "not valid JSON") to be yes
+
+    set long_name to text.pad("", 70, "k")
+    set long_body to "{\"format\":\"rb-redis-snapshot\",\"version\":1,\"integrity\":\"\"," + "\"" + long_name + "\":1,\"entries\":[]}"
+    set long_decode to RbRedis.snapshot_decode(hash_sha256(long_body) + " " + long_body)
+    expect long_decode.ok to be no
+    expect contains(long_decode.message, "oversized key") to be yes
+
+    set malformed_mode_body to "{\"format\":\"rb-redis-snapshot\",\"version\":1,\"integrity\":123,\"entries\":[]}"
+    set malformed_mode to RbRedis.snapshot_decode(hash_sha256(malformed_mode_body) + " " + malformed_mode_body)
+    expect malformed_mode.ok to be no
+    expect contains(malformed_mode.message, "malformed integrity mode") to be yes
+
+    // Normal snapshots remain loadable through the guard.
+    set good to RbRedis.snapshot_encode(RbRedis.new_server(0)).text
+    expect RbRedis.snapshot_decode(good).ok to be yes
+end
+
+test "app-fix-126 edge: expiry purge uses a minimum-deadline fast path and recomputes it"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server.clock to 10
+    set server to RbRedis.execute_text(server, 1, "SET k v EX 10\r\n").server
+    expect is_list(server.expires) to be yes
+    expect length(server.expires) to be 1
+    expect server.expires_min is not nothing to be yes
+
+    // Before the earliest deadline nothing is scanned or removed.
+    set early to RbRedis.purge_expired(server)
+    expect length(early.expires) to be 1
+    expect RbRedis.store_get(early, "k").found to be yes
+
+    // A later EXPIRE keeps a valid lower bound and still purges correctly.
+    set server to RbRedis.execute_text(server, 1, "EXPIRE k 100\r\n").server
+    set server.clock to 50
+    set mid to RbRedis.purge_expired(server)
+    expect length(mid.expires) to be 1
+    expect RbRedis.store_get(mid, "k").found to be yes
+    expect mid.expires_min is not nothing to be yes
+
+    set server to mid
+    set server.clock to 200
+    set late to RbRedis.purge_expired(server)
+    expect length(late.expires) to be 0
+    expect RbRedis.store_get(late, "k").found to be no
+    expect late.expires_min is nothing to be yes
+
+    // Servers with no expiry set stay on the O(1) path.
+    set bare to RbRedis.new_server(0)
+    set bare_purged to RbRedis.purge_expired(bare)
+    expect length(bare_purged.expires) to be 0
+    expect bare_purged.expires_min is nothing to be yes
+end
+
+test "app-fix-126 edge: snapshot decode bounds unkeyed integrity and rejects malformed snapshots"
+    import RbRedis
+    set wrong_len to "abc " + "{}"
+    expect RbRedis.snapshot_decode(wrong_len).ok to be no
+    set upper to RbRedis.snapshot_encode(RbRedis.new_server(0)).text
+    set upper_clean to trim(upper)
+    set upper_body to RbRedis.slice_safe(upper_clean, 65, length(upper_clean) - 65)
+    set upper_digest to RbRedis.slice_safe(upper_clean, 0, 64)
+    expect RbRedis.snapshot_decode(upper_digest + " " + upper_body).ok to be yes
+end

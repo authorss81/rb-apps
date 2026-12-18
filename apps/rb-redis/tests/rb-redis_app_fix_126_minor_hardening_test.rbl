@@ -1,0 +1,201 @@
+test "app-fix-126 minor: sanitize_error_text caps output at MAX_INLINE_LENGTH"
+    import RbRedis
+    set short to RbRedis.sanitize_error_text("line1\r\nline2\tend")
+    expect contains(short, "\r") to be no
+    expect contains(short, "\n") to be no
+    expect contains(short, "\t") to be no
+    expect short to be "line1  line2 end"
+end
+
+test "app-fix-126 minor: now_millis stays a safe integer for extreme clocks"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    expect RbRedis.now_millis(server) to be 0
+    set server.clock to 10
+    expect RbRedis.now_millis(server) to be 10000
+    set server.clock to 9007199254740
+    expect RbRedis.now_millis(server) to be 9007199254740000
+    set server.clock to 9007199254740991
+    set huge_now to RbRedis.now_millis(server)
+    expect floor(huge_now) is huge_now to be yes
+    expect huge_now <= 9007199254740991 to be yes
+    expect huge_now to be 9007199254740991
+    set server.clock to 1.5
+    expect RbRedis.now_millis(server) to be 0
+    set server.clock to -5
+    expect RbRedis.now_millis(server) to be 0
+
+    set server.clock to 10
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET expiring value EX 10\r\n").server
+    expect RbRedis.store_get(server, "expiring").found to be yes
+    set server.clock to 9007199254740991
+    set purged to RbRedis.purge_expired(server)
+    expect RbRedis.store_get(purged, "expiring").found to be no
+end
+
+test "app-fix-126 minor: live commands reject null bulk arguments"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET existing keep\r\n").server
+    set bad_get to RbRedis.execute_text(server, 1, "*2\r\n$3\r\nGET\r\n$-1\r\n")
+    expect starts_with(bad_get.response, "-ERR ") to be yes
+    expect contains(bad_get.response, "null bulk") to be yes
+    set bad_set to RbRedis.execute_text(bad_get.server, 1, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$-1\r\n")
+    expect starts_with(bad_set.response, "-ERR ") to be yes
+    expect RbRedis.store_get(bad_set.server.store, "k").found to be no
+    set bad_key to RbRedis.execute_text(bad_set.server, 1, "*3\r\n$3\r\nSET\r\n$-1\r\nv\r\n")
+    expect starts_with(bad_key.response, "-ERR ") to be yes
+    set bad_name to RbRedis.execute_text(bad_key.server, 1, "*1\r\n$-1\r\n")
+    expect starts_with(bad_name.response, "-ERR ") to be yes
+    set bad_mset to RbRedis.execute_text(bad_name.server, 1, "*3\r\n$4\r\nMSET\r\n$1\r\na\r\n$-1\r\n")
+    expect starts_with(bad_mset.response, "-ERR ") to be yes
+    expect RbRedis.store_get(bad_mset.server.store, "a").found to be no
+    set bad_queue to RbRedis.execute_text(bad_mset.server, 1, "MULTI\r\n*3\r\n$3\r\nSET\r\n$1\r\nq\r\n$-1\r\n")
+    expect contains(bad_queue.response, "null bulk") to be yes
+    set after_discard to RbRedis.execute_text(bad_queue.server, 1, "DISCARD\r\n")
+    expect after_discard.response to be "+OK\r\n"
+    set after_get to RbRedis.execute_text(after_discard.server, 1, "GET existing\r\n")
+    expect after_get.response to be "$4\r\nkeep\r\n"
+    expect RbRedis.store_get(after_get.server.store, "q").found to be no
+end
+
+test "app-fix-126 minor: store byte cache is recomputed and cannot undercount"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET a 111\r\nSET b 222\r\n").server
+    expect server.store_bytes to be 8
+    set limited to RbRedis.execute_text(server, 1, "CONFIG SET max-store-bytes 4\r\n")
+    expect limited.response to be "+OK\r\n"
+    set server to limited.server
+    set server.store_bytes to 1
+    set deleted to RbRedis.execute_text(server, 1, "DEL a\r\n")
+    expect deleted.response to be ":1\r\n"
+    expect deleted.server.store_bytes to be 4
+    expect deleted.server.store_bytes >= 0 to be yes
+    set rejected to RbRedis.execute_text(deleted.server, 1, "SET c 1\r\n")
+    expect starts_with(rejected.response, "-ERR ") to be yes
+    expect contains(rejected.response, "byte limit") to be yes
+    expect RbRedis.store_get(rejected.server.store, "c").found to be no
+    set negative_cache to RbRedis.new_server(0)
+    set negative_cache.store to [{key: "k", value: "vv"}]
+    set negative_cache.store_bytes to -100
+    set negative_cache.store_bytes_count to 1
+    expect RbRedis.store_cached_bytes(negative_cache) to be 3
+    set negative_cache.store_index to collections.defaultdict(nothing)
+    set negative_cache.store_index_count to 0
+    set synced to RbRedis.server_store_delete(negative_cache, "k")
+    expect synced.server.store_bytes to be 0
+    expect synced.server.store_bytes >= 0 to be yes
+end
+
+test "app-fix-126 minor: remove_quiet and config glob budgets stay hardened"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_remove_quiet.txt"
+    files.write(path, "x")
+    expect RbRedis.remove_quiet(path) to be yes
+    expect files.exists(path) to be no
+    expect RbRedis.remove_quiet(path) to be yes
+    expect RbRedis.remove_quiet(nothing) to be no
+
+    set server to RbRedis.new_server(0)
+    set no_budget to RbRedis.config_entries_budgeted(server, "*", 0)
+    expect no_budget.ok to be no
+    expect contains(no_budget.message, "step budget") to be yes
+    set fine to RbRedis.config_entries_budgeted(server, "*", 200000)
+    expect fine.ok to be yes
+    expect length(fine.entries) > 0 to be yes
+    set live to RbRedis.new_server(0)
+    set live to RbRedis.accept_client(live, 1).server
+    set config_get to RbRedis.execute_text(live, 1, "CONFIG GET *\r\n")
+    expect length(config_get.response) > 0 to be yes
+    set budget_error to RbRedis.execute_text(live, 1, "CONFIG GET " + text.pad("", 64, "*") + "\r\n")
+    expect starts_with(budget_error.response, "*") to be yes
+end
+
+test "app-fix-126 minor: whitespace-only secrets are rejected everywhere"
+    import RbRedis
+    set ws_config to RbRedis.configure_server(RbRedis.new_server(0), {auth_password: "   "})
+    expect ws_config.ok to be no
+    expect contains(ws_config.message, "whitespace") to be yes
+    set empty_config to RbRedis.configure_server(RbRedis.new_server(0), {requirepass: ""})
+    expect empty_config.ok to be no
+    set ws_key_config to RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: "\t\n"})
+    expect ws_key_config.ok to be no
+    set cli_ws to RbRedis.run_command(["--requirepass", "   ", "--print-config"])
+    expect cli_ws.ok to be no
+    expect contains(cli_ws.message, "whitespace") to be yes
+    set cli_ws_key to RbRedis.run_command(["--snapshot-key", "   ", "--print-config"])
+    expect cli_ws_key.ok to be no
+    expect contains(cli_ws_key.message, "whitespace") to be yes
+
+    set server to RbRedis.new_server(0)
+    set server.auth_password to "   "
+    set server to RbRedis.accept_client(server, 1).server
+    expect RbRedis.auth_configured(server) to be yes
+    set denied to RbRedis.execute_text(server, 1, "SET k v\r\n")
+    expect starts_with(denied.response, "-NOAUTH") to be yes
+    set wrong to RbRedis.execute_text(denied.server, 1, "AUTH other\r\n")
+    expect starts_with(wrong.response, "-ERR ") to be yes
+
+    set ws_snapshot_server to RbRedis.new_server(0)
+    set ws_snapshot_server.snapshot_key to "   "
+    set encoded to RbRedis.snapshot_encode(ws_snapshot_server)
+    expect encoded.ok to be no
+    expect contains(encoded.message, "whitespace") to be yes
+    set unkeyed to RbRedis.snapshot_encode(RbRedis.new_server(0)).text
+    set decoded_ws to RbRedis.snapshot_decode_keyed(unkeyed, "   ")
+    expect decoded_ws.ok to be no
+    expect contains(decoded_ws.message, "whitespace") to be yes
+end
+
+test "app-fix-126 minor: constant_time_equal handles long equal inputs without length cap"
+    import RbRedis
+    set long_a to text.pad("", 5000, "q") + "x"
+    set long_b to text.pad("", 5000, "q") + "x"
+    set long_c to text.pad("", 5000, "q") + "y"
+    expect RbRedis.constant_time_equal(long_a, long_b) to be yes
+    expect RbRedis.constant_time_equal(long_a, long_c) to be no
+    expect RbRedis.constant_time_equal(long_a, text.pad("", 5001, "q") + "x") to be no
+end
+
+test "app-fix-126 minor: persistence symlink targets are rejected without residue"
+    import RbRedis
+    set escaped to "tests/fixtures/escape_dir/.rb_redis_fix126_review_escape"
+    expect RbRedis.write_file_atomic(escaped, "payload", "review file").ok to be no
+    expect RbRedis.write_file_atomic(escaped + ".nested", "payload", "review file").ok to be no
+    set server to RbRedis.new_server(0)
+    expect RbRedis.save_snapshot(server, escaped).ok to be no
+    expect RbRedis.load_snapshot(server, escaped).ok to be no
+    expect RbRedis.aof_append(escaped, ["SET", "a", "1"]).ok to be no
+    expect RbRedis.aof_append_limited(escaped, ["SET", "a", "1"], 1024).ok to be no
+    expect RbRedis.aof_rewrite(server, escaped).ok to be no
+    expect RbRedis.aof_verify(escaped).ok to be no
+    expect RbRedis.aof_repair(escaped).ok to be no
+    expect RbRedis.read_file_capped(escaped, 1024, "test file").ok to be no
+    expect RbRedis.write_file_atomic(escaped, "payload", "review file").ok to be no
+    expect contains(RbRedis.write_file_atomic(escaped, "payload", "review file").message, "symlink") to be yes
+    expect files.exists(escaped) to be no
+end
+
+test "app-fix-126 minor: random helper stays deterministic and rejects empty input"
+    import RbRedis
+    set entries to [{key: "a", value: "1"}, {key: "b", value: "2"}, {key: "c", value: "3"}]
+    set first to RbRedis.random_choice_with_nonce(entries, 7)
+    set second to RbRedis.random_choice_with_nonce(entries, 7)
+    expect first.key to be second.key
+    expect RbRedis.random_choice_with_nonce([], 7) to be nothing
+    expect RbRedis.random_choice_with_nonce(nothing, 7) to be nothing
+    set seed to 0
+    set valid to yes
+    while seed < 200
+        set picked to RbRedis.random_choice_with_nonce(entries, seed)
+        if picked is nothing then
+            set valid to no
+        end
+        set seed to seed + 1
+    end
+    expect valid to be yes
+end
