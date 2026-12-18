@@ -187,6 +187,16 @@ test "edge: explicit SAVE and BGREWRITEAOF paths update persistence state"
     set server to RbRedis.new_server(0)
     set server to RbRedis.accept_client(server, 1).server
     set server to RbRedis.execute_text(server, 1, "SET durable snapshot\r\n").server
+    set rejected_save to RbRedis.execute_text(server, 1, "SAVE ../rb_redis_edge_escape.snapshot\r\n")
+    expect starts_with(rejected_save.response, "-ERR ") to be yes
+    expect contains(rejected_save.response, "unsafe") to be yes
+    expect files.exists("../rb_redis_edge_escape.snapshot") to be no
+    set server to rejected_save.server
+    set rejected_rewrite to RbRedis.execute_text(server, 1, "BGREWRITEAOF ../rb_redis_edge_escape.aof\r\n")
+    expect starts_with(rejected_rewrite.response, "-ERR ") to be yes
+    expect contains(rejected_rewrite.response, "unsafe") to be yes
+    expect files.exists("../rb_redis_edge_escape.aof") to be no
+    set server to rejected_rewrite.server
     set saved to RbRedis.execute_text(server, 1, "SAVE " + snapshot_path + "\r\n")
     expect saved.response to be "+OK\r\n"
     expect saved.server.persistence_path to be snapshot_path

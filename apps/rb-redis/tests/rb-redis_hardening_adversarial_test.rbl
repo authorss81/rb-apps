@@ -1,0 +1,343 @@
+test "hardening: error encoding strips CRLF injection attempts"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set raw to "*2\r\n$14\r\nBOGUS\r\n+FAKE\r\n\r\n$1\r\nx\r\n"
+    set fed to RbRedis.feed_client(server, 1, raw)
+    expect fed.ok to be yes
+    set taken to RbRedis.take_output(fed.server, 1)
+    expect starts_with(taken.data, "-ERR ") to be yes
+    expect ends_with(taken.data, "\r\n") to be yes
+    expect contains(taken.data, "+FAKE") to be no
+    expect contains(taken.data, "\r\n+") to be no
+    expect RbRedis.encode_error("bad\r\nvalue") to be "-ERR bad  value\r\n"
+end
+
+test "hardening: AUTH gates admin commands when requirepass is configured"
+    import RbRedis
+    set open_server to RbRedis.new_server(0)
+    set open_server to RbRedis.accept_client(open_server, 1).server
+    expect RbRedis.execute_text(open_server, 1, "CONFIG GET timeout\r\n").ok to be yes
+
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET keep value\r\n").server
+    set secured to RbRedis.execute_text(server, 1, "CONFIG SET requirepass secret\r\n")
+    expect secured.response to be "+OK\r\n"
+    set server to secured.server
+
+    set denied to RbRedis.execute_text(server, 1, "CONFIG GET requirepass\r\n")
+    expect starts_with(denied.response, "-NOAUTH") to be yes
+    set server to denied.server
+    set flush_denied to RbRedis.execute_text(server, 1, "FLUSHALL\r\n")
+    expect starts_with(flush_denied.response, "-NOAUTH") to be yes
+    expect RbRedis.store_get(flush_denied.server.store, "keep").value to be "value"
+    set server to flush_denied.server
+
+    set wrong to RbRedis.execute_text(server, 1, "AUTH wrong\r\n")
+    expect starts_with(wrong.response, "-ERR WRONGPASS") to be yes
+    set server to wrong.server
+    set client_one to RbRedis.client_find(server, 1)
+    expect client_one.authenticated to be no
+
+    set authed to RbRedis.execute_text(server, 1, "AUTH default secret\r\n")
+    expect authed.response to be "+OK\r\n"
+    set server to authed.server
+    expect RbRedis.client_find(server, 1).authenticated to be yes
+    set allowed to RbRedis.execute_text(server, 1, "FLUSHALL\r\n")
+    expect allowed.response to be "+OK\r\n"
+    expect RbRedis.store_get(allowed.server.store, "keep").found to be no
+
+    set server to allowed.server
+    set server to RbRedis.accept_client(server, 2).server
+    set second_denied to RbRedis.execute_text(server, 2, "FLUSHALL\r\n")
+    expect starts_with(second_denied.response, "-NOAUTH") to be yes
+    set server to RbRedis.execute_text(second_denied.server, 2, "AUTH secret\r\n").server
+    expect RbRedis.execute_text(server, 2, "FLUSHALL\r\n").response to be "+OK\r\n"
+end
+
+test "hardening: persistence paths reject traversal, absolute, and malformed paths"
+    import RbRedis
+    set unsafe_paths to ["../escape.snapshot", "tests/../escape.snapshot", "/tmp/escape.snapshot", "tests//escape.snapshot", "tests\\escape.snapshot", "~/.rb_redis_escape"]
+    set server to RbRedis.new_server(0)
+    for each bad_path in unsafe_paths
+        expect RbRedis.save_snapshot(server, bad_path).ok to be no
+        expect RbRedis.load_snapshot(RbRedis.new_server(0), bad_path).ok to be no
+        expect RbRedis.aof_append(bad_path, ["SET", "a", "1"]).ok to be no
+        expect RbRedis.aof_rewrite(server, bad_path).ok to be no
+        expect RbRedis.aof_verify(bad_path).ok to be no
+        expect RbRedis.aof_repair(bad_path).ok to be no
+        expect RbRedis.aof_replay(RbRedis.new_server(0), bad_path).ok to be no
+        expect RbRedis.snapshot_verify(bad_path).ok to be no
+    end
+
+    set configured to RbRedis.execute_text(server, 1, "CONFIG SET dbfilename ../escape.snapshot\r\n")
+    expect starts_with(configured.response, "-ERR ") to be yes
+    expect configured.server.persistence_path to be nothing
+    set server to configured.server
+    set configured_aof to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename /tmp/escape.aof\r\n")
+    expect starts_with(configured_aof.response, "-ERR ") to be yes
+    expect configured_aof.server.aof_path to be nothing
+    set server to configured_aof.server
+    set server to RbRedis.accept_client(server, 1).server
+    set bad_save to RbRedis.execute_text(server, 1, "SAVE ../escape.snapshot\r\n")
+    expect starts_with(bad_save.response, "-ERR ") to be yes
+    expect contains(bad_save.response, "unsafe") to be yes
+    set server to bad_save.server
+    set bad_rewrite to RbRedis.execute_text(server, 1, "BGREWRITEAOF ../escape.aof\r\n")
+    expect starts_with(bad_rewrite.response, "-ERR ") to be yes
+    expect contains(bad_rewrite.response, "unsafe") to be yes
+    expect files.exists("../escape.snapshot") to be no
+    expect files.exists("../escape.aof") to be no
+
+    set events_path to "tests/.rb_redis_hardening_events.json"
+    files.write(events_path, json.stringify([{kind: "accept", client: 1}]))
+    expect RbRedis.run_command(["--events", events_path, "--save", "../escape.snapshot"]).ok to be no
+    expect RbRedis.run_command(["--events", events_path, "--load", "../escape.snapshot"]).ok to be no
+    expect RbRedis.run_command(["--events", events_path, "--aof", "../escape.aof"]).ok to be no
+    files.delete(events_path)
+
+    set safe_path to "tests/.rb_redis_hardening_safe.snapshot"
+    for each stale in [safe_path, safe_path + ".bak", safe_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.accept_client(server, 1).server
+    set saved to RbRedis.save_snapshot(server, safe_path)
+    expect saved.ok to be yes
+    expect files.exists(safe_path) to be yes
+    for each stale in [safe_path, safe_path + ".bak", safe_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "hardening: max value size applies to writes and leaves state unchanged on rejection"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set sized to RbRedis.execute_text(server, 1, "CONFIG SET max-value-size 8\r\n")
+    expect sized.response to be "+OK\r\n"
+    set server to sized.server
+    set server to RbRedis.execute_text(server, 1, "SET k 12345678\r\n").server
+    set too_big to RbRedis.execute_text(server, 1, "SET k 123456789\r\n")
+    expect starts_with(too_big.response, "-ERR ") to be yes
+    expect contains(too_big.response, "maximum allowed size") to be yes
+    expect RbRedis.store_get(too_big.server.store, "k").value to be "12345678"
+    set server to too_big.server
+    expect starts_with(RbRedis.execute_text(server, 1, "SETEX fresh 10 123456789\r\n").response, "-ERR ") to be yes
+    expect starts_with(RbRedis.execute_text(server, 1, "PSETEX fresh 10 123456789\r\n").response, "-ERR ") to be yes
+    expect starts_with(RbRedis.execute_text(server, 1, "GETSET k 123456789\r\n").response, "-ERR ") to be yes
+    expect starts_with(RbRedis.execute_text(server, 1, "SETNX fresh 123456789\r\n").response, "-ERR ") to be yes
+    set mset_bad to RbRedis.execute_text(server, 1, "MSET a 12345678 b 123456789\r\n")
+    expect starts_with(mset_bad.response, "-ERR ") to be yes
+    expect RbRedis.store_get(mset_bad.server.store, "a").found to be no
+    expect RbRedis.store_get(mset_bad.server.store, "b").found to be no
+    set server to mset_bad.server
+    set server to RbRedis.execute_text(server, 1, "SET app 1234\r\n").server
+    set append_bad to RbRedis.execute_text(server, 1, "APPEND app 56789\r\n")
+    expect starts_with(append_bad.response, "-ERR ") to be yes
+    expect RbRedis.store_get(append_bad.server.store, "app").value to be "1234"
+    set server to append_bad.server
+    set sparse_bad to RbRedis.execute_text(server, 1, "SETRANGE app 8 x\r\n")
+    expect starts_with(sparse_bad.response, "-ERR ") to be yes
+    expect RbRedis.store_get(sparse_bad.server.store, "app").value to be "1234"
+    set server to sparse_bad.server
+    set reset_size to RbRedis.execute_text(server, 1, "CONFIG SET max-value-size 1048576\r\n")
+    expect reset_size.response to be "+OK\r\n"
+    set huge to "x"
+    while RbRedis.byte_length(huge) < 1048577
+        set huge to huge + huge
+    end
+    set default_bad to RbRedis.execute_text(reset_size.server, 1, "SET huge " + huge + "\r\n")
+    expect starts_with(default_bad.response, "-ERR ") to be yes
+    expect RbRedis.store_get(default_bad.server.store, "huge").found to be no
+end
+
+test "hardening: per-event command budget bounds large pipelines"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set payload to ""
+    set i to 0
+    while i < 300
+        set payload to payload + "PING\r\n"
+        set i to i + 1
+    end
+    set first to RbRedis.feed_client(server, 1, payload)
+    expect first.ok to be yes
+    expect first.executed to be 256
+    set buffered to RbRedis.client_find(first.server, 1)
+    expect length(buffered.input) > 0 to be yes
+    set second to RbRedis.feed_client(first.server, 1, "")
+    expect second.ok to be yes
+    expect second.executed to be 44
+    expect RbRedis.client_find(second.server, 1).input to be ""
+end
+
+test "hardening: RESP bulk framing is byte exact for multibyte payloads"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set malformed to RbRedis.feed_client(server, 1, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2\r\néx\r\n")
+    expect malformed.ok to be yes
+    expect length(malformed.errors) to be 1
+    expect contains(join(malformed.errors, " "), "Protocol error") to be yes
+    expect RbRedis.store_get(malformed.server.store, "k").found to be no
+    set server to malformed.server
+    set server to RbRedis.accept_client(server, 2).server
+    set set_result to RbRedis.execute_text(server, 2, "*3\r\n$3\r\nSET\r\n$5\r\ncafé\r\n$7\r\nnaïve!\r\n")
+    expect set_result.response to be "+OK\r\n"
+    set server to set_result.server
+    set fetched to RbRedis.execute_text(server, 2, "GET café\r\n")
+    expect fetched.response to be "$7\r\nnaïve!\r\n"
+end
+
+test "hardening: multibyte ranges reject mid-character byte slices safely"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET k café\r\n").server
+    expect RbRedis.execute_text(server, 1, "GETRANGE k 0 4\r\n").response to be "$5\r\ncafé\r\n"
+    expect RbRedis.execute_text(server, 1, "GETRANGE k 3 4\r\n").response to be "$2\r\né\r\n"
+    set cut_end to RbRedis.execute_text(server, 1, "GETRANGE k 0 3\r\n")
+    expect starts_with(cut_end.response, "-ERR ") to be yes
+    expect contains(cut_end.response, "UTF-8") to be yes
+    set server to cut_end.server
+    set cut_start to RbRedis.execute_text(server, 1, "GETRANGE k 4 4\r\n")
+    expect starts_with(cut_start.response, "-ERR ") to be yes
+    set server to cut_start.server
+    set replace_cut to RbRedis.execute_text(server, 1, "SETRANGE k 4 x\r\n")
+    expect starts_with(replace_cut.response, "-ERR ") to be yes
+    expect RbRedis.store_get(replace_cut.server.store, "k").value to be "café"
+    set server to replace_cut.server
+    set appended to RbRedis.execute_text(server, 1, "SETRANGE k 5 x\r\n")
+    expect appended.response to be ":6\r\n"
+    expect RbRedis.store_get(appended.server.store, "k").value to be "caféx"
+    set server to appended.server
+    set sparse to RbRedis.execute_text(server, 1, "SETRANGE sparse 3 z\r\n")
+    expect sparse.response to be ":4\r\n"
+    expect RbRedis.execute_text(sparse.server, 1, "STRLEN sparse\r\n").response to be ":4\r\n"
+end
+
+test "hardening: snapshot integrity is keyed, bounded, and validates deadlines and clocks"
+    import RbRedis
+    set path to "tests/.rb_redis_hardening_keyed.snapshot"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET a 1\r\nPEXPIREAT a 9223372036854775807\r\n").server
+    set keyed to RbRedis.configure_server(server, {snapshot_key: "secret"}).server
+    set encoded to RbRedis.snapshot_encode(keyed)
+    expect encoded.ok to be yes
+    expect contains(encoded.text, "keyed-sha256-v1") to be yes
+    expect RbRedis.snapshot_decode_keyed(encoded.text, nothing).ok to be no
+    expect RbRedis.snapshot_decode_keyed(encoded.text, "wrong").ok to be no
+    expect contains(RbRedis.snapshot_decode_keyed(encoded.text, "wrong").message, "checksum") to be yes
+    expect RbRedis.snapshot_decode(encoded.text).ok to be no
+    set decoded to RbRedis.snapshot_decode_keyed(encoded.text, "secret")
+    expect decoded.ok to be yes
+    expect RbRedis.store_get(decoded.store, "a").value to be "1"
+    set saved to RbRedis.save_snapshot(keyed, path)
+    expect saved.ok to be yes
+    set no_key_server to RbRedis.new_server(0)
+    expect RbRedis.load_snapshot(no_key_server, path).ok to be no
+    set key_server to RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: "secret"}).server
+    set loaded to RbRedis.load_snapshot(key_server, path)
+    expect loaded.ok to be yes
+    expect RbRedis.store_get(loaded.server.store, "a").value to be "1"
+
+    set oversized to "x"
+    while RbRedis.byte_length(oversized) < 4194305
+        set oversized to oversized + oversized
+    end
+    set too_large to RbRedis.snapshot_decode(oversized)
+    expect too_large.ok to be no
+    expect contains(too_large.message, "maximum size") to be yes
+
+    set bad_clock_payload to {format: "rb-redis-snapshot", version: 1, clock: 9007199254740992, entries: []}
+    set bad_clock_body to json.stringify(bad_clock_payload)
+    set bad_clock to RbRedis.snapshot_decode(hash_sha256(bad_clock_body) + " " + bad_clock_body)
+    expect bad_clock.ok to be no
+    expect contains(bad_clock.message, "clock") to be yes
+
+    set bad_expiry_payload to {format: "rb-redis-snapshot", version: 1, clock: 0, entries: [{key: "k", value: "v"}], expires: [{key: "k", at: "9223372036854775808"}, {key: "k", at: 9007199254740992}]}
+    set bad_expiry_body to json.stringify(bad_expiry_payload)
+    set bad_expiry to RbRedis.snapshot_decode(hash_sha256(bad_expiry_body) + " " + bad_expiry_body)
+    expect bad_expiry.ok to be yes
+    expect RbRedis.store_get(bad_expiry.store, "k").value to be "v"
+    expect length(bad_expiry.expires) to be 0
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "hardening: AOF persistence failures roll back direct and transactional writes"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set named to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename tests\r\n")
+    expect named.response to be "+OK\r\n"
+    set server to named.server
+    set enabled to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n")
+    expect enabled.response to be "+OK\r\n"
+    set server to enabled.server
+    set failed to RbRedis.execute_text(server, 1, "SET rolled back\r\n")
+    expect starts_with(failed.response, "-ERR ") to be yes
+    expect contains(failed.response, "append-only persistence failed") to be yes
+    expect RbRedis.store_get(failed.server.store, "rolled").found to be no
+    set server to failed.server
+    set tx_failed to RbRedis.execute_text(server, 1, "MULTI\r\nSET txone 1\r\nSET txtwo 2\r\nEXEC\r\n")
+    expect contains(tx_failed.response, "append-only persistence failed") to be yes
+    expect RbRedis.store_get(tx_failed.server.store, "txone").found to be no
+    expect RbRedis.store_get(tx_failed.server.store, "txtwo").found to be no
+end
+
+test "hardening: int64 arithmetic and offsets avoid float precision loss"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET k 9223372036854775807\r\n").server
+    set overflow to RbRedis.execute_text(server, 1, "INCR k\r\n")
+    expect starts_with(overflow.response, "-ERR ") to be yes
+    expect contains(overflow.response, "overflow") to be yes
+    expect RbRedis.store_get(overflow.server.store, "k").value to be "9223372036854775807"
+    set server to overflow.server
+    set server to RbRedis.execute_text(server, 1, "SET low -9223372036854775808\r\n").server
+    expect starts_with(RbRedis.execute_text(server, 1, "DECR low\r\n").response, "-ERR ") to be yes
+    set server to RbRedis.execute_text(server, 1, "SET exact 9007199254740992\r\n").server
+    set exact_incr to RbRedis.execute_text(server, 1, "INCR exact\r\n")
+    expect exact_incr.response to be ":9007199254740993\r\n"
+    expect RbRedis.store_get(exact_incr.server.store, "exact").value to be "9007199254740993"
+    set offset_bad to RbRedis.execute_text(exact_incr.server, 1, "SETRANGE exact 9007199254740992 x\r\n")
+    expect starts_with(offset_bad.response, "-ERR ") to be yes
+    expect contains(offset_bad.response, "offset") to be yes
+    set expire_overflow to RbRedis.execute_text(offset_bad.server, 1, "EXPIRE exact 9223372036854776\r\n")
+    expect starts_with(expire_overflow.response, "-ERR ") to be yes
+    expect contains(expire_overflow.response, "invalid expire time") to be yes
+end
+
+test "hardening: inline token limits reject excessive pipelined arguments"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set line to ""
+    set i to 0
+    while i < 1025
+        set line to line + " a"
+        set i to i + 1
+    end
+    set fed to RbRedis.feed_client(server, 1, line + "\r\n")
+    expect fed.ok to be yes
+    expect length(fed.errors) to be 1
+    expect contains(join(fed.errors, " "), "too many arguments") to be yes
+    expect RbRedis.client_find(fed.server, 1).input to be ""
+end

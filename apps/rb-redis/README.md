@@ -45,7 +45,11 @@ timing-dependent sleeps.
   (`[abc]`, `[^abc]`, `[a-z]`), and backslash escaping.
 - Checksummed snapshots (`SNAPSHOT_FORMAT`) with atomic temporary-file
   replacement, `.bak` rotation, corrupt-primary recovery, duplicate-key
-  warnings, and safe empty-store round trips.
+  warnings, safe empty-store round trips, constant-time checksum comparison,
+  size/entry/clock/deadline validation bounds, and an optional keyed integrity
+  mode (`snapshot_key` / `--snapshot-key`). Unkeyed mode remains a
+  corruption-only SHA-256 checksum; keyed mode writes
+  `integrity: "keyed-sha256-v1"` and refuses mismatched or missing keys.
 - Append-only persistence: RESP command logs replay deterministically and
   recover from truncated tails, while `aof_rewrite` produces a compact log
   from the current keyspace.
@@ -65,6 +69,29 @@ timing-dependent sleeps.
 - Runtime configuration with `CONFIG GET`, `CONFIG SET`, and
   `CONFIG RESETSTAT`, key introspection with `COMMAND GETKEYS`, and Redis
   client metadata through `CLIENT SETINFO LIB-NAME`/`LIB-VER`.
+- Optional authentication with `AUTH` (single password or `AUTH default PW`)
+  and `CONFIG SET requirepass PW` / `--requirepass PW`. Servers are open by
+  default; when a password is configured, admin and persistence commands
+  (`CONFIG`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `FLUSHDB`,
+  `FLUSHALL`, `CLIENT`, and queued `EXEC` equivalents) require an authenticated
+  client and otherwise return `-NOAUTH Authentication required.`. Password
+  checks use a constant-time comparison.
+- Safe relative persistence paths: `CONFIG SET dbfilename`/`appendfilename`,
+  explicit `SAVE`/`BGSAVE`/`BGREWRITEAOF` arguments, snapshot/AOF helpers, and
+  CLI `--load`/`--save`/`--aof` reject absolute paths, `~`, backslashes,
+  control characters, empty segments, and `.`/`..` traversal segments. Relative
+  paths such as `tests/data.snapshot` remain supported.
+- Bounded strings: `CONFIG SET max-value-size N` and CLI `--max-value-size N`
+  configure the maximum string value size (default 1 MiB, capped at
+  `MAX_STRING_SIZE`). `SET`, `SETEX`, `PSETEX`, `GETSET`, `SETNX`, `MSET`,
+  `APPEND`, and `SETRANGE` enforce the limit before mutating state.
+- Protocol hardening: RESP error messages strip CR/LF and control characters,
+  inline commands cap token length and argument count, each `data` event runs a
+  bounded number of commands (`DEFAULT_MAX_COMMANDS`), bulk payloads are framed
+  byte-exactly for multibyte text, and integer/TTL/deadline arithmetic uses
+  exact decimal-string helpers at int64 boundaries.
+- AOF append failures roll back the in-memory mutation; transactional `EXEC`
+  also restores the AOF file contents and in-memory state when logging fails.
 - Persistence commands `SAVE`, `BGSAVE`, `LASTSAVE`, and `BGREWRITEAOF`, plus
   `INFO` persistence counters. Snapshots also carry the logical clock.
 - Optimistic concurrency with `WATCH`/`UNWATCH`, per-key version tracking, and
@@ -116,6 +143,12 @@ apps/rb-redis/
                                files, and events, replay-only mode, relative
                                expiry normalization, event error recovery, and
                                clean-log repair idempotence
+  tests/rb-redis_hardening_adversarial_test.rbl
+                               CRLF error injection, AUTH/admin gating, path
+                               traversal rejection, value-size limits, command
+                               budgets, multibyte framing/ranges, keyed snapshot
+                               integrity and bounds, AOF rollback, and int64
+                               arithmetic boundaries
 ```
 
 ## Run
@@ -186,14 +219,26 @@ primary file is corrupt, `load_snapshot` transparently falls back to the backup
 and reports `recovered` as `yes`. A snapshot stores the full keyspace and the
 logical clock, so replay after a restart keeps idle-time accounting stable.
 
+Paths are sandboxed to safe relative paths (see Features); absolute paths,
+traversal segments, and malformed paths are rejected before any read or write.
+Decoding rejects snapshots larger than 4 MiB or with more than 10,000 entries,
+validates int64 deadline and safe clock ranges, and compares checksums in
+constant time. Setting `snapshot_key` (or CLI `--snapshot-key`) enables
+`keyed-sha256-v1` integrity; a keyed snapshot requires the matching key and an
+unkeyed snapshot cannot be loaded by a keyed server. Because Redblue exposes no
+working native HMAC API (`REDIS-006`), the keyed digest is a deterministic
+double SHA-256 construction over the key and payload and should be treated as a
+keyed corruption/integrity check rather than a formally standardized HMAC.
+
 ```sh
 rb run src/rb-redis.rbl --command SET greeting hello --save data.snapshot
 rb run src/rb-redis.rbl --load data.snapshot --command GET greeting
 rb run src/rb-redis.rbl --aof data.aof --appendonly yes --command SET counter 1
 rb run src/rb-redis.rbl --verify-aof data.aof
 rb run src/rb-redis.rbl --repair-aof data.aof
-rb run src/rb-redis.rbl --verify-snapshot data.snapshot
+rb run src/rb-redis.rbl --verify-snapshot data.snapshot --snapshot-key secret
 rb run src/rb-redis.rbl --print-config --max-clients 64 --idle-timeout 30
+rb run src/rb-redis.rbl --command CONFIG GET requirepass --requirepass secret
 ```
 
 Append-only files are raw RESP command frames. `aof_replay` applies every
@@ -237,7 +282,7 @@ Important functions:
 | Function | Result |
 | --- | --- |
 | `new_server(marker)` | empty server state with default limits |
-| `configure_server(server, options)` | validate and apply `max_input`, `max_output`, `max_clients`, `idle_timeout` |
+| `configure_server(server, options)` | validate and apply `max_input`, `max_output`, `max_clients`, `idle_timeout`, `max_value_size`, `requirepass`/`auth_password`, and `snapshot_key` |
 | `accept_client(server, id)` | `{ok, server, client, message}` with admission control |
 | `close_client(server, id)` | `{ok, server, client, message}` immediate close |
 | `request_close(server, id)` | mark a client closing so queued output flushes first |
@@ -264,13 +309,14 @@ Important functions:
 | `reap_idle_clients(server)` | close clients idle past `idle_timeout` at the current clock |
 | `version_get(server, key)` | current optimistic version of one key |
 | `snapshot_encode(server)` | checksummed snapshot text and entry count |
-| `snapshot_decode(text)` | validate a snapshot and return `{ok, store, clock, duplicates, skipped, message}` |
+| `snapshot_decode(text)` | validate an unkeyed snapshot and return `{ok, store, clock, duplicates, skipped, message}` |
+| `snapshot_decode_keyed(text, key)` | validate a keyed or unkeyed snapshot with an optional integrity key |
 | `save_snapshot(server, path)` | atomic snapshot write with `.bak` rotation |
 | `load_snapshot(server, path)` | restore a snapshot, falling back to `.bak` when the primary is corrupt |
 | `aof_append(path, command)` | append one RESP command frame to an append-only file |
 | `aof_rewrite(server, path)` | atomically replace an append-only file with the current keyspace |
 | `aof_replay(server, path)` | replay complete frames and recover a truncated tail |
-| `snapshot_verify(path)` | validate a snapshot checksum and payload without loading it |
+| `snapshot_verify(path)` / `snapshot_verify_keyed(path, key)` | validate a snapshot checksum and payload without loading it |
 | `aof_verify(path)` | report frame count, valid byte prefix, truncation, and corruption |
 | `aof_repair(path)` | keep the valid prefix and preserve the original as `PATH.bak` |
 | `aof_log_command(server, command)` | append a successful write when automatic AOF is enabled |
@@ -426,5 +472,8 @@ source. `BGSAVE` and `BGREWRITEAOF` therefore complete the durable write before
 replying instead of running on a background thread. Redblue exposes no advisory
 file-locking or `fsync` primitive, so automatic append-only logging is
 single-process and cannot force the append to stable storage before replying.
-All core gaps are recorded in `docs/ledger/rb-redis.md` (`REDIS-001`,
-`REDIS-002`, `REDIS-003`, `REDIS-004`, and `REDIS-005`).
+No native keyed MAC or HMAC function is usable in Redblue v0.8.0
+(`crypto.hmac_sha256` fails with `Unknown function 'bytes_hex'`), so keyed
+snapshot integrity uses a documented deterministic SHA-256 keyed construction
+rather than standard HMAC. All core gaps are recorded in
+`docs/ledger/rb-redis.md` (`REDIS-001` through `REDIS-006`).
