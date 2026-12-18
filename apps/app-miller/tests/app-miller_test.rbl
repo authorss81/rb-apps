@@ -533,3 +533,36 @@ test "wide JSON and CSV tables convert within field caps"
     expect contains(dup.output, "\"x_200\": 200") to be yes
 end
 
+test "put unary plus and boolean operands follow numeric coercion"
+    import app_miller
+    set path to "tests/.am_put_arith.csv"
+    files.write(path, "a,b\n2,3\n4,5\n")
+    set unary to app_miller.run_command(["put", "-e", "x = +a + +b; y = +(-a)", path])
+    expect unary.ok to be yes
+    expect unary.output to be "a,b,x,y\n2,3,5,-2\n4,5,9,-4"
+    set booleans to app_miller.run_command(["put", "-e", "x = true + 1; y = 1 + false; z = true + false; w = true - 1", path])
+    expect booleans.ok to be yes
+    expect booleans.output to be "a,b,x,y,z,w\n2,3,2,1,1,0\n4,5,2,1,1,0"
+    set invalid to app_miller.run_command(["put", "-e", "x = 1 + missing", path])
+    expect invalid.ok to be no
+    expect contains(invalid.message, "cannot read value as a number") to be yes
+end
+
+test "put chained assignments overflow limits and lazy branches stay deterministic"
+    import app_miller
+    set path to "tests/.am_put_chain_hardening.csv"
+    files.write(path, "a,b\n2,3\n4,5\n")
+    set chain to app_miller.run_command(["put", "-e", "total = a + b; doubled = total * 2; label = \"n\" . string(doubled)", "then", "cut", "-f", "total,doubled,label", path])
+    expect chain.ok to be yes
+    expect chain.output to be "total,doubled,label\n5,10,n10\n9,18,n18"
+    set lazy to app_miller.run_command(["put", "-e", "safe = if(a > 1, a, 1 / 0); yes_branch = a > 1 or 1 / 0 > 0; no_branch = a < 1 and 1 / 0 > 0", path])
+    expect lazy.ok to be yes
+    expect lazy.output to be "a,b,safe,yes_branch,no_branch\n2,3,2,true,false\n4,5,4,true,false"
+    set overflow to app_miller.run_command(["put", "-e", "x = 1e308 * 10", path])
+    expect overflow.ok to be no
+    expect contains(overflow.message, "numeric result is not finite") to be yes
+    set inexact to app_miller.run_command(["put", "-e", "x = 9007199254740993", path])
+    expect inexact.ok to be no
+    expect contains(inexact.message, "invalid number") to be yes
+end
+

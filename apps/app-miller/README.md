@@ -32,8 +32,9 @@ rb run src/app-miller.rbl --itsv --ocsv cut -f id,value data.tsv
   detected automatically when every non-empty key is a number. `--ignore-case`
   folds ASCII case for text keys.
 - `put -e 'a = b + c'` evaluates assignments per record. Expressions support
-  field names or `$name`, `+ - * / %`, dotted string concatenation, parentheses,
-  comparisons, `and`/`or`, and `int`, `number`, `string`, `upper`, `lower`,
+  field names or `$name`, `+ - * / %` (including unary `+`/`-`), dotted string
+  concatenation, parentheses, comparisons, `and`/`or`, boolean-to-number
+  coercion in arithmetic, and `int`, `number`, `string`, `upper`, `lower`,
   `trim`, `length`, `abs`, `floor`, `ceil`, `round`, `concat`, `substr`,
   `replace`, `coalesce` and lazy `if`.
 
