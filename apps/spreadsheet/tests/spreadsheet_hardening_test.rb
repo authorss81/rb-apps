@@ -47,7 +47,8 @@ test "workbook: save and load preserve inputs formulas names and dimensions"
     expect Spreadsheet.get_input(loaded.sheet, "B1") to be "=A1*2"
     expect Spreadsheet.get_value(loaded.sheet, "B1") to be 20
     expect Spreadsheet.get_value(loaded.sheet, "C2") to be "a,b\"c\nnext"
-    expect Spreadsheet.has_cell(loaded.sheet, "A3") to be no
+    expect Spreadsheet.has_cell(loaded.sheet, "A3") to be yes
+    expect Spreadsheet.get_input(loaded.sheet, "A3") to be "   "
     set updated to Spreadsheet.set_cell(sheet, "A1", "21")
     expect Spreadsheet.save_workbook(updated, path).ok to be yes
     set reloaded to Spreadsheet.load_workbook(path)

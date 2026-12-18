@@ -74,7 +74,18 @@ workbook format.
   non-retryable lock errors such as a directory or special-file lock path fail
   fast instead of spinning until the timeout. Session tokens include the
   process id, epoch seconds, and nanoseconds, so successive saves in the same
-  second cannot collide.
+  second cannot collide. Lock payloads include a heartbeat timestamp and, when
+  Linux `/proc` is available, a process start marker to detect PID reuse; a
+  same-PID acquisition with a different session token is refused instead of
+  hijacking the live lock. On hosts without `/proc`, PID liveness is
+  conservative and staleness falls back to the heartbeat/epoch. Non-ASCII
+  references are rejected before ASCII slicing, and integrity/session digest
+  comparisons avoid early-exit string equality.
+- CSV parsing uses a linear offset-based scanner with a per-field cap, so
+  long quoted fields, CRLF rows, malformed quotes, and wide files are handled
+  deterministically without quadratic re-slicing. Atomic writes cap rollback and
+  verification reads, and the topological graph builder uses a linear Kahn pass
+  instead of repeatedly re-sorting remaining keys.
 - CSV export can emit formula text with `--export-formulas` (or the TUI
   `export FILE formulas` form) while still neutralizing formula-injection
   prefixes.
@@ -126,6 +137,20 @@ workbook format.
 - `tests/spreadsheet_slice2_cli_completeness_test.rbl` — Slice 2 CLI-completeness
   coverage for blank option paths, strict TUI save/import/export option parsing,
   and TUI save timeouts.
+- `tests/spreadsheet_slice2_resilience_edge_test.rbl` — Slice 2 resilience
+  coverage for CSV parser/quoting edge cases, inline payload caps, malformed
+  rounding and move arguments, trimmed integrity hashes, recovery diagnostics,
+  stale-lock classification, and workbook shape/helper validation.
+- `tests/spreadsheet_slice2_edge_helpers_test.rbl` — Slice 2 helper-edge
+  coverage for malformed CSV diagnostics, Unicode/control codepoint
+  classification, safe and formula import modes, export status failures,
+  literal workbook persistence, work budgets, range bounds, and display or
+  strict-integer argument helpers.
+- `tests/spreadsheet_slice5_review_hardening_test.rbl` — Slice 5 review
+  hardening coverage for bounded atomic-write reads, non-ASCII reference
+  rejection, linear wide CSV parsing and field caps, same-PID session-lock
+  hijack prevention, PID-reuse and heartbeat staleness, locked compare-and-swap
+  conflicts, and special-tree rejection.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run

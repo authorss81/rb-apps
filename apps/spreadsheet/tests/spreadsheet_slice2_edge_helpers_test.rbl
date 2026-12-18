@@ -1,0 +1,245 @@
+test "csv: status parser reports malformed quoting and delimiter failures"
+    import Spreadsheet
+    set bad_delim to Spreadsheet.parse_csv_delimited_status("a,b", "ab")
+    expect bad_delim.ok to be no
+    expect contains(bad_delim.error, "delimiter") to be yes
+    expect bad_delim.rows to be []
+    set bad_text to Spreadsheet.parse_csv_delimited_status(12, ",")
+    expect bad_text.ok to be no
+    expect bad_text.rows to be []
+
+    set unterminated to Spreadsheet.parse_csv_delimited_status("\"abc", ",")
+    expect unterminated.ok to be no
+    expect contains(unterminated.error, "unterminated") to be yes
+    expect unterminated.rows to be [["abc"]]
+    set after_quote to Spreadsheet.parse_csv_delimited_status("\"a\"x,b", ",")
+    expect after_quote.ok to be no
+    expect contains(after_quote.error, "unexpected character") to be yes
+    set stray to Spreadsheet.parse_csv_delimited_status("a\"b,c", ",")
+    expect stray.ok to be no
+    expect contains(stray.error, "unexpected quote") to be yes
+
+    set multiline to Spreadsheet.parse_csv_delimited_status("\"a\r\nb\",c\r\n", ",")
+    expect multiline.ok to be yes
+    expect multiline.rows to be [["a\r\nb", "c"]]
+    set trailing to Spreadsheet.parse_csv_delimited_status("a,b,\n", ",")
+    expect trailing.ok to be yes
+    expect trailing.rows to be [["a", "b", ""]]
+end
+
+test "csv: codepoint, control, and BOM helpers classify edge inputs"
+    import Spreadsheet
+    expect Spreadsheet.csv_codepoint_first("A") to be 65
+    expect Spreadsheet.csv_codepoint_first("é") to be 233
+    expect Spreadsheet.csv_codepoint_first("€") to be 8364
+    expect Spreadsheet.csv_codepoint_first("😀") to be 128512
+    expect Spreadsheet.csv_codepoint_first("") to be -1
+    expect Spreadsheet.csv_codepoint_first(nothing) to be -1
+
+    expect Spreadsheet.csv_code_dangerous(65) to be no
+    expect Spreadsheet.csv_code_dangerous(9) to be yes
+    expect Spreadsheet.csv_code_dangerous(127) to be yes
+    expect Spreadsheet.csv_code_dangerous(133) to be yes
+    expect Spreadsheet.csv_code_dangerous(8232) to be yes
+    expect Spreadsheet.csv_code_dangerous(65279) to be yes
+    expect Spreadsheet.csv_code_dangerous(-1) to be no
+
+    expect Spreadsheet.csv_char_ignorable("\ufeff") to be yes
+    expect Spreadsheet.csv_char_ignorable(" ") to be yes
+    expect Spreadsheet.csv_char_ignorable("x") to be no
+    expect Spreadsheet.csv_char_ignorable("") to be no
+    expect Spreadsheet.csv_char_ignorable(nothing) to be no
+    expect Spreadsheet.csv_dangerous_prefix("\ufeff=1") to be yes
+    expect Spreadsheet.csv_dangerous_prefix(text.pad("", 70, " ") + "=1") to be yes
+    expect Spreadsheet.csv_neutralize_text("'already") to be "''already"
+
+    set bom to bytes.text([239, 187, 191])
+    expect Spreadsheet.csv_parse_body(bom + "a,b") to be "a,b"
+    expect Spreadsheet.csv_parse_body("a,b") to be "a,b"
+    expect Spreadsheet.csv_parse_body(12) to be 12
+end
+
+test "csv: safe import mode preserves dangerous text as literals"
+    import Spreadsheet
+    set safe to Spreadsheet.load_csv_status_safe("=1+1,+cmd,plain\n")
+    expect safe.ok to be yes
+    expect Spreadsheet.get_input(safe.sheet, "A1") to be "=1+1"
+    expect Spreadsheet.get_value(safe.sheet, "A1") to be "=1+1"
+    expect Spreadsheet.get_cell(safe.sheet, "A1").literal to be yes
+    expect Spreadsheet.get_value(safe.sheet, "B1") to be "+cmd"
+    expect Spreadsheet.get_value(safe.sheet, "C1") to be "plain"
+
+    set opts_safe to Spreadsheet.load_csv_status_options("=1+1", {formulas: no})
+    expect opts_safe.ok to be yes
+    expect Spreadsheet.get_value(opts_safe.sheet, "A1") to be "=1+1"
+    set opts_formula to Spreadsheet.load_csv_status_options("=1+1", {formulas: yes})
+    expect opts_formula.ok to be yes
+    expect Spreadsheet.get_value(opts_formula.sheet, "A1") to be 2
+
+    set safe_delim to Spreadsheet.load_csv_status_safe_with_delimiter("'=SUM(1,2);@x", ";")
+    expect safe_delim.ok to be yes
+    expect Spreadsheet.get_input(safe_delim.sheet, "A1") to be "=SUM(1,2)"
+    expect Spreadsheet.get_value(safe_delim.sheet, "A1") to be "=SUM(1,2)"
+    expect Spreadsheet.get_cell(safe_delim.sheet, "A1").literal to be yes
+    expect Spreadsheet.get_value(safe_delim.sheet, "B1") to be "@x"
+
+    expect Spreadsheet.csv_import_is_literal("'=1") to be yes
+    expect Spreadsheet.csv_import_literal_text("'=1") to be "=1"
+    expect Spreadsheet.csv_import_is_literal("=1") to be no
+    expect Spreadsheet.csv_import_literal_text("=1") to be "=1"
+    expect Spreadsheet.csv_restore_text("''hello") to be "'hello"
+    expect Spreadsheet.csv_restore_text("hello") to be "hello"
+end
+
+test "csv: row conversion status rejects oversized cells and preserves literals"
+    import Spreadsheet
+    set long to text.pad("", 32769, "x")
+    set too_long to Spreadsheet.csv_rows_to_sheet_status([[long]])
+    expect too_long.ok to be no
+    expect contains(too_long.error, "too long") to be yes
+
+    set safe_rows to Spreadsheet.csv_rows_to_sheet_status([["=1+1", "2"]])
+    expect safe_rows.ok to be yes
+    expect Spreadsheet.get_value(safe_rows.sheet, "A1") to be "=1+1"
+    expect Spreadsheet.get_value(safe_rows.sheet, "B1") to be 2
+    set formula_rows to Spreadsheet.csv_rows_to_sheet([["=1+1", "2"]])
+    expect Spreadsheet.get_value(formula_rows, "A1") to be 2
+    set delta to Spreadsheet.csv_rows_to_sheet_mode_status([["'=9+1", "''apostrophe"]], yes)
+    expect delta.ok to be yes
+    expect Spreadsheet.get_value(delta.sheet, "A1") to be "=9+1"
+    expect Spreadsheet.get_value(delta.sheet, "B1") to be "'apostrophe"
+end
+
+test "csv: file status modes distinguish literal and formula imports"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_edge_safe.csv"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "=1+1,ok\n")
+    set safe to Spreadsheet.read_csv_status_safe(path)
+    expect safe.ok to be yes
+    expect Spreadsheet.get_value(safe.sheet, "A1") to be "=1+1"
+    expect Spreadsheet.get_value(safe.sheet, "B1") to be "ok"
+    set regular to Spreadsheet.read_csv_status(path)
+    expect regular.ok to be yes
+    expect Spreadsheet.get_value(regular.sheet, "A1") to be 2
+    set safe_delim to Spreadsheet.read_csv_status_safe_with_delimiter(path, ",")
+    expect safe_delim.ok to be yes
+    expect Spreadsheet.get_value(safe_delim.sheet, "A1") to be "=1+1"
+    set missing to Spreadsheet.read_csv_status_mode("", ",", yes)
+    expect missing.ok to be no
+    expect missing.kind to be "missing"
+    files.delete(path)
+end
+
+test "csv: export status reports invalid options and neutralizes apostrophes"
+    import Spreadsheet
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "'quoted")
+    set result to Spreadsheet.export_csv_status(sheet, {})
+    expect result.ok to be yes
+    expect result.text to be "''quoted"
+    set bad to Spreadsheet.export_csv_status(sheet, {delimiter: ""})
+    expect bad.ok to be no
+    expect contains(bad.error, "one character") to be yes
+    set reverse to Spreadsheet.export_csv_status(sheet, {start_ref: "B2", end_ref: "A1"})
+    expect reverse.ok to be no
+    expect contains(reverse.error, "precede") to be yes
+    set empty_status to Spreadsheet.export_csv_status(Spreadsheet.empty_sheet(), {})
+    expect empty_status.ok to be yes
+    expect empty_status.text to be ""
+    expect Spreadsheet.export_csv_status(Spreadsheet.empty_sheet(), {delimiter: "ab"}).ok to be no
+    expect Spreadsheet.csv_escape("a,b") to be "\"a,b\""
+
+    set literal_sheet to Spreadsheet.store_input_literal_status(Spreadsheet.create_sheet(2, 2), "A1", "=1+1")
+    expect literal_sheet.ok to be yes
+    set literal_cell to Spreadsheet.get_cell(Spreadsheet.recalculate(literal_sheet.sheet), "A1")
+    expect Spreadsheet.export_value(literal_cell, no) to be "'=1+1"
+    expect Spreadsheet.export_value(literal_cell, yes) to be "'=1+1"
+end
+
+test "persistence: literal cells survive workbook round trips and shape validation"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_edge_literal.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set stored to Spreadsheet.store_input_literal_status(Spreadsheet.create_sheet(2, 2), "A1", "=SUM(1,2)")
+    expect stored.ok to be yes
+    set sheet to Spreadsheet.recalculate(stored.sheet)
+    expect Spreadsheet.get_value(sheet, "A1") to be "=SUM(1,2)"
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    set loaded to Spreadsheet.load_workbook(path)
+    expect loaded.ok to be yes
+    expect Spreadsheet.get_input(loaded.sheet, "A1") to be "=SUM(1,2)"
+    expect Spreadsheet.get_value(loaded.sheet, "A1") to be "=SUM(1,2)"
+    expect Spreadsheet.get_cell(loaded.sheet, "A1").literal to be yes
+
+    expect Spreadsheet.workbook_cell_shape({row: 0, col: 0, input: "=1", literal: 7}, 2, 2).error to be "cell literal flag is invalid"
+    expect Spreadsheet.workbook_cell_shape({row: 0, col: 0, input: "=1", literal: yes}, 2, 2).literal to be yes
+    expect Spreadsheet.store_input_status(Spreadsheet.create_sheet(2, 2), "bad", "1").error to be "invalid cell reference"
+    expect Spreadsheet.store_input_status(Spreadsheet.create_sheet(2, 2), "Z9", "1").error to be "cell row is out of range"
+    expect Spreadsheet.store_input_status(Spreadsheet.create_sheet(2, 2), "C1", "1").error to be "cell column is out of range"
+    expect Spreadsheet.store_input_status(Spreadsheet.create_sheet(2, 2), "A1", "x").ok to be yes
+    files.delete(path)
+end
+
+test "recalculation: work budgets and range helpers bound hostile formulas"
+    import Spreadsheet
+    set budget to Spreadsheet.work_budget_new()
+    expect budget.used to be 0
+    expect budget.limit to be 1000000
+    set charge to Spreadsheet.work_budget_charge(budget, 5)
+    expect charge.ok to be yes
+    expect charge.budget.used to be 5
+    set negative to Spreadsheet.work_budget_charge(charge.budget, -3)
+    expect negative.ok to be yes
+    expect negative.budget.used to be 5
+    expect Spreadsheet.work_budget_charge({used: 10, limit: 10}, 1).ok to be no
+
+    set small to Spreadsheet.create_sheet(3, 3)
+    set range to {start: "A1", finish: "B2"}
+    expect Spreadsheet.range_bounds(range).max_row to be 1
+    expect Spreadsheet.range_cell_count(range) to be 4
+    expect length(Spreadsheet.range_positions(range)) to be 4
+    expect length(Spreadsheet.range_positions_in_sheet(range, small)) to be 4
+    set positions to Spreadsheet.range_positions_in_sheet_budgeted(range, small, budget)
+    expect positions.limited to be no
+    expect length(positions.positions) to be 4
+    set limited to Spreadsheet.range_positions_in_sheet_budgeted(range, small, {used: 1000000, limit: 1000000})
+    expect limited.limited to be yes
+    expect limited.positions to be []
+    set out_range to Spreadsheet.range_positions_in_sheet_budgeted({start: "A1", finish: "Z9"}, small, budget)
+    expect out_range.positions to be []
+    expect out_range.limited to be no
+end
+
+test "display and command helpers sanitize controls and parse strict tokens"
+    import Spreadsheet
+    expect Spreadsheet.repeat_text("ab", 3) to be "ababab"
+    expect Spreadsheet.repeat_text("x", 0) to be ""
+    expect Spreadsheet.sanitize_display_text("\u0001\u0085x") to be "  x"
+    expect Spreadsheet.truncate_display("abcdef", 4) to be "a..."
+    expect Spreadsheet.truncate_display("abcdef", 2) to be "ab"
+    expect Spreadsheet.pad_display("x", 3) to be "x  "
+    expect Spreadsheet.display_cell("a\u0000b") to be "a b"
+    expect Spreadsheet.words_of("  a   b ") to be ["a", "b"]
+    expect Spreadsheet.text_ends_with("BOOK.CSV", ".csv") to be yes
+    expect Spreadsheet.text_ends_with("book.json", ".csv") to be no
+    expect Spreadsheet.text_ends_with("book", "") to be yes
+    expect Spreadsheet.text_ends_with(nothing, ".csv") to be no
+    expect Spreadsheet.parse_nonnegative_integer("") is nothing to be yes
+    expect Spreadsheet.parse_nonnegative_integer(" 1") is nothing to be yes
+    expect Spreadsheet.parse_nonnegative_integer("0") to be 0
+    expect Spreadsheet.parse_nonnegative_integer(text.pad("", 400, "9")) is nothing to be yes
+    expect Spreadsheet.parse_strict_positive_integer("0012") to be 12
+    expect Spreadsheet.parse_strict_positive_integer("12 ") is nothing to be yes
+    set state to Spreadsheet.initial_state(Spreadsheet.create_sheet(20, 20))
+    set state.cursor_row to 15
+    set state.offset_row to 0
+    set state to Spreadsheet.keep_state_visible(state)
+    expect state.offset_row to be 6
+    set state.cursor_row to 2
+    set state to Spreadsheet.keep_state_visible(state)
+    expect state.offset_row to be 2
+end

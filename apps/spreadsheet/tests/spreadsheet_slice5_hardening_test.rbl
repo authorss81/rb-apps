@@ -1,0 +1,217 @@
+test "lock: programmatic timeout is clamped to the maximum wait"
+    import Spreadsheet
+    expect Spreadsheet.bounded_lock_timeout("1e300") to be 60
+    expect Spreadsheet.bounded_lock_timeout(1e300) to be 60
+    expect Spreadsheet.bounded_lock_timeout(30) to be 30
+    expect Spreadsheet.bounded_lock_timeout(-5) to be 0
+    expect Spreadsheet.bounded_lock_timeout("not-a-number") to be 0
+    expect Spreadsheet.bounded_lock_timeout(nothing) to be 0
+    set path to "tests/.spreadsheet_slice5_timeout.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set stale to {app: "spreadsheet", pid: Spreadsheet.workbook_pid(), session: "old", epoch: time.now().seconds - 1000, heartbeat: time.now().seconds - 1000}
+    files.write(path, json.stringify(stale))
+    set acquired to Spreadsheet.acquire_workbook_lock_wait(path, Spreadsheet.workbook_pid(), "new", "1e300")
+    expect acquired.ok to be yes
+    expect acquired.stale to be yes
+    expect Spreadsheet.release_workbook_lock_token(path, Spreadsheet.workbook_pid(), "new").ok to be yes
+end
+
+test "recovery: an unusable backup reports the quarantined primary path"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice5_recovery_bad.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set corrupt_primary to "{corrupt primary"
+    files.write(path, corrupt_primary)
+    files.write(backup, "{corrupt backup")
+    set failed to Spreadsheet.load_workbook_with_recovery(path)
+    expect failed.ok to be no
+    expect failed.quarantine is "" to be no
+    expect starts_with(failed.quarantine, path + ".corrupt") to be yes
+    expect contains(failed.error, "backup is not usable") to be yes
+    expect contains(failed.error, "corrupt primary saved as") to be yes
+    expect contains(failed.error, failed.quarantine) to be yes
+    expect files.exists(failed.quarantine) to be yes
+    expect files.read(failed.quarantine) to be corrupt_primary
+    expect files.exists(path) to be no
+    files.delete(failed.quarantine)
+    files.delete(backup)
+end
+
+test "recovery: a valid backup reports and creates the quarantine copy"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice5_recovery_good.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "7")
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    expect Spreadsheet.save_workbook(sheet, backup).ok to be yes
+    files.write(path, "{corrupt")
+    set recovered to Spreadsheet.load_workbook_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect starts_with(recovered.quarantine, path + ".corrupt") to be yes
+    expect files.exists(recovered.quarantine) to be yes
+    expect files.read(recovered.quarantine) to be "{corrupt"
+    expect Spreadsheet.load_workbook(path).ok to be yes
+    for each candidate in [path, backup, recovered.quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "cli: main returns a structured failure result for errors"
+    import Spreadsheet
+    set missing to "tests/.spreadsheet_slice5_missing.json"
+    if files.exists(missing) then
+        files.delete(missing)
+    end
+    set bad_flag to Spreadsheet.main(["--width", "0"])
+    expect bad_flag.ok to be no
+    expect contains(bad_flag.error, "--width") to be yes
+    set bad_load to Spreadsheet.main(["--load", missing])
+    expect bad_load.ok to be no
+    expect contains(bad_load.error, "not found") to be yes
+    set bad_verify to Spreadsheet.main(["--verify", missing])
+    expect bad_verify.ok to be no
+    expect contains(bad_verify.error, "not found") to be yes
+    set ok_help to Spreadsheet.main(["--help"])
+    expect ok_help.ok to be yes
+end
+
+test "cli: recovery failure reports the quarantine path in the error result"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice5_cli_recover.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "{bad primary")
+    files.write(backup, "{bad backup")
+    set result to Spreadsheet.main(["--load", path, "--recover"])
+    expect result.ok to be no
+    expect contains(result.error, "backup is not usable") to be yes
+    expect contains(result.error, ".corrupt") to be yes
+    set quarantine_prefix to path + ".corrupt"
+    set found_quarantine to nothing
+    for each entry in path.list("tests")
+        if contains(entry, ".spreadsheet_slice5_cli_recover.json.corrupt") then
+            set found_quarantine to "tests/" + entry
+        end
+    end
+    expect found_quarantine is not nothing to be yes
+    if found_quarantine is not nothing then
+        files.delete(found_quarantine)
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+end
+
+test "formula: unterminated quoted strings are parse errors"
+    import Spreadsheet
+    expect Spreadsheet.tokenize_formula("=\"abc").ok to be no
+    expect contains(Spreadsheet.tokenize_formula("=\"abc").message, "Unterminated") to be yes
+    expect Spreadsheet.parse_formula("=\"abc").ok to be no
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "=\"abc")
+    expect Spreadsheet.get_value(sheet, "A1") to be "#PARSE!"
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "=\"ok\"")
+    expect Spreadsheet.get_value(sheet, "A2") to be "ok"
+end
+
+test "render: oversized width height and max width stay bounded"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(100000, 4096)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "hello")
+    set rendered to Spreadsheet.render_sheet(sheet, {width: 4096, height: 100000})
+    expect length(rendered) <= 8388608 to be yes
+    expect length(text.split(rendered, "\n")) <= 100 to be yes
+    set small to Spreadsheet.create_sheet(2, 4)
+    set small to Spreadsheet.set_cell(small, "A1", Spreadsheet.repeat_text("x", 1000))
+    set wide to Spreadsheet.render_sheet(small, {width: 4, height: 2, max_width: 100000})
+    expect length(wide) < 10000 to be yes
+    expect contains(wide, "hello") to be no
+end
+
+test "export: oversized byte output is rejected before writing"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(1, 300)
+    set chunk to Spreadsheet.repeat_text("x", 32768)
+    for each col from 0 to 299
+        set ref to Spreadsheet.position_to_ref(0, col)
+        set sheet to Spreadsheet.set_cell(sheet, ref, chunk)
+    end
+    set exported to Spreadsheet.export_csv_status(sheet, {})
+    expect exported.ok to be no
+    expect contains(exported.error, "exceeds") to be yes
+    set path to "tests/.spreadsheet_slice5_export_big.csv"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set written to Spreadsheet.write_csv_atomic(sheet, path)
+    expect written.ok to be no
+    expect files.exists(path) to be no
+end
+
+test "workbook: save rejects payloads larger than the load limit"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice5_too_big.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(1, 140)
+    set chunk to Spreadsheet.repeat_text("x", 32768)
+    for each col from 0 to 139
+        set ref to Spreadsheet.position_to_ref(0, col)
+        set sheet to Spreadsheet.set_cell(sheet, ref, chunk)
+    end
+    set saved to Spreadsheet.save_workbook(sheet, path)
+    expect saved.ok to be no
+    expect contains(saved.error, "too large") to be yes
+    expect files.exists(path) to be no
+end
+
+test "csv: total cell budget rejects wide dense inputs"
+    import Spreadsheet
+    set row to Spreadsheet.repeat_text("x,", 999) + "x"
+    set rows to []
+    for each i from 1 to 201
+        set rows to push(rows, row)
+    end
+    set csv_text to text.join(rows, "\n")
+    set loaded to Spreadsheet.load_csv_status(csv_text)
+    expect loaded.ok to be no
+    expect contains(loaded.error, "cells exceed limit") to be yes
+end
+
+test "workbook: duplicate cells are detected regardless of input order"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice5_duplicate.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(3, 3)
+    set sheet.cells to [{row: 1, col: 1, input: "a"}, {row: 0, col: 0, input: "b"}, {row: 1, col: 1, input: "c"}]
+    set saved to Spreadsheet.save_workbook(sheet, path)
+    expect saved.ok to be no
+    expect contains(saved.error, "duplicate") to be yes
+    expect files.exists(path) to be no
+end

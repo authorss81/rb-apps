@@ -1,0 +1,132 @@
+test "atomic: oversized existing files are capped before buffering for rollback"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice5_review_oversize.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set chunk to Spreadsheet.repeat_text("a", 1000000)
+    set oversized to text.join([chunk, chunk, chunk, chunk, chunk], "")
+    files.write(path, oversized)
+    set written to Spreadsheet.write_text_atomic(path, "small")
+    expect written.ok to be no
+    expect contains(written.error, "too large") to be yes
+    expect files.exists(path) to be yes
+    expect files.read(path) is oversized to be yes
+    files.delete(path)
+end
+
+test "refs: non-ascii references are rejected without mis-slicing"
+    import Spreadsheet
+    expect Spreadsheet.is_ascii_text("A1") to be yes
+    expect Spreadsheet.is_ascii_text("é") to be no
+    expect Spreadsheet.ascii_upper_text("aéB😀z") to be "AéB😀Z"
+    expect Spreadsheet.column_index_from_letters("é") to be -1
+    expect Spreadsheet.reference_position("é1") is nothing to be yes
+    expect Spreadsheet.reference_position("A😀1") is nothing to be yes
+    expect Spreadsheet.reference_position("😀1") is nothing to be yes
+    expect Spreadsheet.reference_position("A1\u0301") is nothing to be yes
+    set normalized to Spreadsheet.reference_position("$a$1")
+    expect normalized.row to be 0
+    expect normalized.col to be 0
+    expect Spreadsheet.normalize_reference("$a$1") to be "A1"
+    expect Spreadsheet.constant_time_text_equal("sha256:abc", "sha256:abc") to be yes
+    expect Spreadsheet.constant_time_text_equal("sha256:abc", "sha256:abd") to be no
+    expect Spreadsheet.constant_time_text_equal("abc", "abcd") to be no
+end
+
+test "csv: linear scanner enforces field caps and handles wide rows"
+    import Spreadsheet
+    set fields to []
+    for each i from 0 to 3999
+        set fields to push(fields, to_text(i))
+    end
+    set wide_text to text.join(fields, ",")
+    set wide to Spreadsheet.parse_csv_delimited_status(wide_text, ",")
+    expect wide.ok to be yes
+    expect length(wide.rows) to be 1
+    expect length(wide.rows[0]) to be 4000
+    expect wide.rows[0][0] to be "0"
+    expect wide.rows[0][3999] to be "3999"
+    set huge_field to Spreadsheet.repeat_text("x", 32769)
+    set capped to Spreadsheet.parse_csv_delimited_status(huge_field, ",")
+    expect capped.ok to be no
+    expect contains(capped.error, "too long") to be yes
+    set quoted_huge to Spreadsheet.parse_csv_delimited_status("\"" + huge_field + "\"", ",")
+    expect quoted_huge.ok to be no
+    expect contains(quoted_huge.error, "too long") to be yes
+end
+
+test "lock: session token and pid start markers prevent same-pid hijacks"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice5_review_lock.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to Spreadsheet.workbook_pid()
+    expect pid > 0 to be yes
+    set first to Spreadsheet.acquire_workbook_lock(path, pid, "alpha")
+    expect first.ok to be yes
+    set hijack to Spreadsheet.acquire_workbook_lock(path, pid, "beta")
+    expect hijack.ok to be no
+    expect contains(hijack.error, "already using") to be yes
+    expect Spreadsheet.read_workbook_lock(path).owner.session to be "alpha"
+    set renewed to Spreadsheet.acquire_workbook_lock(path, pid, "alpha")
+    expect renewed.ok to be yes
+    set own_start to Spreadsheet.workbook_pid_start(pid)
+    if own_start is not "" then
+        set recycled to Spreadsheet.workbook_lock_payload(pid, "alpha")
+        set recycled.pid_start to "different-start-marker"
+        set recycled.epoch to time.now().seconds
+        set recycled.heartbeat to time.now().seconds
+        expect Spreadsheet.workbook_lock_owner_stale(recycled, time.now().seconds) to be yes
+    end
+    set now to time.now().seconds
+    set old_epoch_live_heartbeat to {pid: pid, epoch: now - 1000, heartbeat: now}
+    expect Spreadsheet.workbook_lock_owner_stale(old_epoch_live_heartbeat, now) to be no
+    set live_epoch_old_heartbeat to {pid: pid, epoch: now, heartbeat: now - 1000}
+    expect Spreadsheet.workbook_lock_owner_stale(live_epoch_old_heartbeat, now) to be yes
+    set future to {pid: pid, epoch: now + 10000, heartbeat: now + 10000}
+    expect Spreadsheet.workbook_lock_owner_stale(future, now) to be yes
+    expect Spreadsheet.release_workbook_lock_token(path, pid, "alpha").ok to be yes
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+
+test "concurrency: compare-and-swap conflicts under the locked save path"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice5_review_cas.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "1")
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    set expected to Spreadsheet.load_workbook(path).integrity
+    set first to Spreadsheet.save_workbook_locked(Spreadsheet.set_cell(sheet, "A1", "2"), path, {expected_integrity: expected})
+    expect first.ok to be yes
+    expect first.released to be yes
+    set second to Spreadsheet.save_workbook_locked(Spreadsheet.set_cell(sheet, "A1", "3"), path, {expected_integrity: expected})
+    expect second.ok to be no
+    expect second.conflict to be yes
+    expect second.released to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 2
+    set current to Spreadsheet.load_workbook(path).integrity
+    set checked to Spreadsheet.save_workbook_checked(Spreadsheet.set_cell(sheet, "A1", "4"), path, current)
+    expect checked.ok to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 4
+    expect files.exists(path + ".lock") to be no
+    files.delete(path)
+end
+
+test "files: special trees are rejected for reads and writes"
+    import Spreadsheet
+    expect Spreadsheet.workbook_path_is_special("/proc/self/stat") to be yes
+    expect Spreadsheet.workbook_path_is_special("/dev/null") to be yes
+    set written to Spreadsheet.write_text_atomic("/proc/self/review-nope", "x")
+    expect written.ok to be no
+    expect contains(written.error, "not a regular file") to be yes
+    set loaded to Spreadsheet.load_workbook("/dev/null")
+    expect loaded.ok to be no
+    expect contains(loaded.error, "not a regular file") to be yes
+end

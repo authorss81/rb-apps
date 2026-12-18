@@ -7,12 +7,13 @@ edited by the spreadsheet slice.
 | ID | Status | Target | Summary |
 |---|---|---|---|
 | SS-001 | [BLOCKED_BY_CORE] | spreadsheet / stdlib files | No `fsync`, `fdatasync`, or explicit flush API exists. Workbook saves and CSV exports write a unique temporary sibling and rename it into place, so an interrupted process leaves the previous file intact, but the rename cannot be forced to stable storage before success; power-loss durability depends on the operating system writeback policy. |
-| SS-002 | [BLOCKED_BY_CORE] | spreadsheet / core concurrency | No file-locking, advisory-lock, or atomic exclusive-create API exists. `save_workbook_locked` uses a cooperative `<file>.lock` containing the PID, session, and epoch, and reclaims locks whose owner is dead or whose unknown-owner epoch is older than `LOCK_STALE_SECONDS`; two processes can still race between the stale check and the atomic rename. |
+| SS-002 | [BLOCKED_BY_CORE] | spreadsheet / core concurrency | No file-locking, advisory-lock, atomic exclusive-create (`O_EXCL`), compare-and-swap, or thread API exists. `save_workbook_locked` uses a cooperative single-line `<file>.lock` JSON payload with pid, session token, epoch, heartbeat, and `/proc` start marker, reclaims stale locks by heartbeat/epoch age and dead or recycled owners, rejects same-pid session hijacks, and verifies its token after acquisition. Because `files.exists` + `files.append`/`files.rename` cannot be made atomic, two processes can still race between the stale check and lock write; the lock file also cannot be created with `O_EXCL`. |
 | SS-003 | [BLOCKED_BY_CORE] | spreadsheet / CLI exit status | Redblue exposes no process-exit or status-code API. `main` validates flags, assignments, paths, and persistence conflicts and prints descriptive `Error: ...` diagnostics, but a failed run still exits 0, so scripts must inspect stderr or call the returned result helpers. |
 | SS-004 | [BLOCKED_BY_CORE] | spreadsheet / stdlib files | No `lstat`, `readlink`, `realpath`, inode, or hardlink-identity API is exposed. The CLI rejects lexical aliases across input, save, and export paths by normalized path comparison, but a symlink or hardlink that names the same file is still undetectable. |
-| SS-005 | [BLOCKED_BY_CORE] | spreadsheet / stdlib files | No `stat`, file-type, or modification-time API exists. Workbook and CSV reads reject directories and known special trees (`/dev`, `/proc`, `/sys`) and cap payloads after reading, but an arbitrary FIFO outside those trees is indistinguishable from a regular file and `files.read` blocks until a writer appears. Lock staleness uses the recorded epoch and PID liveness instead of lock mtime. |
+| SS-005 | [BLOCKED_BY_CORE] | spreadsheet / stdlib files | No `stat`, file-type, pre-read size, or modification-time API exists. Workbook and CSV reads reject directories and known special trees (`/dev`, `/proc`, `/sys`) and cap payloads after reading, but an arbitrary FIFO or symlink outside those trees is indistinguishable from a regular file and `files.read` blocks or follows the target. Atomic-write rollback reads and lock reads are capped, and lock staleness uses the payload heartbeat/epoch plus PID liveness because a lock-file mtime is unavailable. |
 | SS-006 | [BLOCKED_BY_CORE] | spreadsheet / stdlib files | No directory-creation API exists (`files.mkdir` / `files.mkdir_all`). Workbook saves, CSV exports, backups, quarantines, and lock files require their parent directory to exist; the CLI reports a descriptive `Error: ...` instead of creating nested folders. Tests use existing directories when exercising unreadable lock paths. |
 | SS-007 | [BLOCKED_BY_CORE] | spreadsheet / core stdin | Redblue exposes line-oriented `input()` but no raw or single-key terminal event API, so the TUI is a line-oriented command loop that waits for Enter rather than reacting to individual keypresses or rendering live on every keystroke. |
+| SS-008 | [BLOCKED_BY_CORE] | spreadsheet / stdlib process | No portable process-id, liveness, or process-start-time API is exposed. `workbook_pid` and `workbook_pid_alive` read Linux `/proc/self/stat` and `/proc/<pid>`; on hosts without `/proc` (macOS/BSD/Windows) the app falls back to a positive stable id and conservatively treats PIDs as alive so locks are not instantly stolen, relying on heartbeat/epoch staleness. Where `/proc/<pid>/stat` is available, the start-time field is recorded in the lock payload to detect PID reuse. | `process.pid()` / `process.alive(pid)` / `process.start_time(pid)` are unavailable; the app reads `/proc` files directly. | authorss81/redblue |
 
 Slice 3 hardening did not require new core features. The delivery fixed
 definition-order forward references, restored CSV imports to a usable default
@@ -96,3 +97,34 @@ bypassing optimistic concurrency. Atomic writes also read back and verify the
 temporary file before renaming it into place, so a short or corrupted temporary
 write cannot replace an existing good workbook or CSV export. The existing
 `SS-001`..`SS-007` core blockers remain unchanged.
+
+Slice 5 review hardening did not require new core features. It rewrote CSV
+parsing as a linear offset-based character scanner with a `MAX_CELL_INPUT`
+field cap, capped rollback/verification reads in atomic writes at
+`MAX_WORKBOOK_BYTES` (or the content size for larger CSV exports), replaced the
+quadratic multi-round graph sort with a linear Kahn topological builder that
+does not silently collapse large formula sheets at `MAX_GRAPH_WORK`, added a
+constant-time text/digest comparison helper for integrity and session checks,
+made `save_workbook_checked` use the locked save path, hardened lock payloads
+with heartbeat and `/proc` start markers plus same-PID session verification,
+made PID liveness conservative outside `/proc`, and rejected non-ASCII
+references before slicing. Deterministic regression tests cover oversized
+existing files, non-ASCII refs, linear wide CSV parsing and field caps, session
+hijack prevention, PID-reuse markers, clock-skew/heartbeat staleness, locked
+compare-and-swap conflicts, and special-tree rejection. The `SS-001`..`SS-008`
+core blockers remain; true `O_EXCL` locking, mtime heartbeats, and FIFO/symlink
+file-type checks still require the listed core APIs.
+
+Review-fix hardening for slice 6 did not require new core features. It tightened
+A1 reference anchoring so `$` is accepted only before column letters or before
+row digits (rejecting trailing or doubled anchors), rejected NUL/ESC/other
+control and non-ASCII CSV delimiters while keeping tab support, counted export
+delimiters and row newlines in the byte budget, escaped `|` as `¦` in rendered
+cells to prevent table-layout injection, preserved whitespace-only cells through
+workbook save/load, validated workbook payloads in `copy_workbook_file`, made
+CLI parse errors take precedence over `--version`/`--help`, stripped a leading
+script-name argument before parsing, added a JSON nesting-depth cap, and reduced
+duplicate cell detection to a hash map. Deterministic tests cover each fix.
+Canonical symlink/hardlink identity (`SS-004`), stat-first bounded streaming
+(`SS-005`), and atomic exclusive-create locking (`SS-002`) remain blocked by the
+core APIs documented above.

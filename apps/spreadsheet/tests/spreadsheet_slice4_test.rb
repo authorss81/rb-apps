@@ -106,7 +106,7 @@ test "lock: an ancient epoch is stale even when the pid is alive"
     expect files.exists(path) to be no
 end
 
-test "lock: same pid reacquires without treating itself as a conflict"
+test "lock: same pid reacquires only with the same session token"
     import Spreadsheet
     set path to "tests/.spreadsheet_slice4_lock_same.lock"
     if files.exists(path) then
@@ -115,10 +115,14 @@ test "lock: same pid reacquires without treating itself as a conflict"
     set pid to Spreadsheet.workbook_pid()
     set first to Spreadsheet.acquire_workbook_lock(path, pid, "one")
     expect first.ok to be yes
-    set second to Spreadsheet.acquire_workbook_lock(path, pid, "two")
-    expect second.ok to be yes
-    expect second.stale to be no
-    Spreadsheet.release_workbook_lock(path, pid)
+    set hijack to Spreadsheet.acquire_workbook_lock(path, pid, "two")
+    expect hijack.ok to be no
+    expect contains(hijack.error, "already using") to be yes
+    expect Spreadsheet.read_workbook_lock(path).owner.session to be "one"
+    set renewed to Spreadsheet.acquire_workbook_lock(path, pid, "one")
+    expect renewed.ok to be yes
+    expect renewed.stale to be no
+    expect Spreadsheet.release_workbook_lock_token(path, pid, "one").ok to be yes
     if files.exists(path) then
         files.delete(path)
     end

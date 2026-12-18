@@ -1,0 +1,133 @@
+test "refs: dollar anchors are only accepted before letters and digits"
+    import Spreadsheet
+    expect Spreadsheet.reference_position("A1").row to be 0
+    expect Spreadsheet.reference_position("$A1").row to be 0
+    expect Spreadsheet.reference_position("A$1").row to be 0
+    expect Spreadsheet.reference_position("$A$1").row to be 0
+    expect Spreadsheet.reference_position("A1$") is nothing to be yes
+    expect Spreadsheet.reference_position("A$$1") is nothing to be yes
+    expect Spreadsheet.reference_position("A$B1") is nothing to be yes
+    expect Spreadsheet.reference_position("$$A1") is nothing to be yes
+    expect Spreadsheet.reference_position("$") is nothing to be yes
+    expect Spreadsheet.parse_assignment("A1$=1").ok to be no
+end
+
+test "csv: delimiter rejects controls, escapes and non-ascii but allows tab"
+    import Spreadsheet
+    expect Spreadsheet.csv_delimiter_error(",") to be ""
+    expect Spreadsheet.csv_delimiter_error(";") to be ""
+    expect Spreadsheet.csv_delimiter_error("\t") to be ""
+    expect Spreadsheet.csv_delimiter_error(" ") to be ""
+    expect Spreadsheet.csv_delimiter_error(bytes.text([0])) to be "delimiter must not be a control character"
+    expect Spreadsheet.csv_delimiter_error(bytes.text([27])) to be "delimiter must not be a control character"
+    expect Spreadsheet.csv_delimiter_error(bytes.text([127])) to be "delimiter must not be a control character"
+    expect Spreadsheet.csv_delimiter_error("é") to be "delimiter must be printable ASCII"
+    expect Spreadsheet.csv_delimiter_error("\n") to be "delimiter must not be a line break"
+    expect Spreadsheet.csv_delimiter_error("\"") to be "delimiter must not be a quote"
+end
+
+test "export: byte budget counts delimiters and newlines"
+    import Spreadsheet
+    set chunk to Spreadsheet.repeat_text("x", 32768)
+    set cells to []
+    for each row from 0 to 257
+        set cells to push(cells, {row: row, col: 0, input: chunk, value: chunk, rpn: [], deps: [], parse_ok: no, literal: no})
+    end
+    set sheet to Spreadsheet.create_sheet(258, 1)
+    set sheet.cells to cells
+    set result to Spreadsheet.export_csv_status(sheet, {})
+    expect result.ok to be no
+    expect contains(result.error, "bytes") to be yes
+end
+
+test "render: pipes in cell values cannot break table columns"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "left|right")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "ok")
+    expect Spreadsheet.display_cell("a|b") to be "a\u00a6b"
+    set rendered to Spreadsheet.render_sheet(sheet, {width: 2, height: 1})
+    expect contains(rendered, "left\u00a6right") to be yes
+    expect contains(rendered, "left|right") to be no
+end
+
+test "workbook: whitespace-only cells round-trip instead of being dropped"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice6_whitespace.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "   ")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "x")
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    set loaded to Spreadsheet.load_workbook(path)
+    expect loaded.ok to be yes
+    expect Spreadsheet.has_cell(loaded.sheet, "A1") to be yes
+    expect Spreadsheet.get_input(loaded.sheet, "A1") to be "   "
+    expect Spreadsheet.get_input(Spreadsheet.load_workbook(path).sheet, "B1") to be "x"
+    files.delete(path)
+end
+
+test "workbook: copy validates the source payload before writing"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice6_bad_copy.json"
+    set copy to "tests/.spreadsheet_slice6_bad_copy_out.json"
+    for each candidate in [path, copy]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "{not a workbook")
+    set failed to Spreadsheet.copy_workbook_file(path, copy)
+    expect failed.ok to be no
+    expect contains(failed.error, "cannot copy workbook") to be yes
+    expect files.exists(copy) to be no
+    files.delete(path)
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "9")
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    set copied to Spreadsheet.copy_workbook_file(path, copy)
+    expect copied.ok to be yes
+    expect Spreadsheet.load_workbook(copy).ok to be yes
+    files.delete(path)
+    files.delete(copy)
+end
+
+test "cli: version and help do not mask parse errors"
+    import Spreadsheet
+    expect Spreadsheet.main(["--version"]).ok to be yes
+    expect Spreadsheet.main(["--version", "--bogus"]).ok to be no
+    expect Spreadsheet.main(["--help", "--bogus"]).ok to be no
+end
+
+test "cli: leading script argument is stripped before option parsing"
+    import Spreadsheet
+    expect Spreadsheet.strip_script_argument(["spreadsheet.rb", "--help"]) to be ["--help"]
+    expect Spreadsheet.strip_script_argument(["/tmp/spreadsheet.rbl", "a.csv"]) to be ["a.csv"]
+    expect Spreadsheet.strip_script_argument(["/tmp/main.rb", "--verify", "a.csv"]) to be ["--verify", "a.csv"]
+    expect Spreadsheet.strip_script_argument(["data.csv", "--verify"]) to be ["data.csv", "--verify"]
+    expect Spreadsheet.main(["spreadsheet.rb", "--help"]).ok to be yes
+end
+
+test "json: deeply nested workbook payloads are rejected"
+    import Spreadsheet
+    expect Spreadsheet.json_depth_error("{\"a\":[1,2]}") to be ""
+    set deep to ""
+    for each i from 0 to 131
+        set deep to deep + "["
+    end
+    for each i from 0 to 131
+        set deep to deep + "]"
+    end
+    expect contains(Spreadsheet.json_depth_error(deep), "nesting exceeds") to be yes
+    set path to "tests/.spreadsheet_slice6_deep.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, deep)
+    set loaded to Spreadsheet.load_workbook(path)
+    expect loaded.ok to be no
+    expect contains(loaded.error, "nesting exceeds") to be yes
+    files.delete(path)
+end

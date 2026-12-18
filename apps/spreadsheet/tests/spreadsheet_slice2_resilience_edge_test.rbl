@@ -1,0 +1,276 @@
+test "csv: edge quoting and parser cases preserve trailing and empty fields"
+    import Spreadsheet
+    expect Spreadsheet.parse_csv_delimited("a,b,", ",") to be [["a", "b", ""]]
+    expect Spreadsheet.parse_csv_delimited(",", ",") to be [["", ""]]
+    expect Spreadsheet.parse_csv_delimited("a,b\r\n\r\nc,d", ",") to be [["a", "b"], [""], ["c", "d"]]
+    expect Spreadsheet.parse_csv_delimited("a;b;c", ";") to be [["a", "b", "c"]]
+    expect Spreadsheet.parse_csv_delimited("a\rb\rc", ",") to be [["a"], ["b"], ["c"]]
+    expect Spreadsheet.csv_escape_delimited("a,b", ";") to be "a,b"
+    expect Spreadsheet.csv_escape_delimited("a;b", ";") to be "\"a;b\""
+    expect Spreadsheet.csv_escape_delimited("a,b;c", ";") to be "\"a,b;c\""
+    expect Spreadsheet.csv_escape_delimited("a\"b", ";") to be "\"a\"\"b\""
+    expect Spreadsheet.csv_escape_delimited("a\nb", ";") to be "\"a\nb\""
+    expect Spreadsheet.csv_escape_delimited("a,b", ",") to be "\"a,b\""
+end
+
+test "csv: invalid delimiters and oversized inline payloads fail safely"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_edge_invalid_delim.csv"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "1")
+    expect Spreadsheet.export_csv_options(sheet, {delimiter: "ab"}) to be ""
+    expect Spreadsheet.export_csv_options(sheet, {delimiter: "\""}) to be ""
+    expect Spreadsheet.export_csv_options(sheet, {delimiter: "\n"}) to be ""
+    set written to Spreadsheet.write_csv_options_atomic(sheet, path, {delimiter: "ab"})
+    expect written.ok to be no
+    expect contains(written.error, "delimiter must be exactly one character") to be yes
+    expect files.exists(path) to be no
+
+    set chunk to text.pad("", 1000000, "x")
+    set huge to ""
+    repeat 4 times
+        set huge to huge + chunk
+    end
+    set huge to huge + chunk + "x"
+    set status to Spreadsheet.load_csv_status(huge)
+    expect status.ok to be no
+    expect status.kind to be "io"
+    expect contains(status.error, "too large") to be yes
+    set delimiter_status to Spreadsheet.load_csv_status_with_delimiter(huge, ";")
+    expect delimiter_status.ok to be no
+    expect delimiter_status.kind to be "io"
+    expect contains(delimiter_status.error, "too large") to be yes
+end
+
+test "csv: dangerous prefixes cover controls and whitespace-prefixed formulas"
+    import Spreadsheet
+    expect Spreadsheet.csv_dangerous_prefix("=1") to be yes
+    expect Spreadsheet.csv_dangerous_prefix("+1") to be yes
+    expect Spreadsheet.csv_dangerous_prefix("-1") to be yes
+    expect Spreadsheet.csv_dangerous_prefix("@cmd") to be yes
+    expect Spreadsheet.csv_dangerous_prefix("\tcmd") to be yes
+    expect Spreadsheet.csv_dangerous_prefix("  =1") to be yes
+    expect Spreadsheet.csv_dangerous_prefix("hello") to be no
+    expect Spreadsheet.csv_dangerous_prefix("") to be no
+    expect Spreadsheet.csv_dangerous_prefix(nothing) to be no
+    expect Spreadsheet.csv_neutralize_text("=1") to be "'=1"
+    expect Spreadsheet.csv_neutralize_text("ok") to be "ok"
+end
+
+test "formula: rounding rejects malformed digit arguments without crashing"
+    import Spreadsheet
+    expect Spreadsheet.round_directional(1.2, "abc", yes) to be "#VALUE!"
+    expect Spreadsheet.round_directional("abc", 1, yes) to be "#VALUE!"
+    expect Spreadsheet.round_directional(1.25, 1, yes) to be 1.3
+    expect Spreadsheet.round_directional(-1.25, 1, no) to be -1.2
+    expect Spreadsheet.median_numbers([]) to be "#NUM!"
+    expect Spreadsheet.median_numbers([4, 1, 3, 2]) to be 2.5
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "=ROUNDUP(1.2,\"abc\")")
+    expect Spreadsheet.get_value(sheet, "A1") to be "#VALUE!"
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "=ROUNDDOWN(1.2,\"2x\")")
+    expect Spreadsheet.get_value(sheet, "A2") to be "#VALUE!"
+end
+
+test "formula: text truthy and text argument helpers handle edge values"
+    import Spreadsheet
+    expect Spreadsheet.text_argument(nothing) to be {ok: yes, value: "", error: ""}
+    expect Spreadsheet.text_argument(12) to be {ok: yes, value: "12", error: ""}
+    expect Spreadsheet.text_argument("#DIV/0!").ok to be no
+    expect Spreadsheet.truthy(nothing) to be no
+    expect Spreadsheet.truthy(yes) to be yes
+    expect Spreadsheet.truthy(0) to be no
+    expect Spreadsheet.truthy(-1) to be yes
+    expect Spreadsheet.truthy("false") to be no
+    expect Spreadsheet.truthy("  ") to be no
+    expect Spreadsheet.truthy("yes") to be yes
+    expect Spreadsheet.append_unique([], "a") to be ["a"]
+    expect Spreadsheet.append_unique(["a"], "a") to be ["a"]
+end
+
+test "csv: export bounds and invalid explicit references are handled"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(3, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "B2", "7")
+    set bounds to Spreadsheet.export_bounds(sheet, {start_ref: "B2", end_ref: "C3"})
+    expect bounds.start_row to be 1
+    expect bounds.start_col to be 1
+    expect bounds.end_row to be 2
+    expect bounds.end_col to be 2
+    set fallback to Spreadsheet.export_bounds(sheet, {start_ref: "bad", end_ref: "also-bad"})
+    expect fallback.start_row to be 0
+    expect fallback.start_col to be 0
+    expect fallback.end_row to be 1
+    expect fallback.end_col to be 1
+    expect Spreadsheet.export_csv_options(sheet, {start_ref: "C3", end_ref: "B2"}) to be ""
+    expect Spreadsheet.export_area_too_large(sheet, {}) to be no
+end
+
+test "persistence: expected integrity hashes are trimmed before comparison"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_edge_trim.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "1")
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    set original to Spreadsheet.load_workbook(path).integrity
+    set updated to Spreadsheet.set_cell(sheet, "A1", "2")
+    set checked to Spreadsheet.save_workbook_checked(updated, path, "  " + original + "  ")
+    expect checked.ok to be yes
+    set current to Spreadsheet.load_workbook(path).integrity
+    set locked to Spreadsheet.save_workbook_locked(updated, path, {expected_integrity: "  " + current + " "})
+    expect locked.ok to be yes
+    expect locked.released to be yes
+    expect Spreadsheet.workbook_expected_integrity_error("   ") to be ""
+    expect Spreadsheet.workbook_expected_integrity_error("sha256:abc") to be "expected integrity hash is malformed"
+    files.delete(path)
+end
+
+test "persistence: recovery reports unusable backups and rejects special paths"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_edge_recovery.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(backup, "not json")
+    set missing to Spreadsheet.load_workbook_with_recovery(path)
+    expect missing.ok to be no
+    expect missing.source to be "backup"
+    expect contains(missing.error, "not found") to be yes
+    expect contains(missing.error, "backup is not usable") to be yes
+    files.delete(backup)
+
+    expect Spreadsheet.quarantine_workbook("/dev/null") to be ""
+    expect Spreadsheet.workbook_read_bounded("/dev/null", 100).ok to be no
+    expect Spreadsheet.workbook_read_regular("/dev/null", 100).ok to be no
+    expect Spreadsheet.workbook_remove_quiet("tests") to be nothing
+    expect files.exists("tests") to be yes
+    expect Spreadsheet.workbook_unique_path("", ".tmp") to be nothing
+    expect Spreadsheet.workbook_unique_path(12, ".tmp") to be nothing
+    set unique to Spreadsheet.workbook_unique_path(path, ".tmp")
+    expect unique is nothing to be no
+    expect starts_with(unique, path + ".tmp.") to be yes
+    expect files.exists(unique) to be no
+
+    set directory_restore to Spreadsheet.restore_workbook_file("tests", path)
+    expect directory_restore.ok to be no
+    expect contains(directory_restore.error, "directory") to be yes
+    set directory_dest to Spreadsheet.restore_workbook_file(path, "tests")
+    expect directory_dest.ok to be no
+end
+
+test "persistence: workbook shapes reject malformed cells and classify recoverability"
+    import Spreadsheet
+    expect Spreadsheet.workbook_blank("   ") to be yes
+    expect Spreadsheet.workbook_blank(12) to be yes
+    expect Spreadsheet.workbook_blank("x") to be no
+    expect Spreadsheet.workbook_text_size("abc") to be 3
+    expect Spreadsheet.workbook_text_size(nothing) to be 0
+    expect Spreadsheet.workbook_text_too_large("abcd", 3) to be yes
+    expect Spreadsheet.workbook_kind_recoverable("parse") to be yes
+    expect Spreadsheet.workbook_kind_recoverable("io") to be no
+    expect Spreadsheet.workbook_sheet_name_error("bad\nname") to be "workbook name must not contain line breaks"
+    expect Spreadsheet.workbook_sheet_name_error("") to be "workbook name is blank"
+
+    set bad_cell to Spreadsheet.workbook_cell_shape("nope", 2, 2)
+    expect bad_cell.ok to be no
+    expect Spreadsheet.workbook_cell_shape({row: 0.5, col: 0, input: "x"}, 2, 2).error to be "cell row is not an integer"
+    expect Spreadsheet.workbook_cell_shape({row: -1, col: 0, input: "x"}, 2, 2).error to be "cell row is out of range"
+    expect Spreadsheet.workbook_cell_shape({row: 0, col: 2, input: "x"}, 2, 2).error to be "cell column is out of range"
+    expect Spreadsheet.workbook_cell_shape({row: 0, col: 0, input: 5}, 2, 2).error to be "cell input is not text"
+    expect Spreadsheet.workbook_cell_shape({row: 0, col: 0, input: text.pad("", 32769, "x")}, 2, 2).error to be "cell input is too long"
+
+    set good_sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "1")
+    set payload to Spreadsheet.workbook_payload(good_sheet)
+    expect Spreadsheet.workbook_integrity_format_ok(payload.integrity) to be yes
+    expect Spreadsheet.workbook_integrity_format_ok("sha256:bad") to be no
+    set shaped to Spreadsheet.workbook_shape(payload)
+    expect shaped.ok to be yes
+    set broken to payload
+    set broken.cells to [{row: 0.5, col: 0, input: "1"}]
+    expect Spreadsheet.workbook_shape(broken).kind to be "schema"
+end
+
+test "concurrency: stale owner classification handles malformed and future locks"
+    import Spreadsheet
+    set now to time.now().seconds
+    expect Spreadsheet.workbook_lock_owner_stale("not a record", now) to be yes
+    expect Spreadsheet.workbook_lock_owner_stale({pid: Spreadsheet.workbook_pid(), epoch: now}, now) to be no
+    expect Spreadsheet.workbook_lock_owner_stale({pid: 99999999, epoch: now}, now) to be yes
+    expect Spreadsheet.workbook_lock_owner_stale({pid: 1, epoch: now + 10000}, now) to be yes
+    expect Spreadsheet.workbook_pid_alive(0) to be no
+    expect Spreadsheet.workbook_pid_alive(-1) to be no
+    expect Spreadsheet.workbook_pid_alive(Spreadsheet.workbook_pid()) to be yes
+    expect Spreadsheet.default_workbook_lock_path("") to be ""
+    expect Spreadsheet.default_workbook_lock_path("book.json") to be "book.json.lock"
+    set payload to Spreadsheet.workbook_lock_payload(Spreadsheet.workbook_pid(), "sess")
+    expect payload.app to be "spreadsheet"
+    expect payload.pid to be Spreadsheet.workbook_pid()
+    expect Spreadsheet.workbook_lock_wait_retryable("already using x") to be yes
+    expect Spreadsheet.workbook_lock_wait_retryable("directory error") to be no
+end
+
+test "tui: move and save reject malformed numeric arguments"
+    import Spreadsheet
+    set state to Spreadsheet.initial_state(Spreadsheet.create_sheet(3, 3))
+    set moved to Spreadsheet.apply_command(state, "move down 2")
+    expect moved.cursor_row to be 2
+    set scientific to Spreadsheet.apply_command(moved, "move up 1e1")
+    expect scientific.message to be "move amount must be a non-negative integer."
+    expect scientific.cursor_row to be 2
+    set decimal to Spreadsheet.apply_command(moved, "move up 1.0")
+    expect decimal.message to be "move amount must be a non-negative integer."
+    set negative to Spreadsheet.apply_command(moved, "move up -2")
+    expect negative.message to be "move amount must not be negative."
+    set bad_direction to Spreadsheet.apply_command(moved, "move sideways 1")
+    expect bad_direction.message to be "Unknown direction: sideways"
+    set missing_direction to Spreadsheet.apply_command(moved, "move")
+    expect missing_direction.message to be "move needs a direction."
+    set bad_timeout to Spreadsheet.apply_command(moved, "save out.json timeout 1e1")
+    expect bad_timeout.message to be "save timeout must be a non-negative integer."
+    set missing_verify to Spreadsheet.apply_command(moved, "verify")
+    expect missing_verify.message to be "verify needs a file path."
+end
+
+test "cli: verify conflicts win over option dependency checks"
+    import Spreadsheet
+    set hash to "sha256:" + text.pad("", 64, "a")
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--verify", "--backup"]).error to be "Cannot combine --verify with --backup."
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--verify", "--expect-integrity", hash]).error to be "Cannot combine --verify with --expect-integrity."
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--verify", "--lock-timeout", "1"]).error to be "Cannot combine --verify with --lock-timeout."
+    expect Spreadsheet.parse_arguments(["--backup"]).error to be "--backup requires --save."
+    expect Spreadsheet.parse_arguments(["--expect-integrity", hash]).error to be "--expect-integrity requires --save."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "1"]).error to be "--lock-timeout requires --save."
+    expect Spreadsheet.parse_strict_positive_integer("12") to be 12
+    expect Spreadsheet.parse_strict_positive_integer("0") is nothing to be yes
+    expect Spreadsheet.parse_strict_positive_integer("1.0") is nothing to be yes
+    expect Spreadsheet.parse_strict_positive_integer(" 12") is nothing to be yes
+    expect Spreadsheet.parse_nonnegative_integer("0") to be 0
+    expect Spreadsheet.parse_nonnegative_integer("-1") is nothing to be yes
+    expect Spreadsheet.parse_nonnegative_integer("1e2") is nothing to be yes
+end
+
+test "core helpers: numeric and text edge inputs fail safely"
+    import Spreadsheet
+    expect Spreadsheet.is_finite_number(0) to be yes
+    expect Spreadsheet.is_finite_number("1") to be no
+    expect Spreadsheet.is_finite_number(nothing) to be no
+    expect Spreadsheet.finite_number_or_error(2.5) to be 2.5
+    expect Spreadsheet.finite_number_or_error("2.5") to be "#NUM!"
+    expect Spreadsheet.ascii_upper_char("a") to be "A"
+    expect Spreadsheet.ascii_upper_char("é") to be "é"
+    expect Spreadsheet.ascii_upper_text("aéZ") to be "AéZ"
+    expect Spreadsheet.number_or_nothing("") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("not-a-number") is nothing to be yes
+    expect Spreadsheet.number_or_nothing(" 42 ") to be 42
+    expect Spreadsheet.format_number(5) to be "5"
+    expect Spreadsheet.format_number("x") to be "#NUM!"
+    expect Spreadsheet.input_text(nothing) to be ""
+    expect Spreadsheet.input_text(12) to be "12"
+end
