@@ -12,6 +12,7 @@ module miller_expr
     constant ME_MAX_EVAL_DEPTH to 2048
     constant ME_MAX_EVAL_STEPS to 100000
     constant ME_MAX_VALUE_BYTES to 1048576
+    constant ME_MAX_SAFE_INTEGER to 9007199254740991
 
     to me_char_at(lf_me_char_at_text_value, lf_me_char_at_index)
         if lf_me_char_at_index < 0 or lf_me_char_at_index >= length(lf_me_char_at_text_value) then
@@ -74,7 +75,7 @@ module miller_expr
                 else if lf_me_decode_string_esc is "/" then
                     set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "/")
                 else
-                    give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unknown escape sequence '\\" + lf_me_decode_string_esc + "'"}
+                    give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unknown escape sequence '\\" + miller_io.mi_sanitize_text(lf_me_decode_string_esc, 8) + "'"}
                 end
                 set lf_me_decode_string_i to lf_me_decode_string_i + 2
             else
@@ -175,7 +176,7 @@ module miller_expr
                     set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "op", lf_me_tokenize_ch)
                     set lf_me_tokenize_i to lf_me_tokenize_i + 1
                 else
-                    give back {ok: no, tokens: [], message: "unexpected character '" + lf_me_tokenize_ch + "'"}
+                    give back {ok: no, tokens: [], message: "unexpected character '" + miller_io.mi_sanitize_text(lf_me_tokenize_ch, 8) + "'"}
                 end
             end
         end
@@ -329,7 +330,7 @@ module miller_expr
                 if lf_me_parse_expression_tok.kind is "num" then
                     set lf_me_parse_expression_num to miller_io.mi_parse_number_text(lf_me_parse_expression_tok.value)
                     if lf_me_parse_expression_num.ok is no then
-                        give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "invalid number '" + lf_me_parse_expression_tok.value + "'"}
+                        give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "invalid number '" + miller_io.mi_sanitize_text(lf_me_parse_expression_tok.value, 64) + "'"}
                     end
                     set lf_me_parse_expression_values to push(lf_me_parse_expression_values, {kind: "num", value: lf_me_parse_expression_num.value})
                     set lf_me_parse_expression_i to lf_me_parse_expression_i + 1
@@ -588,7 +589,7 @@ module miller_expr
         if is_text(lf_me_as_number_value) then
             set lf_me_as_number_parsed to miller_io.mi_parse_number_text(lf_me_as_number_value)
             if lf_me_as_number_parsed.ok is no then
-                give back {ok: no, value: 0, message: "cannot read '" + lf_me_as_number_value + "' as a finite number"}
+                give back {ok: no, value: 0, message: "cannot read '" + miller_io.mi_sanitize_text(lf_me_as_number_value, 512) + "' as a finite number"}
             end
             give back {ok: yes, value: lf_me_as_number_parsed.value, message: ""}
         end
@@ -722,6 +723,19 @@ module miller_expr
         if miller_io.mi_is_finite_number(lf_me_numeric_binary_result) is no then
             give back {ok: no, value: 0, message: "numeric result is not finite"}
         end
+        if lf_me_numeric_binary_result > ME_MAX_SAFE_INTEGER or lf_me_numeric_binary_result < 0 - ME_MAX_SAFE_INTEGER then
+            set lf_me_numeric_binary_is_integral to no
+            try
+                if math.floor(lf_me_numeric_binary_result) is lf_me_numeric_binary_result then
+                    set lf_me_numeric_binary_is_integral to yes
+                end
+            catch error of Error lf_me_numeric_binary_floor_problem
+                set lf_me_numeric_binary_is_integral to yes
+            end
+            if lf_me_numeric_binary_is_integral is yes then
+                give back {ok: no, value: 0, message: "integer result exceeds safe integer range"}
+            end
+        end
         give back {ok: yes, value: lf_me_numeric_binary_result, message: ""}
     end
 
@@ -744,6 +758,19 @@ module miller_expr
         end
         if miller_io.mi_is_finite_number(lf_me_numeric_unary_result) is no then
             give back {ok: no, value: 0, message: "numeric result is not finite"}
+        end
+        if lf_me_numeric_unary_result > ME_MAX_SAFE_INTEGER or lf_me_numeric_unary_result < 0 - ME_MAX_SAFE_INTEGER then
+            set lf_me_numeric_unary_is_integral to no
+            try
+                if math.floor(lf_me_numeric_unary_result) is lf_me_numeric_unary_result then
+                    set lf_me_numeric_unary_is_integral to yes
+                end
+            catch error of Error lf_me_numeric_unary_floor_problem
+                set lf_me_numeric_unary_is_integral to yes
+            end
+            if lf_me_numeric_unary_is_integral is yes then
+                give back {ok: no, value: 0, message: "integer result exceeds safe integer range"}
+            end
         end
         give back {ok: yes, value: lf_me_numeric_unary_result, message: ""}
     end
@@ -783,6 +810,19 @@ module miller_expr
         end
         if miller_io.mi_is_finite_number(lf_me_math_call_result) is no then
             give back {ok: no, value: 0, message: lf_me_math_call_name + "() result is not finite"}
+        end
+        if lf_me_math_call_result > ME_MAX_SAFE_INTEGER or lf_me_math_call_result < 0 - ME_MAX_SAFE_INTEGER then
+            set lf_me_math_call_is_integral to no
+            try
+                if math.floor(lf_me_math_call_result) is lf_me_math_call_result then
+                    set lf_me_math_call_is_integral to yes
+                end
+            catch error of Error lf_me_math_call_floor_problem
+                set lf_me_math_call_is_integral to yes
+            end
+            if lf_me_math_call_is_integral is yes then
+                give back {ok: no, value: 0, message: lf_me_math_call_name + "() result exceeds safe integer range"}
+            end
         end
         give back {ok: yes, value: lf_me_math_call_result, message: ""}
     end
@@ -922,6 +962,25 @@ module miller_expr
             if lf_me_apply_call_projected > ME_MAX_VALUE_BYTES then
                 give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
             end
+            // Core text.replace rejects an empty needle, so insert the
+            // replacement around every character explicitly. The projected
+            // byte count above already bounds this loop's output.
+            if lf_me_apply_call_needle is "" then
+                set lf_me_apply_call_parts to []
+                set lf_me_apply_call_i to 0
+                while lf_me_apply_call_i < length(lf_me_apply_call_source)
+                    append("lf_me_apply_call_parts", lf_me_apply_call_repl)
+                    append("lf_me_apply_call_parts", text.slice(lf_me_apply_call_source, lf_me_apply_call_i, 1))
+                    set lf_me_apply_call_i to lf_me_apply_call_i + 1
+                end
+                append("lf_me_apply_call_parts", lf_me_apply_call_repl)
+                set lf_me_apply_call_replaced to text.join(lf_me_apply_call_parts, "")
+                set lf_me_apply_call_checked to me_check_value_size(lf_me_apply_call_replaced)
+                if lf_me_apply_call_checked.ok is no then
+                    give back lf_me_apply_call_checked
+                end
+                give back {ok: yes, value: lf_me_apply_call_replaced, message: ""}
+            end
             set lf_me_apply_call_replaced to text.replace(lf_me_apply_call_source, lf_me_apply_call_needle, lf_me_apply_call_repl)
             set lf_me_apply_call_checked to me_check_value_size(lf_me_apply_call_replaced)
             if lf_me_apply_call_checked.ok is no then
@@ -1001,13 +1060,30 @@ module miller_expr
     end
 
     to me_eval(lf_me_eval_root, lf_me_eval_headers, lf_me_eval_row)
+        give back miller_expr.me_eval_budgeted(lf_me_eval_root, lf_me_eval_headers, lf_me_eval_row, ME_MAX_EVAL_STEPS)
+    end
+
+    to me_eval_budgeted(lf_me_eval_root, lf_me_eval_headers, lf_me_eval_row, lf_me_eval_max_steps)
         set lf_me_eval_tasks to [{kind: "eval", node: lf_me_eval_root}]
         set lf_me_eval_results to []
         set lf_me_eval_steps to 0
+        set lf_me_eval_budget_limit to lf_me_eval_max_steps
+        if is_number(lf_me_eval_budget_limit) is no then
+            give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: 0}
+        end
+        if miller_io.mi_is_finite_number(lf_me_eval_budget_limit) is no then
+            give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: 0}
+        end
+        if lf_me_eval_budget_limit < 1 then
+            give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: 0}
+        end
+        if lf_me_eval_budget_limit > ME_MAX_EVAL_STEPS then
+            set lf_me_eval_budget_limit to ME_MAX_EVAL_STEPS
+        end
         while length(lf_me_eval_tasks) > 0
             set lf_me_eval_steps to lf_me_eval_steps + 1
-            if lf_me_eval_steps > ME_MAX_EVAL_STEPS then
-                give back {ok: no, value: 0, message: "expression evaluation limit exceeded"}
+            if lf_me_eval_steps > lf_me_eval_budget_limit then
+                give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: lf_me_eval_steps}
             end
             if length(lf_me_eval_tasks) > ME_MAX_EVAL_DEPTH then
                 give back {ok: no, value: 0, message: "expression evaluation depth limit exceeded"}
@@ -1175,9 +1251,9 @@ module miller_expr
             end
         end
         if length(lf_me_eval_results) is not 1 then
-            give back {ok: no, value: 0, message: "cannot evaluate expression"}
+            give back {ok: no, value: 0, message: "cannot evaluate expression", steps: lf_me_eval_steps}
         end
-        give back {ok: yes, value: lf_me_eval_results[0], message: ""}
+        give back {ok: yes, value: lf_me_eval_results[0], message: "", steps: lf_me_eval_steps}
     end
 
     export all

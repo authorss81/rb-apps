@@ -92,8 +92,12 @@ aliases add a stage for simple invocations.
 - `--ragged=error` (default) rejects a width mismatch with the data record
   number and physical line. `--ragged=pad` pads short rows and rejects extra
   fields; `--ragged=truncate` pads short rows and drops extra fields.
-- Unterminated quotes and text after a closing quote report the record and line
-  instead of panicking.
+- Unterminated quotes, bare quotes inside unquoted fields, and text after a
+  closing quote report the record and line instead of panicking or silently
+  accepting a row that other CSV consumers may parse differently.
+- A leading UTF-8 BOM is stripped before quote tracking, so BOM-prefixed quoted
+  fields still preserve embedded CRLF. Trailing blank lines are ignored, while
+  interior blank lines remain an empty record that width checks reject.
 - `-n/--no-headers` treats input as headerless and omits the output header;
   generated names are `column_1`, `column_2`, and so on.
 
@@ -127,15 +131,28 @@ inject terminal escapes.
 Inputs are bounded at 16 MiB (measured in UTF-8 bytes), fields at 262,144
 bytes, records at 1,048,576 bytes, JSON depth at 64, and rendered output at
 16 MiB. CSV/JSON field and record limits compare UTF-8 byte lengths so
-multibyte text cannot exceed a cap by character count. Output amplification
-from `put` expressions is checked before writing, including cumulative
-multi-row and multi-column value/byte budgets. Known unbounded devices such as
-`/dev/zero`, `/dev/random`, and `/dev/urandom` are rejected before reading.
-Testing proves these limits fail closed with clear errors. Because Redblue
-currently exposes only whole-file `files.read`, large-file and special-file
-caps are enforced after the runtime reads a path until core provides file-size
-or chunked-read APIs; this is recorded as `[BLOCKED_BY_CORE]` in
-`docs/ledger/app-miller.md` and `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+multibyte text cannot exceed a cap by character count. Tables are capped at
+100,000 input records, 100,000 cells, and 100,000 JSON values; CSV parsing also
+rejects more than 262,144 quote characters before newline normalization.
+`sort` additionally caps buffered input at 10,000 records and 100,000 cells.
+Output amplification from `put` expressions is checked before writing,
+including table-wide value (100,000) and byte (16 MiB) budgets, plus a
+table-wide evaluator work budget. Chains are capped at 32 verbs and each
+pipeline has an aggregate row-copy work budget of 1,000,000 cells across all
+stages, so repeating `cut`/`put`/`sort` cannot multiply CPU and memory cost.
+Output size accounting measures exact UTF-8 encoded bytes, including the
+trailing newline added when writing `-o FILE`. Expression evaluation and `put` arithmetic
+reject integral results outside the safe integer range. Numeric results are
+required to be finite and exact.
+
+Known unbounded devices such as `/dev/zero`, `/dev/random`, `/dev/urandom`,
+`/dev/full`, and `/dev/mem` are rejected before reading, as are detected
+symlink inputs and directories. Testing proves these limits fail closed with
+clear errors. Because Redblue currently exposes only whole-file
+`files.read`, large-file, FIFO, and special-file caps are enforced after the
+runtime reads a path until core provides file-size or chunked-read APIs; this
+is recorded as `[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md` and
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 
 ## Processing model
 

@@ -1,5 +1,15 @@
 # app-miller ledger
 
+## [BLOCKED_BY_CORE] Pre-read file size metadata (`files.size` / `fstat`)
+
+Redblue v0.17 does not expose `files.size` (calling it fails with
+"Module 'files' has no function 'size'"), so `mi_precheck_input_size` cannot
+reject an oversized regular file from metadata before `files.read` loads it.
+The helper catches the missing API and falls back safely; every oversized file
+is still rejected with the bounded `input is too large` diagnostic by the
+post-read UTF-8 byte cap before CSV/JSON parsing or rendering begins. Real
+pre-read rejection needs a core size/stat call or chunked reader.
+
 ## [BLOCKED_BY_CORE] Chunked file reads
 
 `files.read` and `files.lines` materialise a whole file (or its full line
@@ -57,10 +67,14 @@ directories.
 - `put` comparisons use an explicit numeric domain for numbers, booleans and
   finite numeric text; mixed text/number ordering fails with an actionable
   diagnostic, and unrelated types compare unequal.
-- Input/output byte caps, cell/record limits, JSON depth, lexical JSON number
-  syntax, JSON value counts, and exact-number validation fail closed before
-  unbounded buffering, and diagnostics are control-character-escaped and
-  truncated. All field, record, table, and output limits compare UTF-8 byte
-  lengths rather than character counts. Known unbounded input devices are
-  rejected before reading; `files.read` still materialises a path before
-  post-read caps until core exposes file-size or chunked reads.
+- Input/output byte caps, 100,000 cell/record/JSON value caps, JSON depth,
+  lexical JSON number syntax, exact-number and safe-integer validation fail
+  closed before unbounded buffering, and diagnostics are
+  control-character-escaped and truncated. CSV inputs with more than 262,144
+  quote marks are rejected before CR normalization. `sort` caps buffered input
+  at 10,000 records / 100,000 cells; `put` enforces table-wide value, byte,
+  and evaluator-step budgets. All field, record, table, and output limits
+  compare UTF-8 byte lengths rather than character counts. Known unbounded
+  input devices, directories, and detectable symlink inputs are rejected
+  before reading; `files.read` still materialises a path before post-read caps
+  until core exposes file-size or chunked reads.

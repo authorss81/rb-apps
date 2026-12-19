@@ -596,12 +596,15 @@ test "put output cell limits and invalid programmatic options fail cleanly"
     expect contains(bad_options.message, "ragged mode must be error, pad, or truncate") to be yes
 end
 
-test "bare dash is accepted as a standard input file argument"
+test "bare dash reads standard input and is not parsed as an option"
     import app_miller
-    set res to app_miller.run_command(["cut", "-f", "a", "-", "--ragged=bogus"])
-    expect res.ok to be no
-    expect contains(res.message, "ragged mode must be error, pad, or truncate") to be yes
+    set res to app_miller.run_command(["cat", "-"])
+    expect res.ok to be yes
     expect contains(res.message, "unknown option '-'") to be no
+    set bogus to app_miller.run_command(["cut", "-f", "a", "-", "--ragged=bogus"])
+    expect bogus.ok to be no
+    expect contains(bogus.message, "ragged mode must be error, pad, or truncate") to be yes
+    expect contains(bogus.message, "unknown option '-'") to be no
 end
 
 test "output dash writes to stdout instead of a literal dash file"
@@ -619,6 +622,7 @@ end
 
 test "CSV export neutralizes formula cells by default and opt-out is explicit"
     import app_miller
+    import miller_io
     set path to "tests/.am_formula.csv"
     files.write(path, "a,b\n=1+1,=2+2\n+cmd,@SUM(A1)\n-2+3,-5\n")
     set safe to app_miller.run_command([path])
@@ -630,12 +634,17 @@ test "CSV export neutralizes formula cells by default and opt-out is explicit"
     set no_infer to app_miller.run_command([path, "--no-infer"])
     expect no_infer.ok to be yes
     expect contains(no_infer.output, "'-5") to be yes
+    for each trigger in ["=", "+", "-", "@"]
+        set raw_payload to trigger + "1+1"
+        set safe_payload to miller_io.mi_encode_field(raw_payload, ",", yes)
+        expect safe_payload to be "'" + raw_payload
+        expect starts_with(safe_payload, trigger) to be no
+    end
     set control_path to "tests/.am_formula_control.csv"
     files.write(control_path, "a,b\n\"\t=1\",\"\n@cmd\"\n")
     set control to app_miller.run_command([control_path])
     expect control.ok to be yes
-    expect contains(control.output, "'\t=1") to be yes
-    expect contains(control.output, "\"'\n@cmd\"") to be yes
+    expect control.output to be "a,b\n'\t=1,\"'\n@cmd\""
 end
 
 test "atomic output replaces the target and leaves no temporary files"
@@ -804,7 +813,9 @@ test "JSON depth and numeric precision limits fail closed"
     expect decimal.ok to be no
     expect contains(decimal.message, "not an exact finite number") to be yes
     set typed_path to "tests/.am_json_type_cell.csv"
-    files.write(typed_path, "v\n" + text.join(open_parts, "") + "1" + text.join(close_parts, "") + "\n")
+    set typed_json to text.join(open_parts, "") + "1" + text.join(close_parts, "")
+    set typed_cell to "\"" + regex.replace(typed_json, "\"", "\"\"") + "\""
+    files.write(typed_path, "v\n" + typed_cell + "\n")
     set typed to app_miller.run_command([typed_path, "--type", "v:json"])
     expect typed.ok to be no
     expect contains(typed.message, "too deep") to be yes
@@ -853,7 +864,7 @@ test "newline-only oversize record count is rejected before split amplification"
     set options to app_miller.am_default_options()
     set res to app_miller.process_text(oversized, [], options)
     expect res.ok to be no
-    expect contains(res.message, "too many records") or contains(res.message, "input is too large") to be yes
+    expect contains(res.message, "input is too large: exceeds 16777216 bytes") to be yes
 end
 
 test "multi-row multi-column put amplification is bounded"
@@ -869,7 +880,7 @@ test "multi-row multi-column put amplification is bounded"
     files.write(path, body)
     set res to app_miller.run_command(["put", "-e", "b = a . a; c = b . b; d = c . c; e = d . d; f = e . e; g = f . f; h = g . g", path])
     expect res.ok to be no
-    expect contains(res.message, "too large") or contains(res.message, "too many values") or contains(res.message, "maximum cell size") to be yes
+    expect contains(res.message, "put: output is too large") to be yes
     files.delete(path)
 end
 
@@ -885,7 +896,7 @@ test "auto-sniff does not downgrade invalid-precision JSON to CSV"
     files.write(path2, "[{\"n\": 1e309}]")
     set res2 to app_miller.run_command([path2, "--ojson"])
     expect res2.ok to be no
-    expect contains(res2.message, "not an exact finite number") or contains(res2.message, "too large") or contains(res2.message, "JSON") to be yes
+    expect contains(res2.message, "not an exact finite number") to be yes
     files.delete(path)
     files.delete(path2)
 end
@@ -896,7 +907,7 @@ test "mi_validate_table enforces UTF-8 byte limits, not character counts"
     set table to {headers: ["h"], rows: [[cell]]}
     set res to miller_io.mi_validate_table(table)
     expect res.ok to be no
-    expect contains(res.message, "maximum cell size") or contains(res.message, "too large") to be yes
+    expect contains(res.message, "maximum cell size") to be yes
 end
 
 test "JSON value cap is enforced before materialization on compact arrays"
@@ -1177,4 +1188,548 @@ test "table validation enforces UTF-8 byte limits rather than character counts"
     set csv_res to app_miller.process_text("a\n" + cell + "\n", [], options)
     expect csv_res.ok to be no
     expect contains(csv_res.message, "maximum size") to be yes
+end
+
+test "put replace supports empty needles and multibyte needles deterministically"
+    import app_miller
+    import miller_expr
+    set path to "tests/.am_replace_edge.csv"
+    files.write(path, "a,b\nabc,héllo\n")
+    set res to app_miller.run_command(["put", "-e", "x = replace(a, \"\", \"1\"); y = replace(\"\", \"\", \"xy\"); z = replace(b, \"é\", \"E\"); w = replace(\"aaaa\", \"aa\", \"b\")", path])
+    expect res.ok to be yes
+    expect res.output to be "a,b,x,y,z,w\nabc,héllo,1a1b1c1,xy,hEllo,bb"
+    set huge_source to text.pad("", 1000, "a")
+    set huge_repl to text.pad("", 2000, "b")
+    set capped to miller_expr.me_apply_call("replace", [huge_source, "", huge_repl])
+    expect capped.ok to be no
+    expect contains(capped.message, "maximum size") to be yes
+    files.delete(path)
+end
+
+test "newline normalization avoids quote-split amplification and rejects quote floods"
+    import miller_io
+    import app_miller
+    set quote_flood to text.pad("", 300000, "\"")
+    set preserved to miller_io.mi_normalize_csv_newlines(quote_flood, ",")
+    expect preserved is quote_flood to be yes
+    set cr_quotes to text.pad("", 262145, "\"") + "\r\n"
+    set options to app_miller.am_default_options()
+    set rejected to app_miller.process_text(cr_quotes, [], options)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "too many quote characters") to be yes
+end
+
+test "lowered record cell and JSON value budgets reject adversarial shapes"
+    import app_miller
+    import miller_io
+    set options to app_miller.am_default_options()
+    set csv_breaks to "a\n" + text.pad("", 100001, "\n")
+    set too_many_records to app_miller.process_text(csv_breaks, [], options)
+    expect too_many_records.ok to be no
+    expect contains(too_many_records.message, "too many records") to be yes
+    set jsonl_breaks to miller_io.mi_parse_json_text(text.pad("", 100001, "\n"), "jsonl")
+    expect jsonl_breaks.ok to be no
+    expect contains(jsonl_breaks.message, "too many records") to be yes
+    set value_chunk to text.pad("", 19999, "1,")
+    set value_chunks to []
+    set i to 0
+    while i < 12
+        append("value_chunks", value_chunk)
+        set i to i + 1
+    end
+    set wide_values to "[" + text.join(value_chunks, ",") + "]"
+    set too_many_values to miller_io.mi_json_validate_text(wide_values)
+    expect too_many_values.ok to be no
+    expect contains(too_many_values.message, "too many values") to be yes
+    set headers to []
+    set row to []
+    set i to 0
+    while i < 200
+        append("headers", "c" + to_text(i))
+        append("row", "1")
+        set i to i + 1
+    end
+    set rows to []
+    set i to 0
+    while i < 501
+        append("rows", row)
+        set i to i + 1
+    end
+    set table_cap to miller_io.mi_validate_table({headers: headers, rows: rows})
+    expect table_cap.ok to be no
+    expect contains(table_cap.message, "too many values") to be yes
+    set sort_cell_cap to app_miller.am_apply_sort({headers: headers, rows: rows, width: 200, has_headers: yes, delimiter: ","}, {name: "sort", fields: ["c0"], expression: "", exclude: "", reverse: no, numeric: no, ignore_case: no})
+    expect sort_cell_cap.ok to be no
+    expect contains(sort_cell_cap.message, "too many values") to be yes
+    set sort_rows to []
+    set i to 0
+    while i < 10001
+        append("sort_rows", ["1"])
+        set i to i + 1
+    end
+    set sort_row_cap to app_miller.am_apply_sort({headers: ["a"], rows: sort_rows, width: 1, has_headers: yes, delimiter: ","}, {name: "sort", fields: ["a"], expression: "", exclude: "", reverse: no, numeric: no, ignore_case: no})
+    expect sort_row_cap.ok to be no
+    expect contains(sort_row_cap.message, "too many records") to be yes
+end
+
+test "double dash after incomplete verbs never binds literal paths as field specs"
+    import app_miller
+    files.write("-dash.csv", "a\n7\n")
+    set incomplete to app_miller.run_command(["cut", "--", "-dash.csv"])
+    expect incomplete.ok to be no
+    expect contains(incomplete.message, "cut needs fields") to be yes
+    set literal_input to app_miller.run_command(["cut", "-f", "a", "--", "-dash.csv"])
+    expect literal_input.ok to be yes
+    expect literal_input.output to be "a\n7"
+    files.delete("-dash.csv")
+end
+
+test "json exponent exactness and safe integer arithmetic bounds fail closed"
+    import app_miller
+    import miller_io
+    set exact_json to miller_io.mi_parse_json_text("[{\"n\": 1e3, \"m\": 2.5e-2}]", "json")
+    expect exact_json.ok to be yes
+    expect exact_json.rows[0][0] to be 1000
+    expect exact_json.rows[0][1] to be 0.025
+    set bad_exp to miller_io.mi_json_validate_text("[9007199254740993e0]")
+    expect bad_exp.ok to be no
+    expect contains(bad_exp.message, "not an exact finite number") to be yes
+    set path to "tests/.am_safe_int.csv"
+    files.write(path, "a\n1\n")
+    set int_overflow to app_miller.run_command(["put", "-e", "x = 4503599627370496 * 2", path])
+    expect int_overflow.ok to be no
+    expect contains(int_overflow.message, "safe integer range") to be yes
+    set int_max to app_miller.run_command(["put", "-e", "x = 0 - 9007199254740991; y = abs(x)", path])
+    expect int_max.ok to be yes
+    expect int_max.output to be "a,x,y\n1,-9007199254740991,9007199254740991"
+    set abs_huge to app_miller.run_command(["put", "-e", "x = abs(0 - 9007199254740992)", path])
+    expect abs_huge.ok to be no
+    files.delete(path)
+end
+
+test "table-wide evaluator work budget bounds long put pipelines"
+    import app_miller
+    set terms to []
+    set i to 0
+    while i < 300
+        append("terms", "a")
+        set i to i + 1
+    end
+    set expression to "x = " + text.join(terms, " + ")
+    set row to ["1"]
+    set rows to []
+    set i to 0
+    while i < 500
+        append("rows", row)
+        set i to i + 1
+    end
+    set res to app_miller.am_apply_put({headers: ["a"], rows: rows, width: 1, has_headers: yes, delimiter: ","}, {name: "put", fields: ["x"], exclude: [], expression: expression, reverse: no, numeric: no, ignore_case: no})
+    expect res.ok to be no
+    expect contains(res.message, "work budget exceeded") to be yes
+end
+
+test "helper diagnostics sanitize and bound untrusted control and spam text"
+    import app_miller
+    import miller_io
+    set spam to text.pad("", 700, "9") + "\u001b"
+    set parsed to miller_io.mi_parse_number_text(spam)
+    expect parsed.ok to be no
+    expect length(parsed.message) <= 140 to be yes
+    expect contains(parsed.message, "\u001b") to be no
+    expect contains(parsed.message, "...") to be yes
+    set bad_cell to "bad\n" + text.pad("", 800, "x") + "\u001b"
+    set numeric to app_miller.am_validate_numeric({headers: ["v"], rows: [[bad_cell]]}, [0], [yes])
+    expect numeric.ok to be no
+    expect length(numeric.message) <= 600 to be yes
+    expect contains(numeric.message, "\\n") to be yes
+    expect contains(numeric.message, "\n") to be no
+    expect contains(numeric.message, "\u001b") to be no
+    expect contains(numeric.message, "...") to be yes
+end
+
+test "symlink inputs and special device paths are rejected before parsing"
+    import app_miller
+    import miller_io
+    expect miller_io.mi_path_has_symlink_component("modules/app_miller.rbl") to be yes
+    set linked to app_miller.run_command(["cut", "-f", "a", "modules/app_miller.rbl"])
+    expect linked.ok to be no
+    expect contains(linked.message, "symlink input") to be yes
+    set direct to miller_io.mi_read_csv_file("modules/app_miller.rbl", ",", yes, "error", yes)
+    expect direct.ok to be no
+    expect contains(direct.message, "symlink input") to be yes
+    set dev_null to app_miller.run_command(["--icsv", "/dev/null"])
+    expect dev_null.ok to be no
+    expect contains(dev_null.message, "special input device") to be yes
+    set dev_full to app_miller.run_command(["--ijson", "/dev/full"])
+    expect dev_full.ok to be no
+    expect contains(dev_full.message, "special input device") to be yes
+    expect miller_io.mi_path_is_unbounded_device("/dev/full") to be yes
+end
+
+test "typed integer conversion rejects exact values beyond the safe integer boundary"
+    import app_miller
+    set json_path to "tests/.am_type_safe.json"
+    files.write(json_path, "[{\"n\": 1e20}]")
+    set json_res to app_miller.run_command([json_path, "--type", "n:int", "--ojson"])
+    expect json_res.ok to be no
+    expect contains(json_res.message, "as an integer: exceeds safe integer range") to be yes
+    set csv_path to "tests/.am_type_safe.csv"
+    files.write(csv_path, "n\n1e20\n")
+    set csv_res to app_miller.run_command([csv_path, "--type", "n:int"])
+    expect csv_res.ok to be no
+    expect contains(csv_res.message, "as an integer: exceeds safe integer range") to be yes
+    files.write(csv_path, "n\n9007199254740991\n-9007199254740991\n")
+    set valid to app_miller.run_command([csv_path, "--type", "n:int"])
+    expect valid.ok to be yes
+    expect valid.output to be "n\n9007199254740991\n-9007199254740991"
+    files.delete(json_path)
+    files.delete(csv_path)
+end
+
+test "unary negation rejects safe integer overflow but keeps fractional values"
+    import app_miller
+    set path to "tests/.am_unary_safe.csv"
+    files.write(path, "a\n1\n")
+    set overflow to app_miller.run_command(["put", "-e", "x = -1e20", path])
+    expect overflow.ok to be no
+    expect contains(overflow.message, "integer result exceeds safe integer range") to be yes
+    set fractional to app_miller.run_command(["put", "-e", "x = -1.5", path])
+    expect fractional.ok to be yes
+    expect contains(fractional.output, "-1.5") to be yes
+    set boundary to app_miller.run_command(["put", "-e", "x = -9007199254740991", path])
+    expect boundary.ok to be yes
+    expect contains(boundary.output, "-9007199254740991") to be yes
+    files.delete(path)
+end
+
+test "CSV export neutralizes Unicode whitespace and zero-width formula prefixes"
+    import app_miller
+    import miller_io
+    set prefixes to ["\u000B", "\u000C", "\u0085", "\u00A0", "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200A", "\u200B", "\u200C", "\u200D", "\u2028", "\u2029", "\u202F", "\u205F", "\u2060", "\u3000", "\uFEFF"]
+    for each prefix in prefixes
+        for each trigger in ["=", "+", "-", "@"]
+            set payload to prefix + trigger + "1+1"
+            expect miller_io.mi_field_needs_formula_escape(payload) to be yes
+            set encoded to miller_io.mi_encode_field(payload, ",", yes)
+            expect encoded to be "'" + payload
+            expect starts_with(encoded, "'") to be yes
+            expect starts_with(encoded, trigger) to be no
+            expect starts_with(payload, trigger) to be no
+        end
+    end
+    set path to "tests/.am_formula_unicode.csv"
+    files.write(path, "a,b\n\"\u00A0=1+1\",\"\u000B=2+2\"\n\u200C=3+3,\u200D=4+4\n\u2060-5+5,=6+6\n")
+    set res to app_miller.run_command([path])
+    expect res.ok to be yes
+    expect res.output to be "a,b\n'\u00A0=1+1,'\u000B=2+2\n'\u200C=3+3,'\u200D=4+4\n'\u2060-5+5,'=6+6"
+    expect starts_with(res.output, "a,b\n'") to be yes
+    files.delete(path)
+end
+
+test "atomic output revalidates a parent swapped to a symlink after lexical validation"
+    import miller_io
+    set out to "modules/.am_miller_should_not_write.csv"
+    set lexical to miller_io.mi_path_validate_output(out)
+    expect lexical.ok to be yes
+    // The path passed lexical validation, but its parent is a symlink. The
+    // writer must re-check components before creating the temporary file.
+    set write to miller_io.mi_write_file_atomic(out, "pwned\n")
+    expect write.ok to be no
+    expect contains(write.message, "symlink") to be yes
+    expect files.exists("src/modules/.am_miller_should_not_write.csv") to be no
+    set leaked to no
+    for each name in path.list(".")
+        if contains(name, ".am-miller-tmp-") then
+            set leaked to yes
+        end
+    end
+    expect leaked to be no
+end
+
+test "integer math calls reject integral results beyond the safe integer boundary"
+    import app_miller
+    set path to "tests/.am_math_safe.csv"
+    files.write(path, "a\n1\n")
+    set expressions to ["int(1e20)", "integer(1e20)", "floor(1e20)", "ceil(1e20)", "round(1e20)", "abs(1e20)"]
+    for each expression in expressions
+        set res to app_miller.run_command(["put", "-e", "x = " + expression, path])
+        expect res.ok to be no
+        expect contains(res.message, "result exceeds safe integer range") to be yes
+    end
+    files.delete(path)
+end
+
+test "bare quotes inside unquoted fields fail closed"
+    import app_miller
+    import miller_io
+    set path to "tests/.am_bare_quote.csv"
+    files.write(path, "a,b\nx\"y,2\n")
+    set res to app_miller.run_command(["cut", "-f", "a", path])
+    expect res.ok to be no
+    expect contains(res.message, "bare quote") to be yes
+    set text_res to miller_io.mi_parse_csv_text("a,b\nx\"y,2\n", ",", yes, "error", yes)
+    expect text_res.ok to be no
+    expect contains(text_res.message, "line 2") to be yes
+    set ok_path to "tests/.am_apostrophe.csv"
+    files.write(ok_path, "a,b\nO'Brien,2\n")
+    set ok to app_miller.run_command([ok_path])
+    expect ok.ok to be yes
+    expect ok.output to be "a,b\nO'Brien,2"
+    set trailing to miller_io.mi_parse_csv_text("a,b\n\"x\"y,2\n", ",", yes, "error", yes)
+    expect trailing.ok to be no
+    expect contains(trailing.message, "closing quote") to be yes
+    set open to miller_io.mi_parse_csv_text("a,b\n\"x,2\n", ",", yes, "error", yes)
+    expect open.ok to be no
+    expect contains(open.message, "unterminated") to be yes
+    files.delete(path)
+    files.delete(ok_path)
+end
+
+test "bare quote diagnostics sanitize long control-character fields"
+    import miller_io
+    set bad to text.pad("", 700, "\u0001") + "\"x"
+    set res to miller_io.mi_parse_csv_text("a,b\n" + bad + ",2\n", ",", yes, "error", yes)
+    expect res.ok to be no
+    expect contains(res.message, "bare quote") to be yes
+    expect contains(res.message, "\u0001") to be no
+    expect length(res.message) <= 512 to be yes
+    expect contains(res.message, "...") to be yes
+end
+
+test "BOM before a quoted field still preserves quoted CRLF"
+    import app_miller
+    set path to "tests/.am_bom_quoted.csv"
+    files.write(path, "\uFEFFid,note\r\n1,\"a\r\nb\"\r\n")
+    set res to app_miller.run_command([path])
+    expect res.ok to be yes
+    expect res.output to be "id,note\n1,\"a\r\nb\""
+    files.delete(path)
+end
+
+test "put coercion diagnostics sanitize long control-character cells"
+    import app_miller
+    import miller_expr
+    set bad to "bad\n" + text.pad("", 800, "x") + "\u001b"
+    set table to {headers: ["v"], rows: [[bad]], width: 1, has_headers: yes, delimiter: ","}
+    set verb to {name: "put", fields: ["x"], exclude: [], expression: "x = number(v)", reverse: no, numeric: no, ignore_case: no}
+    set res to app_miller.am_apply_put(table, verb)
+    expect res.ok to be no
+    expect contains(res.message, "\\n") to be yes
+    expect contains(res.message, "\n") to be no
+    expect contains(res.message, "\u001b") to be no
+    expect length(res.message) <= 520 to be yes
+    expect contains(res.message, "...") to be yes
+    set direct to miller_expr.me_as_number(bad)
+    expect direct.ok to be no
+    expect contains(direct.message, "\u001b") to be no
+    expect contains(direct.message, "\n") to be no
+    expect length(direct.message) <= 600 to be yes
+    expect contains(direct.message, "...") to be yes
+    set expr_res to miller_expr.me_parse_program("a = \u0001")
+    expect expr_res.ok to be no
+    expect contains(expr_res.message, "\u0001") to be no
+    set options to app_miller.am_default_options()
+    set options.input_format to "bad\u001b" + text.pad("", 700, "z")
+    set option_errors to app_miller.am_validate_options(options)
+    set joined to text.join(option_errors, "; ")
+    expect contains(joined, "\u001b") to be no
+    expect length(joined) <= 1200 to be yes
+end
+
+test "verb count and aggregate pipeline work budgets bound chained stages"
+    import app_miller
+    set verbs to []
+    set i to 0
+    while i < 40
+        append("verbs", app_miller.am_new_verb("cat"))
+        set i to i + 1
+    end
+    set errors to app_miller.am_validate_verb_list(verbs, "verbs")
+    expect length(errors) > 0 to be yes
+    expect contains(text.join(errors, "; "), "too many verbs") to be yes
+    set args to ["cat"]
+    set i to 0
+    while i < 39
+        append("args", "then")
+        append("args", "cat")
+        set i to i + 1
+    end
+    set cli to app_miller.run_command(args)
+    expect cli.ok to be no
+    expect contains(cli.message, "too many verbs") to be yes
+    expect app_miller.am_pipeline_budget_exceeded(100000, 100, 2) to be yes
+    expect app_miller.am_pipeline_budget_exceeded(10, 3, 4) to be no
+    set header_parts to []
+    set row_parts to []
+    set i to 0
+    while i < 20
+        append("header_parts", "c" + to_text(i))
+        append("row_parts", to_text(i + 1))
+        set i to i + 1
+    end
+    set header_line to text.join(header_parts, ",")
+    set row_line to text.join(row_parts, ",")
+    set body_parts to [header_line]
+    set i to 0
+    while i < 4000
+        append("body_parts", row_line)
+        set i to i + 1
+    end
+    set stages to []
+    set i to 0
+    while i < 12
+        append("stages", app_miller.am_new_verb("cat"))
+        set i to i + 1
+    end
+    set options to app_miller.am_default_options()
+    set amplified to app_miller.process_text(text.join(body_parts, "\n"), stages, options)
+    expect amplified.ok to be no
+    expect contains(amplified.message, "pipeline work budget exceeded") to be yes
+end
+
+test "blank interior lines fail closed and trailing blanks are ignored"
+    import miller_io
+    set interior to miller_io.mi_parse_csv_text("a,b\n1,2\n\n\n3,4\n", ",", yes, "error", yes)
+    expect interior.ok to be no
+    expect contains(interior.message, "record 2") to be yes
+    expect contains(interior.message, "line 3") to be yes
+    set trailing to miller_io.mi_parse_csv_text("a,b\n1,2\n\n\n", ",", yes, "error", yes)
+    expect trailing.ok to be yes
+    expect length(trailing.rows) to be 1
+    set blanks_only to miller_io.mi_parse_csv_text("\n\n\n", ",", yes, "error", yes)
+    expect blanks_only.ok to be yes
+    expect length(blanks_only.rows) to be 0
+    set bytes to miller_io.mi_check_output_size("\u00e9")
+    expect bytes.ok to be yes
+    expect bytes.bytes to be 2
+end
+
+test "JSON linear scanners handle near-miss whitespace escapes and malformed commas"
+    import miller_io
+    import app_miller
+    set gap to text.pad("", 4000, " ")
+    set nested_parts to []
+    set i to 0
+    while i < 64
+        append("nested_parts", "[")
+        append("nested_parts", gap)
+        set i to i + 1
+    end
+    set nested_ok to text.join(nested_parts, "") + "1"
+    expect miller_io.mi_json_depth_exceeded(nested_ok) to be no
+    expect miller_io.mi_json_depth_exceeded(nested_ok + "[") to be yes
+    expect miller_io.mi_json_depth_exceeded(text.pad("", 200, "[]")) to be no
+    set quoted_deep to "\"" + nested_ok + "\""
+    expect miller_io.mi_json_strip_strings(quoted_deep) to be "0"
+    set sample to "{\"a:b\": \"x\\\"y\", \"k\" : [1, -2, 3.5e2]}"
+    expect miller_io.mi_json_strip_strings(sample) to be "{: 0, : [1, -2, 3.5e2]}"
+    expect miller_io.mi_json_has_malformed_comma("[1,]") to be yes
+    expect miller_io.mi_json_has_malformed_comma("{\"a\":,}") to be yes
+    expect miller_io.mi_json_has_malformed_comma("[,1]") to be yes
+    expect miller_io.mi_json_has_malformed_comma("[1,2]") to be no
+    set bad to miller_io.mi_json_validate_text("[1,]")
+    expect bad.ok to be no
+    expect contains(bad.message, "unexpected comma") to be yes
+    set path to "tests/.am_json_nearmiss.json"
+    files.write(path, "[1,]")
+    set res to app_miller.run_command(["--ijson", path, "--ojson"])
+    expect res.ok to be no
+    expect contains(res.message, "unexpected comma") to be yes
+    files.delete(path)
+end
+
+test "CSV precheck uses linear scanners for quoted fields and CRLF"
+    import miller_io
+    expect miller_io.mi_normalize_crlf_text("a\r\nb\rc\n") to be "a\nb\nc\n"
+    expect miller_io.mi_strip_csv_quoted_fields("a,\"b\"\"c\",d") to be "a,,d"
+    expect miller_io.mi_strip_csv_quoted_fields("a,\"b") to be "a,\"b"
+    set ran to no
+    set long_quoted to "a,b\n\"" + text.pad("", 100002, "\n") + "\"\n1,2\n"
+    set pre to miller_io.mi_csv_precheck_records(long_quoted, ",")
+    expect pre.ok to be yes
+    set cr_only to "a\r\nb\r\n"
+    expect miller_io.mi_csv_precheck_records(cr_only, ",").ok to be yes
+    set many_breaks_parts to []
+    set i to 0
+    while i < 100001
+        append("many_breaks_parts", "x\n")
+        set i to i + 1
+    end
+    set pre_many to miller_io.mi_csv_precheck_records(text.join(many_breaks_parts, ""), ",")
+    expect pre_many.ok to be no
+    expect contains(pre_many.message, "too many records") to be yes
+end
+
+test "oversized input file is rejected with a bounded diagnostic"
+    import app_miller
+    import miller_io
+    set path to "tests/.am_oversize_precheck.csv"
+    set chunk to text.pad("", 1000000, "a") + text.pad("", 48576, "a")
+    set parts to []
+    set i to 0
+    while i < 17
+        append("parts", chunk)
+        set i to i + 1
+    end
+    set body to text.join(parts, "")
+    set direct to miller_io.mi_check_input_size(body)
+    expect direct.ok to be no
+    expect contains(direct.message, "input is too large") to be yes
+    files.write(path, body)
+    // files.size is not exposed by core yet, so mi_precheck_input_size must
+    // fall back safely instead of failing; the post-read byte cap still
+    // rejects the oversized file before parsing or rendering.
+    set pre to miller_io.mi_precheck_input_size(path)
+    if pre.ok is no then
+        expect contains(pre.message, "input is too large") to be yes
+    else
+        expect pre.ok to be yes
+    end
+    set res to app_miller.run_command([path])
+    expect res.ok to be no
+    expect contains(res.message, "input is too large") to be yes
+    files.delete(path)
+end
+
+test "direct API diagnostics sanitize field names and verb labels"
+    import app_miller
+    set options to app_miller.am_default_options()
+    set options.type_specs to ["bad\nname\u001b"]
+    set errors to app_miller.am_validate_options(options)
+    set joined to text.join(errors, "; ")
+    expect contains(joined, "\n") to be no
+    expect contains(joined, "\u001b") to be no
+    expect contains(joined, "\\n") to be yes
+    set label_errors to app_miller.am_validate_verb_list(123, "label\n\u001b")
+    set label_joined to text.join(label_errors, "; ")
+    expect contains(label_joined, "\n") to be no
+    expect contains(label_joined, "\u001b") to be no
+    expect contains(label_joined, "\\n") to be yes
+    set table to {headers: ["bad\nfield\u001b"], rows: [["nope"]], width: 1, has_headers: yes, delimiter: ","}
+    set type_options to app_miller.am_default_options()
+    set type_options.type_specs to ["bad\nfield\u001b:int"]
+    set typed to app_miller.am_apply_types(table, type_options)
+    expect typed.ok to be no
+    expect contains(typed.message, "\n") to be no
+    expect contains(typed.message, "\u001b") to be no
+    expect contains(typed.message, "\\n") to be yes
+    expect contains(typed.message, "field") to be yes
+end
+
+test "evaluator rejects non-positive and non-numeric budgets"
+    import miller_expr
+    import miller_io
+    set node to {kind: "num", value: 1}
+    set zero to miller_expr.me_eval_budgeted(node, [], [], 0)
+    expect zero.ok to be no
+    expect contains(zero.message, "work budget exceeded") to be yes
+    set negative to miller_expr.me_eval_budgeted(node, [], [], -3)
+    expect negative.ok to be no
+    set text_budget to miller_expr.me_eval_budgeted(node, [], [], "10")
+    expect text_budget.ok to be no
+    set missing to miller_expr.me_eval_budgeted(node, [], [], nothing)
+    expect missing.ok to be no
+    set ok_budget to miller_expr.me_eval_budgeted(node, [], [], 1)
+    expect ok_budget.ok to be yes
+    expect ok_budget.value to be 1
 end
