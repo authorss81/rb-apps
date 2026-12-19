@@ -1,0 +1,4 @@
+[package]
+name = "app-duf"
+version = "0.1.0"
+description = "Parallel-style disk-usage analyzer with a treemap TUI, depth-limited summaries and stable JSON output"

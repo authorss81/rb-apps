@@ -1,0 +1,1923 @@
+// app-duf core: parallel-style disk-usage analyzer with treemap TUI.
+//
+// Redblue has no threads, stat(2), or raw terminal API, so the scanner is a
+// cooperative bounded-worker state machine and every filesystem attribute can
+// be injected.  See docs/ledger/app-duf.md for the recorded core gaps.
+module Duf
+    constant APP_NAME to "app-duf"
+    constant APP_VERSION to "0.1.0"
+    constant SCHEMA to "app-duf/v1"
+    constant DEFAULT_CONCURRENCY to 4
+    constant MAX_CONCURRENCY to 32
+    constant MAX_WALK_DEPTH to 128
+    constant DEFAULT_BLOCK_SIZE to 4096
+    constant DEFAULT_BAR_WIDTH to 20
+    constant DEFAULT_WIDTH to 100
+    constant DEFAULT_HEIGHT to 24
+    constant MIN_WIDTH to 20
+    constant MAX_WIDTH to 400
+    constant MIN_HEIGHT to 5
+    constant MAX_HEIGHT to 200
+    constant SIZE_WIDTH to 10
+    constant SIZE_UNITS to ["kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"]
+    constant MAX_FINITE to 1.7976931348623157e308
+
+    // ---- generic helpers -------------------------------------------------
+    to repeat_text(rpt_text, rpt_count)
+        set rpt_result to ""
+        set rpt_index to 0
+        set rpt_limit to rpt_count
+        if not is_number(rpt_limit) then
+            set rpt_limit to 0
+        else if rpt_limit < 0 then
+            set rpt_limit to 0
+        end
+        if rpt_limit > 4096 then
+            set rpt_limit to 4096
+        end
+        while rpt_index < rpt_limit
+            set rpt_result to rpt_result + rpt_text
+            set rpt_index to rpt_index + 1
+        end
+        give back rpt_result
+    end
+
+    to without_last(wtl_values)
+        set wtl_result to []
+        if not is_list(wtl_values) then
+            give back wtl_result
+        end
+        set wtl_index to 0
+        while wtl_index < length(wtl_values) - 1
+            set wtl_result to push(wtl_result, wtl_values[wtl_index])
+            set wtl_index to wtl_index + 1
+        end
+        give back wtl_result
+    end
+
+    to remove_value(rmv_values, rmv_target)
+        set rmv_result to []
+        if not is_list(rmv_values) then
+            give back rmv_result
+        end
+        set rmv_removed to no
+        for each rmv_value in rmv_values
+            if rmv_removed is no and rmv_value is rmv_target then
+                set rmv_removed to yes
+            else
+                set rmv_result to push(rmv_result, rmv_value)
+            end
+        end
+        give back rmv_result
+    end
+
+    to remove_index(rmi_values, rmi_index)
+        set rmi_result to []
+        if not is_list(rmi_values) then
+            give back rmi_result
+        end
+        set rmi_cursor to 0
+        for each rmi_value in rmi_values
+            if rmi_cursor is not rmi_index then
+                set rmi_result to push(rmi_result, rmi_value)
+            end
+            set rmi_cursor to rmi_cursor + 1
+        end
+        give back rmi_result
+    end
+
+    to split_list(spl_value)
+        set spl_result to []
+        if not is_text(spl_value) then
+            give back spl_result
+        end
+        for each spl_part in text.split(spl_value, ",")
+            set spl_clean to text.trim(spl_part)
+            if spl_clean is not "" and contains(spl_result, spl_clean) is no then
+                set spl_result to push(spl_result, spl_clean)
+            end
+        end
+        give back spl_result
+    end
+
+    to split_words(spw_value)
+        set spw_result to []
+        if not is_text(spw_value) then
+            give back spw_result
+        end
+        for each spw_part in text.split(spw_value, " ")
+            if text.trim(spw_part) is not "" then
+                set spw_result to push(spw_result, text.trim(spw_part))
+            end
+        end
+        give back spw_result
+    end
+
+    to is_digit_text(idt_value)
+        if not is_text(idt_value) then
+            give back no
+        end
+        if length(idt_value) is 0 then
+            give back no
+        end
+        set idt_index to 0
+        while idt_index < length(idt_value)
+            if text.contains("0123456789", text.slice(idt_value, idt_index, 1)) is no then
+                give back no
+            end
+            set idt_index to idt_index + 1
+        end
+        give back yes
+    end
+
+    to parse_nonnegative_int(pni_value)
+        if is_number(pni_value) then
+            if pni_value < 0 or pni_value is not pni_value then
+                give back nothing
+            end
+            give back math.floor(pni_value)
+        end
+        set pni_clean to text.trim(to_text(pni_value))
+        if is_digit_text(pni_clean) is no then
+            give back nothing
+        end
+        give back to_number(pni_clean)
+    end
+
+    to record_get(rec_value, rec_name, rec_fallback)
+        if not is_record(rec_value) then
+            give back rec_fallback
+        end
+        for each rec_key in keys(rec_value)
+            if rec_key is rec_name then
+                set rec_found to collections.field(rec_value, rec_key)
+                if rec_found is nothing then
+                    give back rec_fallback
+                end
+                give back rec_found
+            end
+        end
+        give back rec_fallback
+    end
+
+    to is_finite_number(fin_value)
+        if not is_number(fin_value) then
+            give back no
+        end
+        if fin_value is not fin_value then
+            give back no
+        end
+        if fin_value > MAX_FINITE or fin_value < 0 - MAX_FINITE then
+            give back no
+        end
+        give back yes
+    end
+
+    to nonnegative(nng_value)
+        if not is_finite_number(nng_value) then
+            give back 0
+        end
+        if nng_value < 0 then
+            give back 0
+        end
+        give back nng_value
+    end
+
+    to clamp_value(clv_value, clv_low, clv_high)
+        if not is_finite_number(clv_value) then
+            give back clv_low
+        end
+        if clv_value < clv_low then
+            give back clv_low
+        end
+        if clv_value > clv_high then
+            give back clv_high
+        end
+        give back clv_value
+    end
+
+    to normalize_size_mode(smd_value)
+        set smd_clean to to_text(smd_value)
+        if smd_clean is "apparent" or smd_clean is "logical" then
+            give back "apparent"
+        end
+        if smd_clean is "allocated" or smd_clean is "disk" then
+            give back "allocated"
+        end
+        give back nothing
+    end
+
+    to normalize_hard_links(hlk_value)
+        set hlk_clean to to_text(hlk_value)
+        if hlk_clean is "count" or hlk_clean is "all" then
+            give back "count"
+        end
+        if hlk_clean is "unique" or hlk_clean is "dedupe" then
+            give back "unique"
+        end
+        give back nothing
+    end
+
+    to normalize_sort(nrm_value)
+        set nrm_clean to to_text(nrm_value)
+        if nrm_clean is "size" or nrm_clean is "apparent" or nrm_clean is "allocated" then
+            give back nrm_clean
+        end
+        if nrm_clean is "name" or nrm_clean is "files" or nrm_clean is "dirs" then
+            give back nrm_clean
+        end
+        give back nothing
+    end
+
+    // ---- glob matching (linear, no regular expressions) ------------------
+    to glob_match(gm_pattern, gm_text)
+        set gm_pat to to_text(gm_pattern)
+        set gm_str to to_text(gm_text)
+        set gm_pi to 0
+        set gm_ti to 0
+        set gm_star to 0 - 1
+        set gm_mark to 0
+        while gm_ti < length(gm_str)
+            set gm_char to text.slice(gm_str, gm_ti, 1)
+            set gm_one to ""
+            if gm_pi < length(gm_pat) then
+                set gm_one to text.slice(gm_pat, gm_pi, 1)
+            end
+            if gm_pi < length(gm_pat) and (gm_one is gm_char or gm_one is "?") then
+                set gm_pi to gm_pi + 1
+                set gm_ti to gm_ti + 1
+            else if gm_pi < length(gm_pat) and gm_one is "*" then
+                set gm_star to gm_pi
+                set gm_mark to gm_ti
+                set gm_pi to gm_pi + 1
+            else if gm_star >= 0 then
+                set gm_pi to gm_star + 1
+                set gm_mark to gm_mark + 1
+                set gm_ti to gm_mark
+            else
+                give back no
+            end
+        end
+        while gm_pi < length(gm_pat)
+            if text.slice(gm_pat, gm_pi, 1) is not "*" then
+                give back no
+            end
+            set gm_pi to gm_pi + 1
+        end
+        give back yes
+    end
+
+    to matches_exclusion(mxe_patterns, mxe_path, mxe_name)
+        if not is_list(mxe_patterns) then
+            give back no
+        end
+        for each mxe_pattern in mxe_patterns
+            set mxe_clean to to_text(mxe_pattern)
+            if mxe_clean is "" then
+                set mxe_clean to ""
+            else
+                if glob_match(mxe_clean, to_text(mxe_name)) is yes then
+                    give back yes
+                end
+                if glob_match(mxe_clean, to_text(mxe_path)) is yes then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+
+    to is_hidden_name(ihn_name)
+        if ihn_name is "." or ihn_name is ".." then
+            give back no
+        end
+        give back text.starts_with(to_text(ihn_name), ".")
+    end
+
+    to safe_child_name(scn_name)
+        set scn_clean to to_text(scn_name)
+        if scn_clean is "" or scn_clean is "." or scn_clean is ".." then
+            give back no
+        end
+        if text.contains(scn_clean, "/") is yes or text.contains(scn_clean, "\\") is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to keep_name(kpn_name, kpn_path, kpn_options)
+        if safe_child_name(kpn_name) is no then
+            give back no
+        end
+        if is_hidden_name(kpn_name) is yes and kpn_options.hidden is no then
+            give back no
+        end
+        if matches_exclusion(kpn_options.excludes, kpn_path, kpn_name) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    // ---- formatting ------------------------------------------------------
+    to format_size(fms_size)
+        set fms_value to nonnegative(fms_size)
+        if fms_value < 1024 then
+            give back to_text(math.floor(fms_value)) + " B"
+        end
+        set fms_scaled to fms_value
+        set fms_index to 0
+        while fms_scaled >= 1024 and fms_index < length(SIZE_UNITS)
+            set fms_scaled to fms_scaled / 1024
+            set fms_index to fms_index + 1
+        end
+        if fms_index is 0 then
+            give back to_text(math.floor(fms_value)) + " B"
+        end
+        set fms_rounded to round(fms_scaled * 10) / 10
+        if fms_scaled >= 10 then
+            set fms_rounded to round(fms_scaled)
+        end
+        give back to_text(fms_rounded) + " " + SIZE_UNITS[fms_index - 1]
+    end
+
+    to size_bar(sbr_size, sbr_total, sbr_width)
+        set sbr_columns to 0
+        if is_finite_number(sbr_width) and sbr_width > 0 then
+            set sbr_columns to math.floor(sbr_width)
+        end
+        if sbr_columns is 0 then
+            give back ""
+        end
+        if sbr_columns > 4096 then
+            set sbr_columns to 4096
+        end
+        set sbr_amount to nonnegative(sbr_size)
+        set sbr_all to nonnegative(sbr_total)
+        if sbr_all <= 0 or sbr_amount <= 0 then
+            give back "[" + repeat_text(" ", sbr_columns) + "]"
+        end
+        set sbr_filled to math.floor(sbr_amount / sbr_all * sbr_columns)
+        if sbr_filled < 1 then
+            set sbr_filled to 1
+        end
+        if sbr_filled > sbr_columns then
+            set sbr_filled to sbr_columns
+        end
+        give back "[" + repeat_text("#", sbr_filled) + repeat_text(" ", sbr_columns - sbr_filled) + "]"
+    end
+
+    to percent_of(pct_part, pct_total)
+        set pct_top to nonnegative(pct_part)
+        set pct_all to nonnegative(pct_total)
+        if pct_all <= 0 then
+            give back 0
+        end
+        set pct_value to pct_top / pct_all * 100
+        if pct_value > 100 then
+            set pct_value to 100
+        end
+        give back pct_value
+    end
+
+    to format_percent(fpc_value)
+        set fpc_number to nonnegative(fpc_value)
+        if fpc_number > 100 then
+            set fpc_number to 100
+        end
+        give back to_text(round(fpc_number * 10) / 10) + "%"
+    end
+
+    to pad_left(pdl_value, pdl_width)
+        set pdl_text to to_text(pdl_value)
+        set pdl_columns to 0
+        if is_finite_number(pdl_width) and pdl_width > 0 then
+            set pdl_columns to math.floor(pdl_width)
+        end
+        if length(pdl_text) >= pdl_columns then
+            give back pdl_text
+        end
+        give back text.align(pdl_text, pdl_columns, "right")
+    end
+
+    to file_word(fw_count)
+        if fw_count is 1 then
+            give back "file"
+        end
+        give back "files"
+    end
+
+    to directory_word(dw_count)
+        if dw_count is 1 then
+            give back "directory"
+        end
+        give back "directories"
+    end
+
+    // ---- options ---------------------------------------------------------
+    to default_options()
+        give back {targets: ["."], depth: 0, max_depth: MAX_WALK_DEPTH, excludes: [], hidden: no, dirs_only: no, min_size: 0, size_mode: "apparent", hard_links: "count", concurrency: DEFAULT_CONCURRENCY, block_size: DEFAULT_BLOCK_SIZE, follow_symlinks: no, one_file_system: no, mount_table: nothing, json: no, tui: no, sort: "size", asc: no, bar_width: DEFAULT_BAR_WIDTH, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, help: no, version: no, errors: [], metadata: nothing, list_directory: nothing, read_file: nothing}
+    end
+
+    to option_value_present(ovp_arguments, ovp_index)
+        if ovp_index + 1 >= length(ovp_arguments) then
+            give back no
+        end
+        set ovp_next to ovp_arguments[ovp_index + 1]
+        if text.starts_with(to_text(ovp_next), "--") then
+            give back no
+        end
+        give back yes
+    end
+
+    to option_value(ovp_arguments, ovp_index)
+        if option_value_present(ovp_arguments, ovp_index) is no then
+            give back nothing
+        end
+        give back ovp_arguments[ovp_index + 1]
+    end
+
+    to parse_args(par_arguments)
+        set par_options to default_options()
+        set par_targets to []
+        set par_index to 0
+        set par_stop to no
+        while par_index < length(par_arguments)
+            set par_argument to to_text(par_arguments[par_index])
+            if par_stop is yes then
+                set par_targets to push(par_targets, par_argument)
+            else if par_argument is "--" then
+                set par_stop to yes
+            else if par_argument is "--help" or par_argument is "-h" then
+                set par_options.help to yes
+            else if par_argument is "--version" or par_argument is "-V" then
+                set par_options.version to yes
+            else if par_argument is "--json" then
+                set par_options.json to yes
+            else if par_argument is "--tui" then
+                set par_options.tui to yes
+            else if par_argument is "--apparent" then
+                set par_options.size_mode to "apparent"
+            else if par_argument is "--allocated" then
+                set par_options.size_mode to "allocated"
+            else if par_argument is "--hidden" then
+                set par_options.hidden to yes
+            else if par_argument is "--no-hidden" then
+                set par_options.hidden to no
+            else if par_argument is "--dirs-only" then
+                set par_options.dirs_only to yes
+            else if par_argument is "--follow-symlinks" then
+                set par_options.follow_symlinks to yes
+            else if par_argument is "--no-follow-symlinks" then
+                set par_options.follow_symlinks to no
+            else if par_argument is "--one-file-system" then
+                set par_options.one_file_system to yes
+            else if par_argument is "--asc" then
+                set par_options.asc to yes
+            else if par_argument is "--desc" then
+                set par_options.asc to no
+            else if par_argument is "--size-mode" or par_argument is "--mode" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, par_argument + " needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_mode to normalize_size_mode(par_raw)
+                    if par_mode is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for " + par_argument + ": " + to_text(par_raw))
+                    else
+                        set par_options.size_mode to par_mode
+                    end
+                end
+            else if text.starts_with(par_argument, "--size-mode=") then
+                set par_raw to text.slice(par_argument, 12, length(par_argument) - 12)
+                set par_mode to normalize_size_mode(par_raw)
+                if par_mode is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --size-mode: " + par_raw)
+                else
+                    set par_options.size_mode to par_mode
+                end
+            else if par_argument is "--hard-links" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--hard-links needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_mode to normalize_hard_links(par_raw)
+                    if par_mode is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for --hard-links: " + to_text(par_raw))
+                    else
+                        set par_options.hard_links to par_mode
+                    end
+                end
+            else if text.starts_with(par_argument, "--hard-links=") then
+                set par_raw to text.slice(par_argument, 13, length(par_argument) - 13)
+                set par_mode to normalize_hard_links(par_raw)
+                if par_mode is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --hard-links: " + par_raw)
+                else
+                    set par_options.hard_links to par_mode
+                end
+            else if par_argument is "--sort" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--sort needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_sort to normalize_sort(par_raw)
+                    if par_sort is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for --sort: " + to_text(par_raw))
+                    else
+                        set par_options.sort to par_sort
+                    end
+                end
+            else if text.starts_with(par_argument, "--sort=") then
+                set par_raw to text.slice(par_argument, 7, length(par_argument) - 7)
+                set par_sort to normalize_sort(par_raw)
+                if par_sort is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --sort: " + par_raw)
+                else
+                    set par_options.sort to par_sort
+                end
+            else if par_argument is "--exclude" or par_argument is "-e" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, par_argument + " needs a value")
+                else
+                    set par_index to par_index + 1
+                    for each par_pattern in split_list(to_text(par_raw))
+                        if contains(par_options.excludes, par_pattern) is no then
+                            set par_options.excludes to push(par_options.excludes, par_pattern)
+                        end
+                    end
+                end
+            else if text.starts_with(par_argument, "--exclude=") then
+                for each par_pattern in split_list(text.slice(par_argument, 10, length(par_argument) - 10))
+                    if contains(par_options.excludes, par_pattern) is no then
+                        set par_options.excludes to push(par_options.excludes, par_pattern)
+                    end
+                end
+            else if par_argument is "--depth" or par_argument is "-d" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, par_argument + " needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_depth to parse_nonnegative_int(par_raw)
+                    if par_depth is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for " + par_argument + ": " + to_text(par_raw))
+                    else
+                        set par_options.depth to par_depth
+                    end
+                end
+            else if text.starts_with(par_argument, "--depth=") then
+                set par_depth to parse_nonnegative_int(text.slice(par_argument, 8, length(par_argument) - 8))
+                if par_depth is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --depth: " + text.slice(par_argument, 8, length(par_argument) - 8))
+                else
+                    set par_options.depth to par_depth
+                end
+            else if par_argument is "--max-depth" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--max-depth needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_depth to parse_nonnegative_int(par_raw)
+                    if par_depth is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for --max-depth: " + to_text(par_raw))
+                    else if par_depth < 1 then
+                        set par_options.errors to push(par_options.errors, "invalid value for --max-depth: " + to_text(par_raw))
+                    else
+                        set par_options.max_depth to par_depth
+                    end
+                end
+            else if text.starts_with(par_argument, "--max-depth=") then
+                set par_depth to parse_nonnegative_int(text.slice(par_argument, 12, length(par_argument) - 12))
+                if par_depth is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --max-depth: " + text.slice(par_argument, 12, length(par_argument) - 12))
+                else if par_depth < 1 then
+                    set par_options.errors to push(par_options.errors, "invalid value for --max-depth: " + text.slice(par_argument, 12, length(par_argument) - 12))
+                else
+                    set par_options.max_depth to par_depth
+                end
+            else if par_argument is "--concurrency" or par_argument is "--threads" or par_argument is "-j" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, par_argument + " needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_value to parse_nonnegative_int(par_raw)
+                    if par_value is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for " + par_argument + ": " + to_text(par_raw))
+                    else if par_value < 1 then
+                        set par_options.errors to push(par_options.errors, "invalid value for " + par_argument + ": " + to_text(par_raw))
+                    else
+                        set par_options.concurrency to par_value
+                    end
+                end
+            else if text.starts_with(par_argument, "--concurrency=") then
+                set par_value to parse_nonnegative_int(text.slice(par_argument, 14, length(par_argument) - 14))
+                if par_value is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --concurrency: " + text.slice(par_argument, 14, length(par_argument) - 14))
+                else if par_value < 1 then
+                    set par_options.errors to push(par_options.errors, "invalid value for --concurrency: " + text.slice(par_argument, 14, length(par_argument) - 14))
+                else
+                    set par_options.concurrency to par_value
+                end
+            else if text.starts_with(par_argument, "--threads=") then
+                set par_value to parse_nonnegative_int(text.slice(par_argument, 10, length(par_argument) - 10))
+                if par_value is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --threads: " + text.slice(par_argument, 10, length(par_argument) - 10))
+                else if par_value < 1 then
+                    set par_options.errors to push(par_options.errors, "invalid value for --threads: " + text.slice(par_argument, 10, length(par_argument) - 10))
+                else
+                    set par_options.concurrency to par_value
+                end
+            else if par_argument is "--bar-width" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--bar-width needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_value to parse_nonnegative_int(par_raw)
+                    if par_value is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for --bar-width: " + to_text(par_raw))
+                    else
+                        set par_options.bar_width to clamp_value(par_value, 0, 4096)
+                    end
+                end
+            else if text.starts_with(par_argument, "--bar-width=") then
+                set par_value to parse_nonnegative_int(text.slice(par_argument, 12, length(par_argument) - 12))
+                if par_value is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --bar-width: " + text.slice(par_argument, 12, length(par_argument) - 12))
+                else
+                    set par_options.bar_width to clamp_value(par_value, 0, 4096)
+                end
+            else if par_argument is "--width" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--width needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_value to parse_nonnegative_int(par_raw)
+                    if par_value is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for --width: " + to_text(par_raw))
+                    else
+                        set par_options.width to clamp_value(par_value, MIN_WIDTH, MAX_WIDTH)
+                    end
+                end
+            else if text.starts_with(par_argument, "--width=") then
+                set par_value to parse_nonnegative_int(text.slice(par_argument, 8, length(par_argument) - 8))
+                if par_value is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --width: " + text.slice(par_argument, 8, length(par_argument) - 8))
+                else
+                    set par_options.width to clamp_value(par_value, MIN_WIDTH, MAX_WIDTH)
+                end
+            else if par_argument is "--height" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--height needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_value to parse_nonnegative_int(par_raw)
+                    if par_value is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for --height: " + to_text(par_raw))
+                    else
+                        set par_options.height to clamp_value(par_value, MIN_HEIGHT, MAX_HEIGHT)
+                    end
+                end
+            else if text.starts_with(par_argument, "--height=") then
+                set par_value to parse_nonnegative_int(text.slice(par_argument, 9, length(par_argument) - 9))
+                if par_value is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --height: " + text.slice(par_argument, 9, length(par_argument) - 9))
+                else
+                    set par_options.height to clamp_value(par_value, MIN_HEIGHT, MAX_HEIGHT)
+                end
+            else if par_argument is "--min-size" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--min-size needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_value to parse_nonnegative_int(par_raw)
+                    if par_value is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for --min-size: " + to_text(par_raw))
+                    else
+                        set par_options.min_size to par_value
+                    end
+                end
+            else if text.starts_with(par_argument, "--min-size=") then
+                set par_value to parse_nonnegative_int(text.slice(par_argument, 11, length(par_argument) - 11))
+                if par_value is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --min-size: " + text.slice(par_argument, 11, length(par_argument) - 11))
+                else
+                    set par_options.min_size to par_value
+                end
+            else if par_argument is "--block-size" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--block-size needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_value to parse_nonnegative_int(par_raw)
+                    if par_value is nothing then
+                        set par_options.errors to push(par_options.errors, "invalid value for --block-size: " + to_text(par_raw))
+                    else if par_value < 1 then
+                        set par_options.errors to push(par_options.errors, "invalid value for --block-size: " + to_text(par_raw))
+                    else
+                        set par_options.block_size to par_value
+                    end
+                end
+            else if text.starts_with(par_argument, "--block-size=") then
+                set par_value to parse_nonnegative_int(text.slice(par_argument, 13, length(par_argument) - 13))
+                if par_value is nothing then
+                    set par_options.errors to push(par_options.errors, "invalid value for --block-size: " + text.slice(par_argument, 13, length(par_argument) - 13))
+                else if par_value < 1 then
+                    set par_options.errors to push(par_options.errors, "invalid value for --block-size: " + text.slice(par_argument, 13, length(par_argument) - 13))
+                else
+                    set par_options.block_size to par_value
+                end
+            else if par_argument is "--mount-table" then
+                set par_raw to option_value(par_arguments, par_index)
+                if par_raw is nothing then
+                    set par_options.errors to push(par_options.errors, "--mount-table needs a value")
+                else
+                    set par_index to par_index + 1
+                    set par_options.mount_table to par_raw
+                end
+            else if text.starts_with(par_argument, "--mount-table=") then
+                set par_options.mount_table to text.slice(par_argument, 14, length(par_argument) - 14)
+            else if par_argument is "--no-bars" then
+                set par_options.bar_width to 0
+            else if text.starts_with(par_argument, "-") and par_argument is not "-" then
+                set par_options.errors to push(par_options.errors, "unknown option: " + par_argument)
+            else
+                set par_targets to push(par_targets, par_argument)
+            end
+            set par_index to par_index + 1
+        end
+        if length(par_targets) > 0 then
+            set par_options.targets to par_targets
+        end
+        give back par_options
+    end
+
+    // ---- filesystem access with injectable hooks -------------------------
+    to metadata_for(mdf_path, mdf_options)
+        set mdf_probe to record_get(mdf_options, "metadata", nothing)
+        if mdf_probe is nothing then
+            give back nothing
+        end
+        try
+            set mdf_value to mdf_probe(mdf_path)
+            if is_record(mdf_value) then
+                give back mdf_value
+            end
+            give back nothing
+        catch error of Error mdf_problem
+            give back {exists: yes, readable: no, error: to_text(mdf_problem)}
+        end
+    end
+
+    to list_directory_for(ldf_path, ldf_options)
+        set ldf_lister to record_get(ldf_options, "list_directory", nothing)
+        if ldf_lister is not nothing then
+            set ldf_value to ldf_lister(ldf_path)
+            if is_list(ldf_value) then
+                give back ldf_value
+            end
+            give back []
+        end
+        give back path.list(ldf_path)
+    end
+
+    to text_less(tls_left, tls_right)
+        set tls_a to to_text(tls_left)
+        set tls_b to to_text(tls_right)
+        if tls_a is tls_b then
+            give back no
+        end
+        set tls_pair to sort([tls_a, tls_b])
+        if tls_pair[0] is tls_a then
+            give back yes
+        end
+        give back no
+    end
+
+    to sort_text_list(stl_values)
+        set stl_result to []
+        set stl_remaining to []
+        if not is_list(stl_values) then
+            give back stl_result
+        end
+        for each stl_value in stl_values
+            set stl_remaining to push(stl_remaining, stl_value)
+        end
+        while length(stl_remaining) > 0
+            set stl_best to 0
+            set stl_index to 1
+            while stl_index < length(stl_remaining)
+                if text_less(stl_remaining[stl_index], stl_remaining[stl_best]) is yes then
+                    set stl_best to stl_index
+                end
+                set stl_index to stl_index + 1
+            end
+            set stl_result to push(stl_result, stl_remaining[stl_best])
+            set stl_remaining to remove_index(stl_remaining, stl_best)
+        end
+        give back stl_result
+    end
+
+    to safe_resolve(sfr_path)
+        try
+            give back to_text(path.resolve(sfr_path))
+        catch error of Error sfr_problem
+            give back to_text(sfr_path)
+        end
+    end
+
+    to unescape_mount_path(ump_value)
+        set ump_result to text.replace(to_text(ump_value), "\\040", " ")
+        set ump_result to text.replace(ump_result, "\\011", "\t")
+        set ump_result to text.replace(ump_result, "\\012", "\n")
+        set ump_result to text.replace(ump_result, "\\134", "\\")
+        give back ump_result
+    end
+
+    to mount_points_from_text(mpt_text)
+        set mpt_result to []
+        if not is_text(mpt_text) then
+            give back mpt_result
+        end
+        for each mpt_line in text.split(mpt_text, "\n")
+            set mpt_trimmed to text.trim(mpt_line)
+            if mpt_trimmed is not "" and text.starts_with(mpt_trimmed, "#") is no then
+                set mpt_fields to split_words(text.replace(mpt_trimmed, "\t", " "))
+                if length(mpt_fields) > 1 then
+                    set mpt_point to to_text(path.resolve(unescape_mount_path(mpt_fields[1])))
+                    if contains(mpt_result, mpt_point) is no then
+                        set mpt_result to push(mpt_result, mpt_point)
+                    end
+                end
+            end
+        end
+        give back mpt_result
+    end
+
+    to mount_points_for(mpf_options)
+        set mpf_table to record_get(mpf_options, "mount_table", nothing)
+        if mpf_table is nothing then
+            if record_get(mpf_options, "one_file_system", no) is no then
+                give back []
+            end
+            try
+                set mpf_table to files.read("/proc/self/mounts")
+            catch error of Error mpf_problem
+                give back []
+            end
+        end
+        if is_list(mpf_table) then
+            set mpf_result to []
+            for each mpf_item in mpf_table
+                set mpf_point to to_text(path.resolve(to_text(mpf_item)))
+                if contains(mpf_result, mpf_point) is no then
+                    set mpf_result to push(mpf_result, mpf_point)
+                end
+            end
+            give back mpf_result
+        end
+        if is_text(mpf_table) and text.contains(mpf_table, "\n") is no and files.exists(mpf_table) is yes then
+            try
+                give back mount_points_from_text(files.read(mpf_table))
+            catch error of Error mpf_read_problem
+                give back []
+            end
+        end
+        give back mount_points_from_text(to_text(mpf_table))
+    end
+
+    to hard_link_id(hlid_meta)
+        set hlid_direct to record_get(hlid_meta, "link_id", "")
+        if to_text(hlid_direct) is not "" then
+            give back to_text(hlid_direct)
+        end
+        set hlid_inode to record_get(hlid_meta, "inode", nothing)
+        if hlid_inode is nothing then
+            give back ""
+        end
+        set hlid_device to record_get(hlid_meta, "device", "")
+        give back to_text(hlid_device) + ":" + to_text(hlid_inode)
+    end
+
+    to allocated_for(alf_meta, alf_apparent, alf_options)
+        set alf_direct to record_get(alf_meta, "allocated", nothing)
+        if is_finite_number(alf_direct) then
+            give back nonnegative(alf_direct)
+        end
+        set alf_blocks to record_get(alf_meta, "blocks", nothing)
+        if is_finite_number(alf_blocks) then
+            set alf_block_size to record_get(alf_meta, "block_size", record_get(alf_options, "block_size", DEFAULT_BLOCK_SIZE))
+            if not is_finite_number(alf_block_size) then
+                set alf_block_size to DEFAULT_BLOCK_SIZE
+            else if alf_block_size < 1 then
+                set alf_block_size to DEFAULT_BLOCK_SIZE
+            end
+            give back nonnegative(alf_blocks) * alf_block_size
+        end
+        give back alf_apparent
+    end
+
+    to read_file_size_with(rfs_path, rfs_options)
+        set rfs_reader to record_get(rfs_options, "read_file", nothing)
+        if rfs_reader is not nothing then
+            try
+                set rfs_value to rfs_reader(rfs_path)
+                if is_record(rfs_value) then
+                    give back {ok: record_get(rfs_value, "ok", yes), size: nonnegative(record_get(rfs_value, "size", 0)), message: to_text(record_get(rfs_value, "message", ""))}
+                end
+                if is_number(rfs_value) then
+                    give back {ok: yes, size: nonnegative(rfs_value), message: ""}
+                end
+                if is_text(rfs_value) then
+                    give back {ok: yes, size: length(bytes.from_text(rfs_value)), message: ""}
+                end
+            catch error of Error rfs_hook_problem
+                give back {ok: no, size: 0, message: to_text(rfs_hook_problem)}
+            end
+        end
+        try
+            set rfs_text to files.read(rfs_path)
+            give back {ok: yes, size: length(bytes.from_text(rfs_text)), message: ""}
+        catch error of Error rfs_problem
+            give back {ok: no, size: 0, message: to_text(rfs_problem)}
+        end
+    end
+
+    to measure_file(msf_path, msf_options, msf_meta)
+        set msf_size to record_get(msf_meta, "size", nothing)
+        set msf_ok to yes
+        set msf_message to ""
+        set msf_apparent to 0
+        if is_finite_number(msf_size) then
+            set msf_apparent to nonnegative(msf_size)
+        else
+            set msf_read to read_file_size_with(msf_path, msf_options)
+            set msf_apparent to msf_read.size
+            set msf_ok to msf_read.ok
+            set msf_message to msf_read.message
+        end
+        set msf_meta_error to to_text(record_get(msf_meta, "error", ""))
+        if record_get(msf_meta, "readable", yes) is no then
+            set msf_ok to no
+            if msf_message is "" then
+                set msf_message to msf_meta_error
+            end
+            if msf_message is "" then
+                set msf_message to "permission denied"
+            end
+        end
+        set msf_allocated to allocated_for(msf_meta, msf_apparent, msf_options)
+        set msf_sparse to record_get(msf_meta, "sparse", no)
+        if msf_allocated < msf_apparent then
+            set msf_sparse to yes
+        end
+        give back {ok: msf_ok, apparent: msf_apparent, allocated: msf_allocated, sparse: msf_sparse, link_id: hard_link_id(msf_meta), message: msf_message, kind: record_get(msf_meta, "kind", "read_error"), symlink: record_get(msf_meta, "is_symlink", no)}
+    end
+
+    to selected_size(ssz_apparent, ssz_allocated, ssz_options)
+        if record_get(ssz_options, "size_mode", "apparent") is "allocated" then
+            give back nonnegative(ssz_allocated)
+        end
+        give back nonnegative(ssz_apparent)
+    end
+
+    // ---- node construction ----------------------------------------------
+    to empty_node(emn_name, emn_path, emn_depth)
+        give back {name: to_text(emn_name), path: to_text(emn_path), depth: emn_depth, is_dir: no, apparent_size: 0, allocated_size: 0, size: 0, files: 0, dirs: 0, children: [], errors: [], truncated: no, omitted: 0, error_node: no, duplicate: no, sparse: no, symlink: no, cycle: no, permission_denied: no, mount_boundary: no, link_id: ""}
+    end
+
+    to new_frame(nwf_name, nwf_path, nwf_depth, nwf_ancestors, nwf_signatures, nwf_meta)
+        give back {name: nwf_name, path: nwf_path, depth: nwf_depth, ancestors: nwf_ancestors, signatures: nwf_signatures, signature: "", initialized: no, listing: [], index: 0, children: [], errors: [], apparent_size: 0, allocated_size: 0, size: 0, files: 0, dirs: 0, is_dir: no, truncated: no, omitted: 0, error_node: no, duplicate: no, sparse: no, symlink: no, cycle: no, permission_denied: no, mount_boundary: no, link_id: "", resolved: "", meta: nwf_meta, done: no}
+    end
+
+    to frame_node(fnd_frame, fnd_options)
+        give back {name: fnd_frame.name, path: fnd_frame.path, depth: fnd_frame.depth, is_dir: fnd_frame.is_dir, apparent_size: nonnegative(fnd_frame.apparent_size), allocated_size: nonnegative(fnd_frame.allocated_size), size: selected_size(fnd_frame.apparent_size, fnd_frame.allocated_size, fnd_options), files: fnd_frame.files, dirs: fnd_frame.dirs, children: fnd_frame.children, errors: fnd_frame.errors, truncated: fnd_frame.truncated, omitted: fnd_frame.omitted, error_node: fnd_frame.error_node, duplicate: fnd_frame.duplicate, sparse: fnd_frame.sparse, symlink: fnd_frame.symlink, cycle: fnd_frame.cycle, permission_denied: fnd_frame.permission_denied, mount_boundary: fnd_frame.mount_boundary, link_id: fnd_frame.link_id}
+    end
+
+    to frame_error(fre_frame, fre_message, fre_kind)
+        set fre_frame.error_node to yes
+        set fre_frame.errors to push(fre_frame.errors, {path: fre_frame.path, message: fre_message, kind: fre_kind})
+        if fre_kind is "cycle" or fre_kind is "symlink_cycle" then
+            set fre_frame.cycle to yes
+        end
+        if fre_kind is "permission_denied" then
+            set fre_frame.permission_denied to yes
+        end
+        if fre_kind is "mount_boundary" then
+            set fre_frame.mount_boundary to yes
+        end
+        give back fre_frame
+    end
+
+    // ---- scanner ---------------------------------------------------------
+    to scanner_new(scn_target, scn_options)
+        set scn_mounts to mount_points_for(scn_options)
+        set scn_root_meta to metadata_for(scn_target, scn_options)
+        set scn_root_device to record_get(scn_root_meta, "device", nothing)
+        set scn_name to path.filename(scn_target)
+        if scn_name is nothing or scn_name is "" then
+            set scn_name to to_text(scn_target)
+        end
+        set scn_root to new_frame(to_text(scn_name), to_text(scn_target), 0, [], [], scn_root_meta)
+        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, root_device: scn_root_device, seen_links: [], visited: 0, done: no}
+    end
+
+    to scan_init_frame(scf_frame, scf_scanner)
+        set scf_frame.initialized to yes
+        set scf_meta to scf_frame.meta
+        if scf_meta is nothing then
+            set scf_meta to metadata_for(scf_frame.path, scf_scanner.options)
+            set scf_frame.meta to scf_meta
+        end
+        set scf_frame.resolved to to_text(record_get(scf_meta, "resolved", safe_resolve(scf_frame.path)))
+        set scf_frame.symlink to record_get(scf_meta, "is_symlink", no)
+        set scf_device to record_get(scf_meta, "device", nothing)
+        set scf_boundary to no
+        if scf_frame.depth > 0 and record_get(scf_scanner.options, "one_file_system", no) is yes then
+            if contains(scf_scanner.mounts, scf_frame.resolved) is yes then
+                set scf_boundary to yes
+            end
+            if scf_scanner.root_device is not nothing and scf_device is not nothing then
+                if to_text(scf_scanner.root_device) is not to_text(scf_device) then
+                    set scf_boundary to yes
+                end
+            end
+        end
+        if scf_boundary is yes then
+            set scf_frame.is_dir to yes
+            set scf_frame.dirs to 1
+            set scf_frame.truncated to yes
+            set scf_frame to frame_error(scf_frame, "mount point boundary", "mount_boundary")
+            set scf_frame.done to yes
+            give back scf_frame
+        end
+        if contains(scf_frame.ancestors, scf_frame.resolved) is yes then
+            set scf_frame.is_dir to yes
+            set scf_frame.dirs to 1
+            set scf_frame.truncated to yes
+            set scf_frame to frame_error(scf_frame, "directory cycle detected", "cycle")
+            set scf_frame.done to yes
+            give back scf_frame
+        end
+        if scf_frame.symlink is yes and record_get(scf_scanner.options, "follow_symlinks", no) is no then
+            set scf_measure to measure_file(scf_frame.path, scf_scanner.options, scf_meta)
+            set scf_frame.apparent_size to scf_measure.apparent
+            set scf_frame.allocated_size to scf_measure.allocated
+            set scf_frame.files to 1
+            set scf_frame.sparse to scf_measure.sparse
+            set scf_frame.link_id to scf_measure.link_id
+            if scf_measure.ok is no and scf_measure.message is not "" then
+                set scf_frame to frame_error(scf_frame, scf_measure.message, "read_error")
+            end
+            set scf_frame.done to yes
+            give back scf_frame
+        end
+        set scf_is_dir to record_get(scf_meta, "is_dir", no)
+        if scf_meta is nothing and files.exists(scf_frame.path + "/") is yes then
+            set scf_is_dir to yes
+        end
+        if scf_is_dir is yes then
+            set scf_frame.is_dir to yes
+            set scf_frame.dirs to 1
+            set scf_own to nonnegative(record_get(scf_meta, "size", 0))
+            set scf_frame.apparent_size to scf_own
+            set scf_frame.allocated_size to allocated_for(scf_meta, scf_own, scf_scanner.options)
+            if scf_frame.depth >= scf_scanner.options.max_depth or scf_frame.depth >= MAX_WALK_DEPTH then
+                set scf_frame.truncated to yes
+                set scf_frame to frame_error(scf_frame, "maximum walk depth reached", "depth_limit")
+                set scf_frame.done to yes
+                give back scf_frame
+            end
+            if record_get(scf_meta, "readable", yes) is no or to_text(record_get(scf_meta, "error", "")) is not "" then
+                set scf_problem to to_text(record_get(scf_meta, "error", ""))
+                if scf_problem is "" then
+                    set scf_problem to "permission denied while reading directory"
+                end
+                set scf_frame.truncated to yes
+                set scf_frame to frame_error(scf_frame, scf_problem, "permission_denied")
+                set scf_frame.done to yes
+                give back scf_frame
+            end
+            set scf_listing to nothing
+            try
+                set scf_listing to list_directory_for(scf_frame.path, scf_scanner.options)
+            catch error of Error scf_listing_problem
+                set scf_listing to nothing
+                set scf_problem to to_text(scf_listing_problem)
+            end
+            if scf_listing is nothing then
+                set scf_frame.truncated to yes
+                if scf_problem is "" then
+                    set scf_problem to "permission denied while reading directory"
+                end
+                set scf_frame to frame_error(scf_frame, scf_problem, "permission_denied")
+                set scf_frame.done to yes
+                give back scf_frame
+            end
+            set scf_frame.listing to sort_text_list(scf_listing)
+            set scf_frame.signature to text.join(scf_frame.listing, "\n")
+            if length(scf_frame.listing) > 0 and contains(scf_frame.signatures, scf_frame.signature) is yes then
+                set scf_frame.truncated to yes
+                set scf_frame to frame_error(scf_frame, "directory cycle detected", "cycle")
+                set scf_frame.done to yes
+                give back scf_frame
+            end
+            give back scf_frame
+        end
+        set scf_measure to measure_file(scf_frame.path, scf_scanner.options, scf_meta)
+        set scf_frame.apparent_size to scf_measure.apparent
+        set scf_frame.allocated_size to scf_measure.allocated
+        set scf_frame.files to 1
+        set scf_frame.sparse to scf_measure.sparse
+        set scf_frame.link_id to scf_measure.link_id
+        if scf_measure.ok is no and scf_measure.message is not "" then
+            set scf_frame to frame_error(scf_frame, scf_measure.message, record_get(scf_measure, "kind", "read_error"))
+        end
+        set scf_frame.done to yes
+        give back scf_frame
+    end
+
+    to scan_tree(bt_target, bt_options)
+        set bt_scanner to scanner_new(bt_target, bt_options)
+        set bt_stack to bt_scanner.stack
+        set bt_seen_links to []
+        set bt_root to nothing
+        while length(bt_stack) > 0
+            set bt_frame to bt_stack[length(bt_stack) - 1]
+            set bt_stack to without_last(bt_stack)
+            if bt_frame.initialized is no then
+                set bt_frame to scan_init_frame(bt_frame, bt_scanner)
+            end
+            if bt_frame.done is yes then
+                set bt_node to frame_node(bt_frame, bt_options)
+                if record_get(bt_options, "hard_links", "count") is "unique" and bt_frame.is_dir is no and bt_node.link_id is not "" then
+                    if contains(bt_seen_links, bt_node.link_id) is yes then
+                        set bt_node.apparent_size to 0
+                        set bt_node.allocated_size to 0
+                        set bt_node.size to 0
+                        set bt_node.files to 0
+                        set bt_node.duplicate to yes
+                    else
+                        set bt_seen_links to push(bt_seen_links, bt_node.link_id)
+                    end
+                end
+                if length(bt_stack) is 0 then
+                    set bt_root to bt_node
+                else
+                    set bt_parent to bt_stack[length(bt_stack) - 1]
+                    set bt_stack to without_last(bt_stack)
+                    set bt_parent.children to push(bt_parent.children, bt_node)
+                    set bt_parent.apparent_size to bt_parent.apparent_size + bt_node.apparent_size
+                    set bt_parent.allocated_size to bt_parent.allocated_size + bt_node.allocated_size
+                    set bt_parent.files to bt_parent.files + bt_node.files
+                    set bt_parent.dirs to bt_parent.dirs + bt_node.dirs
+                    for each bt_error in bt_node.errors
+                        set bt_parent.errors to push(bt_parent.errors, bt_error)
+                    end
+                    set bt_stack to push(bt_stack, bt_parent)
+                end
+            else if bt_frame.index < length(bt_frame.listing) then
+                set bt_child_name to bt_frame.listing[bt_frame.index]
+                set bt_frame.index to bt_frame.index + 1
+                set bt_stack to push(bt_stack, bt_frame)
+                set bt_child_path to to_text(path.join(bt_frame.path, to_text(bt_child_name)))
+                if keep_name(bt_child_name, bt_child_path, bt_options) is yes then
+                    set bt_child_ancestors to push(bt_frame.ancestors, bt_frame.resolved)
+                    set bt_child_signatures to push(bt_frame.signatures, bt_frame.signature)
+                    set bt_child to new_frame(to_text(bt_child_name), bt_child_path, bt_frame.depth + 1, bt_child_ancestors, bt_child_signatures, nothing)
+                    set bt_stack to push(bt_stack, bt_child)
+                end
+            else
+                set bt_frame.done to yes
+                set bt_stack to push(bt_stack, bt_frame)
+            end
+        end
+        if bt_root is nothing then
+            set bt_name to path.filename(bt_target)
+            if bt_name is nothing or bt_name is "" then
+                set bt_name to to_text(bt_target)
+            end
+            set bt_root to empty_node(to_text(bt_name), bt_target, 0)
+        end
+        give back bt_root
+    end
+
+    // ---- sorting, filtering and summaries --------------------------------
+    to node_field_value(nfv_node, nfv_field)
+        if nfv_field is "name" then
+            give back nfv_node.name
+        end
+        if nfv_field is "files" then
+            give back nfv_node.files
+        end
+        if nfv_field is "dirs" then
+            give back nfv_node.dirs
+        end
+        if nfv_field is "apparent" then
+            give back nfv_node.apparent_size
+        end
+        if nfv_field is "allocated" then
+            give back nfv_node.allocated_size
+        end
+        give back nfv_node.size
+    end
+
+    to node_before(nbf_left, nbf_right, nbf_field, nbf_asc)
+        set nbf_a to node_field_value(nbf_left, nbf_field)
+        set nbf_b to node_field_value(nbf_right, nbf_field)
+        if nbf_a is nbf_b then
+            give back text_less(nbf_left.name, nbf_right.name)
+        end
+        if nbf_field is "name" then
+            if nbf_asc is yes then
+                give back text_less(nbf_a, nbf_b)
+            end
+            give back text_less(nbf_b, nbf_a)
+        end
+        if nbf_asc is yes then
+            give back nbf_a < nbf_b
+        end
+        give back nbf_a > nbf_b
+    end
+
+    to sort_nodes(srt_nodes, srt_field, srt_asc)
+        set srt_result to []
+        set srt_remaining to []
+        for each srt_node in srt_nodes
+            set srt_remaining to push(srt_remaining, srt_node)
+        end
+        while length(srt_remaining) > 0
+            set srt_best to 0
+            set srt_index to 1
+            while srt_index < length(srt_remaining)
+                if node_before(srt_remaining[srt_index], srt_remaining[srt_best], srt_field, srt_asc) is yes then
+                    set srt_best to srt_index
+                end
+                set srt_index to srt_index + 1
+            end
+            set srt_result to push(srt_result, srt_remaining[srt_best])
+            set srt_remaining to remove_index(srt_remaining, srt_best)
+        end
+        give back srt_result
+    end
+
+    to copy_node(cpy_node)
+        give back {name: cpy_node.name, path: cpy_node.path, depth: cpy_node.depth, is_dir: cpy_node.is_dir, apparent_size: cpy_node.apparent_size, allocated_size: cpy_node.allocated_size, size: cpy_node.size, files: cpy_node.files, dirs: cpy_node.dirs, children: [], errors: cpy_node.errors, truncated: cpy_node.truncated, omitted: cpy_node.omitted, error_node: cpy_node.error_node, duplicate: cpy_node.duplicate, sparse: cpy_node.sparse, symlink: cpy_node.symlink, cycle: cpy_node.cycle, permission_denied: cpy_node.permission_denied, mount_boundary: cpy_node.mount_boundary, link_id: cpy_node.link_id}
+    end
+
+    to sort_tree(str_node, str_field, str_asc)
+        set str_root to copy_node(str_node)
+        set str_root_kids to []
+        if str_node.is_dir is yes and length(str_node.children) > 0 then
+            set str_root_kids to sort_nodes(str_node.children, str_field, str_asc)
+        end
+        set str_stack to [{node: str_node, copy: str_root, kids: str_root_kids, index: 0}]
+        set str_result to str_root
+        while length(str_stack) > 0
+            set str_current to str_stack[length(str_stack) - 1]
+            set str_stack to without_last(str_stack)
+            if str_current.index < length(str_current.kids) then
+                set str_child to str_current.kids[str_current.index]
+                set str_current.index to str_current.index + 1
+                set str_stack to push(str_stack, str_current)
+                set str_child_copy to copy_node(str_child)
+                set str_child_kids to []
+                if str_child.is_dir is yes and length(str_child.children) > 0 then
+                    set str_child_kids to sort_nodes(str_child.children, str_field, str_asc)
+                end
+                set str_stack to push(str_stack, {node: str_child, copy: str_child_copy, kids: str_child_kids, index: 0})
+            else
+                if length(str_stack) is 0 then
+                    set str_result to str_current.copy
+                else
+                    set str_parent to str_stack[length(str_stack) - 1]
+                    set str_stack to without_last(str_stack)
+                    set str_parent_copy to str_parent.copy
+                    set str_parent_copy.children to push(str_parent_copy.children, str_current.copy)
+                    set str_parent.copy to str_parent_copy
+                    set str_stack to push(str_stack, str_parent)
+                end
+            end
+        end
+        give back str_result
+    end
+
+    to visible_children(vsc_node, vsc_options)
+        set vsc_result to []
+        if not is_record(vsc_node) then
+            give back vsc_result
+        end
+        if not is_list(vsc_node.children) then
+            give back vsc_result
+        end
+        for each vsc_child in vsc_node.children
+            set vsc_keep to yes
+            if record_get(vsc_options, "dirs_only", no) is yes and vsc_child.is_dir is no then
+                set vsc_keep to no
+            end
+            if vsc_child.size < record_get(vsc_options, "min_size", 0) then
+                set vsc_keep to no
+            end
+            if vsc_keep is yes then
+                set vsc_result to push(vsc_result, vsc_child)
+            end
+        end
+        give back vsc_result
+    end
+
+    to limit_frame(lfr_node, lfr_options, lfr_limit)
+        set lfr_copy to copy_node(lfr_node)
+        set lfr_kids to []
+        if lfr_node.is_dir is yes and length(lfr_node.children) > 0 then
+            if lfr_limit > 0 and lfr_node.depth >= lfr_limit then
+                set lfr_copy.truncated to yes
+                set lfr_copy.omitted to lfr_copy.omitted + length(lfr_node.children)
+            else
+                set lfr_kids to visible_children(lfr_node, lfr_options)
+                set lfr_dropped to length(lfr_node.children) - length(lfr_kids)
+                if lfr_dropped > 0 then
+                    set lfr_copy.truncated to yes
+                    set lfr_copy.omitted to lfr_copy.omitted + lfr_dropped
+                end
+            end
+        end
+        give back {node: lfr_node, copy: lfr_copy, kids: lfr_kids, index: 0}
+    end
+
+    // Prepare a display tree: honour --depth, --dirs-only and --min-size
+    // without changing any aggregated total.  Iterative to stay safe on deep
+    // or hostile directory trees.
+    to limit_tree(lt_node, lt_options)
+        set lt_limit to record_get(lt_options, "depth", 0)
+        if not is_finite_number(lt_limit) then
+            set lt_limit to 0
+        else if lt_limit < 0 then
+            set lt_limit to 0
+        end
+        set lt_stack to [limit_frame(lt_node, lt_options, lt_limit)]
+        set lt_result to copy_node(lt_node)
+        while length(lt_stack) > 0
+            set lt_current to lt_stack[length(lt_stack) - 1]
+            set lt_stack to without_last(lt_stack)
+            if lt_current.index < length(lt_current.kids) then
+                set lt_child to lt_current.kids[lt_current.index]
+                set lt_current.index to lt_current.index + 1
+                set lt_stack to push(lt_stack, lt_current)
+                set lt_stack to push(lt_stack, limit_frame(lt_child, lt_options, lt_limit))
+            else
+                if length(lt_stack) is 0 then
+                    set lt_result to lt_current.copy
+                else
+                    set lt_parent to lt_stack[length(lt_stack) - 1]
+                    set lt_stack to without_last(lt_stack)
+                    set lt_parent_copy to lt_parent.copy
+                    set lt_parent_copy.children to push(lt_parent_copy.children, lt_current.copy)
+                    set lt_parent.copy to lt_parent_copy
+                    set lt_stack to push(lt_stack, lt_parent)
+                end
+            end
+        end
+        give back lt_result
+    end
+
+    to analyze(ans_targets, ans_options)
+        set ans_trees to []
+        set ans_errors to []
+        set ans_apparent to 0
+        set ans_allocated to 0
+        set ans_total to 0
+        set ans_files to 0
+        set ans_dirs to 0
+        set ans_fatal to no
+        set ans_list to ans_targets
+        if not is_list(ans_list) then
+            set ans_list to ["."]
+        else if length(ans_list) is 0 then
+            set ans_list to ["."]
+        end
+        for each ans_target in ans_list
+            set ans_clean to to_text(ans_target)
+            if ans_clean is "" or files.exists(ans_clean) is no then
+                set ans_errors to push(ans_errors, {path: ans_clean, message: "no such file or directory", kind: "missing"})
+                set ans_fatal to yes
+            else
+                set ans_tree to sort_tree(scan_tree(ans_clean, ans_options), ans_options.sort, ans_options.asc)
+                set ans_trees to push(ans_trees, ans_tree)
+                set ans_total to ans_total + ans_tree.size
+                set ans_apparent to ans_apparent + ans_tree.apparent_size
+                set ans_allocated to ans_allocated + ans_tree.allocated_size
+                set ans_files to ans_files + ans_tree.files
+                set ans_dirs to ans_dirs + ans_tree.dirs
+                for each ans_tree_error in ans_tree.errors
+                    set ans_errors to push(ans_errors, ans_tree_error)
+                end
+            end
+        end
+        give back {trees: ans_trees, errors: ans_errors, total: ans_total, apparent_total: ans_apparent, allocated_total: ans_allocated, files: ans_files, dirs: ans_dirs, fatal: ans_fatal}
+    end
+
+    to build_tree(bt_target, bt_options)
+        give back sort_tree(scan_tree(bt_target, bt_options), bt_options.sort, bt_options.asc)
+    end
+
+    // ---- rendering -------------------------------------------------------
+    to render_line(rln_node, rln_total, rln_options, rln_prefix, rln_connector)
+        set rln_bar to ""
+        if record_get(rln_options, "bar_width", 0) > 0 then
+            set rln_bar to "  " + size_bar(rln_node.size, rln_total, rln_options.bar_width)
+        end
+        set rln_name to rln_node.name
+        if rln_node.is_dir is yes then
+            set rln_name to rln_name + "/"
+        end
+        set rln_detail to ""
+        if rln_node.is_dir is yes and length(rln_node.children) > 0 then
+            set rln_detail to "  (" + to_text(rln_node.files) + " " + file_word(rln_node.files) + ")"
+        end
+        if rln_node.duplicate is yes then
+            set rln_detail to rln_detail + "  (hard link, counted once)"
+        end
+        if rln_node.sparse is yes then
+            set rln_detail to rln_detail + "  (sparse)"
+        end
+        if rln_node.symlink is yes then
+            set rln_detail to rln_detail + "  (symlink)"
+        end
+        if rln_node.mount_boundary is yes then
+            set rln_detail to rln_detail + "  (mount boundary)"
+        end
+        if rln_node.truncated is yes then
+            set rln_detail to rln_detail + "  ..."
+        end
+        if rln_node.error_node is yes and length(rln_node.errors) > 0 then
+            set rln_detail to rln_detail + "  [" + rln_node.errors[0].message + "]"
+        end
+        give back rln_prefix + rln_connector + pad_left(format_size(rln_node.size), SIZE_WIDTH) + rln_bar + "  " + rln_name + rln_detail
+    end
+
+    to render_tree(rt_tree, rt_options)
+        set rt_tree to limit_tree(rt_tree, rt_options)
+        set rt_stack to [{node: rt_tree, prefix: "", last: yes, depth: 0, root: yes}]
+        set rt_lines to []
+        while length(rt_stack) > 0
+            set rt_item to rt_stack[length(rt_stack) - 1]
+            set rt_stack to without_last(rt_stack)
+            set rt_connector to ""
+            if rt_item.root is no then
+                if rt_item.last is yes then
+                    set rt_connector to "`-- "
+                else
+                    set rt_connector to "|-- "
+                end
+            end
+            set rt_lines to push(rt_lines, render_line(rt_item.node, rt_tree.size, rt_options, rt_item.prefix, rt_connector))
+            if rt_item.node.is_dir is yes and length(rt_item.node.children) > 0 then
+                set rt_children to rt_item.node.children
+                set rt_index to length(rt_children) - 1
+                while rt_index >= 0
+                    set rt_child to rt_children[rt_index]
+                    set rt_child_last to no
+                    if rt_index is length(rt_children) - 1 then
+                        set rt_child_last to yes
+                    end
+                    set rt_child_prefix to rt_item.prefix
+                    if rt_item.root is no then
+                        if rt_item.last is yes then
+                            set rt_child_prefix to rt_item.prefix + "    "
+                        else
+                            set rt_child_prefix to rt_item.prefix + "|   "
+                        end
+                    end
+                    set rt_stack to push(rt_stack, {node: rt_child, prefix: rt_child_prefix, last: rt_child_last, depth: rt_item.depth + 1, root: no})
+                    set rt_index to rt_index - 1
+                end
+            end
+        end
+        give back text.join(rt_lines, "\n")
+    end
+
+    to render_result(rr_result, rr_options)
+        set rr_blocks to []
+        for each rr_tree in rr_result.trees
+            set rr_blocks to push(rr_blocks, render_tree(rr_tree, rr_options))
+        end
+        set rr_output to text.join(rr_blocks, "\n\n")
+        if length(rr_result.trees) > 0 then
+            set rr_summary to "Total: " + format_size(rr_result.total) + " in " + to_text(rr_result.files) + " " + file_word(rr_result.files) + " across " + to_text(rr_result.dirs) + " " + directory_word(rr_result.dirs)
+            if rr_output is "" then
+                set rr_output to rr_summary
+            else
+                set rr_output to rr_output + "\n\n" + rr_summary
+            end
+        end
+        if length(rr_result.errors) > 0 then
+            set rr_output to rr_output + "\n" + to_text(length(rr_result.errors)) + " warning(s); use --json for details"
+        end
+        give back rr_output
+    end
+
+    to plain_errors(ple_errors)
+        set ple_result to []
+        if not is_list(ple_errors) then
+            give back ple_result
+        end
+        for each ple_error in ple_errors
+            set ple_result to push(ple_result, {path: to_text(record_get(ple_error, "path", "")), message: to_text(record_get(ple_error, "message", "")), kind: to_text(record_get(ple_error, "kind", ""))})
+        end
+        give back ple_result
+    end
+
+    // ---- JSON report -----------------------------------------------------
+    to json_node_record(jnr_node)
+        set jnr_stack to [{node: jnr_node, kids: [], index: 0}]
+        set jnr_result to nothing
+        while length(jnr_stack) > 0
+            set jnr_current to jnr_stack[length(jnr_stack) - 1]
+            set jnr_stack to without_last(jnr_stack)
+            if jnr_current.index < length(jnr_current.node.children) then
+                set jnr_child to jnr_current.node.children[jnr_current.index]
+                set jnr_current.index to jnr_current.index + 1
+                set jnr_stack to push(jnr_stack, jnr_current)
+                set jnr_stack to push(jnr_stack, {node: jnr_child, kids: [], index: 0})
+            else
+                set jnr_rec to {name: jnr_current.node.name, path: jnr_current.node.path, depth: jnr_current.node.depth, is_dir: jnr_current.node.is_dir, apparent_size: jnr_current.node.apparent_size, allocated_size: jnr_current.node.allocated_size, size: jnr_current.node.size, files: jnr_current.node.files, dirs: jnr_current.node.dirs, duplicate: jnr_current.node.duplicate, sparse: jnr_current.node.sparse, symlink: jnr_current.node.symlink, cycle: jnr_current.node.cycle, permission_denied: jnr_current.node.permission_denied, mount_boundary: jnr_current.node.mount_boundary, error_node: jnr_current.node.error_node, truncated: jnr_current.node.truncated, omitted: jnr_current.node.omitted, errors: plain_errors(jnr_current.node.errors), children: jnr_current.kids}
+                if length(jnr_stack) is 0 then
+                    set jnr_result to jnr_rec
+                else
+                    set jnr_parent to jnr_stack[length(jnr_stack) - 1]
+                    set jnr_stack to without_last(jnr_stack)
+                    set jnr_parent.kids to push(jnr_parent.kids, jnr_rec)
+                    set jnr_stack to push(jnr_stack, jnr_parent)
+                end
+            end
+        end
+        if jnr_result is nothing then
+            set jnr_result to {name: jnr_node.name, path: jnr_node.path, depth: jnr_node.depth, is_dir: jnr_node.is_dir, apparent_size: jnr_node.apparent_size, allocated_size: jnr_node.allocated_size, size: jnr_node.size, files: jnr_node.files, dirs: jnr_node.dirs, duplicate: jnr_node.duplicate, sparse: jnr_node.sparse, symlink: jnr_node.symlink, cycle: jnr_node.cycle, permission_denied: jnr_node.permission_denied, mount_boundary: jnr_node.mount_boundary, error_node: jnr_node.error_node, truncated: jnr_node.truncated, omitted: jnr_node.omitted, errors: plain_errors(jnr_node.errors), children: []}
+        end
+        give back jnr_result
+    end
+
+    to report_to_json(rj_result, rj_options)
+        set rj_targets to []
+        for each rj_tree in rj_result.trees
+            set rj_targets to push(rj_targets, json_node_record(limit_tree(rj_tree, rj_options)))
+        end
+        give back {schema: SCHEMA, tool: APP_NAME, version: APP_VERSION, size_mode: rj_options.size_mode, hard_links: rj_options.hard_links, depth: rj_options.depth, follow_symlinks: rj_options.follow_symlinks, apparent_total: rj_result.apparent_total, allocated_total: rj_result.allocated_total, total: rj_result.total, files: rj_result.files, dirs: rj_result.dirs, fatal: rj_result.fatal, targets: rj_targets, errors: plain_errors(rj_result.errors)}
+    end
+
+    // ---- treemap TUI -----------------------------------------------------
+    to find_node(fnd_tree, fnd_path)
+        set fnd_stack to [fnd_tree]
+        while length(fnd_stack) > 0
+            set fnd_current to fnd_stack[length(fnd_stack) - 1]
+            set fnd_stack to without_last(fnd_stack)
+            if fnd_current.path is fnd_path then
+                give back fnd_current
+            end
+            if fnd_current.is_dir is yes then
+                for each fnd_child in fnd_current.children
+                    set fnd_stack to push(fnd_stack, fnd_child)
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to tui_open(tuo_targets, tuo_options)
+        set tuo_result to analyze(tuo_targets, tuo_options)
+        set tuo_stack to []
+        if length(tuo_result.trees) > 0 then
+            set tuo_stack to [tuo_result.trees[0]]
+        end
+        set tuo_current to nothing
+        if length(tuo_stack) > 0 then
+            set tuo_current to tuo_stack[0]
+        end
+        set tuo_path to ""
+        if tuo_current is not nothing then
+            set tuo_path to tuo_current.path
+        end
+        give back {result: tuo_result, options: tuo_options, targets: tuo_targets, stack: tuo_stack, current: tuo_current, path: tuo_path, sort: tuo_options.sort, asc: tuo_options.asc, selected: 0, quit: no, message: "", width: tuo_options.width, height: tuo_options.height}
+    end
+
+    to tui_rows(twr_state)
+        set twr_result to []
+        if twr_state.current is nothing then
+            give back twr_result
+        end
+        if twr_state.current.is_dir is no then
+            give back twr_result
+        end
+        set twr_children to sort_nodes(visible_children(twr_state.current, twr_state.options), twr_state.sort, twr_state.asc)
+        set twr_index to 0
+        for each twr_child in twr_children
+            set twr_result to push(twr_result, {node: twr_child, index: twr_index})
+            set twr_index to twr_index + 1
+        end
+        give back twr_result
+    end
+
+    to tui_clamp_selection(tcs_state)
+        set tcs_rows to tui_rows(tcs_state)
+        set tcs_count to length(tcs_rows)
+        if tcs_count is 0 then
+            set tcs_state.selected to 0
+        else if tcs_state.selected >= tcs_count then
+            set tcs_state.selected to tcs_count - 1
+        end
+        if tcs_state.selected < 0 then
+            set tcs_state.selected to 0
+        end
+        give back tcs_state
+    end
+
+    to tui_selected(tsl_state)
+        set tsl_rows to tui_rows(tsl_state)
+        if length(tsl_rows) is 0 then
+            give back nothing
+        end
+        set tsl_state to tui_clamp_selection(tsl_state)
+        give back tsl_rows[tsl_state.selected].node
+    end
+
+    to tui_next_sort(tns_field)
+        if tns_field is "size" then
+            give back "name"
+        end
+        if tns_field is "name" then
+            give back "files"
+        end
+        if tns_field is "files" then
+            give back "allocated"
+        end
+        give back "size"
+    end
+
+    to tui_parent(tpr_state)
+        if length(tpr_state.stack) <= 1 then
+            set tpr_state.message to "already at the scan root"
+            give back tpr_state
+        end
+        set tpr_state.stack to without_last(tpr_state.stack)
+        set tpr_state.current to tpr_state.stack[length(tpr_state.stack) - 1]
+        set tpr_state.path to tpr_state.current.path
+        set tpr_state.selected to 0
+        set tpr_state.message to "up to " + tpr_state.path
+        give back tpr_state
+    end
+
+    to tui_drill(tdr_state)
+        set tdr_node to tui_selected(tdr_state)
+        if tdr_node is nothing then
+            set tdr_state.message to "nothing selected"
+            give back tdr_state
+        end
+        if tdr_node.is_dir is no then
+            set tdr_state.message to tdr_node.name + " is a file"
+            give back tdr_state
+        end
+        set tdr_state.stack to push(tdr_state.stack, tdr_node)
+        set tdr_state.current to tdr_node
+        set tdr_state.path to tdr_node.path
+        set tdr_state.selected to 0
+        set tdr_state.message to "drilled into " + tdr_node.name
+        give back tdr_state
+    end
+
+    to tui_rescan(trs_state)
+        set trs_options to trs_state.options
+        set trs_targets to record_get(trs_state, "targets", nothing)
+        if trs_targets is nothing then
+            set trs_targets to record_get(trs_options, "targets", ["."])
+        end
+        set trs_result to analyze(trs_targets, trs_options)
+        set trs_state.result to trs_result
+        set trs_state.stack to []
+        if length(trs_result.trees) > 0 then
+            set trs_state.stack to [trs_result.trees[0]]
+        end
+        set trs_state.current to nothing
+        if length(trs_state.stack) > 0 then
+            set trs_state.current to trs_state.stack[0]
+        end
+        set trs_state.path to ""
+        if trs_state.current is not nothing then
+            set trs_state.path to trs_state.current.path
+        end
+        set trs_state.selected to 0
+        set trs_state.message to "rescanned"
+        give back trs_state
+    end
+
+    to tui_apply_key(tak_state, tak_key)
+        set tak_command to text.trim(to_text(tak_key))
+        if tak_command is "q" or tak_command is "quit" or tak_command is "escape" then
+            set tak_state.quit to yes
+            set tak_state.message to "Goodbye."
+        else if tak_command is "j" or tak_command is "down" then
+            set tak_state.selected to tak_state.selected + 1
+        else if tak_command is "k" or tak_command is "up" then
+            set tak_state.selected to tak_state.selected - 1
+        else if tak_command is "g" or tak_command is "home" then
+            set tak_state.selected to 0
+        else if tak_command is "G" or tak_command is "end" then
+            set tak_state.selected to length(tui_rows(tak_state)) - 1
+        else if tak_command is "s" or tak_command is "sort" then
+            set tak_state.sort to tui_next_sort(tak_state.sort)
+            set tak_state.selected to 0
+            set tak_state.message to "sorted by " + tak_state.sort
+        else if tak_command is "S" or tak_command is "reverse" then
+            set tak_state.asc to not tak_state.asc
+            set tak_state.selected to 0
+            set tak_state.message to "reversed order"
+        else if tak_command is "enter" or tak_command is "right" or tak_command is "l" or tak_command is "open" then
+            set tak_state to tui_drill(tak_state)
+        else if tak_command is "left" or tak_command is "h" or tak_command is "backspace" or tak_command is "u" then
+            set tak_state to tui_parent(tak_state)
+        else if tak_command is "r" or tak_command is "rescan" then
+            set tak_state to tui_rescan(tak_state)
+        else if tak_command is "" then
+            set tak_state.message to ""
+        else
+            set tak_state.message to "unknown key: " + tak_command
+        end
+        give back tui_clamp_selection(tak_state)
+    end
+
+    to treemap_rows(trm_state)
+        set trm_rows to tui_rows(trm_state)
+        set trm_result to []
+        if trm_state.current is nothing then
+            give back trm_result
+        end
+        set trm_total to trm_state.current.size
+        if trm_total <= 0 then
+            set trm_total to 1
+        end
+        set trm_limit to trm_state.height - 5
+        if trm_limit < 3 then
+            set trm_limit to 3
+        end
+        set trm_count to 0
+        set trm_rest to 0
+        for each trm_row in trm_rows
+            if trm_count < trm_limit then
+                set trm_node to trm_row.node
+                set trm_result to push(trm_result, {name: trm_node.name, path: trm_node.path, size: trm_node.size, is_dir: trm_node.is_dir, selected: trm_row.index is trm_state.selected, bar: size_bar(trm_node.size, trm_total, trm_state.options.bar_width), percent: format_percent(percent_of(trm_node.size, trm_total)), error_node: trm_node.error_node})
+            else
+                set trm_rest to trm_rest + trm_row.node.size
+            end
+            set trm_count to trm_count + 1
+        end
+        if trm_rest > 0 then
+            set trm_result to push(trm_result, {name: "(other " + to_text(length(trm_rows) - trm_limit) + ")", path: "", size: trm_rest, is_dir: no, selected: no, bar: size_bar(trm_rest, trm_total, trm_state.options.bar_width), percent: format_percent(percent_of(trm_rest, trm_total)), error_node: no})
+        end
+        give back trm_result
+    end
+
+    to tui_render(trd_state)
+        if trd_state.quit is yes then
+            give back "Goodbye."
+        end
+        if trd_state.current is nothing then
+            give back APP_NAME + " " + APP_VERSION + "\nno targets to display\n" + to_text(trd_state.message)
+        end
+        set trd_total to trd_state.current.size
+        if trd_total <= 0 then
+            set trd_total to 1
+        end
+        set trd_lines to []
+        set trd_lines to push(trd_lines, APP_NAME + " " + APP_VERSION + "  " + trd_state.path)
+        set trd_lines to push(trd_lines, "size " + format_size(trd_state.current.size) + "  files " + to_text(trd_state.current.files) + "  dirs " + to_text(trd_state.current.dirs) + "  sort " + trd_state.sort + "  depth " + to_text(trd_state.options.depth))
+        set trd_lines to push(trd_lines, "------------------------------------------------------------")
+        for each trd_row in treemap_rows(trd_state)
+            set trd_marker to " "
+            if trd_row.selected is yes then
+                set trd_marker to ">"
+            end
+            set trd_suffix to ""
+            if trd_row.is_dir is yes then
+                set trd_suffix to "/"
+            end
+            set trd_lines to push(trd_lines, trd_marker + " " + trd_row.bar + " " + pad_left(trd_row.percent, 6) + " " + pad_left(format_size(trd_row.size), SIZE_WIDTH) + "  " + trd_row.name + trd_suffix)
+        end
+        set trd_lines to push(trd_lines, "------------------------------------------------------------")
+        set trd_lines to push(trd_lines, "j/k move  enter drill  h up  s sort  S reverse  r rescan  q quit")
+        if trd_state.message is not "" then
+            set trd_lines to push(trd_lines, trd_state.message)
+        end
+        set trd_visible to trd_state.height
+        if length(trd_lines) > trd_visible then
+            set trd_trimmed to []
+            set trd_index to 0
+            while trd_index < trd_visible and trd_index < length(trd_lines)
+                set trd_trimmed to push(trd_trimmed, trd_lines[trd_index])
+                set trd_index to trd_index + 1
+            end
+            set trd_lines to trd_trimmed
+        end
+        give back text.join(trd_lines, "\n")
+    end
+
+    to tui_loop(tll_state)
+        while tll_state.quit is no
+            say tui_render(tll_state)
+            set tll_key to ""
+            try
+                set tll_key to input()
+            catch error of Error tll_problem
+                set tll_key to "q"
+            end
+            set tll_state to tui_apply_key(tll_state, tll_key)
+        end
+        say tui_render(tll_state)
+        give back tll_state
+    end
+
+    // ---- CLI -------------------------------------------------------------
+    to help_text(hlt_marker)
+        give back APP_NAME + " " + APP_VERSION + " - parallel-style disk usage analyzer with a treemap TUI\n\nUsage:\n  rb run src/app-duf.rbl [options] [paths]\n  rb run src/app-duf.rbl --tui [paths]\n  rb run src/app-duf.rbl --json [paths]\n\nOptions:\n  -d, --depth N        summary depth (0 = unlimited)\n  --max-depth N        hard walk-depth guard (default 128)\n  -e, --exclude LIST   comma-separated glob patterns to skip\n  --hidden             include hidden files and directories\n  --dirs-only          show directories only\n  --min-size N         hide entries smaller than N bytes\n  --apparent           report apparent (logical) sizes (default)\n  --allocated          report allocated (on-disk) sizes\n  --size-mode MODE     apparent or allocated\n  --hard-links POLICY  count or unique\n  --block-size N       fallback bytes per allocated block\n  --follow-symlinks    follow symlinks (cycles are still detected)\n  --one-file-system    do not descend across mount boundaries\n  --mount-table FILE   mount table used for --one-file-system\n  -j, --concurrency N  bounded traversal worker count\n  --sort FIELD         size, name, files, dirs, apparent or allocated\n  --asc, --desc        sort direction\n  --bar-width N        size bar width in characters (0 hides bars)\n  --no-bars            hide size bars\n  --width N            TUI width (20-400)\n  --height N           TUI height (5-200)\n  --tui                open the interactive treemap browser\n  --json               print a stable JSON report\n  -h, --help           show this help\n  -V, --version        show the version\n\nTUI keys: j/k move, enter/right drill in, h/left go up, s cycle sort,\nS reverse, r rescan, q quit.\n\nApparent sizes are UTF-8 byte counts when no metadata hook is supplied.\nAllocated sizes, inode identity and permission failures use injectable\nmetadata; see docs/ledger/app-duf.md.\n"
+    end
+
+    to option_error_records(oer_messages)
+        set oer_result to []
+        for each oer_message in oer_messages
+            set oer_result to push(oer_result, {path: "options", message: to_text(oer_message), kind: "option"})
+        end
+        give back oer_result
+    end
+
+    to worker_count(wcn_options)
+        set wcn_value to record_get(wcn_options, "concurrency", 1)
+        if not is_finite_number(wcn_value) then
+            give back 1
+        end
+        if wcn_value < 1 then
+            give back 1
+        end
+        if wcn_value > MAX_CONCURRENCY then
+            give back MAX_CONCURRENCY
+        end
+        give back math.floor(wcn_value)
+    end
+
+    to run_command(rc_arguments)
+        set rc_options to parse_args(rc_arguments)
+        if rc_options.help is yes then
+            give back {ok: yes, output: help_text(0), errors: [], warnings: [], total: 0, apparent_total: 0, allocated_total: 0, files: 0, dirs: 0, trees: [], options: rc_options, result: nothing, help: yes, version: no}
+        end
+        if rc_options.version is yes then
+            give back {ok: yes, output: APP_NAME + " " + APP_VERSION, errors: [], warnings: [], total: 0, apparent_total: 0, allocated_total: 0, files: 0, dirs: 0, trees: [], options: rc_options, result: nothing, help: no, version: yes}
+        end
+        if length(rc_options.errors) > 0 then
+            return {ok: no, output: "", errors: option_error_records(rc_options.errors), warnings: [], total: 0, apparent_total: 0, allocated_total: 0, files: 0, dirs: 0, trees: [], options: rc_options, result: nothing, help: no, version: no}
+        end
+        set rc_result to analyze(rc_options.targets, rc_options)
+        set rc_output to ""
+        set rc_tui_state to nothing
+        if rc_options.json is yes then
+            set rc_output to json.stringify(report_to_json(rc_result, rc_options))
+        else if rc_options.tui is yes then
+            set rc_tui_state to tui_open(rc_options.targets, rc_options)
+            set rc_output to tui_render(rc_tui_state)
+        else
+            set rc_output to render_result(rc_result, rc_options)
+        end
+        set rc_ok to yes
+        if rc_result.fatal is yes then
+            set rc_ok to no
+        end
+        give back {ok: rc_ok, output: rc_output, errors: rc_result.errors, warnings: rc_result.errors, total: rc_result.total, apparent_total: rc_result.apparent_total, allocated_total: rc_result.allocated_total, files: rc_result.files, dirs: rc_result.dirs, trees: rc_result.trees, options: rc_options, result: rc_result, tui_state: rc_tui_state, help: no, version: no}
+    end
+
+    to main(mna_arguments)
+        set mna_options to parse_args(mna_arguments)
+        if mna_options.tui is yes and mna_options.help is no and mna_options.version is no and length(mna_options.errors) is 0 then
+            set mna_state to tui_loop(tui_open(mna_options.targets, mna_options))
+            for each mna_error in mna_state.result.errors
+                console.error(APP_NAME + ": " + to_text(record_get(mna_error, "path", "")) + ": " + to_text(record_get(mna_error, "message", "problem")))
+            end
+            give back nothing
+        end
+        set mna_result to run_command(mna_arguments)
+        if mna_result.output is not "" then
+            say mna_result.output
+        end
+        for each mna_error in mna_result.errors
+            console.error(APP_NAME + ": " + to_text(record_get(mna_error, "path", "")) + ": " + to_text(record_get(mna_error, "message", "problem")))
+        end
+        give back nothing
+    end
+
+    export all
+end

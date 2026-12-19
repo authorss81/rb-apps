@@ -1,0 +1,5 @@
+// app-duf canonical Redblue entry point. The scanner, treemap renderer and
+// TUI state machine live in src/modules/duf_core.rbl.
+import duf_core
+
+duf_core.main(sys.argv())
