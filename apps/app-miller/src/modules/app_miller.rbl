@@ -16,7 +16,10 @@ module app_miller
     constant AM_MAX_SORT_CELLS to 100000
     constant AM_MAX_PUT_EVAL_STEPS to 200000
     constant AM_MAX_VERBS to 32
+    constant AM_MAX_FIELD_EXPANSION to 10000
     constant AM_MAX_PIPELINE_WORK to 1000000
+    constant AM_MAX_SORT_KEYS to 256
+    constant AM_MAX_TYPE_SPECS to 256
 
     to am_list_contains(lf_am_list_contains_values, lf_am_list_contains_wanted)
         for each lf_am_list_contains_value in lf_am_list_contains_values
@@ -251,24 +254,7 @@ module app_miller
 
     to am_validate_delimiter(lf_am_validate_delimiter_value)
         import miller_io
-        if is_text(lf_am_validate_delimiter_value) is no or length(lf_am_validate_delimiter_value) is not 1 then
-            give back "delimiter must be exactly one character"
-        end
-        if lf_am_validate_delimiter_value is "\"" then
-            give back "delimiter cannot be a quote or newline"
-        end
-        // Reject every control character except TAB (the TSV delimiter) so a
-        // delimiter can never inject escapes or line breaks into output.
-        set lf_am_validate_delimiter_code to miller_io.mi_char_code(lf_am_validate_delimiter_value)
-        if lf_am_validate_delimiter_code is not 9 then
-            if lf_am_validate_delimiter_code < 32 or lf_am_validate_delimiter_code == 127 then
-                give back "delimiter cannot be a control character"
-            end
-            if lf_am_validate_delimiter_code >= 128 and lf_am_validate_delimiter_code <= 159 then
-                give back "delimiter cannot be a control character"
-            end
-        end
-        give back ""
+        give back miller_io.mi_validate_delimiter(lf_am_validate_delimiter_value)
     end
 
     to am_validate_options(lf_am_validate_options_options)
@@ -947,6 +933,9 @@ module app_miller
                 give back {ok: no, indexes: [], message: lf_am_resolve_fields_resolved.message}
             end
             for each lf_am_resolve_fields_index in lf_am_resolve_fields_resolved.indexes
+                if length(lf_am_resolve_fields_out) >= AM_MAX_FIELD_EXPANSION then
+                    give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+                end
                 append("lf_am_resolve_fields_out", lf_am_resolve_fields_index)
             end
         end
@@ -981,6 +970,16 @@ module app_miller
     // ---- table verbs -----------------------------------------------------
     to am_project(lf_am_project_table, lf_am_project_indexes)
         import miller_io
+        if length(lf_am_project_indexes) > AM_MAX_FIELD_EXPANSION then
+            give back {
+                headers: [],
+                rows: [],
+                width: 0,
+                has_headers: lf_am_project_table.has_headers,
+                delimiter: lf_am_project_table.delimiter,
+                message: "projection has too many columns (max " + to_text(AM_MAX_PUT_VALUES) + ")"
+            }
+        end
         set lf_am_project_headers to []
         for each lf_am_project_index in lf_am_project_indexes
             if lf_am_project_index >= 0 and lf_am_project_index < length(lf_am_project_table.headers) then
@@ -988,12 +987,24 @@ module app_miller
             end
         end
         set lf_am_project_rows to []
+        set lf_am_project_total to length(lf_am_project_headers)
         for each lf_am_project_row in lf_am_project_table.rows
+            if lf_am_project_total + length(lf_am_project_headers) > AM_MAX_PUT_VALUES then
+                give back {
+                    headers: [],
+                    rows: [],
+                    width: 0,
+                    has_headers: lf_am_project_table.has_headers,
+                    delimiter: lf_am_project_table.delimiter,
+                    message: "projection has too many values (max " + to_text(AM_MAX_PUT_VALUES) + ")"
+                }
+            end
             set lf_am_project_new_row to []
             for each lf_am_project_index in lf_am_project_indexes
                 append("lf_am_project_new_row", miller_io.mi_cell(lf_am_project_row, lf_am_project_index))
             end
             append("lf_am_project_rows", lf_am_project_new_row)
+            set lf_am_project_total to lf_am_project_total + length(lf_am_project_new_row)
         end
         give back {
             headers: lf_am_project_headers,
@@ -1016,8 +1027,11 @@ module app_miller
             end
             set lf_am_set_cell_i to lf_am_set_cell_i + 1
         end
-        while length(lf_am_set_cell_out) <= lf_am_set_cell_index
+        while length(lf_am_set_cell_out) < lf_am_set_cell_index
             append("lf_am_set_cell_out", nothing)
+        end
+        if lf_am_set_cell_index >= length(lf_am_set_cell_out) then
+            append("lf_am_set_cell_out", lf_am_set_cell_value)
         end
         give back lf_am_set_cell_out
     end
@@ -1299,11 +1313,86 @@ module app_miller
         give back 0
     end
 
+    to am_sort_key_text(lf_am_sort_key_text_value, lf_am_sort_key_text_ignore_case)
+        import miller_io
+        set lf_am_sort_key_text_text to miller_io.mi_value_text(lf_am_sort_key_text_value)
+        if lf_am_sort_key_text_ignore_case is yes then
+            give back miller_io.mi_fold_ascii_case(lf_am_sort_key_text_text)
+        end
+        give back lf_am_sort_key_text_text
+    end
+
+    to am_sort_row_keys(lf_am_sort_row_keys_row, lf_am_sort_row_keys_indexes, lf_am_sort_row_keys_flags, lf_am_sort_row_keys_ignore_case)
+        import miller_io
+        set lf_am_sort_row_keys_values to []
+        set lf_am_sort_row_keys_groups to []
+        set lf_am_sort_row_keys_numbers to []
+        set lf_am_sort_row_keys_texts to []
+        set lf_am_sort_row_keys_key_no to 0
+        while lf_am_sort_row_keys_key_no < length(lf_am_sort_row_keys_indexes)
+            set lf_am_sort_row_keys_index to lf_am_sort_row_keys_indexes[lf_am_sort_row_keys_key_no]
+            set lf_am_sort_row_keys_value to miller_io.mi_cell(lf_am_sort_row_keys_row, lf_am_sort_row_keys_index)
+            append("lf_am_sort_row_keys_values", lf_am_sort_row_keys_value)
+            if lf_am_sort_row_keys_flags[lf_am_sort_row_keys_key_no] is yes then
+                set lf_am_sort_row_keys_group to app_miller.am_numeric_sort_group(lf_am_sort_row_keys_value)
+                append("lf_am_sort_row_keys_groups", lf_am_sort_row_keys_group)
+                if lf_am_sort_row_keys_group is 1 then
+                    append("lf_am_sort_row_keys_numbers", app_miller.am_value_number(lf_am_sort_row_keys_value))
+                else
+                    append("lf_am_sort_row_keys_numbers", 0)
+                end
+                append("lf_am_sort_row_keys_texts", "")
+            else
+                append("lf_am_sort_row_keys_groups", 0)
+                append("lf_am_sort_row_keys_numbers", 0)
+                append("lf_am_sort_row_keys_texts", app_miller.am_sort_key_text(lf_am_sort_row_keys_value, lf_am_sort_row_keys_ignore_case))
+            end
+            set lf_am_sort_row_keys_key_no to lf_am_sort_row_keys_key_no + 1
+        end
+        give back {values: lf_am_sort_row_keys_values, groups: lf_am_sort_row_keys_groups, numbers: lf_am_sort_row_keys_numbers, texts: lf_am_sort_row_keys_texts}
+    end
+
+    to am_compare_decorated_rows(lf_am_compare_decorated_rows_left, lf_am_compare_decorated_rows_right, lf_am_compare_decorated_rows_flags, lf_am_compare_decorated_rows_reverse)
+        import miller_io
+        set lf_am_compare_decorated_rows_key_no to 0
+        while lf_am_compare_decorated_rows_key_no < length(lf_am_compare_decorated_rows_flags)
+            set lf_am_compare_decorated_rows_comparison to 0
+            if lf_am_compare_decorated_rows_flags[lf_am_compare_decorated_rows_key_no] is yes then
+                set lf_am_compare_decorated_rows_left_group to lf_am_compare_decorated_rows_left.groups[lf_am_compare_decorated_rows_key_no]
+                set lf_am_compare_decorated_rows_right_group to lf_am_compare_decorated_rows_right.groups[lf_am_compare_decorated_rows_key_no]
+                if lf_am_compare_decorated_rows_left_group < lf_am_compare_decorated_rows_right_group then
+                    set lf_am_compare_decorated_rows_comparison to -1
+                else if lf_am_compare_decorated_rows_left_group > lf_am_compare_decorated_rows_right_group then
+                    set lf_am_compare_decorated_rows_comparison to 1
+                else if lf_am_compare_decorated_rows_left_group is 1 then
+                    set lf_am_compare_decorated_rows_left_number to lf_am_compare_decorated_rows_left.numbers[lf_am_compare_decorated_rows_key_no]
+                    set lf_am_compare_decorated_rows_right_number to lf_am_compare_decorated_rows_right.numbers[lf_am_compare_decorated_rows_key_no]
+                    if lf_am_compare_decorated_rows_left_number < lf_am_compare_decorated_rows_right_number then
+                        set lf_am_compare_decorated_rows_comparison to -1
+                    else if lf_am_compare_decorated_rows_left_number > lf_am_compare_decorated_rows_right_number then
+                        set lf_am_compare_decorated_rows_comparison to 1
+                    end
+                end
+            else
+                set lf_am_compare_decorated_rows_comparison to miller_io.mi_compare_text(lf_am_compare_decorated_rows_left.texts[lf_am_compare_decorated_rows_key_no], lf_am_compare_decorated_rows_right.texts[lf_am_compare_decorated_rows_key_no])
+            end
+            if lf_am_compare_decorated_rows_comparison is not 0 then
+                if lf_am_compare_decorated_rows_reverse is yes then
+                    give back 0 - lf_am_compare_decorated_rows_comparison
+                end
+                give back lf_am_compare_decorated_rows_comparison
+            end
+            set lf_am_compare_decorated_rows_key_no to lf_am_compare_decorated_rows_key_no + 1
+        end
+        give back 0
+    end
+
     to am_sort_rows(lf_am_sort_rows_rows, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_ignore_case)
         set lf_am_sort_rows_work to []
         set lf_am_sort_rows_index to 0
         for each lf_am_sort_rows_row in lf_am_sort_rows_rows
-            append("lf_am_sort_rows_work", {row: lf_am_sort_rows_row, seq: lf_am_sort_rows_index})
+            set lf_am_sort_rows_keys to app_miller.am_sort_row_keys(lf_am_sort_rows_row, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_ignore_case)
+            append("lf_am_sort_rows_work", {row: lf_am_sort_rows_row, seq: lf_am_sort_rows_index, groups: lf_am_sort_rows_keys.groups, numbers: lf_am_sort_rows_keys.numbers, texts: lf_am_sort_rows_keys.texts})
             set lf_am_sort_rows_index to lf_am_sort_rows_index + 1
         end
         set lf_am_sort_rows_total to length(lf_am_sort_rows_work)
@@ -1323,7 +1412,7 @@ module app_miller
                 set lf_am_sort_rows_left to lf_am_sort_rows_start
                 set lf_am_sort_rows_right to lf_am_sort_rows_middle
                 while lf_am_sort_rows_left < lf_am_sort_rows_middle and lf_am_sort_rows_right < lf_am_sort_rows_stop
-                    set lf_am_sort_rows_comparison to am_compare_rows(lf_am_sort_rows_work[lf_am_sort_rows_left].row, lf_am_sort_rows_work[lf_am_sort_rows_right].row, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_ignore_case)
+                    set lf_am_sort_rows_comparison to am_compare_decorated_rows(lf_am_sort_rows_work[lf_am_sort_rows_left], lf_am_sort_rows_work[lf_am_sort_rows_right], lf_am_sort_rows_flags, lf_am_sort_rows_reverse)
                     if lf_am_sort_rows_comparison <= 0 then
                         append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_left])
                         set lf_am_sort_rows_left to lf_am_sort_rows_left + 1
@@ -1366,12 +1455,29 @@ module app_miller
         if length(lf_am_apply_sort_resolved.indexes) is 0 then
             give back {ok: no, table: lf_am_apply_sort_table, message: "sort: no columns selected"}
         end
-        set lf_am_apply_sort_flags to am_detect_numeric(lf_am_apply_sort_table, lf_am_apply_sort_resolved.indexes, lf_am_apply_sort_verb.numeric)
-        set lf_am_apply_sort_checked to am_validate_numeric(lf_am_apply_sort_table, lf_am_apply_sort_resolved.indexes, lf_am_apply_sort_flags)
+        // Deduplicate sort keys (same column compared twice is redundant) but
+        // keep the original expansion count for work accounting to prevent DoS
+        // from huge duplicate specs.
+        set lf_am_apply_sort_expanded_count to length(lf_am_apply_sort_resolved.indexes)
+        if lf_am_apply_sort_expanded_count > AM_MAX_SORT_KEYS then
+            give back {ok: no, table: lf_am_apply_sort_table, message: "sort: too many sort keys (max " + to_text(AM_MAX_SORT_KEYS) + ")"}
+        end
+        set lf_am_apply_sort_unique_indexes to []
+        for each lf_am_apply_sort_idx in lf_am_apply_sort_resolved.indexes
+            if am_list_contains(lf_am_apply_sort_unique_indexes, lf_am_apply_sort_idx) is no then
+                append("lf_am_apply_sort_unique_indexes", lf_am_apply_sort_idx)
+            end
+        end
+        set lf_am_apply_sort_work to length(lf_am_apply_sort_table.rows) * lf_am_apply_sort_expanded_count
+        if lf_am_apply_sort_work > AM_MAX_PIPELINE_WORK then
+            give back {ok: no, table: lf_am_apply_sort_table, message: "sort: sort work exceeds limit (max " + to_text(AM_MAX_PIPELINE_WORK) + " cell comparisons)"}
+        end
+        set lf_am_apply_sort_flags to am_detect_numeric(lf_am_apply_sort_table, lf_am_apply_sort_unique_indexes, lf_am_apply_sort_verb.numeric)
+        set lf_am_apply_sort_checked to am_validate_numeric(lf_am_apply_sort_table, lf_am_apply_sort_unique_indexes, lf_am_apply_sort_flags)
         if lf_am_apply_sort_checked.ok is no then
             give back {ok: no, table: lf_am_apply_sort_table, message: lf_am_apply_sort_checked.message}
         end
-        set lf_am_apply_sort_rows to am_sort_rows(lf_am_apply_sort_table.rows, lf_am_apply_sort_resolved.indexes, lf_am_apply_sort_flags, lf_am_apply_sort_verb.reverse, lf_am_apply_sort_verb.ignore_case)
+        set lf_am_apply_sort_rows to am_sort_rows(lf_am_apply_sort_table.rows, lf_am_apply_sort_unique_indexes, lf_am_apply_sort_flags, lf_am_apply_sort_verb.reverse, lf_am_apply_sort_verb.ignore_case)
         give back {
             ok: yes,
             table: {
@@ -1396,7 +1502,11 @@ module app_miller
             if lf_am_apply_verb_resolved.ok is no then
                 give back {ok: no, table: lf_am_apply_verb_table, message: am_sanitize_message(lf_am_apply_verb_verb.name + ": " + lf_am_apply_verb_resolved.message)}
             end
-            give back {ok: yes, table: app_miller.am_project(lf_am_apply_verb_table, lf_am_apply_verb_resolved.indexes), message: ""}
+            set lf_am_apply_verb_projected to app_miller.am_project(lf_am_apply_verb_table, lf_am_apply_verb_resolved.indexes)
+            if lf_am_apply_verb_projected.message is not "" then
+                give back {ok: no, table: lf_am_apply_verb_table, message: am_sanitize_message(lf_am_apply_verb_verb.name + ": " + lf_am_apply_verb_projected.message)}
+            end
+            give back {ok: yes, table: lf_am_apply_verb_projected, message: ""}
         end
         if lf_am_apply_verb_verb.name is "sort" then
             give back app_miller.am_apply_sort(lf_am_apply_verb_table, lf_am_apply_verb_verb)
@@ -1417,7 +1527,19 @@ module app_miller
         for each lf_am_apply_types_raw in lf_am_apply_types_options.type_specs
             for each lf_am_apply_types_part in app_miller.am_split_spec(to_text(lf_am_apply_types_raw), ",")
                 if text.trim(lf_am_apply_types_part) is not "" then
-                    append("lf_am_apply_types_specs", app_miller.am_type_pair(lf_am_apply_types_part))
+                    set lf_am_apply_types_pair to app_miller.am_type_pair(lf_am_apply_types_part)
+                    set lf_am_apply_types_seen to no
+                    for each lf_am_apply_types_existing in lf_am_apply_types_specs
+                        if to_text(lf_am_apply_types_existing.name) is to_text(lf_am_apply_types_pair.name) and to_text(lf_am_apply_types_existing.kind) is to_text(lf_am_apply_types_pair.kind) then
+                            set lf_am_apply_types_seen to yes
+                        end
+                    end
+                    if lf_am_apply_types_seen is no then
+                        if length(lf_am_apply_types_specs) >= AM_MAX_TYPE_SPECS then
+                            give back {ok: no, table: lf_am_apply_types_table, message: "too many type annotations (max " + to_text(AM_MAX_TYPE_SPECS) + ")"}
+                        end
+                        append("lf_am_apply_types_specs", lf_am_apply_types_pair)
+                    end
                 end
             end
         end
@@ -1436,6 +1558,7 @@ module app_miller
             end
         end
         set lf_am_apply_types_rows to lf_am_apply_types_table.rows
+        set lf_am_apply_types_work to 0
         for each lf_am_apply_types_spec in lf_am_apply_types_specs
             set lf_am_apply_types_matches to []
             set lf_am_apply_types_col to 0
@@ -1453,6 +1576,10 @@ module app_miller
                 set lf_am_apply_types_converted to []
                 for each lf_am_apply_types_row in lf_am_apply_types_rows
                     set lf_am_apply_types_record_no to lf_am_apply_types_record_no + 1
+                    set lf_am_apply_types_work to lf_am_apply_types_work + 1
+                    if lf_am_apply_types_work > AM_MAX_PIPELINE_WORK then
+                        give back {ok: no, table: lf_am_apply_types_table, message: "type conversion work exceeds limit (max " + to_text(AM_MAX_PIPELINE_WORK) + " cells)"}
+                    end
                     set lf_am_apply_types_value to nothing
                     try
                         set lf_am_apply_types_value to miller_io.mi_convert_explicit(miller_io.mi_cell(lf_am_apply_types_row, lf_am_apply_types_col), lf_am_apply_types_spec.kind)
@@ -1481,54 +1608,11 @@ module app_miller
     // ---- input and output ------------------------------------------------
     to am_read_text(lf_am_read_text_path)
         import miller_io
-        if is_text(lf_am_read_text_path) is no then
-            give back {ok: no, text: "", message: "cannot read input path: path must be text"}
+        set lf_am_read_text_read to miller_io.mi_read_input_text(lf_am_read_text_path)
+        if lf_am_read_text_read.ok is no then
+            give back {ok: no, text: "", message: am_sanitize_message(lf_am_read_text_read.message)}
         end
-        if lf_am_read_text_path is "" or lf_am_read_text_path is "-" then
-            set lf_am_read_text_presize to miller_io.mi_precheck_input_size("/dev/stdin")
-            if lf_am_read_text_presize.ok is no then
-                give back {ok: no, text: "", message: lf_am_read_text_presize.message}
-            end
-            set lf_am_read_text_text to ""
-            try
-                set lf_am_read_text_text to files.read("/dev/stdin")
-            catch error of Error lf_am_read_text_problem
-                give back {ok: no, text: "", message: "cannot read standard input: " + am_sanitize_message(am_error_text(lf_am_read_text_problem))}
-            end
-            set lf_am_read_text_size to miller_io.mi_check_input_size(lf_am_read_text_text)
-            if lf_am_read_text_size.ok is no then
-                give back {ok: no, text: "", message: lf_am_read_text_size.message}
-            end
-            give back {ok: yes, text: lf_am_read_text_text, message: ""}
-        end
-        set lf_am_read_text_display to miller_io.mi_path_diagnostic(lf_am_read_text_path)
-        if miller_io.mi_path_is_unbounded_device(lf_am_read_text_path) is yes then
-            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": special input device is not allowed"}
-        end
-        if miller_io.mi_path_is_special_input(lf_am_read_text_path) is yes then
-            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": special input device is not allowed"}
-        end
-        if miller_io.mi_path_has_symlink_component(lf_am_read_text_path) is yes or miller_io.mi_path_appears_symlink(lf_am_read_text_path) is yes then
-            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": symlink input is not allowed"}
-        end
-        if miller_io.mi_path_is_directory(lf_am_read_text_path) is yes then
-            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": input is a directory"}
-        end
-        set lf_am_read_text_presize to miller_io.mi_precheck_input_size(lf_am_read_text_path)
-        if lf_am_read_text_presize.ok is no then
-            give back {ok: no, text: "", message: lf_am_read_text_presize.message}
-        end
-        set lf_am_read_text_text to ""
-        try
-            set lf_am_read_text_text to files.read(lf_am_read_text_path)
-        catch error of Error lf_am_read_text_problem
-            give back {ok: no, text: "", message: "cannot read " + lf_am_read_text_display + ": " + am_sanitize_message(am_error_text(lf_am_read_text_problem))}
-        end
-        set lf_am_read_text_size to miller_io.mi_check_input_size(lf_am_read_text_text)
-        if lf_am_read_text_size.ok is no then
-            give back {ok: no, text: "", message: lf_am_read_text_size.message}
-        end
-        give back {ok: yes, text: lf_am_read_text_text, message: ""}
+        give back {ok: yes, text: lf_am_read_text_read.text, message: ""}
     end
 
     to am_sniff_plausible_json(lf_am_sniff_plausible_json_value)
@@ -1596,7 +1680,7 @@ module app_miller
         // later lexical/precision check rejects them; never downgrade to CSV.
         if starts_with(lf_am_sniff_format_trimmed, "{") is yes and starts_with(lf_am_sniff_format_trimmed, "[") is no then
             set lf_am_sniff_format_nl to text.index_of(lf_am_sniff_format_trimmed, "\n")
-            if lf_am_sniff_format_nl >= 0 then
+            if lf_am_sniff_format_nl is not nothing and lf_am_sniff_format_nl >= 0 then
                 set lf_am_sniff_format_first_line to text.trim(miller_io.mi_strip_cr(text.slice(lf_am_sniff_format_trimmed, 0, lf_am_sniff_format_nl)))
                 if lf_am_sniff_format_first_line is not "" and ends_with(lf_am_sniff_format_first_line, "}") is yes and app_miller.am_sniff_plausible_json(lf_am_sniff_format_first_line) is yes then
                     set lf_am_sniff_format_rest to text.slice(lf_am_sniff_format_trimmed, lf_am_sniff_format_nl + 1, length(lf_am_sniff_format_trimmed) - lf_am_sniff_format_nl - 1)
