@@ -316,9 +316,11 @@ test "btop slice6: lock payload validation rejects malformed and future heartbea
     BtopState.remove_file_quiet(lv_path)
     set lv_base to BtopState.lock_payload(12345, "sess-lock")
     expect BtopState.lock_valid(lv_base) to be yes
-    expect BtopState.lock_valid({pid: 12345, session: "minimal"}) to be yes
+    expect BtopState.lock_valid({pid: 12345, session: "minimal"}) to be no
     set lv_now to time.now().seconds
-    expect BtopState.lock_valid({pid: 12345, session: "future-ok", heartbeat: lv_now + 1000}) to be yes
+    set lv_future_ok to BtopState.lock_payload(12345, "future-ok")
+    set lv_future_ok.heartbeat to lv_now + 1000
+    expect BtopState.lock_valid(lv_future_ok) to be yes
     set lv_malformed to []
     set lv_malformed to push(lv_malformed, {pid: "12345", session: "s"})
     set lv_malformed to push(lv_malformed, {pid: 12.5, session: "s"})
@@ -328,6 +330,11 @@ test "btop slice6: lock payload validation rejects malformed and future heartbea
     set lv_malformed to push(lv_malformed, {pid: 12345, session: "   "})
     set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", app: "other"})
     set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", app: yes})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s"})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", app: "btop-rb"})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", app: "btop-rb", version: "0.2.0"})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", app: "btop-rb", heartbeat: lv_now})
+    set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", app: "btop-rb", version: "9.9.9", heartbeat: lv_now})
     set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", beats: "1"})
     set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", beats: 1.5})
     set lv_malformed to push(lv_malformed, {pid: 12345, session: "s", beats: -1})
@@ -339,9 +346,13 @@ test "btop slice6: lock payload validation rejects malformed and future heartbea
     for each lv_bad in lv_malformed
         expect BtopState.lock_valid(lv_bad) to be no
     end
-    files.write(lv_path, json.stringify({pid: 12345, session: "future-file", heartbeat: lv_now + 7200}) + "\n")
+    set lv_future_bad to BtopState.lock_payload(12345, "future-file")
+    set lv_future_bad.heartbeat to lv_now + 7200
+    files.write(lv_path, json.stringify(lv_future_bad) + "\n")
     expect BtopState.read_lock(lv_path).ok to be no
-    files.write(lv_path, json.stringify({pid: 12345, session: "fractional-file", beats: 0.5, heartbeat: lv_now}) + "\n")
+    set lv_fractional_bad to BtopState.lock_payload(12345, "fractional-file")
+    set lv_fractional_bad.beats to 0.5
+    files.write(lv_path, json.stringify(lv_fractional_bad) + "\n")
     expect BtopState.read_lock(lv_path).ok to be no
     BtopState.remove_file_quiet(lv_path)
 end

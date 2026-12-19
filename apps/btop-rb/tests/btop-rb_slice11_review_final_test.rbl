@@ -1,0 +1,176 @@
+test "btop slice11: special files, directories, and symlinks are rejected before reads"
+    import btop_core
+    import BtopState
+    set sf_device_stat to path.lstat("/dev/null")
+    expect sf_device_stat.kind to be "other"
+    set sf_state_dev to BtopState.read_text_status("/dev/null")
+    expect sf_state_dev.ok to be no
+    expect text.contains(sf_state_dev.message, "not a regular file") to be yes
+    set sf_core_dev to btop_core.read_text_status("/dev/null")
+    expect sf_core_dev.ok to be no
+    expect text.contains(sf_core_dev.message, "not a regular file") to be yes
+    set sf_dir to BtopState.read_text_status("tests/fixtures/proc")
+    expect sf_dir.ok to be no
+    expect text.contains(sf_dir.message, "not a regular file") to be yes
+    set sf_link to BtopState.read_text_status("tests/fixtures/symlink-state.ckpt")
+    expect sf_link.ok to be no
+    expect text.contains(sf_link.message, "not a regular file") to be yes
+    set sf_core_link to btop_core.read_text_status("tests/fixtures/symlink-state.ckpt")
+    expect sf_core_link.ok to be no
+    expect text.contains(sf_core_link.message, "not a regular file") to be yes
+end
+
+test "btop slice11: crafted lock records without app version or heartbeat are rejected"
+    import BtopState
+    set lk_path to "tests/fixtures/tmp-btop-s11-spoof.lock"
+    set lk_root to "tests/fixtures/fake-proc"
+    BtopState.remove_file_quiet(lk_path)
+    files.write(lk_path, json.stringify({pid: 11111, session: "spoof"}) + "\n")
+    expect BtopState.lock_valid({pid: 11111, session: "spoof"}) to be no
+    expect BtopState.read_lock(lk_path).ok to be no
+    expect BtopState.lock_stale(lk_path, lk_root) to be yes
+    set lk_refused to BtopState.acquire_lock(lk_path, 22222, "legit", lk_root)
+    expect lk_refused.ok to be no
+    expect text.contains(lk_refused.message, "--force") to be yes
+    files.write(lk_path, json.stringify({pid: 11111, session: "spoof", app: "btop-rb", version: "0.2.0"}) + "\n")
+    expect BtopState.read_lock(lk_path).ok to be no
+    files.write(lk_path, json.stringify({pid: 11111, session: "spoof", app: "btop-rb", version: "0.2.0", heartbeat: time.now().seconds, beats: 0, started_at: "2026-01-01 00:00:00", started_epoch: time.now().seconds}) + "\n")
+    expect BtopState.read_lock(lk_path).ok to be yes
+    BtopState.remove_file_quiet(lk_path)
+end
+
+test "btop slice11: torn final lock records are tolerated and cleaned safely"
+    import BtopState
+    set tl_path to "tests/fixtures/tmp-btop-s11-torn.lock"
+    set tl_root to "tests/fixtures/fake-proc"
+    BtopState.remove_file_quiet(tl_path)
+    set tl_dead to BtopState.lock_payload_for_root(99999999, "dead-torn", tl_root)
+    files.write(tl_path, json.stringify(tl_dead) + "\n" + "{\"pid\":123")
+    set tl_read to BtopState.read_lock_records(tl_path)
+    expect tl_read.ok to be yes
+    expect tl_read.torn to be yes
+    expect length(tl_read.records) to be 1
+    set tl_take to BtopState.acquire_lock(tl_path, 11111, "torn-win", tl_root)
+    expect tl_take.ok to be yes
+    expect tl_take.acquired to be yes
+    expect BtopState.read_lock(tl_path).owner.session to be "torn-win"
+    expect BtopState.release_lock_session_for_root(tl_path, 11111, "torn-win", tl_root).ok to be yes
+    files.write(tl_path, "{\"pid\":11111,\"session\":\"partial\"")
+    expect BtopState.read_lock(tl_path).ok to be no
+    set tl_only_take to BtopState.acquire_lock(tl_path, 22222, "torn-only", tl_root)
+    expect tl_only_take.ok to be yes
+    expect tl_only_take.acquired to be yes
+    expect BtopState.read_lock(tl_path).owner.session to be "torn-only"
+    BtopState.release_lock_session_for_root(tl_path, 22222, "torn-only", tl_root)
+    set tl_good to BtopState.lock_payload_for_root(22222, "good-a", tl_root)
+    files.write(tl_path, json.stringify(tl_good) + "\nnot-json\n" + json.stringify(tl_good) + "\n")
+    expect BtopState.read_lock_records(tl_path).ok to be no
+    files.write(tl_path, json.stringify(tl_good) + "\n" + "{\"torn\":")
+    expect BtopState.read_lock_records(tl_path).ok to be yes
+    BtopState.remove_file_quiet(tl_path)
+end
+
+test "btop slice11: exclusive writes never clobber existing files or follow symlinks"
+    import BtopState
+    set ex_nonce to text.replace(uuid.generate(), "-", "")
+    set ex_base to "tests/fixtures/tmp-btop-s11-" + ex_nonce
+    set ex_regular to ex_base + "-existing.txt"
+    BtopState.remove_file_quiet(ex_regular)
+    files.write(ex_regular, "keep-me\n")
+    set ex_clobber to BtopState.write_exclusive_file(ex_regular, "overwrite")
+    expect ex_clobber.ok to be no
+    expect files.read(ex_regular) to be "keep-me\n"
+    set ex_proc_before to files.read("tests/fixtures/proc/stat")
+    set ex_link to BtopState.write_exclusive_file("tests/fixtures/symlink-state.ckpt", "overwrite")
+    expect ex_link.ok to be no
+    expect files.exists("tests/fixtures/symlink-state.ckpt") to be yes
+    expect files.read("tests/fixtures/proc/stat") to be ex_proc_before
+    set ex_new to ex_base + "-new.txt"
+    BtopState.remove_file_quiet(ex_new)
+    set ex_created to BtopState.write_exclusive_file(ex_new, "fresh\n")
+    expect ex_created.ok to be yes
+    expect files.read(ex_new) to be "fresh\n"
+    expect BtopState.write_exclusive_file(ex_new, "again").ok to be no
+    expect files.read(ex_new) to be "fresh\n"
+    BtopState.remove_file_quiet(ex_regular)
+    BtopState.remove_file_quiet(ex_new)
+    set ex_tmp to BtopState.write_temp_exclusive(ex_base, "tmp", "stage\n")
+    expect ex_tmp.ok to be yes
+    expect files.read(ex_tmp.path) to be "stage\n"
+    set ex_stat to path.lstat(ex_tmp.path)
+    expect ex_stat.kind to be "file"
+    expect ex_stat.is_symlink to be no
+    BtopState.remove_file_quiet(ex_tmp.path)
+end
+
+test "btop slice11: custom proc-root identity is not trusted and release uses the configured root"
+    import BtopState
+    set cr_root to "tests/fixtures/fake-proc-identity"
+    set cr_identity to BtopState.proc_identity(42, cr_root)
+    expect cr_identity.alive to be yes
+    expect cr_identity.start_time to be "12345"
+    expect cr_identity.boot_id to be "forged-boot-id"
+    set cr_payload to BtopState.lock_payload_for_root(42, "custom-ident", cr_root)
+    expect cr_payload.proc_start to be ""
+    expect cr_payload.boot_id to be ""
+    set cr_path to "tests/fixtures/tmp-btop-s11-custom.lock"
+    BtopState.remove_file_quiet(cr_path)
+    set cr_acq to BtopState.acquire_lock(cr_path, 42, "custom-ident", cr_root)
+    expect cr_acq.ok to be yes
+    expect cr_acq.owner.proc_start to be ""
+    expect cr_acq.owner.boot_id to be ""
+    expect BtopState.lock_owner_live(cr_acq.owner, cr_root) to be yes
+    expect BtopState.release_lock_session_for_root(cr_path, 42, "custom-ident", cr_root).ok to be yes
+    expect files.exists(cr_path) to be no
+    // A lock that carries a forged host identity must still release when the
+    // configured proc root is a custom fixture tree (never cross-checked
+    // against host /proc), while host /proc release rejects the mismatch.
+    set cr_host_pid to BtopState.current_pid("/proc")
+    expect cr_host_pid > 0 to be yes
+    set cr_forged to BtopState.lock_payload(cr_host_pid, "forged-root-release")
+    set cr_forged.proc_start to "9999999999999999"
+    set cr_forged.boot_id to "forged-boot"
+    files.write(cr_path, json.stringify(cr_forged) + "\n")
+    expect BtopState.lock_valid(cr_forged) to be yes
+    set cr_wrong_root to BtopState.release_lock_session(cr_path, cr_host_pid, "forged-root-release")
+    expect cr_wrong_root.ok to be no
+    set cr_right_root to BtopState.release_lock_session_for_root(cr_path, cr_host_pid, "forged-root-release", cr_root)
+    expect cr_right_root.ok to be yes
+    expect files.exists(cr_path) to be no
+end
+
+test "btop slice11: oversized numeric tokens are rejected before number conversion"
+    import btop_core
+    import BtopState
+    set nm_huge to ""
+    repeat 4096 times
+        set nm_huge to nm_huge + "9"
+    end
+    expect btop_core.number_or(nm_huge, 7) to be 7
+    expect btop_core.number_or("1." + nm_huge, 7) to be 7
+    expect BtopState.number_or_value(nm_huge, 7) to be 7
+    expect BtopState.integer_or_value(nm_huge, 7) to be 7
+    expect btop_core.number_or("42", 7) to be 42
+    expect BtopState.number_or_value("42.5", 7) to be 42.5
+end
+
+test "btop slice11: interactive input truncates raw text before sanitizing"
+    import btop_core
+    set ik_ctrl to bytes.text([7])
+    set ik_raw to "x"
+    repeat 10 times
+        set ik_raw to ik_raw + ik_ctrl
+    end
+    repeat 300 times
+        set ik_raw to ik_raw + "A"
+    end
+    set ik_state to btop_core.initial_state(60, 8)
+    set ik_state to btop_core.apply_key(ik_state, ik_raw, 0)
+    set ik_expected to "Unknown key: x??????????"
+    repeat 117 times
+        set ik_expected to ik_expected + "a"
+    end
+    expect ik_state.message to be ik_expected
+    expect length(ik_state.message) to be 141
+    expect btop_core.has_control_chars(ik_state.message) to be no
+end

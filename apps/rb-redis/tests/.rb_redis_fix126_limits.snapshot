@@ -1,0 +1,1 @@
+854745e1c673ca66405769a4546b9f84a6917421522d21f91db20bb15ea5f548 {"format":"rb-redis-snapshot","version":1,"server_version":"0.2.0","clock":0,"saved_at":0,"integrity":"","integrity_profile":"","entries":[{"key":"a","value":"aa"},{"key":"b","value":"bb"}],"expires":[]}

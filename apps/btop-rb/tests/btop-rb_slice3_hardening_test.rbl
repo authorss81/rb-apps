@@ -54,7 +54,9 @@ test "btop slice3: repair command restores a corrupt primary from backup"
     expect BtopState.save_checkpoint(rp_path, rp_first, rp_options).ok to be yes
     set rp_second to btop_core.update_history(rp_first, 11, 21, 31, [])
     expect BtopState.save_checkpoint(rp_path, rp_second, rp_options).ok to be yes
-    files.write(rp_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
+    set rp_line to BtopState.format_checkpoint(BtopState.checkpoint_payload(rp_second, rp_options))
+    set rp_sep to text.index_of(rp_line, " ")
+    files.write(rp_path, "0000000000000000000000000000000000000000000000000000000000000000 " + text.slice(rp_line, rp_sep + 1, length(rp_line) - rp_sep - 1))
     set rp_repair to btop_core.repair_history(btop_core.parse_args(["--history=" + rp_path, "--repair"]), nothing)
     expect rp_repair.ok to be yes
     expect rp_repair.restored to be yes
@@ -128,7 +130,9 @@ test "btop slice3: recovery restores a corrupt primary from its backup"
     expect BtopState.save_checkpoint(rr_path, rr_first, rr_options).ok to be yes
     set rr_second to btop_core.update_history(rr_first, 11, 21, 31, [])
     expect BtopState.save_checkpoint(rr_path, rr_second, rr_options).ok to be yes
-    files.write(rr_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
+    set rr_line to BtopState.format_checkpoint(BtopState.checkpoint_payload(rr_second, rr_options))
+    set rr_sep to text.index_of(rr_line, " ")
+    files.write(rr_path, "0000000000000000000000000000000000000000000000000000000000000000 " + text.slice(rr_line, rr_sep + 1, length(rr_line) - rr_sep - 1))
     set rr_loaded to BtopState.load_or_recover_checkpoint(rr_path, 3)
     expect rr_loaded.ok to be yes
     expect rr_loaded.recovered to be yes
@@ -320,7 +324,9 @@ test "btop slice3: checkpoint writes rotate backups and leave no temp files"
     set cw_second_saved to BtopState.save_checkpoint(cw_path, cw_second, cw_options)
     expect cw_second_saved.ok to be yes
     set cw_backup_before to files.read(cw_path + ".bak")
-    files.write(cw_path, "0000000000000000000000000000000000000000000000000000000000000000 " + json.stringify({corrupt: 1}) + "\n")
+    set cw_line to BtopState.format_checkpoint(BtopState.checkpoint_payload(cw_second, cw_options))
+    set cw_sep to text.index_of(cw_line, " ")
+    files.write(cw_path, "0000000000000000000000000000000000000000000000000000000000000000 " + text.slice(cw_line, cw_sep + 1, length(cw_line) - cw_sep - 1))
     set cw_third to btop_core.update_history(cw_second_saved.history, 12, 22, 32, [])
     set cw_saved to BtopState.save_checkpoint(cw_path, cw_third, cw_options)
     expect cw_saved.ok to be yes
