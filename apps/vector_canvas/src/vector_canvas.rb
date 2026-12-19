@@ -51,10 +51,22 @@ module VectorCanvas
             give back floor(f2_value)
         end
         if is_text(f2_value) then
+            set f2_clean to trim(f2_value)
             set f2_result to f2_fallback
             try
-                set f2_result to floor(to_number(trim(f2_value)))
+                set f2_result to floor(to_number(f2_clean))
             catch f2_number_error
+                // Whole numbers beyond the finite float range would otherwise
+                // collapse to the fallback. Saturate them instead so range
+                // checks still clamp huge coordinates to their proper bound.
+                if f2_clean is not "" then
+                    if regex.is_match(f2_clean, "^-?[0-9]+$") is yes then
+                        if starts_with(f2_clean, "-") then
+                            give back -9007199254740992
+                        end
+                        give back 9007199254740992
+                    end
+                end
                 set f2_result to f2_fallback
             end
             give back f2_result
@@ -105,6 +117,15 @@ module VectorCanvas
     end
 
     to spaces(f3_count)
+        if not is_number(f3_count) then
+            give back ""
+        end
+        if f3_count <= 0 then
+            give back ""
+        end
+        if f3_count > MAX_DRAW_CELLS then
+            give back ""
+        end
         set f3_out to ""
         set f3_i to 0
         while f3_i < f3_count
@@ -170,7 +191,7 @@ module VectorCanvas
         set f5_out to strip_control_chars(f5_out)
         set f5_out to trim(f5_out)
         if length(f5_out) > MAX_LABEL_CHARS then
-            set f5_out to text.slice(f5_out, 0, MAX_LABEL_CHARS)
+            set f5_out to trim(text.slice(f5_out, 0, MAX_LABEL_CHARS))
         end
         give back f5_out
     end
@@ -254,6 +275,9 @@ module VectorCanvas
     end
 
     to is_combining_codepoint(f5f_cp)
+        if not is_number(f5f_cp) then
+            give back no
+        end
         if f5f_cp >= 768 and f5f_cp <= 879 then
             give back yes
         end
@@ -1341,6 +1365,9 @@ module VectorCanvas
     end
 
     to is_wide_codepoint(f5g_cp)
+        if not is_number(f5g_cp) then
+            give back no
+        end
         if f5g_cp >= 4352 and f5g_cp <= 4447 then
             give back yes
         end
@@ -1507,6 +1534,9 @@ module VectorCanvas
     end
 
     to center_text(f10_value, f10_width)
+        if not is_number(f10_width) then
+            give back ""
+        end
         if f10_width <= 0 then
             give back ""
         end
@@ -1539,6 +1569,19 @@ module VectorCanvas
         give back {title: f11_clean_title, nodes: [], edges: [], next_node: 1, next_edge: 1}
     end
 
+    to vc_as_document(value)
+        if not is_record(value) then
+            give back new_document("Untitled")
+        end
+        if not is_list(value.nodes) or not is_list(value.edges) then
+            give back new_document("Untitled")
+        end
+        if not is_text(value.title) then
+            give back {title: "Untitled", nodes: value.nodes, edges: value.edges, next_node: to_int_or(value.next_node, 1), next_edge: to_int_or(value.next_edge, 1)}
+        end
+        give back value
+    end
+
     to node_width_for(f12_label)
         set f12_width to text_display_width(sanitize_label(f12_label)) + 4
         if f12_width < MIN_NODE_WIDTH then
@@ -1551,6 +1594,12 @@ module VectorCanvas
     end
 
     to node_index(f13_doc, f13_id)
+        if not is_record(f13_doc) then
+            give back -1
+        end
+        if not is_list(f13_doc.nodes) then
+            give back -1
+        end
         set f13_i to 0
         for each f13_node in f13_doc.nodes
             if f13_node.id is f13_id then
@@ -1562,6 +1611,12 @@ module VectorCanvas
     end
 
     to edge_index(f14_doc, f14_id)
+        if not is_record(f14_doc) then
+            give back -1
+        end
+        if not is_list(f14_doc.edges) then
+            give back -1
+        end
         set f14_i to 0
         for each f14_edge in f14_doc.edges
             if f14_edge.id is f14_id then
@@ -1589,6 +1644,7 @@ module VectorCanvas
     end
 
     to node_map(f16a_doc)
+        set f16a_doc to vc_as_document(f16a_doc)
         set f16a_map to collections.defaultdict(nothing)
         for each f16a_node in f16a_doc.nodes
             set f16a_slot to collections.get(f16a_map, f16a_node.id)
@@ -1598,11 +1654,20 @@ module VectorCanvas
     end
 
     to node_from_map(f16b_map, f16b_id)
+        if not is_record(f16b_map) then
+            give back nothing
+        end
         set f16b_slot to collections.get(f16b_map, f16b_id)
         give back f16b_slot.value
     end
 
     to node_at(f17_doc, f17_x, f17_y)
+        if not is_record(f17_doc) then
+            give back nothing
+        end
+        if not is_list(f17_doc.nodes) then
+            give back nothing
+        end
         set f17_i to length(f17_doc.nodes) - 1
         while f17_i >= 0
             set f17_node to f17_doc.nodes[f17_i]
@@ -1797,6 +1862,12 @@ module VectorCanvas
 
     to neighbors(f32_doc, f32_id)
         set f32_out to []
+        if not is_record(f32_doc) then
+            give back f32_out
+        end
+        if not is_list(f32_doc.edges) then
+            give back f32_out
+        end
         for each f32_edge in f32_doc.edges
             if f32_edge.source is f32_id and not (f32_edge.target is in f32_out) then
                 set f32_out to push(f32_out, f32_edge.target)
@@ -1842,6 +1913,12 @@ module VectorCanvas
     end
 
     to edge_path_map(f33_doc, f33_edge, f33_map)
+        if not is_record(f33_edge) then
+            give back []
+        end
+        if not is_record(f33_map) then
+            set f33_map to node_map(f33_doc)
+        end
         set f33_source to node_from_map(f33_map, f33_edge.source)
         set f33_target to node_from_map(f33_map, f33_edge.target)
         if f33_source is nothing or f33_target is nothing then
@@ -1927,6 +2004,10 @@ module VectorCanvas
     end
 
     to canvas_bounds_map(f35_doc, f35_map)
+        set f35_doc to vc_as_document(f35_doc)
+        if not is_record(f35_map) then
+            set f35_map to node_map(f35_doc)
+        end
         set f35_min_x to 0
         set f35_min_y to 0
         set f35_max_x to 0
@@ -1971,6 +2052,18 @@ module VectorCanvas
     end
 
     to blank_grid(f36_width, f36_height)
+        if not is_number(f36_width) or not is_number(f36_height) then
+            give back []
+        end
+        if f36_width <= 0 or f36_height <= 0 then
+            give back []
+        end
+        if f36_width > MAX_CANVAS_WIDTH or f36_height > MAX_CANVAS_HEIGHT then
+            give back []
+        end
+        if f36_width * f36_height > MAX_CANVAS_CELLS then
+            give back []
+        end
         set f36_rows to []
         set f36_y to 0
         while f36_y < f36_height
@@ -1987,6 +2080,9 @@ module VectorCanvas
     end
 
     to rows_set(f37_rows, f37_x, f37_y, f37_ch)
+        if not is_list(f37_rows) or not is_number(f37_x) or not is_number(f37_y) then
+            give back f37_rows
+        end
         if f37_y < 0 or f37_y >= length(f37_rows) then
             give back f37_rows
         end
@@ -2001,6 +2097,9 @@ module VectorCanvas
     // Return the substring that occupies display columns [start, stop). It
     // walks display chunks so double-width characters never shift the slice.
     to text_slice_display(f37a_value, f37a_start, f37a_stop)
+        if not is_number(f37a_start) or not is_number(f37a_stop) then
+            give back ""
+        end
         set f37a_out to ""
         set f37a_col to 0
         for each f37a_chunk in display_chunks(f37a_value)
@@ -2192,6 +2291,12 @@ module VectorCanvas
     end
 
     to render_ascii(f41_doc)
+        if not is_record(f41_doc) then
+            give back ""
+        end
+        if not is_list(f41_doc.nodes) or not is_list(f41_doc.edges) then
+            give back ""
+        end
         if length(f41_doc.nodes) is 0 and length(f41_doc.edges) is 0 then
             give back ""
         end
@@ -2274,6 +2379,9 @@ module VectorCanvas
     end
 
     to path_midpoint(f43_points)
+        if not is_list(f43_points) then
+            give back {x: 0, y: 0}
+        end
         if length(f43_points) is 0 then
             give back {x: 0, y: 0}
         end
@@ -2285,6 +2393,12 @@ module VectorCanvas
     end
 
     to to_svg(f45_doc)
+        if not is_record(f45_doc) then
+            give back ""
+        end
+        if not is_list(f45_doc.nodes) or not is_list(f45_doc.edges) then
+            give back ""
+        end
         set f45_map to node_map(f45_doc)
         set f45_bounds to canvas_bounds_map(f45_doc, f45_map)
         if canvas_renderable(f45_bounds) is no then
@@ -2332,6 +2446,7 @@ module VectorCanvas
 
     // ---- text document format -------------------------------------------
     to serialize(f46_doc)
+        set f46_doc to vc_as_document(f46_doc)
         set f46_lines to ["title " + f46_doc.title]
         for each f46_node in f46_doc.nodes
             set f46_node_line to "node " + f46_node.id + " " + to_text(f46_node.x) + " " + to_text(f46_node.y)
@@ -2515,11 +2630,12 @@ module VectorCanvas
     end
 
     to set_document_title(doc, title)
+        set sdt_doc to vc_as_document(doc)
         set sdt_clean to sanitize_label(title)
         if sdt_clean is "" then
             set sdt_clean to "Untitled"
         end
-        give back {title: sdt_clean, nodes: doc.nodes, edges: doc.edges, next_node: doc.next_node, next_edge: doc.next_edge}
+        give back {title: sdt_clean, nodes: sdt_doc.nodes, edges: sdt_doc.edges, next_node: sdt_doc.next_node, next_edge: sdt_doc.next_edge}
     end
 
     to duplicate_node(doc, id, x, y, label)
@@ -2588,10 +2704,12 @@ module VectorCanvas
     end
 
     to clear_document(doc)
-        give back {title: doc.title, nodes: [], edges: [], next_node: 1, next_edge: 1}
+        set cd_doc to vc_as_document(doc)
+        give back {title: cd_doc.title, nodes: [], edges: [], next_node: 1, next_edge: 1}
     end
 
     to topological_order(doc)
+        set doc to vc_as_document(doc)
         set tpo_indegree to collections.defaultdict(0)
         for each tpo_node in doc.nodes
             set tpo_slot to collections.get(tpo_indegree, tpo_node.id)
@@ -2639,6 +2757,10 @@ module VectorCanvas
     end
 
     to validate_document(doc)
+        if not is_record(doc) then
+            give back ["document is not a record"]
+        end
+        set doc to vc_as_document(doc)
         set vd_issues to []
         set vd_seen to collections.defaultdict(0)
         for each vd_node in doc.nodes
@@ -2681,6 +2803,7 @@ module VectorCanvas
     end
 
     to stats_document(doc)
+        set doc to vc_as_document(doc)
         set sd_bounds to canvas_bounds(doc)
         set sd_lines to [
             "title: " + doc.title,
@@ -2745,6 +2868,8 @@ module VectorCanvas
     end
 
     to diff_documents(left, right)
+        set left to vc_as_document(left)
+        set right to vc_as_document(right)
         set dd_lines to []
         set dd_added_nodes to 0
         set dd_removed_nodes to 0
@@ -2935,10 +3060,11 @@ module VectorCanvas
 
     to vc_proc_file(root, name)
         set vc_base to vc_proc_root(root)
+        set vc_name to to_text(name)
         if vc_base is "/" then
-            give back "/" + name
+            give back "/" + vc_name
         end
-        give back vc_base + "/" + name
+        give back vc_base + "/" + vc_name
     end
 
     to current_pid()
@@ -2964,6 +3090,9 @@ module VectorCanvas
     end
 
     to unique_temp_path(value, suffix)
+        if not is_text(value) or vc_is_blank_text(value) or not is_text(suffix) then
+            give back nothing
+        end
         set utp_now to time.now()
         set utp_pid to current_pid()
         set utp_base to value + suffix + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
@@ -3103,8 +3232,24 @@ module VectorCanvas
         give back path.filename(to_text(value)) + SNAPSHOT_SUFFIX
     end
 
+    to vc_join_child(parent, name)
+        set jc_parent to to_text(parent)
+        set jc_name to to_text(name)
+        if jc_parent is "" or jc_parent is "." then
+            give back jc_name
+        end
+        if text.ends_with(jc_parent, "/") then
+            give back jc_parent + jc_name
+        end
+        give back jc_parent + "/" + jc_name
+    end
+
     to snapshot_parent(value)
-        set spn_parent to to_text(path.parent(to_text(value)))
+        set spn_raw to path.parent(to_text(value))
+        if spn_raw is nothing then
+            give back "."
+        end
+        set spn_parent to to_text(spn_raw)
         if spn_parent is "" then
             give back "."
         end
@@ -3125,7 +3270,7 @@ module VectorCanvas
             if starts_with(lsn_name, lsn_base) then
                 set lsn_rest to text.slice(lsn_name, length(lsn_base), length(lsn_name) - length(lsn_base))
                 if regex.is_match(lsn_rest, "^[0-9]+-[0-9]+(-[0-9]+)?$") then
-                    set lsn_out to push(lsn_out, lsn_parent + "/" + lsn_name)
+                    set lsn_out to push(lsn_out, vc_join_child(lsn_parent, lsn_name))
                 end
             end
         end
@@ -3133,6 +3278,9 @@ module VectorCanvas
     end
 
     to unique_snapshot_path(value)
+        if vc_is_blank_text(value) then
+            give back ""
+        end
         set usn_base to to_text(value) + SNAPSHOT_SUFFIX + snapshot_stamp()
         set usn_candidate to usn_base
         set usn_attempt to 0
@@ -3220,14 +3368,15 @@ module VectorCanvas
             give back ""
         end
         set rs_want to trim(to_text(requested))
-        if rs_want is "latest" or rs_want is "newest" then
+        set rs_lower to lowercase(rs_want)
+        if rs_lower is "latest" or rs_lower is "newest" then
             give back rs_names[length(rs_names) - 1]
         end
-        if rs_want is "oldest" then
+        if rs_lower is "oldest" then
             give back rs_names[0]
         end
         for each rs_name in rs_names
-            if rs_name is rs_want or snapshot_basename(rs_name) is rs_want then
+            if rs_name is rs_want or snapshot_basename(rs_name) is rs_want or vc_same_path(rs_name, rs_want) is yes then
                 give back rs_name
             end
         end
@@ -3269,6 +3418,12 @@ module VectorCanvas
     end
 
     to temp_owner_pid(name, prefix)
+        if not is_text(name) or not is_text(prefix) then
+            give back 0
+        end
+        if length(name) <= length(prefix) or starts_with(name, prefix) is no then
+            give back 0
+        end
         set top_rest to text.slice(name, length(prefix), length(name) - length(prefix))
         set top_parts to text.split(top_rest, ".")
         if length(top_parts) is 0 then
@@ -3299,7 +3454,7 @@ module VectorCanvas
                     set gco_inspected to gco_inspected + 1
                     set gco_pid to temp_owner_pid(gco_name, gco_prefix)
                     if gco_pid > 0 and pid_alive(gco_pid, root) is no then
-                        set gco_full to gco_parent + "/" + gco_name
+                        set gco_full to vc_join_child(gco_parent, gco_name)
                         try
                             files.delete(gco_full)
                             set gco_removed to gco_removed + 1
@@ -3316,6 +3471,9 @@ module VectorCanvas
     end
 
     to unique_quarantine_path(path)
+        if vc_is_blank_text(path) then
+            give back ""
+        end
         set uqp_now to time.now()
         set uqp_base to path + ".corrupt." + to_text(uqp_now.seconds) + "-" + to_text(uqp_now.nanoseconds)
         set uqp_candidate to uqp_base
@@ -3404,7 +3562,8 @@ module VectorCanvas
     end
 
     to new_session(pid)
-        give back to_text(pid) + "-" + to_text(time.now().seconds)
+        set ns_now to time.now()
+        give back to_text(pid) + "-" + to_text(ns_now.seconds) + "-" + to_text(ns_now.nanoseconds)
     end
 
     to lock_payload(pid, session)
@@ -3471,10 +3630,16 @@ module VectorCanvas
             if al_current.ok is yes then
                 set al_owner_pid to to_int_or(al_current.owner.pid, 0)
                 if al_owner_pid > 0 then
-                    if al_owner_pid is not pid then
-                        if pid_alive(al_owner_pid, root) is yes and lock_epoch_recent(al_current.owner.epoch, time.now().seconds) is yes then
-                            give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another vector_canvas command is already using " + to_text(path) + " (pid " + to_text(al_owner_pid) + ")"}
+                    if al_owner_pid is pid then
+                        if to_text(al_current.owner.session) is not to_text(session) then
+                            if lock_epoch_recent(al_current.owner.epoch, time.now().seconds) is yes then
+                                give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another vector_canvas command is already using " + to_text(path) + " (pid " + to_text(al_owner_pid) + ")"}
+                            end
+                            set al_stale to yes
                         end
+                    else if pid_alive(al_owner_pid, root) is yes and lock_epoch_recent(al_current.owner.epoch, time.now().seconds) is yes then
+                        give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another vector_canvas command is already using " + to_text(path) + " (pid " + to_text(al_owner_pid) + ")"}
+                    else
                         set al_stale to yes
                     end
                 else
@@ -3766,6 +3931,7 @@ module VectorCanvas
     end
 
     to list_document(f53_doc)
+        set f53_doc to vc_as_document(f53_doc)
         set f53_lines to ["title: " + f53_doc.title]
         if length(f53_doc.nodes) is 0 and length(f53_doc.edges) is 0 then
             set f53_lines to push(f53_lines, "(empty diagram)")
@@ -3783,7 +3949,26 @@ module VectorCanvas
         give back text.join(f53_lines, "\n")
     end
 
+    to vc_text_arguments(value)
+        set vta_out to []
+        if is_list(value) then
+            for each vta_item in value
+                if is_text(vta_item) then
+                    set vta_out to push(vta_out, vta_item)
+                else
+                    try
+                        set vta_out to push(vta_out, to_text(vta_item))
+                    catch vta_text_error
+                        set vta_out to push(vta_out, "")
+                    end
+                end
+            end
+        end
+        give back vta_out
+    end
+
     to run_unlocked(f54_arguments)
+        set f54_arguments to vc_text_arguments(f54_arguments)
         if length(f54_arguments) is 0 then
             give back error_result("No command given.")
         end
@@ -4335,7 +4520,7 @@ module VectorCanvas
         if not is_list(f54_arguments) then
             give back error_result("No command given.")
         end
-        set rv_args to f54_arguments
+        set rv_args to vc_text_arguments(f54_arguments)
         if length(rv_args) is 0 then
             give back error_result("No command given.")
         end

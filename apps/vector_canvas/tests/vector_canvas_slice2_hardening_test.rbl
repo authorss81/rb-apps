@@ -1,0 +1,213 @@
+// Vector Canvas Slice 2 hardening edge-case tests.
+//
+// These tests lock down the failure modes found while auditing the public
+// helpers: bare filenames in the current directory, malformed CLI argument
+// types, huge integer text, short temp-file names, and non-document values.
+
+test "snapshot path helpers treat bare filenames as current directory children"
+    import VectorCanvas
+    expect VectorCanvas.snapshot_parent("flow.txt") to be "."
+    expect VectorCanvas.snapshot_parent(".") to be "."
+    expect VectorCanvas.snapshot_parent("/") to be "."
+    expect VectorCanvas.snapshot_parent("") to be "."
+    expect VectorCanvas.snapshot_parent("/flow.txt") to be "/"
+    expect VectorCanvas.snapshot_parent("tests/flow.txt") to be "tests"
+    expect VectorCanvas.vc_join_child("", "x") to be "x"
+    expect VectorCanvas.vc_join_child(".", "x") to be "x"
+    expect VectorCanvas.vc_join_child("/", "x") to be "/x"
+    expect VectorCanvas.vc_join_child("tests/", "x") to be "tests/x"
+    expect VectorCanvas.vc_join_child("tests", "x") to be "tests/x"
+
+end
+
+test "bare filename snapshots list prune resolve restore and gc work in cwd"
+    import VectorCanvas
+    set base to ".vc_slice2_bare.txt"
+    set prefix to ".vc_slice2_bare.txt."
+    for each name in path.list(".")
+        if starts_with(name, base) then
+            files.delete(name)
+        end
+    end
+    set doc to VectorCanvas.new_document("Bare")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    expect VectorCanvas.save_document(base, doc).ok to be yes
+    set snap to VectorCanvas.snapshot_document(base, 2)
+    expect snap.ok to be yes
+    expect starts_with(snap.path, base + ".bak.") to be yes
+    expect VectorCanvas.list_snapshots(base) to be [snap.path]
+    expect VectorCanvas.resolve_snapshot(base, "LATEST") to be snap.path
+    expect VectorCanvas.resolve_snapshot(base, "Newest") to be snap.path
+    expect VectorCanvas.resolve_snapshot(base, "oldest") to be snap.path
+    expect VectorCanvas.resolve_snapshot(base, "0") to be snap.path
+    expect VectorCanvas.resolve_snapshot(base, "./" + snap.path) to be snap.path
+    expect VectorCanvas.resolve_snapshot(base, "missing") to be ""
+    expect VectorCanvas.resolve_snapshot(base, "") to be ""
+    set snap2 to VectorCanvas.snapshot_document(base, 1)
+    expect snap2.ok to be yes
+    expect length(VectorCanvas.list_snapshots(base)) to be 1
+    expect VectorCanvas.list_snapshots(base)[0] to be snap2.path
+    for each name in path.list(".")
+        if starts_with(name, base) then
+            files.delete(name)
+        end
+    end
+    files.write(base + ".bak.1-000000001", "title One\n")
+    files.write(base + ".bak.2-000000002", "title Two\n")
+    expect VectorCanvas.list_snapshots(base) to be [base + ".bak.1-000000001", base + ".bak.2-000000002"]
+    expect VectorCanvas.resolve_snapshot(base, "latest") to be base + ".bak.2-000000002"
+    expect VectorCanvas.resolve_snapshot(base, "oldest") to be base + ".bak.1-000000001"
+    expect VectorCanvas.resolve_snapshot(base, "1") to be base + ".bak.2-000000002"
+    expect VectorCanvas.resolve_snapshot(base, "2") to be ""
+    files.write(base, "title Current\n")
+    set restored to VectorCanvas.restore_snapshot(base, "oldest")
+    expect restored.ok to be yes
+    expect restored.path to be base + ".bak.1-000000001"
+    expect VectorCanvas.load_document(base).doc.title to be "One"
+    set pruned to VectorCanvas.prune_snapshots(base, 1)
+    expect pruned.removed to be 1
+    expect VectorCanvas.list_snapshots(base) to be [base + ".bak.2-000000002"]
+    set orphan to base + ".tmp.999999999.1.1"
+    files.write(orphan, "orphan")
+    set cleaned to VectorCanvas.gc_orphans(base, "/proc")
+    expect cleaned.ok to be yes
+    expect cleaned.inspected to be 1
+    expect cleaned.removed to be 1
+    expect files.exists(orphan) to be no
+    for each name in path.list(".")
+        if starts_with(name, base) then
+            files.delete(name)
+        end
+    end
+    expect files.exists(base) to be no
+
+end
+
+test "temp owner pid parsing rejects short mismatched and non-text names"
+    import VectorCanvas
+    expect VectorCanvas.temp_owner_pid("file.tmp.123.4.5", "file.tmp.") to be 123
+    expect VectorCanvas.temp_owner_pid("file.tmp.123.4.5-1", "file.tmp.") to be 123
+    expect VectorCanvas.temp_owner_pid("ab", "abcd") to be 0
+    expect VectorCanvas.temp_owner_pid("", "") to be 0
+    expect VectorCanvas.temp_owner_pid("abcd", "abcd") to be 0
+    expect VectorCanvas.temp_owner_pid("xfile.tmp.123.4.5", "file.tmp.") to be 0
+    expect VectorCanvas.temp_owner_pid("file.tmp.", "file.tmp.") to be 0
+    expect VectorCanvas.temp_owner_pid(nothing, "file.tmp.") to be 0
+    expect VectorCanvas.temp_owner_pid("file.tmp.123.4.5", nothing) to be 0
+
+end
+
+test "CLI run rejects non-text and malformed command arguments gracefully"
+    import VectorCanvas
+    set numeric to VectorCanvas.run([123])
+    expect numeric.ok to be no
+    expect numeric.error to be "Unknown command: 123"
+    set nil_command to VectorCanvas.run([nothing])
+    expect nil_command.ok to be no
+    expect nil_command.error to be "Unknown command: nothing"
+    set dashed to VectorCanvas.run(["--", 5])
+    expect dashed.ok to be no
+    expect dashed.error to be "Unknown command: 5"
+    set unlocked_numeric to VectorCanvas.run_unlocked([123])
+    expect unlocked_numeric.ok to be no
+    expect unlocked_numeric.error to be "Unknown command: 123"
+    set unlocked_nil to VectorCanvas.run_unlocked([nothing])
+    expect unlocked_nil.ok to be no
+    expect unlocked_nil.error to be "Unknown command: nothing"
+    expect VectorCanvas.run_unlocked(nothing).error to be "No command given."
+    expect VectorCanvas.run_unlocked("version").error to be "No command given."
+    expect VectorCanvas.run_unlocked(["version"]).output to be "vector_canvas 0.2.0"
+
+end
+
+test "integer parsing saturates infinite whole numbers and rejects non-numbers"
+    import VectorCanvas
+    expect VectorCanvas.to_int_or("  42  ", 0) to be 42
+    expect VectorCanvas.to_int_or("0000000000000000000000001", 0) to be 1
+    expect VectorCanvas.to_int_or("1000000000000000", 0) to be 1000000000000000
+    expect VectorCanvas.to_int_or("99999999999999999999999999", 0) to be 100000000000000000000000000
+    expect VectorCanvas.to_int_or("12.5", 0) to be 12
+    expect VectorCanvas.to_int_or("bad", 7) to be 7
+    expect VectorCanvas.to_int_or(nothing, 7) to be 7
+    expect VectorCanvas.to_int_or(yes, 7) to be 7
+    set huge to ""
+    set i to 0
+    while i < 400
+        set huge to huge + "9"
+        set i to i + 1
+    end
+    expect VectorCanvas.to_int_or(huge, 0) to be 9007199254740992
+    expect VectorCanvas.to_int_or("-" + huge, 0) to be -9007199254740992
+    expect VectorCanvas.clamp_coord(huge, 0) to be 1000000
+    expect VectorCanvas.clamp_coord("-" + huge, 0) to be -1000000
+    expect VectorCanvas.clamp_dimension(huge, 9) to be 4096
+
+end
+
+test "document helpers tolerate non-document values and malformed records"
+    import VectorCanvas
+    expect VectorCanvas.serialize(nothing) to be "title Untitled"
+    expect VectorCanvas.serialize({title: 5}) to be "title Untitled"
+    expect VectorCanvas.to_svg(nothing) to be ""
+    expect VectorCanvas.render_ascii(nothing) to be ""
+    expect VectorCanvas.validate_document(nothing) to be ["document is not a record"]
+    expect VectorCanvas.validate_document({}) to be []
+    expect contains(VectorCanvas.stats_document(nothing), "title: Untitled") to be yes
+    expect VectorCanvas.diff_documents(nothing, nothing).ok to be yes
+    expect VectorCanvas.diff_documents(nothing, nothing).changes to be 0
+    expect VectorCanvas.list_document(nothing) to be "title: Untitled\n(empty diagram)"
+    expect VectorCanvas.node_index(nothing, "a") to be -1
+    expect VectorCanvas.edge_index(nothing, "e") to be -1
+    expect VectorCanvas.find_node(nothing, "a") is nothing to be yes
+    expect VectorCanvas.find_edge(nothing, "e") is nothing to be yes
+    expect VectorCanvas.node_at(nothing, 0, 0) is nothing to be yes
+    expect VectorCanvas.neighbors(nothing, "a") to be []
+    expect VectorCanvas.node_from_map(nothing, "a") is nothing to be yes
+    expect VectorCanvas.node_from_map(VectorCanvas.node_map(nothing), "a") is nothing to be yes
+    expect VectorCanvas.edge_path_map(nothing, nothing, nothing) to be []
+    expect VectorCanvas.canvas_bounds_map(nothing, nothing).width to be 1
+    expect VectorCanvas.clear_document(nothing).nodes to be []
+    expect VectorCanvas.set_document_title(nothing, "X").title to be "X"
+    expect VectorCanvas.topological_order(nothing).order to be []
+
+end
+
+test "drawing and text helpers guard invalid sizes and coordinates"
+    import VectorCanvas
+    expect VectorCanvas.spaces(-3) to be ""
+    expect VectorCanvas.spaces(0) to be ""
+    expect VectorCanvas.spaces(nothing) to be ""
+    expect VectorCanvas.spaces(1000000000) to be ""
+    expect VectorCanvas.center_text("x", nothing) to be ""
+    expect VectorCanvas.center_text("x", -2) to be ""
+    expect VectorCanvas.is_combining_codepoint(nothing) to be no
+    expect VectorCanvas.is_wide_codepoint(nothing) to be no
+    expect VectorCanvas.blank_grid(-1, 5) to be []
+    expect VectorCanvas.blank_grid(5, -1) to be []
+    expect VectorCanvas.blank_grid(nothing, 5) to be []
+    expect VectorCanvas.blank_grid(5000, 5) to be []
+    expect VectorCanvas.blank_grid(4096, 4096) to be []
+    set rows to VectorCanvas.blank_grid(2, 2)
+    expect VectorCanvas.rows_set(nothing, 0, 0, "X") is nothing to be yes
+    expect VectorCanvas.rows_set(rows, "0", 0, "X") to be rows
+    expect VectorCanvas.rows_set(rows, 0, nothing, "X") to be rows
+    expect VectorCanvas.text_slice_display("abc", nothing, 2) to be ""
+    expect VectorCanvas.text_slice_display("abc", 0, nothing) to be ""
+    expect VectorCanvas.path_midpoint(nothing) to be {x: 0, y: 0}
+
+end
+
+test "path allocators and session ids handle blank inputs"
+    import VectorCanvas
+    expect VectorCanvas.unique_temp_path("", ".tmp") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("   ", ".tmp") is nothing to be yes
+    expect VectorCanvas.unique_temp_path(nothing, ".tmp") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("tests/.vc_temp.txt", nothing) is nothing to be yes
+    expect VectorCanvas.unique_snapshot_path("") to be ""
+    expect VectorCanvas.unique_quarantine_path("") to be ""
+    expect VectorCanvas.vc_proc_file("/", "self/stat") to be "/self/stat"
+    set session to VectorCanvas.new_session(42)
+    expect starts_with(session, "42-") to be yes
+    expect regex.is_match(session, "^42-[0-9]+-[0-9]+$") to be yes
+
+end
