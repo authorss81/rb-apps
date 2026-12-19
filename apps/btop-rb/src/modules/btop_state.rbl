@@ -44,7 +44,12 @@ module BtopState
     constant STATE_MAX_NUMBER_TEXT_LENGTH to 32
     constant MAX_TEMP_TAG_LENGTH to 32
     constant ORPHAN_SAFE_AGE to 3600
-    constant MAX_CLONE_NODES to 200000
+    // Clone budget must exceed the largest validated state tree (bounded by
+    // MAX_HISTORY_SAMPLES values plus list/record wrappers, baseline, cores,
+    // and stats). Keep generous headroom so a valid near-limit checkpoint can
+    // always be cloned and never falls back to an aliased/nothing history.
+    constant MAX_CLONE_NODES to 4000000
+    constant SECURE_DESCRIPTOR_IO_AVAILABLE to no
 
     // ---- Small defensive helpers -----------------------------------------
 
@@ -73,6 +78,14 @@ module BtopState
         give back clwl_out
     end
 
+    to clone_node_budget()
+        give back MAX_CLONE_NODES
+    end
+
+    to history_sample_limit()
+        give back MAX_HISTORY_SAMPLES
+    end
+
     to clone_state_structural_checked(cssc_value)
         give back clone_state_structural_with_limit(cssc_value, MAX_CLONE_NODES)
     end
@@ -80,13 +93,33 @@ module BtopState
     to clone_state_structural_with_limit(cssc_value, cssc_max_nodes)
         // Iterative O(n) clone using linked LIFO stacks (no O(n^2) list
         // copying). Exceeding the node budget is an explicit failure rather
-        // than silently returning an aliased or partially cloned value.
+        // than silently returning an aliased or partially cloned value. The
+        // budget reserves every child task before any of them are allocated so
+        // a single wide list/record cannot amplify peak memory past the limit.
         set cssc_result to {ok: no, value: nothing, message: ""}
+        set cssc_limit to cssc_max_nodes
+        if is_number(cssc_limit) is no then
+            set cssc_result.message to "clone exceeded node budget"
+            give back cssc_result
+        end
+        if cssc_limit is not cssc_limit or cssc_limit < 0 then
+            set cssc_result.message to "clone exceeded node budget"
+            give back cssc_result
+        end
+        if cssc_limit > 1000000000 then
+            set cssc_limit to 1000000000
+        end
+        set cssc_limit to math.floor(cssc_limit)
+        set cssc_result.message to "clone exceeded node budget"
         set cssc_tasks to {task: {kind: "value", source: cssc_value}, next: nothing}
         set cssc_values to nothing
         set cssc_steps to 0
+        set cssc_reserved to 1
+        if cssc_reserved > cssc_limit then
+            give back cssc_result
+        end
         while cssc_tasks is not nothing
-            if cssc_steps >= cssc_max_nodes then
+            if cssc_steps >= cssc_limit then
                 set cssc_result.message to "clone exceeded node budget"
                 give back cssc_result
             end
@@ -97,17 +130,29 @@ module BtopState
                 set cssc_v to cssc_task.source
                 if is_list(cssc_v) then
                     set cssc_items to cssc_v
-                    set cssc_tasks to {task: {kind: "finish_list", count: length(cssc_items)}, next: cssc_tasks}
+                    set cssc_child_count to length(cssc_items)
+                    if cssc_reserved + cssc_child_count + 1 > cssc_limit then
+                        set cssc_result.message to "clone exceeded node budget"
+                        give back cssc_result
+                    end
+                    set cssc_reserved to cssc_reserved + cssc_child_count + 1
+                    set cssc_tasks to {task: {kind: "finish_list", count: cssc_child_count}, next: cssc_tasks}
                     set cssc_i to 0
-                    while cssc_i < length(cssc_items)
+                    while cssc_i < cssc_child_count
                         set cssc_tasks to {task: {kind: "value", source: cssc_items[cssc_i]}, next: cssc_tasks}
                         set cssc_i to cssc_i + 1
                     end
                 else if is_record(cssc_v) then
                     set cssc_keys to keys(cssc_v)
+                    set cssc_child_count to length(cssc_keys)
+                    if cssc_reserved + cssc_child_count + 1 > cssc_limit then
+                        set cssc_result.message to "clone exceeded node budget"
+                        give back cssc_result
+                    end
+                    set cssc_reserved to cssc_reserved + cssc_child_count + 1
                     set cssc_tasks to {task: {kind: "finish_record", keys: cssc_keys}, next: cssc_tasks}
                     set cssc_i to 0
-                    while cssc_i < length(cssc_keys)
+                    while cssc_i < cssc_child_count
                         set cssc_tasks to {task: {kind: "value", source: collections.field(cssc_v, cssc_keys[cssc_i])}, next: cssc_tasks}
                         set cssc_i to cssc_i + 1
                     end
@@ -153,16 +198,10 @@ module BtopState
     end
 
     to clone_state_checked(csck_value)
-        set csck_result to {ok: no, value: nothing, message: ""}
-        try
-            set csck_encoded to json.stringify(csck_value)
-            set csck_result.value to json.parse(csck_encoded)
-            set csck_result.ok to yes
-            give back csck_result
-        catch csck_problem
-            set csck_structural to clone_state_structural_checked(csck_value)
-            give back csck_structural
-        end
+        // Always use the bounded iterative structural clone. Serializing with
+        // json.stringify first would traverse an arbitrarily large/deep value
+        // outside MAX_CLONE_NODES and defeat the clone budget.
+        give back clone_state_structural_checked(csck_value)
     end
 
     to clone_state(cs_value)
@@ -173,6 +212,15 @@ module BtopState
             give back cs_checked.value
         end
         give back nothing
+    end
+
+    to io_hardening_status()
+        // Explicit capability report: Redblue currently has no descriptor-based
+        // open/read/fstat or O_NOFOLLOW API, so path-based reads and lock
+        // release remain check-then-use at the syscall boundary. Writes use
+        // create_exclusive plus rename and lock release moves the directory
+        // entry to a fresh exclusive name before verifying ownership.
+        give back {ok: yes, descriptor_io: no, no_follow_open: no, exclusive_create: yes, atomic_rename: yes, race_free: no, message: "path-based state I/O narrowed by lstat/create_exclusive/atomic rename, but descriptor identity binding is unavailable in core"}
     end
 
     to constant_time_equal(cte_left, cte_right)
@@ -276,6 +324,77 @@ module BtopState
         give back no
     end
 
+    to decimal_token_exceeds_safe(dtes_value)
+        // Exact textual magnitude check for decimal numeric tokens. Accepts
+        // integers/decimals whose absolute magnitude is <= 9007199254740991.
+        if is_text(dtes_value) is no then
+            give back yes
+        end
+        set dtes_body to text.trim(dtes_value)
+        if length(dtes_body) < 1 then
+            give back yes
+        end
+        if text.starts_with(dtes_body, "+") or text.starts_with(dtes_body, "-") then
+            set dtes_body to text.slice(dtes_body, 1, length(dtes_body) - 1)
+        end
+        if length(dtes_body) < 1 then
+            give back yes
+        end
+        set dtes_dot to text.index_of(dtes_body, ".")
+        set dtes_int_raw to dtes_body
+        set dtes_fraction to ""
+        if dtes_dot is not nothing then
+            set dtes_int_raw to text.slice(dtes_body, 0, dtes_dot)
+            set dtes_fraction to text.slice(dtes_body, dtes_dot + 1, length(dtes_body) - dtes_dot - 1)
+        end
+        if length(dtes_int_raw) < 1 then
+            give back yes
+        end
+        set dtes_strip to 0
+        while dtes_strip < length(dtes_int_raw) - 1 and text.slice(dtes_int_raw, dtes_strip, 1) is "0"
+            set dtes_strip to dtes_strip + 1
+        end
+        set dtes_int to text.slice(dtes_int_raw, dtes_strip, length(dtes_int_raw) - dtes_strip)
+        set dtes_limit to "9007199254740991"
+        set dtes_exceeds to no
+        set dtes_equal to no
+        if length(dtes_int) > length(dtes_limit) then
+            set dtes_exceeds to yes
+        else if length(dtes_int) is length(dtes_limit) then
+            set dtes_bytes to bytes.from_text(dtes_int)
+            set dtes_limit_bytes to bytes.from_text(dtes_limit)
+            set dtes_diff to 0
+            set dtes_j to 0
+            while dtes_j < length(dtes_limit_bytes)
+                if dtes_diff is 0 then
+                    if dtes_bytes[dtes_j] > dtes_limit_bytes[dtes_j] then
+                        set dtes_diff to 1
+                    else if dtes_bytes[dtes_j] < dtes_limit_bytes[dtes_j] then
+                        set dtes_diff to -1
+                    end
+                end
+                set dtes_j to dtes_j + 1
+            end
+            if dtes_diff > 0 then
+                set dtes_exceeds to yes
+            else if dtes_diff is 0 then
+                set dtes_equal to yes
+            end
+        end
+        if dtes_exceeds is yes then
+            give back yes
+        end
+        if dtes_equal is yes and length(dtes_fraction) > 0 then
+            if regex.is_match(dtes_fraction, "[1-9]") then
+                give back yes
+            end
+        end
+        if length(dtes_int) < length(dtes_limit) and text.starts_with(dtes_value, "-") then
+            give back no
+        end
+        give back no
+    end
+
     to number_text_has_controls(ntc_value)
         if is_text(ntc_value) is no then
             give back no
@@ -314,6 +433,12 @@ module BtopState
         if not regex.is_match(number_or_value_text, "\\A[+-]?[0-9]+(\\.[0-9]+)?\\z") then
             give back number_or_value_fallback
         end
+        // Reject out-of-range decimal tokens from their exact text before
+        // binary floating-point conversion can round them back under the
+        // safe-integer boundary (for example 9007199254740993 -> ...992).
+        if decimal_token_exceeds_safe(number_or_value_text) is yes then
+            give back number_or_value_fallback
+        end
         set number_or_value_parsed to nothing
         try
             set number_or_value_parsed to to_number(number_or_value_text)
@@ -327,6 +452,12 @@ module BtopState
             give back number_or_value_fallback
         end
         if number_or_value_parsed > STATE_MAX_FINITE_NUMBER or number_or_value_parsed < -STATE_MAX_FINITE_NUMBER then
+            give back number_or_value_fallback
+        end
+        // String numeric paths must also stay within the exact-integer range
+        // so large decimal tokens cannot lose precision or trigger unbounded
+        // numeric conversions downstream.
+        if number_or_value_parsed > STATE_MAX_SAFE_INTEGER or number_or_value_parsed < -STATE_MAX_SAFE_INTEGER then
             give back number_or_value_fallback
         end
         give back number_or_value_parsed
@@ -355,7 +486,7 @@ module BtopState
             give back iov_fallback
         end
         set iov_text to text.trim(iov_value)
-        if length(iov_text) > 16 then
+        if length(iov_text) > STATE_MAX_NUMBER_TEXT_LENGTH then
             give back iov_fallback
         end
         if not regex.is_match(iov_text, "\\A[+-]?[0-9]+\\z") then
@@ -365,84 +496,151 @@ module BtopState
         if iov_parsed is nothing then
             give back iov_fallback
         end
+        if iov_parsed > STATE_MAX_SAFE_INTEGER or iov_parsed < -STATE_MAX_SAFE_INTEGER then
+            give back iov_fallback
+        end
         if math.floor(iov_parsed) is not iov_parsed then
             give back iov_fallback
         end
         give back iov_parsed
     end
 
+    to empty_history_record(ehr_capacity, ehr_errors)
+        // Fresh non-aliased canonical history used only when a defensive clone
+        // cannot be allocated. Never returns nothing and never shares caller
+        // payload list/record references.
+        set ehr_cap to integer_or_value(ehr_capacity, MIN_HISTORY_CAPACITY)
+        if ehr_cap < MIN_HISTORY_CAPACITY then
+            set ehr_cap to MIN_HISTORY_CAPACITY
+        end
+        if ehr_cap > MAX_HISTORY_CAPACITY then
+            set ehr_cap to MAX_HISTORY_CAPACITY
+        end
+        set ehr_err to integer_or_value(ehr_errors, 0)
+        if ehr_err < 0 then
+            set ehr_err to 0
+        end
+        if ehr_err > STATE_MAX_SAFE_INTEGER then
+            set ehr_err to STATE_MAX_SAFE_INTEGER
+        end
+        give back {capacity: ehr_cap, cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: "", saves: 0, errors: ehr_err, loads: 0, corruptions: 0}
+    end
+
+    to utf8_codepoint_at(uca_bytes, uca_index)
+        if uca_index < 0 or uca_index >= length(uca_bytes) then
+            give back 0
+        end
+        set uca_b1 to uca_bytes[uca_index]
+        if uca_b1 < 128 then
+            give back uca_b1
+        end
+        set uca_b2 to 0
+        set uca_b3 to 0
+        set uca_b4 to 0
+        if uca_index + 1 < length(uca_bytes) then
+            set uca_b2 to uca_bytes[uca_index + 1]
+        end
+        if uca_index + 2 < length(uca_bytes) then
+            set uca_b3 to uca_bytes[uca_index + 2]
+        end
+        if uca_index + 3 < length(uca_bytes) then
+            set uca_b4 to uca_bytes[uca_index + 3]
+        end
+        if uca_b1 >= 194 and uca_b1 <= 223 then
+            give back (uca_b1 - 192) * 64 + (uca_b2 - 128)
+        end
+        if uca_b1 >= 224 and uca_b1 <= 239 then
+            give back (uca_b1 - 224) * 4096 + (uca_b2 - 128) * 64 + (uca_b3 - 128)
+        end
+        if uca_b1 >= 240 and uca_b1 <= 244 then
+            give back (uca_b1 - 240) * 262144 + (uca_b2 - 128) * 4096 + (uca_b3 - 128) * 64 + (uca_b4 - 128)
+        end
+        give back 0
+    end
+
+    to is_format_control_cp(fcc_cp)
+        // Complete Unicode General_Category=Cf table (through Unicode 16),
+        // expressed as codepoint ranges instead of a partial byte blacklist.
+        if fcc_cp is 173 then
+            give back yes
+        end
+        if fcc_cp >= 1536 and fcc_cp <= 1541 then
+            give back yes
+        end
+        if fcc_cp is 1564 or fcc_cp is 1757 or fcc_cp is 1807 then
+            give back yes
+        end
+        if fcc_cp >= 2192 and fcc_cp <= 2193 then
+            give back yes
+        end
+        if fcc_cp is 2274 or fcc_cp is 6158 then
+            give back yes
+        end
+        if fcc_cp >= 8203 and fcc_cp <= 8207 then
+            give back yes
+        end
+        if fcc_cp >= 8234 and fcc_cp <= 8238 then
+            give back yes
+        end
+        if fcc_cp >= 8288 and fcc_cp <= 8292 then
+            give back yes
+        end
+        if fcc_cp >= 8294 and fcc_cp <= 8303 then
+            give back yes
+        end
+        if fcc_cp is 65279 then
+            give back yes
+        end
+        if fcc_cp >= 65529 and fcc_cp <= 65531 then
+            give back yes
+        end
+        if fcc_cp is 69821 or fcc_cp is 69837 then
+            give back yes
+        end
+        // Egyptian hieroglyph format controls (U+13430..U+1345F covers
+        // through Unicode 16 additions U+13440..U+13455).
+        if fcc_cp >= 78896 and fcc_cp <= 78943 then
+            give back yes
+        end
+        // Shorthand format controls U+1BCA0..U+1BCA3.
+        if fcc_cp >= 113824 and fcc_cp <= 113827 then
+            give back yes
+        end
+        // Musical symbol format controls U+1D173..U+1D17A.
+        if fcc_cp >= 119155 and fcc_cp <= 119162 then
+            give back yes
+        end
+        // Full U+E0000..U+E007F tag-character block (including U+E0001 and
+        // U+E0020..U+E007F).
+        if fcc_cp >= 917504 and fcc_cp <= 917631 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_control_codepoint(icc_cp)
+        if icc_cp < 32 or icc_cp is 127 then
+            give back yes
+        end
+        if icc_cp >= 128 and icc_cp <= 159 then
+            give back yes
+        end
+        // Unicode line/paragraph separators can break line-oriented output.
+        if icc_cp is 8232 or icc_cp is 8233 then
+            give back yes
+        end
+        give back is_format_control_cp(icc_cp)
+    end
+
     to is_format_control_at(fca_bytes, fca_index)
         if fca_index < 0 or fca_index >= length(fca_bytes) then
             give back no
         end
-        set fca_byte to fca_bytes[fca_index]
-        set fca_b2 to 0
-        set fca_b3 to 0
-        set fca_b4 to 0
-        if fca_index + 1 < length(fca_bytes) then
-            set fca_b2 to fca_bytes[fca_index + 1]
+        if utf8_valid_at(fca_bytes, fca_index) is no then
+            give back no
         end
-        if fca_index + 2 < length(fca_bytes) then
-            set fca_b3 to fca_bytes[fca_index + 2]
-        end
-        if fca_index + 3 < length(fca_bytes) then
-            set fca_b4 to fca_bytes[fca_index + 3]
-        end
-        if fca_byte is 194 and fca_b2 is 173 then
-            give back yes
-        end
-        if fca_byte is 216 and fca_b2 >= 128 and fca_b2 <= 133 then
-            give back yes
-        end
-        if fca_byte is 216 and fca_b2 is 156 then
-            give back yes
-        end
-        if fca_byte is 219 and fca_b2 is 157 then
-            give back yes
-        end
-        if fca_byte is 220 and fca_b2 is 143 then
-            give back yes
-        end
-        if fca_byte is 224 and fca_b2 is 162 and fca_b3 >= 144 and fca_b3 <= 145 then
-            give back yes
-        end
-        if fca_byte is 224 and fca_b2 is 163 and fca_b3 is 162 then
-            give back yes
-        end
-        if fca_byte is 225 and fca_b2 is 160 and fca_b3 is 142 then
-            give back yes
-        end
-        if fca_byte is 226 and fca_b2 is 128 and fca_b3 >= 139 and fca_b3 <= 143 then
-            give back yes
-        end
-        if fca_byte is 226 and fca_b2 is 128 and fca_b3 >= 168 and fca_b3 <= 174 then
-            give back yes
-        end
-        if fca_byte is 226 and fca_b2 is 129 and fca_b3 >= 160 and fca_b3 <= 175 then
-            give back yes
-        end
-        if fca_byte is 239 and fca_b2 is 187 and fca_b3 is 191 then
-            give back yes
-        end
-        if fca_byte is 239 and fca_b2 is 191 and fca_b3 >= 185 and fca_b3 <= 187 then
-            give back yes
-        end
-        if fca_byte is 240 and fca_b2 is 145 and fca_b3 is 130 and fca_b4 is 189 then
-            give back yes
-        end
-        if fca_byte is 240 and fca_b2 is 145 and fca_b3 is 131 and fca_b4 is 141 then
-            give back yes
-        end
-        // U+E0000..U+E007F full Unicode tag-character block (4-byte UTF-8)
-        if fca_byte is 243 and fca_b2 is 160 then
-            if fca_b3 is 128 and fca_b4 >= 128 and fca_b4 <= 191 then
-                give back yes
-            end
-            if fca_b3 is 129 and fca_b4 >= 128 and fca_b4 <= 191 then
-                give back yes
-            end
-        end
-        give back no
+        set fca_cp to utf8_codepoint_at(fca_bytes, fca_index)
+        give back is_format_control_cp(fca_cp)
     end
 
     to json_structure_bounded(jsb_text)
@@ -506,6 +704,11 @@ module BtopState
         end
         if bci_current < 0 then
             give back 0
+        end
+        // Clamp to the safe-integer ceiling BEFORE math.floor so a huge finite
+        // numeric value cannot be converted through an unbounded floor.
+        if bci_current >= STATE_MAX_SAFE_INTEGER then
+            give back STATE_MAX_SAFE_INTEGER
         end
         if math.floor(bci_current) is not bci_current then
             set bci_current to math.floor(bci_current)
@@ -618,43 +821,20 @@ module BtopState
         set has_control_chars_index to 0
         while has_control_chars_index < length(has_control_chars_bytes)
             set has_control_chars_byte to has_control_chars_bytes[has_control_chars_index]
-            if has_control_chars_byte < 32 or has_control_chars_byte is 127 then
-                give back yes
-            end
-            if is_format_control_at(has_control_chars_bytes, has_control_chars_index) is yes then
-                give back yes
-            end
-            if has_control_chars_byte is 194 then
-                if has_control_chars_index + 1 < length(has_control_chars_bytes) then
-                    set has_control_chars_next to has_control_chars_bytes[has_control_chars_index + 1]
-                    if has_control_chars_next >= 128 and has_control_chars_next <= 159 then
-                        give back yes
-                    end
+            if has_control_chars_byte < 128 then
+                if has_control_chars_byte < 32 or has_control_chars_byte is 127 then
+                    give back yes
                 end
-            end
-            if has_control_chars_byte is 226 then
-                if has_control_chars_index + 2 < length(has_control_chars_bytes) then
-                    set has_control_chars_b2 to has_control_chars_bytes[has_control_chars_index + 1]
-                    set has_control_chars_b3 to has_control_chars_bytes[has_control_chars_index + 2]
-                    if has_control_chars_b2 is 128 then
-                        if has_control_chars_b3 >= 168 and has_control_chars_b3 <= 174 then
-                            give back yes
-                        end
-                    end
-                    if has_control_chars_b2 is 129 then
-                        if has_control_chars_b3 >= 166 and has_control_chars_b3 <= 169 then
-                            give back yes
-                        end
-                    end
-                end
-            end
-            if has_control_chars_byte >= 128 then
+                set has_control_chars_index to has_control_chars_index + 1
+            else
                 if utf8_valid_at(has_control_chars_bytes, has_control_chars_index) is no then
                     give back yes
                 end
+                set has_control_chars_cp to utf8_codepoint_at(has_control_chars_bytes, has_control_chars_index)
+                if is_control_codepoint(has_control_chars_cp) is yes then
+                    give back yes
+                end
                 set has_control_chars_index to has_control_chars_index + utf8_sequence_length(has_control_chars_byte)
-            else
-                set has_control_chars_index to has_control_chars_index + 1
             end
         end
         give back no
@@ -765,6 +945,11 @@ module BtopState
                     if pphs_is_symlink is yes or pphs_kind is not "directory" then
                         give back yes
                     end
+                else if files.exists(pphs_prefix) is yes then
+                    // Fail closed: a component exists but lstat could not
+                    // classify it (permissions/race), so do not treat it as
+                    // a safe absent directory.
+                    give back yes
                 end
             end
         end
@@ -781,8 +966,17 @@ module BtopState
         if length(bytes.from_text(pis_value)) > MAX_STATE_PATH_LENGTH then
             give back no
         end
+        if has_control_chars(pis_value) is yes then
+            give back no
+        end
         set pis_clean to text.trim(pis_value)
         if pis_clean is "" then
+            give back no
+        end
+        // Validation and callers must agree on the exact path bytes: reject
+        // whitespace-padded paths instead of validating the trimmed form and
+        // then operating on the untrimmed original.
+        if pis_value is not pis_clean then
             give back no
         end
         if length(pis_clean) > MAX_STATE_PATH_LENGTH then
@@ -835,81 +1029,29 @@ module BtopState
         set sanitize_state_text_index to 0
         while sanitize_state_text_index < length(sanitize_state_text_bytes)
             set sanitize_state_text_byte to sanitize_state_text_bytes[sanitize_state_text_index]
-            if is_format_control_at(sanitize_state_text_bytes, sanitize_state_text_index) is yes then
-                set sanitize_state_text_out to push(sanitize_state_text_out, 63)
-                set sanitize_state_text_len to utf8_sequence_length(sanitize_state_text_byte)
-                if sanitize_state_text_len < 1 then
-                    set sanitize_state_text_len to 1
+            if sanitize_state_text_byte < 128 then
+                if sanitize_state_text_byte < 32 or sanitize_state_text_byte is 127 then
+                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
+                else
+                    set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_byte)
                 end
-                set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_len
-            else if sanitize_state_text_byte < 32 or sanitize_state_text_byte is 127 then
+                set sanitize_state_text_index to sanitize_state_text_index + 1
+            else if utf8_valid_at(sanitize_state_text_bytes, sanitize_state_text_index) is no then
                 set sanitize_state_text_out to push(sanitize_state_text_out, 63)
                 set sanitize_state_text_index to sanitize_state_text_index + 1
-            else if sanitize_state_text_byte is 194 then
-                set sanitize_state_text_next to 0
-                if sanitize_state_text_index + 1 < length(sanitize_state_text_bytes) then
-                    set sanitize_state_text_next to sanitize_state_text_bytes[sanitize_state_text_index + 1]
-                end
-                if sanitize_state_text_index + 1 < length(sanitize_state_text_bytes) and sanitize_state_text_next >= 128 and sanitize_state_text_next <= 159 then
-                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
-                    set sanitize_state_text_index to sanitize_state_text_index + 2
-                else if utf8_valid_at(sanitize_state_text_bytes, sanitize_state_text_index) is yes then
-                    set sanitize_state_text_length to utf8_sequence_length(sanitize_state_text_byte)
-                    set sanitize_state_text_seq to 0
-                    while sanitize_state_text_seq < sanitize_state_text_length
-                        set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_bytes[sanitize_state_text_index + sanitize_state_text_seq])
-                        set sanitize_state_text_seq to sanitize_state_text_seq + 1
-                    end
-                    set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_length
-                else
-                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
-                    set sanitize_state_text_index to sanitize_state_text_index + 1
-                end
-            else if sanitize_state_text_byte is 226 and sanitize_state_text_index + 2 < length(sanitize_state_text_bytes) then
-                set sanitize_state_text_b2 to sanitize_state_text_bytes[sanitize_state_text_index + 1]
-                set sanitize_state_text_b3 to sanitize_state_text_bytes[sanitize_state_text_index + 2]
-                set sanitize_state_text_bidi to no
-                if sanitize_state_text_b2 is 128 then
-                    if sanitize_state_text_b3 >= 168 and sanitize_state_text_b3 <= 174 then
-                        set sanitize_state_text_bidi to yes
-                    end
-                end
-                if sanitize_state_text_b2 is 129 then
-                    if sanitize_state_text_b3 >= 166 and sanitize_state_text_b3 <= 169 then
-                        set sanitize_state_text_bidi to yes
-                    end
-                end
-                if sanitize_state_text_bidi is yes then
-                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
-                    set sanitize_state_text_index to sanitize_state_text_index + 3
-                else if utf8_valid_at(sanitize_state_text_bytes, sanitize_state_text_index) is yes then
-                    set sanitize_state_text_length to utf8_sequence_length(sanitize_state_text_byte)
-                    set sanitize_state_text_seq to 0
-                    while sanitize_state_text_seq < sanitize_state_text_length
-                        set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_bytes[sanitize_state_text_index + sanitize_state_text_seq])
-                        set sanitize_state_text_seq to sanitize_state_text_seq + 1
-                    end
-                    set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_length
-                else
-                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
-                    set sanitize_state_text_index to sanitize_state_text_index + 1
-                end
-            else if sanitize_state_text_byte >= 128 then
-                if utf8_valid_at(sanitize_state_text_bytes, sanitize_state_text_index) is yes then
-                    set sanitize_state_text_length to utf8_sequence_length(sanitize_state_text_byte)
-                    set sanitize_state_text_seq to 0
-                    while sanitize_state_text_seq < sanitize_state_text_length
-                        set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_bytes[sanitize_state_text_index + sanitize_state_text_seq])
-                        set sanitize_state_text_seq to sanitize_state_text_seq + 1
-                    end
-                    set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_length
-                else
-                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
-                    set sanitize_state_text_index to sanitize_state_text_index + 1
-                end
             else
-                set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_byte)
-                set sanitize_state_text_index to sanitize_state_text_index + 1
+                set sanitize_state_text_cp to utf8_codepoint_at(sanitize_state_text_bytes, sanitize_state_text_index)
+                set sanitize_state_text_length to utf8_sequence_length(sanitize_state_text_byte)
+                if is_control_codepoint(sanitize_state_text_cp) is yes then
+                    set sanitize_state_text_out to push(sanitize_state_text_out, 63)
+                else
+                    set sanitize_state_text_seq to 0
+                    while sanitize_state_text_seq < sanitize_state_text_length
+                        set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_bytes[sanitize_state_text_index + sanitize_state_text_seq])
+                        set sanitize_state_text_seq to sanitize_state_text_seq + 1
+                    end
+                end
+                set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_length
             end
         end
         give back bytes.text(sanitize_state_text_out)
@@ -1140,16 +1282,20 @@ module BtopState
             give back read_text_status_result
         end
         set read_text_status_stat to path_stat_status(read_text_status_path)
-        if read_text_status_stat.ok is yes then
-            if read_text_status_stat.kind is not "file" or read_text_status_stat.is_symlink is yes then
-                set read_text_status_result.message to "path is not a regular file"
-                give back read_text_status_result
-            end
-            if read_text_status_stat.size > MAX_STATE_BYTES then
-                set read_text_status_result.message to "file is too large (limit " + to_text(MAX_STATE_BYTES) + " bytes)"
-                set read_text_status_result.too_large to yes
-                give back read_text_status_result
-            end
+        // Fail closed on any lstat failure. Proceeding to files.read after a
+        // failed probe would bypass the symlink/kind/size preflight entirely.
+        if read_text_status_stat.ok is no then
+            set read_text_status_result.message to "cannot stat path: " + read_text_status_stat.message
+            give back read_text_status_result
+        end
+        if read_text_status_stat.kind is not "file" or read_text_status_stat.is_symlink is yes then
+            set read_text_status_result.message to "path is not a regular file"
+            give back read_text_status_result
+        end
+        if read_text_status_stat.size > MAX_STATE_BYTES then
+            set read_text_status_result.message to "file is too large (limit " + to_text(MAX_STATE_BYTES) + " bytes)"
+            set read_text_status_result.too_large to yes
+            give back read_text_status_result
         end
         try
             set read_text_status_result.text to files.read(read_text_status_path)
@@ -1202,16 +1348,7 @@ module BtopState
         if read_text_status_result.ok is yes then
             // Reject binary/NUL content as irregular before any parsing; a checkpoint,
             // lock, or proc text file is valid UTF-8 text without NUL bytes.
-            set read_text_status_bytes to bytes.from_text(read_text_status_result.text)
-            set read_text_status_nul to no
-            set read_text_status_scan to 0
-            while read_text_status_scan < length(read_text_status_bytes)
-                if read_text_status_bytes[read_text_status_scan] is 0 then
-                    set read_text_status_nul to yes
-                    break
-                end
-                set read_text_status_scan to read_text_status_scan + 1
-            end
+            set read_text_status_nul to text.contains(read_text_status_result.text, bytes.text([0]))
             if read_text_status_nul is yes then
                 set read_text_status_result.ok to no
                 set read_text_status_result.text to ""
@@ -1390,6 +1527,12 @@ module BtopState
     end
 
     to unique_temp_path(unique_temp_path_base, unique_temp_path_tag)
+        // DEPRECATED check-then-use API. Kept for compatibility, but it now
+        // RESERVES the returned path by creating it exclusively (O_CREAT|O_EXCL)
+        // so the caller gets ownership of a brand-new regular file and cannot
+        // be raced by a pre-planted symlink. Returns "" if reservation fails.
+        // New callers should prefer write_temp_exclusive for atomically creating
+        // and populating content in one step.
         if is_text(unique_temp_path_base) is no then
             give back ""
         end
@@ -1409,23 +1552,30 @@ module BtopState
         if unique_temp_path_identity.ok is yes then
             set unique_temp_path_mid to unique_temp_path_mid + ".v2." + unique_temp_path_identity.start + "." + unique_temp_path_identity.boot_sig
         end
-        set unique_temp_path_nonce to text.replace(uuid.generate(), "-", "")
         set unique_temp_path_counter to 0
-        set unique_temp_path_entropy to text.replace(to_text(hash.sha256(to_text(unique_temp_path_pid) + ":" + to_text(unique_temp_path_now.seconds) + ":" + to_text(unique_temp_path_now.nanoseconds) + ":" + to_text(unique_temp_path_tag) + ":" + to_text(unique_temp_path_base) + ":" + unique_temp_path_nonce)), "-", "")
-        set unique_temp_path_entropy to text.slice(unique_temp_path_entropy, 0, 16)
-        set unique_temp_path_candidate to unique_temp_path_base + "." + unique_temp_path_tag + "." + unique_temp_path_mid + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds) + "." + unique_temp_path_entropy
-        while path_stat_status(unique_temp_path_candidate).ok is yes and unique_temp_path_counter < 100
-            set unique_temp_path_counter to unique_temp_path_counter + 1
+        while unique_temp_path_counter < 100
             set unique_temp_path_now to time.now()
             set unique_temp_path_nonce to text.replace(uuid.generate(), "-", "")
-            set unique_temp_path_entropy to text.replace(to_text(hash.sha256(to_text(unique_temp_path_pid) + ":" + to_text(unique_temp_path_now.seconds) + ":" + to_text(unique_temp_path_now.nanoseconds) + ":" + to_text(unique_temp_path_counter) + ":" + to_text(unique_temp_path_tag) + ":" + unique_temp_path_nonce)), "-", "")
+            set unique_temp_path_entropy to text.replace(to_text(hash.sha256(to_text(unique_temp_path_pid) + ":" + to_text(unique_temp_path_now.seconds) + ":" + to_text(unique_temp_path_now.nanoseconds) + ":" + to_text(unique_temp_path_counter) + ":" + to_text(unique_temp_path_tag) + ":" + to_text(unique_temp_path_base) + ":" + unique_temp_path_nonce)), "-", "")
             set unique_temp_path_entropy to text.slice(unique_temp_path_entropy, 0, 16)
-            set unique_temp_path_candidate to unique_temp_path_base + "." + unique_temp_path_tag + "." + unique_temp_path_mid + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds) + "." + unique_temp_path_entropy + "." + to_text(unique_temp_path_counter)
+            set unique_temp_path_candidate to unique_temp_path_base + "." + unique_temp_path_tag + "." + unique_temp_path_mid + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds) + "." + unique_temp_path_entropy
+            if unique_temp_path_counter > 0 then
+                set unique_temp_path_candidate to unique_temp_path_candidate + "." + to_text(unique_temp_path_counter)
+            end
+            if length(unique_temp_path_candidate) <= MAX_STATE_PATH_LENGTH then
+                set unique_temp_path_created to no
+                try
+                    set unique_temp_path_created to files.create_exclusive(unique_temp_path_candidate, "")
+                catch unique_temp_path_error
+                    give back ""
+                end
+                if unique_temp_path_created is yes then
+                    give back unique_temp_path_candidate
+                end
+            end
+            set unique_temp_path_counter to unique_temp_path_counter + 1
         end
-        if length(unique_temp_path_candidate) > MAX_STATE_PATH_LENGTH or path_stat_status(unique_temp_path_candidate).ok is yes then
-            give back ""
-        end
-        give back unique_temp_path_candidate
+        give back ""
     end
 
     to write_exclusive_file(wef_path, wef_content)
@@ -2028,6 +2178,15 @@ module BtopState
         if checkpoint_valid_version is nothing then
             give back no
         end
+        if is_number(checkpoint_valid_version) is no then
+            give back no
+        end
+        if finite_number(checkpoint_valid_version, nothing) is nothing then
+            give back no
+        end
+        if checkpoint_valid_version > STATE_MAX_SAFE_INTEGER or checkpoint_valid_version < -STATE_MAX_SAFE_INTEGER then
+            give back no
+        end
         if math.floor(checkpoint_valid_version) is not checkpoint_valid_version then
             give back no
         end
@@ -2089,6 +2248,15 @@ module BtopState
         end
         set checkpoint_valid_capacity to number_field(checkpoint_valid_inner, "capacity", nothing)
         if checkpoint_valid_capacity is nothing then
+            give back no
+        end
+        if is_number(checkpoint_valid_capacity) is no then
+            give back no
+        end
+        if finite_number(checkpoint_valid_capacity, nothing) is nothing then
+            give back no
+        end
+        if checkpoint_valid_capacity > STATE_MAX_SAFE_INTEGER or checkpoint_valid_capacity < -STATE_MAX_SAFE_INTEGER then
             give back no
         end
         if math.floor(checkpoint_valid_capacity) is not checkpoint_valid_capacity then
@@ -2166,7 +2334,17 @@ module BtopState
     to history_from_payload(history_from_payload_payload)
         set history_from_payload_inner to field(history_from_payload_payload, "payload", {})
         set history_from_payload_stats to field(history_from_payload_inner, "stats", {})
-        give back {capacity: number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_from_payload_inner, "cpu", []), mem: field(history_from_payload_inner, "mem", []), swap: field(history_from_payload_inner, "swap", []), cores: field(history_from_payload_inner, "cores", []), baseline: field(history_from_payload_inner, "baseline", nothing), session: text_field(history_from_payload_inner, "session", ""), started_at: text_field(history_from_payload_inner, "started_at", ""), saves: number_field(history_from_payload_stats, "saves", 0), errors: number_field(history_from_payload_stats, "errors", 0), loads: bounded_counter_increment(number_field(history_from_payload_stats, "loads", 0)), corruptions: number_field(history_from_payload_stats, "corruptions", 0)}
+        set history_from_payload_history to {capacity: number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_from_payload_inner, "cpu", []), mem: field(history_from_payload_inner, "mem", []), swap: field(history_from_payload_inner, "swap", []), cores: field(history_from_payload_inner, "cores", []), baseline: field(history_from_payload_inner, "baseline", nothing), session: text_field(history_from_payload_inner, "session", ""), started_at: text_field(history_from_payload_inner, "started_at", ""), saves: number_field(history_from_payload_stats, "saves", 0), errors: number_field(history_from_payload_stats, "errors", 0), loads: bounded_counter_increment(number_field(history_from_payload_stats, "loads", 0)), corruptions: number_field(history_from_payload_stats, "corruptions", 0)}
+        // Detach the returned history from the parsed checkpoint payload:
+        // returning cpu/mem/swap/cores/baseline references directly let callers
+        // mutate the retained read_checkpoint payload.
+        set history_from_payload_clone to clone_state(history_from_payload_history)
+        if is_record(history_from_payload_clone) is yes then
+            give back history_from_payload_clone
+        end
+        // Never return the payload-aliased record or nothing when clone fails:
+        // fall back to a fresh canonical record with bounded counters.
+        give back empty_history_record(number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), bounded_counter_increment(number_field(history_from_payload_stats, "errors", 0)))
     end
 
     to history_summary(history_summary_history)
@@ -2542,7 +2720,9 @@ module BtopState
         set save_checkpoint_payload to checkpoint_payload(save_checkpoint_history, save_checkpoint_options)
         if checkpoint_valid(save_checkpoint_payload) is no then
             set save_checkpoint_invalid to clone_state(save_checkpoint_history)
-            if is_record(save_checkpoint_invalid) is yes then
+            if is_record(save_checkpoint_invalid) is no then
+                set save_checkpoint_invalid to empty_history_record(number_field(save_checkpoint_history, "capacity", MIN_HISTORY_CAPACITY), bounded_counter_increment(number_field(save_checkpoint_history, "errors", 0)))
+            else
                 set save_checkpoint_invalid.errors to bounded_counter_increment(number_field(save_checkpoint_history, "errors", 0))
             end
             give back {ok: no, history: save_checkpoint_invalid, message: "refusing to write an invalid checkpoint"}
@@ -2554,15 +2734,18 @@ module BtopState
         set save_checkpoint_saved to write_checkpoint_with_force(save_checkpoint_path, save_checkpoint_payload, save_checkpoint_force)
         if save_checkpoint_saved.ok is no then
             set save_checkpoint_failed to clone_state(save_checkpoint_history)
-            if is_record(save_checkpoint_failed) is yes then
+            if is_record(save_checkpoint_failed) is no then
+                set save_checkpoint_failed to empty_history_record(number_field(save_checkpoint_history, "capacity", MIN_HISTORY_CAPACITY), bounded_counter_increment(number_field(save_checkpoint_history, "errors", 0)))
+            else
                 set save_checkpoint_failed.errors to bounded_counter_increment(number_field(save_checkpoint_history, "errors", 0))
             end
             give back {ok: no, history: save_checkpoint_failed, message: save_checkpoint_saved.message}
         end
         set save_checkpoint_next to clone_state(save_checkpoint_history)
-        if is_record(save_checkpoint_next) is yes then
-            set save_checkpoint_next.saves to bounded_counter_increment(number_field(save_checkpoint_history, "saves", 0))
+        if is_record(save_checkpoint_next) is no then
+            give back {ok: no, history: empty_history_record(number_field(save_checkpoint_history, "capacity", MIN_HISTORY_CAPACITY), bounded_counter_increment(number_field(save_checkpoint_history, "errors", 0))), message: "checkpoint written but history clone failed"}
         end
+        set save_checkpoint_next.saves to bounded_counter_increment(number_field(save_checkpoint_history, "saves", 0))
         give back {ok: yes, history: save_checkpoint_next, message: ""}
     end
 
@@ -2579,7 +2762,24 @@ module BtopState
             set quarantine_target_candidate to quarantine_target_base + "." + to_text(quarantine_target_suffix)
         end
         if files.exists(quarantine_target_candidate) is yes then
-            set quarantine_target_candidate to unique_temp_path(quarantine_target_base, "quarantine")
+            // All bounded suffixes are occupied. Build a high-entropy name in
+            // the recognized quarantine format without creating it here;
+            // quarantine_checkpoint reserves it exclusively and fails closed
+            // on any collision/symlink race.
+            set quarantine_target_pid to current_pid("/proc")
+            set quarantine_target_identity to temp_identity_tokens(quarantine_target_pid)
+            set quarantine_target_mid to to_text(quarantine_target_pid)
+            if quarantine_target_identity.ok is yes then
+                set quarantine_target_mid to quarantine_target_mid + ".v2." + quarantine_target_identity.start + "." + quarantine_target_identity.boot_sig
+            end
+            set quarantine_target_now to time.now()
+            set quarantine_target_nonce to text.replace(uuid.generate(), "-", "")
+            set quarantine_target_entropy to text.replace(to_text(hash.sha256(to_text(quarantine_target_pid) + ":" + to_text(quarantine_target_now.seconds) + ":" + to_text(quarantine_target_now.nanoseconds) + ":" + to_text(quarantine_target_nonce))), "-", "")
+            set quarantine_target_entropy to text.slice(quarantine_target_entropy, 0, 16)
+            set quarantine_target_candidate to quarantine_target_base + ".quarantine." + quarantine_target_mid + "." + to_text(quarantine_target_now.seconds) + "." + to_text(quarantine_target_now.nanoseconds) + "." + quarantine_target_entropy
+            if length(quarantine_target_candidate) > MAX_STATE_PATH_LENGTH then
+                give back ""
+            end
         end
         give back quarantine_target_candidate
     end
@@ -2917,9 +3117,10 @@ module BtopState
                         give back {ok: yes, history: load_or_recover_checkpoint_backup.history, recovered: no, fresh: no, backup: "", backup_used: yes, read_error: no, message: ""}
                     end
                     set load_or_recover_checkpoint_restore_failed to clone_state(load_or_recover_checkpoint_backup.history)
-                    if is_record(load_or_recover_checkpoint_restore_failed) is yes then
-                        set load_or_recover_checkpoint_restore_failed.errors to bounded_counter_increment(number_field(load_or_recover_checkpoint_restore_failed, "errors", 0))
+                    if is_record(load_or_recover_checkpoint_restore_failed) is no then
+                        set load_or_recover_checkpoint_restore_failed to load_or_recover_checkpoint_fresh
                     end
+                    set load_or_recover_checkpoint_restore_failed.errors to bounded_counter_increment(number_field(load_or_recover_checkpoint_restore_failed, "errors", 0))
                     give back {ok: yes, history: load_or_recover_checkpoint_restore_failed, recovered: yes, fresh: no, backup: "", backup_used: no, read_error: no, message: "could not restore missing checkpoint from backup"}
                 end
                 if load_or_recover_checkpoint_backup.kind is "read_error" then
@@ -2929,6 +3130,9 @@ module BtopState
                     set load_or_recover_checkpoint_quarantined to quarantine_checkpoint_with_force(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_force)
                     prune_quarantine(load_or_recover_checkpoint_backup_path, QUARANTINE_KEEP)
                     set load_or_recover_checkpoint_recovered to clone_state(load_or_recover_checkpoint_fresh)
+                    if is_record(load_or_recover_checkpoint_recovered) is no then
+                        set load_or_recover_checkpoint_recovered to load_or_recover_checkpoint_fresh
+                    end
                     set load_or_recover_checkpoint_recovered.corruptions to bounded_counter_increment(load_or_recover_checkpoint_recovered.corruptions)
                     give back {ok: yes, history: load_or_recover_checkpoint_recovered, recovered: yes, fresh: yes, backup: load_or_recover_checkpoint_quarantined, backup_used: no, read_error: no, message: load_or_recover_checkpoint_backup.message}
                 end
@@ -2953,6 +3157,9 @@ module BtopState
         if load_or_recover_checkpoint_backup_loaded.ok is yes then
             set load_or_recover_checkpoint_restore_ok to recover_missing_primary(load_or_recover_checkpoint_path, load_or_recover_checkpoint_backup_path)
             set load_or_recover_checkpoint_restored to clone_state(load_or_recover_checkpoint_backup_loaded.history)
+            if is_record(load_or_recover_checkpoint_restored) is no then
+                set load_or_recover_checkpoint_restored to load_or_recover_checkpoint_fresh
+            end
             set load_or_recover_checkpoint_restored.corruptions to bounded_counter_increment(load_or_recover_checkpoint_restored.corruptions)
             if load_or_recover_checkpoint_restore_ok is yes then
                 give back {ok: yes, history: load_or_recover_checkpoint_restored, recovered: yes, fresh: no, backup: load_or_recover_checkpoint_backup, backup_used: yes, read_error: no, message: load_or_recover_checkpoint_loaded.message}
@@ -2973,6 +3180,9 @@ module BtopState
             set load_or_recover_checkpoint_backup to load_or_recover_checkpoint_backup_quarantine
         end
         set load_or_recover_checkpoint_recovered to clone_state(load_or_recover_checkpoint_fresh)
+        if is_record(load_or_recover_checkpoint_recovered) is no then
+            set load_or_recover_checkpoint_recovered to load_or_recover_checkpoint_fresh
+        end
         set load_or_recover_checkpoint_recovered.corruptions to bounded_counter_increment(load_or_recover_checkpoint_recovered.corruptions)
         give back {ok: yes, history: load_or_recover_checkpoint_recovered, recovered: yes, fresh: yes, backup: load_or_recover_checkpoint_backup, backup_used: no, read_error: no, message: load_or_recover_checkpoint_loaded.message}
     end
@@ -3724,10 +3934,43 @@ module BtopState
         if number_field(release_lock_session_recheck.owner, "pid", 0) is not release_lock_session_pid or text_field(release_lock_session_recheck.owner, "session", "") is not release_lock_session_session then
             give back {ok: no, released: no, message: "lock is owned by another session"}
         end
+        // Atomically detach the directory entry into a fresh exclusive sibling
+        // before deleting anything, then verify the detached file still holds
+        // this session's lock. A swap between the recheck and rename can only
+        // move the swapped object; it is restored/retained instead of deleted.
+        set release_lock_session_hold to unique_temp_path(release_lock_session_path, "release")
+        if release_lock_session_hold is "" then
+            give back {ok: no, released: no, message: "cannot reserve release staging path"}
+        end
         try
-            files.delete(release_lock_session_path)
+            files.rename(release_lock_session_path, release_lock_session_hold)
+        catch error of Error release_lock_session_move_problem
+            remove_file_quiet(release_lock_session_hold)
+            give back {ok: no, released: no, message: "cannot detach lock " + release_lock_session_path + ": " + release_lock_session_move_problem.message}
+        end
+        set release_lock_session_held to read_lock(release_lock_session_hold)
+        set release_lock_session_owned to no
+        if release_lock_session_held.ok is yes then
+            if number_field(release_lock_session_held.owner, "pid", 0) is release_lock_session_pid and text_field(release_lock_session_held.owner, "session", "") is release_lock_session_session then
+                set release_lock_session_owned to yes
+            end
+        end
+        if release_lock_session_owned is no then
+            if files.exists(release_lock_session_path) is no then
+                try
+                    files.rename(release_lock_session_hold, release_lock_session_path)
+                catch error of Error release_lock_session_restore_problem
+                    give back {ok: no, released: no, message: "lock changed during release and could not be restored from " + release_lock_session_hold}
+                end
+            else
+                give back {ok: no, released: no, message: "lock changed during release; swapped object retained at " + release_lock_session_hold}
+            end
+            give back {ok: no, released: no, message: "lock changed during release"}
+        end
+        try
+            files.delete(release_lock_session_hold)
         catch error of Error release_lock_session_problem
-            give back {ok: no, released: no, message: "cannot remove lock " + release_lock_session_path + ": " + release_lock_session_problem.message}
+            give back {ok: no, released: no, message: "cannot remove detached lock " + release_lock_session_hold + ": " + release_lock_session_problem.message}
         end
         give back {ok: yes, released: yes, message: ""}
     end

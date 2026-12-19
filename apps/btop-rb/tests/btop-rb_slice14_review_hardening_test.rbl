@@ -1,0 +1,198 @@
+// Btop-rb Slice 14 review hardening: reserved unique_temp_path, complete
+// Unicode Cf/width handling, bounded clone + nothing handling, bounded
+// counter/checkpoint numeric guards, payload history aliasing, fail-closed
+// lstat reads, numeric string MAX_SAFE_INTEGER bounds, and snapshot_view_safe
+// field sanitization.
+
+test "btop slice14: unique_temp_path reserves a fresh regular file exclusively"
+    import BtopState
+    set ut_nonce to text.replace(uuid.generate(), "-", "")
+    set ut_base to "tests/fixtures/tmp-btop-s14-" + ut_nonce + ".ckpt"
+    set ut_path to BtopState.unique_temp_path(ut_base, "quarantine")
+    expect ut_path is not "" to be yes
+    expect files.exists(ut_path) to be yes
+    set ut_stat to path.lstat(ut_path)
+    expect ut_stat.kind to be "file"
+    expect ut_stat.is_symlink to be no
+    expect files.read(ut_path) to be ""
+    // Reservation is exclusive: another writer cannot clobber it.
+    expect BtopState.write_exclusive_file(ut_path, "clobber").ok to be no
+    expect files.read(ut_path) to be ""
+    BtopState.remove_file_quiet(ut_path)
+    expect files.exists(ut_path) to be no
+    expect BtopState.unique_temp_path(ut_base, "bad/tag") to be ""
+    expect BtopState.unique_temp_path("", "tag") to be ""
+    expect BtopState.unique_temp_path(ut_base, "") to be ""
+end
+
+test "btop slice14: complete Unicode Cf controls are rejected and sanitized"
+    import btop_core
+    import BtopState
+    set cf_controls to [bytes.text([240, 155, 178, 160]), bytes.text([240, 155, 178, 163]), bytes.text([240, 157, 133, 179]), bytes.text([240, 157, 133, 186]), bytes.text([240, 147, 144, 176]), bytes.text([240, 147, 144, 184]), bytes.text([240, 147, 145, 149]), bytes.text([240, 145, 130, 189])]
+    for each cf_char in cf_controls
+        set cf_value to "A" + cf_char + "B"
+        expect BtopState.has_control_chars(cf_value) to be yes
+        expect btop_core.has_control_chars(cf_value) to be yes
+        expect BtopState.sanitize_state_text(cf_value) to be "A?B"
+        expect btop_core.sanitize_display_text(cf_value) to be "A?B"
+        expect btop_core.sanitize_csv_text(cf_value) to be "A?B"
+    end
+    // Neighboring non-Cf code points stay intact.
+    set cf_private to bytes.text([238, 128, 128])
+    expect BtopState.has_control_chars("A" + cf_private + "B") to be no
+    expect btop_core.sanitize_display_text("A" + cf_private + "B") to be "A" + cf_private + "B"
+end
+
+test "btop slice14: wide Tangut and U+1F000..U+1F2FF ranges bound truncation"
+    import btop_core
+    set wd_tangut_start to bytes.text([240, 151, 128, 128])
+    set wd_tangut_end to bytes.text([240, 152, 159, 183])
+    set wd_mahjong to bytes.text([240, 159, 128, 128])
+    set wd_cards_end to bytes.text([240, 159, 139, 191])
+    for each wd_char in [wd_tangut_start, wd_tangut_end, wd_mahjong, wd_cards_end]
+        expect btop_core.display_text_width(wd_char) to be 2
+        set wd_trunc1 to btop_core.truncate_display_text("A" + wd_char + "B", 2)
+        expect wd_trunc1 to be "A"
+        set wd_trunc3 to btop_core.truncate_display_text("A" + wd_char + "B", 3)
+        expect btop_core.display_text_width(wd_trunc3) <= 3 to be yes
+        expect wd_trunc3 to be "A" + wd_char
+        set wd_repeated to wd_char + wd_char + wd_char + wd_char
+        for each wd_limit in [1, 2, 3, 4, 5]
+            set wd_bounded to btop_core.truncate_display_text(wd_repeated, wd_limit)
+            expect btop_core.display_text_width(wd_bounded) <= wd_limit to be yes
+        end
+    end
+end
+
+test "btop slice14: clone failures return nothing and mutation consumers stay safe"
+    import btop_core
+    import BtopState
+    set cl_small to {a: [1, 2]}
+    set cl_failed to BtopState.clone_state_structural_with_limit(cl_small, 2)
+    expect cl_failed.ok to be no
+    expect BtopState.clone_state_structural(cl_small) is not nothing to be yes
+    // Non-record inputs fail safely instead of throwing on field writes.
+    expect btop_core.keep_cores_visible(nothing, 4) to be nothing
+    expect btop_core.apply_key(nothing, "q", 1) to be nothing
+    set cl_state to btop_core.initial_state(60, 8)
+    set cl_state_next to btop_core.apply_key(cl_state, "tab", 2)
+    expect cl_state_next.focus to be "memory"
+    expect cl_state.focus to be "cpu"
+end
+
+test "btop slice14: bounded counters and checkpoint numeric guards handle extremes"
+    import btop_core
+    import BtopState
+    expect BtopState.bounded_counter_increment(1e308) to be 9007199254740991
+    expect BtopState.bounded_counter_increment("9007199254740991") to be 9007199254740991
+    expect BtopState.bounded_counter_increment("9999999999999999") to be 1
+    expect BtopState.bounded_counter_increment(0) to be 1
+    expect BtopState.bounded_counter_increment(-5) to be 0
+    expect BtopState.bounded_counter_increment(2.9) to be 3
+    set cg_history to btop_core.initial_history(2)
+    set cg_options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
+    set cg_payload to BtopState.checkpoint_payload(cg_history, cg_options)
+    expect BtopState.checkpoint_valid(cg_payload) to be yes
+    set cg_bad_version to BtopState.clone_state(cg_payload)
+    set cg_bad_version.version to 1e308
+    expect BtopState.checkpoint_valid(cg_bad_version) to be no
+    set cg_bad_capacity to BtopState.clone_state(cg_payload)
+    set cg_bad_inner to cg_bad_capacity.payload
+    set cg_bad_inner.capacity to 1e308
+    set cg_bad_capacity.payload to cg_bad_inner
+    expect BtopState.checkpoint_valid(cg_bad_capacity) to be no
+    set cg_string_version to BtopState.clone_state(cg_payload)
+    set cg_string_version.version to "1"
+    expect BtopState.checkpoint_valid(cg_string_version) to be no
+end
+
+test "btop slice14: history_from_payload detaches arrays and baseline from payload"
+    import btop_core
+    import BtopState
+    set hy_history to btop_core.initial_history(3)
+    set hy_history to btop_core.update_history(hy_history, 10, 20, 30, [{name: "cpu0", usage: 10}])
+    set hy_snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set hy_history to btop_core.update_history_with_baseline(hy_history, 11, 21, 31, [{name: "cpu0", usage: 11}], hy_snap)
+    set hy_options to btop_core.parse_args(["--capacity=3", "--interval=0", "--no-lock"])
+    set hy_payload to BtopState.checkpoint_payload(hy_history, hy_options)
+    set hy_loaded to BtopState.history_from_payload(hy_payload)
+    set hy_cpu to hy_loaded.cpu
+    set hy_cpu to push(hy_cpu, 99)
+    set hy_loaded.cpu to hy_cpu
+    set hy_base to hy_loaded.baseline
+    set hy_base_cpu to hy_base.cpu
+    set hy_base_cpu.user to 424242
+    set hy_base.cpu to hy_base_cpu
+    set hy_loaded.baseline to hy_base
+    set hy_inner to hy_payload.payload
+    expect length(hy_inner.cpu) to be 2
+    expect hy_inner.baseline.cpu.user is not 424242 to be yes
+end
+
+test "btop slice14: missing paths fail closed at lstat instead of reading"
+    import btop_core
+    import BtopState
+    set ls_nonce to text.replace(uuid.generate(), "-", "")
+    set ls_missing to "tests/fixtures/tmp-btop-s14-missing-" + ls_nonce + ".ckpt"
+    set ls_state to BtopState.read_text_status(ls_missing)
+    expect ls_state.ok to be no
+    expect text.contains(ls_state.message, "cannot stat path") to be yes
+    set ls_core to btop_core.read_text_status(ls_missing)
+    expect ls_core.ok to be no
+    expect text.contains(ls_core.message, "cannot stat path") to be yes
+    expect BtopState.read_lock(ls_missing).ok to be no
+    set ls_core_large to btop_core.read_text_status("tests/fixtures/proc-oversize-huge/stat")
+    expect ls_core_large.ok to be no
+    expect text.contains(ls_core_large.message, "too large") to be yes
+    set ls_link to BtopState.read_text_status("tests/fixtures/symlink-state.ckpt")
+    expect ls_link.ok to be no
+    expect text.contains(ls_link.message, "not a regular file") to be yes
+    set ls_core_link to btop_core.read_text_status("tests/fixtures/symlink-state.ckpt")
+    expect ls_core_link.ok to be no
+    expect text.contains(ls_core_link.message, "not a regular file") to be yes
+end
+
+test "btop slice14: numeric string paths enforce MAX_SAFE_INTEGER boundaries"
+    import btop_core
+    import BtopState
+    expect BtopState.integer_or_value("9007199254740991", 0) to be 9007199254740991
+    expect BtopState.integer_or_value("-9007199254740991", 0) to be -9007199254740991
+    expect BtopState.integer_or_value("9007199254740992", 7) to be 7
+    expect BtopState.integer_or_value("-9007199254740992", 7) to be 7
+    expect BtopState.integer_or_value("1.5", 7) to be 7
+    expect BtopState.integer_or_value(9007199254740991, 0) to be 9007199254740991
+    expect BtopState.integer_or_value(9007199254740992, 7) to be 7
+    expect BtopState.number_or_value("9007199254740991", 7) to be 9007199254740991
+    expect BtopState.number_or_value("9007199254740992", 7) to be 7
+    expect BtopState.number_or_value("-9007199254740992", 7) to be 7
+    expect BtopState.number_or_value("42.5", 7) to be 42.5
+    expect btop_core.number_or("9007199254740991", 7) to be 9007199254740991
+    expect btop_core.number_or("9007199254740992", 7) to be 7
+    expect btop_core.number_or("-9007199254740992", 7) to be 7
+    set ed_nonce to text.replace(uuid.generate(), "-", "")
+    set ed_path to "tests/fixtures/tmp-btop-s14-num-" + ed_nonce + ".ckpt"
+    BtopState.remove_file_quiet(ed_path)
+    set ed_ok to btop_core.parse_args(["--max-refreshes=9007199254740992", "--no-lock"])
+    expect length(ed_ok.errors) >= 1 to be yes
+end
+
+test "btop slice14: snapshot_view_safe sanitizes every direct text field"
+    import btop_core
+    import BtopState
+    set sv_esc to bytes.text([27])
+    set sv_c1 to bytes.text([194, 133])
+    set sv_raw to {memory: {total: "bad", used_percent: 60, swap_percent: 40}, load: {one: "bad", running: 2, total_tasks: 3}, uptime: {seconds: 12, text: sv_esc + "3h" + sv_c1}, cpu_count: 2, time_text: sv_esc + "09:59" + sv_c1, proc_root: "tests/fixtures/proc" + sv_esc, errors: [sv_esc + "bad" + sv_c1, 7], degraded: yes}
+    set sv_safe to btop_core.snapshot_view_safe(sv_raw)
+    expect btop_core.has_control_chars(sv_safe.time_text) to be no
+    expect length(sv_safe.time_text) <= 32 to be yes
+    expect btop_core.has_control_chars(sv_safe.uptime.text) to be no
+    expect length(sv_safe.uptime.text) <= 64 to be yes
+    expect btop_core.has_control_chars(sv_safe.proc_root) to be no
+    expect length(sv_safe.errors) to be 1
+    expect btop_core.has_control_chars(sv_safe.errors[0]) to be no
+    expect sv_safe.memory.used_percent to be 60
+    expect sv_safe.load.total_tasks to be 3
+    set sv_empty to btop_core.snapshot_view_safe(nothing)
+    expect sv_empty.time_text to be "00:00:00"
+    expect sv_empty.proc_root to be "/proc"
+end

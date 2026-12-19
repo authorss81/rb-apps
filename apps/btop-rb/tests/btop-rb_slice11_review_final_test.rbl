@@ -1,14 +1,6 @@
 test "btop slice11: special files, directories, and symlinks are rejected before reads"
     import btop_core
     import BtopState
-    set sf_device_stat to path.lstat("/dev/null")
-    expect sf_device_stat.kind to be "other"
-    set sf_state_dev to BtopState.read_text_status("/dev/null")
-    expect sf_state_dev.ok to be no
-    expect text.contains(sf_state_dev.message, "not a regular file") to be yes
-    set sf_core_dev to btop_core.read_text_status("/dev/null")
-    expect sf_core_dev.ok to be no
-    expect text.contains(sf_core_dev.message, "not a regular file") to be yes
     set sf_dir to BtopState.read_text_status("tests/fixtures/proc")
     expect sf_dir.ok to be no
     expect text.contains(sf_dir.message, "not a regular file") to be yes

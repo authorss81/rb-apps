@@ -1,0 +1,104 @@
+// Btop-rb Slice 15 review hardening: bounded wide clones, CPU invariant
+// clamping, guarded exported helpers, strict path bytes, verified reset
+// deletion, and sanitized console warning paths.
+
+test "btop slice15: wide containers fail clone budget before expansion"
+    import BtopState
+    set wide to [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    set failed to BtopState.clone_state_structural_with_limit(wide, 6)
+    expect failed.ok to be no
+    expect text.contains(failed.message, "budget") to be yes
+    set exact to BtopState.clone_state_structural_with_limit([1, 2], 4)
+    expect exact.ok to be yes
+    expect exact.value[1] to be 2
+    set too_small to BtopState.clone_state_structural_with_limit([1, 2], 3)
+    expect too_small.ok to be no
+    set wide_record to {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8}
+    set rec_failed to BtopState.clone_state_structural_with_limit(wide_record, 5)
+    expect rec_failed.ok to be no
+    set bad_limit to BtopState.clone_state_structural_with_limit([1], "many")
+    expect bad_limit.ok to be no
+end
+
+test "btop slice15: snapshot_cpu_safe enforces non-negative integer bounds"
+    import btop_core
+    import BtopState
+    set hostile to {name: "cpu0", user: -5, nice: 1.9, system: 1e308, idle: "x", iowait: -1, irq: 9007199254740995, softirq: 7, steal: 8, guest: 9, guest_nice: 10, total: -100, busy: 1.5}
+    set safe_cpu to btop_core.snapshot_cpu_safe(hostile, "cpu")
+    expect safe_cpu.user to be 0
+    expect safe_cpu.nice to be 1
+    expect safe_cpu.system to be 9007199254740991
+    expect safe_cpu.idle to be 0
+    expect safe_cpu.iowait to be 0
+    expect safe_cpu.irq to be 9007199254740991
+    expect safe_cpu.total to be 0
+    expect safe_cpu.busy to be 1
+    expect btop_core.snapshot_cpu_safe(nothing, "cpu").name to be "cpu"
+    set snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set poisoned to btop_core.clone_record(snap)
+    set poisoned_cpu to btop_core.snapshot_cpu_safe(hostile, "cpu")
+    set poisoned.cpu to poisoned_cpu
+    set built to btop_core.build_view(snap, poisoned, btop_core.initial_history(2))
+    expect BtopState.baseline_valid(built.history.baseline) to be yes
+    set options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
+    set payload to BtopState.checkpoint_payload(built.history, options)
+    expect BtopState.checkpoint_valid(payload) to be yes
+end
+
+test "btop slice15: exported core helpers tolerate malformed input"
+    import btop_core
+    for each bad_input in [nothing, "text", 42, {name: "cpu0"}]
+        expect btop_core.core_usages(bad_input, bad_input) to be []
+        expect btop_core.core_values(bad_input, "cpu0") to be []
+    end
+    set malformed_cores to [nothing, "cpu", {usage: 10}, {name: 5, usage: 1}, {name: "cpu0", usage: -4}]
+    set usages to btop_core.core_usages([nothing, {name: "cpu0", total: 10, idle: 5}], malformed_cores)
+    expect length(usages) to be 1
+    expect usages[0].name to be "cpu0"
+    set malformed_history to [nothing, {name: "cpu0", values: "nope"}, {name: "cpu1", values: [1, 2]}]
+    expect btop_core.core_values(malformed_history, "cpu0") to be []
+    expect btop_core.core_values(malformed_history, "cpu1") to be [1, 2]
+    expect btop_core.core_values(malformed_history, "missing") to be []
+    expect btop_core.core_values(malformed_history, nothing) to be []
+end
+
+test "btop slice15: path validation rejects trimmed and raw control mismatches"
+    import btop_core
+    import BtopState
+    for each padded in [" tests/fixtures/proc/stat", "tests/fixtures/proc/stat ", "tests/fixtures/proc/stat\n", "\ttests/fixtures/proc/stat"]
+        expect BtopState.path_is_safe(padded) to be no
+        expect BtopState.path_valid(padded) to be no
+        expect BtopState.read_text_status(padded).ok to be no
+        expect btop_core.path_is_safe(padded) to be no
+    end
+    expect BtopState.path_is_safe("tests/fixtures/proc/stat") to be yes
+    set reset_padded to {reset_history: yes, history: " tests/fixtures/tmp-btop-s15-reset.ckpt ", force: yes}
+    set padded_result to btop_core.reset_history(reset_padded)
+    expect padded_result.ok to be no
+end
+
+test "btop slice15: reset_history removes primary and backup without resurrection"
+    import btop_core
+    import BtopState
+    set reset_path to "tests/fixtures/tmp-btop-s15-reset.ckpt"
+    BtopState.remove_file_quiet(reset_path)
+    BtopState.remove_file_quiet(reset_path + ".bak")
+    files.write(reset_path, "ordinary primary\n")
+    files.write(reset_path + ".bak", "ordinary backup\n")
+    set reset_result to btop_core.reset_history({reset_history: yes, history: reset_path, force: yes})
+    expect reset_result.ok to be yes
+    expect reset_result.deleted to be yes
+    expect BtopState.path_stat_status(reset_path).ok to be no
+    expect BtopState.path_stat_status(reset_path + ".bak").ok to be no
+    set opened to btop_core.open_history(btop_core.parse_args(["--capacity=2", "--history=" + reset_path, "--interval=0", "--no-lock"]))
+    expect opened.loaded.backup_used to be no
+    expect opened.loaded.recovered to be no
+end
+
+test "btop slice15: once_result warning message is sanitized"
+    import btop_core
+    set bad_path to "tests/fixtures/tmp-btop-s15-" + bytes.text([7]) + ".ckpt"
+    set bad_options to btop_core.parse_args(["--once", "--capacity=2", "--history=" + bad_path, "--interval=0", "--no-lock"])
+    set result to btop_core.once_result(bad_options)
+    expect text.contains(result.message, bytes.text([7])) to be no
+end

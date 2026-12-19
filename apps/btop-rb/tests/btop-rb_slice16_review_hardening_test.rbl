@@ -1,0 +1,119 @@
+// Btop-rb Slice 16 review hardening: exact decimal token bounds before float
+// conversion, clone budget above the validated history bound, complete BMP
+// emoji/zero-width cell widths, bounded CPU duplicate detection, and
+// rename-then-verify lock release.
+
+test "btop slice16: clone budget exceeds maximum validated history tree"
+    import BtopState
+    expect BtopState.clone_node_budget() > BtopState.history_sample_limit() * 4 to be yes
+    // Build a reasonably large history and prove clone/save still detach it.
+    set sb_history to BtopState.empty_history_record(5000, 0)
+    set sb_cpu to []
+    set sb_i to 0
+    while sb_i < 5000
+        set sb_cpu to push(sb_cpu, sb_i)
+        set sb_i to sb_i + 1
+    end
+    set sb_history.cpu to sb_cpu
+    set sb_clone to BtopState.clone_state(sb_history)
+    expect is_record(sb_clone) to be yes
+    expect length(sb_clone.cpu) to be 5000
+    set sb_clone.cpu to push(sb_clone.cpu, 99999)
+    expect length(sb_history.cpu) to be 5000
+    set sb_fallback to BtopState.empty_history_record(2, 3)
+    expect sb_fallback.capacity to be 2
+    expect sb_fallback.errors to be 3
+    expect sb_fallback.cpu to be []
+end
+
+test "btop slice16: exact decimal tokens cannot round under MAX_SAFE_INTEGER"
+    import btop_core
+    import BtopState
+    expect BtopState.integer_or_value("9007199254740993", 7) to be 7
+    expect BtopState.integer_or_value("-9007199254740993", 7) to be 7
+    expect BtopState.integer_or_value("9007199254740991", 0) to be 9007199254740991
+    expect BtopState.integer_or_value("-9007199254740991", 0) to be -9007199254740991
+    expect BtopState.number_or_value("9007199254740993", 7) to be 7
+    expect BtopState.number_or_value("9007199254740993.0", 7) to be 7
+    expect BtopState.number_or_value("9007199254740991.5", 7) to be 7
+    expect BtopState.number_or_value("9007199254740991.0", 0) to be 9007199254740991
+    expect BtopState.number_or_value("9007199254740995", 7) to be 7
+    expect BtopState.number_or_value("0.5", 0) to be 0.5
+    expect btop_core.number_or("9007199254740993", 7) to be 7
+    expect btop_core.number_or("-9007199254740993", 7) to be 7
+    expect btop_core.number_or("9007199254740991", 0) to be 9007199254740991
+    expect btop_core.digits_to_number("9007199254740993", 9007199254740991) is nothing to be yes
+    expect btop_core.digits_to_number("9007199254740991", 9007199254740991) to be 9007199254740991
+    set exact_args to btop_core.parse_args(["--max-refreshes=9007199254740993", "--no-lock"])
+    expect length(exact_args.errors) >= 1 to be yes
+    set exact_cap to btop_core.parse_args(["--capacity=9007199254740993", "--no-lock"])
+    expect length(exact_cap.errors) >= 1 to be yes
+end
+
+test "btop slice16: BMP emoji wide and Hangul Jamo zero-width cells"
+    import btop_core
+    set wide_chars to [bytes.text([226, 152, 148]), bytes.text([226, 152, 149]), bytes.text([226, 154, 161]), bytes.text([226, 156, 133]), bytes.text([226, 140, 154]), bytes.text([226, 173, 144]), bytes.text([226, 157, 140])]
+    for each wide_char in wide_chars
+        expect btop_core.display_text_width(wide_char) to be 2
+        set wide_trunc to btop_core.truncate_display_text("A" + wide_char + "B", 2)
+        expect wide_trunc to be "A"
+        set wide_fit to btop_core.fit("A" + wide_char + "B", 4)
+        expect btop_core.display_text_width(wide_fit) <= 4 to be yes
+    end
+    set jamo_filler to bytes.text([225, 133, 160])
+    expect btop_core.display_text_width("A" + jamo_filler + "B") to be 2
+    set zwj to bytes.text([226, 128, 141])
+    expect btop_core.display_text_width("A" + zwj + "B") to be 2
+end
+
+test "btop slice16: duplicate cpu names are detected with bounded work"
+    import btop_core
+    set line0 to "cpu0 1 2 3 4 5 6 7 8 9 0"
+    set line1 to "cpu1 1 2 3 4 5 6 7 8 9 0"
+    set lines to []
+    set dup_i to 0
+    while dup_i < 3000
+        set lines to push(lines, line0)
+        set dup_i to dup_i + 1
+    end
+    set lines to push(lines, line1)
+    set parsed to btop_core.parse_cpu_lines(lines)
+    expect length(parsed.cores) to be 2
+    expect parsed.duplicate_cores to be yes
+    // Distinct names that map to the same numeric suffix remain distinct cores.
+    set zero_named to btop_core.parse_cpu_lines(["cpu1 1 2 3 4 5 6 7 8 9 0", "cpu0001 1 2 3 4 5 6 7 8 9 0"])
+    expect length(zero_named.cores) to be 2
+    expect zero_named.duplicate_cores to be no
+    set named_high to btop_core.parse_cpu_lines(["cpu9999 1 2 3 4 5 6 7 8 9 0"])
+    expect length(named_high.cores) to be 1
+    expect named_high.cores[0].name to be "cpu9999"
+end
+
+test "btop slice16: lock release detaches and verifies without leftovers"
+    import BtopState
+    set rel_nonce to text.replace(uuid.generate(), "-", "")
+    set rel_lock to "tests/fixtures/tmp-btop-s16-" + rel_nonce + ".lock"
+    set rel_root to "tests/fixtures/fake-proc"
+    BtopState.remove_file_quiet(rel_lock)
+    expect BtopState.acquire_lock(rel_lock, 11111, "s16-owner", rel_root).ok to be yes
+    set rel_before to files.read(rel_lock)
+    set rel_wrong to BtopState.release_lock_session_for_root(rel_lock, 11111, "other-session", rel_root)
+    expect rel_wrong.ok to be no
+    expect files.exists(rel_lock) to be yes
+    expect files.read(rel_lock) to be rel_before
+    set rel_ok to BtopState.release_lock_session_for_root(rel_lock, 11111, "s16-owner", rel_root)
+    expect rel_ok.ok to be yes
+    expect files.exists(rel_lock) to be no
+    set leftovers to []
+    for each rel_name in path.list("tests/fixtures")
+        if text.starts_with(rel_name, "tmp-btop-s16-" + rel_nonce) then
+            set leftovers to push(leftovers, rel_name)
+        end
+    end
+    expect length(leftovers) to be 0
+    set io_status to BtopState.io_hardening_status()
+    expect io_status.descriptor_io to be no
+    expect io_status.race_free to be no
+    expect io_status.exclusive_create to be yes
+    expect io_status.atomic_rename to be yes
+end
