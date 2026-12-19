@@ -705,7 +705,10 @@ module AppRestic
     end
 
     to open_remote_store(ors_base, ors_mirror_uri)
-        if not is_text(ors_base) or trim(ors_base) is "" then
+        if not is_text(ors_base) then
+            give back {ok: no, store: nothing, message: "Remote store base URL must be non-empty text."}
+        end
+        if trim(ors_base) is "" then
             give back {ok: no, store: nothing, message: "Remote store base URL must be non-empty text."}
         end
         set ors_store to {kind: "remote", base: ors_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}
@@ -1346,7 +1349,7 @@ module AppRestic
         if is_number(opr_config.iterations) is no then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository iterations must be a number."}
         end
-        if floor(opr_config.iterations) < MIN_HASH_ITERATIONS or floor(opr_config.iterations) > MAX_ITERATIONS then
+        if floor(opr_config.iterations) is not opr_config.iterations or floor(opr_config.iterations) < MIN_HASH_ITERATIONS or floor(opr_config.iterations) > MAX_ITERATIONS then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository iterations are outside the supported range."}
         end
         if not is_text(opr_config.key) or not is_text(opr_config.check) then
@@ -1607,6 +1610,12 @@ module AppRestic
     end
 
     to upload_part_count(upc_total, upc_size)
+        if is_number(upc_total) is no or is_number(upc_size) is no then
+            give back 1
+        end
+        if upc_total < 0 then
+            set upc_total to 0
+        end
         set upc_part to floor(upc_size)
         if upc_part < 1 then
             set upc_part to 1
@@ -1698,6 +1707,9 @@ module AppRestic
             give back no
         end
         if is_number(vur_upload.total_parts) is no then
+            give back no
+        end
+        if floor(vur_upload.total_parts) is not vur_upload.total_parts then
             give back no
         end
         if floor(vur_upload.total_parts) is not length(vur_upload.parts) then
@@ -1924,6 +1936,8 @@ module AppRestic
                 give back {ok: no, code: "upload_conflict", upload: upr_loaded.upload, resumed: 0, message: "Upload id " + upr_upload_id + " belongs to different content."}
             end
             set upr_manifest to upr_loaded.upload
+        else if upr_loaded.code is not "upload_missing" then
+            give back {ok: no, code: upr_loaded.code, upload: nothing, resumed: 0, message: upr_loaded.message}
         else
             set upr_started to upload_begin(upr_store, upr_upload_id, upr_pack_key, upr_text, upr_size)
             if upr_started.ok is no then
@@ -1952,11 +1966,18 @@ module AppRestic
     end
 
     to write_pack(wp_store, wp_master, wp_chunks, wp_options)
+        if not is_list(wp_chunks) then
+            give back {ok: no, code: "invalid_argument", pack: nothing, dedup: no, resumed: 0, message: "Pack chunks must be a list."}
+        end
         if length(wp_chunks) is 0 then
             give back {ok: yes, code: "", pack: nothing, dedup: yes, resumed: 0, message: ""}
         end
+        set wp_part_raw to option_get(wp_options, "part_size", DEFAULT_PART_SIZE)
+        if is_number(wp_part_raw) is no then
+            give back {ok: no, code: "invalid_argument", pack: nothing, dedup: no, resumed: 0, message: "Pack part size must be a number."}
+        end
         set wp_built to build_pack(wp_master, wp_chunks)
-        set wp_part_size to floor(option_get(wp_options, "part_size", DEFAULT_PART_SIZE))
+        set wp_part_size to floor(wp_part_raw)
         set wp_upload_id to to_text(option_get(wp_options, "upload_id", ""))
         if wp_upload_id is "" then
             set wp_upload_id to slice_hex(hash.sha256("app-restic:upload:" + wp_built.key + ":" + hash.sha256(wp_built.text)), 0, 32)
@@ -1996,6 +2017,9 @@ module AppRestic
     end
 
     to pack_writer_new(pwn_store, pwn_master, pwn_target)
+        if is_number(pwn_target) is no then
+            set pwn_target to DEFAULT_PACK_SIZE
+        end
         set pwn_size to floor(pwn_target)
         if pwn_size < 64 then
             set pwn_size to 64
@@ -2126,7 +2150,11 @@ module AppRestic
         if li_loaded.locked is no then
             give back {ok: yes, locked: no, stale: no, lock: nothing, code: "", message: ""}
         end
-        set li_stale to lock_is_stale(li_loaded.lock, floor(option_get(li_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS)))
+        set li_seconds to option_get(li_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS)
+        if is_number(li_seconds) is no then
+            set li_seconds to DEFAULT_LOCK_STALE_SECONDS
+        end
+        set li_stale to lock_is_stale(li_loaded.lock, floor(li_seconds))
         give back {ok: yes, locked: yes, stale: li_stale, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "", message: ""}
     end
 
@@ -2363,8 +2391,27 @@ module AppRestic
         if is_number(lsr_snapshot.summary.files) is no or is_number(lsr_snapshot.summary.bytes) is no or is_number(lsr_snapshot.summary.chunks) is no then
             give back {ok: no, snapshot: nothing, message: "Snapshot summary is malformed: " + lsr_id}
         end
+        if floor(lsr_snapshot.summary.files) is not lsr_snapshot.summary.files then
+            give back {ok: no, snapshot: nothing, message: "Snapshot summary is malformed: " + lsr_id}
+        end
+        if floor(lsr_snapshot.summary.bytes) is not lsr_snapshot.summary.bytes then
+            give back {ok: no, snapshot: nothing, message: "Snapshot summary is malformed: " + lsr_id}
+        end
+        if floor(lsr_snapshot.summary.chunks) is not lsr_snapshot.summary.chunks then
+            give back {ok: no, snapshot: nothing, message: "Snapshot summary is malformed: " + lsr_id}
+        end
+        if lsr_snapshot.summary.files < 0 or lsr_snapshot.summary.bytes < 0 or lsr_snapshot.summary.chunks < 0 then
+            give back {ok: no, snapshot: nothing, message: "Snapshot summary is malformed: " + lsr_id}
+        end
         if lsr_snapshot.tags is not nothing and not is_list(lsr_snapshot.tags) then
             give back {ok: no, snapshot: nothing, message: "Snapshot tags are malformed: " + lsr_id}
+        end
+        if is_list(lsr_snapshot.tags) then
+            for each lsr_tag in lsr_snapshot.tags
+                if not is_text(lsr_tag) then
+                    give back {ok: no, snapshot: nothing, message: "Snapshot tags are malformed: " + lsr_id}
+                end
+            end
         end
         if not is_text(lsr_snapshot.host) or is_number(lsr_snapshot.time) is no then
             give back {ok: no, snapshot: nothing, message: "Snapshot metadata is malformed: " + lsr_id}
@@ -2378,24 +2425,34 @@ module AppRestic
         for each lsr_file in lsr_snapshot.files
             if not is_record(lsr_file) then
                 set lsr_bad_entry to yes
-            else if not is_text(lsr_file.path) or is_number(lsr_file.size) is no or not is_list(lsr_file.chunks) then
+            else if not is_text(lsr_file.path) then
                 set lsr_bad_entry to yes
-            else if floor(lsr_file.size) < 0 then
+            else if is_number(lsr_file.size) is no then
+                set lsr_bad_entry to yes
+            else if floor(lsr_file.size) is not lsr_file.size then
+                set lsr_bad_entry to yes
+            else if lsr_file.size < 0 then
+                set lsr_bad_entry to yes
+            else if not is_list(lsr_file.chunks) then
                 set lsr_bad_entry to yes
             else
                 set lsr_file_bytes to 0
                 for each lsr_chunk in lsr_file.chunks
                     if not is_record(lsr_chunk) then
                         set lsr_bad_entry to yes
-                    else if is_valid_id(lsr_chunk.id) is no or is_number(lsr_chunk.size) is no then
+                    else if is_valid_id(lsr_chunk.id) is no then
                         set lsr_bad_entry to yes
-                    else if floor(lsr_chunk.size) < 0 then
+                    else if is_number(lsr_chunk.size) is no then
+                        set lsr_bad_entry to yes
+                    else if floor(lsr_chunk.size) is not lsr_chunk.size then
+                        set lsr_bad_entry to yes
+                    else if lsr_chunk.size < 0 then
                         set lsr_bad_entry to yes
                     else
-                        set lsr_file_bytes to lsr_file_bytes + floor(lsr_chunk.size)
+                        set lsr_file_bytes to lsr_file_bytes + lsr_chunk.size
                     end
                 end
-                if lsr_file_bytes is not floor(lsr_file.size) then
+                if lsr_file_bytes is not lsr_file.size then
                     set lsr_bad_entry to yes
                 end
             end
@@ -2407,6 +2464,89 @@ module AppRestic
             give back {ok: no, snapshot: nothing, message: "Snapshot id does not match its content: " + lsr_id}
         end
         give back {ok: yes, snapshot: lsr_snapshot, message: ""}
+    end
+
+    to key_id_for(kif_master_hex)
+        give back slice_hex(hash.sha256("app-restic:key:" + to_text(kif_master_hex)), 0, 32)
+    end
+
+    to repo_key_matches(rkm_repo)
+        if not is_record(rkm_repo) then
+            give back no
+        end
+        if not is_record(rkm_repo.config) then
+            give back no
+        end
+        if rkm_repo.config.key_id is nothing or rkm_repo.config.key_id is "" then
+            give back yes
+        end
+        if is_text(rkm_repo.master_key) is no then
+            give back no
+        end
+        give back key_id_for(rkm_repo.master_key) is rkm_repo.config.key_id
+    end
+
+    // Re-read and authenticate the config from the store instead of trusting
+    // the in-memory record.  This catches a config tampered after open.
+    to check_config(cc_repo)
+        set cc_read to store_get(cc_repo.store, CONFIG_KEY)
+        if cc_read.ok is no or cc_read.found is no then
+            give back {ok: no, code: "config_missing", errors: ["Repository config is missing or unreadable."]}
+        end
+        set cc_parsed to nothing
+        try
+            set cc_parsed to json.parse(cc_read.text)
+        catch cc_parse_error
+            give back {ok: no, code: "config_corrupt", errors: ["Repository config is not valid JSON."]}
+        end
+        if not is_record(cc_parsed) then
+            give back {ok: no, code: "config_corrupt", errors: ["Repository config is malformed."]}
+        end
+        set cc_errors to []
+        if cc_parsed.version is not FORMAT_VERSION then
+            append("cc_errors", "Repository config has an unsupported version.")
+        end
+        if is_hex_string(cc_parsed.salt) is no then
+            append("cc_errors", "Repository config salt is malformed.")
+        end
+        if is_number(cc_parsed.iterations) is no then
+            append("cc_errors", "Repository config iterations are outside the supported range.")
+        else if floor(cc_parsed.iterations) is not cc_parsed.iterations then
+            append("cc_errors", "Repository config iterations are outside the supported range.")
+        else if floor(cc_parsed.iterations) < MIN_HASH_ITERATIONS then
+            append("cc_errors", "Repository config iterations are outside the supported range.")
+        else if floor(cc_parsed.iterations) > MAX_ITERATIONS then
+            append("cc_errors", "Repository config iterations are outside the supported range.")
+        end
+        if not is_text(cc_parsed.key) or not is_text(cc_parsed.check) then
+            append("cc_errors", "Repository config key material is malformed.")
+        end
+        if cc_parsed.repo_id is not nothing and cc_parsed.repo_id is not "" and is_hex_text(cc_parsed.repo_id, 32) is no then
+            append("cc_errors", "Repository config repo id is malformed.")
+        end
+        if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" and is_hex_text(cc_parsed.key_id, 32) is no then
+            append("cc_errors", "Repository config key id is malformed.")
+        end
+        set cc_chunker to normalize_chunker(cc_parsed.chunker)
+        if cc_chunker.ok is no then
+            append("cc_errors", "Repository config chunker is malformed.")
+        end
+        if is_text(cc_repo.master_key) then
+            if length(cc_repo.master_key) >= 2 then
+                if cc_parsed.mac is not config_mac(cc_parsed, cc_repo.master_key) then
+                    append("cc_errors", "Repository config authentication code does not match its contents.")
+                end
+                if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" then
+                    if key_id_for(cc_repo.master_key) is not cc_parsed.key_id then
+                        append("cc_errors", "Repository config key id does not match the master key (key mismatch).")
+                    end
+                end
+            end
+        end
+        if length(cc_errors) > 0 then
+            give back {ok: no, code: "config_tampered", errors: cc_errors}
+        end
+        give back {ok: yes, code: "", errors: []}
     end
 
     to metadata_for(metadata_value, metadata_path)
@@ -2429,6 +2569,56 @@ module AppRestic
     end
 
     to backup_impl(bk_repo, bk_sources, bk_options)
+        if repo_key_matches(bk_repo) is no then
+            give back {ok: no, code: "key_mismatch", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Repository master key does not match config key id (key mismatch)."], message: "Repository master key does not match config key id (key mismatch)."}
+        end
+        set bk_config_checked to check_config(bk_repo)
+        if bk_config_checked.ok is no then
+            give back {ok: no, code: bk_config_checked.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: bk_config_checked.errors, message: join(bk_config_checked.errors, " ")}
+        end
+        set bk_time_opt to option_get(bk_options, "time", time.now().seconds)
+        if is_number(bk_time_opt) is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup time must be a number."], message: "Backup time must be a number."}
+        end
+        set bk_host_opt to option_get(bk_options, "host", DEFAULT_HOST)
+        if not is_text(bk_host_opt) then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup host must be text."], message: "Backup host must be text."}
+        end
+        set bk_tags_opt to option_get(bk_options, "tags", [])
+        if not is_list(bk_tags_opt) then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup tags must be a list."], message: "Backup tags must be a list."}
+        end
+        for each bk_tag_opt in bk_tags_opt
+            if not is_text(bk_tag_opt) then
+                give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup tags must be text."], message: "Backup tags must be text."}
+            end
+        end
+        set bk_min_opt to option_get(bk_options, "min", nothing)
+        set bk_max_opt to option_get(bk_options, "max", nothing)
+        set bk_divisor_opt to option_get(bk_options, "divisor", nothing)
+        if bk_min_opt is not nothing and is_number(bk_min_opt) is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup chunk minimum must be a number."], message: "Backup chunk minimum must be a number."}
+        end
+        if bk_max_opt is not nothing and is_number(bk_max_opt) is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup chunk maximum must be a number."], message: "Backup chunk maximum must be a number."}
+        end
+        if bk_divisor_opt is not nothing and is_number(bk_divisor_opt) is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup chunk divisor must be a number."], message: "Backup chunk divisor must be a number."}
+        end
+        set bk_pack_size_opt to option_get(bk_options, "pack_size", DEFAULT_PACK_SIZE)
+        if is_number(bk_pack_size_opt) is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup pack size must be a non-negative number."], message: "Backup pack size must be a non-negative number."}
+        end
+        if bk_pack_size_opt < 0 then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup pack size must be a non-negative number."], message: "Backup pack size must be a non-negative number."}
+        end
+        set bk_part_size_opt to option_get(bk_options, "part_size", DEFAULT_PART_SIZE)
+        if is_number(bk_part_size_opt) is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup part size must be a non-negative number."], message: "Backup part size must be a non-negative number."}
+        end
+        if bk_part_size_opt < 0 then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup part size must be a non-negative number."], message: "Backup part size must be a non-negative number."}
+        end
         set bk_disk_index to load_index(bk_repo)
         if bk_disk_index.ok is no then
             give back {ok: no, code: bk_disk_index.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_disk_index.message], message: bk_disk_index.message}
@@ -2464,8 +2654,8 @@ module AppRestic
         set bk_new_chunks to []
         set bk_dry to option_get(bk_options, "dry_run", no)
         set bk_metadata to option_get(bk_options, "metadata", nothing)
-        set bk_writer to pack_writer_new(bk_repo.store, bk_repo.master_key, option_get(bk_options, "pack_size", DEFAULT_PACK_SIZE))
-        set bk_pack_options to {part_size: option_get(bk_options, "part_size", DEFAULT_PART_SIZE)}
+        set bk_writer to pack_writer_new(bk_repo.store, bk_repo.master_key, bk_pack_size_opt)
+        set bk_pack_options to {part_size: bk_part_size_opt}
         for each bk_entry in bk_collected.entries
             set bk_text to ""
             set bk_read_ok to yes
@@ -2535,8 +2725,7 @@ module AppRestic
         for each bk_pack in bk_writer.packs
             set bk_index to index_add_pack(bk_index, bk_pack)
         end
-        set bk_time to option_get(bk_options, "time", time.now().seconds)
-        set bk_snapshot to {version: FORMAT_VERSION, id: "", parent: option_get(bk_options, "parent", nothing), time: bk_time, host: option_get(bk_options, "host", DEFAULT_HOST), tags: option_get(bk_options, "tags", []), paths: bk_sources, summary: {files: length(bk_files), bytes: bk_total_bytes, chunks: bk_total_chunks, new_chunks: length(bk_new_chunks), packs: length(bk_writer.packs)}, files: bk_files}
+        set bk_snapshot to {version: FORMAT_VERSION, id: "", parent: option_get(bk_options, "parent", nothing), time: bk_time_opt, host: bk_host_opt, tags: bk_tags_opt, paths: bk_sources, summary: {files: length(bk_files), bytes: bk_total_bytes, chunks: bk_total_chunks, new_chunks: length(bk_new_chunks), packs: length(bk_writer.packs)}, files: bk_files}
         set bk_id to snapshot_digest(bk_snapshot)
         set bk_snapshot.id to bk_id
         if bk_dry is no then
@@ -2636,7 +2825,12 @@ module AppRestic
         for each rs_plan_file in rs_loaded.snapshot.files
             set rs_plan_name to rs_plan_file.path
             if rs_flat is yes then
-                set rs_plan_name to to_text(path.filename(rs_plan_file.path))
+                set rs_flat_plan to path.filename(rs_plan_file.path)
+                if rs_flat_plan is nothing then
+                    set rs_plan_name to ""
+                else
+                    set rs_plan_name to to_text(rs_flat_plan)
+                end
             end
             if unsafe_restore_path(rs_plan_name) is no then
                 if list_contains(rs_planned, rs_plan_name) then
@@ -2652,7 +2846,12 @@ module AppRestic
         for each rs_file in rs_loaded.snapshot.files
             set rs_name to rs_file.path
             if rs_flat is yes then
-                set rs_name to to_text(path.filename(rs_file.path))
+                set rs_flat_name to path.filename(rs_file.path)
+                if rs_flat_name is nothing then
+                    set rs_name to ""
+                else
+                    set rs_name to to_text(rs_flat_name)
+                end
             end
             set rs_ready to yes
             if unsafe_restore_path(rs_name) is yes then
@@ -2703,83 +2902,6 @@ module AppRestic
             give back {ok: no, restored: rs_restored, errors: rs_errors, message: join(rs_errors, " ")}
         end
         give back {ok: yes, restored: rs_restored, errors: [], message: ""}
-    end
-
-    to key_id_for(kif_master_hex)
-        give back slice_hex(hash.sha256("app-restic:key:" + to_text(kif_master_hex)), 0, 32)
-    end
-
-    to repo_key_matches(rkm_repo)
-        if not is_record(rkm_repo) then
-            give back no
-        end
-        if not is_record(rkm_repo.config) then
-            give back no
-        end
-        if rkm_repo.config.key_id is nothing or rkm_repo.config.key_id is "" then
-            give back yes
-        end
-        if is_text(rkm_repo.master_key) is no then
-            give back no
-        end
-        give back key_id_for(rkm_repo.master_key) is rkm_repo.config.key_id
-    end
-
-    // Re-read and authenticate the config from the store instead of trusting
-    // the in-memory record.  This catches a config tampered after open.
-    to check_config(cc_repo)
-        set cc_read to store_get(cc_repo.store, CONFIG_KEY)
-        if cc_read.ok is no or cc_read.found is no then
-            give back {ok: no, code: "config_missing", errors: ["Repository config is missing or unreadable."]}
-        end
-        set cc_parsed to nothing
-        try
-            set cc_parsed to json.parse(cc_read.text)
-        catch cc_parse_error
-            give back {ok: no, code: "config_corrupt", errors: ["Repository config is not valid JSON."]}
-        end
-        if not is_record(cc_parsed) then
-            give back {ok: no, code: "config_corrupt", errors: ["Repository config is malformed."]}
-        end
-        set cc_errors to []
-        if cc_parsed.version is not FORMAT_VERSION then
-            append("cc_errors", "Repository config has an unsupported version.")
-        end
-        if is_hex_string(cc_parsed.salt) is no then
-            append("cc_errors", "Repository config salt is malformed.")
-        end
-        if is_number(cc_parsed.iterations) is no or floor(cc_parsed.iterations) is not cc_parsed.iterations or floor(cc_parsed.iterations) < MIN_HASH_ITERATIONS or floor(cc_parsed.iterations) > MAX_ITERATIONS then
-            append("cc_errors", "Repository config iterations are outside the supported range.")
-        end
-        if not is_text(cc_parsed.key) or not is_text(cc_parsed.check) then
-            append("cc_errors", "Repository config key material is malformed.")
-        end
-        if cc_parsed.repo_id is not nothing and cc_parsed.repo_id is not "" and is_hex_text(cc_parsed.repo_id, 32) is no then
-            append("cc_errors", "Repository config repo id is malformed.")
-        end
-        if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" and is_hex_text(cc_parsed.key_id, 32) is no then
-            append("cc_errors", "Repository config key id is malformed.")
-        end
-        set cc_chunker to normalize_chunker(cc_parsed.chunker)
-        if cc_chunker.ok is no then
-            append("cc_errors", "Repository config chunker is malformed.")
-        end
-        if is_text(cc_repo.master_key) then
-            if length(cc_repo.master_key) >= 2 then
-                if cc_parsed.mac is not config_mac(cc_parsed, cc_repo.master_key) then
-                    append("cc_errors", "Repository config authentication code does not match its contents.")
-                end
-                if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" then
-                    if key_id_for(cc_repo.master_key) is not cc_parsed.key_id then
-                        append("cc_errors", "Repository config key id does not match the master key (key mismatch).")
-                    end
-                end
-            end
-        end
-        if length(cc_errors) > 0 then
-            give back {ok: no, code: "config_tampered", errors: cc_errors}
-        end
-        give back {ok: yes, code: "", errors: []}
     end
 
     // Report objects that exist in the store but are not described by the
@@ -2879,6 +3001,7 @@ module AppRestic
             if ck_code is "" then
                 set ck_code to ck_disk_index.code
             end
+            set ck_repo.index to empty_index()
         else
             set ck_repo.index to ck_disk_index.index
         end
@@ -2888,6 +3011,7 @@ module AppRestic
             if ck_code is "" then
                 set ck_code to ck_disk_snapshots.code
             end
+            set ck_repo.snapshots to empty_snapshots()
         else
             set ck_repo.snapshots to ck_disk_snapshots.snapshots
         end
@@ -3036,6 +3160,10 @@ module AppRestic
     to prune_impl(pr_repo, pr_options)
         if repo_key_matches(pr_repo) is no then
             give back {ok: no, code: "key_mismatch", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: "Repository master key does not match config key id (key mismatch)."}
+        end
+        set pr_config_checked to check_config(pr_repo)
+        if pr_config_checked.ok is no then
+            give back {ok: no, code: pr_config_checked.code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, errors: pr_config_checked.errors, message: join(pr_config_checked.errors, " ")}
         end
         set pr_disk_index to load_index(pr_repo)
         if pr_disk_index.ok is no then
@@ -3238,11 +3366,20 @@ module AppRestic
     end
 
     to stats_repo(st_repo)
+        if not is_record(st_repo) then
+            give back {ok: no, snapshots: 0, files: 0, bytes: 0, chunks: 0, chunk_bytes: 0, errors: ["Repository record is malformed."], repo_id: "", message: "Repository record is malformed."}
+        end
         set st_snapshots to 0
         set st_files to 0
         set st_bytes to 0
         set st_errors to []
-        for each st_id in st_repo.snapshots.ids
+        set st_ids to []
+        if is_record(st_repo.snapshots) then
+            if is_list(st_repo.snapshots.ids) then
+                set st_ids to st_repo.snapshots.ids
+            end
+        end
+        for each st_id in st_ids
             set st_loaded to load_snapshot(st_repo, st_id)
             if st_loaded.ok is no then
                 append("st_errors", st_loaded.message)
@@ -3253,10 +3390,21 @@ module AppRestic
             end
         end
         set st_chunk_bytes to 0
-        for each st_chunk in st_repo.index.chunks
-            set st_chunk_bytes to st_chunk_bytes + st_chunk.size
+        set st_chunks to index_payload(st_repo.index).chunks
+        for each st_chunk in st_chunks
+            if is_record(st_chunk) then
+                if is_number(st_chunk.size) then
+                    set st_chunk_bytes to st_chunk_bytes + st_chunk.size
+                end
+            end
         end
-        give back {ok: length(st_errors) is 0, snapshots: st_snapshots, files: st_files, bytes: st_bytes, chunks: length(st_repo.index.chunks), chunk_bytes: st_chunk_bytes, errors: st_errors, repo_id: st_repo.config.repo_id, message: ""}
+        set st_repo_id to ""
+        if is_record(st_repo.config) then
+            if is_text(st_repo.config.repo_id) then
+                set st_repo_id to st_repo.config.repo_id
+            end
+        end
+        give back {ok: length(st_errors) is 0, snapshots: st_snapshots, files: st_files, bytes: st_bytes, chunks: length(st_chunks), chunk_bytes: st_chunk_bytes, errors: st_errors, repo_id: st_repo_id, message: ""}
     end
 
     to diff_snapshots(df_repo, df_first_id, df_second_id)
@@ -3288,6 +3436,9 @@ module AppRestic
     end
 
     to find_files(ff_repo, ff_pattern)
+        if not is_text(ff_pattern) then
+            give back {ok: no, files: [], errors: ["Find pattern must be text."], message: "Find pattern must be text."}
+        end
         set ffr_results to []
         set ffr_lower to lowercase(ff_pattern)
         set ffr_errors to []
@@ -3319,7 +3470,16 @@ module AppRestic
         if cc_opened.ok is no then
             give back {ok: no, value: nothing, message: cc_opened.error}
         end
-        give back {ok: yes, value: bytes.text(cc_opened.value), message: ""}
+        if hash.sha256(cc_opened.value) is not cc_id then
+            give back {ok: no, value: nothing, message: "Chunk content does not match id " + cc_id + " (tampered chunk)."}
+        end
+        set cc_text to nothing
+        try
+            set cc_text to bytes.text(cc_opened.value)
+        catch cc_text_error
+            give back {ok: no, value: nothing, message: "Chunk is not valid text."}
+        end
+        give back {ok: yes, value: cc_text, message: ""}
     end
 
     to cat_snapshot(cs_repo, cs_id)
@@ -3517,7 +3677,7 @@ module AppRestic
 
     to format_snapshot_line(fs_line)
         set fsl_tags to ""
-        if length(fs_line.tags) > 0 then
+        if is_list(fs_line.tags) and length(fs_line.tags) > 0 then
             set fsl_tags to " [" + join(fs_line.tags, ",") + "]"
         end
         give back slice_hex(fs_line.id, 0, 12) + "  " + to_text(fs_line.time) + "  " + fs_line.host + fsl_tags + "  files: " + to_text(fs_line.summary.files) + " bytes: " + to_text(fs_line.summary.bytes)

@@ -1,0 +1,319 @@
+// Adversarial and failure-path coverage for helpers and code paths that the
+// earlier suites only exercised on their happy path.
+test "adversarial crypto nonce and chunk helper edges"
+    import AppRestic
+    expect is_text(AppRestic.current_host()) to be yes
+    expect contains(AppRestic.current_owner(), "pid:") to be yes
+    expect AppRestic.chunk_nonce("abc") to be AppRestic.chunk_nonce("abc")
+    expect AppRestic.chunk_nonce("abc") is not AppRestic.chunk_nonce("abd") to be yes
+    expect AppRestic.is_hex_string(AppRestic.chunk_nonce("abc")) to be yes
+    expect AppRestic.snapshot_nonce("abc") to be AppRestic.snapshot_nonce("abc")
+    expect AppRestic.snapshot_nonce("abc") is not AppRestic.chunk_nonce("abc") to be yes
+    set t_chunker to AppRestic.default_chunker()
+    expect t_chunker.max to be 4096
+    expect t_chunker.divisor to be 1024
+    expect t_chunker.window to be 48
+    set t_msg to bytes.from_text("message")
+    set t_key to [1, 2, 3]
+    set t_mac to AppRestic.hmac_bytes(t_key, t_msg)
+    expect length(t_mac) to be 32
+    expect length(t_msg) to be 7
+    expect length(t_key) to be 3
+    expect AppRestic.equal_bytes([], []) to be yes
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    expect AppRestic.seal_bytes_with_nonce(t_master, [], "00112233445566778899aabbccddeeff") is not "" to be yes
+    set t_empty_sealed to AppRestic.seal_bytes_with_nonce(t_master, [], "00112233445566778899aabbccddeeff")
+    expect AppRestic.open_bytes(t_master, t_empty_sealed).ok to be yes
+    expect AppRestic.open_bytes(t_master, t_empty_sealed).value to be []
+    set t_a to AppRestic.seal_with_nonce(t_master, "payload", "00112233445566778899aabbccddeeff")
+    set t_b to AppRestic.seal_with_nonce(t_master, "payload", "ffeeddccbbaa99887766554433221100")
+    expect t_a is not t_b to be yes
+    expect AppRestic.open(t_master, t_b).value to be "payload"
+    set t_unicode to "héllo 世界\n"
+    set t_bytes to bytes.from_text(t_unicode)
+    set t_chunks to AppRestic.chunk_bytes(t_bytes, 1, 3, 2)
+    set t_joined to []
+    for each t_chunk in t_chunks
+        expect t_chunk.size <= 3 to be yes
+        expect t_chunk.size > 0 to be yes
+        set t_joined to chain(t_joined, t_chunk.data)
+    end
+    expect t_joined to be t_bytes
+    set t_clamped to AppRestic.chunk_bytes([1, 2, 3, 4], "bad", nothing, "bad")
+    expect length(t_clamped) to be 4
+    expect AppRestic.slice_hex("abcd", 1, 2) to be "bc"
+    expect AppRestic.byte_slice([1, 2, 3], 1.9, 1.9) to be [2]
+end
+
+test "adversarial index and snapshot metadata validation"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_adv_meta").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    expect AppRestic.index_packs("bad") to be []
+    expect AppRestic.index_packs({packs: "bad"}) to be []
+    expect AppRestic.index_normalized(nothing).version to be 1
+    expect AppRestic.snapshots_normalized("bad").ids to be []
+    expect AppRestic.snapshots_mac([], 123) to be ""
+    expect AppRestic.snapshots_mac([], "zz") to be ""
+    expect AppRestic.config_mac(t_repo.config, nothing) to be ""
+    expect AppRestic.config_payload(t_repo.config).repo_id to be t_repo.config.repo_id
+    expect AppRestic.option_get("bad", "host", "default") to be "default"
+    set t_index to AppRestic.empty_index()
+    set t_index to AppRestic.index_remove(t_index, hash.sha256("absent"))
+    expect length(t_index.chunks) to be 0
+    set t_valid_id to hash.sha256("adversarial key id")
+    expect AppRestic.pack_key(t_valid_id) to be "pack-" + t_valid_id
+    expect AppRestic.is_safe_component(AppRestic.snapshot_key("../../bad")) to be yes
+    expect AppRestic.is_safe_component(AppRestic.chunk_key(nothing)) to be yes
+    expect AppRestic.upload_meta_key(nothing) to be "upload-meta-" + hash.sha256("app-restic:invalid-upload:" + json.stringify(nothing))
+    expect AppRestic.upload_part_key(nothing, 1) is not "" to be yes
+    expect AppRestic.upload_part_count("bad", 2) to be 1
+    expect AppRestic.upload_part_count(-5, 2) to be 1
+    expect AppRestic.upload_parts_meta(123, 4) to be []
+    expect AppRestic.upload_part_text("abcdef", 1.9, 2.9) to be "cd"
+    set t_missing_store to AppRestic.store_open("tests/restic_adv_missing_meta").store
+    AppRestic.remove_repo(t_missing_store)
+    expect AppRestic.load_index({store: t_missing_store, master_key: t_repo.master_key}).code to be "index_missing"
+    expect AppRestic.load_snapshots({store: t_missing_store, master_key: t_repo.master_key}).code to be "snapshots_missing"
+
+    files.write("tests/restic_adv_meta.txt", "adversarial metadata payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_adv_meta.txt"], {time: 40000, host: "adv"})
+    expect t_backup.ok to be yes
+    set t_orig_text to AppRestic.open(t_repo.master_key, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text).value
+    set t_bad_snap to json.parse(t_orig_text)
+    set t_bad_file to t_bad_snap.files[0]
+    set t_bad_file.size to t_bad_file.size + 0.5
+    set t_bad_snap.files to [t_bad_file]
+    set t_bad_id to AppRestic.snapshot_digest(t_bad_snap)
+    set t_bad_snap.id to t_bad_id
+    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
+    set t_loaded to AppRestic.load_snapshot(t_repo, t_bad_id)
+    expect t_loaded.ok to be no
+    expect contains(t_loaded.message, "malformed") to be yes
+
+    set t_bad_snap to json.parse(t_orig_text)
+    set t_bad_file to t_bad_snap.files[0]
+    set t_bad_chunk to t_bad_file.chunks[0]
+    set t_bad_chunk.size to t_bad_chunk.size + 0.5
+    set t_bad_file.size to t_bad_file.size + 0.5
+    set t_bad_file.chunks to [t_bad_chunk]
+    set t_bad_snap.files to [t_bad_file]
+    set t_bad_id to AppRestic.snapshot_digest(t_bad_snap)
+    set t_bad_snap.id to t_bad_id
+    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
+    expect AppRestic.load_snapshot(t_repo, t_bad_id).ok to be no
+
+    set t_bad_snap to json.parse(t_orig_text)
+    set t_summary to t_bad_snap.summary
+    set t_summary.files to t_summary.files + 0.5
+    set t_bad_snap.summary to t_summary
+    set t_bad_id to AppRestic.snapshot_digest(t_bad_snap)
+    set t_bad_snap.id to t_bad_id
+    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
+    expect AppRestic.load_snapshot(t_repo, t_bad_id).ok to be no
+
+    set t_bad_snap to json.parse(t_orig_text)
+    set t_bad_snap.tags to [123]
+    set t_bad_id to AppRestic.snapshot_digest(t_bad_snap)
+    set t_bad_snap.id to t_bad_id
+    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
+    expect AppRestic.load_snapshot(t_repo, t_bad_id).ok to be no
+
+    set t_pack_key to "pack-" + hash.sha256("adversarial upload manifest")
+    set t_begin to AppRestic.upload_begin(t_store, "adv-frac", t_pack_key, "abcdefgh", 4)
+    expect t_begin.ok to be yes
+    set t_frac to json.parse(json.stringify(t_begin.upload))
+    set t_frac.total_parts to t_frac.total_parts + 0.5
+    expect AppRestic.valid_upload_record(t_frac) to be no
+    expect AppRestic.upload_abort(t_store, "adv-frac").ok to be yes
+
+    set t_original_config to AppRestic.store_get(t_store, "config").text
+    set t_bad_config to json.parse(t_original_config)
+    set t_bad_config.iterations to 2.5
+    AppRestic.store_put(t_store, "config", json.stringify(t_bad_config))
+    set t_bad_open to AppRestic.open_repo(t_store, "master")
+    expect t_bad_open.ok to be no
+    expect t_bad_open.code to be "config_corrupt"
+    AppRestic.store_put(t_store, "config", t_original_config)
+    files.delete("tests/restic_adv_meta.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial backup config key and option failures leave repository intact"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_adv_backup").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    files.write("tests/restic_adv_backup.txt", "adversarial backup payload aaaaaaaaaaaaaaaaaaaa\n")
+    set t_bad_repo to {store: t_repo.store, config: t_repo.config, master_key: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", index: t_repo.index, snapshots: t_repo.snapshots}
+    set t_bad_backup to AppRestic.backup(t_bad_repo, ["tests/restic_adv_backup.txt"], {time: 41000, host: "adv", owner: "adv-a"})
+    expect t_bad_backup.ok to be no
+    expect t_bad_backup.code to be "key_mismatch"
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    set t_original_config to AppRestic.store_get(t_store, "config").text
+    set t_bad_config to json.parse(t_original_config)
+    set t_bad_config.mac to ""
+    AppRestic.store_put(t_store, "config", json.stringify(t_bad_config))
+    expect AppRestic.backup(t_repo, ["tests/restic_adv_backup.txt"], {time: 41001, host: "adv", owner: "adv-a"}).code to be "config_tampered"
+    expect AppRestic.prune_repo(t_repo).code to be "config_tampered"
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+    AppRestic.store_put(t_store, "config", t_original_config)
+
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {time: "bad"}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {host: 123}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {tags: "daily"}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {tags: [1]}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {min: "bad"}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {max: "bad"}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {divisor: "bad"}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {pack_size: -1}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {part_size: "bad"}).code to be "invalid_argument"
+    expect AppRestic.backup_impl(t_repo, ["tests/restic_adv_backup.txt"], {part_size: -1}).code to be "invalid_argument"
+    expect length(t_repo.snapshots.ids) to be 0
+    expect AppRestic.store_has(t_store, "snapshots") to be yes
+    set t_listed to AppRestic.list_snapshots(t_repo)
+    expect t_listed.ok to be yes
+    expect length(t_listed.snapshots) to be 0
+    files.delete("tests/restic_adv_backup.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial cat_chunk integrity and check validation edges"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_adv_integrity").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    files.write("tests/restic_adv_integrity.txt", "integrity swap payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_adv_integrity.txt"], {time: 42000, host: "adv"})
+    expect t_backup.ok to be yes
+    set t_chunk to t_backup.snapshot.files[0].chunks[0]
+    set t_key to AppRestic.chunk_key(t_chunk.id)
+    set t_original_chunk to AppRestic.store_get(t_store, t_key).text
+    set t_wrong_data to bytes.from_text("different valid ciphertext")
+    set t_wrong_sealed to AppRestic.seal_bytes_with_nonce(t_repo.master_key, t_wrong_data, AppRestic.chunk_nonce(t_chunk.id))
+    expect AppRestic.store_put(t_store, t_key, t_wrong_sealed).ok to be yes
+    set t_cat to AppRestic.cat_chunk(t_repo, t_chunk.id)
+    expect t_cat.ok to be no
+    expect contains(t_cat.message, "does not match id") to be yes
+    expect AppRestic.check_repo(t_repo).ok to be no
+    expect AppRestic.store_put(t_store, t_key, t_original_chunk).ok to be yes
+    expect AppRestic.cat_chunk(t_repo, "not-an-id").ok to be no
+    expect AppRestic.cat_chunk(t_repo, hash.sha256("missing chunk")).ok to be no
+    expect AppRestic.cat_snapshot(t_repo, "not-an-id").ok to be no
+    expect AppRestic.find_files(t_repo, 123).ok to be no
+    set t_line to AppRestic.format_snapshot_line({id: hash.sha256("adv"), time: 5, host: "h", tags: "bad", summary: {files: 0, bytes: 0}})
+    expect contains(t_line, " 5  h") to be yes
+    expect contains(t_line, "[") to be no
+
+    set t_stats_bad to AppRestic.stats_repo(nothing)
+    expect t_stats_bad.ok to be no
+    set t_stats_malformed to AppRestic.stats_repo({snapshots: "bad", index: "bad", config: "bad"})
+    expect t_stats_malformed.ok to be yes
+    expect t_stats_malformed.chunks to be 0
+    expect t_stats_malformed.repo_id to be ""
+    set t_fake to {store: t_store, config: t_repo.config, master_key: t_repo.master_key, index: t_repo.index, snapshots: {ids: [hash.sha256("missing snapshot")]}}
+    expect AppRestic.list_snapshots(t_fake).ok to be no
+    expect AppRestic.diff_snapshots(t_repo, hash.sha256("missing one"), t_backup.snapshot.id).ok to be no
+    expect AppRestic.load_snapshot(t_repo, "bad-id").ok to be no
+    expect AppRestic.check_orphans(t_repo, no, yes).errors to be []
+    expect AppRestic.referenced_chunks(t_backup.repo).ok to be yes
+    expect AppRestic.list_contains(AppRestic.referenced_chunks(t_backup.repo).refs, t_chunk.id) to be yes
+
+    set t_lock to AppRestic.lock_acquire(t_store, {owner: "adv-stale"})
+    expect t_lock.ok to be yes
+    set t_inspected to AppRestic.lock_inspect(t_store, {stale_seconds: "bad"})
+    expect t_inspected.ok to be yes
+    expect t_inspected.locked to be yes
+    expect AppRestic.lock_release(t_store, t_lock.token).ok to be yes
+    expect AppRestic.lock_is_stale("bad", 10) to be no
+    expect AppRestic.lock_is_stale({version: 1, owner: "dead", pid: 2147483647, host: AppRestic.current_host(), time: time.now().seconds, token: "x"}, 10) to be yes
+    expect AppRestic.lock_is_stale({version: 1, owner: "remote", pid: 2147483647, host: "other-host", time: 1, token: "x"}, 10) to be yes
+    expect AppRestic.lock_is_stale({version: 1, owner: "remote", pid: 2147483647, host: "other-host", time: time.now().seconds, token: "x"}, 1000) to be no
+    set t_lock2 to AppRestic.lock_acquire(t_store, {owner: "adv-token-check"})
+    expect t_lock2.ok to be yes
+    expect AppRestic.lock_release(t_store, 123).ok to be no
+    expect AppRestic.lock_release(t_store, t_lock2.token).ok to be yes
+    expect AppRestic.lock_leave(t_store, nothing).ok to be yes
+    expect AppRestic.lock_force_release(t_store).ok to be yes
+    files.delete("tests/restic_adv_integrity.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial upload journal pack writer and store failures"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_adv_upload").store
+    AppRestic.remove_repo(t_store)
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    AppRestic.init_repo(t_store, "master", t_options)
+    set t_pack_text to "adversarial upload payload"
+    set t_pack_key to "pack-" + hash.sha256(t_pack_text)
+
+    set t_begin to AppRestic.upload_begin(t_store, "adv-corrupt-resume", t_pack_key, t_pack_text, 8)
+    expect t_begin.ok to be yes
+    set t_meta to json.parse(AppRestic.store_get(t_store, "upload-meta-adv-corrupt-resume").text)
+    set t_meta.id to "different-id"
+    expect AppRestic.store_put(t_store, "upload-meta-adv-corrupt-resume", json.stringify(t_meta)).ok to be yes
+    set t_corrupt_resume to AppRestic.upload_pack_resumable(t_store, t_pack_key, t_pack_text, 8, "adv-corrupt-resume")
+    expect t_corrupt_resume.ok to be no
+    expect t_corrupt_resume.code to be "upload_corrupt"
+    expect AppRestic.upload_status(t_store, "adv-corrupt-resume").code to be "upload_corrupt"
+    expect AppRestic.upload_abort(t_store, "adv-corrupt-resume").ok to be yes
+
+    set t_begin to AppRestic.upload_begin(t_store, "adv-checksum", t_pack_key, t_pack_text, 8)
+    expect t_begin.ok to be yes
+    set t_part_i to 0
+    while t_part_i < t_begin.upload.total_parts
+        expect AppRestic.upload_write_part(t_store, "adv-checksum", t_part_i, t_pack_text).ok to be yes
+        set t_part_i to t_part_i + 1
+    end
+    set t_meta to json.parse(AppRestic.store_get(t_store, "upload-meta-adv-checksum").text)
+    set t_meta.checksum to hash.sha256("wrong assembled content")
+    expect AppRestic.store_put(t_store, "upload-meta-adv-checksum", json.stringify(t_meta)).ok to be yes
+    set t_bad_finish to AppRestic.upload_finish(t_store, "adv-checksum")
+    expect t_bad_finish.ok to be no
+    expect t_bad_finish.code to be "upload_corrupt"
+    expect AppRestic.upload_abort(t_store, "adv-missing").ok to be yes
+    expect AppRestic.upload_abort(t_store, "adv-checksum").ok to be yes
+
+    set t_chunk_data to bytes.from_text("pack writer failure payload")
+    set t_chunk to {id: hash.sha256(t_chunk_data), size: length(t_chunk_data), data: t_chunk_data}
+    expect AppRestic.write_pack(t_store, t_master, "bad", {}).code to be "invalid_argument"
+    expect AppRestic.write_pack(t_store, t_master, [t_chunk], {part_size: "bad"}).code to be "invalid_argument"
+    set t_built_empty to AppRestic.build_pack(t_master, [])
+    expect AppRestic.parse_pack(t_built_empty.text, t_built_empty.id).ok to be yes
+    expect AppRestic.store_put(t_store, AppRestic.pack_key(t_built_empty.id), t_built_empty.text).ok to be yes
+    expect AppRestic.verify_pack({store: t_store, master_key: t_master}, {id: t_built_empty.id, chunks: []}).ok to be yes
+
+    set t_bad_store to AppRestic.store_open("tests/fixtures/restic_adv_missing_dir/repo").store
+    set t_writer to AppRestic.pack_writer_new(t_bad_store, t_master, "bad")
+    expect t_writer.target to be 8192
+    set t_added to AppRestic.pack_writer_add(t_writer, t_chunk, {part_size: 0})
+    expect t_added.ok to be yes
+    set t_writer to t_added.writer
+    set t_failed to AppRestic.pack_writer_finish(t_writer, {part_size: 0})
+    expect t_failed.ok to be no
+    expect t_failed.code to be "pack_write_failed"
+    expect length(t_failed.writer.errors) > 0 to be yes
+    set t_flush_failed to AppRestic.pack_writer_flush(t_failed.writer)
+    expect t_flush_failed.ok to be no
+    expect t_flush_failed.code to be "upload_write_failed"
+    expect AppRestic.commit_index({store: t_bad_store, master_key: t_master, config: {}, index: AppRestic.empty_index(), snapshots: AppRestic.empty_snapshots()}).ok to be no
+    expect AppRestic.commit_snapshots({store: t_bad_store, master_key: t_master, config: {}, index: AppRestic.empty_index(), snapshots: AppRestic.empty_snapshots()}).ok to be no
+    expect AppRestic.remove_repo(t_bad_store).ok to be no
+
+    expect AppRestic.store_open("   ").ok to be no
+    expect AppRestic.store_open("s3://bucket/prefix").store.base to be "https://bucket.s3.amazonaws.com/prefix"
+    expect AppRestic.store_open("s3+http://host/bucket").store.base to be "http://host/bucket"
+    expect AppRestic.store_open("s3+https://host/bucket").store.base to be "https://host/bucket"
+    expect AppRestic.open_remote_store(123, "").ok to be no
+    expect AppRestic.open_remote_store("https://example.test/r", "").ok to be yes
+    expect AppRestic.store_key_path({root: "", list_prefix: ""}, "config") to be "config"
+    expect AppRestic.store_key_path(AppRestic.store_open("tests").store, "config") to be "tests/config"
+    AppRestic.remove_repo(t_store)
+end
