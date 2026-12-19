@@ -51,3 +51,14 @@ basename, index, `latest` and `oldest` selectors. Rollback uses the existing
 atomic save-with-backup path so the current diagram is preserved in `.bak`
 before any restoration, and it participates in the same cooperative lock as
 other mutating commands.
+
+The slice 5 hardening pass also required no new core features. It bounds
+generated id allocation so huge numeric ids from a hostile file cannot stall on
+floating-point precision, rejects duplicate node definitions while warning,
+strips XML-invalid `U+FFFE`/`U+FFFF` code points, handles wide and combining
+characters when centering box labels, normalizes every line-break character in
+`split_ws`, caps diagram growth at the documented node/edge limits, and
+reorders helper definitions so externally invoked public functions never
+reference a function compiled later in the module. Remaining durability and
+metadata limits (no fsync, exclusive create, stat/inode, chmod, or exit status)
+are the existing VC-001 through VC-007 entries above.

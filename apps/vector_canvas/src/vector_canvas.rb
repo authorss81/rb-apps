@@ -24,6 +24,7 @@ module VectorCanvas
     constant MAX_EDGES to 8192
     constant MAX_LINES to 20000
     constant MAX_ID_CHARS to 64
+    constant MAX_ID_SEQUENCE to 1000000000
     constant MAX_CANVAS_WIDTH to 4096
     constant MAX_CANVAS_HEIGHT to 4096
     constant MAX_CANVAS_CELLS to 1000000
@@ -87,6 +88,22 @@ module VectorCanvas
         give back f2c_clean
     end
 
+    // Keep generated-id counters inside the exactly representable integer
+    // range. A hostile diagram can carry an id such as "n1000000000000000000000";
+    // bumping that float by one never changes it, so the allocator would spin
+    // forever trying to escape an id it can never reach. Normalising the
+    // counter to a small safe value guarantees forward progress.
+    to safe_sequence(f2d_value, f2d_fallback)
+        set f2d_number to to_int_or(f2d_value, f2d_fallback)
+        if f2d_number < 1 then
+            give back f2d_fallback
+        end
+        if f2d_number > MAX_ID_SEQUENCE then
+            give back f2d_fallback
+        end
+        give back floor(f2d_number)
+    end
+
     to spaces(f3_count)
         set f3_out to ""
         set f3_i to 0
@@ -105,8 +122,9 @@ module VectorCanvas
         give back f4_out
     end
 
-    // Remove C0 controls, DEL, and the UTF-8 encoded C1 range (U+0080..U+009F)
-    // so labels cannot inject terminal escape sequences or invalid XML.
+    // Remove C0 controls, DEL, the UTF-8 encoded C1 range (U+0080..U+009F),
+    // and the XML-invalid noncharacters U+FFFE/U+FFFF so labels cannot inject
+    // terminal escape sequences or break the SVG document.
     to strip_control_chars(f5a_value)
         set f5a_raw to bytes.from_text(to_text(f5a_value))
         set f5a_out to []
@@ -123,6 +141,13 @@ module VectorCanvas
                     else
                         set f5a_out to push(f5a_out, f5a_byte)
                     end
+                else
+                    set f5a_out to push(f5a_out, f5a_byte)
+                end
+            else if f5a_byte is 239 then
+                if f5a_i + 2 < length(f5a_raw) and f5a_raw[f5a_i + 1] is 191 and (f5a_raw[f5a_i + 2] is 190 or f5a_raw[f5a_i + 2] is 191) then
+                    // drop U+FFFE and U+FFFF, which XML 1.0 forbids
+                    set f5a_i to f5a_i + 2
                 else
                     set f5a_out to push(f5a_out, f5a_byte)
                 end
@@ -1405,6 +1430,20 @@ module VectorCanvas
         give back 1
     end
 
+    to list_replace(f8_items, f8_index, f8_value)
+        set f8_out to []
+        set f8_i to 0
+        for each f8_item in f8_items
+            if f8_i is f8_index then
+                set f8_out to push(f8_out, f8_value)
+            else
+                set f8_out to push(f8_out, f8_item)
+            end
+            set f8_i to f8_i + 1
+        end
+        give back f8_out
+    end
+
     to display_chunks(f5i_value)
         set f5i_out to []
         for each f5i_char in utf8_char_list(f5i_value)
@@ -1432,6 +1471,7 @@ module VectorCanvas
     to split_ws(f6_value)
         set f6_normalized to text.replace(to_text(f6_value), "\t", " ")
         set f6_normalized to text.replace(f6_normalized, "\r", " ")
+        set f6_normalized to text.replace(f6_normalized, "\n", " ")
         set f6_parts to text.split(f6_normalized, " ")
         set f6_out to []
         for each f6_part in f6_parts
@@ -1452,20 +1492,6 @@ module VectorCanvas
             set f7_i to f7_i + 1
         end
         give back text.join(f7_out, " ")
-    end
-
-    to list_replace(f8_items, f8_index, f8_value)
-        set f8_out to []
-        set f8_i to 0
-        for each f8_item in f8_items
-            if f8_i is f8_index then
-                set f8_out to push(f8_out, f8_value)
-            else
-                set f8_out to push(f8_out, f8_item)
-            end
-            set f8_i to f8_i + 1
-        end
-        give back f8_out
     end
 
     to list_without_last(f9_items)
@@ -1593,6 +1619,7 @@ module VectorCanvas
     end
 
     to bump_next(f19_current, f19_id, f19_prefix)
+        set f19_safe to safe_sequence(f19_current, 1)
         set f19_rest to ""
         if starts_with(f19_id, f19_prefix) then
             set f19_rest to text.slice(f19_id, length(f19_prefix), length(f19_id) - length(f19_prefix))
@@ -1600,37 +1627,50 @@ module VectorCanvas
         if f19_rest is not "" and regex.is_match(f19_rest, "^[0-9]+$") then
             try
                 set f19_number to to_number(f19_rest)
-                if f19_number >= f19_current then
+                if f19_number >= f19_safe and f19_number < MAX_ID_SEQUENCE then
                     give back floor(f19_number) + 1
                 end
             catch f19_number_error
-                give back f19_current
+                give back f19_safe
             end
         end
-        give back f19_current
+        give back f19_safe
     end
 
     to fresh_node_id(f20_doc)
-        set f20_number to f20_doc.next_node
+        set f20_number to safe_sequence(f20_doc.next_node, 1)
         set f20_candidate to "n" + to_text(f20_number)
-        while node_index(f20_doc, f20_candidate) >= 0
+        set f20_attempt to 0
+        while node_index(f20_doc, f20_candidate) >= 0 and f20_attempt <= MAX_NODES
             set f20_number to f20_number + 1
+            if f20_number > MAX_ID_SEQUENCE then
+                set f20_number to 1
+            end
             set f20_candidate to "n" + to_text(f20_number)
+            set f20_attempt to f20_attempt + 1
         end
         give back {id: f20_candidate, next: f20_number + 1}
     end
 
     to fresh_edge_id(f21_doc)
-        set f21_number to f21_doc.next_edge
+        set f21_number to safe_sequence(f21_doc.next_edge, 1)
         set f21_candidate to "e" + to_text(f21_number)
-        while edge_index(f21_doc, f21_candidate) >= 0
+        set f21_attempt to 0
+        while edge_index(f21_doc, f21_candidate) >= 0 and f21_attempt <= MAX_EDGES
             set f21_number to f21_number + 1
+            if f21_number > MAX_ID_SEQUENCE then
+                set f21_number to 1
+            end
             set f21_candidate to "e" + to_text(f21_number)
+            set f21_attempt to f21_attempt + 1
         end
         give back {id: f21_candidate, next: f21_number + 1}
     end
 
     to add_node(f22_doc, f22_label, f22_x, f22_y)
+        if length(f22_doc.nodes) >= MAX_NODES then
+            give back f22_doc
+        end
         set f22_fresh to fresh_node_id(f22_doc)
         set f22_clean_label to sanitize_label(f22_label)
         set f22_node to {
@@ -1661,6 +1701,9 @@ module VectorCanvas
         set f23_index to node_index(f23_doc, f23_clean_id)
         if f23_index >= 0 then
             give back {title: f23_doc.title, nodes: list_replace(f23_doc.nodes, f23_index, f23_node), edges: f23_doc.edges, next_node: f23_doc.next_node, next_edge: f23_doc.next_edge}
+        end
+        if length(f23_doc.nodes) >= MAX_NODES then
+            give back f23_doc
         end
         give back {title: f23_doc.title, nodes: push(f23_doc.nodes, f23_node), edges: f23_doc.edges, next_node: bump_next(f23_doc.next_node, f23_clean_id, "n"), next_edge: f23_doc.next_edge}
     end
@@ -1728,6 +1771,9 @@ module VectorCanvas
     end
 
     to connect(f30_doc, f30_from_id, f30_to_id, f30_label)
+        if length(f30_doc.edges) >= MAX_EDGES then
+            give back f30_doc
+        end
         if find_node(f30_doc, f30_from_id) is nothing then
             give back f30_doc
         end
@@ -1795,10 +1841,6 @@ module VectorCanvas
         give back smp_result
     end
 
-    to edge_path(f33_doc, f33_edge)
-        give back edge_path_map(f33_doc, f33_edge, node_map(f33_doc))
-    end
-
     to edge_path_map(f33_doc, f33_edge, f33_map)
         set f33_source to node_from_map(f33_map, f33_edge.source)
         set f33_target to node_from_map(f33_map, f33_edge.target)
@@ -1862,6 +1904,10 @@ module VectorCanvas
         ])
     end
 
+    to edge_path(f33_doc, f33_edge)
+        give back edge_path_map(f33_doc, f33_edge, node_map(f33_doc))
+    end
+
     to arrow_for(f34_points)
         if length(f34_points) < 2 then
             give back ">"
@@ -1878,10 +1924,6 @@ module VectorCanvas
             give back "v"
         end
         give back "^"
-    end
-
-    to canvas_bounds(f35_doc)
-        give back canvas_bounds_map(f35_doc, node_map(f35_doc))
     end
 
     to canvas_bounds_map(f35_doc, f35_map)
@@ -1923,6 +1965,11 @@ module VectorCanvas
     end
 
     // ---- ASCII rendering -------------------------------------------------
+
+    to canvas_bounds(f35_doc)
+        give back canvas_bounds_map(f35_doc, node_map(f35_doc))
+    end
+
     to blank_grid(f36_width, f36_height)
         set f36_rows to []
         set f36_y to 0
@@ -1949,6 +1996,22 @@ module VectorCanvas
         end
         set f37_updated to text.slice(f37_row, 0, f37_x) + to_text(f37_ch) + text.slice(f37_row, f37_x + 1, length(f37_row) - f37_x - 1)
         give back list_replace(f37_rows, f37_y, f37_updated)
+    end
+
+    // Return the substring that occupies display columns [start, stop). It
+    // walks display chunks so double-width characters never shift the slice.
+    to text_slice_display(f37a_value, f37a_start, f37a_stop)
+        set f37a_out to ""
+        set f37a_col to 0
+        for each f37a_chunk in display_chunks(f37a_value)
+            set f37a_chunk_start to f37a_col
+            set f37a_chunk_end to f37a_col + f37a_chunk.width
+            if f37a_chunk_start >= f37a_start and f37a_chunk_end <= f37a_stop then
+                set f37a_out to f37a_out + f37a_chunk.text
+            end
+            set f37a_col to f37a_chunk_end
+        end
+        give back f37a_out
     end
 
     to draw_segment(f38_rows, f38_start, f38_finish)
@@ -2018,10 +2081,13 @@ module VectorCanvas
         end
         set f40_label to center_text(f40_node.label, f40_width - 2)
         set f40_middle_y to f40_top + floor(f40_height / 2)
-        set f40_x to 0
-        while f40_x < f40_width - 2
-            set f40_rows to rows_set(f40_rows, f40_left + 1 + f40_x, f40_middle_y, text.slice(f40_label, f40_x, 1))
-            set f40_x to f40_x + 1
+        if f40_middle_y >= 0 and f40_middle_y < length(f40_rows) then
+            set f40_row to f40_rows[f40_middle_y]
+            if f40_left + 1 >= 0 and f40_left + f40_width - 1 <= text_display_width(f40_row) then
+                set f40_prefix to text_slice_display(f40_row, 0, f40_left + 1)
+                set f40_suffix to text_slice_display(f40_row, f40_left + f40_width - 1, text_display_width(f40_row))
+                set f40_rows to list_replace(f40_rows, f40_middle_y, f40_prefix + f40_label + f40_suffix)
+            end
         end
         give back f40_rows
     end
@@ -2403,26 +2469,27 @@ module VectorCanvas
         for each f47_node in f47_pending_nodes
             set f47_slot to collections.get(f47_seen, f47_node.id)
             if f47_slot.value > 0 then
-                set f47_warnings to push(f47_warnings, "line " + to_text(f47_node.line) + ": duplicate node id " + f47_node.id)
+                set f47_warnings to push(f47_warnings, "line " + to_text(f47_node.line) + ": duplicate node id " + f47_node.id + "; keeping the first definition")
+            else
+                set f47_label to sanitize_label(f47_node.label)
+                set f47_width to node_width_for(f47_label)
+                set f47_height to NODE_HEIGHT
+                set f47_size_slot to collections.get(f47_sizes, f47_node.id)
+                if f47_size_slot.value is not nothing then
+                    set f47_width to larger(MIN_NODE_WIDTH, clamp_dimension(f47_size_slot.value.width, f47_width))
+                    set f47_height to larger(NODE_HEIGHT, clamp_dimension(f47_size_slot.value.height, f47_height))
+                end
+                set f47_nodes to push(f47_nodes, {
+                    id: f47_node.id,
+                    label: f47_label,
+                    x: f47_node.x,
+                    y: f47_node.y,
+                    width: f47_width,
+                    height: f47_height
+                })
+                set f47_next_node to bump_next(f47_next_node, f47_node.id, "n")
             end
             set f47_seen to collections.put(f47_slot.dict, f47_node.id, f47_slot.value + 1)
-            set f47_label to sanitize_label(f47_node.label)
-            set f47_width to node_width_for(f47_label)
-            set f47_height to NODE_HEIGHT
-            set f47_size_slot to collections.get(f47_sizes, f47_node.id)
-            if f47_size_slot.value is not nothing then
-                set f47_width to larger(MIN_NODE_WIDTH, clamp_dimension(f47_size_slot.value.width, f47_width))
-                set f47_height to larger(NODE_HEIGHT, clamp_dimension(f47_size_slot.value.height, f47_height))
-            end
-            set f47_nodes to push(f47_nodes, {
-                id: f47_node.id,
-                label: f47_label,
-                x: f47_node.x,
-                y: f47_node.y,
-                width: f47_width,
-                height: f47_height
-            })
-            set f47_next_node to bump_next(f47_next_node, f47_node.id, "n")
         end
         set f47_edges to []
         set f47_next_edge to 1
@@ -2465,6 +2532,9 @@ module VectorCanvas
             set dn_label to dn_source.label
         end
         set dn_doc to add_node(doc, dn_label, x, y)
+        if length(dn_doc.nodes) is length(doc.nodes) then
+            give back {doc: doc, node: nothing}
+        end
         give back {doc: dn_doc, node: dn_doc.nodes[length(dn_doc.nodes) - 1]}
     end
 
@@ -2519,27 +2589,6 @@ module VectorCanvas
 
     to clear_document(doc)
         give back {title: doc.title, nodes: [], edges: [], next_node: 1, next_edge: 1}
-    end
-
-    to copy_document(source, destination)
-        if vc_is_blank_text(source) then
-            give back {ok: no, error: "no source diagram path given", warnings: []}
-        end
-        if vc_is_blank_text(destination) then
-            give back {ok: no, error: "no destination diagram path given", warnings: []}
-        end
-        if vc_same_path(source, destination) is yes then
-            give back {ok: no, error: "source and destination are the same path", warnings: []}
-        end
-        set cpy_loaded to load_document(source)
-        if cpy_loaded.ok is no then
-            give back {ok: no, error: cpy_loaded.error, warnings: cpy_loaded.warnings}
-        end
-        set cpy_saved to save_document(destination, cpy_loaded.doc)
-        if cpy_saved.ok is no then
-            give back {ok: no, error: cpy_saved.error, warnings: cpy_loaded.warnings}
-        end
-        give back {ok: yes, error: "", warnings: cpy_loaded.warnings}
     end
 
     to topological_order(doc)
@@ -3024,6 +3073,27 @@ module VectorCanvas
     end
 
     // ---- versioned snapshots and orphan cleanup -------------------------
+    to copy_document(source, destination)
+        if vc_is_blank_text(source) then
+            give back {ok: no, error: "no source diagram path given", warnings: []}
+        end
+        if vc_is_blank_text(destination) then
+            give back {ok: no, error: "no destination diagram path given", warnings: []}
+        end
+        if vc_same_path(source, destination) is yes then
+            give back {ok: no, error: "source and destination are the same path", warnings: []}
+        end
+        set cpy_loaded to load_document(source)
+        if cpy_loaded.ok is no then
+            give back {ok: no, error: cpy_loaded.error, warnings: cpy_loaded.warnings}
+        end
+        set cpy_saved to save_document(destination, cpy_loaded.doc)
+        if cpy_saved.ok is no then
+            give back {ok: no, error: cpy_saved.error, warnings: cpy_loaded.warnings}
+        end
+        give back {ok: yes, error: "", warnings: cpy_loaded.warnings}
+    end
+
     to snapshot_stamp()
         set sst_now to time.now()
         give back to_text(sst_now.seconds) + "-" + text.pad(to_text(sst_now.nanoseconds), 9, "0")
@@ -3718,6 +3788,9 @@ module VectorCanvas
             give back error_result("No command given.")
         end
         set f54_raw to lowercase(f54_arguments[0])
+        if f54_raw is "version" or f54_raw is "--version" or f54_raw is "-v" or f54_raw is "-V" then
+            give back ok_result(APP_NAME + " " + APP_VERSION)
+        end
         if f54_raw is "help" or f54_raw is "--help" or f54_raw is "-h" then
             if length(f54_arguments) > 1 then
                 set f54_detail to command_help(f54_arguments[1])
@@ -3804,6 +3877,9 @@ module VectorCanvas
             end
             set f54_label to join_range(f54_arguments, 2, length(f54_arguments) - 2)
             set f54_doc to add_node(f54_loaded.doc, f54_label, f54_arguments[length(f54_arguments) - 2], f54_arguments[length(f54_arguments) - 1])
+            if length(f54_doc.nodes) is length(f54_loaded.doc.nodes) then
+                give back error_result("Diagram already has the maximum number of nodes.")
+            end
             set f54_added to f54_doc.nodes[length(f54_doc.nodes) - 1]
             set f54_saved to save_document(f54_arguments[1], f54_doc)
             if f54_saved.ok is no then
@@ -3972,6 +4048,9 @@ module VectorCanvas
             end
             set f54_label to join_range(f54_arguments, 4, length(f54_arguments))
             set f54_doc to connect(f54_loaded.doc, f54_arguments[2], f54_arguments[3], f54_label)
+            if length(f54_doc.edges) is length(f54_loaded.doc.edges) then
+                give back error_result("Diagram already has the maximum number of edges.")
+            end
             set f54_added to f54_doc.edges[length(f54_doc.edges) - 1]
             set f54_saved to save_document(f54_arguments[1], f54_doc)
             if f54_saved.ok is no then
@@ -4026,6 +4105,9 @@ module VectorCanvas
             end
             set f54_label to join_range(f54_arguments, 5, length(f54_arguments))
             set f54_duplicated to duplicate_node(f54_loaded.doc, f54_arguments[2], f54_arguments[3], f54_arguments[4], f54_label)
+            if f54_duplicated.node is nothing then
+                give back error_result("Diagram already has the maximum number of nodes.")
+            end
             set f54_saved to save_document(f54_arguments[1], f54_duplicated.doc)
             if f54_saved.ok is no then
                 give back error_result(f54_saved.error)

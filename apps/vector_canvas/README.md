@@ -120,6 +120,12 @@ edge lines may appear before the node lines they reference.
 - Explicit node ids are trimmed, control-stripped, bounded, and restricted to
   `[A-Za-z0-9_-]` before they are stored, so every id can round-trip through
   the text format. Renaming an id rewrites all incident edges.
+- Duplicate node ids in a diagram file keep the first definition and emit a
+  warning. Generated id counters are clamped into the exact integer range, so
+  a huge numeric id in a hostile file cannot stall id allocation.
+- Wide and combining characters are measured as display cells when centering
+  labels, and XML-invalid `U+FFFE`/`U+FFFF` code points are stripped before SVG
+  export.
 - `load_document` and `save_document` reject directories and known special
   device trees instead of reading or writing them.
 - `lock-status` reports whether a lock is absent, corrupt, stale, or live with

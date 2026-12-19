@@ -1,0 +1,657 @@
+// Vector Canvas Slice 5 hardening tests.
+//
+// These cover the remaining public helpers and the failure modes that a
+// hostile or merely unusual diagram can trigger: float-precision id counters,
+// duplicate ids, XML-invalid code points, wide/combining text, malformed size
+// directives, negative coordinates, corrupt snapshots, and lock payloads that
+// are not objects. Every fixture lives under tests/ and is removed again.
+
+test "generated ids make progress even with huge numeric ids"
+    import VectorCanvas
+    set parsed to VectorCanvas.parse("title T\nnode n999999999999999999999 0 0 A\n")
+    expect parsed.next_node to be 1
+    set parsed to VectorCanvas.add_node(parsed, "B", 10, 0)
+    set parsed to VectorCanvas.add_node(parsed, "C", 20, 0)
+    expect parsed.nodes[1].id to be "n1"
+    expect parsed.nodes[2].id to be "n2"
+    set wild to {
+        title: "Wild",
+        nodes: [{id: "n1", label: "A", x: 0, y: 0, width: 7, height: 3}],
+        edges: [],
+        next_node: 1000000000000000000000,
+        next_edge: 1000000000000000000000
+    }
+    set wild to VectorCanvas.add_node(wild, "B", 10, 0)
+    expect wild.nodes[1].id to be "n2"
+    set wild to VectorCanvas.connect(wild, "n1", "n2", "go")
+    set wild to VectorCanvas.connect(wild, "n2", "n1", "back")
+    expect wild.edges[0].id to be "e1"
+    expect wild.edges[1].id to be "e2"
+    expect VectorCanvas.bump_next(1, "n999999999999999999999", "n") to be 1
+    expect VectorCanvas.bump_next(1, "n5", "n") to be 6
+    expect VectorCanvas.bump_next(10, "n5", "n") to be 10
+    expect VectorCanvas.bump_next(1, "x5", "n") to be 1
+
+end
+
+test "node and edge limits stop unbounded growth"
+    import VectorCanvas
+    set nodes to []
+    set i to 0
+    while i < 4096
+        set nodes to push(nodes, {id: "x" + to_text(i), label: "N", x: 0, y: 0, width: 7, height: 3})
+        set i to i + 1
+    end
+    set full to {title: "Full", nodes: nodes, edges: [], next_node: 1, next_edge: 1}
+    set after_add to VectorCanvas.add_node(full, "Overflow", 0, 0)
+    expect length(after_add.nodes) to be 4096
+    set after_id to VectorCanvas.add_node_id(full, "extra", "Overflow", 0, 0)
+    expect length(after_id.nodes) to be 4096
+    expect VectorCanvas.find_node(after_id, "extra") is nothing to be yes
+    set edges to []
+    set j to 0
+    while j < 8192
+        set edges to push(edges, {id: "e" + to_text(j), source: "x0", target: "x1", label: ""})
+        set j to j + 1
+    end
+    set full_edges to {title: "Full", nodes: [{id: "x0", label: "A", x: 0, y: 0, width: 7, height: 3}, {id: "x1", label: "B", x: 20, y: 0, width: 7, height: 3}], edges: edges, next_node: 3, next_edge: 9000}
+    set after_connect to VectorCanvas.connect(full_edges, "x0", "x1", "no")
+    expect length(after_connect.edges) to be 8192
+
+end
+
+test "duplicate node ids are rejected with a warning and keep the first definition"
+    import VectorCanvas
+    set report to VectorCanvas.parse_report("title T\nnode a 0 0 First\nnode a 9 9 Second\nedge a a loop\n")
+    expect length(report.doc.nodes) to be 1
+    expect report.doc.nodes[0].label to be "First"
+    expect report.doc.nodes[0].x to be 0
+    expect contains(text.join(report.warnings, " | "), "duplicate node id a") to be yes
+    expect length(report.doc.edges) to be 1
+    expect VectorCanvas.validate_document(report.doc) to be []
+    expect VectorCanvas.parse("title T\nnode a 0 0 One\nnode a 0 0 Two\n").nodes[0].label to be "One"
+
+end
+
+test "XML-invalid characters are stripped from labels and SVG"
+    import VectorCanvas
+    set invalid to bytes.text([239, 191, 190]) + "x" + bytes.text([239, 191, 191])
+    expect VectorCanvas.escape_xml(invalid) to be "x"
+    expect VectorCanvas.sanitize_label(" a" + invalid + "b ") to be "axb"
+    set controls to "a" + bytes.text([0, 7, 27]) + "b" + bytes.text([194, 133]) + "c"
+    expect VectorCanvas.strip_control_chars(controls) to be "abc"
+    set doc to VectorCanvas.new_document("XML")
+    set doc to VectorCanvas.add_node(doc, invalid + "A", 0, 0)
+    set markup to VectorCanvas.to_svg(doc)
+    expect contains(markup, "xA") to be yes
+    expect contains(markup, bytes.text([239, 191, 190])) to be no
+    expect contains(markup, bytes.text([239, 191, 191])) to be no
+
+end
+
+test "draw_box centers wide labels without shifting the border"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Wide")
+    set doc to VectorCanvas.add_node(doc, "日本", 0, 0)
+    set rows to VectorCanvas.blank_grid(10, 3)
+    set rows to VectorCanvas.draw_box(rows, doc.nodes[0], 0, 0)
+    expect trim(rows[0]) to be "+------+"
+    expect trim(rows[1]) to be "| 日本 |"
+    expect trim(rows[2]) to be "+------+"
+    expect VectorCanvas.text_display_width(rows[1]) to be 10
+    set offset_rows to VectorCanvas.blank_grid(12, 3)
+    set offset_rows to VectorCanvas.draw_box(offset_rows, doc.nodes[0], 2, 0)
+    expect starts_with(offset_rows[1], "  |") to be yes
+    expect trim(offset_rows[1]) to be "| 日本 |"
+
+end
+
+test "display helpers treat combining marks and wide characters as cells"
+    import VectorCanvas
+    set combining to bytes.text([204, 129])
+    expect VectorCanvas.text_display_width("日本") to be 4
+    expect VectorCanvas.text_display_width("e" + combining) to be 1
+    expect length(VectorCanvas.display_chunks("e" + combining)) to be 1
+    expect VectorCanvas.display_chunks("e" + combining)[0].text to be "e" + combining
+    expect VectorCanvas.char_display_width("日") to be 2
+    expect VectorCanvas.char_display_width(combining) to be 0
+    expect VectorCanvas.char_display_width("a") to be 1
+    expect VectorCanvas.codepoint_of_char("日") to be 26085
+    expect VectorCanvas.codepoint_of_char("") to be 0
+    expect VectorCanvas.utf8_char_list("a日") to be ["a", "日"]
+    expect VectorCanvas.is_wide_codepoint(26085) to be yes
+    expect VectorCanvas.is_combining_codepoint(769) to be yes
+    expect VectorCanvas.is_combining_codepoint(65) to be no
+
+end
+
+test "center_text truncates by display width and pads deterministically"
+    import VectorCanvas
+    expect VectorCanvas.center_text("日本", 4) to be "日本"
+    expect VectorCanvas.center_text("日本", 3) to be "日 "
+    expect VectorCanvas.center_text("abc", 5) to be " abc "
+    expect VectorCanvas.center_text("", 3) to be "   "
+    expect VectorCanvas.center_text("x", 0) to be ""
+    expect VectorCanvas.text_display_width(VectorCanvas.center_text("日本", 3)) to be 3
+
+end
+
+test "size directives are validated and serialized for custom geometry"
+    import VectorCanvas
+    set report to VectorCanvas.parse_report("title T\nsize a nope 3\nsize a 12 5\nnode a 0 0 A\nedge a ghost later\n")
+    expect length(report.doc.nodes) to be 1
+    expect report.doc.nodes[0].width to be 12
+    expect report.doc.nodes[0].height to be 5
+    expect length(report.doc.edges) to be 0
+    set joined to text.join(report.warnings, " | ")
+    expect contains(joined, "size needs whole-number") to be yes
+    expect contains(joined, "unknown node") to be yes
+    set doc to VectorCanvas.new_document("Size")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set doc to VectorCanvas.resize_node(doc, "n1", 12, 5)
+    set text to VectorCanvas.serialize(doc)
+    expect contains(text, "size n1 12 5") to be yes
+    set parsed to VectorCanvas.parse(text)
+    expect parsed.nodes[0].width to be 12
+    expect parsed.nodes[0].height to be 5
+    expect VectorCanvas.serialize(parsed) to be text
+
+end
+
+test "validate_document reports duplicate ids bad geometry and dangling edges"
+    import VectorCanvas
+    set doc to {
+        title: "Bad",
+        nodes: [
+            {id: "a", label: "A", x: 1000001, y: 0, width: 2, height: 1},
+            {id: "a", label: "", x: 0, y: 0, width: 7, height: 3}
+        ],
+        edges: [{id: "e1", source: "a", target: "ghost", label: ""}],
+        next_node: 1,
+        next_edge: 2
+    }
+    set joined to text.join(VectorCanvas.validate_document(doc), " | ")
+    expect contains(joined, "duplicate node id a") to be yes
+    expect contains(joined, "outside the supported coordinate range") to be yes
+    expect contains(joined, "smaller than the minimum box size") to be yes
+    expect contains(joined, "empty label") to be yes
+    expect contains(joined, "unknown target ghost") to be yes
+
+end
+
+test "topological_order ignores dangling edges and duplicate edges"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Order")
+    set doc to VectorCanvas.add_node_id(doc, "a", "A", 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "b", "B", 20, 0)
+    set doc to VectorCanvas.connect(doc, "a", "b", "one")
+    set doc to VectorCanvas.connect(doc, "a", "b", "two")
+    set doc.edges to push(doc.edges, {id: "e9", source: "ghost", target: "a", label: ""})
+    set order to VectorCanvas.topological_order(doc)
+    expect order.ok to be yes
+    expect order.order to be ["a", "b"]
+
+end
+
+test "canvas bounds and rendering handle negative coordinates"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Negative")
+    set doc to VectorCanvas.add_node(doc, "A", -5, -2)
+    set bounds to VectorCanvas.canvas_bounds(doc)
+    expect bounds.min_x to be -5
+    expect bounds.min_y to be -2
+    expect bounds.offset_x to be 5
+    expect bounds.offset_y to be 2
+    expect bounds.width to be 8
+    expect bounds.height to be 4
+    expect contains(VectorCanvas.stats_document(doc), "canvas: 8x4") to be yes
+    expect contains(VectorCanvas.render_ascii(doc), "|  A  |") to be yes
+
+end
+
+test "edge paths and arrows cover all four directions and self loops"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Arrows")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set doc to VectorCanvas.add_node(doc, "B", 20, 0)
+    set doc to VectorCanvas.connect(doc, "n1", "n2", "")
+    set right to VectorCanvas.edge_path(doc, doc.edges[0])
+    expect VectorCanvas.arrow_for(right) to be ">"
+    set doc to VectorCanvas.connect(doc, "n2", "n1", "")
+    set left to VectorCanvas.edge_path(doc, doc.edges[1])
+    expect VectorCanvas.arrow_for(left) to be "<"
+    set down_doc to VectorCanvas.new_document("Down")
+    set down_doc to VectorCanvas.add_node(down_doc, "A", 0, 0)
+    set down_doc to VectorCanvas.add_node(down_doc, "B", 0, 8)
+    set down_doc to VectorCanvas.connect(down_doc, "n1", "n2", "")
+    expect VectorCanvas.arrow_for(VectorCanvas.edge_path(down_doc, down_doc.edges[0])) to be "v"
+    set up_doc to VectorCanvas.new_document("Up")
+    set up_doc to VectorCanvas.add_node(up_doc, "A", 0, 8)
+    set up_doc to VectorCanvas.add_node(up_doc, "B", 0, 0)
+    set up_doc to VectorCanvas.connect(up_doc, "n1", "n2", "")
+    expect VectorCanvas.arrow_for(VectorCanvas.edge_path(up_doc, up_doc.edges[0])) to be "^"
+    set loop_doc to VectorCanvas.new_document("Loop")
+    set loop_doc to VectorCanvas.add_node(loop_doc, "A", 0, 0)
+    set loop_doc to VectorCanvas.connect(loop_doc, "n1", "n1", "")
+    set loop_points to VectorCanvas.edge_path(loop_doc, loop_doc.edges[0])
+    expect (length(loop_points) >= 2) to be yes
+    expect VectorCanvas.arrow_for(loop_points) to be "^"
+    set simplified to VectorCanvas.simplify_points([{x: 0, y: 0}, {x: 1, y: 0}, {x: 2, y: 0}, {x: 2, y: 1}])
+    expect simplified to be [{x: 0, y: 0}, {x: 2, y: 0}, {x: 2, y: 1}]
+
+end
+
+test "oversized diagrams are refused by both renderers"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Huge")
+    set doc to VectorCanvas.add_node(doc, "A", 1000000, 1000000)
+    expect VectorCanvas.render_ascii(doc) to be ""
+    expect VectorCanvas.to_svg(doc) to be ""
+    expect VectorCanvas.canvas_renderable({width: 100, height: 100}) to be yes
+    expect VectorCanvas.canvas_renderable({width: 5000, height: 10}) to be no
+    expect VectorCanvas.canvas_renderable({width: 2000, height: 2000}) to be no
+
+end
+
+test "digests ignore formatting and detect edge label changes"
+    import VectorCanvas
+    set left to VectorCanvas.new_document("Digest")
+    set left to VectorCanvas.add_node_id(left, "a", "A", 0, 0)
+    set left to VectorCanvas.connect(left, "a", "a", "loop")
+    set right to VectorCanvas.parse("# formatting\ntitle Digest\nnode a 0 0 A\nsize a 7 3\nedge a a loop\n")
+    expect VectorCanvas.document_digest(left) to be VectorCanvas.document_digest(right)
+    expect VectorCanvas.edge_signature(left.edges[0]) to be "a -> a [loop]"
+    set relabeled to VectorCanvas.relabel_edge(left, "e1", "other").doc
+    expect VectorCanvas.document_digest(relabeled) is not VectorCanvas.document_digest(left) to be yes
+    expect starts_with(VectorCanvas.digest_text("abc"), "") to be yes
+    expect length(VectorCanvas.digest_text("abc")) to be 16
+
+end
+
+test "copy and backup reject blank and corrupt inputs"
+    import VectorCanvas
+    expect VectorCanvas.copy_document("", "tests/.vc5_copy.txt").ok to be no
+    expect VectorCanvas.copy_document("tests/.vc5_copy.txt", "").ok to be no
+    expect VectorCanvas.copy_document("tests/.vc5_absent.txt", "tests/.vc5_copy.txt").ok to be no
+    expect files.exists("tests/.vc5_copy.txt") to be no
+    set corrupt to "tests/.vc5_corrupt_backup.txt"
+    files.write(corrupt, "not a diagram\n")
+    set backed to VectorCanvas.backup_document(corrupt)
+    expect backed.ok to be no
+    expect contains(backed.error, "not a valid diagram") to be yes
+    expect files.exists(corrupt + ".bak") to be no
+    expect VectorCanvas.backup_document("").ok to be no
+    files.delete(corrupt)
+
+end
+
+test "snapshot discovery filters unrelated files and rejects corrupt snapshots"
+    import VectorCanvas
+    set path to "tests/.vc5_snap.txt"
+    set prefix to ".vc5_snap.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set doc to VectorCanvas.new_document("Snap")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    expect VectorCanvas.save_document(path, doc).ok to be yes
+    set snap to VectorCanvas.snapshot_document(path, 5)
+    expect snap.ok to be yes
+    files.write("tests/" + prefix + "not-a-stamp", "junk")
+    files.write("tests/" + prefix + "9999999999-000000000", "junk")
+    set names to VectorCanvas.list_snapshots(path)
+    expect length(names) to be 2
+    expect contains(text.join(names, " | "), "not-a-stamp") to be no
+    expect VectorCanvas.resolve_snapshot(path, "latest") to be names[1]
+    set restored to VectorCanvas.restore_snapshot(path, "latest")
+    expect restored.ok to be no
+    expect contains(restored.error, "Cannot restore snapshot") to be yes
+    expect VectorCanvas.snapshot_prefix(path) to be prefix
+    expect VectorCanvas.snapshot_parent(path) to be "tests"
+    expect VectorCanvas.snapshot_basename(path) to be ".vc5_snap.txt"
+    expect regex.is_match(VectorCanvas.snapshot_stamp(), "^[0-9]+-[0-9]+$") to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(path)
+
+end
+
+test "prune_snapshots clamps the keep count and removes the oldest"
+    import VectorCanvas
+    set path to "tests/.vc5_prune.txt"
+    set prefix to ".vc5_prune.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.write("tests/" + prefix + "1-000000001", "one")
+    files.write("tests/" + prefix + "2-000000002", "two")
+    files.write("tests/" + prefix + "3-000000003", "three")
+    set pruned to VectorCanvas.prune_snapshots(path, 0)
+    expect pruned.removed to be 2
+    expect length(VectorCanvas.list_snapshots(path)) to be 1
+    expect contains(files.read(VectorCanvas.list_snapshots(path)[0]), "three") to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+
+end
+
+test "gc ignores unrelated temp names and rejects blank paths"
+    import VectorCanvas
+    expect VectorCanvas.gc_orphans("", "/proc").ok to be no
+    set path to "tests/.vc5_gc.txt"
+    set unrelated to "tests/.vc5_gc.txt.tmp.notapid"
+    files.write(unrelated, "keep")
+    set cleaned to VectorCanvas.gc_orphans(path, "/proc")
+    expect cleaned.ok to be yes
+    expect cleaned.inspected to be 0
+    expect cleaned.removed to be 0
+    expect files.exists(unrelated) to be yes
+    files.delete(unrelated)
+
+end
+
+test "quarantine and recovery handle blank missing and directory paths"
+    import VectorCanvas
+    expect VectorCanvas.quarantine_document("") to be ""
+    expect VectorCanvas.quarantine_document("tests/.vc5_absent.txt") to be ""
+    expect VectorCanvas.quarantine_document("tests") to be ""
+    set missing to VectorCanvas.load_or_recover_document("tests/.vc5_absent.txt")
+    expect missing.ok to be no
+    expect missing.recovered to be no
+    expect missing.source to be ""
+    expect missing.quarantine to be ""
+
+end
+
+test "lock helpers reject malformed payloads and blank paths"
+    import VectorCanvas
+    set path to "tests/.vc5_lock.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect VectorCanvas.default_lock_path("") to be ""
+    expect VectorCanvas.default_lock_path("tests/.vc5_lock.txt") to be "tests/.vc5_lock.txt.lock"
+    expect starts_with(VectorCanvas.new_session(123), "123-") to be yes
+    set payload to VectorCanvas.lock_payload(123, "session")
+    expect payload.pid to be 123
+    expect payload.app to be "vector_canvas"
+    expect (payload.epoch > 0) to be yes
+    files.write(path, "[]")
+    set bad to VectorCanvas.read_lock(path)
+    expect bad.ok to be no
+    expect contains(bad.message, "not an object") to be yes
+    set status to VectorCanvas.lock_status(path, "/proc")
+    expect status.stale to be yes
+    expect status.owner is nothing to be yes
+    expect VectorCanvas.lock_epoch_recent(0, time.now().seconds) to be no
+    expect VectorCanvas.lock_epoch_recent(time.now().seconds, time.now().seconds) to be yes
+    expect VectorCanvas.lock_epoch_recent(time.now().seconds + 1000000, time.now().seconds) to be no
+    expect VectorCanvas.lock_status("", "/proc").ok to be no
+    expect VectorCanvas.acquire_lock("", 1, "s", "/proc").ok to be no
+    expect VectorCanvas.release_lock("", 1).ok to be no
+    expect VectorCanvas.release_lock("tests/.vc5_absent.lock", 1).ok to be yes
+    expect VectorCanvas.pid_alive(0, "/proc") to be no
+    expect VectorCanvas.pid_alive(VectorCanvas.current_pid(), "/proc") to be yes
+    expect VectorCanvas.vc_proc_root("") to be "/proc"
+    expect VectorCanvas.vc_proc_file("/proc/", "self/stat") to be "/proc/self/stat"
+    files.delete(path)
+
+end
+
+test "path and text helpers reject blank values and normalize paths"
+    import VectorCanvas
+    expect VectorCanvas.vc_is_blank_text("   ") to be yes
+    expect VectorCanvas.vc_is_blank_text(5) to be yes
+    expect VectorCanvas.vc_is_blank_text("x") to be no
+    expect VectorCanvas.vc_same_path("tests/./a", "tests/a") to be yes
+    expect VectorCanvas.vc_same_path("tests/a", "tests/b") to be no
+    expect VectorCanvas.vc_path_is_directory("tests") to be yes
+    expect VectorCanvas.vc_path_is_directory("tests/.vc5_absent") to be no
+    if files.exists("/dev/null") then
+        expect VectorCanvas.vc_path_is_special_device("/dev/null") to be yes
+    end
+    expect VectorCanvas.vc_path_is_special_device("tests/.vc5_absent") to be no
+    set read to VectorCanvas.vc_read_text_status("tests/.vc5_absent")
+    expect read.ok to be no
+    expect VectorCanvas.vc_remove_quiet("tests/.vc5_absent") is nothing to be yes
+    expect VectorCanvas.write_text_atomic("", "body").ok to be no
+    expect VectorCanvas.write_text_atomic("   ", "body").ok to be no
+
+end
+
+test "temporary and row helpers stay inside their bounds"
+    import VectorCanvas
+    set temp to VectorCanvas.unique_temp_path("tests/.vc5_temp.txt", ".tmp")
+    expect starts_with(temp, "tests/.vc5_temp.txt.tmp.") to be yes
+    files.write(temp, "temporary")
+    expect files.exists(temp) to be yes
+    files.delete(temp)
+    set rows to VectorCanvas.blank_grid(2, 2)
+    expect rows to be ["  ", "  "]
+    expect VectorCanvas.rows_set(rows, -1, 0, "X") to be rows
+    expect VectorCanvas.rows_set(rows, 0, -1, "X") to be rows
+    expect VectorCanvas.rows_set(rows, 5, 0, "X") to be rows
+    expect VectorCanvas.rows_set(rows, 1, 1, "X") to be ["  ", " X"]
+    expect VectorCanvas.row_from_chunks(["a", "  "]) to be "a"
+    set grid to VectorCanvas.blank_grid(5, 3)
+    set grid to VectorCanvas.draw_segment(grid, {x: 0, y: 1}, {x: 4, y: 1})
+    expect grid[1] to be "-----"
+    set grid to VectorCanvas.draw_segment(grid, {x: 2, y: 0}, {x: 2, y: 2})
+    expect grid[0] to be "  |  "
+    set grid to VectorCanvas.draw_path(VectorCanvas.blank_grid(5, 3), [{x: 0, y: 1}, {x: 4, y: 1}], ">")
+    expect grid[1] to be "---->"
+    set cells to VectorCanvas.cell_add([], 1, 1, "x", 1, 5)
+    expect length(cells) to be 1
+    set cells to VectorCanvas.segment_cells([], {x: 0, y: 0}, {x: 2, y: 0}, 1)
+    expect length(cells) to be 3
+    set cells to VectorCanvas.path_cells([], [{x: 0, y: 0}, {x: 2, y: 0}], ">", 1)
+    expect length(cells) to be 4
+    set doc to VectorCanvas.new_document("Cells")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set cells to VectorCanvas.box_cells([], doc.nodes[0], 0, 0)
+    expect (length(cells) > 0) to be yes
+
+end
+
+test "title clearing and list helpers are deterministic"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Keep")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set doc to VectorCanvas.connect(doc, "n1", "n1", "loop")
+    set cleared to VectorCanvas.clear_document(doc)
+    expect cleared.title to be "Keep"
+    expect cleared.nodes to be []
+    expect cleared.edges to be []
+    expect cleared.next_node to be 1
+    expect cleared.next_edge to be 1
+    expect VectorCanvas.set_document_title(doc, "   ").title to be "Untitled"
+    expect VectorCanvas.set_document_title(doc, "New").title to be "New"
+    expect VectorCanvas.list_document(VectorCanvas.new_document("Empty")) to be "title: Empty\n(empty diagram)"
+    expect contains(VectorCanvas.list_document(doc), "edge e1: n1 -> n1 [loop]") to be yes
+    expect VectorCanvas.canonical_command("  LS ") to be "list"
+    expect VectorCanvas.canonical_command("delete") to be "remove"
+    expect VectorCanvas.canonical_command("unknown") to be "unknown"
+    expect VectorCanvas.command_help("unknown") to be ""
+    expect contains(VectorCanvas.command_help("delete"), "remove") to be yes
+    expect VectorCanvas.ok_result("x").ok to be yes
+    expect VectorCanvas.error_result("bad").error to be "bad"
+    expect VectorCanvas.smaller(3, 5) to be 3
+    expect VectorCanvas.larger(3, 5) to be 5
+    expect VectorCanvas.is_not_empty("x") to be yes
+    expect VectorCanvas.is_not_empty("") to be no
+    expect VectorCanvas.spaces(3) to be "   "
+    expect VectorCanvas.trim_right("a  ") to be "a"
+    expect VectorCanvas.split_ws(" a\tb\r\nc ") to be ["a", "b", "c"]
+    expect VectorCanvas.join_range(["a", "b", "c"], 1, 3) to be "b c"
+    expect VectorCanvas.list_replace(["a", "b"], 1, "x") to be ["a", "x"]
+    expect VectorCanvas.list_without_last(["a", "b"]) to be ["a"]
+    expect VectorCanvas.list_without_last([]) to be []
+    expect VectorCanvas.is_integer_text(" -12 ") to be yes
+    expect VectorCanvas.is_integer_text("1.5") to be no
+    expect VectorCanvas.is_integer_text("") to be no
+    expect VectorCanvas.is_integer_text(5) to be no
+
+end
+
+test "node map keeps the last duplicate and missing ids stay nothing"
+    import VectorCanvas
+    set doc to {
+        title: "Map",
+        nodes: [
+            {id: "a", label: "First", x: 0, y: 0, width: 7, height: 3},
+            {id: "a", label: "Last", x: 5, y: 0, width: 7, height: 3}
+        ],
+        edges: [],
+        next_node: 1,
+        next_edge: 1
+    }
+    set map to VectorCanvas.node_map(doc)
+    expect VectorCanvas.node_from_map(map, "a").label to be "Last"
+    expect VectorCanvas.node_from_map(map, "missing") is nothing to be yes
+    expect VectorCanvas.replace_node(doc, "missing", {id: "x", label: "X", x: 0, y: 0, width: 7, height: 3}) to be doc
+    set fresh to VectorCanvas.fresh_node_id(doc)
+    expect fresh.id to be "n1"
+    set fresh_edge to VectorCanvas.fresh_edge_id(doc)
+    expect fresh_edge.id to be "e1"
+    set renamed to VectorCanvas.rename_node_id(doc, "a", "b")
+    expect renamed.ok to be yes
+    expect VectorCanvas.find_node(renamed.doc, "b").label to be "First"
+    expect renamed.doc.nodes[1].id to be "b"
+    expect renamed.doc.nodes[1].label to be "Last"
+
+end
+
+test "clamping id sanitizing and geometry helpers handle bad input"
+    import VectorCanvas
+    expect VectorCanvas.clamp_coord("bad", 5) to be 5
+    expect VectorCanvas.clamp_coord(" -3 ", 0) to be -3
+    expect VectorCanvas.clamp_coord("99999999999999999999999999", 0) to be 1000000
+    expect VectorCanvas.clamp_coord(-999999999999999999999, 0) to be -1000000
+    expect VectorCanvas.clamp_dimension(0, 9) to be 9
+    expect VectorCanvas.clamp_dimension(-5, 9) to be 9
+    expect VectorCanvas.clamp_dimension(999999, 9) to be 4096
+    expect VectorCanvas.clamp_dimension("bad", 11) to be 11
+    expect VectorCanvas.sanitize_id(nothing) to be ""
+    expect VectorCanvas.sanitize_id("!!!") to be "___"
+    expect VectorCanvas.sanitize_id("_") to be ""
+    expect VectorCanvas.sanitize_id(" a b ") to be "a_b"
+    set long to ""
+    set i to 0
+    while i < 90
+        set long to long + "z"
+        set i to i + 1
+    end
+    expect length(VectorCanvas.sanitize_id(long)) to be 64
+    expect VectorCanvas.node_width_for("") to be 7
+    expect VectorCanvas.node_width_for("A") to be 7
+    expect VectorCanvas.node_width_for("Hello") to be 9
+    expect VectorCanvas.node_width_for("日本") to be 8
+    expect VectorCanvas.digest_hex8(-5) to be "00000000"
+    expect VectorCanvas.digest_hex8(255) to be "000000ff"
+    expect VectorCanvas.digest_hex8("16") to be "00000010"
+    expect VectorCanvas.digest_hex8("bad") to be "00000000"
+    expect VectorCanvas.path_midpoint([]) to be {x: 0, y: 0}
+    expect VectorCanvas.path_midpoint([{x: 1, y: 1}, {x: 3, y: 5}, {x: 7, y: 2}]) to be {x: 3, y: 5}
+    expect VectorCanvas.svg_point({x: 2, y: 3}, 1, 1) to be "120,160"
+    expect VectorCanvas.svg_point({x: 0, y: 0}, 0, 0) to be "0,0"
+    expect VectorCanvas.temp_owner_pid("file.tmp.123.4.5", "file.tmp.") to be 123
+    expect VectorCanvas.temp_owner_pid("file.tmp.", "file.tmp.") to be 0
+    expect VectorCanvas.temp_owner_pid("file.tmp.abc.4.5", "file.tmp.") to be 0
+
+end
+
+test "bounds duplicate and edge-map helpers work on edge cases"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Bounds")
+    set doc to VectorCanvas.add_node(doc, "A", -1, -1)
+    set bounds to VectorCanvas.canvas_bounds_map(doc, VectorCanvas.node_map(doc))
+    expect bounds.offset_x to be 1
+    expect bounds.offset_y to be 1
+    expect bounds.width to be 8
+    expect bounds.height to be 4
+    set dup to VectorCanvas.duplicate_node(doc, "n1", 5, 5, "")
+    expect dup.node.id to be "n2"
+    expect dup.node.label to be "A"
+    expect dup.node.x to be 5
+    expect dup.node.y to be 5
+    set missing to VectorCanvas.duplicate_node(doc, "gone", 0, 0, "X")
+    expect missing.node is nothing to be yes
+    expect length(missing.doc.nodes) to be 1
+    set doc to VectorCanvas.add_node_id(doc, "b", "B", 20, 0)
+    set doc to VectorCanvas.connect(doc, "n1", "b", "go")
+    set direct to VectorCanvas.edge_path_map(doc, doc.edges[0], VectorCanvas.node_map(doc))
+    expect direct to be VectorCanvas.edge_path(doc, doc.edges[0])
+    expect (length(direct) >= 2) to be yes
+    set dangling to {id: "e9", source: "ghost", target: "b", label: ""}
+    expect VectorCanvas.edge_path_map(doc, dangling, VectorCanvas.node_map(doc)) to be []
+
+end
+
+test "lock staleness and direct CLI helpers report edge cases"
+    import VectorCanvas
+    set path to "tests/.vc5_stale.lock"
+    set pid to VectorCanvas.current_pid()
+    files.write(path, json.stringify({pid: 0, session: "zero", epoch: 0, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    files.write(path, json.stringify({pid: 0, session: "zero", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be no
+    if pid > 0 then
+        files.write(path, json.stringify({pid: pid, session: "live", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+        expect VectorCanvas.lock_stale(path, "/proc") to be no
+    end
+    files.write(path, json.stringify({pid: 999999, session: "dead", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    files.delete(path)
+    expect VectorCanvas.run_unlocked([]).error to be "No command given."
+    expect VectorCanvas.run_unlocked(["version"]).output to be "vector_canvas 0.2.0"
+
+end
+
+test "quarantine and snapshot path allocators avoid existing files"
+    import VectorCanvas
+    set qbase to "tests/.vc5_q.txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc5_q.txt.corrupt.") then
+            files.delete("tests/" + name)
+        end
+    end
+    set q1 to VectorCanvas.unique_quarantine_path(qbase)
+    expect starts_with(q1, qbase + ".corrupt.") to be yes
+    expect q1 is not "" to be yes
+    files.write(q1, "first")
+    set q2 to VectorCanvas.unique_quarantine_path(qbase)
+    expect q2 is not q1 to be yes
+    expect q2 is not "" to be yes
+    files.write(q2, "second")
+    files.delete(q1)
+    files.delete(q2)
+    set sbase to "tests/.vc5_unique_snap.txt"
+    set sprefix to ".vc5_unique_snap.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, sprefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set s1 to VectorCanvas.unique_snapshot_path(sbase)
+    expect starts_with(path.filename(s1), sprefix) to be yes
+    files.write(s1, "snap")
+    set s2 to VectorCanvas.unique_snapshot_path(sbase)
+    expect s2 is not s1 to be yes
+    files.write(s2, "snap2")
+    files.delete(s1)
+    files.delete(s2)
+
+end
