@@ -4,6 +4,9 @@ module MarkdownHtml
     to render_block(f0_block)
         import MarkdownInline
         import MarkdownParser
+        if f0_block is nothing or is_record(f0_block) is no then
+            give back ""
+        end
         if f0_block.type is "heading" then
             set f0_tag to "h" + to_text(f0_block.level)
             give back "<" + f0_tag + " id=\"" + MarkdownInline.escape_html(f0_block.slug) + "\">" + MarkdownInline.render(f0_block.inlines) + "</" + f0_tag + ">"
@@ -76,6 +79,9 @@ module MarkdownHtml
         if is_text(f1_value) then
             set f1_document to MarkdownParser.parse(f1_value)
         end
+        if f1_document is nothing or is_record(f1_document) is no then
+            give back ""
+        end
         set f1_parts to []
         for each f1_block in f1_document.blocks
             set f1_rendered to MarkdownHtml.render_block(f1_block)
@@ -89,6 +95,12 @@ module MarkdownHtml
     to document_title(f2_document)
         import MarkdownInline
         import MarkdownParser
+        if f2_document is nothing or is_record(f2_document) is no then
+            give back "Markdown"
+        end
+        if f2_document.outline is nothing then
+            give back "Markdown"
+        end
         for each f2_heading in f2_document.outline
             if f2_heading.level is 1 and trim(to_text(f2_heading.text)) is not "" then
                 give back f2_heading.text
@@ -108,6 +120,9 @@ module MarkdownHtml
         set f3_document to f3_value
         if is_text(f3_value) then
             set f3_document to MarkdownParser.parse(f3_value)
+        end
+        if f3_document is nothing or is_record(f3_document) is no then
+            set f3_document to {blocks: [], outline: []}
         end
         set f3_page_title to f3_title
         if f3_page_title is nothing or trim(to_text(f3_page_title)) is "" then

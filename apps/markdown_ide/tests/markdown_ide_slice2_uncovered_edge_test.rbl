@@ -1,0 +1,751 @@
+test "edge: ide helper bounds, nil inputs and result shapes"
+    import MarkdownIde
+    import MarkdownEditor
+    import MarkdownParser
+    expect MarkdownIde.safe_slice(nothing, 0, 1) to be ""
+    expect MarkdownIde.safe_slice("abc", -5, 2) to be "ab"
+    expect MarkdownIde.safe_slice("abc", 5, 2) to be ""
+    expect MarkdownIde.safe_slice("abc", 1, 99) to be "bc"
+    expect MarkdownIde.safe_slice("abc", 0, -1) to be ""
+    expect MarkdownIde.repeat_text(nothing, 2) to be ""
+    expect MarkdownIde.repeat_text("x", -1) to be ""
+    expect MarkdownIde.repeat_text("x", 0) to be ""
+    expect MarkdownIde.repeat_text("x", 2.7) to be "xx"
+    expect MarkdownIde.repeat_text("x", 100001) to be ""
+    set words to MarkdownIde.split_words("  a\tb  ")
+    expect length(words) to be 2
+    expect words[0] to be "a"
+    expect words[1] to be "b"
+    expect length(MarkdownIde.split_words(nothing)) to be 0
+    expect MarkdownIde.command_name("") to be ""
+    expect MarkdownIde.command_name("  OUTLINE  ") to be "outline"
+    expect MarkdownIde.command_name("GoTo 2") to be "goto"
+    expect MarkdownIde.command_name(nothing) to be ""
+    expect MarkdownIde.command_argument("goto") to be ""
+    expect MarkdownIde.command_argument("   ") to be ""
+    expect MarkdownIde.command_argument("set  hello world ") to be "hello world"
+    expect MarkdownIde.command_argument(nothing) to be ""
+    expect MarkdownIde.require_path([]) to be nothing
+    expect MarkdownIde.require_path(nothing) to be nothing
+    expect MarkdownIde.require_path(["--x", ""]) to be nothing
+    expect MarkdownIde.require_path(["--x", "doc.md"]) to be "doc.md"
+    set split_blank to MarkdownIde.split_first("   ")
+    expect split_blank.first to be ""
+    expect split_blank.rest to be ""
+    set split_parts to MarkdownIde.split_first("foo   bar baz")
+    expect split_parts.first to be "foo"
+    expect split_parts.rest to be "bar baz"
+    set ok_r to MarkdownIde.ok_result("out", yes)
+    expect ok_r.ok to be yes
+    expect ok_r.output to be "out"
+    expect ok_r.changed to be yes
+    expect ok_r.state to be nothing
+    expect ok_r.quit to be no
+    set err_r to MarkdownIde.error_result("bad")
+    expect err_r.ok to be no
+    expect err_r.message to be "bad"
+    expect err_r.output to be ""
+    set info_r to MarkdownIde.info_result(nothing, "msg", no)
+    expect info_r.state to be nothing
+    expect info_r.output to be "msg"
+    set inter_r to MarkdownIde.interactive_result(nothing)
+    expect inter_r.interactive to be yes
+    expect inter_r.state to be nothing
+    set bare to MarkdownEditor.new_editor("x", nothing)
+    set heading to MarkdownIde.editor_heading(bare)
+    expect contains(heading, "(untitled)") to be yes
+    expect contains(heading, "line 1, col 1") to be yes
+    expect contains(heading, "[modified]") to be no
+    set modified to MarkdownEditor.new_editor("ab\ncd", "doc.md")
+    set modified to MarkdownEditor.goto_position(modified, 2, 2)
+    set modified.dirty to yes
+    set modified_heading to MarkdownIde.editor_heading(modified)
+    expect contains(modified_heading, "doc.md") to be yes
+    expect contains(modified_heading, "line 2, col 2") to be yes
+    expect contains(modified_heading, "[modified]") to be yes
+    set modified.message to "saved"
+    set editor_text to MarkdownIde.render_editor(modified)
+    expect contains(editor_text, "EDITOR") to be yes
+    expect contains(editor_text, "> ") to be yes
+    expect contains(editor_text, "STATUS: saved") to be yes
+    set help_text to MarkdownIde.usage()
+    expect contains(help_text, "Usage:") to be yes
+    expect contains(help_text, ":wq") to be yes
+    expect contains(help_text, "--version") to be yes
+    expect MarkdownIde.load_for_display("tests/.edge_absent_display.md").ok to be no
+    expect MarkdownIde.load_for_display("tests").ok to be no
+    set display_path to "tests/.edge_display.md"
+    files.write(display_path, "# Hi\n")
+    set display to MarkdownIde.load_for_display(display_path)
+    expect display.ok to be yes
+    expect length(display.document.outline) to be 1
+    expect MarkdownIde.check_text("x.md", MarkdownParser.parse("# A\n\ntext")) to be "x.md: 3 lines, 2 blocks, 1 headings"
+    set stats_state to MarkdownEditor.new_editor("# A\n\nhello world", nothing)
+    set stats to MarkdownIde.state_stats(stats_state)
+    expect stats.lines to be 3
+    expect stats.words to be 4
+    expect stats.characters to be 14
+    expect stats.blocks to be 2
+    expect stats.headings to be 1
+    files.delete(display_path)
+end
+
+test "edge: editor helpers handle nil, newlines and movement boundaries"
+    import MarkdownEditor
+    expect MarkdownEditor.safe_slice(nothing, 0, 1) to be ""
+    expect MarkdownEditor.safe_slice("héllo", 1, 2) to be "él"
+    expect MarkdownEditor.smaller(3, 2) to be 2
+    expect MarkdownEditor.smaller(-5, -2) to be -5
+    expect MarkdownEditor.smaller(4, 4) to be 4
+    set nil_lines to MarkdownEditor.lines_from_text(nothing)
+    expect length(nil_lines) to be 1
+    expect nil_lines[0] to be ""
+    set crlf_lines to MarkdownEditor.lines_from_text("a\r\nb\r\n")
+    expect length(crlf_lines) to be 2
+    expect crlf_lines[1] to be "b"
+    set trailing_lines to MarkdownEditor.lines_from_text("a\n\n")
+    expect length(trailing_lines) to be 2
+    expect trailing_lines[1] to be ""
+    expect MarkdownEditor.is_not_empty("") to be no
+    expect MarkdownEditor.is_not_empty(" ") to be yes
+    expect MarkdownEditor.is_not_empty(nothing) to be no
+    expect length(MarkdownEditor.words_in(nothing)) to be 0
+    set words to MarkdownEditor.words_in(" a\t b  ")
+    expect length(words) to be 2
+    expect words[0] to be "a"
+    expect words[1] to be "b"
+    expect MarkdownEditor.single_line(nothing) to be ""
+    expect MarkdownEditor.single_line(42) to be "42"
+    expect MarkdownEditor.single_line("a\r\nb\rc\nd") to be "a b c d"
+    set out_of_range to MarkdownEditor.replace_line(["a", "b"], 5, "x")
+    expect length(out_of_range) to be 2
+    expect out_of_range[1] to be "b"
+    expect length(MarkdownEditor.replace_line([], 0, "x")) to be 0
+    set replaced_line to MarkdownEditor.replace_line(["a"], 0, "x\ny")
+    expect replaced_line[0] to be "x y"
+    expect length(MarkdownEditor.remove_line([], 0)) to be 0
+    expect length(MarkdownEditor.remove_line(["a", "b"], 5)) to be 2
+    set removed_line to MarkdownEditor.remove_line(["a", "b"], 1)
+    expect length(removed_line) to be 1
+    expect removed_line[0] to be "a"
+    set clamped to MarkdownEditor.new_editor("abc", "f.md")
+    set clamped.cursor_col to 99
+    set clamped to MarkdownEditor.clamp_column(clamped)
+    expect clamped.cursor_col to be 3
+    set clamped.cursor_col to -4
+    set clamped to MarkdownEditor.clamp_column(clamped)
+    expect clamped.cursor_col to be 0
+    set right_state to MarkdownEditor.new_editor("ab\ncd", "f.md")
+    set right_state to MarkdownEditor.goto_position(right_state, 1, 3)
+    set right_state to MarkdownEditor.move_right(right_state)
+    expect right_state.cursor_line to be 1
+    expect right_state.cursor_col to be 0
+    set right_state to MarkdownEditor.move_line_end(right_state)
+    set right_state to MarkdownEditor.move_right(right_state)
+    expect right_state.cursor_line to be 1
+    expect right_state.cursor_col to be 2
+    set right_state to MarkdownEditor.move_right(right_state)
+    expect right_state.cursor_col to be 2
+    set up_state to MarkdownEditor.new_editor("abc\ndef", "f.md")
+    set up_state to MarkdownEditor.goto_position(up_state, 2, 99)
+    expect up_state.cursor_col to be 3
+    set up_state to MarkdownEditor.goto_position(up_state, 1, 99)
+    set up_state to MarkdownEditor.move_up(up_state)
+    expect up_state.cursor_line to be 0
+    expect up_state.cursor_col to be 3
+    set up_state to MarkdownEditor.move_down(up_state)
+    expect up_state.cursor_line to be 1
+    expect up_state.cursor_col to be 3
+    set start_state to MarkdownEditor.new_editor("abc", "f.md")
+    set start_state to MarkdownEditor.goto_position(start_state, 1, 3)
+    set start_state to MarkdownEditor.move_line_start(start_state)
+    expect start_state.cursor_col to be 0
+    set start_state to MarkdownEditor.move_line_end(start_state)
+    expect start_state.cursor_col to be 3
+    set del_state to MarkdownEditor.new_editor("ab\ncd", "f.md")
+    set del_state to MarkdownEditor.goto_position(del_state, 1, 2)
+    set del_state to MarkdownEditor.delete_forward(del_state)
+    expect MarkdownEditor.text_of(del_state) to be "a\ncd"
+    set del_state to MarkdownEditor.goto_position(del_state, 1, 2)
+    set del_state to MarkdownEditor.delete_forward(del_state)
+    expect MarkdownEditor.text_of(del_state) to be "acd"
+    set del_end to MarkdownEditor.new_editor("x", "f.md")
+    set del_end to MarkdownEditor.goto_position(del_end, 1, 2)
+    set del_end to MarkdownEditor.delete_forward(del_end)
+    expect MarkdownEditor.text_of(del_end) to be "x"
+    expect del_end.dirty to be no
+    expect MarkdownEditor.trim_line_end(nothing) to be ""
+    expect MarkdownEditor.trim_line_end("a  \t") to be "a"
+    expect MarkdownEditor.trim_line_end("   ") to be ""
+    set above_state to MarkdownEditor.new_editor("one", "f.md")
+    set above_state to MarkdownEditor.open_line_above(above_state, "a\nb")
+    expect length(above_state.lines) to be 2
+    expect above_state.lines[0] to be "a b"
+    expect above_state.lines[1] to be "one"
+    expect above_state.cursor_line to be 0
+    set below_state to MarkdownEditor.new_editor("one", "f.md")
+    set below_state to MarkdownEditor.open_line_below(below_state, "c\nd")
+    expect length(below_state.lines) to be 2
+    expect below_state.lines[1] to be "c d"
+    expect MarkdownEditor.save_temporary_path(nothing) to be nothing
+    expect MarkdownEditor.save_temporary_path("  ") to be nothing
+    set temp_candidate to MarkdownEditor.save_temporary_path("tests/.edge_tmp.md")
+    expect temp_candidate is not nothing to be yes
+    expect starts_with(temp_candidate, "tests/.edge_tmp.md.tmp.") to be yes
+    expect files.exists(temp_candidate) to be no
+    files.write(temp_candidate, "x")
+    MarkdownEditor.delete_quiet(temp_candidate)
+    expect files.exists(temp_candidate) to be no
+    MarkdownEditor.delete_quiet(nothing)
+    MarkdownEditor.delete_quiet("")
+    set outline_state to MarkdownEditor.new_editor("# A\n\n## B", "f.md")
+    set outline to MarkdownEditor.editor_outline(outline_state)
+    expect length(outline) to be 2
+    expect outline[0].slug to be "a"
+    expect length(MarkdownEditor.editor_outline(MarkdownEditor.new_editor("", nothing))) to be 0
+end
+
+test "edge: inline helpers handle nil, malformed markup and traversal bounds"
+    import MarkdownInline
+    expect MarkdownInline.safe_slice(nothing, 0, 1) to be ""
+    expect MarkdownInline.safe_slice("abc", -2, 2) to be "ab"
+    expect MarkdownInline.find_from(nothing, "a", 0) to be nothing
+    expect MarkdownInline.find_from("abc", "", 0) to be nothing
+    expect MarkdownInline.find_from("abc", "b", -5) to be 1
+    expect MarkdownInline.find_from("abc", "z", 0) to be nothing
+    expect MarkdownInline.find_from("abc", "a", 3) to be nothing
+    expect MarkdownInline.is_escaped_at("\\*", 1) to be yes
+    expect MarkdownInline.is_escaped_at("\\\\*", 2) to be no
+    expect MarkdownInline.is_escaped_at("\\*", 0) to be no
+    expect MarkdownInline.is_escaped_at(nothing, 1) to be no
+    expect MarkdownInline.opens_emphasis("a", 0, 1) to be no
+    expect MarkdownInline.opens_emphasis("a b", 0, 1) to be no
+    expect MarkdownInline.opens_emphasis("ab", 0, 1) to be yes
+    expect MarkdownInline.opens_emphasis(nothing, 0, 1) to be no
+    expect MarkdownInline.opens_emphasis("ab", -1, 1) to be no
+    expect MarkdownInline.opens_emphasis("ab", 0, 0) to be no
+    expect length(MarkdownInline.add_text([], "")) to be 0
+    set added to MarkdownInline.add_text([], "x")
+    expect length(added) to be 1
+    expect added[0].type to be "text"
+    expect MarkdownInline.backtick_run(nothing, 0) to be 0
+    expect MarkdownInline.backtick_run("`a", -1) to be 0
+    expect MarkdownInline.backtick_run("``a", 0) to be 2
+    expect MarkdownInline.backtick_run("a", 0) to be 0
+    expect MarkdownInline.backtick_run("a", 5) to be 0
+    expect MarkdownInline.find_code_close("`a`", 1, 1) to be 2
+    expect MarkdownInline.find_code_close(nothing, 0, 1) to be nothing
+    expect MarkdownInline.find_code_close("`a`", 0, 0) to be nothing
+    expect MarkdownInline.find_code_close("```a```", 3, 3) to be 4
+    expect MarkdownInline.find_code_close("`a", 1, 1) to be nothing
+    expect MarkdownInline.code_span_text(nothing) to be ""
+    expect MarkdownInline.code_span_text("a\nb") to be "a b"
+    expect MarkdownInline.code_span_text(" x ") to be "x"
+    expect MarkdownInline.code_span_text("  ") to be "  "
+    expect MarkdownInline.find_link_paren(nothing, 0) to be nothing
+    expect MarkdownInline.find_link_paren("(a(b)c) rest", 1) to be 6
+    expect MarkdownInline.find_link_paren("a\\)b)", 0) to be 4
+    expect MarkdownInline.find_link_paren("(a(b)", 1) to be nothing
+    expect MarkdownInline.parse_link("[a](b", 0, no).ok to be no
+    expect MarkdownInline.parse_link(nothing, 0, no).ok to be no
+    set nested_link to MarkdownInline.parse_link("[x](https://e.test/a_(b) \"t\")", 0, no)
+    expect nested_link.ok to be yes
+    expect nested_link.node.href to be "https://e.test/a_(b)"
+    expect nested_link.node.title to be "t"
+    expect MarkdownInline.autolink_at("<no close", 0).ok to be no
+    expect MarkdownInline.autolink_at("<a b>", 0).ok to be no
+    expect MarkdownInline.autolink_at("<https://e.test>", 0).ok to be yes
+    expect MarkdownInline.autolink_at("<a@b.test>", 0).node.href to be "mailto:a@b.test"
+    expect MarkdownInline.autolink_at("<javascript:alert(1)>", 0).ok to be no
+    expect MarkdownInline.autolink_at(nothing, 0).ok to be no
+    expect length(MarkdownInline.flush_frames(nothing)) to be 0
+    expect length(MarkdownInline.flush_frames([{kind: "root", close: "", nodes: [], buffer: ""}])) to be 0
+    set flushed to MarkdownInline.flush_frames([{kind: "root", close: "", nodes: [], buffer: "x"}])
+    expect length(flushed) to be 1
+    expect flushed[0].text to be "x"
+    expect length(MarkdownInline.parse_simple(nothing)) to be 0
+    expect MarkdownInline.render(MarkdownInline.parse_simple("*a*")) to be "<em>a</em>"
+    expect MarkdownInline.render(MarkdownInline.parse_simple("\\*x\\*")) to be "*x*"
+    expect MarkdownInline.render(MarkdownInline.parse_simple("**a")) to be "**a"
+    expect length(MarkdownInline.parse(nothing)) to be 0
+    expect MarkdownInline.render(nothing) to be ""
+    expect MarkdownInline.plain(nothing) to be ""
+    expect MarkdownInline.plain(MarkdownInline.parse("*a*")) to be "a"
+    set one_last to MarkdownInline.set_last([], "x")
+    expect length(one_last) to be 1
+    expect one_last[0] to be "x"
+    set replaced_last to MarkdownInline.set_last([1, 2], 9)
+    expect length(replaced_last) to be 2
+    expect replaced_last[1] to be 9
+    expect length(MarkdownInline.drop_last(nothing)) to be 0
+    expect length(MarkdownInline.drop_last([])) to be 0
+    set dropped to MarkdownInline.drop_last([1, 2, 3])
+    expect length(dropped) to be 2
+    expect dropped[1] to be 2
+    set pushed to MarkdownInline.push_children(nothing, [{type: "text", text: "a"}, {type: "text", text: "b"}])
+    expect length(pushed) to be 2
+    expect pushed[1].node.text to be "a"
+    expect length(MarkdownInline.push_children([], nothing)) to be 0
+    expect MarkdownInline.url_scheme(nothing) to be ""
+    expect MarkdownInline.url_scheme("HTTP://x") to be "http"
+    expect MarkdownInline.url_scheme("java\tscript:x") to be "javascript"
+    expect MarkdownInline.url_scheme("no-colon") to be ""
+end
+
+test "edge: parser helpers normalize malformed blocks and table inputs"
+    import MarkdownParser
+    expect MarkdownParser.safe_slice(nothing, 0, 1) to be ""
+    expect MarkdownParser.normalize(nothing) to be ""
+    expect MarkdownParser.normalize("a\r\nb\rc") to be "a\nb\nc"
+    expect MarkdownParser.trim_left(nothing) to be ""
+    expect MarkdownParser.trim_left("\t x") to be "x"
+    expect MarkdownParser.trim_right(nothing) to be ""
+    expect MarkdownParser.trim_right("x \t") to be "x"
+    expect MarkdownParser.is_blank(nothing) to be yes
+    expect MarkdownParser.is_blank(" \t") to be yes
+    expect MarkdownParser.is_blank("x") to be no
+    expect MarkdownParser.starts_with_whitespace(nothing) to be no
+    expect MarkdownParser.starts_with_whitespace(" x") to be yes
+    expect MarkdownParser.starts_with_whitespace("\tx") to be yes
+    expect MarkdownParser.starts_with_whitespace("x") to be no
+    expect MarkdownParser.heading_info(nothing).ok to be no
+    expect MarkdownParser.heading_info("####### x").ok to be no
+    expect MarkdownParser.heading_info("#x").ok to be no
+    expect MarkdownParser.heading_info("#").ok to be yes
+    expect MarkdownParser.heading_info("#").text to be ""
+    set head to MarkdownParser.heading_info("  ## Hi ##  ")
+    expect head.level to be 2
+    expect head.text to be "Hi"
+    expect MarkdownParser.heading_info("### C#").text to be "C#"
+    expect MarkdownParser.compact(nothing) to be ""
+    expect MarkdownParser.compact(" a\t b ") to be "ab"
+    expect MarkdownParser.thematic_break(nothing) to be no
+    expect MarkdownParser.thematic_break("- - -") to be yes
+    expect MarkdownParser.thematic_break("--") to be no
+    expect MarkdownParser.thematic_break("***") to be yes
+    expect MarkdownParser.thematic_break("-*-") to be no
+    expect MarkdownParser.setext_level(nothing) to be 0
+    expect MarkdownParser.setext_level("===") to be 1
+    expect MarkdownParser.setext_level(" - - ") to be 2
+    expect MarkdownParser.setext_level("=-=") to be 0
+    expect MarkdownParser.fence_info(nothing).ok to be no
+    expect MarkdownParser.fence_info("```ruby extra").language to be "ruby extra"
+    expect MarkdownParser.fence_info("``a").ok to be no
+    expect MarkdownParser.fence_info("```a`b").ok to be no
+    expect MarkdownParser.fence_info("~~~a`b").ok to be yes
+    expect MarkdownParser.is_fence_close(nothing, "```") to be no
+    expect MarkdownParser.is_fence_close("```", "") to be no
+    expect MarkdownParser.is_fence_close("```` ", "```") to be yes
+    expect MarkdownParser.is_fence_close("``` x", "```") to be no
+    expect MarkdownParser.blockquote_info(nothing).ok to be no
+    expect MarkdownParser.blockquote_info(">  hi").text to be " hi"
+    expect MarkdownParser.blockquote_info(">").ok to be yes
+    expect MarkdownParser.blockquote_info("no").ok to be no
+    expect MarkdownParser.list_info(nothing).ok to be no
+    expect MarkdownParser.list_info("-x").ok to be no
+    expect MarkdownParser.list_info("-\tx").text to be "x"
+    set ordered_item to MarkdownParser.list_info("3) item")
+    expect ordered_item.ordered to be yes
+    expect ordered_item.start to be 3
+    expect ordered_item.text to be "item"
+    expect MarkdownParser.list_info("999999999999999999999999. x").ok to be no
+    expect MarkdownParser.list_info("1234567890. x").ok to be no
+    expect MarkdownParser.list_info("123456789. x").ok to be yes
+    expect length(MarkdownParser.list_without_first([])) to be 0
+    expect length(MarkdownParser.list_without_first(["a"])) to be 0
+    expect length(MarkdownParser.list_without_last([])) to be 0
+    expect length(MarkdownParser.list_without_last(["a"])) to be 0
+    set one_left to MarkdownParser.list_without_last(["a", "b"])
+    expect length(one_left) to be 1
+    expect one_left[0] to be "a"
+    expect MarkdownParser.table_split_row(nothing).ok to be no
+    expect MarkdownParser.table_split_row("").ok to be no
+    set escaped_cells to MarkdownParser.table_split_row("a\\|b")
+    expect length(escaped_cells.cells) to be 1
+    expect escaped_cells.cells[0] to be "a|b"
+    set piped_cells to MarkdownParser.table_split_row("|a|b|")
+    expect length(piped_cells.cells) to be 2
+    expect piped_cells.cells[0] to be "a"
+    expect piped_cells.cells[1] to be "b"
+    expect MarkdownParser.table_align_cell(nothing) to be nothing
+    expect MarkdownParser.table_align_cell(":") to be nothing
+    expect MarkdownParser.table_align_cell(":-:") to be "center"
+    expect MarkdownParser.table_align_cell(":--") to be "left"
+    expect MarkdownParser.table_align_cell("--:") to be "right"
+    expect MarkdownParser.table_align_cell("--") to be ""
+    expect MarkdownParser.table_align_cell("--x") to be nothing
+    expect MarkdownParser.table_delimiter(nothing).ok to be no
+    set aligns to MarkdownParser.table_delimiter("| --- | :---: |")
+    expect aligns.ok to be yes
+    expect aligns.aligns[0] to be ""
+    expect aligns.aligns[1] to be "center"
+    expect MarkdownParser.table_delimiter("| bad |").ok to be no
+    expect MarkdownParser.table_line_candidate(nothing) to be no
+    expect MarkdownParser.table_line_candidate("a|b") to be yes
+    expect MarkdownParser.table_line_candidate("ab") to be no
+    expect length(MarkdownParser.table_pad_cells(nothing, 2)) to be 2
+    set padded to MarkdownParser.table_pad_cells(["a"], 3)
+    expect length(padded) to be 3
+    expect padded[2] to be ""
+    expect length(MarkdownParser.table_pad_cells(["a", "b"], 1)) to be 1
+    expect length(MarkdownParser.table_pad_cells(["a"], -1)) to be 0
+    expect MarkdownParser.table_info(nothing, 0).ok to be no
+    expect MarkdownParser.table_info(["a"], 0).ok to be no
+    set table_parsed to MarkdownParser.table_info(["| a |", "| --- |", "| b |"], 0)
+    expect table_parsed.ok to be yes
+    expect table_parsed.block.type to be "table"
+    expect length(table_parsed.block.rows) to be 1
+    expect MarkdownParser.starts_block(nothing) to be yes
+    expect MarkdownParser.starts_block("text") to be no
+    expect MarkdownParser.starts_block("---") to be yes
+    expect MarkdownParser.starts_block("> q") to be yes
+    expect MarkdownParser.starts_block("- item") to be yes
+    expect MarkdownParser.starts_block("```") to be yes
+    expect length(MarkdownParser.list_set(nothing, 0, "x")) to be 0
+    set unindexed_set to MarkdownParser.list_set(["a"], 5, "x")
+    expect unindexed_set[0] to be "a"
+    expect MarkdownParser.list_set(["a", "b"], 1, "x")[1] to be "x"
+    expect length(MarkdownParser.parse_list(nothing, 0, no, 1).block.items) to be 0
+    set parsed_list to MarkdownParser.parse_list(["- a", "  cont", "- b"], 0, no, 1)
+    expect length(parsed_list.block.items) to be 2
+    expect parsed_list.block.items[0].text to be "a cont"
+    expect MarkdownParser.slugify(nothing) to be "section"
+    expect MarkdownParser.slugify("  Hello, World!  ") to be "hello-world"
+    expect MarkdownParser.slugify("---") to be "section"
+    expect MarkdownParser.unique_slug(nothing, nothing) to be "section"
+    expect MarkdownParser.unique_slug("Hello", ["hello", "hello-2"]) to be "hello-3"
+    expect length(MarkdownParser.assign_outline(nothing).blocks) to be 0
+    set assigned to MarkdownParser.assign_outline([{type: "heading", line: 1, level: 1, text: "A", inlines: []}])
+    expect assigned.outline[0].slug to be "a"
+    expect length(MarkdownParser.outline_of(nothing)) to be 0
+    expect length(MarkdownParser.outline_of("# A")) to be 1
+    expect length(MarkdownParser.blocks_of(nothing)) to be 0
+    expect length(MarkdownParser.blocks_of("text")) to be 1
+    expect MarkdownParser.heading_count(nothing) to be 0
+    expect MarkdownParser.heading_count("# A\n## B") to be 2
+end
+
+test "edge: html helpers handle nil, unknown blocks and title fallback"
+    import MarkdownHtml
+    import MarkdownParser
+    expect MarkdownHtml.render_block(nothing) to be ""
+    expect MarkdownHtml.render_block({type: "unknown"}) to be ""
+    set heading_block to {type: "heading", level: 2, text: "x", inlines: [{type: "text", text: "x"}], slug: "a\"b"}
+    expect contains(MarkdownHtml.render_block(heading_block), "id=\"a&quot;b\"") to be yes
+    expect MarkdownHtml.render_fragment(nothing) to be ""
+    expect MarkdownHtml.render_fragment({blocks: []}) to be ""
+    expect contains(MarkdownHtml.render_fragment("# A"), "<h1 id=\"a\">A</h1>") to be yes
+    expect MarkdownHtml.document_title(nothing) to be "Markdown"
+    expect MarkdownHtml.document_title({blocks: [], outline: []}) to be "Markdown"
+    expect MarkdownHtml.document_title(MarkdownParser.parse("## Sub")) to be "Sub"
+    expect MarkdownHtml.document_title(MarkdownParser.parse("# \n## Later")) to be "Later"
+    expect MarkdownHtml.document_title(MarkdownParser.parse("## Sub\n\n# Main")) to be "Main"
+    expect contains(MarkdownHtml.to_html(nothing, nothing), "<title>Markdown</title>") to be yes
+    expect contains(MarkdownHtml.to_html("# Hi", nothing), "<title>Hi</title>") to be yes
+end
+
+test "edge: store primitives, bounded reads and atomic writes reject invalid input"
+    import MarkdownStore
+    expect MarkdownStore.safe_char(nothing, 0) to be ""
+    expect MarkdownStore.safe_char("abc", -1) to be ""
+    expect MarkdownStore.safe_char("abc", 3) to be ""
+    expect MarkdownStore.safe_char("é", 0) to be "é"
+    expect MarkdownStore.text_is_utf8(nothing) to be no
+    expect MarkdownStore.text_is_utf8("") to be yes
+    expect MarkdownStore.text_is_utf8("héllo") to be yes
+    expect MarkdownStore.text_has_nul(nothing) to be yes
+    expect MarkdownStore.text_has_nul("abc") to be no
+    expect MarkdownStore.text_has_nul("a" + bytes.text([0]) + "b") to be yes
+    expect MarkdownStore.blank(nothing) to be yes
+    expect MarkdownStore.blank(" \t\n") to be yes
+    expect MarkdownStore.blank(" x ") to be no
+    expect MarkdownStore.finite_number_or_nothing("4") to be nothing
+    expect MarkdownStore.finite_number_or_nothing(1.5) to be 1.5
+    expect MarkdownStore.finite_number_or_nothing(9007199254740992) to be nothing
+    expect MarkdownStore.finite_number_or_nothing(0) to be 0
+    expect MarkdownStore.finite_number_or_nothing(nothing) to be nothing
+    expect MarkdownStore.whole_number_or_nothing(1.5) to be nothing
+    expect MarkdownStore.whole_number_or_nothing(2) to be 2
+    expect MarkdownStore.whole_number_or_nothing("2") to be nothing
+    expect MarkdownStore.whole_number_or_nothing(nothing) to be nothing
+    expect MarkdownStore.read_status(nothing).ok to be no
+    expect MarkdownStore.read_status("tests").ok to be no
+    expect MarkdownStore.read_status("tests/.edge_absent_store.md").ok to be no
+    set small_path to "tests/.edge_small_store.md"
+    files.write(small_path, "abc")
+    expect MarkdownStore.read_status(small_path).ok to be yes
+    expect MarkdownStore.read_status(small_path).text to be "abc"
+    expect MarkdownStore.text_size(nothing) to be 0
+    expect MarkdownStore.text_size("abc") to be 3
+    expect MarkdownStore.text_size("é") to be 2
+    expect MarkdownStore.path_is_special(nothing) to be no
+    expect MarkdownStore.path_is_special("/dev/null") to be yes
+    expect MarkdownStore.path_is_special("/proc/self/stat") to be yes
+    expect MarkdownStore.path_is_special("tests") to be no
+    expect MarkdownStore.path_is_directory(nothing) to be no
+    expect MarkdownStore.path_is_directory("tests") to be yes
+    expect MarkdownStore.path_is_directory("tests/.edge_absent_store.md") to be no
+    expect MarkdownStore.path_is_directory("README.md") to be no
+    expect MarkdownStore.read_bounded("tests/.edge_absent_store.md", 100).ok to be no
+    expect MarkdownStore.read_bounded(small_path, 1).ok to be no
+    expect MarkdownStore.read_bounded(small_path, -1).ok to be no
+    expect MarkdownStore.read_bounded(small_path, 3).ok to be yes
+    expect MarkdownStore.read_bounded(small_path, 2).ok to be no
+    expect MarkdownStore.read_regular("/dev/null", 10).ok to be no
+    expect MarkdownStore.read_regular(small_path, 10).ok to be yes
+    expect MarkdownStore.read_regular("tests", 10).ok to be no
+    expect MarkdownStore.unique_path(nothing, ".tmp") to be nothing
+    expect MarkdownStore.unique_path("tests/.edge_unique.md", 123) to be nothing
+    set unique_candidate to MarkdownStore.unique_path("tests/.edge_unique.md", ".tmp")
+    expect unique_candidate is not nothing to be yes
+    expect starts_with(unique_candidate, "tests/.edge_unique.md.tmp.") to be yes
+    expect files.exists(unique_candidate) to be no
+    MarkdownStore.remove_quiet(nothing)
+    MarkdownStore.remove_quiet("")
+    MarkdownStore.remove_quiet("tests/.edge_absent_store.md")
+    files.write(small_path, "remove")
+    MarkdownStore.remove_quiet(small_path)
+    expect files.exists(small_path) to be no
+    set write_path to "tests/.edge_write_store.md"
+    expect MarkdownStore.write_atomic(nothing, "x").ok to be no
+    expect MarkdownStore.write_atomic("tests", "x").ok to be no
+    expect MarkdownStore.write_atomic(write_path, nothing).ok to be no
+    expect MarkdownStore.write_atomic(write_path, "a" + bytes.text([0]) + "b").ok to be no
+    expect MarkdownStore.write_atomic(write_path, "first").ok to be yes
+    expect MarkdownStore.write_atomic(write_path, "second").ok to be yes
+    expect files.read(write_path) to be "second"
+    expect MarkdownStore.read_document_hash("tests/.edge_absent_store.md").ok to be no
+    set read_hash to MarkdownStore.read_document_hash(write_path)
+    expect read_hash.ok to be yes
+    expect read_hash.hash to be MarkdownStore.document_hash("second")
+    files.delete(write_path)
+    set check_path to "tests/.edge_checked_store.md"
+    set backup_path to check_path + ".bak"
+    if files.exists(check_path) then
+        files.delete(check_path)
+    end
+    if files.exists(backup_path) then
+        files.delete(backup_path)
+    end
+    expect MarkdownStore.save_document(check_path, "v1").ok to be yes
+    set wrong_hash to "sha256:" + "0000000000000000000000000000000000000000000000000000000000000000"
+    set stale_save to MarkdownStore.save_document_checked_with_backup(check_path, "v2", wrong_hash)
+    expect stale_save.ok to be no
+    expect stale_save.conflict to be yes
+    expect files.exists(backup_path) to be no
+    set correct_hash to MarkdownStore.document_hash("v1")
+    set checked_save to MarkdownStore.save_document_checked_with_backup(check_path, "v2", correct_hash)
+    expect checked_save.ok to be yes
+    expect checked_save.conflict to be no
+    expect files.read(backup_path) to be "v1"
+    expect files.read(check_path) to be "v2"
+    set missing_checked to MarkdownStore.save_document_checked_with_backup("tests/.edge_absent_checked.md", "x", correct_hash)
+    expect missing_checked.ok to be no
+    expect missing_checked.conflict to be yes
+    for each candidate in [check_path, backup_path, check_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.document_kind_recoverable("missing") to be yes
+    expect MarkdownStore.document_kind_recoverable("too_large") to be yes
+    expect MarkdownStore.document_kind_recoverable("io") to be yes
+    expect MarkdownStore.document_kind_recoverable("schema") to be no
+    expect MarkdownStore.document_kind_recoverable(nothing) to be no
+    set now_sec to time.now().seconds
+    set pid to MarkdownStore.current_pid()
+    expect MarkdownStore.lock_owner_stale({pid: pid, session: "x", epoch: now_sec}, now_sec) to be no
+    expect MarkdownStore.lock_owner_stale({pid: 999999, session: "x", epoch: now_sec - 10000}, now_sec) to be yes
+    expect MarkdownStore.lock_owner_stale({pid: 0, session: "", epoch: now_sec + 10000}, now_sec) to be yes
+    expect MarkdownStore.lock_owner_stale({pid: 0, session: "", epoch: 0}, now_sec) to be yes
+    expect MarkdownStore.lock_token(12, "ab") to be "12:ab"
+    expect MarkdownStore.lock_token(0, "") to be "0:"
+end
+
+test "edge: store sessions validate integrity, NUL text and raw backup"
+    import MarkdownStore
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("hello\nworld", "doc.md")
+    set payload to MarkdownStore.session_payload(state)
+    expect payload.format to be "markdown-ide-session"
+    expect payload.app to be "markdown_ide"
+    expect payload.version to be 1
+    expect payload.path to be "doc.md"
+    expect payload.text to be "hello\nworld"
+    expect MarkdownStore.hash_format_ok(payload.integrity) to be yes
+    expect MarkdownStore.session_shape(payload).ok to be yes
+    expect MarkdownStore.session_shape(nothing).ok to be no
+    expect MarkdownStore.session_shape(nothing).kind to be "schema"
+    set nul_text to "a" + bytes.text([0]) + "b"
+    set core to {path: payload.path, cursor_line: 0, cursor_col: 0, dirty: no, text: nul_text}
+    set nul_payload to {format: payload.format, version: 1, app: payload.app, path: payload.path, cursor_line: 0, cursor_col: 0, dirty: no, text: nul_text, integrity: MarkdownStore.session_integrity(core)}
+    set nul_shape to MarkdownStore.session_shape(nul_payload)
+    expect nul_shape.ok to be no
+    expect nul_shape.kind to be "schema"
+    expect contains(nul_shape.error, "NUL") to be yes
+    set raw_path to "tests/.edge_raw_session.json"
+    set raw_backup to raw_path + ".bak"
+    for each candidate in [raw_path, raw_backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.backup_session_raw(nothing).ok to be no
+    set missing_raw to MarkdownStore.backup_session_raw(raw_path)
+    expect missing_raw.ok to be yes
+    expect missing_raw.path to be ""
+    expect MarkdownStore.backup_session_raw("tests").ok to be no
+    files.write(raw_path, "{broken session")
+    set raw_result to MarkdownStore.backup_session_raw(raw_path)
+    expect raw_result.ok to be yes
+    expect raw_result.path to be raw_backup
+    expect files.read(raw_backup) to be "{broken session"
+    set nul_save_state to MarkdownEditor.new_editor("ok", "doc" + bytes.text([0]) + "x")
+    expect MarkdownStore.save_session(nul_save_state, raw_path).ok to be no
+    for each candidate in [raw_path, raw_backup, raw_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.session_kind_recoverable("parse") to be yes
+    expect MarkdownStore.session_kind_recoverable("schema") to be yes
+    expect MarkdownStore.session_kind_recoverable("version") to be yes
+    expect MarkdownStore.session_kind_recoverable("integrity") to be yes
+    expect MarkdownStore.session_kind_recoverable("empty") to be yes
+    expect MarkdownStore.session_kind_recoverable("too_large") to be yes
+    expect MarkdownStore.session_kind_recoverable("missing") to be no
+    expect MarkdownStore.session_kind_recoverable("io") to be no
+    expect MarkdownStore.session_kind_recoverable(nothing) to be no
+end
+
+test "edge: ide file commands handle missing paths, conflicts and cleanup"
+    import MarkdownIde
+    import MarkdownStore
+    import MarkdownEditor
+    set base to "tests/.edge_ide_doc.md"
+    set backup to base + ".bak"
+    set lock to base + ".lock"
+    for each candidate in [base, backup, lock]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.append_to_file("/dev/null", "x").ok to be no
+    expect MarkdownIde.append_to_file("tests", "x").ok to be no
+    expect MarkdownIde.append_to_file(base, "# A").ok to be yes
+    expect files.read(base) to be "# A"
+    expect MarkdownIde.append_to_file(base, "B").ok to be yes
+    expect files.read(base) to be "# A\nB"
+    expect MarkdownIde.append_to_file(base, "bad" + bytes.text([0]) + "value").ok to be no
+    expect files.read(base) to be "# A\nB"
+    expect MarkdownIde.verify_file("tests/.edge_absent_ide.md").ok to be no
+    set verified to MarkdownIde.verify_file(base)
+    expect verified.ok to be yes
+    expect contains(verified.output, MarkdownStore.document_hash("# A\nB")) to be yes
+    expect MarkdownIde.hash_file("tests/.edge_absent_ide.md").ok to be no
+    expect MarkdownIde.hash_file(base).output to be MarkdownStore.document_hash("# A\nB")
+    expect MarkdownIde.backup_file("tests/.edge_absent_ide.md").ok to be no
+    expect MarkdownIde.backup_file(base).ok to be yes
+    expect files.exists(backup) to be yes
+    expect MarkdownIde.recover_file("tests/.edge_absent_ide.md").ok to be no
+    set healthy to MarkdownIde.recover_file(base)
+    expect healthy.ok to be yes
+    expect healthy.changed to be no
+    expect contains(healthy.output, "No recovery needed") to be yes
+    expect MarkdownIde.search_text_output("f", [], "q") to be "f: no matches for q"
+    set match_output to MarkdownIde.search_text_output("f", [{line: 0, column: 1, text: "abc"}], "b")
+    expect contains(match_output, "1 match(es) for b") to be yes
+    expect contains(match_output, "1:2: abc") to be yes
+    expect MarkdownIde.search_file("tests/.edge_absent_ide.md", "a").ok to be no
+    expect MarkdownIde.search_file(base, "").ok to be no
+    expect MarkdownIde.search_file(base, "   ").ok to be no
+    expect MarkdownIde.search_file(base, "A").ok to be yes
+    expect MarkdownIde.replace_file(base, "", "x").ok to be no
+    expect MarkdownIde.replace_file("tests/.edge_absent_ide.md", "a", "b").ok to be no
+    set same_replace to MarkdownIde.replace_file(base, "A", "A")
+    expect same_replace.ok to be yes
+    expect same_replace.changed to be no
+    expect contains(same_replace.output, "no matches") to be yes
+    set replaced to MarkdownIde.replace_file(base, "A", "Alpha")
+    expect replaced.ok to be yes
+    expect replaced.changed to be yes
+    expect files.read(base) to be "# Alpha\nB"
+    expect MarkdownIde.restore_file("tests/.edge_absent_ide.md").ok to be no
+    expect MarkdownIde.backup_file(base).ok to be yes
+    files.write(base, "changed")
+    set restored to MarkdownIde.restore_file(base)
+    expect restored.ok to be yes
+    expect files.read(base) to be "# Alpha\nB"
+    set stats_output to MarkdownIde.stats_file(base)
+    expect stats_output.ok to be yes
+    expect contains(stats_output.output, "lines") to be yes
+    expect MarkdownIde.stats_file("tests/.edge_absent_ide.md").ok to be no
+    set status_before to MarkdownIde.lock_status_file(base)
+    expect status_before.ok to be yes
+    expect contains(status_before.output, "no lock file") to be yes
+    expect MarkdownIde.lock_acquire_file(base, "edge-session").ok to be yes
+    set status_live to MarkdownIde.lock_status_file(base)
+    expect status_live.ok to be yes
+    expect contains(status_live.output, "live") to be yes
+    expect MarkdownIde.lock_refresh_file(base, "edge-session").ok to be yes
+    expect MarkdownIde.lock_release_file(base, "edge-session").ok to be yes
+    expect MarkdownIde.lock_refresh_file(base, "edge-session").ok to be no
+    expect MarkdownIde.lock_remove_stale_file(base).ok to be yes
+    files.write(lock, json.stringify({app: "markdown_ide", version: "0.1.0", pid: 999999, session: "dead", epoch: 1}) + "\n")
+    set removed_stale to MarkdownIde.lock_remove_stale_file(base)
+    expect removed_stale.ok to be yes
+    expect contains(removed_stale.output, "Removed stale lock") to be yes
+    expect files.exists(lock) to be no
+    set temp_doc to base + ".tmp.111"
+    set temp_lock to lock + ".tmp.112"
+    files.write(temp_doc, "t1")
+    files.write(temp_lock, "t2")
+    set cleaned to MarkdownIde.clean_file(base)
+    expect cleaned.ok to be yes
+    expect contains(cleaned.output, "temporary file(s)") to be yes
+    expect files.exists(temp_doc) to be no
+    expect files.exists(temp_lock) to be no
+    expect MarkdownIde.clean_file(nothing).ok to be no
+    expect MarkdownIde.session_clear_file("tests/.edge_absent_session.json").ok to be yes
+    expect MarkdownIde.session_clear_file("tests").ok to be no
+    expect MarkdownIde.session_restore_file("tests/.edge_absent_session.json").ok to be no
+    set session_path to "tests/.edge_ide_session.json"
+    set session_backup to session_path + ".bak"
+    for each candidate in [session_path, session_backup, session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set session_state to MarkdownEditor.new_editor("first session", "doc.md")
+    expect MarkdownStore.save_session(session_state, session_path).ok to be yes
+    expect MarkdownStore.backup_session(session_path).ok to be yes
+    set second_session to MarkdownEditor.new_editor("second session", "doc.md")
+    expect MarkdownStore.save_session(second_session, session_path).ok to be yes
+    set session_restored to MarkdownIde.session_restore_file(session_path)
+    expect session_restored.ok to be yes
+    set restored_session to MarkdownStore.load_session(session_path)
+    expect MarkdownEditor.text_of(restored_session.state) to be "first session"
+    expect MarkdownIde.get_line_file(base, "abc").ok to be no
+    expect MarkdownIde.get_line_file(base, "0").ok to be no
+    expect MarkdownIde.get_line_file("tests/.edge_absent_ide.md", "1").ok to be no
+    expect MarkdownIde.get_line_file(base, "2").output to be "B"
+    expect MarkdownIde.get_line_file(base, "3").ok to be no
+    expect MarkdownIde.session_save_file("tests/.edge_absent_ide.md", session_path).ok to be no
+    expect MarkdownIde.session_save_file("tests", session_path).ok to be no
+    expect MarkdownIde.session_save_file(base, session_path).ok to be yes
+    expect MarkdownIde.session_load_file("tests/.edge_absent_session.json").ok to be no
+    set loaded_session_text to MarkdownIde.session_load_file(session_path)
+    expect loaded_session_text.ok to be yes
+    expect contains(loaded_session_text.output, "SESSION") to be yes
+    for each candidate in [base, backup, lock, session_path, session_backup, session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "edge: entry point wrappers stay non-fatal on help and unreadable live path"
+    import MarkdownIde
+    expect MarkdownIde.main(["--version"]) to be nothing
+    expect MarkdownIde.run_live("tests") to be nothing
+end

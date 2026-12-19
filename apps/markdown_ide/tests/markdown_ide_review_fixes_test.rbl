@@ -1,0 +1,192 @@
+test "review fixes: integer parsing enforces digit, finite and safe-integer bounds"
+    import MarkdownIde
+    expect MarkdownIde.parse_int("9007199254740991") to be 9007199254740991
+    expect MarkdownIde.parse_int("-9007199254740991") to be -9007199254740991
+    expect MarkdownIde.parse_int("0") to be 0
+    expect MarkdownIde.parse_int(" 42 ") to be 42
+    expect MarkdownIde.parse_int("9007199254740992") to be nothing
+    expect MarkdownIde.parse_int("-9007199254740992") to be nothing
+    expect MarkdownIde.parse_int("99999999999999999") to be nothing
+    expect MarkdownIde.parse_int("99999999999999999999999999999999999999999999") to be nothing
+    expect MarkdownIde.parse_int("NaN") to be nothing
+    expect MarkdownIde.parse_int("Infinity") to be nothing
+    expect MarkdownIde.parse_int("-Infinity") to be nothing
+    expect MarkdownIde.parse_int("1.5") to be nothing
+    expect MarkdownIde.parse_int("1e3") to be nothing
+    expect MarkdownIde.parse_int("0x10") to be nothing
+    expect MarkdownIde.parse_int("") to be nothing
+end
+
+test "review fixes: lock numeric metadata rejects NaN, Infinity, floats and unsafe integers"
+    import MarkdownStore
+    expect MarkdownStore.number_or_nothing("42") to be 42
+    expect MarkdownStore.number_or_nothing(" 42 ") to be 42
+    expect MarkdownStore.number_or_nothing("-7") to be -7
+    expect MarkdownStore.number_or_nothing(7) to be 7
+    expect MarkdownStore.number_or_nothing("NaN") to be nothing
+    expect MarkdownStore.number_or_nothing("Infinity") to be nothing
+    expect MarkdownStore.number_or_nothing("1.5") to be nothing
+    expect MarkdownStore.number_or_nothing("1e3") to be nothing
+    expect MarkdownStore.number_or_nothing("9007199254740992") to be nothing
+    expect MarkdownStore.number_or_nothing("99999999999999999") to be nothing
+    expect MarkdownStore.number_or_nothing(1.5) to be nothing
+    expect MarkdownStore.number_or_nothing(nothing) to be nothing
+    set base_path to "tests/.markdown_ide_review_lock"
+    set lock_path to base_path + ".lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    files.write(lock_path, json.stringify({app: "markdown_ide", pid: 999999, session: "dead", epoch: "NaN"}) + "\n")
+    set status to MarkdownStore.lock_status(base_path)
+    expect status.ok to be yes
+    expect status.epoch to be 0
+    expect status.stale to be yes
+    files.write(lock_path, json.stringify({app: "markdown_ide", pid: 999999, session: "dead", epoch: 1.5}) + "\n")
+    set float_status to MarkdownStore.lock_status(base_path)
+    expect float_status.ok to be yes
+    expect float_status.stale to be yes
+    files.write(lock_path, "{\"app\":\"markdown_ide\",\"pid\":999999,\"session\":\"x\",\"epoch\":NaN}\n")
+    set malformed to MarkdownStore.lock_status(base_path)
+    expect malformed.ok to be no
+    expect malformed.stale to be yes
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+end
+
+test "review fixes: session cursor and version reject non-finite, float and out-of-range values"
+    import MarkdownStore
+    set session_path to "tests/.markdown_ide_review_session.json"
+    if files.exists(session_path) then
+        files.delete(session_path)
+    end
+    set core to {path: nothing, cursor_line: 100000001, cursor_col: 0, dirty: no, text: "x"}
+    set payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: core.path, cursor_line: core.cursor_line, cursor_col: core.cursor_col, dirty: core.dirty, text: core.text, integrity: MarkdownStore.session_integrity(core)}
+    files.write(session_path, json.stringify(payload))
+    set over_line to MarkdownStore.load_session(session_path)
+    expect over_line.ok to be no
+    expect over_line.kind to be "schema"
+    set core to {path: nothing, cursor_line: 0, cursor_col: 100000001, dirty: no, text: "x"}
+    set payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: core.path, cursor_line: core.cursor_line, cursor_col: core.cursor_col, dirty: core.dirty, text: core.text, integrity: MarkdownStore.session_integrity(core)}
+    files.write(session_path, json.stringify(payload))
+    set over_col to MarkdownStore.load_session(session_path)
+    expect over_col.ok to be no
+    expect over_col.kind to be "schema"
+    set core to {path: nothing, cursor_line: 1.5, cursor_col: 0, dirty: no, text: "x"}
+    set payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: core.path, cursor_line: core.cursor_line, cursor_col: core.cursor_col, dirty: core.dirty, text: core.text, integrity: MarkdownStore.session_integrity(core)}
+    files.write(session_path, json.stringify(payload))
+    set float_line to MarkdownStore.load_session(session_path)
+    expect float_line.ok to be no
+    expect float_line.kind to be "schema"
+    set core to {path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x"}
+    set payload to {format: "markdown-ide-session", version: 1.5, app: "markdown_ide", path: core.path, cursor_line: core.cursor_line, cursor_col: core.cursor_col, dirty: core.dirty, text: core.text, integrity: MarkdownStore.session_integrity(core)}
+    files.write(session_path, json.stringify(payload))
+    set float_version to MarkdownStore.load_session(session_path)
+    expect float_version.ok to be no
+    expect float_version.kind to be "schema"
+    set core to {path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x"}
+    set payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: core.path, cursor_line: core.cursor_line, cursor_col: core.cursor_col, dirty: core.dirty, text: core.text, integrity: MarkdownStore.session_integrity(core)}
+    files.write(session_path, json.stringify(payload))
+    set valid to MarkdownStore.load_session(session_path)
+    expect valid.ok to be yes
+    files.delete(session_path)
+end
+
+test "review fixes: binary and NUL files are rejected and unicode byte sizes stay accurate"
+    import MarkdownStore
+    set binary_path to "tests/.markdown_ide_review_binary.md"
+    if files.exists(binary_path) then
+        files.delete(binary_path)
+    end
+    files.copy("/bin/true", binary_path)
+    set binary_loaded to MarkdownStore.load_document(binary_path)
+    expect binary_loaded.ok to be no
+    expect binary_loaded.kind to be "io"
+    expect contains(binary_loaded.error, "UTF-8") to be yes
+    set binary_verify to MarkdownStore.verify_document(binary_path)
+    expect binary_verify.ok to be no
+    if files.exists(binary_path) then
+        files.delete(binary_path)
+    end
+    set nul_path to "tests/.markdown_ide_review_nul.md"
+    if files.exists(nul_path) then
+        files.delete(nul_path)
+    end
+    set nul_char to bytes.text([0])
+    files.write(nul_path, "# Title" + nul_char + "body")
+    set nul_loaded to MarkdownStore.load_document(nul_path)
+    expect nul_loaded.ok to be no
+    expect contains(nul_loaded.error, "NUL") to be yes
+    set nul_save to MarkdownStore.save_document(nul_path, "a" + nul_char + "b")
+    expect nul_save.ok to be no
+    expect contains(nul_save.error, "NUL") to be yes
+    if files.exists(nul_path) then
+        files.delete(nul_path)
+    end
+    set unicode_path to "tests/.markdown_ide_review_unicode.md"
+    if files.exists(unicode_path) then
+        files.delete(unicode_path)
+    end
+    set unicode_text to "# Héllo\n\n日本語 тело.\n"
+    set saved to MarkdownStore.save_document(unicode_path, unicode_text)
+    expect saved.ok to be yes
+    set loaded to MarkdownStore.load_document(unicode_path)
+    expect loaded.ok to be yes
+    expect loaded.text to be unicode_text
+    expect loaded.hash to be MarkdownStore.document_hash(unicode_text)
+    set checked to MarkdownStore.verify_document(unicode_path)
+    expect checked.ok to be yes
+    expect checked.bytes to be length(bytes.from_text(unicode_text))
+    expect checked.bytes > length(unicode_text) to be yes
+    files.delete(unicode_path)
+end
+
+test "review fixes: recovery rejects nil and blank paths without crashing"
+    import MarkdownStore
+    set nil_doc to MarkdownStore.load_document_with_recovery(nothing)
+    expect nil_doc.ok to be no
+    expect contains(nil_doc.error, "no document path") to be yes
+    set nil_session to MarkdownStore.load_session_with_recovery(nothing)
+    expect nil_session.ok to be no
+    expect contains(nil_session.error, "no session path") to be yes
+    set blank_doc to MarkdownStore.load_document_with_recovery("   ")
+    expect blank_doc.ok to be no
+    set blank_session to MarkdownStore.load_session_with_recovery("")
+    expect blank_session.ok to be no
+end
+
+test "review fixes: escaped overlapping delimiters are still detected"
+    import MarkdownInline
+    expect MarkdownInline.find_unescaped("\\***", "**", 0) to be 2
+    expect MarkdownInline.render(MarkdownInline.parse("\\***x**")) to be "*<strong>x</strong>"
+    expect MarkdownInline.render(MarkdownInline.parse("\\**x**")) to be "*<em>x</em>*"
+    expect MarkdownInline.render(MarkdownInline.parse("**a \\***")) to be "<strong>a *</strong>"
+end
+
+test "review fixes: set_current_line normalizes embedded newlines"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("one", "doc.md")
+    set state to MarkdownEditor.set_current_line(state, "a\nb\r\nc\rd")
+    expect length(state.lines) to be 1
+    expect state.lines[0] to be "a b c d"
+    expect contains(state.lines[0], "\n") to be no
+    expect contains(state.lines[0], "\r") to be no
+    expect MarkdownEditor.text_of(state) to be "a b c d"
+end
+
+test "review fixes: unsafe URL schemes are sanitized while safe links remain"
+    import MarkdownInline
+    expect contains(MarkdownInline.render(MarkdownInline.parse("[x](<javascript:alert(1)>)")), "href=\"#\"") to be yes
+    expect contains(MarkdownInline.render(MarkdownInline.parse("[x](javascript:alert)")), "href=\"#\"") to be yes
+    expect contains(MarkdownInline.render(MarkdownInline.parse("[x](<VBScript:msgbox>)")), "href=\"#\"") to be yes
+    expect contains(MarkdownInline.render(MarkdownInline.parse("[x](<data:text/html,hi>)")), "href=\"#\"") to be yes
+    expect contains(MarkdownInline.render(MarkdownInline.parse("[x](<file:///etc/passwd>)")), "href=\"#\"") to be yes
+    expect contains(MarkdownInline.render(MarkdownInline.parse("![a](<javascript:alert> )")), "src=\"#\"") to be yes
+    expect MarkdownInline.safe_url("java\tscript:x") to be "#"
+    expect MarkdownInline.safe_url("JAVASCRIPT:x") to be "#"
+    expect MarkdownInline.safe_url("https://e.test/a") to be "https://e.test/a"
+    expect MarkdownInline.safe_url("mailto:a@e.test") to be "mailto:a@e.test"
+    expect MarkdownInline.safe_url("relative/path") to be "relative/path"
+    expect MarkdownInline.safe_url("#anchor") to be "#anchor"
+    expect MarkdownInline.safe_url("") to be ""
+end

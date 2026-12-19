@@ -3,6 +3,9 @@ module MarkdownParser
 
     to safe_slice(f0_value, f0_start, f0_count)
         import MarkdownInline
+        if is_text(f0_value) is no then
+            give back ""
+        end
         set f0_total to length(f0_value)
         set f0_safe_start to f0_start
         if f0_safe_start < 0 then
@@ -23,6 +26,9 @@ module MarkdownParser
 
     to normalize(f1_value)
         import MarkdownInline
+        if is_text(f1_value) is no then
+            give back ""
+        end
         set f1_normalized to text.replace(f1_value, "\r\n", "\n")
         set f1_normalized to text.replace(f1_normalized, "\r", "\n")
         give back f1_normalized
@@ -30,6 +36,9 @@ module MarkdownParser
 
     to trim_left(f2_value)
         import MarkdownInline
+        if is_text(f2_value) is no then
+            give back ""
+        end
         set f2_i to 0
         while f2_i < length(f2_value)
             set f2_ch to MarkdownParser.safe_slice(f2_value, f2_i, 1)
@@ -44,6 +53,9 @@ module MarkdownParser
 
     to trim_right(f3_value)
         import MarkdownInline
+        if is_text(f3_value) is no then
+            give back ""
+        end
         set f3_i to length(f3_value)
         while f3_i > 0
             set f3_ch to MarkdownParser.safe_slice(f3_value, f3_i - 1, 1)
@@ -58,11 +70,17 @@ module MarkdownParser
 
     to is_blank(f4_value)
         import MarkdownInline
+        if is_text(f4_value) is no then
+            give back yes
+        end
         give back trim(f4_value) is ""
     end
 
     to starts_with_whitespace(f5_value)
         import MarkdownInline
+        if is_text(f5_value) is no then
+            give back no
+        end
         if length(f5_value) is 0 then
             give back no
         end
@@ -110,6 +128,9 @@ module MarkdownParser
 
     to compact(f7_value)
         import MarkdownInline
+        if is_text(f7_value) is no then
+            give back ""
+        end
         set f7_output to ""
         set f7_i to 0
         while f7_i < length(f7_value)
@@ -259,6 +280,9 @@ module MarkdownParser
         if f13_digits is "" then
             give back {ok: no, ordered: no, start: 1, text: ""}
         end
+        if length(f13_digits) > 9 then
+            give back {ok: no, ordered: no, start: 1, text: ""}
+        end
         if f13_i >= length(f13_clean) then
             give back {ok: no, ordered: no, start: 1, text: ""}
         end
@@ -309,6 +333,9 @@ module MarkdownParser
 
     to table_split_row(t15_value)
         import MarkdownInline
+        if is_text(t15_value) is no then
+            give back {ok: no, cells: []}
+        end
         set t15_clean to trim(t15_value)
         if t15_clean is "" then
             give back {ok: no, cells: []}
@@ -345,6 +372,9 @@ module MarkdownParser
 
     to table_align_cell(t16_value)
         import MarkdownInline
+        if is_text(t16_value) is no then
+            give back nothing
+        end
         set t16_clean to trim(t16_value)
         if length(t16_clean) < 1 then
             give back nothing
@@ -402,11 +432,17 @@ module MarkdownParser
 
     to table_line_candidate(t18_value)
         import MarkdownInline
+        if is_text(t18_value) is no then
+            give back no
+        end
         give back text.index_of(t18_value, "|") is not nothing
     end
 
     to table_pad_cells(t19_cells, t19_count)
         import MarkdownInline
+        if t19_cells is nothing then
+            set t19_cells to []
+        end
         set t19_output to []
         set t19_i to 0
         while t19_i < t19_count
@@ -422,7 +458,10 @@ module MarkdownParser
 
     to table_info(t20_lines, t20_index)
         import MarkdownInline
-        if t20_index + 1 >= length(t20_lines) then
+        if t20_lines is nothing then
+            give back {ok: no, block: nothing, next: t20_index}
+        end
+        if t20_index < 0 or t20_index + 1 >= length(t20_lines) then
             give back {ok: no, block: nothing, next: t20_index}
         end
         set t20_header_line to t20_lines[t20_index]
@@ -494,6 +533,9 @@ module MarkdownParser
 
     to list_set(f15_items, f15_index, f15_value)
         import MarkdownInline
+        if f15_items is nothing then
+            set f15_items to []
+        end
         set f15_output to []
         set f15_i to 0
         while f15_i < length(f15_items)
@@ -509,6 +551,9 @@ module MarkdownParser
 
     to parse_list(f16_lines, f16_start_index, f16_ordered, f16_start_number)
         import MarkdownInline
+        if f16_lines is nothing then
+            set f16_lines to []
+        end
         set f16_items to []
         set f16_i to f16_start_index
         while f16_i < length(f16_lines)
@@ -535,6 +580,9 @@ module MarkdownParser
 
     to slugify(f17_value)
         import MarkdownInline
+        if is_text(f17_value) is no then
+            give back "section"
+        end
         set f17_lowered to lowercase(f17_value)
         set f17_output to ""
         set f17_pending_dash to no
@@ -560,6 +608,9 @@ module MarkdownParser
 
     to unique_slug(f18_value, f18_used)
         import MarkdownInline
+        if f18_used is nothing then
+            set f18_used to []
+        end
         set f18_base to MarkdownParser.slugify(f18_value)
         set f18_candidate to f18_base
         set f18_suffix to 2
@@ -572,6 +623,9 @@ module MarkdownParser
 
     to assign_outline(f19_blocks)
         import MarkdownInline
+        if f19_blocks is nothing then
+            give back {blocks: [], outline: []}
+        end
         set f19_output to []
         set f19_outline to []
         set f19_used to []
@@ -707,6 +761,9 @@ module MarkdownParser
         if is_text(f21_value) then
             give back MarkdownParser.parse(f21_value).outline
         end
+        if is_record(f21_value) is no then
+            give back []
+        end
         give back f21_value.outline
     end
 
@@ -715,12 +772,19 @@ module MarkdownParser
         if is_text(f22_value) then
             give back MarkdownParser.parse(f22_value).blocks
         end
+        if is_record(f22_value) is no then
+            give back []
+        end
         give back f22_value.blocks
     end
 
     to heading_count(f23_value)
         import MarkdownInline
-        give back length(MarkdownParser.outline_of(f23_value))
+        set f23_outline to MarkdownParser.outline_of(f23_value)
+        if f23_outline is nothing then
+            give back 0
+        end
+        give back length(f23_outline)
     end
 
     export all

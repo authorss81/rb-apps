@@ -4,6 +4,9 @@ module MarkdownEditor
     to safe_slice(f0_value, f0_start, f0_count)
         import MarkdownParser
         import MarkdownHtml
+        if is_text(f0_value) is no then
+            give back ""
+        end
         set f0_total to length(f0_value)
         set f0_safe_start to f0_start
         if f0_safe_start < 0 then
@@ -89,12 +92,18 @@ module MarkdownEditor
     to is_not_empty(f7_value)
         import MarkdownParser
         import MarkdownHtml
+        if is_text(f7_value) is no then
+            give back no
+        end
         give back f7_value is not ""
     end
 
     to words_in(f8_value)
         import MarkdownParser
         import MarkdownHtml
+        if is_text(f8_value) is no then
+            give back []
+        end
         set f8_normalized to text.replace(f8_value, "\t", " ")
         give back filter(text.split(f8_normalized, " "), is_not_empty)
     end
@@ -109,14 +118,28 @@ module MarkdownEditor
         give back f9_total
     end
 
+    to single_line(sl_value)
+        if is_text(sl_value) is no then
+            if sl_value is nothing then
+                give back ""
+            end
+            give back to_text(sl_value)
+        end
+        set sl_text to text.replace(sl_value, "\r\n", " ")
+        set sl_text to text.replace(sl_text, "\r", " ")
+        set sl_text to text.replace(sl_text, "\n", " ")
+        give back sl_text
+    end
+
     to replace_line(f10_lines, f10_index, f10_value)
         import MarkdownParser
         import MarkdownHtml
+        set f10_clean to MarkdownEditor.single_line(f10_value)
         set f10_output to []
         set f10_i to 0
         while f10_i < length(f10_lines)
             if f10_i is f10_index then
-                set f10_output to push(f10_output, f10_value)
+                set f10_output to push(f10_output, f10_clean)
             else
                 set f10_output to push(f10_output, f10_lines[f10_i])
             end
@@ -209,9 +232,8 @@ module MarkdownEditor
         import MarkdownHtml
         if f17_state.cursor_line > 0 then
             set f17_state.cursor_line to f17_state.cursor_line - 1
-            give back MarkdownEditor.clamp_column(f17_state)
         end
-        give back f17_state
+        give back MarkdownEditor.clamp_column(f17_state)
     end
 
     to move_down(f18_state)
@@ -424,7 +446,7 @@ module MarkdownEditor
     to indent_line(il_state, il_prefix)
         import MarkdownParser
         import MarkdownHtml
-        if il_prefix is "" then
+        if is_text(il_prefix) is no or il_prefix is "" then
             give back il_state
         end
         set il_current to il_state.lines[il_state.cursor_line]
@@ -464,6 +486,9 @@ module MarkdownEditor
     to trim_line_end(te_value)
         import MarkdownParser
         import MarkdownHtml
+        if is_text(te_value) is no then
+            give back ""
+        end
         set te_end to length(te_value)
         while te_end > 0
             set te_ch to MarkdownEditor.safe_slice(te_value, te_end - 1, 1)
@@ -562,6 +587,12 @@ module MarkdownEditor
     to save_temporary_path(st_path)
         import MarkdownParser
         import MarkdownHtml
+        if is_text(st_path) is no then
+            give back nothing
+        end
+        if trim(st_path) is "" then
+            give back nothing
+        end
         set st_now to time.now()
         set st_base to st_path + ".tmp." + to_text(st_now.seconds) + "." + to_text(st_now.nanoseconds)
         set st_candidate to st_base
@@ -579,7 +610,10 @@ module MarkdownEditor
     to delete_quiet(dq_path)
         import MarkdownParser
         import MarkdownHtml
-        if dq_path is nothing then
+        if is_text(dq_path) is no then
+            give back nothing
+        end
+        if trim(dq_path) is "" then
             give back nothing
         end
         if files.exists(dq_path) then
@@ -595,6 +629,7 @@ module MarkdownEditor
     to open_line_below(f26_state, f26_value)
         import MarkdownParser
         import MarkdownHtml
+        set f26_value to MarkdownEditor.single_line(f26_value)
         set f26_output to []
         set f26_i to 0
         while f26_i <= f26_state.cursor_line
@@ -618,6 +653,7 @@ module MarkdownEditor
     to open_line_above(f27_state, f27_value)
         import MarkdownParser
         import MarkdownHtml
+        set f27_value to MarkdownEditor.single_line(f27_value)
         set f27_output to []
         set f27_i to 0
         while f27_i < f27_state.cursor_line
@@ -640,9 +676,10 @@ module MarkdownEditor
     to set_current_line(f28_state, f28_value)
         import MarkdownParser
         import MarkdownHtml
-        set f28_state.lines to MarkdownEditor.replace_line(f28_state.lines, f28_state.cursor_line, f28_value)
-        if f28_state.cursor_col > length(f28_value) then
-            set f28_state.cursor_col to length(f28_value)
+        set f28_clean to MarkdownEditor.single_line(f28_value)
+        set f28_state.lines to MarkdownEditor.replace_line(f28_state.lines, f28_state.cursor_line, f28_clean)
+        if f28_state.cursor_col > length(f28_clean) then
+            set f28_state.cursor_col to length(f28_clean)
         end
         set f28_state.dirty to yes
         set f28_state.message to "Replaced line"

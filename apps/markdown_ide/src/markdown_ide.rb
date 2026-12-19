@@ -11,6 +11,9 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if is_text(f0_value) is no then
+            give back ""
+        end
         set f0_total to length(f0_value)
         set f0_safe_start to f0_start
         if f0_safe_start < 0 then
@@ -34,6 +37,19 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if is_text(f1_value) is no then
+            give back ""
+        end
+        if is_number(f1_count) is no then
+            give back ""
+        end
+        if f1_count is not f1_count then
+            give back ""
+        end
+        if f1_count < 0 or f1_count > 100000 then
+            give back ""
+        end
+        set f1_count to floor(f1_count)
         set f1_output to ""
         set f1_i to 0
         while f1_i < f1_count
@@ -306,6 +322,9 @@ module MarkdownIde
         if f11_start >= length(f11_text) then
             give back nothing
         end
+        if length(f11_text) - f11_start > 16 then
+            give back nothing
+        end
         set f11_i to f11_start
         while f11_i < length(f11_text)
             set f11_ch to MarkdownIde.safe_slice(f11_text, f11_i, 1)
@@ -314,11 +333,25 @@ module MarkdownIde
             end
             set f11_i to f11_i + 1
         end
+        set f11_number to nothing
         try
-            give back to_number(f11_text)
+            set f11_number to to_number(f11_text)
         catch error
             give back nothing
         end
+        if is_number(f11_number) is no then
+            give back nothing
+        end
+        if f11_number is not f11_number then
+            give back nothing
+        end
+        if floor(f11_number) is not f11_number then
+            give back nothing
+        end
+        if f11_number > 9007199254740991 or f11_number < -9007199254740991 then
+            give back nothing
+        end
+        give back f11_number
     end
 
     to split_words(f12_value)
@@ -326,8 +359,12 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if is_text(f12_value) is no then
+            give back []
+        end
         set f12_output to []
-        for each f12_part in text.split(trim(f12_value), " ")
+        set f12_normalized to text.replace(f12_value, "\t", " ")
+        for each f12_part in text.split(trim(f12_normalized), " ")
             if f12_part is not "" then
                 set f12_output to push(f12_output, f12_part)
             end
@@ -340,6 +377,9 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if is_text(f13_value) is no then
+            give back ""
+        end
         set f13_trimmed to trim(f13_value)
         set f13_space_at to text.index_of(f13_trimmed, " ")
         if f13_space_at is nothing then
@@ -353,6 +393,9 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if is_text(f14_value) is no then
+            give back ""
+        end
         set f14_trimmed to trim(f14_value)
         set f14_space_at to text.index_of(f14_trimmed, " ")
         if f14_space_at is nothing then
@@ -702,7 +745,16 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if f18_arguments is nothing then
+            give back nothing
+        end
         if length(f18_arguments) < 2 then
+            give back nothing
+        end
+        if is_text(f18_arguments[1]) is no then
+            give back nothing
+        end
+        if trim(f18_arguments[1]) is "" then
             give back nothing
         end
         give back f18_arguments[1]

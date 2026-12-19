@@ -12,6 +12,43 @@ module MarkdownStore
     constant MAX_DOCUMENT_BYTES to 16777216
     constant MAX_SESSION_BYTES to 16777216
     constant MAX_LOCK_BYTES to 65536
+    constant MAX_SAFE_INTEGER to 9007199254740991
+    constant MAX_INT_DIGITS to 16
+    constant MAX_CURSOR_POSITION to 100000000
+
+    to safe_char(sc_value, sc_index)
+        if is_text(sc_value) is no then
+            give back ""
+        end
+        if sc_index < 0 or sc_index >= length(sc_value) then
+            give back ""
+        end
+        give back text.slice(sc_value, sc_index, 1)
+    end
+
+    to text_is_utf8(tu_value)
+        if is_text(tu_value) is no then
+            give back no
+        end
+        try
+            if bytes.text(bytes.from_text(tu_value)) is tu_value then
+                give back yes
+            end
+        catch error
+            give back no
+        end
+        give back no
+    end
+
+    to text_has_nul(th_value)
+        if is_text(th_value) is no then
+            give back yes
+        end
+        if text.index_of(th_value, bytes.text([0])) is nothing then
+            give back no
+        end
+        give back yes
+    end
 
     to blank(m0_value)
         if is_text(m0_value) is no then
@@ -20,30 +57,92 @@ module MarkdownStore
         give back trim(m0_value) is ""
     end
 
-    to number_or_nothing(m1_value)
-        if is_number(m1_value) then
-            give back m1_value
-        end
-        if is_text(m1_value) is no then
+    to finite_number_or_nothing(fn_value)
+        if is_number(fn_value) is no then
             give back nothing
         end
+        if fn_value is not fn_value then
+            give back nothing
+        end
+        if fn_value > 9007199254740991 then
+            give back nothing
+        end
+        if fn_value < -9007199254740991 then
+            give back nothing
+        end
+        give back fn_value
+    end
+
+    to whole_number_or_nothing(wn_value)
+        set wn_number to MarkdownStore.finite_number_or_nothing(wn_value)
+        if wn_number is nothing then
+            give back nothing
+        end
+        if floor(wn_number) is not wn_number then
+            give back nothing
+        end
+        give back wn_number
+    end
+
+    to number_or_nothing(m1_value)
+        if is_text(m1_value) is no then
+            give back MarkdownStore.whole_number_or_nothing(m1_value)
+        end
+        set m1_text to trim(m1_value)
+        if m1_text is "" then
+            give back nothing
+        end
+        set m1_start to 0
+        set m1_first to MarkdownStore.safe_char(m1_text, 0)
+        if m1_first is "-" or m1_first is "+" then
+            set m1_start to 1
+        end
+        if m1_start >= length(m1_text) then
+            give back nothing
+        end
+        if length(m1_text) - m1_start > MAX_INT_DIGITS then
+            give back nothing
+        end
+        set m1_i to m1_start
+        while m1_i < length(m1_text)
+            if text.index_of("0123456789", MarkdownStore.safe_char(m1_text, m1_i)) is nothing then
+                give back nothing
+            end
+            set m1_i to m1_i + 1
+        end
+        set m1_parsed to nothing
         try
-            give back to_number(trim(m1_value))
+            set m1_parsed to to_number(m1_text)
         catch error
             give back nothing
         end
+        give back MarkdownStore.whole_number_or_nothing(m1_parsed)
     end
 
     to read_status(m2_file_path)
         try
-            give back {ok: yes, text: files.read(m2_file_path), error: ""}
+            set m2_text to files.read(m2_file_path)
+            if MarkdownStore.text_is_utf8(m2_text) is no then
+                give back {ok: no, text: "", error: "file is not valid UTF-8 text"}
+            end
+            if MarkdownStore.text_has_nul(m2_text) is yes then
+                give back {ok: no, text: "", error: "file is not text (contains NUL bytes)"}
+            end
+            give back {ok: yes, text: m2_text, error: ""}
         catch error of Error m2_problem
-            give back {ok: no, text: "", error: to_text(m2_problem.message)}
+            set m2_message to to_text(m2_problem.message)
+            if text.contains(m2_message, "UTF-8") or text.contains(m2_message, "utf-8") or text.contains(m2_message, "utf8") then
+                give back {ok: no, text: "", error: "file is not valid UTF-8 text"}
+            end
+            give back {ok: no, text: "", error: m2_message}
         end
     end
 
     to text_size(m3_value)
         if is_text(m3_value) is no then
+            give back 0
+        end
+        if MarkdownStore.text_is_utf8(m3_value) is no then
             give back 0
         end
         give back length(bytes.from_text(m3_value))
@@ -87,6 +186,23 @@ module MarkdownStore
     end
 
     to read_bounded(m6_file_path, m6_limit)
+        if MarkdownStore.finite_number_or_nothing(m6_limit) is nothing then
+            give back {ok: no, text: "", error: "invalid size limit"}
+        end
+        if m6_limit < 0 then
+            give back {ok: no, text: "", error: "invalid size limit"}
+        end
+        set m6_pre_size to -1
+        try
+            set m6_pre_size to files.size(m6_file_path)
+        catch error
+            set m6_pre_size to -1
+        end
+        if is_number(m6_pre_size) is yes then
+            if m6_pre_size > m6_limit then
+                give back {ok: no, text: "", error: "file is too large (limit " + to_text(m6_limit) + " bytes)"}
+            end
+        end
         set m6_result to MarkdownStore.read_status(m6_file_path)
         if m6_result.ok is no then
             give back m6_result
@@ -137,6 +253,9 @@ module MarkdownStore
     end
 
     to unique_path(m10_file_path, m10_suffix)
+        if MarkdownStore.blank(m10_file_path) or is_text(m10_suffix) is no then
+            give back nothing
+        end
         set m10_now to time.now()
         set m10_base to m10_file_path + m10_suffix + "." + to_text(MarkdownStore.current_pid()) + "." + to_text(m10_now.seconds) + "." + to_text(m10_now.nanoseconds)
         set m10_candidate to m10_base
@@ -179,6 +298,15 @@ module MarkdownStore
         if MarkdownStore.path_is_special(m12_file_path) is yes then
             give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": path is not a regular file"}
         end
+        if is_text(m12_content) is no then
+            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": content is not text"}
+        end
+        if MarkdownStore.text_is_utf8(m12_content) is no then
+            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": content is not valid UTF-8 text"}
+        end
+        if MarkdownStore.text_has_nul(m12_content) is yes then
+            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": content contains NUL bytes"}
+        end
         set m12_parent to nothing
         try
             set m12_parent to path.parent(m12_file_path)
@@ -215,7 +343,10 @@ module MarkdownStore
     end
 
     to document_hash(m13_value)
-        give back "sha256:" + hash.sha256(to_text(m13_value))
+        if is_text(m13_value) is no then
+            give back "sha256:" + hash.sha256(bytes.from_text(to_text(m13_value)))
+        end
+        give back "sha256:" + hash.sha256(bytes.from_text(m13_value))
     end
 
     to hash_format_ok(m14_value)
@@ -274,6 +405,18 @@ module MarkdownStore
     to save_document_limited(m17_file_path, m17_content, m17_limit)
         if is_text(m17_content) is no then
             give back {ok: no, path: "", error: "cannot save document: content is not text"}
+        end
+        if MarkdownStore.text_is_utf8(m17_content) is no then
+            give back {ok: no, path: "", error: "cannot save document: content is not valid UTF-8 text"}
+        end
+        if MarkdownStore.text_has_nul(m17_content) is yes then
+            give back {ok: no, path: "", error: "cannot save document: content contains NUL bytes"}
+        end
+        if MarkdownStore.finite_number_or_nothing(m17_limit) is nothing then
+            give back {ok: no, path: "", error: "cannot save document: invalid size limit"}
+        end
+        if m17_limit < 0 then
+            give back {ok: no, path: "", error: "cannot save document: invalid size limit"}
         end
         if m17_limit > 0 and MarkdownStore.text_size(m17_content) > m17_limit then
             give back {ok: no, path: "", error: "cannot save document: content is too large (limit " + to_text(m17_limit) + " bytes)"}
@@ -339,6 +482,18 @@ module MarkdownStore
     to save_document_with_backup_limited(m20_file_path, m20_content, m20_limit)
         if is_text(m20_content) is no then
             give back {ok: no, path: "", backup: "", error: "cannot save document: content is not text"}
+        end
+        if MarkdownStore.text_is_utf8(m20_content) is no then
+            give back {ok: no, path: "", backup: "", error: "cannot save document: content is not valid UTF-8 text"}
+        end
+        if MarkdownStore.text_has_nul(m20_content) is yes then
+            give back {ok: no, path: "", backup: "", error: "cannot save document: content contains NUL bytes"}
+        end
+        if MarkdownStore.finite_number_or_nothing(m20_limit) is nothing then
+            give back {ok: no, path: "", backup: "", error: "cannot save document: invalid size limit"}
+        end
+        if m20_limit < 0 then
+            give back {ok: no, path: "", backup: "", error: "cannot save document: invalid size limit"}
         end
         if m20_limit > 0 and MarkdownStore.text_size(m20_content) > m20_limit then
             give back {ok: no, path: "", backup: "", error: "cannot save document: content is too large (limit " + to_text(m20_limit) + " bytes)"}
@@ -409,6 +564,9 @@ module MarkdownStore
     end
 
     to load_document_with_recovery(m23_file_path)
+        if MarkdownStore.blank(m23_file_path) then
+            give back {ok: no, kind: "missing", text: "", hash: "", recovered: no, source: "", quarantine: "", backup: "", error: "no document path given"}
+        end
         set m23_primary to MarkdownStore.load_document(m23_file_path)
         set m23_backup_path to m23_file_path + BACKUP_SUFFIX
         if m23_primary.ok is yes then
@@ -733,25 +891,29 @@ module MarkdownStore
         if is_text(m40_raw.app) is no or m40_raw.app is not APP_NAME then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session belongs to another application"}
         end
-        if is_number(m40_raw.version) is no then
+        set m40_version to MarkdownStore.whole_number_or_nothing(m40_raw.version)
+        if m40_version is nothing then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session has no numeric version"}
         end
-        if floor(m40_raw.version) is not m40_raw.version or m40_raw.version is not SESSION_VERSION then
+        if m40_version is not SESSION_VERSION then
             give back {ok: no, kind: "version", state: nothing, integrity: "", error: "session version is not supported"}
         end
         if m40_raw.path is not nothing and is_text(m40_raw.path) is no then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session path is not text"}
         end
-        if is_number(m40_raw.cursor_line) is no then
+        if is_text(m40_raw.path) is yes and MarkdownStore.text_has_nul(m40_raw.path) is yes then
+            give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session path contains NUL bytes"}
+        end
+        if MarkdownStore.whole_number_or_nothing(m40_raw.cursor_line) is nothing then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session cursor line is not a number"}
         end
-        if floor(m40_raw.cursor_line) is not m40_raw.cursor_line or m40_raw.cursor_line < 0 then
+        if m40_raw.cursor_line < 0 or m40_raw.cursor_line > MAX_CURSOR_POSITION then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session cursor line is invalid"}
         end
-        if is_number(m40_raw.cursor_col) is no then
+        if MarkdownStore.whole_number_or_nothing(m40_raw.cursor_col) is nothing then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session cursor column is not a number"}
         end
-        if floor(m40_raw.cursor_col) is not m40_raw.cursor_col or m40_raw.cursor_col < 0 then
+        if m40_raw.cursor_col < 0 or m40_raw.cursor_col > MAX_CURSOR_POSITION then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session cursor column is invalid"}
         end
         if type_of(m40_raw.dirty) is not "yes/no" then
@@ -759,6 +921,12 @@ module MarkdownStore
         end
         if is_text(m40_raw.text) is no then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session text is not text"}
+        end
+        if MarkdownStore.text_is_utf8(m40_raw.text) is no then
+            give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session text is not valid UTF-8"}
+        end
+        if MarkdownStore.text_has_nul(m40_raw.text) is yes then
+            give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session text contains NUL bytes"}
         end
         if MarkdownStore.text_size(m40_raw.text) > MAX_SESSION_BYTES then
             give back {ok: no, kind: "too_large", state: nothing, integrity: "", error: "session text is too large"}
@@ -818,8 +986,19 @@ module MarkdownStore
     end
 
     to save_session(m43_state, m43_file_path)
+        import MarkdownEditor
         if MarkdownStore.blank(m43_file_path) then
             give back {ok: no, path: "", error: "no session path given"}
+        end
+        if m43_state.path is not nothing and is_text(m43_state.path) is yes and MarkdownStore.text_has_nul(m43_state.path) is yes then
+            give back {ok: no, path: "", error: "cannot save session: path contains NUL bytes"}
+        end
+        set m43_text to MarkdownEditor.text_of(m43_state)
+        if MarkdownStore.text_is_utf8(m43_text) is no then
+            give back {ok: no, path: "", error: "cannot save session: text is not valid UTF-8"}
+        end
+        if MarkdownStore.text_has_nul(m43_text) is yes then
+            give back {ok: no, path: "", error: "cannot save session: text contains NUL bytes"}
         end
         set m43_body to json.stringify(MarkdownStore.session_payload(m43_state))
         if MarkdownStore.text_size(m43_body) > MAX_SESSION_BYTES then
@@ -891,6 +1070,9 @@ module MarkdownStore
     end
 
     to load_session_with_recovery(m47_file_path)
+        if MarkdownStore.blank(m47_file_path) then
+            give back {ok: no, state: nothing, integrity: "", recovered: no, source: "", quarantine: "", backup: "", error: "no session path given"}
+        end
         set m47_primary to MarkdownStore.load_session(m47_file_path)
         set m47_backup_path to m47_file_path + BACKUP_SUFFIX
         if m47_primary.ok is yes then
