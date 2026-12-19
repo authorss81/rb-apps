@@ -659,3 +659,52 @@ test "duf: low-level tree and formatting helpers handle malformed and empty reco
     expect text.contains(duf_core.help_text(0), "Usage:") to be yes
     expect duf_core.option_error_records(["bad"])[0].kind to be "option"
 end
+test "duf: overflow-shaped sizes saturate instead of producing infinity"
+    import duf_core
+    set huge to "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+    expect duf_core.parse_nonnegative_int(huge) is nothing to be yes
+    set options to duf_core.parse_args(["--depth=" + huge, "--min-size=" + huge])
+    expect length(options.errors) to be 2
+    set saturated to duf_core.allocated_for({blocks: 1e308, block_size: 1e308}, 0, duf_core.default_options())
+    expect saturated to be 1.7976931348623157e308
+    expect duf_core.safe_add(1.7976931348623157e308, 1.7976931348623157e308) to be 1.7976931348623157e308
+    expect duf_core.safe_add(0 - 5, 3) to be 3
+    expect duf_core.size_bar(1.7976931348623157e308, 1, 4) to be "[####]"
+    expect duf_core.percent_of(1.7976931348623157e308, 1) to be 100
+    expect duf_core.size_bar(1, 1.7976931348623157e308, 4) to be "[#   ]"
+end
+test "duf: throwing directory hooks degrade to empty listings without aborting"
+    import duf_core
+    set lister to duf_core.default_options()
+    set lister.list_directory to to (candidate)
+        give back files.read("/definitely/missing/duf-dir-hook")
+    end
+    expect duf_core.list_directory_for("x", lister) to be []
+    set missing to duf_core.default_options()
+    expect duf_core.list_directory_for("/definitely/missing/duf-dir", missing) to be []
+end
+test "duf: direct TUI state transitions handle empty and fallback states"
+    import duf_core
+    set options to duf_core.default_options()
+    set state to duf_core.tui_open(["tests/fixtures/tree"], options)
+    expect text.contains(duf_core.tui_parent({stack: [], current: nothing, path: "", message: ""}).message, "already at") to be yes
+    set drilled_file to duf_core.tui_drill(state)
+    expect text.contains(drilled_file.message, "is a file") to be yes
+    set state.current to {children: [], is_dir: yes, path: "x", size: 0}
+    expect duf_core.tui_drill(state).message to be "nothing selected"
+    set rescan_state to duf_core.tui_open(["tests/fixtures/tree"], options)
+    set rescan_state.targets to nothing
+    set fallback_options to duf_core.default_options()
+    set fallback_options.targets to ["tests/fixtures/tree"]
+    set rescan_state.options to fallback_options
+    set rescanned to duf_core.tui_rescan(rescan_state)
+    expect rescanned.message to be "rescanned"
+    expect rescanned.current.name to be "tree"
+    set quit_state to duf_core.tui_open(["tests/fixtures/tree"], options)
+    set quit_state.quit to yes
+    expect duf_core.tui_loop(quit_state).quit to be yes
+end
+test "duf: main entry point handles version output cleanly"
+    import duf_core
+    expect duf_core.main(["--version"]) is nothing to be yes
+end

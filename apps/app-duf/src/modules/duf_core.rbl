@@ -130,9 +130,22 @@ module Duf
         give back yes
     end
 
+    to is_finite_number(fin_value)
+        if not is_number(fin_value) then
+            give back no
+        end
+        if fin_value is not fin_value then
+            give back no
+        end
+        if fin_value > MAX_FINITE or fin_value < 0 - MAX_FINITE then
+            give back no
+        end
+        give back yes
+    end
+
     to parse_nonnegative_int(pni_value)
         if is_number(pni_value) then
-            if pni_value < 0 or pni_value is not pni_value then
+            if not is_finite_number(pni_value) or pni_value < 0 then
                 give back nothing
             end
             give back math.floor(pni_value)
@@ -141,7 +154,15 @@ module Duf
         if is_digit_text(pni_clean) is no then
             give back nothing
         end
-        give back to_number(pni_clean)
+        try
+            set pni_number to to_number(pni_clean)
+            if not is_finite_number(pni_number) or pni_number < 0 then
+                give back nothing
+            end
+            give back pni_number
+        catch error of Error pni_problem
+            give back nothing
+        end
     end
 
     to record_get(rec_value, rec_name, rec_fallback)
@@ -158,19 +179,6 @@ module Duf
             end
         end
         give back rec_fallback
-    end
-
-    to is_finite_number(fin_value)
-        if not is_number(fin_value) then
-            give back no
-        end
-        if fin_value is not fin_value then
-            give back no
-        end
-        if fin_value > MAX_FINITE or fin_value < 0 - MAX_FINITE then
-            give back no
-        end
-        give back yes
     end
 
     to nonnegative(nng_value)
@@ -194,6 +202,15 @@ module Duf
             give back clv_high
         end
         give back clv_value
+    end
+
+    to safe_add(sad_left, sad_right)
+        set sad_a to nonnegative(sad_left)
+        set sad_b to nonnegative(sad_right)
+        if sad_a > MAX_FINITE - sad_b then
+            give back MAX_FINITE
+        end
+        give back sad_a + sad_b
     end
 
     to normalize_size_mode(smd_value)
@@ -356,6 +373,9 @@ module Duf
         if sbr_all <= 0 or sbr_amount <= 0 then
             give back "[" + repeat_text(" ", sbr_columns) + "]"
         end
+        if sbr_amount >= sbr_all then
+            give back "[" + repeat_text("#", sbr_columns) + "]"
+        end
         set sbr_filled to math.floor(sbr_amount / sbr_all * sbr_columns)
         if sbr_filled < 1 then
             set sbr_filled to 1
@@ -372,11 +392,10 @@ module Duf
         if pct_all <= 0 then
             give back 0
         end
-        set pct_value to pct_top / pct_all * 100
-        if pct_value > 100 then
-            set pct_value to 100
+        if pct_top >= pct_all then
+            give back 100
         end
-        give back pct_value
+        give back pct_top / pct_all * 100
     end
 
     to format_percent(fpc_value)
@@ -782,13 +801,21 @@ module Duf
     to list_directory_for(ldf_path, ldf_options)
         set ldf_lister to record_get(ldf_options, "list_directory", nothing)
         if ldf_lister is not nothing then
-            set ldf_value to ldf_lister(ldf_path)
-            if is_list(ldf_value) then
-                give back ldf_value
+            try
+                set ldf_value to ldf_lister(ldf_path)
+                if is_list(ldf_value) then
+                    give back ldf_value
+                end
+                give back []
+            catch error of Error ldf_problem
+                give back []
             end
+        end
+        try
+            give back path.list(ldf_path)
+        catch error of Error ldf_default_problem
             give back []
         end
-        give back path.list(ldf_path)
     end
 
     to text_less(tls_left, tls_right)
@@ -922,7 +949,11 @@ module Duf
             else if alf_block_size < 1 then
                 set alf_block_size to DEFAULT_BLOCK_SIZE
             end
-            give back nonnegative(alf_blocks) * alf_block_size
+            set alf_count to nonnegative(alf_blocks)
+            if alf_count > MAX_FINITE / alf_block_size then
+                give back MAX_FINITE
+            end
+            give back alf_count * alf_block_size
         end
         give back alf_apparent
     end
@@ -1177,8 +1208,8 @@ module Duf
                     set bt_parent to bt_stack[length(bt_stack) - 1]
                     set bt_stack to without_last(bt_stack)
                     set bt_parent.children to push(bt_parent.children, bt_node)
-                    set bt_parent.apparent_size to bt_parent.apparent_size + bt_node.apparent_size
-                    set bt_parent.allocated_size to bt_parent.allocated_size + bt_node.allocated_size
+                    set bt_parent.apparent_size to safe_add(bt_parent.apparent_size, bt_node.apparent_size)
+                    set bt_parent.allocated_size to safe_add(bt_parent.allocated_size, bt_node.allocated_size)
                     set bt_parent.files to bt_parent.files + bt_node.files
                     set bt_parent.dirs to bt_parent.dirs + bt_node.dirs
                     for each bt_error in bt_node.errors
@@ -1413,11 +1444,11 @@ module Duf
             else
                 set ans_tree to sort_tree(scan_tree(ans_clean, ans_options), ans_options.sort, ans_options.asc)
                 set ans_trees to push(ans_trees, ans_tree)
-                set ans_total to ans_total + ans_tree.size
-                set ans_apparent to ans_apparent + ans_tree.apparent_size
-                set ans_allocated to ans_allocated + ans_tree.allocated_size
-                set ans_files to ans_files + ans_tree.files
-                set ans_dirs to ans_dirs + ans_tree.dirs
+                set ans_total to safe_add(ans_total, ans_tree.size)
+                set ans_apparent to safe_add(ans_apparent, ans_tree.apparent_size)
+                set ans_allocated to safe_add(ans_allocated, ans_tree.allocated_size)
+                set ans_files to safe_add(ans_files, ans_tree.files)
+                set ans_dirs to safe_add(ans_dirs, ans_tree.dirs)
                 for each ans_tree_error in ans_tree.errors
                     set ans_errors to push(ans_errors, ans_tree_error)
                 end
