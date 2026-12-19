@@ -11,7 +11,11 @@ test "slice2 recovery edge: signed counters stop at both int64 boundaries"
     expect contains(RbRedis.execute_text(server, 1, "DECRBY bottom -9223372036854775808\r\n").response, "overflow") to be yes
     expect contains(RbRedis.execute_text(server, 1, "INCRBY bottom -1\r\n").response, "overflow") to be yes
     expect contains(RbRedis.execute_text(server, 1, "SET padded 01\r\nINCR padded\r\n").response, "not an integer") to be yes
-    expect contains(RbRedis.execute_text(server, 1, "SET negzero -0\r\nINCR negzero\r\n").response, "not an integer") to be yes
+    // Redis clients treat -0 and +N integers as valid counter operands.
+    expect contains(RbRedis.execute_text(server, 1, "SET negzero -0\r\nINCR negzero\r\n").response, ":1\r\n") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET plusfive +5\r\nINCR plusfive\r\n").response, ":6\r\n") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET pluszero +0\r\nINCR pluszero\r\n").response, ":1\r\n") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET pluspadded +05\r\nINCR pluspadded\r\n").response, "not an integer") to be yes
     expect contains(RbRedis.execute_text(server, 1, "SET huge 9223372036854775808\r\nINCR huge\r\n").response, "not an integer") to be yes
 end
 test "slice2 recovery edge: conditional expiry modes respect existing deadlines"

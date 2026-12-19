@@ -1,0 +1,149 @@
+test "app-fix-126 review2: restored fractional or unbounded limits are rejected"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server.max_keys to 1.5
+    expect RbRedis.key_limit(server) to be 10000
+    set server.max_keys to 1000001
+    expect RbRedis.key_limit(server) to be 10000
+    set server.max_store_bytes to 1.5
+    expect RbRedis.store_byte_limit(server) to be 67108864
+    set server.max_store_bytes to 536870913
+    expect RbRedis.store_byte_limit(server) to be 67108864
+    set server.max_queued to 1.5
+    expect RbRedis.queue_limit(server) to be 256
+    set server.max_queued to 100001
+    expect RbRedis.queue_limit(server) to be 256
+    set server.max_watched to 1.5
+    expect RbRedis.watch_limit(server) to be 1024
+    set server.max_watched to 1000001
+    expect RbRedis.watch_limit(server) to be 1024
+    set server.max_aof_bytes to 1.5
+    expect RbRedis.aof_byte_limit(server) to be 67108864
+    set server.max_aof_bytes to 536870913
+    expect RbRedis.aof_byte_limit(server) to be 67108864
+    set server.max_value_size to 1.5
+    expect RbRedis.max_value_limit(server) to be 1048576
+    set server.max_value_size to 9007199254740991
+    expect RbRedis.max_value_limit(server) to be 1048576
+end
+
+test "app-fix-126 review2: service_once rejects invalid injected clocks"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set neg to RbRedis.service_once(server, {now: -1})
+    expect neg.ok to be no
+    expect neg.server.clock to be 0
+    set frac to RbRedis.service_once(server, {now: 1.5})
+    expect frac.ok to be no
+    expect frac.server.clock to be 0
+    set huge to RbRedis.service_once(server, {now: 9007199254740992})
+    expect huge.ok to be no
+    expect huge.server.clock to be 0
+    set ok to RbRedis.service_once(server, {now: 5})
+    expect ok.ok to be yes
+    expect ok.server.clock to be 5
+end
+
+test "app-fix-126 review2: snapshot_mac uses the canonical HMAC domain"
+    import RbRedis
+    set key to "review-domain-key"
+    set payload to {format: "rb-redis-snapshot", version: 1, integrity: "hmac-sha256-v1", integrity_profile: "keyed-sha256-v1", entries: [], expires: [], clock: 0}
+    set body to json.stringify(payload)
+    set legacy_mac to RbRedis.snapshot_mac(key, body)
+    set canonical_mac to RbRedis.snapshot_mac_mode(key, "hmac-sha256-v1", body)
+    expect legacy_mac to be canonical_mac
+    set decoded to RbRedis.snapshot_decode_keyed(legacy_mac + " " + body, key)
+    expect decoded.ok to be yes
+end
+
+test "app-fix-126 review2: CONFIG GET exposes every supported parameter without duplicates"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set max_entries to RbRedis.config_entries(server, "max-*")
+    expect length(max_entries) to be 9
+    expect contains(to_text(max_entries), "max-aggregate-input-bytes") to be yes
+    set exact to RbRedis.config_entries(server, "max-value-size")
+    expect length(exact) to be 1
+    expect exact[0].name to be "max-value-size"
+    set all to RbRedis.execute_text(server, 1, "CONFIG GET *\r\n")
+    expect starts_with(all.response, "*") to be yes
+    expect contains(all.response, "persistence-base") to be yes
+    expect contains(all.response, "max-aof-bytes") to be yes
+    expect contains(all.response, "max-watched") to be yes
+    expect contains(all.response, "max-queued") to be yes
+    expect contains(all.response, "max-store-bytes") to be yes
+end
+
+test "app-fix-126 review2: SET EXAT/PXAT accept full positive int64 deadlines"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set exat to RbRedis.execute_text(server, 1, "SET huge value EXAT 9007199254740992\r\n")
+    expect exat.response to be "+OK\r\n"
+    expect RbRedis.store_get(exat.server.store, "huge").value to be "value"
+    set pxat to RbRedis.execute_text(exat.server, 1, "SET max value PXAT 9223372036854775807\r\n")
+    expect pxat.response to be "+OK\r\n"
+    expect RbRedis.store_get(pxat.server.store, "max").value to be "value"
+    set overflow to RbRedis.execute_text(pxat.server, 1, "SET bad value EXAT 9223372036854775807\r\n")
+    expect contains(overflow.response, "invalid expire time") to be yes
+    expect RbRedis.store_get(overflow.server.store, "bad").found to be no
+end
+
+test "app-fix-126 review2: replay hard errors fail closed instead of serving partial state"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_review2_replay.aof"
+    files.write(path, "garbage\r\n")
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET original keep\r\n").server
+    set bad to RbRedis.aof_replay(server, path)
+    expect bad.ok to be no
+    expect bad.applied to be 0
+    expect RbRedis.store_get(bad.server.store, "original").value to be "keep"
+    expect bad.server.shutting_down to be no
+
+    files.write(path, "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*1\r\n$x\r\n")
+    set partial to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect partial.ok to be no
+    expect partial.applied to be 1
+    expect partial.server.shutting_down to be yes
+    expect RbRedis.accept_client(partial.server, 1).ok to be no
+    files.delete(path)
+end
+
+test "app-fix-126 review2: EXEC rollback restores config clients and stats fail-closed"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_review2_exec.aof"
+    for each stale in [path, path + ".tmp"]
+        if files.exists(stale) is yes then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET seed value\r\n").server
+    set tx to RbRedis.execute_text(server, 1, "MULTI\r\nCLIENT SETNAME txnname\r\nCONFIG SET timeout 999\r\nSET txone 1\r\nCONFIG SET appendfilename tests\r\nSET txtwo 2\r\nEXEC\r\n")
+    expect contains(tx.response, "append-only rollback failed") to be yes
+    expect tx.server.shutting_down to be yes
+    expect tx.server.idle_timeout to be 300
+    expect tx.server.aof_path to be path
+    expect RbRedis.client_find(tx.server, 1) is nothing to be yes
+    expect RbRedis.store_get(tx.server.store, "txone").found to be no
+    expect RbRedis.store_get(tx.server.store, "txtwo").found to be no
+    expect RbRedis.store_get(tx.server.store, "seed").value to be "value"
+    expect tx.server.stats.transactions to be 0
+    files.delete(path)
+end
+
+test "app-fix-126 review2: filesystem side-effecting commands are refused inside MULTI"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set multi to RbRedis.execute_text(server, 1, "MULTI\r\n")
+    set save to RbRedis.execute_text(multi.server, 1, "SAVE\r\n")
+    expect starts_with(save.response, "-ERR ") to be yes
+    expect contains(save.response, "not allowed inside MULTI") to be yes
+    expect length(RbRedis.client_find(save.server, 1).queued) to be 0
+end

@@ -612,7 +612,7 @@ test "configure_server validates limits and leaves state untouched on error"
     expect bad_clients.server.max_clients to be 10000
     set bad_idle to RbRedis.configure_server(server, {idle_timeout: "soon"})
     expect bad_idle.ok to be no
-    expect bad_idle.server.idle_timeout to be 0
+    expect bad_idle.server.idle_timeout to be 300
     expect RbRedis.configure_server(server, "nope").ok to be no
     set good to RbRedis.configure_server(server, {max_input: 32, max_output: 64, idle_timeout: 5})
     expect good.ok to be yes

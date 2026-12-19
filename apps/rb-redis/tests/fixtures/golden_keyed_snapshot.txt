@@ -1,0 +1,1 @@
+6b2231c84b04ef5f7f45cea9482d9f5c4b6299b00d00ee39adc01f66253fc5d2 {"format":"rb-redis-snapshot","version":1,"clock":42,"saved_at":40,"integrity":"hmac-sha256-v1","integrity_profile":"keyed-sha256-v1","entries":[{"key":"golden","value":"fixture"}],"expires":[]}

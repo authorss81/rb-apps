@@ -1,0 +1,291 @@
+test "app-fix-126 gaps: integer parsing accepts signed zero and leading plus"
+    import RbRedis
+    expect RbRedis.parse_int_text("-0") to be "0"
+    expect RbRedis.parse_int_text("+0") to be "0"
+    expect RbRedis.parse_int_text("+5") to be "5"
+    expect RbRedis.parse_int_text("+9223372036854775807") to be "9223372036854775807"
+    expect RbRedis.parse_int_text("-") to be nothing
+    expect RbRedis.parse_int_text("+") to be nothing
+    expect RbRedis.parse_int_text("++5") to be nothing
+    expect RbRedis.parse_int_text("+-5") to be nothing
+    expect RbRedis.parse_int_text("+05") to be nothing
+    expect RbRedis.parse_int64_text("+42") to be "42"
+    expect RbRedis.parse_int64_text("-0") to be "0"
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set fed to RbRedis.execute_text(server, 1, "SET z -0\r\nINCR z\r\nSET p +7\r\nINCRBY p 3\r\n")
+    expect contains(fed.response, "-ERR") to be no
+    expect contains(fed.response, ":1\r\n") to be yes
+    expect contains(fed.response, ":10\r\n") to be yes
+end
+
+test "app-fix-126 gaps: error sanitizer caps encoded bytes without splitting UTF-8"
+    import RbRedis
+    set tiny to RbRedis.sanitize_error_text_limit("éééé", 7)
+    expect RbRedis.byte_length(tiny) <= 7 to be yes
+    expect tiny to be "éé..."
+    expect RbRedis.sanitize_error_text_limit("ééé", 5) to be "é..."
+    expect RbRedis.sanitize_error_text_limit("ab\r\ncd", 10) to be "ab  cd"
+    expect RbRedis.byte_length(RbRedis.sanitize_error_text_limit("éééééééééé", 11)) <= 11 to be yes
+    expect RbRedis.sanitize_error_text_limit("abc", 0) to be ""
+    expect RbRedis.sanitize_error_text_limit("abc", -5) to be ""
+    expect RbRedis.truncate_text_bytes("ééé", 5) to be "éé"
+    expect RbRedis.truncate_text_bytes("abc", 5) to be "abc"
+
+    set server to RbRedis.new_server(0)
+    set longkey to "é"
+    while RbRedis.byte_length(longkey) <= 130
+        set longkey to longkey + longkey
+    end
+    set cfg to RbRedis.config_set(server, longkey, "value")
+    expect cfg.ok to be no
+    expect starts_with(cfg.message, "unknown configuration parameter: ") to be yes
+    expect RbRedis.byte_length(cfg.message) <= 161 to be yes
+end
+
+test "app-fix-126 gaps: non-positive output limits still enforce a bounded fallback"
+    import RbRedis
+    expect RbRedis.effective_output_limit({max_output: 0}) to be 1048576
+    expect RbRedis.effective_output_limit({max_output: -9}) to be 1048576
+    expect RbRedis.effective_output_limit({max_output: nothing}) to be 1048576
+    expect RbRedis.effective_output_limit({max_output: 12}) to be 12
+    expect RbRedis.effective_output_limit({max_output: "nope"}) to be 1048576
+
+    set server to RbRedis.configure_server(RbRedis.new_server(0), {max_output: 0}).server
+    set server to RbRedis.accept_client(server, 1).server
+    set chunk to "x"
+    while RbRedis.byte_length(chunk) <= 1048576
+        set chunk to chunk + chunk
+    end
+    set capped to RbRedis.cap_output_buffer(server, chunk)
+    expect capped.exceeded to be yes
+    expect contains(capped.output, "output buffer limit exceeded") to be yes
+    expect capped.server.stats.errors to be 1
+    set client to RbRedis.client_find(server, 1)
+    set client.output to chunk
+    set server to RbRedis.replace_client(server, 1, client)
+    set enforced to RbRedis.enforce_output_limit(server, 1)
+    expect enforced.exceeded to be yes
+    expect RbRedis.client_find(enforced.server, 1).closing to be yes
+end
+
+test "app-fix-126 gaps: unauthenticated remote admin commands are denied in protected mode"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_gap_remote.rds"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+    set accepted to RbRedis.accept_connection(RbRedis.new_server(0), 1, "203.0.113.5:4444", nothing)
+    expect accepted.ok to be yes
+    set remote to accepted.server
+    set remote to RbRedis.execute_text(remote, 1, "SET keep value\r\n").server
+    set denied_cfg to RbRedis.execute_text(remote, 1, "CONFIG SET requirepass hijack\r\n")
+    expect starts_with(denied_cfg.response, "-ERR") to be yes
+    expect contains(lowercase(denied_cfg.response), "protected mode") to be yes
+    expect denied_cfg.server.auth_password to be nothing
+    set denied_save to RbRedis.execute_text(remote, 1, "SAVE " + path + "\r\n")
+    expect contains(lowercase(denied_save.response), "protected mode") to be yes
+    expect files.exists(path) to be no
+    set denied_aof to RbRedis.execute_text(remote, 1, "BGREWRITEAOF\r\n")
+    expect contains(lowercase(denied_aof.response), "protected mode") to be yes
+    set denied_flush to RbRedis.execute_text(remote, 1, "FLUSHALL\r\n")
+    expect contains(lowercase(denied_flush.response), "protected mode") to be yes
+    expect RbRedis.store_get(denied_flush.server, "keep").found to be yes
+
+    set loopback to RbRedis.accept_connection(RbRedis.new_server(0), 1, "127.0.0.1:5555", nothing).server
+    set allowed to RbRedis.execute_text(loopback, 1, "CONFIG SET max-keys 77\r\n")
+    expect allowed.response to be "+OK\r\n"
+    expect RbRedis.config_get(allowed.server, "max-keys") to be "77"
+    set v6local to RbRedis.accept_connection(RbRedis.new_server(0), 1, "::1", nothing).server
+    expect RbRedis.execute_text(v6local, 1, "CONFIG SET max-keys 78\r\n").response to be "+OK\r\n"
+
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+end
+
+test "app-fix-126 gaps: configured password gates every admin command explicitly"
+    import RbRedis
+    set path to "tests/.rb_redis_fix126_gap_auth.rds"
+    set server to RbRedis.configure_server(RbRedis.new_server(0), {requirepass: "s3cret"}).server
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    for each admin_cmd in ["CONFIG GET requirepass\r\n", "CONFIG SET max-keys 5\r\n", "SAVE\r\n", "BGREWRITEAOF\r\n", "FLUSHALL\r\n"]
+        set denied to RbRedis.execute_text(server, 1, admin_cmd)
+        expect denied.response to be "-NOAUTH Authentication required.\r\n"
+        set server to denied.server
+    end
+    expect RbRedis.config_get(server, "max-keys") to be "10000"
+    set wrong to RbRedis.execute_text(server, 1, "AUTH nope\r\n")
+    expect contains(wrong.response, "WRONGPASS") to be yes
+    expect RbRedis.execute_text(wrong.server, 1, "CONFIG SET max-keys 6\r\n").response to be "-NOAUTH Authentication required.\r\n"
+    set ok to RbRedis.execute_text(wrong.server, 1, "AUTH s3cret\r\n")
+    expect ok.response to be "+OK\r\n"
+    set changed to RbRedis.execute_text(ok.server, 1, "CONFIG SET max-keys 9\r\n")
+    expect changed.response to be "+OK\r\n"
+    expect RbRedis.config_get(changed.server, "max-keys") to be "9"
+    set other to RbRedis.execute_text(changed.server, 2, "AUTH s3cret\r\n")
+    expect other.response to be "+OK\r\n"
+    set saved to RbRedis.execute_text(other.server, 2, "SAVE " + path + "\r\n")
+    expect saved.response to be "+OK\r\n"
+    expect files.exists(path) to be yes
+
+    // Bootstrapping a password from a local unauthenticated client is allowed,
+    // but the next unauthenticated admin call on the same connection is denied.
+    set fresh to RbRedis.new_server(0)
+    set fresh to RbRedis.accept_client(fresh, 1).server
+    set bootstrapped to RbRedis.execute_text(fresh, 1, "CONFIG SET requirepass bootpw\r\n")
+    expect bootstrapped.response to be "+OK\r\n"
+    expect RbRedis.execute_text(bootstrapped.server, 1, "CONFIG SET max-keys 10\r\n").response to be "-NOAUTH Authentication required.\r\n"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+end
+
+test "app-fix-126 gaps: persistence inspects hard links and post-lstat growth"
+    import RbRedis
+    expect RbRedis.meta_link_count({nlink: 2}) to be 2
+    expect RbRedis.meta_link_count({links: 3}) to be 3
+    expect RbRedis.meta_link_count({link_count: 2}) to be 2
+    expect RbRedis.meta_link_count({nlink: 1}) to be 1
+    expect RbRedis.meta_link_count({}) to be 1
+    expect RbRedis.meta_link_count(nothing) to be 1
+    expect RbRedis.meta_link_count({nlink: "2"}) to be 1
+    // When lstat is unavailable the post-read byte bound still catches a
+    // file that grew past the cap between probe and read.
+    set path to "tests/.rb_redis_fix126_gap_growth.rds"
+    try
+        files.write(path, "0123456789")
+    catch error
+    end
+    set grown to RbRedis.read_file_capped(path, 9, "grown file")
+    expect grown.ok to be no
+    expect contains(grown.message, "exceeds maximum size") to be yes
+    set exact to RbRedis.read_file_capped(path, 10, "grown file")
+    expect exact.ok to be yes
+    expect exact.text to be "0123456789"
+    try
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    catch error
+    end
+end
+
+test "app-fix-126 gaps: restored snapshot clock and saved_at are bounded"
+    import RbRedis
+    set q to bytes_text([34])
+    set prefix to "{" + q + "format" + q + ":" + q + "rb-redis-snapshot" + q + "," + q + "version" + q + ":1,"
+    set tail to "," + q + "entries" + q + ":[]" + "," + q + "expires" + q + ":[]}"
+    set negclock_body to prefix + q + "clock" + q + ":-1," + q + "saved_at" + q + ":1" + tail
+    set negclock_snap to hash_sha256(negclock_body) + " " + negclock_body + "\n"
+    set negclock_decoded to RbRedis.snapshot_decode(negclock_snap)
+    expect negclock_decoded.ok to be no
+    expect contains(negclock_decoded.message, "clock is out of range") to be yes
+
+    set big_body to prefix + q + "clock" + q + ":9007199254740992," + q + "saved_at" + q + ":1" + tail
+    set big_snap to hash_sha256(big_body) + " " + big_body + "\n"
+    set big_decoded to RbRedis.snapshot_decode(big_snap)
+    expect big_decoded.ok to be no
+    expect contains(big_decoded.message, "clock is not a valid integer") to be yes
+
+    set neg_body to prefix + q + "clock" + q + ":5," + q + "saved_at" + q + ":-1" + tail
+    set neg_snap to hash_sha256(neg_body) + " " + neg_body + "\n"
+    set neg_decoded to RbRedis.snapshot_decode(neg_snap)
+    expect neg_decoded.ok to be no
+    expect contains(neg_decoded.message, "saved_at is out of range") to be yes
+
+    set frac_body to prefix + q + "clock" + q + ":5," + q + "saved_at" + q + ":1.5" + tail
+    set frac_snap to hash_sha256(frac_body) + " " + frac_body + "\n"
+    set frac_decoded to RbRedis.snapshot_decode(frac_snap)
+    expect frac_decoded.ok to be no
+    expect contains(frac_decoded.message, "saved_at is not a valid integer") to be yes
+
+    set ahead_body to prefix + q + "clock" + q + ":5," + q + "saved_at" + q + ":6" + tail
+    set ahead_snap to hash_sha256(ahead_body) + " " + ahead_body + "\n"
+    set ahead_decoded to RbRedis.snapshot_decode(ahead_snap)
+    expect ahead_decoded.ok to be no
+    expect contains(ahead_decoded.message, "saved_at exceeds snapshot clock") to be yes
+
+    set ok_body to prefix + q + "clock" + q + ":7," + q + "saved_at" + q + ":7" + tail
+    set ok_snap to hash_sha256(ok_body) + " " + ok_body + "\n"
+    set ok_decoded to RbRedis.snapshot_decode(ok_snap)
+    expect ok_decoded.ok to be yes
+    expect ok_decoded.clock to be 7
+
+    set path to "tests/.rb_redis_fix126_gap_clock.rds"
+    try
+        files.write(path, negclock_snap)
+    catch error
+    end
+    set loaded to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect loaded.ok to be no
+    expect contains(loaded.message, "clock is out of range") to be yes
+    set loaded_ok_server to RbRedis.new_server(0)
+    set loaded_ok_server.clock to 100
+    try
+        files.write(path, ok_snap)
+    catch error
+    end
+    set loaded_ok to RbRedis.load_snapshot(loaded_ok_server, path)
+    expect loaded_ok.ok to be yes
+    expect loaded_ok.server.last_saved to be 7
+    expect loaded_ok.server.clock to be 100
+    try
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    catch error
+    end
+end
+
+test "app-fix-126 gaps: keyed snapshot MAC matches a pinned golden fixture"
+    import RbRedis
+    set fixture_read to RbRedis.read_file_capped("tests/fixtures/golden_keyed_snapshot.txt", 4096, "golden snapshot")
+    expect fixture_read.ok to be yes
+    expect fixture_read.existed to be yes
+    set fixture_text to trim(fixture_read.text)
+    set expected_mac to "6b2231c84b04ef5f7f45cea9482d9f5c4b6299b00d00ee39adc01f66253fc5d2"
+    expect starts_with(fixture_text, expected_mac) to be yes
+    set body to RbRedis.slice_safe(fixture_text, 65, length(fixture_text) - 65)
+    expect RbRedis.snapshot_mac_mode("golden-key-126", "hmac-sha256-v1", body) to be expected_mac
+    set decoded to RbRedis.snapshot_decode_keyed(fixture_text, "golden-key-126")
+    expect decoded.ok to be yes
+    expect decoded.clock to be 42
+    expect decoded.entries to be 1
+    expect RbRedis.store_get(decoded.store, "golden").value to be "fixture"
+    expect RbRedis.snapshot_decode_keyed(fixture_text, "wrong-golden-key").ok to be no
+
+    set tampered_body to ""
+    set body_len to length(body)
+    set body_i to 0
+    while body_i < body_len
+        set body_ch to RbRedis.char_at(body, body_i)
+        if body_i is 0 then
+            set body_ch to "["
+        end
+        set tampered_body to tampered_body + body_ch
+        set body_i to body_i + 1
+    end
+    set tampered to expected_mac + " " + tampered_body
+    set tampered_decoded to RbRedis.snapshot_decode_keyed(tampered, "golden-key-126")
+    expect tampered_decoded.ok to be no
+    expect contains(tampered_decoded.message, "checksum") to be yes
+    set flipped_mac to "0" + RbRedis.slice_safe(expected_mac, 1, length(expected_mac) - 1)
+    expect RbRedis.snapshot_decode_keyed(flipped_mac + " " + body, "golden-key-126").ok to be no
+end

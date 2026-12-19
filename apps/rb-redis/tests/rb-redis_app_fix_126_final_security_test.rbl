@@ -1,0 +1,171 @@
+test "app-fix-126 final: snapshot round-trip keeps values containing integrity markers"
+    import RbRedis
+    set quote to bytes_text([34])
+    set spoof to quote + "integrity" + quote + ":" + quote + "hmac-sha256-v1" + quote + " and " + quote + "integrity" + quote + ":" + quote + "sha256" + quote
+    set path to "tests/.rb_redis_fix126_final_spoof.rds"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server.store to RbRedis.store_set(server.store, "spoof", spoof)
+    set saved to RbRedis.save_snapshot(server, path)
+    expect saved.ok to be yes
+    set loaded to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect loaded.ok to be yes
+    expect RbRedis.store_get(loaded.server.store, "spoof").value to be spoof
+
+    // Keyed snapshots with a value that claims another integrity mode must
+    // still load with the correct key and reject a wrong key.
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+    set keyed to RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: "final-key"}).server
+    set keyed to RbRedis.accept_client(keyed, 1).server
+    set keyed.store to RbRedis.store_set(keyed.store, "spoof", spoof)
+    set saved_keyed to RbRedis.save_snapshot(keyed, path)
+    expect saved_keyed.ok to be yes
+    set loaded_keyed to RbRedis.load_snapshot(RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: "final-key"}).server, path)
+    expect loaded_keyed.ok to be yes
+    expect RbRedis.store_get(loaded_keyed.server.store, "spoof").value to be spoof
+    set wrong_key to RbRedis.load_snapshot(RbRedis.configure_server(RbRedis.new_server(0), {snapshot_key: "wrong-key"}).server, path)
+    expect wrong_key.ok to be no
+    expect contains(wrong_key.message, "checksum") to be yes
+
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        try
+            if files.exists(stale) is yes then
+                files.delete(stale)
+            end
+        catch error
+        end
+    end
+end
+
+test "app-fix-126 final: multibyte bulk length overshoot fails fast instead of waiting"
+    import RbRedis
+    set parsed to RbRedis.parse_command("*1\r\n$1\r\né\r\n")
+    expect parsed.ok to be no
+    expect parsed.need_more to be no
+    expect contains(parsed.message, "bulk") to be yes
+    set cut to RbRedis.parse_command("*1\r\n$2\r\né")
+    expect cut.ok to be no
+    expect cut.need_more to be yes
+    set split to RbRedis.parse_command("*1\r\n$1\r\né")
+    expect split.ok to be no
+    expect split.need_more to be no
+
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set fed to RbRedis.feed_client(server, 1, "*1\r\n$1\r\né\r\n")
+    expect fed.ok to be yes
+    expect length(fed.errors) to be 1
+    expect contains(fed.errors[0], "Protocol error") to be yes
+    set client to RbRedis.client_find(fed.server, 1)
+    expect client.closing to be yes
+    expect client.input to be ""
+end
+
+test "app-fix-126 final: aggregate input budget rejects many partial frames"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set limited to RbRedis.configure_server(server, {max_aggregate_input: 8})
+    expect limited.ok to be yes
+    set server to limited.server
+    set first to RbRedis.feed_client(server, 1, "*1\r\n$4")
+    expect first.ok to be yes
+    expect length(first.errors) to be 0
+    expect RbRedis.aggregate_input_bytes(first.server) to be 6
+    set second to RbRedis.feed_client(first.server, 2, "*1\r\n$4")
+    expect second.ok to be yes
+    expect length(second.errors) to be 1
+    expect contains(second.errors[0], "aggregate input") to be yes
+    set c2 to RbRedis.client_find(second.server, 2)
+    expect c2.closing to be yes
+    expect c2.input to be ""
+    expect RbRedis.aggregate_input_bytes(second.server) to be 6
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_aggregate_input: -1}).ok to be no
+    expect RbRedis.configure_server(RbRedis.new_server(0), {max_aggregate_input: "big"}).ok to be no
+
+    set cfg_server to RbRedis.new_server(0)
+    expect RbRedis.config_get(cfg_server, "max-aggregate-input-bytes") to be "67108864"
+    expect RbRedis.config_set(cfg_server, "max-aggregate-input-bytes", "1024").ok to be yes
+    expect RbRedis.config_get(RbRedis.config_set(cfg_server, "max-aggregate-input-bytes", "1024").server, "max-aggregate-input-bytes") to be "1024"
+end
+
+test "app-fix-126 final: persistence I/O fails closed on symlinks and oversized reads"
+    import RbRedis
+    set caps to RbRedis.persistence_io_capabilities()
+    expect caps.ok to be yes
+    expect caps.atomic_nofollow to be no
+    expect contains(caps.message, "REDIS-005") to be yes
+
+    set escaped to "tests/fixtures/escape_dir/.rb_redis_fix126_final_escape"
+    expect RbRedis.read_file_capped(escaped, 128, "test file").ok to be no
+    expect RbRedis.remove_checked(escaped).ok to be no
+    expect RbRedis.write_file_atomic(escaped, "payload", "test file").ok to be no
+
+    set path to "tests/.rb_redis_fix126_final_capped.txt"
+    files.write(path, "0123456789")
+    set exact to RbRedis.read_file_capped(path, 10, "test file")
+    expect exact.ok to be yes
+    expect exact.text to be "0123456789"
+    set oversized to RbRedis.read_file_capped(path, 9, "test file")
+    expect oversized.ok to be no
+    expect contains(oversized.message, "exceeds maximum size") to be yes
+    try
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    catch error
+    end
+end
+
+test "app-fix-126 final: aof command chunks fail closed instead of returning a silent prefix"
+    import RbRedis
+    set good_frame to "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
+    set truncated to good_frame + "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n"
+    set strict to RbRedis.aof_commands_from_chunk([truncated])
+    expect strict.ok to be no
+    expect strict.truncated to be yes
+    expect strict.complete to be no
+    expect length(strict.commands) to be 0
+    expect strict.consumed to be length(good_frame)
+    expect contains(strict.message, "offset") to be yes
+
+    set repair to RbRedis.aof_commands_from_chunk_repair([truncated])
+    expect repair.ok to be yes
+    expect repair.truncated to be yes
+    expect repair.complete to be no
+    expect length(repair.commands) to be 1
+    expect repair.commands[0][0] to be "SET"
+
+    set malformed to RbRedis.aof_commands_from_chunk(["*1\r\n$1\r\né\r\n"])
+    expect malformed.ok to be no
+    expect malformed.truncated to be yes
+    expect length(malformed.commands) to be 0
+
+    set complete to RbRedis.aof_commands_from_chunk([good_frame])
+    expect complete.ok to be yes
+    expect complete.complete to be yes
+    expect complete.truncated to be no
+    expect length(complete.commands) to be 1
+    expect complete.consumed to be length(good_frame)
+
+    set empty to RbRedis.aof_commands_from_chunk([])
+    expect empty.ok to be yes
+    expect length(empty.commands) to be 0
+end

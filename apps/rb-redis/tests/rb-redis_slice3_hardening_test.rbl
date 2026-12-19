@@ -210,10 +210,17 @@ test "slice3: CONFIG GET SET and RESETSTAT expose live server settings"
     expect contains(all.response, "appendonly") to be yes
     set server to all.server
     set maxed to RbRedis.execute_text(server, 1, "CONFIG GET max*\r\n")
-    expect starts_with(maxed.response, "*6\r\n") to be yes
+    expect starts_with(maxed.response, "*20\r\n") to be yes
+    expect contains(maxed.response, "max-aggregate-input-bytes") to be yes
     expect contains(maxed.response, "max-input-bytes") to be yes
     expect contains(maxed.response, "max-output-bytes") to be yes
     expect contains(maxed.response, "maxclients") to be yes
+    expect contains(maxed.response, "max-value-size") to be yes
+    expect contains(maxed.response, "max-keys") to be yes
+    expect contains(maxed.response, "max-store-bytes") to be yes
+    expect contains(maxed.response, "max-queued") to be yes
+    expect contains(maxed.response, "max-watched") to be yes
+    expect contains(maxed.response, "max-aof-bytes") to be yes
     set server to maxed.server
     set applied to RbRedis.execute_text(server, 1, "CONFIG SET maxclients 2 timeout 5 max-input-bytes 128 max-output-bytes 256\r\n")
     expect applied.response to be "+OK\r\n"

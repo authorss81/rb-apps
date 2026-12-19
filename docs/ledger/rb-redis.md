@@ -81,3 +81,24 @@
   [BLOCKED_BY_CORE] under REDIS-007/REDIS-008; symlink-rejection tests covering
   write, snapshot save/load, AOF append/rewrite/verify/repair, and reads are in
   `rb-redis_app_fix_126_minor_hardening_test.rbl`.
+
+## Notes - app-fix-126 review hardening
+- Restored/untrusted server limits now require whole numbers within configured
+  upper bounds (fractional and unsafe values fall back to defaults), and
+  `service_once` validates injected clock values with the same whole-number
+  bounds as `dispatch_event`.
+- `CONFIG GET` now lists every supported parameter (`max-keys`,
+  `max-store-bytes`, `max-queued`, `max-watched`, `max-aof-bytes`,
+  `max-value-size`, `persistence-base`) without duplicate special cases, and
+  `SET`/`GETEX`/`SETEX`/`PSETEX` accept full positive int64 expiry values using
+  exact decimal deadline math.
+- `snapshot_mac` now uses the canonical domain-separated HMAC prefix shared
+  with `snapshot_mac_mode`. Atomic snapshot/AOF writes verify staged and renamed
+  content by read-back; AOF appends capture the prior content and restore or
+  remove it when append verification fails. True `fsync`/directory sync remains
+  [BLOCKED_BY_CORE] under REDIS-008.
+- `EXEC` snapshots and restores config, client/listener state, stats, clocks,
+  counters, and AOF metadata on persistence failure, rejects filesystem
+  side-effecting `SAVE`/`BGSAVE`/`BGREWRITEAOF` inside `MULTI`, and `aof_replay`
+  rolls back zero-applied hard errors or shuts down a partially parsed state.
+  Added `rb-redis_app_fix_126_review2_edge_test.rbl`.
