@@ -54,11 +54,21 @@ to ar_number_or(ano_value, ano_fallback)
     give back ano_parsed
 end
 to ar_clamp(acl_value, acl_low, acl_high)
-    if acl_value < acl_low then
-        give back acl_low
+    if is_number(acl_value) is no then
+        if is_number(acl_low) then
+            give back acl_low
+        end
+        give back 0
     end
-    if acl_value > acl_high then
-        give back acl_high
+    if is_number(acl_low) then
+        if acl_value < acl_low then
+            give back acl_low
+        end
+    end
+    if is_number(acl_high) then
+        if acl_value > acl_high then
+            give back acl_high
+        end
     end
     give back acl_value
 end

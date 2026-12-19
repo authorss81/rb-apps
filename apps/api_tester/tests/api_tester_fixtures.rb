@@ -39,6 +39,13 @@ module ApiTesterFixtures
         import ApiRequests
         give back ApiRequests.execute(fx_request, weird_transport)
     end
+    to bad_bool_transport(fx_request)
+        give back {ok: "yes", body: "payload", error: nothing}
+    end
+    to execute_bad_bool(fx_request)
+        import ApiRequests
+        give back ApiRequests.execute(fx_request, bad_bool_transport)
+    end
     to big_response_transport(fx_request)
         give back {ok: yes, body: join([text.pad("", 1000000, "x"), text.pad("", 200000, "x")], ""), error: nothing}
     end

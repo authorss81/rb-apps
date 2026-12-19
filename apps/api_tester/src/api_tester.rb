@@ -89,6 +89,10 @@ module ApiTester
         set pa_end_options to no
         while pa_i < length(pa_arguments)
             set pa_arg to pa_arguments[pa_i]
+            if is_text(pa_arg) is no then
+                set pa_result.error to "Unexpected argument: " + to_text(pa_arg)
+                give back pa_result
+            end
             if pa_end_options is yes then
                 if pa_result.suite_path is nothing then
                     set pa_result.suite_path to pa_arg
@@ -572,9 +576,11 @@ module ApiTester
         give back pa_result
     end
     to warnings_add(wa_list, wa_item)
-        set wa_out to wa_list
-        if is_list(wa_out) is no then
-            set wa_out to []
+        set wa_out to []
+        if is_list(wa_list) then
+            for each wa_existing in wa_list
+                append("wa_out", wa_existing)
+            end
         end
         append("wa_out", wa_item)
         give back wa_out
@@ -601,6 +607,7 @@ module ApiTester
         give back ao_result
     end
     to format_result(fr_report, fr_format, fr_quiet, fr_comparison)
+        import ApiFormat
         if fr_format is "json" then
             give back json.stringify(fr_report)
         end
@@ -611,21 +618,30 @@ module ApiTester
             give back ApiFormat.format_junit(fr_report)
         end
         if fr_quiet is yes then
-            if fr_report.ok is yes then
-                give back "Result: PASS"
+            if is_record(fr_report) then
+                if fr_report.ok is yes then
+                    give back "Result: PASS"
+                end
             end
             give back "Result: FAIL"
         end
         set fr_text to ApiFormat.format_report(fr_report)
         if fr_comparison is not nothing then
-            if fr_comparison.ok is yes then
-                set fr_text to fr_text + "\n\n" + ApiFormat.format_comparison(fr_comparison)
+            if is_record(fr_comparison) then
+                if fr_comparison.ok is yes then
+                    set fr_text to fr_text + "\n\n" + ApiFormat.format_comparison(fr_comparison)
+                end
             end
         end
         give back fr_text
     end
     to path_alias_add(paa_list, paa_label, paa_path)
-        set paa_out to paa_list
+        set paa_out to []
+        if is_list(paa_list) then
+            for each paa_existing in paa_list
+                append("paa_out", paa_existing)
+            end
+        end
         if is_text(paa_path) is no then
             give back paa_out
         end

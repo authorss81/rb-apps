@@ -13,6 +13,9 @@ module ApiFormat
         give back sbb_text
     end
     to indent_text(it_level)
+        if is_number(it_level) is no then
+            give back ""
+        end
         set it_parts to []
         set it_i to 0
         while it_i < it_level
@@ -32,7 +35,10 @@ module ApiFormat
             give back pt_text
         end
         set pt_parts to []
-        set pt_depth to pt_level
+        set pt_depth to 0
+        if is_number(pt_level) then
+            set pt_depth to math.floor(pt_level)
+        end
         if pt_depth > MAX_PRETTY_DEPTH then
             give back pt_text
         end
@@ -217,6 +223,12 @@ module ApiFormat
         end
         give back fallback
     end
+    to af_list_or_empty(ale_value)
+        if is_list(ale_value) then
+            give back ale_value
+        end
+        give back []
+    end
     to format_assertion(fa_result)
         set fa_status to "FAIL"
         if af_record_get(fa_result, "passed", no) is yes then
@@ -365,10 +377,10 @@ module ApiFormat
         end
         set ft_comparison to af_record_get(ft_report, "comparison", nothing)
         if is_record(ft_comparison) then
-            set ft_regressions to af_record_get(ft_comparison, "regressions", [])
-            set ft_fixed to af_record_get(ft_comparison, "fixed", [])
-            set ft_new to af_record_get(ft_comparison, "new", [])
-            set ft_removed to af_record_get(ft_comparison, "removed", [])
+            set ft_regressions to af_list_or_empty(af_record_get(ft_comparison, "regressions", []))
+            set ft_fixed to af_list_or_empty(af_record_get(ft_comparison, "fixed", []))
+            set ft_new to af_list_or_empty(af_record_get(ft_comparison, "new", []))
+            set ft_removed to af_list_or_empty(af_record_get(ft_comparison, "removed", []))
             set ft_regressed_text to "no"
             if af_record_get(ft_comparison, "regressed", no) is yes then
                 set ft_regressed_text to "yes"
@@ -430,12 +442,16 @@ module ApiFormat
                 set fj_regressed_text to "true"
             end
             set fj_lines to push(fj_lines, "  <properties>")
+            set fj_regressions to af_list_or_empty(af_record_get(fj_comparison, "regressions", []))
+            set fj_fixed to af_list_or_empty(af_record_get(fj_comparison, "fixed", []))
+            set fj_new to af_list_or_empty(af_record_get(fj_comparison, "new", []))
+            set fj_removed to af_list_or_empty(af_record_get(fj_comparison, "removed", []))
             set fj_lines to push(fj_lines, "    <property name=\"regressed\" value=\"" + fj_regressed_text + "\"/>")
-            set fj_lines to push(fj_lines, "    <property name=\"regressions\" value=\"" + to_text(length(af_record_get(fj_comparison, "regressions", []))) + "\"/>")
-            set fj_lines to push(fj_lines, "    <property name=\"fixed\" value=\"" + to_text(length(af_record_get(fj_comparison, "fixed", []))) + "\"/>")
-            set fj_lines to push(fj_lines, "    <property name=\"new\" value=\"" + to_text(length(af_record_get(fj_comparison, "new", []))) + "\"/>")
-            set fj_lines to push(fj_lines, "    <property name=\"removed\" value=\"" + to_text(length(af_record_get(fj_comparison, "removed", []))) + "\"/>")
-            for each fj_item in af_record_get(fj_comparison, "regressions", [])
+            set fj_lines to push(fj_lines, "    <property name=\"regressions\" value=\"" + to_text(length(fj_regressions)) + "\"/>")
+            set fj_lines to push(fj_lines, "    <property name=\"fixed\" value=\"" + to_text(length(fj_fixed)) + "\"/>")
+            set fj_lines to push(fj_lines, "    <property name=\"new\" value=\"" + to_text(length(fj_new)) + "\"/>")
+            set fj_lines to push(fj_lines, "    <property name=\"removed\" value=\"" + to_text(length(fj_removed)) + "\"/>")
+            for each fj_item in fj_regressions
                 set fj_lines to push(fj_lines, "    <property name=\"regression\" value=\"" + xml_escape(af_record_get(fj_item, "name", "")) + "\"/>")
             end
             set fj_lines to push(fj_lines, "  </properties>")
@@ -459,10 +475,10 @@ module ApiFormat
         give back join(fj_lines, "\n")
     end
     to format_comparison(fc_comparison)
-        set fc_regressions to af_record_get(fc_comparison, "regressions", [])
-        set fc_fixed to af_record_get(fc_comparison, "fixed", [])
-        set fc_new to af_record_get(fc_comparison, "new", [])
-        set fc_removed to af_record_get(fc_comparison, "removed", [])
+        set fc_regressions to af_list_or_empty(af_record_get(fc_comparison, "regressions", []))
+        set fc_fixed to af_list_or_empty(af_record_get(fc_comparison, "fixed", []))
+        set fc_new to af_list_or_empty(af_record_get(fc_comparison, "new", []))
+        set fc_removed to af_list_or_empty(af_record_get(fc_comparison, "removed", []))
         set fc_lines to ["Baseline: " + to_text(length(fc_regressions)) + " regressions, " + to_text(length(fc_fixed)) + " fixed, " + to_text(length(fc_new)) + " new, " + to_text(length(fc_removed)) + " removed, " + to_text(af_record_get(fc_comparison, "unchanged", 0)) + " unchanged"]
         for each fc_item in fc_regressions
             set fc_lines to push(fc_lines, "REGRESSION " + sanitize_text(af_record_get(fc_item, "name", "")))
@@ -487,8 +503,10 @@ module ApiFormat
         if fh_total is not fh_window then
             set fh_lines to push(fh_lines, "Window: newest " + fh_window + " of " + fh_total + " entries")
         end
-        if is_list(fh_flaky) and length(fh_flaky) > 0 then
-            set fh_lines to push(fh_lines, "Flaky: " + sanitize_text(join(fh_flaky, ", ")))
+        if is_list(fh_flaky) then
+            if length(fh_flaky) > 0 then
+                set fh_lines to push(fh_lines, "Flaky: " + sanitize_text(join(fh_flaky, ", ")))
+            end
         end
         give back join(fh_lines, "\n")
     end
@@ -503,8 +521,10 @@ module ApiFormat
             set fv_lines to push(fv_lines, "History file does not exist yet.")
         end
         set fv_error to af_record_get(fv_verify, "error", nothing)
-        if is_text(fv_error) and fv_error is not "" then
-            set fv_lines to push(fv_lines, "Error: " + sanitize_text(fv_error))
+        if is_text(fv_error) then
+            if fv_error is not "" then
+                set fv_lines to push(fv_lines, "Error: " + sanitize_text(fv_error))
+            end
         end
         give back join(fv_lines, "\n")
     end

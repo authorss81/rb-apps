@@ -25,6 +25,9 @@ to as_list_slice(als_items, als_start, als_count)
     if is_list(als_items) is no then
         give back als_out
     end
+    if is_number(als_start) is no or is_number(als_count) is no then
+        give back als_out
+    end
     set als_i to als_start
     set als_end to als_start + als_count
     while als_i < als_end and als_i < length(als_items)
@@ -73,17 +76,30 @@ to as_number_or(ano_value, ano_fallback)
     give back ano_parsed
 end
 to as_nonnegative(an_value)
+    if is_number(an_value) is no then
+        give back 0
+    end
     if an_value < 0 then
         give back 0
     end
     give back an_value
 end
 to as_clamp(ac_value, ac_low, ac_high)
-    if ac_value < ac_low then
-        give back ac_low
+    if is_number(ac_value) is no then
+        if is_number(ac_low) then
+            give back ac_low
+        end
+        give back 0
     end
-    if ac_value > ac_high then
-        give back ac_high
+    if is_number(ac_low) then
+        if ac_value < ac_low then
+            give back ac_low
+        end
+    end
+    if is_number(ac_high) then
+        if ac_value > ac_high then
+            give back ac_high
+        end
     end
     give back ac_value
 end
@@ -240,9 +256,13 @@ to read_text_file_limited(rtl_path, rtl_limit)
     if files.exists(rtl_path) is no then
         give back {ok: no, text: "", error: "file not found: " + rtl_path}
     end
+    set rtl_wanted_limit to MAX_STATE_FILE_BYTES
+    if is_number(rtl_limit) then
+        set rtl_wanted_limit to math.floor(rtl_limit)
+    end
     try
         set rtl_text to files.read(rtl_path)
-        if length(bytes.from_text(rtl_text)) > rtl_limit then
+        if length(bytes.from_text(rtl_text)) > rtl_wanted_limit then
             give back {ok: no, text: "", error: "file is too large: " + rtl_path}
         end
         give back {ok: yes, text: rtl_text, error: nothing}
@@ -265,12 +285,17 @@ to strip_bom(sb_text)
     give back sb_text
 end
 to write_report(wr_path, wr_report, wr_format)
+    import ApiFormat
     set wr_wanted to lowercase(trim(as_text(wr_format)))
     set wr_content to json.stringify(wr_report)
     if wr_wanted is "text" then
         set wr_content to ApiFormat.format_report(wr_report)
-        if wr_report.comparison is not nothing then
-            set wr_content to wr_content + "\n\n" + ApiFormat.format_comparison(wr_report.comparison)
+        set wr_comparison to nothing
+        if is_record(wr_report) then
+            set wr_comparison to as_record_get(wr_report, "comparison", nothing)
+        end
+        if wr_comparison is not nothing then
+            set wr_content to wr_content + "\n\n" + ApiFormat.format_comparison(wr_comparison)
         end
     end
     if wr_wanted is "tap" then
@@ -563,6 +588,15 @@ to redact_request_like(rrl_record)
     if is_record(rrl_record) is no then
         give back nothing
     end
+    set rrl_original to rrl_record
+    try
+        set rrl_record to json.parse(json.stringify(rrl_original))
+    catch rrl_clone_error
+        set rrl_record to rrl_original
+    end
+    if is_record(rrl_record) is no then
+        give back nothing
+    end
     if record_has_key(rrl_record, "url") and is_text(rrl_record.url) then
         set rrl_record.url to redact_url(rrl_record.url)
     end
@@ -787,6 +821,9 @@ to history_entry(hie_report, hie_epoch)
     give back {version: STATE_VERSION, epoch: hie_epoch, name: as_record_get(hie_report, "name", "api_tester"), ok: as_record_get(hie_report, "ok", no), regressed: hie_regressed, dry_run: as_record_get(hie_report, "dry_run", no), filtered_out: as_record_get(hie_report, "filtered_out", 0), not_run: as_record_get(hie_report, "not_run", 0), total_requests: as_record_get(hie_report, "total_requests", 0), passed_requests: as_record_get(hie_report, "passed_requests", 0), failed_requests: as_record_get(hie_report, "failed_requests", 0), total_assertions: as_record_get(hie_report, "total_assertions", 0), passed_assertions: as_record_get(hie_report, "passed_assertions", 0), failed_assertions: as_record_get(hie_report, "failed_assertions", 0), requests: hie_records}
 end
 to read_process_env(rpe_name)
+    if is_text(rpe_name) is no or rpe_name is "" then
+        give back ""
+    end
     try
         set rpe_raw to files.read("/proc/self/environ")
         for each rpe_entry in text.split(rpe_raw, "\u0000")
@@ -938,6 +975,9 @@ to history_snapshot(hs_path)
 end
 to history_bounded_entries(hbe_entries)
     set hbe_lines to []
+    if is_list(hbe_entries) is no then
+        give back []
+    end
     for each hbe_entry in hbe_entries
         append("hbe_lines", encode_history_line(hbe_entry))
     end
@@ -1078,6 +1118,9 @@ to load_history(lh_path)
 end
 to history_content(hc_entries)
     set hc_lines to []
+    if is_list(hc_entries) is no then
+        give back ""
+    end
     for each hc_entry in hc_entries
         append("hc_lines", encode_history_line(hc_entry))
     end
@@ -1089,14 +1132,22 @@ end
 to history_plan(hp_entries, hp_limit)
     set hp_lines to []
     set hp_sizes to []
-    for each hp_entry in hp_entries
+    set hp_entries_safe to []
+    if is_list(hp_entries) then
+        set hp_entries_safe to hp_entries
+    end
+    for each hp_entry in hp_entries_safe
         set hp_line to encode_history_line(hp_entry)
         append("hp_lines", hp_line)
         append("hp_sizes", length(bytes.from_text(hp_line)))
     end
+    set hp_wanted_limit to 0
+    if is_number(hp_limit) then
+        set hp_wanted_limit to math.floor(hp_limit)
+    end
     set hp_start to 0
-    if hp_limit > 0 and length(hp_lines) > hp_limit then
-        set hp_start to length(hp_lines) - hp_limit
+    if hp_wanted_limit > 0 and length(hp_lines) > hp_wanted_limit then
+        set hp_start to length(hp_lines) - hp_wanted_limit
     end
     set hp_total to 0
     set hp_i to hp_start
@@ -1111,7 +1162,7 @@ to history_plan(hp_entries, hp_limit)
         set hp_total to hp_total - hp_sizes[hp_start] - 1
         set hp_start to hp_start + 1
     end
-    set hp_kept_entries to as_list_slice(hp_entries, hp_start, length(hp_entries) - hp_start)
+    set hp_kept_entries to as_list_slice(hp_entries_safe, hp_start, length(hp_entries_safe) - hp_start)
     set hp_kept_lines to as_list_slice(hp_lines, hp_start, length(hp_lines) - hp_start)
     set hp_content to ""
     if length(hp_kept_lines) > 0 then
@@ -1449,6 +1500,9 @@ to import_entry_valid(iev_entry)
     give back yes
 end
 to parse_import_line(pil_line)
+    if is_text(pil_line) is no then
+        give back nothing
+    end
     if length(bytes.from_text(pil_line)) > MAX_HISTORY_LINE_BYTES then
         give back nothing
     end
@@ -1530,10 +1584,16 @@ to parse_import_text(pit_text)
     give back {entries: pit_entries, invalid: pit_invalid, total: pit_total}
 end
 to import_history(ih_target, ih_source, ih_limit)
-    if is_text(ih_target) is no or trim(ih_target) is "" then
+    if is_text(ih_target) is no then
         give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: as_text(ih_source), target: as_text(ih_target), recovered: no, backup: "", error: "no history path given"}
     end
-    if is_text(ih_source) is no or trim(ih_source) is "" then
+    if trim(ih_target) is "" then
+        give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: as_text(ih_source), target: as_text(ih_target), recovered: no, backup: "", error: "no history path given"}
+    end
+    if is_text(ih_source) is no then
+        give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: as_text(ih_source), target: ih_target, recovered: no, backup: "", error: "no import source path given"}
+    end
+    if trim(ih_source) is "" then
         give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: as_text(ih_source), target: ih_target, recovered: no, backup: "", error: "no import source path given"}
     end
     if paths_alias(ih_target, ih_source) then
@@ -1602,6 +1662,9 @@ end
 to flaky_names(fn_entries)
     set fn_seen to as_map_new()
     set fn_names to []
+    if is_list(fn_entries) is no then
+        give back fn_names
+    end
     for each fn_entry in fn_entries
         set fn_requests to as_record_get(fn_entry, "requests", [])
         set fn_run to as_map_new()
@@ -1649,7 +1712,11 @@ to history_summary(hs_entries)
     set hs_first_epoch to -1
     set hs_latest to nothing
     set hs_latest_epoch to -1
-    for each hs_entry in hs_entries
+    set hs_entries_safe to []
+    if is_list(hs_entries) then
+        set hs_entries_safe to hs_entries
+    end
+    for each hs_entry in hs_entries_safe
         set hs_runs to hs_runs + 1
         if as_record_get(hs_entry, "ok", no) is yes then
             set hs_passed to hs_passed + 1
@@ -1690,7 +1757,7 @@ to history_summary(hs_entries)
     if hs_runs > 0 then
         set hs_rate to math.round(hs_passed * 1000 / hs_runs) / 10
     end
-    set hs_flaky to flaky_names(hs_entries)
+    set hs_flaky to flaky_names(hs_entries_safe)
     give back {runs: hs_runs, passed_runs: hs_passed, failed_runs: hs_failed, regressed_runs: hs_regressed, dry_runs: hs_dry_runs, total_attempts: hs_attempts, retried_requests: hs_retried, pass_rate: hs_rate, first_epoch: hs_first_epoch, latest_epoch: hs_latest_epoch, flaky_count: length(hs_flaky), latest: hs_latest, flaky: hs_flaky}
 end
 to compare_reports(cr_baseline, cr_current)

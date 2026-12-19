@@ -111,6 +111,12 @@ module ApiRequests
         if regex.is_match(uhv_host, "^[.]+$") then
             give back no
         end
+        if starts_with(uhv_host, ".") then
+            give back no
+        end
+        if contains(uhv_host, "..") then
+            give back no
+        end
         set uhv_i to 0
         while uhv_i < length(uhv_host)
             set uhv_char to text.slice(uhv_host, uhv_i, 1)
@@ -211,6 +217,9 @@ module ApiRequests
         give back cr_number
     end
     to clamp_request_retry_delay(crd_value)
+        if is_number(crd_value) is no then
+            give back 0
+        end
         if crd_value < 0 then
             give back 0
         end
@@ -218,6 +227,13 @@ module ApiRequests
             give back MAX_REQUEST_RETRY_DELAY
         end
         give back crd_value
+    end
+    to clone_request_value(crv_value)
+        try
+            give back json.parse(json.stringify(crv_value))
+        catch crv_error
+            give back crv_value
+        end
     end
     to optional_count(oc_value, oc_label, oc_index)
         if oc_value is nothing then
@@ -230,14 +246,16 @@ module ApiRequests
             end
             give back {ok: yes, value: clamp_request_retries(oc_number), error: nothing}
         end
-        if is_text(oc_value) and regex.is_match(trim(oc_value), "^[0-9]+$") then
-            set oc_number to nothing
-            try
-                set oc_number to to_number(trim(oc_value))
-            catch oc_error
-                give back {ok: no, value: nothing, error: "request " + to_text(oc_index) + " " + oc_label + " is too large"}
+        if is_text(oc_value) then
+            if regex.is_match(trim(oc_value), "^[0-9]+$") then
+                set oc_number to nothing
+                try
+                    set oc_number to to_number(trim(oc_value))
+                catch oc_error
+                    give back {ok: no, value: nothing, error: "request " + to_text(oc_index) + " " + oc_label + " is too large"}
+                end
+                give back {ok: yes, value: clamp_request_retries(oc_number), error: nothing}
             end
-            give back {ok: yes, value: clamp_request_retries(oc_number), error: nothing}
         end
         give back {ok: no, value: nothing, error: "request " + to_text(oc_index) + " " + oc_label + " must be a whole number"}
     end
@@ -251,14 +269,16 @@ module ApiRequests
             end
             give back {ok: yes, value: clamp_request_retry_delay(od_value), error: nothing}
         end
-        if is_text(od_value) and regex.is_match(trim(od_value), "^[0-9]+(\\.[0-9]+)?$") then
-            set od_number to nothing
-            try
-                set od_number to to_number(trim(od_value))
-            catch od_error
-                give back {ok: no, value: nothing, error: "request " + to_text(od_index) + " " + od_label + " is too large"}
+        if is_text(od_value) then
+            if regex.is_match(trim(od_value), "^[0-9]+(\\.[0-9]+)?$") then
+                set od_number to nothing
+                try
+                    set od_number to to_number(trim(od_value))
+                catch od_error
+                    give back {ok: no, value: nothing, error: "request " + to_text(od_index) + " " + od_label + " is too large"}
+                end
+                give back {ok: yes, value: clamp_request_retry_delay(od_number), error: nothing}
             end
-            give back {ok: yes, value: clamp_request_retry_delay(od_number), error: nothing}
         end
         give back {ok: no, value: nothing, error: "request " + to_text(od_index) + " " + od_label + " must be a number"}
     end
@@ -369,7 +389,9 @@ module ApiRequests
             if is_list(pr_raw.assertions) is no then
                 give back {ok: no, request: nothing, error: "request " + to_text(pr_index) + " assertions must be a list"}
             end
-            set pr_assertions to pr_raw.assertions
+            for each pr_assertion in pr_raw.assertions
+                append("pr_assertions", clone_request_value(pr_assertion))
+            end
         end
         set pr_tags_parsed to request_tags(pr_raw.tags, pr_index)
         if pr_tags_parsed.ok is no then
@@ -502,50 +524,59 @@ module ApiRequests
             if is_list(psd_raw.assertions) is no then
                 give back {ok: no, defaults: nothing, error: "suite defaults assertions must be a list"}
             end
-            set psd_defaults.assertions to psd_raw.assertions
+            set psd_assertions to []
+            for each psd_assertion in psd_raw.assertions
+                append("psd_assertions", clone_request_value(psd_assertion))
+            end
+            set psd_defaults.assertions to psd_assertions
         end
         give back {ok: yes, defaults: psd_defaults, error: nothing}
     end
-    to merge_suite_defaults(msd_request, msd_defaults)
+    to merge_suite_defaults(msd_request, msd_defaults_safe)
         if is_record(msd_request) is no then
             give back msd_request
         end
-        if is_record(msd_defaults) is no then
+        if is_record(msd_defaults_safe) is no then
             give back msd_request
         end
-        set msd_out to json.parse(json.stringify(msd_request))
-        if msd_defaults.retries is not nothing and msd_out.retries is nothing then
-            set msd_out.retries to msd_defaults.retries
+        set msd_out to clone_request_value(msd_request)
+        set msd_defaults_safe to clone_request_value(msd_defaults_safe)
+        if msd_defaults_safe.retries is not nothing and msd_out.retries is nothing then
+            set msd_out.retries to msd_defaults_safe.retries
         end
-        if msd_defaults.retry_delay is not nothing and msd_out.retry_delay is nothing then
-            set msd_out.retry_delay to msd_defaults.retry_delay
+        if msd_defaults_safe.retry_delay is not nothing and msd_out.retry_delay is nothing then
+            set msd_out.retry_delay to msd_defaults_safe.retry_delay
         end
-        if is_list(msd_defaults.tags) and length(msd_defaults.tags) > 0 then
-            if msd_out.tags is nothing then
-                set msd_out.tags to msd_defaults.tags
-            else if is_list(msd_out.tags) then
-                set msd_tags to []
-                for each msd_tag in msd_defaults.tags
-                    append("msd_tags", msd_tag)
+        if is_list(msd_defaults_safe.tags) then
+            if length(msd_defaults_safe.tags) > 0 then
+                if msd_out.tags is nothing then
+                    set msd_out.tags to msd_defaults_safe.tags
+                else if is_list(msd_out.tags) then
+                    set msd_tags to []
+                    for each msd_tag in msd_defaults_safe.tags
+                        append("msd_tags", msd_tag)
+                    end
+                    for each msd_tag in msd_out.tags
+                        append("msd_tags", msd_tag)
+                    end
+                    set msd_out.tags to msd_tags
                 end
-                for each msd_tag in msd_out.tags
-                    append("msd_tags", msd_tag)
-                end
-                set msd_out.tags to msd_tags
             end
         end
-        if is_list(msd_defaults.assertions) and length(msd_defaults.assertions) > 0 then
-            if msd_out.assertions is nothing then
-                set msd_out.assertions to msd_defaults.assertions
-            else if is_list(msd_out.assertions) then
-                set msd_assertions to []
-                for each msd_assertion in msd_defaults.assertions
-                    append("msd_assertions", msd_assertion)
+        if is_list(msd_defaults_safe.assertions) then
+            if length(msd_defaults_safe.assertions) > 0 then
+                if msd_out.assertions is nothing then
+                    set msd_out.assertions to msd_defaults_safe.assertions
+                else if is_list(msd_out.assertions) then
+                    set msd_assertions to []
+                    for each msd_assertion in msd_defaults_safe.assertions
+                        append("msd_assertions", msd_assertion)
+                    end
+                    for each msd_assertion in msd_out.assertions
+                        append("msd_assertions", msd_assertion)
+                    end
+                    set msd_out.assertions to msd_assertions
                 end
-                for each msd_assertion in msd_out.assertions
-                    append("msd_assertions", msd_assertion)
-                end
-                set msd_out.assertions to msd_assertions
             end
         end
         give back msd_out
@@ -685,7 +716,12 @@ module ApiRequests
             give back brb_text
         end
         set brb_kept to text.slice(brb_text, 0, MAX_RESPONSE_CHARS)
-        give back brb_kept + "\n[api_tester: response truncated; kept " + to_text(length(bytes.from_text(brb_kept))) + " of " + to_text(brb_bytes) + " bytes]"
+        set brb_suffix to "\n[api_tester: response truncated; kept " + to_text(length(bytes.from_text(brb_kept))) + " of " + to_text(brb_bytes) + " bytes]"
+        while length(bytes.from_text(brb_kept)) + length(bytes.from_text(brb_suffix)) > MAX_RESPONSE_BYTES and length(brb_kept) > 0
+            set brb_kept to text.slice(brb_kept, 0, length(brb_kept) - 1)
+            set brb_suffix to "\n[api_tester: response truncated; kept " + to_text(length(bytes.from_text(brb_kept))) + " of " + to_text(brb_bytes) + " bytes]"
+        end
+        give back brb_kept + brb_suffix
     end
     to execute(ex_request, ex_transport)
         set ex_result to nothing
@@ -702,7 +738,11 @@ module ApiRequests
         end
         set ex_ok to yes
         if ex_result.ok is not nothing then
-            set ex_ok to ex_result.ok
+            if ex_result.ok is yes or ex_result.ok is no then
+                set ex_ok to ex_result.ok
+            else
+                give back {ok: no, request: ex_request, body: "", error: "transport response ok must be a boolean"}
+            end
         end
         set ex_body to ""
         if ex_result.body is not nothing then
