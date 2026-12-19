@@ -80,6 +80,9 @@ module ApiTester
         give back no
     end
     to parse_arguments(pa_arguments)
+        if is_list(pa_arguments) is no then
+            set pa_arguments to []
+        end
         set pa_result to {suite_path: nothing, url: nothing, method: "GET", method_set: no, data: nothing, data_set: no, assertions: [], json: no, help: no, version: no, output: nothing, format: "text", history: nothing, history_limit: 200, history_limit_set: no, repair_history: no, history_clear: no, history_summary: no, history_export: no, history_verify: no, history_import: nothing, baseline: nothing, update_baseline: no, fail_on_regression: no, fail_on_baseline_change: no, redact_urls: no, retries: 0, retry_delay: 0, concurrency: 1, fail_fast: no, fail_empty: no, dry_run: no, filter: "", tag: "", max_requests: 0, max_failures: 0, list: no, quiet: no, error: nothing}
         set pa_assertions to []
         set pa_i to 0
@@ -673,6 +676,9 @@ module ApiTester
         import ApiFormat
         import ApiRunner
         import ApiState
+        if is_list(rc_arguments) is no then
+            set rc_arguments to []
+        end
         set rc_result to {ok: no, action: "none", text: nothing, report: nothing, error: nothing, warnings: [], comparison: nothing, output_path: nothing, output_saved: no, history_path: nothing, history_appended: no, history_repaired: 0, history_repair: nothing, history_cleared: 0, history_clear: nothing, history_summary: nothing, history_export: nothing, history_verify: nothing, history_import: nothing, baseline_path: nothing, baseline_saved: no, baseline_recovery: nothing, regressed: no}
         set rc_parsed to parse_arguments(rc_arguments)
         if rc_parsed.help is yes then

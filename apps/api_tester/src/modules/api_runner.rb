@@ -161,6 +161,7 @@ to request_retry_delay(rrd_request, rrd_options)
 end
 to execute_with_retries(ewr_request, ewr_transport, ewr_options, ewr_sleeper)
     import ApiRequests
+    set ewr_options to normalize_options(ewr_options)
     set ewr_retries to request_retries(ewr_request, ewr_options)
     set ewr_delay to request_retry_delay(ewr_request, ewr_options)
     set ewr_attempts to 0

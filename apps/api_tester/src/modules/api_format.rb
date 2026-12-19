@@ -25,6 +25,9 @@ module ApiFormat
         give back ApiFormat.pretty_text(json.stringify(pj_value), pj_level)
     end
     to pretty_text(pt_text, pt_level)
+        if is_text(pt_text) is no then
+            give back to_text(pt_text)
+        end
         if length(bytes.from_text(pt_text)) > MAX_PRETTY_BYTES then
             give back pt_text
         end
@@ -199,58 +202,6 @@ module ApiFormat
         end
         give back to_text(rv_value)
     end
-    to format_assertion(fa_result)
-        set fa_status to "FAIL"
-        if fa_result.passed is yes then
-            set fa_status to "PASS"
-        end
-        set fa_line to fa_status + " " + fa_result.path + " " + fa_result.operator
-        if fa_result.expected is not nothing then
-            set fa_line to fa_line + " " + render_value(fa_result.expected)
-        end
-        if fa_result.passed is no and fa_result.message is not "" then
-            set fa_line to fa_line + " (" + fa_result.message + ")"
-        end
-        give back sanitize_text(fa_line)
-    end
-    to format_entry(fe_entry)
-        set fe_status to "FAIL"
-        if fe_entry.ok is yes then
-            set fe_status to "PASS"
-        end
-        set fe_lines to [fe_status + " " + sanitize_text(fe_entry.request.method) + " " + sanitize_text(fe_entry.request.url)]
-        if fe_entry.response.ok is no then
-            set fe_lines to push(fe_lines, "  transport error: " + sanitize_text(fe_entry.response.error))
-        else
-            set fe_body to format_body(fe_entry.response.body)
-            for each fe_body_line in text.split(fe_body, "\n")
-                set fe_lines to push(fe_lines, "  " + sanitize_text(fe_body_line))
-            end
-        end
-        if length(fe_entry.assertions) is 0 then
-            set fe_lines to push(fe_lines, "  (no assertions)")
-        else
-            for each fe_result in fe_entry.assertions
-                set fe_lines to push(fe_lines, "  " + format_assertion(fe_result))
-            end
-        end
-        give back join(fe_lines, "\n")
-    end
-    to format_report(fr_report)
-        set fr_lines to ["API Tester: " + sanitize_text(fr_report.name), ""]
-        for each fr_entry in fr_report.requests
-            set fr_lines to push(fr_lines, format_entry(fr_entry))
-            set fr_lines to push(fr_lines, "")
-        end
-        set fr_lines to push(fr_lines, "Requests: " + to_text(fr_report.passed_requests) + "/" + to_text(fr_report.total_requests) + " passed")
-        set fr_lines to push(fr_lines, "Assertions: " + to_text(fr_report.passed_assertions) + "/" + to_text(fr_report.total_assertions) + " passed")
-        if fr_report.ok is yes then
-            set fr_lines to push(fr_lines, "Result: PASS")
-        else
-            set fr_lines to push(fr_lines, "Result: FAIL")
-        end
-        give back join(fr_lines, "\n")
-    end
     to af_record_get(record, name, fallback)
         if is_record(record) is no then
             give back fallback
@@ -265,6 +216,71 @@ module ApiFormat
             end
         end
         give back fallback
+    end
+    to format_assertion(fa_result)
+        set fa_status to "FAIL"
+        if af_record_get(fa_result, "passed", no) is yes then
+            set fa_status to "PASS"
+        end
+        set fa_line to fa_status + " " + to_text(af_record_get(fa_result, "path", "body")) + " " + to_text(af_record_get(fa_result, "operator", "equals"))
+        set fa_expected to af_record_get(fa_result, "expected", nothing)
+        if fa_expected is not nothing then
+            set fa_line to fa_line + " " + render_value(fa_expected)
+        end
+        set fa_message to to_text(af_record_get(fa_result, "message", ""))
+        if af_record_get(fa_result, "passed", no) is no and fa_message is not "" then
+            set fa_line to fa_line + " (" + fa_message + ")"
+        end
+        give back sanitize_text(fa_line)
+    end
+    to format_entry(fe_entry)
+        set fe_status to "FAIL"
+        if af_record_get(fe_entry, "ok", no) is yes then
+            set fe_status to "PASS"
+        end
+        set fe_request to af_record_get(fe_entry, "request", {})
+        set fe_response to af_record_get(fe_entry, "response", {})
+        set fe_assertions to af_record_get(fe_entry, "assertions", [])
+        if is_list(fe_assertions) is no then
+            set fe_assertions to []
+        end
+        set fe_lines to [fe_status + " " + sanitize_text(af_record_get(fe_request, "method", "GET")) + " " + sanitize_text(af_record_get(fe_request, "url", ""))]
+        if af_record_get(fe_response, "ok", no) is no then
+            set fe_lines to push(fe_lines, "  transport error: " + sanitize_text(af_record_get(fe_response, "error", "")))
+        else
+            set fe_body to format_body(af_record_get(fe_response, "body", ""))
+            for each fe_body_line in text.split(fe_body, "\n")
+                set fe_lines to push(fe_lines, "  " + sanitize_text(fe_body_line))
+            end
+        end
+        if length(fe_assertions) is 0 then
+            set fe_lines to push(fe_lines, "  (no assertions)")
+        else
+            for each fe_result in fe_assertions
+                set fe_lines to push(fe_lines, "  " + format_assertion(fe_result))
+            end
+        end
+        give back join(fe_lines, "\n")
+    end
+    to format_report(fr_report)
+        set fr_name to af_record_get(fr_report, "name", "api_tester")
+        set fr_requests to af_record_get(fr_report, "requests", [])
+        if is_list(fr_requests) is no then
+            set fr_requests to []
+        end
+        set fr_lines to ["API Tester: " + sanitize_text(fr_name), ""]
+        for each fr_entry in fr_requests
+            set fr_lines to push(fr_lines, format_entry(fr_entry))
+            set fr_lines to push(fr_lines, "")
+        end
+        set fr_lines to push(fr_lines, "Requests: " + to_text(af_record_get(fr_report, "passed_requests", 0)) + "/" + to_text(af_record_get(fr_report, "total_requests", length(fr_requests))) + " passed")
+        set fr_lines to push(fr_lines, "Assertions: " + to_text(af_record_get(fr_report, "passed_assertions", 0)) + "/" + to_text(af_record_get(fr_report, "total_assertions", 0)) + " passed")
+        if af_record_get(fr_report, "ok", no) is yes then
+            set fr_lines to push(fr_lines, "Result: PASS")
+        else
+            set fr_lines to push(fr_lines, "Result: FAIL")
+        end
+        give back join(fr_lines, "\n")
     end
     to one_line(fo_value)
         set fo_text to sanitize_text(fo_value)
@@ -347,7 +363,7 @@ module ApiFormat
             end
             set ft_index to ft_index + 1
         end
-        set ft_comparison to ft_report.comparison
+        set ft_comparison to af_record_get(ft_report, "comparison", nothing)
         if is_record(ft_comparison) then
             set ft_regressions to af_record_get(ft_comparison, "regressions", [])
             set ft_fixed to af_record_get(ft_comparison, "fixed", [])
@@ -407,7 +423,7 @@ module ApiFormat
             end
         end
         set fj_lines to ["<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "<testsuite name=\"" + xml_escape(af_record_get(fj_report, "name", "api_tester")) + "\" tests=\"" + to_text(length(fj_requests)) + "\" failures=\"" + to_text(fj_failures) + "\" errors=\"0\" skipped=\"" + to_text(fj_skipped) + "\">"]
-        set fj_comparison to fj_report.comparison
+        set fj_comparison to af_record_get(fj_report, "comparison", nothing)
         if is_record(fj_comparison) then
             set fj_regressed_text to "false"
             if af_record_get(fj_comparison, "regressed", no) is yes then

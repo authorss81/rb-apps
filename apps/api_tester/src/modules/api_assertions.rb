@@ -249,6 +249,9 @@ module ApiAssertions
         give back {ok: no, value: nothing, error: "cannot read '" + cv_token + "' from " + type_of(cv_value)}
     end
     to resolve(re_response, re_path)
+        if is_record(re_response) is no then
+            give back {ok: no, value: nothing, error: "response must be an object"}
+        end
         set re_text to trim(to_text(re_path))
         if re_text is "" or re_text is "body" then
             give back {ok: yes, value: re_response.body, error: nothing}
@@ -628,9 +631,16 @@ module ApiAssertions
     to summarize(su_results)
         set su_passed to 0
         set su_failed to 0
+        if is_list(su_results) is no then
+            give back {total: 0, passed: 0, failed: 0}
+        end
         for each su_result in su_results
-            if su_result.passed is yes then
-                set su_passed to su_passed + 1
+            if is_record(su_result) then
+                if su_result.passed is yes then
+                    set su_passed to su_passed + 1
+                else
+                    set su_failed to su_failed + 1
+                end
             else
                 set su_failed to su_failed + 1
             end
@@ -638,7 +648,13 @@ module ApiAssertions
         give back {total: length(su_results), passed: su_passed, failed: su_failed}
     end
     to all_passed(ap_results)
+        if is_list(ap_results) is no then
+            give back yes
+        end
         for each ap_result in ap_results
+            if is_record(ap_result) is no then
+                give back no
+            end
             if ap_result.passed is no then
                 give back no
             end

@@ -1,0 +1,80 @@
+test "assertions: malformed responses and summaries fail safely"
+    import ApiAssertions
+    set malformed to ApiAssertions.resolve(nothing, "body")
+    expect malformed.ok to be no
+    expect contains(malformed.error, "response must be an object") to be yes
+    expect ApiAssertions.resolve("raw text", "json.items").ok to be no
+    expect ApiAssertions.resolve({ok: yes}, "body").ok to be yes
+    expect ApiAssertions.resolve({ok: yes}, "body").value to be nothing
+    set failed to ApiAssertions.run_assertion(nothing, {path: "body", operator: "equals", value: "x"})
+    expect failed.passed to be no
+    expect contains(failed.message, "response must be an object") to be yes
+    expect ApiAssertions.summarize(nothing) to be {total: 0, passed: 0, failed: 0}
+    expect ApiAssertions.summarize([{passed: yes}, {passed: no}, "bad"]) to be {total: 3, passed: 1, failed: 2}
+    expect ApiAssertions.all_passed(nothing) to be yes
+    expect ApiAssertions.all_passed([{passed: yes}, {passed: yes}]) to be yes
+    expect ApiAssertions.all_passed([{passed: yes}, {passed: no}]) to be no
+    expect ApiAssertions.all_passed([{passed: yes}, "bad"]) to be no
+end
+test "format: nil and malformed reports render without throwing"
+    import ApiFormat
+    set report_text to ApiFormat.format_report(nothing)
+    expect contains(report_text, "API Tester: api_tester") to be yes
+    expect contains(report_text, "Result: FAIL") to be yes
+    set report_text to ApiFormat.format_report({name: "edge", requests: ["bad", {ok: yes, request: "bad", response: "bad", assertions: "bad"}], ok: no})
+    expect contains(report_text, "Result: FAIL") to be yes
+    expect contains(report_text, "transport error:") to be yes
+    set entry_text to ApiFormat.format_entry(nothing)
+    expect contains(entry_text, "FAIL GET") to be yes
+    set assertion_text to ApiFormat.format_assertion(nothing)
+    expect contains(assertion_text, "FAIL body equals") to be yes
+    set tap_text to ApiFormat.format_tap(nothing)
+    expect contains(tap_text, "TAP version 13") to be yes
+    expect contains(tap_text, "1..0") to be yes
+    set junit_text to ApiFormat.format_junit(nothing)
+    expect contains(junit_text, "<testsuite name=\"api_tester\"") to be yes
+    expect ApiFormat.pretty_text(nothing, 0) to be "nothing"
+    expect ApiFormat.pretty_text("{\"a\":1}", 0) to be "{\n  \"a\": 1\n}"
+end
+test "runner: retries and suites tolerate missing options and malformed requests"
+    import ApiRunner
+    import ApiAssertions
+    set retried to ApiRunner.execute_with_retries(nothing, nothing, nothing, nothing)
+    expect retried.ok to be no
+    expect retried.attempts to be 1
+    expect retried.retried to be no
+    set report to ApiRunner.run_suite({name: "edge", requests: ["bad", {name: "ok", method: "GET", url: "http://example.test/json", assertions: "bad"}]}, nothing, nothing, nothing)
+    expect report.total_requests to be 2
+    expect report.failed_requests to be 2
+    expect report.ok to be no
+    expect report.error to be nothing
+    set report to ApiRunner.run_suite({requests: "bad"}, nothing, nothing, nothing)
+    expect report.ok to be no
+    expect contains(report.error, "requests must be a list") to be yes
+end
+test "cli: nil arguments and main entrypoint fail cleanly without throwing"
+    import ApiTester
+    set parsed to ApiTester.parse_arguments(nothing)
+    expect parsed.error is nothing to be no
+    expect contains(parsed.error, "provide a suite file or --url") to be yes
+    set result to ApiTester.run_cli(nothing, nothing, nothing)
+    expect result.ok to be no
+    expect result.error is nothing to be no
+    expect ApiTester.main(["--version"]) to be nothing
+    expect ApiTester.main(["--bogus-option"]) to be nothing
+end
+test "requests: default transport reports failures for malformed requests"
+    import ApiRequests
+    set get_bad to ApiRequests.default_transport({url: "", method: "GET", body: nothing})
+    expect get_bad.ok to be no
+    expect get_bad.body to be ""
+    expect get_bad.error is nothing to be no
+    set post_bad to ApiRequests.default_transport({url: "", method: "POST", body: "payload"})
+    expect post_bad.ok to be no
+    expect post_bad.body to be ""
+    expect post_bad.error is nothing to be no
+    set nil_bad to ApiRequests.default_transport(nothing)
+    expect nil_bad.ok to be no
+    expect nil_bad.body to be ""
+    expect nil_bad.error is nothing to be no
+end
