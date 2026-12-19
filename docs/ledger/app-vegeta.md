@@ -1,0 +1,5 @@
+# app-vegeta findings
+
+- `[BLOCKED_BY_CORE]` Live HTTP/TCP attacks and OS signal handling are unavailable in Redblue (no in-process HTTP client, TCP socket, or signal API). The scheduler, deterministic injected-driver attack runner (including `--stop-after` as the Ctrl-C/partial-flush path with exit code 130), histograms, text/JSON/CSV reporters, and binary result replay/persistence are implemented and tested.
+- `[BLOCKED_BY_CORE]` The files API has no `fsync`/`fdatasync`, `stat`/`lstat`, or exclusive-create (`O_EXCL`) primitive. Results are validated, bounded, written to a unique sibling temporary path, and atomically renamed, but power-loss durability and a check-then-rename TOCTOU window cannot be closed without new core APIs.
+- Replay payloads include a SHA-256 integrity digest over the version, plan, results, and report to detect accidental or unkeyed tampering. This is not authentication: no secret, signing key, or constant-time verifier is stored in the app, so trust boundaries must still protect the results file.

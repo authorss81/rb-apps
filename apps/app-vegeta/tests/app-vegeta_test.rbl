@@ -198,21 +198,26 @@ test "vegeta: binary results round trip preserves report"
     set text1 to vegeta_core.render_text_report(run.report)
     set json1 to vegeta_core.render_json_report(run.report)
 
-    set path to "tests/.vegeta-results.bin"
-    set written to vegeta_core.write_binary_results(path, run.plan, run.results, run.report)
-    expect written.ok to be yes
+    set path to vegeta_core.unique_temp_path("tests/.vegeta-results.bin")
+    try
+        set written to vegeta_core.write_binary_results(path, run.plan, run.results, run.report)
+        expect written.ok to be yes
 
-    set loaded to vegeta_core.read_binary_results(path)
-    expect loaded.ok to be yes
-    set report2 to vegeta_core.report_from_decoded(loaded)
-    set text2 to vegeta_core.render_text_report(report2)
-    set json2 to vegeta_core.render_json_report(report2)
-    expect text2 to be text1
-    expect json2 to be json1
-    expect report2.count to be run.report.count
-    expect report2.success to be run.report.success
-    expect report2.errors to be run.report.errors
-    files.delete(path)
+        set loaded to vegeta_core.read_binary_results(path)
+        expect loaded.ok to be yes
+        set report2 to vegeta_core.report_from_decoded(loaded)
+        set text2 to vegeta_core.render_text_report(report2)
+        set json2 to vegeta_core.render_json_report(report2)
+        expect text2 to be text1
+        expect json2 to be json1
+        expect report2.count to be run.report.count
+        expect report2.success to be run.report.success
+        expect report2.errors to be run.report.errors
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
 end
 
 test "vegeta: scripted driver records timeouts and non-2xx without dropping samples"
@@ -249,15 +254,20 @@ test "vegeta: stop-after simulates ctrl-c partial flush with documented exit cod
     expect run.report.count to be 7
     expect run.report.stopped to be yes
 
-    set path to "tests/.vegeta-partial.bin"
-    set written to vegeta_core.write_binary_results(path, run.plan, run.results, run.report)
-    expect written.ok to be yes
-    set loaded to vegeta_core.read_binary_results(path)
-    expect loaded.ok to be yes
-    set report2 to vegeta_core.report_from_decoded(loaded)
-    expect report2.count to be 7
-    expect report2.stopped to be yes
-    files.delete(path)
+    set path to vegeta_core.unique_temp_path("tests/.vegeta-partial.bin")
+    try
+        set written to vegeta_core.write_binary_results(path, run.plan, run.results, run.report)
+        expect written.ok to be yes
+        set loaded to vegeta_core.read_binary_results(path)
+        expect loaded.ok to be yes
+        set report2 to vegeta_core.report_from_decoded(loaded)
+        expect report2.count to be 7
+        expect report2.stopped to be yes
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
 end
 
 test "vegeta: main dry-run prints plan and exits ok"
@@ -275,15 +285,21 @@ test "vegeta: main replay renders identical report from binary file"
     set options.total to 3
     set options.url to "echo://local"
     set run to vegeta_core.run_attack_with_driver(options, vegeta_core.driver_echo(2, "ok"))
-    set path to "tests/.vegeta-replay.bin"
-    vegeta_core.write_binary_results(path, run.plan, run.results, run.report)
-    set out1 to vegeta_core.render_json_report(run.report)
+    set path to vegeta_core.unique_temp_path("tests/.vegeta-replay.bin")
+    try
+        set written to vegeta_core.write_binary_results(path, run.plan, run.results, run.report)
+        expect written.ok to be yes
+        set out1 to vegeta_core.render_json_report(run.report)
 
-    set replay to vegeta_core.main(["--replay", path, "--report", "json"])
-    expect replay.exit_code to be 0
-    expect replay.ok to be yes
-    expect replay.output to be out1
-    files.delete(path)
+        set replay to vegeta_core.main(["--replay", path, "--report", "json"])
+        expect replay.exit_code to be 0
+        expect replay.ok to be yes
+        expect replay.output to be out1
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
 end
 
 test "vegeta: main blocks live non-echo http with documented message"
@@ -301,4 +317,375 @@ test "vegeta: usage text documents stop code and blocked live mode"
     expect text.contains(usage, "--replay") to be yes
     expect text.contains(usage, "[BLOCKED_BY_CORE]") to be yes
     expect text.contains(usage, "--stop-after") to be yes
+end
+
+test "vegeta: utility helpers handle edge and invalid inputs"
+    import vegeta_core
+    expect vegeta_core.text_or(nothing, "fallback") to be "fallback"
+    expect vegeta_core.number_or("NaN", 5) to be 5
+    expect vegeta_core.number_or("Infinity", 5) to be 5
+    expect vegeta_core.number_or(" 12.5 ", 0) to be 12.5
+    expect vegeta_core.integer_or("3.9", 7) to be 3
+    expect vegeta_core.integer_or("bad", 7) to be 7
+    expect vegeta_core.is_numeric_text(" 12.5 ") to be yes
+    expect vegeta_core.is_numeric_text("1e3") to be no
+    expect vegeta_core.is_numeric_text(nothing) to be no
+    expect vegeta_core.round_to("x", 2) to be 0
+    expect vegeta_core.format_number(nothing, 2) to be "0"
+    expect vegeta_core.clamp(5, 0, 10) to be 5
+    expect vegeta_core.clamp(-5, 0, 10) to be 0
+    expect vegeta_core.clamp(15, 0, 10) to be 10
+    expect vegeta_core.min_number(3, 2) to be 2
+    expect vegeta_core.max_number(3, 2) to be 3
+    expect vegeta_core.repeat_text("ab", -1) to be ""
+    expect vegeta_core.repeat_text("ab", 3) to be "ababab"
+    expect vegeta_core.pad_right("abcdef", 3) to be "abc"
+    expect vegeta_core.pad_right("x", 0) to be ""
+    expect vegeta_core.pad_left("abc", 5) to be "  abc"
+    expect vegeta_core.pad_left("abcdef", 2) to be "ab"
+    expect vegeta_core.record_field([], "a") to be nothing
+    expect vegeta_core.record_has([], "a") to be no
+    expect vegeta_core.field_or({a: 1}, "b", 9) to be 9
+    expect vegeta_core.field_or({a: nothing}, "a", 9) to be 9
+    set copied to vegeta_core.copy_list([1, 2])
+    expect length(copied) to be 2
+    expect vegeta_core.list_set([1, 2, 3], 1, 9)[1] to be 9
+    expect vegeta_core.sort_numbers([3, 1, 2])[0] to be 1
+    expect vegeta_core.percentile([], 50) to be 0
+    expect vegeta_core.percentile([5], 90) to be 5
+    expect vegeta_core.percentile([0, 10], 150) to be 10
+    expect vegeta_core.percentile([0, 10], -5) to be 0
+    expect vegeta_core.sum_numbers([]) to be 0
+    expect vegeta_core.mean_numbers([]) to be 0
+    expect vegeta_core.min_in_list([]) to be 0
+    expect vegeta_core.max_in_list([]) to be 0
+end
+
+test "vegeta: method target and ascii helpers handle edge inputs"
+    import vegeta_core
+    expect vegeta_core.ascii_upper("aBé") to be "ABé"
+    expect vegeta_core.ascii_lower("AbÉ") to be "abÉ"
+    expect vegeta_core.normalize_method(nothing) to be "GET"
+    expect vegeta_core.normalize_method("  post ") to be "POST"
+    expect vegeta_core.valid_method("head") to be yes
+    expect vegeta_core.valid_method("TRACE") to be no
+    set target to vegeta_core.make_target("post", "http://x", nothing, ["A: 1"])
+    expect target.method to be "POST"
+    expect target.url to be "http://x"
+    expect target.body to be ""
+    expect length(target.headers) to be 1
+end
+
+test "vegeta: argument parsers reject invalid fractional and nonnumeric values"
+    import vegeta_core
+    set bad_int to vegeta_core.parse_positive_int("1.5", "--total", 0, [])
+    expect bad_int.ok to be no
+    expect length(bad_int.errors) to be 1
+    set bad_neg to vegeta_core.parse_positive_int("-2", "--workers", 1, [])
+    expect bad_neg.ok to be no
+    set bad_rate to vegeta_core.parse_rate("NaN", [])
+    expect bad_rate.ok to be no
+    set bad_dur to vegeta_core.parse_duration("Infinity", [])
+    expect bad_dur.ok to be no
+    set good_rate to vegeta_core.parse_rate(" 10 ", [])
+    expect good_rate.ok to be yes
+    expect good_rate.value to be 10
+    set missing to vegeta_core.parse_args(["--rate"])
+    expect missing.ok to be no
+    set frac_total to vegeta_core.parse_args(["--total", "1.5", "--url", "http://x"])
+    expect frac_total.ok to be no
+    set report_alias to vegeta_core.parse_args(["--report", "CSV", "--url", "http://x"])
+    expect report_alias.ok to be yes
+    expect report_alias.options.report to be "csv"
+    set extra to vegeta_core.parse_args(["--url", "http://x", "extra"])
+    expect extra.ok to be no
+end
+
+test "vegeta: drive_once handles timeout status empty script and unknown drivers"
+    import vegeta_core
+    set options to vegeta_core.default_options()
+    set options.url to "echo://local"
+    set options.body to "hi"
+    set plan to vegeta_core.plan_attack(options)
+    set timeout_step to vegeta_core.drive_once(vegeta_core.driver_timeout(55), 0, plan)
+    expect timeout_step.result.code to be 0
+    expect timeout_step.result.error to be "timeout"
+    expect timeout_step.result.latency_ms to be 55
+    expect timeout_step.result.bytes_out to be 2
+    expect vegeta_core.is_success_result(timeout_step.result) to be no
+    set status_step to vegeta_core.drive_once(vegeta_core.driver_status(3, 503, "nope"), 0, plan)
+    expect status_step.result.code to be 503
+    expect status_step.result.bytes_in to be 4
+    expect vegeta_core.is_success_result(status_step.result) to be no
+    set empty_step to vegeta_core.drive_once(vegeta_core.driver_scripted([]), 0, plan)
+    expect empty_step.result.error to be "no scripted response"
+    set unknown_step to vegeta_core.drive_once({kind: "mystery"}, 0, plan)
+    expect unknown_step.result.error to be "unknown driver"
+    set reuse_driver to vegeta_core.driver_scripted([{latency_ms: 1, code: 200, body: "ok"}])
+    set s1 to vegeta_core.drive_once(reuse_driver, 0, plan)
+    set s2 to vegeta_core.drive_once(s1.driver, 1, plan)
+    expect s2.result.code to be 200
+    expect s2.result.latency_ms to be 1
+end
+
+test "vegeta: empty report and histogram edge cases do not divide by zero"
+    import vegeta_core
+    set plan to vegeta_core.plan_attack(vegeta_core.default_options())
+    set report to vegeta_core.build_report([], plan, no)
+    expect report.count to be 0
+    expect report.success_ratio to be 0
+    expect report.actual_rate to be 0
+    expect report.latency_p99_ms to be 0
+    set hist to vegeta_core.build_latency_histogram([], [])
+    expect hist.overflow to be 0
+    set results to []
+    set results to push(results, vegeta_core.make_result(0, 0, -1, 200, "", 0, 0, "GET", "http://x", ""))
+    set results to push(results, vegeta_core.make_result(1, 0, 2, 200, "", 0, 0, "GET", "http://x", ""))
+    set hist2 to vegeta_core.build_latency_histogram(results, [])
+    expect hist2.overflow to be 2
+    set buckets to vegeta_core.default_buckets()
+    expect length(buckets) to be 12
+    expect buckets[0] to be 1
+    expect vegeta_core.status_counts_text([{key: "200", count: 2}, {key: "500", count: 1}]) to be "200=2, 500=1"
+    set safe to vegeta_core.json_safe_report(report)
+    expect safe.histogram_overflow to be 0
+end
+
+test "vegeta: malformed results and nonnumeric codes are handled safely"
+    import vegeta_core
+    set result to vegeta_core.make_result(0, 0, 1, "bad", nothing, 0, 0, "GET", "http://x", "")
+    expect result.code to be 0
+    expect result.error to be ""
+    expect result.ok to be no
+    expect vegeta_core.is_success_result(nothing) to be no
+    expect vegeta_core.is_success_result({code: "200", error: ""}) to be no
+    set bad_plan to vegeta_core.plan_attack({rate: 0, duration_seconds: 0, total: "x", timeout_ms: 1, workers: 1, method: "get", url: "", body: "", headers: []})
+    expect bad_plan.rate to be 50
+    expect bad_plan.duration_seconds to be 1
+    expect bad_plan.total to be 50
+    set clamped_plan to vegeta_core.plan_attack({rate: 1, duration_seconds: 1, total: 99999999, timeout_ms: 1, workers: 1, method: "GET", url: "", body: "", headers: []})
+    expect clamped_plan.total to be 1000000
+end
+
+test "vegeta: csv escaping report fallback and url validation edge cases"
+    import vegeta_core
+    expect vegeta_core.csv_escape("a,b") to be "\"a,b\""
+    expect vegeta_core.csv_escape("a\rb") to be "\"a\rb\""
+    expect vegeta_core.csv_escape("a\"b") to be "\"a\"\"b\""
+    expect vegeta_core.csv_escape("plain") to be "plain"
+    expect vegeta_core.is_local_echo_url("echo://local") to be yes
+    expect vegeta_core.is_local_echo_url("http://example.com") to be no
+    expect vegeta_core.is_supported_url("http://") to be no
+    expect vegeta_core.is_supported_url("https://") to be no
+    expect vegeta_core.is_supported_url(nothing) to be no
+    expect vegeta_core.is_supported_url("https://x") to be yes
+    set plan to vegeta_core.plan_attack(vegeta_core.default_options())
+    set report to vegeta_core.build_report([], plan, no)
+    expect vegeta_core.render_report(report, "unknown") to be vegeta_core.render_text_report(report)
+    expect text.contains(vegeta_core.render_plan(plan), "Attack Plan") to be yes
+end
+
+test "vegeta: binary decoding rejects malformed payloads and write errors are returned"
+    import vegeta_core
+    expect vegeta_core.decode_binary(nothing).ok to be no
+    expect vegeta_core.decode_binary("NOPE\n{}").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{bad").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\nnull").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":5}").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[],\"plan\":\"x\",\"report\":{}}").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[],\"report\":[]}").ok to be no
+    expect vegeta_core.write_binary_results("", {}, [], {}).ok to be no
+    expect vegeta_core.read_binary_results(vegeta_core.unique_temp_path("tests/.vegeta-missing.bin")).ok to be no
+    set no_report to vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[]}")
+    expect no_report.ok to be yes
+    expect vegeta_core.report_from_decoded(no_report) to be nothing
+    set partial to vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[{\"latency_ms\":3,\"code\":200}],\"plan\":{},\"report\":{}}")
+    set rebuilt to vegeta_core.report_from_decoded(partial)
+    expect rebuilt.count to be 1
+    expect rebuilt.success to be 1
+    expect rebuilt.method to be "GET"
+end
+
+test "vegeta: stop-after edge cases and main exit codes"
+    import vegeta_core
+    set options to vegeta_core.default_options()
+    set options.rate to 10
+    set options.total to 3
+    set options.url to "echo://local"
+    set options.stop_after to 3
+    set run to vegeta_core.run_attack_with_driver(options, vegeta_core.driver_echo(1, "ok"))
+    expect run.stopped to be no
+    expect run.report.count to be 3
+    set options.stop_after to 2
+    set partial to vegeta_core.run_attack_with_driver(options, vegeta_core.driver_echo(1, "ok"))
+    expect partial.stopped to be yes
+    expect partial.report.count to be 2
+
+    expect vegeta_core.main(["--help"]).exit_code to be 0
+    expect vegeta_core.main(["--version"]).exit_code to be 0
+    expect vegeta_core.main(["--wat"]).exit_code to be 2
+    expect vegeta_core.main([]).exit_code to be 2
+    expect vegeta_core.main(["--url", "ftp://x"]).exit_code to be 2
+
+    set path to vegeta_core.unique_temp_path("tests/.vegeta-stop-main.bin")
+    try
+        set stopped_main to vegeta_core.main(["--url", "echo://local", "--rate", "10", "--total", "10", "--stop-after", "4", "--results", path, "--report", "json"])
+        expect stopped_main.exit_code to be 130
+        expect stopped_main.stopped to be yes
+        expect stopped_main.report.count to be 4
+        set loaded to vegeta_core.read_binary_results(path)
+        expect loaded.ok to be yes
+        expect loaded.results[0].seq to be 0
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
+
+test "vegeta: csv escape neutralizes formula prefixes tabs and NUL"
+    import vegeta_core
+    expect vegeta_core.csv_escape("=cmd|'/C calc'!A0") to be "'=cmd|'/C calc'!A0"
+    expect vegeta_core.csv_escape("+SUM(A1:A2)") to be "'+SUM(A1:A2)"
+    expect vegeta_core.csv_escape("@SUM(A1)") to be "'@SUM(A1)"
+    expect vegeta_core.csv_escape("-1") to be "-1"
+    expect vegeta_core.csv_escape("-1+2") to be "'-1+2"
+    expect vegeta_core.csv_escape("+1.5") to be "+1.5"
+    expect vegeta_core.csv_escape("a\u0000b") to be "ab"
+    set tabbed to vegeta_core.csv_escape("\tdata")
+    expect text.contains(tabbed, "'") to be yes
+    expect text.contains(tabbed, "\"") to be yes
+    set quoted to vegeta_core.csv_escape("a\tb")
+    expect text.contains(quoted, "\"a\tb\"") to be yes
+    expect vegeta_core.csv_escape("plain") to be "plain"
+end
+
+test "vegeta: bounded helpers validate indices sorting and repeat limits"
+    import vegeta_core
+    set capped to vegeta_core.repeat_text("x", 5000000)
+    expect length(capped) to be 1000000
+    expect vegeta_core.repeat_text("ab", "not-a-number") to be ""
+    expect vegeta_core.repeat_text("ab", 2.9) to be "abab"
+    expect vegeta_core.repeat_text(nothing, 3) to be ""
+    set neg_index to vegeta_core.list_set([1, 2, 3], -1, 9)
+    expect length(neg_index) to be 3
+    expect neg_index[1] to be 2
+    set high_index to vegeta_core.list_set([1, 2, 3], 3, 9)
+    expect length(high_index) to be 3
+    expect high_index[2] to be 3
+    set bad_index to vegeta_core.list_set([1, 2], "x", 9)
+    expect bad_index[0] to be 1
+    expect bad_index[1] to be 2
+    expect vegeta_core.sort_numbers([3, "skip", 1, 2])[0] to be 1
+    expect vegeta_core.sort_numbers(nothing) to be []
+    expect vegeta_core.percentile([30, 10, 20], 50) to be 20
+    expect vegeta_core.percentile([3, 1, 2], 0) to be 1
+    expect vegeta_core.percentile([3, 1, 2], 100) to be 3
+    expect vegeta_core.percentile([1, 2], "bad") to be 1.5
+end
+
+test "vegeta: url and header validation rejects injection and resource abuse"
+    import vegeta_core
+    expect vegeta_core.valid_header("X-Test: 1") to be yes
+    expect vegeta_core.valid_header("Content-Type: application/json; charset=utf-8") to be yes
+    expect vegeta_core.valid_header("Bad Header: 1") to be no
+    expect vegeta_core.valid_header("NoColon") to be no
+    expect vegeta_core.valid_header(": value") to be no
+    expect vegeta_core.valid_header("X: a\r\nY: b") to be no
+    expect vegeta_core.valid_header("X: a\u0000b") to be no
+    expect vegeta_core.valid_header(123) to be no
+    expect vegeta_core.valid_headers([]) to be yes
+    expect vegeta_core.valid_headers(["A: 1", "B: 2"]) to be yes
+    expect vegeta_core.valid_headers(["A: 1", "bad"]) to be no
+    expect vegeta_core.valid_headers("A: 1") to be no
+    expect vegeta_core.is_supported_url("http://x\r\nInjected: yes") to be no
+    expect vegeta_core.is_supported_url("http://x y") to be no
+    expect vegeta_core.is_supported_url("http://x\t") to be no
+    set long_url to "http://" + vegeta_core.repeat_text("a", 9000)
+    expect vegeta_core.is_supported_url(long_url) to be no
+    expect vegeta_core.parse_args(["--header", "X: a\r\nInjected: yes", "--url", "http://x"]).ok to be no
+    expect vegeta_core.parse_args(["--header", "NoColon", "--url", "http://x"]).ok to be no
+    expect vegeta_core.main(["--url", "echo://local", "--header", "Bad Header: x"]).exit_code to be 2
+    expect vegeta_core.main(["--dry-run", "--url", "http://x\r\nHost: y"]).exit_code to be 2
+end
+
+test "vegeta: replay schema and integrity checks reject corrupted payloads"
+    import vegeta_core
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[{\"latency_ms\":\"bad\"}],\"report\":{}}").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[1],\"report\":{}}").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[],\"plan\":{\"rate\":\"fast\"},\"report\":{}}").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[],\"plan\":{\"headers\":[\"bad\"]},\"report\":{}}").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[],\"plan\":{},\"report\":{},\"integrity\":\"sha256:bad\"}").ok to be no
+    expect vegeta_core.decode_binary("VEGETA1\n{\"magic\":\"VEGETA1\",\"results\":[],\"plan\":{},\"report\":{},\"integrity\":5}").ok to be no
+    set options to vegeta_core.default_options()
+    set options.rate to 10
+    set options.total to 2
+    set options.url to "echo://local"
+    set run to vegeta_core.run_attack_with_driver(options, vegeta_core.driver_echo(1, "ok"))
+    set encoded to vegeta_core.encode_binary(run.plan, run.results, run.report)
+    set decoded to vegeta_core.decode_binary(encoded)
+    expect decoded.ok to be yes
+    // Tamper a latched sample while keeping the original digest.
+    set tampered to text.replace(encoded, "\"latency_ms\": 1", "\"latency_ms\": 99")
+    expect tampered is not encoded to be yes
+    expect vegeta_core.decode_binary(tampered).ok to be no
+end
+
+test "vegeta: results writes are atomic and main propagates write failures"
+    import vegeta_core
+    set options to vegeta_core.default_options()
+    set options.rate to 10
+    set options.total to 2
+    set options.url to "echo://local"
+    set run to vegeta_core.run_attack_with_driver(options, vegeta_core.driver_echo(1, "ok"))
+    set path to vegeta_core.unique_temp_path("tests/.vegeta-atomic.bin")
+    try
+        set written to vegeta_core.write_binary_results(path, run.plan, run.results, run.report)
+        expect written.ok to be yes
+        expect files.exists(path) to be yes
+        set loaded to vegeta_core.read_binary_results(path)
+        expect loaded.ok to be yes
+        expect loaded.results[0].seq to be 0
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+
+    set missing_parent to vegeta_core.unique_temp_path("/tmp/opencode/vegeta-no-such-parent")
+    set bad_path to missing_parent + "/out.bin"
+    set failed to vegeta_core.write_binary_results(bad_path, run.plan, run.results, run.report)
+    expect failed.ok to be no
+    expect files.exists(bad_path) to be no
+    set failed_main to vegeta_core.main(["--url", "echo://local", "--rate", "10", "--total", "2", "--stop-after", "1", "--results", bad_path, "--report", "json"])
+    expect failed_main.exit_code to be 1
+    expect failed_main.ok to be no
+    expect files.exists(bad_path) to be no
+end
+
+test "vegeta: unicode bodies and streaming scheduler edges stay bounded"
+    import vegeta_core
+    set options to vegeta_core.default_options()
+    set options.rate to 10
+    set options.total to 3
+    set options.url to "echo://local"
+    set options.body to "héllo 💥"
+    set run to vegeta_core.run_attack_with_driver(options, vegeta_core.driver_echo(1, "ok"))
+    set body_bytes to length(bytes_from_text("héllo 💥"))
+    expect body_bytes > length("héllo 💥") to be yes
+    expect run.report.bytes_out_total to be body_bytes * 3
+    expect run.results[1].timestamp_ms to be 100
+    expect run.results[2].timestamp_ms to be 200
+    expect length(vegeta_core.schedule_times(0, 10)) to be 0
+    expect length(vegeta_core.schedule_times(5, 0)) to be 0
+    expect length(vegeta_core.schedule_times(5, -1)) to be 0
+    expect vegeta_core.planned_duration_ms(0, 10) to be 0
+    expect vegeta_core.planned_duration_ms(5, 0) to be 0
+    set hardened to vegeta_core.plan_attack({rate: 1, duration_seconds: 1, total: 1, timeout_ms: "bad", workers: 99999, method: "NOPE", url: "", body: "", headers: ["bad"]})
+    expect hardened.workers to be 1024
+    expect hardened.timeout_ms to be 30000
+    expect hardened.method to be "GET"
+    expect length(hardened.headers) to be 0
+    set ok_header to vegeta_core.plan_attack({rate: 1, duration_seconds: 1, total: 1, timeout_ms: 10, workers: 1, method: "GET", url: "", body: "", headers: ["X-Test: 1"]})
+    expect length(ok_header.headers) to be 1
 end

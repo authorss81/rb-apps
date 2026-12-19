@@ -13,6 +13,13 @@ module Vegeta
     constant DEFAULT_TIMEOUT_MS to 30000
     constant DEFAULT_WORKERS to 1
     constant MAX_RESULTS to 1000000
+    constant MAX_WORKERS to 1024
+    constant MAX_URL_LENGTH to 8192
+    constant MAX_HEADER_COUNT to 100
+    constant MAX_HEADER_LENGTH to 8192
+    constant MAX_BODY_BYTES to 1048576
+    constant MAX_REPEAT_CHARS to 1000000
+    constant MAX_REPLAY_BYTES to 67108864
     constant EXIT_OK to 0
     constant EXIT_USAGE to 2
     constant EXIT_ATTACK to 1
@@ -100,11 +107,118 @@ module Vegeta
         give back mx_b
     end
 
+    to is_finite_number(fn_value)
+        if is_number(fn_value) is no then
+            give back no
+        end
+        // Redblue rejects non-finite numeric literals/conversions at runtime,
+        // but keep this guard so injected records and replay payloads cannot
+        // poison scheduling or statistics.
+        try
+            if fn_value is not fn_value then
+                give back no
+            end
+            if fn_value > 1e308 then
+                give back no
+            end
+            if fn_value < -1e308 then
+                give back no
+            end
+        catch error of Error fn_problem
+            give back no
+        end
+        give back yes
+    end
+
+    to finite_or(fo_value, fo_fallback)
+        if is_finite_number(fo_value) then
+            give back fo_value
+        end
+        give back fo_fallback
+    end
+
+    to nonnegative_int_or(ni_value, ni_fallback)
+        set ni_number to finite_or(ni_value, nothing)
+        if ni_number is nothing then
+            give back ni_fallback
+        end
+        set ni_result to math.floor(ni_number)
+        if ni_result < 0 then
+            give back 0
+        end
+        give back ni_result
+    end
+
+    to has_control_chars(hc_value)
+        if is_text(hc_value) is no then
+            give back yes
+        end
+        set hc_bad to ["\r", "\n", "\t", "\u0000"]
+        for each hc_char in hc_bad
+            if text.contains(hc_value, hc_char) then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to safe_message_text(sm_value)
+        set sm_text to text_or(sm_value, "")
+        set sm_text to text.replace(sm_text, "\r", "")
+        set sm_text to text.replace(sm_text, "\n", " ")
+        set sm_text to text.replace(sm_text, "\t", " ")
+        set sm_text to text.replace(sm_text, "\u0000", "")
+        give back sm_text
+    end
+
+    to remove_quiet(rq_path)
+        if is_text(rq_path) is no or rq_path is "" then
+            give back nothing
+        end
+        try
+            if files.exists(rq_path) then
+                files.delete(rq_path)
+            end
+        catch error of Error rq_problem
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to unique_temp_path(ut_base)
+        set ut_base_text to text_or(ut_base, "")
+        if text.trim(ut_base_text) is "" then
+            give back ""
+        end
+        set ut_now to time.now()
+        set ut_stem to ut_base_text + ".tmp." + to_text(ut_now.seconds) + "." + to_text(ut_now.nanoseconds)
+        set ut_candidate to ut_stem
+        set ut_attempt to 0
+        while files.exists(ut_candidate) and ut_attempt < 100
+            set ut_attempt to ut_attempt + 1
+            set ut_candidate to ut_stem + "-" + to_text(ut_attempt)
+        end
+        if files.exists(ut_candidate) then
+            give back ""
+        end
+        give back ut_candidate
+    end
+
     to repeat_text(rp_value, rp_count)
+        set rp_text to text_or(rp_value, "")
+        set rp_n to nonnegative_int_or(rp_count, 0)
+        if rp_n is 0 or rp_text is "" then
+            give back ""
+        end
+        // Bound the result so a hostile count cannot exhaust memory.
+        set rp_max to math.floor(MAX_REPEAT_CHARS / length(rp_text))
+        if rp_n > rp_max then
+            set rp_n to rp_max
+        end
         set rp_result to ""
         set rp_index to 0
-        while rp_index < rp_count
-            set rp_result to rp_result + rp_value
+        while rp_index < rp_n
+            set rp_result to rp_result + rp_text
             set rp_index to rp_index + 1
         end
         give back rp_result
@@ -172,63 +286,89 @@ module Vegeta
     end
 
     to list_set(ls_values, ls_index, ls_value)
-        set ls_result to []
+        set ls_result to copy_list(ls_values)
+        if is_finite_number(ls_index) is no then
+            give back ls_result
+        end
+        set ls_target to math.floor(ls_index)
+        if ls_target < 0 or ls_target >= length(ls_result) then
+            give back ls_result
+        end
+        set ls_replaced to []
         set ls_i to 0
-        for each ls_item in ls_values
-            if ls_i is ls_index then
-                set ls_result to push(ls_result, ls_value)
+        for each ls_item in ls_result
+            if ls_i is ls_target then
+                set ls_replaced to push(ls_replaced, ls_value)
             else
-                set ls_result to push(ls_result, ls_item)
+                set ls_replaced to push(ls_replaced, ls_item)
             end
             set ls_i to ls_i + 1
         end
-        give back ls_result
+        give back ls_replaced
     end
 
     to sort_numbers(sn_values)
-        set sn_result to copy_list(sn_values)
-        set sn_i to 1
-        while sn_i < length(sn_result)
-            set sn_key to sn_result[sn_i]
-            set sn_j to sn_i - 1
-            set sn_done to no
-            while sn_j >= 0 and sn_done is no
-                if sn_result[sn_j] > sn_key then
-                    set sn_result to list_set(sn_result, sn_j + 1, sn_result[sn_j])
-                    set sn_j to sn_j - 1
-                else
-                    set sn_done to yes
+        if is_list(sn_values) is no then
+            give back []
+        end
+        set sn_numbers to []
+        for each sn_item in sn_values
+            if is_finite_number(sn_item) then
+                set sn_numbers to push(sn_numbers, sn_item)
+            end
+        end
+        give back sort(sn_numbers)
+    end
+
+    to is_sorted_numbers(isn_values)
+        if is_list(isn_values) is no then
+            give back no
+        end
+        set isn_i to 0
+        while isn_i < length(isn_values)
+            if is_finite_number(isn_values[isn_i]) is no then
+                give back no
+            end
+            if isn_i > 0 then
+                if isn_values[isn_i] < isn_values[isn_i - 1] then
+                    give back no
                 end
             end
-            set sn_result to list_set(sn_result, sn_j + 1, sn_key)
-            set sn_i to sn_i + 1
+            set isn_i to isn_i + 1
         end
-        give back sn_result
+        give back yes
     end
 
     to percentile(sorted_values, p)
-        if length(sorted_values) is 0 then
+        if is_list(sorted_values) is no or length(sorted_values) is 0 then
             give back 0
         end
-        if length(sorted_values) is 1 then
-            give back sorted_values[0]
+        set pv_values to sorted_values
+        if is_sorted_numbers(pv_values) is no then
+            set pv_values to sort_numbers(pv_values)
         end
-        set pv_p to p
+        if length(pv_values) is 0 then
+            give back 0
+        end
+        if length(pv_values) is 1 then
+            give back pv_values[0]
+        end
+        set pv_p to finite_or(p, 50)
         if pv_p < 0 then
             set pv_p to 0
         end
         if pv_p > 100 then
             set pv_p to 100
         end
-        set pv_rank to (pv_p / 100) * (length(sorted_values) - 1)
+        set pv_rank to (pv_p / 100) * (length(pv_values) - 1)
         set pv_low to math.floor(pv_rank)
         set pv_high to math.ceil(pv_rank)
         if pv_low is pv_high then
-            give back sorted_values[pv_low]
+            give back pv_values[pv_low]
         end
         set pv_weight to pv_rank - pv_low
-        set pv_low_value to sorted_values[pv_low]
-        set pv_high_value to sorted_values[pv_high]
+        set pv_low_value to pv_values[pv_low]
+        set pv_high_value to pv_values[pv_high]
         give back pv_low_value + (pv_high_value - pv_low_value) * pv_weight
     end
 
@@ -365,6 +505,63 @@ module Vegeta
         give back no
     end
 
+    to is_header_name_char(hnc_char)
+        if length(hnc_char) is not 1 then
+            give back no
+        end
+        set hnc_letters to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+        if text.index_of(hnc_letters, hnc_char) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to valid_header(vh_value)
+        if is_text(vh_value) is no then
+            give back no
+        end
+        if length(vh_value) is 0 or length(vh_value) > MAX_HEADER_LENGTH then
+            give back no
+        end
+        if has_control_chars(vh_value) then
+            give back no
+        end
+        set vh_colon to text.index_of(vh_value, ":")
+        if vh_colon is nothing then
+            give back no
+        end
+        if vh_colon <= 0 then
+            give back no
+        end
+        set vh_name to text.slice(vh_value, 0, vh_colon)
+        if length(vh_name) is 0 then
+            give back no
+        end
+        set vh_i to 0
+        while vh_i < length(vh_name)
+            if is_header_name_char(text.slice(vh_name, vh_i, 1)) is no then
+                give back no
+            end
+            set vh_i to vh_i + 1
+        end
+        give back yes
+    end
+
+    to valid_headers(vhs_headers)
+        if is_list(vhs_headers) is no then
+            give back no
+        end
+        if length(vhs_headers) > MAX_HEADER_COUNT then
+            give back no
+        end
+        for each vhs_header in vhs_headers
+            if valid_header(vhs_header) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to make_target(mt_method, mt_url, mt_body, mt_headers)
         give back {
             method: normalize_method(mt_method),
@@ -397,6 +594,13 @@ module Vegeta
     end
 
     to parse_positive_int(pi_text, pi_label, pi_fallback, pi_errors)
+        set pi_trimmed to ""
+        if is_text(pi_text) then
+            set pi_trimmed to text.trim(pi_text)
+        end
+        if is_text(pi_text) is no or regex.is_match(pi_trimmed, "^[+-]?[0-9]+$") is no then
+            give back {ok: no, value: pi_fallback, errors: push(pi_errors, pi_label + " needs an integer")}
+        end
         set pi_value to integer_or(pi_text, nothing)
         if pi_value is nothing then
             give back {ok: no, value: pi_fallback, errors: push(pi_errors, pi_label + " needs an integer")}
@@ -495,7 +699,13 @@ module Vegeta
                     set pa_errors to push(pa_errors, "--header needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_options.headers to push(pa_options.headers, pa_args[pa_i])
+                    if length(pa_options.headers) >= MAX_HEADER_COUNT then
+                        set pa_errors to push(pa_errors, "--header supports at most " + to_text(MAX_HEADER_COUNT) + " headers")
+                    else if valid_header(pa_args[pa_i]) is no then
+                        set pa_errors to push(pa_errors, "--header needs a safe 'Name: Value' header")
+                    else
+                        set pa_options.headers to push(pa_options.headers, pa_args[pa_i])
+                    end
                 end
             else if pa_arg is "--output" or pa_arg is "-o" then
                 if pa_i + 1 >= length(pa_args) then
@@ -603,11 +813,19 @@ module Vegeta
 
     // ---- scheduler -----------------------------------------------------------
     to plan_attack(pa_options)
-        set pa_rate to pa_options.rate
-        set pa_duration to pa_options.duration_seconds
+        set pa_rate to finite_or(pa_options.rate, DEFAULT_RATE)
+        if pa_rate <= 0 then
+            set pa_rate to DEFAULT_RATE
+        end
+        set pa_duration to finite_or(pa_options.duration_seconds, DEFAULT_DURATION_SECONDS)
+        if pa_duration <= 0 then
+            set pa_duration to DEFAULT_DURATION_SECONDS
+        end
         set pa_total to pa_options.total
-        if pa_total is nothing then
+        if pa_total is nothing or is_finite_number(pa_total) is no then
             set pa_total to math.floor(pa_rate * pa_duration)
+        else
+            set pa_total to math.floor(pa_total)
         end
         if pa_total < 0 then
             set pa_total to 0
@@ -615,18 +833,45 @@ module Vegeta
         if pa_total > MAX_RESULTS then
             set pa_total to MAX_RESULTS
         end
+        set pa_timeout to finite_or(pa_options.timeout_ms, DEFAULT_TIMEOUT_MS)
+        if pa_timeout <= 0 then
+            set pa_timeout to DEFAULT_TIMEOUT_MS
+        end
+        set pa_workers to finite_or(pa_options.workers, DEFAULT_WORKERS)
+        if pa_workers <= 0 then
+            set pa_workers to DEFAULT_WORKERS
+        end
+        set pa_workers to math.floor(pa_workers)
+        if pa_workers > MAX_WORKERS then
+            set pa_workers to MAX_WORKERS
+        end
+        set pa_method to normalize_method(pa_options.method)
+        if valid_method(pa_method) is no then
+            set pa_method to "GET"
+        end
+        set pa_headers to []
+        if is_list(pa_options.headers) then
+            for each pa_header in pa_options.headers
+                if length(pa_headers) >= MAX_HEADER_COUNT then
+                    set pa_header to nothing
+                end
+                if pa_header is not nothing and valid_header(pa_header) then
+                    set pa_headers to push(pa_headers, pa_header)
+                end
+            end
+        end
         set pa_interval_ms to 1000 / pa_rate
         give back {
             rate: pa_rate,
             duration_seconds: pa_duration,
             total: pa_total,
             interval_ms: pa_interval_ms,
-            timeout_ms: pa_options.timeout_ms,
-            workers: pa_options.workers,
-            method: normalize_method(pa_options.method),
+            timeout_ms: pa_timeout,
+            workers: pa_workers,
+            method: pa_method,
             url: text_or(pa_options.url, ""),
             body: text_or(pa_options.body, ""),
-            headers: pa_options.headers
+            headers: pa_headers
         }
     end
 
@@ -656,15 +901,20 @@ module Vegeta
     // ---- results -------------------------------------------------------------
     to make_result(mr_seq, mr_timestamp_ms, mr_latency_ms, mr_code, mr_error, mr_bytes_out, mr_bytes_in, mr_method, mr_url, mr_body)
         set mr_ok to no
-        if mr_error is "" and mr_code >= 200 and mr_code < 400 then
+        set mr_safe_code to mr_code
+        if is_number(mr_code) is no then
+            set mr_safe_code to 0
+        end
+        set mr_safe_error to text_or(mr_error, "")
+        if mr_safe_error is "" and mr_safe_code >= 200 and mr_safe_code < 400 then
             set mr_ok to yes
         end
         give back {
             seq: mr_seq,
             timestamp_ms: mr_timestamp_ms,
             latency_ms: mr_latency_ms,
-            code: mr_code,
-            error: text_or(mr_error, ""),
+            code: mr_safe_code,
+            error: mr_safe_error,
             bytes_out: mr_bytes_out,
             bytes_in: mr_bytes_in,
             method: normalize_method(mr_method),
@@ -675,10 +925,18 @@ module Vegeta
     end
 
     to is_success_result(isr_result)
-        if isr_result.error is not "" then
+        if is_record(isr_result) is no then
             give back no
         end
-        if isr_result.code >= 200 and isr_result.code < 400 then
+        set isr_error to field_or(isr_result, "error", "")
+        if isr_error is not "" then
+            give back no
+        end
+        set isr_code to field_or(isr_result, "code", 0)
+        if is_number(isr_code) is no then
+            give back no
+        end
+        if isr_code >= 200 and isr_code < 400 then
             give back yes
         end
         give back no
@@ -706,34 +964,52 @@ module Vegeta
     end
 
     to drive_once(do_driver, do_seq, do_plan)
-        if do_driver.kind is "echo" then
-            set do_bytes_in to length(bytes_from_text(do_driver.body))
-            set do_bytes_out to length(bytes_from_text(do_plan.body))
+        if is_record(do_driver) is no then
             give back {
                 driver: do_driver,
-                result: make_result(do_seq, 0, do_driver.latency_ms, do_driver.code, do_driver.error, do_bytes_out, do_bytes_in, do_plan.method, do_plan.url, do_plan.body)
+                result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan.method, do_plan.url, do_plan.body)
+            }
+        end
+        if do_driver.kind is "echo" then
+            set do_bytes_in to length(bytes_from_text(text_or(field_or(do_driver, "body", ""), "")))
+            set do_latency to finite_or(field_or(do_driver, "latency_ms", 0), 0)
+            if do_latency < 0 then
+                set do_latency to 0
+            end
+            set do_code to integer_or(field_or(do_driver, "code", 200), 200)
+            set do_bytes_out to length(bytes_from_text(text_or(do_plan.body, "")))
+            give back {
+                driver: do_driver,
+                result: make_result(do_seq, 0, do_latency, do_code, text_or(field_or(do_driver, "error", ""), ""), do_bytes_out, do_bytes_in, do_plan.method, do_plan.url, do_plan.body)
             }
         end
         if do_driver.kind is "scripted" then
-            set do_index to do_driver.index
+            set do_responses to field_or(do_driver, "responses", [])
+            if is_list(do_responses) is no then
+                set do_responses to []
+            end
+            set do_index to nonnegative_int_or(field_or(do_driver, "index", 0), 0)
             set do_resp to nothing
-            if do_index < length(do_driver.responses) then
-                set do_resp to do_driver.responses[do_index]
+            if do_index < length(do_responses) then
+                set do_resp to do_responses[do_index]
             else
-                if length(do_driver.responses) > 0 then
-                    set do_resp to do_driver.responses[length(do_driver.responses) - 1]
+                if length(do_responses) > 0 then
+                    set do_resp to do_responses[length(do_responses) - 1]
                 end
             end
-            set do_next to {kind: "scripted", responses: do_driver.responses, index: do_index + 1}
-            if do_resp is nothing then
+            set do_next to {kind: "scripted", responses: do_responses, index: do_index + 1}
+            if is_record(do_resp) is no then
                 give back {driver: do_next, result: make_result(do_seq, 0, 0, 0, "no scripted response", 0, 0, do_plan.method, do_plan.url, do_plan.body)}
             end
-            set do_latency to field_or(do_resp, "latency_ms", 0)
-            set do_code to field_or(do_resp, "code", 200)
-            set do_error to field_or(do_resp, "error", "")
-            set do_body to field_or(do_resp, "body", "")
-            set do_bytes_in to field_or(do_resp, "bytes_in", length(bytes_from_text(do_body)))
-            set do_bytes_out to length(bytes_from_text(do_plan.body))
+            set do_latency to finite_or(field_or(do_resp, "latency_ms", 0), 0)
+            if do_latency < 0 then
+                set do_latency to 0
+            end
+            set do_code to integer_or(field_or(do_resp, "code", 200), 200)
+            set do_error to text_or(field_or(do_resp, "error", ""), "")
+            set do_body to text_or(field_or(do_resp, "body", ""), "")
+            set do_bytes_in to nonnegative_int_or(field_or(do_resp, "bytes_in", length(bytes_from_text(do_body))), 0)
+            set do_bytes_out to nonnegative_int_or(field_or(do_resp, "bytes_out", length(bytes_from_text(text_or(do_plan.body, "")))), 0)
             give back {
                 driver: do_next,
                 result: make_result(do_seq, 0, do_latency, do_code, do_error, do_bytes_out, do_bytes_in, do_plan.method, do_plan.url, do_plan.body)
@@ -777,41 +1053,36 @@ module Vegeta
 
     to build_report(br_results, br_plan, br_stopped)
         set br_latencies to []
-        set br_codes to {}
         set br_errors to 0
         set br_success to 0
         set br_bytes_in_total to 0
         set br_bytes_out_total to 0
         set br_status_counts to []
-        set br_status_map_keys to []
+        set br_status_map to collections.defaultdict(0)
+        set br_status_keys to []
         for each br_r in br_results
-            set br_latencies to push(br_latencies, br_r.latency_ms)
-            set br_bytes_in_total to br_bytes_in_total + br_r.bytes_in
-            set br_bytes_out_total to br_bytes_out_total + br_r.bytes_out
+            set br_latency to finite_or(field_or(br_r, "latency_ms", 0), 0)
+            set br_latencies to push(br_latencies, br_latency)
+            set br_bytes_in_total to br_bytes_in_total + nonnegative_int_or(field_or(br_r, "bytes_in", 0), 0)
+            set br_bytes_out_total to br_bytes_out_total + nonnegative_int_or(field_or(br_r, "bytes_out", 0), 0)
             if is_success_result(br_r) then
                 set br_success to br_success + 1
             else
                 set br_errors to br_errors + 1
             end
-            set br_code_key to to_text(br_r.code)
-            if br_r.error is not "" then
-                set br_code_key to "error:" + br_r.error
+            set br_code_key to to_text(integer_or(field_or(br_r, "code", 0), 0))
+            set br_error_text to text_or(field_or(br_r, "error", ""), "")
+            if br_error_text is not "" then
+                set br_code_key to "error:" + br_error_text
             end
-            // manual map by scanning status_counts list of {key,count}
-            set br_found to no
-            set br_new_counts to []
-            for each br_sc in br_status_counts
-                if br_sc.key is br_code_key then
-                    set br_new_counts to push(br_new_counts, {key: br_sc.key, count: br_sc.count + 1})
-                    set br_found to yes
-                else
-                    set br_new_counts to push(br_new_counts, br_sc)
-                end
+            set br_prior to collections.get(br_status_map, br_code_key).value
+            if br_prior is 0 then
+                set br_status_keys to push(br_status_keys, br_code_key)
             end
-            if br_found is no then
-                set br_new_counts to push(br_new_counts, {key: br_code_key, count: 1})
-            end
-            set br_status_counts to br_new_counts
+            set br_status_map to collections.put(br_status_map, br_code_key, br_prior + 1)
+        end
+        for each br_key in br_status_keys
+            set br_status_counts to push(br_status_counts, {key: br_key, count: collections.get(br_status_map, br_key).value})
         end
 
         set br_sorted to sort_numbers(br_latencies)
@@ -875,14 +1146,17 @@ module Vegeta
 
     to run_attack_with_driver(ra_options, ra_driver)
         set ra_plan to plan_attack(ra_options)
-        set ra_times to schedule_times(ra_plan.total, ra_plan.rate)
+        // Stream the schedule instead of materialising one slot per request.
+        // This keeps memory bounded for the MAX_RESULTS ceiling.
+        set ra_total to nonnegative_int_or(ra_plan.total, 0)
+        set ra_interval to finite_or(ra_plan.interval_ms, 0)
         set ra_results to []
         set ra_driver_state to ra_driver
         set ra_stop_after to ra_options.stop_after
         set ra_stopped to no
         set ra_i to 0
-        while ra_i < length(ra_times)
-            set ra_ts to ra_times[ra_i]
+        while ra_i < ra_total
+            set ra_ts to ra_i * ra_interval
             set ra_step to drive_once(ra_driver_state, ra_i, ra_plan)
             set ra_driver_state to ra_step.driver
             set ra_result to ra_step.result
@@ -901,10 +1175,11 @@ module Vegeta
             }
             set ra_results to push(ra_results, ra_result)
             set ra_count to ra_i + 1
-            if ra_stop_after is not nothing then
-                if ra_count >= ra_stop_after then
+            if ra_stop_after is not nothing and is_finite_number(ra_stop_after) then
+                set ra_stop_value to math.floor(ra_stop_after)
+                if ra_stop_value > 0 and ra_count >= ra_stop_value and ra_count < ra_total then
                     set ra_stopped to yes
-                    set ra_i to length(ra_times)
+                    set ra_i to ra_total
                 end
             end
             set ra_i to ra_i + 1
@@ -916,13 +1191,85 @@ module Vegeta
     // ---- binary results persistence ------------------------------------------
     // Format: "VEGETA1\n" + JSON payload. Stored as bytes via files.write/read.
     // The payload is deterministic (same input => same bytes) and round-trippable.
+    to validate_replay_result(vr_value)
+        if is_record(vr_value) is no then
+            give back no
+        end
+        for each vr_key in ["seq", "timestamp_ms", "latency_ms", "code", "bytes_out", "bytes_in"]
+            if record_has(vr_value, vr_key) then
+                if is_finite_number(record_field(vr_value, vr_key)) is no then
+                    give back no
+                end
+            end
+        end
+        for each vr_text_key in ["error", "method", "url", "body"]
+            if record_has(vr_value, vr_text_key) then
+                if is_text(record_field(vr_value, vr_text_key)) is no then
+                    give back no
+                end
+            end
+        end
+        give back yes
+    end
+
+    to validate_replay_results(vrs_results)
+        if is_list(vrs_results) is no then
+            give back no
+        end
+        if length(vrs_results) > MAX_RESULTS then
+            give back no
+        end
+        for each vrs_result in vrs_results
+            if validate_replay_result(vrs_result) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to validate_replay_plan(vrp_plan)
+        if vrp_plan is nothing then
+            give back yes
+        end
+        if is_record(vrp_plan) is no then
+            give back no
+        end
+        for each vrp_key in ["rate", "duration_seconds", "total", "interval_ms", "timeout_ms", "workers"]
+            if record_has(vrp_plan, vrp_key) then
+                if is_finite_number(record_field(vrp_plan, vrp_key)) is no then
+                    give back no
+                end
+            end
+        end
+        for each vrp_text_key in ["method", "url", "body"]
+            if record_has(vrp_plan, vrp_text_key) then
+                if is_text(record_field(vrp_plan, vrp_text_key)) is no then
+                    give back no
+                end
+            end
+        end
+        if record_has(vrp_plan, "headers") then
+            if valid_headers(record_field(vrp_plan, "headers")) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to encode_binary(enc_plan, enc_results, enc_report)
+        set enc_core to {
+            version: 1,
+            plan: enc_plan,
+            results: enc_results,
+            report: enc_report
+        }
         set enc_payload to {
             magic: BINARY_MAGIC,
             version: 1,
             plan: enc_plan,
             results: enc_results,
-            report: enc_report
+            report: enc_report,
+            integrity: "sha256:" + hash.sha256(json.stringify(enc_core))
         }
         give back BINARY_MAGIC + "\n" + json.stringify(enc_payload)
     end
@@ -931,19 +1278,54 @@ module Vegeta
         if not is_text(dec_text) then
             give back {ok: no, message: "binary payload must be text/bytes"}
         end
+        if length(bytes_from_text(dec_text)) > MAX_REPLAY_BYTES then
+            give back {ok: no, message: "binary payload is too large"}
+        end
         if starts_with(dec_text, BINARY_MAGIC + "\n") is no then
             give back {ok: no, message: "invalid binary magic"}
         end
         set dec_json to text.slice(dec_text, length(BINARY_MAGIC) + 1, length(dec_text) - (length(BINARY_MAGIC) + 1))
         try
             set dec_payload to json.parse(dec_json)
+            if is_record(dec_payload) is no then
+                give back {ok: no, message: "invalid binary payload"}
+            end
             set dec_magic to field_or(dec_payload, "magic", "")
             if dec_magic is not BINARY_MAGIC then
                 give back {ok: no, message: "invalid binary payload magic"}
             end
+            set dec_version to field_or(dec_payload, "version", 1)
+            if is_finite_number(dec_version) is no then
+                give back {ok: no, message: "invalid binary version"}
+            end
             set dec_results to field_or(dec_payload, "results", [])
+            if validate_replay_results(dec_results) is no then
+                give back {ok: no, message: "invalid binary results"}
+            end
             set dec_plan to field_or(dec_payload, "plan", nothing)
+            if validate_replay_plan(dec_plan) is no then
+                give back {ok: no, message: "invalid binary plan"}
+            end
             set dec_report to field_or(dec_payload, "report", nothing)
+            if dec_report is not nothing and is_record(dec_report) is no then
+                give back {ok: no, message: "invalid binary report"}
+            end
+            if record_has(dec_payload, "integrity") then
+                set dec_integrity to field_or(dec_payload, "integrity", "")
+                if is_text(dec_integrity) is no then
+                    give back {ok: no, message: "invalid binary integrity"}
+                end
+                set dec_core to {
+                    version: dec_version,
+                    plan: dec_plan,
+                    results: dec_results,
+                    report: dec_report
+                }
+                set dec_expected to "sha256:" + hash.sha256(json.stringify(dec_core))
+                if dec_integrity is not dec_expected then
+                    give back {ok: no, message: "binary integrity check failed"}
+                end
+            end
             give back {ok: yes, payload: dec_payload, plan: dec_plan, results: dec_results, report: dec_report}
         catch error of Error dec_problem
             give back {ok: no, message: "invalid binary json: " + dec_problem.message}
@@ -951,9 +1333,31 @@ module Vegeta
     end
 
     to write_binary_results(wb_path, wb_plan, wb_results, wb_report)
+        if is_text(wb_path) is no or text.trim(wb_path) is "" then
+            give back {ok: no, message: "results path is required"}
+        end
+        if validate_replay_plan(wb_plan) is no then
+            give back {ok: no, message: "invalid results plan"}
+        end
+        if validate_replay_results(wb_results) is no then
+            give back {ok: no, message: "invalid results samples"}
+        end
         set wb_text to encode_binary(wb_plan, wb_results, wb_report)
-        files.write(wb_path, wb_text)
-        give back {ok: yes, path: wb_path, bytes: length(bytes_from_text(wb_text))}
+        if length(bytes_from_text(wb_text)) > MAX_REPLAY_BYTES then
+            give back {ok: no, message: "results payload is too large"}
+        end
+        set wb_temp to unique_temp_path(wb_path)
+        if wb_temp is "" then
+            give back {ok: no, message: "cannot choose a results temporary path"}
+        end
+        try
+            files.write(wb_temp, wb_text)
+            files.rename(wb_temp, wb_path)
+            give back {ok: yes, path: wb_path, bytes: length(bytes_from_text(wb_text))}
+        catch error of Error wb_problem
+            remove_quiet(wb_temp)
+            give back {ok: no, message: "cannot write results: " + wb_problem.message}
+        end
     end
 
     to read_binary_results(rb_path)
@@ -1046,7 +1450,27 @@ module Vegeta
 
     to csv_escape(ce_value)
         set ce_text to to_text(ce_value)
-        if text.contains(ce_text, ",") or text.contains(ce_text, "\"") or text.contains(ce_text, "\n") then
+        // Strip NUL so spreadsheet importers cannot truncate or split a field.
+        set ce_text to text.replace(ce_text, "\u0000", "")
+        set ce_guard to no
+        if length(ce_text) > 0 then
+            set ce_first to text.slice(ce_text, 0, 1)
+            if ce_first is "=" or ce_first is "@" then
+                set ce_guard to yes
+            end
+            if ce_first is "\t" or ce_first is "\r" then
+                set ce_guard to yes
+            end
+            // A leading +/- is safe only when the whole value is a number;
+            // otherwise it is a spreadsheet formula prefix.
+            if (ce_first is "+" or ce_first is "-") and is_numeric_text(ce_text) is no then
+                set ce_guard to yes
+            end
+        end
+        if ce_guard then
+            set ce_text to "'" + ce_text
+        end
+        if text.contains(ce_text, ",") or text.contains(ce_text, "\"") or text.contains(ce_text, "\n") or text.contains(ce_text, "\r") or text.contains(ce_text, "\t") then
             set ce_escaped to text.replace(ce_text, "\"", "\"\"")
             give back "\"" + ce_escaped + "\""
         end
@@ -1117,13 +1541,25 @@ module Vegeta
     end
 
     to is_supported_url(isu_url)
+        if is_text(isu_url) is no then
+            give back no
+        end
+        if length(isu_url) is 0 or length(isu_url) > MAX_URL_LENGTH then
+            give back no
+        end
+        if has_control_chars(isu_url) then
+            give back no
+        end
+        if text.contains(isu_url, " ") then
+            give back no
+        end
         if is_local_echo_url(isu_url) then
             give back yes
         end
-        if starts_with(isu_url, "http://") then
+        if starts_with(isu_url, "http://") and length(isu_url) > 7 then
             give back yes
         end
-        if starts_with(isu_url, "https://") then
+        if starts_with(isu_url, "https://") and length(isu_url) > 8 then
             give back yes
         end
         give back no
@@ -1131,37 +1567,53 @@ module Vegeta
 
     // ---- main ----------------------------------------------------------------
     to report_from_decoded(rd_decoded)
-        if rd_decoded.report is not nothing then
-            // Rebuild report from results to guarantee correctness/counts.
-            set rd_plan to rd_decoded.plan
-            if rd_plan is nothing then
-                set rd_plan to {rate: 1, duration_seconds: 0, total: length(rd_decoded.results), interval_ms: 1000, timeout_ms: 0, workers: 1, method: "GET", url: "", body: "", headers: []}
-            end
-            // Normalize results from JSON (maps) into our shape.
-            set rd_results to []
-            for each rd_r in rd_decoded.results
-                set rd_item to {
-                    seq: field_or(rd_r, "seq", length(rd_results)),
-                    timestamp_ms: field_or(rd_r, "timestamp_ms", 0),
-                    latency_ms: field_or(rd_r, "latency_ms", 0),
-                    code: field_or(rd_r, "code", 0),
-                    error: field_or(rd_r, "error", ""),
-                    bytes_out: field_or(rd_r, "bytes_out", 0),
-                    bytes_in: field_or(rd_r, "bytes_in", 0),
-                    method: field_or(rd_r, "method", "GET"),
-                    url: field_or(rd_r, "url", ""),
-                    body: field_or(rd_r, "body", ""),
-                    ok: field_or(rd_r, "ok", no)
-                }
-                set rd_results to push(rd_results, rd_item)
-            end
-            set rd_stopped to no
-            if rd_decoded.report is not nothing then
-                set rd_stopped to field_or(rd_decoded.report, "stopped", no)
-            end
-            give back build_report(rd_results, rd_plan, rd_stopped)
+        if is_record(rd_decoded) is no or rd_decoded.report is nothing then
+            give back nothing
         end
-        give back nothing
+        if is_list(rd_decoded.results) is no then
+            give back nothing
+        end
+        // Rebuild report from results to guarantee correctness/counts.
+        set rd_plan_raw to rd_decoded.plan
+        set rd_default_plan to {rate: 1, duration_seconds: 0, total: length(rd_decoded.results), interval_ms: 1000, timeout_ms: 0, workers: 1, method: "GET", url: "", body: "", headers: []}
+        set rd_plan to rd_default_plan
+        if is_record(rd_plan_raw) then
+            set rd_plan to {
+                rate: finite_or(field_or(rd_plan_raw, "rate", rd_default_plan.rate), rd_default_plan.rate),
+                duration_seconds: finite_or(field_or(rd_plan_raw, "duration_seconds", rd_default_plan.duration_seconds), rd_default_plan.duration_seconds),
+                total: nonnegative_int_or(field_or(rd_plan_raw, "total", rd_default_plan.total), rd_default_plan.total),
+                interval_ms: finite_or(field_or(rd_plan_raw, "interval_ms", rd_default_plan.interval_ms), rd_default_plan.interval_ms),
+                timeout_ms: finite_or(field_or(rd_plan_raw, "timeout_ms", rd_default_plan.timeout_ms), rd_default_plan.timeout_ms),
+                workers: nonnegative_int_or(field_or(rd_plan_raw, "workers", rd_default_plan.workers), rd_default_plan.workers),
+                method: normalize_method(field_or(rd_plan_raw, "method", rd_default_plan.method)),
+                url: text_or(field_or(rd_plan_raw, "url", rd_default_plan.url), rd_default_plan.url),
+                body: text_or(field_or(rd_plan_raw, "body", rd_default_plan.body), rd_default_plan.body),
+                headers: field_or(rd_plan_raw, "headers", rd_default_plan.headers)
+            }
+        end
+        // Normalize results from JSON (maps) into our shape.
+        set rd_results to []
+        for each rd_r in rd_decoded.results
+            set rd_item to {
+                seq: nonnegative_int_or(field_or(rd_r, "seq", length(rd_results)), length(rd_results)),
+                timestamp_ms: finite_or(field_or(rd_r, "timestamp_ms", 0), 0),
+                latency_ms: finite_or(field_or(rd_r, "latency_ms", 0), 0),
+                code: integer_or(field_or(rd_r, "code", 0), 0),
+                error: text_or(field_or(rd_r, "error", ""), ""),
+                bytes_out: nonnegative_int_or(field_or(rd_r, "bytes_out", 0), 0),
+                bytes_in: nonnegative_int_or(field_or(rd_r, "bytes_in", 0), 0),
+                method: normalize_method(field_or(rd_r, "method", "GET")),
+                url: text_or(field_or(rd_r, "url", ""), ""),
+                body: text_or(field_or(rd_r, "body", ""), ""),
+                ok: field_or(rd_r, "ok", no) is yes
+            }
+            set rd_results to push(rd_results, rd_item)
+        end
+        set rd_stopped to no
+        if is_record(rd_decoded.report) then
+            set rd_stopped to field_or(rd_decoded.report, "stopped", no) is yes
+        end
+        give back build_report(rd_results, rd_plan, rd_stopped)
     end
 
     to main(ma_args)
@@ -1176,7 +1628,7 @@ module Vegeta
         end
         if ma_parsed.ok is no then
             for each ma_err in ma_parsed.errors
-                print("error: " + ma_err + "\n")
+                print("error: " + safe_message_text(ma_err) + "\n")
             end
             print(usage_text())
             give back {exit_code: EXIT_USAGE, ok: no, errors: ma_parsed.errors}
@@ -1188,7 +1640,7 @@ module Vegeta
         if ma_options.replay_file is not "" then
             set ma_decoded to read_binary_results(ma_options.replay_file)
             if ma_decoded.ok is no then
-                print("error: " + ma_decoded.message + "\n")
+                print("error: " + safe_message_text(ma_decoded.message) + "\n")
                 give back {exit_code: EXIT_USAGE, ok: no, message: ma_decoded.message}
             end
             set ma_replay_report to report_from_decoded(ma_decoded)
@@ -1207,7 +1659,15 @@ module Vegeta
             give back {exit_code: EXIT_USAGE, ok: no}
         end
         if is_supported_url(ma_options.url) is no then
-            print("error: unsupported url: " + ma_options.url + "\n")
+            print("error: unsupported url: " + safe_message_text(ma_options.url) + "\n")
+            give back {exit_code: EXIT_USAGE, ok: no}
+        end
+        if valid_headers(ma_options.headers) is no then
+            print("error: invalid header (expected safe 'Name: Value' pairs)\n")
+            give back {exit_code: EXIT_USAGE, ok: no}
+        end
+        if length(bytes_from_text(text_or(ma_options.body, ""))) > MAX_BODY_BYTES then
+            print("error: request body exceeds " + to_text(MAX_BODY_BYTES) + " bytes\n")
             give back {exit_code: EXIT_USAGE, ok: no}
         end
 
@@ -1231,7 +1691,11 @@ module Vegeta
         set ma_output2 to render_report(ma_run.report, ma_options.report)
 
         if ma_options.results_file is not "" then
-            write_binary_results(ma_options.results_file, ma_run.plan, ma_run.results, ma_run.report)
+            set ma_written to write_binary_results(ma_options.results_file, ma_run.plan, ma_run.results, ma_run.report)
+            if ma_written.ok is no then
+                print("error: " + safe_message_text(ma_written.message) + "\n")
+                give back {exit_code: EXIT_ATTACK, ok: no, stopped: ma_run.stopped, report: ma_run.report, output: ma_output2, message: ma_written.message}
+            end
         end
 
         print(ma_output2)
