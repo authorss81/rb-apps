@@ -112,18 +112,23 @@ test "fix127 malformed multipart boundaries are rejected strictly"
     expect MiniServeFiles.parse_multipart("", "").ok to be no
 end
 
-test "fix127 directory symlink escapes are rejected and final link limits are documented"
+test "fix127 symlink escapes are rejected at directory and final components"
     import MiniServeFiles
     import MiniServe
     set root to "tests/fixtures/public"
     expect MiniServeFiles.static_path_confined(root, root + "/leakdir") to be no
     expect MiniServeFiles.static_path_confined(root, root + "/leakdir/secret.txt") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakfile") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakwrite") to be no
     set served to MiniServeFiles.serve_static({method: "GET", path: "/leakdir/secret.txt", raw_path: "/leakdir/secret.txt", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
     expect served.status to be 403
+    set final_served to MiniServeFiles.serve_static({method: "GET", path: "/leakfile", raw_path: "/leakfile", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect final_served.status to be 403
     set uploaded to MiniServeFiles.upload_target_options(root, "/leakdir/new.txt", MiniServe.new_options({uploads: yes}))
     expect uploaded.ok to be no
-    // Final-component file symlinks (leakfile/leakwrite) cannot be
-    // distinguished from regular files without fd-relative APIs; see MS-004.
+    // Per-component path.lstat rejects final-component symlinks; a concurrent
+    // validation-to-use swap still requires descriptor-relative no-follow
+    // opens from core (see MS-004).
 end
 
 test "fix127 journal failure surfaces an error without committing a journal record"

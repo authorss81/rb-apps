@@ -175,68 +175,153 @@ module MiniServeFiles
             give back -1
         end
         // Never fall back to files.read here: without a stat API that would
-        // allocate an unbounded file just to display a listing size. Report
-        // unknown (-1) unless the optional size primitive is available.
+        // allocate an unbounded file just to display a listing size. Prefer
+        // path.lstat metadata and report unknown (-1) when unavailable.
         try
-            set fs_meta to files.size(fs_path)
-            if is_number(fs_meta) and fs_meta is fs_meta then
-                if fs_meta >= 0 and fs_meta <= 9007199254740991 then
-                    give back floor(fs_meta)
+            set fs_meta to path.lstat(fs_path)
+            if is_record(fs_meta) and is_number(fs_meta.size) and fs_meta.size is fs_meta.size then
+                if fs_meta.size >= 0 and fs_meta.size <= 9007199254740991 then
+                    give back floor(fs_meta.size)
                 end
             end
         catch error
             set fs_meta to nothing
         end
+        try
+            set fs_size to files.size(fs_path)
+            if is_number(fs_size) and fs_size is fs_size then
+                if fs_size >= 0 and fs_size <= 9007199254740991 then
+                    give back floor(fs_size)
+                end
+            end
+        catch error
+            set fs_size to nothing
+        end
         give back -1
+    end
+
+    to read_file_bounded(rfb_path, rfb_limit)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_text(rfb_path) or rfb_path is "" then
+            give back {ok: no, text: "", status: 400, message: "invalid file path"}
+        end
+        if static_path_is_special(rfb_path) is yes then
+            give back {ok: no, text: "", status: 403, message: "special file path"}
+        end
+        if is_directory(rfb_path) is yes then
+            give back {ok: no, text: "", status: 409, message: "path is a directory"}
+        end
+        if files.exists(rfb_path) is no then
+            give back {ok: no, text: "", status: 404, message: "file not found"}
+        end
+        set rfb_lstat to path_lstat_meta(rfb_path)
+        if rfb_lstat.ok is no then
+            give back {ok: no, text: "", status: 403, message: "cannot inspect file"}
+        end
+        if rfb_lstat.meta.is_symlink is yes or rfb_lstat.meta.kind is "symlink" then
+            give back {ok: no, text: "", status: 403, message: "symbolic link rejected"}
+        end
+        if rfb_lstat.meta.kind is not "file" then
+            give back {ok: no, text: "", status: 403, message: "not a regular file"}
+        end
+        set rfb_limit_bytes to MSF_MAX_STATIC_BYTES
+        if is_number(rfb_limit) and rfb_limit >= 0 then
+            set rfb_limit_bytes to floor(rfb_limit)
+        end
+        // Reject oversized payloads before allocating when a size primitive is
+        // available, and always enforce the cap after reading so devices or
+        // racing growth cannot bypass the bound.
+        set rfb_known to file_size(rfb_path)
+        if rfb_known >= 0 and rfb_known > rfb_limit_bytes then
+            give back {ok: no, text: "", status: 413, message: "file too large"}
+        end
+        set rfb_text to ""
+        try
+            set rfb_text to files.read(rfb_path)
+        catch error of Error rfb_problem
+            give back {ok: no, text: "", status: 500, message: "cannot read file"}
+        end
+        if MiniServeText.byte_length(rfb_text) > rfb_limit_bytes then
+            give back {ok: no, text: "", status: 413, message: "file too large"}
+        end
+        give back {ok: yes, text: rfb_text, status: 200, message: ""}
+    end
+
+    to names_signature(ns_names)
+        // Length-frame each directory entry before joining so a file name that
+        // contains the separator cannot forge a colliding listing signature.
+        if not is_list(ns_names) then
+            give back ""
+        end
+        set ns_parts to []
+        for each ns_name in ns_names
+            set ns_text to to_text(ns_name)
+            set ns_parts to push(ns_parts, to_text(length(ns_text)) + ":" + ns_text)
+        end
+        give back join(ns_parts, "|")
+    end
+
+    to path_lstat_meta(plm_path)
+        if not is_text(to_text(plm_path)) then
+            give back {ok: no, meta: nothing}
+        end
+        try
+            set plm_meta to path.lstat(to_text(plm_path))
+            if is_record(plm_meta) then
+                give back {ok: yes, meta: plm_meta}
+            end
+        catch error
+            give back {ok: no, meta: nothing}
+        end
+        give back {ok: no, meta: nothing}
     end
 
     to path_appears_directory_link(pdl_path)
         import MiniServeText
         import MiniServeHttp
-        // Fail closed: without lstat/readlink the listing probe is the only
-        // available heuristic, so any ambiguous result or error is treated as
-        // a link rather than permitting traversal.
+        // Walk every component with lstat and fail closed. Never rely on
+        // listing heuristics; any missing component, symlink, or non-directory
+        // is rejected for directory-confined traversal.
         set pdl_text to to_text(pdl_path)
         if not is_text(pdl_text) or trim(pdl_text) is "" then
             give back yes
         end
-        set pdl_name to path.filename(pdl_text)
-        if pdl_name is nothing then
+        set pdl_clean to text.replace(pdl_text, "\\", "/")
+        if MiniServeText.has_parent_segment(pdl_clean) is yes then
             give back yes
         end
-        set pdl_name_text to to_text(pdl_name)
-        if pdl_name_text is "" or pdl_name_text is "." or pdl_name_text is ".." then
-            give back yes
+        set pdl_prefix to ""
+        if starts_with(pdl_clean, "/") then
+            set pdl_prefix to "/"
         end
-        set pdl_parent to path.parent(pdl_text)
-        if pdl_parent is nothing then
-            give back yes
-        end
-        if files.exists(pdl_text) is no then
-            give back yes
-        end
-        set pdl_link_parent to pdl_text + "/.."
-        set pdl_link_list to ""
-        set pdl_real_list to ""
-        try
-            set pdl_link_parent_names to path.list(pdl_link_parent)
-            set pdl_parent_names to path.list(to_text(pdl_parent))
-            if not is_list(pdl_link_parent_names) or not is_list(pdl_parent_names) then
-                give back yes
+        set pdl_seen to no
+        for each pdl_part in text.split(pdl_clean, "/")
+            if pdl_part is not "" and pdl_part is not "." then
+                set pdl_seen to yes
+                if pdl_prefix is "" then
+                    set pdl_prefix to pdl_part
+                else if pdl_prefix is "/" then
+                    set pdl_prefix to "/" + pdl_part
+                else
+                    set pdl_prefix to pdl_prefix + "/" + pdl_part
+                end
+                set pdl_lstat to path_lstat_meta(pdl_prefix)
+                if pdl_lstat.ok is no then
+                    give back yes
+                end
+                if pdl_lstat.meta.is_symlink is yes or pdl_lstat.meta.kind is "symlink" then
+                    give back yes
+                end
+                if pdl_lstat.meta.kind is not "directory" then
+                    give back yes
+                end
             end
-            set pdl_link_list to join(pdl_link_parent_names, "\n")
-            set pdl_real_list to join(pdl_parent_names, "\n")
-        catch error
+        end
+        if pdl_seen is no then
             give back yes
         end
-        if pdl_link_list is pdl_real_list then
-            set pdl_probe to pdl_text + "/../" + pdl_name_text
-            if files.exists(pdl_probe) is yes then
-                give back no
-            end
-            give back yes
-        end
-        give back yes
+        give back no
     end
 
     to path_has_hidden_segment(ph_path)
@@ -284,21 +369,41 @@ module MiniServeFiles
         if path_appears_directory_link(sc_root_text) is yes then
             give back no
         end
-        if is_directory(sc_candidate_text) is yes and path_appears_directory_link(sc_candidate_text) is yes then
-            give back no
-        end
         set sc_rel to ""
         if starts_with(sc_candidate_resolved, sc_prefix) then
             set sc_rel to MiniServeText.slice_safe(sc_candidate_resolved, length(sc_prefix), length(sc_candidate_resolved) - length(sc_prefix))
         end
         if sc_rel is not "" then
-            set sc_parts to text.split(sc_rel, "/")
+            set sc_parts_all to text.split(sc_rel, "/")
+            set sc_parts to []
+            for each sc_part in sc_parts_all
+                if sc_part is not "" and sc_part is not "." then
+                    set sc_parts to push(sc_parts, sc_part)
+                end
+            end
             set sc_current to sc_root_text
             set sc_i to 0
-            while sc_i < length(sc_parts) - 1
+            while sc_i < length(sc_parts)
                 set sc_current to to_text(path.join(sc_current, sc_parts[sc_i]))
-                if path_appears_directory_link(sc_current) is yes then
-                    give back no
+                set sc_is_last to sc_i is length(sc_parts) - 1
+                set sc_lstat to path_lstat_meta(sc_current)
+                if sc_lstat.ok is yes then
+                    if sc_lstat.meta.is_symlink is yes or sc_lstat.meta.kind is "symlink" then
+                        give back no
+                    end
+                    if sc_lstat.meta.kind is not "file" and sc_lstat.meta.kind is not "directory" then
+                        give back no
+                    end
+                    if sc_is_last is no and sc_lstat.meta.kind is not "directory" then
+                        give back no
+                    end
+                else
+                    // Only a non-existent final component is permitted (for
+                    // staged create/rename targets); missing intermediates and
+                    // broken/racing links fail closed.
+                    if sc_is_last is no or files.exists(sc_current) is yes then
+                        give back no
+                    end
                 end
                 set sc_i to sc_i + 1
             end
@@ -472,6 +577,23 @@ module MiniServeFiles
         give back {ok: yes, entries: le_sorted, path: le_full, message: ""}
     end
 
+    to path_is_symlink_lstat(psl_path)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_text(to_text(psl_path)) then
+            give back yes
+        end
+        set psl_lstat to path_lstat_meta(to_text(psl_path))
+        if psl_lstat.ok is no then
+            // Fail closed when metadata cannot be read: listings omit the entry.
+            give back yes
+        end
+        if psl_lstat.meta.is_symlink is yes or psl_lstat.meta.kind is "symlink" then
+            give back yes
+        end
+        give back no
+    end
+
     to directory_listing_html(dl_request, dl_root, dl_options)
         import MiniServeText
         import MiniServeHttp
@@ -486,6 +608,22 @@ module MiniServeFiles
         set dl_rel to MiniServeText.slice_safe(dl_clean, 1, length(dl_clean) - 1)
         if ends_with(dl_rel, "/") and dl_rel is not "" then
             set dl_rel to MiniServeText.slice_safe(dl_rel, 0, length(dl_rel) - 1)
+        end
+        set dl_show_hidden to no
+        if is_record(dl_options) then
+            if dl_options.show_hidden is yes then
+                set dl_show_hidden to yes
+            end
+        end
+        if dl_show_hidden is no and path_has_hidden_segment(dl_clean) is yes then
+            give back MiniServeHttp.text_response(404, "Not Found\n", MST_TEXT_TYPE)
+        end
+        set dl_dir_path to dl_root
+        if dl_rel is not "" then
+            set dl_dir_path to to_text(path.join(dl_root, dl_rel))
+        end
+        if static_path_confined(dl_root, dl_dir_path) is no then
+            give back MiniServeHttp.text_response(403, "Forbidden\n", MST_TEXT_TYPE)
         end
         set dl_listing to listing_entries(dl_root, dl_rel, dl_options)
         if dl_listing.ok is no then
@@ -504,15 +642,18 @@ module MiniServeFiles
         end
         for each dl_entry in dl_listing.entries
             set dl_name to dl_entry.name
-            set dl_href to MiniServeText.url_escape_path(dl_name)
-            set dl_label to MiniServeText.html_escape(dl_name)
-            set dl_size to MiniServeText.format_size(dl_entry.size)
-            if dl_entry.is_directory is yes then
-                set dl_href to dl_href + "/"
-                set dl_label to dl_label + "/"
-                set dl_size to "-"
+            set dl_entry_path to to_text(path.join(dl_listing.path, dl_name))
+            if path_is_symlink_lstat(dl_entry_path) is no and static_path_confined(dl_root, dl_entry_path) is yes then
+                set dl_href to MiniServeText.url_escape_path(dl_name)
+                set dl_label to MiniServeText.html_escape(dl_name)
+                set dl_size to MiniServeText.format_size(dl_entry.size)
+                if dl_entry.is_directory is yes then
+                    set dl_href to dl_href + "/"
+                    set dl_label to dl_label + "/"
+                    set dl_size to "-"
+                end
+                set dl_lines to push(dl_lines, "<tr><td><a href=\"" + dl_href + "\">" + dl_label + "</a></td><td class=\"size\">" + dl_size + "</td></tr>")
             end
-            set dl_lines to push(dl_lines, "<tr><td><a href=\"" + dl_href + "\">" + dl_label + "</a></td><td class=\"size\">" + dl_size + "</td></tr>")
         end
         set dl_lines to push(dl_lines, "</tbody></table>")
         if is_record(dl_options) then
@@ -618,12 +759,20 @@ module MiniServeFiles
         if static_path_confined(ss_root, ss_resolved.path) is no then
             give back MiniServeHttp.make_response(403, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Forbidden\n")
         end
-        set ss_body to ""
-        try
-            set ss_body to files.read(ss_resolved.path)
-        catch error
+        set ss_read to read_file_bounded(ss_resolved.path, MSF_MAX_STATIC_BYTES)
+        if ss_read.ok is no then
+            if ss_read.status is 404 then
+                give back MiniServeHttp.make_response(404, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Not Found\n")
+            end
+            if ss_read.status is 403 then
+                give back MiniServeHttp.make_response(403, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Forbidden\n")
+            end
+            if ss_read.status is 413 then
+                give back MiniServeHttp.make_response(413, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Payload Too Large\n")
+            end
             give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error\n")
         end
+        set ss_body to ss_read.text
         if MiniServeText.byte_length(ss_body) > MSF_MAX_STATIC_BYTES then
             give back MiniServeHttp.make_response(413, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Payload Too Large\n")
         end
@@ -653,6 +802,39 @@ module MiniServeFiles
         give back MiniServeHttp.make_response(200, ss_headers, ss_body)
     end
 
+    to filename_is_reserved(fr_name)
+        if not is_text(fr_name) then
+            give back no
+        end
+        if ends_with(fr_name, ".") or ends_with(fr_name, " ") then
+            give back yes
+        end
+        set fr_base to fr_name
+        set fr_dot to text.index_of(fr_base, ".")
+        if fr_dot is not nothing then
+            set fr_base to text.slice(fr_base, 0, fr_dot)
+        end
+        while length(fr_base) > 0 and (ends_with(fr_base, " ") or ends_with(fr_base, "."))
+            set fr_base to text.slice(fr_base, 0, length(fr_base) - 1)
+        end
+        set fr_upper to lowercase(fr_base)
+        if fr_upper is "con" or fr_upper is "prn" or fr_upper is "aux" or fr_upper is "nul" then
+            give back yes
+        end
+        if fr_upper is "clock$" or fr_upper is "conin$" or fr_upper is "conout$" then
+            give back yes
+        end
+        if length(fr_upper) is 4 then
+            if starts_with(fr_upper, "com") or starts_with(fr_upper, "lpt") then
+                set fr_digit to text.slice(fr_upper, 3, 1)
+                if text.index_of("123456789", fr_digit) is not nothing then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+
     to upload_location_path(ul_rel)
         import MiniServeText
         import MiniServeHttp
@@ -664,6 +846,53 @@ module MiniServeFiles
             set ul_clean to MiniServeText.slice_safe(ul_clean, 1, length(ul_clean) - 1)
         end
         give back MiniServeText.url_escape_path("/" + ul_clean)
+    end
+
+    to filename_is_safe_with_hidden(fn_name, fn_allow_hidden)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_text(fn_name) then
+            give back no
+        end
+        if fn_name is "" or fn_name is "." or fn_name is ".." then
+            give back no
+        end
+        if filename_is_reserved(fn_name) is yes then
+            give back no
+        end
+        // Reserve the server temp namespace and reject invalid/control bytes.
+        if starts_with(fn_name, ".") and fn_allow_hidden is not yes then
+            give back no
+        end
+        if text.index_of(lowercase(fn_name), ".ms-tmp-") is not nothing then
+            give back no
+        end
+        set fn_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._ ()[]{}!@#$%^&+,;='~"
+        set fn_i to 0
+        while fn_i < length(fn_name)
+            set fn_ch to MiniServeText.char_at(fn_name, fn_i)
+            if fn_ch is "/" or fn_ch is "\\" or fn_ch is ":" or fn_ch is "*" or fn_ch is "?" or fn_ch is "\"" or fn_ch is "<" or fn_ch is ">" or fn_ch is "|" then
+                give back no
+            end
+            set fn_bytes to bytes_from_text(fn_ch)
+            for each fn_byte in fn_bytes
+                if fn_byte < 32 or fn_byte is 127 then
+                    give back no
+                end
+                if fn_byte > 126 then
+                    give back no
+                end
+            end
+            if text.index_of(fn_allowed, fn_ch) is nothing then
+                give back no
+            end
+            set fn_i to fn_i + 1
+        end
+        give back yes
+    end
+
+    to filename_is_safe(fn_name)
+        give back filename_is_safe_with_hidden(fn_name, no)
     end
 
     to upload_target_options(ut_root, ut_raw_path, ut_options)
@@ -692,7 +921,21 @@ module MiniServeFiles
         if ut_rel is "" or ends_with(ut_rel, "/") then
             give back {ok: no, status: 409, path: nothing, rel: ut_rel, message: "upload path needs a file name"}
         end
+        for each ut_segment in text.split(ut_rel, "/")
+            if ut_segment is not "" then
+                if filename_is_safe_with_hidden(ut_segment, ut_show_hidden) is no then
+                    give back {ok: no, status: 400, path: nothing, rel: ut_rel, message: "invalid file name"}
+                end
+            end
+        end
         set ut_full to to_text(path.join(ut_root, ut_rel))
+        set ut_base_name to path.filename(ut_full)
+        if ut_base_name is nothing then
+            give back {ok: no, status: 400, path: nothing, rel: ut_rel, message: "invalid file name"}
+        end
+        if filename_is_safe_with_hidden(to_text(ut_base_name), ut_show_hidden) is no then
+            give back {ok: no, status: 400, path: nothing, rel: ut_rel, message: "invalid file name"}
+        end
         if is_directory(ut_full) is yes then
             give back {ok: no, status: 409, path: nothing, rel: ut_rel, message: "target is a directory"}
         end
@@ -756,36 +999,6 @@ module MiniServeFiles
         give back upload_directory_options(ud_root, ud_raw_path, nothing)
     end
 
-    to filename_is_safe(fn_name)
-        import MiniServeText
-        import MiniServeHttp
-        if not is_text(fn_name) then
-            give back no
-        end
-        set fn_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._ ()[]{}!@#$%^&+,;='~"
-        set fn_i to 0
-        while fn_i < length(fn_name)
-            set fn_ch to MiniServeText.char_at(fn_name, fn_i)
-            if fn_ch is "/" or fn_ch is "\\" or fn_ch is ":" or fn_ch is "*" or fn_ch is "?" or fn_ch is "\"" or fn_ch is "<" or fn_ch is ">" or fn_ch is "|" then
-                give back no
-            end
-            set fn_bytes to bytes_from_text(fn_ch)
-            for each fn_byte in fn_bytes
-                if fn_byte < 32 or fn_byte is 127 then
-                    give back no
-                end
-                if fn_byte > 126 then
-                    give back no
-                end
-            end
-            if text.index_of(fn_allowed, fn_ch) is nothing then
-                give back no
-            end
-            set fn_i to fn_i + 1
-        end
-        give back yes
-    end
-
     to sanitize_filename(sf_name)
         import MiniServeText
         import MiniServeHttp
@@ -838,7 +1051,12 @@ module MiniServeFiles
                 set pd_extended to MiniServeText.slice_safe(pd_clean, 10, length(pd_clean) - 10)
                 set pd_quote to text.index_of(pd_extended, "''")
                 if pd_quote is not nothing then
-                    set pd_filename to MiniServeText.percent_decode(MiniServeText.slice_safe(pd_extended, pd_quote + 2, length(pd_extended) - pd_quote - 2), no)
+                    set pd_decoded to MiniServeText.percent_decode_checked(MiniServeText.slice_safe(pd_extended, pd_quote + 2, length(pd_extended) - pd_quote - 2), no)
+                    // Invalid extended encoding is ignored so it cannot
+                    // override a valid fallback filename or echo raw bytes.
+                    if pd_decoded.ok is yes then
+                        set pd_filename to pd_decoded.text
+                    end
                 end
             end
         end
@@ -1083,13 +1301,13 @@ module MiniServeFiles
     to parse_multipart(pm_body, pm_boundary)
         import MiniServeText
         import MiniServeHttp
-        if not is_text(pm_body) or not is_text(pm_boundary) or pm_boundary is "" then
+        if (not is_text(pm_body) and not is_list(pm_body)) or not is_text(pm_boundary) or pm_boundary is "" then
             give back {ok: no, parts: [], message: "invalid multipart body"}
         end
         if multipart_boundary_valid(pm_boundary) is no then
             give back {ok: no, parts: [], message: "invalid multipart boundary"}
         end
-        set pm_bytes to bytes_from_text(pm_body)
+        set pm_bytes to MiniServeText.bytes_of(pm_body)
         set pm_delim to "--" + pm_boundary
         set pm_delim_bytes to bytes_from_text(pm_delim)
         set pm_first to multipart_delimiter_at_bytes(pm_bytes, 0, pm_delim_bytes)
@@ -1104,7 +1322,7 @@ module MiniServeFiles
             if pm_next.found is no then
                 give back {ok: no, parts: [], message: "missing closing multipart boundary"}
             end
-            set pm_chunk_bytes to take(skip(pm_bytes, pm_cursor), pm_next.pos - pm_cursor)
+            set pm_chunk_bytes to MiniServeHttp.chunk_bytes_slice(pm_bytes, pm_cursor, pm_next.pos - pm_cursor)
             set pm_cursor to pm_next.next
             // Delimiters are CRLF-anchored, so a part chunk ends with the CRLF
             // belonging to the following boundary line. Strip exactly that.
@@ -1127,9 +1345,15 @@ module MiniServeFiles
             else
                 set pm_head_end to bytes_find_header_end(pm_chunk_bytes)
                 if pm_head_end.found is yes then
-                    if pm_head_end.index > MSF_MAX_MULTIPART_HEADER_BYTES then
+                    // pm_head_end.index is a byte offset into the raw body
+                    // bytes; assert it against the raw byte slice explicitly so
+                    // multibyte UTF-8 cannot bypass the byte budget.
+                    set pm_header_bytes_budget to take(pm_chunk_bytes, pm_head_end.index)
+                    if length(pm_header_bytes_budget) > MSF_MAX_MULTIPART_HEADER_BYTES then
                         give back {ok: no, parts: [], message: "multipart headers too large"}
                     end
+                else if length(pm_chunk_bytes) > MSF_MAX_MULTIPART_HEADER_BYTES then
+                    give back {ok: no, parts: [], message: "multipart headers too large"}
                 end
                 set pm_headers_text to ""
                 set pm_part_body to ""
@@ -1143,7 +1367,7 @@ module MiniServeFiles
                     catch error
                         give back {ok: no, parts: [], message: "invalid multipart header"}
                     end
-                    set pm_body_bytes to skip(pm_chunk_bytes, pm_head_end.index + pm_head_end.width)
+                    set pm_body_bytes to MiniServeHttp.chunk_bytes_slice(pm_chunk_bytes, pm_head_end.index + pm_head_end.width, length(pm_chunk_bytes) - pm_head_end.index - pm_head_end.width)
                     try
                         set pm_part_body to bytes_text(pm_body_bytes)
                     catch error
@@ -1180,7 +1404,7 @@ module MiniServeFiles
             end
         end
         if pm_cursor < length(pm_bytes) then
-            set pm_trailing_bytes to skip(pm_bytes, pm_cursor)
+            set pm_trailing_bytes to MiniServeHttp.chunk_bytes_slice(pm_bytes, pm_cursor, length(pm_bytes) - pm_cursor)
             try
                 set pm_trailing to bytes_text(pm_trailing_bytes)
                 if trim(pm_trailing) is not "" then
@@ -1193,39 +1417,166 @@ module MiniServeFiles
         give back {ok: yes, parts: pm_parts, message: ""}
     end
 
+    to split_header_parts(sh_text)
+        import MiniServeText
+        set sh_parts to []
+        set sh_current to ""
+        set sh_quote to no
+        set sh_escape to no
+        set sh_i to 0
+        while sh_i < length(sh_text)
+            set sh_ch to MiniServeText.char_at(sh_text, sh_i)
+            if sh_escape is yes then
+                set sh_current to sh_current + sh_ch
+                set sh_escape to no
+            else if sh_quote is yes and sh_ch is "\\" then
+                set sh_current to sh_current + sh_ch
+                set sh_escape to yes
+            else if sh_ch is "\"" then
+                if sh_quote is yes then
+                    set sh_quote to no
+                else
+                    set sh_quote to yes
+                end
+                set sh_current to sh_current + sh_ch
+            else if sh_ch is ";" and sh_quote is no then
+                set sh_parts to push(sh_parts, sh_current)
+                set sh_current to ""
+            else
+                set sh_current to sh_current + sh_ch
+            end
+            set sh_i to sh_i + 1
+        end
+        set sh_parts to push(sh_parts, sh_current)
+        give back sh_parts
+    end
+
+    to parse_header_parameter(hp_part)
+        import MiniServeText
+        set hp_bad to {ok: no, name: "", value: "", message: "invalid parameter"}
+        set hp_text to trim(hp_part)
+        if hp_text is "" then
+            give back hp_bad
+        end
+        set hp_eq to text.index_of(hp_text, "=")
+        if hp_eq is nothing then
+            give back hp_bad
+        end
+        set hp_name to lowercase(trim(MiniServeText.slice_safe(hp_text, 0, hp_eq)))
+        if hp_name is "" then
+            give back hp_bad
+        end
+        set hp_ni to 0
+        while hp_ni < length(hp_name)
+            set hp_nch to MiniServeText.char_at(hp_name, hp_ni)
+            if text.index_of("abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~", hp_nch) is nothing then
+                give back hp_bad
+            end
+            set hp_ni to hp_ni + 1
+        end
+        set hp_raw to trim(MiniServeText.slice_safe(hp_text, hp_eq + 1, length(hp_text) - hp_eq - 1))
+        set hp_value to ""
+        if starts_with(hp_raw, "\"") then
+            set hp_closed to no
+            set hp_escape to no
+            set hp_i to 1
+            while hp_i < length(hp_raw)
+                set hp_ch to MiniServeText.char_at(hp_raw, hp_i)
+                if hp_escape is yes then
+                    set hp_value to hp_value + hp_ch
+                    set hp_escape to no
+                else if hp_ch is "\\" then
+                    set hp_escape to yes
+                else if hp_ch is "\"" then
+                    set hp_closed to yes
+                    break
+                else
+                    set hp_value to hp_value + hp_ch
+                end
+                set hp_i to hp_i + 1
+            end
+            if hp_closed is no then
+                give back hp_bad
+            end
+            if trim(MiniServeText.slice_safe(hp_raw, hp_i + 1, length(hp_raw) - hp_i - 1)) is not "" then
+                give back hp_bad
+            end
+        else
+            if text.index_of(hp_raw, "\"") is not nothing then
+                give back hp_bad
+            end
+            set hp_value to hp_raw
+        end
+        give back {ok: yes, name: hp_name, value: hp_value, message: ""}
+    end
+
+    to boundary_token_ok(bt_value)
+        import MiniServeText
+        if not is_text(bt_value) then
+            give back no
+        end
+        if bt_value is "" or MiniServeText.byte_length(bt_value) > MSF_MAX_BOUNDARY_BYTES then
+            give back no
+        end
+        set bt_i to 0
+        while bt_i < length(bt_value)
+            set bt_ch to MiniServeText.char_at(bt_value, bt_i)
+            if text.index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'()+_,-./:=?", bt_ch) is nothing then
+                give back no
+            end
+            set bt_i to bt_i + 1
+        end
+        give back yes
+    end
+
+    to is_multipart_content_type(mc_content_type)
+        import MiniServeText
+        if not is_text(mc_content_type) then
+            give back no
+        end
+        if MiniServeText.byte_length(mc_content_type) > 1024 then
+            give back no
+        end
+        set mc_parts to split_header_parts(mc_content_type)
+        if length(mc_parts) < 1 then
+            give back no
+        end
+        // Exact media type only: "multipart/form-dataevil" is not accepted.
+        give back lowercase(trim(mc_parts[0])) is "multipart/form-data"
+    end
+
     to boundary_from_content_type(bf_content_type)
         import MiniServeText
         import MiniServeHttp
-        if not is_text(bf_content_type) then
+        if is_multipart_content_type(bf_content_type) is no then
             give back nothing
         end
-        set bf_lower to lowercase(bf_content_type)
-        if starts_with(bf_lower, "multipart/form-data") is no then
-            give back nothing
-        end
-        if MiniServeText.byte_length(bf_content_type) > 1024 then
-            give back nothing
-        end
-        set bf_pos to text.index_of(bf_lower, "boundary=")
-        if bf_pos is nothing then
-            give back nothing
-        end
-        set bf_value to MiniServeText.slice_safe(bf_content_type, bf_pos + 9, length(bf_content_type) - bf_pos - 9)
-        set bf_semi to text.index_of(bf_value, ";")
-        if bf_semi is not nothing then
-            set bf_value to MiniServeText.slice_safe(bf_value, 0, bf_semi)
-        end
-        set bf_value to unquote_value(trim(bf_value))
-        if bf_value is "" or MiniServeText.byte_length(bf_value) > MSF_MAX_BOUNDARY_BYTES then
-            give back nothing
-        end
-        set bf_i to 0
-        while bf_i < length(bf_value)
-            set bf_ch to MiniServeText.char_at(bf_value, bf_i)
-            if text.index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'()+_,-./:=?", bf_ch) is nothing then
-                give back nothing
+        set bf_parts to split_header_parts(bf_content_type)
+        set bf_found to no
+        set bf_value to ""
+        set bf_index to 1
+        while bf_index < length(bf_parts)
+            set bf_param to parse_header_parameter(bf_parts[bf_index])
+            if bf_param.ok is no then
+                // A malformed parameter that mentions boundary is ambiguous:
+                // reject rather than guessing which value the proxy used.
+                if text.index_of(lowercase(bf_parts[bf_index]), "boundary") is not nothing then
+                    give back nothing
+                end
+            else if bf_param.name is "boundary" then
+                if bf_found is yes then
+                    give back nothing
+                end
+                set bf_found to yes
+                set bf_value to bf_param.value
             end
-            set bf_i to bf_i + 1
+            set bf_index to bf_index + 1
+        end
+        if bf_found is no then
+            give back nothing
+        end
+        if boundary_token_ok(bf_value) is no then
+            give back nothing
         end
         give back bf_value
     end
@@ -1257,11 +1608,16 @@ module MiniServeFiles
         if us_temp is "" then
             give back {ok: no, path: us_path, temp: "", message: "cannot choose upload temporary path"}
         end
+        set us_created to no
         try
-            files.write(us_temp, us_body)
+            set us_created to files.create_exclusive(us_temp, us_body)
         catch error of Error us_problem
             MiniServeState.remove_quiet(us_temp)
             give back {ok: no, path: us_path, temp: "", message: us_problem.message}
+        end
+        if us_created is not yes then
+            MiniServeState.remove_quiet(us_temp)
+            give back {ok: no, path: us_path, temp: "", message: "temporary file already exists"}
         end
         give back {ok: yes, path: us_path, temp: us_temp, message: ""}
     end
@@ -1269,6 +1625,23 @@ module MiniServeFiles
     to upload_stage_commit(uc_temp, uc_path)
         import MiniServeText
         import MiniServeHttp
+        // Refuse to rename through a final-component symlink or special file
+        // that appeared after validation (narrows the TOCTOU window).
+        if files.exists(uc_path) is yes then
+            set uc_lstat to path_lstat_meta(uc_path)
+            if uc_lstat.ok is no then
+                give back {ok: no, message: "cannot inspect upload target"}
+            end
+            if uc_lstat.meta.is_symlink is yes or uc_lstat.meta.kind is "symlink" then
+                give back {ok: no, message: "upload target is a symbolic link"}
+            end
+        else
+            set uc_probe to path_lstat_meta(uc_path)
+            if uc_probe.ok is yes then
+                // Broken symlink or other entry that exists only in lstat.
+                give back {ok: no, message: "upload target is a symbolic link"}
+            end
+        end
         try
             files.rename(uc_temp, uc_path)
         catch error of Error uc_problem
@@ -1312,20 +1685,27 @@ module MiniServeFiles
         give back {ok: uj_result.ok, skipped: uj_result.skipped, path: uj_journal, message: uj_result.message}
     end
 
-    to upload_snapshot(us_path)
+    to upload_snapshot(us_path, us_limit)
         import MiniServeText
         import MiniServeHttp
+        // Rollback snapshots must obey the same size cap as uploads so a huge
+        // or special existing target cannot force an unbounded read.
+        set us_limit_bytes to MSF_MAX_STATIC_BYTES
+        if is_number(us_limit) and us_limit >= 0 then
+            set us_limit_bytes to floor(us_limit)
+        end
         set us_existed to files.exists(us_path)
         set us_body to ""
         set us_ok to yes
+        set us_status to 200
         if us_existed is yes then
-            try
-                set us_body to files.read(us_path)
-            catch error
-                set us_ok to no
+            set us_read to read_file_bounded(us_path, us_limit_bytes)
+            if us_read.ok is no then
+                give back {existed: us_existed, body: "", ok: no, status: us_read.status, message: us_read.message}
             end
+            set us_body to us_read.text
         end
-        give back {existed: us_existed, body: us_body, ok: us_ok}
+        give back {existed: us_existed, body: us_body, ok: us_ok, status: us_status, message: ""}
     end
 
     to upload_restore(ur_path, ur_snapshot)
@@ -1334,10 +1714,24 @@ module MiniServeFiles
         if not is_record(ur_snapshot) or ur_snapshot.ok is no then
             give back no
         end
+        if ur_snapshot.existed is yes then
+            // Rollback must be crash-safe too: stage the snapshot bytes in a
+            // sibling temp file and rename them over the target so readers
+            // never observe a half-written rollback, even if the journal
+            // failure happened mid-request.
+            set ur_stage to upload_stage(ur_path, ur_snapshot.body)
+            if ur_stage.ok is no then
+                give back no
+            end
+            set ur_commit to upload_stage_commit(ur_stage.temp, ur_path)
+            if ur_commit.ok is no then
+                upload_stage_discard(ur_stage.temp)
+                give back no
+            end
+            give back yes
+        end
         try
-            if ur_snapshot.existed is yes then
-                files.write(ur_path, ur_snapshot.body)
-            else if files.exists(ur_path) is yes then
+            if files.exists(ur_path) is yes then
                 files.delete(ur_path)
             end
         catch error
@@ -1362,7 +1756,10 @@ module MiniServeFiles
         if pu_target.ok is no then
             give back MiniServeHttp.make_response(pu_target.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(pu_target.status) + ": " + pu_target.message + "\n")
         end
-        set pu_snapshot to upload_snapshot(pu_target.path)
+        set pu_snapshot to upload_snapshot(pu_target.path, pu_limit)
+        if pu_snapshot.ok is no then
+            give back MiniServeHttp.make_response(pu_snapshot.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(pu_snapshot.status) + ": " + pu_snapshot.message + "\n")
+        end
         set pu_existed to pu_snapshot.existed
         set pu_stage to upload_stage(pu_target.path, pu_request.body)
         if pu_stage.ok is no then
@@ -1375,7 +1772,10 @@ module MiniServeFiles
         end
         set pu_journal to upload_journal(pu_options, "put", "/" + pu_target.rel, pu_request.body)
         if pu_journal.ok is no then
-            upload_restore(pu_target.path, pu_snapshot)
+            set pu_restore to upload_restore(pu_target.path, pu_snapshot)
+            if pu_restore is no then
+                give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed; rollback failed\n")
+            end
             give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
         end
         set pu_saved_status to 201
@@ -1414,7 +1814,10 @@ module MiniServeFiles
         if pr_target.ok is no then
             give back MiniServeHttp.make_response(pr_target.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(pr_target.status) + ": " + pr_target.message + "\n")
         end
-        set pr_snapshot to upload_snapshot(pr_target.path)
+        set pr_snapshot to upload_snapshot(pr_target.path, pr_limit)
+        if pr_snapshot.ok is no then
+            give back MiniServeHttp.make_response(pr_snapshot.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(pr_snapshot.status) + ": " + pr_snapshot.message + "\n")
+        end
         set pr_stage to upload_stage(pr_target.path, pr_request.body)
         if pr_stage.ok is no then
             give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error\n")
@@ -1426,7 +1829,10 @@ module MiniServeFiles
         end
         set pr_journal to upload_journal(pr_options, "post", "/" + pr_target.rel, pr_request.body)
         if pr_journal.ok is no then
-            upload_restore(pr_target.path, pr_snapshot)
+            set pr_restore to upload_restore(pr_target.path, pr_snapshot)
+            if pr_restore is no then
+                give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed; rollback failed\n")
+            end
             give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
         end
         set pr_headers to MiniServeHttp.header_add([], "Location", upload_location_path(pr_target.rel))
@@ -1440,6 +1846,7 @@ module MiniServeFiles
     to multipart_upload(mu_request, mu_root, mu_options)
         import MiniServeText
         import MiniServeHttp
+        import MiniServeState
         set mu_limit to MSH_DEFAULT_MAX_BODY_BYTES
         if is_record(mu_options) then
             if is_number(mu_options.max_upload) then
@@ -1492,7 +1899,13 @@ module MiniServeFiles
         end
         set mu_staged to []
         for each mu_item in mu_planned
-            set mu_snapshot to upload_snapshot(mu_item.path)
+            set mu_snapshot to upload_snapshot(mu_item.path, mu_limit)
+            if mu_snapshot.ok is no then
+                for each mu_prior in mu_staged
+                    upload_stage_discard(mu_prior.temp)
+                end
+                give back MiniServeHttp.make_response(mu_snapshot.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(mu_snapshot.status) + ": " + mu_snapshot.message + "\n")
+            end
             set mu_stage to upload_stage(mu_item.path, mu_item.body)
             if mu_stage.ok is no then
                 for each mu_prior in mu_staged
@@ -1506,6 +1919,38 @@ module MiniServeFiles
             end
             set mu_staged to push(mu_staged, {path: mu_item.path, temp: mu_stage.temp, journal_path: mu_item_path, body: mu_item.body, name: mu_item.name, snapshot: mu_snapshot})
         end
+        // Journal all records as one all-or-nothing batch before committing
+        // any file so a journal failure cannot leave records for rolled-back
+        // writes (or files without matching records).
+        set mu_journal_path to ""
+        if is_record(mu_options) then
+            if is_text(mu_options.journal) then
+                set mu_journal_path to trim(mu_options.journal)
+            else if is_text(mu_options.state) then
+                set mu_journal_path to trim(mu_options.state)
+            end
+        end
+        set mu_journal_batch to {ok: yes, skipped: yes, bytes_before: 0, appended: "", message: ""}
+        if mu_journal_path is not "" then
+            set mu_journal_records to []
+            for each mu_jitem in mu_staged
+                set mu_jrec to MiniServeState.journal_record("multipart", mu_jitem.journal_path, mu_jitem.body)
+                if mu_jrec.ok is no then
+                    for each mu_prior in mu_staged
+                        upload_stage_discard(mu_prior.temp)
+                    end
+                    give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
+                end
+                set mu_journal_records to push(mu_journal_records, mu_jrec.record)
+            end
+            set mu_journal_batch to MiniServeState.journal_append_batch(mu_journal_path, mu_journal_records)
+            if mu_journal_batch.ok is no then
+                for each mu_prior in mu_staged
+                    upload_stage_discard(mu_prior.temp)
+                end
+                give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
+            end
+        end
         set mu_commit_index to 0
         set mu_committed to 0
         while mu_commit_index < length(mu_staged)
@@ -1518,28 +1963,27 @@ module MiniServeFiles
                     set mu_cleanup_index to mu_cleanup_index + 1
                 end
                 set mu_rb_index to 0
+                set mu_rb_ok to yes
                 while mu_rb_index < mu_committed
-                    upload_restore(mu_staged[mu_rb_index].path, mu_staged[mu_rb_index].snapshot)
+                    if upload_restore(mu_staged[mu_rb_index].path, mu_staged[mu_rb_index].snapshot) is no then
+                        set mu_rb_ok to no
+                    end
                     set mu_rb_index to mu_rb_index + 1
+                end
+                set mu_journal_rb_ok to yes
+                if mu_journal_batch.skipped is no then
+                    set mu_journal_rb to MiniServeState.journal_remove_appended(mu_journal_path, mu_journal_batch.bytes_before, mu_journal_batch.appended)
+                    if mu_journal_rb.ok is no then
+                        set mu_journal_rb_ok to no
+                    end
+                end
+                if mu_rb_ok is no or mu_journal_rb_ok is no then
+                    give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: rollback failed\n")
                 end
                 give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error\n")
             end
             set mu_committed to mu_committed + 1
             set mu_commit_index to mu_commit_index + 1
-        end
-        set mu_journal_index to 0
-        while mu_journal_index < length(mu_staged)
-            set mu_item to mu_staged[mu_journal_index]
-            set mu_item_journal to upload_journal(mu_options, "multipart", mu_item.journal_path, mu_item.body)
-            if mu_item_journal.ok is no then
-                set mu_rb_index to 0
-                while mu_rb_index < length(mu_staged)
-                    upload_restore(mu_staged[mu_rb_index].path, mu_staged[mu_rb_index].snapshot)
-                    set mu_rb_index to mu_rb_index + 1
-                end
-                give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
-            end
-            set mu_journal_index to mu_journal_index + 1
         end
         set mu_headers to MiniServeHttp.header_add([], "Content-Type", MST_JSON_TYPE)
         set mu_headers to MiniServeHttp.header_add(mu_headers, "Location", upload_location_path(mu_directory.rel))
@@ -1580,7 +2024,10 @@ module MiniServeFiles
         if files.exists(du_full) is no then
             give back MiniServeHttp.make_response(404, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Not Found\n")
         end
-        set du_snapshot to upload_snapshot(du_full)
+        set du_snapshot to upload_snapshot(du_full, MSF_MAX_STATIC_BYTES)
+        if du_snapshot.ok is no then
+            give back MiniServeHttp.make_response(du_snapshot.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(du_snapshot.status) + ": " + du_snapshot.message + "\n")
+        end
         try
             files.delete(du_full)
         catch error
@@ -1588,7 +2035,10 @@ module MiniServeFiles
         end
         set du_journal to upload_journal(du_options, "delete", "/" + du_rel, "")
         if du_journal.ok is no then
-            upload_restore(du_full, du_snapshot)
+            set du_restore to upload_restore(du_full, du_snapshot)
+            if du_restore is no then
+                give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed; rollback failed\n")
+            end
             give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
         end
         set du_response to MiniServeHttp.empty_response(204)
@@ -1618,10 +2068,8 @@ module MiniServeFiles
         if hu_request.method is "POST" then
             set hu_content_type to MiniServeHttp.header_get(hu_request.headers, "content-type")
             set hu_is_multipart to no
-            if is_text(hu_content_type) then
-                if starts_with(lowercase(hu_content_type), "multipart/form-data") then
-                    set hu_is_multipart to yes
-                end
+            if is_multipart_content_type(hu_content_type) is yes then
+                set hu_is_multipart to yes
             end
             if hu_is_multipart is yes then
                 give back multipart_upload(hu_request, hu_root, hu_options)

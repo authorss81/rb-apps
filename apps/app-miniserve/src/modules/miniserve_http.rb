@@ -14,6 +14,7 @@ module MiniServeHttp
     constant MSH_MAX_RANGES to 64
     constant MSH_MAX_RANGE_BYTES to 16777216
     constant MSH_MAX_TARGET_BYTES to 8192
+    constant MSH_MAX_CHUNK_COUNT to 65536
     constant MSH_SECURITY_HEADERS to [
         {name: "X-Content-Type-Options", value: "nosniff"},
         {name: "X-Frame-Options", value: "DENY"},
@@ -324,6 +325,18 @@ module MiniServeHttp
         give back no
     end
 
+    to expect_continue_requested(ex_headers)
+        import MiniServeText
+        set ex_values to header_values(ex_headers, "expect")
+        if length(ex_values) is not 1 then
+            give back no
+        end
+        if lowercase(trim(ex_values[0])) is "100-continue" then
+            give back yes
+        end
+        give back no
+    end
+
     to is_header_token(iht_value)
         import MiniServeText
         if not is_text(iht_value) or iht_value is "" then
@@ -393,6 +406,70 @@ module MiniServeHttp
         set fh_lf to text.index_of(fh_text, "\n\n")
         if fh_lf is not nothing then
             give back {found: yes, index: fh_lf, width: 2}
+        end
+        give back {found: no, index: 0, width: 0}
+    end
+
+    to find_header_end_bounded(fhb_text, fhb_start, fhb_max_header)
+        import MiniServeText
+        set fhb_total to length(fhb_text)
+        set fhb_from to 0
+        if fhb_start is not nothing then
+            if is_number(fhb_start) then
+                set fhb_from to floor(fhb_start)
+            end
+        end
+        if fhb_from < 0 then
+            set fhb_from to 0
+        end
+        if fhb_from > fhb_total then
+            set fhb_from to fhb_total
+        end
+        set fhb_avail to fhb_total - fhb_from
+        if fhb_avail <= 0 then
+            give back {found: no, index: 0, width: 0}
+        end
+        set fhb_limit to fhb_avail
+        if fhb_max_header is not nothing then
+            if is_number(fhb_max_header) then
+                if fhb_max_header >= 0 then
+                    set fhb_floor to floor(fhb_max_header)
+                    if fhb_floor < fhb_limit then
+                        set fhb_limit to fhb_floor
+                    end
+                end
+            end
+        end
+        if fhb_limit <= 0 then
+            give back {found: no, index: 0, width: 0}
+        end
+        set fhb_window to 512
+        while yes
+            set fhb_len to fhb_window
+            if fhb_len > fhb_limit then
+                set fhb_len to fhb_limit
+            end
+            set fhb_piece to MiniServeText.slice_safe(fhb_text, fhb_from, fhb_len)
+            set fhb_crlf to text.index_of(fhb_piece, "\r\n\r\n")
+            set fhb_lf to text.index_of(fhb_piece, "\n\n")
+            if fhb_crlf is not nothing or fhb_lf is not nothing then
+                set fhb_choose to fhb_crlf
+                set fhb_width to 4
+                if fhb_choose is nothing then
+                    set fhb_choose to fhb_lf
+                    set fhb_width to 2
+                else if fhb_lf is not nothing then
+                    if fhb_lf < fhb_choose then
+                        set fhb_choose to fhb_lf
+                        set fhb_width to 2
+                    end
+                end
+                give back {found: yes, index: fhb_choose, width: fhb_width}
+            end
+            if fhb_len >= fhb_limit then
+                break
+            end
+            set fhb_window to fhb_window * 2
         end
         give back {found: no, index: 0, width: 0}
     end
@@ -545,9 +622,28 @@ module MiniServeHttp
         give back {ok: cdr_ok, need_more: cdr_need_more, oversized: cdr_oversized, header_oversized: cdr_header_oversized, body: cdr_body_text.text, body_bytes: cdr_body_bytes, consumed: cdr_consumed_chars, message: cdr_message}
     end
 
+    to chunk_bytes_slice(cbs_bytes, cbs_start, cbs_count)
+        // Copy one contiguous byte range in a single pass. Unlike
+        // take(skip(bytes, start), count), this never copies the whole
+        // remaining suffix, so per-chunk framing work stays linear in the
+        // input instead of quadratic.
+        set cbs_out to []
+        if not is_number(cbs_start) or not is_number(cbs_count) then
+            give back cbs_out
+        end
+        set cbs_i to cbs_start
+        set cbs_end to cbs_start + cbs_count
+        while cbs_i < cbs_end
+            append("cbs_out", cbs_bytes[cbs_i])
+            set cbs_i to cbs_i + 1
+        end
+        give back cbs_out
+    end
+
     to chunk_find_lf(cfl_bytes, cfl_pos)
         set cfl_i to cfl_pos
-        while cfl_i < length(cfl_bytes)
+        set cfl_total to length(cfl_bytes)
+        while cfl_i < cfl_total
             if cfl_bytes[cfl_i] is 10 then
                 give back cfl_i
             end
@@ -565,12 +661,55 @@ module MiniServeHttp
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: "", consumed: 0, message: "invalid line ending"}
         end
         set dc_all_bytes to MiniServeText.bytes_of(dc_text)
+        if dc_max is not nothing then
+            if MiniServeText.is_finite_safe_number(dc_max) is no then
+                give back chunk_decode_result(no, no, no, no, [], dc_all_bytes, 0, "invalid limit")
+            end
+            if dc_max < 0 then
+                set dc_max to 0
+            else
+                set dc_max to floor(dc_max)
+            end
+        end
+        if dc_max_header is not nothing then
+            if MiniServeText.is_finite_safe_number(dc_max_header) is no then
+                give back chunk_decode_result(no, no, no, no, [], dc_all_bytes, 0, "invalid limit")
+            end
+            if dc_max_header < 0 then
+                set dc_max_header to 0
+            else
+                set dc_max_header to floor(dc_max_header)
+            end
+        end
+        set dc_total to length(dc_all_bytes)
         set dc_pos to 0
         set dc_body_bytes to []
+        set dc_body_len to 0
+        set dc_chunk_count to 0
+        // Bound the chunk count independently of the payload limit. Every chunk
+        // spends at least three framing bytes on its size line, so chunk
+        // framing is charged against the header budget: the framing may not
+        // exceed max_header bytes. This rejects a "1\r\nx\r\n" flood after a
+        // bounded number of iterations while still allowing ordinary 1 KiB
+        // chunks inside a 16 MiB body.
+        set dc_max_chunks to MSH_MAX_CHUNK_COUNT
+        if is_number(dc_max_header) then
+            set dc_header_chunks to floor(dc_max_header / 3) + 1
+            if dc_header_chunks < 1024 then
+                set dc_header_chunks to 1024
+            end
+            if dc_header_chunks < dc_max_chunks then
+                set dc_max_chunks to dc_header_chunks
+            end
+        end
         while yes
+            set dc_chunk_count to dc_chunk_count + 1
+            if dc_chunk_count > dc_max_chunks then
+                give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "too many chunks")
+            end
             set dc_nl to chunk_find_lf(dc_all_bytes, dc_pos)
             if dc_nl is nothing then
-                set dc_remain_len to length(dc_all_bytes) - dc_pos
+                set dc_remain_len to dc_total - dc_pos
                 if is_number(dc_max_header) then
                     if dc_remain_len > dc_max_header then
                         give back chunk_decode_result(no, no, no, yes, dc_body_bytes, dc_all_bytes, dc_pos, "chunk size line too large")
@@ -584,7 +723,7 @@ module MiniServeHttp
                     give back chunk_decode_result(no, no, no, yes, dc_body_bytes, dc_all_bytes, dc_pos, "chunk size line too large")
                 end
             end
-            set dc_line_bytes to take(skip(dc_all_bytes, dc_pos), dc_line_len)
+            set dc_line_bytes to chunk_bytes_slice(dc_all_bytes, dc_pos, dc_line_len)
             set dc_line_cr to no
             if length(dc_line_bytes) > 0 then
                 if dc_line_bytes[length(dc_line_bytes) - 1] is 13 then
@@ -610,7 +749,7 @@ module MiniServeHttp
                 give back chunk_decode_result(no, no, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "invalid chunk size")
             end
             if is_number(dc_max) then
-                if length(dc_body_bytes) + dc_size > dc_max then
+                if dc_body_len + dc_size > dc_max then
                     give back chunk_decode_result(no, no, yes, no, dc_body_bytes, dc_all_bytes, dc_pos, "payload too large")
                 end
             end
@@ -622,14 +761,14 @@ module MiniServeHttp
                     set dc_trailer_nl to chunk_find_lf(dc_all_bytes, dc_trailer_pos)
                     if dc_trailer_nl is nothing then
                         if is_number(dc_max_header) then
-                            if length(dc_all_bytes) - dc_trailer_pos > dc_max_header then
+                            if dc_total - dc_trailer_pos > dc_max_header then
                                 give back chunk_decode_result(no, no, no, yes, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "trailer too large")
                             end
                         end
                         give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "incomplete trailer")
                     end
                     set dc_trailer_len to dc_trailer_nl - dc_trailer_pos
-                    set dc_trailer_bytes to take(skip(dc_all_bytes, dc_trailer_pos), dc_trailer_len)
+                    set dc_trailer_bytes to chunk_bytes_slice(dc_all_bytes, dc_trailer_pos, dc_trailer_len)
                     set dc_trailer_cr to no
                     if length(dc_trailer_bytes) > 0 then
                         if dc_trailer_bytes[length(dc_trailer_bytes) - 1] is 13 then
@@ -673,23 +812,26 @@ module MiniServeHttp
                 end
                 give back chunk_decode_result(yes, no, no, no, dc_body_bytes, dc_all_bytes, dc_trailer_pos, "")
             end
-            if length(dc_all_bytes) - dc_data_start < dc_size then
+            if dc_total - dc_data_start < dc_size then
                 give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_data_start, "incomplete chunk")
             end
-            set dc_chunk_bytes to take(skip(dc_all_bytes, dc_data_start), dc_size)
-            for each dc_chunk_byte in dc_chunk_bytes
-                set dc_body_bytes to push(dc_body_bytes, dc_chunk_byte)
+            set dc_chunk_i to dc_data_start
+            set dc_chunk_end to dc_data_start + dc_size
+            while dc_chunk_i < dc_chunk_end
+                append("dc_body_bytes", dc_all_bytes[dc_chunk_i])
+                set dc_chunk_i to dc_chunk_i + 1
             end
+            set dc_body_len to dc_body_len + dc_size
             set dc_pos to dc_data_start + dc_size
             if is_number(dc_max) then
-                if length(dc_body_bytes) > dc_max then
+                if dc_body_len > dc_max then
                     give back chunk_decode_result(no, no, yes, no, dc_body_bytes, dc_all_bytes, dc_pos, "payload too large")
                 end
             end
-            if length(dc_all_bytes) - dc_pos is 0 then
+            if dc_total - dc_pos is 0 then
                 give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "incomplete chunk terminator")
             end
-            if length(dc_all_bytes) - dc_pos < 2 and dc_all_bytes[dc_pos] is 13 then
+            if dc_total - dc_pos < 2 and dc_all_bytes[dc_pos] is 13 then
                 give back chunk_decode_result(no, yes, no, no, dc_body_bytes, dc_all_bytes, dc_pos, "incomplete chunk terminator")
             end
             if dc_all_bytes[dc_pos] is not 13 or dc_all_bytes[dc_pos + 1] is not 10 then
@@ -722,33 +864,65 @@ module MiniServeHttp
         give back {ok: no, need_more: dcb_decoded.need_more, oversized: dcb_decoded.oversized, header_oversized: dcb_decoded.header_oversized, body_bytes: dcb_body_bytes, consumed: dcb_decoded.consumed, message: dcb_decoded.message}
     end
 
-    to parse_request_bounded(pr_raw, pr_max_body, pr_max_header)
+    to parse_request_bounded_at(pr_raw, pr_offset, pr_max_body, pr_max_header)
         import MiniServeText
         if not is_text(pr_raw) then
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "request must be text", fatal: yes}
         end
-        if is_number(pr_max_body) then
+        set pr_start to 0
+        if is_number(pr_offset) and pr_offset is pr_offset then
+            set pr_start to floor(pr_offset)
+        end
+        if pr_start < 0 then
+            set pr_start to 0
+        end
+        if pr_start > length(pr_raw) then
+            set pr_start to length(pr_raw)
+        end
+        if pr_max_body is not nothing then
+            if MiniServeText.is_finite_safe_number(pr_max_body) is no then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid limit", fatal: yes}
+            end
             if pr_max_body < 0 then
                 set pr_max_body to 0
+            else
+                set pr_max_body to floor(pr_max_body)
             end
         end
-        if is_number(pr_max_header) then
+        if pr_max_header is not nothing then
+            if MiniServeText.is_finite_safe_number(pr_max_header) is no then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid limit", fatal: yes}
+            end
             if pr_max_header < 0 then
                 set pr_max_header to 0
+            else
+                set pr_max_header to floor(pr_max_header)
             end
         end
-        set pr_head to find_header_end(pr_raw)
+        set pr_head to find_header_end_bounded(pr_raw, pr_start, pr_max_header)
         if pr_head.found is no then
-            set pr_incomplete_clean to pr_raw
+            set pr_remain_chars to length(pr_raw) - pr_start
+            if pr_max_header is not nothing then
+                if is_number(pr_max_header) then
+                    if pr_remain_chars > pr_max_header then
+                        // The header is already longer than the configured byte cap
+                        // (characters are never more numerous than UTF-8 bytes).
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+                    end
+                end
+            end
+            set pr_incomplete_clean to MiniServeText.slice_safe(pr_raw, pr_start, pr_remain_chars)
             if ends_with(pr_incomplete_clean, "\r") then
                 set pr_incomplete_clean to MiniServeText.slice_safe(pr_incomplete_clean, 0, length(pr_incomplete_clean) - 1)
             end
             if has_invalid_line_endings(pr_incomplete_clean) is yes then
                 give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid line ending", fatal: yes}
             end
-            if is_number(pr_max_header) then
-                if MiniServeText.byte_length(pr_raw) > pr_max_header then
-                    give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+            if pr_max_header is not nothing then
+                if is_number(pr_max_header) then
+                    if MiniServeText.byte_length(pr_incomplete_clean) > pr_max_header then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+                    end
                 end
             end
             give back {ok: no, need_more: yes, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "incomplete headers", fatal: no}
@@ -756,12 +930,14 @@ module MiniServeHttp
         if pr_head.width is not 4 then
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid line ending", fatal: yes}
         end
-        if is_number(pr_max_header) then
-            if MiniServeText.byte_length(MiniServeText.slice_safe(pr_raw, 0, pr_head.index + pr_head.width)) > pr_max_header then
-                give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+        if pr_max_header is not nothing then
+            if is_number(pr_max_header) then
+                if MiniServeText.byte_length(MiniServeText.slice_safe(pr_raw, pr_start, pr_head.index + pr_head.width)) > pr_max_header then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+                end
             end
         end
-        set pr_header_text to MiniServeText.slice_safe(pr_raw, 0, pr_head.index)
+        set pr_header_text to MiniServeText.slice_safe(pr_raw, pr_start, pr_head.index)
         if has_invalid_line_endings(pr_header_text) is yes then
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid line ending", fatal: yes}
         end
@@ -798,6 +974,7 @@ module MiniServeHttp
             set pr_i to pr_i + 1
         end
         set pr_body_start to pr_head.index + pr_head.width
+        set pr_body_abs to pr_start + pr_body_start
         set pr_body to ""
         set pr_consumed to pr_body_start
         set pr_length to 0
@@ -866,8 +1043,25 @@ module MiniServeHttp
             end
             set pr_chunked to yes
         end
+        set pr_avail_chars to length(pr_raw) - pr_body_abs
+        if pr_avail_chars < 0 then
+            set pr_avail_chars to 0
+        end
         if pr_chunked is yes then
-            set pr_decoded to decode_chunked_limited(MiniServeText.slice_safe(pr_raw, pr_body_start, length(pr_raw) - pr_body_start), pr_max_body, pr_max_header, pr_head.width)
+            set pr_chunk_window to 512
+            set pr_decoded to nothing
+            while yes
+                set pr_chunk_len to pr_chunk_window
+                if pr_chunk_len > pr_avail_chars then
+                    set pr_chunk_len to pr_avail_chars
+                end
+                set pr_chunk_slice to MiniServeText.slice_safe(pr_raw, pr_body_abs, pr_chunk_len)
+                set pr_decoded to decode_chunked_limited(pr_chunk_slice, pr_max_body, pr_max_header, pr_head.width)
+                if pr_decoded.ok is yes or pr_decoded.need_more is no or pr_chunk_len >= pr_avail_chars then
+                    break
+                end
+                set pr_chunk_window to pr_chunk_window * 2
+            end
             if pr_decoded.ok is no then
                 give back {ok: no, need_more: pr_decoded.need_more, oversized: pr_decoded.oversized, header_oversized: pr_decoded.header_oversized, consumed: 0, request: nothing, message: pr_decoded.message, fatal: pr_decoded.need_more is no}
             end
@@ -879,7 +1073,15 @@ module MiniServeHttp
                     give back {ok: no, need_more: no, oversized: yes, header_oversized: no, consumed: 0, request: nothing, message: "payload too large", fatal: yes}
                 end
             end
-            set pr_remainder to MiniServeText.slice_safe(pr_raw, pr_body_start, length(pr_raw) - pr_body_start)
+            // A content-length body consumes at most pr_length characters
+            // (UTF-8 characters are never longer than one byte each). Slice
+            // only that bounded window so a long pipelined tail is not copied
+            // for every request.
+            set pr_remainder_chars to pr_avail_chars
+            if pr_remainder_chars > pr_length then
+                set pr_remainder_chars to pr_length
+            end
+            set pr_remainder to MiniServeText.slice_safe(pr_raw, pr_body_abs, pr_remainder_chars)
             if MiniServeText.byte_length(pr_remainder) < pr_length then
                 give back {ok: no, need_more: yes, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "incomplete body", fatal: no}
             end
@@ -915,6 +1117,10 @@ module MiniServeHttp
         end
         set pr_request to {method: pr_line_result.method, target: pr_target.target, path: pr_target.path, raw_path: pr_target.raw_path, query: pr_target.query, query_params: pr_query_params, version: pr_line_result.version, headers: pr_headers, body: pr_body, params: []}
         give back {ok: yes, need_more: no, oversized: no, header_oversized: no, consumed: pr_consumed, request: pr_request, message: "", fatal: no}
+    end
+
+    to parse_request_bounded(pr_raw, pr_max_body, pr_max_header)
+        give back parse_request_bounded_at(pr_raw, 0, pr_max_body, pr_max_header)
     end
 
     to parse_request(pq_raw)
@@ -1146,24 +1352,24 @@ module MiniServeHttp
             set sr_no_body to yes
         end
         set sr_clean_headers to []
-        set sr_seen_length to no
+        set sr_head_length to nothing
+        if is_record(sr_response) then
+            if MiniServeText.is_finite_safe_number(sr_response.head_length) is yes then
+                if sr_response.head_length >= 0 and floor(sr_response.head_length) is sr_response.head_length then
+                    set sr_head_length to floor(sr_response.head_length)
+                end
+            end
+        end
         for each sr_header in sr_headers
             if is_record(sr_header) then
                 if is_text(sr_header.name) and is_text(sr_header.value) then
                     if is_header_token(sr_header.name) is yes and has_control_char(sr_header.value) is no then
                         set sr_clean_name to lowercase(sr_header.name)
-                        // Responses are always length-framed by this serializer;
-                        // never emit Transfer-Encoding or duplicate Content-Length.
-                        if sr_clean_name is not "transfer-encoding" then
-                            if sr_clean_name is "content-length" then
-                                set sr_length_value to MiniServeText.parse_uint(trim(sr_header.value))
-                                if sr_seen_length is no and sr_length_value is not nothing then
-                                    set sr_clean_headers to push(sr_clean_headers, {name: "Content-Length", value: to_text(sr_length_value)})
-                                    set sr_seen_length to yes
-                                end
-                            else
-                                set sr_clean_headers to push(sr_clean_headers, {name: sr_header.name, value: sr_header.value})
-                            end
+                        // Responses are always length-framed by this serializer from
+                        // the actual body or validated internal metadata; never trust
+                        // caller Content-Length or emit Transfer-Encoding.
+                        if sr_clean_name is not "transfer-encoding" and sr_clean_name is not "content-length" then
+                            set sr_clean_headers to push(sr_clean_headers, {name: sr_header.name, value: sr_header.value})
                         end
                     end
                 end
@@ -1175,11 +1381,16 @@ module MiniServeHttp
                 set sr_headers to header_set(sr_headers, sr_secure.name, sr_secure.value)
             end
         end
+        set sr_body_bytes to MiniServeText.byte_length(sr_body)
         if sr_status is 204 then
             set sr_headers to header_remove(sr_headers, "Content-Length")
             set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
         else if sr_status is 304 then
             set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+            set sr_headers to header_remove(sr_headers, "Content-Length")
+            if sr_head_length is not nothing then
+                set sr_headers to header_set(sr_headers, "Content-Length", to_text(sr_head_length))
+            end
         else if sr_status is 205 then
             set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
         else if sr_status >= 100 and sr_status < 200 then
@@ -1190,8 +1401,18 @@ module MiniServeHttp
             set sr_headers to header_set(sr_headers, "Content-Length", "0")
         else if sr_status is not 204 and sr_status is not 304 then
             if sr_status < 100 or sr_status >= 200 then
-                if sr_method is not "HEAD" or header_get(sr_headers, "Content-Length") is nothing then
-                    set sr_headers to header_set(sr_headers, "Content-Length", to_text(MiniServeText.byte_length(sr_body)))
+                // GET/error/range framing comes from the actual emitted body.
+                // HEAD emits no body: when the handler supplied the body it is
+                // measured; otherwise only validated internal head_length
+                // metadata (range/multipart HEAD) is allowed, never caller input.
+                if sr_method is not "HEAD" then
+                    set sr_headers to header_set(sr_headers, "Content-Length", to_text(sr_body_bytes))
+                else if sr_body_bytes > 0 then
+                    set sr_headers to header_set(sr_headers, "Content-Length", to_text(sr_body_bytes))
+                else if sr_head_length is not nothing then
+                    set sr_headers to header_set(sr_headers, "Content-Length", to_text(sr_head_length))
+                else
+                    set sr_headers to header_set(sr_headers, "Content-Length", "0")
                 end
             end
         end
@@ -1292,6 +1513,16 @@ module MiniServeHttp
 
     to byte_slice_text(bst_text, bst_start, bst_finish)
         import MiniServeText
+        // Copy the requested byte window in one pass. The previous
+        // take/skip pair copied the whole prefix and suffix on every range,
+        // so 64 small ranges near the end of a 16 MiB body amplified work to
+        // roughly a gigabyte of copying.
+        if not is_text(bst_text) then
+            give back ""
+        end
+        if not is_number(bst_start) or not is_number(bst_finish) then
+            give back ""
+        end
         set bst_bytes to bytes_from_text(bst_text)
         set bst_total to length(bst_bytes)
         set bst_from to floor(bst_start)
@@ -1302,17 +1533,59 @@ module MiniServeHttp
         if bst_to >= bst_total then
             set bst_to to bst_total - 1
         end
-        if bst_to < bst_from then
+        if bst_to < bst_from or bst_from >= bst_total then
             give back ""
         end
-        set bst_count to bst_to - bst_from + 1
+        set bst_out_bytes to []
+        set bst_i to bst_from
+        while bst_i <= bst_to
+            append("bst_out_bytes", bst_bytes[bst_i])
+            set bst_i to bst_i + 1
+        end
         set bst_out to ""
         try
-            set bst_out to bytes_text(skip(take(bst_bytes, bst_to + 1), bst_from))
+            set bst_out to bytes_text(bst_out_bytes)
         catch error
             set bst_out to ""
         end
         give back bst_out
+    end
+
+    to byte_slice_text_checked(bstc_text, bstc_start, bstc_finish)
+        import MiniServeText
+        // Distinguish an empty valid window from an unrepresentable slice that
+        // splits a UTF-8 code point. Splitting multibyte characters cannot be
+        // represented by Redblue's text type, so callers must fail closed or
+        // ignore the range instead of emitting an empty/corrupt body.
+        if not is_text(bstc_text) or not is_number(bstc_start) or not is_number(bstc_finish) then
+            give back {ok: no, text: "", message: "invalid byte slice"}
+        end
+        set bstc_bytes to bytes_from_text(bstc_text)
+        set bstc_total to length(bstc_bytes)
+        set bstc_from to floor(bstc_start)
+        set bstc_to to floor(bstc_finish)
+        if bstc_from < 0 then
+            set bstc_from to 0
+        end
+        if bstc_to >= bstc_total then
+            set bstc_to to bstc_total - 1
+        end
+        if bstc_to < bstc_from or bstc_from >= bstc_total then
+            give back {ok: yes, text: "", message: ""}
+        end
+        set bstc_out_bytes to []
+        set bstc_i to bstc_from
+        while bstc_i <= bstc_to
+            append("bstc_out_bytes", bstc_bytes[bstc_i])
+            set bstc_i to bstc_i + 1
+        end
+        set bstc_out to ""
+        try
+            set bstc_out to bytes_text(bstc_out_bytes)
+        catch error
+            give back {ok: no, text: "", message: "range splits UTF-8 code point"}
+        end
+        give back {ok: yes, text: bstc_out, message: ""}
     end
 
     to parse_range_part(prp_text, prp_total)
@@ -1392,8 +1665,15 @@ module MiniServeHttp
         set prs_ranges to []
         set prs_any to no
         set prs_all_unsat to yes
+        set prs_seen to 0
         for each prs_part in text.split(prs_body, ",")
             if trim(prs_part) is not "" then
+                set prs_seen to prs_seen + 1
+                // Refuse oversized range lists before parsing or sorting so a
+                // giant multi-range header cannot drive quadratic work.
+                if prs_seen > MSH_MAX_RANGES then
+                    give back {ok: no, ranges: [], unsatisfiable: no}
+                end
                 set prs_parsed to parse_range_part(prs_part, prs_total)
                 if prs_parsed.ok is no then
                     give back {ok: no, ranges: [], unsatisfiable: no}
@@ -1508,6 +1788,10 @@ module MiniServeHttp
         if mpr_head is yes then
             set mpr_length to MiniServeText.byte_length("--" + mpr_boundary + "--" + MSH_CRLF)
             for each mpr_range in mpr_ranges
+                set mpr_head_slice to byte_slice_text_checked(mpr_body, mpr_range.start, mpr_range.finish)
+                if mpr_head_slice.ok is no then
+                    give back nothing
+                end
                 set mpr_from to floor(mpr_range.start)
                 set mpr_to to floor(mpr_range.finish)
                 if mpr_from < 0 then
@@ -1526,11 +1810,17 @@ module MiniServeHttp
                 set mpr_length to mpr_length + MiniServeText.byte_length(mpr_head_text) + mpr_piece_length + 2
             end
             set mpr_headers to header_add(mpr_headers, "Content-Length", to_text(mpr_length))
-            give back make_response(206, mpr_headers, "")
+            set mpr_head_response to make_response(206, mpr_headers, "")
+            set mpr_head_response.head_length to mpr_length
+            give back mpr_head_response
         end
         set mpr_parts to []
         for each mpr_range in mpr_ranges
-            set mpr_piece to byte_slice_text(mpr_body, mpr_range.start, mpr_range.finish)
+            set mpr_slice to byte_slice_text_checked(mpr_body, mpr_range.start, mpr_range.finish)
+            if mpr_slice.ok is no then
+                give back nothing
+            end
+            set mpr_piece to mpr_slice.text
             set mpr_part_head to "--" + mpr_boundary + MSH_CRLF
             set mpr_part_head to mpr_part_head + "Content-Type: " + mpr_type + MSH_CRLF
             set mpr_part_head to mpr_part_head + "Content-Range: " + content_range_header(mpr_range.start, mpr_range.finish, mpr_total) + MSH_CRLF + MSH_CRLF
@@ -1589,6 +1879,10 @@ module MiniServeHttp
             set rrs_headers to header_add(rrs_headers, "ETag", rrs_etag)
             set rrs_headers to header_add(rrs_headers, "Cache-Control", "no-cache")
             if rrs_head is yes then
+                set rrs_head_slice to byte_slice_text_checked(rrs_body, rrs_range.start, rrs_range.finish)
+                if rrs_head_slice.ok is no then
+                    give back nothing
+                end
                 set rrs_from to floor(rrs_range.start)
                 set rrs_to to floor(rrs_range.finish)
                 if rrs_from < 0 then
@@ -1602,10 +1896,15 @@ module MiniServeHttp
                     set rrs_length to rrs_to - rrs_from + 1
                 end
                 set rrs_headers to header_add(rrs_headers, "Content-Length", to_text(rrs_length))
-                give back make_response(206, rrs_headers, "")
+                set rrs_head_response to make_response(206, rrs_headers, "")
+                set rrs_head_response.head_length to rrs_length
+                give back rrs_head_response
             end
-            set rrs_piece to byte_slice_text(rrs_body, rrs_range.start, rrs_range.finish)
-            give back make_response(206, rrs_headers, rrs_piece)
+            set rrs_slice to byte_slice_text_checked(rrs_body, rrs_range.start, rrs_range.finish)
+            if rrs_slice.ok is no then
+                give back nothing
+            end
+            give back make_response(206, rrs_headers, rrs_slice.text)
         end
         set rrs_multipart_head to no
         if rrs_head is yes then

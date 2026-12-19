@@ -6,21 +6,57 @@ module MiniServeText
     constant MST_OCTET_TYPE to "application/octet-stream"
     constant MST_HEX_UPPER to "0123456789ABCDEF"
 
+    to is_finite_safe_number(fs_value)
+        if not is_number(fs_value) then
+            give back no
+        end
+        if fs_value is not fs_value then
+            give back no
+        end
+        if fs_value < -9007199254740991 or fs_value > 9007199254740991 then
+            give back no
+        end
+        give back yes
+    end
+
+    to safe_floor(sf_value)
+        if is_finite_safe_number(sf_value) is no then
+            give back nothing
+        end
+        give back floor(sf_value)
+    end
+
+    to checked_integer(ci_value, ci_minimum, ci_maximum)
+        if is_finite_safe_number(ci_value) is no then
+            give back nothing
+        end
+        if floor(ci_value) is not ci_value then
+            give back nothing
+        end
+        if ci_value < ci_minimum or ci_value > ci_maximum then
+            give back nothing
+        end
+        if ci_value is 0 then
+            give back 0
+        end
+        give back ci_value
+    end
+
     to slice_safe(ts_value, ts_start, ts_count)
         if not is_text(ts_value) then
             give back ""
         end
-        if not is_number(ts_start) or not is_number(ts_count) then
+        set ts_start_ok to safe_floor(ts_start)
+        set ts_count_ok to safe_floor(ts_count)
+        if ts_start_ok is nothing or ts_count_ok is nothing then
             give back ""
         end
-        set ts_start_ok to floor(ts_start)
         if ts_start_ok < 0 then
             set ts_start_ok to 0
         end
         if ts_start_ok > length(ts_value) then
             set ts_start_ok to length(ts_value)
         end
-        set ts_count_ok to floor(ts_count)
         if ts_count_ok < 0 then
             set ts_count_ok to 0
         end
@@ -38,13 +74,14 @@ module MiniServeText
         if not is_text(tc_value) then
             give back ""
         end
-        if not is_number(tc_index) then
+        set tc_index_ok to safe_floor(tc_index)
+        if tc_index_ok is nothing then
             give back ""
         end
-        if tc_index < 0 or tc_index >= length(tc_value) then
+        if tc_index_ok < 0 or tc_index_ok >= length(tc_value) then
             give back ""
         end
-        give back text.slice(tc_value, tc_index, 1)
+        give back text.slice(tc_value, tc_index_ok, 1)
     end
 
     to byte_length(tb_value)
@@ -242,12 +279,11 @@ module MiniServeText
     end
 
     to percent_decode(pd_text, pd_plus)
+        // Fail closed: an invalid escape must never be echoed back to callers,
+        // otherwise a caller could double-decode or confuse path validation.
         set pd_result to percent_decode_checked(pd_text, pd_plus)
         if pd_result.ok is yes then
             give back pd_result.text
-        end
-        if is_text(pd_text) then
-            give back pd_text
         end
         give back ""
     end
@@ -331,8 +367,29 @@ module MiniServeText
         give back ue_out
     end
 
+    to url_escape_query(ueq_text)
+        if not is_text(ueq_text) then
+            give back ""
+        end
+        set ueq_safe to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/?%"
+        set ueq_out to ""
+        for each ueq_byte in bytes_from_text(ueq_text)
+            if ueq_byte >= 0 and ueq_byte <= 127 then
+                set ueq_char to bytes_text([ueq_byte])
+                if text.index_of(ueq_safe, ueq_char) is not nothing then
+                    set ueq_out to ueq_out + ueq_char
+                else
+                    set ueq_out to ueq_out + "%" + char_at(MST_HEX_UPPER, floor(ueq_byte / 16)) + char_at(MST_HEX_UPPER, ueq_byte % 16)
+                end
+            else
+                set ueq_out to ueq_out + "%" + char_at(MST_HEX_UPPER, floor(ueq_byte / 16)) + char_at(MST_HEX_UPPER, ueq_byte % 16)
+            end
+        end
+        give back ueq_out
+    end
+
     to format_size(fs_bytes)
-        if not is_number(fs_bytes) then
+        if is_finite_safe_number(fs_bytes) is no then
             give back "-"
         end
         if fs_bytes < 0 then

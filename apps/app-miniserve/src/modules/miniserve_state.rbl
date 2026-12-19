@@ -12,6 +12,10 @@ module MiniServeState
     constant MSS_MAX_RECOVERY_DEPTH to 8
     constant MSS_MAX_RECOVERY_ENTRIES to 10000
     constant MSS_MAX_LOCK_BYTES to 65536
+    constant MSS_MAX_CHECKSUM_BYTES to 128
+    constant MSS_MAX_CONFIG_BYTES to 16777216
+    constant MSS_JOURNAL_LOCK_MARKER to 1
+    constant MSS_JOURNAL_LOCK_STALE_SECONDS to 300
 
     to mss_nonblank(mss_value)
         if not is_text(mss_value) then
@@ -112,8 +116,18 @@ module MiniServeState
         if aw_temporary is "" then
             give back {ok: no, path: aw_path, message: "cannot choose a temporary path for " + aw_path}
         end
+        set aw_created to no
         try
-            files.write(aw_temporary, aw_text)
+            set aw_created to files.create_exclusive(aw_temporary, aw_text)
+        catch error of Error aw_problem
+            remove_quiet(aw_temporary)
+            give back {ok: no, path: aw_path, message: "cannot write " + aw_path + ": " + aw_problem.message}
+        end
+        if aw_created is not yes then
+            remove_quiet(aw_temporary)
+            give back {ok: no, path: aw_path, message: "cannot create exclusive temporary file for " + aw_path}
+        end
+        try
             files.rename(aw_temporary, aw_path)
         catch error of Error aw_problem
             remove_quiet(aw_temporary)
@@ -132,6 +146,11 @@ module MiniServeState
         set scm_right_bytes to bytes_from_text(scm_right)
         set scm_left_len to length(scm_left_bytes)
         set scm_right_len to length(scm_right_bytes)
+        // Bound the comparison so an attacker-controlled checksum cannot force
+        // an arbitrarily long constant-time loop (CPU/DoS vector).
+        if scm_left_len > MSS_MAX_CHECKSUM_BYTES or scm_right_len > MSS_MAX_CHECKSUM_BYTES then
+            give back no
+        end
         set scm_max to scm_left_len
         if scm_right_len > scm_max then
             set scm_max to scm_right_len
@@ -206,6 +225,9 @@ module MiniServeState
         end
         if floor(si_value) is not si_value then
             give back nothing
+        end
+        if si_value is 0 then
+            give back 0
         end
         give back si_value
     end
@@ -327,8 +349,33 @@ module MiniServeState
         if not mss_nonblank(rb_path) then
             give back {ok: no, exists: no, text: "", message: "no path given"}
         end
-        if files.exists(rb_path) is no then
-            give back {ok: no, exists: no, text: "", message: "file not found: " + rb_path}
+        if not is_number(rb_limit) or rb_limit is not rb_limit or rb_limit < 0 or rb_limit > 9007199254740991 then
+            give back {ok: no, exists: no, text: "", message: "invalid read limit"}
+        end
+        set rb_limit_value to floor(rb_limit)
+        set rb_meta to nothing
+        try
+            set rb_meta to path.lstat(rb_path)
+        catch error
+            if files.exists(rb_path) is no then
+                give back {ok: no, exists: no, text: "", message: "file not found: " + rb_path}
+            end
+            give back {ok: no, exists: yes, text: "", message: "cannot inspect file"}
+        end
+        if not is_record(rb_meta) then
+            give back {ok: no, exists: yes, text: "", message: "cannot inspect file"}
+        end
+        if rb_meta.is_symlink is yes or rb_meta.kind is "symlink" then
+            give back {ok: no, exists: yes, text: "", message: "path is a symbolic link"}
+        end
+        if rb_meta.kind is not "file" then
+            give back {ok: no, exists: yes, text: "", message: "path is not a regular file"}
+        end
+        if not is_number(rb_meta.size) or rb_meta.size is not rb_meta.size or rb_meta.size < 0 or rb_meta.size > 9007199254740991 then
+            give back {ok: no, exists: yes, text: "", message: "cannot determine file size"}
+        end
+        if floor(rb_meta.size) > rb_limit_value then
+            give back {ok: no, exists: yes, text: "", message: "journal file is too large"}
         end
         set rb_text to ""
         try
@@ -336,7 +383,7 @@ module MiniServeState
         catch error of Error rb_problem
             give back {ok: no, exists: yes, text: "", message: rb_problem.message}
         end
-        if is_number(rb_limit) and rb_limit >= 0 and length(bytes_from_text(rb_text)) > rb_limit then
+        if length(bytes_from_text(rb_text)) > rb_limit_value then
             give back {ok: no, exists: yes, text: "", message: "journal file is too large"}
         end
         give back {ok: yes, exists: yes, text: rb_text, message: ""}
@@ -422,7 +469,13 @@ module MiniServeState
         set jl_entries to []
         if jl_limit > 0 then
             set jl_index to length(jl_lines) - 1
+            set jl_selected_scan to 0
             while jl_index >= 0 and length(jl_entries) < jl_limit
+                if jl_selected_scan >= MSS_MAX_JOURNAL_SCAN_LINES then
+                    set jl_result.truncated to yes
+                    break
+                end
+                set jl_selected_scan to jl_selected_scan + 1
                 set jl_line to jl_lines[jl_index]
                 if trim(jl_line) is not "" then
                     if length(bytes_from_text(jl_line)) <= MSS_MAX_JOURNAL_LINE then
@@ -557,12 +610,11 @@ module MiniServeState
         if files.exists(cr_path) is no then
             give back {ok: no, data: nothing, path: cr_path, message: "config not found: " + cr_path}
         end
-        set cr_text to ""
-        try
-            set cr_text to files.read(cr_path)
-        catch error of Error cr_problem
-            give back {ok: no, data: nothing, path: cr_path, message: cr_problem.message}
+        set cr_read to mss_read_bounded(cr_path, MSS_MAX_CONFIG_BYTES)
+        if cr_read.ok is no then
+            give back {ok: no, data: nothing, path: cr_path, message: cr_read.message}
         end
+        set cr_text to cr_read.text
         set cr_decoded to config_decode(cr_text)
         if cr_decoded.ok is no then
             give back {ok: no, data: nothing, path: cr_path, message: cr_decoded.message}
@@ -600,18 +652,22 @@ module MiniServeState
         if ld_payload.format is not MSS_LOCK_FORMAT then
             give back {ok: no, lock: nothing, message: "lock format mismatch"}
         end
-        if is_number(ld_payload.version) then
+        if not is_number(ld_payload.version) then
+            give back {ok: no, lock: nothing, message: "lock version is missing"}
+        end
+        if mss_safe_integer(ld_payload.version, 1, MSS_FORMAT_VERSION) is nothing then
+            if mss_safe_integer(ld_payload.version, -9007199254740991, 9007199254740991) is nothing then
+                give back {ok: no, lock: nothing, message: "lock version is invalid"}
+            end
             if floor(ld_payload.version) is not ld_payload.version then
                 give back {ok: no, lock: nothing, message: "lock version is invalid"}
             end
-            if ld_payload.version < 1 or ld_payload.version > MSS_FORMAT_VERSION then
-                give back {ok: no, lock: nothing, message: "lock version is unsupported"}
-            end
+            give back {ok: no, lock: nothing, message: "lock version is unsupported"}
         end
         if not is_number(ld_payload.pid) then
             give back {ok: no, lock: nothing, message: "lock pid is missing"}
         end
-        if floor(ld_payload.pid) is not ld_payload.pid or ld_payload.pid <= 0 then
+        if mss_safe_integer(ld_payload.pid, 1, 9007199254740991) is nothing then
             give back {ok: no, lock: nothing, message: "lock pid is invalid"}
         end
         if not is_text(ld_payload.token) then
@@ -623,6 +679,12 @@ module MiniServeState
         if not is_number(ld_payload.created) then
             give back {ok: no, lock: nothing, message: "lock creation time is missing"}
         end
+        if mss_safe_integer(ld_payload.created, 0, 9007199254740991) is nothing then
+            give back {ok: no, lock: nothing, message: "lock creation time is invalid"}
+        end
+        // Canonicalize negative zero and integral values before callers use them.
+        set ld_payload.created to mss_safe_integer(ld_payload.created, 0, 9007199254740991)
+        set ld_payload.pid to mss_safe_integer(ld_payload.pid, 1, 9007199254740991)
         give back {ok: yes, lock: ld_payload, message: ""}
     end
 
@@ -667,20 +729,49 @@ module MiniServeState
         end
         set al_status to lock_status(al_path, al_marker)
         set al_recovered to no
-        if al_status.exists is yes and al_status.alive is yes and al_status.owned is no then
+        if al_status.exists is yes and al_status.alive is yes then
             give back {ok: no, acquired: no, recovered: no, lock: al_status.lock, message: "lock is held by a live process"}
-        end
-        if al_status.exists is yes and al_status.owned is yes then
-            give back {ok: yes, acquired: yes, recovered: no, lock: al_status.lock, message: "lock is already held by this process"}
         end
         if al_status.exists is yes and al_status.alive is no then
             set al_recovered to yes
         end
         set al_lock to new_lock(al_marker)
         set al_encoded to json.stringify(al_lock)
-        set al_written to atomic_write(al_path, hash_sha256(al_encoded) + " " + al_encoded + "\n")
-        if al_written.ok is no then
-            give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: al_written.message}
+        set al_content to hash_sha256(al_encoded) + " " + al_encoded + "\n"
+        // Create the lock atomically with an exclusive create. Reclaiming a
+        // stale lock re-reads it first so a lock that became live or belongs
+        // to a competing writer is never deleted.
+        if al_status.exists is yes then
+            set al_recheck to lock_status(al_path, al_marker)
+            if al_recheck.exists is yes and al_recheck.alive is yes then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: al_recheck.lock, message: "lock is held by a live process"}
+            end
+            if al_status.lock is not nothing and al_recheck.lock is not nothing then
+                if safe_checksum_match(al_status.lock.token, al_recheck.lock.token) is no then
+                    give back {ok: no, acquired: no, recovered: al_recovered, lock: al_recheck.lock, message: "lock was acquired by another process"}
+                end
+            end
+            try
+                files.delete(al_path)
+            catch error
+                set al_recovered to al_recovered
+            end
+        end
+        set al_created to no
+        try
+            set al_created to files.create_exclusive(al_path, al_content)
+        catch error
+            set al_created to no
+        end
+        if al_created is not yes then
+            set al_check to lock_read(al_path)
+            if al_check.ok is no then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: al_check.message}
+            end
+            if al_check.exists is yes and al_check.lock is not nothing then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: al_check.lock, message: "lock is held by a live process"}
+            end
+            give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: "lock was acquired by another process"}
         end
         set al_check to lock_read(al_path)
         if al_check.ok is no then
@@ -722,41 +813,43 @@ module MiniServeState
 
     to journal_lock_acquire(jla_path)
         set jla_lock_path to jla_path + ".lock"
-        set jla_status to lock_status(jla_lock_path, 0)
-        if jla_status.exists is yes and jla_status.alive is yes then
-            give back {ok: no, lock_path: jla_lock_path, token: "", message: "journal is locked by another writer"}
-        end
-        set jla_acquired to acquire_lock(jla_lock_path, 0, 0)
+        // Acquire atomically with a nonzero stale policy; no separate
+        // check-then-acquire window is used.
+        set jla_acquired to acquire_lock(jla_lock_path, MSS_JOURNAL_LOCK_MARKER, MSS_JOURNAL_LOCK_STALE_SECONDS)
         if jla_acquired.ok is no then
-            give back {ok: no, lock_path: jla_lock_path, token: "", message: "cannot lock journal: " + jla_acquired.message}
+            give back {ok: no, lock_path: jla_lock_path, token: "", message: "journal is locked by another writer: " + jla_acquired.message}
         end
         give back {ok: yes, lock_path: jla_lock_path, token: jla_acquired.lock.token, message: ""}
     end
 
     to journal_repair_locked(jrp_path, jrp_options)
         if not mss_nonblank(jrp_path) then
-            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "no journal path given"}
+            give back {ok: no, valid: 0, dropped: 0, backup: "", truncated: no, message: "no journal path given"}
         end
         if files.exists(jrp_path) is no then
-            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "journal not found: " + jrp_path}
+            give back {ok: no, valid: 0, dropped: 0, backup: "", truncated: no, message: "journal not found: " + jrp_path}
         end
         set jrp_read to mss_read_bounded(jrp_path, MSS_MAX_JOURNAL_BYTES)
         if jrp_read.ok is no then
-            give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_read.message}
+            give back {ok: no, valid: 0, dropped: 0, backup: "", truncated: no, message: jrp_read.message}
         end
         set jrp_text to jrp_read.text
-        set jrp_backup to ""
-        if jrp_text is not "" then
-            set jrp_backup to jrp_path + ".bak"
-            set jrp_backup_write to atomic_write(jrp_backup, jrp_text)
-            if jrp_backup_write.ok is no then
-                give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_backup_write.message}
-            end
-        end
         set jrp_lines to []
         set jrp_valid to 0
         set jrp_dropped to 0
+        set jrp_scanned to 0
+        set jrp_truncated to no
+        set jrp_scan_truncated to no
+        if jrp_text is not "" and ends_with(jrp_text, "\n") is no then
+            set jrp_truncated to yes
+        end
         for each jrp_line in text.split(jrp_text, "\n")
+            if jrp_scanned >= MSS_MAX_JOURNAL_SCAN_LINES then
+                set jrp_truncated to yes
+                set jrp_scan_truncated to yes
+                break
+            end
+            set jrp_scanned to jrp_scanned + 1
             if trim(jrp_line) is not "" then
                 if length(bytes_from_text(jrp_line)) > MSS_MAX_JOURNAL_LINE then
                     set jrp_dropped to jrp_dropped + 1
@@ -771,15 +864,27 @@ module MiniServeState
                 end
             end
         end
+        // Never destructively rewrite a journal we could not scan completely.
+        if jrp_scan_truncated is yes then
+            give back {ok: no, valid: jrp_valid, dropped: jrp_dropped, backup: "", truncated: yes, message: "journal scan truncated"}
+        end
+        set jrp_backup to ""
+        if jrp_text is not "" then
+            set jrp_backup to jrp_path + ".bak"
+            set jrp_backup_write to atomic_write(jrp_backup, jrp_text)
+            if jrp_backup_write.ok is no then
+                give back {ok: no, valid: 0, dropped: 0, backup: "", truncated: jrp_truncated, message: jrp_backup_write.message}
+            end
+        end
         set jrp_content to ""
         if length(jrp_lines) > 0 then
             set jrp_content to join(jrp_lines, "\n") + "\n"
         end
         set jrp_written to atomic_write(jrp_path, jrp_content)
         if jrp_written.ok is no then
-            give back {ok: no, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: jrp_written.message}
+            give back {ok: no, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, truncated: jrp_truncated, message: jrp_written.message}
         end
-        give back {ok: yes, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: ""}
+        give back {ok: yes, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, truncated: jrp_truncated, message: ""}
     end
 
     to journal_compact_locked(jc_path, jc_options)
@@ -801,7 +906,17 @@ module MiniServeState
         set jc_lines to []
         set jc_total to 0
         set jc_invalid to 0
-        for each jc_line in text.split(jc_text, "\n")
+        set jc_scanned to 0
+        set jc_scan_truncated to no
+        set jc_unscanned to 0
+        set jc_all_lines to text.split(jc_text, "\n")
+        for each jc_line in jc_all_lines
+            if jc_scanned >= MSS_MAX_JOURNAL_SCAN_LINES then
+                set jc_truncated to yes
+                set jc_scan_truncated to yes
+                break
+            end
+            set jc_scanned to jc_scanned + 1
             if trim(jc_line) is not "" then
                 set jc_total to jc_total + 1
                 if length(bytes_from_text(jc_line)) > MSS_MAX_JOURNAL_LINE then
@@ -815,6 +930,18 @@ module MiniServeState
                     end
                 end
             end
+        end
+        if jc_scan_truncated is yes then
+            // Count remaining non-blank lines so dropped reflects records that
+            // were deliberately not scanned, and fail closed without rewrite.
+            set jc_index to jc_scanned
+            while jc_index < length(jc_all_lines)
+                if trim(jc_all_lines[jc_index]) is not "" then
+                    set jc_unscanned to jc_unscanned + 1
+                end
+                set jc_index to jc_index + 1
+            end
+            give back {ok: no, kept: 0, dropped: jc_invalid + jc_unscanned, invalid: jc_invalid, backup: "", truncated: yes, message: "journal scan truncated"}
         end
         set jc_limit to 0
         if is_record(jc_options) then
@@ -888,67 +1015,196 @@ module MiniServeState
         give back jc_result
     end
 
+    to journal_append_batch_hooked(jb_path, jb_records, jb_hook)
+        if not mss_nonblank(jb_path) then
+            give back {ok: yes, skipped: yes, bytes_before: 0, appended: "", message: ""}
+        end
+        if not is_list(jb_records) then
+            give back {ok: no, skipped: no, bytes_before: 0, appended: "", message: "journal records must be a list"}
+        end
+        set jb_added to ""
+        set jb_count to 0
+        for each jb_record in jb_records
+            set jb_encoded to journal_encode(jb_record)
+            if jb_encoded.ok is no then
+                give back {ok: no, skipped: no, bytes_before: 0, appended: "", message: jb_encoded.message}
+            end
+            if length(bytes_from_text(jb_encoded.line)) > MSS_MAX_JOURNAL_LINE then
+                give back {ok: no, skipped: no, bytes_before: 0, appended: "", message: "journal record is too large"}
+            end
+            set jb_added to jb_added + jb_encoded.line + "\n"
+            set jb_count to jb_count + 1
+        end
+        if jb_count is 0 then
+            give back {ok: yes, skipped: yes, bytes_before: 0, appended: "", message: ""}
+        end
+        // Serialize appends with the shared atomic lock primitive, acquired
+        // without a pre-check TOCTOU window and with a nonzero stale policy.
+        set jb_lock_path to jb_path + ".lock"
+        set jb_acquired to acquire_lock(jb_lock_path, MSS_JOURNAL_LOCK_MARKER, MSS_JOURNAL_LOCK_STALE_SECONDS)
+        if jb_acquired.ok is no then
+            give back {ok: no, skipped: no, bytes_before: 0, appended: "", message: "journal is locked by another writer"}
+        end
+        set jb_prefix to ""
+        set jb_existing_bytes to 0
+        set jb_file_existed to no
+        set jb_existing to ""
+        if files.exists(jb_path) is yes then
+            set jb_stat_ok to no
+            try
+                set jb_meta to path.lstat(jb_path)
+                if is_record(jb_meta) and is_number(jb_meta.size) and jb_meta.size is jb_meta.size and jb_meta.size >= 0 and jb_meta.size <= MSS_MAX_JOURNAL_BYTES then
+                    if jb_meta.is_symlink is yes or jb_meta.kind is "symlink" then
+                        set jb_stat_ok to no
+                    else if jb_meta.kind is not "file" then
+                        set jb_stat_ok to no
+                    else
+                        set jb_existing_bytes to floor(jb_meta.size)
+                        set jb_file_existed to yes
+                        set jb_stat_ok to yes
+                    end
+                end
+            catch error
+                set jb_stat_ok to no
+            end
+            if jb_stat_ok is no then
+                release_lock(jb_lock_path, jb_acquired.lock.token)
+                give back {ok: no, skipped: no, bytes_before: 0, appended: "", message: "cannot inspect journal size"}
+            end
+            if jb_existing_bytes > 0 then
+                // Always inspect the existing journal tail, including files
+                // larger than the old 64 KiB fast path, so a torn line without
+                // a trailing newline can never be silently concatenated with
+                // the next record. The read is bounded by MSS_MAX_JOURNAL_BYTES.
+                set jb_existing to ""
+                try
+                    set jb_existing to files.read(jb_path)
+                catch error
+                    release_lock(jb_lock_path, jb_acquired.lock.token)
+                    give back {ok: no, skipped: no, bytes_before: 0, appended: "", message: "cannot read journal tail"}
+                end
+                if length(bytes_from_text(jb_existing)) > MSS_MAX_JOURNAL_BYTES then
+                    release_lock(jb_lock_path, jb_acquired.lock.token)
+                    give back {ok: no, skipped: no, bytes_before: 0, appended: "", message: "journal file is too large"}
+                end
+                if jb_existing is not "" and ends_with(jb_existing, "\n") is no then
+                    set jb_prefix to "\n"
+                end
+            end
+        end
+        set jb_appended to jb_prefix + jb_added
+        set jb_added_bytes to length(bytes_from_text(jb_appended))
+        if jb_existing_bytes + jb_added_bytes > MSS_MAX_JOURNAL_BYTES then
+            release_lock(jb_lock_path, jb_acquired.lock.token)
+            give back {ok: no, skipped: no, bytes_before: jb_existing_bytes, appended: "", message: "journal file is too large"}
+        end
+        // True append avoids O(N^2) whole-file copy/rewrite on every record.
+        try
+            if jb_hook is nothing then
+                files.append(jb_path, jb_appended)
+            else
+                jb_hook(jb_path, jb_appended)
+            end
+        catch error of Error jb_problem
+            // A failed append may have written a partial prefix. Restore the
+            // exact pre-append contents (or remove a newly-created torn file)
+            // before releasing the lock so later readers never see a torn tail.
+            set jb_restore_ok to yes
+            if jb_file_existed is yes then
+                set jb_restored to atomic_write(jb_path, jb_existing)
+                if jb_restored.ok is no then
+                    set jb_restore_ok to no
+                end
+            else
+                remove_quiet(jb_path)
+                if files.exists(jb_path) is yes then
+                    set jb_restore_ok to no
+                end
+            end
+            release_lock(jb_lock_path, jb_acquired.lock.token)
+            if jb_restore_ok is no then
+                give back {ok: no, skipped: no, bytes_before: jb_existing_bytes, appended: "", message: "cannot append journal: " + jb_problem.message + "; rollback failed"}
+            end
+            give back {ok: no, skipped: no, bytes_before: jb_existing_bytes, appended: "", message: "cannot append journal: " + jb_problem.message}
+        end
+        set jb_released to release_lock(jb_lock_path, jb_acquired.lock.token)
+        if jb_released.ok is no then
+            give back {ok: no, skipped: no, bytes_before: jb_existing_bytes, appended: "", message: jb_released.message}
+        end
+        give back {ok: yes, skipped: no, bytes_before: jb_existing_bytes, appended: jb_appended, message: ""}
+    end
+
+    to journal_append_batch(jb_path, jb_records)
+        give back journal_append_batch_hooked(jb_path, jb_records, nothing)
+    end
+
+    to journal_remove_appended(jr_path, jr_offset, jr_expected)
+        import MiniServeHttp
+        if not mss_nonblank(jr_path) then
+            give back {ok: no, message: "no journal path given"}
+        end
+        if not is_number(jr_offset) or jr_offset is not jr_offset or jr_offset < 0 or floor(jr_offset) is not jr_offset then
+            give back {ok: no, message: "invalid journal offset"}
+        end
+        if not is_text(jr_expected) or jr_expected is "" then
+            give back {ok: no, message: "invalid journal segment"}
+        end
+        set jr_lock_path to jr_path + ".lock"
+        set jr_acquired to acquire_lock(jr_lock_path, MSS_JOURNAL_LOCK_MARKER, MSS_JOURNAL_LOCK_STALE_SECONDS)
+        if jr_acquired.ok is no then
+            give back {ok: no, message: "journal is locked by another writer"}
+        end
+        set jr_ok to no
+        set jr_message to ""
+        try
+            if files.exists(jr_path) is no then
+                set jr_message to "journal not found"
+            else
+                set jr_content to files.read(jr_path)
+                set jr_len to length(bytes_from_text(jr_content))
+                set jr_exp_len to length(bytes_from_text(jr_expected))
+                if jr_len > MSS_MAX_JOURNAL_BYTES then
+                    set jr_message to "journal file is too large"
+                else if jr_offset + jr_exp_len > jr_len then
+                    set jr_message to "journal segment missing"
+                else
+                    set jr_actual to MiniServeHttp.byte_slice_text(jr_content, jr_offset, jr_offset + jr_exp_len - 1)
+                    if jr_actual is not jr_expected then
+                        set jr_message to "journal segment changed"
+                    else
+                        set jr_new_prefix to ""
+                        if jr_offset > 0 then
+                            set jr_new_prefix to MiniServeHttp.byte_slice_text(jr_content, 0, jr_offset - 1)
+                        end
+                        set jr_new_suffix to ""
+                        if jr_offset + jr_exp_len < jr_len then
+                            set jr_new_suffix to MiniServeHttp.byte_slice_text(jr_content, jr_offset + jr_exp_len, jr_len - 1)
+                        end
+                        set jr_rewrote to atomic_write(jr_path, jr_new_prefix + jr_new_suffix)
+                        if jr_rewrote.ok is yes then
+                            set jr_ok to yes
+                        else
+                            set jr_message to jr_rewrote.message
+                        end
+                    end
+                end
+            end
+        catch error of Error jr_problem
+            set jr_message to jr_problem.message
+        end
+        release_lock(jr_lock_path, jr_acquired.lock.token)
+        if jr_ok is yes then
+            give back {ok: yes, message: ""}
+        end
+        give back {ok: no, message: jr_message}
+    end
+
     to journal_append(ja_path, ja_record)
         if not mss_nonblank(ja_path) then
             give back {ok: yes, skipped: yes, message: ""}
         end
-        set ja_encoded to journal_encode(ja_record)
-        if ja_encoded.ok is no then
-            give back {ok: no, skipped: no, message: ja_encoded.message}
-        end
-        if length(bytes_from_text(ja_encoded.line)) > MSS_MAX_JOURNAL_LINE then
-            give back {ok: no, skipped: no, message: "journal record is too large"}
-        end
-        // Serialize appends with the shared lock primitive and never read the
-        // whole journal on each write (which made repeated appends quadratic).
-        set ja_lock_path to ja_path + ".lock"
-        set ja_lock_status to lock_status(ja_lock_path, 0)
-        if ja_lock_status.exists is yes and ja_lock_status.alive is yes then
-            give back {ok: no, skipped: no, message: "journal is locked by another writer"}
-        end
-        set ja_acquired to acquire_lock(ja_lock_path, 0, 0)
-        if ja_acquired.ok is no then
-            give back {ok: no, skipped: no, message: "cannot lock journal: " + ja_acquired.message}
-        end
-        set ja_prefix to ""
-        set ja_existing_bytes to 0
-        set ja_existing to ""
-        if files.exists(ja_path) is yes then
-            // Only insert a newline when the existing journal does not already
-            // end on a record boundary; bound the read so a huge journal cannot
-            // force an unbounded allocation before appending.
-            set ja_existing_read to mss_read_bounded(ja_path, MSS_MAX_JOURNAL_BYTES)
-            if ja_existing_read.ok is no then
-                release_lock(ja_lock_path, ja_acquired.lock.token)
-                give back {ok: no, skipped: no, message: ja_existing_read.message}
-            end
-            set ja_existing to ja_existing_read.text
-            set ja_existing_bytes to length(bytes_from_text(ja_existing))
-            if ja_existing is not "" and ends_with(ja_existing, "\n") is no then
-                set ja_prefix to "\n"
-            end
-        end
-        set ja_added_bytes to length(bytes_from_text(ja_prefix + ja_encoded.line + "\n"))
-        if ja_existing_bytes + ja_added_bytes > MSS_MAX_JOURNAL_BYTES then
-            release_lock(ja_lock_path, ja_acquired.lock.token)
-            give back {ok: no, skipped: no, message: "journal file is too large"}
-        end
-        // Replace via a sibling temp + rename so a failed write cannot leave a
-        // partial journal record behind (rollback-safe append).
-        set ja_next_text to ja_prefix + ja_encoded.line + "\n"
-        if ja_existing_bytes > 0 and is_text(ja_existing) then
-            set ja_next_text to ja_existing + ja_next_text
-        end
-        set ja_written to atomic_write(ja_path, ja_next_text)
-        if ja_written.ok is no then
-            release_lock(ja_lock_path, ja_acquired.lock.token)
-            give back {ok: no, skipped: no, message: ja_written.message}
-        end
-        set ja_released to release_lock(ja_lock_path, ja_acquired.lock.token)
-        if ja_released.ok is no then
-            give back {ok: no, skipped: no, message: ja_released.message}
-        end
-        give back {ok: yes, skipped: no, message: ""}
+        set ja_batch to journal_append_batch(ja_path, [ja_record])
+        give back {ok: ja_batch.ok, skipped: ja_batch.skipped, message: ja_batch.message}
     end
 
     to is_temp_name(it_name)
@@ -973,9 +1229,19 @@ module MiniServeState
             if it_part is "" then
                 give back no
             end
-            for each it_byte in bytes_from_text(it_part)
-                if it_byte < 48 or it_byte > 57 then
-                    give back no
+            if it_i is 1 and length(it_part) >= 16 then
+                // Current generated names carry a CSPRNG UUID hex seed.
+                for each it_byte in bytes_from_text(it_part)
+                    if not ((it_byte >= 48 and it_byte <= 57) or (it_byte >= 97 and it_byte <= 102) or (it_byte >= 65 and it_byte <= 70)) then
+                        give back no
+                    end
+                end
+            else
+                // Legacy numeric test/temp suffixes and retry suffixes are numerals.
+                for each it_byte in bytes_from_text(it_part)
+                    if it_byte < 48 or it_byte > 57 then
+                        give back no
+                    end
                 end
             end
             set it_i to it_i + 1
@@ -984,42 +1250,50 @@ module MiniServeState
     end
 
     to mss_path_appears_directory_link(pdl_path)
-        // Fail-closed listing heuristic: without lstat/readlink any ambiguous
-        // probe or filesystem error is treated as a directory link.
+        // Fail closed on any missing component, symlink, or non-directory.
         set pdl_text to to_text(pdl_path)
         if not is_text(pdl_text) or trim(pdl_text) is "" then
             give back yes
         end
-        set pdl_name to path.filename(pdl_text)
-        if pdl_name is nothing then
-            give back yes
+        set pdl_clean to text.replace(pdl_text, "\\", "/")
+        set pdl_prefix to ""
+        if starts_with(pdl_clean, "/") then
+            set pdl_prefix to "/"
         end
-        set pdl_name_text to to_text(pdl_name)
-        if pdl_name_text is "" or pdl_name_text is "." or pdl_name_text is ".." then
-            give back yes
-        end
-        set pdl_parent to path.parent(pdl_text)
-        if pdl_parent is nothing then
-            give back yes
-        end
-        if files.exists(pdl_text) is no then
-            give back yes
-        end
-        try
-            set pdl_link_names to path.list(pdl_text + "/..")
-            set pdl_parent_names to path.list(to_text(pdl_parent))
-            if not is_list(pdl_link_names) or not is_list(pdl_parent_names) then
-                give back yes
-            end
-            if join(pdl_link_names, "\n") is join(pdl_parent_names, "\n") then
-                if files.exists(pdl_text + "/../" + pdl_name_text) is yes then
-                    give back no
+        set pdl_seen to no
+        for each pdl_part in text.split(pdl_clean, "/")
+            if pdl_part is not "" and pdl_part is not "." then
+                if pdl_part is ".." then
+                    give back yes
+                end
+                set pdl_seen to yes
+                if pdl_prefix is "" then
+                    set pdl_prefix to pdl_part
+                else if pdl_prefix is "/" then
+                    set pdl_prefix to "/" + pdl_part
+                else
+                    set pdl_prefix to pdl_prefix + "/" + pdl_part
+                end
+                try
+                    set pdl_meta to path.lstat(pdl_prefix)
+                    if not is_record(pdl_meta) then
+                        give back yes
+                    end
+                    if pdl_meta.is_symlink is yes or pdl_meta.kind is "symlink" then
+                        give back yes
+                    end
+                    if pdl_meta.kind is not "directory" then
+                        give back yes
+                    end
+                catch error
+                    give back yes
                 end
             end
-        catch error
+        end
+        if pdl_seen is no then
             give back yes
         end
-        give back yes
+        give back no
     end
 
     to mss_path_confined(root_path, candidate_path)
@@ -1046,26 +1320,55 @@ module MiniServeState
         if pc_candidate_resolved is not pc_root_resolved and starts_with(pc_candidate_resolved, pc_prefix) is no then
             give back no
         end
-        // Walk every existing path component below the root and reject a
-        // directory link (or an unprobeable component) before descending.
+        try
+            set pc_root_meta to path.lstat(pc_root_text)
+            if not is_record(pc_root_meta) or pc_root_meta.is_symlink is yes or pc_root_meta.kind is "symlink" or pc_root_meta.kind is not "directory" then
+                give back no
+            end
+        catch error
+            give back no
+        end
         set pc_rel to ""
         if starts_with(pc_candidate_resolved, pc_prefix) then
             set pc_rel to text.slice(pc_candidate_resolved, length(pc_prefix), length(pc_candidate_resolved) - length(pc_prefix))
         end
-        if mss_path_appears_directory_link(pc_root_text) is yes then
-            give back no
+        if pc_rel is "" then
+            give back yes
         end
-        if pc_rel is not "" then
-            set pc_parts to text.split(pc_rel, "/")
-            set pc_current to pc_root_text
-            set pc_i to 0
-            while pc_i < length(pc_parts) - 1
-                set pc_current to to_text(path.join(pc_current, pc_parts[pc_i]))
-                if mss_path_appears_directory_link(pc_current) is yes then
+        set pc_parts to text.split(pc_rel, "/")
+        set pc_current to pc_root_text
+        set pc_i to 0
+        while pc_i < length(pc_parts)
+            set pc_part to pc_parts[pc_i]
+            if pc_part is not "" and pc_part is not "." then
+                set pc_current to to_text(path.join(pc_current, pc_part))
+                set pc_is_last to pc_i is length(pc_parts) - 1
+                set pc_found to no
+                set pc_meta to nothing
+                try
+                    set pc_meta to path.lstat(pc_current)
+                    set pc_found to yes
+                catch error
+                    set pc_found to no
+                end
+                if pc_found is yes then
+                    if not is_record(pc_meta) then
+                        give back no
+                    end
+                    if pc_meta.is_symlink is yes or pc_meta.kind is "symlink" then
+                        give back no
+                    end
+                    if pc_meta.kind is not "file" and pc_meta.kind is not "directory" then
+                        give back no
+                    end
+                    if pc_is_last is no and pc_meta.kind is not "directory" then
+                        give back no
+                    end
+                else if pc_is_last is no then
                     give back no
                 end
-                set pc_i to pc_i + 1
             end
+            set pc_i to pc_i + 1
         end
         give back yes
     end

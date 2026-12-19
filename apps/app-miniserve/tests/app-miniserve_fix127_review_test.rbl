@@ -241,21 +241,21 @@ test "fix127 upload journal failure rolls back staged mutations"
     end
 end
 
-test "fix127 symlink read-through and directory escapes document TOCTOU core limits"
+test "fix127 symlink read-through and directory escapes fail closed"
     import MiniServeFiles
     import MiniServe
     set root to "tests/fixtures/public"
     expect MiniServeFiles.static_path_confined(root, root + "/leakdir") to be no
     expect MiniServeFiles.static_path_confined(root, root + "/leakdir/secret.txt") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakfile") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakwrite") to be no
     set blocked_dir to MiniServeFiles.serve_static({method: "GET", path: "/leakdir/secret.txt", raw_path: "/leakdir/secret.txt", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
     expect blocked_dir.status to be 403
     set read_through to MiniServeFiles.serve_static({method: "GET", path: "/leakfile", raw_path: "/leakfile", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
-    expect read_through.status to be 200
-    expect contains(read_through.body, "SYMLINK-SECRET") to be yes
-    // Without lstat/readlink or fd-relative opens a final-component symlink
-    // swap between validation and use cannot be observed (MS-004).
+    expect read_through.status to be 403
+    expect contains(read_through.body, "SYMLINK-SECRET") to be no
     set final_target to MiniServeFiles.upload_target_options(root, "/leakwrite", MiniServe.new_options({uploads: yes}))
-    expect final_target.ok to be yes
+    expect final_target.ok to be no
 end
 
 test "fix127 large directory listings cap size probes deterministically"

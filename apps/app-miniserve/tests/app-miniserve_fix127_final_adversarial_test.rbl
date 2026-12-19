@@ -1,0 +1,331 @@
+test "fix127 final adversarial serializer recomputes framing and never trusts caller length"
+    import MiniServeHttp
+    import MiniServeText
+    set payload to "héllo"
+    set payload_bytes to MiniServeText.byte_length(payload)
+    expect payload_bytes to be 6
+    set fake to MiniServeHttp.make_response(200, [{name: "Content-Length", value: "999"}, {name: "Transfer-Encoding", value: "chunked"}], payload)
+    set wire to MiniServeHttp.serialize_response(fake, "GET")
+    expect text.count(wire, "Content-Length:") to be 1
+    expect contains(wire, "Content-Length: 6\r\n") to be yes
+    expect contains(wire, "Transfer-Encoding") to be no
+    expect ends_with(wire, "\r\n\r\n" + payload) to be yes
+    set wrong to MiniServeHttp.make_response(200, [{name: "Content-Length", value: "5"}], "abc")
+    set wrong_wire to MiniServeHttp.serialize_response(wrong, "GET")
+    expect contains(wrong_wire, "Content-Length: 3\r\n") to be yes
+    expect ends_with(wrong_wire, "\r\n\r\nabc") to be yes
+    set error_body to "Not Found: hé\n"
+    set error_response to MiniServeHttp.make_response(404, [{name: "Content-Length", value: "1"}], error_body)
+    set error_wire to MiniServeHttp.serialize_response(error_response, "GET")
+    expect contains(error_wire, "Content-Length: " + to_text(MiniServeText.byte_length(error_body)) + "\r\n") to be yes
+    expect ends_with(error_wire, "\r\n\r\n" + error_body) to be yes
+    set head_empty to MiniServeHttp.make_response(200, [{name: "Content-Length", value: "999"}], "")
+    set head_empty_wire to MiniServeHttp.serialize_response(head_empty, "HEAD")
+    expect contains(head_empty_wire, "Content-Length: 0\r\n") to be yes
+    expect ends_with(head_empty_wire, "\r\n\r\n") to be yes
+    set head_body to MiniServeHttp.make_response(200, [{name: "Content-Length", value: "1"}], payload)
+    set head_body_wire to MiniServeHttp.serialize_response(head_body, "HEAD")
+    expect contains(head_body_wire, "Content-Length: 6\r\n") to be yes
+    expect ends_with(head_body_wire, "\r\n\r\n") to be yes
+    set meta_head to MiniServeHttp.make_response(206, [{name: "Content-Length", value: "999"}], "")
+    set meta_head.head_length to 42
+    set meta_wire to MiniServeHttp.serialize_response(meta_head, "HEAD")
+    expect contains(meta_wire, "Content-Length: 42\r\n") to be yes
+    expect ends_with(meta_wire, "\r\n\r\n") to be yes
+    set meta_get to MiniServeHttp.make_response(200, [{name: "Content-Length", value: "999"}], "abc")
+    set meta_get.head_length to 42
+    set meta_get_wire to MiniServeHttp.serialize_response(meta_get, "GET")
+    expect contains(meta_get_wire, "Content-Length: 3\r\n") to be yes
+    expect ends_with(meta_get_wire, "\r\n\r\nabc") to be yes
+    for each bad_head in ["999", -1, 1.5, 9007199254740992, 1048576.5]
+        set bad_meta to MiniServeHttp.make_response(200, [{name: "Content-Length", value: "77"}], "")
+        set bad_meta.head_length to bad_head
+        set bad_wire to MiniServeHttp.serialize_response(bad_meta, "HEAD")
+        expect contains(bad_wire, "Content-Length: 0\r\n") to be yes
+    end
+    set not_modified to MiniServeHttp.make_response(304, [{name: "Content-Length", value: "88"}, {name: "ETag", value: "\"x\""}], "")
+    set not_modified_wire to MiniServeHttp.serialize_response(not_modified, "GET")
+    expect contains(not_modified_wire, "Content-Length") to be no
+    expect contains(not_modified_wire, "ETag: \"x\"\r\n") to be yes
+    set not_modified_meta to MiniServeHttp.make_response(304, [{name: "Content-Length", value: "88"}], "")
+    set not_modified_meta.head_length to 7
+    set not_modified_meta_wire to MiniServeHttp.serialize_response(not_modified_meta, "GET")
+    expect contains(not_modified_meta_wire, "Content-Length: 7\r\n") to be yes
+    set no_content to MiniServeHttp.make_response(204, [{name: "Content-Length", value: "5"}], "ignored")
+    expect contains(MiniServeHttp.serialize_response(no_content, "GET"), "Content-Length") to be no
+    set reset_content to MiniServeHttp.make_response(205, [{name: "Content-Length", value: "5"}], "ignored")
+    set reset_wire to MiniServeHttp.serialize_response(reset_content, "GET")
+    expect contains(reset_wire, "Content-Length: 0\r\n") to be yes
+    set informational to MiniServeHttp.make_response(100, [{name: "Content-Length", value: "5"}], "ignored")
+    expect contains(MiniServeHttp.serialize_response(informational, "GET"), "Content-Length") to be no
+end
+
+test "fix127 final adversarial range framing and UTF-8 split rejection"
+    import MiniServeHttp
+    import MiniServeText
+    set body to "héllo"
+    set split_lead to MiniServeHttp.byte_slice_text_checked(body, 1, 1)
+    expect split_lead.ok to be no
+    set split_tail to MiniServeHttp.byte_slice_text_checked(body, 2, 2)
+    expect split_tail.ok to be no
+    set valid_slice to MiniServeHttp.byte_slice_text_checked(body, 1, 2)
+    expect valid_slice.ok to be yes
+    expect valid_slice.text to be "é"
+    set single_request to {method: "GET", headers: [{name: "Range", value: "bytes=0-2"}]}
+    set single to MiniServeHttp.range_response(single_request, body, "text/plain; charset=utf-8", "\"e\"", no)
+    expect single.status to be 206
+    expect single.body to be "hé"
+    set single_wire to MiniServeHttp.serialize_response(single, "GET")
+    expect contains(single_wire, "Content-Length: 3\r\n") to be yes
+    expect ends_with(single_wire, "\r\n\r\n" + single.body) to be yes
+    set single_head to MiniServeHttp.range_response({method: "HEAD", headers: [{name: "Range", value: "bytes=0-2"}]}, body, "text/plain; charset=utf-8", "\"e\"", yes)
+    expect single_head.status to be 206
+    expect single_head.body to be ""
+    set single_head_wire to MiniServeHttp.serialize_response(single_head, "HEAD")
+    expect contains(single_head_wire, "Content-Length: 3\r\n") to be yes
+    expect ends_with(single_head_wire, "\r\n\r\n") to be yes
+    set split_single to MiniServeHttp.range_response({method: "GET", headers: [{name: "Range", value: "bytes=1-1"}]}, body, "text/plain; charset=utf-8", "\"e\"", no)
+    expect split_single to be nothing
+    set split_single_head to MiniServeHttp.range_response({method: "HEAD", headers: [{name: "Range", value: "bytes=2-2"}]}, body, "text/plain; charset=utf-8", "\"e\"", yes)
+    expect split_single_head to be nothing
+    set multi_request to {method: "GET", headers: [{name: "Range", value: "bytes=0-2,4-5"}]}
+    set multi to MiniServeHttp.range_response(multi_request, body, "text/plain; charset=utf-8", "\"e\"", no)
+    expect multi.status to be 206
+    expect contains(multi.body, "hé") to be yes
+    expect contains(multi.body, "lo") to be yes
+    set multi_length to MiniServeText.byte_length(multi.body)
+    set multi_wire to MiniServeHttp.serialize_response(multi, "GET")
+    expect contains(multi_wire, "Content-Length: " + to_text(multi_length) + "\r\n") to be yes
+    expect ends_with(multi_wire, "\r\n\r\n" + multi.body) to be yes
+    set multi_head to MiniServeHttp.range_response({method: "HEAD", headers: [{name: "Range", value: "bytes=0-2,4-5"}]}, body, "text/plain; charset=utf-8", "\"e\"", yes)
+    expect multi_head.status to be 206
+    expect multi_head.body to be ""
+    set multi_head_header_length to MiniServeHttp.header_get(multi_head.headers, "Content-Length")
+    expect is_text(multi_head_header_length) to be yes
+    expect MiniServeText.parse_uint(multi_head_header_length) > 0 to be yes
+    set multi_head_wire to MiniServeHttp.serialize_response(multi_head, "HEAD")
+    expect contains(multi_head_wire, "Content-Length: " + multi_head_header_length + "\r\n") to be yes
+    expect ends_with(multi_head_wire, "\r\n\r\n") to be yes
+    set split_multi to MiniServeHttp.range_response({method: "GET", headers: [{name: "Range", value: "bytes=0-1,4-5"}]}, body, "text/plain; charset=utf-8", "\"e\"", no)
+    expect split_multi to be nothing
+    set split_multi_head to MiniServeHttp.range_response({method: "HEAD", headers: [{name: "Range", value: "bytes=0-1,4-5"}]}, body, "text/plain; charset=utf-8", "\"e\"", yes)
+    expect split_multi_head to be nothing
+end
+
+test "fix127 final adversarial multipart rejects invalid binary and preserves valid UTF-8 uploads"
+    import MiniServeFiles
+    import MiniServe
+    import MiniServeText
+    set prefix to bytes_from_text("--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.bin\"\r\n\r\n")
+    set suffix to bytes_from_text("\r\n--A--\r\n")
+    set invalid_bytes to []
+    for each b in prefix
+        append("invalid_bytes", b)
+    end
+    append("invalid_bytes", 255)
+    for each b in suffix
+        append("invalid_bytes", b)
+    end
+    set rejected to MiniServeFiles.parse_multipart(invalid_bytes, "A")
+    expect rejected.ok to be no
+    expect rejected.message to be "invalid multipart body encoding"
+    set valid_utf8_bytes to []
+    for each b in prefix
+        append("valid_utf8_bytes", b)
+    end
+    for each b in [195, 169]
+        append("valid_utf8_bytes", b)
+    end
+    for each b in suffix
+        append("valid_utf8_bytes", b)
+    end
+    set accepted to MiniServeFiles.parse_multipart(valid_utf8_bytes, "A")
+    expect accepted.ok to be yes
+    expect length(accepted.parts) to be 1
+    expect accepted.parts[0].body to be "é"
+    set controls to MiniServeFiles.parse_multipart("--A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n" + bytes_text([0, 1, 2]) + "\r\n--A--\r\n", "A")
+    expect controls.ok to be yes
+    expect MiniServeFiles.parse_multipart("--A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n" + bytes_text([1, 2, 3]) + "\r\n--A--\r\n", "A").ok to be yes
+    set root to "tests/fixtures/public"
+    set target to root + "/uploads/fix127-final-utf8.txt"
+    if files.exists(target) is yes then
+        files.delete(target)
+    end
+    set up_body to "--U\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fix127-final-utf8.txt\"\r\n\r\nhéllo\r\n--U--\r\n"
+    set request to {method: "POST", path: "/uploads/", raw_path: "/uploads/", headers: [{name: "Content-Type", value: "multipart/form-data; boundary=U"}], body: up_body, params: []}
+    set uploaded to MiniServeFiles.handle_upload(request, root, MiniServe.new_options({uploads: yes}))
+    expect uploaded.status to be 201
+    expect files.read(target) to be "héllo"
+    expect MiniServeText.byte_length(files.read(target)) to be 6
+    files.delete(target)
+end
+
+test "fix127 final adversarial journal rollback handles partial and post-write failures"
+    import MiniServeState
+    set journal to "tests/fixtures/public/uploads/fix127-final-journal-rollback.txt"
+    set fresh to "tests/fixtures/public/uploads/fix127-final-journal-fresh.txt"
+    for each p in [journal, journal + ".lock", fresh, fresh + ".lock"]
+        if files.exists(p) is yes then
+            files.delete(p)
+        end
+    end
+    set record to MiniServeState.journal_record("put", "/uploads/x.txt", "abc")
+    files.write(journal, "base\n")
+    set partial_hook to to(path, data)
+        files.append(path, "torn-prefix")
+        files.read(path + ".missing-fault")
+    end
+    set partial to MiniServeState.journal_append_batch_hooked(journal, [record.record], partial_hook)
+    expect partial.ok to be no
+    expect contains(partial.message, "cannot append") to be yes
+    expect contains(partial.message, "rollback failed") to be no
+    expect files.read(journal) to be "base\n"
+    expect files.exists(journal + ".lock") to be no
+    set post_write_hook to to(path, data)
+        files.append(path, data)
+        files.read(path + ".missing-fault")
+    end
+    set post_write to MiniServeState.journal_append_batch_hooked(journal, [record.record], post_write_hook)
+    expect post_write.ok to be no
+    expect contains(post_write.message, "cannot append") to be yes
+    expect files.read(journal) to be "base\n"
+    expect files.exists(journal + ".lock") to be no
+    set fresh_partial_hook to to(path, data)
+        files.append(path, "torn-new-file")
+        files.read(path + ".missing-fault")
+    end
+    set fresh_partial to MiniServeState.journal_append_batch_hooked(fresh, [record.record], fresh_partial_hook)
+    expect fresh_partial.ok to be no
+    expect contains(fresh_partial.message, "cannot append") to be yes
+    expect contains(fresh_partial.message, "rollback failed") to be no
+    expect files.exists(fresh) to be no
+    expect files.exists(fresh + ".lock") to be no
+    set fresh_post_hook to to(path, data)
+        files.append(path, data)
+        files.read(path + ".missing-fault")
+    end
+    set fresh_post to MiniServeState.journal_append_batch_hooked(fresh, [record.record], fresh_post_hook)
+    expect fresh_post.ok to be no
+    expect files.exists(fresh) to be no
+    expect files.exists(fresh + ".lock") to be no
+    set good to MiniServeState.journal_append_batch_hooked(fresh, [record.record], nothing)
+    expect good.ok to be yes
+    expect MiniServeState.journal_load(fresh, {}).valid to be 1
+    for each p in [journal, journal + ".lock", fresh, fresh + ".lock"]
+        if files.exists(p) is yes then
+            files.delete(p)
+        end
+    end
+end
+
+test "fix127 final adversarial byte compare validates elements and caps size"
+    import MiniServeTls
+    import MiniServeText
+    expect MiniServeTls.msl_bytes_equal([0, 255], [0, 255]) to be yes
+    expect MiniServeTls.msl_bytes_equal([256], [256]) to be no
+    expect MiniServeTls.msl_bytes_equal([-1], [-1]) to be no
+    expect MiniServeTls.msl_bytes_equal([1.5], [1.5]) to be no
+    expect MiniServeTls.msl_bytes_equal([yes], [yes]) to be no
+    expect MiniServeTls.msl_bytes_equal([no], [no]) to be no
+    expect MiniServeTls.msl_bytes_equal(["1"], ["1"]) to be no
+    expect MiniServeTls.msl_bytes_equal([nothing], [nothing]) to be no
+    expect MiniServeTls.msl_bytes_equal([9007199254740992], [9007199254740992]) to be no
+    expect MiniServeTls.msl_bytes_equal([1, 2, 3], [1, 2, 3]) to be yes
+    set oversized_text to text.pad("x", 1000000, "x") + text.pad("y", 50000, "y")
+    set oversized to bytes_from_text(oversized_text)
+    expect length(oversized) > 1048576 to be yes
+    expect MiniServeTls.msl_bytes_equal(oversized, oversized) to be no
+    expect MiniServeTls.msl_bytes_equal(oversized, []) to be no
+    expect MiniServeTls.msl_bytes_equal([], oversized) to be no
+end
+
+test "fix127 final adversarial symlink confinement rejects read write delete and races"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set secret_path to "tests/fixtures/outside/secret.txt"
+    set target_path to "tests/fixtures/outside/upload-target.txt"
+    set secret_before to files.read(secret_path)
+    set target_before to files.read(target_path)
+    expect MiniServeFiles.static_path_confined(root, root + "/leakfile") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakwrite") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir/new.txt") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir/deeper/new.txt") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/about.html") to be yes
+    expect MiniServeFiles.static_path_confined(root, root + "/uploads/fix127-new-target.txt") to be yes
+    set get_link to MiniServeFiles.serve_static({method: "GET", path: "/leakfile", raw_path: "/leakfile", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect get_link.status to be 403
+    expect contains(get_link.body, "secret") to be no
+    set head_link to MiniServeFiles.serve_static({method: "HEAD", path: "/leakfile", raw_path: "/leakfile", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect head_link.status to be 403
+    set opts to MiniServe.new_options({uploads: yes, atomic_uploads: yes})
+    set put_link to MiniServeFiles.handle_upload({method: "PUT", path: "/leakwrite", raw_path: "/leakwrite", headers: [], body: "pwned", params: []}, root, opts)
+    expect put_link.status to be 403
+    expect files.read(target_path) to be target_before
+    set del_link to MiniServeFiles.handle_upload({method: "DELETE", path: "/leakwrite", raw_path: "/leakwrite", headers: [], body: "", params: []}, root, opts)
+    expect del_link.status to be 403
+    expect files.exists(target_path) to be yes
+    set put_dir_link to MiniServeFiles.handle_upload({method: "PUT", path: "/leakdir/new.txt", raw_path: "/leakdir/new.txt", headers: [], body: "pwned", params: []}, root, opts)
+    expect put_dir_link.status to be 403
+    expect files.exists("tests/fixtures/outside/new.txt") to be no
+    expect files.read(secret_path) to be secret_before
+    set post_link to MiniServeFiles.handle_upload({method: "POST", path: "/uploads/", raw_path: "/uploads/", headers: [{name: "Content-Type", value: "multipart/form-data; boundary=W"}], body: "--W\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fix127-new.txt\"\r\n\r\nx\r\n--W--\r\n", params: []}, root, opts)
+    expect post_link.status to be 201
+    expect files.exists(root + "/uploads/fix127-new.txt") to be yes
+    files.delete(root + "/uploads/fix127-new.txt")
+end
+
+test "fix127 final adversarial raw serving and pipelining preserve exact bytes"
+    import MiniServe
+    import MiniServeText
+    set options to MiniServe.new_options({root: "tests/fixtures/public", max_requests: 500})
+    set expected_body to files.read("tests/fixtures/public/about.html")
+    set request to "GET /about.html HTTP/1.1\r\nHost: x\r\n\r\n"
+    set raw_out to MiniServe.serve_raw_text(request, options)
+    expect starts_with(raw_out, "HTTP/1.1 200 OK\r\n") to be yes
+    expect ends_with(raw_out, "\r\n\r\n" + expected_body) to be yes
+    expect MiniServeText.byte_length(raw_out) > MiniServeText.byte_length(expected_body) to be yes
+    set lf_out to MiniServe.serve_raw_text("GET /about.html HTTP/1.1\nHost: x\n\n", options)
+    expect starts_with(lf_out, "HTTP/1.1 400 Bad Request\r\n") to be yes
+    expect contains(lf_out, "HTTP/1.1 200 OK") to be no
+    set mixed_out to MiniServe.serve_raw_text("GET /about.html HTTP/1.1\r\nHost: x\n\r\n", options)
+    expect starts_with(mixed_out, "HTTP/1.1 400 Bad Request\r\n") to be yes
+    expect contains(mixed_out, "HTTP/1.1 200 OK") to be no
+    set stream to ""
+    set i to 0
+    while i < 200
+        set stream to stream + request
+        set i to i + 1
+    end
+    set started to time.now()
+    set served to MiniServe.serve_text(stream, options)
+    set ended to time.now()
+    expect served.count to be 200
+    expect served.fatal to be no
+    expect text.count(served.output, "HTTP/1.1 200 OK") to be 200
+    expect text.count(served.output, "\r\n\r\n" + expected_body) to be 200
+    expect ended.seconds - started.seconds < 10 to be yes
+    set partial_stream to request + "GET /about.html HTTP/1.1\r\nHost: x\r\n"
+    set partial to MiniServe.serve_text(partial_stream, options)
+    expect partial.count to be 1
+    expect text.count(partial.output, "HTTP/1.1 200 OK") to be 1
+    expect length(partial.errors) > 0 to be yes
+end
+
+test "fix127 final adversarial multipart near misses stay linear"
+    import MiniServeFiles
+    set near to ""
+    set i to 0
+    while i < 4000
+        set near to near + "body--A--almost--A"
+        set i to i + 1
+    end
+    set body to "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"near.txt\"\r\n\r\n" + near + "\r\n--A--\r\n"
+    set started to time.now()
+    set parsed to MiniServeFiles.parse_multipart(body, "A")
+    set ended to time.now()
+    expect parsed.ok to be yes
+    expect length(parsed.parts) to be 1
+    expect contains(parsed.parts[0].body, "--A--almost--A") to be yes
+    expect ended.seconds - started.seconds < 10 to be yes
+end

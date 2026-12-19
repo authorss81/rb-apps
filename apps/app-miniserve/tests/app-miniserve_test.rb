@@ -19,8 +19,8 @@ test "text helpers clamp slices decode paths and format sizes"
     expect MiniServeText.parse_uint("") to be nothing
     expect MiniServeText.percent_decode("%41%42", no) to be "AB"
     expect MiniServeText.percent_decode("a+b", yes) to be "a b"
-    expect MiniServeText.percent_decode("%FF", no) to be "%FF"
-    expect MiniServeText.percent_decode("a%2Gb", no) to be "a%2Gb"
+    expect MiniServeText.percent_decode("%FF", no) to be ""
+    expect MiniServeText.percent_decode("a%2Gb", no) to be ""
     expect MiniServeText.normalize_path("/a/./b/../c") to be "/a/c"
     expect MiniServeText.normalize_path("a\\b") to be "/a/b"
     expect MiniServeText.normalize_path("/dir/") to be "/dir/"
@@ -334,19 +334,15 @@ test "serve static returns files conditionals ranges and method errors"
     expect link.status to be 403
 end
 
-test "symlink targets are read through as documented limitations"
+test "symlink targets fail closed with lstat confinement"
     import MiniServeFiles
     import MiniServe
     set root to "tests/fixtures/public"
     set read_through to MiniServeFiles.serve_static({method: "GET", path: "/leakfile", raw_path: "/leakfile", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
-    expect read_through.status to be 200
-    expect contains(read_through.body, "SYMLINK-SECRET") to be yes
-    // Final-component symlinks are indistinguishable without lstat/readlink.
-    // Uploads stage into a sibling temp file and rename over the final path, so
-    // they replace the link instead of writing through it; only the target
-    // option remains visible without a core no-follow API (see MS-004).
+    expect read_through.status to be 403
+    expect contains(read_through.body, "SYMLINK-SECRET") to be no
     set final_link to MiniServeFiles.upload_target_options(root, "/leakwrite", MiniServe.new_options({uploads: yes}))
-    expect final_link.ok to be yes
+    expect final_link.ok to be no
 end
 
 test "serve text pipelines requests and reports incomplete buffers"

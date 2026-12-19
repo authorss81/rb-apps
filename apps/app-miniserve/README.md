@@ -28,7 +28,9 @@ performs TLS termination.
   `Connection: close` or `Connection: keep-alive` from the request policy.
 - Baseline security headers (`X-Content-Type-Options`, `X-Frame-Options`,
   `Referrer-Policy`) are added to every serialized response unless explicitly
-  overridden.
+  overridden. The serializer ignores caller `Content-Length` and
+  `Transfer-Encoding`, recomputes framing from the emitted body bytes, and uses
+  only validated internal integer metadata for bodyless `HEAD`/`304` responses.
 - `OPTIONS` reports the allowed methods whether or not uploads are enabled.
 - Static file serving with index-file resolution, extension fallback
   (`/about` -> `about.html`), MIME types, `ETag` conditional requests,
@@ -40,10 +42,11 @@ performs TLS termination.
 - Directory redirects preserve the query string and URL-escape the path.
 - Decoded request paths reject control bytes, and encoded traversal segments
   are treated as `403`.
-- Traversal and symlinked-directory rejection using lexical normalization and
-  the core path APIs. Final-component file symlinks cannot be detected; reads
-  follow them, while staged uploads rename over the link path rather than
-  following it (see MS-004).
+- Traversal, symlink, and special-file rejection using lexical normalization
+  plus per-component `path.lstat` checks. Directory symlinks, final-component
+  file symlinks, special files, and missing intermediates fail closed with
+  `403`; a validation-to-use swap race remains until core exposes
+  descriptor-relative no-follow opens (see MS-004).
 - Uploads are disabled by default; enable `PUT`, `POST`, and `DELETE` with
   `--uploads` or `{uploads: yes}`.
 - Pipelined stdin work stops after `max_requests` complete requests (default
@@ -52,16 +55,20 @@ performs TLS termination.
 - Byte ranges for `start-end`, `start-`, and suffix forms, including
   multipart `206 Partial Content` responses and `416 Range Not Satisfiable`
   responses. Overlapping ranges are coalesced, total range bytes are capped,
-  `HEAD` computes range metadata without building a body, and multipart
-  boundaries use a bounded uniqueness probe.
+  `HEAD` computes range metadata without building a body, multipart boundaries
+  use a bounded uniqueness probe, and ranges that would split a UTF-8 code
+  point or cover invalid UTF-8 bytes fail closed.
 - Uploads through `PUT`, raw `POST`, `multipart/form-data` `POST`, and
-  `DELETE`, with size limits, filename sanitization, incremental multipart
-  parsing with a part cap, and lexical document-root containment checks.
+  `DELETE`, with size limits, filename sanitization, byte-exact linear-time
+  multipart parsing with a part cap and invalid-UTF-8 rejection, and
+  fail-closed `path.lstat` document-root containment checks.
 - Crash-safe upload writes that stage bytes in a unique sibling `.ms-tmp-*`
-  file, journal the intent when configured, and rename into place so readers
-  never observe a half-written upload (`--atomic-uploads` remains accepted as a
+  file with `files.create_exclusive`, check the commit target with `path.lstat`,
+  journal the intent when configured, and rename into place so readers never
+  observe a half-written upload (`--atomic-uploads` remains accepted as a
   compatibility flag). Journal failures surface `500` without committing the
-  staged file, and journal append/repair/compact operations share the sidecar
+  staged file, restore prior contents/remove torn new journal files after
+  partial-write failures, and journal append/repair/compact share the sidecar
   lock and stale-lock recovery.
 - Optional checksummed upload journal (`--journal FILE` / `--state FILE`) that
   appends one SHA-256 record for every `PUT`, raw `POST`, multipart part, and
@@ -220,7 +227,7 @@ multipart part caps, TLS negative cases, upload opt-in, HTTPS redirects, baselin
 `Expect` handling, connection policy, decoded-path control/traversal
 rejection, query-preserving directory redirects, listing conditionals,
 request-target limits, CLI limit flags, unsafe TLS redirect hosts, and
-documented final-component symlink read/write behavior. The hardening suite
+final-component symlink read/write/delete rejection. The hardening suite
 adds atomic-write and recovery coverage, journal round-trip/tamper/repair,
 compaction and retention-window cases, record-cap and oversized-line edges,
 append recovery after a truncated tail, oversized-record rejection,
@@ -339,5 +346,8 @@ See `docs/ledger/app-miniserve.md` for the per-app `[BLOCKED_BY_CORE]` ledger.
 
 HTTP request/header parsing, chunk framing/trailers, and multipart framing
 enforce strict CRLF line endings; LF-only or mixed line endings are rejected.
-Multipart delimiter scanning is linear-time over bytes, static/upload path
-confinement probes fail closed, and temporary-file recovery is root-confined.
+`serve_stdio` reads raw stdin bytes via `files.read("/dev/stdin")` and writes
+exact serialized bytes with `print`, so CRLF framing is preserved byte-for-byte
+and invalid UTF-8 fails closed. Multipart delimiter scanning is linear-time
+over bytes, static/upload path confinement walks components with fail-closed
+`path.lstat` checks, and temporary-file recovery is root-confined.

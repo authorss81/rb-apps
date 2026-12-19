@@ -1,0 +1,136 @@
+test "fix127 strict multipart media type and quoted parameter parsing"
+    import MiniServeFiles
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-dataevil; boundary=Fake") to be nothing
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-datax") to be nothing
+    expect MiniServeFiles.is_multipart_content_type("multipart/form-dataevil; boundary=Fake") to be no
+    expect MiniServeFiles.is_multipart_content_type("multipart/form-data; boundary=Good") to be yes
+    expect MiniServeFiles.is_multipart_content_type("multipart/form-data ; boundary=Good") to be yes
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=OK-1") to be "OK-1"
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=\"quoted-1\"") to be "quoted-1"
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; foo=\"boundary=fake\"; boundary=real") to be "real"
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; foo=\"x;y\"; boundary=real") to be "real"
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=one; boundary=two") to be nothing
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=\"unterminated") to be nothing
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=\"a;b\"") to be nothing
+    expect MiniServeFiles.boundary_from_content_type("multipart/form-data; boundary=bad\r\nX: y") to be nothing
+end
+
+test "fix127 percent decode fails closed and extended disposition ignores invalid escapes"
+    import MiniServeText
+    import MiniServeFiles
+    expect MiniServeText.percent_decode("%FF", no) to be ""
+    expect MiniServeText.percent_decode("a%2Gb", no) to be ""
+    expect MiniServeText.percent_decode("a%", no) to be ""
+    expect MiniServeText.percent_decode("ok%20name", no) to be "ok name"
+    set fallback to MiniServeFiles.parse_disposition("form-data; filename=\"safe.txt\"; filename*=UTF-8''bad%ZZ")
+    expect fallback.filename to be "safe.txt"
+    set valid_ext to MiniServeFiles.parse_disposition("form-data; filename*=UTF-8''good%2Etxt")
+    expect valid_ext.filename to be "good.txt"
+end
+
+test "fix127 TLS byte comparison handles length and content differences"
+    import MiniServeTls
+    expect MiniServeTls.msl_bytes_equal([1, 2, 3], [1, 2, 3]) to be yes
+    expect MiniServeTls.msl_bytes_equal([1, 2, 3], [1, 2]) to be no
+    expect MiniServeTls.msl_bytes_equal([1, 2], [1, 2, 3]) to be no
+    expect MiniServeTls.msl_bytes_equal([1, 2, 3], [1, 9, 3]) to be no
+    expect MiniServeTls.msl_bytes_equal([], []) to be yes
+    expect MiniServeTls.msl_bytes_equal("not-a-list", [1]) to be no
+end
+
+test "fix127 multipart journal failure is all-or-nothing before commit"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set first to root + "/uploads/fix127-r2-a.txt"
+    set second to root + "/uploads/fix127-r2-b.txt"
+    set dir_journal to root + "/uploads"
+    for each target in [first, second]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set options to MiniServe.new_options({uploads: yes, atomic_uploads: yes, journal: dir_journal})
+    set body to "--R2\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fix127-r2-a.txt\"\r\n\r\nAAA\r\n--R2\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fix127-r2-b.txt\"\r\n\r\nBBB\r\n--R2--\r\n"
+    set request to {method: "POST", path: "/uploads/", raw_path: "/uploads/", headers: [{name: "Content-Type", value: "multipart/form-data; boundary=R2"}], body: body, params: []}
+    set responded to MiniServeFiles.handle_upload(request, root, options)
+    expect responded.status to be 500
+    expect contains(responded.body, "journal write failed") to be yes
+    expect files.exists(first) to be no
+    expect files.exists(second) to be no
+    set temps to 0
+    for each name in path.list(root + "/uploads")
+        if contains(name, ".ms-tmp-") is yes then
+            set temps to temps + 1
+        end
+    end
+    expect temps to be 0
+end
+
+test "fix127 journal batch append can be removed without touching concurrent suffix"
+    import MiniServeState
+    set journal to "tests/fixtures/public/uploads/fix127-r2-journal.txt"
+    set lock_path to journal + ".lock"
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    files.write(journal, "base\n")
+    set first to MiniServeState.journal_record("multipart", "/uploads/a.txt", "AAA")
+    set second to MiniServeState.journal_record("multipart", "/uploads/b.txt", "BBB")
+    set batch to MiniServeState.journal_append_batch(journal, [first.record, second.record])
+    expect batch.ok to be yes
+    expect batch.skipped to be no
+    expect batch.bytes_before to be 5
+    expect MiniServeState.journal_load(journal, {}).valid to be 2
+    files.append(journal, "concurrent\n")
+    set removed to MiniServeState.journal_remove_appended(journal, batch.bytes_before, batch.appended)
+    expect removed.ok to be yes
+    expect files.read(journal) to be "base\nconcurrent\n"
+    set bad_remove to MiniServeState.journal_remove_appended(journal, 5, "wrong\n")
+    expect bad_remove.ok to be no
+    expect files.read(journal) to be "base\nconcurrent\n"
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+end
+
+test "fix127 atomic lock rejects same-process second writer and journal locks contend"
+    import MiniServeState
+    set lock_path to "tests/fixtures/public/uploads/fix127-r2-lock.json"
+    set journal to "tests/fixtures/public/uploads/fix127-r2-locked-journal.txt"
+    for each p in [lock_path, journal, journal + ".lock"]
+        if files.exists(p) is yes then
+            files.delete(p)
+        end
+    end
+    set first to MiniServeState.acquire_lock(lock_path, 1, 300)
+    expect first.ok to be yes
+    set second to MiniServeState.acquire_lock(lock_path, 1, 300)
+    expect second.ok to be no
+    expect second.acquired to be no
+    expect contains(second.message, "live") to be yes
+    expect MiniServeState.release_lock(lock_path, first.lock.token).ok to be yes
+    set held to MiniServeState.acquire_lock(journal + ".lock", 1, 300)
+    expect held.ok to be yes
+    set record to MiniServeState.journal_record("put", "/uploads/x.txt", "x")
+    set blocked to MiniServeState.journal_append(journal, record.record)
+    expect blocked.ok to be no
+    expect files.exists(journal) to be no
+    set batch_blocked to MiniServeState.journal_append_batch(journal, [record.record])
+    expect batch_blocked.ok to be no
+    expect files.exists(journal) to be no
+    expect MiniServeState.release_lock(journal + ".lock", held.lock.token).ok to be yes
+    set appended to MiniServeState.journal_append(journal, record.record)
+    expect appended.ok to be yes
+    for each p in [lock_path, journal, journal + ".lock"]
+        if files.exists(p) is yes then
+            files.delete(p)
+        end
+    end
+end

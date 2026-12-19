@@ -1,0 +1,238 @@
+test "fix127 hardening final chunk floods are bounded and valid chunks still decode"
+    import MiniServeHttp
+    set flood to ""
+    set i to 0
+    while i < 1030
+        set flood to flood + "1\r\nx\r\n"
+        set i to i + 1
+    end
+    set decoded to MiniServeHttp.decode_chunked_limited(flood + "0\r\n\r\n", 100000, 300, 4)
+    expect decoded.ok to be no
+    expect decoded.message to be "too many chunks"
+    expect decoded.need_more to be no
+    set request_text to "POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + flood + "0\r\n\r\n"
+    set parsed to MiniServeHttp.parse_request_bounded(request_text, 100000, 300)
+    expect parsed.ok to be no
+    expect parsed.fatal to be yes
+    expect parsed.message to be "too many chunks"
+    set good to MiniServeHttp.decode_chunked("3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nX-Trailer: ok\r\n\r\n", 100)
+    expect good.ok to be yes
+    expect good.body to be "abcde"
+    set slice to MiniServeHttp.chunk_bytes_slice([10, 20, 30, 40, 50], 1, 3)
+    expect slice to be [20, 30, 40]
+end
+
+test "fix127 hardening final rollback restores atomically and bounded snapshots fail closed"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set target to root + "/uploads/fix127-hf-rollback.txt"
+    set missing to root + "/uploads/fix127-hf-new.txt"
+    for each p in [target, missing, root + "/uploads/fix127-hf-big.txt"]
+        if files.exists(p) is yes then
+            files.delete(p)
+        end
+    end
+    files.write(target, "original")
+    set snap to MiniServeFiles.upload_snapshot(target, 1024)
+    expect snap.ok to be yes
+    expect snap.existed to be yes
+    files.write(target, "changed")
+    expect MiniServeFiles.upload_restore(target, snap) to be yes
+    expect files.read(target) to be "original"
+    set snap_missing to MiniServeFiles.upload_snapshot(missing, 1024)
+    expect snap_missing.ok to be yes
+    expect snap_missing.existed to be no
+    files.write(missing, "temp")
+    expect MiniServeFiles.upload_restore(missing, snap_missing) to be yes
+    expect files.exists(missing) to be no
+    expect MiniServeFiles.upload_restore(target, {ok: no}) to be no
+    set big to ""
+    set bi to 0
+    while bi < 100
+        set big to big + "z"
+        set bi to bi + 1
+    end
+    files.write(root + "/uploads/fix127-hf-big.txt", big)
+    set bounded to MiniServeFiles.upload_snapshot(root + "/uploads/fix127-hf-big.txt", 10)
+    expect bounded.ok to be no
+    expect bounded.status to be 413
+    expect bounded.body to be ""
+    set opts to MiniServe.new_options({uploads: yes, max_upload: 10})
+    set put to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/fix127-hf-big.txt", raw_path: "/uploads/fix127-hf-big.txt", headers: [], body: "tiny", params: []}, root, opts)
+    expect put.status to be 413
+    expect files.read(root + "/uploads/fix127-hf-big.txt") to be big
+    set temps to 0
+    for each name in path.list(root + "/uploads")
+        if contains(name, ".ms-tmp-") is yes then
+            set temps to temps + 1
+        end
+    end
+    expect temps to be 0
+    for each p in [target, root + "/uploads/fix127-hf-big.txt"]
+        if files.exists(p) is yes then
+            files.delete(p)
+        end
+    end
+end
+
+test "fix127 hardening final byte slicing is single pass and range counts are capped"
+    import MiniServeHttp
+    expect MiniServeHttp.byte_slice_text("abcdef", 2, 3) to be "cd"
+    expect MiniServeHttp.byte_slice_text("abcdef", 0, 99) to be "abcdef"
+    expect MiniServeHttp.byte_slice_text("abcdef", 9, 12) to be ""
+    expect MiniServeHttp.byte_slice_text("abcdef", -5, 1) to be "ab"
+    expect MiniServeHttp.byte_slice_text("aébc", 1, 2) to be "é"
+    expect MiniServeHttp.byte_slice_text("aébc", 2, 2) to be ""
+    set parts to []
+    set i to 0
+    while i < 64
+        set parts to push(parts, "0-0")
+        set i to i + 1
+    end
+    set ok_ranges to MiniServeHttp.parse_ranges("bytes=" + join(parts, ","), 10)
+    expect ok_ranges.ok to be yes
+    set too_many to push(parts, "0-0")
+    set bad_ranges to MiniServeHttp.parse_ranges("bytes=" + join(too_many, ","), 10)
+    expect bad_ranges.ok to be no
+    set request to {method: "GET", headers: [{name: "Range", value: "bytes=" + join(too_many, ",")}]}
+    set response to MiniServeHttp.range_response(request, "0123456789", "text/plain; charset=utf-8", "\"e\"", no)
+    expect response to be nothing
+    set single to MiniServeHttp.range_response({method: "GET", headers: [{name: "Range", value: "bytes=2-3"}]}, "abcdef", "text/plain; charset=utf-8", "\"e\"", no)
+    expect single.status to be 206
+    expect single.body to be "cd"
+end
+
+test "fix127 hardening final multipart rejects dotfiles and temp namespace names"
+    import MiniServeFiles
+    import MiniServe
+    expect MiniServeFiles.filename_is_safe(".env") to be no
+    expect MiniServeFiles.filename_is_safe("evil.ms-tmp-write.1") to be no
+    expect MiniServeFiles.sanitize_filename(".hidden") to be ""
+    expect MiniServeFiles.sanitize_filename("x.ms-tmp-write.1") to be ""
+    expect MiniServeFiles.filename_is_safe("normal.txt") to be yes
+    set root to "tests/fixtures/public"
+    set opts to MiniServe.new_options({uploads: yes})
+    for each bad in [".hidden", "evil.ms-tmp-write.1"]
+        set body to "--D\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + bad + "\"\r\n\r\nx\r\n--D--\r\n"
+        set request to {method: "POST", path: "/uploads/", raw_path: "/uploads/", headers: [{name: "Content-Type", value: "multipart/form-data; boundary=D"}], body: body, params: []}
+        set response to MiniServeFiles.handle_upload(request, root, opts)
+        expect response.status to be 400
+        expect files.exists(root + "/uploads/" + bad) to be no
+    end
+end
+
+test "fix127 hardening final confinement signatures cannot collide"
+    import MiniServeFiles
+    set root to "tests/fixtures/public"
+    expect MiniServeFiles.names_signature(["a\nb"]) is not MiniServeFiles.names_signature(["a", "b"]) to be yes
+    expect MiniServeFiles.names_signature(["ab", "c"]) is not MiniServeFiles.names_signature(["a", "bc"]) to be yes
+    expect MiniServeFiles.names_signature(["a", "b"]) is MiniServeFiles.names_signature(["a", "b"]) to be yes
+    expect MiniServeFiles.static_path_confined(root, "tests/fixtures/public2/evil.txt") to be no
+    expect MiniServeFiles.static_path_confined(root, "tests/fixtures/outside/secret.txt") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/about.html") to be yes
+end
+
+test "fix127 hardening final expect continue is emitted or rejected in a single response"
+    import MiniServe
+    import MiniServeHttp
+    set headers to [{name: "Expect", value: "100-continue"}]
+    expect MiniServeHttp.expect_is_acceptable(headers) to be yes
+    expect MiniServeHttp.expect_continue_requested(headers) to be yes
+    expect MiniServeHttp.expect_is_acceptable([{name: "Expect", value: "100-continue, 100-continue"}]) to be no
+    expect MiniServeHttp.expect_is_acceptable([{name: "Expect", value: "something-else"}]) to be no
+    expect MiniServeHttp.expect_is_acceptable([{name: "Expect", value: "100-continue"}, {name: "Expect", value: "100-continue"}]) to be no
+    set opts to MiniServe.new_options({root: "tests/fixtures/public"})
+    set accepted to MiniServe.process_request("GET /about.html HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n", opts)
+    expect accepted.ok to be yes
+    expect starts_with(accepted.output, "HTTP/1.1 100 Continue\r\n\r\n") to be yes
+    expect text.count(accepted.output, "HTTP/1.1 100 Continue") to be 1
+    expect contains(accepted.output, "HTTP/1.1 200 OK") to be yes
+    set legacy to MiniServe.process_request("GET /about.html HTTP/1.0\r\nExpect: 100-continue\r\n\r\n", opts)
+    expect legacy.response.status to be 417
+    expect contains(legacy.output, "417 Expectation Failed") to be yes
+    expect contains(legacy.output, "100 Continue") to be no
+    set unsupported to MiniServe.process_request("GET /about.html HTTP/1.1\r\nHost: x\r\nExpect: nap\r\n\r\n", opts)
+    expect unsupported.response.status to be 417
+    expect contains(unsupported.output, "Connection: close\r\n") to be yes
+end
+
+test "fix127 hardening final fatal parse errors close the stream and LF-only stdin is rejected"
+    import MiniServe
+    set opts to MiniServe.new_options({root: "tests/fixtures/public"})
+    set pipelined to "GET /bad%ZZ HTTP/1.1\r\nHost: x\r\n\r\nGET /about.html HTTP/1.1\r\nHost: x\r\n\r\n"
+    set served to MiniServe.serve_text(pipelined, opts)
+    expect served.fatal to be yes
+    expect served.count to be 1
+    expect text.count(served.output, "HTTP/1.1 400 Bad Request") to be 1
+    expect text.count(served.output, "HTTP/1.1 200 OK") to be 0
+    set lines to ["GET /bad%ZZ HTTP/1.1", "Host: x", "", "GET /about.html HTTP/1.1", "Host: x", "", ""]
+    set served_lines to MiniServe.serve_lines(lines, opts)
+    expect served_lines.fatal to be yes
+    expect served_lines.count to be 1
+    expect text.count(served_lines.output, "HTTP/1.1 200 OK") to be 0
+    set lf_only to MiniServe.serve_text("GET /about.html HTTP/1.1\nHost: x\n\n", opts)
+    expect lf_only.fatal to be yes
+    expect lf_only.count to be 1
+    expect text.count(lf_only.output, "HTTP/1.1 200 OK") to be 0
+    expect contains(lf_only.errors[0], "invalid line ending") to be yes
+end
+
+test "fix127 hardening final binary bodies fail closed while UTF-8 bytes are preserved"
+    import MiniServeHttp
+    import MiniServeText
+    expect MiniServeText.take_bytes_checked([65, 66], 2).text to be "AB"
+    set invalid to MiniServeText.take_bytes_checked([65, 255, 66], 3)
+    expect invalid.ok to be no
+    expect invalid.message to be "invalid body encoding"
+    set chunk_invalid to MiniServeHttp.chunk_decode_body_text([255, 254])
+    expect chunk_invalid.ok to be no
+    set parsed to MiniServeHttp.parse_request("PUT /x HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\né")
+    expect parsed.ok to be yes
+    expect parsed.request.body to be "é"
+    expect MiniServeText.byte_length(parsed.request.body) to be 2
+    set chunked to MiniServeHttp.parse_request("PUT /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\né")
+end
+
+test "fix127 hardening final non-UTC validity times normalize and invalid offsets fail"
+    import MiniServeTls
+    set plus to MiniServeTls.msl_asn1_time_text_checked(bytes_from_text("500101000000+0130"), 23)
+    expect plus.ok to be yes
+    expect plus.text to be "1949-12-31 22:30:00"
+    set minus to MiniServeTls.msl_asn1_time_text_checked(bytes_from_text("20200101000000-0130"), 24)
+    expect minus.ok to be yes
+    expect minus.text to be "2020-01-01 01:30:00"
+    set utc to MiniServeTls.msl_asn1_time_text_checked(bytes_from_text("20200101000000Z"), 24)
+    expect utc.ok to be yes
+    expect utc.text to be "2020-01-01 00:00:00"
+    for each bad_time in ["500101000000+2400", "500101000000+0160", "500101000000z", "20200101000000.5Z", "20200230000000Z", "20200101000000+01", "500101000000-2400"]
+        set bad_plus to MiniServeTls.msl_asn1_time_text_checked(bytes_from_text(bad_time), 24)
+        expect bad_plus.ok to be no
+    end
+end
+
+test "fix127 hardening final EC scalar range and certificate key point mismatch fail closed"
+    import MiniServeTls
+    set key_der to MiniServeTls.msl_pem_extract(files.read("tests/fixtures/tls/ec-key.pem"), "EC PRIVATE KEY").der
+    expect MiniServeTls.msl_private_key_public(key_der, "EC PRIVATE KEY").ok to be yes
+    set over_scalar to []
+    set i to 0
+    while i < length(key_der)
+        set b to key_der[i]
+        if i >= 7 and i <= 38 then
+            set b to 255
+        end
+        set over_scalar to push(over_scalar, b)
+        set i to i + 1
+    end
+    set over_result to MiniServeTls.msl_private_key_public(over_scalar, "EC PRIVATE KEY")
+    expect over_result.ok to be no
+    set cert_der to MiniServeTls.msl_pem_extract(files.read("tests/fixtures/tls/cert.pem"), "CERTIFICATE").der
+    set cert_pub to MiniServeTls.msl_cert_public_key(cert_der)
+    expect cert_pub.ok to be yes
+    expect MiniServeTls.msl_public_keys_match(cert_pub, cert_pub) to be yes
+    set p256_gen to MiniServeTls.msl_hex_bytes("046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C2964FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5")
+    set fake_pub to {ok: yes, kind: "ec", curve: "p256", modulus: [], exponent: [], point: p256_gen, message: ""}
+    expect MiniServeTls.msl_ec_point_matches_curve(p256_gen, "p256") to be yes
+    expect MiniServeTls.msl_public_keys_match(cert_pub, fake_pub) to be no
+end

@@ -1,0 +1,352 @@
+test "third review journal append is true append and scan caps fail closed"
+    import MiniServeState
+    import MiniServeText
+    set journal to "tests/fixtures/public/uploads/third-review-journal.txt"
+    set backup to journal + ".bak"
+    set lock_path to journal + ".lock"
+    for each target in [journal, backup, lock_path]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set first to MiniServeState.journal_encode(MiniServeState.journal_record("put", "/uploads/third-one.txt", "one").record)
+    set second to MiniServeState.journal_encode(MiniServeState.journal_record("put", "/uploads/third-two.txt", "two").record)
+    expect first.ok to be yes
+    expect second.ok to be yes
+    set before_text to first.line + "\n"
+    files.write(journal, before_text)
+    set appended to MiniServeState.journal_append(journal, MiniServeState.journal_record("put", "/uploads/third-two.txt", "two").record)
+    expect appended.ok to be yes
+    set after_text to files.read(journal)
+    expect after_text to be before_text + second.line + "\n"
+    expect files.exists(lock_path) to be no
+    set temps_before to path.list("tests/fixtures/public/uploads")
+    set third to MiniServeState.journal_record("put", "/uploads/third-three.txt", "three")
+    expect MiniServeState.journal_append(journal, third.record).ok to be yes
+    set temps_after to path.list("tests/fixtures/public/uploads")
+    set journal_base to to_text(path.filename(journal))
+    for each entry_name in temps_after
+        if starts_with(to_text(entry_name), journal_base + ".ms-tmp-") is yes then
+            expect files.exists("tests/fixtures/public/uploads/" + to_text(entry_name)) to be no
+        end
+    end
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    set flood to "tests/fixtures/public/uploads/third-review-journal-flood.txt"
+    set flood_backup to flood + ".bak"
+    for each target in [flood, flood_backup, flood + ".lock"]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set flood_chunk to text.pad("node\n", 1000000, "node\n")
+    files.write(flood, flood_chunk)
+    set flood_extra_i to 0
+    while flood_extra_i < 10
+        files.append(flood, "node\n")
+        set flood_extra_i to flood_extra_i + 1
+    end
+    set flood_text to files.read(flood)
+    set repaired to MiniServeState.journal_repair(flood, {})
+    expect repaired.ok to be no
+    expect repaired.truncated to be yes
+    expect contains(repaired.message, "truncated") to be yes
+    expect files.exists(flood_backup) to be no
+    expect files.read(flood) to be flood_text
+    set compacted to MiniServeState.journal_compact(flood, {keep_last: 10})
+    expect compacted.ok to be no
+    expect compacted.truncated to be yes
+    expect compacted.dropped >= 10 to be yes
+    expect files.exists(flood_backup) to be no
+    expect files.read(flood) to be flood_text
+    for each target in [flood, flood_backup, flood + ".lock"]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "third review access log rotation uses actual size and sanitizes unicode controls"
+    import MiniServeOps
+    import MiniServe
+    import MiniServeHttp
+    set base to "tests/fixtures/public/uploads/third-review-access.log"
+    for each target in [base, base + ".1", base + ".2", base + ".bak"]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set huge to "tests/fixtures/public/uploads/third-review-access-huge.log"
+    for each target in [huge, huge + ".1", huge + ".2", huge + ".bak"]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set huge_chunk to text.pad("x", 1000000, "x")
+    files.write(huge, huge_chunk)
+    set huge_i to 0
+    while huge_i < 33
+        files.append(huge, huge_chunk)
+        set huge_i to huge_i + 1
+    end
+    set huge_config to {access_log: huge, log_format: "combined", log_limit: 1024, log_backups: 1, log_max_line: 8192, log_max_memory: 8}
+    set logged_huge to MiniServe.log_exchange(huge_config, {method: "GET", target: "/huge", version: "HTTP/1.1", headers: []}, {status: 200, body: "ok"})
+    expect logged_huge.ok to be yes
+    expect files.exists(huge + ".1") to be yes
+    expect files.exists(huge) to be yes
+    expect logged_huge.log.rotations > 0 to be yes
+    for each target in [huge, huge + ".1", huge + ".2", huge + ".bak"]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set config to {access_log: base, log_format: "combined", log_limit: 260, log_backups: 2, log_max_line: 8192, log_max_memory: 8}
+    set rotations_seen to 0
+    set call_index to 0
+    while call_index < 8
+        set logged to MiniServe.log_exchange(config, {method: "GET", target: "/third-review/" + to_text(call_index), version: "HTTP/1.1", headers: []}, {status: 200, body: "ok"})
+        expect logged.ok to be yes
+        set rotations_seen to rotations_seen + logged.log.rotations
+        set call_index to call_index + 1
+    end
+    expect rotations_seen > 0 to be yes
+    expect files.exists(base) to be yes
+    expect files.exists(base + ".1") to be yes
+    set c1 to bytes_text([194, 133])
+    set ls to bytes_text([226, 128, 168])
+    set ps to bytes_text([226, 128, 169])
+    set hostile to "pre" + c1 + ls + ps + "post"
+    set cleaned to MiniServeOps.access_log_sanitize(hostile)
+    expect contains(cleaned, c1) to be no
+    expect contains(cleaned, ls) to be no
+    expect contains(cleaned, ps) to be no
+    set hostile_entry to {version: 1, ts: 1700000000, method: "GET", target: "/ok", http_version: "HTTP/1.1", status: 200, bytes: 2, duration_ms: 1, remote: "1.2.3.4", host: "x", user_agent: hostile, referer: hostile, request_id: hostile}
+    set combined to MiniServeOps.access_log_line(hostile_entry, "combined")
+    expect contains(combined, c1) to be no
+    expect contains(combined, ls) to be no
+    expect contains(combined, ps) to be no
+    expect MiniServeOps.access_log_line_valid(combined, "combined") to be yes
+    set json_line to MiniServeOps.access_log_line(hostile_entry, "json")
+    expect contains(json_line, c1) to be no
+    expect contains(json_line, ls) to be no
+    expect contains(json_line, ps) to be no
+    expect MiniServeOps.access_log_line_valid(json_line, "json") to be yes
+    for each target in [base, base + ".1", base + ".2", base + ".bak"]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "third review HTTP limits reject non-finite unsafe values"
+    import MiniServeHttp
+    set request_text to "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok"
+    for each bad_limit in ["NaN", "Infinity", "-Infinity", 9007199254740992]
+        set parsed to MiniServeHttp.parse_request_bounded(request_text, bad_limit, 1000)
+        expect parsed.ok to be no
+        expect parsed.fatal to be yes
+        expect parsed.message to be "invalid limit"
+        set limited to MiniServeHttp.parse_request_limited(request_text, bad_limit)
+        expect limited.ok to be no
+        expect limited.fatal to be yes
+        expect limited.message to be "invalid limit"
+        set header_parsed to MiniServeHttp.parse_request_bounded(request_text, 1000, bad_limit)
+        expect header_parsed.ok to be no
+        expect header_parsed.message to be "invalid limit"
+        set chunked_bad to MiniServeHttp.decode_chunked_limited("2\r\nok\r\n0\r\n\r\n", bad_limit, 1000, 4)
+        expect chunked_bad.ok to be no
+        expect chunked_bad.message to be "invalid limit"
+        set chunked_header_bad to MiniServeHttp.decode_chunked_limited("2\r\nok\r\n0\r\n\r\n", 1000, bad_limit, 4)
+        expect chunked_header_bad.ok to be no
+        expect chunked_header_bad.message to be "invalid limit"
+    end
+    // Finite fractional limits are floored consistently across entry points.
+    set frac_body to MiniServeHttp.parse_request_bounded(request_text, 1.5, 1000)
+    expect frac_body.ok to be no
+    expect frac_body.oversized to be yes
+    set frac_header to MiniServeHttp.parse_request_bounded(request_text, 1000, 1.5)
+    expect frac_header.ok to be no
+    set frac_chunk to MiniServeHttp.decode_chunked_limited("2\r\nok\r\n0\r\n\r\n", 1.5, 1000, 4)
+    expect frac_chunk.ok to be no
+    expect frac_chunk.oversized to be yes
+    expect MiniServeHttp.parse_request_bounded(request_text, -1, 1000).ok to be no
+    expect MiniServeHttp.parse_request_bounded("GET / HTTP/1.1\r\nHost: x\r\n\r\n", -1, 1000).ok to be yes
+end
+
+test "third review TLS duplicate extensions are linear and invalid SNI fails closed"
+    import MiniServeTls
+    set raw to [22, 3, 1, 0, 81, 1, 0, 0, 77, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 1, 1, 0, 0, 34, 0, 0, 0, 21, 0, 19, 0, 0, 16, 97, 112, 105, 46, 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 0, 43, 0, 5, 4, 3, 4, 3, 3]
+    set duplicate_count to 3000
+    set ext_len to 25 + 9 * duplicate_count
+    set hello_len to 43 + ext_len
+    set rec_len to 47 + ext_len
+    set big to []
+    set i to 0
+    while i < 52
+        set value to raw[i]
+        if i is 3 then
+            set value to floor(rec_len / 256)
+        else if i is 4 then
+            set value to rec_len % 256
+        else if i is 6 then
+            set value to floor(hello_len / 65536)
+        else if i is 7 then
+            set value to floor(hello_len / 256) % 256
+        else if i is 8 then
+            set value to hello_len % 256
+        else if i is 50 then
+            set value to floor(ext_len / 256)
+        else if i is 51 then
+            set value to ext_len % 256
+        end
+        set big to push(big, value)
+        set i to i + 1
+    end
+    set i to 52
+    while i < 77
+        set big to push(big, raw[i])
+        set i to i + 1
+    end
+    set d to 0
+    while d < duplicate_count
+        set i to 77
+        while i < 86
+            set big to push(big, raw[i])
+            set i to i + 1
+        end
+        set d to d + 1
+    end
+    set dup_result to MiniServeTls.parse_client_hello_strict(big)
+    expect dup_result.ok to be no
+    expect contains(dup_result.message, "duplicate TLS extension") to be yes
+    set lenient_dup to MiniServeTls.parse_client_hello(big)
+    expect lenient_dup.ok to be yes
+    expect lenient_dup.strict_bounds to be no
+    set invalid_utf8 to []
+    set i to 0
+    while i < length(raw)
+        set value to raw[i]
+        if i is 61 then
+            set value to 255
+        end
+        set invalid_utf8 to push(invalid_utf8, value)
+        set i to i + 1
+    end
+    set bad_utf8_parsed to MiniServeTls.parse_client_hello_strict(invalid_utf8)
+    expect bad_utf8_parsed.ok to be no
+    expect contains(bad_utf8_parsed.message, "SNI") to be yes
+    set nul_sni to []
+    set i to 0
+    while i < length(raw)
+        set value to raw[i]
+        if i is 61 then
+            set value to 0
+        end
+        set nul_sni to push(nul_sni, value)
+        set i to i + 1
+    end
+    set nul_parsed to MiniServeTls.parse_client_hello_strict(nul_sni)
+    expect nul_parsed.ok to be no
+    expect contains(nul_parsed.message, "SNI") to be yes
+    set blank_sni to []
+    set i to 0
+    while i < length(raw)
+        set value to raw[i]
+        if i >= 61 and i <= 76 then
+            set value to 32
+        end
+        set blank_sni to push(blank_sni, value)
+        set i to i + 1
+    end
+    set blank_parsed to MiniServeTls.parse_client_hello_strict(blank_sni)
+    expect blank_parsed.ok to be no
+    expect contains(blank_parsed.message, "SNI") to be yes
+end
+
+test "third review pipelined output is bounded"
+    import MiniServe
+    import MiniServeText
+    set root to "tests/fixtures/public"
+    set big_path to root + "/uploads/third-review-big.bin"
+    set big_chunk to text.pad("x", 1000000, "x")
+    files.write(big_path, big_chunk)
+    set big_i to 0
+    while big_i < 3
+        files.append(big_path, big_chunk)
+        set big_i to big_i + 1
+    end
+    files.append(big_path, text.pad("x", 194304, "x"))
+    set request to "GET /uploads/third-review-big.bin HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n"
+    set pipelined to request + request + request + request
+    set options to MiniServe.new_options({root: root})
+    set served to MiniServe.serve_text(pipelined, options)
+    expect served.limited to be yes
+    expect contains(served.errors[0], "response buffer limit") to be yes
+    expect MiniServeText.byte_length(served.output) <= 16777216 to be yes
+    set lines to ["GET /uploads/third-review-big.bin HTTP/1.1", "Host: x", "Connection: keep-alive", "", "GET /uploads/third-review-big.bin HTTP/1.1", "Host: x", "Connection: keep-alive", "", "GET /uploads/third-review-big.bin HTTP/1.1", "Host: x", "Connection: keep-alive", "", "GET /uploads/third-review-big.bin HTTP/1.1", "Host: x", "Connection: keep-alive", ""]
+    set served_lines to MiniServe.serve_lines(lines, options)
+    expect served_lines.limited to be yes
+    expect contains(served_lines.errors[0], "response buffer limit") to be yes
+    expect MiniServeText.byte_length(served_lines.output) <= 16777216 to be yes
+    if files.exists(big_path) is yes then
+        files.delete(big_path)
+    end
+end
+
+test "third review directory listing enforces hidden and confinement checks"
+    import MiniServe
+    import MiniServeFiles
+    set root to "tests/fixtures/public"
+    set hidden_request to {method: "GET", path: "/listing/.hidden", raw_path: "/listing/.hidden", headers: [], body: "", params: []}
+    set hidden_listing to MiniServe.directory_listing(hidden_request, root)
+    expect hidden_listing.status to be 404
+    set traversal_request to {method: "GET", path: "/../outside/secret.txt", raw_path: "/../outside/secret.txt", headers: [], body: "", params: []}
+    set traversal_listing to MiniServe.directory_listing(traversal_request, root)
+    expect traversal_listing.status to be 403
+    set symlink_request to {method: "GET", path: "/leakdir/", raw_path: "/leakdir/", headers: [], body: "", params: []}
+    set symlink_listing to MiniServe.directory_listing(symlink_request, root)
+    expect symlink_listing.status to be 403
+    set root_request to {method: "GET", path: "/", raw_path: "/", headers: [], body: "", params: []}
+    set root_listing to MiniServe.directory_listing(root_request, root)
+    expect root_listing.status to be 200
+    expect contains(root_listing.body, "leakdir") to be no
+    expect contains(root_listing.body, "leakfile") to be no
+    set listing_request to {method: "GET", path: "/listing/", raw_path: "/listing/", headers: [], body: "", params: []}
+    set listing to MiniServe.directory_listing(listing_request, root)
+    expect listing.status to be 200
+    expect contains(listing.body, ".hidden") to be no
+    expect contains(listing.body, "visible.txt") to be yes
+    set options to MiniServe.new_options({show_hidden: yes})
+    set shown to MiniServeFiles.directory_listing_html(listing_request, root, options)
+    expect shown.status to be 200
+    expect contains(shown.body, ".hidden") to be yes
+end
+
+test "third review upload target validates decoded names and allows hidden only when configured"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set options to MiniServe.new_options({uploads: yes})
+    for each bad_path in ["/uploads/bad:name.txt", "/uploads/file.txt:stream", "/uploads/bad*name.txt", "/uploads/bad?name.txt", "/uploads/bad\"name.txt", "/uploads/bad<name.txt", "/uploads/bad>name.txt", "/uploads/bad|name.txt", "/uploads/CON", "/uploads/NUL.txt", "/uploads/trailing.", "/uploads/trailing ", "/uploads/a.ms-tmp-x"]
+        set target to MiniServeFiles.upload_target_options(root, bad_path, options)
+        expect target.ok to be no
+        expect target.status to be 400
+    end
+    set hidden_default to MiniServeFiles.upload_target_options(root, "/uploads/.secret", options)
+    expect hidden_default.ok to be no
+    set hidden_shown to MiniServeFiles.upload_target_options(root, "/uploads/.secret", MiniServe.new_options({uploads: yes, show_hidden: yes}))
+    expect hidden_shown.ok to be yes
+    set process_options to MiniServe.new_options({root: root, uploads: yes})
+    set put_bad to MiniServe.process_request("PUT /uploads/bad%3Fname.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx", process_options)
+    expect put_bad.response.status to be 400
+    expect files.exists(root + "/uploads/bad?name.txt") to be no
+    set put_good to MiniServe.process_request("PUT /uploads/third-review-ok.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx", process_options)
+    expect put_good.response.status to be 201
+    if files.exists(root + "/uploads/third-review-ok.txt") is yes then
+        files.delete(root + "/uploads/third-review-ok.txt")
+    end
+end

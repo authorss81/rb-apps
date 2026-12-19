@@ -1,0 +1,173 @@
+test "fix127 final review access log remote sanitizes spaces and brackets"
+    import MiniServeOps
+    set forged_remote to "1.2.3.4 200 GET /forged HTTP/1.1 - - [01/Jan/2026:00:00:00 +0000] \"x\""
+    set entry to {version: 1, ts: 1700000000, method: "GET", target: "/ok", http_version: "HTTP/1.1", status: 200, bytes: 2, remote: forged_remote, referer: "http://ref", user_agent: "probe"}
+    set common to MiniServeOps.access_log_line(entry, "common")
+    set combined to MiniServeOps.access_log_line(entry, "combined")
+    expect contains(common, "1.2.3.4_200_GET_/forged") to be yes
+    expect contains(common, "1.2.3.4 200") to be no
+    expect contains(combined, "[") to be yes
+    expect contains(combined, "1.2.3.4_200_GET_/forged") to be yes
+    expect MiniServeOps.access_log_line_valid(common, "common") to be yes
+    expect MiniServeOps.access_log_line_valid(combined, "combined") to be yes
+    set bracket_entry to {version: 1, ts: 1700000000, method: "GET", target: "/ok", http_version: "HTTP/1.1", status: 200, bytes: 0, remote: "::1] [forged", referer: "", user_agent: ""}
+    set bracket_line to MiniServeOps.access_log_line(bracket_entry, "common")
+    expect contains(bracket_line, "::1] [forged") to be no
+    expect contains(bracket_line, "_") to be yes
+    expect MiniServeOps.access_log_line_valid(bracket_line, "common") to be yes
+    set injected to "1.2.3.4 - - [01/Jan/2026:00:00:00 +0000] \"GET /x HTTP/1.1\" 200 0 1.2.3.4 - - [01/Jan/2026:00:00:00 +0000] \"GET /y HTTP/1.1\" 200 0"
+    expect MiniServeOps.access_log_line_valid(injected, "common") to be no
+end
+
+test "fix127 final review actual temp names round-trip through recovery"
+    import MiniServeState
+    set base to "tests/fixtures/state/recovery/roundtrip.txt"
+    set temp_a to MiniServeState.unique_temp_path(base, "write")
+    expect temp_a is not "" to be yes
+    set temp_name to path.filename(temp_a)
+    expect MiniServeState.is_temp_name(to_text(temp_name)) to be yes
+    expect MiniServeState.is_temp_name("a.ms-tmp-write.1") to be yes
+    expect MiniServeState.is_temp_name("a.ms-tmp-write.abc") to be no
+    files.write(temp_a, "staged")
+    set recovered to MiniServeState.recover_temps("tests/fixtures/state/recovery", {max_entries: 10000})
+    expect recovered.ok to be yes
+    expect recovered.removed >= 1 to be yes
+    expect files.exists(temp_a) to be no
+end
+
+test "fix127 final review live lock contention rejects concurrent acquisition"
+    import MiniServeState
+    set lock_path to "tests/fixtures/public/uploads/fix127-final-review-lock.json"
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    set live_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 1, token: "foreign-live-token", created: 1})
+    files.write(lock_path, hash_sha256(live_payload) + " " + live_payload + "\n")
+    set status to MiniServeState.lock_status(lock_path, 0)
+    expect status.exists to be yes
+    expect status.alive to be yes
+    set blocked to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect blocked.ok to be no
+    expect blocked.acquired to be no
+    expect contains(blocked.message, "live process") to be yes
+    expect MiniServeState.release_lock(lock_path, "foreign-live-token").ok to be no
+    expect files.exists(lock_path) to be yes
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+end
+
+test "fix127 final review bounded reads and journal blank-line flood"
+    import MiniServeState
+    set lock_path to "tests/fixtures/public/uploads/fix127-final-review-huge.lock"
+    files.write(lock_path, text.pad("x", 70000, "x"))
+    set bounded to MiniServeState.mss_read_bounded(lock_path, 65536)
+    expect bounded.ok to be no
+    expect contains(bounded.message, "too large") to be yes
+    set lock_read to MiniServeState.lock_read(lock_path)
+    expect lock_read.ok to be no
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    set journal to "tests/fixtures/public/uploads/fix127-final-review-flood.txt"
+    set backup to journal + ".bak"
+    files.write(journal, text.pad("\n", 200005, "\n"))
+    set loaded to MiniServeState.journal_load(journal, {})
+    expect loaded.ok to be yes
+    expect loaded.truncated to be yes
+    expect loaded.valid to be 0
+    set verified to MiniServeState.journal_verify(journal, {})
+    expect verified.ok to be no
+    set compacted to MiniServeState.journal_compact(journal, {keep_last: 10})
+    expect compacted.ok to be no
+    expect compacted.truncated to be yes
+    expect files.exists(journal) to be yes
+    for each target in [journal, backup, journal + ".lock"]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "fix127 final review Windows reserved upload filenames are rejected"
+    import MiniServeFiles
+    import MiniServe
+    for each bad_name in ["CON", "con.txt", "NUL", "PRN.log", "AUX", "COM1", "com9.txt", "LPT1", "lpt9.dat", "CLOCK$", "trailing.", "trailing "]
+        expect MiniServeFiles.filename_is_safe(bad_name) to be no
+        expect MiniServeFiles.sanitize_filename(bad_name) to be ""
+    end
+    expect MiniServeFiles.filename_is_safe("console.txt") to be yes
+    expect MiniServeFiles.filename_is_safe("COM0") to be yes
+    expect MiniServeFiles.sanitize_filename("ok-file.txt") to be "ok-file.txt"
+    set root to "tests/fixtures/public"
+    set reserved to MiniServeFiles.upload_target_options(root, "/uploads/CON", MiniServe.new_options({uploads: yes}))
+    expect reserved.ok to be no
+    expect reserved.status to be 400
+end
+
+test "fix127 final review DER rejects negative and non-minimal encodings"
+    import MiniServeTls
+    expect MiniServeTls.msl_der_validate_sequence([48, 129, 2, 5, 0]).ok to be no
+    expect MiniServeTls.msl_der_validate_sequence([48, 130, 0, 2, 5, 0]).ok to be no
+    expect MiniServeTls.msl_der_validate_sequence([48, 4, 2, 2, 0, 1]).ok to be no
+    expect MiniServeTls.msl_der_validate_sequence([48, 4, 2, 2, 255, 255]).ok to be no
+    expect MiniServeTls.msl_der_validate_sequence([48, 3, 2, 1, 1]).ok to be yes
+    expect MiniServeTls.msl_der_validate_sequence([48, 4, 2, 2, 0, 128]).ok to be yes
+    set neg_tlv to {ok: yes, tag: 2, length: 1, start: 0, finish: 1}
+    expect MiniServeTls.msl_der_positive_integer([255], neg_tlv) to be no
+    expect MiniServeTls.msl_der_bits([255], neg_tlv) to be 0
+    expect MiniServeTls.msl_der_smallint([255], neg_tlv) to be 0
+    set exp_tlv to {ok: yes, tag: 2, length: 3, start: 0, finish: 3}
+    expect MiniServeTls.msl_der_smallint([1, 0, 1], exp_tlv) to be 65537
+end
+
+test "fix127 final review static confinement rechecks symlink directories before read"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/leakdir/secret.txt") to be no
+    expect MiniServeFiles.static_path_confined(root, root + "/about.html") to be yes
+    set blocked to MiniServeFiles.serve_static({method: "GET", path: "/leakdir/secret.txt", raw_path: "/leakdir/secret.txt", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect blocked.status to be 403
+    set ok_file to MiniServeFiles.serve_static({method: "GET", path: "/about.html", raw_path: "/about.html", headers: [], body: "", params: []}, root, MiniServe.new_options(nothing))
+    expect ok_file.status to be 200
+end
+
+test "fix127 final review access log reads and scans are bounded"
+    import MiniServeOps
+    set flood to "tests/fixtures/public/uploads/fix127-final-review-access-flood.log"
+    set backup to flood + ".bak"
+    for each target in [flood, backup]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    files.write(flood, text.pad("\n", 200005, "\n"))
+    set loaded to MiniServeOps.access_log_load(flood, {format: "json"})
+    expect loaded.ok to be yes
+    expect loaded.truncated to be yes
+    expect loaded.log.truncated to be yes
+    expect loaded.log.lines to be 0
+    set verified to MiniServeOps.access_log_verify(flood, {format: "json"})
+    expect verified.ok to be no
+    expect verified.truncated to be yes
+    set repaired to MiniServeOps.access_log_repair(flood, {format: "json"})
+    expect repaired.ok to be no
+    expect repaired.truncated to be yes
+    expect files.exists(flood) to be yes
+    files.write(flood, "{\"status\": 200}")
+    set tail_verified to MiniServeOps.access_log_verify(flood, {format: "json"})
+    expect tail_verified.ok to be no
+    expect tail_verified.truncated to be yes
+    set huge to "tests/fixtures/public/uploads/fix127-final-review-huge-log.log"
+    files.write(huge, text.pad("x", 70000, "x"))
+    set bounded to MiniServeOps.mops_read_bounded(huge, 65536)
+    expect bounded.ok to be no
+    expect contains(bounded.message, "too large") to be yes
+    for each target in [flood, backup, huge]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end

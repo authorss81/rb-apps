@@ -23,6 +23,9 @@ module MiniServeOps
     constant MOPS_MAX_LOG_BACKUPS to 32
     constant MOPS_MAX_LOG_LINE to 1048576
     constant MOPS_MAX_LOG_MEMORY to 100000
+    constant MOPS_MAX_LOG_SCAN_LINES to 200000
+    constant MOPS_MAX_LOG_READ_BYTES to 33554432
+    constant MOPS_MAX_LOG_FIELD_BYTES to 65536
     constant MOPS_MAX_SCHEDULER_QUEUE to 100000
 
     to mops_get(z000_rec, z000_name, z000_fallback)
@@ -79,17 +82,22 @@ module MiniServeOps
         if not is_list(z003_items) then
             give back []
         end
-        if not is_number(z003_limit) then
+        set z003_count to mops_number(z003_limit, 0)
+        if z003_count is nothing then
             give back []
         end
-        set z003_count to floor(z003_limit)
         if z003_count < 1 then
             give back []
         end
         if length(z003_items) <= z003_count then
             give back z003_items
         end
-        give back skip(z003_items, length(z003_items) - z003_count)
+        set z003_skip to length(z003_items) - z003_count
+        set z003_out to []
+        for each z003_item in skip(z003_items, z003_skip)
+            set z003_out to push(z003_out, z003_item)
+        end
+        give back z003_out
     end
 
     to mops_concat(z004_left, z004_right)
@@ -119,19 +127,52 @@ module MiniServeOps
     end
 
     to mops_read(z006_path)
-        if not mops_nonblank(z006_path) then
+        set z006_result to mops_read_bounded(z006_path, MOPS_MAX_LOG_READ_BYTES)
+        give back {ok: z006_result.ok, text: z006_result.text, message: z006_result.message}
+    end
+
+    to mops_read_bounded(z006b_path, z006b_limit)
+        if not mops_nonblank(z006b_path) then
             give back {ok: no, text: "", message: "no path given"}
         end
-        if files.exists(z006_path) is no then
-            give back {ok: no, text: "", message: "file not found: " + z006_path}
+        if not is_number(z006b_limit) or z006b_limit is not z006b_limit or z006b_limit < 0 or z006b_limit > 9007199254740991 then
+            give back {ok: no, text: "", message: "invalid read limit"}
         end
-        set z006_text_value to ""
+        set z006b_limit_value to floor(z006b_limit)
+        set z006b_meta to nothing
         try
-            set z006_text_value to files.read(z006_path)
-        catch error of Error z006_problem
-            give back {ok: no, text: "", message: z006_problem.message}
+            set z006b_meta to path.lstat(z006b_path)
+        catch error
+            if files.exists(z006b_path) is no then
+                give back {ok: no, text: "", message: "file not found: " + z006b_path}
+            end
+            give back {ok: no, text: "", message: "cannot inspect file"}
         end
-        give back {ok: yes, text: z006_text_value, message: ""}
+        if not is_record(z006b_meta) then
+            give back {ok: no, text: "", message: "cannot inspect file"}
+        end
+        if z006b_meta.is_symlink is yes or z006b_meta.kind is "symlink" then
+            give back {ok: no, text: "", message: "path is a symbolic link"}
+        end
+        if z006b_meta.kind is not "file" then
+            give back {ok: no, text: "", message: "path is not a regular file"}
+        end
+        if not is_number(z006b_meta.size) or z006b_meta.size is not z006b_meta.size or z006b_meta.size < 0 or z006b_meta.size > 9007199254740991 then
+            give back {ok: no, text: "", message: "cannot determine file size"}
+        end
+        if floor(z006b_meta.size) > z006b_limit_value then
+            give back {ok: no, text: "", message: "file is too large"}
+        end
+        set z006b_text to ""
+        try
+            set z006b_text to files.read(z006b_path)
+        catch error of Error z006b_problem
+            give back {ok: no, text: "", message: z006b_problem.message}
+        end
+        if length(bytes_from_text(z006b_text)) > z006b_limit_value then
+            give back {ok: no, text: "", message: "file is too large"}
+        end
+        give back {ok: yes, text: z006b_text, message: ""}
     end
 
     to access_log_format_ok(z007_format_value)
@@ -162,6 +203,7 @@ module MiniServeOps
             rotations: 0,
             loaded: no,
             recovered: no,
+            truncated: no,
             errors: [],
             last_error: ""
         }
@@ -267,6 +309,10 @@ module MiniServeOps
         if z009_recovered_value is yes or z009_recovered_value is no then
             set z009_log.recovered to z009_recovered_value
         end
+        set z009_truncated_value to mops_get(z009_value, "truncated", z009_log.truncated)
+        if z009_truncated_value is yes or z009_truncated_value is no then
+            set z009_log.truncated to z009_truncated_value
+        end
         set z009_errors_value to mops_get(z009_value, "errors", z009_log.errors)
         if is_list(z009_errors_value) then
             set z009_log.errors to z009_errors_value
@@ -278,14 +324,141 @@ module MiniServeOps
         give back z009_log
     end
 
+    to access_log_integer(z010a_value, z010a_minimum, z010a_maximum, z010a_fallback)
+        import MiniServeText
+        set z010a_checked to MiniServeText.checked_integer(z010a_value, z010a_minimum, z010a_maximum)
+        if z010a_checked is nothing then
+            give back z010a_fallback
+        end
+        give back z010a_checked
+    end
+
+    to access_log_char_is_control(acc_ch)
+        import MiniServeText
+        if not is_text(acc_ch) or acc_ch is "" then
+            give back no
+        end
+        set acc_bytes to bytes_from_text(acc_ch)
+        set acc_len to length(acc_bytes)
+        if acc_len is 1 then
+            if acc_bytes[0] < 32 or acc_bytes[0] is 127 then
+                give back yes
+            end
+            give back no
+        end
+        set acc_cp to -1
+        if acc_len is 2 then
+            set acc_cp to (acc_bytes[0] - 192) * 64 + (acc_bytes[1] - 128)
+        else if acc_len is 3 then
+            set acc_cp to (acc_bytes[0] - 224) * 4096 + (acc_bytes[1] - 128) * 64 + (acc_bytes[2] - 128)
+        else if acc_len is 4 then
+            set acc_cp to (acc_bytes[0] - 240) * 262144 + (acc_bytes[1] - 128) * 4096 + (acc_bytes[2] - 128) * 64 + (acc_bytes[3] - 128)
+        end
+        if acc_cp >= 128 and acc_cp <= 159 then
+            give back yes
+        end
+        if acc_cp is 8232 or acc_cp is 8233 then
+            give back yes
+        end
+        if acc_cp >= 8206 and acc_cp <= 8207 then
+            give back yes
+        end
+        if acc_cp >= 8234 and acc_cp <= 8238 then
+            give back yes
+        end
+        if acc_cp >= 8294 and acc_cp <= 8297 then
+            give back yes
+        end
+        // BOM / interlinear annotation controls can also break terminal output.
+        if acc_cp is 65279 or (acc_cp >= 65529 and acc_cp <= 65531) then
+            give back yes
+        end
+        give back no
+    end
+
     to access_log_sanitize(z010_value)
         if not is_text(z010_value) then
             give back ""
         end
-        set z010_out to text.replace(z010_value, "\r", " ")
-        set z010_out to text.replace(z010_out, "\n", " ")
-        set z010_out to text.replace(z010_out, "\"", "'")
+        // Escape backslashes so a trailing escape cannot consume the closing
+        // quote in common/combined format, replace quotes with safe single
+        // quotes, and replace C0/DEL, C1, Unicode line separators and bidi
+        // controls with a space to prevent log forging and terminal injection.
+        set z010_out to ""
+        set z010_i to 0
+        while z010_i < length(z010_value)
+            set z010_ch to MiniServeText.char_at(z010_value, z010_i)
+            if z010_ch is "\\" then
+                set z010_out to z010_out + "\\\\"
+            else if z010_ch is "\"" then
+                set z010_out to z010_out + "'"
+            else if access_log_char_is_control(z010_ch) is yes then
+                set z010_out to z010_out + " "
+            else
+                set z010_out to z010_out + z010_ch
+            end
+            set z010_i to z010_i + 1
+        end
         give back z010_out
+    end
+
+    to access_log_json_sanitize(z010j_value)
+        import MiniServeText
+        if not is_text(z010j_value) then
+            give back ""
+        end
+        // JSON string values are escaped by the serializer, so preserve quotes
+        // and backslashes for exact round-tripping while replacing all control
+        // characters and terminal/bidi hazards with a single space.
+        set z010j_out to ""
+        set z010j_i to 0
+        while z010j_i < length(z010j_value)
+            set z010j_ch to MiniServeText.char_at(z010j_value, z010j_i)
+            if access_log_char_is_control(z010j_ch) is yes then
+                set z010j_out to z010j_out + " "
+            else
+                set z010j_out to z010j_out + z010j_ch
+            end
+            set z010j_i to z010j_i + 1
+        end
+        give back z010j_out
+    end
+
+    to access_log_json_text_valid(jv_value)
+        import MiniServeText
+        if not is_text(jv_value) then
+            give back no
+        end
+        if MiniServeText.byte_length(jv_value) > MOPS_MAX_LOG_FIELD_BYTES then
+            give back no
+        end
+        set jv_i to 0
+        while jv_i < length(jv_value)
+            if access_log_char_is_control(MiniServeText.char_at(jv_value, jv_i)) is yes then
+                give back no
+            end
+            set jv_i to jv_i + 1
+        end
+        give back yes
+    end
+
+    to access_log_remote_sanitize(z010b_value)
+        import MiniServeText
+        set z010b_clean to access_log_sanitize(z010b_value)
+        // The remote host is unquoted in common/combined formats, so spaces
+        // and brackets there could forge fields or break log verification.
+        set z010b_out to ""
+        set z010b_i to 0
+        while z010b_i < length(z010b_clean)
+            set z010b_ch to MiniServeText.char_at(z010b_clean, z010b_i)
+            if z010b_ch is " " or z010b_ch is "[" or z010b_ch is "]" then
+                set z010b_out to z010b_out + "_"
+            else
+                set z010b_out to z010b_out + z010b_ch
+            end
+            set z010b_i to z010b_i + 1
+        end
+        give back z010b_out
     end
 
     to access_log_field(z011_entry, z011_name, z011_fallback)
@@ -302,9 +475,7 @@ module MiniServeOps
         set z012_clock to time.now().seconds
         if is_record(z012_options) then
             set z012_clock_value to mops_get(z012_options, "clock", nothing)
-            if mops_number(z012_clock_value, 0) is not nothing then
-                set z012_clock to z012_clock_value
-            end
+            set z012_clock to access_log_integer(z012_clock_value, -9007199254740991, 9007199254740991, z012_clock)
         end
         set z012_method to ""
         set z012_target to ""
@@ -349,9 +520,7 @@ module MiniServeOps
         set z012_bytes to 0
         if is_record(z012_response) then
             set z012_status_value to mops_get(z012_response, "status", 0)
-            if is_number(z012_status_value) then
-                set z012_status to floor(z012_status_value)
-            end
+            set z012_status to access_log_integer(z012_status_value, 0, 999, 0)
             set z012_body_value to mops_get(z012_response, "body", "")
             if is_text(z012_body_value) then
                 set z012_bytes to MiniServeText.byte_length(z012_body_value)
@@ -395,27 +564,46 @@ module MiniServeOps
         }
     end
 
+    to access_log_json_entry(aje_entry)
+        // Sanitize every textual field before emitting JSON lines so embedded
+        // controls, line separators and terminal escapes cannot reach log
+        // readers, while preserving quotes/backslashes so JSON values round-trip
+        // exactly through parse/stringify.
+        give back {
+            version: access_log_field(aje_entry, "version", MOPS_LOG_VERSION),
+            ts: access_log_field(aje_entry, "ts", 0),
+            method: access_log_json_sanitize(access_log_field(aje_entry, "method", "")),
+            target: access_log_json_sanitize(access_log_field(aje_entry, "target", "")),
+            http_version: access_log_json_sanitize(access_log_field(aje_entry, "http_version", "")),
+            status: access_log_integer(access_log_field(aje_entry, "status", 0), 0, 999, 0),
+            bytes: access_log_integer(access_log_field(aje_entry, "bytes", 0), 0, 9007199254740991, 0),
+            duration_ms: access_log_integer(access_log_field(aje_entry, "duration_ms", 0), -9007199254740991, 9007199254740991, 0),
+            remote: access_log_json_sanitize(access_log_field(aje_entry, "remote", "")),
+            host: access_log_json_sanitize(access_log_field(aje_entry, "host", "")),
+            user_agent: access_log_json_sanitize(access_log_field(aje_entry, "user_agent", "")),
+            referer: access_log_json_sanitize(access_log_field(aje_entry, "referer", "")),
+            request_id: access_log_json_sanitize(access_log_field(aje_entry, "request_id", ""))
+        }
+    end
+
     to access_log_line(z013_entry, z013_format_value)
         set z013_format_name to "json"
         if access_log_format_ok(z013_format_value) is yes then
             set z013_format_name to lowercase(trim(z013_format_value))
         end
         if z013_format_name is "json" then
-            give back json.stringify(z013_entry)
+            give back json.stringify(access_log_json_entry(z013_entry))
         end
-        set z013_ts_value to access_log_field(z013_entry, "ts", 0)
-        if not is_number(z013_ts_value) then
-            set z013_ts_value to 0
-        end
-        set z013_remote to access_log_sanitize(access_log_field(z013_entry, "remote", ""))
+        set z013_ts_value to access_log_integer(access_log_field(z013_entry, "ts", 0), -9007199254740991, 9007199254740991, 0)
+        set z013_remote to access_log_remote_sanitize(access_log_field(z013_entry, "remote", ""))
         if z013_remote is "" then
             set z013_remote to "-"
         end
         set z013_method to access_log_sanitize(access_log_field(z013_entry, "method", ""))
         set z013_target to access_log_sanitize(access_log_field(z013_entry, "target", ""))
         set z013_version to access_log_sanitize(access_log_field(z013_entry, "http_version", ""))
-        set z013_status to access_log_field(z013_entry, "status", 0)
-        set z013_bytes to access_log_field(z013_entry, "bytes", 0)
+        set z013_status to access_log_integer(access_log_field(z013_entry, "status", 0), 0, 999, 0)
+        set z013_bytes to access_log_integer(access_log_field(z013_entry, "bytes", 0), 0, 9007199254740991, 0)
         set z013_line to z013_remote + " - - [" + time.format(z013_ts_value, "%d/%b/%Y:%H:%M:%S +0000") + "] \"" + z013_method + " " + z013_target + " " + z013_version + "\" " + to_text(z013_status) + " " + to_text(z013_bytes)
         if z013_format_name is "combined" then
             set z013_referer to access_log_sanitize(access_log_field(z013_entry, "referer", ""))
@@ -456,6 +644,13 @@ module MiniServeOps
         if not access_log_format_ok(z015_format_value) then
             give back no
         end
+        set z015_check_i to 0
+        while z015_check_i < length(z015_line)
+            if access_log_char_is_control(MiniServeText.char_at(z015_line, z015_check_i)) is yes then
+                give back no
+            end
+            set z015_check_i to z015_check_i + 1
+        end
         if lowercase(trim(z015_format_value)) is not "json" then
             give back access_log_common_valid(z015_line, z015_format_value)
         end
@@ -468,8 +663,49 @@ module MiniServeOps
         if not is_record(z015_parsed) then
             give back no
         end
-        if not is_number(mops_get(z015_parsed, "status", nothing)) then
+        import MiniServeText
+        set z015_allowed to ["version", "ts", "method", "target", "http_version", "status", "bytes", "duration_ms", "remote", "host", "user_agent", "referer", "request_id"]
+        set z015_parsed_keys to keys(z015_parsed)
+        if not is_list(z015_parsed_keys) then
             give back no
+        end
+        for each z015_key in z015_parsed_keys
+            if contains(z015_allowed, z015_key) is no then
+                give back no
+            end
+        end
+        if contains(z015_parsed_keys, "status") is no then
+            give back no
+        end
+        if contains(z015_parsed_keys, "version") is yes then
+            if MiniServeText.checked_integer(mops_get(z015_parsed, "version", nothing), MOPS_LOG_VERSION, MOPS_LOG_VERSION) is nothing then
+                give back no
+            end
+        end
+        if contains(z015_parsed_keys, "ts") is yes then
+            if MiniServeText.checked_integer(mops_get(z015_parsed, "ts", nothing), 0, 9007199254740991) is nothing then
+                give back no
+            end
+        end
+        if MiniServeText.checked_integer(mops_get(z015_parsed, "status", nothing), 0, 999) is nothing then
+            give back no
+        end
+        if contains(z015_parsed_keys, "bytes") is yes then
+            if MiniServeText.checked_integer(mops_get(z015_parsed, "bytes", nothing), 0, 9007199254740991) is nothing then
+                give back no
+            end
+        end
+        if contains(z015_parsed_keys, "duration_ms") is yes then
+            if MiniServeText.checked_integer(mops_get(z015_parsed, "duration_ms", nothing), -9007199254740991, 9007199254740991) is nothing then
+                give back no
+            end
+        end
+        for each z015_text_field in ["method", "target", "http_version", "remote", "host", "user_agent", "referer", "request_id"]
+            if contains(z015_parsed_keys, z015_text_field) is yes then
+                if access_log_json_text_valid(mops_get(z015_parsed, z015_text_field, nothing)) is no then
+                    give back no
+                end
+            end
         end
         give back yes
     end
@@ -533,16 +769,21 @@ module MiniServeOps
             set z017_log.lines to z017_log.lines + 1
             give back {ok: yes, log: z017_log, message: ""}
         end
-        if z017_log.bytes is 0 and files.exists(z017_log.path) is yes then
-            set z017_existing to mops_read(z017_log.path)
-            if z017_existing.ok is yes then
-                set z017_log.bytes to MiniServeText.byte_length(z017_existing.text)
-                set z017_log.lines to 0
-                for each z017_existing_line in text.split(z017_existing.text, "\n")
-                    if trim(z017_existing_line) is not "" then
-                        set z017_log.lines to z017_log.lines + 1
-                    end
+        if files.exists(z017_log.path) is yes then
+            // Use stat metadata instead of reading the whole log on every
+            // append. This stays O(1) and cannot be bypassed when the log is
+            // larger than the bounded read cap.
+            set z017_stat_size to 0
+            try
+                set z017_meta to path.lstat(z017_log.path)
+                if is_record(z017_meta) and is_number(z017_meta.size) and z017_meta.size is z017_meta.size and z017_meta.size >= 0 and z017_meta.size <= 9007199254740991 then
+                    set z017_stat_size to floor(z017_meta.size)
                 end
+            catch error
+                set z017_stat_size to 0
+            end
+            if z017_stat_size > z017_log.bytes then
+                set z017_log.bytes to z017_stat_size
             end
         end
         if z017_log.limit_bytes > 0 and z017_log.bytes > 0 then
@@ -590,7 +831,7 @@ module MiniServeOps
             set z018_log.loaded to yes
             give back {ok: yes, log: z018_log, recovered: no, message: ""}
         end
-        set z018_read to mops_read(z018_source)
+        set z018_read to mops_read_bounded(z018_source, MOPS_MAX_LOG_READ_BYTES)
         if z018_read.ok is no then
             set z018_log.last_error to z018_read.message
             give back {ok: no, log: z018_log, recovered: no, message: z018_read.message}
@@ -602,11 +843,21 @@ module MiniServeOps
             end
         end
         set z018_log.bytes to MiniServeText.byte_length(z018_read.text)
+        set z018_truncated to no
+        if z018_read.text is not "" and ends_with(z018_read.text, "\n") is no then
+            set z018_truncated to yes
+        end
         set z018_stored to []
         set z018_valid to 0
         set z018_invalid to 0
         set z018_total to 0
+        set z018_scanned to 0
         for each z018_line in text.split(z018_read.text, "\n")
+            if z018_scanned >= MOPS_MAX_LOG_SCAN_LINES then
+                set z018_truncated to yes
+                break
+            end
+            set z018_scanned to z018_scanned + 1
             if trim(z018_line) is not "" then
                 set z018_total to z018_total + 1
                 if MiniServeText.byte_length(z018_line) > z018_log.max_line then
@@ -631,8 +882,9 @@ module MiniServeOps
         set z018_log.lines to z018_total
         set z018_log.invalid to z018_invalid
         set z018_log.recovered to z018_recovered
+        set z018_log.truncated to z018_truncated
         set z018_log.loaded to yes
-        give back {ok: yes, log: z018_log, recovered: z018_recovered, message: ""}
+        give back {ok: yes, log: z018_log, recovered: z018_recovered, truncated: z018_truncated, message: ""}
     end
 
     to access_log_verify(z019_path, z019_options)
@@ -644,14 +896,24 @@ module MiniServeOps
             give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: "access log not found: " + z019_path}
         end
         set z019_log to new_access_log(z019_options)
-        set z019_read to mops_read(z019_path)
+        set z019_read to mops_read_bounded(z019_path, MOPS_MAX_LOG_READ_BYTES)
         if z019_read.ok is no then
-            give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: z019_read.message}
+            give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, truncated: no, message: z019_read.message}
         end
         set z019_valid to 0
         set z019_invalid to 0
         set z019_total to 0
+        set z019_truncated to no
+        if z019_read.text is not "" and ends_with(z019_read.text, "\n") is no then
+            set z019_truncated to yes
+        end
+        set z019_scanned to 0
         for each z019_line in text.split(z019_read.text, "\n")
+            if z019_scanned >= MOPS_MAX_LOG_SCAN_LINES then
+                set z019_truncated to yes
+                break
+            end
+            set z019_scanned to z019_scanned + 1
             if trim(z019_line) is not "" then
                 set z019_total to z019_total + 1
                 if MiniServeText.byte_length(z019_line) > z019_log.max_line then
@@ -663,43 +925,47 @@ module MiniServeOps
                 end
             end
         end
-        give back {ok: z019_invalid is 0, valid: z019_valid, invalid: z019_invalid, total: z019_total, bytes: MiniServeText.byte_length(z019_read.text), message: ""}
+        set z019_ok to z019_invalid is 0 and z019_truncated is no
+        give back {ok: z019_ok, valid: z019_valid, invalid: z019_invalid, total: z019_total, bytes: MiniServeText.byte_length(z019_read.text), truncated: z019_truncated, message: ""}
     end
 
     to access_log_repair(z020_path, z020_options)
         import MiniServeText
         import MiniServeState
         if not mops_nonblank(z020_path) then
-            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "no access log path given"}
+            give back {ok: no, valid: 0, dropped: 0, backup: "", truncated: no, message: "no access log path given"}
         end
         set z020_source to z020_path
         if files.exists(z020_path) is no then
             if files.exists(z020_path + ".1") is yes then
                 set z020_source to z020_path + ".1"
             else
-                give back {ok: no, valid: 0, dropped: 0, backup: "", message: "access log not found: " + z020_path}
+                give back {ok: no, valid: 0, dropped: 0, backup: "", truncated: no, message: "access log not found: " + z020_path}
             end
         end
         set z020_log to new_access_log(z020_options)
-        set z020_read to mops_read(z020_source)
+        set z020_read to mops_read_bounded(z020_source, MOPS_MAX_LOG_READ_BYTES)
         if z020_read.ok is no then
-            give back {ok: no, valid: 0, dropped: 0, backup: "", message: z020_read.message}
-        end
-        set z020_backup to ""
-        if files.exists(z020_path) is yes then
-            set z020_current to mops_read(z020_path)
-            if z020_current.ok is yes then
-                set z020_backup to z020_path + ".bak"
-                set z020_backup_write to MiniServeState.atomic_write(z020_backup, z020_current.text)
-                if z020_backup_write.ok is no then
-                    give back {ok: no, valid: 0, dropped: 0, backup: "", message: z020_backup_write.message}
-                end
-            end
+            give back {ok: no, valid: 0, dropped: 0, backup: "", truncated: no, message: z020_read.message}
         end
         set z020_valid_lines to []
         set z020_valid to 0
         set z020_dropped to 0
-        for each z020_line in text.split(z020_read.text, "\n")
+        set z020_truncated to no
+        set z020_scan_truncated to no
+        set z020_unscanned to 0
+        if z020_read.text is not "" and ends_with(z020_read.text, "\n") is no then
+            set z020_truncated to yes
+        end
+        set z020_all_lines to text.split(z020_read.text, "\n")
+        set z020_scanned to 0
+        for each z020_line in z020_all_lines
+            if z020_scanned >= MOPS_MAX_LOG_SCAN_LINES then
+                set z020_truncated to yes
+                set z020_scan_truncated to yes
+                break
+            end
+            set z020_scanned to z020_scanned + 1
             if trim(z020_line) is not "" then
                 if MiniServeText.byte_length(z020_line) > z020_log.max_line then
                     set z020_dropped to z020_dropped + 1
@@ -711,15 +977,36 @@ module MiniServeOps
                 end
             end
         end
+        if z020_scan_truncated is yes then
+            set z020_index to z020_scanned
+            while z020_index < length(z020_all_lines)
+                if trim(z020_all_lines[z020_index]) is not "" then
+                    set z020_unscanned to z020_unscanned + 1
+                end
+                set z020_index to z020_index + 1
+            end
+            give back {ok: no, valid: z020_valid, dropped: z020_dropped + z020_unscanned, backup: "", truncated: yes, message: "access log scan truncated"}
+        end
+        set z020_backup to ""
+        if files.exists(z020_path) is yes then
+            set z020_current to mops_read_bounded(z020_path, MOPS_MAX_LOG_READ_BYTES)
+            if z020_current.ok is yes then
+                set z020_backup to z020_path + ".bak"
+                set z020_backup_write to MiniServeState.atomic_write(z020_backup, z020_current.text)
+                if z020_backup_write.ok is no then
+                    give back {ok: no, valid: 0, dropped: 0, backup: "", truncated: z020_truncated, message: z020_backup_write.message}
+                end
+            end
+        end
         set z020_content to ""
         if length(z020_valid_lines) > 0 then
             set z020_content to join(z020_valid_lines, "\n") + "\n"
         end
         set z020_written to MiniServeState.atomic_write(z020_path, z020_content)
         if z020_written.ok is no then
-            give back {ok: no, valid: z020_valid, dropped: z020_dropped, backup: z020_backup, message: z020_written.message}
+            give back {ok: no, valid: z020_valid, dropped: z020_dropped, backup: z020_backup, truncated: z020_truncated, message: z020_written.message}
         end
-        give back {ok: yes, valid: z020_valid, dropped: z020_dropped, backup: z020_backup, message: ""}
+        give back {ok: yes, valid: z020_valid, dropped: z020_dropped, backup: z020_backup, truncated: z020_truncated, message: ""}
     end
 
     to access_log_stats(z021_log_value)
@@ -734,7 +1021,8 @@ module MiniServeOps
             invalid: z021_log.invalid,
             rotations: z021_log.rotations,
             loaded: z021_log.loaded,
-            recovered: z021_log.recovered
+            recovered: z021_log.recovered,
+            truncated: z021_log.truncated
         }
     end
 

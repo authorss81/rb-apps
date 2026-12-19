@@ -218,11 +218,11 @@ test "fix127 upload Location headers escape special characters"
     import MiniServe
     set root to "tests/fixtures/public"
     set options to MiniServe.new_options({uploads: yes})
-    set put to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/a b#c?.txt", raw_path: "/uploads/a b#c?.txt", headers: [], body: "x", params: []}, root, options)
+    set put to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/a b#c.txt", raw_path: "/uploads/a b#c.txt", headers: [], body: "x", params: []}, root, options)
     expect put.status to be 201
-    expect MiniServeHttp.header_get(put.headers, "Location") to be "/uploads/a%20b%23c%3F.txt"
-    if files.exists(root + "/uploads/a b#c?.txt") is yes then
-        files.delete(root + "/uploads/a b#c?.txt")
+    expect MiniServeHttp.header_get(put.headers, "Location") to be "/uploads/a%20b%23c.txt"
+    if files.exists(root + "/uploads/a b#c.txt") is yes then
+        files.delete(root + "/uploads/a b#c.txt")
     end
     set post to MiniServeFiles.handle_upload({method: "POST", path: "/uploads/sp ace.txt", raw_path: "/uploads/sp ace.txt", headers: [], body: "y", params: []}, root, options)
     expect post.status to be 201

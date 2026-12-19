@@ -1,0 +1,324 @@
+test "fix127 extra access log sanitizes controls and rejects invalid numerics"
+    import MiniServeOps
+    import MiniServeText
+    set escaped to MiniServeOps.access_log_sanitize("a\\b\"c")
+    expect escaped to be "a\\\\b'c"
+    expect MiniServeOps.access_log_sanitize("tail\\") to be "tail\\\\"
+    set controls to bytes_text([0, 1, 9, 10, 11, 12, 13, 27, 31, 127])
+    set cleaned to MiniServeOps.access_log_sanitize("pre" + controls + "é")
+    expect contains(cleaned, "é") to be yes
+    for each control_byte in [0, 1, 9, 10, 11, 12, 13, 27, 31, 127]
+        expect contains(cleaned, bytes_text([control_byte])) to be no
+    end
+    expect MiniServeOps.access_log_integer(200, 0, 999, 0) to be 200
+    expect MiniServeOps.access_log_integer(200.5, 0, 999, 0) to be 0
+    expect MiniServeOps.access_log_integer("200", 0, 999, 0) to be 0
+    expect MiniServeOps.access_log_integer("NaN", 0, 999, 0) to be 0
+    expect MiniServeOps.access_log_integer("Infinity", 0, 999, 0) to be 0
+    expect MiniServeOps.access_log_integer(9007199254740992, 0, 999, 0) to be 0
+    expect MiniServeOps.access_log_integer(-1, 0, 999, 0) to be 0
+    set hostile_entry to {version: 1, ts: 1700000000, method: "GET", target: "/a\\\"b", http_version: "HTTP/1.1", status: 200.5, bytes: 9007199254740992, remote: "1.2.3.4", referer: "http://x\\", user_agent: "agent\\" + bytes_text([13, 10, 0, 127])}
+    set combined to MiniServeOps.access_log_line(hostile_entry, "combined")
+    expect contains(combined, "\n") to be no
+    expect contains(combined, "\r") to be no
+    expect contains(combined, bytes_text([0])) to be no
+    expect contains(combined, bytes_text([127])) to be no
+    expect contains(combined, "\" 0 0 ") to be yes
+    expect MiniServeOps.access_log_line_valid(combined, "combined") to be yes
+    expect MiniServeOps.access_log_line_valid("{\"status\": 200.5}", "json") to be no
+    expect MiniServeOps.access_log_line_valid("{\"status\": 9007199254740992}", "json") to be no
+    expect MiniServeOps.access_log_line_valid("{\"status\": 200, \"bytes\": -1}", "json") to be no
+    expect MiniServeOps.access_log_line_valid("{\"status\": 200, \"bytes\": 1.5}", "json") to be no
+    set fractional_entry to {version: 1, ts: 1700000000.5, method: "GET", target: "/", http_version: "HTTP/1.1", status: 200, bytes: 0, remote: "1.2.3.4", referer: "", user_agent: ""}
+    set fallback_line to MiniServeOps.access_log_line(fractional_entry, "common")
+    expect contains(fallback_line, "[01/Jan/1970:00:00:00 +0000]") to be yes
+end
+
+test "fix127 extra ASN1 time rejects malformed grammar and calendar dates"
+    import MiniServeTls
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000Z")).ok to be yes
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000Z")).text to be "2000-01-01 00:00:00"
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("991231235959Z")).ok to be yes
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("991231235959Z")).text to be "1999-12-31 23:59:59"
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("200229000000Z")).ok to be yes
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000229000000Z")).ok to be yes
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000229000000Z")).text to be "2000-02-29 00:00:00"
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("19000229000000Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000230000000Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000431000000Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20001301000000Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000100000000Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000060Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20A00101000000Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("2000010100000Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000+2400")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000+0560")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000+053")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("00000101000000Z")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("")).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(42).ok to be no
+    expect MiniServeTls.msl_asn1_time_text_checked(bytes_from_text("20000101000000Z"), 23).ok to be no
+    expect MiniServeTls.msl_asn1_time_text_checked(bytes_from_text("20000101000000Z"), 24).ok to be yes
+    expect MiniServeTls.msl_asn1_time_text_checked(bytes_from_text("200101000000Z"), 23).ok to be yes
+    expect MiniServeTls.msl_asn1_time_text_checked(bytes_from_text("200101000000Z"), 24).ok to be no
+end
+
+test "fix127 extra TLS validates EC curve OIDs points public keys and private keys"
+    import MiniServeTls
+    set p256_gen to MiniServeTls.msl_hex_bytes("046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C2964FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5")
+    set p384_gen to MiniServeTls.msl_hex_bytes("04AA87CA22BE8B05378EB1C71EF320AD746E1D3B628BA79B9859F741E082542A385502F25DBF55296C3A545E3872760AB73617DE4A96262C6F5D9E98BF9292DC29F8F41DBD289A147CE9DA3113B5F0B8C00A60B1CE1D7E819D7A431D7C90EA0E5F")
+    set p521_gen to MiniServeTls.msl_hex_bytes("0400C6858E06B70404E9CD9E3ECB662395B4429C648139053FB521F828AF606B4D3DBAA14B5E77EFE75928FE1DC127A2FFA8DE3348B3C1856A429BF97E7E31C2E5BD66011839296A789A3BC0045C8A5FB42C7D1BD998F54449579B446817AFBD17273E662C97EE72995EF42640C550B9013FAD0761353C7086A272C24088BE94769FD16650")
+    expect MiniServeTls.msl_ec_point_strong(p256_gen) to be yes
+    expect MiniServeTls.msl_ec_point_on_curve(p256_gen, "p256") to be yes
+    expect MiniServeTls.msl_ec_point_matches_curve(p256_gen, "p256") to be yes
+    expect MiniServeTls.msl_ec_point_matches_curve(p384_gen, "p384") to be yes
+    expect MiniServeTls.msl_ec_point_matches_curve(p521_gen, "p521") to be yes
+    expect MiniServeTls.msl_ec_point_matches_curve(p256_gen, "p384") to be no
+    expect MiniServeTls.msl_ec_point_matches_curve(p256_gen, "p521") to be no
+    set zeros to [4]
+    set zero_i to 0
+    while zero_i < 64
+        set zeros to push(zeros, 0)
+        set zero_i to zero_i + 1
+    end
+    expect MiniServeTls.msl_ec_point_strong(zeros) to be no
+    expect MiniServeTls.msl_ec_point_matches_curve(zeros, "p256") to be no
+    set compressed to [2]
+    set comp_i to 0
+    while comp_i < 32
+        set compressed to push(compressed, 1)
+        set comp_i to comp_i + 1
+    end
+    expect MiniServeTls.msl_ec_point_strong(compressed) to be no
+    set wrong_prefix to push(p256_gen, 0)
+    expect MiniServeTls.msl_ec_point_matches_curve(wrong_prefix, "p256") to be no
+    set off_curve to []
+    set off_i to 0
+    while off_i < length(p256_gen)
+        set off_byte to p256_gen[off_i]
+        if off_i is length(p256_gen) - 1 then
+            set off_byte to (off_byte + 1) % 256
+        end
+        set off_curve to push(off_curve, off_byte)
+        set off_i to off_i + 1
+    end
+    expect MiniServeTls.msl_ec_point_strong(off_curve) to be yes
+    expect MiniServeTls.msl_ec_point_on_curve(off_curve, "p256") to be no
+    expect MiniServeTls.msl_ec_point_matches_curve(off_curve, "p256") to be no
+    expect MiniServeTls.msl_parse_algorithm([48, 7, 6, 5, 42, 134, 72, 206, 61], nothing).ok to be no
+    expect MiniServeTls.msl_curve_from_oid_bytes([42, 134, 72, 206, 61, 3, 1, 7]) to be "p256"
+    expect MiniServeTls.msl_curve_from_oid_bytes([43, 129, 4, 0, 34]) to be "p384"
+    expect MiniServeTls.msl_curve_from_oid_bytes([43, 129, 4, 0, 35]) to be "p521"
+    expect MiniServeTls.msl_curve_from_oid_bytes([43, 129, 4, 0, 36]) to be ""
+    set cert_path to "tests/fixtures/tls/ec-cert.pem"
+    set ec_trad to MiniServeTls.tls_config({cert: cert_path, key: "tests/fixtures/tls/ec-key.pem"})
+    expect ec_trad.ok to be yes
+    expect ec_trad.key_type to be "ec"
+    expect ec_trad.not_before to be "2020-01-01 00:00:00"
+    set ec_pkcs8 to MiniServeTls.tls_config({cert: cert_path, key: "tests/fixtures/tls/ec-key-pkcs8.pem"})
+    expect ec_pkcs8.ok to be yes
+    expect ec_pkcs8.key_type to be "ec"
+    set ec_mismatch to MiniServeTls.tls_config({cert: cert_path, key: "tests/fixtures/tls/key.pem"})
+    expect ec_mismatch.ok to be no
+    expect contains(ec_mismatch.message, "do not match") to be yes
+    set cert_der to MiniServeTls.msl_pem_extract(files.read(cert_path), "CERTIFICATE").der
+    expect MiniServeTls.msl_cert_public_key(cert_der).ok to be yes
+    set bad_oid_cert to []
+    set cert_i to 0
+    while cert_i < length(cert_der)
+        set cert_byte to cert_der[cert_i]
+        if cert_i is 152 then
+            set cert_byte to 8
+        end
+        set bad_oid_cert to push(bad_oid_cert, cert_byte)
+        set cert_i to cert_i + 1
+    end
+    expect MiniServeTls.msl_cert_public_key(bad_oid_cert).ok to be no
+    set bad_point_cert to []
+    set cert_i to 0
+    while cert_i < length(cert_der)
+        set cert_byte to cert_der[cert_i]
+        if cert_i is 220 then
+            set cert_byte to (cert_byte + 1) % 256
+        end
+        set bad_point_cert to push(bad_point_cert, cert_byte)
+        set cert_i to cert_i + 1
+    end
+    expect MiniServeTls.msl_cert_public_key(bad_point_cert).ok to be no
+    set key_der to MiniServeTls.msl_pem_extract(files.read("tests/fixtures/tls/ec-key.pem"), "EC PRIVATE KEY").der
+    expect MiniServeTls.msl_private_key_public(key_der, "EC PRIVATE KEY").ok to be yes
+    set bad_scalar_key to []
+    set key_i to 0
+    while key_i < length(key_der)
+        set key_byte to key_der[key_i]
+        if key_i >= 7 and key_i <= 38 then
+            set key_byte to 0
+        end
+        set bad_scalar_key to push(bad_scalar_key, key_byte)
+        set key_i to key_i + 1
+    end
+    expect MiniServeTls.msl_private_key_public(bad_scalar_key, "EC PRIVATE KEY").ok to be no
+    set bad_oid_key to []
+    set key_i to 0
+    while key_i < length(key_der)
+        set key_byte to key_der[key_i]
+        if key_i is 50 then
+            set key_byte to 8
+        end
+        set bad_oid_key to push(bad_oid_key, key_byte)
+        set key_i to key_i + 1
+    end
+    expect MiniServeTls.msl_private_key_public(bad_oid_key, "EC PRIVATE KEY").ok to be no
+    set bad_point_key to []
+    set key_i to 0
+    while key_i < length(key_der)
+        set key_byte to key_der[key_i]
+        if key_i is length(key_der) - 1 then
+            set key_byte to (key_byte + 1) % 256
+        end
+        set bad_point_key to push(bad_point_key, key_byte)
+        set key_i to key_i + 1
+    end
+    expect MiniServeTls.msl_private_key_public(bad_point_key, "EC PRIVATE KEY").ok to be no
+    set p8_der to MiniServeTls.msl_pem_extract(files.read("tests/fixtures/tls/ec-key-pkcs8.pem"), "PRIVATE KEY").der
+    expect MiniServeTls.msl_private_key_public(p8_der, "PRIVATE KEY").ok to be yes
+    set bad_p8_oid to []
+    set p8_i to 0
+    while p8_i < length(p8_der)
+        set p8_byte to p8_der[p8_i]
+        if p8_i is 26 then
+            set p8_byte to 8
+        end
+        set bad_p8_oid to push(bad_p8_oid, p8_byte)
+        set p8_i to p8_i + 1
+    end
+    expect MiniServeTls.msl_private_key_public(bad_p8_oid, "PRIVATE KEY").ok to be no
+end
+
+test "fix127 extra multipart header byte cap counts multibyte UTF-8"
+    import MiniServeFiles
+    set accent to bytes_text([195, 169])
+    set small_name to ""
+    set small_i to 0
+    while small_i < 3000
+        set small_name to small_name + accent
+        set small_i to small_i + 1
+    end
+    set small_body to "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + small_name + "\"\r\n\r\nbody\r\n--A--\r\n"
+    set parsed_small to MiniServeFiles.parse_multipart(small_body, "A")
+    expect parsed_small.ok to be yes
+    expect length(parsed_small.parts) to be 1
+    set big_name to ""
+    set big_i to 0
+    while big_i < 4500
+        set big_name to big_name + accent
+        set big_i to big_i + 1
+    end
+    expect length(big_name) < 8192 to be yes
+    expect length(bytes_from_text(big_name)) > 8192 to be yes
+    set big_body to "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + big_name + "\"\r\n\r\nbody\r\n--A--\r\n"
+    set parsed_big to MiniServeFiles.parse_multipart(big_body, "A")
+    expect parsed_big.ok to be no
+    expect parsed_big.message to be "multipart headers too large"
+    set no_end_body to "--A\r\n" + big_name + "\r\n--A--\r\n"
+    set no_end_parsed to MiniServeFiles.parse_multipart(no_end_body, "A")
+    expect no_end_parsed.ok to be no
+    expect no_end_parsed.message to be "multipart headers too large"
+end
+
+test "fix127 extra public ClientHello parser is strict while TLS lenient parser stays compatible"
+    import MiniServe
+    import MiniServeTls
+    set raw to [22, 3, 1, 0, 81, 1, 0, 0, 77, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 1, 1, 0, 0, 34, 0, 0, 0, 21, 0, 19, 0, 0, 16, 97, 112, 105, 46, 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 0, 43, 0, 5, 4, 3, 4, 3, 3]
+    expect MiniServe.parse_client_hello(raw).ok to be yes
+    set trailing to push(raw, 0)
+    set strict_trailing to MiniServe.parse_client_hello(trailing)
+    expect strict_trailing.ok to be no
+    expect contains(strict_trailing.message, "trailing") to be yes
+    expect MiniServe.parse_client_hello(42).ok to be no
+    set truncated to []
+    set raw_i to 0
+    while raw_i < length(raw)
+        set raw_byte to raw[raw_i]
+        if raw_i is 54 then
+            set raw_byte to 200
+        end
+        set truncated to push(truncated, raw_byte)
+        set raw_i to raw_i + 1
+    end
+    expect MiniServeTls.parse_client_hello(truncated).ok to be yes
+    expect MiniServeTls.parse_client_hello_strict(truncated).ok to be no
+    expect MiniServe.parse_client_hello(truncated).ok to be no
+    set dup to []
+    set raw_i to 0
+    while raw_i < length(raw)
+        set raw_byte to raw[raw_i]
+        if raw_i is 4 then
+            set raw_byte to 90
+        end
+        if raw_i is 8 then
+            set raw_byte to 86
+        end
+        if raw_i is 51 then
+            set raw_byte to 43
+        end
+        set dup to push(dup, raw_byte)
+        set raw_i to raw_i + 1
+    end
+    for each extra_byte in [0, 43, 0, 5, 4, 3, 4, 3, 3]
+        set dup to push(dup, extra_byte)
+    end
+    expect MiniServeTls.parse_client_hello(dup).ok to be yes
+    expect MiniServe.parse_client_hello(dup).ok to be no
+end
+
+test "fix127 extra safe integer validators reject non finite unsafe and negative zero inputs"
+    import MiniServeText
+    import MiniServeState
+    expect MiniServeText.is_finite_safe_number(0) to be yes
+    expect MiniServeText.is_finite_safe_number(-0) to be yes
+    expect MiniServeText.is_finite_safe_number(9007199254740991) to be yes
+    expect MiniServeText.is_finite_safe_number(-9007199254740991) to be yes
+    expect MiniServeText.is_finite_safe_number(9007199254740992) to be no
+    expect MiniServeText.is_finite_safe_number(-9007199254740992) to be no
+    expect MiniServeText.is_finite_safe_number("NaN") to be no
+    expect MiniServeText.is_finite_safe_number("Infinity") to be no
+    expect MiniServeText.is_finite_safe_number(nothing) to be no
+    expect MiniServeText.checked_integer(0, 0, 10) to be 0
+    expect MiniServeText.checked_integer(-0, 0, 10) to be 0
+    expect MiniServeText.checked_integer(10, 0, 10) to be 10
+    expect MiniServeText.checked_integer(11, 0, 10) to be nothing
+    expect MiniServeText.checked_integer(-1, 0, 10) to be nothing
+    expect MiniServeText.checked_integer(1.5, 0, 10) to be nothing
+    expect MiniServeText.checked_integer("NaN", 0, 10) to be nothing
+    expect MiniServeText.checked_integer(9007199254740992, 0, 9007199254740991) to be nothing
+    expect MiniServeText.slice_safe("abc", -0, 2) to be "ab"
+    expect MiniServeText.slice_safe("abc", 0, -0) to be ""
+    expect MiniServeText.slice_safe("abc", "NaN", 1) to be ""
+    expect MiniServeText.slice_safe("abc", 0, "Infinity") to be ""
+    expect MiniServeText.slice_safe("abc", 9007199254740992, 1) to be ""
+    expect MiniServeText.slice_safe("abc", 0, 9007199254740992) to be ""
+    expect MiniServeText.char_at("abc", -0) to be "a"
+    expect MiniServeText.char_at("abc", "NaN") to be ""
+    expect MiniServeText.char_at("abc", "Infinity") to be ""
+    expect MiniServeText.char_at("abc", 9007199254740992) to be ""
+    expect MiniServeState.mss_safe_integer(-0, 0, 9007199254740991) to be 0
+    expect MiniServeState.mss_safe_integer(1.5, 0, 9007199254740991) to be nothing
+    expect MiniServeState.mss_safe_integer("NaN", 0, 9007199254740991) to be nothing
+    expect MiniServeState.mss_safe_integer(9007199254740992, 0, 9007199254740991) to be nothing
+    set base_payload to "{\"format\":\"app-miniserve-lock\",\"version\":1,\"app\":\"app-miniserve\",\"pid\":1,\"token\":\"t\",\"created\":"
+    for each bad_created in ["-1", "1.5", "\"NaN\"", "9007199254740992", "null"]
+        set payload to base_payload + bad_created + "}"
+        set decoded to MiniServeState.lock_decode(hash_sha256(payload) + " " + payload)
+        expect decoded.ok to be no
+    end
+    set neg_payload to base_payload + "-0}"
+    set neg_decoded to MiniServeState.lock_decode(hash_sha256(neg_payload) + " " + neg_payload)
+    expect neg_decoded.ok to be yes
+    expect neg_decoded.lock.created to be 0
+    set missing_version to "{\"format\":\"app-miniserve-lock\",\"app\":\"app-miniserve\",\"pid\":1,\"token\":\"t\",\"created\":1}"
+    expect MiniServeState.lock_decode(hash_sha256(missing_version) + " " + missing_version).ok to be no
+    set fractional_version to "{\"format\":\"app-miniserve-lock\",\"version\":1.5,\"app\":\"app-miniserve\",\"pid\":1,\"token\":\"t\",\"created\":1}"
+    expect MiniServeState.lock_decode(hash_sha256(fractional_version) + " " + fractional_version).ok to be no
+end

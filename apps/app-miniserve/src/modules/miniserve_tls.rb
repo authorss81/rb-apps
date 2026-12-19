@@ -1,12 +1,28 @@
 import MiniServeText
 import MiniServeHttp
 module MiniServeTls
+    constant MSL_MAX_CRYPTO_COMPARE_BYTES to 1048576
     constant MSL_TLS_VERSION_10 to 769
     constant MSL_TLS_VERSION_11 to 770
     constant MSL_TLS_VERSION_12 to 771
     constant MSL_TLS_VERSION_13 to 772
     constant MSL_TLS_CONTENT_HANDSHAKE to 22
     constant MSL_TLS_HANDSHAKE_CLIENT_HELLO to 1
+    constant MSL_CURVE_P256_P_HEX to "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF"
+    constant MSL_CURVE_P256_A_HEX to "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFC"
+    constant MSL_CURVE_P256_B_HEX to "5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B"
+    constant MSL_CURVE_P256_R2_HEX to "00000004FFFFFFFDFFFFFFFFFFFFFFFEFFFFFFFBFFFFFFFF0000000000000003"
+    constant MSL_CURVE_P384_P_HEX to "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF"
+    constant MSL_CURVE_P384_A_HEX to "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFC"
+    constant MSL_CURVE_P384_B_HEX to "B3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF"
+    constant MSL_CURVE_P384_R2_HEX to "000000000000000000000000000000010000000200000000FFFFFFFE000000000000000200000000FFFFFFFE00000001"
+    constant MSL_CURVE_P521_P_HEX to "01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+    constant MSL_CURVE_P521_A_HEX to "01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC"
+    constant MSL_CURVE_P521_B_HEX to "0051953EB9618E1C9A1F929A21A0B68540EEA2DA725B99B315F3B8B489918EF109E156193951EC7E937B1652C0BD3BB1BF073573DF883D2C34F1EF451FD46B503F00"
+    constant MSL_CURVE_P521_R2_HEX to "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000"
+    constant MSL_CURVE_P256_N_HEX to "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551"
+    constant MSL_CURVE_P384_N_HEX to "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973"
+    constant MSL_CURVE_P521_N_HEX to "01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA51868783BF2F966B7FCC0148F709A5D03BB5C9B8899C47AEBB6FB71E91386409"
 
     to tls_version_text(tv_code)
         import MiniServeText
@@ -99,6 +115,27 @@ module MiniServeTls
         end
         if ll_bytes[2] < 0 or ll_bytes[2] > 4 then
             give back no
+        end
+        give back yes
+    end
+
+    to host_is_safe(hs_host)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_text(hs_host) then
+            give back no
+        end
+        set hs_text to trim(hs_host)
+        if hs_text is "" then
+            give back no
+        end
+        set hs_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]_"
+        set hs_i to 0
+        while hs_i < length(hs_text)
+            if text.index_of(hs_allowed, MiniServeText.char_at(hs_text, hs_i)) is nothing then
+                give back no
+            end
+            set hs_i to hs_i + 1
         end
         give back yes
     end
@@ -221,7 +258,7 @@ module MiniServeTls
         end
         set pc_sni to ""
         set pc_versions to []
-        set pc_seen_extensions to []
+        set pc_seen_extensions to collections.defaultdict(no)
         while pc_pos + 4 <= pc_extensions_end
             set pc_ext_type to read_u16(pc_bytes, pc_pos)
             set pc_ext_length to read_u16(pc_bytes, pc_pos + 2)
@@ -229,19 +266,13 @@ module MiniServeTls
                 set pc_strict to no
                 break
             end
-            set pc_ext_seen to no
-            for each pc_seen_type in pc_seen_extensions
-                if pc_seen_type is pc_ext_type then
-                    set pc_ext_seen to yes
-                end
-            end
-            if pc_ext_seen is yes then
+            if collections.get(pc_seen_extensions, pc_ext_type).value is yes then
                 set pc_strict to no
                 if pc_strict_reason is "" then
                     set pc_strict_reason to "duplicate TLS extension"
                 end
             else
-                set pc_seen_extensions to push(pc_seen_extensions, pc_ext_type)
+                set pc_seen_extensions to collections.put(pc_seen_extensions, pc_ext_type, yes)
             end
             set pc_data_start to pc_pos + 4
             set pc_data_end to pc_data_start + pc_ext_length
@@ -286,13 +317,36 @@ module MiniServeTls
                             end
                             set pc_sni_names to pc_sni_names + 1
                             if pc_name_type is 0 then
-                                if pc_sni is not "" then
-                                    set pc_strict to no
-                                    if pc_strict_reason is "" then
-                                        set pc_strict_reason to "duplicate TLS SNI"
+                                set pc_name_text to ""
+                                set pc_name_valid to yes
+                                if pc_name_length is nothing or pc_name_length <= 0 then
+                                    set pc_name_valid to no
+                                else
+                                    try
+                                        set pc_name_text to bytes_text(take(skip(pc_bytes, pc_name_start), pc_name_length))
+                                    catch error
+                                        set pc_name_valid to no
                                     end
                                 end
-                                set pc_sni to read_bytes_text(pc_bytes, pc_name_start, pc_name_length)
+                                if pc_name_valid is yes then
+                                    if host_is_safe(pc_name_text) is no then
+                                        set pc_name_valid to no
+                                    end
+                                end
+                                if pc_name_valid is no then
+                                    set pc_strict to no
+                                    if pc_strict_reason is "" then
+                                        set pc_strict_reason to "invalid TLS SNI"
+                                    end
+                                else
+                                    if pc_sni is not "" then
+                                        set pc_strict to no
+                                        if pc_strict_reason is "" then
+                                            set pc_strict_reason to "duplicate TLS SNI"
+                                        end
+                                    end
+                                    set pc_sni to pc_name_text
+                                end
                             end
                             set pc_sni_pos to pc_name_start + pc_name_length
                         end
@@ -301,6 +355,14 @@ module MiniServeTls
                             if pc_strict_reason is "" then
                                 set pc_strict_reason to "malformed TLS extension length"
                             end
+                        end
+                        if pc_sni_names is 0 and pc_strict_reason is "" then
+                            set pc_strict to no
+                            set pc_strict_reason to "invalid TLS SNI"
+                        end
+                        if pc_sni is "" and pc_strict_reason is "" then
+                            set pc_strict to no
+                            set pc_strict_reason to "invalid TLS SNI"
                         end
                     end
                 else
@@ -399,14 +461,38 @@ module MiniServeTls
         if not is_text(rt_path) or rt_path is "" then
             give back {ok: no, text: "", message: "missing path"}
         end
+        set rt_lower to lowercase(text.replace(rt_path, "\\", "/"))
+        if starts_with(rt_lower, "/dev/") or starts_with(rt_lower, "/proc/") or starts_with(rt_lower, "/sys/") then
+            give back {ok: no, text: "", message: "special file path: " + rt_path}
+        end
         if files.exists(rt_path) is no then
             give back {ok: no, text: "", message: "file not found: " + rt_path}
+        end
+        try
+            set rt_list to path.list(rt_path)
+            if is_list(rt_list) then
+                give back {ok: no, text: "", message: "path is a directory: " + rt_path}
+            end
+        catch error
+            set rt_list to nothing
+        end
+        set rt_size to -1
+        try
+            set rt_size to files.size(rt_path)
+        catch error
+            set rt_size to -1
+        end
+        if is_number(rt_size) and rt_size >= 0 and rt_size > 1048576 then
+            give back {ok: no, text: "", message: "file too large: " + rt_path}
         end
         set rt_text to ""
         try
             set rt_text to files.read(rt_path)
         catch error of Error rt_problem
             give back {ok: no, text: "", message: rt_problem.message}
+        end
+        if MiniServeText.byte_length(rt_text) > 1048576 then
+            give back {ok: no, text: "", message: "file too large: " + rt_path}
         end
         give back {ok: yes, text: rt_text, message: ""}
     end
@@ -455,11 +541,17 @@ module MiniServeTls
             if dt_count > 4 or dt_cursor + dt_count > length(dt_bytes) then
                 give back {ok: no, tag: dt_tag, length: 0, start: 0, finish: 0, message: "truncated DER length"}
             end
+            if dt_bytes[dt_cursor] is 0 then
+                give back {ok: no, tag: dt_tag, length: 0, start: 0, finish: 0, message: "non-minimal DER length"}
+            end
             set dt_i to 0
             while dt_i < dt_count
                 set dt_len to dt_len * 256 + dt_bytes[dt_cursor]
                 set dt_cursor to dt_cursor + 1
                 set dt_i to dt_i + 1
+            end
+            if dt_len < 128 then
+                give back {ok: no, tag: dt_tag, length: dt_len, start: 0, finish: 0, message: "non-minimal DER length"}
             end
         end
         set dt_start to dt_cursor
@@ -467,7 +559,63 @@ module MiniServeTls
         if dt_finish > length(dt_bytes) then
             give back {ok: no, tag: dt_tag, length: dt_len, start: dt_start, finish: dt_finish, message: "truncated DER value"}
         end
+        if dt_tag is 2 then
+            if dt_len is 0 then
+                give back {ok: no, tag: dt_tag, length: dt_len, start: dt_start, finish: dt_finish, message: "invalid DER integer"}
+            end
+            if dt_len > 1 then
+                if dt_bytes[dt_start] is 0 and dt_bytes[dt_start + 1] < 128 then
+                    give back {ok: no, tag: dt_tag, length: dt_len, start: dt_start, finish: dt_finish, message: "non-minimal DER integer"}
+                end
+                if dt_bytes[dt_start] is 255 and dt_bytes[dt_start + 1] >= 128 then
+                    give back {ok: no, tag: dt_tag, length: dt_len, start: dt_start, finish: dt_finish, message: "non-minimal DER integer"}
+                end
+            end
+        end
         give back {ok: yes, tag: dt_tag, length: dt_len, start: dt_start, finish: dt_finish, message: ""}
+    end
+
+    to msl_der_positive_integer(pi_bytes, pi_tlv)
+        if not is_record(pi_tlv) or pi_tlv.ok is no or pi_tlv.tag is not 2 or pi_tlv.length < 1 then
+            give back no
+        end
+        if pi_tlv.start < 0 or pi_tlv.finish > length(pi_bytes) or pi_tlv.start >= pi_tlv.finish then
+            give back no
+        end
+        // DER positive integers must have no redundant leading zero/FF pair
+        // and the sign bit must be clear.
+        set pi_first to pi_bytes[pi_tlv.start]
+        if pi_first >= 128 then
+            give back no
+        end
+        if pi_tlv.length > 1 and pi_first is 0 then
+            if pi_bytes[pi_tlv.start + 1] < 128 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to msl_der_validate_children(vc_bytes, vc_start, vc_finish, vc_depth)
+        if vc_depth > 64 then
+            give back {ok: no, message: "DER nesting too deep"}
+        end
+        set vc_pos to vc_start
+        while vc_pos < vc_finish
+            set vc_tlv to msl_der_tlv(vc_bytes, vc_pos)
+            if vc_tlv.ok is no or vc_tlv.finish > vc_finish then
+                give back {ok: no, message: "invalid DER child"}
+            end
+            set vc_constructed to floor(vc_tlv.tag / 32) % 2
+            if vc_constructed is 1 then
+                set vc_kids to msl_der_validate_children(vc_bytes, vc_tlv.start, vc_tlv.finish, vc_depth + 1)
+                if vc_kids.ok is no then
+                    give back vc_kids
+                end
+            end
+            set vc_pos to vc_tlv.finish
+        end
+        give back {ok: yes, message: ""}
     end
 
     to msl_der_children(dc_bytes, dc_start, dc_finish)
@@ -501,6 +649,10 @@ module MiniServeTls
         end
         if dv_outer.finish is not length(dv_bytes) then
             give back {ok: no, message: "DER has trailing data"}
+        end
+        set dv_tree to msl_der_validate_children(dv_bytes, dv_outer.start, dv_outer.finish, 0)
+        if dv_tree.ok is no then
+            give back {ok: no, message: dv_tree.message}
         end
         give back {ok: yes, message: ""}
     end
@@ -552,6 +704,12 @@ module MiniServeTls
     end
 
     to msl_der_bits(db_bytes, db_tlv)
+        if not is_record(db_tlv) or db_tlv.tag is not 2 then
+            give back 0
+        end
+        if msl_der_positive_integer(db_bytes, db_tlv) is no then
+            give back 0
+        end
         if db_tlv.length is 0 then
             give back 0
         end
@@ -572,6 +730,12 @@ module MiniServeTls
     end
 
     to msl_der_smallint(ds_bytes, ds_tlv)
+        if not is_record(ds_tlv) or ds_tlv.tag is not 2 then
+            give back 0
+        end
+        if msl_der_positive_integer(ds_bytes, ds_tlv) is no then
+            give back 0
+        end
         if ds_tlv.length is 0 or ds_tlv.length > 6 then
             give back 0
         end
@@ -584,17 +748,389 @@ module MiniServeTls
         give back ds_value
     end
 
+    to msl_bytes_equal(be_left, be_right)
+        import MiniServeText
+        if not is_list(be_left) or not is_list(be_right) then
+            give back no
+        end
+        // Constant-time comparison over the maximum length: never return early
+        // on length mismatch or the first differing byte.
+        set be_left_len to length(be_left)
+        set be_right_len to length(be_right)
+        if be_left_len > MSL_MAX_CRYPTO_COMPARE_BYTES or be_right_len > MSL_MAX_CRYPTO_COMPARE_BYTES then
+            give back no
+        end
+        set be_check to 0
+        while be_check < be_left_len
+            set be_el to be_left[be_check]
+            if MiniServeText.is_finite_safe_number(be_el) is no then
+                give back no
+            end
+            if floor(be_el) is not be_el or be_el < 0 or be_el > 255 then
+                give back no
+            end
+            set be_check to be_check + 1
+        end
+        set be_check to 0
+        while be_check < be_right_len
+            set be_er to be_right[be_check]
+            if MiniServeText.is_finite_safe_number(be_er) is no then
+                give back no
+            end
+            if floor(be_er) is not be_er or be_er < 0 or be_er > 255 then
+                give back no
+            end
+            set be_check to be_check + 1
+        end
+        set be_max to be_left_len
+        if be_right_len > be_max then
+            set be_max to be_right_len
+        end
+        set be_diff to abs(be_left_len - be_right_len)
+        set be_i to 0
+        while be_i < be_max
+            set be_lb to 0
+            set be_rb to 0
+            if be_i < be_left_len then
+                set be_lb to be_left[be_i]
+            end
+            if be_i < be_right_len then
+                set be_rb to be_right[be_i]
+            end
+            set be_diff to be_diff + abs(be_lb - be_rb)
+            set be_i to be_i + 1
+        end
+        give back be_diff is 0
+    end
+
+    to msl_hex_bytes(hb_text)
+        import MiniServeText
+        import MiniServeHttp
+        set hb_out to []
+        if not is_text(hb_text) then
+            give back hb_out
+        end
+        set hb_i to 0
+        while hb_i + 1 < length(hb_text)
+            set hb_hi to MiniServeText.hex_value(MiniServeText.char_at(hb_text, hb_i))
+            set hb_lo to MiniServeText.hex_value(MiniServeText.char_at(hb_text, hb_i + 1))
+            if hb_hi is nothing or hb_lo is nothing then
+                give back []
+            end
+            set hb_out to push(hb_out, hb_hi * 16 + hb_lo)
+            set hb_i to hb_i + 2
+        end
+        give back hb_out
+    end
+
+    to msl_curve_info(ci_curve)
+        if ci_curve is "p256" then
+            give back {ok: yes, curve: "p256", limbs: 16, point_length: 65, p_hex: MSL_CURVE_P256_P_HEX, a_hex: MSL_CURVE_P256_A_HEX, b_hex: MSL_CURVE_P256_B_HEX, r2_hex: MSL_CURVE_P256_R2_HEX, order_hex: MSL_CURVE_P256_N_HEX}
+        else if ci_curve is "p384" then
+            give back {ok: yes, curve: "p384", limbs: 24, point_length: 97, p_hex: MSL_CURVE_P384_P_HEX, a_hex: MSL_CURVE_P384_A_HEX, b_hex: MSL_CURVE_P384_B_HEX, r2_hex: MSL_CURVE_P384_R2_HEX, order_hex: MSL_CURVE_P384_N_HEX}
+        else if ci_curve is "p521" then
+            give back {ok: yes, curve: "p521", limbs: 33, point_length: 133, p_hex: MSL_CURVE_P521_P_HEX, a_hex: MSL_CURVE_P521_A_HEX, b_hex: MSL_CURVE_P521_B_HEX, r2_hex: MSL_CURVE_P521_R2_HEX, order_hex: MSL_CURVE_P521_N_HEX}
+        end
+        give back {ok: no, curve: "", limbs: 0, point_length: 0, p_hex: "", a_hex: "", b_hex: "", r2_hex: "", order_hex: ""}
+    end
+
+    to msl_limbs_from_bytes(lfb_bytes, lfb_count)
+        set lfb_out to []
+        set lfb_i to length(lfb_bytes) - 1
+        while length(lfb_out) < lfb_count
+            set lfb_lo to 0
+            set lfb_hi to 0
+            if lfb_i >= 0 then
+                set lfb_lo to lfb_bytes[lfb_i]
+            end
+            if lfb_i - 1 >= 0 then
+                set lfb_hi to lfb_bytes[lfb_i - 1]
+            end
+            set lfb_out to push(lfb_out, lfb_hi * 256 + lfb_lo)
+            set lfb_i to lfb_i - 2
+        end
+        give back lfb_out
+    end
+
+    to msl_limbs_compare(lc_left, lc_right)
+        set lc_i to length(lc_left) - 1
+        while lc_i >= 0
+            if lc_left[lc_i] < lc_right[lc_i] then
+                give back -1
+            end
+            if lc_left[lc_i] > lc_right[lc_i] then
+                give back 1
+            end
+            set lc_i to lc_i - 1
+        end
+        give back 0
+    end
+
+    to msl_limbs_equal(le_left, le_right)
+        give back msl_limbs_compare(le_left, le_right) is 0
+    end
+
+    to msl_limbs_sub(ls_left, ls_right)
+        set ls_out to []
+        set ls_borrow to 0
+        set ls_i to 0
+        while ls_i < length(ls_left)
+            set ls_diff to ls_left[ls_i] - ls_right[ls_i] - ls_borrow
+            if ls_diff < 0 then
+                set ls_diff to ls_diff + 65536
+                set ls_borrow to 1
+            else
+                set ls_borrow to 0
+            end
+            set ls_out to push(ls_out, ls_diff)
+            set ls_i to ls_i + 1
+        end
+        give back ls_out
+    end
+
+    to msl_limbs_add_mod(la_left, la_right, la_mod)
+        set la_out to []
+        set la_carry to 0
+        set la_i to 0
+        while la_i < length(la_left)
+            set la_sum to la_left[la_i] + la_right[la_i] + la_carry
+            set la_out to push(la_out, la_sum % 65536)
+            set la_carry to floor(la_sum / 65536)
+            set la_i to la_i + 1
+        end
+        if la_carry > 0 or msl_limbs_compare(la_out, la_mod) >= 0 then
+            set la_out to msl_limbs_sub(la_out, la_mod)
+        end
+        give back la_out
+    end
+
+    to msl_list_set(ls_items, ls_index, ls_value)
+        set ls_out to []
+        set ls_i to 0
+        while ls_i < length(ls_items)
+            if ls_i is ls_index then
+                set ls_out to push(ls_out, ls_value)
+            else
+                set ls_out to push(ls_out, ls_items[ls_i])
+            end
+            set ls_i to ls_i + 1
+        end
+        give back ls_out
+    end
+
+    to msl_mont_mul(ma_left, ma_right, ma_mod)
+        set ma_n to length(ma_mod)
+        set ma_t to []
+        set ma_init to 0
+        while ma_init < ma_n + 2
+            set ma_t to push(ma_t, 0)
+            set ma_init to ma_init + 1
+        end
+        // CIOS Montgomery multiplication in base 2^16. For P-256, P-384 and
+        // P-521 the low modulus limb is 0xFFFF, so -p^-1 mod 2^16 is 1.
+        set ma_i to 0
+        while ma_i < ma_n
+            set ma_b to ma_right[ma_i]
+            set ma_carry to 0
+            set ma_j to 0
+            while ma_j < ma_n
+                set ma_uv to ma_t[ma_j] + ma_left[ma_j] * ma_b + ma_carry
+                set ma_t to msl_list_set(ma_t, ma_j, ma_uv % 65536)
+                set ma_carry to floor(ma_uv / 65536)
+                set ma_j to ma_j + 1
+            end
+            set ma_uv to ma_t[ma_n] + ma_carry
+            set ma_t to msl_list_set(ma_t, ma_n, ma_uv % 65536)
+            set ma_t to msl_list_set(ma_t, ma_n + 1, floor(ma_uv / 65536))
+            set ma_m to ma_t[0]
+            set ma_carry to floor((ma_t[0] + ma_m * ma_mod[0]) / 65536)
+            set ma_j to 1
+            while ma_j < ma_n
+                set ma_uv to ma_t[ma_j] + ma_m * ma_mod[ma_j] + ma_carry
+                set ma_t to msl_list_set(ma_t, ma_j - 1, ma_uv % 65536)
+                set ma_carry to floor(ma_uv / 65536)
+                set ma_j to ma_j + 1
+            end
+            set ma_uv to ma_t[ma_n] + ma_carry
+            set ma_t to msl_list_set(ma_t, ma_n - 1, ma_uv % 65536)
+            set ma_t to msl_list_set(ma_t, ma_n, ma_t[ma_n + 1] + floor(ma_uv / 65536))
+            set ma_t to msl_list_set(ma_t, ma_n + 1, 0)
+            set ma_i to ma_i + 1
+        end
+        set ma_result to []
+        set ma_i to 0
+        while ma_i < ma_n
+            set ma_result to push(ma_result, ma_t[ma_i])
+            set ma_i to ma_i + 1
+        end
+        if ma_t[ma_n] > 0 or msl_limbs_compare(ma_result, ma_mod) >= 0 then
+            set ma_result to msl_limbs_sub(ma_result, ma_mod)
+        end
+        give back ma_result
+    end
+
+    to msl_ec_point_on_curve(op_point, op_curve)
+        import MiniServeText
+        import MiniServeHttp
+        set op_info to msl_curve_info(op_curve)
+        if op_info.ok is no then
+            give back no
+        end
+        if not is_list(op_point) or length(op_point) is not op_info.point_length then
+            give back no
+        end
+        if op_point[0] is not 4 then
+            give back no
+        end
+        set op_coord_len to (op_info.point_length - 1) / 2
+        set op_x_bytes to msl_bytes_slice(op_point, 1, op_coord_len)
+        set op_y_bytes to msl_bytes_slice(op_point, op_coord_len + 1, op_coord_len)
+        set op_n to op_info.limbs
+        set op_p to msl_limbs_from_bytes(msl_hex_bytes(op_info.p_hex), op_n)
+        set op_a to msl_limbs_from_bytes(msl_hex_bytes(op_info.a_hex), op_n)
+        set op_b to msl_limbs_from_bytes(msl_hex_bytes(op_info.b_hex), op_n)
+        set op_r2 to msl_limbs_from_bytes(msl_hex_bytes(op_info.r2_hex), op_n)
+        set op_x to msl_limbs_from_bytes(op_x_bytes, op_n)
+        set op_y to msl_limbs_from_bytes(op_y_bytes, op_n)
+        if msl_limbs_compare(op_x, op_p) >= 0 or msl_limbs_compare(op_y, op_p) >= 0 then
+            give back no
+        end
+        set op_x_m to msl_mont_mul(op_x, op_r2, op_p)
+        set op_y_m to msl_mont_mul(op_y, op_r2, op_p)
+        set op_a_m to msl_mont_mul(op_a, op_r2, op_p)
+        set op_b_m to msl_mont_mul(op_b, op_r2, op_p)
+        set op_lhs to msl_mont_mul(op_y_m, op_y_m, op_p)
+        set op_x2 to msl_mont_mul(op_x_m, op_x_m, op_p)
+        set op_x3 to msl_mont_mul(op_x2, op_x_m, op_p)
+        set op_ax to msl_mont_mul(op_a_m, op_x_m, op_p)
+        set op_rhs to msl_limbs_add_mod(msl_limbs_add_mod(op_x3, op_ax, op_p), op_b_m, op_p)
+        give back msl_limbs_equal(op_lhs, op_rhs)
+    end
+
+    to msl_bytes_all_zero(az_bytes)
+        if not is_list(az_bytes) then
+            give back yes
+        end
+        set az_i to 0
+        while az_i < length(az_bytes)
+            if az_bytes[az_i] is not 0 then
+                give back no
+            end
+            set az_i to az_i + 1
+        end
+        give back yes
+    end
+
     to msl_ec_point_strong(es_point)
         if not is_list(es_point) then
             give back no
         end
         set es_length to length(es_point)
-        // Uncompressed points are 1 + 2*coordinate_bytes bytes; P-256 is the
-        // smallest accepted curve. Odd length also rejects compressed points.
-        if es_length < 65 or es_length - 2 * floor(es_length / 2) is not 1 then
+        if es_length is 0 then
+            give back no
+        end
+        if es_point[0] is not 4 then
+            give back no
+        end
+        set es_curve to ""
+        if es_length is 65 then
+            set es_curve to "p256"
+        else if es_length is 97 then
+            set es_curve to "p384"
+        else if es_length is 133 then
+            set es_curve to "p521"
+        end
+        if es_curve is "" then
+            give back no
+        end
+        set es_info to msl_curve_info(es_curve)
+        if es_info.ok is no then
+            give back no
+        end
+        set es_coord_len to (es_info.point_length - 1) / 2
+        set es_x to msl_limbs_from_bytes(msl_bytes_slice(es_point, 1, es_coord_len), es_info.limbs)
+        set es_y to msl_limbs_from_bytes(msl_bytes_slice(es_point, es_coord_len + 1, es_coord_len), es_info.limbs)
+        set es_p to msl_limbs_from_bytes(msl_hex_bytes(es_info.p_hex), es_info.limbs)
+        if msl_limbs_compare(es_x, es_p) >= 0 or msl_limbs_compare(es_y, es_p) >= 0 then
+            give back no
+        end
+        if msl_bytes_all_zero(msl_bytes_slice(es_point, 1, es_coord_len)) is yes and msl_bytes_all_zero(msl_bytes_slice(es_point, es_coord_len + 1, es_coord_len)) is yes then
             give back no
         end
         give back yes
+    end
+
+    to msl_ec_point_matches_curve(em_point, em_curve)
+        set em_info to msl_curve_info(em_curve)
+        if em_info.ok is no or not is_list(em_point) then
+            give back no
+        end
+        if length(em_point) is not em_info.point_length then
+            give back no
+        end
+        if em_point[0] is not 4 then
+            give back no
+        end
+        if msl_ec_point_strong(em_point) is no then
+            give back no
+        end
+        give back msl_ec_point_on_curve(em_point, em_curve)
+    end
+
+    to msl_curve_from_oid_bytes(co_bytes)
+        if msl_bytes_equal(co_bytes, [42, 134, 72, 206, 61, 3, 1, 7]) is yes then
+            give back "p256"
+        else if msl_bytes_equal(co_bytes, [43, 129, 4, 0, 34]) is yes then
+            give back "p384"
+        else if msl_bytes_equal(co_bytes, [43, 129, 4, 0, 35]) is yes then
+            give back "p521"
+        end
+        give back ""
+    end
+
+    to msl_parse_algorithm(pa_der, pa_tlv)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_record(pa_tlv) then
+            give back {ok: no, type: "", curve: "", message: "invalid public key algorithm"}
+        end
+        if pa_tlv.tag is not 48 then
+            give back {ok: no, type: "", curve: "", message: "invalid public key algorithm"}
+        end
+        set pa_kids to msl_der_children(pa_der, pa_tlv.start, pa_tlv.finish)
+        if pa_kids.ok is no or length(pa_kids.children) < 1 then
+            give back {ok: no, type: "", curve: "", message: "invalid public key algorithm"}
+        end
+        set pa_oid to pa_kids.children[0]
+        if pa_oid.tag is not 6 then
+            give back {ok: no, type: "", curve: "", message: "invalid public key algorithm OID"}
+        end
+        set pa_oid_bytes to msl_bytes_slice(pa_der, pa_oid.start, pa_oid.length)
+        if msl_bytes_equal(pa_oid_bytes, [42, 134, 72, 134, 247, 13, 1, 1, 1]) is yes then
+            if length(pa_kids.children) > 2 then
+                give back {ok: no, type: "", curve: "", message: "invalid RSA algorithm parameters"}
+            end
+            if length(pa_kids.children) is 2 then
+                set pa_null to pa_kids.children[1]
+                if pa_null.tag is not 5 or pa_null.length is not 0 then
+                    give back {ok: no, type: "", curve: "", message: "invalid RSA algorithm parameters"}
+                end
+            end
+            give back {ok: yes, type: "rsa", curve: "", message: ""}
+        end
+        if msl_bytes_equal(pa_oid_bytes, [42, 134, 72, 206, 61, 2, 1]) is yes then
+            if length(pa_kids.children) is not 2 or pa_kids.children[1].tag is not 6 then
+                give back {ok: no, type: "", curve: "", message: "missing EC curve OID"}
+            end
+            set pa_curve_oid to pa_kids.children[1]
+            set pa_curve_bytes to msl_bytes_slice(pa_der, pa_curve_oid.start, pa_curve_oid.length)
+            set pa_curve to msl_curve_from_oid_bytes(pa_curve_bytes)
+            if pa_curve is "" then
+                give back {ok: no, type: "", curve: "", message: "unsupported EC curve"}
+            end
+            give back {ok: yes, type: "ec", curve: pa_curve, message: ""}
+        end
+        give back {ok: no, type: "", curve: "", message: "unsupported public key algorithm"}
     end
 
     to msl_cert_public_key(cp_der)
@@ -602,20 +1138,20 @@ module MiniServeTls
         import MiniServeHttp
         set cp_val to msl_der_validate_sequence(cp_der)
         if cp_val.ok is no then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: cp_val.message}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: cp_val.message}
         end
         set cp_outer to msl_der_tlv(cp_der, 0)
         set cp_top to msl_der_children(cp_der, cp_outer.start, cp_outer.finish)
         if cp_top.ok is no or length(cp_top.children) < 1 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid certificate sequence"}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid certificate sequence"}
         end
         set cp_tbs to cp_top.children[0]
         if cp_tbs.tag is not 48 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "certificate tbs is not a sequence"}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "certificate tbs is not a sequence"}
         end
         set cp_tbs_kids to msl_der_children(cp_der, cp_tbs.start, cp_tbs.finish)
         if cp_tbs_kids.ok is no then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: cp_tbs_kids.message}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: cp_tbs_kids.message}
         end
         set cp_spki to nothing
         set cp_spki_count to 0
@@ -631,110 +1167,184 @@ module MiniServeTls
             end
         end
         if cp_spki_count is not 1 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "ambiguous certificate public key info"}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "ambiguous certificate public key info"}
         end
         if cp_spki is nothing then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "certificate public key not found"}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "certificate public key not found"}
         end
         set cp_spki_kids to msl_der_children(cp_der, cp_spki.start, cp_spki.finish)
-        if cp_spki_kids.ok is no or length(cp_spki_kids.children) < 2 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid certificate public key info"}
+        if cp_spki_kids.ok is no or length(cp_spki_kids.children) is not 2 then
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid certificate public key info"}
+        end
+        set cp_alg to msl_parse_algorithm(cp_der, cp_spki_kids.children[0])
+        if cp_alg.ok is no then
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: cp_alg.message}
         end
         set cp_bit to cp_spki_kids.children[1]
         if cp_bit.tag is not 3 or cp_bit.length < 1 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid certificate public key bit string"}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid certificate public key bit string"}
         end
         if cp_der[cp_bit.start] is not 0 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "unsupported certificate public key padding"}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported certificate public key padding"}
         end
         set cp_key to msl_bytes_slice(cp_der, cp_bit.start + 1, cp_bit.length - 1)
         if length(cp_key) < 1 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "empty certificate public key"}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "empty certificate public key"}
         end
-        if cp_key[0] is 48 then
+        if cp_alg.type is "rsa" then
+            if cp_key[0] is not 48 then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "certificate public key algorithm mismatch"}
+            end
             set cp_rsa to msl_der_tlv(cp_key, 0)
             if cp_rsa.ok is no or cp_rsa.finish is not length(cp_key) then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key"}
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key"}
             end
             set cp_rsa_kids to msl_der_children(cp_key, cp_rsa.start, cp_rsa.finish)
             if cp_rsa_kids.ok is no or length(cp_rsa_kids.children) is not 2 then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key fields"}
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key fields"}
             end
             set cp_mod to cp_rsa_kids.children[0]
             set cp_exp to cp_rsa_kids.children[1]
             if cp_mod.tag is not 2 or cp_exp.tag is not 2 then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key integers"}
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid RSA public key integers"}
             end
             set cp_bits to msl_der_bits(cp_key, cp_mod)
             set cp_exponent to msl_der_smallint(cp_key, cp_exp)
             if cp_bits < 2048 or cp_exponent is not 65537 then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "unsupported RSA public key"}
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported RSA public key"}
             end
-            give back {ok: yes, kind: "rsa", modulus: msl_bytes_slice(cp_key, cp_mod.start, cp_mod.length), exponent: msl_bytes_slice(cp_key, cp_exp.start, cp_exp.length), point: [], message: ""}
+            give back {ok: yes, kind: "rsa", curve: "", modulus: msl_bytes_slice(cp_key, cp_mod.start, cp_mod.length), exponent: msl_bytes_slice(cp_key, cp_exp.start, cp_exp.length), point: [], message: ""}
         end
-        if cp_key[0] is not 4 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "unsupported certificate public key format"}
+        if cp_alg.type is "ec" then
+            if cp_key[0] is not 4 then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported certificate public key format"}
+            end
+            if msl_ec_point_matches_curve(cp_key, cp_alg.curve) is no then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid EC public key for curve"}
+            end
+            give back {ok: yes, kind: "ec", curve: cp_alg.curve, modulus: [], exponent: [], point: cp_key, message: ""}
         end
-        if msl_ec_point_strong(cp_key) is no then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "unsupported EC public key strength"}
-        end
-        give back {ok: yes, kind: "ec", modulus: [], exponent: [], point: cp_key, message: ""}
+        give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported certificate public key algorithm"}
     end
 
-    to msl_private_key_public(kp_der, kp_label)
+    to msl_private_key_public_expected(kp_der, kp_label, kp_expect_curve)
         import MiniServeText
         import MiniServeHttp
         set kp_val to msl_der_validate_sequence(kp_der)
         if kp_val.ok is no then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: kp_val.message}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: kp_val.message}
         end
         set kp_outer to msl_der_tlv(kp_der, 0)
         set kp_kids to msl_der_children(kp_der, kp_outer.start, kp_outer.finish)
         if kp_kids.ok is no or length(kp_kids.children) < 2 then
-            give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid private key sequence"}
+            give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid private key sequence"}
         end
         if kp_label is "PRIVATE KEY" then
             if length(kp_kids.children) < 3 then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid PKCS8 private key"}
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid PKCS8 private key"}
+            end
+            set kp_alg to msl_parse_algorithm(kp_der, kp_kids.children[1])
+            if kp_alg.ok is no then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "key: " + kp_alg.message}
             end
             set kp_octet to kp_kids.children[2]
             if kp_octet.tag is not 4 then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid PKCS8 private key body"}
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid PKCS8 private key body"}
             end
             set kp_inner to msl_bytes_slice(kp_der, kp_octet.start, kp_octet.length)
-            give back msl_private_key_public(kp_inner, "INNER")
+            set kp_inner_pub to msl_private_key_public_expected(kp_inner, "INNER", kp_alg.curve)
+            if kp_inner_pub.ok is no then
+                give back kp_inner_pub
+            end
+            if kp_inner_pub.kind is not kp_alg.type then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "private key algorithm mismatch"}
+            end
+            if kp_alg.type is "ec" and kp_inner_pub.curve is not kp_alg.curve then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "EC private key curve mismatch"}
+            end
+            give back kp_inner_pub
         end
         set kp_second to kp_kids.children[1]
         if kp_second.tag is 2 then
+            if kp_expect_curve is not "" then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "private key algorithm mismatch"}
+            end
             if length(kp_kids.children) < 3 then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid RSA private key"}
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid RSA private key"}
             end
             set kp_mod to kp_kids.children[1]
             set kp_exp to kp_kids.children[2]
             if kp_mod.tag is not 2 or kp_exp.tag is not 2 then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "invalid RSA private key integers"}
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid RSA private key integers"}
             end
-            give back {ok: yes, kind: "rsa", modulus: msl_bytes_slice(kp_der, kp_mod.start, kp_mod.length), exponent: msl_bytes_slice(kp_der, kp_exp.start, kp_exp.length), point: [], message: ""}
+            set kp_bits to msl_der_bits(kp_der, kp_mod)
+            set kp_exponent to msl_der_smallint(kp_der, kp_exp)
+            if kp_bits < 2048 or kp_exponent is not 65537 then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported RSA private key"}
+            end
+            give back {ok: yes, kind: "rsa", curve: "", modulus: msl_bytes_slice(kp_der, kp_mod.start, kp_mod.length), exponent: msl_bytes_slice(kp_der, kp_exp.start, kp_exp.length), point: [], message: ""}
         end
         if kp_second.tag is 4 then
+            set kp_curve to kp_expect_curve
             set kp_point to []
             for each kp_child in kp_kids.children
-                if kp_child.tag is 163 then
+                if kp_child.tag is 160 then
+                    set kp_param_kids to msl_der_children(kp_der, kp_child.start, kp_child.finish)
+                    if kp_param_kids.ok is no or length(kp_param_kids.children) is not 1 or kp_param_kids.children[0].tag is not 6 then
+                        give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid EC private key parameters"}
+                    end
+                    set kp_param_oid to msl_bytes_slice(kp_der, kp_param_kids.children[0].start, kp_param_kids.children[0].length)
+                    set kp_inner_curve to msl_curve_from_oid_bytes(kp_param_oid)
+                    if kp_inner_curve is "" then
+                        give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported EC private key curve"}
+                    end
+                    if kp_curve is not "" and kp_curve is not kp_inner_curve then
+                        give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "EC private key curve mismatch"}
+                    end
+                    set kp_curve to kp_inner_curve
+                end
+                if kp_child.tag is 161 or kp_child.tag is 163 then
                     set kp_bit_kids to msl_der_children(kp_der, kp_child.start, kp_child.finish)
                     if kp_bit_kids.ok is yes and length(kp_bit_kids.children) >= 1 then
                         set kp_bit to kp_bit_kids.children[0]
-                        if kp_bit.tag is 3 and kp_bit.length >= 1 then
+                        if kp_bit.tag is 3 and kp_bit.length >= 1 and kp_der[kp_bit.start] is 0 then
                             set kp_point to msl_bytes_slice(kp_der, kp_bit.start + 1, kp_bit.length - 1)
                         end
                     end
                 end
             end
-            if length(kp_point) is 0 then
-                give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "EC private key has no embedded public key"}
+            if kp_curve is "" then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "EC private key curve is missing"}
             end
-            give back {ok: yes, kind: "ec", modulus: [], exponent: [], point: kp_point, message: ""}
+            set kp_info to msl_curve_info(kp_curve)
+            if kp_info.ok is no then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported EC private key curve"}
+            end
+            if kp_second.length is not (kp_info.point_length - 1) / 2 then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid EC private key scalar"}
+            end
+            set kp_scalar to msl_bytes_slice(kp_der, kp_second.start, kp_second.length)
+            if msl_bytes_all_zero(kp_scalar) is yes then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid EC private key scalar"}
+            end
+            set kp_scalar_limbs to msl_limbs_from_bytes(kp_scalar, kp_info.limbs)
+            set kp_order_limbs to msl_limbs_from_bytes(msl_hex_bytes(kp_info.order_hex), kp_info.limbs)
+            if msl_limbs_compare(kp_scalar_limbs, kp_order_limbs) >= 0 then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid EC private key scalar"}
+            end
+            if length(kp_point) is 0 then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "EC private key has no embedded public key"}
+            end
+            if msl_ec_point_matches_curve(kp_point, kp_curve) is no then
+                give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "invalid EC private key point"}
+            end
+            give back {ok: yes, kind: "ec", curve: kp_curve, modulus: [], exponent: [], point: kp_point, message: ""}
         end
-        give back {ok: no, kind: "", modulus: [], exponent: [], point: [], message: "unsupported private key type"}
+        give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported private key type"}
+    end
+
+    to msl_private_key_public(kp_der, kp_label)
+        give back msl_private_key_public_expected(kp_der, kp_label, "")
     end
 
     to msl_private_key_from_text(kt_text)
@@ -819,9 +1429,53 @@ module MiniServeTls
         give back to_text(td_value)
     end
 
-    to msl_asn1_time_text(at_bytes)
+    to msl_digits_only(do_text)
         import MiniServeText
         import MiniServeHttp
+        if not is_text(do_text) then
+            give back no
+        end
+        if length(do_text) is 0 then
+            give back no
+        end
+        set do_i to 0
+        while do_i < length(do_text)
+            if text.index_of("0123456789", MiniServeText.char_at(do_text, do_i)) is nothing then
+                give back no
+            end
+            set do_i to do_i + 1
+        end
+        give back yes
+    end
+
+    to msl_days_in_month(dm_year, dm_month)
+        if dm_month is 2 then
+            if dm_year % 400 is 0 then
+                give back 29
+            end
+            if dm_year % 100 is 0 then
+                give back 28
+            end
+            if dm_year % 4 is 0 then
+                give back 29
+            end
+            give back 28
+        end
+        if dm_month is 4 or dm_month is 6 or dm_month is 9 or dm_month is 11 then
+            give back 30
+        end
+        give back 31
+    end
+
+    to msl_asn1_time_text_checked(at_bytes, at_tag)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_list(at_bytes) then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if at_tag is not 0 and at_tag is not 23 and at_tag is not 24 then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
         set at_raw to ""
         try
             set at_raw to bytes_text(at_bytes)
@@ -831,39 +1485,35 @@ module MiniServeTls
         if not is_text(at_raw) then
             give back {ok: no, text: "", message: "invalid certificate time"}
         end
-        set at_cut to length(at_raw)
-        set at_sign to ""
-        set at_plus to text.index_of(at_raw, "+")
-        set at_minus to text.index_of(at_raw, "-")
-        if at_plus is not nothing then
-            if at_plus < at_cut then
-                set at_cut to at_plus
-                set at_sign to "+"
-            end
-        end
-        if at_minus is not nothing then
-            if at_minus < at_cut then
-                set at_cut to at_minus
-                set at_sign to "-"
-            end
-        end
-        set at_core to MiniServeText.slice_safe(at_raw, 0, at_cut)
-        set at_clean to ""
-        set at_i to 0
-        while at_i < length(at_core)
-            set at_ch to MiniServeText.char_at(at_core, at_i)
-            if at_ch is not "Z" and at_ch is not "z" then
-                set at_clean to at_clean + at_ch
-            end
-            set at_i to at_i + 1
-        end
-        if length(at_clean) < 12 then
+        // Exact ASN.1 DER time grammar (no fractional seconds, uppercase Z):
+        // UTCTime YYMMDDHHMMSSZ / YYMMDDHHMMSS+/-hhmm and GeneralizedTime
+        // YYYYMMDDHHMMSSZ / YYYYMMDDHHMMSS+/-hhmm.
+        set at_len to length(at_raw)
+        if at_len is not 13 and at_len is not 17 and at_len is not 15 and at_len is not 19 then
             give back {ok: no, text: "", message: "invalid certificate time"}
         end
+        if at_tag is 23 and at_len is not 13 and at_len is not 17 then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if at_tag is 24 and at_len is not 15 and at_len is not 19 then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        set at_core_len to at_len
+        set at_sign to ""
         set at_offset_minutes to 0
-        if at_sign is not "" then
-            set at_offset_text to MiniServeText.slice_safe(at_raw, at_cut + 1, 4)
-            if length(at_offset_text) < 4 then
+        if at_len is 13 or at_len is 15 then
+            set at_core_len to at_len - 1
+            if MiniServeText.char_at(at_raw, at_core_len) is not "Z" then
+                give back {ok: no, text: "", message: "invalid certificate time"}
+            end
+        else
+            set at_core_len to at_len - 5
+            set at_sign to MiniServeText.char_at(at_raw, at_core_len)
+            if at_sign is not "+" and at_sign is not "-" then
+                give back {ok: no, text: "", message: "invalid certificate time"}
+            end
+            set at_offset_text to MiniServeText.slice_safe(at_raw, at_core_len + 1, 4)
+            if length(at_offset_text) is not 4 or msl_digits_only(at_offset_text) is no then
                 give back {ok: no, text: "", message: "invalid certificate time"}
             end
             set at_offset_hour to MiniServeText.parse_uint(MiniServeText.slice_safe(at_offset_text, 0, 2))
@@ -876,33 +1526,63 @@ module MiniServeTls
             end
             set at_offset_minutes to at_offset_hour * 60 + at_offset_min
         end
+        set at_core to MiniServeText.slice_safe(at_raw, 0, at_core_len)
+        if msl_digits_only(at_core) is no then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if at_core_len is not 12 and at_core_len is not 14 then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
         set at_year to 0
         set at_cursor to 0
-        if length(at_clean) >= 14 then
-            set at_year to MiniServeText.parse_uint(MiniServeText.slice_safe(at_clean, 0, 4))
-            set at_cursor to 4
-        else
-            set at_yy to MiniServeText.parse_uint(MiniServeText.slice_safe(at_clean, 0, 2))
+        if at_core_len is 12 then
+            set at_yy to MiniServeText.parse_uint(MiniServeText.slice_safe(at_core, 0, 2))
+            if at_yy is nothing then
+                give back {ok: no, text: "", message: "invalid certificate time"}
+            end
             if at_yy < 50 then
                 set at_year to 2000 + at_yy
             else
                 set at_year to 1900 + at_yy
             end
             set at_cursor to 2
+        else
+            set at_year to MiniServeText.parse_uint(MiniServeText.slice_safe(at_core, 0, 4))
+            if at_year is nothing then
+                give back {ok: no, text: "", message: "invalid certificate time"}
+            end
+            set at_cursor to 4
         end
-        set at_month to MiniServeText.parse_uint(MiniServeText.slice_safe(at_clean, at_cursor, 2))
-        set at_day to MiniServeText.parse_uint(MiniServeText.slice_safe(at_clean, at_cursor + 2, 2))
-        set at_hour to MiniServeText.parse_uint(MiniServeText.slice_safe(at_clean, at_cursor + 4, 2))
-        set at_min to MiniServeText.parse_uint(MiniServeText.slice_safe(at_clean, at_cursor + 6, 2))
-        set at_sec to MiniServeText.parse_uint(MiniServeText.slice_safe(at_clean, at_cursor + 8, 2))
+        set at_month to MiniServeText.parse_uint(MiniServeText.slice_safe(at_core, at_cursor, 2))
+        set at_day to MiniServeText.parse_uint(MiniServeText.slice_safe(at_core, at_cursor + 2, 2))
+        set at_hour to MiniServeText.parse_uint(MiniServeText.slice_safe(at_core, at_cursor + 4, 2))
+        set at_min to MiniServeText.parse_uint(MiniServeText.slice_safe(at_core, at_cursor + 6, 2))
+        set at_sec to MiniServeText.parse_uint(MiniServeText.slice_safe(at_core, at_cursor + 8, 2))
         if at_year is nothing or at_month is nothing or at_day is nothing or at_hour is nothing or at_min is nothing or at_sec is nothing then
             give back {ok: no, text: "", message: "invalid certificate time"}
         end
-        set at_base to to_text(at_year) + "-" + msl_two_digit(at_month) + "-" + msl_two_digit(at_day) + " " + msl_two_digit(at_hour) + ":" + msl_two_digit(at_min) + ":" + msl_two_digit(at_sec)
+        if at_year < 1 or at_year > 9999 then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if at_month < 1 or at_month > 12 then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if at_day < 1 or at_day > msl_days_in_month(at_year, at_month) then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if at_hour > 23 or at_min > 59 or at_sec > 59 then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        set at_year_text to "000" + to_text(at_year)
+        set at_year_text to MiniServeText.slice_safe(at_year_text, length(at_year_text) - 4, 4)
+        set at_base to at_year_text + "-" + msl_two_digit(at_month) + "-" + msl_two_digit(at_day) + " " + msl_two_digit(at_hour) + ":" + msl_two_digit(at_min) + ":" + msl_two_digit(at_sec)
         set at_epoch to nothing
         try
             set at_epoch to time.unix(time.parse(at_base, "%Y-%m-%d %H:%M:%S"))
         catch error
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if at_epoch is nothing then
             give back {ok: no, text: "", message: "invalid certificate time"}
         end
         if at_sign is "+" then
@@ -912,6 +1592,10 @@ module MiniServeTls
         end
         set at_text to time.format(at_epoch, "%Y-%m-%d %H:%M:%S")
         give back {ok: yes, text: at_text, message: ""}
+    end
+
+    to msl_asn1_time_text(at_bytes)
+        give back msl_asn1_time_text_checked(at_bytes, 0)
     end
 
     to msl_cert_validity(cv_der)
@@ -949,8 +1633,8 @@ module MiniServeTls
         end
         set cv_before_raw to msl_bytes_slice(cv_der, cv_vk2.children[0].start, cv_vk2.children[0].length)
         set cv_after_raw to msl_bytes_slice(cv_der, cv_vk2.children[1].start, cv_vk2.children[1].length)
-        set cv_before_txt to msl_asn1_time_text(cv_before_raw)
-        set cv_after_txt to msl_asn1_time_text(cv_after_raw)
+        set cv_before_txt to msl_asn1_time_text_checked(cv_before_raw, cv_vk2.children[0].tag)
+        set cv_after_txt to msl_asn1_time_text_checked(cv_after_raw, cv_vk2.children[1].tag)
         if cv_before_txt.ok is no or cv_after_txt.ok is no then
             give back {ok: no, before: nothing, after: nothing, message: "invalid certificate validity time"}
         end
@@ -1053,27 +1737,6 @@ module MiniServeTls
         give back {ok: yes, enabled: yes, cert: tc_cert, key: tc_key, min_version: tc_min, max_version: tc_max, cert_pem: tc_cert_read.text, key_pem: tc_key_read.text, message: "TLS configuration loaded", not_before: tc_validity.before, not_after: tc_validity.after, key_type: tc_cert_pub.kind}
     end
 
-    to host_is_safe(hs_host)
-        import MiniServeText
-        import MiniServeHttp
-        if not is_text(hs_host) then
-            give back no
-        end
-        set hs_text to trim(hs_host)
-        if hs_text is "" then
-            give back no
-        end
-        set hs_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]_"
-        set hs_i to 0
-        while hs_i < length(hs_text)
-            if text.index_of(hs_allowed, MiniServeText.char_at(hs_text, hs_i)) is nothing then
-                give back no
-            end
-            set hs_i to hs_i + 1
-        end
-        give back yes
-    end
-
     to host_allowed(ha_host, ha_allowed)
         import MiniServeText
         import MiniServeHttp
@@ -1099,6 +1762,18 @@ module MiniServeTls
         give back no
     end
 
+    to tls_redirect_path_only(trp_path)
+        import MiniServeText
+        set trp_value to "/"
+        if is_text(trp_path) and trp_path is not "" then
+            set trp_value to trp_path
+        end
+        if starts_with(trp_value, "/") is no then
+            set trp_value to "/" + trp_value
+        end
+        give back MiniServeText.url_escape_path(trp_value)
+    end
+
     to tls_redirect_target(trt_path)
         import MiniServeText
         import MiniServeHttp
@@ -1113,14 +1788,49 @@ module MiniServeTls
             set trt_path_only to MiniServeText.slice_safe(trt_value, 0, trt_question)
             set trt_query to MiniServeText.slice_safe(trt_value, trt_question + 1, length(trt_value) - trt_question - 1)
         end
-        if starts_with(trt_path_only, "/") is no then
-            set trt_path_only to "/" + trt_path_only
-        end
-        set trt_target to MiniServeText.url_escape_path(trt_path_only)
+        set trt_target to tls_redirect_path_only(trt_path_only)
         if trt_query is not "" then
             set trt_target to trt_target + "?" + trt_query
         end
         give back trt_target
+    end
+
+    to tls_redirect_response_split(trs_host, trs_path, trs_query, trs_allowed)
+        import MiniServeText
+        import MiniServeHttp
+        set trs_path_text to "/"
+        if is_text(trs_path) and trs_path is not "" then
+            set trs_path_text to trs_path
+        end
+        set trs_query_text to ""
+        if is_text(trs_query) then
+            set trs_query_text to trs_query
+        end
+        if MiniServeHttp.has_control_char(trs_path_text) is yes or MiniServeHttp.has_control_char(trs_query_text) is yes then
+            give back MiniServeHttp.text_response(400, "Bad Request\n", "text/plain; charset=utf-8")
+        end
+        if host_is_safe(trs_host) is no then
+            give back MiniServeHttp.text_response(400, "Bad Request\n", "text/plain; charset=utf-8")
+        end
+        if is_text(trs_allowed) then
+            if host_is_safe(trs_allowed) is no then
+                give back MiniServeHttp.text_response(400, "Bad Request\n", "text/plain; charset=utf-8")
+            end
+        end
+        if trs_allowed is not nothing and host_allowed(trs_host, trs_allowed) is no then
+            give back MiniServeHttp.text_response(400, "Bad Request\n", "text/plain; charset=utf-8")
+        end
+        set trs_location_host to ""
+        if is_text(trs_allowed) then
+            set trs_location_host to trim(trs_allowed)
+        else if is_text(trs_host) then
+            set trs_location_host to trim(trs_host)
+        end
+        set trs_location to "https://" + trs_location_host + tls_redirect_path_only(trs_path_text)
+        if trs_query_text is not "" then
+            set trs_location to trs_location + "?" + MiniServeText.url_escape_query(trs_query_text)
+        end
+        give back MiniServeHttp.redirect_response(308, trs_location)
     end
 
     to tls_redirect_response_allowed(tr_host, tr_path, tr_allowed)

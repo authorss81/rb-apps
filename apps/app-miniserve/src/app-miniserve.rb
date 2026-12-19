@@ -20,6 +20,7 @@ module MiniServe
     constant MS_MAX_LOG_LINE to 1048576
     constant MS_MAX_LOG_MEMORY to 100000
     constant MS_MAX_SCHEDULER_QUEUE to 100000
+    constant MS_MAX_PIPELINE_OUTPUT_BYTES to 16777216
 
     to ms_option_number(on_value, on_fallback, on_maximum)
         if not is_number(on_value) then
@@ -239,19 +240,18 @@ module MiniServe
         set sr_config to new_options(sr_options)
         if sr_config.redirect_tls is yes then
             set sr_host to MiniServeHttp.header_get(sr_request.headers, "host")
-            set sr_target to sr_request.raw_path
-            if not is_text(sr_target) or sr_target is "" then
-                set sr_target to sr_request.path
+            set sr_target_path to sr_request.raw_path
+            if not is_text(sr_target_path) or sr_target_path is "" then
+                set sr_target_path to sr_request.path
             end
-            if not is_text(sr_target) or sr_target is "" then
-                set sr_target to "/"
+            if not is_text(sr_target_path) or sr_target_path is "" then
+                set sr_target_path to "/"
             end
-            if is_text(sr_request.query) and sr_request.query is not "" then
-                if text.index_of(sr_target, "?") is nothing then
-                    set sr_target to sr_target + "?" + sr_request.query
-                end
+            set sr_query to ""
+            if is_text(sr_request.query) then
+                set sr_query to sr_request.query
             end
-            give back MiniServeTls.tls_redirect_response_allowed(sr_host, sr_target, sr_config.public_host)
+            give back MiniServeTls.tls_redirect_response_split(sr_host, sr_target_path, sr_query, sr_config.public_host)
         end
         if sr_request.method is "OPTIONS" then
             give back MiniServeFiles.options_response(sr_config)
@@ -329,7 +329,9 @@ module MiniServe
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
-        give back MiniServeTls.parse_client_hello(pc_data)
+        // Public entry points fail closed on truncated, misaligned, duplicate,
+        // or trailing ClientHello records instead of exposing a best-effort parse.
+        give back MiniServeTls.parse_client_hello_strict(pc_data)
     end
 
     to looks_like_tls(ll_data)
@@ -375,13 +377,13 @@ module MiniServe
         give back lg_written
     end
 
-    to process_request(pr_raw, pr_options)
+    to process_request_segment(pr_raw, pr_offset, pr_options)
         import MiniServeText
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
         set pr_config to new_options(pr_options)
-        set pr_parsed to MiniServeHttp.parse_request_bounded(pr_raw, pr_config.max_body, pr_config.max_header)
+        set pr_parsed to MiniServeHttp.parse_request_bounded_at(pr_raw, pr_offset, pr_config.max_body, pr_config.max_header)
         if pr_parsed.ok is no then
             if pr_parsed.need_more is yes then
                 give back {ok: no, need_more: yes, consumed: 0, request: nothing, response: nothing, output: "", message: pr_parsed.message}
@@ -399,13 +401,25 @@ module MiniServe
             set pr_response to error_response(pr_status, MiniServeHttp.reason_phrase(pr_status))
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
             log_exchange(pr_config, nothing, pr_response)
-            give back {ok: no, need_more: no, consumed: 0, request: nothing, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, "GET"), message: pr_parsed.message}
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, "GET"), message: pr_parsed.message, fatal: yes}
         end
         if MiniServeHttp.expect_is_acceptable(pr_parsed.request.headers) is no then
             set pr_response to error_response(417, MiniServeHttp.reason_phrase(417))
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
             log_exchange(pr_config, pr_parsed.request, pr_response)
-            give back {ok: no, need_more: no, consumed: 0, request: pr_parsed.request, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method), message: "unsupported expectation"}
+            give back {ok: no, need_more: no, consumed: 0, request: pr_parsed.request, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method), message: "unsupported expectation", fatal: yes}
+        end
+        set pr_continue_prefix to ""
+        if MiniServeHttp.expect_continue_requested(pr_parsed.request.headers) is yes then
+            // Expect is only defined for HTTP/1.1; older versions must fail
+            // closed instead of silently continuing.
+            if pr_parsed.request.version is not "HTTP/1.1" then
+                set pr_response to error_response(417, MiniServeHttp.reason_phrase(417))
+                set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
+                log_exchange(pr_config, pr_parsed.request, pr_response)
+                give back {ok: no, need_more: no, consumed: 0, request: pr_parsed.request, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method), message: "unsupported expectation", fatal: yes}
+            end
+            set pr_continue_prefix to "HTTP/1.1 100 Continue\r\n\r\n"
         end
         set pr_response to nothing
         try
@@ -420,9 +434,13 @@ module MiniServe
         else if pr_parsed.request.version is "HTTP/1.0" then
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "keep-alive")
         end
-        set pr_output to MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method)
+        set pr_output to pr_continue_prefix + MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method)
         log_exchange(pr_config, pr_parsed.request, pr_response)
         give back {ok: yes, need_more: no, consumed: pr_parsed.consumed, request: pr_parsed.request, response: pr_response, output: pr_output, message: ""}
+    end
+
+    to process_request(pr_raw, pr_options)
+        give back process_request_segment(pr_raw, 0, pr_options)
     end
 
     to drain_buffer(db_buffer, db_options, db_used)
@@ -430,8 +448,14 @@ module MiniServe
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
-        set db_rest to db_buffer
-        set db_output to ""
+        set db_raw to ""
+        if is_text(db_buffer) then
+            set db_raw to db_buffer
+        end
+        set db_total to length(db_raw)
+        set db_offset to 0
+        set db_parts to []
+        set db_output_bytes to 0
         set db_count to 0
         set db_used_base to 0
         if is_number(db_used) then
@@ -441,38 +465,82 @@ module MiniServe
         end
         set db_errors to []
         set db_limited to no
+        set db_fatal to no
         set db_limit to MSH_DEFAULT_MAX_REQUESTS
         if is_record(db_options) then
             set db_limit to ms_option_number(db_options.max_requests, db_limit, MS_MAX_REQUESTS)
         end
+        if db_limit < 0 then
+            set db_limit to 0
+        end
         set db_running to yes
         while db_running is yes
-            if trim(db_rest) is "" then
-                set db_rest to ""
+            set db_has_data to no
+            set db_probe to db_offset
+            while db_probe < db_total
+                set db_ch to MiniServeText.char_at(db_raw, db_probe)
+                if db_ch is not " " and db_ch is not "\t" and db_ch is not "\r" and db_ch is not "\n" then
+                    set db_has_data to yes
+                    break
+                end
+                set db_probe to db_probe + 1
+            end
+            if db_has_data is no then
+                set db_offset to db_total
                 set db_running to no
             else if db_limit >= 0 and db_used_base + db_count >= db_limit then
                 set db_limited to yes
                 set db_running to no
             else
-                set db_result to process_request(db_rest, db_options)
+                // Parse in place at the current offset. Never slice the
+                // remaining pipeline suffix for every request (that made
+                // large keep-alive inputs quadratic).
+                set db_result to process_request_segment(db_raw, db_offset, db_options)
                 if db_result.need_more is yes then
                     set db_running to no
                 else
-                    set db_output to db_output + db_result.output
-                    set db_count to db_count + 1
-                    if db_result.ok is no then
-                        set db_errors to push(db_errors, db_result.message)
+                    set db_piece to ""
+                    if is_text(db_result.output) then
+                        set db_piece to db_result.output
                     end
-                    if db_result.consumed <= 0 then
-                        set db_rest to ""
+                    set db_piece_bytes to MiniServeText.byte_length(db_piece)
+                    if db_output_bytes + db_piece_bytes > MS_MAX_PIPELINE_OUTPUT_BYTES then
+                        set db_limited to yes
+                        set db_errors to push(db_errors, "response buffer limit reached")
+                        set db_count to db_count + 1
+                        set db_offset to db_total
                         set db_running to no
                     else
-                        set db_rest to MiniServeText.slice_safe(db_rest, db_result.consumed, length(db_rest) - db_result.consumed)
+                        // Accumulate response pieces in a list and join once;
+                        // repeated output string concatenation is quadratic.
+                        append("db_parts", db_piece)
+                        set db_output_bytes to db_output_bytes + db_piece_bytes
+                        set db_count to db_count + 1
+                        if db_result.ok is no then
+                            set db_errors to push(db_errors, db_result.message)
+                            if db_result.need_more is no then
+                                set db_fatal to yes
+                            end
+                        end
+                        if db_result.consumed <= 0 then
+                            set db_offset to db_total
+                            set db_running to no
+                        else
+                            set db_offset to db_offset + db_result.consumed
+                        end
+                        if db_fatal is yes then
+                            set db_offset to db_total
+                            set db_running to no
+                        end
                     end
                 end
             end
         end
-        give back {buffer: db_rest, output: db_output, count: db_count, errors: db_errors, limited: db_limited, limit: db_limit}
+        set db_leftover to ""
+        if db_offset < db_total then
+            set db_leftover to MiniServeText.slice_safe(db_raw, db_offset, db_total - db_offset)
+        end
+        give back {buffer: db_leftover, output: join(db_parts, ""), count: db_count, errors: db_errors, limited: db_limited, limit: db_limit, fatal: db_fatal}
     end
 
     to serve_text(st_raw, st_options)
@@ -483,11 +551,13 @@ module MiniServe
         set st_feed to drain_buffer(st_raw, st_options, 0)
         set st_errors to st_feed.errors
         if st_feed.limited is yes then
-            set st_errors to push(st_errors, "request limit reached")
+            if length(st_feed.errors) is 0 then
+                set st_errors to push(st_errors, "request limit reached")
+            end
         else if trim(st_feed.buffer) is not "" then
             set st_errors to push(st_errors, "incomplete request")
         end
-        give back {output: st_feed.output, count: st_feed.count, errors: st_errors, buffered: st_feed.buffer, limited: st_feed.limited}
+        give back {output: st_feed.output, count: st_feed.count, errors: st_errors, buffered: st_feed.buffer, limited: st_feed.limited, fatal: st_feed.fatal}
     end
 
     to serve_connection(sc_raw, sc_options)
@@ -496,7 +566,7 @@ module MiniServe
         import MiniServeFiles
         import MiniServeTls
         set sc_feed to serve_text(sc_raw, sc_options)
-        give back {output: sc_feed.output, count: sc_feed.count, errors: sc_feed.errors, buffered: sc_feed.buffered, limited: sc_feed.limited}
+        give back {output: sc_feed.output, count: sc_feed.count, errors: sc_feed.errors, buffered: sc_feed.buffered, limited: sc_feed.limited, fatal: sc_feed.fatal}
     end
 
     to serve_lines(sl_lines, sl_options)
@@ -505,51 +575,94 @@ module MiniServe
         import MiniServeFiles
         import MiniServeTls
         set sl_buffer to ""
-        set sl_output to ""
+        set sl_output_parts to []
+        set sl_output_bytes to 0
         set sl_count to 0
         set sl_errors to []
         set sl_limited to no
+        set sl_fatal to no
         set sl_limit to MSH_DEFAULT_MAX_REQUESTS
         if is_record(sl_options) then
             set sl_limit to ms_option_number(sl_options.max_requests, sl_limit, MS_MAX_REQUESTS)
         end
+        if sl_limit < 0 then
+            set sl_limit to 0
+        end
         for each sl_line in sl_lines
-            if sl_limited is no then
+            if sl_limited is no and sl_fatal is no then
                 if is_text(sl_line) then
                     set sl_buffer to sl_buffer + sl_line + "\r\n"
                 end
                 set sl_feed to drain_buffer(sl_buffer, sl_options, sl_count)
                 set sl_buffer to sl_feed.buffer
-                set sl_output to sl_output + sl_feed.output
-                set sl_count to sl_count + sl_feed.count
-                for each sl_error in sl_feed.errors
-                    set sl_errors to push(sl_errors, sl_error)
-                end
-                if sl_feed.limited is yes then
+                set sl_feed_bytes to MiniServeText.byte_length(sl_feed.output)
+                if sl_output_bytes + sl_feed_bytes > MS_MAX_PIPELINE_OUTPUT_BYTES then
                     set sl_limited to yes
-                    set sl_errors to push(sl_errors, "request limit reached")
-                else if sl_limit >= 0 and sl_count >= sl_limit and trim(sl_buffer) is not "" then
-                    set sl_limited to yes
-                    set sl_errors to push(sl_errors, "request limit reached")
+                    set sl_errors to push(sl_errors, "response buffer limit reached")
+                    set sl_buffer to ""
+                else
+                    append("sl_output_parts", sl_feed.output)
+                    set sl_output_bytes to sl_output_bytes + sl_feed_bytes
+                    set sl_count to sl_count + sl_feed.count
+                    for each sl_error in sl_feed.errors
+                        set sl_errors to push(sl_errors, sl_error)
+                    end
+                    if sl_feed.fatal is yes then
+                        // A fatal parse error closes the connection: later pipelined
+                        // bytes must never be interpreted as a fresh request.
+                        set sl_fatal to yes
+                        set sl_buffer to ""
+                    else if sl_feed.limited is yes then
+                        set sl_limited to yes
+                        if length(sl_feed.errors) is 0 then
+                            set sl_errors to push(sl_errors, "request limit reached")
+                        end
+                    else if sl_limit >= 0 and sl_count >= sl_limit and trim(sl_buffer) is not "" then
+                        set sl_limited to yes
+                        set sl_errors to push(sl_errors, "request limit reached")
+                    end
                 end
             end
         end
-        if sl_limited is no and trim(sl_buffer) is not "" then
+        if sl_limited is no and sl_fatal is no and trim(sl_buffer) is not "" then
             if sl_limit >= 0 and sl_count >= sl_limit then
                 set sl_limited to yes
                 set sl_errors to push(sl_errors, "request limit reached")
             else
                 set sl_final to process_request(sl_buffer, sl_options)
                 if sl_final.need_more is no then
-                    set sl_output to sl_output + sl_final.output
-                    set sl_count to sl_count + 1
-                    set sl_buffer to ""
+                    set sl_final_bytes to MiniServeText.byte_length(sl_final.output)
+                    if sl_output_bytes + sl_final_bytes > MS_MAX_PIPELINE_OUTPUT_BYTES then
+                        set sl_limited to yes
+                        set sl_errors to push(sl_errors, "response buffer limit reached")
+                        set sl_buffer to ""
+                    else
+                        append("sl_output_parts", sl_final.output)
+                        set sl_output_bytes to sl_output_bytes + sl_final_bytes
+                        set sl_count to sl_count + 1
+                        set sl_buffer to ""
+                        if sl_final.ok is no and sl_final.fatal is yes then
+                            set sl_fatal to yes
+                        end
+                    end
                 else
                     set sl_errors to push(sl_errors, "incomplete request")
                 end
             end
         end
-        give back {output: sl_output, count: sl_count, errors: sl_errors, buffered: sl_buffer, limited: sl_limited}
+        give back {output: join(sl_output_parts, ""), count: sl_count, errors: sl_errors, buffered: sl_buffer, limited: sl_limited, fatal: sl_fatal}
+    end
+
+    to serve_raw_text(sr_raw, sr_options)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeFiles
+        import MiniServeTls
+        set sr_result to serve_text(sr_raw, sr_options)
+        if is_text(sr_result.output) then
+            give back sr_result.output
+        end
+        give back ""
     end
 
     to serve_stdio(ss_options)
@@ -557,50 +670,25 @@ module MiniServe
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
-        set ss_buffer to ""
-        set ss_running to yes
-        set ss_limited to no
-        set ss_count to 0
-        set ss_limit to MSH_DEFAULT_MAX_REQUESTS
-        if is_record(ss_options) then
-            set ss_limit to ms_option_number(ss_options.max_requests, ss_limit, MS_MAX_REQUESTS)
+        set ss_raw to ""
+        set ss_failed to no
+        try
+            // Read the raw stdin byte stream so CRLF/LF framing and pipelined
+            // response bytes are preserved exactly. files.read validates UTF-8
+            // and throws on binary input; that fails closed.
+            set ss_raw to files.read("/dev/stdin")
+        catch error of Error ss_problem
+            set ss_failed to yes
         end
-        while ss_running is yes
-            set ss_line to ""
-            set ss_eof to no
-            try
-                set ss_line to input()
-            catch error
-                set ss_eof to yes
-            end
-            if ss_eof is yes then
-                set ss_running to no
-            else
-                set ss_buffer to ss_buffer + ss_line + "\r\n"
-                set ss_feed to drain_buffer(ss_buffer, ss_options, ss_count)
-                set ss_buffer to ss_feed.buffer
-                set ss_count to ss_count + ss_feed.count
-                if ss_feed.output is not "" then
-                    console.log(ss_feed.output)
-                end
-                if ss_feed.limited is yes then
-                    set ss_limited to yes
-                    set ss_running to no
-                else if ss_limit >= 0 and ss_count >= ss_limit and trim(ss_buffer) is not "" then
-                    set ss_limited to yes
-                    set ss_running to no
-                else if ss_line is "" and trim(ss_buffer) is "" and ss_feed.count is 0 then
-                    set ss_running to no
-                end
-            end
+        if ss_failed is yes then
+            console.error("Error: stdin is not valid UTF-8")
+            give back nothing
         end
-        if ss_limited is no and trim(ss_buffer) is not "" then
-            if ss_limit < 0 or ss_count < ss_limit then
-                set ss_final to process_request(ss_buffer, ss_options)
-                if ss_final.output is not "" then
-                    console.log(ss_final.output)
-                end
-            end
+        set ss_output to serve_raw_text(ss_raw, ss_options)
+        if ss_output is not "" then
+            // print() writes exact bytes with no trailing newline; console.log
+            // would append an extra newline after each response.
+            print(ss_output)
         end
         give back nothing
     end
@@ -1276,7 +1364,7 @@ module MiniServe
             if rc_read.ok is no then
                 give back {ok: no, output: "", message: rc_read.message}
             end
-            set rc_hello to MiniServeTls.parse_client_hello(rc_read.text)
+            set rc_hello to MiniServeTls.parse_client_hello_strict(rc_read.text)
             if rc_hello.ok is no then
                 give back {ok: no, output: "", message: rc_hello.message}
             end

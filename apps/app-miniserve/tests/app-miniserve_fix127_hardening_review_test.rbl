@@ -1,0 +1,84 @@
+test "fix127 checksum comparison rejects oversized checksums without long loops"
+    import MiniServeState
+    set digest to hash_sha256("payload")
+    expect MiniServeState.safe_checksum_match(digest, digest) to be yes
+    expect MiniServeState.safe_checksum_match(digest, digest + " ") to be no
+    set huge to text.pad("a", 100000, "a")
+    expect MiniServeState.safe_checksum_match(huge, digest) to be no
+    expect MiniServeState.safe_checksum_match(digest, huge) to be no
+    expect MiniServeState.safe_checksum_match(huge, huge) to be no
+    set split to MiniServeState.split_checksum_line(huge + " payload")
+    expect split.ok to be no
+    expect split.message to be "checksum mismatch"
+end
+
+test "fix127 mops_tail rejects non-finite and unsafe limits"
+    import MiniServeOps
+    for each bad_limit in ["NaN", "Infinity", 9007199254740992, -9007199254740992]
+        expect MiniServeOps.mops_tail([1, 2, 3], bad_limit) to be []
+    end
+    expect MiniServeOps.mops_tail([1, 2, 3], -1) to be []
+    expect MiniServeOps.mops_tail([1, 2, 3], 0) to be []
+    expect MiniServeOps.mops_tail([1, 2, 3], 1.9) to be [3]
+    expect MiniServeOps.mops_tail([1, 2, 3], 2) to be [2, 3]
+    expect MiniServeOps.mops_tail([1, 2, 3], 9) to be [1, 2, 3]
+end
+
+test "fix127 format_size rejects non-finite and unsafe values"
+    import MiniServeText
+    for each bad_size in ["NaN", "Infinity", 9007199254740992, -9007199254740992, -1]
+        expect MiniServeText.format_size(bad_size) to be "-"
+    end
+    expect MiniServeText.format_size(0) to be "0 B"
+    expect MiniServeText.format_size(1536) to be "1.5 KiB"
+    expect MiniServeText.format_size(1048576) to be "1 MiB"
+end
+
+test "fix127 negative max_requests is clamped to zero for direct API callers"
+    import MiniServe
+    set raw to "GET /about.html HTTP/1.1\r\nHost: x\r\n\r\n"
+    set lines to ["GET /about.html HTTP/1.1", "Host: x", ""]
+    for each bad_limit in [-1, -1000]
+        set options to {root: "tests/fixtures/public", max_requests: bad_limit}
+        set text_served to MiniServe.serve_text(raw, options)
+        expect text_served.count to be 0
+        expect text_served.limited to be yes
+        expect text_served.output to be ""
+        expect contains(text_served.errors[0], "request limit reached") to be yes
+        set line_served to MiniServe.serve_lines(lines, options)
+        expect line_served.count to be 0
+        expect line_served.limited to be yes
+        expect line_served.output to be ""
+        expect contains(line_served.errors[0], "request limit reached") to be yes
+        set conn_served to MiniServe.serve_connection(raw, options)
+        expect conn_served.count to be 0
+        expect conn_served.limited to be yes
+        expect conn_served.output to be ""
+        expect contains(conn_served.errors[0], "request limit reached") to be yes
+    end
+    set zero_served to MiniServe.serve_text(raw, {root: "tests/fixtures/public", max_requests: 0})
+    expect zero_served.count to be 0
+    expect zero_served.limited to be yes
+end
+
+test "fix127 TLS redirect re-encodes decoded paths and rejects control characters"
+    import MiniServe
+    import MiniServeHttp
+    import MiniServeTls
+    set parsed to MiniServeHttp.parse_request("GET /a%3Fb%23c%20d%25e?x=%3F&y=1 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect parsed.ok to be yes
+    set served to MiniServe.serve_request(parsed.request, {redirect_tls: yes, public_host: "example.test"})
+    expect served.status to be 308
+    expect MiniServeHttp.header_get(served.headers, "Location") to be "https://example.test/a%3Fb%23c%20d%25e?x=%3F&y=1"
+    set hostile_path to {method: "GET", path: "/x", raw_path: "/x" + bytes_text([13, 10]) + "X: y", query: "", headers: [{name: "Host", value: "example.test"}], body: "", params: [], version: "HTTP/1.1"}
+    set rejected_path to MiniServe.serve_request(hostile_path, {redirect_tls: yes, public_host: "example.test"})
+    expect rejected_path.status to be 400
+    expect MiniServeHttp.header_get(rejected_path.headers, "Location") to be nothing
+    set hostile_query to {method: "GET", path: "/x", raw_path: "/x", query: "a=1" + bytes_text([13, 10]) + "X: y", headers: [{name: "Host", value: "example.test"}], body: "", params: [], version: "HTTP/1.1"}
+    set rejected_query to MiniServe.serve_request(hostile_query, {redirect_tls: yes, public_host: "example.test"})
+    expect rejected_query.status to be 400
+    expect MiniServeHttp.header_get(rejected_query.headers, "Location") to be nothing
+    set direct to MiniServeTls.tls_redirect_response_split("example.test", "/caf" + bytes_text([195, 169]), "q=a b", "example.test")
+    expect direct.status to be 308
+    expect MiniServeHttp.header_get(direct.headers, "Location") to be "https://example.test/caf%C3%A9?q=a%20b"
+end
