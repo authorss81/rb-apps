@@ -9,11 +9,11 @@ edited by the app-git slice.
 | GIT-001 | [BLOCKED_BY_CORE] | app-git / stdlib files | No `files.mkdir` or recursive directory-creation API exists. `init` and `checkout` require the repository root and checkout target directory to exist, and tests create only files inside existing fixtures. |
 | GIT-002 | [BLOCKED_BY_CORE] | app-git / stdlib crypto | No SHA-1 or zlib deflate/inflate API exists. app-git uses SHA-256 content ids and an uncompressed JSON-lines object database, so repositories are not byte-compatible with standard Git. |
 | GIT-003 | [BLOCKED_BY_CORE] | app-git / stdlib files | No `fsync`, `fdatasync`, or explicit flush API exists. Object appends and atomic metadata rewrites recover from torn records after a process crash, but a successful call cannot force data to stable storage, so power-loss durability depends on OS writeback policy. |
-| GIT-004 | [BLOCKED_BY_CORE] | app-git / core concurrency | No atomic exclusive-create, file-locking, thread, or async API exists. The cooperative lock records a JSON owner with pid and time, detects stale and unreadable locks, and can reclaim aged leases, but a check-then-rename race remains between two processes. |
-| GIT-005 | [BLOCKED_BY_CORE] | app-git / stdlib files | No binary-safe reader or `stat`/size API exists. Work-tree scanning calls `files.read` and therefore supports UTF-8 text blobs only; binary or invalid-UTF-8 files are reported as errors instead of being preserved byte-for-byte. |
+| GIT-004 | [BLOCKED_BY_CORE] | app-git / core concurrency | Core exposes `files.create_exclusive`/`files.try_lock` but no portable pid/liveness API or atomic compare-and-unlink primitive. The cooperative lock now installs its payload with `files.create_exclusive`, detects dead/aged owners when `/proc` is available, and uses a positive placeholder pid with token-based ownership on non-Linux hosts, but stale takeover and refresh still have a check-then-unlink/rewrite window against concurrent writers. |
+| GIT-005 | [BLOCKED_BY_CORE] | app-git / stdlib files | No binary-safe reader exists. Work-tree scanning calls `files.read` and therefore supports UTF-8 text blobs only; binary or invalid-UTF-8 files are reported as errors instead of being preserved byte-for-byte. |
 | GIT-006 | [BLOCKED_BY_CORE] | app-git / CLI exit status | No process-exit or status-code API exists. `run_command` returns `{ok: no, message: ...}` and `main` prints a descriptive `Error: ...`, but the process still exits 0, so automation must inspect stderr or the result record. |
-| GIT-007 | [BLOCKED_BY_CORE] | app-git / stdlib files | No `lstat`, `readlink`, `realpath`, `is_symlink`, or canonical file-identity API exists. Directory symlinks are detected with a `path/..` listing probe, and relative file symlinks use a best-effort fail-closed rename probe outside the tree that is restored immediately; absolute symlinks and hardlink aliases remain undetectable, and the probe cannot be atomic against concurrent filesystem changes. |
-| GIT-008 | [BLOCKED_BY_CORE] | app-git / stdlib files | No pre-read size, `stat`, or streaming-read API exists. Object database and index caps are enforced after `files.read` returns, so a very large or special-file target is fully read into memory before the 64 MiB guard rejects it; symlink refusal and special-file preflight remain bounded by GIT-007. |
+| GIT-007 | [BLOCKED_BY_CORE] | app-git / stdlib files | Core exposes `path.lstat`, `path.readlink`, `path.realpath`, and `path.same_file`, but no `openat`/directory-descriptor `O_NOFOLLOW` API. Symlink checks are now non-mutating `path.lstat` checks and detect dangling and absolute symlinks, but a check-then-open/rename race remains against concurrent filesystem changes and hardlink aliases still need `path.same_file` normalization. |
+| GIT-008 | [BLOCKED_BY_CORE] | app-git / stdlib files | `path.lstat` exposes size and type, so repository metadata, object database/index, lock, bundle, checkout and work-tree reads now reject oversized or symlinked files before `files.read`; there is still no streaming/chunked read or fd-based open, so a file growing after the preflight check can still be fully read into memory before the post-read byte cap rejects it. |
 | GIT-009 | [BLOCKED_BY_CORE] | app-git / stdlib files | No symlink-creation or chmod API exists. Checkout rejects `120000` symlink entries during whole-tree preflight so a link target is never silently written as a regular file, and keeps executable `100755` mode in the tree/index while writing ordinary work-tree text without changing filesystem permission bits. |
 
 Slice 2 hardening added no new core-language blockers beyond these existing
@@ -113,3 +113,85 @@ untracked files and external checkout targets are preserved. These checks use
 existing text, record, JSON, list, file, hashing, and time APIs and add only
 GIT-007 and GIT-008 as new `[BLOCKED_BY_CORE]` entries; atomic exclusive lock
 creation remains covered by GIT-004.
+
+The resumed hardening pass rejects full Unicode invisible/format characters,
+combining marks, and non-NFC names at every tree/index/ref/HEAD/checkout
+boundary, validates `/proc/<pid>/stat` from the last `)` so process names with
+parentheses cannot forge a live lock owner, and makes bundle metadata reads
+fail closed on symlinked or missing state. Tree-pointing tags now resolve to
+their canonical tree id in `ls-tree` and `diff`, index paths and ids enforce
+the same colon/length/control/NFC limits as tree entries, and `remove_repo`
+rejects non-text or blank roots. These checks reuse existing text, JSON,
+record, list, file, hashing, and time APIs and add GIT-009 for symlink
+creation/chmod absence; absolute symlinks and hardlink aliases remain covered
+by GIT-007, and no new core blockers were introduced beyond that entry.
+
+A record-bound pass closes a silent data-loss path: `write_object` now rejects
+an object whose serialized record exceeds `MAX_OBJECT_RECORD_BYTES` or would
+push the database past `MAX_OBJECT_DB_BYTES`, because readers already skip such
+records as corrupt and the previous code still reported success. Bundle
+validation rejects oversized object records and non-text/oversized/control-laden
+ref ids before restore writes them directly, and commit tree/parent ids are
+bounded to the same `MAX_OBJECT_ID_BYTES` limit as tree and index entries.
+These checks reuse existing text, JSON, record, list, file, hashing, and time
+APIs and add no new `[BLOCKED_BY_CORE]` entries.
+
+The review-hardening pass rejects Unicode/case-insensitive path collisions and
+Windows device-name variants and 8.3 aliases, bounds bundle ref/index records,
+fails closed on malformed or missing HEAD for mutating and validation paths,
+rolls back checkout/HEAD changes on failure, refuses submodule entries, and
+requires valid non-blank lock tokens for mutation ownership while reclaiming
+stale/dead locks. Nested public mutations reuse the acquired lease token, and
+a failed lock release is reported rather than hidden. These checks reuse
+existing text, JSON, record, list, file, hashing, and time APIs; tokenless
+active-lock reclamation and atomic lock/symlink guarantees remain covered by
+GIT-004, GIT-007, and GIT-009, so no new blockers were added.
+
+The fourth review pass makes `cli_commit` and `cli_reset` hold one top-level
+repository lease across their read/write sequences, rejects surrounding
+whitespace and newlines in HEAD for both runtime and `fsck` validation, reports
+index-only staged edits and staged new files from `status`, and bounds commit
+timestamps to the `time_format` range (`MAX_TIMESTAMP`) with a defensive
+formatter fallback. `init` now publishes each metadata file atomically after a
+fresh safety check and rolls back files it created if a later step fails, and
+the relative-symlink probe no longer skips paths under `/tmp`. Absolute
+symlinks, hardlink aliases, exclusive lock creation and true multi-file
+transactions remain covered by the existing GIT-003, GIT-004, GIT-007, and
+GIT-009 core blockers.
+
+The app-fix-189 review pass derives lock ownership tokens from fresh
+`uuid.generate()` CSPRNG entropy mixed with pid/time/path, compares all lease
+tokens with a constant-time byte loop, and documents the lease as a
+cooperative lock rather than an authentication boundary. Ref names, ref ids,
+HEAD targets, tree entries and commit messages now pass centralized strict
+schema validators; commit messages allow newline/tab text but reject terminal
+escape, C0/C1, bidi and invisible control characters and are byte-bounded.
+Bundle restore records each target in its rollback list before writing, restores
+in reverse order, and includes the target whose write failed after a rename or
+read-back verification error. A deterministic fault-injection seam exercises
+rollback at every metadata stage without changing normal restore behavior.
+These checks use existing UUID, text, byte, JSON, record, list, file, hashing,
+and time APIs and add no new `[BLOCKED_BY_CORE]` entries; cooperative lock races,
+symlink primitives, no fsync and true multi-file transactions remain GIT-003,
+GIT-004, GIT-007 and GIT-009.
+
+The CLI entry point now calls a structured `main_result` helper while `main`
+keeps its historical nothing return, so successful canonical `rb run
+src/app-git.rbl` invocations exit cleanly and failed commands raise their
+deliberate assertion instead of dereferencing a nothing result on every run.
+This reuses existing CLI result and option parsing APIs and adds no new
+`[BLOCKED_BY_CORE]` entries.
+
+The app-fix-189 final review pass replaces the mutating rename-based symlink
+probe with non-mutating `path.lstat` checks (`path_appears_symlink`,
+`path_entry_exists`), so repository and checkout paths below symlinked system
+ancestors are not renamed or falsely rejected, and absolute/dangling symlinks
+are detected directly. Lock payloads normalize unavailable `/proc` pids to a
+positive placeholder so non-Linux leases remain valid and releasable, lock
+installation uses `files.create_exclusive`, and stale-age reclamation fails
+closed when `/proc` liveness probing is unavailable. Work-tree scanning now
+warns about ignored hidden paths (for example `.env`), enforces the depth limit
+before pushing a child, and counts directories toward the scan entry cap.
+Pre-read `path.lstat` size caps guard untrusted reads, and history, rev-list,
+status, diff, bundle, object and repair lookups use set-based indexes instead
+of quadratic list membership scans.

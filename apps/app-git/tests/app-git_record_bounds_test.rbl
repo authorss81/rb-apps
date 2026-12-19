@@ -1,0 +1,91 @@
+// Record-bound hardening: writes must never persist an object record that the
+// reader classifies as corrupt, and commit/bundle metadata ids obey the same
+// length and control-character limits as tree and index entries.
+
+test "oversized object writes are rejected instead of corrupting the database"
+    import AppGit
+    set root to "tests/.app_git_record_bounds"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set small to AppGit.write_blob(repo, "small\n")
+    expect small.ok to be yes
+
+    set big to "0123456789abcdef"
+    while AppGit.text_byte_length(big) < 8388608
+        set big to big + big
+    end
+    set big to big + big + "overflow"
+    expect AppGit.text_byte_length(big) > 16777216 to be yes
+
+    set oversized to AppGit.write_blob(repo, big)
+    expect oversized.ok to be no
+    expect contains(oversized.message, "maximum size") to be yes
+
+    // The rejected write must leave the append-only database byte-identical
+    // and every existing object readable.
+    set after to files.read(repo.objects_path)
+    expect contains(after, small.id) to be yes
+    expect AppGit.text_byte_length(after) < 16777216 to be yes
+    set reread to AppGit.read_object(repo, small.id)
+    expect reread.ok to be yes
+    expect reread.obj.content to be "small\n"
+    expect AppGit.verify_repo(repo).ok to be yes
+
+    // Bundles are restored by writing object lines directly, so the bundle
+    // validator must reject an oversized record before it can reach disk.
+    set bundle_text to json.stringify({
+        format: "app-git-bundle",
+        version: 1,
+        objects: big + " {}\n",
+        refs: "[]",
+        head: "refs/heads/main",
+        index: "[]"
+    })
+    set checked to AppGit.validate_bundle_text(bundle_text)
+    expect checked.ok to be no
+    expect contains(checked.message, "oversized object record") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "commit ids and bundle ref ids enforce tree-entry boundaries"
+    import AppGit
+    set long_id to "a"
+    while AppGit.text_byte_length(long_id) < 4096
+        set long_id to long_id + long_id
+    end
+    set long_id to long_id + "a"
+    expect AppGit.text_byte_length(long_id) to be 4097
+
+    set identity to {name: "Ada", email: "ada@example.test", time: 1}
+    set base to {type: "commit", tree: "tree-id", parents: [], author: identity, committer: identity, message: "base"}
+    expect AppGit.object_valid(base).ok to be yes
+
+    set long_tree to {type: "commit", tree: long_id, parents: [], author: identity, committer: identity, message: "base"}
+    set tree_checked to AppGit.object_valid(long_tree)
+    expect tree_checked.ok to be no
+    expect contains(tree_checked.message, "tree id is too long") to be yes
+
+    set long_parent to {type: "commit", tree: "tree-id", parents: [long_id], author: identity, committer: identity, message: "base"}
+    set parent_checked to AppGit.object_valid(long_parent)
+    expect parent_checked.ok to be no
+    expect contains(parent_checked.message, "parent id is too long") to be yes
+
+    set control_parent to {type: "commit", tree: "tree-id", parents: ["bad\u0007id"], author: identity, committer: identity, message: "base"}
+    expect AppGit.object_valid(control_parent).ok to be no
+
+    set root to "tests/.app_git_record_bounds_refs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set bad_ref_bundle to json.stringify({
+        format: "app-git-bundle",
+        version: 1,
+        objects: "",
+        refs: json.stringify([{name: "refs/heads/main", id: "bad\u0007id"}]),
+        head: "refs/heads/main",
+        index: "[]"
+    })
+    set bad_ref_checked to AppGit.validate_bundle_text(bad_ref_bundle)
+    expect bad_ref_checked.ok to be no
+    expect contains(bad_ref_checked.message, "invalid ref id") to be yes
+    AppGit.remove_repo(root)
+end

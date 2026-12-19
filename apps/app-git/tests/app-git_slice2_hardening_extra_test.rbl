@@ -55,7 +55,8 @@ test "bundle restore rejects dangling and mistyped object references"
     AppGit.remove_repo(target_root)
     set source to AppGit.init(source_root).repo
     set blob to AppGit.write_blob(source, "payload").id
-    set dangling_tree to AppGit.write_tree(source, [{mode: "100644", name: "lost.txt", id: "deadbeef"}]).id
+    set missing_id to "3333333333333333333333333333333333333333333333333333333333333333"
+    set dangling_tree to AppGit.write_tree(source, [{mode: "100644", name: "lost.txt", id: missing_id}]).id
     set dangling_commit to AppGit.write_commit(source, dangling_tree, [], "Ada", "dangling", 1).id
     set dangling_objects to files.read(source.objects_path)
 

@@ -1,0 +1,173 @@
+// Review 7 edge cases: non-mutating lstat symlink detection, scanner hidden
+// path warnings and caps, non-Linux lock pid normalization, strict process
+// start-time parsing, and set-indexed history/rev-list/status/bundle paths.
+
+test "symlink detection uses lstat without moving entries"
+    import AppGit
+    set work to "tests/fixtures_symlink/work"
+    set before_leak_stat to AppGit.path_lstat_safe(work + "/leak.txt")
+    expect before_leak_stat is not nothing to be yes
+    expect before_leak_stat.is_symlink to be yes
+    expect AppGit.path_appears_symlink(work + "/leak.txt", nothing) to be yes
+    expect AppGit.path_appears_symlink(work + "/broken.txt", nothing) to be yes
+    expect AppGit.path_appears_symlink(work + "/linkdir", nothing) to be yes
+    expect AppGit.path_appears_symlink(work + "/sub/ok.txt", nothing) to be no
+    expect AppGit.path_appears_symlink(work + "/missing-entry", nothing) to be no
+    // The old rename probe temporarily moved entries; lstat leaves them in place.
+    expect files.exists(work + "/sub/ok.txt") to be yes
+    expect files.read(work + "/sub/ok.txt") to be "ok\n"
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+    expect AppGit.path_entry_exists(work + "/broken.txt") to be yes
+    expect AppGit.path_entry_exists(work + "/missing-entry") to be no
+    expect AppGit.has_symlink_component("tests/fixtures_symlink/work/sub", "ok.txt").ok to be no
+    expect AppGit.has_symlink_component("tests/fixtures_symlink/work", "linkdir/nested/out").ok to be yes
+end
+
+test "work tree scan reports ignored hidden paths including env files"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    set env_path to root + "/.env"
+    set hidden_path to root + "/.review7-hidden"
+    if files.exists(env_path) then
+        files.delete(env_path)
+    end
+    if files.exists(hidden_path) then
+        files.delete(hidden_path)
+    end
+    files.write(env_path, "SECRET=1\n")
+    files.write(hidden_path, "hidden\n")
+    set scanned to AppGit.scan_work_tree(root)
+    expect scanned.ok to be yes
+    expect AppGit.should_ignore(".env") to be yes
+    expect contains(scanned.ignored, ".env") to be yes
+    expect contains(scanned.warnings, "Ignored hidden path: .env") to be yes
+    expect AppGit.find_file_by_path(scanned.files, ".env") to be nothing
+    expect AppGit.find_file_by_path(scanned.files, ".review7-hidden") to be nothing
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set added to AppGit.run_command(root, ["add", "--all"])
+    expect added.ok to be yes
+    expect contains(added.output, "Ignored hidden path: .env") to be yes
+    set committed to AppGit.run_command(root, ["commit", "-m", "warned", "--time", "1"])
+    expect committed.ok to be yes
+    expect contains(committed.output, "Ignored hidden path: .env") to be yes
+    AppGit.remove_repo(root)
+    files.delete(env_path)
+    files.delete(hidden_path)
+end
+
+test "scan enforces depth boundary and rejects missing directories"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    set missing to AppGit.scan_directory(root + "/no-such-scan-dir", "", [])
+    expect missing.ok to be no
+    expect contains(missing.message, "Cannot list directory") to be yes
+    set chain to "tests/fixtures/scan_depth_chain"
+    set shallow to AppGit.scan_work_tree(chain + "/d1")
+    expect shallow.ok to be yes
+    set deep to AppGit.scan_work_tree(chain)
+    expect deep.ok to be no
+    expect contains(deep.message, "maximum depth") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "oversized lock metadata is rejected before reading payload"
+    import AppGit
+    set root to "tests/.app_git_review7_big_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set big to ""
+    set i to 0
+    while i < 70000
+        set big to big + "x"
+        set i to i + 1
+    end
+    files.write(repo.lock_path, big)
+    set status to AppGit.lock_status(repo, 0)
+    expect status.exists to be yes
+    expect status.valid to be no
+    expect contains(status.message, "maximum size") to be yes
+    expect AppGit.acquire_lock(repo).ok to be no
+    expect AppGit.run_command(root, ["unlock"]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "lock payloads normalize unavailable pids so non-Linux locks stay releasable"
+    import AppGit
+    expect AppGit.process_start_time(1.5) to be ""
+    expect AppGit.process_start_time(0) to be ""
+    expect AppGit.process_start_time(nothing) to be ""
+    set fallback to AppGit.lock_payload(0, "fallback-token")
+    expect fallback.pid > 0 to be yes
+    expect fallback.pid is floor(fallback.pid) to be yes
+    set fractional to AppGit.lock_payload(12.75, "fraction-token")
+    expect fractional.pid > 0 to be yes
+    expect fractional.pid is floor(fractional.pid) to be yes
+    set root to "tests/.app_git_review7_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    files.write(repo.lock_path, json.stringify(fallback) + "\n")
+    set status to AppGit.lock_status(repo, 0)
+    expect status.exists to be yes
+    expect status.valid to be yes
+    expect status.token to be "fallback-token"
+    expect status.pid is fallback.pid to be yes
+    expect AppGit.release_lock_owned(repo, "fallback-token").removed to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "history rev-list status diff and bundle work with set-indexed lookups"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    for each name in ["r7-a.txt", "r7-b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set commits to []
+    for each step in ["one\n", "two\n", "three\n"]
+        files.write(root + "/r7-a.txt", step)
+        set built to AppGit.write_tree_from_files(repo, [{path: "r7-a.txt", content: step}])
+        expect built.ok to be yes
+        set parent_list to []
+        if length(commits) > 0 then
+            set parent_list to [commits[length(commits) - 1]]
+        end
+        set created to AppGit.write_commit(repo, built.id, parent_list, "Ada", step, length(commits) + 1)
+        expect created.ok to be yes
+        set commits to push(commits, created.id)
+        expect AppGit.update_head(repo, created.id).ok to be yes
+    end
+    set log to AppGit.history(repo, nothing)
+    expect log.ok to be yes
+    expect length(log.commits) to be 3
+    set walked to AppGit.rev_list(repo, nothing, nothing)
+    expect walked.ok to be yes
+    expect length(walked.ids) to be 3
+    set new_blob_written to AppGit.write_blob(repo, "new\n")
+    expect new_blob_written.ok to be yes
+    expect AppGit.write_index(repo, [{path: "r7-a.txt", id: AppGit.object_id({type: "blob", content: "three\n"}), mode: "100644"}, {path: "r7-b.txt", id: new_blob_written.id, mode: "100644"}]).ok to be yes
+    files.write(root + "/r7-b.txt", "new\n")
+    set status to AppGit.status(repo)
+    expect status.ok to be yes
+    set old_blob to AppGit.object_id({type: "blob", content: "two\n"})
+    set new_blob to AppGit.object_id({type: "blob", content: "three\n"})
+    set diffed to AppGit.diff_tree_ids(repo, commits[1], commits[2])
+    expect diffed.ok to be yes
+    expect diffed.modified to be 1
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be yes
+    set validated to AppGit.validate_bundle_text(exported.text)
+    expect validated.ok to be yes
+    expect validated.count > 0 to be yes
+    for each name in ["r7-a.txt", "r7-b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end

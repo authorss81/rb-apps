@@ -7,11 +7,13 @@ test "fsck verifies that tree entries reference existing objects of the right ty
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
     set blob to AppGit.write_blob(repo, "data").id
-    set dangling to AppGit.write_tree(repo, [{mode: "100644", name: "missing.txt", id: "deadbeef"}])
+    set missing_id to "1111111111111111111111111111111111111111111111111111111111111111"
+    set dangling to AppGit.write_tree(repo, [{mode: "100644", name: "missing.txt", id: missing_id}])
     expect dangling.ok to be yes
     set missing to AppGit.verify_repo(repo)
     expect missing.ok to be no
     expect contains(missing.message, "references missing object") to be yes
+    expect contains(missing.message, missing_id) to be yes
     set wrong_type to AppGit.write_tree(repo, [{mode: "40000", name: "dir", id: blob}])
     expect wrong_type.ok to be yes
     set typed to AppGit.verify_repo(repo)
@@ -148,14 +150,15 @@ test "locks held by dead processes are reclaimed while live locks are respected"
     set repo to AppGit.init(root).repo
     set live_pid to AppGit.current_pid("/proc")
     expect live_pid > 0 to be yes
-    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds), app: "app-git", version: "test"}) + "\n")
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds), app: "app-git", version: "test", start: "1"}) + "\n")
     set dead to AppGit.lock_status(repo, 0)
     expect dead.exists to be yes
     expect dead.valid to be yes
     expect dead.alive to be no
     expect dead.stale to be yes
-    expect AppGit.acquire_lock(repo).ok to be yes
-    AppGit.release_lock(repo)
+    set dead_acquired to AppGit.acquire_lock(repo)
+    expect dead_acquired.ok to be yes
+    expect AppGit.release_lock_owned(repo, dead_acquired.token).ok to be yes
     files.write(repo.lock_path, json.stringify({pid: live_pid, time: floor(time_now().seconds), app: "app-git", version: "test"}) + "\n")
     set live to AppGit.lock_status(repo, 0)
     expect live.alive to be yes
@@ -164,8 +167,9 @@ test "locks held by dead processes are reclaimed while live locks are respected"
     expect blocked.ok to be no
     expect contains(blocked.message, "locked") to be yes
     expect AppGit.run_command(root, ["unlock"]).ok to be yes
-    expect AppGit.acquire_lock(repo).ok to be yes
-    AppGit.release_lock(repo)
+    set final_acquired to AppGit.acquire_lock(repo)
+    expect final_acquired.ok to be yes
+    expect AppGit.release_lock_owned(repo, final_acquired.token).ok to be yes
     AppGit.remove_repo(root)
 end
 
@@ -291,11 +295,12 @@ test "checkout validates a whole tree before writing any file"
     end
     set repo to AppGit.init(root).repo
     set blob to AppGit.write_blob(repo, "valid").id
-    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "preflight-a.txt", id: blob}, {mode: "100644", name: "preflight-b.txt", id: "missing-object"}])
+    set missing_id to "2222222222222222222222222222222222222222222222222222222222222222"
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "preflight-a.txt", id: blob}, {mode: "100644", name: "preflight-b.txt", id: missing_id}])
     expect tree.ok to be yes
     set result to AppGit.checkout(repo, tree.id, root)
     expect result.ok to be no
-    expect contains(result.message, "missing-object") to be yes
+    expect contains(result.message, missing_id) to be yes
     expect files.exists(root + "/preflight-a.txt") to be no
     expect files.exists(root + "/preflight-b.txt") to be no
     for each name in ["preflight-a.txt", "preflight-b.txt"]

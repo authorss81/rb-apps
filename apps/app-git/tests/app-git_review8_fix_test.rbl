@@ -1,0 +1,109 @@
+// Review 8 closure: byte-level SHA-256 id validation, strict checkout target
+// normalization/reserved names, symlink rejection in hash-object, explicit
+// index failure handling on commit, and exclusive temp staging regressions.
+
+test "sha256 object id validation is byte-oriented"
+    import AppGit
+    set valid_id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    expect AppGit.object_id_sha256_valid(valid_id) to be yes
+    expect AppGit.object_id_sha256_valid("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef") to be no
+    expect AppGit.object_id_sha256_valid("abc") to be no
+    // 32 two-byte characters = 64 bytes but only 32 code points.
+    set wide_id to ""
+    set wide_i to 0
+    while wide_i < 32
+        set wide_id to wide_id + "\u00e9"
+        set wide_i to wide_i + 1
+    end
+    expect AppGit.object_id_sha256_valid(wide_id) to be no
+    // 62 hex bytes + one two-byte character = 64 bytes, 63 code points.
+    set mixed_id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\u00e9"
+    expect AppGit.object_id_sha256_valid(mixed_id) to be no
+end
+
+test "checkout target rejects whitespace and reserved platform names"
+    import AppGit
+    set root to "tests/fixtures/review8"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect AppGit.safe_target_path(repo, nothing).ok to be yes
+    expect AppGit.safe_target_path(repo, "out").ok to be yes
+    expect AppGit.safe_target_path(repo, "").ok to be no
+    expect AppGit.safe_target_path(repo, "   ").ok to be no
+    expect AppGit.safe_target_path(repo, " out").ok to be no
+    expect AppGit.safe_target_path(repo, "out ").ok to be no
+    expect AppGit.safe_target_path(repo, "out/nested ").ok to be no
+    expect AppGit.safe_target_path(repo, "CON").ok to be no
+    expect AppGit.safe_target_path(repo, "NUL").ok to be no
+    expect AppGit.safe_target_path(repo, "dir/con.txt").ok to be no
+    expect AppGit.safe_target_path(repo, "dir./file").ok to be no
+    expect AppGit.safe_target_path(repo, "dir /file").ok to be no
+    expect AppGit.safe_target_path(repo, nothing).path to be root
+    AppGit.remove_repo(root)
+end
+
+test "hash-object refuses symlinked inputs and still accepts regular files"
+    import AppGit
+    set root to "tests/fixtures/review8"
+    AppGit.remove_repo(root)
+    expect AppGit.init(root).ok to be yes
+    set linked to AppGit.run_command(root, ["hash-object", "tests/fixtures_symlink/work/leak.txt"])
+    expect linked.ok to be no
+    expect contains(linked.message, "symlink") to be yes
+    set linked_write to AppGit.run_command(root, ["hash-object", "-w", "tests/fixtures_symlink/work/leak.txt"])
+    expect linked_write.ok to be no
+    expect contains(linked_write.message, "symlink") to be yes
+    set plain_path to root + "/plain.txt"
+    files.write(plain_path, "hello\n")
+    set ok_file to AppGit.run_command(root, ["hash-object", plain_path])
+    expect ok_file.ok to be yes
+    set ok_text to AppGit.run_command(root, ["hash-object", "--text", "hello\n"])
+    expect ok_text.ok to be yes
+    expect ok_file.message to be ok_text.message
+    files.delete(plain_path)
+    AppGit.remove_repo(root)
+end
+
+test "checkout CLI rejects blank explicit targets but keeps default target"
+    import AppGit
+    set root to "tests/fixtures/review8"
+    AppGit.remove_repo(root)
+    expect AppGit.init(root).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "a\n"}])
+    expect built.ok to be yes
+    set commit_id to AppGit.write_commit(repo, built.id, [], "Ada <a@b.c>", "c", 1).id
+    set blank_target to AppGit.run_command(root, ["checkout", commit_id, "--target", " "])
+    expect blank_target.ok to be no
+    set padded_target to AppGit.run_command(root, ["checkout", commit_id, "--target", ". "])
+    expect padded_target.ok to be no
+    set reserved_target to AppGit.run_command(root, ["checkout", commit_id, "--target", "CON"])
+    expect reserved_target.ok to be no
+    set default_target to AppGit.run_command(root, ["checkout", commit_id])
+    expect default_target.ok to be yes
+    expect files.exists(root + "/a.txt") to be yes
+    expect files.read(root + "/a.txt") to be "a\n"
+    files.delete(root + "/a.txt")
+    AppGit.remove_repo(root)
+end
+
+test "commit --tree refuses symlinked index before mutating HEAD"
+    import AppGit
+    set root to "tests/.app_git_review8_commit"
+    AppGit.remove_repo(root)
+    expect AppGit.init(root).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set blob_id to AppGit.write_blob(repo, "data\n").id
+    set tree_id to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob_id}]).id
+    set bad_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: "tests/fixtures_symlink/bundle-rollback/.app-git-refs", lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+    set failed to AppGit.cli_commit(bad_repo, ["--tree", tree_id, "-m", "blocked"])
+    expect failed.ok to be no
+    expect contains(failed.message, "symlink") to be yes
+    set head_after to AppGit.head_commit(repo)
+    expect head_after.ok to be yes
+    expect head_after.id to be nothing
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+    set committed to AppGit.run_command(root, ["commit", "--tree", tree_id, "-m", "ok"])
+    expect committed.ok to be yes
+    AppGit.remove_repo(root)
+end

@@ -128,7 +128,37 @@ Redblue does not expose SHA-1 or zlib compression.
   index list editing, command-result helper, `version`/`usage`/`main`, wrong
   object-type read, invalid ref/HEAD write, diff specifier, and empty-bundle
   edge cases.
+- `tests/app-git_resume_hardening_test.rbl` - dangling/relative symlink
+  detection, repository metadata name rejection, strict padded-HEAD bundle
+  validation, and symlink-safe `rm`.
+- `tests/app-git_final_hardening_test.rbl` - Unicode invisibles/marks/NFC
+  name boundaries, fail-closed bundle metadata reads, `/proc` stat parsing
+  with parenthesized process names, and branch rename HEAD retargeting.
+- `tests/app-git_resumed_fixes_test.rbl` - tree-pointing tag resolution in
+  `ls-tree`/`diff`, index path/id validation parity with trees, and blank-root
+  `remove_repo` safety.
+- `tests/app-git_record_bounds_test.rbl` - oversized object records are
+  rejected before append (database stays readable), bundle restore rejects
+  oversized records, and commit/bundle ref ids obey tree-entry length and
+  control-character limits.
+- `tests/app-git_review3_fix_test.rbl` - Unicode/case-insensitive tree and
+  index collisions, Windows device/8.3 alias rejection, bundle ref/index
+  bounds, malformed HEAD fail-closed rollback, submodule checkout refusal,
+  and public mutator lock ownership/reclamation.
+- `tests/app-git_review4_fix_test.rbl` - padded HEAD rejection across runtime
+  and `fsck`, index-aware `status` staging, bounded commit timestamps,
+  top-level `commit`/`reset` leases, and atomic `init` rollback.
+- `tests/app-git_review5_hardening_test.rbl` - strict UTF-8 text validation,
+  bounded ref names, Unicode fold-collision rejection, fail-closed object
+  serialization, symlink-safe temp staging, and lock liveness reporting.
+- `tests/app-git_review6_fix_test.rbl` - CSPRNG lock tokens and constant-time
+  comparisons, strict ref/HEAD/tree/commit-message schema validation that
+  rejects terminal control injection, and reverse-order bundle restore
+  rollback including a failed write after its rename side effect.
+- `tests/app-git_main_result_test.rbl` - structured `main_result` CLI option
+  parsing, failure results, and the historical nothing-returning `main` API.
 - `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
+- `tests/app-git_scan_lock_edgecases_test.rbl` - non-mutating lstat symlink checks, hidden-path scan warnings, scan depth boundary, oversized lock metadata rejection, non-Linux lock pid fallback, and set-indexed history/rev-list/status/bundle behavior.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -286,15 +316,16 @@ the object if the stored id does not match its content.
 - Standard Git interoperability is not possible without SHA-1 and zlib support.
 - Directory creation is not available; `init` and `checkout` require their target
   directories to exist.
-- The lock is cooperative and uses an existence check plus an atomic rename; it
-  cannot provide a true exclusive-create primitive, so concurrent writers are
-  detected and stale or dead-owner leases can be reclaimed but a narrow create
-  race remains.
+- The lock uses `files.create_exclusive` for installation and token read-back
+  verification, and reclaims stale or dead-owner leases; stale takeover and
+  refresh still have a narrow check-then-replace window because no atomic
+  compare-and-unlink primitive is available.
 - Object appends and atomic metadata rewrites cannot call `fsync`, so recovery
   handles torn records after a process crash but power-loss durability depends on
   the operating system writeback policy.
 - Work-tree scanning reads UTF-8 text; binary or invalid-UTF-8 files are reported
-  as errors rather than stored byte-for-byte.
+  as errors rather than stored byte-for-byte. Hidden paths are ignored and
+  reported in the scan result's `warnings` and `ignored` lists.
 - Tree and index names reject platform-reserved device names and trailing dots or
   spaces. Checkout rejects symlink (`120000`) entries because Redblue has no
   symlink-creation API, and records executable (`100755`) modes in trees/indexes

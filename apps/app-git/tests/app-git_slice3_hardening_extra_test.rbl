@@ -26,7 +26,7 @@ test "lock refresh rejects missing or foreign tokens and updates timestamp"
     set acquired to AppGit.acquire_lock(repo)
     expect acquired.ok to be yes
     // Force an old timestamp then refresh.
-    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds) - 120, app: "app-git", version: "0.3.0", token: acquired.token}) + "\n")
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds) - 120, app: "app-git", version: "0.3.0", token: acquired.token, start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n")
     set stale to AppGit.lock_status(repo, 30)
     expect stale.stale to be yes
     set refreshed to AppGit.refresh_lock(repo, acquired.token)

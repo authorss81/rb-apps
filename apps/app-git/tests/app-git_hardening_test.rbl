@@ -105,7 +105,7 @@ test "lock status detects stale leases and acquire reclaims them"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
     set old_time to floor(time_now().seconds) - 1000
-    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: old_time, app: "app-git", version: "test"}) + "\n")
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: old_time, app: "app-git", version: "test", start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n")
     set stale to AppGit.lock_status(repo, 60)
     expect stale.ok to be yes
     expect stale.exists to be yes
@@ -116,7 +116,7 @@ test "lock status detects stale leases and acquire reclaims them"
     expect reclaimed.ok to be yes
     expect reclaimed.stale to be yes
     expect AppGit.lock_info(repo).stale to be no
-    AppGit.release_lock(repo)
+    expect AppGit.release_lock_owned(repo, reclaimed.token).ok to be yes
     files.write(repo.lock_path, "plain text lock")
     set invalid to AppGit.lock_status(repo, 3600)
     expect invalid.exists to be yes
@@ -127,7 +127,7 @@ test "lock status detects stale leases and acquire reclaims them"
     expect AppGit.run_command(root, ["unlock"]).ok to be yes
     set unblocked to AppGit.acquire_lock(repo)
     expect unblocked.ok to be yes
-    AppGit.release_lock(repo)
+    expect AppGit.release_lock_owned(repo, unblocked.token).ok to be yes
     AppGit.remove_repo(root)
 end
 
@@ -138,7 +138,7 @@ test "stale leases are reclaimed by the aged CLI runner"
     expect AppGit.run_command(root, ["init"]).ok to be yes
     set repo to AppGit.open_repo(root).repo
     set old_time to floor(time_now().seconds) - 500
-    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: old_time, app: "app-git", version: "test"}) + "\n")
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: old_time, app: "app-git", version: "test", start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n")
     set result to AppGit.run_command_ex(root, ["hash-object", "-w", "--text", "aged"], 60)
     expect result.ok to be yes
     expect files.exists(repo.lock_path) to be no

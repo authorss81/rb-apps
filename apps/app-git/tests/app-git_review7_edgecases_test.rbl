@@ -1,0 +1,85 @@
+// Review 7 closure: checkout target segment hardening, fixed-width
+// constant-time token comparison, canonical numeric parsing, and explicit
+// temp-cleanup status reporting.
+
+test "checkout target rejects metadata dot empty and oversized segments"
+    import AppGit
+    set root to "tests/.app_git_review7_target"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect AppGit.safe_target_path(repo, "nested/dir/file.txt").ok to be yes
+    expect AppGit.safe_target_path(repo, "caf\u00e9.txt").ok to be yes
+    expect AppGit.safe_target_path(repo, ".").ok to be no
+    expect AppGit.safe_target_path(repo, "./out").ok to be no
+    expect AppGit.safe_target_path(repo, "a/./b").ok to be no
+    expect AppGit.safe_target_path(repo, "a//b").ok to be no
+    expect AppGit.safe_target_path(repo, "a/b/").ok to be no
+    expect AppGit.safe_target_path(repo, "..").ok to be no
+    expect AppGit.safe_target_path(repo, "a/../b").ok to be no
+    expect AppGit.safe_target_path(repo, ".git").ok to be no
+    expect AppGit.safe_target_path(repo, "a/.git/config").ok to be no
+    expect AppGit.safe_target_path(repo, ".app-git-lock").ok to be no
+    expect AppGit.safe_target_path(repo, "a/.app-git-objects/b").ok to be no
+    expect AppGit.safe_target_path(repo, "a/.app-git.idx/b").ok to be no
+    expect AppGit.safe_target_path(repo, "a:bad/b").ok to be no
+    set deep to ""
+    set deep_i to 0
+    while deep_i < 258
+        if deep_i > 0 then
+            set deep to deep + "/"
+        end
+        set deep to deep + "a"
+        set deep_i to deep_i + 1
+    end
+    expect AppGit.safe_target_path(repo, deep).ok to be no
+    set long_seg to ""
+    set long_i to 0
+    while long_i < 4097
+        set long_seg to long_seg + "x"
+        set long_i to long_i + 1
+    end
+    expect AppGit.safe_target_path(repo, "a/" + long_seg).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "constant time text comparison handles length and non-text boundaries"
+    import AppGit
+    expect AppGit.constant_time_text_equal("owner-token", "owner-token") to be yes
+    expect AppGit.constant_time_text_equal("", "") to be yes
+    expect AppGit.constant_time_text_equal("owner-token", "owner-tokeX") to be no
+    expect AppGit.constant_time_text_equal("short", "a-much-longer-token") to be no
+    expect AppGit.constant_time_text_equal(nothing, nothing) to be no
+    expect AppGit.constant_time_text_equal(123, 123) to be no
+    expect AppGit.constant_time_text_equal("123", 123) to be no
+    expect AppGit.constant_time_text_equal(nothing, "token") to be no
+end
+
+test "number_or_nothing enforces canonical decimal forms"
+    import AppGit
+    expect AppGit.number_or_nothing("123") to be 123
+    expect AppGit.number_or_nothing("0") to be 0
+    expect AppGit.number_or_nothing("0.5") to be 0.5
+    expect AppGit.number_or_nothing("-0.5") to be -0.5
+    expect AppGit.number_or_nothing("1.5") to be 1.5
+    expect AppGit.number_or_nothing("01") to be nothing
+    expect AppGit.number_or_nothing("-01") to be nothing
+    expect AppGit.number_or_nothing("00") to be nothing
+    expect AppGit.number_or_nothing("00.5") to be nothing
+    expect AppGit.number_or_nothing("1.") to be nothing
+    expect AppGit.number_or_nothing(".5") to be nothing
+    expect AppGit.number_or_nothing("-.5") to be nothing
+    expect AppGit.number_or_nothing("-0") to be nothing
+    expect AppGit.number_or_nothing("-0.0") to be nothing
+    expect AppGit.number_or_nothing("-") to be nothing
+    expect AppGit.number_or_nothing("+1") to be nothing
+end
+
+test "temp cleanup reports status instead of swallowing failures"
+    import AppGit
+    set absent to AppGit.temp_cleanup("tests/.app_git_review7_missing_temp")
+    expect absent.ok to be yes
+    expect absent.removed to be no
+    set empty to AppGit.temp_cleanup("")
+    expect empty.ok to be yes
+    expect empty.removed to be no
+end

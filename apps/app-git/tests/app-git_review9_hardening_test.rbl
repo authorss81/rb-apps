@@ -1,0 +1,168 @@
+// Review 9 hardening: hoisted Unicode ranges, hidepid/unreadable /proc lock
+// probes with start markers, token-required release_lock, symlink/non-regular
+// ancestor rejection including deep paths, and object-index cache validation.
+
+test "unicode range checks stay correct and fast on large text"
+    import AppGit
+    set chunks to []
+    set i to 0
+    while i < 20000
+        set chunks to push(chunks, "a")
+        set i to i + 1
+    end
+    set big to join(chunks, "")
+    set before to time_now()
+    expect AppGit.has_control_char(big) to be no
+    expect AppGit.has_combining_mark(big) to be no
+    expect AppGit.has_control_char(big + "\u00ad") to be yes
+    expect AppGit.has_combining_mark(big + "\u0301") to be yes
+    expect AppGit.has_non_nfc_char(big + "e\u0301") to be yes
+    expect AppGit.validate_commit_message_strict(big).ok to be yes
+    expect AppGit.validate_commit_message_strict(big + "\u0007").ok to be no
+    expect AppGit.validate_commit_message_strict(big + "\u00ad").ok to be no
+    expect AppGit.codepoint_in_ranges(917631, AppGit.invisible_control_ranges()) to be yes
+    expect AppGit.codepoint_in_ranges(917632, AppGit.invisible_control_ranges()) to be no
+    expect AppGit.codepoint_in_ranges(879, AppGit.combining_mark_ranges()) to be yes
+    expect AppGit.codepoint_in_ranges(880, AppGit.combining_mark_ranges()) to be no
+    set after to time_now()
+    set elapsed to (after.seconds - before.seconds) * 1000000000 + (after.nanoseconds - before.nanoseconds)
+    expect elapsed < 5000000000 to be yes
+end
+
+test "hidepid and unreadable proc stat fail closed while trusted stale locks reclaim"
+    import AppGit
+    set root to "tests/.app_git_r9_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set hidden_proc to "tests/fixtures/review9_proc/hidden"
+    set trusted_proc to "tests/fixtures/review9_proc/trusted"
+    set now to floor(time_now().seconds)
+    // hidepid: sentinel 1/stat missing -> untrusted; missing pid is not stale.
+    files.write(repo.lock_path, json.stringify({pid: 4244, time: now - 1000, app: "app-git", version: "0.3.0", token: "live-owner", start: "555"}) + "\n")
+    set hidden_status to AppGit.lock_status_with_proc(repo, 60, hidden_proc)
+    expect hidden_status.exists to be yes
+    expect hidden_status.valid to be yes
+    expect hidden_status.probe_trusted to be no
+    expect hidden_status.stale to be no
+    expect hidden_status.alive to be yes
+    // trusted /proc missing pid with start marker -> dead stale.
+    set dead_status to AppGit.lock_status_with_proc(repo, 0, trusted_proc)
+    expect dead_status.probe_trusted to be yes
+    expect dead_status.stale to be yes
+    expect dead_status.alive to be no
+    // Missing start marker cannot be trusted stale even when aged.
+    files.write(repo.lock_path, json.stringify({pid: 4244, time: now - 1000, app: "app-git", version: "0.3.0", token: "no-marker"}) + "\n")
+    set no_marker to AppGit.lock_status_with_proc(repo, 60, trusted_proc)
+    expect no_marker.valid to be yes
+    expect no_marker.stale to be no
+    // Existing pid directory with unreadable/missing stat fails closed.
+    files.write(repo.lock_path, json.stringify({pid: 4243, time: now - 1000, app: "app-git", version: "0.3.0", token: "unreadable", start: "1"}) + "\n")
+    set unreadable to AppGit.lock_status_with_proc(repo, 60, trusted_proc)
+    expect unreadable.probe_complete to be no
+    expect unreadable.alive to be yes
+    expect unreadable.stale to be no
+    // Live pid with matching start marker can age-reclaim.
+    files.write(repo.lock_path, json.stringify({pid: 4245, time: now - 1000, app: "app-git", version: "0.3.0", token: "aged", start: "999"}) + "\n")
+    set aged to AppGit.lock_status_with_proc(repo, 60, trusted_proc)
+    expect aged.alive to be yes
+    expect aged.probe_complete to be yes
+    expect aged.stale to be yes
+    // Reused pid with mismatched start marker is stale.
+    files.write(repo.lock_path, json.stringify({pid: 4245, time: now, app: "app-git", version: "0.3.0", token: "reused", start: "998"}) + "\n")
+    set reused to AppGit.lock_status_with_proc(repo, 0, trusted_proc)
+    expect reused.alive to be no
+    expect reused.stale to be yes
+    // Live aged lock without start marker fails closed.
+    files.write(repo.lock_path, json.stringify({pid: 4245, time: now - 1000, app: "app-git", version: "0.3.0", token: "nomarker"}) + "\n")
+    set aged_no_marker to AppGit.lock_status_with_proc(repo, 60, trusted_proc)
+    expect aged_no_marker.alive to be yes
+    expect aged_no_marker.stale to be no
+    AppGit.remove_repo(root)
+end
+
+test "release_lock requires the ownership token"
+    import AppGit
+    set root to "tests/.app_git_r9_release"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    set refused_empty to AppGit.release_lock(repo, "")
+    expect refused_empty.ok to be no
+    expect files.exists(repo.lock_path) to be yes
+    set refused_wrong to AppGit.release_lock(repo, "wrong-token")
+    expect refused_wrong.ok to be no
+    expect files.exists(repo.lock_path) to be yes
+    set released to AppGit.release_lock(repo, acquired.token)
+    expect released.ok to be yes
+    expect released.removed to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "poisoned object index cannot suppress or fake object writes"
+    import AppGit
+    set root to "tests/.app_git_r9_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set first to AppGit.write_blob(repo, "alpha\n")
+    expect first.ok to be yes
+    set first_id to first.id
+    set second_id to AppGit.object_id({type: "blob", content: "beta\n"})
+    set raw_len to length(files.read(repo.objects_path))
+    // Forged index claims the second object already exists at offset 0 with a
+    // declared length matching the raw database.
+    files.write(repo.object_index_path, second_id + " 0 " + to_text(raw_len) + "\n")
+    set second to AppGit.write_blob(repo, "beta\n")
+    expect second.ok to be yes
+    expect second.created to be yes
+    expect second.id to be second_id
+    set read_second to AppGit.read_object(repo, second_id)
+    expect read_second.ok to be yes
+    expect read_second.obj.content to be "beta\n"
+    // Forged index omits the first object; rewriting it must not append a
+    // duplicate record.
+    set raw_after to files.read(repo.objects_path)
+    set second_len to length(raw_after)
+    set fake_id to "0000000000000000000000000000000000000000000000000000000000000000"
+    files.write(repo.object_index_path, fake_id + " 0 " + to_text(second_len) + "\n")
+    set first_again to AppGit.write_blob(repo, "alpha\n")
+    expect first_again.ok to be yes
+    expect first_again.created to be no
+    expect files.read(repo.objects_path) to be raw_after
+    set healed_index to AppGit.read_object_index(repo)
+    expect healed_index.ok to be yes
+    expect contains(healed_index.ids, first_id) to be yes
+    expect contains(healed_index.ids, second_id) to be yes
+    AppGit.remove_repo(root)
+end
+
+test "symlink and non-regular ancestors are rejected for writes deletes and deep paths"
+    import AppGit
+    expect AppGit.remove_if_exists("tests/fixtures_symlink/work/linkdir/ok.txt") to be no
+    expect files.read("tests/fixtures_symlink/work/sub/ok.txt") to be "ok\n"
+    set blocked_write to AppGit.atomic_write_text("tests/fixtures_symlink/work/linkdir/ok.txt", "pwned\n")
+    expect blocked_write.ok to be no
+    expect contains(blocked_write.message, "symlink") to be yes
+    expect files.read("tests/fixtures_symlink/work/sub/ok.txt") to be "ok\n"
+    set meta_root to "tests/fixtures_symlink/meta-root"
+    set removed_meta to AppGit.remove_repo(meta_root)
+    expect removed_meta.ok to be no
+    expect contains(removed_meta.message, "symlink") to be yes
+    expect files.exists("tests/fixtures_symlink/secret.txt") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+    // A regular file used as an ancestor is not a directory.
+    expect AppGit.path_has_symlink_ancestor("tests/fixtures_symlink/secret.txt/child") to be yes
+    expect AppGit.remove_if_exists("tests/fixtures_symlink/secret.txt/child") to be no
+    expect AppGit.atomic_write_text("tests/fixtures_symlink/secret.txt/child", "x").ok to be no
+    // Deep path with a symlink ancestor beyond the old 512-level cutoff.
+    set deep to "tests/fixtures_symlink/work/linkdir"
+    set i to 0
+    while i < 600
+        set deep to deep + "/d"
+        set i to i + 1
+    end
+    expect AppGit.path_has_symlink_ancestor(deep + "/leaf") to be yes
+    expect AppGit.remove_if_exists(deep + "/leaf") to be no
+    expect AppGit.atomic_write_text(deep + "/leaf", "x").ok to be no
+end

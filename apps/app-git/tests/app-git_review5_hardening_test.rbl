@@ -1,0 +1,85 @@
+// Review round 5 hardening: strict UTF-8 name validation, bounded ref names,
+// defensive object serialization, Unicode collision folding, fail-closed
+// staging, symlink ancestor checks and hash-based index membership.
+
+test "strict UTF-8 validation accepts valid text and rejects non-text"
+    import AppGit
+    expect AppGit.has_invalid_utf8(nothing) to be yes
+    expect AppGit.has_invalid_utf8("caf\u00e9") to be no
+    expect AppGit.has_invalid_utf8("😀") to be no
+    expect AppGit.utf8_code_points("A\u00e9") to be [65, 233]
+    expect AppGit.utf8_code_points(nothing) to be []
+
+    set root to "tests/.app_git_review5_utf8"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    expect AppGit.tree_entry_valid({mode: "100644", name: "ok-\u00e9.txt", id: blob}).ok to be yes
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "ok-\u00e9.txt", id: blob}]).ok to be yes
+    expect AppGit.index_entry_valid({path: "dir/ok-\u00e9.txt", id: blob, mode: "100644"}).ok to be yes
+    expect AppGit.valid_relative_path("dir/ok-\u00e9.txt").ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "ref names are bounded and Unicode fold collisions are rejected"
+    import AppGit
+    set long_name to "refs/heads/"
+    while length(long_name) <= 1024
+        set long_name to long_name + "abcdefghij"
+    end
+    expect AppGit.ref_name_safe(long_name) to be no
+    expect AppGit.ref_name_safe("refs/heads/main") to be yes
+    expect AppGit.path_collision_key("\u0130") to be "i"
+    expect AppGit.path_collision_key("\u03c2") to be AppGit.path_collision_key("\u03c3")
+    expect AppGit.path_collision_key("\u017f") to be "s"
+
+    set root to "tests/.app_git_review5_collide"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "i.txt", id: blob}, {mode: "100644", name: "\u0130.txt", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "\u03c3.txt", id: blob}, {mode: "100644", name: "\u03c2.txt", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "\u212a.txt", id: blob}, {mode: "100644", name: "k.txt", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "ok.txt", id: blob}]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "object serialization fails closed on malformed records"
+    import AppGit
+    expect AppGit.object_id(nothing) to be ""
+    expect AppGit.object_id({type: "commit", tree: "x", parents: "bad", author: {}, committer: {}, message: "m"}) to be ""
+    expect AppGit.object_id({type: "commit", tree: "x", parents: [1], author: {}, committer: {}, message: "m"}) to be ""
+    expect AppGit.object_body({type: "tree", entries: "bad"}) to be nothing
+    expect AppGit.object_id({type: "tree", entries: "bad"}) to be ""
+    expect AppGit.object_id({type: "blob", content: "ok\n"}) is not "" to be yes
+    expect AppGit.object_body({type: "blob", content: "ok\n"}) to be "ok\n"
+end
+
+test "temp staging rejects squatting and symlinked paths fail closed"
+    import AppGit
+    set probe_root to "tests/fixtures_symlink/work"
+    expect AppGit.path_appears_symlink(probe_root + "/leak.txt", nothing) to be yes
+    expect AppGit.path_appears_symlink(probe_root + "/sub/ok.txt", nothing) to be no
+    expect AppGit.path_has_symlink_ancestor(probe_root + "/linkdir/nested/out") to be yes
+    expect AppGit.path_has_symlink_ancestor(probe_root + "/sub/nested/out") to be no
+
+    set squat_path to "tests/fixtures_symlink/work/squat.tmp"
+    if files.exists(squat_path) then
+        files.delete(squat_path)
+    end
+    files.write(squat_path, "keep")
+    expect AppGit.write_temp_verified(squat_path, "replace") to be no
+    expect files.read(squat_path) to be "keep"
+    files.delete(squat_path)
+end
+
+test "lock status reports liveness probe availability"
+    import AppGit
+    set root to "tests/.app_git_review5_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set status to AppGit.lock_status(repo, 0)
+    expect status.exists to be no
+    expect status.probe_available to be files.exists("/proc/self/stat")
+    AppGit.remove_repo(root)
+end

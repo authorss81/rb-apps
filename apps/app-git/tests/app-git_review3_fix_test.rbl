@@ -1,0 +1,243 @@
+// Review round 3 hardening: case-insensitive/Unicode collisions, reserved
+// Windows aliases, bundle ref bounds, fail-closed HEAD, public API locking,
+// and checkout rollback on HEAD update failure.
+
+test "tree index and bundle reject case-insensitive path collisions"
+    import AppGit
+    set root to "tests/.app_git_review3_case"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "case\n").id
+    set tree_try to AppGit.write_tree(repo, [{mode: "100644", name: "Readme.txt", id: blob}, {mode: "100644", name: "readme.txt", id: blob}])
+    expect tree_try.ok to be no
+    expect contains(tree_try.message, "collision") to be yes
+    set tree_obj to AppGit.object_valid({type: "tree", entries: [{mode: "100644", name: "Dir", id: blob}, {mode: "100644", name: "dir", id: blob}]})
+    expect tree_obj.ok to be no
+    expect contains(tree_obj.message, "collision") to be yes
+    set index_try to AppGit.write_index(repo, [{path: "Sub/File.txt", id: blob, mode: "100644"}, {path: "sub/file.txt", id: blob, mode: "100644"}])
+    expect index_try.ok to be no
+    expect contains(index_try.message, "collision") to be yes
+    set dir_try to AppGit.build_tree(repo, [{path: "Dir/x", id: blob, mode: "100644"}, {path: "dir/y", id: blob, mode: "100644"}])
+    expect dir_try.ok to be no
+    expect contains(dir_try.message, "collision") to be yes
+    files.write(repo.index_path, json.stringify([{path: "A.txt", id: blob, mode: "100644"}, {path: "a.txt", id: blob, mode: "100644"}]))
+    set loaded to AppGit.read_index(repo)
+    expect loaded.ok to be no
+    expect contains(loaded.message, "collision") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "windows superscript device variants and 8.3 metadata aliases are rejected"
+    import AppGit
+    set root to "tests/.app_git_review3_names"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "win\n").id
+    for each bad_name in ["COM\u00b9", "COM\u00b2.txt", "LPT\u00b3.log", "GIT~1", "APP-GI~1", ".git~1", "app-git~1"]
+        set checked to AppGit.write_tree(repo, [{mode: "100644", name: bad_name, id: blob}])
+        expect checked.ok to be no
+    end
+    expect AppGit.write_index(repo, [{path: "sub/COM\u00b9.txt", id: blob, mode: "100644"}]).ok to be no
+    expect AppGit.valid_relative_path("sub/GIT~1/file").ok to be no
+    expect AppGit.valid_relative_path("sub/com\u00b9.txt").ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "com10.txt", id: blob}]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "bundle refs are bounded so restore cannot brick the repository"
+    import AppGit
+    set root to "tests/.app_git_review3_refs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set refs_text to "["
+    set index to 0
+    while index < 10000
+        set refs_text to refs_text + "{},"
+        set index to index + 1
+    end
+    set refs_text to refs_text + "{}]"
+    set bundle_text to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: refs_text, head: "refs/heads/main", index: "[]"})
+    set checked to AppGit.validate_bundle_text(bundle_text)
+    expect checked.ok to be no
+    expect contains(checked.message, "too many refs") to be yes
+    set restored to AppGit.restore_bundle_text(repo, bundle_text, yes)
+    expect restored.ok to be no
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "malformed HEAD fails closed for mutations and rolls checkout back"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    for each leftover in ["keep.txt", "new.txt"]
+        if files.exists(root + "/" + leftover) then
+            files.delete(root + "/" + leftover)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set first_tree to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "base\n"}])
+    expect first_tree.ok to be yes
+    set first to AppGit.write_commit(repo, first_tree.id, [], "Ada <a@b.c>", "one", 1).id
+    set second_tree to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "changed\n"}, {path: "new.txt", content: "new\n"}])
+    expect second_tree.ok to be yes
+    set second to AppGit.write_commit(repo, second_tree.id, [first], "Ada <a@b.c>", "two", 2).id
+    expect AppGit.update_head(repo, first).ok to be yes
+    files.write(root + "/keep.txt", "base\n")
+    expect AppGit.checkout(repo, first, root).ok to be yes
+    set old_index to files.read(repo.index_path)
+
+    files.write(repo.head_path, "refs/heads/bad\nname")
+    expect AppGit.head_commit(repo).ok to be no
+    expect AppGit.update_head(repo, second).ok to be no
+    expect contains(AppGit.head_commit(repo).message, "HEAD") to be yes
+    set blocked to AppGit.checkout(repo, second, root)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "HEAD") to be yes
+    expect files.read(root + "/keep.txt") to be "base\n"
+    expect files.exists(root + "/new.txt") to be no
+    expect files.read(repo.index_path) to be old_index
+    expect AppGit.collect_reachable(repo).ok to be no
+
+    files.write(repo.head_path, "refs/heads/main")
+    expect AppGit.head_commit(repo).ok to be yes
+    if files.exists(root + "/keep.txt") then
+        files.delete(root + "/keep.txt")
+    end
+    if files.exists(root + "/new.txt") then
+        files.delete(root + "/new.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "public mutating APIs honor an existing repository lock"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "lock\n")
+    expect blob.ok to be yes
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "f.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <a@b.c>", "c", 1)
+    expect commit.ok to be yes
+    expect AppGit.update_head(repo, commit.id).ok to be yes
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    expect AppGit.ref_set(repo, "refs/tags/t", blob.id).ok to be no
+    expect AppGit.ref_delete(repo, "refs/tags/t").ok to be no
+    expect AppGit.save_refs(repo, []).ok to be no
+    expect AppGit.write_index(repo, []).ok to be no
+    expect AppGit.set_head(repo, "refs/heads/main").ok to be no
+    expect AppGit.update_head(repo, commit.id).ok to be no
+    expect AppGit.checkout(repo, commit.id, root).ok to be no
+    expect AppGit.repair_repo(repo).ok to be no
+    expect AppGit.gc_repo(repo, yes).ok to be no
+    expect AppGit.restore_bundle_text(repo, AppGit.export_bundle(repo).text, yes).ok to be no
+    expect AppGit.commit(repo, "blocked", "Ada <a@b.c>", 2).ok to be no
+    expect AppGit.write_blob(repo, "blocked\n").ok to be no
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    expect AppGit.write_index(repo, []).ok to be yes
+    expect AppGit.ref_set(repo, "refs/tags/t", blob.id).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "tokenless and stale locks cannot be mistaken for caller ownership"
+    import AppGit
+    set root to "tests/.app_git_review3_token_guard"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "base\n")
+    expect blob.ok to be yes
+    set now to floor(time_now().seconds)
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: now, app: "app-git", version: "0.3.0"}) + "\n")
+    set refused_ref to AppGit.ref_set(repo, "refs/tags/t", blob.id)
+    expect refused_ref.ok to be no
+    expect contains(refused_ref.message, "locked") to be yes
+    set refused_blob to AppGit.write_blob(repo, "blocked\n")
+    expect refused_blob.ok to be no
+    expect contains(refused_blob.message, "locked") to be yes
+    expect files.exists(repo.lock_path) to be yes
+
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: now, app: "app-git", version: "0.3.0", token: ""}) + "\n")
+    expect AppGit.lock_status(repo, 0).valid to be no
+    expect AppGit.ref_set(repo, "refs/tags/t", blob.id).ok to be no
+    expect files.exists(repo.lock_path) to be yes
+
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: now, app: "app-git", version: "0.3.0", token: "bad token"}) + "\n")
+    expect AppGit.lock_status(repo, 0).valid to be no
+    expect AppGit.write_blob(repo, "blocked\n").ok to be no
+    expect files.exists(repo.lock_path) to be yes
+
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: now, app: "app-git", version: "0.3.0", start: "1"}) + "\n")
+    set reclaimed to AppGit.write_blob(repo, "reclaimed\n")
+    expect reclaimed.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: now, app: "app-git", version: "0.3.0", token: "dead-owner", start: "1"}) + "\n")
+    expect AppGit.write_blob(repo, "reclaimed-2\n").ok to be yes
+    expect files.exists(repo.lock_path) to be no
+
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    expect AppGit.release_lock_owned(repo, "bad token").ok to be no
+    expect files.exists(repo.lock_path) to be yes
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "malformed HEAD blocks commits and exports before writing objects"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    for each leftover in ["head-blocked.txt"]
+        if files.exists(root + "/" + leftover) then
+            files.delete(root + "/" + leftover)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    files.write(root + "/head-blocked.txt", "base\n")
+    set built to AppGit.write_tree_from_files(repo, [{path: "head-blocked.txt", content: "base\n"}])
+    expect built.ok to be yes
+    set base to AppGit.write_commit(repo, built.id, [], "Ada <a@b.c>", "base", 1)
+    expect base.ok to be yes
+    expect AppGit.update_head(repo, base.id).ok to be yes
+    files.write(root + "/head-blocked.txt", "changed\n")
+    files.write(repo.head_path, "refs/heads/bad\nname")
+    set before_objects to files.read(repo.objects_path)
+    set committed to AppGit.commit(repo, "blocked", "Ada <a@b.c>", 2)
+    expect committed.ok to be no
+    expect contains(committed.message, "HEAD") to be yes
+    expect files.read(repo.objects_path) to be before_objects
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be no
+    expect contains(exported.message, "HEAD") to be yes
+    files.write(repo.head_path, "refs/heads/main")
+    expect AppGit.export_bundle(repo).ok to be yes
+    if files.exists(root + "/head-blocked.txt") then
+        files.delete(root + "/head-blocked.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "checkout rejects submodule entries without writing other files"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    for each leftover in ["sub", "sub-ok.txt"]
+        if files.exists(root + "/" + leftover) then
+            files.delete(root + "/" + leftover)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "ok\n").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "sub-ok.txt", id: blob}, {mode: "160000", name: "sub", id: blob}])
+    expect tree.ok to be yes
+    set checked to AppGit.checkout(repo, tree.id, root)
+    expect checked.ok to be no
+    expect contains(checked.message, "submodule") to be yes
+    expect files.exists(root + "/sub-ok.txt") to be no
+    expect files.exists(root + "/sub") to be no
+    AppGit.remove_repo(root)
+end

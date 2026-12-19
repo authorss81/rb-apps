@@ -1,0 +1,164 @@
+// Review round 4 fixes: strict HEAD whitespace handling, index-aware status,
+// bounded commit timestamps, top-level locking for commit/reset, and init
+// atomicity/no leftover temp files.
+
+test "HEAD validation rejects surrounding whitespace and newlines everywhere"
+    import AppGit
+    set root to "tests/.app_git_review4_head"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set base_head to files.read(repo.head_path)
+    expect AppGit.head_ref_status(repo).ok to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+    for each padded in [" refs/heads/main", "refs/heads/main ", "refs/heads/main\n", "\trefs/heads/main", "   \n", "refs/heads/main\r"]
+        files.write(repo.head_path, padded)
+        expect AppGit.head_ref_status(repo).ok to be no
+        expect AppGit.head_commit(repo).ok to be no
+        expect AppGit.verify_repo(repo).ok to be no
+        expect AppGit.update_head(repo, "deadbeef").ok to be no
+    end
+    files.write(repo.head_path, base_head)
+    expect AppGit.verify_repo(repo).ok to be yes
+    expect AppGit.head_ref(repo) to be "refs/heads/main"
+    AppGit.remove_repo(root)
+end
+
+test "status reports index-only staged edits and staged new files"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    for each name in ["a.txt", "b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    files.write(root + "/a.txt", "base\n")
+    set base_tree to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "base\n"}])
+    expect base_tree.ok to be yes
+    set base_commit to AppGit.write_commit(repo, base_tree.id, [], "Ada", "base", 1)
+    expect base_commit.ok to be yes
+    expect AppGit.update_head(repo, base_commit.id).ok to be yes
+    expect AppGit.write_index(repo, [{path: "a.txt", id: base_tree.blobs[0].id, mode: "100644"}]).ok to be yes
+    expect AppGit.status(repo).clean to be yes
+
+    // Stage an edit, then put the work tree back to the HEAD content.
+    set staged_blob to AppGit.write_blob(repo, "staged\n")
+    expect AppGit.write_index(repo, [{path: "a.txt", id: staged_blob.id, mode: "100644"}]).ok to be yes
+    files.write(root + "/a.txt", "base\n")
+    set staged_status to AppGit.status(repo)
+    expect staged_status.ok to be yes
+    expect staged_status.clean to be no
+    expect staged_status.changed to be ["a.txt"]
+    expect staged_status.missing to be []
+
+    // A staged new file is tracked, not untracked.
+    files.write(root + "/b.txt", "new\n")
+    set new_blob to AppGit.write_blob(repo, "new\n")
+    expect AppGit.write_index(repo, [{path: "a.txt", id: staged_blob.id, mode: "100644"}, {path: "b.txt", id: new_blob.id, mode: "100644"}]).ok to be yes
+    set new_status to AppGit.status(repo)
+    expect new_status.ok to be yes
+    expect new_status.changed to be ["a.txt", "b.txt"]
+    expect new_status.untracked to be []
+    expect new_status.missing to be []
+
+    // A staged new path removed from the work tree is missing.
+    files.delete(root + "/b.txt")
+    set gone_status to AppGit.status(repo)
+    expect gone_status.ok to be yes
+    expect contains(gone_status.missing, "b.txt") to be yes
+    expect gone_status.clean to be no
+    for each name in ["a.txt", "b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "commit timestamps are bounded so formatting never overflows"
+    import AppGit
+    set root to "tests/.app_git_review4_time"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "x\n").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "x.txt", id: blob}])
+    expect tree.ok to be yes
+    set max_commit to AppGit.write_commit(repo, tree.id, [], "Ada", "max", 253402300799)
+    expect max_commit.ok to be yes
+    set formatted to AppGit.format_commit(max_commit.id, max_commit.commit)
+    expect contains(formatted, "Date:") to be yes
+    expect contains(formatted, "9999-12-31") to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+
+    set too_big to AppGit.write_commit(repo, tree.id, [], "Ada", "bad", 253402300800)
+    expect too_big.ok to be no
+    expect contains(too_big.message, "out of range") to be yes
+    expect AppGit.write_commit(repo, tree.id, [], "Ada", "bad", 9007199254740991).ok to be no
+    set identity to {name: "Ada", email: "ada@example.test", time: 9007199254740991}
+    set bad_object to {type: "commit", tree: tree.id, parents: [], author: identity, committer: identity, message: "bad"}
+    expect AppGit.object_valid(bad_object).ok to be no
+    set cli_bad to AppGit.run_command(root, ["commit-tree", tree.id, "-m", "bad", "--time", "9007199254740991"])
+    expect cli_bad.ok to be no
+    set cli_max to AppGit.run_command(root, ["commit-tree", tree.id, "-m", "ok", "--time", "253402300799"])
+    expect cli_max.ok to be yes
+    // Defensive formatting of a hand-built record with an absurd timestamp.
+    set safe_format to AppGit.format_commit("id", {parents: [], message: "m", author: {name: "Ada", email: "a@b.c", time: 9007199254740991}})
+    expect contains(safe_format, "Date:") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "cli commit and reset hold a top-level repository lease"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/f.txt") then
+        files.delete(root + "/f.txt")
+    end
+    set repo to AppGit.init(root).repo
+    files.write(root + "/f.txt", "base\n")
+    set built to AppGit.write_tree_from_files(repo, [{path: "f.txt", content: "base\n"}])
+    expect built.ok to be yes
+    set base to AppGit.write_commit(repo, built.id, [], "Ada", "base", 1)
+    expect AppGit.update_head(repo, base.id).ok to be yes
+    expect AppGit.write_index(repo, [{path: "f.txt", id: built.blobs[0].id, mode: "100644"}]).ok to be yes
+    set before_objects to files.read(repo.objects_path)
+    set before_index to files.read(repo.index_path)
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    set locked_commit to AppGit.cli_commit(repo, ["-m", "blocked", "--tree", built.id, "--time", "2"])
+    expect locked_commit.ok to be no
+    expect contains(locked_commit.message, "locked") to be yes
+    expect files.read(repo.objects_path) to be before_objects
+    set locked_reset to AppGit.cli_reset(repo, [])
+    expect locked_reset.ok to be no
+    expect contains(locked_reset.message, "locked") to be yes
+    expect files.read(repo.index_path) to be before_index
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    expect AppGit.cli_commit(repo, ["-m", "ok", "--tree", built.id, "--time", "2"]).ok to be yes
+    expect AppGit.cli_reset(repo, []).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    if files.exists(root + "/f.txt") then
+        files.delete(root + "/f.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "init publishes metadata through atomic writes with no temp leftovers"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    set created to AppGit.init(root)
+    expect created.ok to be yes
+    expect created.created to be yes
+    set leftovers to []
+    for each name in path.list(root)
+        if starts_with(name, ".app-git-") and contains(name, ".tmp.") then
+            set leftovers to push(leftovers, name)
+        end
+    end
+    expect length(leftovers) to be 0
+    expect AppGit.init(root).created to be no
+    expect AppGit.verify_repo(created.repo).ok to be yes
+    AppGit.remove_repo(root)
+end

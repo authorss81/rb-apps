@@ -6,7 +6,7 @@
 // has no process-exit API.
 import AppGit
 
-set ag_result to AppGit.main(sys.argv())
+set ag_result to AppGit.main_result(sys.argv())
 if ag_result.ok is no then
     assert("app-git failed: " + ag_result.message, "app-git succeeded")
 end

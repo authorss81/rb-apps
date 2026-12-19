@@ -1,0 +1,148 @@
+// Slice 4 review closure: strict SHA-256 tree entry ids, preflight tree
+// validation before blob writes, Unicode alias collisions, malformed index
+// JSON, and checkout branch/HEAD rollback on failure.
+
+test "tree entry ids must be 64-character lowercase SHA-256 hex"
+    import AppGit
+    set root to "tests/.app_git_s4_closure_ids"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "payload").id
+    set good to AppGit.write_tree(repo, [{mode: "100644", name: "ok.txt", id: blob}])
+    expect good.ok to be yes
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob + "\n"}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: "bad\tid"}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: "deadbeef"}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]).ok to be no
+    expect AppGit.object_valid({type: "tree", entries: [{mode: "100644", name: "a", id: "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"}]}).ok to be no
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "write_tree_from_files validates paths and collisions before writing blobs"
+    import AppGit
+    set root to "tests/.app_git_s4_closure_quota"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set baseline to AppGit.write_blob(repo, "baseline\n")
+    expect baseline.ok to be yes
+    set before_objects to files.read(repo.objects_path)
+    set before_index to files.read(repo.object_index_path)
+
+    expect AppGit.write_tree_from_files(repo, [{path: "../escape.txt", content: "x"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.write_tree_from_files(repo, [{path: "dup.txt", content: "a"}, {path: "dup.txt", content: "b"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.write_tree_from_files(repo, [{path: "Case.txt", content: "a"}, {path: "case.txt", content: "b"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.write_tree_from_files(repo, [{path: "a", content: "a"}, {path: "a/b.txt", content: "b"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.write_tree_from_files(repo, [{path: "m.txt", content: "a", mode: "wat"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.write_tree_from_files(repo, [{path: "t.txt", content: "a", mode: "40000"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.write_tree_from_files(repo, [{path: "missing.txt"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.write_tree_from_files(repo, [{path: "bad\nname.txt", content: "a"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect files.read(repo.object_index_path) to be before_index
+    expect files.exists(repo.lock_path) to be no
+
+    expect AppGit.write_tree_from_paths(repo, [{path: "x", id: baseline.id, mode: "100644"}, {path: "x/y", id: baseline.id, mode: "100644"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.write_tree_from_paths(repo, [{path: "U.txt", id: baseline.id, mode: "100644"}, {path: "u.txt", id: baseline.id, mode: "100644"}]).ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+
+    set valid to AppGit.write_tree_from_files(repo, [{path: "ok/nested.txt", content: "ok\n"}])
+    expect valid.ok to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "write_tree_from_files rejects Unicode alias collisions without blob writes"
+    import AppGit
+    set root to "tests/.app_git_s4_closure_unicode"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set before to files.read(repo.objects_path)
+    expect AppGit.write_tree_from_files(repo, [{path: "\u0130.txt", content: "a"}, {path: "i.txt", content: "b"}]).ok to be no
+    expect files.read(repo.objects_path) to be before
+    expect AppGit.write_tree_from_files(repo, [{path: "\u03c2.txt", content: "a"}, {path: "\u03c3.txt", content: "b"}]).ok to be no
+    expect files.read(repo.objects_path) to be before
+    expect AppGit.write_tree_from_files(repo, [{path: "\u017f.txt", content: "a"}, {path: "s.txt", content: "b"}]).ok to be no
+    expect files.read(repo.objects_path) to be before
+    expect AppGit.write_tree_from_files(repo, [{path: "A/b.txt", content: "a"}, {path: "a/c.txt", content: "b"}]).ok to be no
+    expect files.read(repo.objects_path) to be before
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "malformed JSON index values and duplicate aliases are rejected"
+    import AppGit
+    set root to "tests/.app_git_s4_closure_index"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    files.write(repo.index_path, json.stringify({value: "a-list"}))
+    expect AppGit.read_index(repo).ok to be no
+    files.write(repo.index_path, json.stringify([{path: 7, id: "abc", mode: "100644"}]))
+    expect AppGit.read_index(repo).ok to be no
+    files.write(repo.index_path, json.stringify([{path: "a.txt", id: 7, mode: "100644"}]))
+    expect AppGit.read_index(repo).ok to be no
+    files.write(repo.index_path, json.stringify([{path: "a.txt", id: "abc", mode: 7}]))
+    expect AppGit.read_index(repo).ok to be no
+    files.write(repo.index_path, json.stringify([{path: "../escape.txt", id: "abc", mode: "100644"}]))
+    expect AppGit.read_index(repo).ok to be no
+    files.write(repo.index_path, json.stringify([{path: "ok.txt", id: "bad\u0007id", mode: "100644"}]))
+    expect AppGit.read_index(repo).ok to be no
+    files.write(repo.index_path, json.stringify([{path: "\u0130.txt", id: "abc", mode: "100644"}, {path: "i.txt", id: "def", mode: "100644"}]))
+    expect AppGit.read_index(repo).ok to be no
+    files.write(repo.index_path, json.stringify([{path: "ok.txt", id: "abc", mode: "100644"}]))
+    set parsed to AppGit.read_index(repo)
+    expect parsed.ok to be yes
+    expect length(parsed.entries) to be 1
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "checkout -b failure restores HEAD and removes the created branch"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    expect AppGit.remove_repo(root).ok to be yes
+    if files.exists(root + "/s4-closure.txt") then
+        files.delete(root + "/s4-closure.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/s4-closure.txt", "closure\n")
+    expect AppGit.run_command(root, ["add", "s4-closure.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "closure", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set head_before to AppGit.head_commit(repo).id
+    expect AppGit.head_ref(repo) to be "refs/heads/main"
+    set doomed to AppGit.run_command(root, ["checkout", "-b", "s4-closure-doomed", "--target", "tests/.app_git_s4_missing_target"])
+    expect doomed.ok to be no
+    expect AppGit.head_ref(repo) to be "refs/heads/main"
+    expect AppGit.head_commit(repo).id to be head_before
+    expect AppGit.ref_get(repo, "refs/heads/s4-closure-doomed").id to be nothing
+    expect files.exists(repo.lock_path) to be no
+    if files.exists(root + "/s4-closure.txt") then
+        files.delete(root + "/s4-closure.txt")
+    end
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "checkout refuses symlinked targets and keeps work tree intact"
+    import AppGit
+    set root to "tests/.app_git_s4_closure_symlink"
+    expect AppGit.remove_repo(root).ok to be yes
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "new.txt", content: "new\n"}])
+    expect built.ok to be yes
+    set commit_id to AppGit.write_commit(repo, built.id, [], "Ada", "sym", 1).id
+    set target to "tests/fixtures_symlink/work/linkdir"
+    set attempted to AppGit.checkout(repo, commit_id, target)
+    expect attempted.ok to be no
+    expect contains(attempted.message, "symlink") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+    expect files.exists("tests/fixtures_symlink/work/sub/new.txt") to be no
+    expect files.exists(repo.lock_path) to be no
+    expect AppGit.remove_repo(root).ok to be yes
+end

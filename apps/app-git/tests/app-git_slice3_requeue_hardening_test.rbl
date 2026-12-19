@@ -55,7 +55,7 @@ test "lock helpers reject malformed records and enforce lease ownership"
     files.write(repo.lock_path, "[]\n")
     expect AppGit.lock_status(repo, 10).valid to be no
     expect AppGit.acquire_lock(repo).ok to be no
-    AppGit.release_lock(repo)
+    files.delete(repo.lock_path)
     set acquired to AppGit.acquire_lock(repo)
     expect acquired.ok to be yes
     expect acquired.token is not "" to be yes

@@ -1,0 +1,127 @@
+// App-fix-189 review closure: CSPRNG lease tokens with constant-time checks,
+// centralized strict ref/HEAD/tree/commit-message schema validation, terminal
+// control rejection, and reverse-order bundle restore rollback including the
+// write that failed after its rename side effect.
+
+test "lease tokens use fresh CSPRNG entropy and constant-time equality"
+    import AppGit
+    set first to AppGit.new_lock_token("fixed-seed")
+    set second to AppGit.new_lock_token("fixed-seed")
+    expect first is not second to be yes
+    expect AppGit.text_byte_length(first) to be 64
+    expect AppGit.lock_token_valid(first) to be yes
+    expect AppGit.constant_time_text_equal(first, first) to be yes
+    expect AppGit.constant_time_text_equal(first, second) to be no
+    expect AppGit.constant_time_text_equal(first, first + "x") to be no
+    expect AppGit.constant_time_text_equal(nothing, first) to be no
+    expect AppGit.constant_time_text_equal(first, nothing) to be no
+end
+
+test "central schema validation rejects terminal and control injection"
+    import AppGit
+    set root to "tests/.app_git_189_schema"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob}])
+    expect tree.ok to be yes
+    set identity to {name: "Ada", email: "ada@example.test", time: 1}
+
+    for each bad_message in ["ansi\u001b[31mred", "bell\u0007", "carriage\rreturn", "c1\u0085", "bidi\u202e", "del\u007f", "nul\u0000"]
+        set rejected to AppGit.write_commit(repo, tree.id, [], "Ada", bad_message, 1)
+        expect rejected.ok to be no
+        expect contains(rejected.message, "Commit message") to be yes
+        set bad_object to {type: "commit", tree: tree.id, parents: [], author: identity, committer: identity, message: bad_message}
+        expect AppGit.object_valid(bad_object).ok to be no
+    end
+    expect AppGit.write_commit(repo, tree.id, [], "Ada", "line one\n\tline two \u00e9", 2).ok to be yes
+
+    set huge to "a"
+    while AppGit.text_byte_length(huge) <= 1048576
+        set huge to huge + huge
+    end
+    expect AppGit.validate_commit_message_strict(huge).ok to be no
+
+    expect AppGit.validate_tree_entry_strict({mode: "100644", name: "ok.txt", id: blob}).ok to be yes
+    expect AppGit.validate_tree_entry_strict({mode: "100644", name: "bad\u001bname", id: blob}).ok to be no
+    expect AppGit.validate_ref_name_strict("refs/heads/main").ok to be yes
+    expect AppGit.validate_ref_name_strict("refs/heads/bad\u001bname").ok to be no
+    expect AppGit.validate_ref_name_strict("heads/main").ok to be no
+    expect AppGit.validate_ref_id_strict(blob).ok to be yes
+    expect AppGit.validate_ref_id_strict("bad\u0011id").ok to be no
+    expect AppGit.validate_head_target_strict("refs/heads/main").ok to be yes
+    expect AppGit.validate_head_target_strict(blob).ok to be yes
+    expect AppGit.validate_head_target_strict("refs/heads/bad\u001bname").ok to be no
+    expect AppGit.validate_head_target_strict("dead beef").ok to be no
+    expect AppGit.validate_head_target_strict("refs/heads/main\n").ok to be no
+
+    set before_objects to files.read(repo.objects_path)
+    set cli_bad to AppGit.run_command(root, ["commit-tree", tree.id, "-m", "bad\u001b[2J", "--time", "3"])
+    expect cli_bad.ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.run_command(root, ["commit-tree", tree.id, "-m", "safe\tmessage\nsecond line", "--time", "3"]).ok to be yes
+
+    set bad_head_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/bad\u001b", index: "[]"})
+    expect AppGit.validate_bundle_text(bad_head_bundle).ok to be no
+    set bad_commit_payload to AppGit.object_payload({type: "commit", tree: tree.id, parents: [], author: identity, committer: identity, message: "bad\u001bmessage"})
+    set bad_commit_id to AppGit.content_hash(bad_commit_payload)
+    set bad_objects to bad_commit_id + " " + json.stringify({type: "commit", tree: tree.id, parents: [], author: identity, committer: identity, message: "bad\u001bmessage"}) + "\n"
+    set bad_commit_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: bad_objects, refs: "[]", head: bad_commit_id, index: "[]"})
+    expect AppGit.validate_bundle_text(bad_commit_bundle).ok to be no
+
+    files.write(repo.head_path, "refs/heads/main\u001b[2J")
+    expect AppGit.head_ref_status(repo).ok to be no
+    expect AppGit.verify_repo(repo).ok to be no
+    files.write(repo.head_path, "refs/heads/main")
+    AppGit.remove_repo(root)
+end
+
+test "failed bundle restore rolls back the failed write after side effects in reverse order"
+    import AppGit
+    set source_root to "tests/.app_git_189_source"
+    set target_root to "tests/.app_git_189_target"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+
+    set source to AppGit.init(source_root).repo
+    set new_blob to AppGit.write_blob(source, "new content\n")
+    set new_tree to AppGit.write_tree(source, [{mode: "100644", name: "new.txt", id: new_blob.id}])
+    set new_commit to AppGit.write_commit(source, new_tree.id, [], "Ada <ada@example.test>", "new", 5)
+    expect AppGit.ref_set(source, "refs/heads/main", new_commit.id).ok to be yes
+    expect AppGit.set_head(source, "refs/heads/main").ok to be yes
+    expect AppGit.write_index(source, [{path: "new.txt", id: new_blob.id, mode: "100644"}]).ok to be yes
+    set bundle to AppGit.export_bundle(source)
+    expect bundle.ok to be yes
+
+    set target to AppGit.init(target_root).repo
+    set old_blob to AppGit.write_blob(target, "old content\n")
+    set old_tree to AppGit.write_tree(target, [{mode: "100644", name: "old.txt", id: old_blob.id}])
+    set old_commit to AppGit.write_commit(target, old_tree.id, [], "Ada <ada@example.test>", "old", 1)
+    expect AppGit.ref_set(target, "refs/heads/main", old_commit.id).ok to be yes
+    expect AppGit.set_head(target, "refs/heads/main").ok to be yes
+    expect AppGit.write_index(target, [{path: "old.txt", id: old_blob.id, mode: "100644"}]).ok to be yes
+
+    set before_objects to files.read(target.objects_path)
+    set before_refs to files.read(target.refs_path)
+    set before_head to files.read(target.head_path)
+    set before_index to files.read(target.index_path)
+
+    for each fail_path in [target.objects_path, target.refs_path, target.head_path, target.index_path]
+        for each after_effect in [no, yes]
+            set failed to AppGit.restore_bundle_text_injected(target, bundle.text, yes, fail_path, after_effect)
+            expect failed.ok to be no
+            expect contains(failed.message, "Injected restore failure") to be yes
+            expect files.read(target.objects_path) to be before_objects
+            expect files.read(target.refs_path) to be before_refs
+            expect files.read(target.head_path) to be before_head
+            expect files.read(target.index_path) to be before_index
+            expect files.exists(target.lock_path) to be no
+        end
+    end
+
+    expect AppGit.restore_bundle_text(target, bundle.text, yes).ok to be yes
+    expect files.read(target.index_path) is not before_index to be yes
+    expect AppGit.verify_repo(target).ok to be yes
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+end

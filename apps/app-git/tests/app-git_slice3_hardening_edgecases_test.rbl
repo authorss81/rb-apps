@@ -284,7 +284,7 @@ test "malformed dead and live locks are reported and recoverable"
     expect unlocked.ok to be yes
     expect contains(unlocked.output, "Removed lock") to be yes
     expect files.exists(repo.lock_path) to be no
-    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds), app: "app-git", version: "test", token: "dead-owner"}) + "\n")
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds), app: "app-git", version: "test", token: "dead-owner", start: "1"}) + "\n")
     set dead to AppGit.acquire_lock(repo)
     expect dead.ok to be yes
     expect dead.stale to be yes

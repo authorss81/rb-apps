@@ -1,0 +1,38 @@
+// CLI entry-point contract: main() keeps its historical nothing return while
+// main_result() returns structured command results so the canonical entry
+// scripts can turn failures into a nonzero process status.
+
+test "main_result returns structured results for success and option errors"
+    import AppGit
+    set root to "tests/.app_git_main_result"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+
+    set version_result to AppGit.main_result(["--repo", root, "version"])
+    expect version_result.ok to be yes
+    expect version_result.output to be "app-git 0.3.0"
+
+    set missing_repo to AppGit.main_result(["--repo"])
+    expect missing_repo.ok to be no
+    expect contains(missing_repo.message, "needs a directory") to be yes
+
+    set missing_age to AppGit.main_result(["--stale-lock-age"])
+    expect missing_age.ok to be no
+    expect contains(missing_age.message, "needs a number") to be yes
+
+    set bad_age_text to AppGit.main_result(["--stale-lock-age=abc", "version"])
+    expect bad_age_text.ok to be no
+    expect contains(bad_age_text.message, "non-negative whole number") to be yes
+
+    set bad_age_negative to AppGit.main_result(["--stale-lock-age", "-1", "version"])
+    expect bad_age_negative.ok to be no
+    expect contains(bad_age_negative.message, "non-negative whole number") to be yes
+
+    set unknown_command to AppGit.main_result(["--repo", root, "no-such-command"])
+    expect unknown_command.ok to be no
+    expect contains(unknown_command.message, "Unknown command") to be yes
+
+    expect AppGit.main(["--repo", root, "version"]) to be nothing
+    expect AppGit.main(["--repo"]) to be nothing
+    AppGit.remove_repo(root)
+end

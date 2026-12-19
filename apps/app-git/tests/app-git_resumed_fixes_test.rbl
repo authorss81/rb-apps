@@ -1,0 +1,91 @@
+// Resumed review fixes: resolve tree-ish tags to their canonical object id,
+// keep index path/id validation consistent with tree entries, and make
+// remove_repo reject blank roots instead of touching "-objects" siblings.
+
+test "ls-tree and diff resolve tags that point directly at trees"
+    import AppGit
+    set root to "tests/.app_git_resumed_tree_tags"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "tagged\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "tagged.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "base", 1)
+    expect commit.ok to be yes
+
+    set tag_tree to AppGit.run_command(root, ["tag", "tree-tag", tree.id])
+    expect tag_tree.ok to be yes
+    set tag_blob to AppGit.run_command(root, ["tag", "blob-tag", blob.id])
+    expect tag_blob.ok to be yes
+
+    set resolved to AppGit.resolve_treeish_id(repo, "tree-tag")
+    expect resolved.ok to be yes
+    expect resolved.id to be tree.id
+    set diff_resolved to AppGit.diff_tree_id(repo, "tree-tag")
+    expect diff_resolved.ok to be yes
+    expect diff_resolved.id to be tree.id
+
+    set listing to AppGit.run_command(root, ["ls-tree", "--name-only", "tree-tag"])
+    expect listing.ok to be yes
+    expect listing.output to be "tagged.txt"
+    set diffed to AppGit.run_command(root, ["diff", "tree-tag", commit.id, "--name-only"])
+    expect diffed.ok to be yes
+    expect diffed.output to be "no differences"
+    set mixed to AppGit.diff_tree_ids(repo, "tree-tag", "blob-tag")
+    expect mixed.ok to be no
+
+    set blob_listing to AppGit.run_command(root, ["ls-tree", "blob-tag"])
+    expect blob_listing.ok to be no
+    expect contains(blob_listing.message, "tree or commit") to be yes
+    set blob_diff to AppGit.run_command(root, ["diff", "blob-tag", "tree-tag"])
+    expect blob_diff.ok to be no
+    expect contains(blob_diff.message, "commit or tree") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "index paths and ids enforce the same boundaries as tree entries"
+    import AppGit
+    set root to "tests/.app_git_resumed_index_bounds"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "bounds\n").id
+
+    expect AppGit.valid_relative_path("dir/name:colon.txt").ok to be no
+    expect AppGit.valid_relative_path("plain.txt").ok to be yes
+    expect AppGit.write_index(repo, [{path: "dir/name:colon.txt", id: blob, mode: "100644"}]).ok to be no
+    expect AppGit.path_parts("a:b/c").ok to be no
+
+    set long_segment to ""
+    set index to 0
+    while index < 4097
+        set long_segment to long_segment + "a"
+        set index to index + 1
+    end
+    expect AppGit.valid_relative_path("dir/" + long_segment).ok to be no
+    expect AppGit.write_index(repo, [{path: long_segment, id: blob, mode: "100644"}]).ok to be no
+
+    expect AppGit.index_entry_valid({path: "ok.txt", id: "abc\ndef", mode: "100644"}).ok to be no
+    expect AppGit.index_entry_valid({path: "ok.txt", id: "e\u0301", mode: "100644"}).ok to be no
+    expect AppGit.index_entry_valid({path: "ok.txt", id: 7, mode: "100644"}).ok to be no
+    expect AppGit.index_entry_valid({path: "ok.txt", id: blob, mode: "100644"}).ok to be yes
+    expect AppGit.write_index(repo, [{path: "ok.txt", id: "abc\ndef", mode: "100644"}]).ok to be no
+    expect AppGit.write_index(repo, [{path: "ok.txt", id: "abc", mode: "100644"}]).ok to be yes
+    expect AppGit.read_index(repo).entries[0].id to be "abc"
+
+    files.write(repo.index_path, json.stringify([{path: "ok.txt", id: "bad\u0007id", mode: "100644"}]))
+    expect AppGit.read_index(repo).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "remove_repo rejects non-text and blank roots without touching nearby paths"
+    import AppGit
+    expect AppGit.remove_repo(nothing).ok to be no
+    expect AppGit.remove_repo("").ok to be no
+    expect AppGit.remove_repo("   ").ok to be no
+    set root to "tests/.app_git_resumed_remove_root"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect files.exists(repo.objects_path) to be yes
+    expect AppGit.remove_repo(root).ok to be yes
+    expect files.exists(repo.objects_path) to be no
+end
