@@ -24,6 +24,12 @@ constant MAX_CORE_NAME_LENGTH to 32
 constant MAX_PATH_TEXT_LENGTH to 4096
 constant CORE_MAX_ERRORS to 128
 constant CORE_MAX_ERROR_LENGTH to 512
+constant CORE_MAX_ERROR_SCAN to 512
+constant CORE_MAX_LIST_SCAN to 4096
+constant CORE_MAX_PROC_LINES to 8192
+constant CORE_MAX_WORD_TOKENS to 1024
+constant CORE_MAX_WORD_LENGTH to 256
+constant CORE_MAX_WORD_SCAN_CHARS to 65536
 constant SPARK_LEVELS to ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 constant ASCII_LEVELS to [".", ":", "-", "=", "+", "*", "#", "@"]
 // ---- Shared helpers ------------------------------------------------------
@@ -53,15 +59,29 @@ to bounded_errors_list(bel_errors)
     if is_list(bel_errors) is no then
         give back bel_out
     end
+    set bel_scanned to 0
     for each bel_error in bel_errors
-        if length(bel_out) >= CORE_MAX_ERRORS then
+        if length(bel_out) >= CORE_MAX_ERRORS or bel_scanned >= CORE_MAX_ERROR_SCAN then
             break
         end
+        set bel_scanned to bel_scanned + 1
         if is_text(bel_error) is yes then
             set bel_out to push(bel_out, bounded_error_text(bel_error))
         end
     end
     give back bel_out
+end
+to add_option_error(aoe_options, aoe_message)
+    if is_record(aoe_options) is no then
+        give back aoe_options
+    end
+    if is_list(aoe_options.errors) is no then
+        set aoe_options.errors to []
+    end
+    if length(aoe_options.errors) < CORE_MAX_ERRORS then
+        set aoe_options.errors to push(aoe_options.errors, bounded_error_text(aoe_message))
+    end
+    give back aoe_options
 end
 to is_not_empty(ine_value)
     give back ine_value is not ""
@@ -440,6 +460,11 @@ to codepoint_cell_width(ccw_cp)
         give back 0
     end
     if ccw_cp >= 12330 and ccw_cp <= 12335 then
+        give back 0
+    end
+    // Combining voiced/semi-voiced sound marks U+3099..U+309A must be zero
+    // width before the broad CJK East Asian wide range below.
+    if ccw_cp >= 12441 and ccw_cp <= 12442 then
         give back 0
     end
     if ccw_cp >= 65024 and ccw_cp <= 65039 then
@@ -831,6 +856,9 @@ to number_or(nor_value, nor_fallback)
         if nor_value > MAX_FINITE_NUMBER or nor_value < -MAX_FINITE_NUMBER then
             give back nor_fallback
         end
+        if nor_value > MAX_SANE_PROC_NUMBER or nor_value < -MAX_SANE_PROC_NUMBER then
+            give back nor_fallback
+        end
         give back nor_value
     end
     if is_text(nor_value) is no then
@@ -885,19 +913,88 @@ to split_lines(sln_value)
     if is_text(sln_value) is no then
         give back []
     end
-    give back text.split(sln_value, "\n")
+    if length(sln_value) is 0 then
+        give back [""]
+    end
+    // Scan bytes once and stop at the deterministic line cap instead of
+    // materializing every newline-separated row in a hostile 1 MB payload.
+    set sln_out to []
+    set sln_bytes to bytes.from_text(sln_value)
+    set sln_byte_count to length(sln_bytes)
+    set sln_byte_index to 0
+    set sln_char_index to 0
+    set sln_line_start to 0
+    while sln_byte_index < sln_byte_count and length(sln_out) < CORE_MAX_PROC_LINES
+        set sln_byte to sln_bytes[sln_byte_index]
+        if sln_byte is 10 then
+            set sln_out to push(sln_out, text.slice(sln_value, sln_line_start, sln_char_index - sln_line_start))
+            set sln_line_start to sln_char_index + 1
+        end
+        if sln_byte < 128 or sln_byte >= 192 then
+            set sln_char_index to sln_char_index + 1
+        end
+        set sln_byte_index to sln_byte_index + 1
+    end
+    if length(sln_out) < CORE_MAX_PROC_LINES then
+        set sln_out to push(sln_out, text.slice(sln_value, sln_line_start, sln_char_index - sln_line_start))
+    end
+    give back sln_out
 end
 to split_words(swd_value)
     if is_text(swd_value) is no then
         give back []
     end
-    set swd_normalized to text.replace(swd_value, "\t", " ")
-    set swd_normalized to text.replace(swd_normalized, "\r", " ")
-    set swd_normalized to text.replace(swd_normalized, "\n", " ")
-    give back filter(text.split(swd_normalized, " "), is_not_empty)
+    // Bounded single-pass character scanner: no whole-buffer regex split and
+    // explicit caps on scanned characters, token count, and token length so a
+    // hostile whitespace-separated payload cannot amplify memory.
+    set swd_scan_len to length(swd_value)
+    if swd_scan_len > CORE_MAX_WORD_SCAN_CHARS then
+        set swd_scan_len to CORE_MAX_WORD_SCAN_CHARS
+    end
+    set swd_out to []
+    set swd_index to 0
+    set swd_token_start to 0
+    set swd_in_token to no
+    while swd_index < swd_scan_len and length(swd_out) < CORE_MAX_WORD_TOKENS
+        set swd_char to text.slice(swd_value, swd_index, 1)
+        set swd_is_space to swd_char is " " or swd_char is "\t" or swd_char is "\r" or swd_char is "\n"
+        if swd_is_space is yes then
+            if swd_in_token is yes then
+                set swd_token_len to swd_index - swd_token_start
+                if swd_token_len > CORE_MAX_WORD_LENGTH then
+                    set swd_token_len to CORE_MAX_WORD_LENGTH
+                end
+                set swd_out to push(swd_out, text.slice(swd_value, swd_token_start, swd_token_len))
+                set swd_in_token to no
+            end
+        else if swd_in_token is no then
+            set swd_token_start to swd_index
+            set swd_in_token to yes
+        end
+        set swd_index to swd_index + 1
+    end
+    if swd_in_token is yes and length(swd_out) < CORE_MAX_WORD_TOKENS then
+        set swd_token_len to swd_scan_len - swd_token_start
+        if swd_token_len > CORE_MAX_WORD_LENGTH then
+            set swd_token_len to CORE_MAX_WORD_LENGTH
+        end
+        set swd_out to push(swd_out, text.slice(swd_value, swd_token_start, swd_token_len))
+    end
+    give back swd_out
 end
 to has_negative_number(hnn_text)
-    for each hnn_word in split_words(hnn_text)
+    if is_text(hnn_text) is no then
+        give back no
+    end
+    // Fail closed on over-limit inputs instead of scanning an unbounded payload.
+    if length(hnn_text) > CORE_MAX_WORD_SCAN_CHARS then
+        give back yes
+    end
+    set hnn_words to split_words(hnn_text)
+    if length(hnn_words) >= CORE_MAX_WORD_TOKENS then
+        give back yes
+    end
+    for each hnn_word in hnn_words
         set hnn_number to number_or(hnn_word, nothing)
         if hnn_number is not nothing then
             if hnn_number < 0 then
@@ -1134,7 +1231,10 @@ end
 to parse_cpu_line(pcl_line)
     set pcl_words to split_words(pcl_line)
     set pcl_invalid to no
-    if length(pcl_words) < 11 then
+    // Linux /proc/stat has exactly 11 whitespace-separated fields per cpu row:
+    // the name plus 10 counters. Extra or missing columns are malformed and
+    // must degrade instead of being silently ignored.
+    if length(pcl_words) is not 11 then
         set pcl_invalid to yes
     end
     set pcl_counts to []
@@ -1179,17 +1279,53 @@ to cpu_usage(cus_previous, cus_current)
     if is_record(cus_previous) is no or is_record(cus_current) is no then
         give back 0
     end
-    set cus_total_delta to finite_or(BtopState.field(cus_current, "total", 0), 0) - finite_or(BtopState.field(cus_previous, "total", 0), 0)
+    set cus_prev_total to finite_or(BtopState.field(cus_previous, "total", 0), 0)
+    set cus_cur_total to finite_or(BtopState.field(cus_current, "total", 0), 0)
+    set cus_total_delta to cus_cur_total - cus_prev_total
+    if cus_total_delta is not cus_total_delta then
+        give back 0
+    end
+    if cus_total_delta > MAX_FINITE_NUMBER then
+        set cus_total_delta to MAX_FINITE_NUMBER
+    end
     if cus_total_delta <= 0 then
         give back 0
     end
-    set cus_idle_before to finite_or(BtopState.field(cus_previous, "idle", 0), 0) + finite_or(BtopState.field(cus_previous, "iowait", 0), 0)
-    set cus_idle_after to finite_or(BtopState.field(cus_current, "idle", 0), 0) + finite_or(BtopState.field(cus_current, "iowait", 0), 0)
+    set cus_prev_idle to finite_or(BtopState.field(cus_previous, "idle", 0), 0)
+    if cus_prev_idle < 0 then
+        set cus_prev_idle to 0
+    end
+    set cus_prev_iowait to finite_or(BtopState.field(cus_previous, "iowait", 0), 0)
+    if cus_prev_iowait < 0 then
+        set cus_prev_iowait to 0
+    end
+    set cus_cur_idle to finite_or(BtopState.field(cus_current, "idle", 0), 0)
+    if cus_cur_idle < 0 then
+        set cus_cur_idle to 0
+    end
+    set cus_cur_iowait to finite_or(BtopState.field(cus_current, "iowait", 0), 0)
+    if cus_cur_iowait < 0 then
+        set cus_cur_iowait to 0
+    end
+    // Saturated idle+iowait sums avoid near-MAX_FINITE overflow to infinity
+    // and NaN deltas when callers supply extreme counter records.
+    set cus_idle_before to saturated_add(cus_prev_idle, cus_prev_iowait)
+    set cus_idle_after to saturated_add(cus_cur_idle, cus_cur_iowait)
     set cus_idle_delta to cus_idle_after - cus_idle_before
+    if cus_idle_delta is not cus_idle_delta then
+        set cus_idle_delta to 0
+    end
     if cus_idle_delta < 0 then
         set cus_idle_delta to 0
     end
-    give back clamp(finite_or((cus_total_delta - cus_idle_delta) / cus_total_delta * 100, 0), 0, 100)
+    if cus_idle_delta > cus_total_delta then
+        set cus_idle_delta to cus_total_delta
+    end
+    set cus_busy_delta to cus_total_delta - cus_idle_delta
+    if cus_busy_delta is not cus_busy_delta or cus_busy_delta <= 0 then
+        give back 0
+    end
+    give back clamp(finite_or(cus_busy_delta / cus_total_delta * 100, 0), 0, 100)
 end
 to zero_cpu(zcp_name)
     give back {name: zcp_name, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0, invalid: no}
@@ -1298,7 +1434,13 @@ to parse_cpu_lines(pcs_lines)
     set pcs_sanitized_names to no
     set pcs_malformed_names to no
     set pcs_seen_slots to []
+    set pcs_scanned to 0
     for each pcs_line in pcs_lines
+        if pcs_scanned >= CORE_MAX_PROC_LINES then
+            set pcs_cores_truncated to yes
+            break
+        end
+        set pcs_scanned to pcs_scanned + 1
         set pcs_words to split_words(pcs_line)
         if length(pcs_words) > 0 then
             if text.starts_with(pcs_words[0], "cpu") then
@@ -1347,7 +1489,12 @@ to core_usages(cusg_previous, cusg_current)
     if is_list(cusg_prev_safe) is no then
         set cusg_prev_safe to []
     end
+    set cusg_scanned to 0
     for each cusg_core in cusg_current
+        if length(cusg_out) >= CORE_MAX_CORES or cusg_scanned >= CORE_MAX_LIST_SCAN then
+            break
+        end
+        set cusg_scanned to cusg_scanned + 1
         if is_record(cusg_core) is yes then
             set cusg_name to BtopState.field(cusg_core, "name", nothing)
             if is_text(cusg_name) is yes then
@@ -1397,56 +1544,58 @@ to parse_meminfo(pmi_value)
                     end
                 end
                 if pmi_duplicate is yes then
+                    // Duplicate keys fail closed: ignore the duplicate value
+                    // completely, even when the first occurrence was invalid.
                     set pmi_invalid to yes
                 else
                     set pmi_seen to push(pmi_seen, pmi_key)
-                end
-                // Validate the complete entry before committing its value.
-                set pmi_entry_ok to yes
-                set pmi_amount to 0
-                if length(pmi_words) is not 2 then
-                    set pmi_entry_ok to no
-                else if text.lowercase(pmi_words[1]) is not "kb" then
-                    set pmi_entry_ok to no
-                else
-                    set pmi_parsed to digits_to_number(pmi_words[0], MAX_SANE_PROC_NUMBER)
-                    if pmi_parsed is nothing then
+                    // Validate the complete entry before committing its value.
+                    set pmi_entry_ok to yes
+                    set pmi_amount to 0
+                    if length(pmi_words) is not 2 then
+                        set pmi_entry_ok to no
+                    else if text.lowercase(pmi_words[1]) is not "kb" then
                         set pmi_entry_ok to no
                     else
-                        set pmi_amount to nonnegative(pmi_parsed)
-                    end
-                end
-                if pmi_entry_ok is yes then
-                    set pmi_already to no
-                    for each pmi_committed_key in pmi_committed
-                        if pmi_committed_key is pmi_key then
-                            set pmi_already to yes
+                        set pmi_parsed to digits_to_number(pmi_words[0], MAX_SANE_PROC_NUMBER)
+                        if pmi_parsed is nothing then
+                            set pmi_entry_ok to no
+                        else
+                            set pmi_amount to nonnegative(pmi_parsed)
                         end
                     end
-                    if pmi_already is no then
-                        set pmi_committed to push(pmi_committed, pmi_key)
-                        if pmi_key is "MemTotal" then
-                            set pmi_memory.total to pmi_amount
-                        else if pmi_key is "MemFree" then
-                            set pmi_memory.free to pmi_amount
-                        else if pmi_key is "MemAvailable" then
-                            set pmi_memory.available to pmi_amount
-                        else if pmi_key is "Buffers" then
-                            set pmi_memory.buffers to pmi_amount
-                        else if pmi_key is "Cached" then
-                            set pmi_memory.cached to pmi_amount
-                        else if pmi_key is "SReclaimable" then
-                            set pmi_memory.sreclaimable to pmi_amount
-                        else if pmi_key is "Shmem" then
-                            set pmi_memory.shmem to pmi_amount
-                        else if pmi_key is "SwapTotal" then
-                            set pmi_memory.swap_total to pmi_amount
-                        else if pmi_key is "SwapFree" then
-                            set pmi_memory.swap_free to pmi_amount
+                    if pmi_entry_ok is yes then
+                        set pmi_already to no
+                        for each pmi_committed_key in pmi_committed
+                            if pmi_committed_key is pmi_key then
+                                set pmi_already to yes
+                            end
                         end
+                        if pmi_already is no then
+                            set pmi_committed to push(pmi_committed, pmi_key)
+                            if pmi_key is "MemTotal" then
+                                set pmi_memory.total to pmi_amount
+                            else if pmi_key is "MemFree" then
+                                set pmi_memory.free to pmi_amount
+                            else if pmi_key is "MemAvailable" then
+                                set pmi_memory.available to pmi_amount
+                            else if pmi_key is "Buffers" then
+                                set pmi_memory.buffers to pmi_amount
+                            else if pmi_key is "Cached" then
+                                set pmi_memory.cached to pmi_amount
+                            else if pmi_key is "SReclaimable" then
+                                set pmi_memory.sreclaimable to pmi_amount
+                            else if pmi_key is "Shmem" then
+                                set pmi_memory.shmem to pmi_amount
+                            else if pmi_key is "SwapTotal" then
+                                set pmi_memory.swap_total to pmi_amount
+                            else if pmi_key is "SwapFree" then
+                                set pmi_memory.swap_free to pmi_amount
+                            end
+                        end
+                    else
+                        set pmi_invalid to yes
                     end
-                else
-                    set pmi_invalid to yes
                 end
             end
         end
@@ -1493,7 +1642,9 @@ to parse_loadavg(pla_value)
             set pla_last_pid to pla_last_number
         end
     end
-    set pla_load to {one: number_at(pla_words, 0), five: number_at(pla_words, 1), fifteen: number_at(pla_words, 2), running: 0, total_tasks: 0, last_pid: pla_last_pid}
+    // Clamp non-finite/negative load averages at parse time so degraded
+    // snapshots never render negative or non-finite load values.
+    set pla_load to {one: finite_or(nonnegative(number_at(pla_words, 0)), 0), five: finite_or(nonnegative(number_at(pla_words, 1)), 0), fifteen: finite_or(nonnegative(number_at(pla_words, 2)), 0), running: 0, total_tasks: 0, last_pid: pla_last_pid}
     set pla_counts to []
     if length(pla_words) > 3 then
         set pla_counts to text.split(pla_words[3], "/")
@@ -1513,8 +1664,22 @@ to parse_loadavg(pla_value)
     give back pla_load
 end
 to parse_uptime(pup_value)
+    if is_text(pup_value) is no then
+        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+    end
+    if length(bytes.from_text(pup_value)) > CORE_MAX_PROC_BYTES then
+        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+    end
     set pup_words to split_words(pup_value)
-    set pup_seconds to number_at(pup_words, 0)
+    // /proc/uptime has at most two numeric fields (uptime, idle); reject
+    // extra-token rows rather than silently parsing only the leading token.
+    if length(pup_words) < 1 or length(pup_words) > 2 then
+        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+    end
+    set pup_seconds to number_or(pup_words[0], 0)
+    if pup_seconds is nothing then
+        set pup_seconds to 0
+    end
     if pup_seconds < 0 then
         set pup_seconds to 0
     end
@@ -1574,7 +1739,12 @@ to update_core_history(uch_previous, uch_cores, uch_capacity)
     end
     set uch_out to []
     set uch_max_cores to max_history_cores(uch_capacity)
+    set uch_scanned to 0
     for each uch_core in uch_cores_safe
+        if length(uch_out) >= uch_max_cores or uch_scanned >= CORE_MAX_LIST_SCAN then
+            break
+        end
+        set uch_scanned to uch_scanned + 1
         if length(uch_out) < uch_max_cores and is_record(uch_core) then
             set uch_name to BtopState.field(uch_core, "name", "cpu0")
             if is_text(uch_name) is no then
@@ -1628,100 +1798,12 @@ to core_values(cvl_histories, cvl_name)
 end
 // ---- Snapshots and views -------------------------------------------------
 to read_text_status(rts_path)
+    // Single shared reader lives in BtopState so proc and state paths enforce
+    // identical path validation, lstat pre/post checks, empty-file rejection,
+    // NUL/binary rejection, and bounded-read limits.
     import BtopState
-    set rts_result to {ok: no, text: "", message: ""}
-    if is_text(rts_path) is no then
-        set rts_result.message to "no path given"
-        give back rts_result
-    end
-    if text.trim(rts_path) is "" then
-        set rts_result.message to "no path given"
-        give back rts_result
-    end
-    if BtopState.path_valid(rts_path) is no then
-        set rts_result.message to "invalid path"
-        give back rts_result
-    end
-    // Probe the path before reading so FIFOs, devices, directories, and
-    // symlinks cannot trap the process in an unbounded/blocking read. Redblue
-    // lacks O_NOFOLLOW/fstat, so lstat pre/post checks narrow but do not close
-    // the check-to-read race (ledger BTOP-006/BTOP-007).
-    set rts_stat_ok to no
-    set rts_stat_kind to ""
-    set rts_stat_size to 0
-    set rts_stat_symlink to no
-    try
-        set rts_stat_record to path.lstat(rts_path)
-        set rts_stat_ok to yes
-        set rts_stat_kind to to_text(BtopState.field(rts_stat_record, "kind", ""))
-        set rts_stat_size to BtopState.number_field(rts_stat_record, "size", 0)
-        if BtopState.field(rts_stat_record, "is_symlink", no) is yes then
-            set rts_stat_symlink to yes
-        end
-    catch rts_stat_error
-        set rts_stat_ok to no
-    end
-    // Fail closed if the pre-read lstat probe failed; reading anyway would
-    // bypass the symlink/kind/size preflight.
-    if rts_stat_ok is no then
-        set rts_result.message to "cannot stat path"
-        give back rts_result
-    end
-    if rts_stat_kind is not "file" or rts_stat_symlink is yes then
-        set rts_result.message to "path is not a regular file"
-        give back rts_result
-    end
-    if rts_stat_size > CORE_MAX_PROC_BYTES then
-        set rts_result.message to "file is too large (limit " + to_text(CORE_MAX_PROC_BYTES) + " bytes)"
-        give back rts_result
-    end
-    try
-        set rts_text to files.read(rts_path)
-        set rts_result to {ok: yes, text: rts_text, message: ""}
-    catch error of Error problem
-        set rts_result to {ok: no, text: "", message: problem.message}
-    end
-    if rts_result.ok is yes then
-        set rts_after_ok to no
-        set rts_after_kind to ""
-        set rts_after_symlink to no
-        set rts_after_size to 0
-        try
-            set rts_after_record to path.lstat(rts_path)
-            set rts_after_ok to yes
-            set rts_after_kind to to_text(BtopState.field(rts_after_record, "kind", ""))
-            set rts_after_size to BtopState.number_field(rts_after_record, "size", 0)
-            if BtopState.field(rts_after_record, "is_symlink", no) is yes then
-                set rts_after_symlink to yes
-            end
-        catch rts_after_error
-            set rts_after_ok to no
-        end
-        if rts_after_ok is no then
-            set rts_result to {ok: no, text: "", message: "path disappeared during read"}
-        else if rts_after_kind is not "file" or rts_after_symlink is yes then
-            set rts_result to {ok: no, text: "", message: "path changed to a non-regular file during read"}
-        else if rts_stat_ok is yes and rts_after_size is not rts_stat_size then
-            set rts_result to {ok: no, text: "", message: "path changed during read"}
-        end
-    end
-    if rts_result.ok is yes then
-        if length(bytes.from_text(rts_result.text)) > CORE_MAX_PROC_BYTES then
-            set rts_result to {ok: no, text: "", message: "file is too large (limit " + to_text(CORE_MAX_PROC_BYTES) + " bytes)"}
-        end
-    end
-    if rts_result.ok is yes then
-        set rts_bytes to bytes.from_text(rts_result.text)
-        set rts_scan to 0
-        while rts_scan < length(rts_bytes)
-            if rts_bytes[rts_scan] is 0 then
-                set rts_result to {ok: no, text: "", message: "file contains binary NUL bytes and is not a regular text file"}
-                break
-            end
-            set rts_scan to rts_scan + 1
-        end
-    end
-    give back rts_result
+    set rts_status to BtopState.read_text_status_limited(rts_path, CORE_MAX_PROC_BYTES)
+    give back {ok: rts_status.ok, text: rts_status.text, message: rts_status.message, too_large: rts_status.too_large, irregular: rts_status.irregular}
 end
 to proc_root_path(prp_root)
     if is_text(prp_root) is no then
@@ -1865,7 +1947,7 @@ to collect_snapshot_from(csf_root)
         set csf_degraded to yes
     end
     set csf_uptime_words to split_words(csf_uptime_file.text)
-    if length(csf_uptime_words) < 2 then
+    if length(csf_uptime_words) is not 2 then
         set csf_degraded to yes
     else
         for each csf_uptime_index in [0, 1]
@@ -1978,7 +2060,12 @@ to snapshot_cores_safe(scns_value)
         give back scns_out
     end
     set scns_index to 0
+    set scns_scanned to 0
     for each scns_item in scns_value
+        if length(scns_out) >= CORE_MAX_CORES or scns_scanned >= CORE_MAX_LIST_SCAN then
+            break
+        end
+        set scns_scanned to scns_scanned + 1
         if is_record(scns_item) is yes and length(scns_out) < CORE_MAX_CORES then
             set scns_core to snapshot_cpu_safe(scns_item, "cpu" + to_text(scns_index))
             if name_in_list(scns_seen, scns_core.name) is no then
@@ -2369,7 +2456,12 @@ to safe_render_view(srv_view)
     set srv_cores to []
     set srv_core_names_seen to []
     set srv_core_index to 0
+    set srv_core_scanned to 0
     for each srv_core in srv_cores_input
+        if length(srv_cores) >= CORE_MAX_CORES or srv_core_scanned >= CORE_MAX_LIST_SCAN then
+            break
+        end
+        set srv_core_scanned to srv_core_scanned + 1
         if is_record(srv_core) and length(srv_cores) < CORE_MAX_CORES then
             set srv_core_name to BtopState.field(srv_core, "name", "cpu0")
             if is_text(srv_core_name) is no then
@@ -2616,7 +2708,7 @@ to parse_numeric_option(pno_options, pno_name, pno_value)
     set pno_options to pno_cloned
     set pno_number to number_or(pno_value, nothing)
     if pno_number is nothing then
-        set pno_options.errors to push(pno_options.errors, "invalid value for --" + pno_name + ": " + pno_value)
+        set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
         give back pno_options
     end
     if pno_name is "interval" then
@@ -2677,11 +2769,11 @@ to parse_proc_root_option(ppr_options, ppr_value)
     set ppr_options to ppr_cloned
     set ppr_clean to text.trim(ppr_value)
     if ppr_clean is "" then
-        set ppr_options.errors to push(ppr_options.errors, "proc root must not be empty")
+        set ppr_options to add_option_error(ppr_options, "proc root must not be empty")
     else if has_control_chars(ppr_clean) is yes then
-        set ppr_options.errors to push(ppr_options.errors, "proc root must not contain control characters")
+        set ppr_options to add_option_error(ppr_options, "proc root must not contain control characters")
     else if path_has_traversal(ppr_clean) is yes then
-        set ppr_options.errors to push(ppr_options.errors, "proc root must not contain '..' path components")
+        set ppr_options to add_option_error(ppr_options, "proc root must not contain '..' path components")
     else
         set ppr_options.proc_root to ppr_clean
     end
@@ -2694,10 +2786,10 @@ to sanitize_options(sop_options)
         give back sop_options
     end
     set sop_options to sop_cloned
-    set sop_options.width to clamp(math.floor(sop_options.width), 20, 400)
-    set sop_options.page_size to clamp(math.floor(sop_options.page_size), 1, 500)
-    set sop_options.capacity to clamp(math.floor(sop_options.capacity), 1, 10000)
-    set sop_options.interval to clamp(sop_options.interval, 0, 3600)
+    set sop_options.width to clamp(math.floor(finite_or(number_or(sop_options.width, 52), 52)), 20, 400)
+    set sop_options.page_size to clamp(math.floor(finite_or(number_or(sop_options.page_size, 8), 8)), 1, 500)
+    set sop_options.capacity to clamp(math.floor(finite_or(number_or(sop_options.capacity, 60), 60)), 1, 10000)
+    set sop_options.interval to clamp(finite_or(number_or(sop_options.interval, 1), 1), 0, 3600)
     set sop_options.proc_root to proc_root_path(sop_options.proc_root)
     if sop_options.ascii then
         set sop_options.style to "ascii"
@@ -2709,13 +2801,13 @@ to sanitize_options(sop_options)
     if is_text(sop_options.history) then
         set sop_options.history to text.trim(sop_options.history)
         if sop_options.history is "" then
-            set sop_options.errors to push(sop_options.errors, "--history must not be empty")
+            set sop_options to add_option_error(sop_options, "--history must not be empty")
             set sop_options.history to nothing
         else if has_control_chars(sop_options.history) is yes then
-            set sop_options.errors to push(sop_options.errors, "--history must not contain control characters")
+            set sop_options to add_option_error(sop_options, "--history must not contain control characters")
             set sop_options.history to nothing
         else if path_has_traversal(sop_options.history) is yes then
-            set sop_options.errors to push(sop_options.errors, "--history must not contain '..' path components")
+            set sop_options to add_option_error(sop_options, "--history must not contain '..' path components")
             set sop_options.history to nothing
         end
     end
@@ -2725,27 +2817,27 @@ to sanitize_options(sop_options)
     if is_text(sop_options.lock_path) then
         set sop_options.lock_path to text.trim(sop_options.lock_path)
         if sop_options.lock_path is "" then
-            set sop_options.errors to push(sop_options.errors, "--lock must not be empty")
+            set sop_options to add_option_error(sop_options, "--lock must not be empty")
             set sop_options.lock_path to nothing
         else
             if sop_options.use_lock is yes and is_text(sop_options.history) then
                 if BtopState.paths_collide(sop_options.history, sop_options.lock_path) is yes then
-                    set sop_options.errors to push(sop_options.errors, "--lock must differ from --history")
+                    set sop_options to add_option_error(sop_options, "--lock must differ from --history")
                     set sop_options.lock_path to nothing
                 end
             end
             if sop_options.use_lock is yes and is_text(sop_options.history) and is_text(sop_options.lock_path) then
                 if BtopState.paths_collide(BtopState.backup_path(sop_options.history), sop_options.lock_path) is yes then
-                    set sop_options.errors to push(sop_options.errors, "--lock must differ from the checkpoint backup")
+                    set sop_options to add_option_error(sop_options, "--lock must differ from the checkpoint backup")
                     set sop_options.lock_path to nothing
                 end
             end
             if is_text(sop_options.lock_path) then
                 if has_control_chars(sop_options.lock_path) is yes then
-                    set sop_options.errors to push(sop_options.errors, "--lock must not contain control characters")
+                    set sop_options to add_option_error(sop_options, "--lock must not contain control characters")
                     set sop_options.lock_path to nothing
                 else if path_has_traversal(sop_options.lock_path) is yes then
-                    set sop_options.errors to push(sop_options.errors, "--lock must not contain '..' path components")
+                    set sop_options to add_option_error(sop_options, "--lock must not contain '..' path components")
                     set sop_options.lock_path to nothing
                 end
             end
@@ -2756,7 +2848,7 @@ to sanitize_options(sop_options)
     end
     set sop_options.format to text.lowercase(text.trim(to_text(sop_options.format)))
     if sop_options.format_conflict is yes then
-        set sop_options.errors to push(sop_options.errors, "conflicting output formats requested; choose one of text, json, or csv")
+        set sop_options to add_option_error(sop_options, "conflicting output formats requested; choose one of text, json, or csv")
     end
     if sop_options.format is "json" then
         set sop_options.json to yes
@@ -2764,16 +2856,12 @@ to sanitize_options(sop_options)
     else if sop_options.format is "csv" then
         set sop_options.once to yes
     else if sop_options.format is not "text" then
-        set sop_options.errors to push(sop_options.errors, "invalid --format: " + sop_options.format + " (expected text, json, or csv)")
+        set sop_options to add_option_error(sop_options, "invalid --format: " + bounded_error_text(sop_options.format) + " (expected text, json, or csv)")
         set sop_options.format to "text"
     else if sop_options.format_explicit is yes then
         set sop_options.once to yes
     end
-    set sop_sanitized_errors to []
-    for each sop_error in sop_options.errors
-        set sop_sanitized_errors to push(sop_sanitized_errors, sanitize_display_text(to_text(sop_error)))
-    end
-    set sop_options.errors to sop_sanitized_errors
+    set sop_options.errors to bounded_errors_list(sop_options.errors)
     give back sop_options
 end
 to parse_args(par_arg)
@@ -2792,7 +2880,7 @@ to parse_args(par_arg)
         if par_argument is "--" then
             set par_index to par_index + 1
             while par_index < length(par_arg)
-                set par_options.errors to push(par_options.errors, "unexpected argument: " + par_arg[par_index])
+                set par_options to add_option_error(par_options, "unexpected argument: " + bounded_error_text(par_arg[par_index]))
                 set par_index to par_index + 1
             end
         else if par_argument is "--once" or par_argument is "-1" then
@@ -2811,7 +2899,7 @@ to parse_args(par_arg)
                 set par_options to set_output_format(par_options, par_next)
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if par_argument is "--help" or par_argument is "-h" then
             set par_options.help to yes
@@ -2850,7 +2938,7 @@ to parse_args(par_arg)
                 set par_options.history to par_next
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if par_argument is "--no-lock" then
             set par_options.use_lock to no
@@ -2863,7 +2951,7 @@ to parse_args(par_arg)
                 set par_options.lock_path to par_next
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if text.starts_with(par_argument, "--lock-stale-age=") then
             set par_options to parse_numeric_option(par_options, "lock-stale-age", equals_value(par_argument, "--lock-stale-age="))
@@ -2872,7 +2960,7 @@ to parse_args(par_arg)
                 set par_options to parse_numeric_option(par_options, "lock-stale-age", par_next)
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if text.starts_with(par_argument, "--max-refreshes=") then
             set par_options to parse_numeric_option(par_options, "max-refreshes", equals_value(par_argument, "--max-refreshes="))
@@ -2881,7 +2969,7 @@ to parse_args(par_arg)
                 set par_options to parse_numeric_option(par_options, "max-refreshes", par_next)
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if text.starts_with(par_argument, "--interval=") then
             set par_options to parse_numeric_option(par_options, "interval", equals_value(par_argument, "--interval="))
@@ -2890,7 +2978,7 @@ to parse_args(par_arg)
                 set par_options to parse_numeric_option(par_options, "interval", par_next)
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if text.starts_with(par_argument, "--width=") then
             set par_options to parse_numeric_option(par_options, "width", equals_value(par_argument, "--width="))
@@ -2899,7 +2987,7 @@ to parse_args(par_arg)
                 set par_options to parse_numeric_option(par_options, "width", par_next)
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if text.starts_with(par_argument, "--page-size=") then
             set par_options to parse_numeric_option(par_options, "page-size", equals_value(par_argument, "--page-size="))
@@ -2908,7 +2996,7 @@ to parse_args(par_arg)
                 set par_options to parse_numeric_option(par_options, "page-size", par_next)
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if text.starts_with(par_argument, "--capacity=") then
             set par_options to parse_numeric_option(par_options, "capacity", equals_value(par_argument, "--capacity="))
@@ -2917,7 +3005,7 @@ to parse_args(par_arg)
                 set par_options to parse_numeric_option(par_options, "capacity", par_next)
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else if text.starts_with(par_argument, "--proc-root=") then
             set par_options to parse_proc_root_option(par_options, equals_value(par_argument, "--proc-root="))
@@ -2926,10 +3014,10 @@ to parse_args(par_arg)
                 set par_options to parse_proc_root_option(par_options, par_next)
                 set par_index to par_index + 1
             else
-                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                set par_options to add_option_error(par_options, "missing value for " + bounded_error_text(par_argument))
             end
         else
-            set par_options.errors to push(par_options.errors, "unknown option: " + par_argument)
+            set par_options to add_option_error(par_options, "unknown option: " + bounded_error_text(par_argument))
         end
         set par_index to par_index + 1
     end
@@ -3348,6 +3436,14 @@ to repair_history(rph_options, rph_loaded)
     if is_text(rph_options.history) is no then
         give back {ok: no, restored: no, message: "--repair requires --history FILE"}
     end
+    if text.trim(rph_options.history) is "" then
+        give back {ok: no, restored: no, message: "--repair requires --history FILE"}
+    end
+    // Validate before touching the filesystem (including files.exists) so an
+    // unsafe/traversal/control-character path can never be probed.
+    if BtopState.path_valid(rph_options.history) is no then
+        give back {ok: no, restored: no, message: "invalid --history path"}
+    end
     if files.exists(rph_options.history) is yes then
         set rph_current to BtopState.read_checkpoint(rph_options.history)
         if rph_current.ok is yes then
@@ -3527,41 +3623,31 @@ to main_with_args(mwa_args)
             end
         end
     end
-    set mnt_repair to repair_history(mnt_options, nothing)
-    if mnt_repair.ok is no then
-        set mnt_repair_message to sanitize_display_text(mnt_repair.message)
-        console.error("Error: " + mnt_repair_message)
-        if mnt_acquired is not nothing then
-            if mnt_acquired.acquired is yes then
-                BtopState.release_lock_session_for_root(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
-            end
-        end
-        give back {ok: no, status: 1, message: mnt_repair_message}
-    end
-    set mnt_reset to reset_history(mnt_options)
-    if mnt_reset.ok is no then
-        set mnt_reset_message to sanitize_display_text(mnt_reset.message)
-        console.error("Error: " + mnt_reset_message)
-        if mnt_acquired is not nothing then
-            if mnt_acquired.acquired is yes then
-                BtopState.release_lock_session_for_root(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
-            end
-        end
-        give back {ok: no, status: 1, message: mnt_reset_message}
-    end
     set mnt_run_result to {ok: yes, status: 0, message: ""}
     try
-        if mnt_options.once then
-            set mnt_once_result to once_result(mnt_options)
-            set mnt_once_message to sanitize_display_text(mnt_once_result.message)
-            if mnt_once_message is not "" then
-                console.error(mnt_once_message)
-            end
-            say mnt_once_result.output
-            set mnt_run_result to {ok: mnt_once_result.ok, status: mnt_once_result.status, message: mnt_once_message}
+        set mnt_repair to repair_history(mnt_options, nothing)
+        if mnt_repair.ok is no then
+            set mnt_repair_message to sanitize_display_text(mnt_repair.message)
+            console.error("Error: " + mnt_repair_message)
+            set mnt_run_result to {ok: no, status: 1, message: mnt_repair_message}
         else
-            set mnt_tui_result to run_tui(mnt_options)
-            set mnt_run_result to {ok: mnt_tui_result.ok, status: BtopState.field(mnt_tui_result, "status", 0), message: sanitize_display_text(BtopState.field(mnt_tui_result, "message", ""))}
+            set mnt_reset to reset_history(mnt_options)
+            if mnt_reset.ok is no then
+                set mnt_reset_message to sanitize_display_text(mnt_reset.message)
+                console.error("Error: " + mnt_reset_message)
+                set mnt_run_result to {ok: no, status: 1, message: mnt_reset_message}
+            else if mnt_options.once then
+                set mnt_once_result to once_result(mnt_options)
+                set mnt_once_message to sanitize_display_text(mnt_once_result.message)
+                if mnt_once_message is not "" then
+                    console.error(mnt_once_message)
+                end
+                say mnt_once_result.output
+                set mnt_run_result to {ok: mnt_once_result.ok, status: mnt_once_result.status, message: mnt_once_message}
+            else
+                set mnt_tui_result to run_tui(mnt_options)
+                set mnt_run_result to {ok: mnt_tui_result.ok, status: BtopState.field(mnt_tui_result, "status", 0), message: sanitize_display_text(BtopState.field(mnt_tui_result, "message", ""))}
+            end
         end
     catch mnt_error of Error mnt_problem
         set mnt_problem_message to sanitize_display_text(mnt_problem.message)
@@ -3588,7 +3674,9 @@ to exit_code(exc_result)
             else if text.trim(exc_message) is "" then
                 set exc_message to "command failed"
             end
-            assert("btop-rb: " + exc_message, "btop-rb exited successfully")
+            // Redblue has no process-exit builtin; a deliberately falsy
+            // assertion raises and makes the process return non-zero.
+            assert(no, "btop-rb: " + exc_message)
         end
     end
     give back 0

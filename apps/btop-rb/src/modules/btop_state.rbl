@@ -22,6 +22,8 @@ module BtopState
     constant LOCK_SUFFIX to ".lock"
     constant QUARANTINE_MARK to ".corrupt."
     constant MAX_STATE_BYTES to 5000000
+    constant MAX_SANITIZE_TEXT_CHARS to 65536
+    constant MAX_PID_STAT_BYTES to 4096
     constant STATE_MAX_FINITE_NUMBER to 1.7976931348623157e308
     constant STATE_MAX_SAFE_INTEGER to 9007199254740991
     constant MIN_HISTORY_CAPACITY to 1
@@ -40,6 +42,8 @@ module BtopState
     constant MAX_STATE_ERRORS to 128
     constant MAX_STATE_ERROR_LENGTH to 512
     constant MAX_LOCK_RECORDS to 1024
+    constant MAX_STATE_LINES to 8192
+    constant MAX_LOCK_ACQUIRE_RETRIES to 8
     constant STATE_APP_VERSION to "0.2.0"
     constant STATE_MAX_NUMBER_TEXT_LENGTH to 32
     constant MAX_TEMP_TAG_LENGTH to 32
@@ -304,12 +308,25 @@ module BtopState
         give back text_field_value
     end
 
+    to finite_number(finite_number_value, finite_number_fallback)
+        if is_number(finite_number_value) is no then
+            give back finite_number_fallback
+        end
+        if finite_number_value is not finite_number_value then
+            give back finite_number_fallback
+        end
+        if finite_number_value > STATE_MAX_FINITE_NUMBER then
+            give back finite_number_fallback
+        end
+        if finite_number_value < -STATE_MAX_FINITE_NUMBER then
+            give back finite_number_fallback
+        end
+        give back finite_number_value
+    end
+
     to number_field(number_field_record, number_field_name, number_field_fallback)
         set number_field_value to field(number_field_record, number_field_name, number_field_fallback)
-        if is_number(number_field_value) is no then
-            give back number_field_fallback
-        end
-        give back number_field_value
+        give back finite_number(number_field_value, number_field_fallback)
     end
 
     to has_field(has_field_record, has_field_name)
@@ -413,6 +430,9 @@ module BtopState
                 give back number_or_value_fallback
             end
             if number_or_value_value > STATE_MAX_FINITE_NUMBER or number_or_value_value < -STATE_MAX_FINITE_NUMBER then
+                give back number_or_value_fallback
+            end
+            if number_or_value_value > STATE_MAX_SAFE_INTEGER or number_or_value_value < -STATE_MAX_SAFE_INTEGER then
                 give back number_or_value_fallback
             end
             give back number_or_value_value
@@ -699,8 +719,10 @@ module BtopState
         set bci_current to 0
         if is_text(bci_value) then
             set bci_current to integer_or_value(bci_value, 0)
-        else
-            set bci_current to number_or_value(bci_value, 0)
+        else if is_number(bci_value) then
+            // Counter clamping intentionally saturates huge finite numbers at
+            // the safe-integer ceiling rather than rejecting them as fallback.
+            set bci_current to finite_number(bci_value, 0)
         end
         if bci_current < 0 then
             give back 0
@@ -731,22 +753,6 @@ module BtopState
             give back clamp_value_high
         end
         give back clamp_value_value
-    end
-
-    to finite_number(finite_number_value, finite_number_fallback)
-        if is_number(finite_number_value) is no then
-            give back finite_number_fallback
-        end
-        if finite_number_value is not finite_number_value then
-            give back finite_number_fallback
-        end
-        if finite_number_value > STATE_MAX_FINITE_NUMBER then
-            give back finite_number_fallback
-        end
-        if finite_number_value < -STATE_MAX_FINITE_NUMBER then
-            give back finite_number_fallback
-        end
-        give back finite_number_value
     end
 
     to utf8_sequence_length(usl_byte)
@@ -902,6 +908,9 @@ module BtopState
         if length(bytes.from_text(pphs_clean)) > MAX_STATE_PATH_LENGTH then
             give back yes
         end
+        // Normalize separators before extracting the parent so mixed
+        // backslash/slash paths cannot skip the component symlink walk.
+        set pphs_clean to text.replace(pphs_clean, "\\", "/")
         set pphs_slash to text.last_index_of(pphs_clean, "/")
         if pphs_slash is nothing then
             give back no
@@ -988,17 +997,17 @@ module BtopState
         if has_control_chars(pis_clean) is yes then
             give back no
         end
+        if text.contains(pis_clean, "\\") is yes then
+            give back no
+        end
         if path_has_traversal(pis_clean) is yes then
             give back no
         end
-        // Only the exact kernel-owned /proc/self/stat lookup used for PID
-        // identity may traverse a procfs symlink. Every other path, including
-        // /proc/self/root and /proc/<pid>/root escapes, must have real parent
-        // directories that lstat confirms are actual directories.
-        if pis_clean is not "/proc/self/stat" then
-            if path_parent_has_symlink(pis_clean) is yes then
-                give back no
-            end
+        // Every externally supplied path must have real parent directories
+        // that lstat confirms are actual directories. The internal /proc PID
+        // identity reader below has its own dedicated scoped read path.
+        if path_parent_has_symlink(pis_clean) is yes then
+            give back no
         end
         give back yes
     end
@@ -1024,7 +1033,13 @@ module BtopState
         if is_text(sanitize_state_text_value) is no then
             give back ""
         end
-        set sanitize_state_text_bytes to bytes.from_text(sanitize_state_text_value)
+        // Pre-cap the character prefix before materializing the byte list so
+        // an unbounded attacker string cannot force full-input allocation.
+        set sanitize_state_text_raw to sanitize_state_text_value
+        if length(sanitize_state_text_raw) > MAX_SANITIZE_TEXT_CHARS then
+            set sanitize_state_text_raw to text.slice(sanitize_state_text_raw, 0, MAX_SANITIZE_TEXT_CHARS)
+        end
+        set sanitize_state_text_bytes to bytes.from_text(sanitize_state_text_raw)
         set sanitize_state_text_out to []
         set sanitize_state_text_index to 0
         while sanitize_state_text_index < length(sanitize_state_text_bytes)
@@ -1064,11 +1079,47 @@ module BtopState
         give back length(bytes.from_text(text_too_large_value)) > MAX_STATE_BYTES
     end
 
-    to split_lines(split_lines_value)
-        if is_text(split_lines_value) is no then
-            give back []
+    to split_lines_bounded(split_lines_bounded_value)
+        set split_lines_bounded_result to {lines: [], truncated: no}
+        if is_text(split_lines_bounded_value) is no then
+            give back split_lines_bounded_result
         end
-        give back text.split(split_lines_value, "\n")
+        if length(split_lines_bounded_value) is 0 then
+            set split_lines_bounded_result.lines to [""]
+            give back split_lines_bounded_result
+        end
+        // Single-pass byte scanner with a hard line cap: hostile 5 MB files
+        // of newlines stop allocating at MAX_STATE_LINES instead of
+        // materializing millions of empty rows.
+        set split_lines_bounded_out to []
+        set split_lines_bounded_bytes to bytes.from_text(split_lines_bounded_value)
+        set split_lines_bounded_byte_count to length(split_lines_bounded_bytes)
+        set split_lines_bounded_byte_index to 0
+        set split_lines_bounded_char_index to 0
+        set split_lines_bounded_line_start to 0
+        while split_lines_bounded_byte_index < split_lines_bounded_byte_count and length(split_lines_bounded_out) < MAX_STATE_LINES
+            set split_lines_bounded_byte to split_lines_bounded_bytes[split_lines_bounded_byte_index]
+            if split_lines_bounded_byte is 10 then
+                set split_lines_bounded_out to push(split_lines_bounded_out, text.slice(split_lines_bounded_value, split_lines_bounded_line_start, split_lines_bounded_char_index - split_lines_bounded_line_start))
+                set split_lines_bounded_line_start to split_lines_bounded_char_index + 1
+            end
+            if split_lines_bounded_byte < 128 or split_lines_bounded_byte >= 192 then
+                set split_lines_bounded_char_index to split_lines_bounded_char_index + 1
+            end
+            set split_lines_bounded_byte_index to split_lines_bounded_byte_index + 1
+        end
+        if length(split_lines_bounded_out) < MAX_STATE_LINES then
+            set split_lines_bounded_out to push(split_lines_bounded_out, text.slice(split_lines_bounded_value, split_lines_bounded_line_start, split_lines_bounded_char_index - split_lines_bounded_line_start))
+        else if split_lines_bounded_byte_index < split_lines_bounded_byte_count then
+            set split_lines_bounded_result.truncated to yes
+        end
+        set split_lines_bounded_result.lines to split_lines_bounded_out
+        give back split_lines_bounded_result
+    end
+
+    to split_lines(split_lines_value)
+        set split_lines_checked to split_lines_bounded(split_lines_value)
+        give back split_lines_checked.lines
     end
 
     to trim_trailing_slashes(trim_trailing_slashes_value)
@@ -1120,13 +1171,20 @@ module BtopState
                 set strip_encoding_noise_index to -1
             end
         end
-        set strip_encoding_noise_clean_bytes to []
-        set strip_encoding_noise_index to strip_encoding_noise_start
-        while strip_encoding_noise_index < strip_encoding_noise_visible_end
-            set strip_encoding_noise_clean_bytes to push(strip_encoding_noise_clean_bytes, strip_encoding_noise_bytes[strip_encoding_noise_index])
-            set strip_encoding_noise_index to strip_encoding_noise_index + 1
+        // BOM and CR/LF are one character each in UTF-8, so slice the text
+        // directly instead of allocating a second per-byte list for up to
+        // 5 MB of input.
+        set strip_encoding_noise_start_chars to 0
+        if strip_encoding_noise_start is 3 then
+            set strip_encoding_noise_start_chars to 1
         end
-        give back bytes.text(strip_encoding_noise_clean_bytes)
+        set strip_encoding_noise_trailing_chars to strip_encoding_noise_byte_length - strip_encoding_noise_visible_end
+        set strip_encoding_noise_char_length to length(strip_encoding_noise_text)
+        set strip_encoding_noise_end_chars to strip_encoding_noise_char_length - strip_encoding_noise_trailing_chars
+        if strip_encoding_noise_end_chars <= strip_encoding_noise_start_chars then
+            give back ""
+        end
+        give back text.slice(strip_encoding_noise_text, strip_encoding_noise_start_chars, strip_encoding_noise_end_chars - strip_encoding_noise_start_chars)
     end
 
     to base_name(base_name_value)
@@ -1247,7 +1305,7 @@ module BtopState
     end
 
     to path_stat_status(pss_path)
-        set pss_result to {ok: no, kind: "", size: 0, is_symlink: no, message: ""}
+        set pss_result to {ok: no, kind: "", size: 0, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, message: ""}
         if is_text(pss_path) is no then
             set pss_result.message to "no path given"
             give back pss_result
@@ -1264,6 +1322,25 @@ module BtopState
             if pss_result.is_symlink is not yes then
                 set pss_result.is_symlink to no
             end
+            // Capture optional identity metadata when the runtime exposes it.
+            // Redblue 0.17 path.lstat reports only kind/size/is_symlink; if a
+            // future core adds inode/dev/uid/gid/mode/mtime the pre/post
+            // comparator below will enforce it automatically.
+            set pss_result.inode to field(pss_record, "inode", nothing)
+            if pss_result.inode is nothing then
+                set pss_result.inode to field(pss_record, "ino", nothing)
+            end
+            set pss_result.dev to field(pss_record, "dev", nothing)
+            if pss_result.dev is nothing then
+                set pss_result.dev to field(pss_record, "device", nothing)
+            end
+            set pss_result.uid to field(pss_record, "uid", nothing)
+            set pss_result.gid to field(pss_record, "gid", nothing)
+            set pss_result.mode to field(pss_record, "mode", nothing)
+            set pss_result.mtime to field(pss_record, "mtime", nothing)
+            if pss_result.mtime is nothing then
+                set pss_result.mtime to field(pss_record, "mtime_ns", nothing)
+            end
             set pss_result.ok to yes
         catch error of Error pss_problem
             set pss_result.message to pss_problem.message
@@ -1271,8 +1348,47 @@ module BtopState
         give back pss_result
     end
 
-    to read_text_status(read_text_status_path)
+    to stat_identity_matches(stat_identity_before, stat_identity_after)
+        if is_record(stat_identity_before) is no or is_record(stat_identity_after) is no then
+            give back no
+        end
+        if field(stat_identity_before, "kind", "") is not field(stat_identity_after, "kind", "") then
+            give back no
+        end
+        if field(stat_identity_before, "is_symlink", no) is not field(stat_identity_after, "is_symlink", no) then
+            give back no
+        end
+        if number_field(stat_identity_before, "size", 0) is not number_field(stat_identity_after, "size", 0) then
+            give back no
+        end
+        for each stat_identity_key in ["inode", "dev", "uid", "gid", "mode", "mtime"]
+            set stat_identity_left to field(stat_identity_before, stat_identity_key, nothing)
+            set stat_identity_right to field(stat_identity_after, stat_identity_key, nothing)
+            if stat_identity_left is not nothing and stat_identity_right is not nothing then
+                if stat_identity_left is not stat_identity_right then
+                    give back no
+                end
+            end
+        end
+        give back yes
+    end
+
+    to read_text_status_limited(read_text_status_path, read_text_status_limit)
         set read_text_status_result to {ok: no, text: "", message: "", too_large: no, irregular: no}
+        set read_text_status_limit_safe to read_text_status_limit
+        if is_number(read_text_status_limit_safe) is no then
+            set read_text_status_limit_safe to MAX_STATE_BYTES
+        end
+        if read_text_status_limit_safe is not read_text_status_limit_safe then
+            set read_text_status_limit_safe to MAX_STATE_BYTES
+        end
+        if read_text_status_limit_safe < 1 then
+            set read_text_status_limit_safe to MAX_STATE_BYTES
+        end
+        if read_text_status_limit_safe > MAX_STATE_BYTES then
+            set read_text_status_limit_safe to MAX_STATE_BYTES
+        end
+        set read_text_status_limit_safe to math.floor(read_text_status_limit_safe)
         if is_text(read_text_status_path) is no then
             set read_text_status_result.message to "no path given"
             give back read_text_status_result
@@ -1292,8 +1408,8 @@ module BtopState
             set read_text_status_result.message to "path is not a regular file"
             give back read_text_status_result
         end
-        if read_text_status_stat.size > MAX_STATE_BYTES then
-            set read_text_status_result.message to "file is too large (limit " + to_text(MAX_STATE_BYTES) + " bytes)"
+        if read_text_status_stat.size > read_text_status_limit_safe then
+            set read_text_status_result.message to "file is too large (limit " + to_text(read_text_status_limit_safe) + " bytes)"
             set read_text_status_result.too_large to yes
             give back read_text_status_result
         end
@@ -1319,7 +1435,7 @@ module BtopState
                 set read_text_status_result.text to ""
                 set read_text_status_result.irregular to yes
                 set read_text_status_result.message to "path changed to a non-regular file during read"
-            else if read_text_status_stat.ok is yes and read_text_status_after.size is not read_text_status_stat.size then
+            else if stat_identity_matches(read_text_status_stat, read_text_status_after) is no then
                 set read_text_status_result.ok to no
                 set read_text_status_result.text to ""
                 set read_text_status_result.message to "path changed during read"
@@ -1338,11 +1454,11 @@ module BtopState
             end
         end
         if read_text_status_result.ok is yes then
-            if text_too_large(read_text_status_result.text) is yes then
+            if length(bytes.from_text(read_text_status_result.text)) > read_text_status_limit_safe then
                 set read_text_status_result.ok to no
                 set read_text_status_result.text to ""
                 set read_text_status_result.too_large to yes
-                set read_text_status_result.message to "file is too large (limit " + to_text(MAX_STATE_BYTES) + " bytes)"
+                set read_text_status_result.message to "file is too large (limit " + to_text(read_text_status_limit_safe) + " bytes)"
             end
         end
         if read_text_status_result.ok is yes then
@@ -1357,6 +1473,10 @@ module BtopState
             end
         end
         give back read_text_status_result
+    end
+
+    to read_text_status(read_text_status_path)
+        give back read_text_status_limited(read_text_status_path, MAX_STATE_BYTES)
     end
 
     to remove_file_quiet(remove_file_quiet_path)
@@ -1384,22 +1504,93 @@ module BtopState
         give back nothing
     end
 
+    to internal_pid_stat_text(ipst_path)
+        // Dedicated kernel /proc/<root>/self/stat reader used only for PID
+        // identity. This is the sole path allowed to traverse the kernel-owned
+        // self symlink, and it is never reachable from general path validation.
+        if is_text(ipst_path) is no then
+            give back ""
+        end
+        if length(ipst_path) > MAX_STATE_PATH_LENGTH then
+            give back ""
+        end
+        if length(bytes.from_text(ipst_path)) > MAX_STATE_PATH_LENGTH then
+            give back ""
+        end
+        if has_control_chars(ipst_path) is yes then
+            give back ""
+        end
+        if text.trim(ipst_path) is not ipst_path then
+            give back ""
+        end
+        if path_has_traversal(ipst_path) is yes then
+            give back ""
+        end
+        // Allow only the exact kernel-owned identity paths. Any arbitrary
+        // attacker-selected */self/stat path is rejected rather than read.
+        if ipst_path is not "/proc/self/stat" and ipst_path is not "/self/stat" then
+            give back ""
+        end
+        // lstat every parent component except the kernel-owned final `self`
+        // symlink; fail closed if a parent is a symlink or non-directory.
+        set ipst_parent to "/proc"
+        if ipst_path is "/self/stat" then
+            set ipst_parent to "/"
+        end
+        if ipst_parent is not "/" then
+            set ipst_parent_stat to path_stat_status(ipst_parent)
+            if ipst_parent_stat.ok is no or ipst_parent_stat.is_symlink is yes or ipst_parent_stat.kind is not "directory" then
+                give back ""
+            end
+        end
+        set ipst_before to path_stat_status(ipst_path)
+        if ipst_before.ok is no or ipst_before.is_symlink is yes or ipst_before.kind is not "file" then
+            give back ""
+        end
+        if ipst_before.size > MAX_PID_STAT_BYTES then
+            give back ""
+        end
+        set ipst_text to ""
+        try
+            set ipst_text to files.read(ipst_path)
+        catch ipst_problem
+            give back ""
+        end
+        if length(bytes.from_text(ipst_text)) > MAX_PID_STAT_BYTES then
+            give back ""
+        end
+        set ipst_after to path_stat_status(ipst_path)
+        if ipst_after.ok is no or ipst_after.is_symlink is yes or ipst_after.kind is not "file" then
+            give back ""
+        end
+        if ipst_after.size > MAX_PID_STAT_BYTES then
+            give back ""
+        end
+        if stat_identity_matches(ipst_before, ipst_after) is no then
+            give back ""
+        end
+        give back ipst_text
+    end
+
     to current_pid(current_pid_root)
         set current_pid_stat_path to "/proc/self/stat"
         if is_text(current_pid_root) then
-            set current_pid_root_clean to text.trim(current_pid_root)
-            if current_pid_root_clean is not "" then
-                if current_pid_root_clean is "/" then
-                    set current_pid_stat_path to "/self/stat"
-                else
-                    set current_pid_stat_path to current_pid_root_clean + "/self/stat"
-                end
+            if length(current_pid_root) > MAX_STATE_PATH_LENGTH then
+                give back 0
+            end
+            if current_pid_root is "/" then
+                set current_pid_stat_path to "/self/stat"
+            else if current_pid_root is "/proc" then
+                set current_pid_stat_path to "/proc/self/stat"
+            else if current_pid_root is not "" then
+                // Reject relative or attacker-controlled proc roots.
+                give back 0
             end
         end
         set current_pid_pid to 0
-        set current_pid_status to read_text_status(current_pid_stat_path)
-        if current_pid_status.ok is yes then
-            set current_pid_words to text.split(text.replace(current_pid_status.text, "\t", " "), " ")
+        set current_pid_status_text to internal_pid_stat_text(current_pid_stat_path)
+        if is_text(current_pid_status_text) is yes and length(bytes.from_text(current_pid_status_text)) <= MAX_STATE_BYTES then
+            set current_pid_words to text.split(text.replace(current_pid_status_text, "\t", " "), " ")
             if length(current_pid_words) > 0 then
                 set current_pid_token to text.trim(current_pid_words[0])
                 if regex.is_match(current_pid_token, "\\A[0-9]+\\z") then
@@ -1486,28 +1677,42 @@ module BtopState
         if files.exists(pi_pid_path) is no then
             give back pi_result
         end
-        set pi_result.alive to yes
+        // Liveness requires a readable, structurally parsed stat record.
+        // Existing-but-unreadable PID entries (hidepid, permissions, races,
+        // or a regular file named <pid>) are not live evidence.
         set pi_stat_read to read_text_status(pi_pid_path + "/stat")
         if pi_stat_read.ok is no then
             give back pi_result
         end
-        set pi_result.available to yes
-        set pi_result.boot_id to proc_boot_id(pi_root)
         set pi_stat_text to pi_stat_read.text
         set pi_close to text.last_index_of(pi_stat_text, ")")
-        if pi_close is not nothing then
-            set pi_rest to text.slice(pi_stat_text, pi_close + 1, length(pi_stat_text) - pi_close - 1)
-            set pi_fields to split_state_words(pi_rest)
-            if length(pi_fields) > 19 then
-                if pi_fields[0] is "Z" then
-                    set pi_result.zombie to yes
-                    set pi_result.alive to no
-                end
-                set pi_start to pi_fields[19]
-                if regex.is_match(pi_start, "\\A[0-9]+\\z") and length(pi_start) <= 16 then
-                    set pi_result.start_time to pi_start
-                end
-            end
+        if pi_close is nothing then
+            give back pi_result
+        end
+        set pi_rest to text.slice(pi_stat_text, pi_close + 1, length(pi_stat_text) - pi_close - 1)
+        set pi_fields to split_state_words(pi_rest)
+        if length(pi_fields) <= 19 then
+            give back pi_result
+        end
+        // Field 3 is the one-letter process state; reject malformed stat
+        // records rather than treating arbitrary trailing tokens as live.
+        if regex.is_match(pi_fields[0], "\\A[A-Za-z]\\z") is no then
+            give back pi_result
+        end
+        set pi_start to pi_fields[19]
+        if regex.is_match(pi_start, "\\A[0-9]+\\z") is no or length(pi_start) > 16 then
+            give back pi_result
+        end
+        set pi_result.available to yes
+        set pi_result.boot_id to proc_boot_id(pi_root)
+        set pi_result.start_time to pi_start
+        if pi_fields[0] is "Z" then
+            set pi_result.zombie to yes
+            set pi_result.alive to no
+        else if pi_fields[0] is "" then
+            set pi_result.alive to no
+        else
+            set pi_result.alive to yes
         end
         give back pi_result
     end
@@ -2454,7 +2659,11 @@ module BtopState
             end
             give back {ok: no, kind: "read_error", payload: nothing, history: nothing, message: "cannot read checkpoint: " + read_checkpoint_content.message}
         end
-        set read_checkpoint_lines to split_lines(read_checkpoint_content.text)
+        set read_checkpoint_split to split_lines_bounded(read_checkpoint_content.text)
+        if read_checkpoint_split.truncated is yes then
+            give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "checkpoint has too many lines"}
+        end
+        set read_checkpoint_lines to read_checkpoint_split.lines
         if length(read_checkpoint_lines) is 0 then
             give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "checkpoint is empty"}
         end
@@ -2499,7 +2708,11 @@ module BtopState
             end
             give back {ok: no, message: "cannot read checkpoint for backup: " + backup_checkpoint_read.message}
         end
-        set backup_checkpoint_lines to split_lines(backup_checkpoint_read.text)
+        set backup_checkpoint_split to split_lines_bounded(backup_checkpoint_read.text)
+        if backup_checkpoint_split.truncated is yes then
+            give back {ok: no, message: "existing checkpoint has too many lines; backup skipped"}
+        end
+        set backup_checkpoint_lines to backup_checkpoint_split.lines
         if length(backup_checkpoint_lines) is 0 then
             give back {ok: no, message: "existing checkpoint is empty; backup skipped"}
         end
@@ -2570,12 +2783,15 @@ module BtopState
         end
         set managed_read to read_text_status(managed_path)
         if managed_read.ok is yes then
-            set managed_lines to split_lines(managed_read.text)
-            if length(managed_lines) > 0 then
-                set managed_loaded to load_payload(managed_lines[0])
-                if managed_loaded.ok is yes then
-                    if checkpoint_valid(managed_loaded.payload) is yes then
-                        give back yes
+            set managed_split to split_lines_bounded(managed_read.text)
+            if managed_split.truncated is no then
+                set managed_lines to managed_split.lines
+                if length(managed_lines) > 0 then
+                    set managed_loaded to load_payload(managed_lines[0])
+                    if managed_loaded.ok is yes then
+                        if checkpoint_valid(managed_loaded.payload) is yes then
+                            give back yes
+                        end
                     end
                 end
             end
@@ -2619,6 +2835,9 @@ module BtopState
             give back no
         end
         set managed_rot_backup to managed_path + BACKUP_SUFFIX
+        if path_valid(managed_rot_backup) is no then
+            give back no
+        end
         if files.exists(managed_rot_backup) is no then
             give back no
         end
@@ -2658,12 +2877,15 @@ module BtopState
             set write_checkpoint_existing_valid to no
             set write_checkpoint_read to read_text_status(write_checkpoint_path)
             if write_checkpoint_read.ok is yes then
-                set write_checkpoint_lines to split_lines(write_checkpoint_read.text)
-                if length(write_checkpoint_lines) > 0 then
-                    set write_checkpoint_loaded to load_payload(write_checkpoint_lines[0])
-                    if write_checkpoint_loaded.ok is yes then
-                        if checkpoint_valid(write_checkpoint_loaded.payload) is yes then
-                            set write_checkpoint_existing_valid to yes
+                set write_checkpoint_split to split_lines_bounded(write_checkpoint_read.text)
+                if write_checkpoint_split.truncated is no then
+                    set write_checkpoint_lines to write_checkpoint_split.lines
+                    if length(write_checkpoint_lines) > 0 then
+                        set write_checkpoint_loaded to load_payload(write_checkpoint_lines[0])
+                        if write_checkpoint_loaded.ok is yes then
+                            if checkpoint_valid(write_checkpoint_loaded.payload) is yes then
+                                set write_checkpoint_existing_valid to yes
+                            end
                         end
                     end
                 end
@@ -3384,7 +3606,12 @@ module BtopState
             give back read_lock_records_result
         end
         set read_lock_records_raw to read_lock_records_read.text
-        set read_lock_records_lines to split_lines(read_lock_records_raw)
+        set read_lock_records_split to split_lines_bounded(read_lock_records_raw)
+        if read_lock_records_split.truncated is yes then
+            set read_lock_records_result.message to "lock has too many records"
+            give back read_lock_records_result
+        end
+        set read_lock_records_lines to read_lock_records_split.lines
         set read_lock_records_unterminated to not text.ends_with(read_lock_records_raw, "\n")
         set read_lock_records_index to 0
         while read_lock_records_index < length(read_lock_records_lines)
@@ -3484,7 +3711,7 @@ module BtopState
             give back no
         end
         set lol_identity to proc_identity(lol_owner_pid, lol_root)
-        if lol_identity.alive is no then
+        if lol_identity.available is no or lol_identity.alive is no then
             give back no
         end
         // Only the host /proc tree is trusted as process-identity evidence.
@@ -3568,33 +3795,158 @@ module BtopState
         give back no
     end
 
+    to lock_record_version_mismatch_only(lrv_owner)
+        if is_record(lrv_owner) is no then
+            give back no
+        end
+        if has_field(lrv_owner, "version") is no then
+            give back no
+        end
+        set lrv_version to field(lrv_owner, "version", nothing)
+        if is_text(lrv_version) is no then
+            give back no
+        end
+        if text.trim(lrv_version) is "" then
+            give back no
+        end
+        if text_within_limit(lrv_version, MAX_STATE_TEXT_LENGTH) is no then
+            give back no
+        end
+        if lrv_version is STATE_APP_VERSION then
+            give back no
+        end
+        set lrv_copy to lrv_owner
+        set lrv_copy.version to STATE_APP_VERSION
+        give back lock_valid(lrv_copy)
+    end
+
+    to read_lock_records_tolerant(rlrt_path)
+        set rlrt_result to {ok: no, records: [], version_mismatch: no, torn: no, message: ""}
+        set rlrt_read to read_text_status(rlrt_path)
+        if rlrt_read.ok is no then
+            set rlrt_result.message to rlrt_read.message
+            give back rlrt_result
+        end
+        set rlrt_raw to rlrt_read.text
+        set rlrt_split to split_lines_bounded(rlrt_raw)
+        if rlrt_split.truncated is yes then
+            set rlrt_result.message to "lock has too many records"
+            give back rlrt_result
+        end
+        set rlrt_lines to rlrt_split.lines
+        set rlrt_unterminated to not text.ends_with(rlrt_raw, "\n")
+        set rlrt_index to 0
+        while rlrt_index < length(rlrt_lines)
+            set rlrt_line to rlrt_lines[rlrt_index]
+            set rlrt_trimmed to text.trim(rlrt_line)
+            if rlrt_trimmed is not "" then
+                set rlrt_is_last to rlrt_index is length(rlrt_lines) - 1
+                set rlrt_maybe_torn to no
+                if rlrt_is_last is yes and rlrt_unterminated is yes and text.starts_with(rlrt_trimmed, "{") then
+                    set rlrt_maybe_torn to yes
+                end
+                if length(rlrt_result.records) >= MAX_LOCK_RECORDS then
+                    set rlrt_result.message to "lock has too many records"
+                    give back rlrt_result
+                end
+                set rlrt_owner to nothing
+                set rlrt_parsed to yes
+                if json_structure_bounded(rlrt_trimmed) is no then
+                    if rlrt_maybe_torn is yes then
+                        set rlrt_result.torn to yes
+                        set rlrt_parsed to no
+                    else
+                        set rlrt_result.message to "lock JSON exceeds structural limits"
+                        give back rlrt_result
+                    end
+                end
+                if rlrt_parsed is yes then
+                    try
+                        set rlrt_owner to json.parse(rlrt_trimmed)
+                    catch rlrt_error
+                        set rlrt_owner to nothing
+                        set rlrt_parsed to no
+                    end
+                    if rlrt_parsed is no then
+                        if rlrt_maybe_torn is yes then
+                            set rlrt_result.torn to yes
+                        else
+                            set rlrt_result.message to "lock is not valid JSON"
+                            give back rlrt_result
+                        end
+                    end
+                end
+                if rlrt_parsed is yes then
+                    if is_record(rlrt_owner) is no then
+                        set rlrt_result.message to "lock payload is not an object"
+                        give back rlrt_result
+                    end
+                    if lock_valid(rlrt_owner) is yes then
+                        set rlrt_result.records to push(rlrt_result.records, rlrt_owner)
+                    else if lock_record_version_mismatch_only(rlrt_owner) is yes then
+                        set rlrt_result.version_mismatch to yes
+                        set rlrt_result.records to push(rlrt_result.records, rlrt_owner)
+                    else
+                        set rlrt_result.message to "lock payload is invalid"
+                        give back rlrt_result
+                    end
+                end
+            end
+            set rlrt_index to rlrt_index + 1
+        end
+        if length(rlrt_result.records) is 0 then
+            if rlrt_result.torn is yes then
+                set rlrt_result.message to "lock has only a torn final record"
+            else
+                set rlrt_result.message to "lock is empty"
+            end
+            give back rlrt_result
+        end
+        set rlrt_result.ok to yes
+        give back rlrt_result
+    end
+
     to lock_stale(lock_stale_path, lock_stale_root)
         if path_valid(lock_stale_path) is no then
             give back yes
         end
+        set lock_stale_owner to nothing
         set lock_stale_current to read_lock(lock_stale_path)
-        if lock_stale_current.ok is no then
-            give back yes
+        if lock_stale_current.ok is yes then
+            set lock_stale_owner to lock_stale_current.owner
+        else
+            set lock_stale_tolerant to read_lock_records_tolerant(lock_stale_path)
+            if lock_stale_tolerant.ok is no or lock_stale_tolerant.version_mismatch is no then
+                give back yes
+            end
+            set lock_stale_owner to lock_stale_tolerant.records[0]
         end
-        set lock_stale_owner_pid to number_field(lock_stale_current.owner, "pid", 0)
+        set lock_stale_owner_pid to number_field(lock_stale_owner, "pid", 0)
         if lock_stale_owner_pid <= 0 then
             give back yes
         end
-        give back not lock_owner_live(lock_stale_current.owner, lock_stale_root)
+        give back not lock_owner_live(lock_stale_owner, lock_stale_root)
     end
 
     to lock_stale_aged(lock_stale_aged_path, lock_stale_aged_root, lock_stale_aged_max_age)
         if path_valid(lock_stale_aged_path) is no then
             give back yes
         end
-        if lock_stale(lock_stale_aged_path, lock_stale_aged_root) is yes then
-            give back yes
-        end
+        set lock_stale_aged_owner to nothing
         set lock_stale_aged_current to read_lock(lock_stale_aged_path)
-        if lock_stale_aged_current.ok is no then
+        if lock_stale_aged_current.ok is yes then
+            set lock_stale_aged_owner to lock_stale_aged_current.owner
+        else
+            set lock_stale_aged_tolerant to read_lock_records_tolerant(lock_stale_aged_path)
+            if lock_stale_aged_tolerant.ok is no or lock_stale_aged_tolerant.version_mismatch is no then
+                give back yes
+            end
+            set lock_stale_aged_owner to lock_stale_aged_tolerant.records[0]
+        end
+        if lock_owner_live(lock_stale_aged_owner, lock_stale_aged_root) is no then
             give back yes
         end
-        set lock_stale_aged_heartbeat to number_field(lock_stale_aged_current.owner, "heartbeat", nothing)
+        set lock_stale_aged_heartbeat to number_field(lock_stale_aged_owner, "heartbeat", nothing)
         if lock_stale_aged_heartbeat is nothing then
             give back no
         end
@@ -3618,72 +3970,176 @@ module BtopState
             give back aclc_result
         end
         set aclc_current to read_lock(aclc_path)
+        set aclc_owner to nothing
         if aclc_current.ok is yes then
-            set aclc_result.owner to aclc_current.owner
-            set aclc_owner_pid to number_field(aclc_current.owner, "pid", 0)
-            if aclc_owner_pid > 0 and aclc_owner_pid is not aclc_pid then
-                if lock_owner_live(aclc_current.owner, aclc_root) is yes then
-                    set aclc_reclaim to no
-                    if number_or_value(aclc_max_age, 0) > 0 then
-                        set aclc_reclaim to lock_stale_aged(aclc_path, aclc_root, aclc_max_age)
-                    end
-                    if aclc_reclaim is yes then
-                        set aclc_result.stale to yes
-                    else
-                        set aclc_result.conflict to yes
-                        set aclc_result.message to "another btop-rb is already running (pid " + to_text(aclc_owner_pid) + ")"
-                    end
-                else
-                    set aclc_result.stale to yes
-                end
-            else if aclc_owner_pid is not aclc_pid then
-                set aclc_result.stale to yes
-            else if lock_owner_live(aclc_current.owner, aclc_root) is no then
-                // Same PID but different process start time/boot id: PID reuse.
-                set aclc_result.stale to yes
-            end
+            set aclc_owner to aclc_current.owner
         else if checkpoint_path_managed(aclc_path) is yes then
             set aclc_result.conflict to yes
             set aclc_result.message to "lock path contains a btop-rb checkpoint; refusing to overwrite " + aclc_path
-        else if aclc_force is not yes then
-            set aclc_result.conflict to yes
-            set aclc_result.message to "refusing to overwrite non-lock file " + aclc_path + " without --force"
+            give back aclc_result
         else
+            // Accept structurally valid lock records from other builds as
+            // stale/conflicting by liveness instead of an unbounded refusal.
+            set aclc_tolerant to read_lock_records_tolerant(aclc_path)
+            if aclc_tolerant.ok is yes and aclc_tolerant.version_mismatch is yes then
+                set aclc_owner to aclc_tolerant.records[0]
+            else if aclc_force is not yes then
+                set aclc_result.conflict to yes
+                set aclc_result.message to "refusing to overwrite non-lock file " + aclc_path + " without --force"
+                give back aclc_result
+            else
+                set aclc_result.stale to yes
+                give back aclc_result
+            end
+        end
+        set aclc_result.owner to aclc_owner
+        set aclc_owner_pid to number_field(aclc_owner, "pid", 0)
+        if aclc_owner_pid > 0 and aclc_owner_pid is not aclc_pid then
+            if lock_owner_live(aclc_owner, aclc_root) is yes then
+                set aclc_reclaim to no
+                if number_or_value(aclc_max_age, 0) > 0 then
+                    set aclc_reclaim to lock_stale_aged(aclc_path, aclc_root, aclc_max_age)
+                end
+                if aclc_reclaim is yes then
+                    set aclc_result.stale to yes
+                else
+                    set aclc_result.conflict to yes
+                    set aclc_result.message to "another btop-rb is already running (pid " + to_text(aclc_owner_pid) + ")"
+                end
+            else
+                set aclc_result.stale to yes
+            end
+        else if aclc_owner_pid is not aclc_pid then
+            set aclc_result.stale to yes
+        else if lock_owner_live(aclc_owner, aclc_root) is no then
+            // Same PID but different process start time/boot id: PID reuse.
             set aclc_result.stale to yes
         end
         give back aclc_result
     end
 
-    to retire_lock_file(retire_lock_file_path)
-        // Move the old lock onto a freshly created exclusive temp path before
-        // deleting so a pre-planted symlink can never be followed and a
-        // concurrent reader never sees a half-deleted canonical path.
-        set retire_lock_file_reserved to write_temp_exclusive(retire_lock_file_path, "reclaim", "")
-        if retire_lock_file_reserved.ok is yes then
-            set retire_lock_file_rotate to retire_lock_file_reserved.path
-            try
-                files.rename(retire_lock_file_path, retire_lock_file_rotate)
-            catch error of Error retire_lock_file_problem
-                set retire_lock_file_rotate to ""
+    to lock_file_owner_matches(lfom_path, lfom_expected)
+        if lfom_expected is nothing then
+            // Without a concrete expected owner, never blind-delete a valid
+            // lock record. Callers retiring real locks must pass the record
+            // they observed so a fresh replacement cannot be destroyed.
+            set lfom_unscoped to read_lock_records(lfom_path)
+            if lfom_unscoped.ok is yes then
+                give back no
             end
-            if retire_lock_file_rotate is not "" then
-                // The reserved path is ours; unlink whatever was moved onto
-                // it (including a symlink itself) without following it.
-                try
-                    files.delete(retire_lock_file_rotate)
-                catch retire_lock_file_cleanup_error
-                    remove_file_quiet(retire_lock_file_rotate)
-                end
-                give back nothing
-            else
-                remove_file_quiet(retire_lock_file_reserved.path)
+            set lfom_unscoped_tolerant to read_lock_records_tolerant(lfom_path)
+            if lfom_unscoped_tolerant.ok is yes then
+                give back no
+            end
+            give back yes
+        end
+        // Valid append logs can include a torn final record; accept those via
+        // the normal reader, then fall back to the version-tolerant reader
+        // for structurally valid records from other builds.
+        set lfom_read to read_lock_records(lfom_path)
+        if lfom_read.ok is no then
+            set lfom_read to read_lock_records_tolerant(lfom_path)
+        end
+        if lfom_read.ok is no then
+            give back no
+        end
+        set lfom_expected_pid to number_field(lfom_expected, "pid", 0)
+        set lfom_expected_session to text_field(lfom_expected, "session", "")
+        set lfom_expected_start to text_field(lfom_expected, "proc_start", "")
+        set lfom_expected_version to text_field(lfom_expected, "version", "")
+        set lfom_expected_heartbeat to number_field(lfom_expected, "heartbeat", -1)
+        for each lfom_owner in lfom_read.records
+            if number_field(lfom_owner, "pid", 0) is lfom_expected_pid and text_field(lfom_owner, "session", "") is lfom_expected_session and text_field(lfom_owner, "proc_start", "") is lfom_expected_start and text_field(lfom_owner, "version", "") is lfom_expected_version and number_field(lfom_owner, "heartbeat", -1) is lfom_expected_heartbeat then
+                give back yes
             end
         end
-        remove_file_quiet(retire_lock_file_path)
-        give back nothing
+        give back no
+    end
+
+    to retire_lock_file_checked(rmf_path, rmf_expected)
+        set rmf_result to {ok: no, message: ""}
+        if is_text(rmf_path) is no or text.trim(rmf_path) is "" or path_valid(rmf_path) is no then
+            set rmf_result.message to "invalid lock path"
+            give back rmf_result
+        end
+        set rmf_stat to path_stat_status(rmf_path)
+        if rmf_stat.ok is no then
+            set rmf_result.message to "cannot stat lock for retirement: " + rmf_stat.message
+            give back rmf_result
+        end
+        if rmf_stat.is_symlink is yes or rmf_stat.kind is not "file" then
+            set rmf_result.message to "refusing to retire non-regular lock path " + rmf_path
+            give back rmf_result
+        end
+        if lock_file_owner_matches(rmf_path, rmf_expected) is no then
+            set rmf_result.message to "lock changed before retirement: " + rmf_path
+            give back rmf_result
+        end
+        set rmf_reserved to write_temp_exclusive(rmf_path, "reclaim", "")
+        if rmf_reserved.ok is no then
+            set rmf_result.message to "cannot reserve retirement temp: " + rmf_reserved.message
+            give back rmf_result
+        end
+        set rmf_rotate to rmf_reserved.path
+        // Re-read and re-check immediately before moving the canonical path.
+        set rmf_pre_move to path_stat_status(rmf_path)
+        if rmf_pre_move.ok is no or rmf_pre_move.is_symlink is yes or rmf_pre_move.kind is not "file" or lock_file_owner_matches(rmf_path, rmf_expected) is no then
+            remove_file_quiet(rmf_rotate)
+            set rmf_result.message to "lock changed before retirement: " + rmf_path
+            give back rmf_result
+        end
+        set rmf_moved to no
+        try
+            files.rename(rmf_path, rmf_rotate)
+            set rmf_moved to yes
+        catch error of Error rmf_move_problem
+            set rmf_result.message to "cannot move lock for retirement: " + rmf_move_problem.message
+        end
+        if rmf_moved is no then
+            // Only our exclusive reserved temp is removed; never the canonical
+            // path, which may now belong to a fresh live owner.
+            remove_file_quiet(rmf_rotate)
+            give back rmf_result
+        end
+        set rmf_moved_stat to path_stat_status(rmf_rotate)
+        if rmf_moved_stat.ok is no or rmf_moved_stat.is_symlink is yes or rmf_moved_stat.kind is not "file" then
+            set rmf_result.message to "retired lock temp changed unexpectedly: " + rmf_rotate
+            give back rmf_result
+        end
+        if lock_file_owner_matches(rmf_rotate, rmf_expected) is no then
+            set rmf_result.message to "lock changed during retirement: " + rmf_path
+            give back rmf_result
+        end
+        try
+            files.delete(rmf_rotate)
+        catch rmf_delete_problem
+            remove_file_quiet(rmf_rotate)
+        end
+        if files.exists(rmf_rotate) is yes then
+            set rmf_result.message to "cannot remove retired lock temp: " + rmf_rotate
+            give back rmf_result
+        end
+        set rmf_result.ok to yes
+        give back rmf_result
+    end
+
+    to retire_lock_file(retire_lock_file_path)
+        give back retire_lock_file_checked(retire_lock_file_path, nothing)
     end
 
     to acquire_lock_internal(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age, acquire_lock_internal_force)
+        set ali_internal_attempt to 0
+        while ali_internal_attempt < MAX_LOCK_ACQUIRE_RETRIES
+            set ali_internal_result to acquire_lock_attempt(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age, acquire_lock_internal_force)
+            if field(ali_internal_result, "retry", no) is no then
+                give back ali_internal_result
+            end
+            set ali_internal_attempt to ali_internal_attempt + 1
+        end
+        give back {ok: no, acquired: no, stale: no, owner: nothing, message: "cannot acquire lock after " + to_text(MAX_LOCK_ACQUIRE_RETRIES) + " contention retries: " + to_text(acquire_lock_internal_path)}
+    end
+
+    to acquire_lock_attempt(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age, acquire_lock_internal_force)
         if is_text(acquire_lock_internal_path) is no then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
         end
@@ -3716,7 +4172,10 @@ module BtopState
             if ali_existing.ok is yes or ali_torn_only is yes then
                 if ali_torn_only is yes then
                     set ali_stale to yes
-                    retire_lock_file(acquire_lock_internal_path)
+                    set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, nothing)
+                    if ali_retire.ok is no then
+                        give back {ok: no, acquired: no, stale: ali_stale, owner: nothing, message: "cannot retire stale lock " + acquire_lock_internal_path + ": " + ali_retire.message}
+                    end
                 else
                     set ali_active to lock_active_record(ali_existing.records, acquire_lock_internal_root, acquire_lock_internal_max_age)
                     if ali_active is not nothing then
@@ -3725,14 +4184,24 @@ module BtopState
                             give back {ok: no, acquired: no, stale: no, owner: ali_active, message: "another btop-rb is already running (pid " + to_text(ali_active_pid) + ")"}
                         end
                         // Same process: retire the old record before appending a new session.
-                        retire_lock_file(acquire_lock_internal_path)
+                        set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_active)
+                        if ali_retire.ok is no then
+                            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_active, message: "cannot retire existing lock " + acquire_lock_internal_path + ": " + ali_retire.message}
+                        end
                     else
                         set ali_stale to yes
                         // A torn trailing append must be cleared before appending
                         // a fresh record, otherwise the new line concatenates onto
                         // the partial JSON and corrupts the whole log.
                         if ali_existing.torn is yes then
-                            retire_lock_file(acquire_lock_internal_path)
+                            set ali_torn_expected to nothing
+                            if length(ali_existing.records) > 0 then
+                                set ali_torn_expected to ali_existing.records[0]
+                            end
+                            set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_torn_expected)
+                            if ali_retire.ok is no then
+                                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_torn_expected, message: "cannot retire stale lock " + acquire_lock_internal_path + ": " + ali_retire.message}
+                            end
                         end
                     end
                 end
@@ -3740,11 +4209,37 @@ module BtopState
                 if checkpoint_path_managed(acquire_lock_internal_path) is yes then
                     give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock path contains a btop-rb checkpoint; refusing to overwrite " + acquire_lock_internal_path}
                 end
-                if acquire_lock_internal_force is not yes then
+                // A structurally valid btop-rb lock record from another build
+                // differs only by its version field. Treat it as stale or
+                // conflicting by liveness instead of requiring --force forever.
+                set ali_tolerant to read_lock_records_tolerant(acquire_lock_internal_path)
+                if ali_tolerant.ok is yes and ali_tolerant.version_mismatch is yes then
+                    set ali_tolerant_active to lock_active_record(ali_tolerant.records, acquire_lock_internal_root, acquire_lock_internal_max_age)
+                    if ali_tolerant_active is not nothing then
+                        set ali_tolerant_pid to number_field(ali_tolerant_active, "pid", 0)
+                        if ali_tolerant_pid is not acquire_lock_internal_pid then
+                            give back {ok: no, acquired: no, stale: no, owner: ali_tolerant_active, message: "another btop-rb is already running (pid " + to_text(ali_tolerant_pid) + ")"}
+                        end
+                        set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_tolerant_active)
+                        if ali_retire.ok is no then
+                            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_tolerant_active, message: "cannot retire version-mismatched lock " + acquire_lock_internal_path + ": " + ali_retire.message}
+                        end
+                    else
+                        set ali_stale to yes
+                        set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_tolerant.records[0])
+                        if ali_retire.ok is no then
+                            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_tolerant.records[0], message: "cannot retire version-mismatched lock " + acquire_lock_internal_path + ": " + ali_retire.message}
+                        end
+                    end
+                else if acquire_lock_internal_force is not yes then
                     give back {ok: no, acquired: no, stale: no, owner: nothing, message: "refusing to overwrite non-lock file " + acquire_lock_internal_path + " without --force"}
+                else
+                    set ali_stale to yes
+                    set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, nothing)
+                    if ali_retire.ok is no then
+                        give back {ok: no, acquired: no, stale: ali_stale, owner: nothing, message: "cannot retire non-lock file " + acquire_lock_internal_path + ": " + ali_retire.message}
+                    end
                 end
-                set ali_stale to yes
-                retire_lock_file(acquire_lock_internal_path)
             end
         end
         // Create a missing lock atomically with O_CREAT|O_EXCL via
@@ -3764,9 +4259,9 @@ module BtopState
             if ali_created.ok is yes then
                 set ali_claim_created to yes
             else if text.contains(ali_created.message, "already exists") then
-                // Another writer won the create race; re-evaluate the now
-                // existing path (including its lstat type) from the top.
-                give back acquire_lock_internal(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age, acquire_lock_internal_force)
+                // Another writer won the create race. Signal the bounded
+                // iterative retry in acquire_lock_internal without recursion.
+                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock create contended", retry: yes}
             else
                 give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_created.message}
             end
@@ -4091,8 +4586,13 @@ module BtopState
         end
         set lock_status_current to read_lock(lock_status_path)
         if lock_status_current.ok is no then
-            set lock_status_result.message to lock_status_current.message
-            give back lock_status_result
+            set lock_status_tolerant to read_lock_records_tolerant(lock_status_path)
+            if lock_status_tolerant.ok is yes and lock_status_tolerant.version_mismatch is yes then
+                set lock_status_current to {ok: yes, owner: lock_status_tolerant.records[0], message: ""}
+            else
+                set lock_status_result.message to lock_status_current.message
+                give back lock_status_result
+            end
         end
         set lock_status_result.valid to yes
         set lock_status_result.owner to lock_status_current.owner

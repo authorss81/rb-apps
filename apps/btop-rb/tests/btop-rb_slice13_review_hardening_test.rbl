@@ -1,14 +1,15 @@
-// Btop-rb Slice 13 review hardening: /proc symlink allowlist, overlong path
+// Btop-rb Slice 13 review hardening: /proc symlink rejection, overlong path
 // rejection, reset_history symlink safety, exclusive temp creation, explicit
 // clone budget failure, baseline/core consistency, bounded sanitization,
 // format_decimal magnitude preservation, and strict checksum validation.
 
-test "btop slice13: proc symlink allowlist and overlong paths fail closed"
+test "btop slice13: proc symlink paths fail closed in general validation"
     import btop_core
     import BtopState
-    expect BtopState.path_is_safe("/proc/self/stat") to be yes
-    expect BtopState.path_valid("/proc/self/stat") to be yes
-    for each bad_proc in ["/proc/self/root", "/proc/self/root/etc/passwd", "/proc/self/cwd/stat", "/proc/self/fd/0"]
+    expect BtopState.path_is_safe("/proc/self/stat") to be no
+    expect BtopState.path_valid("/proc/self/stat") to be no
+    expect BtopState.current_pid("/proc") > 0 to be yes
+    for each bad_proc in ["/proc/self/stat", "/proc/self/root", "/proc/self/root/etc/passwd", "/proc/self/cwd/stat", "/proc/self/fd/0"]
         expect BtopState.path_is_safe(bad_proc) to be no
         expect BtopState.path_valid(bad_proc) to be no
         expect BtopState.read_text_status(bad_proc).ok to be no

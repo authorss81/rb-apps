@@ -1,0 +1,147 @@
+// Btop-rb Slice 19 review hardening: shared reader limits/flags, strict
+// /proc/stat field counts, saturated near-MAX_FINITE cpu_usage math,
+// path validation before files.exists, and same-size swap regression checks.
+
+test "btop slice19: core reader delegates to shared state reader semantics"
+    import btop_core
+    import BtopState
+    set s19_nonce to text.replace(uuid.generate(), "-", "")
+    set s19_empty to "tests/fixtures/tmp-btop-s19-empty-" + s19_nonce + ".ckpt"
+    files.write(s19_empty, "")
+    set s19_state_empty to BtopState.read_text_status(s19_empty)
+    set s19_core_empty to btop_core.read_text_status(s19_empty)
+    expect s19_state_empty.ok to be no
+    expect s19_core_empty.ok to be no
+    expect s19_state_empty.irregular to be yes
+    expect s19_core_empty.irregular to be yes
+    expect text.contains(s19_core_empty.message, "empty") to be yes
+    files.delete(s19_empty)
+
+    set s19_nul to "tests/fixtures/tmp-btop-s19-nul-" + s19_nonce + ".ckpt"
+    files.write(s19_nul, "A" + bytes.text([0]) + "B")
+    set s19_state_nul to BtopState.read_text_status(s19_nul)
+    set s19_core_nul to btop_core.read_text_status(s19_nul)
+    expect s19_state_nul.ok to be no
+    expect s19_core_nul.ok to be no
+    expect s19_state_nul.irregular to be yes
+    expect s19_core_nul.irregular to be yes
+    expect text.contains(s19_core_nul.message, "binary NUL") to be yes
+    files.delete(s19_nul)
+
+    set s19_core_large to btop_core.read_text_status("tests/fixtures/proc-oversize-huge/stat")
+    expect s19_core_large.ok to be no
+    expect s19_core_large.too_large to be yes
+    expect text.contains(s19_core_large.message, "too large") to be yes
+end
+
+test "btop slice19: /proc/stat rows with extra or missing columns are invalid"
+    import btop_core
+    set s19_valid to btop_core.parse_cpu_line("cpu 100 20 30 400 50 5 6 7 8 9")
+    expect s19_valid.invalid to be no
+    expect s19_valid.total to be 618
+    set s19_extra_agg to btop_core.parse_cpu_line("cpu 100 20 30 400 50 5 6 7 8 9 10")
+    expect s19_extra_agg.invalid to be yes
+    set s19_extra_core to btop_core.parse_cpu_line("cpu0 50 10 15 200 25 2 3 4 5 6 garbage")
+    expect s19_extra_core.invalid to be yes
+    set s19_short to btop_core.parse_cpu_line("cpu 1 2 3")
+    expect s19_short.invalid to be yes
+    set s19_nonnum to btop_core.parse_cpu_line("cpu 1 2 3 4 5 6 7 8 9 abc")
+    expect s19_nonnum.invalid to be yes
+    set s19_parsed to btop_core.parse_cpu_lines(["cpu 100 20 30 400 50 5 6 7 8 9", "cpu0 50 10 15 200 25 2 3 4 5 6 trailing"])
+    expect s19_parsed.aggregate.invalid to be no
+    expect s19_parsed.cores[0].invalid to be yes
+
+    set s19_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-extra-stat-columns")
+    expect s19_snapshot.degraded to be yes
+    expect s19_snapshot.cpu.invalid to be yes
+    expect text.contains(text.join(s19_snapshot.errors, "; "), "invalid aggregate cpu counters") to be yes
+end
+
+test "btop slice19: near-MAX_FINITE cpu counters stay saturated and finite"
+    import btop_core
+    set s19_max to 1.7976931348623157e308
+    set s19_half to 8.0e307
+    set s19_prev to {total: s19_half, idle: s19_half, iowait: s19_half}
+    set s19_cur to {total: s19_max, idle: s19_max, iowait: s19_max}
+    set s19_usage to btop_core.cpu_usage(s19_prev, s19_cur)
+    expect s19_usage is s19_usage to be yes
+    expect s19_usage >= 0 to be yes
+    expect s19_usage <= 100 to be yes
+
+    set s19_zero_prev to {total: 0, idle: 0, iowait: 0}
+    set s19_idle_sat to btop_core.cpu_usage(s19_zero_prev, s19_cur)
+    expect s19_idle_sat is s19_idle_sat to be yes
+    expect s19_idle_sat >= 0 to be yes
+    expect s19_idle_sat <= 100 to be yes
+    expect s19_idle_sat to be 0
+
+    set s19_busy_prev to {total: 0, idle: s19_max, iowait: s19_max}
+    set s19_busy_cur to {total: s19_max, idle: s19_max, iowait: s19_max}
+    set s19_busy to btop_core.cpu_usage(s19_busy_prev, s19_busy_cur)
+    expect s19_busy is s19_busy to be yes
+    expect s19_busy to be 100
+
+    set s19_bad_prev to {total: 0, idle: "NaN", iowait: nothing}
+    set s19_bad_cur to {total: 1.0e308, idle: "Infinity", iowait: -1.0e308}
+    set s19_bad to btop_core.cpu_usage(s19_bad_prev, s19_bad_cur)
+    expect s19_bad is s19_bad to be yes
+    expect s19_bad >= 0 to be yes
+    expect s19_bad <= 100 to be yes
+end
+
+test "btop slice19: repair_history validates unsafe path before files.exists"
+    import btop_core
+    set s19_traverse_opts to {repair: yes, history: "../escape.ckpt", force: no, proc_root: "/proc"}
+    set s19_traverse to btop_core.repair_history(s19_traverse_opts, nothing)
+    expect s19_traverse.ok to be no
+    expect text.contains(s19_traverse.message, "invalid --history path") to be yes
+    set s19_control_opts to {repair: yes, history: "tests/fixtures/bad" + bytes.text([10]) + "name.ckpt", force: no, proc_root: "/proc"}
+    set s19_control to btop_core.repair_history(s19_control_opts, nothing)
+    expect s19_control.ok to be no
+    expect text.contains(s19_control.message, "invalid --history path") to be yes
+    set s19_empty_opts to {repair: yes, history: "", force: no, proc_root: "/proc"}
+    set s19_empty_path to btop_core.repair_history(s19_empty_opts, nothing)
+    expect s19_empty_path.ok to be no
+    expect text.contains(s19_empty_path.message, "requires --history") to be yes
+end
+
+test "btop slice19: stat identity comparison enforces optional metadata when present"
+    import BtopState
+    set s19_id_a to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111}
+    set s19_id_b to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111}
+    expect BtopState.stat_identity_matches(s19_id_a, s19_id_b) to be yes
+    set s19_id_c to {kind: "file", size: 12, is_symlink: no, inode: 202, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111}
+    expect BtopState.stat_identity_matches(s19_id_a, s19_id_c) to be no
+    set s19_id_mode to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 384, mtime: 111}
+    expect BtopState.stat_identity_matches(s19_id_a, s19_id_mode) to be no
+    set s19_id_owner to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 0, gid: 1000, mode: 420, mtime: 111}
+    expect BtopState.stat_identity_matches(s19_id_a, s19_id_owner) to be no
+    set s19_id_size to {kind: "file", size: 13, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111}
+    expect BtopState.stat_identity_matches(s19_id_a, s19_id_size) to be no
+    set s19_id_legacy_a to {kind: "file", size: 12, is_symlink: no}
+    set s19_id_legacy_b to {kind: "file", size: 12, is_symlink: no}
+    expect BtopState.stat_identity_matches(s19_id_legacy_a, s19_id_legacy_b) to be yes
+    expect BtopState.stat_identity_matches(s19_id_legacy_a, s19_id_a) to be yes
+end
+
+test "btop slice19: same-size content swaps are re-read without stale caching"
+    import btop_core
+    import BtopState
+    set s19_nonce to text.replace(uuid.generate(), "-", "")
+    set s19_swap to "tests/fixtures/tmp-btop-s19-swap-" + s19_nonce + ".ckpt"
+    set s19_first to "first-payload-0123456789"
+    set s19_second to "other-payload-9876543210"
+    expect length(bytes.from_text(s19_first)) to be length(bytes.from_text(s19_second))
+    files.write(s19_swap, s19_first)
+    set s19_read_one to btop_core.read_text_status(s19_swap)
+    expect s19_read_one.ok to be yes
+    expect s19_read_one.text to be s19_first
+    files.write(s19_swap, s19_second)
+    set s19_read_two to btop_core.read_text_status(s19_swap)
+    expect s19_read_two.ok to be yes
+    expect s19_read_two.text to be s19_second
+    set s19_state_two to BtopState.read_text_status(s19_swap)
+    expect s19_state_two.ok to be yes
+    expect s19_state_two.text to be s19_second
+    files.delete(s19_swap)
+end

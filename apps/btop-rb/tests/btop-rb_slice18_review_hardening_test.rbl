@@ -1,0 +1,395 @@
+// Btop-rb Slice 18 review hardening: honest CLI exit status, guest-time
+// accounting, parser fail-closed edges, proc liveness, lock version tolerance,
+// bounded acquisition, and safe lock retirement.
+
+test "btop slice18: failure exit codes raise and CLI statuses are honest"
+    import btop_core
+    import BtopState
+    set ec_bad to btop_core.main_with_args(["--bogus-flag"])
+    expect ec_bad.ok to be no
+    expect ec_bad.status to be 2
+    set ec_bad_message to ""
+    try
+        set ec_ignored to btop_core.exit_code(ec_bad)
+    catch error of Error ec_error
+        set ec_bad_message to ec_error.message
+    end
+    expect ec_bad_message is not "" to be yes
+    expect text.contains(ec_bad_message, "btop-rb:") to be yes
+    set ec_ok to btop_core.main_with_args(["--version"])
+    expect ec_ok.ok to be yes
+    expect btop_core.exit_code(ec_ok) to be 0
+    expect btop_core.exit_code(nothing) to be 0
+    set ec_path to "tests/fixtures/tmp-btop-s18-refused.ckpt"
+    BtopState.remove_file_quiet(ec_path)
+    BtopState.remove_file_quiet(ec_path + ".bak")
+    files.write(ec_path, "not a checkpoint\n")
+    set ec_run to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + ec_path, "--no-lock"])
+    expect ec_run.ok to be no
+    expect ec_run.status to be 1
+    expect text.contains(ec_run.message, "refusing to overwrite") to be yes
+    expect files.read(ec_path) to be "not a checkpoint\n"
+    set ec_save_message to ""
+    try
+        set ec_save_ignored to btop_core.exit_code(ec_run)
+    catch error of Error ec_save_error
+        set ec_save_message to ec_save_error.message
+    end
+    expect ec_save_message is not "" to be yes
+    expect text.contains(ec_save_message, "btop-rb:") to be yes
+    BtopState.remove_file_quiet(ec_path)
+    BtopState.remove_file_quiet(ec_path + ".bak")
+end
+
+test "btop slice18: guest counters stay display-only in CPU totals and deltas"
+    import btop_core
+    set cg_cpu to btop_core.parse_cpu_line("cpu 100 20 30 400 50 5 6 7 900000 800000")
+    expect cg_cpu.invalid to be no
+    expect cg_cpu.guest to be 900000
+    expect cg_cpu.guest_nice to be 800000
+    expect cg_cpu.total to be 618
+    expect cg_cpu.busy to be 168
+    set cg_other to btop_core.parse_cpu_line("cpu0 1 1 1 1 1 1 1 1 999999 999999")
+    expect cg_other.total to be 8
+    expect cg_other.busy to be 6
+    set cg_sum to btop_core.add_cpu(cg_cpu, cg_other)
+    expect cg_sum.guest to be 1899999
+    expect cg_sum.guest_nice to be 1799999
+    expect cg_sum.total to be 626
+    expect cg_sum.busy to be 174
+    set cg_lines to btop_core.parse_cpu_lines(["cpu0 100 20 30 400 50 5 6 7 900000 800000", "cpu1 1 1 1 1 1 1 1 1 999999 999999"])
+    expect cg_lines.aggregate.total to be 626
+    expect cg_lines.aggregate.busy to be 174
+    expect cg_lines.aggregate.guest to be 1899999
+    set cg_before to btop_core.parse_cpu_line("cpu 10 0 10 70 10 0 0 0 5 6")
+    set cg_after to btop_core.parse_cpu_line("cpu 10 0 10 70 10 0 0 0 500000 600000")
+    expect cg_after.total to be cg_before.total
+    expect btop_core.cpu_usage(cg_before, cg_after) to be 0
+    set cg_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect cg_snapshot.cpu.total to be 618
+    expect cg_snapshot.cpu.busy to be 168
+    expect cg_snapshot.cpu.guest to be 8
+    expect cg_snapshot.cpu.guest_nice to be 9
+end
+
+test "btop slice18: split_words and load/uptime parsers clamp edge inputs"
+    import btop_core
+    expect btop_core.split_words(nothing) to be []
+    expect btop_core.split_words("") to be []
+    expect btop_core.split_words(" \t\r\n ") to be []
+    expect btop_core.split_words("  a\tb\r\nc  ") to be ["a", "b", "c"]
+    expect length(btop_core.split_words("a  b\t\tc\n\nd")) to be 4
+    set sw_negative to btop_core.parse_loadavg("-1.5 -0.25 -7 2/10 42")
+    expect sw_negative.one to be 0
+    expect sw_negative.five to be 0
+    expect sw_negative.fifteen to be 0
+    expect sw_negative.running to be 2
+    expect sw_negative.total_tasks to be 10
+    expect sw_negative.last_pid to be 42
+    set sw_nonfinite to btop_core.parse_loadavg("NaN Infinity 1e999 1/2 5")
+    expect sw_nonfinite.one to be 0
+    expect sw_nonfinite.five to be 0
+    expect sw_nonfinite.fifteen to be 0
+    expect sw_nonfinite.running to be 1
+    expect sw_nonfinite.total_tasks to be 2
+    set sw_good to btop_core.parse_loadavg("0.5 0.25 0.125 3/9 77")
+    expect sw_good.one to be 0.5
+    expect sw_good.five to be 0.25
+    expect sw_good.fifteen to be 0.125
+    expect sw_good.last_pid to be 77
+    set sw_uptime to btop_core.parse_uptime("-5 1")
+    expect sw_uptime.seconds to be 0
+    expect sw_uptime.days to be 0
+    expect sw_uptime.hours to be 0
+    expect sw_uptime.minutes to be 0
+    set sw_uptime_nf to btop_core.parse_uptime("NaN Infinity")
+    expect sw_uptime_nf.seconds to be 0
+    set sw_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect sw_snapshot.load.one to be 0.42
+end
+
+test "btop slice18: duplicate meminfo keys fail closed after invalid first entries"
+    import btop_core
+    set mi_invalid_first to btop_core.parse_meminfo("MemTotal: 123\nMemFree: 10 kB\nMemTotal: 900 kB\n")
+    expect mi_invalid_first.invalid to be yes
+    expect mi_invalid_first.total to be 0
+    expect mi_invalid_first.free to be 10
+    set mi_valid_first_bad_dup to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemTotal: oops kB\nMemFree: 40 kB\n")
+    expect mi_valid_first_bad_dup.invalid to be yes
+    expect mi_valid_first_bad_dup.total to be 1000
+    expect mi_valid_first_bad_dup.free to be 40
+    set mi_duplicate_free to btop_core.parse_meminfo("MemFree: 20 kB\nMemFree: 30 kB\nMemTotal: 100 kB\n")
+    expect mi_duplicate_free.invalid to be yes
+    expect mi_duplicate_free.free to be 20
+    expect mi_duplicate_free.total to be 100
+    set mi_no_unit_dup to btop_core.parse_meminfo("MemTotal: 12\nMemTotal: 99 kB\n")
+    expect mi_no_unit_dup.invalid to be yes
+    expect mi_no_unit_dup.total to be 0
+    set mi_clean to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 40 kB\n")
+    expect mi_clean.invalid to be no
+    expect mi_clean.total to be 1000
+end
+
+test "btop slice18: number_field rejects invalid numeric types and handles finite bounds"
+    import BtopState
+    set nf_record to {finite: 42.5, negative: -7, max: 1.7976931348623157e308, text: "42", truth: yes}
+    expect BtopState.number_field(nf_record, "finite", 0) to be 42.5
+    expect BtopState.number_field(nf_record, "negative", 0) to be -7
+    expect BtopState.number_field(nf_record, "max", 0) to be 1.7976931348623157e308
+    expect BtopState.number_field(nf_record, "text", 9) to be 9
+    expect BtopState.number_field(nf_record, "truth", 9) to be 9
+    expect BtopState.number_field(nf_record, "missing", 9) to be 9
+    expect BtopState.number_field(nothing, "missing", 5) to be 5
+    expect BtopState.finite_number(1.7976931348623157e308, 0) to be 1.7976931348623157e308
+    expect BtopState.finite_number(-1.7976931348623157e308, 0) to be -1.7976931348623157e308
+    expect BtopState.finite_number("12", 4) to be 4
+    expect BtopState.finite_number(yes, 4) to be 4
+    // If the runtime ever yields a non-finite value instead of raising on
+    // overflow, number_field must still fail closed to the fallback.
+    set nf_overflow to nothing
+    try
+        set nf_overflow to 1.7976931348623157e308 * 10
+    catch error of Error nf_problem
+        set nf_overflow to nothing
+    end
+    if nf_overflow is not nothing then
+        expect BtopState.number_field({value: nf_overflow}, "value", 7) to be 7
+    end
+end
+
+test "btop slice18: proc liveness requires readable parsed stat evidence"
+    import BtopState
+    set lv_root to "tests/fixtures/fake-proc-liveness"
+    set lv_live to BtopState.proc_identity(11111, lv_root)
+    expect lv_live.available to be yes
+    expect lv_live.alive to be yes
+    expect lv_live.start_time to be "12345"
+    expect lv_live.zombie to be no
+    expect BtopState.pid_alive(11111, lv_root) to be yes
+    set lv_live2 to BtopState.proc_identity(22222, lv_root)
+    expect lv_live2.available to be yes
+    expect lv_live2.alive to be yes
+    expect BtopState.pid_alive(22222, lv_root) to be yes
+    for each lv_bad_pid in [33333, 44444, 55555, 66666, 88888, 99990]
+        set lv_bad_identity to BtopState.proc_identity(lv_bad_pid, lv_root)
+        expect lv_bad_identity.available to be no
+        expect lv_bad_identity.alive to be no
+        expect BtopState.pid_alive(lv_bad_pid, lv_root) to be no
+    end
+    set lv_zombie to BtopState.proc_identity(77777, lv_root)
+    expect lv_zombie.available to be yes
+    expect lv_zombie.zombie to be yes
+    expect lv_zombie.alive to be no
+    expect BtopState.pid_alive(77777, lv_root) to be no
+    set lv_owner_live to BtopState.lock_payload_for_root(11111, "live-owner", lv_root)
+    expect BtopState.lock_owner_live(lv_owner_live, lv_root) to be yes
+    for each lv_dead_pid in [33333, 55555, 66666, 77777, 88888]
+        set lv_dead_owner to BtopState.lock_payload_for_root(lv_dead_pid, "dead-owner", lv_root)
+        expect BtopState.lock_owner_live(lv_dead_owner, lv_root) to be no
+    end
+    expect BtopState.lock_owner_live({pid: 11111, session: "x"}, lv_root) to be yes
+    expect BtopState.lock_owner_live({pid: 55555, session: "x"}, lv_root) to be no
+end
+
+test "btop slice18: unreadable PID and zombie locks are reclaimable"
+    import BtopState
+    set lv_root to "tests/fixtures/fake-proc-liveness"
+    set lv_path to "tests/fixtures/tmp-btop-s18-unreadable.lock"
+    BtopState.remove_file_quiet(lv_path)
+    set lv_bad_owner to BtopState.lock_payload_for_root(55555, "unreadable-owner", lv_root)
+    files.write(lv_path, json.stringify(lv_bad_owner) + "\n")
+    set lv_status to BtopState.lock_status(lv_path, lv_root)
+    expect lv_status.valid to be yes
+    expect lv_status.alive to be no
+    expect lv_status.stale to be yes
+    expect BtopState.lock_stale(lv_path, lv_root) to be yes
+    set lv_take to BtopState.acquire_lock(lv_path, 11111, "reclaim-live", lv_root)
+    expect lv_take.ok to be yes
+    expect lv_take.acquired to be yes
+    expect lv_take.stale to be yes
+    expect BtopState.read_lock(lv_path).owner.session to be "reclaim-live"
+    expect BtopState.release_lock_session_for_root(lv_path, 11111, "reclaim-live", lv_root).ok to be yes
+    set lv_zombie_owner to BtopState.lock_payload_for_root(77777, "zombie-owner", lv_root)
+    files.write(lv_path, json.stringify(lv_zombie_owner) + "\n")
+    expect BtopState.lock_stale(lv_path, lv_root) to be yes
+    set lv_zombie_take to BtopState.acquire_lock(lv_path, 22222, "zombie-reclaim", lv_root)
+    expect lv_zombie_take.ok to be yes
+    expect lv_zombie_take.stale to be yes
+    expect BtopState.release_lock_session_for_root(lv_path, 22222, "zombie-reclaim", lv_root).ok to be yes
+    set lv_live_owner to BtopState.lock_payload_for_root(11111, "live-block", lv_root)
+    files.write(lv_path, json.stringify(lv_live_owner) + "\n")
+    set lv_blocked to BtopState.acquire_lock(lv_path, 22222, "blocked", lv_root)
+    expect lv_blocked.ok to be no
+    expect text.contains(lv_blocked.message, "already running") to be yes
+    BtopState.remove_file_quiet(lv_path)
+end
+
+test "btop slice18: version-mismatched locks are stale or conflicting by liveness"
+    import BtopState
+    set vm_root to "tests/fixtures/fake-proc-liveness"
+    set vm_path to "tests/fixtures/tmp-btop-s18-version.lock"
+    BtopState.remove_file_quiet(vm_path)
+    set vm_dead to BtopState.lock_payload_for_root(99999999, "old-dead", vm_root)
+    set vm_dead.version to "0.1.0"
+    files.write(vm_path, json.stringify(vm_dead) + "\n")
+    expect BtopState.lock_valid(vm_dead) to be no
+    expect BtopState.read_lock(vm_path).ok to be no
+    set vm_tolerant to BtopState.read_lock_records_tolerant(vm_path)
+    expect vm_tolerant.ok to be yes
+    expect vm_tolerant.version_mismatch to be yes
+    expect length(vm_tolerant.records) to be 1
+    expect BtopState.lock_stale(vm_path, vm_root) to be yes
+    set vm_dead_status to BtopState.lock_status(vm_path, vm_root)
+    expect vm_dead_status.valid to be yes
+    expect vm_dead_status.alive to be no
+    expect vm_dead_status.stale to be yes
+    set vm_dead_candidate to BtopState.acquire_lock_candidate(vm_path, 11111, vm_root, 0, no)
+    expect vm_dead_candidate.stale to be yes
+    expect vm_dead_candidate.conflict to be no
+    set vm_take to BtopState.acquire_lock(vm_path, 11111, "upgrade-win", vm_root)
+    expect vm_take.ok to be yes
+    expect vm_take.acquired to be yes
+    expect vm_take.stale to be yes
+    expect BtopState.read_lock(vm_path).owner.version to be "0.2.0"
+    expect BtopState.release_lock_session_for_root(vm_path, 11111, "upgrade-win", vm_root).ok to be yes
+    set vm_live to BtopState.lock_payload_for_root(11111, "old-live", vm_root)
+    set vm_live.version to "0.1.0"
+    files.write(vm_path, json.stringify(vm_live) + "\n")
+    expect BtopState.lock_stale(vm_path, vm_root) to be no
+    set vm_live_status to BtopState.lock_status(vm_path, vm_root)
+    expect vm_live_status.valid to be yes
+    expect vm_live_status.alive to be yes
+    expect vm_live_status.stale to be no
+    set vm_live_candidate to BtopState.acquire_lock_candidate(vm_path, 22222, vm_root, 0, no)
+    expect vm_live_candidate.conflict to be yes
+    expect vm_live_candidate.stale to be no
+    set vm_before to files.read(vm_path)
+    set vm_blocked to BtopState.acquire_lock(vm_path, 22222, "other-owner", vm_root)
+    expect vm_blocked.ok to be no
+    expect text.contains(vm_blocked.message, "already running") to be yes
+    expect files.read(vm_path) to be vm_before
+    set vm_same_pid to BtopState.acquire_lock(vm_path, 11111, "same-pid-new", vm_root)
+    expect vm_same_pid.ok to be yes
+    expect BtopState.read_lock(vm_path).owner.session to be "same-pid-new"
+    expect BtopState.release_lock_session_for_root(vm_path, 11111, "same-pid-new", vm_root).ok to be yes
+    set vm_aged to BtopState.lock_payload_for_root(11111, "old-aged", vm_root)
+    set vm_aged.version to "0.1.0"
+    set vm_aged.heartbeat to time.now().seconds - 1000
+    files.write(vm_path, json.stringify(vm_aged) + "\n")
+    expect BtopState.lock_stale_aged(vm_path, vm_root, 60) to be yes
+    set vm_aged_take to BtopState.acquire_lock_aged(vm_path, 22222, "aged-win", vm_root, 60)
+    expect vm_aged_take.ok to be yes
+    expect vm_aged_take.stale to be yes
+    expect BtopState.release_lock_session_for_root(vm_path, 22222, "aged-win", vm_root).ok to be yes
+    set vm_minimal to {pid: 11111, session: "minimal", app: "btop-rb", version: "0.1.0"}
+    files.write(vm_path, json.stringify(vm_minimal) + "\n")
+    expect BtopState.read_lock_records_tolerant(vm_path).ok to be no
+    expect BtopState.read_lock_records_tolerant(vm_path).version_mismatch to be no
+    expect BtopState.lock_stale(vm_path, vm_root) to be yes
+    set vm_min_before to files.read(vm_path)
+    set vm_min_refused to BtopState.acquire_lock(vm_path, 22222, "minimal-refused", vm_root)
+    expect vm_min_refused.ok to be no
+    expect text.contains(vm_min_refused.message, "--force") to be yes
+    expect files.read(vm_path) to be vm_min_before
+    set vm_min_forced to BtopState.acquire_lock_with_force(vm_path, 22222, "minimal-forced", vm_root, 0, yes)
+    expect vm_min_forced.ok to be yes
+    expect BtopState.release_lock_session_for_root(vm_path, 22222, "minimal-forced", vm_root).ok to be yes
+    BtopState.remove_file_quiet(vm_path)
+end
+
+test "btop slice18: version-mismatched lock records with torn tails are tolerated"
+    import BtopState
+    set vt_root to "tests/fixtures/fake-proc-liveness"
+    set vt_path to "tests/fixtures/tmp-btop-s18-version-torn.lock"
+    BtopState.remove_file_quiet(vt_path)
+    set vt_owner to BtopState.lock_payload_for_root(99999999, "old-torn", vt_root)
+    set vt_owner.version to "0.1.0"
+    files.write(vt_path, json.stringify(vt_owner) + "\n" + "{\"pid\":")
+    set vt_tolerant to BtopState.read_lock_records_tolerant(vt_path)
+    expect vt_tolerant.ok to be yes
+    expect vt_tolerant.version_mismatch to be yes
+    expect vt_tolerant.torn to be yes
+    expect length(vt_tolerant.records) to be 1
+    set vt_take to BtopState.acquire_lock(vt_path, 11111, "torn-version-win", vt_root)
+    expect vt_take.ok to be yes
+    expect vt_take.stale to be yes
+    expect BtopState.read_lock(vt_path).owner.session to be "torn-version-win"
+    expect BtopState.release_lock_session_for_root(vt_path, 11111, "torn-version-win", vt_root).ok to be yes
+    BtopState.remove_file_quiet(vt_path)
+end
+
+test "btop slice18: lock retirement checks ownership and refuses non-regular paths"
+    import BtopState
+    set rr_root to "tests/fixtures/fake-proc-liveness"
+    set rr_path to "tests/fixtures/tmp-btop-s18-retire.lock"
+    BtopState.remove_file_quiet(rr_path)
+    set rr_owner_a to BtopState.lock_payload_for_root(11111, "owner-a", rr_root)
+    set rr_owner_b to BtopState.lock_payload_for_root(22222, "owner-b", rr_root)
+    files.write(rr_path, json.stringify(rr_owner_a) + "\n")
+    set rr_before to files.read(rr_path)
+    set rr_direct to BtopState.retire_lock_file(rr_path)
+    expect rr_direct.ok to be no
+    expect files.exists(rr_path) to be yes
+    expect files.read(rr_path) to be rr_before
+    set rr_mismatch to BtopState.retire_lock_file_checked(rr_path, rr_owner_b)
+    expect rr_mismatch.ok to be no
+    expect text.contains(rr_mismatch.message, "lock changed") to be yes
+    expect files.exists(rr_path) to be yes
+    expect files.read(rr_path) to be rr_before
+    set rr_matched to BtopState.retire_lock_file_checked(rr_path, rr_owner_a)
+    expect rr_matched.ok to be yes
+    expect files.exists(rr_path) to be no
+    set rr_link_before to files.read("tests/fixtures/proc/stat")
+    set rr_link to BtopState.retire_lock_file_checked("tests/fixtures/symlink-state.ckpt", nothing)
+    expect rr_link.ok to be no
+    expect text.contains(rr_link.message, "non-regular") to be yes
+    expect files.exists("tests/fixtures/symlink-state.ckpt") to be yes
+    expect files.read("tests/fixtures/proc/stat") to be rr_link_before
+    set rr_dir to BtopState.retire_lock_file_checked("tests/fixtures/proc", nothing)
+    expect rr_dir.ok to be no
+    expect files.exists("tests/fixtures/proc/stat") to be yes
+    set rr_torn_owner to BtopState.lock_payload_for_root(11111, "torn-retire", rr_root)
+    files.write(rr_path, json.stringify(rr_torn_owner) + "\n" + "{\"pid\":")
+    set rr_torn_retire to BtopState.retire_lock_file_checked(rr_path, rr_torn_owner)
+    expect rr_torn_retire.ok to be yes
+    expect files.exists(rr_path) to be no
+    set rr_old_torn to BtopState.lock_payload_for_root(11111, "old-torn-retire", rr_root)
+    set rr_old_torn.version to "0.1.0"
+    files.write(rr_path, json.stringify(rr_old_torn) + "\n" + "{\"pid\":")
+    set rr_old_retire to BtopState.retire_lock_file_checked(rr_path, rr_old_torn)
+    expect rr_old_retire.ok to be yes
+    expect files.exists(rr_path) to be no
+    BtopState.remove_file_quiet(rr_path)
+end
+
+test "btop slice18: repeated contention and acquisition cycles stay bounded and clean"
+    import BtopState
+    set rc_root to "tests/fixtures/fake-proc-liveness"
+    set rc_path to "tests/fixtures/tmp-btop-s18-cycles.lock"
+    BtopState.remove_file_quiet(rc_path)
+    files.write(rc_path, "not json\n")
+    repeat 12 times
+        set rc_refused to BtopState.acquire_lock(rc_path, 22222, "no-force", rc_root)
+        expect rc_refused.ok to be no
+    end
+    expect files.read(rc_path) to be "not json\n"
+    set rc_forced to BtopState.acquire_lock_with_force(rc_path, 22222, "forced-start", rc_root, 0, yes)
+    expect rc_forced.ok to be yes
+    expect BtopState.release_lock_session_for_root(rc_path, 22222, "forced-start", rc_root).ok to be yes
+    set rc_index to 0
+    while rc_index < 12
+        set rc_session to "cycle-" + to_text(rc_index)
+        set rc_acquired to BtopState.acquire_lock(rc_path, 11111, rc_session, rc_root)
+        expect rc_acquired.ok to be yes
+        expect rc_acquired.acquired to be yes
+        expect BtopState.heartbeat_lock(rc_path, 11111, rc_session).ok to be yes
+        expect BtopState.release_lock_session_for_root(rc_path, 11111, rc_session, rc_root).ok to be yes
+        expect files.exists(rc_path) to be no
+        set rc_index to rc_index + 1
+    end
+    for each rc_leftover in path.list("tests/fixtures")
+        if text.starts_with(rc_leftover, "tmp-btop-s18-cycles.lock") then
+            files.delete("tests/fixtures/" + rc_leftover)
+        end
+    end
+end

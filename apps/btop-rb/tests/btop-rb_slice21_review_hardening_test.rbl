@@ -1,0 +1,129 @@
+// Btop-rb Slice 21 review hardening: bounded state line scanning and encoding
+// normalization, bounded CLI error formatting, non-finite option fallbacks,
+// exception-safe lock release, and fail-closed path normalization.
+
+test "btop slice21: state split_lines is bounded and preserves line semantics"
+    import BtopState
+    expect BtopState.split_lines("") to be [""]
+    expect BtopState.split_lines("a\n\nb") to be ["a", "", "b"]
+    expect BtopState.split_lines("\u00e9\nb") to be ["\u00e9", "b"]
+    expect BtopState.split_lines(nothing) to be []
+    set s21_line_parts to []
+    repeat 9000 times
+        set s21_line_parts to push(s21_line_parts, "")
+    end
+    set s21_huge to text.join(s21_line_parts, "\n")
+    set s21_lines to BtopState.split_lines(s21_huge)
+    expect length(s21_lines) <= 8192 to be yes
+    expect length(s21_lines) >= 1 to be yes
+    set s21_split to BtopState.split_lines_bounded(s21_huge)
+    expect s21_split.truncated to be yes
+    expect BtopState.split_lines_bounded("a\nb").truncated to be no
+end
+
+test "btop slice21: strip_encoding_noise removes BOM and trailing CRLF safely"
+    import BtopState
+    set s21_bom to bytes.text([239, 187, 191])
+    expect BtopState.strip_encoding_noise(s21_bom + "abc\r\n") to be "abc"
+    expect BtopState.strip_encoding_noise(s21_bom + "\u00e9\n") to be "\u00e9"
+    expect BtopState.strip_encoding_noise("plain\r\n\r\n") to be "plain"
+    expect BtopState.strip_encoding_noise(s21_bom) to be ""
+    expect BtopState.strip_encoding_noise("\r\n\n") to be ""
+    expect BtopState.strip_encoding_noise(42) to be 42
+end
+
+test "btop slice21: CLI errors are bounded and list length is capped"
+    import btop_core
+    set s21_long_parts to []
+    repeat 600 times
+        set s21_long_parts to push(s21_long_parts, "x")
+    end
+    set s21_long to text.join(s21_long_parts, "")
+    set s21_bad_num to btop_core.parse_args(["--width=" + s21_long])
+    expect length(s21_bad_num.errors) to be 1
+    expect length(s21_bad_num.errors[0]) <= 512 to be yes
+    expect text.contains(s21_bad_num.errors[0], "invalid value for --width") to be yes
+    set s21_bad_fmt to btop_core.parse_args(["--format=" + s21_long])
+    expect length(s21_bad_fmt.errors) >= 1 to be yes
+    expect length(s21_bad_fmt.errors[0]) <= 512 to be yes
+    set s21_unknown to btop_core.parse_args(["--unknown-" + s21_long])
+    expect length(s21_unknown.errors) to be 1
+    expect length(s21_unknown.errors[0]) <= 512 to be yes
+    set s21_many_args to []
+    repeat 300 times
+        set s21_many_args to push(s21_many_args, "--unknown-" + s21_long)
+    end
+    set s21_many to btop_core.parse_args(s21_many_args)
+    expect length(s21_many.errors) <= 128 to be yes
+    set s21_many_ok to yes
+    for each s21_error in s21_many.errors
+        if length(s21_error) > 512 then
+            set s21_many_ok to no
+        end
+    end
+    expect s21_many_ok to be yes
+end
+
+test "btop slice21: sanitize_options falls back on non-finite or invalid numerics"
+    import btop_core
+    set s21_opts to {width: "NaN", page_size: "NaN", capacity: "Infinity", interval: 1.0e308, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, repair: no, check_state: no, clean_temps: no, force: no, summary: no, once: no, use_lock: no, lock_path: nothing, lock_explicit: no, lock_stale_age: "NaN", max_refreshes: -1.0e308, format: "text", format_explicit: no, format_choice: "", format_conflict: no, dump_config: no, errors: []}
+    set s21_safe to btop_core.sanitize_options(s21_opts)
+    expect s21_safe.width >= 20 and s21_safe.width <= 400 to be yes
+    expect s21_safe.page_size >= 1 and s21_safe.page_size <= 500 to be yes
+    expect s21_safe.capacity >= 1 and s21_safe.capacity <= 10000 to be yes
+    expect s21_safe.interval >= 0 and s21_safe.interval <= 3600 to be yes
+    expect s21_safe.lock_stale_age >= 0 and s21_safe.lock_stale_age <= 604800 to be yes
+    expect s21_safe.max_refreshes >= 0 to be yes
+    expect s21_safe.width is s21_safe.width to be yes
+    expect s21_safe.interval is s21_safe.interval to be yes
+    set s21_err_opts to btop_core.clone_record(s21_safe)
+    set s21_err_opts.errors to []
+    set s21_err_parts to []
+    repeat 600 times
+        set s21_err_parts to push(s21_err_parts, "x")
+    end
+    set s21_err_long to text.join(s21_err_parts, "")
+    set s21_bad_list to []
+    repeat 300 times
+        set s21_bad_list to push(s21_bad_list, s21_err_long)
+    end
+    set s21_err_opts.errors to s21_bad_list
+    set s21_cleaned to btop_core.sanitize_options(s21_err_opts)
+    expect length(s21_cleaned.errors) <= 128 to be yes
+end
+
+test "btop slice21: main_with_args releases lock after failed repair or reset"
+    import btop_core
+    import BtopState
+    set s21_nonce to text.replace(uuid.generate(), "-", "")
+    set s21_ckpt to "tests/fixtures/tmp-btop-s21-" + s21_nonce + ".ckpt"
+    set s21_lock to s21_ckpt + ".lock"
+    BtopState.remove_file_quiet(s21_ckpt)
+    BtopState.remove_file_quiet(s21_ckpt + ".bak")
+    BtopState.remove_file_quiet(s21_lock)
+    files.write(s21_ckpt, "not a checkpoint\n")
+    set s21_repair to btop_core.main_with_args(["--repair", "--history=" + s21_ckpt])
+    expect s21_repair.ok to be no
+    expect files.exists(s21_lock) to be no
+    expect files.exists(s21_ckpt) to be yes
+    set s21_reset to btop_core.main_with_args(["--reset-history", "--history=" + s21_ckpt])
+    expect s21_reset.ok to be no
+    expect files.exists(s21_lock) to be no
+    expect files.exists(s21_ckpt) to be yes
+    BtopState.remove_file_quiet(s21_ckpt)
+    BtopState.remove_file_quiet(s21_ckpt + ".bak")
+    BtopState.remove_file_quiet(s21_lock)
+end
+
+test "btop slice21: path normalization rejects backslash separators and normalizes parents"
+    import btop_core
+    import BtopState
+    expect BtopState.path_is_safe("tests/fixtures/proc\\stat") to be no
+    expect BtopState.path_valid("tests/fixtures/proc\\stat") to be no
+    expect BtopState.path_is_safe("tests/fixtures/symlink-dir\\escape.ckpt") to be no
+    expect BtopState.path_is_safe("tests/fixtures/symlink-dir/./escape.ckpt") to be no
+    expect BtopState.path_is_safe("tests/fixtures/symlink-dir//escape.ckpt") to be no
+    expect BtopState.path_valid("tests/fixtures/proc/stat") to be yes
+    expect BtopState.io_hardening_status().race_free to be no
+    expect BtopState.io_hardening_status().descriptor_io to be no
+end

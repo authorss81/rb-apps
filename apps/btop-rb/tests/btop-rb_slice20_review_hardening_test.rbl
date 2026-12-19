@@ -1,0 +1,94 @@
+// Btop-rb Slice 20 review hardening: numeric number_or safe-integer bounds,
+// input list traversal caps, bounded line-count parsing, exact uptime row
+// shape, and the scoped internal PID stat reader.
+
+test "btop slice20: number_or applies safe integer bounds to numeric inputs"
+    import btop_core
+    import BtopState
+    expect btop_core.number_or(9007199254740991, 7) to be 9007199254740991
+    expect btop_core.number_or(-9007199254740991, 7) to be -9007199254740991
+    expect btop_core.number_or(9007199254740993, 7) to be 7
+    expect btop_core.number_or(-9007199254740993, 7) to be 7
+    expect btop_core.number_or(1e300, 7) to be 7
+    expect btop_core.number_or(-1e300, 7) to be 7
+    expect btop_core.number_or(42.5, 0) to be 42.5
+    expect BtopState.number_or_value(9007199254740993, 7) to be 7
+    expect BtopState.number_or_value(-1e300, 7) to be 7
+    expect BtopState.number_or_value(42.5, 0) to be 42.5
+end
+
+test "btop slice20: hostile list traversal is capped for errors and cores"
+    import btop_core
+    set hostile_non_text to []
+    repeat 6000 times
+        set hostile_non_text to push(hostile_non_text, nothing)
+    end
+    expect btop_core.bounded_errors_list(hostile_non_text) to be []
+    set err_fill to []
+    repeat 7000 times
+        set err_fill to push(err_fill, "hostile-error")
+    end
+    set bounded_errors to btop_core.bounded_errors_list(err_fill)
+    expect length(bounded_errors) <= 128 to be yes
+    set cores_fill to []
+    repeat 7000 times
+        set cores_fill to push(cores_fill, {name: "cpu0", usage: 1})
+    end
+    set bounded_usages to btop_core.core_usages([], cores_fill)
+    expect length(bounded_usages) <= 1024 to be yes
+    set snap_cores to btop_core.snapshot_cores_safe(cores_fill)
+    expect length(snap_cores) <= 1024 to be yes
+    set render_view to {cores: cores_fill, memory: {}, load: {}, uptime: {}}
+    set safe_view to btop_core.safe_render_view(render_view)
+    expect length(safe_view.cores) <= 1024 to be yes
+    set hist_cores to btop_core.update_core_history([], cores_fill, 60)
+    expect length(hist_cores) <= btop_core.max_history_cores(60) to be yes
+end
+
+test "btop slice20: line count and cpu line parsing are bounded"
+    import btop_core
+    set line_parts to []
+    repeat 9000 times
+        set line_parts to push(line_parts, "cpu")
+    end
+    set huge_lines to text.join(line_parts, "\n")
+    set parsed_lines to btop_core.split_lines(huge_lines)
+    expect length(parsed_lines) <= 8192 to be yes
+    expect length(parsed_lines) >= 1 to be yes
+    expect btop_core.split_lines("") to be [""]
+    expect btop_core.split_lines("a\n\nb") to be ["a", "", "b"]
+    expect btop_core.split_lines("é\nb") to be ["é", "b"]
+    set huge_cpu_lines to []
+    repeat 9000 times
+        set huge_cpu_lines to push(huge_cpu_lines, "cpu 1 2 3 4 5 6 7 8 9")
+    end
+    set parsed_cpu to btop_core.parse_cpu_lines(huge_cpu_lines)
+    expect length(parsed_cpu.cores) <= 1024 to be yes
+    expect parsed_cpu.cores_truncated to be yes
+end
+
+test "btop slice20: uptime rows require exactly two tokens"
+    import btop_core
+    set exact_up to btop_core.parse_uptime("12345.67 987.65\n")
+    expect exact_up.seconds to be 12345.67
+    set extra_up to btop_core.parse_uptime("12345.67 987.65 extra")
+    expect extra_up.seconds to be 0
+    set short_up to btop_core.parse_uptime("42")
+    expect short_up.seconds to be 42
+    set snap to btop_core.collect_snapshot_from("tests/fixtures/proc-extra-uptime")
+    expect snap.degraded to be yes
+    expect snap.uptime.seconds to be 0
+    expect length(snap.errors) >= 1 to be yes
+end
+
+test "btop slice20: /proc/self/stat symlink exemption is scoped to PID reader"
+    import btop_core
+    import BtopState
+    expect BtopState.path_is_safe("/proc/self/stat") to be no
+    expect BtopState.path_valid("/proc/self/stat") to be no
+    expect BtopState.read_text_status("/proc/self/stat").ok to be no
+    expect text.contains(BtopState.read_text_status("/proc/self/stat").message, "invalid path") to be yes
+    expect btop_core.read_text_status("/proc/self/stat").ok to be no
+    expect BtopState.current_pid("/proc") > 0 to be yes
+    expect BtopState.current_pid("/definitely/not/a/proc/root") to be 0
+end

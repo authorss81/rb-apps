@@ -46,7 +46,9 @@ test "btop slice7: meminfo only commits fully valid entries and handles duplicat
     expect duplicate.free to be 100
     set invalid_first to btop_core.parse_meminfo("MemTotal: 123\nMemTotal: 900 kB\n")
     expect invalid_first.invalid to be yes
-    expect invalid_first.total to be 900
+    // Duplicate keys fail closed: the second value never commits after an
+    // invalid first occurrence.
+    expect invalid_first.total to be 0
     set clean to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB\n")
     expect clean.invalid to be no
     expect clean.total to be 1000

@@ -63,3 +63,22 @@ BTOP-007 through BTOP-009.
 
 
 Slice 16 review hardening: increased `MAX_CLONE_NODES` well above the maximum validated history tree so valid near-limit checkpoints can always be cloned, replaced clone-failure history returns with fresh non-aliased canonical records, rejected exact decimal tokens outside `MAX_SAFE_INTEGER` textually before floating-point conversion, added missing BMP emoji wide ranges and Hangul Jamo zero-width cells, replaced linear CPU duplicate scans with a collision-free sorted-slot membership check, and changed lock release to atomic rename-then-verify with explicit `io_hardening_status` capability reporting. Descriptor-based `O_NOFOLLOW` state I/O remains the unresolved core gap recorded in BTOP-006/007/010.
+
+Slice 21 review hardening: bounded BtopState.split_lines to 8192 lines with
+single-pass scanning and overflow detection in checkpoint/lock readers, removed
+strip_encoding_noise's full per-byte output allocation, routed CLI parser and
+format errors through bounded_error_text/bounded_errors_list with per-argument
+truncation and a 128-entry cap, validated width/page_size/capacity/interval
+through finite_or/number_or before flooring/clamping, wrapped the entire
+post-lock-acquisition repair/reset/run path in try/catch with unconditional
+session-lock release, and normalized/rejected backslash path separators before
+the parent-component symlink walk.
+
+Threat model for BTOP-006/BTOP-007/BTOP-010 remains explicit and fail-closed
+where the platform allows: Redblue exposes no O_NOFOLLOW/openat2/fstat/renameat
+or descriptor-identity API, so state reads remain lstat-preflight + post-read
+lstat comparison and writes/renames/lock release remain path-based with
+exclusive staging names and rename-then-verify ownership checks. Callers must
+not share a writable state directory with a malicious local process; within
+that boundary accidental corruption, symlinked parent/leaf paths, and
+same-directory swaps are detected or narrowed but cannot be formally race-free.
