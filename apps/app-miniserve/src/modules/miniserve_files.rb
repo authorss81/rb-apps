@@ -1740,9 +1740,129 @@ module MiniServeFiles
         give back yes
     end
 
+    to upload_authority_normalize(uan_text, uan_scheme)
+        import MiniServeText
+        if not is_text(uan_text) then
+            give back ""
+        end
+        set uan_value to lowercase(trim(uan_text))
+        if uan_value is "" then
+            give back ""
+        end
+        if uan_scheme is "https" and ends_with(uan_value, ":443") then
+            set uan_value to MiniServeText.slice_safe(uan_value, 0, length(uan_value) - 4)
+        else if uan_scheme is "http" and ends_with(uan_value, ":80") then
+            set uan_value to MiniServeText.slice_safe(uan_value, 0, length(uan_value) - 3)
+        end
+        give back uan_value
+    end
+
+    to upload_origin_authority(uoa_origin)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_text(uoa_origin) then
+            give back {ok: no, scheme: "", authority: ""}
+        end
+        set uoa_text to trim(uoa_origin)
+        if uoa_text is "" or lowercase(uoa_text) is "null" then
+            give back {ok: no, scheme: "", authority: ""}
+        end
+        set uoa_sep to text.index_of(uoa_text, "://")
+        if uoa_sep is nothing or uoa_sep is 0 then
+            give back {ok: no, scheme: "", authority: ""}
+        end
+        set uoa_scheme to lowercase(MiniServeText.slice_safe(uoa_text, 0, uoa_sep))
+        if uoa_scheme is not "http" and uoa_scheme is not "https" then
+            give back {ok: no, scheme: "", authority: ""}
+        end
+        set uoa_authority to MiniServeText.slice_safe(uoa_text, uoa_sep + 3, length(uoa_text) - uoa_sep - 3)
+        if uoa_authority is "" then
+            give back {ok: no, scheme: "", authority: ""}
+        end
+        if MiniServeHttp.host_header_is_valid(uoa_authority) is no then
+            give back {ok: no, scheme: "", authority: ""}
+        end
+        give back {ok: yes, scheme: uoa_scheme, authority: uoa_authority}
+    end
+
+    to upload_origin_allowed(uoa_request, uoa_options)
+        import MiniServeHttp
+        // Reject browser cross-site uploads: Origin, when present, must match
+        // the request Host authority (or the configured canonical public host)
+        // and Sec-Fetch-Site must not indicate a cross-site/same-site context.
+        if not is_record(uoa_request) then
+            give back no
+        end
+        set uoa_headers to []
+        if is_list(uoa_request.headers) then
+            set uoa_headers to uoa_request.headers
+        end
+        set uoa_fetch_sites to MiniServeHttp.header_values(uoa_headers, "sec-fetch-site")
+        for each uoa_site in uoa_fetch_sites
+            if is_text(uoa_site) then
+                set uoa_site_norm to lowercase(trim(uoa_site))
+                if uoa_site_norm is "cross-site" or uoa_site_norm is "same-site" then
+                    give back no
+                end
+            end
+        end
+        set uoa_origins to MiniServeHttp.header_values(uoa_headers, "origin")
+        if length(uoa_origins) is 0 then
+            give back yes
+        end
+        if length(uoa_origins) > 1 then
+            give back no
+        end
+        set uoa_parsed to upload_origin_authority(uoa_origins[0])
+        if uoa_parsed.ok is no then
+            give back no
+        end
+        set uoa_origin_norm to upload_authority_normalize(uoa_parsed.authority, uoa_parsed.scheme)
+        if uoa_origin_norm is "" then
+            give back no
+        end
+        set uoa_hosts to MiniServeHttp.header_values(uoa_headers, "host")
+        if length(uoa_hosts) > 1 then
+            give back no
+        end
+        if length(uoa_hosts) is 1 then
+            if is_text(uoa_hosts[0]) and MiniServeHttp.host_header_is_valid(trim(uoa_hosts[0])) is yes then
+                set uoa_host_norm to upload_authority_normalize(uoa_hosts[0], uoa_parsed.scheme)
+                if uoa_host_norm is uoa_origin_norm then
+                    give back yes
+                end
+            end
+        end
+        if is_record(uoa_options) then
+            set uoa_public_host to uoa_options.public_host
+            if is_text(uoa_public_host) then
+                set uoa_public_trim to trim(uoa_public_host)
+                if uoa_public_trim is not "" and MiniServeHttp.host_header_is_valid(uoa_public_trim) is yes then
+                    set uoa_public_norm to upload_authority_normalize(uoa_public_trim, uoa_parsed.scheme)
+                    if uoa_public_norm is uoa_origin_norm then
+                        give back yes
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
+    to upload_origin_denied(uod_request, uod_options)
+        import MiniServeHttp
+        if upload_origin_allowed(uod_request, uod_options) is yes then
+            give back nothing
+        end
+        give back MiniServeHttp.make_response(403, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Forbidden: cross-origin upload\n")
+    end
+
     to put_upload(pu_request, pu_root, pu_options)
         import MiniServeText
         import MiniServeHttp
+        set pu_origin_denied to upload_origin_denied(pu_request, pu_options)
+        if pu_origin_denied is not nothing then
+            give back pu_origin_denied
+        end
         set pu_limit to MSH_DEFAULT_MAX_BODY_BYTES
         if is_record(pu_options) then
             if is_number(pu_options.max_upload) then
@@ -1801,6 +1921,10 @@ module MiniServeFiles
     to post_raw_upload(pr_request, pr_root, pr_options)
         import MiniServeText
         import MiniServeHttp
+        set pr_origin_denied to upload_origin_denied(pr_request, pr_options)
+        if pr_origin_denied is not nothing then
+            give back pr_origin_denied
+        end
         set pr_limit to MSH_DEFAULT_MAX_BODY_BYTES
         if is_record(pr_options) then
             if is_number(pr_options.max_upload) then
@@ -1847,6 +1971,10 @@ module MiniServeFiles
         import MiniServeText
         import MiniServeHttp
         import MiniServeState
+        set mu_origin_denied to upload_origin_denied(mu_request, mu_options)
+        if mu_origin_denied is not nothing then
+            give back mu_origin_denied
+        end
         set mu_limit to MSH_DEFAULT_MAX_BODY_BYTES
         if is_record(mu_options) then
             if is_number(mu_options.max_upload) then
@@ -1993,6 +2121,10 @@ module MiniServeFiles
     to delete_upload(du_request, du_root, du_options)
         import MiniServeText
         import MiniServeHttp
+        set du_origin_denied to upload_origin_denied(du_request, du_options)
+        if du_origin_denied is not nothing then
+            give back du_origin_denied
+        end
         set du_raw to decode_request_path(du_request)
         if path_has_control(du_raw) is yes then
             give back MiniServeHttp.make_response(400, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Bad Request\n")

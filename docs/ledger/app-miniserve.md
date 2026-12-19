@@ -7,18 +7,18 @@ app-miniserve rows (MS-011 through MS-014) are kept in sync with this ledger.
 | ID | Status | Target | Summary |
 |---|---|---|---|
 | MS-001 | [BLOCKED_BY_CORE] | app-miniserve / core networking | Redblue exposes no TCP listener, socket accept loop, or network server API. The binary implements HTTP parsing and serialization over stdin/stdout and is intended to run behind a front proxy or supervisor that owns the socket. |
-| MS-002 | [BLOCKED_BY_CORE] | app-miniserve / core TLS | No TLS server/termination API exists. app-miniserve validates PEM framing and base64, certificate DER structure, private-key parsing, certificate/key public-key matching, certificate validity dates, and min/max TLS version policy; it also parses ClientHello records for SNI/supported versions and emits HTTPS redirects. It cannot verify a certificate chain or complete a TLS handshake itself. |
+| MS-002 | [BLOCKED_BY_CORE] | app-miniserve / core TLS | No TLS server/termination API exists. app-miniserve validates PEM framing and base64, certificate DER structure, RSA certificate signatures (PKCS#1 v1.5 with SHA-256/384/512), private-key parsing, certificate/key public-key matching, certificate validity dates, and min/max TLS version policy; it also parses ClientHello records for SNI/supported versions and emits HTTPS redirects. EC certificate signature verification and full issuer-chain/hostname validation still require a real crypto/TLS backend, and the app cannot complete a TLS handshake itself. |
 | MS-003 | [BLOCKED_BY_CORE] | app-miniserve / stdlib files | No recursive directory creation API exists. Uploads require an existing destination directory, and the test fixtures create directories ahead of time. |
 | MS-004 | [BLOCKED_BY_CORE] | app-miniserve / stdlib files | Core exposes `path.lstat` (kind/size/is_symlink) and `path.realpath`, but no fd-relative `openat`/`O_NOFOLLOW`, `readlink`, or inode-identity API. Static resolution, listings, uploads, deletes, journal/lock paths, and temp recovery now walk components with fail-closed `path.lstat` checks and reject symlinks (including final-component file symlinks), special files, and missing intermediates instead of trusting listing heuristics. Residual: a component can still be swapped after lstat validation and before `files.read`/`files.rename`/`files.delete` (TOCTOU), because path operations cannot be pinned to an open directory descriptor. |
 | MS-005 | [BLOCKED_BY_CORE] | app-miniserve / stdlib files | Core exposes metadata through `path.lstat` (`kind`/`size`/`is_symlink`) but no `files.stat`/`files.size` or streaming/chunked `files.read_chunk` API. `file_size`, listings, and bounded state/log readers use `path.lstat` metadata and re-check decoded byte length after reading; `file_size` reports `-1` when metadata is unavailable, and directory listings skip size work above `listing_size_limit` (default 128). Residual: `files.read` still allocates the whole file, so a file that grows or is swapped after the lstat precheck can exceed the intended cap before post-read rejection; bounded streaming reads require new core chunked-read APIs. |
 | MS-006 | [BLOCKED_BY_CORE] | app-miniserve / CLI exit status | No process-exit/status API exists. The CLI prints descriptive `Error: ...` messages on stderr, so automation must inspect stderr to detect failure. |
 | MS-007 | [BLOCKED_BY_CORE] | app-miniserve / core concurrency | Core provides atomic exclusive file creation (`files.create_exclusive`/`files.try_lock`), but no threads, async tasks, timers, select, poll, or cancellation API exists. Stdin request serving is synchronous and pipelined work is bounded by `max_requests` and `MS_MAX_PIPELINE_OUTPUT_BYTES`, but wall-clock idle and per-request timeouts cannot be enforced while blocked reading stdin. Concurrent uploads to the same path use exclusive sibling staging and atomic rename with last-writer-wins semantics; advisory cross-process locking remains unavailable. |
 | MS-009 | [BLOCKED_BY_CORE] | app-miniserve / stdlib files | No `fsync`/`fdatasync` or explicit flush API exists. An upload stages bytes in a unique sibling temp via `files.create_exclusive` and commits with `files.rename` before reporting `201` or `204`, but that file write/rename cannot be forced to stable storage before the response is sent, so power-loss durability depends on the operating system's writeback policy. |
-| MS-010 | [BLOCKED_BY_CORE] | app-miniserve / core bytes | Redblue text and the files API are UTF-8-only and expose no binary-safe byte-string type. Static/range/multipart paths compute offsets over UTF-8 bytes; invalid UTF-8 bodies/files fail closed and ranges that would split a multibyte code point are rejected rather than silently corrupted. Serving arbitrary binary assets or byte ranges still requires core raw-byte file/input APIs. |
+| MS-010 | [BLOCKED_BY_CORE] | app-miniserve / core bytes | Redblue text and the files API are UTF-8-only and expose no binary-safe byte-string type; `bytes_write` can emit raw bytes, but there is no raw-byte read/stdin/request-body API (`files.read` rejects invalid UTF-8 and `bytes_text` refuses invalid sequences). Static/range/multipart paths compute offsets over UTF-8 bytes; invalid UTF-8 bodies/files fail closed and ranges that would split a multibyte code point are rejected rather than silently corrupted. Serving arbitrary binary assets or round-tripping PNG/ZIP bytes through PUT/multipart still requires core raw-byte file/input APIs. |
 | MS-011 | [BLOCKED_BY_CORE] | app-miniserve / stdlib files | No `fsync`/`fdatasync` or explicit flush API exists. Atomic uploads, config writes, journal repairs, and lock replacements stage through a unique sibling `.ms-tmp-*` file created with `files.create_exclusive` and then commit with `files.rename`; process crashes leave the old or new complete file and stray temps are removed by `--recover`. Residual: no write, rename, or directory update can be forced to stable storage before success, so power-loss durability depends on the operating system writeback policy, and an interrupted rename can still leave a `.ms-tmp-*` file for later recovery. |
 | MS-012 | [BLOCKED_BY_CORE] | app-miniserve / core concurrency | Core provides atomic exclusive create (`files.create_exclusive`/`files.try_lock`), but no kernel advisory lock (`flock`), atomic owner-checked unlock, descriptor-relative `openat`/no-follow, thread, async, select, or poll API. Lock sidecars are checksummed PID/token records created atomically with `files.create_exclusive`, re-read to verify token ownership, replaced through exclusive temp+rename, and validated with `path.lstat`; journal appends use the shared sidecar lock, bounded tail inspection, direct `files.append`, and atomic rollback/restore on failure. Residual: stale-lock reclamation still has a check-delete-recreate window because owner-checked unlink/CAS and `flock` are unavailable. |
 | MS-013 | [BLOCKED_BY_CORE] | app-miniserve / stdlib crypto | No keyed MAC or HMAC API is exposed. Config files and journals carry an unkeyed SHA-256 checksum, so accidental corruption, truncation, and version mismatches are rejected; `--journal-verify`, `--journal-repair`, and `--journal-compact` re-check every record, and `msl_bytes_equal` validates byte elements and caps comparisons at 1 MiB with constant-time accumulation, but an attacker who can rewrite a state file can recompute the digest and forge a record that passes verification. |
-| MS-014 | [BLOCKED_BY_CORE] | app-miniserve / stdlib crypto | No elliptic-curve scalar-multiplication API exists, so the relationship between an EC private scalar and its embedded public point cannot be recomputed. Private-key parsing enforces scalar width, non-zero, scalar < curve order, public point on the named curve, and certificate/key point equality; a key whose valid scalar does not match an on-curve embedded point cannot be detected offline without EC point multiplication. |
+| MS-014 | [BLOCKED_BY_CORE] | app-miniserve / stdlib crypto | No elliptic-curve scalar-multiplication API exists, so the relationship between an EC private scalar and its embedded public point cannot be recomputed and ECDSA certificate signatures can only be checked structurally (DER sequence, integer tags, curve/OID match). Private-key parsing enforces scalar width, non-zero, scalar < curve order, public point on the named curve, and certificate/key point equality; a valid but mismatching EC scalar, or a forged ECDSA signature with well-formed r/s, cannot be detected offline without EC point multiplication. RSA certificate signatures are verified with the app's own modular exponentiation. |
 
 ## Slice 3 additions
 
@@ -266,3 +266,34 @@ required.
   descriptor-relative no-follow opens (MS-004), chunked streaming reads
   (MS-005), advisory locks/race-free stale-lock reclamation (MS-012), binary
   byte-string assets (MS-010), and `fsync` durability (MS-009/MS-011).
+
+## Adversarial review round 2 (app-fix-127)
+
+- Request-line parsing now enforces RFC 9112 single-SP framing strictly:
+  tabs, leading whitespace, repeated spaces, trailing whitespace, and
+  non-origin/absolute targets are rejected, methods are not case-normalized,
+  and `#fragment` is rejected in origin-form targets (legacy absolute-form
+  fragment stripping retained for compatibility).
+- HTTP/1.1 `Host` (and any supplied HTTP/1.0 `Host`) is validated with a
+  strict authority grammar: exactly one header, no commas, whitespace,
+  userinfo, slashes, or control characters, bracketed IPv6 support, and
+  numeric ports in 0..65535 with no empty port. `tls.host_is_safe` reuses the
+  same validator.
+- TLS configuration verifies RSA certificate signatures against the embedded
+  public key (EMSA-PKCS1-v1_5 SHA-256/SHA-384/SHA-512) using modular
+  exponentiation and the certificate's actual public exponent; tampered
+  signatures and the `invalid-signature-cert.pem` fixture are rejected.
+  EC certificate signatures remain structurally checked only because EC
+  scalar multiplication is unavailable in core (MS-014); chain, issuer, SAN,
+  and hostname validation remain unavailable without a TLS backend (MS-002).
+- HTTPS redirects keep requiring a non-blank canonical `public_host`; unset or
+  blank `public_host` fails closed with `400` and no `Location` header rather
+  than reflecting an attacker-controlled `Host`.
+- New binary fixtures (`tests/fixtures/binary/sample.png`,
+  `tests/fixtures/binary/sample.zip`) and the multibyte range fixture
+  (`tests/fixtures/multibyte/cafe.txt`) lock in the core limitation: binary
+  static serves return a clean 500, invalid-UTF-8 PUT/multipart bodies fail
+  closed, and split-code-point ranges fall back to the full 200 body rather
+  than emitting a corrupt 206 (MS-010).
+- Regression coverage lives in
+  `tests/app-miniserve_review_round2_test.rbl`.

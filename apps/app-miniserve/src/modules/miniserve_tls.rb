@@ -129,15 +129,7 @@ module MiniServeTls
         if hs_text is "" then
             give back no
         end
-        set hs_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]_"
-        set hs_i to 0
-        while hs_i < length(hs_text)
-            if text.index_of(hs_allowed, MiniServeText.char_at(hs_text, hs_i)) is nothing then
-                give back no
-            end
-            set hs_i to hs_i + 1
-        end
-        give back yes
+        give back MiniServeHttp.host_header_is_valid(hs_text)
     end
 
     to parse_client_hello(pc_data)
@@ -969,6 +961,292 @@ module MiniServeTls
         give back ma_result
     end
 
+    to msl_big_mul(mm_left, mm_right)
+        set mm_n to length(mm_left)
+        set mm_out to []
+        set mm_carry to 0
+        set mm_k to 0
+        while mm_k < 2 * mm_n - 1
+            set mm_sum to mm_carry
+            set mm_i to 0
+            if mm_k >= mm_n then
+                set mm_i to mm_k - mm_n + 1
+            end
+            while mm_i < mm_n and mm_i <= mm_k
+                set mm_sum to mm_sum + mm_left[mm_i] * mm_right[mm_k - mm_i]
+                set mm_i to mm_i + 1
+            end
+            set mm_out to push(mm_out, mm_sum % 65536)
+            set mm_carry to floor(mm_sum / 65536)
+            set mm_k to mm_k + 1
+        end
+        set mm_out to push(mm_out, mm_carry)
+        give back mm_out
+    end
+
+    to msl_mont_reduce_gen(mr_product, mr_mod, mr_ninv)
+        set mr_n to length(mr_mod)
+        // Compute M such that product + M*mod is divisible by R = 2^(16*n),
+        // then return (product + M*mod) / R. All sums are column-wise so no
+        // quadratic list rewriting is needed.
+        set mr_m to []
+        set mr_carry to 0
+        set mr_i to 0
+        while mr_i < mr_n
+            set mr_sum to mr_product[mr_i] + mr_carry
+            set mr_j to 0
+            while mr_j < mr_i
+                set mr_idx to mr_i - mr_j
+                if mr_idx < mr_n then
+                    set mr_sum to mr_sum + mr_m[mr_j] * mr_mod[mr_idx]
+                end
+                set mr_j to mr_j + 1
+            end
+            set mr_mi to ((mr_sum % 65536) * mr_ninv) % 65536
+            set mr_m to push(mr_m, mr_mi)
+            set mr_carry to floor((mr_sum + mr_mi * mr_mod[0]) / 65536)
+            set mr_i to mr_i + 1
+        end
+        set mr_high to []
+        set mr_k to mr_n
+        while mr_k <= 2 * mr_n
+            set mr_sum to mr_carry
+            if mr_k < length(mr_product) then
+                set mr_sum to mr_sum + mr_product[mr_k]
+            end
+            set mr_j to 0
+            while mr_j < mr_n
+                set mr_idx to mr_k - mr_j
+                if mr_idx >= 0 and mr_idx < mr_n then
+                    set mr_sum to mr_sum + mr_m[mr_j] * mr_mod[mr_idx]
+                end
+                set mr_j to mr_j + 1
+            end
+            set mr_high to push(mr_high, mr_sum % 65536)
+            set mr_carry to floor(mr_sum / 65536)
+            set mr_k to mr_k + 1
+        end
+        // Conditionally subtract the modulus once: result is < 2*mod.
+        set mr_ge to no
+        set mr_cmp to length(mr_high) - 1
+        while mr_cmp >= 0
+            set mr_want to 0
+            if mr_cmp < mr_n then
+                set mr_want to mr_mod[mr_cmp]
+            end
+            if mr_high[mr_cmp] > mr_want then
+                set mr_ge to yes
+                set mr_cmp to -1
+            else if mr_high[mr_cmp] < mr_want then
+                set mr_cmp to -1
+            else
+                set mr_cmp to mr_cmp - 1
+            end
+        end
+        set mr_out to []
+        if mr_ge is yes then
+            set mr_borrow to 0
+            set mr_i to 0
+            while mr_i < mr_n
+                set mr_diff to mr_high[mr_i] - mr_mod[mr_i] - mr_borrow
+                if mr_diff < 0 then
+                    set mr_diff to mr_diff + 65536
+                    set mr_borrow to 1
+                else
+                    set mr_borrow to 0
+                end
+                set mr_out to push(mr_out, mr_diff)
+                set mr_i to mr_i + 1
+            end
+        else
+            set mr_i to 0
+            while mr_i < mr_n
+                set mr_out to push(mr_out, mr_high[mr_i])
+                set mr_i to mr_i + 1
+            end
+        end
+        give back mr_out
+    end
+
+    to msl_mont_mul_gen(ma_left, ma_right, ma_mod, ma_ninv)
+        set ma_product to msl_big_mul(ma_left, ma_right)
+        give back msl_mont_reduce_gen(ma_product, ma_mod, ma_ninv)
+    end
+
+    to msl_strip_leading_zero(sz_bytes)
+        if not is_list(sz_bytes) then
+            give back []
+        end
+        set sz_i to 0
+        while sz_i < length(sz_bytes) and sz_bytes[sz_i] is 0
+            set sz_i to sz_i + 1
+        end
+        if sz_i >= length(sz_bytes) then
+            give back []
+        end
+        give back take(skip(sz_bytes, sz_i), length(sz_bytes) - sz_i)
+    end
+
+    to msl_limbs_to_bytes(lb_limbs, lb_count)
+        set lb_out to []
+        set lb_i to 0
+        while lb_i < lb_count
+            set lb_d to lb_count - 1 - lb_i
+            set lb_limb_index to floor(lb_d / 2)
+            set lb_limb to 0
+            if lb_limb_index < length(lb_limbs) then
+                set lb_limb to lb_limbs[lb_limb_index]
+            end
+            if lb_d % 2 is 0 then
+                set lb_out to push(lb_out, lb_limb % 256)
+            else
+                set lb_out to push(lb_out, floor(lb_limb / 256))
+            end
+            set lb_i to lb_i + 1
+        end
+        give back lb_out
+    end
+
+    to msl_rsa_powmod(rp_base, rp_exponent, rp_modulus)
+        import MiniServeText
+        set rp_mod to msl_strip_leading_zero(rp_modulus)
+        if length(rp_mod) is 0 then
+            give back []
+        end
+        set rp_k to length(rp_mod)
+        if rp_mod[rp_k - 1] % 2 is not 1 then
+            give back []
+        end
+        set rp_n to floor((rp_k + 1) / 2)
+        set rp_mod_limbs to msl_limbs_from_bytes(rp_mod, rp_n)
+        if rp_mod_limbs[0] % 2 is not 1 then
+            give back []
+        end
+        set rp_base_mod to msl_strip_leading_zero(rp_base)
+        if length(rp_base_mod) > rp_k then
+            give back []
+        end
+        set rp_base_limbs to msl_limbs_from_bytes(rp_base_mod, rp_n)
+        if msl_limbs_compare(rp_base_limbs, rp_mod_limbs) >= 0 then
+            give back []
+        end
+        // Inverse of odd modulus limb modulo 2^16 via Newton iteration,
+        // then negate to get -m^-1 mod 2^16 for Montgomery reduction.
+        set rp_inv to 1
+        set rp_mod0 to rp_mod_limbs[0]
+        set rp_iter to 0
+        while rp_iter < 5
+            set rp_ax to (rp_mod0 * rp_inv) % 65536
+            set rp_term to (2 - rp_ax + 65536) % 65536
+            set rp_inv to (rp_inv * rp_term) % 65536
+            set rp_iter to rp_iter + 1
+        end
+        set rp_ninv to (65536 - rp_inv) % 65536
+        // R = 2^(16*n); R2 = R^2 mod n = 2^(32*n) mod n.
+        set rp_one to []
+        set rp_z to 0
+        while rp_z < rp_n
+            set rp_one to push(rp_one, 0)
+            set rp_z to rp_z + 1
+        end
+        set rp_one to msl_list_set(rp_one, 0, 1)
+        set rp_r2 to rp_one
+        set rp_doublings to 32 * rp_n
+        set rp_d to 0
+        while rp_d < rp_doublings
+            set rp_r2 to msl_limbs_add_mod(rp_r2, rp_r2, rp_mod_limbs)
+            set rp_d to rp_d + 1
+        end
+        set rp_base_m to msl_mont_mul_gen(rp_base_limbs, rp_r2, rp_mod_limbs, rp_ninv)
+        set rp_result_m to msl_mont_mul_gen(rp_one, rp_r2, rp_mod_limbs, rp_ninv)
+        // Collect exponent bits least-significant first, then square-and-multiply.
+        set rp_bits to []
+        set rp_exp to rp_exponent
+        while rp_exp > 0
+            set rp_bits to push(rp_bits, rp_exp % 2)
+            set rp_exp to floor(rp_exp / 2)
+        end
+        set rp_bi to length(rp_bits) - 1
+        while rp_bi >= 0
+            set rp_result_m to msl_mont_mul_gen(rp_result_m, rp_result_m, rp_mod_limbs, rp_ninv)
+            if rp_bits[rp_bi] is 1 then
+                set rp_result_m to msl_mont_mul_gen(rp_result_m, rp_base_m, rp_mod_limbs, rp_ninv)
+            end
+            set rp_bi to rp_bi - 1
+        end
+        set rp_out_m to msl_mont_mul_gen(rp_result_m, rp_one, rp_mod_limbs, rp_ninv)
+        give back msl_limbs_to_bytes(rp_out_m, rp_k)
+    end
+
+    to msl_pkcs1_expected(pe_hash_hex, pe_prefix)
+        import MiniServeText
+        set pe_digest to msl_hex_bytes(lowercase(pe_hash_hex))
+        set pe_tail to []
+        for each pe_b in pe_prefix
+            set pe_tail to push(pe_tail, pe_b)
+        end
+        for each pe_db in pe_digest
+            set pe_tail to push(pe_tail, pe_db)
+        end
+        give back pe_tail
+    end
+
+    to msl_rsa_verify_signature(rv_modulus, rv_exponent, rv_signature, rv_hash_hex, rv_prefix)
+        import MiniServeText
+        set rv_mod to msl_strip_leading_zero(rv_modulus)
+        set rv_exp_bytes to msl_strip_leading_zero(rv_exponent)
+        set rv_sig to msl_strip_leading_zero(rv_signature)
+        if length(rv_mod) is 0 or length(rv_sig) is 0 or length(rv_sig) > length(rv_mod) then
+            give back no
+        end
+        if length(rv_exp_bytes) is 0 or length(rv_exp_bytes) > 8 then
+            give back no
+        end
+        set rv_exponent to 0
+        set rv_exp_i to 0
+        while rv_exp_i < length(rv_exp_bytes)
+            set rv_exponent to rv_exponent * 256 + rv_exp_bytes[rv_exp_i]
+            set rv_exp_i to rv_exp_i + 1
+        end
+        if rv_exponent < 3 or rv_exponent % 2 is not 1 then
+            give back no
+        end
+        set rv_em to msl_rsa_powmod(rv_sig, rv_exponent, rv_mod)
+        if length(rv_em) is not length(rv_mod) then
+            give back no
+        end
+        set rv_tail to msl_pkcs1_expected(rv_hash_hex, rv_prefix)
+        if length(rv_mod) < length(rv_tail) + 11 then
+            give back no
+        end
+        set rv_expected to []
+        set rv_i to 0
+        while rv_i < length(rv_tail)
+            set rv_expected to push(rv_expected, rv_tail[rv_i])
+            set rv_i to rv_i + 1
+        end
+        // Build EMSA-PKCS1-v1_5: 0x00 0x01 0xFF... 0x00 || DigestInfo.
+        set rv_prefix_len to length(rv_mod) - length(rv_expected)
+        set rv_full to []
+        set rv_j to 0
+        while rv_j < rv_prefix_len
+            if rv_j is 0 then
+                set rv_full to push(rv_full, 0)
+            else if rv_j is 1 then
+                set rv_full to push(rv_full, 1)
+            else if rv_j is rv_prefix_len - 1 then
+                set rv_full to push(rv_full, 0)
+            else
+                set rv_full to push(rv_full, 255)
+            end
+            set rv_j to rv_j + 1
+        end
+        for each rv_eb in rv_expected
+            set rv_full to push(rv_full, rv_eb)
+        end
+        give back msl_bytes_equal(rv_em, rv_full)
+    end
+
     to msl_ec_point_on_curve(op_point, op_curve)
         import MiniServeText
         import MiniServeHttp
@@ -1225,6 +1503,115 @@ module MiniServeTls
             give back {ok: yes, kind: "ec", curve: cp_alg.curve, modulus: [], exponent: [], point: cp_key, message: ""}
         end
         give back {ok: no, kind: "", curve: "", modulus: [], exponent: [], point: [], message: "unsupported certificate public key algorithm"}
+    end
+
+    to msl_cert_signature_valid(cs_der)
+        import MiniServeText
+        set cs_val to msl_der_validate_sequence(cs_der)
+        if cs_val.ok is no then
+            give back {ok: no, message: cs_val.message}
+        end
+        set cs_outer to msl_der_tlv(cs_der, 0)
+        set cs_top to msl_der_children(cs_der, cs_outer.start, cs_outer.finish)
+        if cs_top.ok is no or length(cs_top.children) < 3 then
+            give back {ok: no, message: "invalid certificate sequence"}
+        end
+        set cs_tbs to cs_top.children[0]
+        set cs_alg to cs_top.children[1]
+        set cs_sig to cs_top.children[2]
+        if cs_tbs.tag is not 48 or cs_alg.tag is not 48 or cs_sig.tag is not 3 then
+            give back {ok: no, message: "invalid certificate signature structure"}
+        end
+        if cs_sig.length < 2 or cs_der[cs_sig.start] is not 0 then
+            give back {ok: no, message: "invalid certificate signature bits"}
+        end
+        set cs_alg_kids to msl_der_children(cs_der, cs_alg.start, cs_alg.finish)
+        if cs_alg_kids.ok is no or length(cs_alg_kids.children) < 1 then
+            give back {ok: no, message: "invalid certificate signature algorithm"}
+        end
+        set cs_oid_tlv to cs_alg_kids.children[0]
+        if cs_oid_tlv.tag is not 6 then
+            give back {ok: no, message: "invalid certificate signature algorithm"}
+        end
+        set cs_oid to msl_bytes_slice(cs_der, cs_oid_tlv.start, cs_oid_tlv.length)
+        set cs_tbs_der to msl_bytes_slice(cs_der, cs_outer.start, cs_tbs.finish - cs_outer.start)
+        set cs_sig_bytes to msl_bytes_slice(cs_der, cs_sig.start + 1, cs_sig.length - 1)
+        set cs_pub to msl_cert_public_key(cs_der)
+        if cs_pub.ok is no then
+            give back {ok: no, message: cs_pub.message}
+        end
+        set cs_sha256_rsa to [42, 134, 72, 134, 247, 13, 1, 1, 11]
+        set cs_sha384_rsa to [42, 134, 72, 134, 247, 13, 1, 1, 12]
+        set cs_sha512_rsa to [42, 134, 72, 134, 247, 13, 1, 1, 13]
+        set cs_sha256_prefix to [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
+        set cs_sha384_prefix to [48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48]
+        set cs_sha512_prefix to [48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64]
+        if msl_bytes_equal(cs_oid, cs_sha256_rsa) is yes then
+            if cs_pub.kind is not "rsa" then
+                give back {ok: no, message: "certificate signature algorithm mismatch"}
+            end
+            if msl_rsa_verify_signature(cs_pub.modulus, cs_pub.exponent, cs_sig_bytes, hash.sha256(cs_tbs_der), cs_sha256_prefix) is no then
+                give back {ok: no, message: "certificate signature verification failed"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if msl_bytes_equal(cs_oid, cs_sha384_rsa) is yes then
+            if cs_pub.kind is not "rsa" then
+                give back {ok: no, message: "certificate signature algorithm mismatch"}
+            end
+            if msl_rsa_verify_signature(cs_pub.modulus, cs_pub.exponent, cs_sig_bytes, hash.sha384(cs_tbs_der), cs_sha384_prefix) is no then
+                give back {ok: no, message: "certificate signature verification failed"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if msl_bytes_equal(cs_oid, cs_sha512_rsa) is yes then
+            if cs_pub.kind is not "rsa" then
+                give back {ok: no, message: "certificate signature algorithm mismatch"}
+            end
+            if msl_rsa_verify_signature(cs_pub.modulus, cs_pub.exponent, cs_sig_bytes, hash.sha512(cs_tbs_der), cs_sha512_prefix) is no then
+                give back {ok: no, message: "certificate signature verification failed"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if cs_pub.kind is "ec" then
+            // ECDSA verification requires elliptic-curve scalar multiplication
+            // which is unavailable in Redblue v0.17 core (MS-014). Verify the
+            // signature equation inputs structurally instead of silently
+            // accepting malformed DER.
+            set cs_ec256 to [42, 134, 72, 206, 61, 4, 3, 2]
+            set cs_ec384 to [42, 134, 72, 206, 61, 4, 3, 3]
+            set cs_ec521 to [42, 134, 72, 206, 61, 4, 3, 4]
+            set cs_alg_known to no
+            if cs_pub.curve is "p256" and msl_bytes_equal(cs_oid, cs_ec256) is yes then
+                set cs_alg_known to yes
+            end
+            if cs_pub.curve is "p384" and msl_bytes_equal(cs_oid, cs_ec384) is yes then
+                set cs_alg_known to yes
+            end
+            if cs_pub.curve is "p521" and msl_bytes_equal(cs_oid, cs_ec521) is yes then
+                set cs_alg_known to yes
+            end
+            if cs_alg_known is no then
+                give back {ok: no, message: "certificate signature algorithm mismatch"}
+            end
+            set cs_ec_val to msl_der_validate_sequence(cs_sig_bytes)
+            if cs_ec_val.ok is no then
+                give back {ok: no, message: "invalid certificate signature encoding"}
+            end
+            set cs_ec_outer to msl_der_tlv(cs_sig_bytes, 0)
+            set cs_ec_kids to msl_der_children(cs_sig_bytes, cs_ec_outer.start, cs_ec_outer.finish)
+            if cs_ec_kids.ok is no or length(cs_ec_kids.children) is not 2 then
+                give back {ok: no, message: "invalid certificate signature encoding"}
+            end
+            if cs_ec_kids.children[0].tag is not 2 or cs_ec_kids.children[1].tag is not 2 then
+                give back {ok: no, message: "invalid certificate signature encoding"}
+            end
+            if cs_ec_kids.children[0].length is 0 or cs_ec_kids.children[1].length is 0 then
+                give back {ok: no, message: "invalid certificate signature encoding"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        give back {ok: no, message: "unsupported certificate signature algorithm"}
     end
 
     to msl_private_key_public_expected(kp_der, kp_label, kp_expect_curve)
@@ -1733,6 +2120,10 @@ module MiniServeTls
         end
         if msl_public_keys_match(tc_cert_pub, tc_key_parsed.pub) is no then
             give back {ok: no, enabled: no, cert: tc_cert, key: tc_key, min_version: tc_min, max_version: tc_max, cert_pem: tc_cert_read.text, key_pem: tc_key_read.text, message: "certificate and key do not match"}
+        end
+        set tc_cert_sig to msl_cert_signature_valid(tc_cert_pem.der)
+        if tc_cert_sig.ok is no then
+            give back {ok: no, enabled: no, cert: tc_cert, key: tc_key, min_version: tc_min, max_version: tc_max, cert_pem: tc_cert_read.text, key_pem: tc_key_read.text, message: "certificate: " + tc_cert_sig.message}
         end
         give back {ok: yes, enabled: yes, cert: tc_cert, key: tc_key, min_version: tc_min, max_version: tc_max, cert_pem: tc_cert_read.text, key_pem: tc_key_read.text, message: "TLS configuration loaded", not_before: tc_validity.before, not_after: tc_validity.after, key_type: tc_cert_pub.kind}
     end

@@ -1,0 +1,96 @@
+test "fix127 final hardening access-log common/combined parser rejects malformed edge cases"
+    import MiniServeOps
+    set common to "127.0.0.1 - - [19/Dec/2026:07:00:00 +0000] \"GET /a HTTP/1.1\" 200 1234"
+    set combined to common + " \"-\" \"agent/1.0\""
+    expect MiniServeOps.access_log_common_valid(common, "common") to be yes
+    expect MiniServeOps.access_log_common_valid(combined, "combined") to be yes
+    expect MiniServeOps.access_log_common_valid(combined, "common") to be no
+    expect MiniServeOps.access_log_common_valid(common, "combined") to be no
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [] \"GET / HTTP/1.1\" 200 1", "common") to be no
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [x] \"\" 0 0", "common") to be yes
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [x] \"\" 0 0 extra", "common") to be no
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [x] \"GET / HTTP/1.1\" 200", "common") to be no
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [x] \"GET / HTTP/1.1\" 200 -1", "common") to be no
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [x] \"unterminated 200 1", "common") to be no
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [x] \"a\" 200 1 \"ref\" \"\"", "combined") to be yes
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [x] \"a\" 200 1 \"ref\" \"unterminated", "combined") to be no
+    expect MiniServeOps.access_log_common_valid("127.0.0.1 - - [x] \"a\" 200 1 \"ref\" \"a\" trailing", "combined") to be no
+    expect MiniServeOps.access_log_common_valid(" - - [x] \"a\" 200 1", "common") to be no
+    expect MiniServeOps.access_log_common_valid("", "common") to be no
+    expect MiniServeOps.access_log_common_valid(nothing, "common") to be no
+    expect MiniServeOps.access_log_common_valid(common, nothing) to be no
+end
+
+test "fix127 final hardening uploads enforce Host and Origin same-origin policy"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set target to "/uploads/fix127-origin.txt"
+    set opts to MiniServe.new_options({uploads: yes})
+    set saved to {}
+    if files.exists(root + target) is yes then
+        files.write(root + target, "saved")
+    end
+    set same to {method: "PUT", path: target, raw_path: target, headers: [{name: "Host", value: "example.test:8080"}, {name: "Origin", value: "http://example.test:8080"}], body: "same", params: []}
+    set same_response to MiniServeFiles.handle_upload(same, root, opts)
+    expect same_response.status to be 201
+    expect files.read(root + target) to be "same"
+    set default_port to {method: "PUT", path: target, raw_path: target, headers: [{name: "Host", value: "Example.Test:443"}, {name: "Origin", value: "https://example.test"}], body: "tls", params: []}
+    expect MiniServeFiles.handle_upload(default_port, root, opts).status to be 204
+    expect files.read(root + target) to be "tls"
+    set public_opts to MiniServe.new_options({uploads: yes, public_host: "public.test"})
+    set public_request to {method: "PUT", path: target, raw_path: target, headers: [{name: "Host", value: "internal:8080"}, {name: "Origin", value: "https://public.test"}], body: "pub", params: []}
+    expect MiniServeFiles.handle_upload(public_request, root, public_opts).status to be 204
+    expect files.read(root + target) to be "pub"
+    set cross_origin to {method: "PUT", path: target, raw_path: target, headers: [{name: "Host", value: "example.test"}, {name: "Origin", value: "http://evil.test"}], body: "evil", params: []}
+    set denied to MiniServeFiles.handle_upload(cross_origin, root, opts)
+    expect denied.status to be 403
+    expect files.read(root + target) to be "pub"
+    set null_origin to {method: "DELETE", path: target, raw_path: target, headers: [{name: "Host", value: "example.test"}, {name: "Origin", value: "null"}], body: "", params: []}
+    expect MiniServeFiles.handle_upload(null_origin, root, opts).status to be 403
+    expect files.exists(root + target) to be yes
+    set multiple_origin to {method: "PUT", path: target, raw_path: target, headers: [{name: "Host", value: "example.test"}, {name: "Origin", value: "http://example.test"}, {name: "Origin", value: "http://evil.test"}], body: "evil", params: []}
+    expect MiniServeFiles.handle_upload(multiple_origin, root, opts).status to be 403
+    set malformed_origin to {method: "PUT", path: target, raw_path: target, headers: [{name: "Host", value: "example.test"}, {name: "Origin", value: "http://example.test/path"}], body: "evil", params: []}
+    expect MiniServeFiles.handle_upload(malformed_origin, root, opts).status to be 403
+    set missing_host to {method: "PUT", path: target, raw_path: target, headers: [{name: "Origin", value: "http://example.test"}], body: "evil", params: []}
+    expect MiniServeFiles.handle_upload(missing_host, root, opts).status to be 403
+    set cross_site to {method: "PUT", path: target, raw_path: target, headers: [{name: "Host", value: "example.test"}, {name: "Sec-Fetch-Site", value: "cross-site"}], body: "evil", params: []}
+    expect MiniServeFiles.handle_upload(cross_site, root, opts).status to be 403
+    set nonbrowser to {method: "PUT", path: target, raw_path: target, headers: [{name: "Host", value: "example.test"}], body: "cli", params: []}
+    expect MiniServeFiles.handle_upload(nonbrowser, root, opts).status to be 204
+    expect files.read(root + target) to be "cli"
+    set post_cross to {method: "POST", path: target, raw_path: target, headers: [{name: "Host", value: "example.test"}, {name: "Origin", value: "http://evil.test"}], body: "evil", params: []}
+    expect MiniServeFiles.handle_upload(post_cross, root, opts).status to be 403
+    set multipart_cross to {method: "POST", path: "/uploads/", raw_path: "/uploads/", headers: [{name: "Host", value: "example.test"}, {name: "Origin", value: "http://evil.test"}, {name: "Content-Type", value: "multipart/form-data; boundary=W"}], body: "--W\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fix127-origin-mp.txt\"\r\n\r\nx\r\n--W--\r\n", params: []}
+    expect MiniServeFiles.handle_upload(multipart_cross, root, opts).status to be 403
+    if files.exists(root + target) is yes then
+        files.delete(root + target)
+    end
+end
+
+test "fix127 final hardening atomic writes verify overwrites and release checks lock ownership"
+    import MiniServeState
+    set path to "tests/fixtures/public/uploads/fix127-final-atomic.txt"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    set first to MiniServeState.atomic_write(path, "first")
+    expect first.ok to be yes
+    expect files.read(path) to be "first"
+    set second to MiniServeState.atomic_write(path, "second\nline\n")
+    expect second.ok to be yes
+    expect files.read(path) to be "second\nline\n"
+    expect MiniServeState.atomic_write(path, nothing).ok to be no
+    expect files.read(path) to be "second\nline\n"
+    files.delete(path)
+    set lock_path to path + ".lock"
+    set lock_a to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect lock_a.ok to be yes
+    expect MiniServeState.release_lock(lock_path, "bogus-token").ok to be no
+    expect files.exists(lock_path) to be yes
+    set lock_b to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect lock_b.ok to be no
+    expect MiniServeState.release_lock(lock_path, lock_a.lock.token).ok to be yes
+    expect files.exists(lock_path) to be no
+end

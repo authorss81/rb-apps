@@ -127,11 +127,33 @@ module MiniServeState
             remove_quiet(aw_temporary)
             give back {ok: no, path: aw_path, message: "cannot create exclusive temporary file for " + aw_path}
         end
+        // Verify the staged bytes reached disk intact before exposing them, and
+        // again after the rename. Redblue exposes no fsync/fdatasync call, so
+        // read-back verification narrows corruption windows but cannot force
+        // power-loss durability (tracked as MS-012 [BLOCKED_BY_CORE]).
+        try
+            set aw_staged to files.read(aw_temporary)
+            if aw_staged is not aw_text then
+                remove_quiet(aw_temporary)
+                give back {ok: no, path: aw_path, message: "cannot verify temporary content for " + aw_path}
+            end
+        catch error of Error aw_problem
+            remove_quiet(aw_temporary)
+            give back {ok: no, path: aw_path, message: "cannot verify temporary content for " + aw_path + ": " + aw_problem.message}
+        end
         try
             files.rename(aw_temporary, aw_path)
         catch error of Error aw_problem
             remove_quiet(aw_temporary)
             give back {ok: no, path: aw_path, message: "cannot write " + aw_path + ": " + aw_problem.message}
+        end
+        try
+            set aw_verified to files.read(aw_path)
+            if aw_verified is not aw_text then
+                give back {ok: no, path: aw_path, message: "post-write verification failed for " + aw_path}
+            end
+        catch error of Error aw_problem
+            give back {ok: no, path: aw_path, message: "post-write verification failed for " + aw_path + ": " + aw_problem.message}
         end
         give back {ok: yes, path: aw_path, message: ""}
     end
@@ -746,10 +768,39 @@ module MiniServeState
             if al_recheck.exists is yes and al_recheck.alive is yes then
                 give back {ok: no, acquired: no, recovered: al_recovered, lock: al_recheck.lock, message: "lock is held by a live process"}
             end
-            if al_status.lock is not nothing and al_recheck.lock is not nothing then
+            if al_recheck.exists is no then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: "lock changed while reclaiming"}
+            end
+            if al_status.lock is not nothing and al_recheck.lock is nothing then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: "lock changed while reclaiming"}
+            end
+            if al_status.lock is nothing and al_recheck.lock is not nothing then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: al_recheck.lock, message: "lock was acquired by another process"}
+            end
+            if al_status.lock is not nothing then
                 if safe_checksum_match(al_status.lock.token, al_recheck.lock.token) is no then
                     give back {ok: no, acquired: no, recovered: al_recovered, lock: al_recheck.lock, message: "lock was acquired by another process"}
                 end
+            end
+            // Re-read and verify the exact token one more time immediately
+            // before unlink to shrink the reclaim race window (a fully atomic
+            // owner-checked unlink requires core flock/CAS support, MS-012).
+            set al_final to lock_status(al_path, al_marker)
+            if al_final.exists is no then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: "lock changed while reclaiming"}
+            end
+            if al_final.alive is yes then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: al_final.lock, message: "lock is held by a live process"}
+            end
+            if al_recheck.lock is not nothing then
+                if al_final.lock is nothing then
+                    give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: "lock changed while reclaiming"}
+                end
+                if safe_checksum_match(al_final.lock.token, al_recheck.lock.token) is no then
+                    give back {ok: no, acquired: no, recovered: al_recovered, lock: al_final.lock, message: "lock was acquired by another process"}
+                end
+            else if al_final.lock is not nothing then
+                give back {ok: no, acquired: no, recovered: al_recovered, lock: al_final.lock, message: "lock was acquired by another process"}
             end
             try
                 files.delete(al_path)
@@ -802,6 +853,26 @@ module MiniServeState
             if safe_checksum_match(rl_read.lock.token, rl_token) is no then
                 give back {ok: no, released: no, message: "lock token does not match"}
             end
+        end
+        // Re-read immediately before unlink so a lock replaced by a competing
+        // writer is not deleted (shrinks, but cannot eliminate, the TOCTOU
+        // window without an atomic owner-checked unlink primitive).
+        set rl_final to lock_read(rl_path)
+        if rl_final.ok is no then
+            give back {ok: no, released: no, message: rl_final.message}
+        end
+        if rl_final.exists is no or rl_final.lock is nothing then
+            give back {ok: yes, released: no, message: "lock is not held"}
+        end
+        if rl_final.lock.pid is not current_pid() then
+            give back {ok: no, released: no, message: "lock is owned by another process"}
+        end
+        if is_text(rl_token) and rl_token is not "" then
+            if safe_checksum_match(rl_final.lock.token, rl_token) is no then
+                give back {ok: no, released: no, message: "lock token does not match"}
+            end
+        else if safe_checksum_match(rl_final.lock.token, rl_read.lock.token) is no then
+            give back {ok: no, released: no, message: "lock changed before release"}
         end
         try
             files.delete(rl_path)

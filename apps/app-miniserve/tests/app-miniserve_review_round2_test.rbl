@@ -1,0 +1,148 @@
+test "review round2 rejects non-RFC request lines and request targets"
+    import MiniServeHttp
+    import MiniServe
+    import MiniServeFiles
+    set tab_line to MiniServeHttp.parse_request("GET\t/ HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect tab_line.ok to be no
+    expect tab_line.fatal to be yes
+    expect tab_line.message to be "malformed request line"
+    set leading_space to MiniServeHttp.parse_request(" GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect leading_space.ok to be no
+    expect leading_space.fatal to be yes
+    expect leading_space.message to be "malformed request line"
+    set double_space to MiniServeHttp.parse_request("GET  / HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect double_space.ok to be no
+    expect double_space.fatal to be yes
+    expect double_space.message to be "malformed request line"
+    set trailing_space to MiniServeHttp.parse_request("GET / HTTP/1.1 \r\nHost: x\r\n\r\n")
+    expect trailing_space.ok to be no
+    expect trailing_space.fatal to be yes
+    set fragment to MiniServeHttp.parse_request("GET /about.html#frag HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect fragment.ok to be no
+    expect fragment.fatal to be yes
+    expect fragment.message to be "invalid request target"
+    set bad_target to MiniServeHttp.parse_request("GET about.html HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect bad_target.ok to be no
+    expect bad_target.fatal to be yes
+    expect bad_target.message to be "invalid request target"
+    set lower to MiniServeHttp.parse_request("get /about.html HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect lower.ok to be yes
+    expect lower.request.method to be "get"
+    set opts to MiniServe.new_options({root: "tests/fixtures/public"})
+    set served_lower to MiniServe.serve_request(lower.request, opts)
+    expect served_lower.status to be 405
+end
+
+test "review round2 validates Host header grammar strictly"
+    import MiniServeHttp
+    import MiniServeTls
+    set comma_host to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: a,b\r\n\r\n")
+    expect comma_host.ok to be no
+    expect comma_host.fatal to be yes
+    expect comma_host.message to be "invalid host"
+    set slash_host to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: evil.test/x\r\n\r\n")
+    expect slash_host.ok to be no
+    expect slash_host.fatal to be yes
+    expect slash_host.message to be "invalid host"
+    set userinfo_host to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: user@host\r\n\r\n")
+    expect userinfo_host.ok to be no
+    expect userinfo_host.fatal to be yes
+    expect userinfo_host.message to be "invalid host"
+    set bad_port to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: example.test:99999\r\n\r\n")
+    expect bad_port.ok to be no
+    expect bad_port.fatal to be yes
+    expect bad_port.message to be "invalid host"
+    set empty_port to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: example.test:\r\n\r\n")
+    expect empty_port.ok to be no
+    expect empty_port.fatal to be yes
+    set ipv6 to MiniServeHttp.parse_request("GET / HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n")
+    expect ipv6.ok to be yes
+    expect MiniServeTls.host_is_safe("a,b") to be no
+    expect MiniServeTls.host_is_safe("user@host") to be no
+end
+
+test "review round2 public_host unset redirects fail closed"
+    import MiniServe
+    import MiniServeTls
+    import MiniServeHttp
+    set request to {method: "GET", path: "/", raw_path: "/", query: "", headers: [{name: "Host", value: "example.test"}], body: "", params: [], version: "HTTP/1.1"}
+    set unset to MiniServe.serve_request(request, {redirect_tls: yes})
+    expect unset.status to be 400
+    expect MiniServeHttp.header_get(unset.headers, "Location") to be nothing
+    set blank to MiniServe.serve_request(request, {redirect_tls: yes, public_host: "   "})
+    expect blank.status to be 400
+    expect MiniServeHttp.header_get(blank.headers, "Location") to be nothing
+    set direct_blank to MiniServeTls.tls_redirect_response_split("example.test", "/", "", "   ")
+    expect direct_blank.status to be 400
+    set attacker to MiniServe.serve_request({method: "GET", path: "/", raw_path: "/", query: "", headers: [{name: "Host", value: "attacker.example"}], body: "", params: [], version: "HTTP/1.1"}, {redirect_tls: yes, public_host: "example.test"})
+    expect attacker.status to be 400
+    set allowed to MiniServe.serve_request(request, {redirect_tls: yes, public_host: "example.test"})
+    expect allowed.status to be 308
+    expect MiniServeHttp.header_get(allowed.headers, "Location") to be "https://example.test/"
+end
+
+test "review round2 rejects certificate whose signature does not verify"
+    import MiniServeTls
+    set cert to "tests/fixtures/tls/cert.pem"
+    set key to "tests/fixtures/tls/key.pem"
+    set valid to MiniServeTls.tls_config({cert: cert, key: key})
+    expect valid.ok to be yes
+    set bad_cert to MiniServeTls.tls_config({cert: "tests/fixtures/tls/invalid-signature-cert.pem", key: key})
+    expect bad_cert.ok to be no
+    expect contains(bad_cert.message, "signature") to be yes
+    set bad_der to MiniServeTls.msl_pem_extract(files.read(cert), "CERTIFICATE").der
+    set tampered to []
+    set i to 0
+    while i < length(bad_der)
+        set b to bad_der[i]
+        if i is length(bad_der) - 1 then
+            set b to (b + 1) % 256
+        end
+        set tampered to push(tampered, b)
+        set i to i + 1
+    end
+    expect MiniServeTls.msl_cert_signature_valid(tampered).ok to be no
+end
+
+test "review round2 binary fixtures fail closed and multibyte ranges do not split code points"
+    import MiniServe
+    import MiniServeFiles
+    import MiniServeHttp
+    import MiniServeText
+    set binary_opts to MiniServe.new_options({root: "tests/fixtures/binary"})
+    set png_request to {method: "GET", path: "/sample.png", raw_path: "/sample.png", headers: [], body: "", params: [], query: ""}
+    set png_response to MiniServe.serve_request(png_request, binary_opts)
+    expect png_response.status to be 500
+    expect png_response.body to be "Internal Server Error\n"
+    set zip_request to {method: "GET", path: "/sample.zip", raw_path: "/sample.zip", headers: [], body: "", params: [], query: ""}
+    set zip_response to MiniServeFiles.serve_static(zip_request, "tests/fixtures/binary", binary_opts)
+    expect zip_response.status to be 500
+    set prefix to bytes_from_text("--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.png\"\r\n\r\n")
+    set suffix to bytes_from_text("\r\n--B--\r\n")
+    set multipart_bytes to []
+    for each b in prefix
+        append("multipart_bytes", b)
+    end
+    for each b in [137, 80, 78, 71, 0, 255, 254, 10, 13]
+        append("multipart_bytes", b)
+    end
+    for each b in suffix
+        append("multipart_bytes", b)
+    end
+    set multipart to MiniServeFiles.parse_multipart(multipart_bytes, "B")
+    expect multipart.ok to be no
+    expect multipart.message to be "invalid multipart body encoding"
+    set bad_body to MiniServeText.take_bytes_checked([195, 40], 2)
+    expect bad_body.ok to be no
+    expect bad_body.message to be "invalid body encoding"
+    set range_opts to MiniServe.new_options({root: "tests/fixtures/multibyte"})
+    set full to MiniServeFiles.serve_static({method: "GET", path: "/cafe.txt", raw_path: "/cafe.txt", headers: [], body: "", params: [], query: ""}, "tests/fixtures/multibyte", range_opts)
+    expect full.status to be 200
+    expect MiniServeText.byte_length(full.body) to be 5
+    set split to MiniServeFiles.serve_static({method: "GET", path: "/cafe.txt", raw_path: "/cafe.txt", headers: [{name: "Range", value: "bytes=4-4"}], body: "", params: [], query: ""}, "tests/fixtures/multibyte", range_opts)
+    expect split.status to be 200
+    expect split.body to be "café"
+    set valid_range to MiniServeFiles.serve_static({method: "GET", path: "/cafe.txt", raw_path: "/cafe.txt", headers: [{name: "Range", value: "bytes=3-4"}], body: "", params: [], query: ""}, "tests/fixtures/multibyte", range_opts)
+    expect valid_range.status to be 206
+    expect valid_range.body to be "é"
+end

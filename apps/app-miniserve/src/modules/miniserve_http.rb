@@ -53,16 +53,24 @@ module MiniServeHttp
         if pt_value is "*" then
             give back {ok: yes, path: "*", query: "", target: "*", raw_path: "*"}
         end
+        set pt_origin_form to yes
         set pt_lower to lowercase(pt_value)
         if starts_with(pt_lower, "http://") then
+            set pt_origin_form to no
             set pt_rest to MiniServeText.slice_safe(pt_value, 7, length(pt_value) - 7)
             set pt_value to absolute_target_tail(pt_rest)
         else if starts_with(pt_lower, "https://") then
+            set pt_origin_form to no
             set pt_rest to MiniServeText.slice_safe(pt_value, 8, length(pt_value) - 8)
             set pt_value to absolute_target_tail(pt_rest)
         end
         set pt_fragment to text.index_of(pt_value, "#")
         if pt_fragment is not nothing then
+            if pt_origin_form is yes then
+                give back {ok: no, path: "/", query: "", target: pt_value, raw_path: ""}
+            end
+            // Preserve legacy absolute-form normalization while rejecting
+            // fragments in origin-form request targets (RFC 9112).
             set pt_value to MiniServeText.slice_safe(pt_value, 0, pt_fragment)
         end
         set pt_question to text.index_of(pt_value, "?")
@@ -504,21 +512,143 @@ module MiniServeHttp
         give back sw_result
     end
 
+    to host_port_is_valid(hp_port)
+        if not is_text(hp_port) or hp_port is "" or length(hp_port) > 5 then
+            give back no
+        end
+        set hp_i to 0
+        while hp_i < length(hp_port)
+            if text.index_of("0123456789", MiniServeText.char_at(hp_port, hp_i)) is nothing then
+                give back no
+            end
+            set hp_i to hp_i + 1
+        end
+        set hp_number to MiniServeText.parse_uint(hp_port)
+        if hp_number is nothing then
+            give back no
+        end
+        if hp_number < 0 or hp_number > 65535 then
+            give back no
+        end
+        give back yes
+    end
+
+    to host_header_is_valid(hh_value)
+        import MiniServeText
+        if not is_text(hh_value) then
+            give back no
+        end
+        set hh_text to hh_value
+        if hh_text is "" or trim(hh_text) is not hh_text then
+            give back no
+        end
+        if MiniServeText.byte_length(hh_text) > 255 then
+            give back no
+        end
+        if has_control_char(hh_text) is yes then
+            give back no
+        end
+        if starts_with(hh_text, "[") then
+            set hh_close to text.index_of(hh_text, "]")
+            if hh_close is nothing or hh_close < 3 then
+                give back no
+            end
+            set hh_inside to MiniServeText.slice_safe(hh_text, 1, hh_close - 1)
+            if text.index_of(hh_inside, ":") is nothing then
+                give back no
+            end
+            set hh_ipv6_allowed to "0123456789abcdefABCDEF:."
+            set hh_i to 0
+            while hh_i < length(hh_inside)
+                if text.index_of(hh_ipv6_allowed, MiniServeText.char_at(hh_inside, hh_i)) is nothing then
+                    give back no
+                end
+                set hh_i to hh_i + 1
+            end
+            set hh_after to MiniServeText.slice_safe(hh_text, hh_close + 1, length(hh_text) - hh_close - 1)
+            if hh_after is "" then
+                give back yes
+            end
+            if starts_with(hh_after, ":") is no then
+                give back no
+            end
+            set hh_port to MiniServeText.slice_safe(hh_after, 1, length(hh_after) - 1)
+            give back host_port_is_valid(hh_port)
+        end
+        set hh_colon to text.index_of(hh_text, ":")
+        set hh_host to hh_text
+        if hh_colon is not nothing then
+            set hh_host to MiniServeText.slice_safe(hh_text, 0, hh_colon)
+            set hh_port to MiniServeText.slice_safe(hh_text, hh_colon + 1, length(hh_text) - hh_colon - 1)
+            if host_port_is_valid(hh_port) is no then
+                give back no
+            end
+        end
+        if hh_host is "" then
+            give back no
+        end
+        set hh_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"
+        set hh_i to 0
+        while hh_i < length(hh_host)
+            if text.index_of(hh_allowed, MiniServeText.char_at(hh_host, hh_i)) is nothing then
+                give back no
+            end
+            set hh_i to hh_i + 1
+        end
+        give back yes
+    end
+
     to parse_request_line(pr_line)
         import MiniServeText
-        set pr_tokens to split_whitespace(pr_line)
-        if length(pr_tokens) is not 3 then
+        if not is_text(pr_line) or pr_line is "" then
             give back {ok: no, message: "malformed request line"}
         end
-        set pr_method to uppercase(pr_tokens[0])
-        if is_header_token(pr_tokens[0]) is no then
+        if contains(pr_line, "\t") then
+            give back {ok: no, message: "malformed request line"}
+        end
+        set pr_first to MiniServeText.char_at(pr_line, 0)
+        if pr_first is " " or pr_first is "\t" then
+            give back {ok: no, message: "malformed request line"}
+        end
+        // RFC 9112 request-line uses exactly one SP between method,
+        // request-target and HTTP-version; tabs, leading whitespace and
+        // repeated spaces are rejected rather than normalized.
+        set pr_sp1 to text.index_of(pr_line, " ")
+        if pr_sp1 is nothing or pr_sp1 is 0 then
+            give back {ok: no, message: "malformed request line"}
+        end
+        set pr_method to MiniServeText.slice_safe(pr_line, 0, pr_sp1)
+        set pr_rest to MiniServeText.slice_safe(pr_line, pr_sp1 + 1, length(pr_line) - pr_sp1 - 1)
+        set pr_sp2 to text.index_of(pr_rest, " ")
+        if pr_sp2 is nothing or pr_sp2 is 0 then
+            give back {ok: no, message: "malformed request line"}
+        end
+        set pr_target to MiniServeText.slice_safe(pr_rest, 0, pr_sp2)
+        set pr_version to MiniServeText.slice_safe(pr_rest, pr_sp2 + 1, length(pr_rest) - pr_sp2 - 1)
+        if pr_version is "" or contains(pr_version, " ") then
+            give back {ok: no, message: "malformed request line"}
+        end
+        if is_header_token(pr_method) is no then
             give back {ok: no, message: "invalid method"}
         end
-        set pr_target to pr_tokens[1]
         if has_control_char(pr_target) is yes or contains(pr_target, "\t") then
             give back {ok: no, message: "invalid control character in request target"}
         end
-        set pr_version to pr_tokens[2]
+        set pr_target_lower to lowercase(pr_target)
+        set pr_is_absolute_target to no
+        if starts_with(pr_target_lower, "http://") is yes or starts_with(pr_target_lower, "https://") is yes then
+            set pr_is_absolute_target to yes
+        end
+        if pr_target is not "*" and starts_with(pr_target, "/") is no and pr_is_absolute_target is no then
+            give back {ok: no, message: "invalid request target"}
+        end
+        if pr_is_absolute_target is no then
+            if text.index_of(pr_target, "#") is not nothing then
+                give back {ok: no, message: "invalid request target"}
+            end
+        end
+        // Methods are case-sensitive per RFC 9110; dispatch must never
+        // normalize "get" into "GET".
         if pr_version is not "HTTP/1.0" and pr_version is not "HTTP/1.1" then
             give back {ok: no, message: "unsupported HTTP version"}
         end
@@ -1093,11 +1223,17 @@ module MiniServeHttp
             set pr_consumed to pr_body_start + length(pr_body)
         end
         set pr_bad_host to no
+        set pr_hosts to header_values(pr_headers, "host")
         if pr_line_result.version is "HTTP/1.1" then
-            set pr_hosts to header_values(pr_headers, "host")
             if length(pr_hosts) is not 1 then
                 set pr_bad_host to yes
-            else if MiniServeText.is_blank_text(pr_hosts[0]) then
+            else if host_header_is_valid(pr_hosts[0]) is no then
+                set pr_bad_host to yes
+            end
+        else if length(pr_hosts) > 1 then
+            set pr_bad_host to yes
+        else if length(pr_hosts) is 1 then
+            if host_header_is_valid(pr_hosts[0]) is no then
                 set pr_bad_host to yes
             end
         end

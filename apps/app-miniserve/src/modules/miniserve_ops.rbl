@@ -619,17 +619,146 @@ module MiniServeOps
         give back z013_line
     end
 
-    to access_log_common_valid(z014_line, z014_format_value)
-        set z014_pattern to "^[^ ]+ - - \\[[^]]+\\] \"[^\"]*\" [0-9]+ [0-9]+$"
-        if lowercase(trim(z014_format_value)) is "combined" then
-            set z014_pattern to "^[^ ]+ - - \\[[^]]+\\] \"[^\"]*\" [0-9]+ [0-9]+ \"[^\"]*\" \"[^\"]*\"$"
+    to access_log_expect_at(aee_line, aee_pos, aee_literal)
+        import MiniServeText
+        if aee_pos < 0 or aee_pos > length(aee_line) then
+            give back nothing
         end
-        try
-            if regex.is_match(z014_line, z014_pattern) is yes then
+        if MiniServeText.slice_safe(aee_line, aee_pos, length(aee_literal)) is aee_literal then
+            give back aee_pos + length(aee_literal)
+        end
+        give back nothing
+    end
+
+    to access_log_quoted_end(aqe_line, aqe_pos)
+        import MiniServeText
+        if aqe_pos < 0 or aqe_pos >= length(aqe_line) then
+            give back nothing
+        end
+        if MiniServeText.char_at(aqe_line, aqe_pos) is not "\"" then
+            give back nothing
+        end
+        set aqe_rest to MiniServeText.slice_safe(aqe_line, aqe_pos + 1, length(aqe_line) - aqe_pos - 1)
+        set aqe_offset to text.index_of(aqe_rest, "\"")
+        if aqe_offset is nothing then
+            give back nothing
+        end
+        give back aqe_pos + 1 + aqe_offset + 1
+    end
+
+    to access_log_digits_end(ade_line, ade_pos)
+        import MiniServeText
+        set ade_i to ade_pos
+        while ade_i < length(ade_line)
+            if text.index_of("0123456789", MiniServeText.char_at(ade_line, ade_i)) is nothing then
+                break
+            end
+            set ade_i to ade_i + 1
+        end
+        if ade_i is ade_pos then
+            give back nothing
+        end
+        give back ade_i
+    end
+
+    to access_log_remote_end(are_line)
+        import MiniServeText
+        set are_i to 0
+        while are_i < length(are_line)
+            if MiniServeText.char_at(are_line, are_i) is " " then
+                break
+            end
+            set are_i to are_i + 1
+        end
+        if are_i is 0 then
+            give back nothing
+        end
+        give back are_i
+    end
+
+    to access_log_common_valid(z014_line, z014_format_value)
+        import MiniServeText
+        // Hand-written parser for common/combined access-log lines. Keeping
+        // this validation independent of the regex engine avoids an un-audited
+        // backtracking dependency on attacker-influenced log content.
+        if not is_text(z014_line) or not is_text(z014_format_value) then
+            give back no
+        end
+        if z014_line is "" then
+            give back no
+        end
+        set z014_is_combined to no
+        if lowercase(trim(z014_format_value)) is "combined" then
+            set z014_is_combined to yes
+        end
+        set z014_pos to access_log_remote_end(z014_line)
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_expect_at(z014_line, z014_pos, " - - ")
+        if z014_pos is nothing then
+            give back no
+        end
+        if z014_pos >= length(z014_line) then
+            give back no
+        end
+        if MiniServeText.char_at(z014_line, z014_pos) is not "[" then
+            give back no
+        end
+        set z014_rest to MiniServeText.slice_safe(z014_line, z014_pos + 1, length(z014_line) - z014_pos - 1)
+        set z014_close to text.index_of(z014_rest, "]")
+        if z014_close is nothing or z014_close is 0 then
+            give back no
+        end
+        set z014_pos to z014_pos + 1 + z014_close + 1
+        set z014_pos to access_log_expect_at(z014_line, z014_pos, " ")
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_quoted_end(z014_line, z014_pos)
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_expect_at(z014_line, z014_pos, " ")
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_digits_end(z014_line, z014_pos)
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_expect_at(z014_line, z014_pos, " ")
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_digits_end(z014_line, z014_pos)
+        if z014_pos is nothing then
+            give back no
+        end
+        if z014_is_combined is no then
+            if z014_pos is length(z014_line) then
                 give back yes
             end
-        catch error
             give back no
+        end
+        set z014_pos to access_log_expect_at(z014_line, z014_pos, " ")
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_quoted_end(z014_line, z014_pos)
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_expect_at(z014_line, z014_pos, " ")
+        if z014_pos is nothing then
+            give back no
+        end
+        set z014_pos to access_log_quoted_end(z014_line, z014_pos)
+        if z014_pos is nothing then
+            give back no
+        end
+        if z014_pos is length(z014_line) then
+            give back yes
         end
         give back no
     end
