@@ -1,0 +1,122 @@
+// Btop-rb Slice 23 review hardening: UTF-8 byte caps, malformed-byte line
+// splitting, non-finite numeric option rejection, leaf-symlink refusal for
+// history/backup paths, and the main/exit_code entry contract.
+
+test "btop slice23: error and sanitizer caps are enforced in UTF-8 bytes"
+    import btop_core
+    import BtopState
+    set s23_astral to bytes.text([240, 159, 152, 128])
+    set s23_astral_parts to []
+    repeat 200 times
+        set s23_astral_parts to push(s23_astral_parts, s23_astral)
+    end
+    set s23_astral_text to text.join(s23_astral_parts, "")
+    expect length(bytes.from_text(s23_astral_text)) to be 800
+    set s23_error to btop_core.bounded_error_text(s23_astral_text)
+    expect length(bytes.from_text(s23_error)) <= 512 to be yes
+    expect length(s23_error) <= 128 to be yes
+    expect length(s23_error) >= 1 to be yes
+    // The byte truncator never splits a multi-byte codepoint.
+    expect BtopState.truncate_text_bytes(s23_astral, 0) to be ""
+    expect BtopState.truncate_text_bytes(s23_astral, 3) to be ""
+    expect BtopState.truncate_text_bytes(s23_astral, 4) to be s23_astral
+    expect BtopState.truncate_text_bytes(s23_astral + s23_astral, 5) to be s23_astral
+    set s23_many_parts to []
+    repeat 20000 times
+        set s23_many_parts to push(s23_many_parts, s23_astral)
+    end
+    set s23_many to text.join(s23_many_parts, "")
+    set s23_clean to BtopState.sanitize_state_text(s23_many)
+    expect length(bytes.from_text(s23_clean)) <= 65536 to be yes
+    expect length(bytes.from_text(s23_clean)) >= 65532 to be yes
+    expect btop_core.has_control_chars(s23_clean) to be no
+end
+
+test "btop slice23: byte line splitting keeps malformed UTF-8 boundaries exact"
+    import BtopState
+    set s23_malformed to [65, 128, 66, 10, 67, 192, 128, 68, 10, 69]
+    set s23_split to BtopState.split_lines_bounded_bytes(s23_malformed)
+    expect s23_split.lines to be [[65, 128, 66], [67, 192, 128, 68], [69]]
+    expect s23_split.truncated to be no
+    set s23_lone to BtopState.split_lines_bounded_bytes([128, 10, 129, 10, 130])
+    expect s23_lone.lines to be [[128], [129], [130]]
+    set s23_overlong to BtopState.split_lines_bounded_bytes([192, 128, 10, 65])
+    expect s23_overlong.lines to be [[192, 128], [65]]
+    expect BtopState.split_lines_bounded_bytes([]).lines to be [[]]
+    expect BtopState.split_lines_bounded_bytes(nothing).lines to be []
+    // Valid multi-byte text still splits at LF, not inside a codepoint.
+    set s23_astral to bytes.text([240, 159, 152, 128])
+    expect BtopState.split_lines_bounded(s23_astral + "\n" + s23_astral).lines to be [s23_astral, s23_astral]
+end
+
+test "btop slice23: non-finite lock age and refresh counts are rejected"
+    import btop_core
+    for each s23_bad in ["NaN", "nan", "Infinity", "-Infinity", "inf", "1e309"]
+        set s23_age to btop_core.parse_args(["--lock-stale-age=" + s23_bad])
+        expect length(s23_age.errors) >= 1 to be yes
+        expect text.contains(s23_age.errors[0], "invalid value for --lock-stale-age") to be yes
+        set s23_refresh to btop_core.parse_args(["--max-refreshes=" + s23_bad])
+        expect length(s23_refresh.errors) >= 1 to be yes
+        expect text.contains(s23_refresh.errors[0], "invalid value for --max-refreshes") to be yes
+    end
+    set s23_good to btop_core.parse_args(["--lock-stale-age=120", "--max-refreshes=5"])
+    expect length(s23_good.errors) to be 0
+    expect s23_good.lock_stale_age to be 120
+    expect s23_good.max_refreshes to be 5
+end
+
+test "btop slice23: history and backup leaf symlinks are refused even with force"
+    import BtopState
+    set s23_history to {capacity: 2, cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: "", saves: 0, errors: 0, loads: 0, corruptions: 0}
+    set s23_options to {capacity: 2, interval: 0, width: 52, page_size: 8, style: "block"}
+    set s23_payload to BtopState.checkpoint_payload(s23_history, s23_options)
+    set s23_proc_before to files.read("tests/fixtures/proc/stat")
+    set s23_history_link to BtopState.write_checkpoint_with_force("tests/fixtures/symlink-state.ckpt", s23_payload, yes)
+    expect s23_history_link.ok to be no
+    expect text.contains(s23_history_link.message, "symlink") to be yes
+    expect path.lstat("tests/fixtures/symlink-state.ckpt").is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s23_proc_before
+    set s23_base to "tests/fixtures/tmp-btop-s23-backup.ckpt"
+    BtopState.remove_file_quiet(s23_base)
+    BtopState.remove_file_quiet(s23_base + ".bak")
+    set s23_first to BtopState.write_checkpoint(s23_base, s23_payload)
+    expect s23_first.ok to be yes
+    set s23_backup to BtopState.backup_checkpoint_with_force(s23_base, yes)
+    expect s23_backup.ok to be yes
+    expect files.exists(s23_base + ".bak") to be yes
+    expect files.read(s23_base + ".bak") to be files.read(s23_base)
+    expect BtopState.backup_checkpoint_with_force("tests/fixtures/symlink-state.ckpt", yes).ok to be no
+    expect path.lstat("tests/fixtures/symlink-state.ckpt").is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s23_proc_before
+    BtopState.remove_file_quiet(s23_base)
+    BtopState.remove_file_quiet(s23_base + ".bak")
+end
+
+test "btop slice23: main and exit_code contract stays honest"
+    import btop_core
+    set s23_version to btop_core.main_with_args(["--version"])
+    expect s23_version.ok to be yes
+    expect s23_version.status to be 0
+    expect btop_core.exit_code(s23_version) to be 0
+    set s23_bad to btop_core.main_with_args(["--lock-stale-age=NaN"])
+    expect s23_bad.ok to be no
+    expect s23_bad.status to be 2
+    set s23_message to ""
+    try
+        set s23_ignored to btop_core.exit_code(s23_bad)
+    catch error of Error s23_error
+        set s23_message to s23_error.message
+    end
+    expect text.contains(s23_message, "btop-rb:") to be yes
+end
+
+test "btop slice23: fixture proc roots sample deterministically but stay untrusted"
+    import btop_core
+    import BtopState
+    set s23_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect s23_snapshot.cpu.total to be 618
+    expect s23_snapshot.cpu_count to be 2
+    expect BtopState.current_pid("tests/fixtures/proc") to be 0
+    expect BtopState.proc_root_is_host("tests/fixtures/proc") to be no
+    expect BtopState.proc_root_is_host("/proc") to be yes
+end

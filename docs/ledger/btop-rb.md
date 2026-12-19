@@ -82,3 +82,15 @@ exclusive staging names and rename-then-verify ownership checks. Callers must
 not share a writable state directory with a malicious local process; within
 that boundary accidental corruption, symlinked parent/leaf paths, and
 same-directory swaps are detected or narrowed but cannot be formally race-free.
+
+
+Slice 24 review hardening: bounded SafeRender history-core scanning with
+`CORE_MAX_LIST_SCAN`/`CORE_MAX_CORES`, enforced a positive sampling interval
+floor (`CORE_MIN_INTERVAL`) in option sanitization and `collect_view_from`,
+added type and negative-index guards to `is_task_counts`/`number_at`/`text_at`,
+routed recovery/persistence errors and warnings through bounded error helpers,
+and formally downgraded checkpoint trust (`checkpoint_trust_status`,
+`io_hardening_status.checkpoint_trusted/authenticated: no`, read results
+marked `trusted: no`) with adversarial tests for recomputed-digest malicious
+checkpoints and lstat/read/lstat identity-swap conditions. Descriptor-based
+no-follow I/O remains the unresolved core gap in BTOP-006/007/010.

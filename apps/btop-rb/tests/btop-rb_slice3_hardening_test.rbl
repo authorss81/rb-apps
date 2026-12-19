@@ -8,8 +8,8 @@ test "btop slice3: parsers tolerate missing or non-text input"
     expect btop_core.split_key_value(nothing).key to be ""
     expect btop_core.split_key_value(nothing).value to be ""
     expect btop_core.is_digits(nothing) to be no
-    expect btop_core.proc_root_path(nothing) to be "/proc"
-    expect btop_core.proc_root_path("") to be "/proc"
+    expect btop_core.proc_root_path(nothing) to be ""
+    expect btop_core.proc_root_path("") to be ""
     expect btop_core.proc_root_path("tests/fixtures/proc///") to be "tests/fixtures/proc"
     expect btop_core.proc_root_path("/") to be "/"
     expect btop_core.proc_file("/", "stat") to be "/stat"
@@ -223,7 +223,8 @@ test "btop slice3: CLI normalization handles repeats aliases and bounds"
     expect nr_bounds.width to be 20
     expect nr_bounds.page_size to be 500
     expect nr_bounds.capacity to be 1
-    expect nr_bounds.interval to be 0
+    expect nr_bounds.interval > 0 to be yes
+    expect nr_bounds.interval <= 3600 to be yes
     expect nr_bounds.max_refreshes to be 0
     set nr_bad to btop_core.parse_args(["--interval=1e3", "--width=nan", "--capacity=1.2.3"])
     expect length(nr_bad.errors) >= 3 to be yes

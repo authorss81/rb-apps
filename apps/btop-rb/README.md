@@ -226,7 +226,8 @@ open/append, bounded pre-read I/O, rename-no-replace, advisory `flock`, and
 keyed-integrity secret access are also unavailable; `path.lstat` and
 `files.create_exclusive` are available and used for symlink/non-regular
 preflight and atomic initial lock/temp creation, but durability still depends
-on OS writeback, checkpoints are trusted local state, and lock takeover is
+on OS writeback, checkpoints are untrusted input whose unkeyed checksums detect
+only accidental corruption (not authentication), and lock takeover is
 cooperative. Lock acquisition serializes concurrent startup through an atomic
 initial exclusive create or an append-ordered `files.append` first-record-wins
 claim (and compacts the transient log), while full tag-character stripping,

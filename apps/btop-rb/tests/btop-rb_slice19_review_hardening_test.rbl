@@ -120,8 +120,12 @@ test "btop slice19: stat identity comparison enforces optional metadata when pre
     expect BtopState.stat_identity_matches(s19_id_a, s19_id_size) to be no
     set s19_id_legacy_a to {kind: "file", size: 12, is_symlink: no}
     set s19_id_legacy_b to {kind: "file", size: 12, is_symlink: no}
-    expect BtopState.stat_identity_matches(s19_id_legacy_a, s19_id_legacy_b) to be yes
-    expect BtopState.stat_identity_matches(s19_id_legacy_a, s19_id_a) to be yes
+    // Missing inode/dev identity must now fail closed; shape-only fallback is
+    // available only through stat_identity_consistent when both sides lack it.
+    expect BtopState.stat_identity_matches(s19_id_legacy_a, s19_id_legacy_b) to be no
+    expect BtopState.stat_identity_matches(s19_id_legacy_a, s19_id_a) to be no
+    expect BtopState.stat_identity_consistent(s19_id_legacy_a, s19_id_legacy_b) to be yes
+    expect BtopState.stat_identity_consistent(s19_id_legacy_a, s19_id_a) to be no
 end
 
 test "btop slice19: same-size content swaps are re-read without stale caching"

@@ -1,0 +1,217 @@
+// Btop-rb Slice 24 review hardening: bounded render history scan, positive
+// sampling interval floor, type-safe exported helpers, untrusted-checkpoint
+// trust downgrade with adversarial recomputed-digest/swap-window tests, and
+// bounded recovery/persistence error lists.
+
+test "btop slice24: safe_render_view caps hostile history core scans"
+    import btop_core
+    set s24_cores to []
+    set s24_i to 0
+    while s24_i < 5000
+        set s24_cores to push(s24_cores, {name: "cpu0", values: [1, 2]})
+        set s24_i to s24_i + 1
+    end
+    set s24_view to {cpu_usage: 1, cores: [], memory: {}, load: {}, uptime: {}, cpu_count: 2, time_text: "00:00:00", history: {capacity: 2, cpu: [1], mem: [1], swap: [0], cores: s24_cores}, degraded: no, errors: []}
+    set s24_safe to btop_core.safe_render_view(s24_view)
+    // Duplicate "cpu0" entries must dedupe and the retained values must be
+    // clamped to exactly the two-sample capacity.
+    expect length(s24_safe.history.cores) to be 1
+    expect s24_safe.history.cores[0].name to be "cpu0"
+    expect s24_safe.history.cores[0].values to be [1, 2]
+    expect s24_safe.history.cpu to be [1]
+    expect s24_safe.history.mem to be [1]
+    expect s24_safe.history.swap to be [0]
+    // Negative control: distinct cores are retained up to cpu_count, each
+    // trimmed to the trailing capacity samples exactly.
+    set s24_distinct to {cpu_usage: 1, cores: [], memory: {}, load: {}, uptime: {}, cpu_count: 3, time_text: "00:00:00", history: {capacity: 2, cpu: [1, 2, 3], mem: [4, 5, 6], swap: [7, 8, 9], cores: [{name: "cpu0", values: [1, 2, 3]}, {name: "cpu1", values: [4, 5, 6]}, {name: "cpu2", values: [7, 8, 9]}, {name: "cpu3", values: [10]}]}, degraded: no, errors: []}
+    set s24_distinct_safe to btop_core.safe_render_view(s24_distinct)
+    expect length(s24_distinct_safe.history.cores) to be 3
+    expect s24_distinct_safe.history.cores[0].values to be [2, 3]
+    expect s24_distinct_safe.history.cores[1].values to be [5, 6]
+    expect s24_distinct_safe.history.cores[2].values to be [8, 9]
+    expect s24_distinct_safe.history.cpu to be [2, 3]
+    expect s24_distinct_safe.history.mem to be [5, 6]
+    expect s24_distinct_safe.history.swap to be [8, 9]
+end
+
+test "btop slice24: sampling interval has a positive floor"
+    import btop_core
+    for each s24_arg in ["--interval=0", "--interval=-5", "--interval=0.000001"]
+        set s24_opts to btop_core.parse_args([s24_arg])
+        expect s24_opts.interval > 0 to be yes
+        expect s24_opts.interval <= 3600 to be yes
+    end
+    set s24_raw to {width: 52, page_size: 8, capacity: 60, interval: 0, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, repair: no, check_state: no, clean_temps: no, force: no, summary: no, once: no, use_lock: no, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, dump_config: no, errors: []}
+    set s24_sanitized to btop_core.sanitize_options(s24_raw)
+    expect s24_sanitized.interval > 0 to be yes
+    set s24_collected to btop_core.collect_view_from(btop_core.initial_history(2), 0, "tests/fixtures/proc")
+    // Exact fixture-derived values replace the weak is_record assertion.
+    expect s24_collected.cpu_usage to be 0
+    expect s24_collected.cores to be [{name: "cpu0", usage: 0}, {name: "cpu1", usage: 0}]
+    expect s24_collected.memory.used to be 600
+    expect s24_collected.memory.used_percent to be 60
+    expect s24_collected.memory.available_percent to be 40
+    expect s24_collected.memory.cache to be 170
+    expect s24_collected.memory.swap_used to be 200
+    expect s24_collected.memory.swap_percent to be 40
+    expect s24_collected.load.one to be 0.42
+    expect s24_collected.load.running to be 2
+    expect s24_collected.load.total_tasks to be 345
+    expect s24_collected.cpu_count to be 2
+    expect s24_collected.history.capacity to be 2
+    expect s24_collected.history.cpu to be [0]
+    expect s24_collected.history.mem to be [60]
+    expect s24_collected.history.swap to be [40]
+    expect length(s24_collected.history.cores) to be 2
+    expect s24_collected.history.cores[0].values to be [0]
+    expect s24_collected.history.cores[1].values to be [0]
+    expect s24_collected.total_cores to be 2
+    expect s24_collected.proc_root to be "tests/fixtures/proc"
+    expect s24_collected.degraded to be no
+    expect s24_collected.errors to be []
+    // Negative control: a non-record view normalizes to defaults rather than
+    // leaking attacker-shaped fields.
+    set s24_nothing to btop_core.safe_render_view(nothing)
+    expect s24_nothing.cpu_usage to be 0
+    expect s24_nothing.cores to be []
+    expect s24_nothing.proc_root to be "/proc"
+    expect s24_nothing.degraded to be no
+    expect s24_nothing.errors to be []
+end
+
+test "btop slice24: exported helpers reject non-text and negative indices"
+    import btop_core
+    for each s24_bad in [nothing, 42, [], {}, yes]
+        expect btop_core.is_task_counts(s24_bad) to be no
+    end
+    expect btop_core.is_task_counts("2/3") to be yes
+    expect btop_core.number_at([5, 6], -1) to be 0
+    expect btop_core.number_at(nothing, 0) to be 0
+    expect btop_core.number_at({a: 1}, 0) to be 0
+    expect btop_core.number_at(["bad"], 0) to be 0
+    expect btop_core.text_at(["a", "b"], -1, "fallback") to be "fallback"
+    expect btop_core.text_at(nothing, 0, "fallback") to be "fallback"
+    expect btop_core.text_at({a: "x"}, 0, "fallback") to be "fallback"
+    expect btop_core.text_at(["a"], 0, "fallback") to be "a"
+end
+
+test "btop slice24: checkpoints are untrusted input and recomputed digests stay fail-closed"
+    import btop_core
+    import BtopState
+    set s24_trust to BtopState.checkpoint_trust_status()
+    expect s24_trust.trusted to be no
+    expect s24_trust.authenticated to be no
+    expect BtopState.io_hardening_status().checkpoint_trusted to be no
+    expect BtopState.io_hardening_status().checkpoint_authenticated to be no
+    expect BtopState.io_hardening_status().race_free to be no
+    set s24_nonce to text.replace(uuid.generate(), "-", "")
+    set s24_path to "tests/fixtures/tmp-btop-s24-" + s24_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s24_path)
+    BtopState.remove_file_quiet(s24_path + ".bak")
+    set s24_history to btop_core.initial_history(2)
+    set s24_options to btop_core.parse_args(["--capacity=2", "--interval=1"])
+    set s24_payload to BtopState.checkpoint_payload(s24_history, s24_options)
+    // Valid schema with a freshly recomputed digest is still untrusted.
+    files.write(s24_path, BtopState.format_checkpoint(s24_payload))
+    set s24_loaded to BtopState.read_checkpoint(s24_path)
+    expect s24_loaded.ok to be yes
+    expect s24_loaded.trusted to be no
+    expect s24_loaded.authenticated to be no
+    // Malicious control characters plus a matching recomputed digest must fail.
+    set s24_evil to BtopState.checkpoint_payload(s24_history, s24_options)
+    set s24_evil_payload to s24_evil.payload
+    set s24_evil_payload.session to "evil" + bytes.text([27]) + "[2J"
+    set s24_evil.payload to s24_evil_payload
+    files.write(s24_path, BtopState.format_checkpoint(s24_evil))
+    set s24_rejected to BtopState.read_checkpoint(s24_path)
+    expect s24_rejected.ok to be no
+    expect s24_rejected.kind to be "corrupt"
+    // Out-of-range numeric fields with a matching digest must fail too.
+    set s24_bad_num to BtopState.checkpoint_payload(s24_history, s24_options)
+    set s24_bad_num_payload to s24_bad_num.payload
+    set s24_bad_num_payload.cpu to [150]
+    set s24_bad_num.payload to s24_bad_num_payload
+    files.write(s24_path, BtopState.format_checkpoint(s24_bad_num))
+    expect BtopState.read_checkpoint(s24_path).ok to be no
+    set s24_bad_cfg to BtopState.checkpoint_payload(s24_history, s24_options)
+    set s24_bad_cfg_config to s24_bad_cfg.config
+    set s24_bad_cfg_config.width to 9999
+    set s24_bad_cfg.config to s24_bad_cfg_config
+    files.write(s24_path, BtopState.format_checkpoint(s24_bad_cfg))
+    expect BtopState.read_checkpoint(s24_path).ok to be no
+    BtopState.remove_file_quiet(s24_path)
+    BtopState.remove_file_quiet(s24_path + ".bak")
+end
+
+test "btop slice24: swap-window identity checks and symlink paths fail closed"
+    import BtopState
+    set s24_before to {kind: "file", size: 100, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10}
+    expect BtopState.stat_identity_matches(s24_before, s24_before) to be yes
+    set s24_changed_inode to {kind: "file", size: 100, is_symlink: no, inode: 8, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10}
+    expect BtopState.stat_identity_matches(s24_before, s24_changed_inode) to be no
+    set s24_changed_size to {kind: "file", size: 101, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10}
+    expect BtopState.stat_identity_matches(s24_before, s24_changed_size) to be no
+    set s24_changed_kind to {kind: "directory", size: 100, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10}
+    expect BtopState.stat_identity_matches(s24_before, s24_changed_kind) to be no
+    set s24_changed_link to {kind: "file", size: 100, is_symlink: yes, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10}
+    expect BtopState.stat_identity_matches(s24_before, s24_changed_link) to be no
+    // Missing inode/dev identity fields must fail closed, never compare as equal.
+    set s24_missing_inode to {kind: "file", size: 100, is_symlink: no, inode: nothing, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10}
+    set s24_missing_dev to {kind: "file", size: 100, is_symlink: no, inode: 7, dev: nothing, uid: 1000, gid: 1000, mode: 420, mtime: 10}
+    expect BtopState.stat_identity_matches(s24_missing_inode, s24_missing_inode) to be no
+    expect BtopState.stat_identity_matches(s24_missing_dev, s24_missing_dev) to be no
+    expect BtopState.stat_identity_matches(s24_before, s24_missing_inode) to be no
+    expect BtopState.stat_identity_matches(s24_missing_inode, s24_before) to be no
+    expect BtopState.stat_identity_consistent(s24_before, s24_before) to be yes
+    expect BtopState.stat_identity_consistent(s24_missing_inode, s24_missing_inode) to be yes
+    expect BtopState.stat_identity_consistent(s24_missing_inode, s24_before) to be no
+    expect BtopState.stat_identity_consistent(s24_changed_size, s24_changed_size) to be yes
+    expect BtopState.read_text_status("tests/fixtures/symlink-state.ckpt").ok to be no
+    expect BtopState.read_text_status("tests/fixtures/dangling-state.ckpt").ok to be no
+    expect BtopState.read_text_status(nothing).ok to be no
+end
+
+test "btop slice24: recovery and persistence error lists stay bounded"
+    import btop_core
+    import BtopState
+    set s24_esc to bytes.text([27])
+    set s24_huge to ""
+    set s24_i to 0
+    while s24_i < 800
+        set s24_huge to s24_huge + s24_esc + "X"
+        set s24_i to s24_i + 1
+    end
+    set s24_errors to []
+    set s24_i to 0
+    while s24_i < 300
+        set s24_errors to push(s24_errors, s24_huge)
+        set s24_i to s24_i + 1
+    end
+    set s24_view to {degraded: no, errors: s24_errors, cpu_usage: 0, cores: [], memory: {}, load: {}, uptime: {}, cpu_count: 1, time_text: "00:00:00", history: btop_core.initial_history(2)}
+    set s24_loaded to {read_error: yes, recovered: yes, backup_used: yes, message: s24_huge}
+    set s24_applied to btop_core.apply_recovery_errors(s24_view, s24_loaded)
+    expect length(s24_applied.errors) <= 128 to be yes
+    set s24_ok to yes
+    for each s24_err in s24_applied.errors
+        if length(bytes.from_text(s24_err)) > 512 then
+            set s24_ok to no
+        end
+        if btop_core.has_control_chars(s24_err) is yes then
+            set s24_ok to no
+        end
+    end
+    expect s24_ok to be yes
+    set s24_persist_opts to btop_core.parse_args(["--history=tests/fixtures/no-such-dir/x.ckpt", "--no-lock"])
+    set s24_persisted to btop_core.persist_view(s24_persist_opts, s24_applied)
+    expect s24_persisted.save_ok to be no
+    expect length(s24_persisted.errors) <= 128 to be yes
+    expect length(bytes.from_text(s24_persisted.save_message)) <= 512 to be yes
+    expect btop_core.has_control_chars(s24_persisted.save_message) to be no
+    set s24_warn_view to {save_ok: no, save_message: s24_huge}
+    set s24_warning to btop_core.persist_warning(s24_warn_view)
+    expect text.starts_with(s24_warning, "Warning:") to be yes
+    expect length(bytes.from_text(s24_warning)) <= 512 to be yes
+    expect btop_core.has_control_chars(s24_warning) to be no
+    set s24_empty_warn to btop_core.persist_warning({save_ok: no, save_message: ""})
+    expect text.starts_with(s24_empty_warn, "Warning:") to be yes
+end

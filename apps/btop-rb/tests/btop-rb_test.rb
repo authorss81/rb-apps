@@ -539,7 +539,7 @@ test "btop: proc path helpers normalize roots and build file paths"
     expect btop_core.proc_root_path("/proc") to be "/proc"
     expect btop_core.proc_root_path("/proc/") to be "/proc"
     expect btop_core.proc_root_path("  /proc///  ") to be "/proc"
-    expect btop_core.proc_root_path("") to be "/proc"
+    expect btop_core.proc_root_path("") to be ""
     expect btop_core.proc_root_path("/") to be "/"
     expect btop_core.proc_file("/proc", "stat") to be "/proc/stat"
     expect btop_core.proc_file("/proc/", "meminfo") to be "/proc/meminfo"
@@ -577,7 +577,7 @@ test "btop: parse_args reports unknown flags, bad numbers and missing values"
     expect followed.once to be yes
     set empty_root to btop_core.parse_args(["--proc-root="])
     expect length(empty_root.errors) to be 1
-    expect empty_root.proc_root to be "/proc"
+    expect empty_root.proc_root to be ""
 end
 test "btop: parse_args bounds unsafe numeric options"
     import btop_core
@@ -585,7 +585,7 @@ test "btop: parse_args bounds unsafe numeric options"
     expect bounded.width to be 20
     expect bounded.page_size to be 1
     expect bounded.capacity to be 1
-    expect bounded.interval to be 0
+    expect bounded.interval > 0 to be yes
     set huge to btop_core.parse_args(["--width=99999", "--page-size=99999", "--capacity=999999", "--interval=999999"])
     expect huge.width to be 400
     expect huge.page_size to be 500

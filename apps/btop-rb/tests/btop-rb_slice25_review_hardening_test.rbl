@@ -1,0 +1,199 @@
+// Btop-rb Slice 25 review hardening: one rejecting UTF-8 decoder, raw C1
+// control coverage, explicit error-list truncation, bounded `--` handling,
+// bounded/validated max_refreshes, and fail-closed stat identity comparison.
+
+test "btop slice25: unified UTF-8 decoder rejects malformed sequences"
+    import BtopState
+    import btop_core
+    expect BtopState.decode_utf8_at(bytes.from_text("A"), 0) to be {ok: yes, length: 1, codepoint: 65}
+    expect BtopState.decode_utf8_at([240, 159, 152, 128], 0) to be {ok: yes, length: 4, codepoint: 128512}
+    for each s25_bad in [[128], [191], [194], [192, 128], [224, 128, 128], [237, 160, 128], [240, 128, 128, 128], [244, 144, 128, 128], [244, 159, 152, 128]]
+        set s25_decoded to BtopState.decode_utf8_at(s25_bad, 0)
+        expect s25_decoded.ok to be no
+        expect s25_decoded.length to be 1
+        expect s25_decoded.codepoint to be 0
+        expect BtopState.utf8_valid_at(s25_bad, 0) to be no
+        expect BtopState.utf8_codepoint_at(s25_bad, 0) to be 0
+        expect btop_core.decode_utf8_at(s25_bad, 0).ok to be no
+    end
+    expect BtopState.decode_utf8_at(nothing, 0).ok to be no
+    expect BtopState.decode_utf8_at(bytes.from_text("A"), -1).ok to be no
+    expect BtopState.decode_utf8_at(bytes.from_text("A"), 5).ok to be no
+    // Malformed bytes in a decoded stream each advance exactly one byte and
+    // never swallow the next valid character.
+    set s25_bytes to bytes.from_text("A" + bytes.text([226, 152, 148]) + "B")
+    expect btop_core.display_text_width(bytes.text([226, 152, 148])) to be 2
+    expect btop_core.truncate_display_text("A" + bytes.text([226, 152, 148]) + "B", 2) to be "A"
+    expect length(s25_bytes) to be 5
+    // A stream with an invalid byte before the multi-byte square decodes the
+    // bad byte as one byte then decodes the valid character (3 bytes, U+2614),
+    // ending on the trailing B at index 5.
+    set s25_malformed to [65, 255, 226, 152, 148, 66]
+    set s25_bad to BtopState.decode_utf8_at(s25_malformed, 1)
+    expect s25_bad.ok to be no
+    expect s25_bad.length to be 1
+    expect s25_bad.codepoint to be 0
+    set s25_four to BtopState.decode_utf8_at(s25_malformed, 2)
+    expect s25_four.ok to be yes
+    expect s25_four.length to be 3
+    expect s25_four.codepoint to be 9748
+    set s25_tail to BtopState.decode_utf8_at(s25_malformed, 5)
+    expect s25_tail.ok to be yes
+    expect s25_tail.length to be 1
+    expect s25_tail.codepoint to be 66
+    // The bounded byte splitter keeps malformed bytes byte-for-byte and still
+    // honors LF line boundaries without decoding-length guesses.
+    set s25_split to BtopState.split_lines_bounded("AB")
+    expect length(s25_split.lines) to be 1
+    expect s25_split.lines[0] to be "AB"
+    set s25_split_malformed to BtopState.split_lines_bounded_bytes([65, 255, 66, 10])
+    expect length(s25_split_malformed.lines) to be 2
+    expect s25_split_malformed.lines[0] to be [65, 255, 66]
+    expect s25_split_malformed.lines[1] to be []
+    // Walking the malformed line with the shared decoder advances exactly one
+    // byte on the invalid byte and preserves both surrounding ASCII letters.
+    set s25_walk to s25_split_malformed.lines[0]
+    set s25_walk_index to 0
+    set s25_walk_codes to []
+    while s25_walk_index < length(s25_walk)
+        set s25_walk_decoded to BtopState.decode_utf8_at(s25_walk, s25_walk_index)
+        if s25_walk_decoded.ok is yes then
+            set s25_walk_codes to push(s25_walk_codes, s25_walk_decoded.codepoint)
+        else
+            set s25_walk_codes to push(s25_walk_codes, -1)
+        end
+        set s25_walk_index to s25_walk_index + s25_walk_decoded.length
+    end
+    expect s25_walk_codes to be [65, -1, 66]
+end
+
+test "btop slice25: raw C1 bytes are classified unsafe"
+    import btop_core
+    for each s25_c1 in [128, 133, 155, 159]
+        expect btop_core.is_unsafe_control_byte(s25_c1) to be yes
+    end
+    for each s25_safe in [32, 65, 126, 160, 255]
+        expect btop_core.is_unsafe_control_byte(s25_safe) to be no
+    end
+    expect btop_core.is_unsafe_control_byte(0) to be yes
+    expect btop_core.is_unsafe_control_byte(31) to be yes
+    expect btop_core.is_unsafe_control_byte(127) to be yes
+    // UTF-8 encoded U+009B (C1 CSI) is also recognized as a control.
+    set s25_csi to bytes.text([194, 155])
+    expect btop_core.has_control_chars(s25_csi) to be yes
+    expect btop_core.sanitize_display_text("A" + s25_csi + "B") to be "A?B"
+    expect btop_core.has_control_chars(btop_core.sanitize_display_text("A" + s25_csi + "B")) to be no
+end
+
+test "btop slice25: error lists signal truncation instead of hiding failures"
+    import btop_core
+    set s25_noise to []
+    set s25_i to 0
+    while s25_i < 300
+        set s25_noise to push(s25_noise, "error-" + to_text(s25_i))
+        set s25_i to s25_i + 1
+    end
+    set s25_bounded to btop_core.bounded_errors_list(s25_noise)
+    expect length(s25_bounded) to be 128
+    expect s25_bounded[0] to be "error-0"
+    expect text.contains(s25_bounded[127], "omitted") to be yes
+    // Direct add_option_error caps at 128 and leaves an overflow marker.
+    set s25_opts to {errors: []}
+    set s25_i to 0
+    while s25_i < 140
+        set s25_opts to btop_core.add_option_error(s25_opts, "bad-" + to_text(s25_i))
+        set s25_i to s25_i + 1
+    end
+    expect length(s25_opts.errors) to be 128
+    expect s25_opts.errors[0] to be "bad-0"
+    expect text.contains(s25_opts.errors[127], "omitted") to be yes
+    // A dangerous late option error is never silently swallowed: the list
+    // overflows visibly.
+    set s25_args to []
+    set s25_i to 0
+    while s25_i < 200
+        set s25_args to push(s25_args, "--unknown-" + to_text(s25_i))
+        set s25_i to s25_i + 1
+    end
+    set s25_args to push(s25_args, "--capacity=not-a-number")
+    set s25_parsed to btop_core.parse_args(s25_args)
+    expect length(s25_parsed.errors) to be 128
+    expect text.contains(s25_parsed.errors[0], "unknown option") to be yes
+    expect text.contains(s25_parsed.errors[127], "omitted") to be yes
+    for each s25_err in s25_parsed.errors
+        expect length(bytes.from_text(s25_err)) <= 512 to be yes
+        expect btop_core.has_control_chars(s25_err) to be no
+    end
+end
+
+test "btop slice25: trailing -- arguments stay bounded and preserve intent"
+    import btop_core
+    set s25_short to btop_core.parse_args(["--once", "--", "extra", "--json"])
+    set s25_joined to text.join(s25_short.errors, "; ")
+    expect text.contains(s25_joined, "unexpected argument: extra") to be yes
+    expect text.contains(s25_joined, "unexpected argument: --json") to be yes
+    set s25_none to btop_core.parse_args(["--once", "--"])
+    expect length(s25_none.errors) to be 0
+    expect s25_none.once to be yes
+    set s25_many to ["--once", "--"]
+    set s25_i to 0
+    while s25_i < 5000
+        set s25_many to push(s25_many, "tok-" + to_text(s25_i))
+        set s25_i to s25_i + 1
+    end
+    set s25_bounded to btop_core.parse_args(s25_many)
+    expect length(s25_bounded.errors) to be 128
+    expect text.contains(s25_bounded.errors[0], "unexpected argument: tok-0") to be yes
+    expect text.contains(s25_bounded.errors[127], "omitted") to be yes
+    expect s25_bounded.once to be yes
+    for each s25_err in s25_bounded.errors
+        expect length(bytes.from_text(s25_err)) <= 512 to be yes
+        expect btop_core.has_control_chars(s25_err) to be no
+    end
+end
+
+test "btop slice25: max_refreshes is bounded and validated"
+    import btop_core
+    set s25_ok to btop_core.parse_args(["--max-refreshes=1000000", "--no-lock"])
+    expect length(s25_ok.errors) to be 0
+    expect s25_ok.max_refreshes to be 1000000
+    set s25_high to btop_core.parse_args(["--max-refreshes=1000001", "--no-lock"])
+    expect length(s25_high.errors) to be 1
+    expect text.contains(s25_high.errors[0], "invalid value for --max-refreshes") to be yes
+    set s25_high_eq to btop_core.parse_args(["--max-refreshes=1000001", "--no-lock"])
+    expect s25_high_eq.max_refreshes to be 0
+    set s25_raw to {width: 52, page_size: 8, capacity: 60, interval: 1, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, repair: no, check_state: no, clean_temps: no, force: no, summary: no, once: no, use_lock: no, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 1000000000000000, format: "text", format_explicit: no, format_choice: "", format_conflict: no, dump_config: no, errors: []}
+    set s25_safe to btop_core.sanitize_options(s25_raw)
+    expect s25_safe.max_refreshes to be 1000000
+    expect btop_core.refresh_limit_reached(1000000, 1000000) to be yes
+    expect btop_core.refresh_limit_reached(999999, 1000000) to be no
+    expect btop_core.refresh_limit_reached(5, 0) to be no
+    expect btop_core.refresh_limit_reached(nothing, 5) to be no
+    expect btop_core.refresh_limit_reached(5, nothing) to be no
+    expect btop_core.refresh_limit_reached("5", 5) to be no
+end
+
+test "btop slice25: stat identity fails closed without inode/dev"
+    import BtopState
+    set s25_base to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1}
+    expect BtopState.stat_identity_matches(s25_base, s25_base) to be yes
+    set s25_no_inode to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1}
+    set s25_no_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1}
+    expect BtopState.stat_identity_matches(s25_no_inode, s25_no_inode) to be no
+    expect BtopState.stat_identity_matches(s25_no_dev, s25_no_dev) to be no
+    expect BtopState.stat_identity_matches(s25_base, s25_no_inode) to be no
+    expect BtopState.stat_identity_matches(s25_no_dev, s25_base) to be no
+    set s25_changed_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 3, uid: 0, gid: 0, mode: 420, mtime: 1}
+    expect BtopState.stat_identity_matches(s25_base, s25_changed_dev) to be no
+    set s25_changed_inode to {kind: "file", size: 10, is_symlink: no, inode: 5, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1}
+    expect BtopState.stat_identity_matches(s25_base, s25_changed_inode) to be no
+    // Consistent path uses strict identity when available, shape fallback
+    // only when both sides lack identity fields, and rejects half-bound pairs.
+    expect BtopState.stat_identity_consistent(s25_base, s25_base) to be yes
+    expect BtopState.stat_identity_consistent(s25_base, s25_changed_inode) to be no
+    expect BtopState.stat_identity_consistent(s25_no_inode, s25_no_inode) to be yes
+    expect BtopState.stat_identity_consistent(s25_no_inode, s25_base) to be no
+    expect BtopState.stat_identity_consistent(s25_no_inode, s25_no_dev) to be yes
+    set s25_shape_size to {kind: "file", size: 11, is_symlink: no, inode: nothing, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1}
+    expect BtopState.stat_identity_consistent(s25_no_inode, s25_shape_size) to be no
+end

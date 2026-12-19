@@ -43,8 +43,11 @@ test "btop slice22: split_words and sanitize_state_text enforce hard caps"
     set s22_long_words to btop_core.split_words(s22_long_token)
     expect length(s22_long_words) to be 1
     expect length(s22_long_words[0]) <= 256 to be yes
-    // Over-limit inputs fail closed / truncate before full-input allocation.
-    expect btop_core.has_negative_number(s22_many_tokens) to be yes
+    // Over-limit inputs are scanned in bounded memory instead of unconditionally
+    // failing closed: token-count overflow alone is not treated as a negative.
+    expect btop_core.has_negative_number(s22_many_tokens) to be no
+    expect btop_core.has_negative_number(s22_many_tokens + " -1") to be yes
+    expect btop_core.has_negative_number("-1 " + s22_many_tokens) to be yes
     set s22_huge_parts to []
     repeat 700 times
         set s22_huge_parts to push(s22_huge_parts, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
