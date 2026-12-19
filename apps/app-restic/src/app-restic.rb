@@ -56,6 +56,9 @@ module AppRestic
     end
 
     to process_alive(pa_pid)
+        if is_number(pa_pid) is no then
+            give back no
+        end
         set pa_value to floor(pa_pid)
         if pa_value < 1 then
             give back no
@@ -181,7 +184,7 @@ module AppRestic
         if is_number(vcr_chunk.size) is no then
             give back no
         end
-        if floor(vcr_chunk.size) < 0 then
+        if floor(vcr_chunk.size) is not vcr_chunk.size or vcr_chunk.size < 0 then
             give back no
         end
         give back yes
@@ -194,11 +197,13 @@ module AppRestic
         if is_valid_id(vpr_pack.id) is no then
             give back no
         end
-        if vpr_pack.key is not nothing and is_pack_key(vpr_pack.key) is no then
-            give back no
+        if vpr_pack.key is not nothing then
+            if is_pack_key(vpr_pack.key) is no or vpr_pack.key is not PACK_PREFIX + vpr_pack.id then
+                give back no
+            end
         end
         if vpr_pack.size is not nothing then
-            if is_number(vpr_pack.size) is no or floor(vpr_pack.size) < 0 then
+            if is_number(vpr_pack.size) is no or floor(vpr_pack.size) is not vpr_pack.size or vpr_pack.size < 0 then
                 give back no
             end
         end
@@ -206,10 +211,17 @@ module AppRestic
             if not is_list(vpr_pack.chunks) then
                 give back no
             end
+            set vpr_seen to []
             for each vpr_id in vpr_pack.chunks
                 if is_valid_id(vpr_id) is no then
                     give back no
                 end
+                for each vpr_seen_id in vpr_seen
+                    if vpr_seen_id is vpr_id then
+                        give back no
+                    end
+                end
+                set vpr_seen to push(vpr_seen, vpr_id)
             end
         end
         give back yes
@@ -256,8 +268,17 @@ module AppRestic
 
     to byte_slice(bs_items, bs_start, bs_count)
         set bs_out to []
-        set bs_i to bs_start
-        set bs_stop to bs_start + bs_count
+        if not is_list(bs_items) or is_number(bs_start) is no or is_number(bs_count) is no then
+            give back bs_out
+        end
+        if bs_start < 0 then
+            set bs_start to 0
+        end
+        if bs_count <= 0 then
+            give back bs_out
+        end
+        set bs_i to floor(bs_start)
+        set bs_stop to floor(bs_start) + floor(bs_count)
         while bs_i < bs_stop and bs_i < length(bs_items)
             append("bs_out", bs_items[bs_i])
             set bs_i to bs_i + 1
@@ -267,6 +288,20 @@ module AppRestic
 
     to hmac_bytes(hm_key, hm_message)
         set hm_k to hm_key
+        if is_text(hm_k) then
+            set hm_k to bytes.from_text(hm_k)
+        end
+        if not is_list(hm_k) then
+            set hm_k to []
+        end
+        set hm_k to chain(hm_k, [])
+        set hm_msg to hm_message
+        if is_text(hm_msg) then
+            set hm_msg to bytes.from_text(hm_msg)
+        end
+        if not is_list(hm_msg) then
+            set hm_msg to []
+        end
         if length(hm_k) > 64 then
             set hm_k to hex.decode(hash.sha256(hm_k))
         end
@@ -281,7 +316,7 @@ module AppRestic
             append("hm_opad", xor_byte(hm_k[hm_i], 92))
             set hm_i to hm_i + 1
         end
-        set hm_inner to hex.decode(hash.sha256(chain(hm_ipad, hm_message)))
+        set hm_inner to hex.decode(hash.sha256(chain(hm_ipad, hm_msg)))
         give back hex.decode(hash.sha256(chain(hm_opad, hm_inner)))
     end
 
@@ -290,11 +325,21 @@ module AppRestic
     end
 
     to counter_bytes(cb_counter)
-        give back [floor(cb_counter / 16777216) % 256, floor(cb_counter / 65536) % 256, floor(cb_counter / 256) % 256, cb_counter % 256]
+        set cb_value to 0
+        if is_number(cb_counter) then
+            set cb_value to floor(cb_counter) % HASH_MODULUS
+            if cb_value < 0 then
+                set cb_value to cb_value + HASH_MODULUS
+            end
+        end
+        give back [floor(cb_value / 16777216) % 256, floor(cb_value / 65536) % 256, floor(cb_value / 256) % 256, cb_value % 256]
     end
 
     to xor_keystream(xk_key, xk_nonce, xk_data)
         set xk_out to []
+        if not is_list(xk_key) or not is_list(xk_nonce) or not is_list(xk_data) then
+            give back xk_out
+        end
         set xk_label to bytes.from_text(STREAM_LABEL)
         set xk_counter to 0
         set xk_offset to 0
@@ -313,8 +358,15 @@ module AppRestic
 
     to xor_bytes_result(xbr_left, xbr_right)
         set xbr_out to []
+        if not is_list(xbr_left) or not is_list(xbr_right) then
+            give back xbr_out
+        end
+        set xbr_count to length(xbr_left)
+        if length(xbr_right) < xbr_count then
+            set xbr_count to length(xbr_right)
+        end
         set xbr_i to 0
-        while xbr_i < length(xbr_left)
+        while xbr_i < xbr_count
             append("xbr_out", xor_byte(xbr_left[xbr_i], xbr_right[xbr_i]))
             set xbr_i to xbr_i + 1
         end
@@ -343,7 +395,7 @@ module AppRestic
     end
 
     to subkey_text(skt_master_hex, skt_label)
-        give back hash.sha256(bytes.from_text(skt_master_hex + ":" + skt_label))
+        give back hash.sha256(bytes.from_text(to_text(skt_master_hex) + ":" + to_text(skt_label)))
     end
 
     to auth_tag(at_key, at_nonce, at_ciphertext)
@@ -362,6 +414,9 @@ module AppRestic
 
     to open_bytes(ob_master_hex, ob_token)
         set ob_raw to []
+        if not is_text(ob_token) then
+            give back {ok: no, value: [], error: "token is not valid base64"}
+        end
         try
             set ob_raw to base64.decode(ob_token)
         catch ob_decode_error
@@ -383,7 +438,17 @@ module AppRestic
     end
 
     to slice_hex(sh_value, sh_start, sh_count)
-        set sh_stop to sh_start + sh_count
+        if not is_text(sh_value) or is_number(sh_start) is no or is_number(sh_count) is no then
+            give back ""
+        end
+        if sh_start < 0 then
+            set sh_start to 0
+        end
+        if sh_count <= 0 then
+            give back ""
+        end
+        set sh_start to floor(sh_start)
+        set sh_stop to sh_start + floor(sh_count)
         if sh_stop > length(sh_value) then
             set sh_stop to length(sh_value)
         end
@@ -416,11 +481,18 @@ module AppRestic
     end
 
     to random_hex(rh_count)
+        if is_number(rh_count) is no then
+            give back ""
+        end
+        set rh_wanted to floor(rh_count)
+        if rh_wanted <= 0 then
+            give back ""
+        end
         set rh_out to ""
-        while length(rh_out) < rh_count
+        while length(rh_out) < rh_wanted
             set rh_out to rh_out + hash.sha256(uuid.generate())
         end
-        give back text.slice(rh_out, 0, rh_count)
+        give back text.slice(rh_out, 0, rh_wanted)
     end
 
     to fresh_nonce()
@@ -430,6 +502,9 @@ module AppRestic
     // ---- Content-defined chunking ----------------------------------------
 
     to positive_mod(pm_value, pm_modulus)
+        if is_number(pm_modulus) is no or pm_modulus <= 0 then
+            give back 0
+        end
         set pm_result to pm_value % pm_modulus
         if pm_result < 0 then
             set pm_result to pm_result + pm_modulus
@@ -438,10 +513,28 @@ module AppRestic
     end
 
     to chunk_table_value(ctv_index)
-        give back positive_mod(ctv_index * HASH_MULTIPLIER + 40503, HASH_MODULUS)
+        if is_number(ctv_index) is no then
+            give back 0
+        end
+        give back positive_mod(floor(ctv_index) * HASH_MULTIPLIER + 40503, HASH_MODULUS)
     end
 
     to chunk_bytes(cbk_data, cbk_min, cbk_max, cbk_divisor)
+        if not is_list(cbk_data) then
+            give back []
+        end
+        if is_number(cbk_min) is no then
+            set cbk_min to 1
+        end
+        if is_number(cbk_max) is no then
+            set cbk_max to cbk_min
+        end
+        if is_number(cbk_divisor) is no then
+            set cbk_divisor to 1
+        end
+        set cbk_min to floor(cbk_min)
+        set cbk_max to floor(cbk_max)
+        set cbk_divisor to floor(cbk_divisor)
         if cbk_min < 1 then
             set cbk_min to 1
         end
@@ -555,7 +648,11 @@ module AppRestic
         end
         set so_lower to lowercase(so_clean)
         if starts_with(so_lower, "remote:") then
-            give back {ok: yes, store: {kind: "remote", base: text.slice(so_clean, 7, length(so_clean) - 7), mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            set so_remote_base to text.slice(so_clean, 7, length(so_clean) - 7)
+            if trim(so_remote_base) is "" then
+                give back {ok: no, store: nothing, message: "Remote URI needs an endpoint or base URL."}
+            end
+            give back {ok: yes, store: {kind: "remote", base: so_remote_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
         if starts_with(so_lower, "s3://") then
             set so_s3_rest to text.slice(so_clean, 5, length(so_clean) - 5)
@@ -573,16 +670,27 @@ module AppRestic
             give back {ok: yes, store: {kind: "remote", base: so_s3_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
         if starts_with(so_lower, "s3+http://") then
-            give back {ok: yes, store: {kind: "remote", base: "http://" + text.slice(so_clean, 10, length(so_clean) - 10), mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            set so_s3h_base to text.slice(so_clean, 10, length(so_clean) - 10)
+            if trim(so_s3h_base) is "" then
+                give back {ok: no, store: nothing, message: "S3-compatible URI needs an endpoint host and bucket."}
+            end
+            give back {ok: yes, store: {kind: "remote", base: "http://" + so_s3h_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
         if starts_with(so_lower, "s3+https://") then
-            give back {ok: yes, store: {kind: "remote", base: "https://" + text.slice(so_clean, 11, length(so_clean) - 11), mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            set so_s3s_base to text.slice(so_clean, 11, length(so_clean) - 11)
+            if trim(so_s3s_base) is "" then
+                give back {ok: no, store: nothing, message: "S3-compatible URI needs an endpoint host and bucket."}
+            end
+            give back {ok: yes, store: {kind: "remote", base: "https://" + so_s3s_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
         if starts_with(so_lower, "http://") or starts_with(so_lower, "https://") then
             give back {ok: yes, store: {kind: "remote", base: so_clean, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
         if starts_with(so_lower, "local:") then
             set so_clean to text.slice(so_clean, 6, length(so_clean) - 6)
+            if trim(so_clean) is "" then
+                give back {ok: no, store: nothing, message: "Local repository URI needs a path after local:."}
+            end
         end
         if is_directory(so_clean) then
             give back {ok: yes, store: {kind: "local", base: so_clean, mirror: nothing, root: so_clean, list_dir: so_clean, list_prefix: ""}, message: ""}
@@ -590,17 +698,23 @@ module AppRestic
         set so_parent to path.parent(so_clean)
         if so_parent is nothing then
             set so_parent to "."
+        else
+            set so_parent to to_text(so_parent)
         end
         give back {ok: yes, store: {kind: "local", base: so_clean, mirror: nothing, root: so_clean, list_dir: so_parent, list_prefix: to_text(path.filename(so_clean)) + "-"}, message: ""}
     end
 
     to open_remote_store(ors_base, ors_mirror_uri)
+        if not is_text(ors_base) or trim(ors_base) is "" then
+            give back {ok: no, store: nothing, message: "Remote store base URL must be non-empty text."}
+        end
         set ors_store to {kind: "remote", base: ors_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}
         if ors_mirror_uri is not nothing and ors_mirror_uri is not "" then
             set ors_mirror to store_open(ors_mirror_uri)
-            if ors_mirror.ok is yes then
-                set ors_store.mirror to ors_mirror.store
+            if ors_mirror.ok is no then
+                give back {ok: no, store: nothing, message: ors_mirror.message}
             end
+            set ors_store.mirror to ors_mirror.store
         end
         give back {ok: yes, store: ors_store, message: ""}
     end
@@ -791,7 +905,10 @@ module AppRestic
         if not is_record(ig_index) then
             give back 0
         end
-        if ig_index.generation is nothing then
+        if is_number(ig_index.generation) is no then
+            give back 0
+        end
+        if floor(ig_index.generation) is not ig_index.generation or ig_index.generation < 0 then
             give back 0
         end
         give back ig_index.generation
@@ -812,8 +929,10 @@ module AppRestic
 
     to index_payload(ipd_index)
         set ipd_chunks to []
-        if is_record(ipd_index) and is_list(ipd_index.chunks) then
-            set ipd_chunks to ipd_index.chunks
+        if is_record(ipd_index) then
+            if is_list(ipd_index.chunks) then
+                set ipd_chunks to ipd_index.chunks
+            end
         end
         give back {version: FORMAT_VERSION, generation: index_generation(ipd_index), chunks: ipd_chunks, packs: index_packs(ipd_index)}
     end
@@ -823,7 +942,10 @@ module AppRestic
     end
 
     to index_mac(im_index, im_master)
-        if not is_text(im_master) or length(im_master) < 2 then
+        if not is_text(im_master) then
+            give back ""
+        end
+        if length(im_master) < 2 or is_hex_string(im_master) is no then
             give back ""
         end
         give back hmac_hex(hex.decode(im_master), bytes.from_text("app-restic:index-mac:" + json.stringify(index_payload(im_index))))
@@ -831,8 +953,10 @@ module AppRestic
 
     to index_normalized(in_index)
         set in_chunks to []
-        if is_record(in_index) and is_list(in_index.chunks) then
-            set in_chunks to in_index.chunks
+        if is_record(in_index) then
+            if is_list(in_index.chunks) then
+                set in_chunks to in_index.chunks
+            end
         end
         set in_base to {version: FORMAT_VERSION, generation: index_generation(in_index), chunks: in_chunks, packs: index_packs(in_index), checksum: "", mac: ""}
         set in_base.checksum to index_digest(in_base)
@@ -854,7 +978,10 @@ module AppRestic
     end
 
     to snapshots_mac(sm_ids, sm_master)
-        if not is_text(sm_master) or length(sm_master) < 2 then
+        if not is_text(sm_master) then
+            give back ""
+        end
+        if length(sm_master) < 2 or is_hex_string(sm_master) is no then
             give back ""
         end
         give back hmac_hex(hex.decode(sm_master), bytes.from_text("app-restic:snapshots-mac:" + json.stringify({version: FORMAT_VERSION, ids: sm_ids})))
@@ -883,7 +1010,10 @@ module AppRestic
     end
 
     to config_mac(cm_config, cm_master)
-        if not is_text(cm_master) or length(cm_master) < 2 then
+        if not is_text(cm_master) then
+            give back ""
+        end
+        if length(cm_master) < 2 or is_hex_string(cm_master) is no then
             give back ""
         end
         give back hmac_hex(hex.decode(cm_master), bytes.from_text("app-restic:config-mac:" + json.stringify(config_payload(cm_config))))
@@ -1042,6 +1172,14 @@ module AppRestic
         if li_parsed.version is not FORMAT_VERSION then
             give back {ok: no, index: empty_index(), code: "index_version", message: "Unsupported index version."}
         end
+        if li_parsed.generation is not nothing then
+            if is_number(li_parsed.generation) is no then
+                give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index generation is malformed."}
+            end
+            if floor(li_parsed.generation) is not li_parsed.generation or li_parsed.generation < 0 then
+                give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index generation is malformed."}
+            end
+        end
         if not is_list(li_parsed.chunks) then
             give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index has no chunk list."}
         end
@@ -1077,9 +1215,11 @@ module AppRestic
         if li_bad_entry is yes then
             give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index contains an invalid chunk or pack entry (malformed or duplicate)."}
         end
-        if is_text(li_repo.master_key) and length(li_repo.master_key) >= 2 then
-            if li_parsed.mac is not index_mac(li_parsed, li_repo.master_key) then
-                give back {ok: no, index: empty_index(), code: "index_tampered", message: "Repository index authentication code does not match its contents."}
+        if is_text(li_repo.master_key) then
+            if length(li_repo.master_key) >= 2 then
+                if li_parsed.mac is not index_mac(li_parsed, li_repo.master_key) then
+                    give back {ok: no, index: empty_index(), code: "index_tampered", message: "Repository index authentication code does not match its contents."}
+                end
             end
         end
         give back {ok: yes, index: index_with_mac(li_parsed, li_repo.master_key), code: "", message: ""}
@@ -1098,6 +1238,9 @@ module AppRestic
         end
         if not is_record(ls_parsed) or not is_list(ls_parsed.ids) then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list is malformed."}
+        end
+        if ls_parsed.version is not FORMAT_VERSION then
+            give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list has an unsupported version."}
         end
         if ls_parsed.checksum is not nothing and ls_parsed.checksum is not "" then
             if ls_parsed.checksum is not snapshots_digest(ls_parsed.ids) then
@@ -1118,16 +1261,26 @@ module AppRestic
         if ls_bad_entry is yes then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list contains an invalid or duplicate snapshot id."}
         end
-        if is_text(ls_repo.master_key) and length(ls_repo.master_key) >= 2 then
-            if ls_parsed.mac is not snapshots_mac(ls_parsed.ids, ls_repo.master_key) then
-                give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_tampered", message: "Snapshot list authentication code does not match its contents."}
+        if is_text(ls_repo.master_key) then
+            if length(ls_repo.master_key) >= 2 then
+                if ls_parsed.mac is not snapshots_mac(ls_parsed.ids, ls_repo.master_key) then
+                    give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_tampered", message: "Snapshot list authentication code does not match its contents."}
+                end
             end
         end
         give back {ok: yes, snapshots: snapshots_with_mac(ls_parsed.ids, ls_repo.master_key), code: "", message: ""}
     end
 
     to commit_index(ci_repo)
-        set ci_base to {version: FORMAT_VERSION, generation: index_generation(ci_repo.index) + 1, chunks: index_payload(ci_repo.index).chunks, packs: index_packs(ci_repo.index)}
+        set ci_generation to index_generation(ci_repo.index)
+        set ci_disk_read to store_get(ci_repo.store, INDEX_KEY)
+        if ci_disk_read.ok is yes and ci_disk_read.found is yes then
+            set ci_disk_loaded to load_index(ci_repo)
+            if ci_disk_loaded.ok is yes and index_generation(ci_disk_loaded.index) > ci_generation then
+                set ci_generation to index_generation(ci_disk_loaded.index)
+            end
+        end
+        set ci_base to {version: FORMAT_VERSION, generation: ci_generation + 1, chunks: index_payload(ci_repo.index).chunks, packs: index_packs(ci_repo.index)}
         set ci_norm to index_with_mac(ci_base, ci_repo.master_key)
         set ci_text to json.stringify(ci_norm)
         set ci_pending to store_put_atomic(ci_repo.store, INDEX_PENDING_KEY, ci_text)
@@ -1348,16 +1501,26 @@ module AppRestic
         if not is_record(pp_parsed) or not is_list(pp_parsed.chunks) then
             give back {ok: no, code: "partial_pack", pack: nothing, message: "Pack is incomplete or malformed."}
         end
+        if pp_parsed.version is not FORMAT_VERSION then
+            give back {ok: no, code: "tampered_pack", pack: pp_parsed, message: "Pack has an unsupported version."}
+        end
         set pp_bad_entry to no
+        set pp_seen_ids to []
         for each pp_entry in pp_parsed.chunks
             if not is_record(pp_entry) then
                 set pp_bad_entry to yes
             else if is_valid_id(pp_entry.id) is no then
                 set pp_bad_entry to yes
-            else if is_number(pp_entry.size) is no or floor(pp_entry.size) < 0 then
+            else if is_number(pp_entry.size) is no then
+                set pp_bad_entry to yes
+            else if floor(pp_entry.size) is not pp_entry.size or pp_entry.size < 0 then
                 set pp_bad_entry to yes
             else if not is_text(pp_entry.data) then
                 set pp_bad_entry to yes
+            else if list_contains(pp_seen_ids, pp_entry.id) then
+                set pp_bad_entry to yes
+            else
+                set pp_seen_ids to push(pp_seen_ids, pp_entry.id)
             end
         end
         if pp_bad_entry is yes then
@@ -1402,19 +1565,24 @@ module AppRestic
                 set vp_ids to push(vp_ids, vp_entry.id)
             end
         end
-        if is_record(lp_pack_record) and is_list(lp_pack_record.chunks) then
-            for each vp_expected_id in lp_pack_record.chunks
-                if list_contains(vp_ids, vp_expected_id) is no then
-                    append("vp_errors", "Pack " + lp_pack_record.id + " is missing index chunk " + vp_expected_id + ".")
+        if is_record(lp_pack_record) then
+            if is_list(lp_pack_record.chunks) then
+                for each vp_expected_id in lp_pack_record.chunks
+                    if list_contains(vp_ids, vp_expected_id) is no then
+                        append("vp_errors", "Pack " + lp_pack_record.id + " is missing index chunk " + vp_expected_id + ".")
+                    end
                 end
-            end
-            for each vp_actual_id in vp_ids
-                if list_contains(lp_pack_record.chunks, vp_actual_id) is no then
-                    append("vp_errors", "Pack " + lp_pack_record.id + " contains chunk " + vp_actual_id + " that is not in the index.")
+                for each vp_actual_id in vp_ids
+                    if list_contains(lp_pack_record.chunks, vp_actual_id) is no then
+                        append("vp_errors", "Pack " + lp_pack_record.id + " contains chunk " + vp_actual_id + " that is not in the index.")
+                    end
                 end
             end
         end
-        give back {ok: length(vp_errors) is 0, code: "", chunks: vp_count, errors: vp_errors}
+        if length(vp_errors) > 0 then
+            give back {ok: no, code: "tampered_pack", chunks: vp_count, errors: vp_errors}
+        end
+        give back {ok: yes, code: "", chunks: vp_count, errors: vp_errors}
     end
 
     // ---- Resumable upload journal -----------------------------------------
@@ -1451,6 +1619,14 @@ module AppRestic
     end
 
     to upload_part_text(upt_text, upt_index, upt_size)
+        if not is_text(upt_text) or is_number(upt_index) is no or is_number(upt_size) is no then
+            give back ""
+        end
+        if upt_index < 0 or upt_size < 1 then
+            give back ""
+        end
+        set upt_index to floor(upt_index)
+        set upt_size to floor(upt_size)
         set upt_start to upt_index * upt_size
         if upt_start >= length(upt_text) then
             give back ""
@@ -1464,6 +1640,19 @@ module AppRestic
 
     to upload_parts_meta(upm_text, upm_size)
         set upm_parts to []
+        if not is_text(upm_text) or is_number(upm_size) is no then
+            give back upm_parts
+        end
+        set upm_size to floor(upm_size)
+        if upm_size < 1 then
+            set upm_size to length(upm_text)
+        end
+        if upm_size < 1 then
+            set upm_size to 1
+        end
+        if upm_size > MAX_UPLOAD_PART_SIZE then
+            set upm_size to MAX_UPLOAD_PART_SIZE
+        end
         set upm_count to upload_part_count(length(upm_text), upm_size)
         set upm_i to 0
         while upm_i < upm_count
@@ -1478,6 +1667,9 @@ module AppRestic
         if not is_record(vur_upload) then
             give back no
         end
+        if not is_text(vur_upload.id) or is_safe_component(vur_upload.id) is no then
+            give back no
+        end
         if not is_list(vur_upload.parts) then
             give back no
         end
@@ -1487,13 +1679,31 @@ module AppRestic
         if is_number(vur_upload.part_size) is no then
             give back no
         end
+        if floor(vur_upload.part_size) is not vur_upload.part_size then
+            give back no
+        end
         if floor(vur_upload.part_size) < 1 or floor(vur_upload.part_size) > MAX_UPLOAD_PART_SIZE then
+            give back no
+        end
+        if is_number(vur_upload.total_length) is no then
+            give back no
+        end
+        if floor(vur_upload.total_length) is not vur_upload.total_length or vur_upload.total_length < 0 then
+            give back no
+        end
+        if is_number(vur_upload.total_bytes) is no then
+            give back no
+        end
+        if floor(vur_upload.total_bytes) is not vur_upload.total_bytes or vur_upload.total_bytes < 0 then
             give back no
         end
         if is_number(vur_upload.total_parts) is no then
             give back no
         end
         if floor(vur_upload.total_parts) is not length(vur_upload.parts) then
+            give back no
+        end
+        if upload_part_count(floor(vur_upload.total_length), floor(vur_upload.part_size)) is not length(vur_upload.parts) then
             give back no
         end
         if is_pack_key(vur_upload.pack_key) is no then
@@ -1510,11 +1720,28 @@ module AppRestic
             if is_number(vur_part.index) is no then
                 give back no
             end
+            if floor(vur_part.index) is not vur_part.index then
+                give back no
+            end
             set vur_index to floor(vur_part.index)
             if vur_index < 0 or vur_index >= length(vur_upload.parts) then
                 give back no
             end
-            if is_number(vur_part.size) is no or floor(vur_part.size) < 0 then
+            if is_number(vur_part.size) is no then
+                give back no
+            end
+            if floor(vur_part.size) is not vur_part.size or vur_part.size < 0 then
+                give back no
+            end
+            set vur_part_start to vur_index * floor(vur_upload.part_size)
+            set vur_expected_size to floor(vur_upload.total_length) - vur_part_start
+            if vur_expected_size > floor(vur_upload.part_size) then
+                set vur_expected_size to floor(vur_upload.part_size)
+            end
+            if vur_expected_size < 0 then
+                give back no
+            end
+            if floor(vur_part.size) is not vur_expected_size then
                 give back no
             end
             if is_hex_text(vur_part.hash, 64) is no then
@@ -1544,6 +1771,9 @@ module AppRestic
         end
         if valid_upload_record(ul_parsed) is no then
             give back {ok: no, code: "upload_corrupt", upload: nothing, message: "Upload journal " + ul_id + " is malformed."}
+        end
+        if ul_parsed.id is not ul_id then
+            give back {ok: no, code: "upload_corrupt", upload: nothing, message: "Upload journal " + ul_id + " id does not match its filename."}
         end
         give back {ok: yes, code: "", upload: ul_parsed, message: ""}
     end
@@ -1748,6 +1978,7 @@ module AppRestic
                 give back {ok: yes, code: "", pack: {id: wp_built.id, key: wp_built.key, size: wp_built.bytes, chunks: wp_built.ids, checksum: hash.sha256(wp_built.text)}, dedup: yes, resumed: 0, message: ""}
             end
         end
+        set wp_resumed to 0
         if wp_part_size < 1 then
             set wp_written to store_put_atomic(wp_store, wp_built.key, wp_built.text)
             if wp_written.ok is no then
@@ -1758,9 +1989,10 @@ module AppRestic
             if wp_uploaded.ok is no then
                 give back {ok: no, code: wp_uploaded.code, pack: nothing, dedup: no, resumed: wp_uploaded.resumed, message: wp_uploaded.message}
             end
+            set wp_resumed to wp_uploaded.resumed
         end
         set wp_record to {id: wp_built.id, key: wp_built.key, size: wp_built.bytes, chunks: wp_built.ids, checksum: hash.sha256(wp_built.text)}
-        give back {ok: yes, code: "", pack: wp_record, dedup: no, resumed: 0, message: ""}
+        give back {ok: yes, code: "", pack: wp_record, dedup: no, resumed: wp_resumed, message: ""}
     end
 
     to pack_writer_new(pwn_store, pwn_master, pwn_target)
@@ -1877,7 +2109,10 @@ module AppRestic
         if lim_lock.owner is nothing or to_text(lim_lock.owner) is not lim_owner then
             give back no
         end
-        if lim_lock.pid is nothing or floor(number_value(lim_lock.pid, -1)) is not current_pid() then
+        if is_number(number_value(lim_lock.pid, -1)) is no then
+            give back no
+        end
+        if floor(number_value(lim_lock.pid, -1)) is not current_pid() then
             give back no
         end
         if lim_lock.host is not nothing and to_text(lim_lock.host) is not current_host() then
@@ -1953,6 +2188,10 @@ module AppRestic
         if la_written.ok is no then
             give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_written.message}
         end
+        set la_verify to lock_load(la_store)
+        if la_verify.locked is no or la_verify.malformed is yes or not is_record(la_verify.lock) or la_verify.lock.token is nothing or to_text(la_verify.lock.token) is not la_token then
+            give back {ok: no, code: "lock_contention", lock: la_verify.lock, message: "Another writer acquired the repository lock concurrently."}
+        end
         give back {ok: yes, code: "", token: la_token, lock: la_record, stolen: la_inspected.locked, message: ""}
     end
 
@@ -2017,9 +2256,14 @@ module AppRestic
     // ---- Source collection ------------------------------------------------
 
     to path_excluded(pe_path, pe_full, pe_patterns)
+        if not is_list(pe_patterns) then
+            give back no
+        end
         for each pe_pattern in pe_patterns
-            if contains(pe_path, pe_pattern) or contains(pe_full, pe_pattern) then
-                give back yes
+            if is_text(pe_pattern) and pe_pattern is not "" then
+                if contains(pe_path, pe_pattern) or contains(pe_full, pe_pattern) then
+                    give back yes
+                end
             end
         end
         give back no
@@ -2134,14 +2378,18 @@ module AppRestic
         for each lsr_file in lsr_snapshot.files
             if not is_record(lsr_file) then
                 set lsr_bad_entry to yes
-            else if not is_text(lsr_file.path) or is_number(lsr_file.size) is no or floor(lsr_file.size) < 0 or not is_list(lsr_file.chunks) then
+            else if not is_text(lsr_file.path) or is_number(lsr_file.size) is no or not is_list(lsr_file.chunks) then
+                set lsr_bad_entry to yes
+            else if floor(lsr_file.size) < 0 then
                 set lsr_bad_entry to yes
             else
                 set lsr_file_bytes to 0
                 for each lsr_chunk in lsr_file.chunks
                     if not is_record(lsr_chunk) then
                         set lsr_bad_entry to yes
-                    else if is_valid_id(lsr_chunk.id) is no or is_number(lsr_chunk.size) is no or floor(lsr_chunk.size) < 0 then
+                    else if is_valid_id(lsr_chunk.id) is no or is_number(lsr_chunk.size) is no then
+                        set lsr_bad_entry to yes
+                    else if floor(lsr_chunk.size) < 0 then
                         set lsr_bad_entry to yes
                     else
                         set lsr_file_bytes to lsr_file_bytes + floor(lsr_chunk.size)
@@ -2170,8 +2418,10 @@ module AppRestic
         end
         if is_list(metadata_value) then
             for each metadata_item in metadata_value
-                if is_record(metadata_item) and metadata_item.path is metadata_path then
-                    give back metadata_item
+                if is_record(metadata_item) then
+                    if metadata_item.path is metadata_path then
+                        give back metadata_item
+                    end
                 end
             end
         end
@@ -2348,11 +2598,22 @@ module AppRestic
         if not is_text(urp_name) or urp_name is "" then
             give back yes
         end
+        if contains(urp_name, "\\") then
+            give back yes
+        end
         if starts_with(urp_name, "/") then
             give back yes
         end
-        if urp_name is ".." or starts_with(urp_name, "../") or ends_with(urp_name, "/..") or contains(urp_name, "/../") then
-            give back yes
+        if length(urp_name) >= 2 then
+            if text.slice(urp_name, 1, 1) is ":" then
+                give back yes
+            end
+        end
+        set urp_segments to split(urp_name, "/")
+        for each urp_segment in urp_segments
+            if urp_segment is "" or urp_segment is "." or urp_segment is ".." then
+                give back yes
+            end
         end
         give back no
     end
@@ -2368,6 +2629,26 @@ module AppRestic
         set rs_flat to option_get(rs_options, "flat", no)
         set rs_restored to []
         set rs_errors to []
+        // Preflight destination names before writing anything so duplicate
+        // flat basenames cannot silently overwrite an earlier restored file.
+        set rs_planned to []
+        set rs_plan_errors to []
+        for each rs_plan_file in rs_loaded.snapshot.files
+            set rs_plan_name to rs_plan_file.path
+            if rs_flat is yes then
+                set rs_plan_name to to_text(path.filename(rs_plan_file.path))
+            end
+            if unsafe_restore_path(rs_plan_name) is no then
+                if list_contains(rs_planned, rs_plan_name) then
+                    append("rs_plan_errors", "Duplicate restore path " + rs_plan_name + ".")
+                else
+                    set rs_planned to push(rs_planned, rs_plan_name)
+                end
+            end
+        end
+        if length(rs_plan_errors) > 0 then
+            give back {ok: no, restored: [], errors: rs_plan_errors, message: join(rs_plan_errors, " ")}
+        end
         for each rs_file in rs_loaded.snapshot.files
             set rs_name to rs_file.path
             if rs_flat is yes then
@@ -2425,12 +2706,21 @@ module AppRestic
     end
 
     to key_id_for(kif_master_hex)
-        give back slice_hex(hash.sha256("app-restic:key:" + kif_master_hex), 0, 32)
+        give back slice_hex(hash.sha256("app-restic:key:" + to_text(kif_master_hex)), 0, 32)
     end
 
     to repo_key_matches(rkm_repo)
+        if not is_record(rkm_repo) then
+            give back no
+        end
+        if not is_record(rkm_repo.config) then
+            give back no
+        end
         if rkm_repo.config.key_id is nothing or rkm_repo.config.key_id is "" then
             give back yes
+        end
+        if is_text(rkm_repo.master_key) is no then
+            give back no
         end
         give back key_id_for(rkm_repo.master_key) is rkm_repo.config.key_id
     end
@@ -2452,13 +2742,37 @@ module AppRestic
             give back {ok: no, code: "config_corrupt", errors: ["Repository config is malformed."]}
         end
         set cc_errors to []
-        if is_text(cc_repo.master_key) and length(cc_repo.master_key) >= 2 then
-            if cc_parsed.mac is not config_mac(cc_parsed, cc_repo.master_key) then
-                append("cc_errors", "Repository config authentication code does not match its contents.")
-            end
-            if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" then
-                if key_id_for(cc_repo.master_key) is not cc_parsed.key_id then
-                    append("cc_errors", "Repository config key id does not match the master key (key mismatch).")
+        if cc_parsed.version is not FORMAT_VERSION then
+            append("cc_errors", "Repository config has an unsupported version.")
+        end
+        if is_hex_string(cc_parsed.salt) is no then
+            append("cc_errors", "Repository config salt is malformed.")
+        end
+        if is_number(cc_parsed.iterations) is no or floor(cc_parsed.iterations) is not cc_parsed.iterations or floor(cc_parsed.iterations) < MIN_HASH_ITERATIONS or floor(cc_parsed.iterations) > MAX_ITERATIONS then
+            append("cc_errors", "Repository config iterations are outside the supported range.")
+        end
+        if not is_text(cc_parsed.key) or not is_text(cc_parsed.check) then
+            append("cc_errors", "Repository config key material is malformed.")
+        end
+        if cc_parsed.repo_id is not nothing and cc_parsed.repo_id is not "" and is_hex_text(cc_parsed.repo_id, 32) is no then
+            append("cc_errors", "Repository config repo id is malformed.")
+        end
+        if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" and is_hex_text(cc_parsed.key_id, 32) is no then
+            append("cc_errors", "Repository config key id is malformed.")
+        end
+        set cc_chunker to normalize_chunker(cc_parsed.chunker)
+        if cc_chunker.ok is no then
+            append("cc_errors", "Repository config chunker is malformed.")
+        end
+        if is_text(cc_repo.master_key) then
+            if length(cc_repo.master_key) >= 2 then
+                if cc_parsed.mac is not config_mac(cc_parsed, cc_repo.master_key) then
+                    append("cc_errors", "Repository config authentication code does not match its contents.")
+                end
+                if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" then
+                    if key_id_for(cc_repo.master_key) is not cc_parsed.key_id then
+                        append("cc_errors", "Repository config key id does not match the master key (key mismatch).")
+                    end
                 end
             end
         end
@@ -2647,6 +2961,11 @@ module AppRestic
                     if ck_code is "" then
                         set ck_code to "partial_upload"
                     end
+                else if ck_upload_status.ok is no then
+                    append("ck_errors", "Upload journal " + ck_upload_id + " is invalid: " + ck_upload_status.message)
+                    if ck_code is "" then
+                        set ck_code to ck_upload_status.code
+                    end
                 end
             end
         end
@@ -2700,7 +3019,10 @@ module AppRestic
     end
 
     to pack_has_reference(phr_pack, phr_refs)
-        if not is_record(phr_pack) or not is_list(phr_pack.chunks) then
+        if not is_record(phr_pack) then
+            give back no
+        end
+        if not is_list(phr_pack.chunks) then
             give back no
         end
         for each phr_id in phr_pack.chunks
@@ -2749,6 +3071,18 @@ module AppRestic
         end
         if length(pr_missing_objects) > 0 then
             give back {ok: no, code: "chunk_missing", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: "Repository is missing " + to_text(length(pr_missing_objects)) + " referenced chunk object(s); run check before pruning."}
+        end
+        // Verify every referenced chunk object before deleting anything so a
+        // tampered standalone chunk cannot survive prune unnoticed.
+        set pr_bad_objects to []
+        for each pr_ref in pr_refs.refs
+            set pr_ref_record to index_find(pr_repo.index, pr_ref).chunk
+            if chunk_object_valid(pr_repo.store, pr_repo.master_key, pr_ref_record) is no then
+                append("pr_bad_objects", "Referenced chunk " + pr_ref + " is tampered or cannot be authenticated.")
+            end
+        end
+        if length(pr_bad_objects) > 0 then
+            give back {ok: no, code: "tampered_chunk", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, errors: pr_bad_objects, message: join(pr_bad_objects, " ")}
         end
         set pr_kept_packs to []
         set pr_pre_errors to []
@@ -3119,6 +3453,9 @@ module AppRestic
                 if pb_number.ok is no then
                     give back {ok: no, sources: [], options: pb_options, message: pb_number.message}
                 end
+                if pb_number.value < 0 then
+                    give back {ok: no, sources: [], options: pb_options, message: "--pack-size must not be negative."}
+                end
                 set pb_options.pack_size to pb_number.value
                 set pb_i to pb_i + 2
             else if pb_token is "--part-size" then
@@ -3128,6 +3465,9 @@ module AppRestic
                 set pb_number to parse_number_option(pb_arguments[pb_i + 1], "--part-size")
                 if pb_number.ok is no then
                     give back {ok: no, sources: [], options: pb_options, message: pb_number.message}
+                end
+                if pb_number.value < 0 then
+                    give back {ok: no, sources: [], options: pb_options, message: "--part-size must not be negative."}
                 end
                 set pb_options.part_size to pb_number.value
                 set pb_i to pb_i + 2

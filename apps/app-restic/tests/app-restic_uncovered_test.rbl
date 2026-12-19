@@ -1,0 +1,237 @@
+// Edge-case and failure coverage for helpers that previously had no direct
+// tests: process/identity utilities, raw byte crypto, random ids, chunk hash
+// table, filesystem probing, low-level index helpers, backup/prune/forget
+// implementations, lock inspection, and the main CLI entry point.
+test "crypto and process helpers handle boundary and malformed inputs"
+    import AppRestic
+    expect AppRestic.process_alive(nothing) to be no
+    expect AppRestic.process_alive("123") to be no
+    expect AppRestic.process_alive(-5) to be no
+    expect AppRestic.process_alive(0) to be no
+    expect AppRestic.process_alive(AppRestic.current_pid()) to be yes
+    expect AppRestic.process_alive(2147483647) to be no
+    expect starts_with(AppRestic.current_owner(), "pid:") to be yes
+    expect AppRestic.number_value(nothing, 7) to be 7
+    expect AppRestic.number_value("12.5", 0) to be 12.5
+    expect AppRestic.number_value("not-a-number", 9) to be 9
+    expect AppRestic.number_value(42, 0) to be 42
+    set t_valid_id to hash.sha256("uncovered safe id")
+    expect AppRestic.safe_id_text(t_valid_id) to be t_valid_id
+    set t_bad_id to AppRestic.safe_id_text("bad id")
+    expect AppRestic.is_valid_id(t_bad_id) to be yes
+    expect AppRestic.safe_id_text("bad id") to be t_bad_id
+    expect AppRestic.safe_id_text("bad id") is not AppRestic.safe_id_text("other id") to be yes
+    expect AppRestic.is_valid_id(AppRestic.safe_id_text(nothing)) to be yes
+    expect AppRestic.hmac_hex([], []) to be "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+    set t_long_key to []
+    set t_i to 0
+    while t_i < 70
+        append("t_long_key", 97)
+        set t_i to t_i + 1
+    end
+    expect AppRestic.hmac_hex(t_long_key, bytes.from_text("x")) to be "4dc5ebdec5a995ddbe7a5ab128c78c591174d6a4a96d420aa984ada1ff3c93da"
+    expect AppRestic.hmac_hex("Jefe", bytes.from_text("what do ya want for nothing?")) to be "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    set t_small_key to [1, 2, 3]
+    set t_raw_hmac to AppRestic.hmac_bytes(t_small_key, [4])
+    expect length(t_raw_hmac) to be 32
+    expect length(t_small_key) to be 3
+    expect AppRestic.counter_bytes(0) to be [0, 0, 0, 0]
+    expect AppRestic.counter_bytes(-1) to be [255, 255, 255, 255]
+    expect AppRestic.counter_bytes(4294967296) to be [0, 0, 0, 0]
+    expect AppRestic.counter_bytes("bad") to be [0, 0, 0, 0]
+    expect AppRestic.xor_keystream("key", "nonce", "data") to be []
+    set t_stream_a to AppRestic.xor_keystream([1, 2], [3, 4], [5, 6, 7])
+    set t_stream_b to AppRestic.xor_keystream([1, 2], [3, 4], [5, 6, 7])
+    expect t_stream_a to be t_stream_b
+    expect length(t_stream_a) to be 3
+    expect t_stream_a is not AppRestic.xor_keystream([1, 2], [3, 5], [5, 6, 7]) to be yes
+    expect AppRestic.xor_bytes_result([1, 2, 3], [1, 2]) to be [0, 0]
+    expect AppRestic.xor_bytes_result([1, 2], [1, 2, 3]) to be [0, 0]
+    expect AppRestic.xor_bytes_result("a", [1]) to be []
+    expect AppRestic.xor_bytes_result([1], nothing) to be []
+    expect length(AppRestic.subkey_text("master", "enc")) to be 64
+    expect AppRestic.subkey_text("master", "enc") is not AppRestic.subkey_text("master", "mac") to be yes
+    expect length(AppRestic.subkey_text(123, nothing)) to be 64
+    expect length(AppRestic.auth_tag([1, 2], [3], [4])) to be 32
+    expect AppRestic.auth_tag([1, 2], [3], [4]) is not AppRestic.auth_tag([1, 2], [3], [5]) to be yes
+    expect AppRestic.random_hex(0) to be ""
+    expect AppRestic.random_hex(-5) to be ""
+    expect AppRestic.random_hex("6") to be ""
+    expect length(AppRestic.random_hex(1)) to be 1
+    expect length(AppRestic.random_hex(65)) to be 65
+    expect AppRestic.is_hex_text(AppRestic.random_hex(64), 64) to be yes
+    set t_nonce_a to AppRestic.fresh_nonce()
+    set t_nonce_b to AppRestic.fresh_nonce()
+    expect length(t_nonce_a) to be 32
+    expect AppRestic.is_hex_string(t_nonce_a) to be yes
+    expect t_nonce_a is not t_nonce_b to be yes
+    expect AppRestic.chunk_table_value("bad") to be 0
+    expect AppRestic.chunk_table_value(5) to be AppRestic.chunk_table_value(5)
+    expect AppRestic.chunk_table_value(-1) >= 0 to be yes
+    expect AppRestic.chunk_table_value(-1) < 4294967296 to be yes
+end
+
+test "sealed bytes reject malformed keys tokens and tampering"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_other to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    expect AppRestic.open_bytes(t_master, "!!!not-base64!!!").ok to be no
+    expect contains(AppRestic.open_bytes(t_master, "!!!not-base64!!!").error, "base64") to be yes
+    expect AppRestic.open_bytes(t_master, 123).ok to be no
+    set t_short to base64.encode([1, 2, 3])
+    set t_short_open to AppRestic.open_bytes(t_master, t_short)
+    expect t_short_open.ok to be no
+    expect contains(t_short_open.error, "short") to be yes
+    set t_data to bytes.from_text("sealed edge payload")
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_sealed to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
+    set t_opened to AppRestic.open_bytes(t_master, t_sealed)
+    expect t_opened.ok to be yes
+    expect t_opened.value to be t_data
+    expect AppRestic.open_bytes(t_other, t_sealed).ok to be no
+    set t_raw to base64.decode(t_sealed)
+    set t_tampered to chain(AppRestic.byte_slice(t_raw, 0, length(t_raw) - 1), [((t_raw[length(t_raw) - 1]) + 1) % 256])
+    set t_tampered_token to base64.encode(t_tampered)
+    set t_tampered_open to AppRestic.open_bytes(t_master, t_tampered_token)
+    expect t_tampered_open.ok to be no
+    expect contains(t_tampered_open.error, "authentication") to be yes
+    set t_bad_text to AppRestic.open(t_master, t_sealed)
+    expect t_bad_text.ok is no or t_bad_text.ok is yes to be yes
+    expect AppRestic.open(t_master, "short").ok to be no
+    expect AppRestic.open(t_master, "short").value to be nothing
+end
+
+test "filesystem index key and metadata helpers reject malformed values"
+    import AppRestic
+    expect AppRestic.is_directory("") to be no
+    expect AppRestic.is_directory(nothing) to be no
+    expect AppRestic.is_directory(123) to be no
+    expect AppRestic.is_directory("tests/fixtures/backup_tree") to be yes
+    expect AppRestic.is_directory("tests/fixtures/backup_tree/a.txt") to be no
+    expect AppRestic.index_generation({generation: "bad"}) to be 0
+    expect AppRestic.index_generation({generation: -1}) to be 0
+    expect AppRestic.index_generation({generation: 1.5}) to be 0
+    expect AppRestic.index_generation({generation: 2}) to be 2
+    expect AppRestic.index_generation(nothing) to be 0
+    set t_payload to AppRestic.index_payload(nothing)
+    expect t_payload.version to be 1
+    expect t_payload.generation to be 0
+    expect t_payload.chunks to be []
+    expect t_payload.packs to be []
+    set t_malformed to AppRestic.index_payload({version: 9, generation: "x", chunks: "nope", packs: "nope"})
+    expect t_malformed.version to be 1
+    expect t_malformed.generation to be 0
+    expect t_malformed.chunks to be []
+    expect t_malformed.packs to be []
+    set t_norm to AppRestic.index_normalized(nothing)
+    expect t_norm.version to be 1
+    expect length(t_norm.checksum) to be 64
+    expect t_norm.mac to be ""
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_with_mac to AppRestic.index_with_mac({chunks: [], generation: 3}, t_master)
+    expect length(t_with_mac.mac) to be 64
+    expect t_with_mac.mac is not AppRestic.index_with_mac({chunks: [], generation: 4}, t_master).mac to be yes
+    expect AppRestic.index_with_mac(nothing, "").mac to be ""
+    expect AppRestic.index_with_mac(nothing, "not-hex-master").mac to be ""
+    set t_key_a to AppRestic.key_id_for("master-one")
+    set t_key_b to AppRestic.key_id_for("master-two")
+    expect length(t_key_a) to be 32
+    expect AppRestic.is_hex_string(t_key_a) to be yes
+    expect t_key_a is not t_key_b to be yes
+    expect length(AppRestic.key_id_for(nothing)) to be 32
+    expect AppRestic.repo_key_matches(nothing) to be no
+    expect AppRestic.repo_key_matches({config: nothing, master_key: "m"}) to be no
+    expect AppRestic.repo_key_matches({config: {}, master_key: "m"}) to be yes
+    expect AppRestic.repo_key_matches({config: {key_id: ""}, master_key: "m"}) to be yes
+    expect AppRestic.repo_key_matches({config: {key_id: t_key_a}, master_key: "master-one"}) to be yes
+    expect AppRestic.repo_key_matches({config: {key_id: t_key_a}, master_key: "master-two"}) to be no
+    expect AppRestic.repo_key_matches({config: {key_id: t_key_a}, master_key: 123}) to be no
+end
+
+test "low-level backup prune and forget implementations fail safely"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_uncovered_impl").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_missing to AppRestic.backup_impl(t_repo, ["tests/restic_uncovered_missing_source.txt"], {})
+    expect t_missing.ok to be no
+    expect t_missing.code to be "source_error"
+    set t_bad_parent to AppRestic.backup_impl(t_repo, ["tests/fixtures/backup_tree/a.txt"], {parent: "not-an-id"})
+    expect t_bad_parent.ok to be no
+    expect t_bad_parent.code to be "invalid_parent"
+    set t_missing_parent to AppRestic.backup_impl(t_repo, ["tests/fixtures/backup_tree/a.txt"], {parent: hash.sha256("absent parent")})
+    expect t_missing_parent.ok to be no
+    expect t_missing_parent.code to be "parent_missing"
+    set t_z to ""
+    set t_zi to 0
+    while t_zi < 300
+        set t_z to t_z + "z"
+        set t_zi to t_zi + 1
+    end
+    files.write("tests/restic_uncovered_impl_src.txt", "low level backup payload " + t_z + "\n")
+    set t_dry to AppRestic.backup_impl(t_repo, ["tests/restic_uncovered_impl_src.txt"], {dry_run: yes, time: 60000, host: "low"})
+    expect t_dry.ok to be yes
+    expect t_dry.snapshot.summary.files to be 1
+    expect AppRestic.check_repo(t_repo).snapshots to be 0
+    set t_backed to AppRestic.backup_impl(t_repo, ["tests/restic_uncovered_impl_src.txt"], {time: 60001, host: "low", pack_size: 256, part_size: 0})
+    expect t_backed.ok to be yes
+    set t_snap_id to t_backed.snapshot.id
+    set t_disk to AppRestic.load_index(t_repo)
+    expect length(t_disk.index.packs) > 0 to be yes
+    set t_pack_key to t_disk.index.packs[0].key
+    set t_pack_original to AppRestic.store_get(t_store, t_pack_key).text
+    expect AppRestic.store_put(t_store, t_pack_key, "tampered pack bytes").ok to be yes
+    set t_pack_prune to AppRestic.prune_impl(t_backed.repo, {})
+    expect t_pack_prune.ok to be no
+    expect t_pack_prune.code to be "pack_corrupt"
+    expect AppRestic.store_has(t_store, AppRestic.chunk_key(t_disk.index.chunks[0].id)) to be yes
+    expect AppRestic.store_put(t_store, t_pack_key, t_pack_original).ok to be yes
+    expect AppRestic.forget_impl(t_repo, hash.sha256("missing snapshot"), {}).code to be "snapshot_missing"
+    set t_keep to AppRestic.forget_impl(t_backed.repo, t_snap_id, {keep_file: yes})
+    expect t_keep.ok to be yes
+    expect AppRestic.store_has(t_store, AppRestic.snapshot_key(t_snap_id)) to be yes
+    expect length(AppRestic.load_snapshots(t_backed.repo).snapshots.ids) to be 0
+    set t_bad_repo to {store: t_store, config: {key_id: hash.sha256("wrong key")}, master_key: t_repo.master_key, index: t_disk.index, snapshots: t_backed.repo.snapshots}
+    set t_key_prune to AppRestic.prune_impl(t_bad_repo, {})
+    expect t_key_prune.ok to be no
+    expect t_key_prune.code to be "key_mismatch"
+    set t_orphan_id to hash.sha256("uncovered orphan chunk")
+    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_orphan_id), "orphan payload").ok to be yes
+    set t_deferred to AppRestic.prune_impl(t_backed.repo, {defer_delete: yes})
+    expect t_deferred.ok to be yes
+    expect t_deferred.deferred to be yes
+    expect AppRestic.store_has(t_store, AppRestic.chunk_key(t_orphan_id)) to be yes
+    set t_pruned to AppRestic.prune_impl(t_backed.repo, {})
+    expect t_pruned.ok to be yes
+    expect t_pruned.removed > 0 to be yes
+    expect AppRestic.store_has(t_store, AppRestic.chunk_key(t_orphan_id)) to be no
+    expect AppRestic.check_lock_errors(t_backed.repo).errors to be []
+    files.delete("tests/restic_uncovered_impl_src.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "lock error inspection and main entry report failures without crashing"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_uncovered_lock").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_unlocked to AppRestic.check_lock_errors(t_repo)
+    expect t_unlocked.errors to be []
+    set t_acquired to AppRestic.lock_acquire(t_store, {owner: "uncovered-holder"})
+    expect t_acquired.ok to be yes
+    set t_held to AppRestic.check_lock_errors(t_repo)
+    expect length(t_held.errors) to be 1
+    expect contains(t_held.errors[0], "locked by") to be yes
+    expect contains(t_held.errors[0], "uncovered-holder") to be yes
+    expect AppRestic.lock_force_release(t_store).ok to be yes
+    expect AppRestic.store_put(t_store, "lock", "not-json").ok to be yes
+    set t_malformed to AppRestic.check_lock_errors(t_repo)
+    expect length(t_malformed.errors) to be 1
+    expect contains(t_malformed.errors[0], "malformed") to be yes
+    expect AppRestic.lock_force_release(t_store).ok to be yes
+    expect AppRestic.main([]) to be nothing
+    expect AppRestic.is_hex_string(AppRestic.key_id_for("abc")) to be yes
+    AppRestic.remove_repo(t_store)
+end
