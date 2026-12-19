@@ -1,0 +1,370 @@
+test "edge: character, spacing, and operator helpers reject hostile inputs"
+    import Spreadsheet
+    expect Spreadsheet.is_digit_char("0") to be yes
+    expect Spreadsheet.is_digit_char("9") to be yes
+    expect Spreadsheet.is_digit_char("10") to be no
+    expect Spreadsheet.is_digit_char("a") to be no
+    expect Spreadsheet.is_digit_char(nothing) to be no
+    expect Spreadsheet.is_letter_char("A") to be yes
+    expect Spreadsheet.is_letter_char("z") to be yes
+    expect Spreadsheet.is_letter_char("AB") to be no
+    expect Spreadsheet.is_letter_char("é") to be no
+    expect Spreadsheet.is_letter_char(nothing) to be no
+    expect Spreadsheet.is_ident_start_char("_") to be yes
+    expect Spreadsheet.is_ident_start_char("$") to be yes
+    expect Spreadsheet.is_ident_start_char("1") to be no
+    expect Spreadsheet.is_ident_char("7") to be yes
+    expect Spreadsheet.is_ident_char("-") to be no
+    expect Spreadsheet.skip_spaces(" \t\n\rx", 0) to be 4
+    expect Spreadsheet.skip_spaces("abc", 9) to be 9
+    expect Spreadsheet.operator_precedence("^") to be 60
+    expect Spreadsheet.operator_precedence("&") to be 30
+    expect Spreadsheet.operator_precedence("=") to be 20
+    expect Spreadsheet.operator_precedence("?") to be 0
+    expect Spreadsheet.operator_right_associative("^") to be yes
+    expect Spreadsheet.operator_right_associative("u-") to be yes
+    expect Spreadsheet.operator_right_associative("+") to be no
+end
+
+test "edge: number, string, and identifier readers stop at malformed boundaries"
+    import Spreadsheet
+    set number to Spreadsheet.read_number("12.5e-2x", 0)
+    expect number.token.type to be "number"
+    expect number.token.value to be 0.125
+    expect number.next to be 7
+    set overflow to Spreadsheet.read_number("1e400", 0)
+    expect overflow.token.value to be "#NUM!"
+    expect overflow.next to be 5
+    set trailing to Spreadsheet.read_number("1e", 0)
+    expect trailing.token.value to be 1
+    expect trailing.next to be 1
+    set dot to Spreadsheet.read_number(".5", 0)
+    expect dot.token.value to be 0.5
+    expect dot.next to be 2
+    set plus_exp to Spreadsheet.read_number("1e+2z", 0)
+    expect plus_exp.token.value to be 100
+    expect plus_exp.next to be 4
+
+    set literal to Spreadsheet.read_string("\"a\"\"b\\n\"rest", 0)
+    expect literal.token.type to be "text"
+    expect literal.token.value to be "a\"b\n"
+    expect literal.closed to be yes
+    expect literal.next to be 8
+    set unclosed to Spreadsheet.read_string("\"abc", 0)
+    expect unclosed.closed to be no
+    expect unclosed.next to be 4
+
+    set ident to Spreadsheet.read_identifier("foo_9-bar", 0)
+    expect ident.token to be "foo_9"
+    expect ident.next to be 5
+    set anchored to Spreadsheet.read_identifier("$A$1 ", 0)
+    expect anchored.token to be "$A$1"
+    expect anchored.next to be 4
+end
+
+test "edge: drop helpers clamp negative counts and flatten one level"
+    import Spreadsheet
+    expect Spreadsheet.drop_last([]) to be []
+    expect Spreadsheet.drop_last([1]) to be []
+    expect Spreadsheet.drop_last([1, 2]) to be [1]
+    expect Spreadsheet.drop_first([]) to be []
+    expect Spreadsheet.drop_first([1]) to be []
+    expect Spreadsheet.drop_first([1, 2, 3]) to be [2, 3]
+    expect Spreadsheet.drop_last_n([1, 2, 3], 0) to be [1, 2, 3]
+    expect Spreadsheet.drop_last_n([1, 2, 3], 2) to be [1]
+    expect Spreadsheet.drop_last_n([1, 2, 3], 5) to be []
+    expect Spreadsheet.drop_last_n([1, 2, 3], -2) to be [1, 2, 3]
+    expect Spreadsheet.drop_last_n([1, 2, 3], "x") to be [1, 2, 3]
+    expect Spreadsheet.flatten_values([1, [2, 3], 4]) to be [1, 2, 3, 4]
+    expect Spreadsheet.flatten_values([]) to be []
+end
+
+test "edge: shunting-yard rejects unmatched delimiters and builds function frames"
+    import Spreadsheet
+    set ok to Spreadsheet.shunting_yard([{type: "number", value: 1}])
+    expect ok.ok to be yes
+    expect length(ok.rpn) to be 1
+    set open to Spreadsheet.shunting_yard([{type: "lparen"}])
+    expect open.ok to be no
+    expect contains(open.message, "Unmatched opening") to be yes
+    set close to Spreadsheet.shunting_yard([{type: "rparen"}])
+    expect close.ok to be no
+    expect open.ok to be no
+    set comma to Spreadsheet.shunting_yard([{type: "comma"}])
+    expect comma.ok to be no
+    set func to Spreadsheet.shunting_yard([{type: "name", value: "SUM"}, {type: "lparen"}, {type: "number", value: 1}, {type: "comma"}, {type: "number", value: 2}, {type: "rparen"}])
+    expect func.ok to be yes
+    expect func.rpn[length(func.rpn) - 1].type to be "func"
+    expect func.rpn[length(func.rpn) - 1].name to be "SUM"
+    expect func.rpn[length(func.rpn) - 1].arity to be 2
+    set unknown to Spreadsheet.shunting_yard([{type: "bogus"}])
+    expect unknown.ok to be no
+    expect Spreadsheet.mark_top_frame_content([]) to be []
+    set frames to Spreadsheet.mark_top_frame_content([{has_content: no}])
+    expect frames[0].has_content to be yes
+    set same_frames to Spreadsheet.mark_top_frame_content(frames)
+    expect same_frames[0].has_content to be yes
+end
+
+test "edge: coercion, numeric filtering, aggregates, and comparisons handle extremes"
+    import Spreadsheet
+    set blank to Spreadsheet.coerce_number(nothing)
+    expect blank.ok to be yes
+    expect blank.value to be 0
+    expect Spreadsheet.coerce_number(yes).value to be 1
+    expect Spreadsheet.coerce_number(no).value to be 0
+    expect Spreadsheet.coerce_number(" 2.5 ").value to be 2.5
+    set error_value to Spreadsheet.coerce_number("#REF!")
+    expect error_value.ok to be no
+    expect error_value.error to be "#REF!"
+    set bad_text to Spreadsheet.coerce_number("abc")
+    expect bad_text.ok to be no
+    expect bad_text.error to be "#VALUE!"
+
+    set filtered to Spreadsheet.numeric_values([1, "2.5", "abc", [3]])
+    expect filtered.ok to be yes
+    expect filtered.numbers to be [1, 2.5, 3]
+    set with_error to Spreadsheet.numeric_values([1, "#DIV/0!"])
+    expect with_error.ok to be no
+    expect with_error.error to be "#DIV/0!"
+
+    expect Spreadsheet.sum_numbers([1, 2, 3]) to be 6
+    expect Spreadsheet.sum_numbers([]) to be 0
+    expect Spreadsheet.sum_numbers([1e308, 1e308]) to be "#NUM!"
+    expect Spreadsheet.min_numbers([]) to be 0
+    expect Spreadsheet.max_numbers([]) to be 0
+    expect Spreadsheet.min_numbers([3, 1, 2]) to be 1
+    expect Spreadsheet.max_numbers([3, 1, 2]) to be 3
+    expect Spreadsheet.min_numbers([1, "x"]) to be "#NUM!"
+    expect Spreadsheet.product_numbers([]) to be 0
+    expect Spreadsheet.product_numbers([2, 3]) to be 6
+    expect Spreadsheet.product_numbers([1e308, 10]) to be "#NUM!"
+
+    expect Spreadsheet.compare_text_values("A", "a") to be 0
+    expect Spreadsheet.compare_text_values("a", "B") to be -1
+    expect Spreadsheet.compare_text_values("B", "a") to be 1
+    expect Spreadsheet.compare_values("10", "2") to be 1
+    expect Spreadsheet.compare_values("apple", "Banana") to be -1
+    expect Spreadsheet.compare_values(nothing, 0) to be 0
+    expect Spreadsheet.compare_values(5, "5x") to be -1
+end
+
+test "edge: cell keys, sorted insertion, lookup, and record updates validate inputs"
+    import Spreadsheet
+    expect Spreadsheet.cell_key(0, 0) to be 0
+    expect Spreadsheet.cell_key(1, 2) to be 4098
+    expect Spreadsheet.cell_key_for_ref("B2") to be 4097
+    expect Spreadsheet.cell_key_for_ref("bad") to be -1
+    set sheet to Spreadsheet.create_sheet(3, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "B2", "5")
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "=B2+1")
+    expect Spreadsheet.find_cell(sheet, 1, 1).value to be 5
+    expect Spreadsheet.find_cell(sheet, 2, 2) is nothing to be yes
+    expect Spreadsheet.find_cell_by_ref(sheet, "ZZ99") is nothing to be yes
+    expect Spreadsheet.find_cell_by_ref(sheet, "bad") is nothing to be yes
+
+    set replacement to {row: 1, col: 1, input: "9", value: 99, rpn: [], deps: [], parse_ok: no, literal: no}
+    set sheet to Spreadsheet.replace_cell_record(sheet, 1, 1, replacement)
+    expect Spreadsheet.find_cell(sheet, 1, 1).value to be 99
+    set sheet to Spreadsheet.set_cell_value(sheet, 0, 0, 7)
+    expect Spreadsheet.cell_value(sheet, "A1") to be 7
+    set before_count to length(sheet.cells)
+    set sheet to Spreadsheet.set_cell_value(sheet, 2, 2, 7)
+    expect length(sheet.cells) to be before_count
+
+    set inserted to Spreadsheet.insert_cell_sorted([], {row: 0, col: 0})
+    set inserted to Spreadsheet.insert_cell_sorted(inserted, {row: 2, col: 2})
+    set inserted to Spreadsheet.insert_cell_sorted(inserted, {row: 1, col: 0})
+    expect length(inserted) to be 3
+    expect inserted[0].row to be 0
+    expect inserted[1].row to be 1
+    expect inserted[2].row to be 2
+end
+
+test "edge: prepared cells, dependency collection, and index helpers stay bounded"
+    import Spreadsheet
+    set sheet to Spreadsheet.empty_sheet()
+    set sheet to Spreadsheet.store_input_status(sheet, "A1", "=1+1").sheet
+    set sheet to Spreadsheet.store_input_status(sheet, "B1", "=A1*2").sheet
+    set prepared_result to Spreadsheet.prepare_cells_budgeted(sheet)
+    set prepared to prepared_result.sheet
+    expect prepared.cells[0].parse_ok to be yes
+    expect prepared.cells[1].deps to be ["A1"]
+    expect prepared_result.budget.used > 0 to be yes
+    set prepared_again to Spreadsheet.prepare_cells(sheet)
+    expect prepared_again.cells[0].value is nothing to be yes
+    expect Spreadsheet.is_formula_cell_ready(prepared, "A1") to be yes
+    expect Spreadsheet.is_formula_cell_ready(prepared, "B1") to be yes
+    expect Spreadsheet.is_formula_cell_ready(prepared, "C1") to be no
+    expect Spreadsheet.is_formula_cell_ready(prepared, "bad") to be no
+
+    set rpn to Spreadsheet.parse_formula("=A1+1").rpn
+    expect Spreadsheet.collect_dependency_refs(prepared, rpn) to be ["A1"]
+    expect Spreadsheet.collect_dependency_refs(prepared, Spreadsheet.parse_formula("=1").rpn) to be []
+    set limited to Spreadsheet.collect_dependency_refs_budgeted(prepared, rpn, {used: 0, limit: 0})
+    expect limited.limited to be yes
+    expect limited.deps to be []
+
+    expect Spreadsheet.sorted_key_contains([1, 3, 5], 3) to be yes
+    expect Spreadsheet.sorted_key_contains([1, 3, 5], 4) to be no
+    expect Spreadsheet.sorted_key_contains([], 1) to be no
+    set cell_entries to Spreadsheet.build_cell_index(prepared.cells)
+    expect length(cell_entries) to be 2
+    expect Spreadsheet.index_find(cell_entries, Spreadsheet.cell_key_for_ref("A1")) to be 0
+    expect Spreadsheet.cell_index_for_key(cell_entries, Spreadsheet.cell_key_for_ref("A1")) to be 0
+    expect Spreadsheet.cell_index_for_key(cell_entries, 999999) to be -1
+    set order_entries to Spreadsheet.build_order_index(["B1", "A1", "bad"])
+    expect Spreadsheet.order_position_for_key(order_entries, Spreadsheet.cell_key_for_ref("A1")) to be 1
+    expect Spreadsheet.order_position_for_key(order_entries, 999999) to be -1
+    expect Spreadsheet.value_for_key(cell_entries, order_entries, [111, 222], Spreadsheet.cell_key_for_ref("B1"), prepared.cells) to be 111
+    expect Spreadsheet.value_for_key(cell_entries, order_entries, [111, 222], Spreadsheet.cell_key_for_ref("A1"), prepared.cells) to be 222
+    expect Spreadsheet.value_for_key(cell_entries, order_entries, [111], Spreadsheet.cell_key_for_ref("A1"), prepared.cells) is nothing to be yes
+    expect Spreadsheet.value_for_key(cell_entries, order_entries, [111, 222], 999999, prepared.cells) is nothing to be yes
+end
+
+test "edge: RPN evaluation rejects malformed programs and enforces budgets"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(3, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "5")
+    set rpn to Spreadsheet.parse_formula("=A1+2").rpn
+    expect Spreadsheet.evaluate_rpn(rpn, sheet) to be 7
+    set exhausted to Spreadsheet.evaluate_rpn_budgeted(rpn, sheet, {used: 0, limit: 0})
+    expect exhausted.limited to be yes
+    expect exhausted.value to be "#NUM!"
+    set underflow to Spreadsheet.evaluate_rpn([{type: "op", value: "+"}], sheet)
+    expect underflow to be "#VALUE!"
+    set leftover to Spreadsheet.evaluate_rpn([{type: "number", value: 1}, {type: "number", value: 2}], sheet)
+    expect leftover to be "#VALUE!"
+    expect Spreadsheet.evaluate_rpn([{type: "ref", value: "Z99"}], sheet) to be "#REF!"
+    expect Spreadsheet.evaluate_rpn([{type: "range", start: "A1", finish: "Z9"}], sheet) to be "#REF!"
+    expect Spreadsheet.evaluate_rpn([{type: "range", start: "A1", finish: "B2"}], sheet) to be "#VALUE!"
+    set range_budget to Spreadsheet.evaluate_rpn_budgeted([{type: "range", start: "A1", finish: "B2"}], sheet, {used: 0, limit: 1})
+    expect range_budget.limited to be yes
+    expect range_budget.value to be "#NUM!"
+
+    set cell_entries to Spreadsheet.build_cell_index(sheet.cells)
+    set order_entries to Spreadsheet.build_order_index(["A1"])
+    expect Spreadsheet.evaluate_rpn_indexed(rpn, sheet, cell_entries, order_entries, [5], sheet.cells) to be 7
+    set indexed_budget to Spreadsheet.evaluate_rpn_indexed_budgeted(rpn, sheet, cell_entries, order_entries, [5], sheet.cells, {used: 0, limit: 0})
+    expect indexed_budget.limited to be yes
+end
+
+test "edge: cell updates apply last duplicate, and graph handles cycles"
+    import Spreadsheet
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "1")
+    set cells to sheet.cells
+    set updated to Spreadsheet.apply_cell_updates(cells, [{index: 0, value: 9}, {index: 0, value: 11}])
+    expect updated[0].value to be 11
+    expect updated[0].input to be "1"
+    set untouched to Spreadsheet.apply_cell_updates(cells, [{index: 5, value: 3}])
+    expect untouched[0].value to be 1
+    set empty_graph to Spreadsheet.build_graph(Spreadsheet.create_sheet(2, 2))
+    expect empty_graph.order to be []
+    expect empty_graph.cycles to be []
+    set cyclic to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "=A1")
+    set cyclic_graph to Spreadsheet.build_graph(cyclic)
+    expect length(cyclic_graph.order) to be 0
+    expect cyclic_graph.cycles to be ["A1"]
+end
+
+test "edge: literal input, CSV modes, sorting, and workbook read helpers handle failures"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set literal_result to Spreadsheet.store_input_literal_status(sheet, "A1", "=1+1")
+    expect literal_result.ok to be yes
+    expect Spreadsheet.get_input(literal_result.sheet, "A1") to be "=1+1"
+    expect Spreadsheet.get_value(Spreadsheet.recalculate(literal_result.sheet), "A1") to be "=1+1"
+    expect Spreadsheet.store_input_literal_status(sheet, "bad", "x").ok to be no
+    expect Spreadsheet.store_input_kind_status(sheet, "A1", "=1+1", yes).ok to be yes
+    expect Spreadsheet.store_input_kind_status(sheet, "A1", "=1+1", yes).sheet.cells[0].literal to be yes
+    expect Spreadsheet.store_input_status(sheet, "bad", "x").error to be "invalid cell reference"
+    expect Spreadsheet.store_input(sheet, "A1", "x").cells[0].input to be "x"
+
+    set formula_csv to Spreadsheet.load_csv_with_mode_status("1,=1+1\n2,3", ",", yes)
+    expect formula_csv.ok to be yes
+    expect Spreadsheet.get_value(formula_csv.sheet, "B1") to be 2
+    set safe_csv to Spreadsheet.load_csv_with_mode_status("1,=1+1", ",", no)
+    expect safe_csv.ok to be yes
+    expect Spreadsheet.get_input(safe_csv.sheet, "B1") to be "=1+1"
+    expect Spreadsheet.get_value(safe_csv.sheet, "B1") to be "=1+1"
+    set bom_csv to Spreadsheet.load_csv_with_mode_status(bytes.text([239, 187, 191]) + "7,8", ",", yes)
+    expect bom_csv.ok to be yes
+    expect Spreadsheet.get_value(bom_csv.sheet, "A1") to be 7
+    set bad_csv to Spreadsheet.load_csv_with_mode_status("\"abc", ",", yes)
+    expect bad_csv.ok to be no
+    set csv_status to Spreadsheet.load_csv_status_mode("3,4", ",", yes)
+    expect csv_status.ok to be yes
+    expect csv_status.kind to be ""
+    set parse_status to Spreadsheet.load_csv_status_mode("\"abc", ",", yes)
+    expect parse_status.ok to be no
+    expect parse_status.kind to be "parse"
+
+    set unsorted to Spreadsheet.create_sheet(3, 3)
+    set unsorted.cells to [
+        {row: 1, col: 1, input: "b", value: "b", rpn: [], deps: [], parse_ok: no, literal: no},
+        {row: 0, col: 1, input: "B1", value: 1, rpn: [], deps: [], parse_ok: no, literal: yes},
+        {row: 0, col: 0, input: "A1", value: "a", rpn: [], deps: [], parse_ok: no, literal: no},
+        {row: 1, col: 0, input: "", value: nothing, rpn: [], deps: [], parse_ok: no, literal: no}
+    ]
+    set sorted to Spreadsheet.workbook_sorted_cells(unsorted)
+    expect length(sorted) to be 3
+    expect sorted[0].input to be "A1"
+    expect sorted[1].input to be "B1"
+    expect sorted[1].literal to be yes
+    expect sorted[2].input to be "b"
+
+    set missing to "tests/.spreadsheet_final_missing_file.json"
+    if files.exists(missing) then
+        files.delete(missing)
+    end
+    expect Spreadsheet.workbook_read_status(missing).ok to be no
+    expect Spreadsheet.workbook_read_status("   ").ok to be no
+    expect Spreadsheet.workbook_read_status(123).ok to be no
+    set read_path to "tests/.spreadsheet_final_read.txt"
+    files.write(read_path, "abc")
+    set read_ok to Spreadsheet.workbook_read_status(read_path)
+    expect read_ok.ok to be yes
+    expect read_ok.text to be "abc"
+    expect Spreadsheet.read_text_quiet(read_path).text to be "abc"
+    expect Spreadsheet.read_text_quiet(missing).ok to be no
+    expect Spreadsheet.read_text_limited_quiet(read_path, 2).ok to be no
+    expect Spreadsheet.read_text_limited_quiet(read_path, 3).ok to be yes
+    set restore_path to "tests/.spreadsheet_final_restore.txt"
+    if files.exists(restore_path) then
+        files.delete(restore_path)
+    end
+    expect Spreadsheet.restore_old_text_quiet(restore_path, "hello") to be yes
+    expect files.read(restore_path) to be "hello"
+    expect Spreadsheet.restore_old_text_quiet("", "x") to be no
+    expect Spreadsheet.restore_old_text_quiet("tests", "x") to be no
+    files.delete(restore_path)
+    files.delete(read_path)
+    set procfs to Spreadsheet.workbook_procfs_available()
+    if procfs is yes then
+        expect files.exists("/proc/self/stat") to be yes
+    else
+        expect files.exists("/proc/self/stat") to be no
+    end
+end
+
+test "edge: rendering widths, canonical paths, and assignment/codepoint boundaries"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(3, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "abcdefghij")
+    set capped to Spreadsheet.render_column_widths(sheet, 0, 2, 0, 2, 8)
+    expect capped[0] to be 8
+    expect capped[1] to be 3
+    expect capped[2] to be 3
+    set wide to Spreadsheet.render_column_widths(sheet, 0, 2, 0, 2, 100)
+    expect wide[0] to be 10
+    expect Spreadsheet.render_column_widths(Spreadsheet.create_sheet(2, 2), 0, 1, 0, 0, 12) to be [3]
+    expect Spreadsheet.canonical_path_best_effort("tests") to be Spreadsheet.canonical_path_best_effort("tests/.")
+    expect Spreadsheet.same_path("tests", "tests/.") to be yes
+    expect Spreadsheet.parse_assignment("A1=a=b").input to be "a=b"
+    expect Spreadsheet.parse_assignment("=1").ok to be no
+    expect Spreadsheet.parse_assignment(123).ok to be no
+    expect Spreadsheet.csv_codepoint_first("éx") to be 233
+    expect Spreadsheet.csv_codepoint_first("€abc") to be 8364
+    expect Spreadsheet.csv_codepoint_first("😀x") to be 128512
+    expect Spreadsheet.csv_codepoint_first("") to be -1
+end

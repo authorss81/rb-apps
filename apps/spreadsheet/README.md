@@ -23,9 +23,12 @@ workbook format.
   the TUI `delimiter` argument; both paths use the same RFC-4180-style quoting,
   BOM stripping, and CRLF handling as the default comma format. Text values
   that begin with spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, tab, CR, LF)
-  after optional leading whitespace are neutralized on export to reduce CSV
-  formula-injection risk. Imports strip a UTF-8 BOM, tolerate CRLF rows, and
-  reject payloads above the size cap before parsing.
+  after optional leading whitespace or Unicode bidi/format controls
+  (U+061C, U+180E, U+200B–U+200F, U+2028–U+202E, U+2060–U+206F, U+FEFF,
+  U+FFF9–U+FFFB, tag characters) are neutralized on export to reduce CSV
+  formula-injection risk, and rendered/status/terminal output replaces those
+  controls with spaces while preserving line breaks. Imports strip a UTF-8 BOM,
+  tolerate CRLF rows, and reject payloads above the size cap before parsing.
 - CLI validation rejects conflicting inputs, including a CSV path combined with
   `--load`, `--recover` without `--load`, `--backup` without `--save`,
   `--expect-integrity` without `--save`, and input/save/export paths that alias
@@ -45,15 +48,24 @@ workbook format.
 - Optimistic concurrency: `--expect-integrity HASH` refuses to save when the
   target workbook changed since it was loaded, and the same check is available
   through `save_workbook_checked`, `save_workbook_locked`, and the TUI
-  `save FILE [backup] [expect HASH] [timeout N]` form. The TUI save timeout uses
-  the same 0–60 second bound as `--lock-timeout`, and unknown save, import, or
-  export options are rejected instead of being silently ignored.
+  `save FILE [backup] [expect HASH] [timeout N]` form. Every lock release
+  requires the owning session token and re-verifies the owner before deletion;
+  unauthenticated `release_workbook_lock` fails closed, and non-`/proc`
+  fallback PIDs are stable per process instead of a shared sentinel. The TUI
+  save timeout uses the same 0–60 second bound as `--lock-timeout`, and unknown
+  save, import, or export options are rejected instead of being silently
+  ignored.
 - Numeric literals and arithmetic that overflow the core numeric range become
   `#NUM!` instead of crashing evaluation; division or modulo by zero becomes
-  `#DIV/0!`, and absurd `ROUND` digit counts are clamped.
+  `#DIV/0!`, and extreme `ROUND` digit counts preserve large finite magnitudes
+  (for example `ROUND(1e308,-20)` stays `1e308`) while returning `0` or `#NUM!`
+  for directional overflows. Formula-produced text and rendered output enforce
+  byte budgets (`MAX_FORMULA_TEXT_BYTES` / `MAX_RENDER_BYTES`) so concatenations
+  and oversized render requests fail or cap deterministically.
 - Native JSON workbooks with formula-preserving inputs, deterministic cell
-  ordering, a SHA-256 integrity hash for corruption detection (not tamper
-  resistance), atomic replacement, backups, and corruption recovery. Integrity
+  ordering, a SHA-256 integrity hash strictly for accidental-corruption
+  detection (unkeyed and not tamper resistance; keyed HMAC/signature APIs are
+  unavailable), atomic replacement, backups, and corruption recovery. Integrity
   reads recompute and verify the hash instead of trusting only the stored
   field, so a workbook whose contents changed under a stale hash is rejected
   before an optimistic save can overwrite it. Every atomic write is read back
@@ -77,14 +89,17 @@ workbook format.
   second cannot collide. Lock payloads include a heartbeat timestamp and, when
   Linux `/proc` is available, a process start marker to detect PID reuse; a
   same-PID acquisition with a different session token is refused instead of
-  hijacking the live lock. On hosts without `/proc`, PID liveness is
-  conservative and staleness falls back to the heartbeat/epoch. Non-ASCII
+  hijacking the live lock; release requires and rechecks the session token
+  before deleting. On hosts without `/proc`, a stable per-process random
+  fallback PID (never the shared sentinel `1`) is used, PID liveness is
+  conservative, and staleness falls back to the heartbeat/epoch. Non-ASCII
   references are rejected before ASCII slicing, and integrity/session digest
   comparisons avoid early-exit string equality.
 - CSV parsing uses a linear offset-based scanner with a per-field cap, so
   long quoted fields, CRLF rows, malformed quotes, and wide files are handled
   deterministically without quadratic re-slicing. Atomic writes cap rollback and
-  verification reads, and the topological graph builder uses a linear Kahn pass
+  verification reads after `files.read` returns (true stat-first streaming is
+  blocked by core), and the topological graph builder uses a linear Kahn pass
   instead of repeatedly re-sorting remaining keys.
 - CSV export can emit formula text with `--export-formulas` (or the TUI
   `export FILE formulas` form) while still neutralizing formula-injection
@@ -151,6 +166,11 @@ workbook format.
   rejection, linear wide CSV parsing and field caps, same-PID session-lock
   hijack prevention, PID-reuse and heartbeat staleness, locked compare-and-swap
   conflicts, and special-tree rejection.
+- `tests/spreadsheet_slice2_final_edge_test.rbl` — final edge-case coverage for
+  helper boundaries, malformed tokenizer inputs, negative drop counts, UTF-8
+  codepoint slicing on multi-character text, duplicate cell updates, RPN budget
+  exhaustion, literal/CSV modes, workbook read/restore failures, and render
+  column clamping.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run

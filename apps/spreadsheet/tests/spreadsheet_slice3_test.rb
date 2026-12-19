@@ -45,7 +45,7 @@ test "csv: bom and crlf survive a file round trip"
     files.delete(path)
 end
 
-test "csv: oversized input files are rejected before parsing"
+test "csv: oversized input files are rejected after bounded-byte check before parsing"
     import Spreadsheet
     set path to "tests/.spreadsheet_slice3_big.csv"
     if files.exists(path) then

@@ -38,13 +38,25 @@ test "numeric: aggregate overflow is reported instead of wrapping"
     expect Spreadsheet.get_value(sheet, "C1") to be "#NUM!"
 end
 
-test "numeric: round clamps absurd digit counts"
+test "numeric: round clamps absurd digit counts while preserving large magnitudes"
     import Spreadsheet
-    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.create_sheet(5, 2)
     set sheet to Spreadsheet.set_cell(sheet, "A1", "=ROUND(1.2345,1000)")
     expect Spreadsheet.get_value(sheet, "A1") to be 1.2345
     set sheet to Spreadsheet.set_cell(sheet, "A2", "=ROUND(1.2345,-1000)")
     expect Spreadsheet.get_value(sheet, "A2") to be 0
+    set sheet to Spreadsheet.set_cell(sheet, "A3", "=ROUND(1e308,-20)")
+    expect Spreadsheet.get_value(sheet, "A3") to be 1e308
+    set sheet to Spreadsheet.set_cell(sheet, "A4", "=ROUNDUP(1e308,-20)")
+    expect Spreadsheet.get_value(sheet, "A4") to be 1e308
+    set sheet to Spreadsheet.set_cell(sheet, "A5", "=ROUNDDOWN(1e308,-20)")
+    expect Spreadsheet.get_value(sheet, "A5") to be 1e308
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "=ROUNDUP(1.5,-1000)")
+    expect Spreadsheet.get_value(sheet, "B1") to be "#NUM!"
+    set sheet to Spreadsheet.set_cell(sheet, "B2", "=ROUNDDOWN(1.5,-1000)")
+    expect Spreadsheet.get_value(sheet, "B2") to be 0
+    expect Spreadsheet.round_directional(1e308, -20, yes) to be 1e308
+    expect Spreadsheet.round_directional(-1.5, -1000, yes) to be "#NUM!"
 end
 
 test "reference: oversized and out-of-range references become #REF!"
@@ -101,7 +113,7 @@ test "lock: an ancient epoch is stale even when the pid is alive"
     set acquired to Spreadsheet.acquire_workbook_lock(path, Spreadsheet.workbook_pid(), "fresh")
     expect acquired.ok to be yes
     expect acquired.stale to be yes
-    set released to Spreadsheet.release_workbook_lock(path, Spreadsheet.workbook_pid())
+    set released to Spreadsheet.release_workbook_lock_token(path, Spreadsheet.workbook_pid(), "fresh")
     expect released.ok to be yes
     expect files.exists(path) to be no
 end
@@ -141,7 +153,7 @@ test "lock: an oversized lock file is treated as stale"
     set acquired to Spreadsheet.acquire_workbook_lock(path, Spreadsheet.workbook_pid(), "fresh")
     expect acquired.ok to be yes
     expect acquired.stale to be yes
-    Spreadsheet.release_workbook_lock(path, Spreadsheet.workbook_pid())
+    Spreadsheet.release_workbook_lock_token(path, Spreadsheet.workbook_pid(), "fresh")
     if files.exists(path) then
         files.delete(path)
     end
@@ -152,8 +164,11 @@ test "lock: special lock paths are rejected without reading them"
     set acquired to Spreadsheet.acquire_workbook_lock("/dev/zero", Spreadsheet.workbook_pid(), "s")
     expect acquired.ok to be no
     expect contains(acquired.error, "not a regular file") to be yes
-    set released to Spreadsheet.release_workbook_lock("/dev/zero", Spreadsheet.workbook_pid())
+    set released to Spreadsheet.release_workbook_lock_token("/dev/zero", Spreadsheet.workbook_pid(), "s")
     expect released.ok to be no
+    expect contains(released.error, "not a regular file") to be yes
+    set legacy to Spreadsheet.release_workbook_lock("/dev/zero", Spreadsheet.workbook_pid())
+    expect legacy.ok to be no
 end
 
 test "recalc: a long dependency chain resolves in topological order"

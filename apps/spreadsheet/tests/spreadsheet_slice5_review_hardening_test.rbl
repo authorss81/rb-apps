@@ -1,4 +1,4 @@
-test "atomic: oversized existing files are capped before buffering for rollback"
+test "atomic: oversized existing files are rejected on rollback pre-read and preserved"
     import Spreadsheet
     set path to "tests/.spreadsheet_slice5_review_oversize.txt"
     if files.exists(path) then

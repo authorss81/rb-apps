@@ -249,13 +249,21 @@ test "lock: acquire protects a live owner and release checks ownership"
     set blocked to Spreadsheet.acquire_workbook_lock(lock_path, pid + 1, "session-two")
     expect blocked.ok to be no
     expect contains(blocked.error, "already using") to be yes
-    set refused to Spreadsheet.release_workbook_lock(lock_path, pid + 1)
+    set refused to Spreadsheet.release_workbook_lock_token(lock_path, pid + 1, "session-one")
     expect refused.ok to be no
     expect contains(refused.error, "owned by pid") to be yes
-    set released to Spreadsheet.release_workbook_lock(lock_path, pid)
+    set unauthenticated to Spreadsheet.release_workbook_lock(lock_path, pid)
+    expect unauthenticated.ok to be no
+    expect contains(unauthenticated.error, "session token") to be yes
+    expect files.exists(lock_path) to be yes
+    set wrong_token to Spreadsheet.release_workbook_lock_token(lock_path, pid, "wrong")
+    expect wrong_token.ok to be no
+    expect contains(wrong_token.error, "does not match") to be yes
+    expect files.exists(lock_path) to be yes
+    set released to Spreadsheet.release_workbook_lock_token(lock_path, pid, "session-one")
     expect released.ok to be yes
     expect files.exists(lock_path) to be no
-    expect Spreadsheet.release_workbook_lock(lock_path, pid).ok to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock_path, pid, "session-one").ok to be yes
 end
 
 test "lock: stale locks are reclaimed and invalid locks are replaced"
@@ -268,19 +276,20 @@ test "lock: stale locks are reclaimed and invalid locks are replaced"
     set dead to {app: "spreadsheet", pid: 99999999, session: "dead", epoch: time.now().seconds}
     files.write(lock_path, json.stringify(dead) + "\n")
     expect Spreadsheet.workbook_lock_stale(lock_path) to be yes
-    set reclaimed to Spreadsheet.acquire_workbook_lock(lock_path, Spreadsheet.workbook_pid(), "fresh")
+    set pid to Spreadsheet.workbook_pid()
+    set reclaimed to Spreadsheet.acquire_workbook_lock(lock_path, pid, "fresh")
     expect reclaimed.ok to be yes
     expect reclaimed.stale to be yes
-    expect Spreadsheet.release_workbook_lock(lock_path, Spreadsheet.workbook_pid()).ok to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock_path, pid, "fresh").ok to be yes
     set ancient to {app: "spreadsheet", pid: 0, session: "ancient", epoch: time.now().seconds - 10000}
     files.write(lock_path, json.stringify(ancient) + "\n")
     expect Spreadsheet.workbook_lock_stale(lock_path) to be yes
-    expect Spreadsheet.acquire_workbook_lock(lock_path, Spreadsheet.workbook_pid(), "fresh").ok to be yes
-    expect Spreadsheet.release_workbook_lock(lock_path, Spreadsheet.workbook_pid()).ok to be yes
+    expect Spreadsheet.acquire_workbook_lock(lock_path, pid, "fresh").ok to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock_path, pid, "fresh").ok to be yes
     files.write(lock_path, "{not json")
     expect Spreadsheet.workbook_lock_stale(lock_path) to be yes
-    expect Spreadsheet.acquire_workbook_lock(lock_path, Spreadsheet.workbook_pid(), "fresh").ok to be yes
-    expect Spreadsheet.release_workbook_lock(lock_path, Spreadsheet.workbook_pid()).ok to be yes
+    expect Spreadsheet.acquire_workbook_lock(lock_path, pid, "fresh").ok to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock_path, pid, "fresh").ok to be yes
     expect Spreadsheet.workbook_lock_stale("tests/.spreadsheet_hard_no_lock") to be yes
 end
 

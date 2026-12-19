@@ -41,6 +41,9 @@ module Spreadsheet
     constant MAX_SHEET_NAME to 255
     constant MAX_LOCK_TIMEOUT to 60
     constant MAX_JSON_DEPTH to 128
+    constant MAX_FORMULA_TEXT_BYTES to 262144
+
+    set workbook_fallback_pid_state to nothing
 
     // ---- Numeric and text safety helpers ---------------------------------
     to is_finite_number(vnf_value)
@@ -648,8 +651,16 @@ module Spreadsheet
     end
 
     to drop_last_n(v22_values, v22_count)
+        set v22_take to 0
+        if is_number(v22_count) then
+            if is_finite_number(v22_count) then
+                if v22_count > 0 then
+                    set v22_take to math.floor(v22_count)
+                end
+            end
+        end
         set v22_out to []
-        set v22_limit to length(v22_values) - v22_count
+        set v22_limit to length(v22_values) - v22_take
         set v22_i to 0
         while v22_i < v22_limit
             set v22_out to push(v22_out, v22_values[v22_i])
@@ -1119,6 +1130,16 @@ module Spreadsheet
         give back finite_number_or_error(v41_number.value)
     end
 
+    to formula_text_bounded(ftb_value)
+        if is_text(ftb_value) is no then
+            give back ftb_value
+        end
+        if length(bytes.from_text(ftb_value)) > MAX_FORMULA_TEXT_BYTES then
+            give back ERROR_NUM
+        end
+        give back ftb_value
+    end
+
     to apply_binary_operator(v42_operator, v42_left, v42_right)
         if is_list(v42_left) or is_list(v42_right) then
             give back ERROR_VALUE
@@ -1130,7 +1151,7 @@ module Spreadsheet
             if is_error_value(v42_right) then
                 give back v42_right
             end
-            give back format_value(v42_left) + format_value(v42_right)
+            give back formula_text_bounded(format_value(v42_left) + format_value(v42_right))
         end
         if v42_operator is "=" or v42_operator is "==" then
             if is_error_value(v42_left) then
@@ -1251,14 +1272,17 @@ module Spreadsheet
         if rdu_places > MAX_ROUND_DIGITS then
             give back rdu_number.value
         end
-        if rdu_places < -MAX_ROUND_DIGITS then
-            give back 0
-        end
-        set rdu_factor to 1
         set rdu_count to rdu_places
         if rdu_places < 0 then
             set rdu_count to 0 - rdu_places
         end
+        if rdu_count > 308 then
+            if rdu_up is yes and rdu_number.value is not 0 then
+                give back ERROR_NUM
+            end
+            give back 0
+        end
+        set rdu_factor to 1
         repeat rdu_count times
             set rdu_factor to rdu_factor * 10
         end
@@ -1443,7 +1467,11 @@ module Spreadsheet
             if v43_digits > MAX_ROUND_DIGITS then
                 give back finite_number_or_error(v43_number.value)
             end
-            if v43_digits < -MAX_ROUND_DIGITS then
+            set v43_count to v43_digits
+            if v43_digits < 0 then
+                set v43_count to 0 - v43_digits
+            end
+            if v43_count > 308 then
                 give back 0
             end
             set v43_factor to 1
@@ -1594,7 +1622,7 @@ module Spreadsheet
             if v43_text_value.ok is no then
                 give back v43_text_value.error
             end
-            give back uppercase(v43_text_value.value)
+            give back formula_text_bounded(uppercase(v43_text_value.value))
         end
         if v43_fname is "LOWER" then
             if length(v43_args) is not 1 then
@@ -1604,7 +1632,7 @@ module Spreadsheet
             if v43_text_value.ok is no then
                 give back v43_text_value.error
             end
-            give back lowercase(v43_text_value.value)
+            give back formula_text_bounded(lowercase(v43_text_value.value))
         end
         if v43_fname is "TRIM" then
             if length(v43_args) is not 1 then
@@ -1624,6 +1652,9 @@ module Spreadsheet
                     give back v43_value
                 end
                 set v43_out to v43_out + format_value(v43_value)
+                if length(bytes.from_text(v43_out)) > MAX_FORMULA_TEXT_BYTES then
+                    give back ERROR_NUM
+                end
             end
             give back v43_out
         end
@@ -2412,21 +2443,19 @@ module Spreadsheet
     end
 
     to apply_cell_updates(v58b_cells, v58b_updates)
-        set v58b_sorted to sort(v58b_updates, "index")
+        set v58b_values to collections.defaultdict(nothing)
+        set v58b_present to collections.defaultdict(no)
+        for each v58b_update in v58b_updates
+            set v58b_values to collections.put(v58b_values, v58b_update.index, v58b_update.value)
+            set v58b_present to collections.put(v58b_present, v58b_update.index, yes)
+        end
         set v58b_out to []
-        set v58b_u to 0
         set v58b_i to 0
         while v58b_i < length(v58b_cells)
             set v58b_cell to v58b_cells[v58b_i]
-            set v58b_updated to no
-            if v58b_u < length(v58b_sorted) then
-                if v58b_sorted[v58b_u].index is v58b_i then
-                    set v58b_out to push(v58b_out, {row: v58b_cell.row, col: v58b_cell.col, input: v58b_cell.input, value: v58b_sorted[v58b_u].value, rpn: v58b_cell.rpn, deps: v58b_cell.deps, parse_ok: v58b_cell.parse_ok, literal: v58b_cell.literal})
-                    set v58b_u to v58b_u + 1
-                    set v58b_updated to yes
-                end
-            end
-            if v58b_updated is no then
+            if collections.get(v58b_present, v58b_i).value is yes then
+                set v58b_out to push(v58b_out, {row: v58b_cell.row, col: v58b_cell.col, input: v58b_cell.input, value: collections.get(v58b_values, v58b_i).value, rpn: v58b_cell.rpn, deps: v58b_cell.deps, parse_ok: v58b_cell.parse_ok, literal: v58b_cell.literal})
+            else
                 set v58b_out to push(v58b_out, v58b_cell)
             end
             set v58b_i to v58b_i + 1
@@ -2723,16 +2752,72 @@ module Spreadsheet
         if cp1_b0 < 128 then
             give back cp1_b0
         end
-        if cp1_n is 2 then
-            give back cp1_b0 % 32 * 64 + cp1_raw[1] % 64
+        set cp1_length to 0
+        if cp1_b0 >= 194 and cp1_b0 <= 223 then
+            set cp1_length to 2
+        else if cp1_b0 >= 224 and cp1_b0 <= 239 then
+            set cp1_length to 3
+        else if cp1_b0 >= 240 and cp1_b0 <= 244 then
+            set cp1_length to 4
+        else
+            give back cp1_b0
         end
-        if cp1_n is 3 then
-            give back cp1_b0 % 16 * 4096 + cp1_raw[1] % 64 * 64 + cp1_raw[2] % 64
+        if cp1_n < cp1_length then
+            give back cp1_b0
         end
-        if cp1_n is 4 then
-            give back cp1_b0 % 8 * 262144 + cp1_raw[1] % 64 * 4096 + cp1_raw[2] % 64 * 64 + cp1_raw[3] % 64
+        set cp1_b1 to cp1_raw[1]
+        if cp1_b1 < 128 or cp1_b1 > 191 then
+            give back cp1_b0
         end
-        give back cp1_b0
+        if cp1_length is 2 then
+            give back (cp1_b0 - 192) * 64 + (cp1_b1 - 128)
+        end
+        set cp1_b2 to cp1_raw[2]
+        if cp1_b2 < 128 or cp1_b2 > 191 then
+            give back cp1_b0
+        end
+        if cp1_length is 3 then
+            give back (cp1_b0 - 224) * 4096 + (cp1_b1 - 128) * 64 + (cp1_b2 - 128)
+        end
+        set cp1_b3 to cp1_raw[3]
+        if cp1_b3 < 128 or cp1_b3 > 191 then
+            give back cp1_b0
+        end
+        give back (cp1_b0 - 240) * 262144 + (cp1_b1 - 128) * 4096 + (cp1_b2 - 128) * 64 + (cp1_b3 - 128)
+    end
+
+    to unicode_format_dangerous(ufd_code)
+        if ufd_code < 0 then
+            give back no
+        end
+        if ufd_code is 1564 then
+            give back yes
+        end
+        if ufd_code is 6158 then
+            give back yes
+        end
+        if ufd_code >= 8203 and ufd_code <= 8207 then
+            give back yes
+        end
+        if ufd_code is 8232 or ufd_code is 8233 then
+            give back yes
+        end
+        if ufd_code >= 8234 and ufd_code <= 8238 then
+            give back yes
+        end
+        if ufd_code >= 8288 and ufd_code <= 8303 then
+            give back yes
+        end
+        if ufd_code is 65279 then
+            give back yes
+        end
+        if ufd_code >= 65529 and ufd_code <= 65531 then
+            give back yes
+        end
+        if ufd_code >= 917504 and ufd_code <= 917631 then
+            give back yes
+        end
+        give back no
     end
 
     to csv_code_dangerous(ccd_code)
@@ -2745,7 +2830,7 @@ module Spreadsheet
         if ccd_code >= 128 and ccd_code <= 159 then
             give back yes
         end
-        if ccd_code is 8232 or ccd_code is 8233 or ccd_code is 65279 then
+        if unicode_format_dangerous(ccd_code) is yes then
             give back yes
         end
         give back no
@@ -3425,6 +3510,19 @@ module Spreadsheet
         give back files.exists("/proc/self/stat")
     end
 
+    to workbook_fallback_pid()
+        if workbook_fallback_pid_state is nothing then
+            set wfp_seed to time.now().nanoseconds + math.floor(time.now().seconds)
+            random_seed(wfp_seed)
+            set wfp_value to 1000000000 + math.floor(random() * 9000000000000000)
+            if wfp_value <= 1 then
+                set wfp_value to 2
+            end
+            set workbook_fallback_pid_state to wfp_value
+        end
+        give back workbook_fallback_pid_state
+    end
+
     to workbook_pid()
         set wpid_read to workbook_read_status("/proc/self/stat")
         if wpid_read.ok is yes then
@@ -3443,9 +3541,10 @@ module Spreadsheet
                 end
             end
         end
-        // Redblue has no portable process-id API. Keep a positive stable
-        // fallback id so lock payloads remain releasable on non-/proc hosts.
-        give back 1
+        // Redblue has no portable process-id API. Use a per-process random
+        // fallback that is stable within this process but not shared by every
+        // process on non-/proc hosts.
+        give back workbook_fallback_pid()
     end
 
     to workbook_pid_start(wps_pid)
@@ -4381,6 +4480,12 @@ module Spreadsheet
             end
         end
         if awl_stale is yes then
+            set awl_reclaim_check to read_workbook_lock(awl_file_path)
+            if awl_reclaim_check.ok is yes then
+                if workbook_lock_owner_stale(awl_reclaim_check.owner, time.now().seconds) is no then
+                    give back {ok: no, acquired: no, stale: no, owner: awl_reclaim_check.owner, error: "workbook lock " + awl_file_path + " changed while reclaiming it"}
+                end
+            end
             try
                 files.delete(awl_file_path)
             catch error of Error awl_delete_problem
@@ -4474,6 +4579,9 @@ module Spreadsheet
         if workbook_blank(rlt_file_path) then
             give back {ok: no, error: "no lock path given"}
         end
+        if rlt_session is nothing or is_text(rlt_session) is no or to_text(rlt_session) is "" then
+            give back {ok: no, error: "lock release requires a session token"}
+        end
         if files.exists(rlt_file_path) is no then
             give back {ok: yes, error: ""}
         end
@@ -4504,13 +4612,22 @@ module Spreadsheet
         if rlt_owner_pid is not rlt_pid_number then
             give back {ok: no, error: "lock is owned by pid " + to_text(rlt_owner_pid)}
         end
-        if rlt_session is not nothing then
-            if is_text(rlt_current.owner.session) is no then
-                give back {ok: no, error: "lock has no session token"}
-            end
-            if constant_time_text_equal(to_text(rlt_current.owner.session), to_text(rlt_session)) is no then
-                give back {ok: no, error: "lock session does not match the current owner"}
-            end
+        if is_text(rlt_current.owner.session) is no or to_text(rlt_current.owner.session) is "" then
+            give back {ok: no, error: "lock has no session token"}
+        end
+        if constant_time_text_equal(to_text(rlt_current.owner.session), to_text(rlt_session)) is no then
+            give back {ok: no, error: "lock session does not match the current owner"}
+        end
+        set rlt_recheck to read_workbook_lock(rlt_file_path)
+        if rlt_recheck.ok is no then
+            give back {ok: no, error: "cannot verify lock " + rlt_file_path + ": " + rlt_recheck.error}
+        end
+        set rlt_recheck_pid to number_or_nothing(rlt_recheck.owner.pid)
+        if rlt_recheck_pid is nothing or rlt_recheck_pid is not rlt_owner_pid then
+            give back {ok: no, error: "lock owner changed before release"}
+        end
+        if is_text(rlt_recheck.owner.session) is no or constant_time_text_equal(to_text(rlt_recheck.owner.session), to_text(rlt_session)) is no then
+            give back {ok: no, error: "lock session changed before release"}
         end
         try
             files.delete(rlt_file_path)
@@ -4521,7 +4638,7 @@ module Spreadsheet
     end
 
     to release_workbook_lock(rlk_file_path, rlk_pid)
-        give back release_workbook_lock_token(rlk_file_path, rlk_pid, nothing)
+        give back {ok: no, error: "lock release requires a session token"}
     end
 
     to save_workbook_locked(swl_sheet, swl_file_path, swl_options)
@@ -4746,31 +4863,38 @@ module Spreadsheet
     end
 
     to sanitize_display_text(sdt_value)
-        set sdt_out to to_text(sdt_value)
-        set sdt_bytes to bytes.from_text(sdt_out)
-        set sdt_clean_bytes to []
+        set sdt_text to to_text(sdt_value)
+        set sdt_out to ""
         set sdt_i to 0
-        while sdt_i < length(sdt_bytes)
-            set sdt_b to sdt_bytes[sdt_i]
-            if sdt_b < 32 or sdt_b is 127 then
-                set sdt_clean_bytes to push(sdt_clean_bytes, 32)
-                set sdt_i to sdt_i + 1
-            else if sdt_b is 194 and sdt_i + 1 < length(sdt_bytes) then
-                set sdt_b2 to sdt_bytes[sdt_i + 1]
-                if sdt_b2 >= 128 and sdt_b2 <= 159 then
-                    set sdt_clean_bytes to push(sdt_clean_bytes, 32)
-                    set sdt_i to sdt_i + 2
-                else
-                    set sdt_clean_bytes to push(sdt_clean_bytes, sdt_b)
-                    set sdt_clean_bytes to push(sdt_clean_bytes, sdt_b2)
-                    set sdt_i to sdt_i + 2
-                end
+        while sdt_i < length(sdt_text)
+            set sdt_ch to text.slice(sdt_text, sdt_i, 1)
+            set sdt_code to csv_codepoint_first(sdt_ch)
+            if csv_code_dangerous(sdt_code) is yes then
+                set sdt_out to sdt_out + " "
             else
-                set sdt_clean_bytes to push(sdt_clean_bytes, sdt_b)
-                set sdt_i to sdt_i + 1
+                set sdt_out to sdt_out + sdt_ch
             end
+            set sdt_i to sdt_i + 1
         end
-        give back bytes.text(sdt_clean_bytes)
+        give back sdt_out
+    end
+
+    to sanitize_terminal_output(sto_value)
+        set sto_text to to_text(sto_value)
+        set sto_out to ""
+        set sto_i to 0
+        while sto_i < length(sto_text)
+            set sto_ch to text.slice(sto_text, sto_i, 1)
+            if sto_ch is "\n" then
+                set sto_out to sto_out + "\n"
+            else if csv_code_dangerous(csv_codepoint_first(sto_ch)) is yes then
+                set sto_out to sto_out + " "
+            else
+                set sto_out to sto_out + sto_ch
+            end
+            set sto_i to sto_i + 1
+        end
+        give back sto_out
     end
 
     to display_cell(v80_value)
@@ -4863,12 +4987,19 @@ module Spreadsheet
                 set v83_height to 1
             end
         end
-        set v83_row_budget to (v83_max_width + 3) * v83_width_count
+        set v83_row_budget to (v83_max_width * 4 + 3) * v83_width_count + 16
+        if v83_row_budget > MAX_RENDER_BYTES then
+            set v83_width_count to math.floor((MAX_RENDER_BYTES - 16) / (v83_max_width * 4 + 3))
+            if v83_width_count < 1 then
+                set v83_width_count to 1
+            end
+            set v83_row_budget to (v83_max_width * 4 + 3) * v83_width_count + 16
+        end
         if v83_row_budget < 1 then
             set v83_row_budget to 1
         end
-        if v83_row_budget * v83_height > MAX_RENDER_BYTES then
-            set v83_height to math.floor(MAX_RENDER_BYTES / v83_row_budget)
+        if (v83_height + 1) * v83_row_budget > MAX_RENDER_BYTES then
+            set v83_height to math.floor(MAX_RENDER_BYTES / v83_row_budget) - 1
             if v83_height < 1 then
                 set v83_height to 1
             end
@@ -5058,7 +5189,7 @@ module Spreadsheet
         set v92_body to render_sheet(v92_state.sheet, {start_row: v92_state.offset_row, start_col: v92_state.offset_col, height: v92_state.page_rows, width: v92_state.page_cols, cursor_row: v92_state.cursor_row, max_width: DEFAULT_MAX_WIDTH})
         set v92_position to position_to_ref(v92_state.cursor_row, v92_state.cursor_col)
         set v92_status to "Cell " + v92_position + "  " + v92_state.message
-        give back v92_body + "\n" + v92_status
+        give back v92_body + "\n" + sanitize_display_text(v92_status)
     end
 
     to apply_command(v93_state, v93_line)
@@ -5355,6 +5486,9 @@ module Spreadsheet
 
     // ---- CLI -------------------------------------------------------------
     to parse_assignment(v94_value)
+        if is_text(v94_value) is no then
+            give back {ok: no, ref: "", input: "", message: "Assignment needs REF=VALUE."}
+        end
         set v94_equals to text.index_of(v94_value, "=")
         if v94_equals is nothing then
             give back {ok: no, ref: "", input: "", message: "Assignment needs REF=VALUE."}
@@ -5859,7 +5993,7 @@ module Spreadsheet
     to run_tui(v98_sheet)
         set v98_state to initial_state(v98_sheet)
         while v98_state.running is yes
-            say render_state(v98_state)
+            say sanitize_terminal_output(render_state(v98_state))
             print "> "
             set v98_line to ""
             try
@@ -5903,16 +6037,16 @@ module Spreadsheet
         set v99_clean_arguments to strip_script_argument(v99_arguments)
         set v99_options to parse_arguments(v99_clean_arguments)
         if v99_options.error is not nothing then
-            console.error("Error: " + v99_options.error)
-            console.error(usage())
+            console.error(sanitize_terminal_output("Error: " + v99_options.error))
+            console.error(sanitize_terminal_output(usage()))
             give back {ok: no, error: v99_options.error}
         end
         if v99_options.version is yes then
-            say "spreadsheet " + SPREADSHEET_VERSION
+            say sanitize_terminal_output("spreadsheet " + SPREADSHEET_VERSION)
             give back {ok: yes, error: ""}
         end
         if v99_options.help is yes then
-            say usage()
+            say sanitize_terminal_output(usage())
             give back {ok: yes, error: ""}
         end
         if v99_options.verify is yes then
@@ -5925,18 +6059,18 @@ module Spreadsheet
                 set v99_verified to verify_csv_file_with_delimiter(v99_options.path, v99_options.delimiter)
             end
             if v99_verified.ok is no then
-                console.error("Error: " + v99_verified.error)
+                console.error(sanitize_terminal_output("Error: " + v99_verified.error))
                 give back {ok: no, error: v99_verified.error}
             end
             set v99_summary to "OK " + v99_verify_path + " rows=" + to_text(v99_verified.rows) + " cols=" + to_text(v99_verified.cols) + " cells=" + to_text(v99_verified.cells) + " used=" + to_text(v99_verified.used_rows) + "x" + to_text(v99_verified.used_cols)
             if v99_verified.integrity is not "" then
                 set v99_summary to v99_summary + " integrity=" + v99_verified.integrity
             end
-            say v99_summary
+            say sanitize_terminal_output(v99_summary)
             give back {ok: yes, error: ""}
         end
         if v99_options.path is nothing and v99_options.load_path is nothing and v99_options.save_path is nothing and v99_options.interactive is no and v99_options.export_path is nothing and v99_options.sheet_name is nothing and length(v99_options.sets) is 0 then
-            say usage()
+            say sanitize_terminal_output(usage())
             give back {ok: yes, error: ""}
         end
         set v99_sheet to empty_sheet()
@@ -5948,23 +6082,23 @@ module Spreadsheet
                 set v99_loaded to load_workbook(v99_options.load_path)
             end
             if v99_loaded.ok is no then
-                console.error("Error: " + v99_loaded.error)
+                console.error(sanitize_terminal_output("Error: " + v99_loaded.error))
                 if v99_loaded.quarantine is not nothing and v99_loaded.quarantine is not "" then
-                    console.error("Quarantined " + v99_loaded.quarantine)
+                    console.error(sanitize_terminal_output("Quarantined " + v99_loaded.quarantine))
                 end
                 give back {ok: no, error: v99_loaded.error}
             end
             set v99_sheet to v99_loaded.sheet
             if v99_loaded.recovered is yes then
-                say "Recovered " + v99_options.load_path + " from backup"
+                say sanitize_terminal_output("Recovered " + v99_options.load_path + " from backup")
             end
             if v99_loaded.quarantine is not nothing and v99_loaded.quarantine is not "" then
-                say "Quarantined " + v99_loaded.quarantine
+                say sanitize_terminal_output("Quarantined " + v99_loaded.quarantine)
             end
         else if v99_options.path is not nothing then
             set v99_csv to read_csv_status_with_delimiter(v99_options.path, v99_options.delimiter)
             if v99_csv.ok is no then
-                console.error("Error: " + v99_csv.error)
+                console.error(sanitize_terminal_output("Error: " + v99_csv.error))
                 give back {ok: no, error: v99_csv.error}
             end
             set v99_sheet to v99_csv.sheet
@@ -5978,28 +6112,28 @@ module Spreadsheet
         if v99_options.save_path is not nothing then
             set v99_saved to save_workbook_locked(v99_sheet, v99_options.save_path, {backup: v99_options.backup, expected_integrity: v99_options.expect_integrity, lock_timeout: v99_options.lock_timeout})
             if v99_saved.ok is no then
-                console.error("Error: " + v99_saved.error)
+                console.error(sanitize_terminal_output("Error: " + v99_saved.error))
                 give back {ok: no, error: v99_saved.error}
             end
-            say "Saved " + v99_options.save_path
+            say sanitize_terminal_output("Saved " + v99_options.save_path)
             if v99_saved.backup is not "" then
-                say "Backup " + v99_saved.backup
+                say sanitize_terminal_output("Backup " + v99_saved.backup)
             end
         end
         if v99_options.export_path is not nothing then
             set v99_exported to write_csv_options_atomic(v99_sheet, v99_options.export_path, {formulas: v99_options.export_formulas, delimiter: v99_options.delimiter})
             if v99_exported.ok is no then
-                console.error("Error: " + v99_exported.error)
+                console.error(sanitize_terminal_output("Error: " + v99_exported.error))
                 give back {ok: no, error: v99_exported.error}
             end
-            say "Exported " + v99_options.export_path
+            say sanitize_terminal_output("Exported " + v99_options.export_path)
             give back {ok: yes, error: ""}
         end
         if v99_options.interactive is yes then
             run_tui(v99_sheet)
             give back {ok: yes, error: ""}
         end
-        say render_sheet(v99_sheet, {width: v99_options.width, height: v99_options.height})
+        say sanitize_terminal_output(render_sheet(v99_sheet, {width: v99_options.width, height: v99_options.height}))
         give back {ok: yes, error: ""}
     end
 
