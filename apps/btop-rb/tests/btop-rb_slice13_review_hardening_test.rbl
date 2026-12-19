@@ -1,0 +1,218 @@
+// Btop-rb Slice 13 review hardening: /proc symlink allowlist, overlong path
+// rejection, reset_history symlink safety, exclusive temp creation, explicit
+// clone budget failure, baseline/core consistency, bounded sanitization,
+// format_decimal magnitude preservation, and strict checksum validation.
+
+test "btop slice13: proc symlink allowlist and overlong paths fail closed"
+    import btop_core
+    import BtopState
+    expect BtopState.path_is_safe("/proc/self/stat") to be yes
+    expect BtopState.path_valid("/proc/self/stat") to be yes
+    for each bad_proc in ["/proc/self/root", "/proc/self/root/etc/passwd", "/proc/self/cwd/stat", "/proc/self/fd/0"]
+        expect BtopState.path_is_safe(bad_proc) to be no
+        expect BtopState.path_valid(bad_proc) to be no
+        expect BtopState.read_text_status(bad_proc).ok to be no
+        expect text.contains(BtopState.read_text_status(bad_proc).message, "invalid path") to be yes
+        expect btop_core.path_is_safe(bad_proc) to be no
+    end
+    set long_path to ""
+    set long_i to 0
+    while long_i < 4200
+        set long_path to long_path + "a"
+        set long_i to long_i + 1
+    end
+    expect length(long_path) > 4096 to be yes
+    expect BtopState.path_is_safe(long_path) to be no
+    expect BtopState.path_valid(long_path) to be no
+    expect BtopState.read_text_status(long_path).ok to be no
+    expect text.contains(BtopState.read_text_status(long_path).message, "invalid path") to be yes
+    expect btop_core.read_text_status(long_path).ok to be no
+    expect btop_core.path_is_safe(long_path) to be no
+end
+
+test "btop slice13: reset_history refuses symlinks, dangling links, and directories with force"
+    import btop_core
+    import BtopState
+    set victim_before to files.read("tests/fixtures/proc/stat")
+    for each bad_path in ["tests/fixtures/symlink-state.ckpt", "tests/fixtures/dangling-state.ckpt", "tests/fixtures/proc"]
+        set bad_options to btop_core.parse_args(["--reset-history", "--history=" + bad_path, "--force", "--interval=0"])
+        set bad_reset to btop_core.reset_history(bad_options)
+        expect bad_reset.ok to be no
+        expect bad_reset.deleted to be no
+        expect text.contains(bad_reset.message, "refusing to delete non-regular history path") to be yes
+    end
+    expect files.exists("tests/fixtures/symlink-state.ckpt") to be yes
+    set sym_stat to path.lstat("tests/fixtures/symlink-state.ckpt")
+    expect sym_stat.is_symlink to be yes
+    set dangling_stat to path.lstat("tests/fixtures/dangling-state.ckpt")
+    expect dangling_stat.is_symlink to be yes
+    set dir_stat to path.lstat("tests/fixtures/proc")
+    expect dir_stat.kind to be "directory"
+    expect files.read("tests/fixtures/proc/stat") to be victim_before
+    expect BtopState.path_stat_status("tests/fixtures/dangling-state.ckpt").ok to be yes
+    expect BtopState.path_stat_status("tests/fixtures/dangling-state.ckpt").is_symlink to be yes
+    BtopState.remove_file_quiet("tests/fixtures/dangling-state.ckpt")
+    expect path.lstat("tests/fixtures/dangling-state.ckpt").is_symlink to be yes
+end
+
+test "btop slice13: exclusive temp creation rejects existing files and dangling symlinks"
+    import BtopState
+    set nonce to text.replace(uuid.generate(), "-", "")
+    set base to "tests/fixtures/tmp-btop-s13-" + nonce + ".ckpt"
+    set first to BtopState.write_temp_exclusive(base, "tmp", "one")
+    set second to BtopState.write_temp_exclusive(base, "tmp", "two")
+    expect first.ok to be yes
+    expect second.ok to be yes
+    expect first.path is not second.path to be yes
+    expect path.lstat(first.path).kind to be "file"
+    expect path.lstat(first.path).is_symlink to be no
+    expect files.read(first.path) to be "one"
+    expect files.read(second.path) to be "two"
+    set clobber to BtopState.write_exclusive_file(first.path, "clobber")
+    expect clobber.ok to be no
+    expect text.contains(clobber.message, "already exists") to be yes
+    expect files.read(first.path) to be "one"
+    set dangling_write to BtopState.write_exclusive_file("tests/fixtures/dangling-state.ckpt", "evil")
+    expect dangling_write.ok to be no
+    expect path.lstat("tests/fixtures/dangling-state.ckpt").is_symlink to be yes
+    expect files.exists("tests/fixtures/no-such-target-btop-rb") to be no
+    BtopState.remove_file_quiet(first.path)
+    BtopState.remove_file_quiet(second.path)
+    expect BtopState.path_stat_status(first.path).ok is no to be yes
+    expect BtopState.path_stat_status(second.path).ok is no to be yes
+end
+
+test "btop slice13: clone budget fails explicitly and baseline data stays unaliased"
+    import btop_core
+    import BtopState
+    set small to {a: [1, 2, {b: 3}]}
+    set failed_clone to BtopState.clone_state_structural_with_limit(small, 2)
+    expect failed_clone.ok to be no
+    expect text.contains(failed_clone.message, "budget") to be yes
+    set ok_clone to BtopState.clone_state_structural_with_limit(small, 100)
+    expect ok_clone.ok to be yes
+    expect ok_clone.value.a[2].b to be 3
+    set snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set history to btop_core.initial_history(3)
+    set updated to btop_core.update_history_with_baseline(history, 1, 2, 3, [], snap)
+    set ub_base to updated.baseline
+    set ub_cpu to ub_base.cpu
+    set ub_cpu.user to 9999
+    set ub_base.cpu to ub_cpu
+    set updated.baseline to ub_base
+    expect snap.cpu.user is not 9999 to be yes
+    set loaded_base to btop_core.baseline_for_history(updated, "tests/fixtures/proc")
+    set lb_cpu to loaded_base.cpu
+    set lb_cpu.user to 777
+    set loaded_base.cpu to lb_cpu
+    set loaded_again to btop_core.baseline_for_history(updated, "tests/fixtures/proc")
+    expect loaded_again.cpu.user is not 777 to be yes
+    set view to btop_core.build_view(snap, snap, btop_core.initial_history(2))
+    set vb_base to view.history.baseline
+    set vb_cpu to vb_base.cpu
+    set vb_cpu.user to 555
+    set vb_base.cpu to vb_cpu
+    set view_hist to view.history
+    set view_hist.baseline to vb_base
+    set view.history to view_hist
+    expect snap.cpu.user is not 555 to be yes
+end
+
+test "btop slice13: baseline rejects core count and duplicate or invalid core names"
+    import btop_core
+    import BtopState
+    set snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect BtopState.baseline_valid(snap) to be yes
+    set short_cores to BtopState.clone_state(snap)
+    set short_one to short_cores.cores[0]
+    set short_cores.cores to [short_one]
+    expect BtopState.baseline_valid(short_cores) to be no
+    set wrong_count to BtopState.clone_state(snap)
+    set wrong_count.cpu_count to 4
+    expect BtopState.baseline_valid(wrong_count) to be no
+    set dup_cores to BtopState.clone_state(snap)
+    set dup_core to dup_cores.cores[0]
+    set dup_cores.cores to [dup_core, dup_core]
+    expect BtopState.baseline_valid(dup_cores) to be no
+    set bad_name to BtopState.clone_state(snap)
+    set bad_core to bad_name.cores[0]
+    set bad_core.name to "evil"
+    set bad_name.cores to [bad_core, bad_name.cores[1]]
+    expect BtopState.baseline_valid(bad_name) to be no
+end
+
+test "btop slice13: render inputs sanitize and bound controls and huge text"
+    import btop_core
+    import BtopState
+    set esc to bytes.text([27])
+    set c1 to bytes.text([194, 133])
+    set huge to ""
+    set hi to 0
+    while hi < 5000
+        set huge to huge + esc + "A"
+        set hi to hi + 1
+    end
+    set spark to btop_core.render_spark([0, 50, 100], 12, [esc + "[31mX", huge, "", "B"])
+    expect btop_core.has_control_chars(spark) to be no
+    expect btop_core.display_text_width(spark) <= 12 to be yes
+    set fallback_spark to btop_core.render_spark([100], 4, ["", nothing, 5])
+    expect btop_core.has_control_chars(fallback_spark) to be no
+    expect btop_core.display_text_width(fallback_spark) <= 4 to be yes
+    set mem to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
+    set hist to btop_core.initial_history(2)
+    set hist.cpu to [1, 2, 3, 4]
+    set hist.mem to [10, 20, 30, 40]
+    set hist.swap to [0, 5, 6, 7]
+    set hist.cores to [{name: esc + "cpu0" + huge, values: [1, 2, 3]}, {name: "cpu1", values: [1]}]
+    set raw_view to {cpu_usage: 1, cores: [{name: esc + "[2J" + "cpu0" + huge, usage: 5}, {name: "cpu1", usage: 6}], memory: mem, load: {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}, uptime: {seconds: 1, text: esc + huge}, cpu_count: 2, time_text: c1 + huge, history: hist}
+    set safe to btop_core.safe_render_view(raw_view)
+    expect btop_core.has_control_chars(safe.cores[0].name) to be no
+    expect length(safe.cores[0].name) <= 32 to be yes
+    expect length(safe.cores[0].name) > 0 to be yes
+    expect btop_core.has_control_chars(safe.uptime.text) to be no
+    expect length(safe.uptime.text) <= 64 to be yes
+    expect btop_core.has_control_chars(safe.time_text) to be no
+    expect length(safe.time_text) <= 32 to be yes
+    expect length(safe.history.cpu) <= 2 to be yes
+    expect length(safe.history.mem) <= 2 to be yes
+    expect length(safe.history.swap) <= 2 to be yes
+    expect length(safe.history.cores) <= 2 to be yes
+    expect btop_core.has_control_chars(safe.history.cores[0].name) to be no
+    set panel_lines to btop_core.render_system_panel(raw_view, btop_core.initial_state(60, 10))
+    for each panel_line in panel_lines
+        expect btop_core.has_control_chars(panel_line) to be no
+    end
+    set truncated to btop_core.truncate_display_text(esc + huge, 8)
+    expect btop_core.has_control_chars(truncated) to be no
+    expect btop_core.display_text_width(truncated) <= 8 to be yes
+    set bounded_err to btop_core.bounded_error_text(esc + huge)
+    expect btop_core.has_control_chars(bounded_err) to be no
+    expect length(bounded_err) <= 512 to be yes
+end
+
+test "btop slice13: decimal magnitude and strict checksum validation"
+    import btop_core
+    import BtopState
+    set huge_text to btop_core.format_decimal(1e308, 8)
+    expect text.starts_with(huge_text, "100000") to be yes
+    expect text.contains(huge_text, "inf") to be no
+    expect huge_text is not btop_core.format_decimal(5e307, 8) to be yes
+    expect text.starts_with(btop_core.format_decimal(-1e308, 8), "-100000") to be yes
+    expect btop_core.format_decimal(1.2345, 2) to be "1.23"
+    set short_checksum to BtopState.load_payload("abc {}")
+    expect short_checksum.ok to be no
+    expect text.contains(short_checksum.message, "checksum mismatch") to be yes
+    set nonhex_checksum to "z"
+    set nh_i to 0
+    while nh_i < 63
+        set nonhex_checksum to nonhex_checksum + "0"
+        set nh_i to nh_i + 1
+    end
+    expect length(nonhex_checksum) to be 64
+    set bad_hex to BtopState.load_payload(nonhex_checksum + " {}")
+    expect bad_hex.ok to be no
+    expect text.contains(bad_hex.message, "checksum mismatch") to be yes
+    expect BtopState.constant_time_equal("abc", "abc") to be yes
+    expect BtopState.constant_time_equal("abc", "abd") to be no
+    expect BtopState.constant_time_equal("abc", "abcd") to be no
+end

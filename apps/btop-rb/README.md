@@ -22,9 +22,12 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
   checked release, stale-owner detection, and optional age-based takeover for a
   live but frozen owner. The interactive loop refreshes the heartbeat on every
   sample, so a long-running monitor does not look frozen while it is active.
-  Lock/temp names include PID, nanoseconds, and entropy; Redblue lacks atomic
-  exclusive-create and file-type preflight APIs, so TOCTOU/special-file races
-  are narrowed but not fully eliminable (see ledger BTOP-008/009/010).
+  Lock/temp names include PID, nanoseconds, and entropy; Redblue provides
+  `path.lstat` and `files.create_exclusive`, which btop-rb uses for
+  symlink/non-regular preflight and atomic initial lock/temp creation, but it
+  lacks `O_NOFOLLOW`/fd-relative opens and rename-no-replace, so TOCTOU and
+  special-file races are narrowed but not fully eliminable (see shared ledger
+  BTOP-006/007/009 and `docs/ledger/btop-rb.md`).
 - `--repair` is applied before the monitor starts: a corrupt or missing primary
   is restored from `FILE.bak`, while a valid primary is left untouched.
   `--reset-history` requires an explicit `--history FILE` so a mistyped flag
@@ -218,12 +221,15 @@ assert machine-specific values.
 The collector reads `/proc` directly because Redblue has no portable process or
 resource API. Raw single-key input, terminal-size detection, a portable metrics
 API, and a process-exit status API remain upstream core gaps. `fsync`,
-directory sync, `stat`/`lstat` metadata checks, atomic exclusive-create,
-bounded pre-read I/O, and keyed-integrity secret access are also unavailable,
-so durability depends on OS writeback, checkpoints are trusted local state,
-and lock takeover is cooperative. Lock acquisition serializes concurrent
-startup through an atomic `files.append` first-record-wins claim (and compacts
-the transient log), while full tag-character stripping, NUL/binary rejection,
-bounded combining-run truncation, shared path validation, and extended CSV
-formula guards harden parsing and rendering. These gaps are logged in
-`docs/ledger/btop-rb.md` and `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+directory sync, owner/mode/inode identity, descriptor-relative `O_NOFOLLOW`
+open/append, bounded pre-read I/O, rename-no-replace, advisory `flock`, and
+keyed-integrity secret access are also unavailable; `path.lstat` and
+`files.create_exclusive` are available and used for symlink/non-regular
+preflight and atomic initial lock/temp creation, but durability still depends
+on OS writeback, checkpoints are trusted local state, and lock takeover is
+cooperative. Lock acquisition serializes concurrent startup through an atomic
+initial exclusive create or an append-ordered `files.append` first-record-wins
+claim (and compacts the transient log), while full tag-character stripping,
+NUL/binary rejection, bounded combining-run truncation, shared path validation,
+and extended CSV formula guards harden parsing and rendering. These gaps are
+logged in `docs/ledger/btop-rb.md` and `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.

@@ -1,0 +1,142 @@
+// Btop-rb Slice 12 review hardening: deep record clone fallback, symlink
+// parent/lock/read rejection, deterministic state lifecycle, and wide/CJK/
+// emoji/combining/bidi/C1 width + sanitizer edge cases.
+
+test "btop slice12: clone_state structural fallback deep-copies records and lists"
+    import BtopState
+    set original to {msg: "keep", nested: {value: 1, items: [1, {k: "nested"}]}}
+    // The structural helper is the serialization-failure fallback path.
+    set cloned to BtopState.clone_state_structural(original)
+    expect is_record(cloned) to be yes
+    expect cloned.msg to be "keep"
+    expect cloned.nested.value to be 1
+    set cloned.msg to "changed"
+    set cloned_nested to cloned.nested
+    set cloned_nested.value to 99
+    set cloned_nested.items to [7]
+    set cloned.nested to cloned_nested
+    expect original.msg to be "keep"
+    expect original.nested.value to be 1
+    expect length(original.nested.items) to be 2
+    set original_item to original.nested.items[1]
+    expect original_item.k to be "nested"
+    set via_api to BtopState.clone_state(original)
+    expect via_api.nested.value to be 1
+    expect via_api.nested.items[1].k to be "nested"
+    set api_nested to via_api.nested
+    set api_nested.value to 42
+    set via_api.nested to api_nested
+    expect original.nested.value to be 1
+end
+
+test "btop slice12: symlinked parent directories are rejected for state paths"
+    import btop_core
+    import BtopState
+    set victim_before to files.read("tests/fixtures/proc/stat")
+    set bad_parent to "tests/fixtures/symlink-dir/stat"
+    expect BtopState.path_is_safe(bad_parent) to be no
+    expect BtopState.path_valid(bad_parent) to be no
+    expect btop_core.path_is_safe(bad_parent) to be no
+    expect BtopState.read_text_status(bad_parent).ok to be no
+    expect text.contains(BtopState.read_text_status(bad_parent).message, "invalid path") to be yes
+    expect btop_core.read_text_status(bad_parent).ok to be no
+    expect text.contains(btop_core.read_text_status(bad_parent).message, "invalid path") to be yes
+    set history to btop_core.initial_history(2)
+    set options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
+    set payload to BtopState.checkpoint_payload(history, options)
+    set escape_target to "tests/fixtures/symlink-dir/btop-s12-escape.ckpt"
+    set escaped_write to BtopState.write_checkpoint_with_force(escape_target, payload, yes)
+    expect escaped_write.ok to be no
+    expect files.exists("tests/fixtures/proc/btop-s12-escape.ckpt") to be no
+    expect files.read("tests/fixtures/proc/stat") to be victim_before
+    set escaped_lock to BtopState.acquire_lock_with_force("tests/fixtures/symlink-dir/btop-s12-escape.lock", 11111, "escape", "tests/fixtures/fake-proc", 0, yes)
+    expect escaped_lock.ok to be no
+    expect files.exists("tests/fixtures/proc/btop-s12-escape.lock") to be no
+end
+
+test "btop slice12: symlink, dangling symlink, and directory lock paths are refused"
+    import btop_core
+    import BtopState
+    set victim_before to files.read("tests/fixtures/proc/stat")
+    for each lock_bad in ["tests/fixtures/symlink-state.ckpt", "tests/fixtures/dangling-state.ckpt", "tests/fixtures/proc"]
+        set refused to BtopState.acquire_lock_with_force(lock_bad, 11111, "s12-bad", "tests/fixtures/fake-proc", 0, yes)
+        expect refused.ok to be no
+        expect text.contains(refused.message, "non-regular lock path") to be yes
+        expect BtopState.lock_status(lock_bad, "tests/fixtures/fake-proc").valid to be no
+    end
+    expect files.exists("tests/fixtures/symlink-state.ckpt") to be yes
+    expect files.read("tests/fixtures/proc/stat") to be victim_before
+    set dangling_state to BtopState.read_text_status("tests/fixtures/dangling-state.ckpt")
+    expect dangling_state.ok to be no
+    expect text.contains(dangling_state.message, "not a regular file") to be yes
+    set dangling_core to btop_core.read_text_status("tests/fixtures/dangling-state.ckpt")
+    expect dangling_core.ok to be no
+    expect text.contains(dangling_core.message, "not a regular file") to be yes
+end
+
+test "btop slice12: deterministic checkpoint quarantine and lock lifecycle"
+    import btop_core
+    import BtopState
+    set nonce to text.replace(uuid.generate(), "-", "")
+    set ckpt to "tests/fixtures/tmp-btop-s12-" + nonce + ".ckpt"
+    set lock to "tests/fixtures/tmp-btop-s12-" + nonce + ".lock"
+    BtopState.remove_file_quiet(ckpt)
+    BtopState.remove_file_quiet(ckpt + ".bak")
+    BtopState.remove_file_quiet(lock)
+    set history to btop_core.initial_history(3)
+    set history to btop_core.update_history(history, 10, 20, 30, [{name: "cpu0", usage: 10}])
+    set options to btop_core.parse_args(["--capacity=3", "--history=" + ckpt, "--interval=0", "--no-lock"])
+    expect BtopState.save_checkpoint(ckpt, history, options).ok to be yes
+    set second to btop_core.update_history(history, 11, 21, 31, [{name: "cpu0", usage: 11}])
+    expect BtopState.save_checkpoint(ckpt, second, options).ok to be yes
+    expect files.exists(ckpt + ".bak") to be yes
+    set line to BtopState.format_checkpoint(BtopState.checkpoint_payload(second, options))
+    set sep to text.index_of(line, " ")
+    files.write(ckpt, "0000000000000000000000000000000000000000000000000000000000000000 " + text.slice(line, sep + 1, length(line) - sep - 1))
+    set recovered to BtopState.load_or_recover_checkpoint(ckpt, 3)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.backup_used to be yes
+    expect BtopState.checkpoint_health(ckpt).quarantined >= 1 to be yes
+    set pruned to BtopState.prune_quarantine(ckpt, 0)
+    expect pruned.ok to be yes
+    expect pruned.removed >= 1 to be yes
+    expect BtopState.checkpoint_health(ckpt).quarantined to be 0
+    set root to "tests/fixtures/fake-proc"
+    set acquired to BtopState.acquire_lock(lock, 11111, "s12-owner", root)
+    expect acquired.ok to be yes
+    expect acquired.acquired to be yes
+    set lock_stat to path.lstat(lock)
+    expect lock_stat.kind to be "file"
+    expect lock_stat.is_symlink to be no
+    expect BtopState.lock_status(lock, root).alive to be yes
+    expect BtopState.heartbeat_lock(lock, 11111, "s12-owner").ok to be yes
+    expect BtopState.release_lock_session_for_root(lock, 11111, "s12-owner", root).ok to be yes
+    expect files.exists(lock) to be no
+    BtopState.remove_file_quiet(ckpt)
+    BtopState.remove_file_quiet(ckpt + ".bak")
+    for each leftover in path.list("tests/fixtures")
+        if text.starts_with(leftover, "tmp-btop-s12-" + nonce) then
+            files.delete("tests/fixtures/" + leftover)
+        end
+    end
+end
+
+test "btop slice12: sanitizer and truncation handle UTF-8, bidi, C1 and zero-width edges"
+    import btop_core
+    import BtopState
+    set wide to bytes.text([228, 184, 173])
+    set emoji to bytes.text([240, 159, 152, 128])
+    set combining to bytes.text([204, 129])
+    set rlo to bytes.text([226, 128, 174])
+    set c1 to bytes.text([194, 133])
+    set mixed to "A" + rlo + c1 + "B"
+    set clean to btop_core.sanitize_display_text(mixed)
+    expect btop_core.has_control_chars(clean) to be no
+    expect clean to be "A??B"
+    expect BtopState.sanitize_state_text(mixed) to be clean
+    expect btop_core.truncate_display_text("e" + combining + wide + "Z", 3) to be "e" + combining + wide
+    expect btop_core.truncate_display_text(emoji + emoji, 3) to be emoji
+    expect btop_core.display_text_width(btop_core.fit(wide + emoji, 4)) to be 4
+    expect btop_core.display_text_width(btop_core.fit_right(wide + emoji, 3)) to be 3
+end

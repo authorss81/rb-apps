@@ -44,6 +44,7 @@ module BtopState
     constant STATE_MAX_NUMBER_TEXT_LENGTH to 32
     constant MAX_TEMP_TAG_LENGTH to 32
     constant ORPHAN_SAFE_AGE to 3600
+    constant MAX_CLONE_NODES to 200000
 
     // ---- Small defensive helpers -----------------------------------------
 
@@ -62,22 +63,116 @@ module BtopState
         give back no
     end
 
+    to clone_list_without_last(clwl_values)
+        set clwl_out to []
+        set clwl_i to 0
+        while clwl_i < length(clwl_values) - 1
+            set clwl_out to push(clwl_out, clwl_values[clwl_i])
+            set clwl_i to clwl_i + 1
+        end
+        give back clwl_out
+    end
+
+    to clone_state_structural_checked(cssc_value)
+        give back clone_state_structural_with_limit(cssc_value, MAX_CLONE_NODES)
+    end
+
+    to clone_state_structural_with_limit(cssc_value, cssc_max_nodes)
+        // Iterative O(n) clone using linked LIFO stacks (no O(n^2) list
+        // copying). Exceeding the node budget is an explicit failure rather
+        // than silently returning an aliased or partially cloned value.
+        set cssc_result to {ok: no, value: nothing, message: ""}
+        set cssc_tasks to {task: {kind: "value", source: cssc_value}, next: nothing}
+        set cssc_values to nothing
+        set cssc_steps to 0
+        while cssc_tasks is not nothing
+            if cssc_steps >= cssc_max_nodes then
+                set cssc_result.message to "clone exceeded node budget"
+                give back cssc_result
+            end
+            set cssc_steps to cssc_steps + 1
+            set cssc_task to cssc_tasks.task
+            set cssc_tasks to cssc_tasks.next
+            if cssc_task.kind is "value" then
+                set cssc_v to cssc_task.source
+                if is_list(cssc_v) then
+                    set cssc_items to cssc_v
+                    set cssc_tasks to {task: {kind: "finish_list", count: length(cssc_items)}, next: cssc_tasks}
+                    set cssc_i to 0
+                    while cssc_i < length(cssc_items)
+                        set cssc_tasks to {task: {kind: "value", source: cssc_items[cssc_i]}, next: cssc_tasks}
+                        set cssc_i to cssc_i + 1
+                    end
+                else if is_record(cssc_v) then
+                    set cssc_keys to keys(cssc_v)
+                    set cssc_tasks to {task: {kind: "finish_record", keys: cssc_keys}, next: cssc_tasks}
+                    set cssc_i to 0
+                    while cssc_i < length(cssc_keys)
+                        set cssc_tasks to {task: {kind: "value", source: collections.field(cssc_v, cssc_keys[cssc_i])}, next: cssc_tasks}
+                        set cssc_i to cssc_i + 1
+                    end
+                else
+                    set cssc_values to {value: cssc_v, next: cssc_values}
+                end
+            else if cssc_task.kind is "finish_list" then
+                set cssc_out to []
+                set cssc_i to 0
+                while cssc_i < cssc_task.count
+                    set cssc_out to push(cssc_out, cssc_values.value)
+                    set cssc_values to cssc_values.next
+                    set cssc_i to cssc_i + 1
+                end
+                set cssc_values to {value: cssc_out, next: cssc_values}
+            else
+                set cssc_out_values to []
+                set cssc_i to 0
+                while cssc_i < length(cssc_task.keys)
+                    set cssc_out_values to push(cssc_out_values, cssc_values.value)
+                    set cssc_values to cssc_values.next
+                    set cssc_i to cssc_i + 1
+                end
+                set cssc_rec to collections.namedtuple(cssc_task.keys, cssc_out_values)
+                set cssc_values to {value: cssc_rec, next: cssc_values}
+            end
+        end
+        if cssc_values is not nothing then
+            set cssc_result.ok to yes
+            set cssc_result.value to cssc_values.value
+            give back cssc_result
+        end
+        set cssc_result.message to "clone produced no value"
+        give back cssc_result
+    end
+
+    to clone_state_structural(css_value)
+        set css_checked to clone_state_structural_checked(css_value)
+        if css_checked.ok is yes then
+            give back css_checked.value
+        end
+        give back nothing
+    end
+
+    to clone_state_checked(csck_value)
+        set csck_result to {ok: no, value: nothing, message: ""}
+        try
+            set csck_encoded to json.stringify(csck_value)
+            set csck_result.value to json.parse(csck_encoded)
+            set csck_result.ok to yes
+            give back csck_result
+        catch csck_problem
+            set csck_structural to clone_state_structural_checked(csck_value)
+            give back csck_structural
+        end
+    end
+
     to clone_state(cs_value)
         // State records/lists are reference-shared when assigned; clone before
         // any in-place mutation so public helpers stay pure for callers.
-        try
-            set cs_encoded to json.stringify(cs_value)
-            give back json.parse(cs_encoded)
-        catch cs_problem
-            if is_list(cs_value) then
-                set cs_list to []
-                for each cs_item in cs_value
-                    set cs_list to push(cs_list, clone_state(cs_item))
-                end
-                give back cs_list
-            end
-            give back cs_value
+        set cs_checked to clone_state_checked(cs_value)
+        if cs_checked.ok is yes then
+            give back cs_checked.value
         end
+        give back nothing
     end
 
     to constant_time_equal(cte_left, cte_right)
@@ -87,16 +182,20 @@ module BtopState
         set cte_left_bytes to bytes.from_text(cte_left)
         set cte_right_bytes to bytes.from_text(cte_right)
         set cte_difference to 0
-        if length(cte_left_bytes) is not length(cte_right_bytes) then
+        set cte_left_len to length(cte_left_bytes)
+        set cte_right_len to length(cte_right_bytes)
+        if cte_left_len is not cte_right_len then
             set cte_difference to 1
         end
-        set cte_limit to length(cte_left_bytes)
-        if length(cte_right_bytes) < cte_limit then
-            set cte_limit to length(cte_right_bytes)
+        set cte_limit to cte_left_len
+        if cte_right_len > cte_limit then
+            set cte_limit to cte_right_len
         end
         set cte_index to 0
         while cte_index < cte_limit
-            if cte_left_bytes[cte_index] is not cte_right_bytes[cte_index] then
+            if cte_index >= cte_left_len or cte_index >= cte_right_len then
+                set cte_difference to 1
+            else if cte_left_bytes[cte_index] is not cte_right_bytes[cte_index] then
                 set cte_difference to 1
             end
             set cte_index to cte_index + 1
@@ -595,6 +694,9 @@ module BtopState
         if is_text(pht_value) is no then
             give back yes
         end
+        if length(pht_value) > MAX_STATE_PATH_LENGTH then
+            give back yes
+        end
         set pht_normalized to text.replace(pht_value, "\\", "/")
         for each pht_segment in text.split(pht_normalized, "/")
             if pht_segment is ".." then
@@ -604,12 +706,89 @@ module BtopState
         give back no
     end
 
+    to path_parent_has_symlink(pphs_value)
+        // Walk existing parent components with lstat so a symlinked directory
+        // component cannot redirect state I/O outside the intended location.
+        if is_text(pphs_value) is no then
+            give back no
+        end
+        if length(pphs_value) > MAX_STATE_PATH_LENGTH then
+            give back yes
+        end
+        set pphs_clean to text.trim(pphs_value)
+        if pphs_clean is "" then
+            give back no
+        end
+        if length(bytes.from_text(pphs_clean)) > MAX_STATE_PATH_LENGTH then
+            give back yes
+        end
+        set pphs_slash to text.last_index_of(pphs_clean, "/")
+        if pphs_slash is nothing then
+            give back no
+        end
+        set pphs_parent to text.slice(pphs_clean, 0, pphs_slash)
+        if pphs_parent is "" then
+            if text.starts_with(pphs_clean, "/") then
+                set pphs_parent to "/"
+            else
+                give back no
+            end
+        end
+        if pphs_parent is "/" then
+            give back no
+        end
+        set pphs_absolute to text.starts_with(pphs_parent, "/")
+        set pphs_prefix to ""
+        if pphs_absolute is yes then
+            set pphs_prefix to "/"
+        end
+        for each pphs_segment in text.split(text.replace(pphs_parent, "\\", "/"), "/")
+            if pphs_segment is not "" and pphs_segment is not "." then
+                if pphs_prefix is "/" then
+                    set pphs_prefix to pphs_prefix + pphs_segment
+                else if pphs_prefix is "" then
+                    set pphs_prefix to pphs_segment
+                else
+                    set pphs_prefix to pphs_prefix + "/" + pphs_segment
+                end
+                set pphs_have_stat to no
+                set pphs_record to nothing
+                try
+                    set pphs_record to path.lstat(pphs_prefix)
+                    set pphs_have_stat to yes
+                catch pphs_problem
+                    set pphs_have_stat to no
+                end
+                if pphs_have_stat is yes then
+                    set pphs_is_symlink to field(pphs_record, "is_symlink", no)
+                    set pphs_kind to to_text(field(pphs_record, "kind", ""))
+                    if pphs_is_symlink is yes or pphs_kind is not "directory" then
+                        give back yes
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
     to path_is_safe(pis_value)
         if is_text(pis_value) is no then
             give back no
         end
+        if length(pis_value) > MAX_STATE_PATH_LENGTH then
+            give back no
+        end
+        if length(bytes.from_text(pis_value)) > MAX_STATE_PATH_LENGTH then
+            give back no
+        end
         set pis_clean to text.trim(pis_value)
         if pis_clean is "" then
+            give back no
+        end
+        if length(pis_clean) > MAX_STATE_PATH_LENGTH then
+            give back no
+        end
+        if length(bytes.from_text(pis_clean)) > MAX_STATE_PATH_LENGTH then
             give back no
         end
         if has_control_chars(pis_clean) is yes then
@@ -617,6 +796,15 @@ module BtopState
         end
         if path_has_traversal(pis_clean) is yes then
             give back no
+        end
+        // Only the exact kernel-owned /proc/self/stat lookup used for PID
+        // identity may traverse a procfs symlink. Every other path, including
+        // /proc/self/root and /proc/<pid>/root escapes, must have real parent
+        // directories that lstat confirms are actual directories.
+        if pis_clean is not "/proc/self/stat" then
+            if path_parent_has_symlink(pis_clean) is yes then
+                give back no
+            end
         end
         give back yes
     end
@@ -971,8 +1159,10 @@ module BtopState
         end
         if read_text_status_result.ok is yes then
             // Post-read re-lstat narrows the check/read race: if the path was
-            // swapped to a symlink, directory, or special file in between it
-            // is rejected rather than trusted.
+            // swapped to a symlink, directory, special file, or different
+            // size in between it is rejected rather than trusted. Redblue has
+            // no O_NOFOLLOW/fstat API, so this remains mitigation, not a race
+            // proof (see ledger BTOP-006/BTOP-007).
             set read_text_status_after to path_stat_status(read_text_status_path)
             if read_text_status_after.ok is no then
                 set read_text_status_result.ok to no
@@ -983,6 +1173,10 @@ module BtopState
                 set read_text_status_result.text to ""
                 set read_text_status_result.irregular to yes
                 set read_text_status_result.message to "path changed to a non-regular file during read"
+            else if read_text_status_stat.ok is yes and read_text_status_after.size is not read_text_status_stat.size then
+                set read_text_status_result.ok to no
+                set read_text_status_result.text to ""
+                set read_text_status_result.message to "path changed during read"
             end
         end
         if read_text_status_result.ok is yes then
@@ -1038,7 +1232,11 @@ module BtopState
         if path_valid(remove_file_quiet_path) is no then
             give back nothing
         end
-        if files.exists(remove_file_quiet_path) is no then
+        set remove_file_quiet_stat to path_stat_status(remove_file_quiet_path)
+        if remove_file_quiet_stat.ok is no then
+            give back nothing
+        end
+        if remove_file_quiet_stat.is_symlink is yes or remove_file_quiet_stat.kind is not "file" then
             give back nothing
         end
         try
@@ -1216,7 +1414,7 @@ module BtopState
         set unique_temp_path_entropy to text.replace(to_text(hash.sha256(to_text(unique_temp_path_pid) + ":" + to_text(unique_temp_path_now.seconds) + ":" + to_text(unique_temp_path_now.nanoseconds) + ":" + to_text(unique_temp_path_tag) + ":" + to_text(unique_temp_path_base) + ":" + unique_temp_path_nonce)), "-", "")
         set unique_temp_path_entropy to text.slice(unique_temp_path_entropy, 0, 16)
         set unique_temp_path_candidate to unique_temp_path_base + "." + unique_temp_path_tag + "." + unique_temp_path_mid + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds) + "." + unique_temp_path_entropy
-        while files.exists(unique_temp_path_candidate) and unique_temp_path_counter < 100
+        while path_stat_status(unique_temp_path_candidate).ok is yes and unique_temp_path_counter < 100
             set unique_temp_path_counter to unique_temp_path_counter + 1
             set unique_temp_path_now to time.now()
             set unique_temp_path_nonce to text.replace(uuid.generate(), "-", "")
@@ -1224,7 +1422,7 @@ module BtopState
             set unique_temp_path_entropy to text.slice(unique_temp_path_entropy, 0, 16)
             set unique_temp_path_candidate to unique_temp_path_base + "." + unique_temp_path_tag + "." + unique_temp_path_mid + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds) + "." + unique_temp_path_entropy + "." + to_text(unique_temp_path_counter)
         end
-        if files.exists(unique_temp_path_candidate) then
+        if length(unique_temp_path_candidate) > MAX_STATE_PATH_LENGTH or path_stat_status(unique_temp_path_candidate).ok is yes then
             give back ""
         end
         give back unique_temp_path_candidate
@@ -1399,6 +1597,9 @@ module BtopState
         if has_control_chars(baseline_cpu_valid_name) is yes then
             give back no
         end
+        if baseline_cpu_valid_name is not "cpu" and core_slot_name_valid(baseline_cpu_valid_name) is no then
+            give back no
+        end
         give back yes
     end
 
@@ -1547,6 +1748,9 @@ module BtopState
             if text_within_limit(baseline_valid_name, MAX_STATE_TEXT_LENGTH) is no then
                 give back no
             end
+            if core_slot_name_valid(baseline_valid_name) is no then
+                give back no
+            end
             for each baseline_valid_known in baseline_valid_seen
                 if baseline_valid_known is baseline_valid_name then
                     give back no
@@ -1583,6 +1787,9 @@ module BtopState
             give back no
         end
         if length(baseline_valid_cores) > baseline_valid_cpu_count then
+            give back no
+        end
+        if length(baseline_valid_cores) > 0 and length(baseline_valid_cores) is not baseline_valid_cpu_count then
             give back no
         end
         set baseline_valid_time_text to field(baseline_valid_baseline, "time_text", nothing)
@@ -1784,7 +1991,16 @@ module BtopState
         if load_payload_separator is nothing or load_payload_separator is 0 then
             give back {ok: no, payload: nothing, message: "checkpoint has no checksum"}
         end
+        if load_payload_separator > 64 then
+            give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
+        end
         set load_payload_checksum to text.slice(load_payload_line_text, 0, load_payload_separator)
+        if length(load_payload_checksum) is not 64 then
+            give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
+        end
+        if not regex.is_match(load_payload_checksum, "\\A[0-9a-f]+\\z") then
+            give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
+        end
         set load_payload_body to text.slice(load_payload_line_text, load_payload_separator + 1, length(load_payload_line_text) - load_payload_separator - 1)
         if constant_time_equal(hash.sha256(load_payload_body), load_payload_checksum) is no then
             give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
@@ -2398,9 +2614,14 @@ module BtopState
                 give back ""
             end
         end
+        set quarantine_checkpoint_reserved to write_exclusive_file(quarantine_checkpoint_target, "")
+        if quarantine_checkpoint_reserved.ok is no then
+            give back ""
+        end
         try
             files.rename(quarantine_checkpoint_path, quarantine_checkpoint_target)
         catch quarantine_checkpoint_error
+            remove_file_quiet(quarantine_checkpoint_target)
             give back ""
         end
         give back quarantine_checkpoint_target
@@ -3177,7 +3398,13 @@ module BtopState
 
     to acquire_lock_candidate(aclc_path, aclc_pid, aclc_root, aclc_max_age, aclc_force)
         set aclc_result to {conflict: no, stale: no, owner: nothing, message: ""}
-        if files.exists(aclc_path) is no then
+        set aclc_stat to path_stat_status(aclc_path)
+        if aclc_stat.ok is no then
+            give back aclc_result
+        end
+        if aclc_stat.is_symlink is yes or aclc_stat.kind is not "file" then
+            set aclc_result.conflict to yes
+            set aclc_result.message to "refusing to use non-regular lock path " + aclc_path
             give back aclc_result
         end
         set aclc_current to read_lock(aclc_path)
@@ -3218,18 +3445,28 @@ module BtopState
     end
 
     to retire_lock_file(retire_lock_file_path)
-        // Move the old lock out of the way before deleting so a concurrent
-        // reader never sees a half-deleted canonical path.
-        set retire_lock_file_rotate to unique_temp_path(retire_lock_file_path, "reclaim")
-        if retire_lock_file_rotate is not "" then
+        // Move the old lock onto a freshly created exclusive temp path before
+        // deleting so a pre-planted symlink can never be followed and a
+        // concurrent reader never sees a half-deleted canonical path.
+        set retire_lock_file_reserved to write_temp_exclusive(retire_lock_file_path, "reclaim", "")
+        if retire_lock_file_reserved.ok is yes then
+            set retire_lock_file_rotate to retire_lock_file_reserved.path
             try
                 files.rename(retire_lock_file_path, retire_lock_file_rotate)
             catch error of Error retire_lock_file_problem
                 set retire_lock_file_rotate to ""
             end
             if retire_lock_file_rotate is not "" then
-                remove_file_quiet(retire_lock_file_rotate)
+                // The reserved path is ours; unlink whatever was moved onto
+                // it (including a symlink itself) without following it.
+                try
+                    files.delete(retire_lock_file_rotate)
+                catch retire_lock_file_cleanup_error
+                    remove_file_quiet(retire_lock_file_rotate)
+                end
                 give back nothing
+            else
+                remove_file_quiet(retire_lock_file_reserved.path)
             end
         end
         remove_file_quiet(retire_lock_file_path)
@@ -3246,9 +3483,21 @@ module BtopState
         if path_valid(acquire_lock_internal_path) is no then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "invalid path"}
         end
+        // lstat rejects final-component symlinks (including dangling ones),
+        // directories, FIFOs, and devices before any append/create touches the
+        // path. Redblue has no O_NOFOLLOW append, so a same-path swap race in
+        // a hostile directory still requires core support (ledger BTOP-006/BTOP-009).
+        set ali_path_stat to path_stat_status(acquire_lock_internal_path)
+        set ali_existed to no
+        if ali_path_stat.ok is yes then
+            if ali_path_stat.is_symlink is yes or ali_path_stat.kind is not "file" then
+                give back {ok: no, acquired: no, stale: no, owner: nothing, message: "refusing to use non-regular lock path " + acquire_lock_internal_path}
+            end
+            set ali_existed to yes
+        end
         set ali_stale to no
         set ali_payload to lock_payload_for_root(acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root)
-        if files.exists(acquire_lock_internal_path) is yes then
+        if ali_existed is yes then
             set ali_existing to read_lock_records(acquire_lock_internal_path)
             set ali_torn_only to no
             if ali_existing.ok is no and ali_existing.torn is yes and length(ali_existing.records) is 0 then
@@ -3288,12 +3537,36 @@ module BtopState
                 retire_lock_file(acquire_lock_internal_path)
             end
         end
-        // O_APPEND gives a first-writer-wins claim: concurrent acquirers append
-        // complete JSON lines, and the earliest live record owns the lock.
-        try
-            files.append(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
-        catch error of Error ali_append_problem
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_append_problem.message}
+        // Create a missing lock atomically with O_CREAT|O_EXCL via
+        // files.create_exclusive so a pre-planted symlink cannot be followed.
+        // When a regular lock already exists, O_APPEND gives a
+        // first-writer-wins claim log: concurrent acquirers append complete
+        // JSON lines, and the earliest live record owns the lock.
+        set ali_claim_created to no
+        set ali_pre_append_stat to path_stat_status(acquire_lock_internal_path)
+        if ali_pre_append_stat.ok is yes then
+            if ali_pre_append_stat.is_symlink is yes or ali_pre_append_stat.kind is not "file" then
+                give back {ok: no, acquired: no, stale: ali_stale, owner: nothing, message: "refusing to use non-regular lock path " + acquire_lock_internal_path}
+            end
+        end
+        if ali_pre_append_stat.ok is no then
+            set ali_created to write_exclusive_file(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
+            if ali_created.ok is yes then
+                set ali_claim_created to yes
+            else if text.contains(ali_created.message, "already exists") then
+                // Another writer won the create race; re-evaluate the now
+                // existing path (including its lstat type) from the top.
+                give back acquire_lock_internal(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age, acquire_lock_internal_force)
+            else
+                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_created.message}
+            end
+        end
+        if ali_claim_created is no then
+            try
+                files.append(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
+            catch error of Error ali_append_problem
+                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_append_problem.message}
+            end
         end
         set ali_after to read_lock_records(acquire_lock_internal_path)
         if ali_after.ok is no then

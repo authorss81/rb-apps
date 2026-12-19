@@ -33,7 +33,10 @@ test "btop slice6: finite formatting and CPU/memory aggregates cannot become inf
     set ov_text to btop_core.format_decimal(ov_max, 8)
     expect text.contains(ov_text, "inf") to be no
     expect text.contains(ov_text, "NaN") to be no
-    expect btop_core.format_decimal(ov_max, 8) to be btop_core.format_decimal(ov_max / 2, 8)
+    expect btop_core.format_decimal(ov_max, 8) is not btop_core.format_decimal(ov_max / 2, 8) to be yes
+    expect text.starts_with(btop_core.format_decimal(ov_max, 8), "17976931348623157") to be yes
+    expect text.starts_with(btop_core.format_decimal(ov_max / 2, 8), "8988465674311579") to be yes
+    expect btop_core.format_decimal(-ov_max, 8) is not btop_core.format_decimal(-ov_max / 2, 8) to be yes
     expect btop_core.finite_or(btop_core.saturated_add(ov_max, ov_max), 0) to be ov_max
     set ov_cpu to btop_core.zero_cpu("cpu")
     set ov_cpu.user to ov_max

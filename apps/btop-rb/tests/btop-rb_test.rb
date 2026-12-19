@@ -1,5 +1,5 @@
 // Btop-rb tests: fixture-driven parser, sparkline, history, and render checks
-// plus live /proc integration that does not assert machine-specific values.
+// with deterministic fixture proc trees (no machine-specific live values).
 test "btop: split_words trims tabs and drops empty fields"
     import btop_core
     set words to btop_core.split_words("  cpu\t1   2\t\t3  ")
@@ -441,30 +441,27 @@ test "btop: help text names the interactive keys and options"
     expect text.contains(help, "--json") to be yes
     expect text.contains(help, "quit") to be yes
 end
-test "btop: live snapshot reads CPU, memory, load and uptime from /proc"
+test "btop: fixture snapshot reads CPU, memory, load and uptime deterministically"
     import btop_core
-    set snapshot to btop_core.collect_snapshot()
-    expect snapshot.cpu.total > 0 to be yes
-    expect length(snapshot.cores) >= 1 to be yes
-    expect snapshot.cpu_count >= 1 to be yes
-    expect snapshot.memory.total > 0 to be yes
-    expect snapshot.memory.available >= 0 to be yes
-    expect snapshot.memory.cache >= 0 to be yes
-    expect snapshot.load.total_tasks >= 0 to be yes
-    expect snapshot.uptime.seconds >= 0 to be yes
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect snapshot.cpu.total to be 618
+    expect length(snapshot.cores) to be 2
+    expect snapshot.cpu_count to be 2
+    expect snapshot.memory.total to be 1000
+    expect snapshot.memory.available to be 400
+    expect snapshot.memory.cache to be 170
+    expect snapshot.load.total_tasks to be 345
+    expect snapshot.uptime.seconds to be 12345.67
     expect length(snapshot.time_text) to be 8
 end
-test "btop: live view keeps percentages in range and seeds history"
+test "btop: fixture view keeps percentages in range and seeds history"
     import btop_core
-    set view to btop_core.collect_view(btop_core.initial_history(5), 0)
-    expect view.cpu_usage >= 0 to be yes
-    expect view.cpu_usage <= 100 to be yes
-    expect view.memory.used_percent >= 0 to be yes
-    expect view.memory.used_percent <= 100 to be yes
-    expect view.memory.swap_percent >= 0 to be yes
-    expect view.memory.swap_percent <= 100 to be yes
-    expect view.cpu_count >= 1 to be yes
-    expect length(view.cores) >= 1 to be yes
+    set view to btop_core.collect_view_from(btop_core.initial_history(5), 0, "tests/fixtures/proc")
+    expect view.cpu_usage to be 0
+    expect view.memory.used_percent to be 60
+    expect view.memory.swap_percent to be 40
+    expect view.cpu_count to be 2
+    expect length(view.cores) to be 2
     expect length(view.history.cpu) to be 1
     expect length(view.history.mem) to be 1
     expect length(view.history.swap) to be 1
@@ -474,9 +471,9 @@ test "btop: live view keeps percentages in range and seeds history"
         expect core.usage <= 100 to be yes
     end
 end
-test "btop: live screen render includes real resource data"
+test "btop: fixture screen render includes expected panels"
     import btop_core
-    set view to btop_core.collect_view(btop_core.initial_history(5), 0)
+    set view to btop_core.collect_view_from(btop_core.initial_history(5), 0, "tests/fixtures/proc")
     set screen to btop_core.render_screen(view, btop_core.initial_state(64, 8))
     expect text.contains(screen, "BT-TOP-RB") to be yes
     expect text.contains(screen, "CPU") to be yes
@@ -806,7 +803,35 @@ test "btop: render_screen fits every line to the configured width"
         set screen to btop_core.render_screen(view, state)
         for each line in btop_core.split_lines(screen)
             expect length(line) <= width to be yes
+            expect btop_core.display_text_width(line) <= width to be yes
             expect btop_core.has_control_chars(line) to be no
         end
+    end
+end
+test "btop: render_screen width holds for wide, combining, bidi and C1 text"
+    import btop_core
+    set wide to bytes.text([228, 184, 173, 230, 150, 135]) // CJK double-width
+    set emoji to bytes.text([240, 159, 152, 128]) // U+1F600
+    set combining to bytes.text([204, 129])
+    set rlo to bytes.text([226, 128, 174])
+    set c1 to bytes.text([194, 133])
+    expect btop_core.display_text_width(wide) to be 4
+    expect btop_core.display_text_width(emoji) to be 2
+    expect btop_core.display_text_width("e" + combining) to be 1
+    set truncated_wide to btop_core.truncate_display_text(wide + "abc", 5)
+    expect btop_core.display_text_width(truncated_wide) <= 5 to be yes
+    expect btop_core.truncate_display_text("A" + rlo + "B", 4) to be "A?B"
+    expect btop_core.truncate_display_text("A" + c1 + "B", 4) to be "A?B"
+    expect btop_core.has_control_chars(btop_core.truncate_display_text("A" + rlo + c1 + "B", 8)) to be no
+    set memory to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
+    set history to btop_core.initial_history(4)
+    set history to btop_core.update_history(history, 42.5, 60, 40, [{name: wide + emoji + combining + rlo, usage: 42.5}])
+    set view to {cpu_usage: 42.5, cores: [{name: wide + emoji + combining + rlo, usage: 42.5}], memory: memory, load: {one: 0.42, five: 0.31, fifteen: 0.2, running: 2, total_tasks: 345, last_pid: 12345}, uptime: {seconds: 90061, text: "1d 1h 1m"}, cpu_count: 1, time_text: "12:00:00", history: history, total_cores: 1}
+    set state to btop_core.initial_state(24, 8)
+    set state.message to "msg " + wide + emoji + combining + rlo + c1
+    set screen to btop_core.render_screen(view, state)
+    for each line in btop_core.split_lines(screen)
+        expect btop_core.display_text_width(line) <= 24 to be yes
+        expect btop_core.has_control_chars(line) to be no
     end
 end
