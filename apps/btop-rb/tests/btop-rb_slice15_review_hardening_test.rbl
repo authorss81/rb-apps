@@ -40,7 +40,7 @@ test "btop slice15: snapshot_cpu_safe enforces non-negative integer bounds"
     set poisoned.cpu to poisoned_cpu
     set built to btop_core.build_view(snap, poisoned, btop_core.initial_history(2))
     expect BtopState.baseline_valid(built.history.baseline) to be yes
-    set options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
+    set options to btop_core.parse_args(["--capacity=2", "--interval=0.01", "--no-lock"])
     set payload to BtopState.checkpoint_payload(built.history, options)
     expect BtopState.checkpoint_valid(payload) to be yes
 end
@@ -90,7 +90,7 @@ test "btop slice15: reset_history removes primary and backup without resurrectio
     expect reset_result.deleted to be yes
     expect BtopState.path_stat_status(reset_path).ok to be no
     expect BtopState.path_stat_status(reset_path + ".bak").ok to be no
-    set opened to btop_core.open_history(btop_core.parse_args(["--capacity=2", "--history=" + reset_path, "--interval=0", "--no-lock"]))
+    set opened to btop_core.open_history(btop_core.parse_args(["--capacity=2", "--history=" + reset_path, "--interval=0.01", "--no-lock"]))
     expect opened.loaded.backup_used to be no
     expect opened.loaded.recovered to be no
 end
@@ -98,7 +98,7 @@ end
 test "btop slice15: once_result warning message is sanitized"
     import btop_core
     set bad_path to "tests/fixtures/tmp-btop-s15-" + bytes.text([7]) + ".ckpt"
-    set bad_options to btop_core.parse_args(["--once", "--capacity=2", "--history=" + bad_path, "--interval=0", "--no-lock"])
+    set bad_options to btop_core.parse_args(["--once", "--capacity=2", "--history=" + bad_path, "--interval=0.01", "--no-lock"])
     set result to btop_core.once_result(bad_options)
     expect text.contains(result.message, bytes.text([7])) to be no
 end

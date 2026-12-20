@@ -70,7 +70,7 @@ test "btop slice7: state rejects invalid paths and unsafe checkpoint integers"
     import btop_core
     import BtopState
     set history to btop_core.initial_history(2)
-    set options to btop_core.parse_args(["--capacity=2", "--interval=0", "--width=52", "--page-size=8"])
+    set options to btop_core.parse_args(["--capacity=2", "--interval=0.01", "--width=52", "--page-size=8"])
     set payload to BtopState.checkpoint_payload(history, options)
     set rc_traverse to BtopState.read_checkpoint("../escape.ckpt")
     expect rc_traverse.kind to be "invalid"
@@ -133,7 +133,7 @@ test "btop slice7: invalid payload never replaces a valid checkpoint"
     BtopState.remove_file_quiet(ck_path + ".bak")
     set history to btop_core.initial_history(2)
     set history to btop_core.update_history(history, 10, 20, 30, [])
-    set options to btop_core.parse_args(["--capacity=2", "--history=" + ck_path, "--interval=0", "--no-lock"])
+    set options to btop_core.parse_args(["--capacity=2", "--history=" + ck_path, "--interval=0.01", "--no-lock"])
     set saved_one to BtopState.save_checkpoint(ck_path, history, options)
     expect saved_one.ok to be yes
     set before to files.read(ck_path)

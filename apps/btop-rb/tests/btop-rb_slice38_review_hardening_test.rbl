@@ -85,13 +85,13 @@ test "btop slice38: lock is released on failed and successful runs"
     BtopState.remove_file_quiet(s38_hist)
     BtopState.remove_file_quiet(s38_hist + ".bak")
     files.write(s38_hist, "not a checkpoint\n")
-    set s38_fail to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=/proc", "--history=" + s38_hist, "--lock=" + s38_lock])
+    set s38_fail to btop_core.main_with_args(["--once", "--interval=0.01", "--proc-root=/proc", "--history=" + s38_hist, "--lock=" + s38_lock])
     expect s38_fail.ok to be no
     expect s38_fail.status to be 1
     expect files.exists(s38_lock) to be no
     BtopState.remove_file_quiet(s38_hist)
     BtopState.remove_file_quiet(s38_hist + ".bak")
-    set s38_ok to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=/proc", "--history=" + s38_hist, "--lock=" + s38_lock])
+    set s38_ok to btop_core.main_with_args(["--once", "--interval=0.01", "--proc-root=/proc", "--history=" + s38_hist, "--lock=" + s38_lock])
     expect s38_ok.ok to be yes
     expect s38_ok.status to be 0
     expect files.exists(s38_lock) to be no

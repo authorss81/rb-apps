@@ -107,7 +107,7 @@ test "btop slice9: forged or malformed checkpoint envelopes need explicit force"
     BtopState.remove_file_quiet(f_path)
     BtopState.remove_file_quiet(f_path + ".bak")
     set f_history to btop_core.initial_history(2)
-    set f_options to btop_core.parse_args(["--capacity=2", "--history=" + f_path, "--interval=0", "--no-lock"])
+    set f_options to btop_core.parse_args(["--capacity=2", "--history=" + f_path, "--interval=0.01", "--no-lock"])
     set f_prefix to "0000000000000000000000000000000000000000000000000000000000000000"
     files.write(f_path, f_prefix + " " + json.stringify({kind: "evil"}) + "\n")
     set f_refused to BtopState.save_checkpoint(f_path, f_history, f_options)
@@ -117,7 +117,7 @@ test "btop slice9: forged or malformed checkpoint envelopes need explicit force"
     set f_bad_refused to BtopState.save_checkpoint(f_path, f_history, f_options)
     expect f_bad_refused.ok to be no
     expect text.contains(f_bad_refused.message, "refusing to overwrite non-checkpoint") to be yes
-    set f_forced to BtopState.save_checkpoint(f_path, f_history, btop_core.parse_args(["--capacity=2", "--history=" + f_path, "--interval=0", "--no-lock", "--force"]))
+    set f_forced to BtopState.save_checkpoint(f_path, f_history, btop_core.parse_args(["--capacity=2", "--history=" + f_path, "--interval=0.01", "--no-lock", "--force"]))
     expect f_forced.ok to be yes
     BtopState.remove_file_quiet(f_path)
     BtopState.remove_file_quiet(f_path + ".bak")
@@ -139,7 +139,7 @@ test "btop slice9: history trimming is linear and keeps the newest samples"
     expect t_trimmed.mem to be [4, 5]
     expect t_trimmed.swap to be [4, 5]
     expect t_trimmed.cores[0].values to be [4, 5]
-    set t_payload to BtopState.checkpoint_payload(btop_core.initial_history(2), btop_core.parse_args(["--capacity=2", "--interval=0"]))
+    set t_payload to BtopState.checkpoint_payload(btop_core.initial_history(2), btop_core.parse_args(["--capacity=2", "--interval=0.01"]))
     set t_core to {name: "cpu0" + bytes.text([226, 128, 142]), values: []}
     expect BtopState.cores_valid([t_core], 2) to be no
 end

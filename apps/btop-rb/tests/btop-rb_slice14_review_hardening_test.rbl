@@ -90,7 +90,7 @@ test "btop slice14: bounded counters and checkpoint numeric guards handle extrem
     expect BtopState.bounded_counter_increment(-5) to be 0
     expect BtopState.bounded_counter_increment(2.9) to be 3
     set cg_history to btop_core.initial_history(2)
-    set cg_options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
+    set cg_options to btop_core.parse_args(["--capacity=2", "--interval=0.01", "--no-lock"])
     set cg_payload to BtopState.checkpoint_payload(cg_history, cg_options)
     expect BtopState.checkpoint_valid(cg_payload) to be yes
     set cg_bad_version to BtopState.clone_state(cg_payload)
@@ -113,7 +113,7 @@ test "btop slice14: history_from_payload detaches arrays and baseline from paylo
     set hy_history to btop_core.update_history(hy_history, 10, 20, 30, [{name: "cpu0", usage: 10}])
     set hy_snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
     set hy_history to btop_core.update_history_with_baseline(hy_history, 11, 21, 31, [{name: "cpu0", usage: 11}], hy_snap)
-    set hy_options to btop_core.parse_args(["--capacity=3", "--interval=0", "--no-lock"])
+    set hy_options to btop_core.parse_args(["--capacity=3", "--interval=0.01", "--no-lock"])
     set hy_payload to BtopState.checkpoint_payload(hy_history, hy_options)
     set hy_loaded to BtopState.history_from_payload(hy_payload)
     set hy_cpu to hy_loaded.cpu

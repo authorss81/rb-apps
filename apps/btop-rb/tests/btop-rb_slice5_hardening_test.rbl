@@ -14,12 +14,12 @@ test "btop slice5: checkpoint writes refuse to clobber non-checkpoint files"
     files.write(cl_path, "precious user data\n")
     set cl_history to btop_core.initial_history(2)
     set cl_history to btop_core.update_history(cl_history, 10, 20, 30, [])
-    set cl_options to btop_core.parse_args(["--capacity=2", "--history=" + cl_path, "--interval=0"])
+    set cl_options to btop_core.parse_args(["--capacity=2", "--history=" + cl_path, "--interval=0.01"])
     set cl_refused to BtopState.save_checkpoint(cl_path, cl_history, cl_options)
     expect cl_refused.ok to be no
     expect text.contains(cl_refused.message, "refusing to overwrite non-checkpoint") to be yes
     expect files.read(cl_path) to be "precious user data\n"
-    set cl_forced_options to btop_core.parse_args(["--capacity=2", "--history=" + cl_path, "--interval=0", "--force"])
+    set cl_forced_options to btop_core.parse_args(["--capacity=2", "--history=" + cl_path, "--interval=0.01", "--force"])
     expect cl_forced_options.force to be yes
     set cl_forced to BtopState.save_checkpoint(cl_path, cl_history, cl_forced_options)
     expect cl_forced.ok to be yes
@@ -85,7 +85,7 @@ test "btop slice5: lock path holding a checkpoint is never overwritten"
     end
     set lc_ckpt to "tests/fixtures/tmp-btop-s5-lockcp.ckpt"
     set lc_lock to "tests/fixtures/tmp-btop-s5-lockcp.lock"
-    set lc_options to btop_core.parse_args(["--capacity=2", "--history=" + lc_ckpt, "--interval=0"])
+    set lc_options to btop_core.parse_args(["--capacity=2", "--history=" + lc_ckpt, "--interval=0.01"])
     set lc_history to btop_core.initial_history(2)
     set lc_history to btop_core.update_history(lc_history, 10, 20, 30, [])
     expect BtopState.save_checkpoint(lc_ckpt, lc_history, lc_options).ok to be yes
@@ -159,10 +159,10 @@ test "btop slice5: oversize checkpoint files are rejected without parsing"
     expect os_health.valid to be no
     expect text.contains(os_health.message, "too large") to be yes
     set os_history to btop_core.initial_history(2)
-    set os_options to btop_core.parse_args(["--capacity=2", "--history=" + os_path, "--interval=0"])
+    set os_options to btop_core.parse_args(["--capacity=2", "--history=" + os_path, "--interval=0.01"])
     set os_refused to BtopState.save_checkpoint(os_path, os_history, os_options)
     expect os_refused.ok to be no
-    set os_forced to BtopState.save_checkpoint(os_path, os_history, btop_core.parse_args(["--capacity=2", "--history=" + os_path, "--interval=0", "--force"]))
+    set os_forced to BtopState.save_checkpoint(os_path, os_history, btop_core.parse_args(["--capacity=2", "--history=" + os_path, "--interval=0.01", "--force"]))
     expect os_forced.ok to be yes
     expect BtopState.read_checkpoint(os_path).ok to be yes
     files.delete(os_path)

@@ -38,6 +38,7 @@ test "btop slice24: sampling interval has a positive floor"
     import btop_core
     for each s24_arg in ["--interval=0", "--interval=-5", "--interval=0.000001"]
         set s24_opts to btop_core.parse_args([s24_arg])
+        expect length(s24_opts.errors) >= 1 to be yes
         expect s24_opts.interval > 0 to be yes
         expect s24_opts.interval <= 3600 to be yes
     end

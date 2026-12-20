@@ -29,7 +29,7 @@ test "btop slice3 health: checkpoint health reports valid and corrupt state"
         end
     end
     set ch_path to "tests/fixtures/tmp-btop-s3-health.ckpt"
-    set ch_options to btop_core.parse_args(["--capacity=3", "--history=" + ch_path, "--interval=0"])
+    set ch_options to btop_core.parse_args(["--capacity=3", "--history=" + ch_path, "--interval=0.01"])
     set ch_first to btop_core.initial_history(3)
     set ch_first to btop_core.update_history(ch_first, 10, 20, 30, [])
     expect BtopState.save_checkpoint(ch_path, ch_first, ch_options).ok to be yes
@@ -157,7 +157,7 @@ test "btop slice3 health: text and JSON reports expose checkpoint and lock state
     end
     set hr_path to "tests/fixtures/tmp-btop-s3-report.ckpt"
     set hr_lock to "tests/fixtures/tmp-btop-s3-report.lock"
-    set hr_options to btop_core.parse_args(["--capacity=3", "--history=" + hr_path, "--interval=0"])
+    set hr_options to btop_core.parse_args(["--capacity=3", "--history=" + hr_path, "--interval=0.01"])
     set hr_history to btop_core.initial_history(3)
     set hr_history to btop_core.update_history(hr_history, 10, 20, 30, [])
     expect BtopState.save_checkpoint(hr_path, hr_history, hr_options).ok to be yes
@@ -197,7 +197,7 @@ test "btop slice3 health: cleanup report supports dry diagnostics and safe remov
         end
     end
     set cr_path to "tests/fixtures/tmp-btop-s3-clean.ckpt"
-    set cr_options to btop_core.parse_args(["--capacity=3", "--history=" + cr_path, "--interval=0", "--proc-root=tests/fixtures/fake-proc"])
+    set cr_options to btop_core.parse_args(["--capacity=3", "--history=" + cr_path, "--interval=0.01", "--proc-root=tests/fixtures/fake-proc"])
     set cr_history to btop_core.initial_history(3)
     set cr_history to btop_core.update_history(cr_history, 10, 20, 30, [])
     expect BtopState.save_checkpoint(cr_path, cr_history, cr_options).ok to be yes

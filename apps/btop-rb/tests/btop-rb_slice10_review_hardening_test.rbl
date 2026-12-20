@@ -239,7 +239,7 @@ test "btop slice10: spoofed checksum-less envelopes and missing paths are not ma
     expect BtopState.checkpoint_path_rotatable(sp_path) to be no
     expect BtopState.quarantine_checkpoint_with_force(sp_path, no) to be ""
     expect files.exists(sp_path) to be yes
-    set sp_options to btop_core.parse_args(["--capacity=2", "--history=" + sp_path, "--interval=0"])
+    set sp_options to btop_core.parse_args(["--capacity=2", "--history=" + sp_path, "--interval=0.01"])
     set sp_line to BtopState.format_checkpoint(BtopState.checkpoint_payload(btop_core.initial_history(2), sp_options))
     set sp_sep to text.index_of(sp_line, " ")
     files.write(sp_path, "0000000000000000000000000000000000000000000000000000000000000000 " + text.slice(sp_line, sp_sep + 1, length(sp_line) - sp_sep - 1))

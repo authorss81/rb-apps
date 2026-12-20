@@ -55,9 +55,10 @@ test "btop slice29: out-of-range numeric options are reported, not silently clam
     expect s29_interval_negative.interval > 0 to be yes
     set s29_interval_tiny to btop_core.parse_args(["--interval=0.000001"])
     expect length(s29_interval_tiny.errors) to be 1
-    // Interval 0 remains the documented no-delay value for one-shot runs.
+    // Interval 0 is rejected rather than silently clamped.
     set s29_interval_zero to btop_core.parse_args(["--interval=0"])
-    expect length(s29_interval_zero.errors) to be 0
+    expect length(s29_interval_zero.errors) to be 1
+    expect text.contains(s29_interval_zero.errors[0], "invalid value for --interval") to be yes
     expect s29_interval_zero.interval > 0 to be yes
     set s29_lock_age to btop_core.parse_args(["--lock-stale-age=604801"])
     expect length(s29_lock_age.errors) to be 1

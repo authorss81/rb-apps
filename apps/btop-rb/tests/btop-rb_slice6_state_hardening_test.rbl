@@ -12,7 +12,7 @@ test "btop slice6: primary recovery is verified before claiming a restore"
     set fr_history to btop_core.initial_history(3)
     set fr_history.session to "recovery-session"
     set fr_history to btop_core.update_history(fr_history, 11, 22, 33, [])
-    set fr_options to btop_core.parse_args(["--capacity=3", "--history=" + fr_path, "--interval=0", "--no-lock"])
+    set fr_options to btop_core.parse_args(["--capacity=3", "--history=" + fr_path, "--interval=0.01", "--no-lock"])
     expect BtopState.save_checkpoint(fr_path, fr_history, fr_options).ok to be yes
     set fr_backup_content to files.read(fr_path)
     files.write(fr_backup, fr_backup_content)
@@ -72,7 +72,7 @@ test "btop slice6: checkpoint baseline rejects oversized, duplicated, and non-fi
     set bl_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
     set bl_history to btop_core.initial_history(2)
     set bl_history to btop_core.update_history_with_baseline(bl_history, 12, 34, 56, [], bl_snapshot)
-    set bl_options to btop_core.parse_args(["--capacity=2", "--history=" + bl_path, "--interval=0", "--no-lock"])
+    set bl_options to btop_core.parse_args(["--capacity=2", "--history=" + bl_path, "--interval=0.01", "--no-lock"])
     expect BtopState.save_checkpoint(bl_path, bl_history, bl_options).ok to be yes
     set bl_payload to json.parse(text.slice(files.read(bl_path), text.index_of(files.read(bl_path), " ") + 1, length(files.read(bl_path)) - text.index_of(files.read(bl_path), " ") - 1))
     set bl_base to bl_payload.payload.baseline
@@ -177,7 +177,7 @@ test "btop slice6: adversarial checkpoint and lock payloads are rejected"
     BtopState.remove_file_quiet(ac_path + ".bak")
     BtopState.remove_file_quiet(ac_lock)
     set ac_history to btop_core.initial_history(2)
-    expect BtopState.save_checkpoint(ac_path, ac_history, btop_core.parse_args(["--capacity=2", "--history=" + ac_path, "--interval=0", "--no-lock"])).ok to be yes
+    expect BtopState.save_checkpoint(ac_path, ac_history, btop_core.parse_args(["--capacity=2", "--history=" + ac_path, "--interval=0.01", "--no-lock"])).ok to be yes
     set ac_body to text.slice(files.read(ac_path), text.index_of(files.read(ac_path), " ") + 1, length(files.read(ac_path)) - text.index_of(files.read(ac_path), " ") - 1)
     set ac_bad to json.parse(ac_body)
     set ac_inner to ac_bad.payload
@@ -191,7 +191,7 @@ test "btop slice6: adversarial checkpoint and lock payloads are rejected"
     set ac_lock_text to "{\"pid\":0,\"session\":\"\",\"app\":\"btop-rb\",\"beats\":-1,\"heartbeat\":-1}\n"
     files.write(ac_lock, ac_lock_text)
     expect BtopState.read_lock(ac_lock).ok to be no
-    set ac_repaired to BtopState.save_checkpoint(ac_path, ac_history, btop_core.parse_args(["--capacity=2", "--history=" + ac_path, "--interval=0", "--force", "--no-lock"]))
+    set ac_repaired to BtopState.save_checkpoint(ac_path, ac_history, btop_core.parse_args(["--capacity=2", "--history=" + ac_path, "--interval=0.01", "--force", "--no-lock"]))
     expect ac_repaired.ok to be yes
     expect BtopState.read_checkpoint(ac_path).ok to be yes
     BtopState.remove_file_quiet(ac_path)
@@ -229,7 +229,7 @@ test "btop slice6: checkpoint config rejects wrong types and mismatched state"
     BtopState.remove_file_quiet(cfg_path)
     BtopState.remove_file_quiet(cfg_path + ".bak")
     set cfg_history to btop_core.initial_history(2)
-    set cfg_options to btop_core.parse_args(["--capacity=2", "--history=" + cfg_path, "--interval=0", "--width=60", "--page-size=8", "--style=ascii", "--no-lock"])
+    set cfg_options to btop_core.parse_args(["--capacity=2", "--history=" + cfg_path, "--interval=0.01", "--width=60", "--page-size=8", "--style=ascii", "--no-lock"])
     expect BtopState.save_checkpoint(cfg_path, cfg_history, cfg_options).ok to be yes
     set cfg_text to files.read(cfg_path)
     set cfg_body to text.slice(cfg_text, text.index_of(cfg_text, " ") + 1, length(cfg_text) - text.index_of(cfg_text, " ") - 1)
@@ -278,7 +278,7 @@ test "btop slice6: checkpoint rejects oversized history sample counts"
         set cap_index to cap_index + 1
     end
     set cap_history.cores to cap_cores
-    set cap_options to btop_core.parse_args(["--capacity=10000", "--history=" + cap_path, "--interval=0", "--no-lock", "--force"])
+    set cap_options to btop_core.parse_args(["--capacity=10000", "--history=" + cap_path, "--interval=0.01", "--no-lock", "--force"])
     set cap_saved to BtopState.save_checkpoint(cap_path, cap_history, cap_options)
     expect cap_saved.ok to be no
     expect text.contains(cap_saved.message, "refusing to write an invalid checkpoint") to be yes
@@ -393,12 +393,12 @@ test "btop slice6: save refuses to overwrite non-checkpoint without force"
     BtopState.remove_file_quiet(nf_path + ".bak")
     files.write(nf_path, "not a checkpoint\n")
     set nf_history to btop_core.initial_history(2)
-    set nf_options to btop_core.parse_args(["--capacity=2", "--history=" + nf_path, "--interval=0", "--no-lock"])
+    set nf_options to btop_core.parse_args(["--capacity=2", "--history=" + nf_path, "--interval=0.01", "--no-lock"])
     set nf_saved to BtopState.save_checkpoint(nf_path, nf_history, nf_options)
     expect nf_saved.ok to be no
     expect text.contains(nf_saved.message, "refusing to overwrite") to be yes
     expect files.read(nf_path) to be "not a checkpoint\n"
-    set nf_force to btop_core.parse_args(["--capacity=2", "--history=" + nf_path, "--interval=0", "--no-lock", "--force"])
+    set nf_force to btop_core.parse_args(["--capacity=2", "--history=" + nf_path, "--interval=0.01", "--no-lock", "--force"])
     set nf_saved2 to BtopState.save_checkpoint(nf_path, nf_history, nf_force)
     expect nf_saved2.ok to be yes
     expect BtopState.read_checkpoint(nf_path).ok to be yes

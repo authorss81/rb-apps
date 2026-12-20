@@ -12,12 +12,12 @@ test "btop slice28: capacity/config round-trip survives default-capacity reload"
     set s28_history to btop_core.initial_history(4)
     set s28_history to btop_core.update_history(s28_history, 10, 20, 30, [])
     set s28_history to btop_core.update_history(s28_history, 20, 30, 40, [])
-    set s28_options to btop_core.parse_args(["--capacity=4", "--history=" + s28_path, "--interval=0", "--no-lock"])
+    set s28_options to btop_core.parse_args(["--capacity=4", "--history=" + s28_path, "--interval=0.01", "--no-lock"])
     expect BtopState.save_checkpoint(s28_path, s28_history, s28_options).ok to be yes
     // Reload and persist without an explicit --capacity: the CLI option still
     // holds the default 60 but the loaded history capacity is 4. The saved
     // config capacity must match the payload capacity or the next read fails.
-    set s28_reload to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--no-lock"])
+    set s28_reload to btop_core.main_with_args(["--once", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--no-lock"])
     expect s28_reload.ok to be yes
     expect s28_reload.status to be 0
     set s28_read to BtopState.read_checkpoint(s28_path)
@@ -27,14 +27,14 @@ test "btop slice28: capacity/config round-trip survives default-capacity reload"
     expect length(s28_read.payload.payload.cpu) to be 3
     // Direct payload construction with a mismatched option capacity still
     // pairs config.capacity to the history capacity.
-    set s28_default_opts to btop_core.parse_args(["--interval=0", "--no-lock"])
+    set s28_default_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
     set s28_payload to BtopState.checkpoint_payload(btop_core.initial_history(4), s28_default_opts)
     expect BtopState.checkpoint_valid(s28_payload) to be yes
     expect s28_payload.config.capacity to be 4
     expect s28_payload.payload.capacity to be 4
     // Explicit capacity trimming remains valid and round-trips.
     expect BtopState.save_checkpoint(s28_path, s28_history, s28_options).ok to be yes
-    set s28_trimmed to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--capacity=2", "--no-lock"])
+    set s28_trimmed to btop_core.main_with_args(["--once", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--capacity=2", "--no-lock"])
     expect s28_trimmed.ok to be yes
     set s28_trim_read to BtopState.read_checkpoint(s28_path)
     expect s28_trim_read.ok to be yes
@@ -52,7 +52,7 @@ test "btop slice28: one canonical session covers lock options and history"
     set s28_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_2 + "-btop-s28-session.ckpt"
     BtopState.remove_file_quiet(s28_path)
     BtopState.remove_file_quiet(s28_path + ".bak")
-    set s28_options to btop_core.parse_args(["--capacity=2", "--history=" + s28_path, "--interval=0", "--no-lock"])
+    set s28_options to btop_core.parse_args(["--capacity=2", "--history=" + s28_path, "--interval=0.01", "--no-lock"])
     set s28_options.session to "canonical-session-s28"
     set s28_opened to btop_core.open_history(s28_options)
     expect s28_opened.history.session to be "canonical-session-s28"
@@ -65,7 +65,7 @@ test "btop slice28: one canonical session covers lock options and history"
     expect s28_read.history.session to be "canonical-session-s28"
     // Without a preassigned session, open_history generates a stable session
     // that callers can reuse for lock heartbeats via ensure_run_session.
-    set s28_gen_opts to btop_core.parse_args(["--interval=0", "--no-lock"])
+    set s28_gen_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
     set s28_first to btop_core.open_history(s28_gen_opts)
     expect s28_first.history.session is not "" to be yes
     set s28_claimed to btop_core.ensure_run_session(s28_gen_opts)
@@ -75,7 +75,7 @@ test "btop slice28: one canonical session covers lock options and history"
     expect s28_second.history.session to be s28_claimed
     expect btop_core.ensure_run_session(s28_gen_opts) to be s28_claimed
     // Invalid/control-character options session falls back to a fresh one.
-    set s28_bad_opts to btop_core.parse_args(["--interval=0", "--no-lock"])
+    set s28_bad_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
     set s28_bad_opts.session to "evil" + bytes.text([27]) + "[2J"
     set s28_bad_opened to btop_core.open_history(s28_bad_opts)
     expect s28_bad_opened.history.session is not s28_bad_opts.session to be yes
@@ -83,7 +83,7 @@ test "btop slice28: one canonical session covers lock options and history"
     // End-to-end once run records a concrete session in the checkpoint.
     BtopState.remove_file_quiet(s28_path)
     BtopState.remove_file_quiet(s28_path + ".bak")
-    set s28_run to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--capacity=2", "--no-lock"])
+    set s28_run to btop_core.main_with_args(["--once", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--capacity=2", "--no-lock"])
     expect s28_run.ok to be yes
     set s28_run_read to BtopState.read_checkpoint(s28_path)
     expect s28_run_read.ok to be yes
@@ -162,7 +162,7 @@ test "btop slice28: canonical and legacy entry points import and run to exit cod
     // both src/btop-rb.rbl and src/btop-rb.rb.
     set s28_version_code to btop_entry.run_with_args(["--version"])
     expect s28_version_code to be 0
-    set s28_once_code to btop_entry.run_with_args(["--once", "--json", "--interval=0", "--proc-root=tests/fixtures/proc", "--no-lock"])
+    set s28_once_code to btop_entry.run_with_args(["--once", "--json", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--no-lock"])
     expect s28_once_code to be 0
     set s28_bad_caught to ""
     try
@@ -182,7 +182,7 @@ test "btop slice28: canonical and legacy entry points import and run to exit cod
     set s28_version to btop_core.main_with_args(["--version"])
     expect s28_version.ok to be yes
     expect s28_version.status to be 0
-    set s28_once to btop_core.main_with_args(["--once", "--json", "--interval=0", "--proc-root=tests/fixtures/proc", "--no-lock"])
+    set s28_once to btop_core.main_with_args(["--once", "--json", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--no-lock"])
     expect s28_once.ok to be yes
     expect s28_once.status to be 0
 end

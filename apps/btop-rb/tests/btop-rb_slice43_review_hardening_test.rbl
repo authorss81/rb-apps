@@ -1,0 +1,287 @@
+// Btop-rb Slice 43 review hardening: append-log retirement rejects extra/newer
+// claims, host locks with missing identity are unknown conflicts (never stale),
+// version checks do not alias-mutate records, session validation is shared and
+// UTF-8 byte-limited, lock_payload fails closed, custom proc-root recovery is
+// threaded through checkpoint APIs, and path races fail closed where possible.
+
+test "btop slice43: host locks missing identity evidence are unknown conflicts"
+    import BtopState
+    set s43_root to "tests/fixtures/fake-proc-identity"
+    set s43_path to "tests/fixtures/tmp-btop-s43-host-unknown.lock"
+    BtopState.remove_file_quiet(s43_path)
+    BtopState.remove_file_quiet(s43_path + ".bak")
+    set s43_host_pid to 42
+    expect BtopState.proc_identity(s43_host_pid, s43_root).available to be yes
+    expect BtopState.proc_identity(s43_host_pid, s43_root).boot_id is not "" to be yes
+    set s43_legacy to BtopState.lock_payload(s43_host_pid, "host-missing-ident")
+    expect s43_legacy.proc_start to be ""
+    expect s43_legacy.boot_id to be ""
+    expect BtopState.lock_valid(s43_legacy) to be yes
+    expect BtopState.lock_owner_liveness(s43_legacy, s43_root) to be "unknown"
+    expect BtopState.lock_owner_live(s43_legacy, s43_root) to be no
+    files.write(s43_path, json.stringify(s43_legacy) + "\n")
+    expect BtopState.lock_stale(s43_path, s43_root) to be no
+    set s43_status to BtopState.lock_status(s43_path, s43_root)
+    expect s43_status.valid to be yes
+    expect s43_status.alive to be no
+    expect s43_status.stale to be no
+    expect s43_status.liveness to be "unknown"
+    expect s43_status.conflict to be yes
+    expect text.contains(s43_status.message, "unknown") to be yes
+    set s43_before to files.read(s43_path)
+    set s43_candidate to BtopState.acquire_lock_candidate(s43_path, 1, s43_root, 3600, no)
+    expect s43_candidate.conflict to be yes
+    expect s43_candidate.stale to be no
+    set s43_acquire to BtopState.acquire_lock_aged(s43_path, 1, "unknown-other", s43_root, 3600)
+    expect s43_acquire.ok to be no
+    expect s43_acquire.acquired to be no
+    expect text.contains(text.lowercase(s43_acquire.message), "unknown") to be yes
+    expect files.read(s43_path) to be s43_before
+    // A version-mismatched host lock with missing identity is also unknown and
+    // must never be auto-retired, even when its heartbeat is very old.
+    set s43_vm to BtopState.clone_state(s43_legacy)
+    set s43_vm.version to "0.1.0"
+    set s43_vm.heartbeat to time.now().seconds - 10000
+    files.write(s43_path, json.stringify(s43_vm) + "\n")
+    set s43_vm_before to files.read(s43_path)
+    expect BtopState.lock_stale(s43_path, s43_root) to be no
+    expect BtopState.lock_stale_aged(s43_path, s43_root, 1) to be no
+    set s43_vm_status to BtopState.lock_status(s43_path, s43_root)
+    expect s43_vm_status.valid to be yes
+    expect s43_vm_status.alive to be no
+    expect s43_vm_status.stale to be no
+    expect s43_vm_status.conflict to be yes
+    set s43_vm_candidate to BtopState.acquire_lock_candidate(s43_path, 1, s43_root, 1, no)
+    expect s43_vm_candidate.conflict to be yes
+    expect s43_vm_candidate.stale to be no
+    set s43_vm_acquire to BtopState.acquire_lock_aged(s43_path, 1, "vm-other", s43_root, 1)
+    expect s43_vm_acquire.ok to be no
+    expect text.contains(text.lowercase(s43_vm_acquire.message), "unknown") to be yes
+    expect files.read(s43_path) to be s43_vm_before
+    BtopState.remove_file_quiet(s43_path)
+end
+
+test "btop slice43: version-mismatch validation does not alias-mutate records"
+    import BtopState
+    set s43v_root to "tests/fixtures/fake-proc-liveness"
+    set s43v_path to "tests/fixtures/tmp-btop-s43-version-alias.lock"
+    BtopState.remove_file_quiet(s43v_path)
+    set s43v_owner to BtopState.lock_payload_for_root(99999999, "version-alias", s43v_root)
+    set s43v_owner.version to "0.1.0"
+    expect BtopState.lock_valid(s43v_owner) to be no
+    expect BtopState.lock_record_version_mismatch_only(s43v_owner) to be yes
+    expect s43v_owner.version to be "0.1.0"
+    files.write(s43v_path, json.stringify(s43v_owner) + "\n")
+    set s43v_tolerant to BtopState.read_lock_records_tolerant(s43v_path)
+    expect s43v_tolerant.ok to be yes
+    expect s43v_tolerant.version_mismatch to be yes
+    expect length(s43v_tolerant.records) to be 1
+    expect s43v_tolerant.records[0].version to be "0.1.0"
+    expect BtopState.lock_record_version_mismatch_only(s43v_tolerant.records[0]) to be yes
+    expect s43v_tolerant.records[0].version to be "0.1.0"
+    BtopState.lock_stale(s43v_path, s43v_root)
+    set s43v_tolerant_again to BtopState.read_lock_records_tolerant(s43v_path)
+    expect s43v_tolerant_again.records[0].version to be "0.1.0"
+    set s43v_bad to BtopState.clone_state(s43v_owner)
+    set s43v_bad.session to ""
+    expect BtopState.lock_record_version_mismatch_only(s43v_bad) to be no
+    expect s43v_bad.version to be "0.1.0"
+    set s43v_retire to BtopState.retire_lock_file_checked(s43v_path, s43v_owner)
+    expect s43v_retire.ok to be yes
+    expect files.exists(s43v_path) to be no
+    BtopState.remove_file_quiet(s43v_path)
+end
+
+test "btop slice43: session validation is shared, UTF-8 byte-bounded, control-free"
+    import btop_core
+    import BtopState
+    set s43_ok_session to ""
+    repeat 85 times
+        set s43_ok_session to s43_ok_session + bytes.text([228, 184, 173])
+    end
+    set s43_bad_session to s43_ok_session + bytes.text([228, 184, 173])
+    expect length(bytes.from_text(s43_ok_session)) to be 255
+    expect length(bytes.from_text(s43_bad_session)) to be 258
+    expect BtopState.session_valid(s43_ok_session) to be yes
+    expect BtopState.session_valid(s43_bad_session) to be no
+    expect BtopState.session_valid("   ") to be no
+    expect BtopState.session_valid("") to be no
+    expect BtopState.session_valid(42) to be no
+    expect BtopState.session_valid("a" + bytes.text([27])) to be no
+    set s43_ok_payload to BtopState.lock_payload(12345, s43_ok_session)
+    expect s43_ok_payload is not nothing to be yes
+    expect BtopState.lock_valid(s43_ok_payload) to be yes
+    expect BtopState.lock_payload(12345, s43_bad_session) to be nothing
+    expect BtopState.lock_payload(12345, "a" + bytes.text([27])) to be nothing
+    expect BtopState.lock_payload(12345, "   ") to be nothing
+    set s43_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    set s43_opts.session to s43_ok_session
+    expect btop_core.ensure_run_session(s43_opts) to be s43_ok_session
+    set s43_opts_bad to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    set s43_opts_bad.session to s43_bad_session
+    set s43_generated to btop_core.ensure_run_session(s43_opts_bad)
+    expect s43_generated is not s43_bad_session to be yes
+    expect BtopState.session_valid(s43_generated) to be yes
+    set s43_hist_bad to btop_core.initial_history(2)
+    set s43_hist_bad.session to s43_bad_session
+    set s43_payload_bad to BtopState.checkpoint_payload(s43_hist_bad, s43_opts)
+    expect BtopState.checkpoint_valid(s43_payload_bad) to be no
+    set s43_hist_ok to btop_core.initial_history(2)
+    set s43_hist_ok.session to s43_ok_session
+    set s43_payload_ok to BtopState.checkpoint_payload(s43_hist_ok, s43_opts)
+    expect BtopState.checkpoint_valid(s43_payload_ok) to be yes
+end
+
+test "btop slice43: lock_payload validates all fields and acquisition writes nothing invalid"
+    import BtopState
+    set s43p_root to "tests/fixtures/fake-proc-liveness"
+    set s43p_path to "tests/fixtures/tmp-btop-s43-invalid-payload.lock"
+    BtopState.remove_file_quiet(s43p_path)
+    expect BtopState.lock_payload(0, "x") to be nothing
+    expect BtopState.lock_payload(-5, "x") to be nothing
+    expect BtopState.lock_payload(12.5, "x") to be nothing
+    expect BtopState.lock_payload(9007199254740992, "x") to be nothing
+    expect BtopState.lock_payload(nothing, "x") to be nothing
+    expect BtopState.lock_payload("123", "x") to be nothing
+    expect BtopState.lock_payload(123, "") to be nothing
+    expect BtopState.lock_payload(123, "   ") to be nothing
+    expect BtopState.lock_payload(123, "bad" + bytes.text([10])) to be nothing
+    expect BtopState.lock_payload(123, nothing) to be nothing
+    expect BtopState.lock_payload_for_root(0, "x", s43p_root) to be nothing
+    set s43p_bad_session to BtopState.acquire_lock(s43p_path, 11111, "bad" + bytes.text([27]), s43p_root)
+    expect s43p_bad_session.ok to be no
+    expect s43p_bad_session.acquired to be no
+    expect files.exists(s43p_path) to be no
+    set s43p_zero_pid to BtopState.acquire_lock(s43p_path, 0, "sess", s43p_root)
+    expect s43p_zero_pid.ok to be no
+    expect files.exists(s43p_path) to be no
+    set s43p_negative_pid to BtopState.acquire_lock(s43p_path, -1, "sess", s43p_root)
+    expect s43p_negative_pid.ok to be no
+    expect files.exists(s43p_path) to be no
+    set s43p_fractional_pid to BtopState.acquire_lock(s43p_path, 1.5, "sess", s43p_root)
+    expect s43p_fractional_pid.ok to be no
+    expect files.exists(s43p_path) to be no
+    set s43p_blank_session to BtopState.acquire_lock(s43p_path, 11111, "   ", s43p_root)
+    expect s43p_blank_session.ok to be no
+    expect files.exists(s43p_path) to be no
+    set s43p_control_session to BtopState.acquire_lock(s43p_path, 11111, "bad" + bytes.text([27]), s43p_root)
+    expect s43p_control_session.ok to be no
+    expect files.exists(s43p_path) to be no
+    BtopState.remove_file_quiet(s43p_path)
+end
+
+test "btop slice43: append-log retirement refuses extra or newer claims"
+    import BtopState
+    set s43r_root to "tests/fixtures/fake-proc-liveness"
+    set s43r_path to "tests/fixtures/tmp-btop-s43-append-retire.lock"
+    BtopState.remove_file_quiet(s43r_path)
+    set s43r_old to BtopState.lock_payload_for_root(99999999, "old-claim", s43r_root)
+    set s43r_new to BtopState.lock_payload_for_root(22222, "new-claim", s43r_root)
+    set s43r_log to json.stringify(s43r_old) + "\n" + json.stringify(s43r_new) + "\n"
+    files.write(s43r_path, s43r_log)
+    set s43r_retire_old to BtopState.retire_lock_file_checked(s43r_path, s43r_old)
+    expect s43r_retire_old.ok to be no
+    expect text.contains(s43r_retire_old.message, "lock changed") to be yes
+    expect files.read(s43r_path) to be s43r_log
+    set s43r_retire_new to BtopState.retire_lock_file_checked(s43r_path, s43r_new)
+    expect s43r_retire_new.ok to be no
+    expect files.read(s43r_path) to be s43r_log
+    set s43r_blocked to BtopState.acquire_lock(s43r_path, 11111, "other-owner", s43r_root)
+    expect s43r_blocked.ok to be no
+    expect files.read(s43r_path) to be s43r_log
+    set s43r_stale_a to BtopState.lock_payload_for_root(99999999, "stale-a", s43r_root)
+    set s43r_stale_b to BtopState.lock_payload_for_root(99999998, "stale-b", s43r_root)
+    set s43r_stale_log to json.stringify(s43r_stale_a) + "\n" + json.stringify(s43r_stale_b) + "\n"
+    set s43r_extra_log to s43r_stale_log + json.stringify(s43r_new) + "\n"
+    files.write(s43r_path, s43r_extra_log)
+    set s43r_stale_retire to BtopState.retire_lock_file_stale_log(s43r_path, [s43r_stale_a, s43r_stale_b], s43r_root, 0)
+    expect s43r_stale_retire.ok to be no
+    expect files.read(s43r_path) to be s43r_extra_log
+    files.write(s43r_path, s43r_stale_log)
+    set s43r_take to BtopState.acquire_lock(s43r_path, 11111, "stale-compact", s43r_root)
+    expect s43r_take.ok to be yes
+    expect s43r_take.stale to be yes
+    expect length(BtopState.read_lock_records(s43r_path).records) to be 1
+    expect BtopState.read_lock(s43r_path).owner.session to be "stale-compact"
+    expect BtopState.release_lock_session_for_root(s43r_path, 11111, "stale-compact", s43r_root).ok to be yes
+    set s43r_torn_owner to BtopState.lock_payload_for_root(11111, "torn-sole", s43r_root)
+    files.write(s43r_path, json.stringify(s43r_torn_owner) + "\n" + "{\"pid\":")
+    set s43r_torn_retire to BtopState.retire_lock_file_checked(s43r_path, s43r_torn_owner)
+    expect s43r_torn_retire.ok to be yes
+    expect files.exists(s43r_path) to be no
+    BtopState.remove_file_quiet(s43r_path)
+end
+
+test "btop slice43: custom proc-root recovery is threaded and root-scoped"
+    import btop_core
+    import BtopState
+    set s43c_nonce to text.replace(uuid.generate(), "-", "")
+    set s43c_prefix to "tests/fixtures/tmp-btop-s43-recover-" + s43c_nonce
+    set s43c_path to s43c_prefix + ".ckpt"
+    BtopState.remove_file_quiet(s43c_path)
+    BtopState.remove_file_quiet(s43c_path + ".bak")
+    set s43c_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set s43c_history to btop_core.initial_history(2)
+    set s43c_history to btop_core.update_history_with_baseline(s43c_history, 1, 2, 3, [], s43c_snapshot)
+    expect s43c_history.baseline is not nothing to be yes
+    expect s43c_history.baseline.proc_root to be "tests/fixtures/proc"
+    set s43c_options to btop_core.parse_args(["--capacity=2", "--interval=0.01", "--no-lock"])
+    set s43c_line to BtopState.format_checkpoint(BtopState.checkpoint_payload(s43c_history, s43c_options))
+    files.write(s43c_path, s43c_line)
+    set s43c_match to BtopState.load_or_recover_checkpoint_for_root(s43c_path, 2, no, "tests/fixtures/proc")
+    expect s43c_match.ok to be yes
+    expect s43c_match.history.baseline is not nothing to be yes
+    expect s43c_match.history.baseline.proc_root to be "tests/fixtures/proc"
+    set s43c_match_slash to BtopState.load_or_recover_checkpoint_for_root(s43c_path, 2, no, "tests/fixtures/proc/")
+    expect s43c_match_slash.history.baseline is not nothing to be yes
+    set s43c_mismatch to BtopState.load_or_recover_checkpoint_for_root(s43c_path, 2, no, "tests/fixtures/fake-proc")
+    expect s43c_mismatch.ok to be yes
+    expect s43c_mismatch.history.baseline to be nothing
+    set s43c_open_opts to btop_core.parse_args(["--interval=0.01", "--no-lock", "--capacity=2", "--history=" + s43c_path, "--proc-root=tests/fixtures/proc"])
+    set s43c_open to btop_core.open_history(s43c_open_opts)
+    expect s43c_open.history.baseline is not nothing to be yes
+    expect s43c_open.history.baseline.proc_root to be "tests/fixtures/proc"
+    set s43c_open_other_opts to btop_core.parse_args(["--interval=0.01", "--no-lock", "--capacity=2", "--history=" + s43c_path, "--proc-root=tests/fixtures/fake-proc"])
+    set s43c_open_other to btop_core.open_history(s43c_open_other_opts)
+    expect s43c_open_other.history.baseline to be nothing
+    // Backup restoration under the custom root recovers and preserves the
+    // matching root-scoped baseline.
+    files.write(s43c_path + ".bak", s43c_line)
+    files.write(s43c_path, "not a checkpoint\n")
+    set s43c_restore to BtopState.restore_backup_for_root(s43c_path, yes, "tests/fixtures/proc")
+    expect s43c_restore.ok to be yes
+    expect s43c_restore.restored to be yes
+    set s43c_restored_load to BtopState.load_or_recover_checkpoint_for_root(s43c_path, 2, no, "tests/fixtures/proc")
+    expect s43c_restored_load.ok to be yes
+    expect s43c_restored_load.history.baseline is not nothing to be yes
+    for each s43c_leftover in path.list("tests/fixtures")
+        if text.starts_with(s43c_leftover, "tmp-btop-s43-recover-" + s43c_nonce) then
+            BtopState.remove_file_quiet("tests/fixtures/" + s43c_leftover)
+        end
+    end
+end
+
+test "btop slice43: lock path hardening fails closed on symlinks and non-regular files"
+    import BtopState
+    set s43h_root to "tests/fixtures/fake-proc-liveness"
+    set s43h_target_before to files.read("tests/fixtures/proc/stat")
+    set s43h_heartbeat to BtopState.heartbeat_lock("tests/fixtures/symlink-state.ckpt", 11111, "sess")
+    expect s43h_heartbeat.ok to be no
+    expect text.contains(s43h_heartbeat.message, "non-regular") to be yes
+    set s43h_release to BtopState.release_lock_session_for_root("tests/fixtures/symlink-state.ckpt", 11111, "sess", s43h_root)
+    expect s43h_release.ok to be no
+    expect text.contains(s43h_release.message, "non-regular") to be yes
+    set s43h_retire to BtopState.retire_lock_file_checked("tests/fixtures/symlink-state.ckpt", nothing)
+    expect s43h_retire.ok to be no
+    expect text.contains(s43h_retire.message, "non-regular") to be yes
+    set s43h_dir_acquire to BtopState.acquire_lock_with_force("tests/fixtures/symlink-dir/s43-escape.lock", 11111, "sess", s43h_root, 0, yes)
+    expect s43h_dir_acquire.ok to be no
+    expect files.exists("tests/fixtures/proc/s43-escape.lock") to be no
+    set s43h_write to BtopState.write_exclusive_file("tests/fixtures/symlink-dir/s43-wef.txt", "evil")
+    expect s43h_write.ok to be no
+    expect files.exists("tests/fixtures/proc/s43-wef.txt") to be no
+    set s43h_status to BtopState.lock_status("tests/fixtures/symlink-state.ckpt", s43h_root)
+    expect s43h_status.valid to be no
+    expect files.exists("tests/fixtures/symlink-state.ckpt") to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s43h_target_before
+end

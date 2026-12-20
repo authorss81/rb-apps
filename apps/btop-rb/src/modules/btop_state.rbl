@@ -851,13 +851,21 @@ module BtopState
     end
 
     to clamp_value(clamp_value_value, clamp_value_low, clamp_value_high)
-        if clamp_value_value < clamp_value_low then
-            give back clamp_value_low
+        // Fail closed on non-number and non-finite bounds/values: NaN/Infinity
+        // or hostile types must never propagate or be compared directly.
+        set clamp_safe_low to finite_number(clamp_value_low, 0)
+        set clamp_safe_high to finite_number(clamp_value_high, clamp_safe_low)
+        if clamp_safe_high < clamp_safe_low then
+            set clamp_safe_high to clamp_safe_low
         end
-        if clamp_value_value > clamp_value_high then
-            give back clamp_value_high
+        set clamp_safe_value to finite_number(clamp_value_value, clamp_safe_low)
+        if clamp_safe_value < clamp_safe_low then
+            give back clamp_safe_low
         end
-        give back clamp_value_value
+        if clamp_safe_value > clamp_safe_high then
+            give back clamp_safe_high
+        end
+        give back clamp_safe_value
     end
 
     to utf8_sequence_length(usl_byte)
@@ -922,6 +930,21 @@ module BtopState
         give back yes
     end
 
+    to session_valid(sv_value)
+        // Single shared session rule for core/state: non-empty, control-free,
+        // and bounded by UTF-8 BYTES (not characters) by text_within_limit.
+        if is_text(sv_value) is no then
+            give back no
+        end
+        if text.trim(sv_value) is "" then
+            give back no
+        end
+        if text_within_limit(sv_value, MAX_STATE_TEXT_LENGTH) is no then
+            give back no
+        end
+        give back yes
+    end
+
     to core_slot_name_valid(csn_name)
         if is_text(csn_name) is no then
             give back no
@@ -929,6 +952,8 @@ module BtopState
         if length(csn_name) > 32 then
             give back no
         end
+        // Padded decimal suffixes remain distinct logical IDs with
+        // collision-free slots rather than collapsing onto an unpadded core.
         give back regex.is_match(csn_name, "\\Acpu[0-9]{1,4}\\z")
     end
 
@@ -1366,9 +1391,16 @@ module BtopState
         // checkpoints or summaries.
         set hcv_current to 0
         if is_text(hcv_value) then
-            set hcv_current to integer_or_value(hcv_value, nothing)
+            // Pre-cap untrusted metadata text before trim/regex scans so an
+            // overlong counter cannot force an unbounded scan. Overlong digit
+            // runs still saturate below; overlong junk fails closed to 0.
+            set hcv_text to hcv_value
+            if text_chars(hcv_text) > MAX_STATE_TEXT_LENGTH then
+                set hcv_text to text.slice(hcv_text, 0, MAX_STATE_TEXT_LENGTH)
+            end
+            set hcv_current to integer_or_value(hcv_text, nothing)
             if hcv_current is nothing then
-                set hcv_trimmed to text.trim(hcv_value)
+                set hcv_trimmed to text.trim(hcv_text)
                 if regex.is_match(hcv_trimmed, "\\A[0-9]+\\z") then
                     set hcv_strip to 0
                     while hcv_strip < length(hcv_trimmed) - 1 and text.slice(hcv_trimmed, hcv_strip, 1) is "0"
@@ -2677,9 +2709,18 @@ module BtopState
             set wef_result.message to "invalid content"
             give back wef_result
         end
+        if path_parent_has_symlink(wef_path) is yes then
+            set wef_result.message to "refusing to create file through a symlinked directory"
+            give back wef_result
+        end
         try
             set wef_created to files.create_exclusive(wef_path, wef_content)
             if wef_created is yes then
+                set wef_created_stat to path_stat_status(wef_path)
+                if wef_created_stat.ok is no or wef_created_stat.is_symlink is yes or wef_created_stat.kind is not "file" then
+                    set wef_result.message to "created path is not a regular file"
+                    give back wef_result
+                end
                 set wef_result.ok to yes
                 set wef_result.path to wef_path
             else
@@ -3210,9 +3251,145 @@ module BtopState
         give back yes
     end
 
-    to history_payload(history_payload_history)
+    to history_payload_value_sanitized(hpvs_value)
+        if is_number(hpvs_value) is no then
+            give back 0
+        end
+        set hpvs_number to finite_number(hpvs_value, 0)
+        if hpvs_number < 0 then
+            give back 0
+        end
+        if hpvs_number > 100 then
+            give back 100
+        end
+        give back hpvs_number
+    end
+
+    to history_payload_values(hpv_values, hpv_capacity)
+        set hpv_out to []
+        if is_list(hpv_values) is no then
+            give back hpv_out
+        end
+        set hpv_cap to integer_or_value(hpv_capacity, MIN_HISTORY_CAPACITY)
+        set hpv_cap to clamp_value(hpv_cap, MIN_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY)
+        set hpv_count to length(hpv_values)
+        set hpv_start to 0
+        if hpv_count > hpv_cap then
+            set hpv_start to hpv_count - hpv_cap
+        end
+        set hpv_index to 0
+        for each hpv_value in hpv_values
+            if hpv_index >= hpv_start and length(hpv_out) < hpv_cap then
+                set hpv_out to push(hpv_out, history_payload_value_sanitized(hpv_value))
+            end
+            set hpv_index to hpv_index + 1
+        end
+        give back hpv_out
+    end
+
+    to history_payload_cores(hpc_cores, hpc_capacity)
+        set hpc_out to []
+        if is_list(hpc_cores) is no then
+            give back hpc_out
+        end
+        set hpc_seen to []
+        set hpc_scanned to 0
+        for each hpc_core in hpc_cores
+            if length(hpc_out) >= MAX_CORES or hpc_scanned >= MAX_STATE_LINES then
+                break
+            end
+            set hpc_scanned to hpc_scanned + 1
+            if is_record(hpc_core) is yes then
+                set hpc_name to text_field(hpc_core, "name", "")
+                if core_slot_name_valid(hpc_name) is yes then
+                    set hpc_duplicate to no
+                    for each hpc_known in hpc_seen
+                        if hpc_known is hpc_name then
+                            set hpc_duplicate to yes
+                        end
+                    end
+                    if hpc_duplicate is no and length(hpc_out) < MAX_CORES then
+                        set hpc_seen to push(hpc_seen, hpc_name)
+                        set hpc_values to history_payload_values(field(hpc_core, "values", []), hpc_capacity)
+                        set hpc_out to push(hpc_out, {name: hpc_name, values: hpc_values})
+                    end
+                end
+            end
+        end
+        give back hpc_out
+    end
+
+    to history_payload_baseline(hpb_baseline)
+        if baseline_valid(hpb_baseline) is yes then
+            give back hpb_baseline
+        end
+        give back nothing
+    end
+
+    to history_payload_capacity_value(hpcv_history, hpcv_fallback)
+        set hpcv_raw to integer_or_value(field(hpcv_history, "capacity", nothing), nothing)
+        if hpcv_raw is nothing then
+            set hpcv_raw to integer_or_value(hpcv_fallback, 60)
+        end
+        if hpcv_raw is nothing then
+            set hpcv_raw to 60
+        end
+        give back clamp_value(hpcv_raw, MIN_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY)
+    end
+
+    to history_payload_with_capacity(history_payload_history, history_payload_capacity)
+        set history_payload_capacity_safe to clamp_value(integer_or_value(history_payload_capacity, MIN_HISTORY_CAPACITY), MIN_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY)
         set history_payload_meta to sanitize_history_metadata(history_payload_history)
-        give back {capacity: number_field(history_payload_history, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_payload_history, "cpu", []), mem: field(history_payload_history, "mem", []), swap: field(history_payload_history, "swap", []), cores: field(history_payload_history, "cores", []), baseline: field(history_payload_history, "baseline", nothing), session: history_payload_meta.session, started_at: history_payload_meta.started_at, stats: {saves: history_payload_meta.saves, errors: history_payload_meta.errors, loads: history_payload_meta.loads, corruptions: history_payload_meta.corruptions}}
+        set history_payload_session to history_session_payload_value(history_payload_history, history_payload_meta)
+        give back {capacity: history_payload_capacity_safe, cpu: history_payload_values(field(history_payload_history, "cpu", []), history_payload_capacity_safe), mem: history_payload_values(field(history_payload_history, "mem", []), history_payload_capacity_safe), swap: history_payload_values(field(history_payload_history, "swap", []), history_payload_capacity_safe), cores: history_payload_cores(field(history_payload_history, "cores", []), history_payload_capacity_safe), baseline: history_payload_baseline(field(history_payload_history, "baseline", nothing)), session: history_payload_session, started_at: history_payload_meta.started_at, stats: {saves: history_payload_meta.saves, errors: history_payload_meta.errors, loads: history_payload_meta.loads, corruptions: history_payload_meta.corruptions}}
+    end
+
+    to history_payload(history_payload_history)
+        give back history_payload_with_capacity(history_payload_history, history_payload_capacity_value(history_payload_history, MIN_HISTORY_CAPACITY))
+    end
+
+    to checkpoint_options_sanitized(cos_options)
+        // Sanitize every emitted option so a malformed direct caller cannot
+        // produce a checkpoint that fails its own validation or encodes a zero
+        // busy-loop interval, out-of-range width/page size, unknown style, or
+        // overlong app version.
+        set cos_interval to clamp_value(finite_number(number_field(cos_options, "interval", 1), 1), MIN_INTERVAL, MAX_INTERVAL)
+        set cos_width to clamp_value(math.floor(finite_number(number_field(cos_options, "width", 52), 52)), 20, MAX_WIDTH)
+        set cos_page_size to clamp_value(math.floor(finite_number(number_field(cos_options, "page_size", 8), 8)), 1, MAX_PAGE_SIZE)
+        set cos_style to text_field(cos_options, "style", "block")
+        if cos_style is not "block" and cos_style is not "ascii" then
+            set cos_style to "block"
+        end
+        set cos_app_version to history_metadata_text(text_field(cos_options, "app_version", STATE_APP_VERSION))
+        give back {width: cos_width, page_size: cos_page_size, style: cos_style, interval: cos_interval, app_version: cos_app_version}
+    end
+
+    to history_session_payload_value(hspv_history, hspv_meta)
+        set hspv_session to hspv_meta.session
+        // Control-free overlong sessions are preserved so checkpoint_valid
+        // rejects the payload instead of silently masking an invalid session
+        // by truncating it during emission. Sessions with control chars are
+        // still sanitized here (slice36 self-generated checkpoint contract).
+        set hspv_session_raw to field(hspv_history, "session", nothing)
+        if is_text(hspv_session_raw) is yes and state_has_control_chars(hspv_session_raw) is no and (text_chars(hspv_session_raw) > MAX_STATE_TEXT_LENGTH or length(bytes.from_text(hspv_session_raw)) > MAX_STATE_TEXT_LENGTH) then
+            set hspv_session to hspv_session_raw
+        end
+        give back hspv_session
+    end
+
+    to history_payload_raw_valid(hpv_history, hpv_options)
+        // save_checkpoint historically rejects malformed persisted history
+        // (out-of-range samples, zero capacity, oversized core sample budgets)
+        // instead of silently sanitizing a user's corrupted checkpoint data.
+        // Validate the raw payload parts before checkpoint_payload clamps them
+        // for direct emission, while still normalizing options (slice31 raw
+        // interval=0) and metadata that history_payload always sanitized.
+        set hpv_meta to sanitize_history_metadata(hpv_history)
+        set hpv_session to history_session_payload_value(hpv_history, hpv_meta)
+        set hpv_capacity to field(hpv_history, "capacity", MIN_HISTORY_CAPACITY)
+        set hpv_config to checkpoint_options_sanitized(hpv_options)
+        set hpv_payload to {version: STATE_VERSION, app: STATE_APP, app_version: hpv_config.app_version, saved_at: "1970-01-01 00:00:00", epoch: 0, interval: hpv_config.interval, payload: {capacity: hpv_capacity, cpu: field(hpv_history, "cpu", []), mem: field(hpv_history, "mem", []), swap: field(hpv_history, "swap", []), cores: field(hpv_history, "cores", []), baseline: field(hpv_history, "baseline", nothing), session: hpv_session, started_at: hpv_meta.started_at, stats: {saves: hpv_meta.saves, errors: hpv_meta.errors, loads: hpv_meta.loads, corruptions: hpv_meta.corruptions}}, config: {width: hpv_config.width, page_size: hpv_config.page_size, capacity: hpv_capacity, style: hpv_config.style, interval: hpv_config.interval}}
+        give back checkpoint_valid(hpv_payload)
     end
 
     to checkpoint_payload(checkpoint_payload_history, checkpoint_payload_options)
@@ -3222,12 +3399,9 @@ module BtopState
         // persist it while the CLI option still holds the default, so deriving
         // config.capacity from the option alone broke checkpoint_valid's
         // config/payload capacity equality invariant on the next save.
-        set checkpoint_payload_capacity to number_field(checkpoint_payload_history, "capacity", number_field(checkpoint_payload_options, "capacity", 60))
-        // Sanitize the emitted interval so a malformed direct caller cannot
-        // produce a checkpoint that fails its own validation or encodes a zero
-        // busy-loop interval.
-        set checkpoint_payload_interval to clamp_value(finite_number(number_field(checkpoint_payload_options, "interval", 1), 1), MIN_INTERVAL, MAX_INTERVAL)
-        give back {version: STATE_VERSION, app: STATE_APP, app_version: text_field(checkpoint_payload_options, "app_version", "0.2.0"), saved_at: time.format(checkpoint_payload_now.seconds, "%Y-%m-%d %H:%M:%S"), epoch: checkpoint_payload_now.seconds, interval: checkpoint_payload_interval, payload: history_payload(checkpoint_payload_history), config: {width: number_field(checkpoint_payload_options, "width", 52), page_size: number_field(checkpoint_payload_options, "page_size", 8), capacity: checkpoint_payload_capacity, style: text_field(checkpoint_payload_options, "style", "block"), interval: checkpoint_payload_interval}}
+        set checkpoint_payload_capacity to history_payload_capacity_value(checkpoint_payload_history, number_field(checkpoint_payload_options, "capacity", 60))
+        set checkpoint_payload_config to checkpoint_options_sanitized(checkpoint_payload_options)
+        give back {version: STATE_VERSION, app: STATE_APP, app_version: checkpoint_payload_config.app_version, saved_at: time.format(checkpoint_payload_now.seconds, "%Y-%m-%d %H:%M:%S"), epoch: checkpoint_payload_now.seconds, interval: checkpoint_payload_config.interval, payload: history_payload_with_capacity(checkpoint_payload_history, checkpoint_payload_capacity), config: {width: checkpoint_payload_config.width, page_size: checkpoint_payload_config.page_size, capacity: checkpoint_payload_capacity, style: checkpoint_payload_config.style, interval: checkpoint_payload_config.interval}}
     end
 
     to format_checkpoint(format_checkpoint_payload)
@@ -3415,7 +3589,10 @@ module BtopState
             if is_text(checkpoint_valid_session) is no then
                 give back no
             end
-            if text_within_limit(checkpoint_valid_session, MAX_STATE_TEXT_LENGTH) is no then
+            if checkpoint_valid_session is "" then
+                // Fresh/empty history may be persisted before a session is
+                // assigned; non-empty sessions must satisfy the shared rule.
+            else if session_valid(checkpoint_valid_session) is no then
                 give back no
             end
         end
@@ -3562,7 +3739,52 @@ module BtopState
 
     // ---- Checkpoint IO and recovery --------------------------------------
 
-    to read_checkpoint(read_checkpoint_path)
+    to recovery_proc_root(rpr_root)
+        if is_text(rpr_root) is no then
+            give back "/proc"
+        end
+        set rpr_clean to trim_trailing_slashes(text.trim(rpr_root))
+        if rpr_clean is "" then
+            give back "/proc"
+        end
+        give back rpr_clean
+    end
+
+    to recovery_history_for_root(rhfr_history, rhfr_root)
+        if is_record(rhfr_history) is no then
+            give back rhfr_history
+        end
+        set rhfr_baseline to field(rhfr_history, "baseline", nothing)
+        if is_record(rhfr_baseline) is no then
+            give back rhfr_history
+        end
+        set rhfr_saved_root to field(rhfr_baseline, "proc_root", nothing)
+        if rhfr_saved_root is nothing then
+            set rhfr_saved_root to "/proc"
+        else if is_text(rhfr_saved_root) is no then
+            set rhfr_saved_root to "/proc"
+        else
+            set rhfr_saved_root to trim_trailing_slashes(text.trim(rhfr_saved_root))
+            if rhfr_saved_root is "" then
+                set rhfr_saved_root to "/proc"
+            end
+        end
+        set rhfr_root_clean to recovery_proc_root(rhfr_root)
+        if rhfr_saved_root is rhfr_root_clean then
+            give back rhfr_history
+        end
+        // A persisted baseline captured under a different proc root must not
+        // be reused across roots. Drop it so collection starts a fresh root-
+        // scoped baseline under the configured proc root.
+        set rhfr_clone to clone_state(rhfr_history)
+        if is_record(rhfr_clone) is no then
+            give back rhfr_history
+        end
+        set rhfr_clone.baseline to nothing
+        give back rhfr_clone
+    end
+
+    to read_checkpoint_for_root(read_checkpoint_path, read_checkpoint_proc_root)
         if is_text(read_checkpoint_path) is no then
             give back {ok: no, kind: "invalid", payload: nothing, history: nothing, message: "no checkpoint path given"}
         end
@@ -3584,7 +3806,7 @@ module BtopState
         if files.exists(read_checkpoint_path) is no then
             give back {ok: no, kind: "missing", payload: nothing, history: nothing, message: "checkpoint not found: " + read_checkpoint_path}
         end
-        set read_checkpoint_content to read_text_status(read_checkpoint_path)
+        set read_checkpoint_content to read_text_status_limited_for_root(read_checkpoint_path, MAX_STATE_BYTES, read_checkpoint_proc_root)
         if read_checkpoint_content.ok is no then
             if read_checkpoint_content.too_large is yes then
                 give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "checkpoint is too large"}
@@ -3620,12 +3842,21 @@ module BtopState
     end
 
 
-    to checkpoint_path_managed(managed_path)
+
+    to read_checkpoint(read_checkpoint_path)
+        give back read_checkpoint_for_root(read_checkpoint_path, "")
+    end
+
+    to checkpoint_path_managed_for_root(managed_path, managed_root)
         // Managed detection must be exactly as strict as read_checkpoint:
         // checksum, schema, size/type, and zero non-blank trailing lines. A
         // valid first line plus arbitrary trailing garbage is NOT managed.
-        set managed_checked to read_checkpoint(managed_path)
+        set managed_checked to read_checkpoint_for_root(managed_path, managed_root)
         give back managed_checked.ok is yes
+    end
+
+    to checkpoint_path_managed(managed_path)
+        give back checkpoint_path_managed_for_root(managed_path, "")
     end
 
     to backup_checkpoint_with_force(backup_checkpoint_path, backup_checkpoint_force)
@@ -3718,8 +3949,8 @@ module BtopState
         give back backup_checkpoint_with_force(backup_checkpoint_path, no)
     end
 
-    to checkpoint_path_recoverable(managed_path)
-        if checkpoint_path_managed(managed_path) is yes then
+    to checkpoint_path_recoverable_for_root(managed_path, managed_root)
+        if checkpoint_path_managed_for_root(managed_path, managed_root) is yes then
             give back yes
         end
         if is_text(managed_path) is no then
@@ -3734,13 +3965,17 @@ module BtopState
         if files.exists(managed_path) is no then
             give back no
         end
-        set managed_rec_read to read_text_status(managed_path)
+        set managed_rec_read to read_text_status_limited_for_root(managed_path, MAX_STATE_BYTES, managed_root)
         if managed_rec_read.ok is yes then
             if checkpoint_envelope_shaped(managed_rec_read.text) is yes then
                 give back yes
             end
         end
         give back no
+    end
+
+    to checkpoint_path_recoverable(managed_path)
+        give back checkpoint_path_recoverable_for_root(managed_path, "")
     end
 
     to checkpoint_path_rotatable(managed_path)
@@ -3861,8 +4096,9 @@ module BtopState
         if path_valid(save_checkpoint_path) is no then
             give back {ok: no, history: save_checkpoint_history, message: "invalid path"}
         end
+        set save_checkpoint_raw_valid to history_payload_raw_valid(save_checkpoint_history, save_checkpoint_options)
         set save_checkpoint_payload to checkpoint_payload(save_checkpoint_history, save_checkpoint_options)
-        if checkpoint_valid(save_checkpoint_payload) is no then
+        if save_checkpoint_raw_valid is no or checkpoint_valid(save_checkpoint_payload) is no then
             set save_checkpoint_invalid to clone_state(save_checkpoint_history)
             if is_record(save_checkpoint_invalid) is no then
                 set save_checkpoint_invalid to empty_history_record(number_field(save_checkpoint_history, "capacity", MIN_HISTORY_CAPACITY), bounded_counter_increment(number_field(save_checkpoint_history, "errors", 0)))
@@ -3928,7 +4164,7 @@ module BtopState
         give back quarantine_target_candidate
     end
 
-    to quarantine_checkpoint_with_force(quarantine_checkpoint_path, quarantine_checkpoint_force)
+    to quarantine_checkpoint_with_force_for_root(quarantine_checkpoint_path, quarantine_checkpoint_force, quarantine_checkpoint_proc_root)
         if is_text(quarantine_checkpoint_path) is no then
             give back ""
         end
@@ -3942,7 +4178,7 @@ module BtopState
             give back ""
         end
         if quarantine_checkpoint_force is not yes then
-            if checkpoint_path_recoverable(quarantine_checkpoint_path) is no then
+            if checkpoint_path_recoverable_for_root(quarantine_checkpoint_path, quarantine_checkpoint_proc_root) is no then
                 give back ""
             end
         end
@@ -3954,7 +4190,7 @@ module BtopState
             give back ""
         end
         if quarantine_checkpoint_force is not yes then
-            if checkpoint_path_recoverable(quarantine_checkpoint_path) is no then
+            if checkpoint_path_recoverable_for_root(quarantine_checkpoint_path, quarantine_checkpoint_proc_root) is no then
                 give back ""
             end
         end
@@ -3969,6 +4205,10 @@ module BtopState
             give back ""
         end
         give back quarantine_checkpoint_target
+    end
+
+    to quarantine_checkpoint_with_force(quarantine_checkpoint_path, quarantine_checkpoint_force)
+        give back quarantine_checkpoint_with_force_for_root(quarantine_checkpoint_path, quarantine_checkpoint_force, "")
     end
 
     to quarantine_checkpoint(quarantine_checkpoint_path)
@@ -4129,7 +4369,7 @@ module BtopState
         give back {ok: yes, removed: prune_quarantine_removed, message: ""}
     end
 
-    to recover_missing_primary(recover_missing_primary_target, recover_missing_primary_backup_path)
+    to recover_missing_primary_for_root(recover_missing_primary_target, recover_missing_primary_backup_path, recover_missing_primary_proc_root)
         if path_valid(recover_missing_primary_target) is no then
             give back no
         end
@@ -4139,7 +4379,7 @@ module BtopState
         if files.exists(recover_missing_primary_target) is yes then
             give back no
         end
-        set recover_missing_primary_content to read_text_status(recover_missing_primary_backup_path)
+        set recover_missing_primary_content to read_text_status_limited_for_root(recover_missing_primary_backup_path, MAX_STATE_BYTES, recover_missing_primary_proc_root)
         if recover_missing_primary_content.ok is no then
             give back no
         end
@@ -4157,19 +4397,27 @@ module BtopState
                 remove_file_quiet(recover_missing_primary_temporary)
                 give back no
             end
+            if path_parent_has_symlink(recover_missing_primary_target) is yes then
+                remove_file_quiet(recover_missing_primary_temporary)
+                give back no
+            end
             files.rename(recover_missing_primary_temporary, recover_missing_primary_target)
         catch recover_missing_primary_error
             remove_file_quiet(recover_missing_primary_temporary)
             give back no
         end
-        set recover_missing_primary_check to read_checkpoint(recover_missing_primary_target)
+        set recover_missing_primary_check to read_checkpoint_for_root(recover_missing_primary_target, recover_missing_primary_proc_root)
         if recover_missing_primary_check.ok is no then
             give back no
         end
         give back yes
     end
 
-    to restore_backup_with_force(restore_backup_path, restore_backup_force)
+    to recover_missing_primary(recover_missing_primary_target, recover_missing_primary_backup_path)
+        give back recover_missing_primary_for_root(recover_missing_primary_target, recover_missing_primary_backup_path, "")
+    end
+
+    to restore_backup_with_force_for_root(restore_backup_path, restore_backup_force, restore_backup_proc_root)
         if is_text(restore_backup_path) is no then
             give back {ok: no, restored: no, quarantined: "", message: "no checkpoint path given"}
         end
@@ -4186,22 +4434,22 @@ module BtopState
         if files.exists(restore_backup_backup_path) is no then
             give back {ok: no, restored: no, quarantined: "", message: "backup not found: " + restore_backup_backup_path}
         end
-        set restore_backup_primary to read_checkpoint(restore_backup_path)
+        set restore_backup_primary to read_checkpoint_for_root(restore_backup_path, restore_backup_proc_root)
         if restore_backup_primary.ok is yes then
             give back {ok: yes, restored: no, quarantined: "", message: "primary checkpoint is valid"}
         end
-        set restore_backup_backup to read_checkpoint(restore_backup_backup_path)
+        set restore_backup_backup to read_checkpoint_for_root(restore_backup_backup_path, restore_backup_proc_root)
         if restore_backup_backup.ok is no then
             give back {ok: no, restored: no, quarantined: "", message: "backup is not valid: " + restore_backup_backup.message}
         end
         if files.exists(restore_backup_path) is yes then
             if restore_backup_force is not yes then
-                if checkpoint_path_recoverable(restore_backup_path) is no then
+                if checkpoint_path_recoverable_for_root(restore_backup_path, restore_backup_proc_root) is no then
                     give back {ok: no, restored: no, quarantined: "", message: "refusing to replace non-checkpoint file " + restore_backup_path + " without --force"}
                 end
             end
         end
-        set restore_backup_content to read_text_status(restore_backup_backup_path)
+        set restore_backup_content to read_text_status_limited_for_root(restore_backup_backup_path, MAX_STATE_BYTES, restore_backup_proc_root)
         if restore_backup_content.ok is no then
             give back {ok: no, restored: no, quarantined: "", message: "cannot read backup: " + restore_backup_content.message}
         end
@@ -4212,13 +4460,13 @@ module BtopState
         set restore_backup_temporary to restore_backup_temp.path
         if files.exists(restore_backup_path) is yes then
             if restore_backup_force is not yes then
-                if checkpoint_path_recoverable(restore_backup_path) is no then
+                if checkpoint_path_recoverable_for_root(restore_backup_path, restore_backup_proc_root) is no then
                     remove_file_quiet(restore_backup_temporary)
                     give back {ok: no, restored: no, quarantined: "", message: "refusing to replace non-checkpoint file " + restore_backup_path + " without --force"}
                 end
             end
         end
-        set restore_backup_quarantined to quarantine_checkpoint_with_force(restore_backup_path, restore_backup_force)
+        set restore_backup_quarantined to quarantine_checkpoint_with_force_for_root(restore_backup_path, restore_backup_force, restore_backup_proc_root)
         if files.exists(restore_backup_path) is yes then
             remove_file_quiet(restore_backup_temporary)
             give back {ok: no, restored: no, quarantined: restore_backup_quarantined, message: "cannot replace existing checkpoint " + restore_backup_path}
@@ -4229,7 +4477,7 @@ module BtopState
             remove_file_quiet(restore_backup_temporary)
             give back {ok: no, restored: no, quarantined: restore_backup_quarantined, message: "cannot repair checkpoint: " + restore_backup_problem.message}
         end
-        set restore_backup_verify to read_checkpoint(restore_backup_path)
+        set restore_backup_verify to read_checkpoint_for_root(restore_backup_path, restore_backup_proc_root)
         if restore_backup_verify.ok is no then
             give back {ok: no, restored: no, quarantined: restore_backup_quarantined, message: "cannot verify repaired checkpoint: " + restore_backup_verify.message}
         end
@@ -4237,15 +4485,20 @@ module BtopState
         give back {ok: yes, restored: yes, quarantined: restore_backup_quarantined, message: ""}
     end
 
+
+    to restore_backup_with_force(restore_backup_path, restore_backup_force)
+        give back restore_backup_with_force_for_root(restore_backup_path, restore_backup_force, "")
+    end
+
     to restore_backup(restore_backup_path)
         give back restore_backup_with_force(restore_backup_path, no)
     end
 
     to restore_backup_for_root(restore_backup_root_path, restore_backup_root_force, restore_backup_root_proc)
-        give back restore_backup_with_force(restore_backup_root_path, restore_backup_root_force)
+        give back restore_backup_with_force_for_root(restore_backup_root_path, restore_backup_root_force, recovery_proc_root(restore_backup_root_proc))
     end
 
-    to load_or_recover_checkpoint_with_force(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity, load_or_recover_checkpoint_force)
+    to load_or_recover_checkpoint_with_force_for_root(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity, load_or_recover_checkpoint_force, load_or_recover_checkpoint_proc_root)
         set load_or_recover_checkpoint_fresh_capacity to clamp_value(math.floor(integer_or_value(load_or_recover_checkpoint_capacity, MIN_HISTORY_CAPACITY)), MIN_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY)
         set load_or_recover_checkpoint_fresh to {capacity: load_or_recover_checkpoint_fresh_capacity, cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: "", saves: 0, errors: 0, loads: 0, corruptions: 0}
         if is_text(load_or_recover_checkpoint_path) is no then
@@ -4263,9 +4516,9 @@ module BtopState
         if files.exists(load_or_recover_checkpoint_path) is no then
             set load_or_recover_checkpoint_backup_path to load_or_recover_checkpoint_path + BACKUP_SUFFIX
             if files.exists(load_or_recover_checkpoint_backup_path) is yes then
-                set load_or_recover_checkpoint_backup to read_checkpoint(load_or_recover_checkpoint_backup_path)
+                set load_or_recover_checkpoint_backup to read_checkpoint_for_root(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_proc_root)
                 if load_or_recover_checkpoint_backup.ok is yes then
-                    set load_or_recover_checkpoint_restore_ok to recover_missing_primary(load_or_recover_checkpoint_path, load_or_recover_checkpoint_backup_path)
+                    set load_or_recover_checkpoint_restore_ok to recover_missing_primary_for_root(load_or_recover_checkpoint_path, load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_proc_root)
                     if load_or_recover_checkpoint_restore_ok is yes then
                         give back {ok: yes, history: load_or_recover_checkpoint_backup.history, recovered: no, fresh: no, backup: "", backup_used: yes, read_error: no, message: ""}
                     end
@@ -4279,8 +4532,8 @@ module BtopState
                 if load_or_recover_checkpoint_backup.kind is "read_error" then
                     give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: load_or_recover_checkpoint_backup_path, backup_used: no, read_error: yes, message: load_or_recover_checkpoint_backup.message}
                 end
-                if checkpoint_path_recoverable(load_or_recover_checkpoint_backup_path) is yes or load_or_recover_checkpoint_force is yes then
-                    set load_or_recover_checkpoint_quarantined to quarantine_checkpoint_with_force(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_force)
+                if checkpoint_path_recoverable_for_root(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_proc_root) is yes or load_or_recover_checkpoint_force is yes then
+                    set load_or_recover_checkpoint_quarantined to quarantine_checkpoint_with_force_for_root(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_force, load_or_recover_checkpoint_proc_root)
                     prune_quarantine(load_or_recover_checkpoint_backup_path, QUARANTINE_KEEP)
                     set load_or_recover_checkpoint_recovered to clone_state(load_or_recover_checkpoint_fresh)
                     if is_record(load_or_recover_checkpoint_recovered) is no then
@@ -4293,22 +4546,22 @@ module BtopState
             end
             give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: no, message: ""}
         end
-        set load_or_recover_checkpoint_loaded to read_checkpoint(load_or_recover_checkpoint_path)
+        set load_or_recover_checkpoint_loaded to read_checkpoint_for_root(load_or_recover_checkpoint_path, load_or_recover_checkpoint_proc_root)
         if load_or_recover_checkpoint_loaded.ok is yes then
             give back {ok: yes, history: load_or_recover_checkpoint_loaded.history, recovered: no, fresh: no, backup: "", backup_used: no, read_error: no, message: ""}
         end
         if load_or_recover_checkpoint_loaded.kind is "read_error" then
             give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: yes, message: load_or_recover_checkpoint_loaded.message}
         end
-        if checkpoint_path_recoverable(load_or_recover_checkpoint_path) is no and load_or_recover_checkpoint_force is not yes then
+        if checkpoint_path_recoverable_for_root(load_or_recover_checkpoint_path, load_or_recover_checkpoint_proc_root) is no and load_or_recover_checkpoint_force is not yes then
             give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: yes, message: "refusing to replace non-checkpoint file " + load_or_recover_checkpoint_path + " without --force"}
         end
         set load_or_recover_checkpoint_backup_path to load_or_recover_checkpoint_path + BACKUP_SUFFIX
-        set load_or_recover_checkpoint_backup_loaded to read_checkpoint(load_or_recover_checkpoint_backup_path)
-        set load_or_recover_checkpoint_backup to quarantine_checkpoint_with_force(load_or_recover_checkpoint_path, load_or_recover_checkpoint_force)
+        set load_or_recover_checkpoint_backup_loaded to read_checkpoint_for_root(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_proc_root)
+        set load_or_recover_checkpoint_backup to quarantine_checkpoint_with_force_for_root(load_or_recover_checkpoint_path, load_or_recover_checkpoint_force, load_or_recover_checkpoint_proc_root)
         prune_quarantine(load_or_recover_checkpoint_path, QUARANTINE_KEEP)
         if load_or_recover_checkpoint_backup_loaded.ok is yes then
-            set load_or_recover_checkpoint_restore_ok to recover_missing_primary(load_or_recover_checkpoint_path, load_or_recover_checkpoint_backup_path)
+            set load_or_recover_checkpoint_restore_ok to recover_missing_primary_for_root(load_or_recover_checkpoint_path, load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_proc_root)
             set load_or_recover_checkpoint_restored to clone_state(load_or_recover_checkpoint_backup_loaded.history)
             if is_record(load_or_recover_checkpoint_restored) is no then
                 set load_or_recover_checkpoint_restored to load_or_recover_checkpoint_fresh
@@ -4323,8 +4576,8 @@ module BtopState
         set load_or_recover_checkpoint_backup_quarantine to ""
         if files.exists(load_or_recover_checkpoint_backup_path) is yes then
             if load_or_recover_checkpoint_backup_loaded.kind is not "read_error" then
-                if checkpoint_path_recoverable(load_or_recover_checkpoint_backup_path) is yes or load_or_recover_checkpoint_force is yes then
-                    set load_or_recover_checkpoint_backup_quarantine to quarantine_checkpoint_with_force(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_force)
+                if checkpoint_path_recoverable_for_root(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_proc_root) is yes or load_or_recover_checkpoint_force is yes then
+                    set load_or_recover_checkpoint_backup_quarantine to quarantine_checkpoint_with_force_for_root(load_or_recover_checkpoint_backup_path, load_or_recover_checkpoint_force, load_or_recover_checkpoint_proc_root)
                     prune_quarantine(load_or_recover_checkpoint_backup_path, QUARANTINE_KEEP)
                 end
             end
@@ -4340,45 +4593,26 @@ module BtopState
         give back {ok: yes, history: load_or_recover_checkpoint_recovered, recovered: yes, fresh: yes, backup: load_or_recover_checkpoint_backup, backup_used: no, read_error: no, message: load_or_recover_checkpoint_loaded.message}
     end
 
+
+    to load_or_recover_checkpoint_with_force(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity, load_or_recover_checkpoint_force)
+        give back load_or_recover_checkpoint_with_force_for_root(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity, load_or_recover_checkpoint_force, "")
+    end
+
     to load_or_recover_checkpoint(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity)
         give back load_or_recover_checkpoint_with_force(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity, no)
     end
 
     to load_or_recover_checkpoint_for_root(load_or_recover_checkpoint_root_path, load_or_recover_checkpoint_root_capacity, load_or_recover_checkpoint_root_force, load_or_recover_checkpoint_root_proc)
-        give back load_or_recover_checkpoint_with_force(load_or_recover_checkpoint_root_path, load_or_recover_checkpoint_root_capacity, load_or_recover_checkpoint_root_force)
+        set load_or_recover_checkpoint_root_effective to recovery_proc_root(load_or_recover_checkpoint_root_proc)
+        set load_or_recover_checkpoint_root_result to load_or_recover_checkpoint_with_force_for_root(load_or_recover_checkpoint_root_path, load_or_recover_checkpoint_root_capacity, load_or_recover_checkpoint_root_force, load_or_recover_checkpoint_root_effective)
+        if is_record(load_or_recover_checkpoint_root_result) is yes then
+            set load_or_recover_checkpoint_root_history to recovery_history_for_root(field(load_or_recover_checkpoint_root_result, "history", nothing), load_or_recover_checkpoint_root_effective)
+            set load_or_recover_checkpoint_root_result.history to load_or_recover_checkpoint_root_history
+        end
+        give back load_or_recover_checkpoint_root_result
     end
 
     // ---- Cooperative single-instance lock --------------------------------
-
-    to lock_payload(lock_payload_pid, lock_payload_session)
-        set lock_payload_now to time.now().seconds
-        set lock_payload_pid_number to integer_or_value(lock_payload_pid, 0)
-        if lock_payload_pid_number < 0 or lock_payload_pid_number > STATE_MAX_SAFE_INTEGER then
-            set lock_payload_pid_number to 0
-        end
-        if math.floor(lock_payload_pid_number) is not lock_payload_pid_number then
-            set lock_payload_pid_number to 0
-        end
-        give back {pid: math.floor(lock_payload_pid_number), session: lock_payload_session, started_at: time.format(lock_payload_now, "%Y-%m-%d %H:%M:%S"), started_epoch: lock_payload_now, heartbeat: lock_payload_now, beats: 0, app: STATE_APP, version: STATE_APP_VERSION, proc_start: "", boot_id: ""}
-    end
-
-    to lock_payload_for_root(lpfr_pid, lpfr_session, lpfr_root)
-        set lpfr_payload to lock_payload(lpfr_pid, lpfr_session)
-        // Derive identity evidence from the configured proc root itself.
-        // Custom/bind-mounted proc roots are queried through that root instead
-        // of silently dropping start-time/boot-id identity; host and custom
-        // roots are never cross-checked against each other.
-        set lpfr_identity_root to "/proc"
-        if is_text(lpfr_root) and text.trim(lpfr_root) is not "" then
-            set lpfr_identity_root to text.trim(lpfr_root)
-        end
-        set lpfr_identity to proc_identity(lpfr_pid, lpfr_identity_root)
-        if lpfr_identity.available is yes then
-            set lpfr_payload.proc_start to lpfr_identity.start_time
-            set lpfr_payload.boot_id to lpfr_identity.boot_id
-        end
-        give back lpfr_payload
-    end
 
     to lock_valid(lock_valid_owner)
         if is_record(lock_valid_owner) is no then
@@ -4398,13 +4632,7 @@ module BtopState
             give back no
         end
         set lock_valid_session to field(lock_valid_owner, "session", nothing)
-        if is_text(lock_valid_session) is no then
-            give back no
-        end
-        if text.trim(lock_valid_session) is "" then
-            give back no
-        end
-        if text_within_limit(lock_valid_session, MAX_STATE_TEXT_LENGTH) is no then
+        if session_valid(lock_valid_session) is no then
             give back no
         end
         if has_field(lock_valid_owner, "app") is no then
@@ -4529,6 +4757,58 @@ module BtopState
         give back yes
     end
 
+
+    to lock_payload(lock_payload_pid, lock_payload_session)
+        // Validate all fields before constructing/writing. Invalid input fails
+        // closed with nothing instead of emitting a permanently invalid lock.
+        if is_number(lock_payload_pid) is no then
+            give back nothing
+        end
+        if finite_number(lock_payload_pid, nothing) is nothing then
+            give back nothing
+        end
+        if math.floor(lock_payload_pid) is not lock_payload_pid then
+            give back nothing
+        end
+        if lock_payload_pid <= 0 or lock_payload_pid > STATE_MAX_SAFE_INTEGER then
+            give back nothing
+        end
+        if session_valid(lock_payload_session) is no then
+            give back nothing
+        end
+        set lock_payload_now to time.now().seconds
+        set lock_payload_result to {pid: math.floor(lock_payload_pid), session: lock_payload_session, started_at: time.format(lock_payload_now, "%Y-%m-%d %H:%M:%S"), started_epoch: lock_payload_now, heartbeat: lock_payload_now, beats: 0, app: STATE_APP, version: STATE_APP_VERSION, proc_start: "", boot_id: ""}
+        if lock_valid(lock_payload_result) is no then
+            give back nothing
+        end
+        give back lock_payload_result
+    end
+
+    to lock_payload_for_root(lpfr_pid, lpfr_session, lpfr_root)
+        set lpfr_payload to lock_payload(lpfr_pid, lpfr_session)
+        if is_record(lpfr_payload) is no then
+            give back nothing
+        end
+        // Derive identity evidence from the configured proc root itself.
+        // Custom/bind-mounted proc roots are queried through that root instead
+        // of silently dropping start-time/boot-id identity; host and custom
+        // roots are never cross-checked against each other.
+        set lpfr_identity_root to "/proc"
+        if is_text(lpfr_root) and text.trim(lpfr_root) is not "" then
+            set lpfr_identity_root to text.trim(lpfr_root)
+        end
+        set lpfr_identity to proc_identity(lpfr_pid, lpfr_identity_root)
+        if lpfr_identity.available is yes then
+            set lpfr_payload.proc_start to lpfr_identity.start_time
+            set lpfr_payload.boot_id to lpfr_identity.boot_id
+        end
+        if lock_valid(lpfr_payload) is no then
+            give back nothing
+        end
+        give back lpfr_payload
+    end
+
+
     to read_lock_records(read_lock_records_path)
         // A lock is an append-ordered log. Normal locks contain one JSON record;
         // a concurrent acquisition may briefly append a second claim. Every
@@ -4641,14 +4921,20 @@ module BtopState
         give back yes
     end
 
-    to lock_owner_live(lol_owner, lol_root)
+    to lock_owner_liveness(lol_owner, lol_root)
+        // Tri-state liveness: live, dead, or unknown. Host /proc requires
+        // complete identity evidence (proc_start and boot_id); missing evidence
+        // is unknown/conflict and must never be treated as dead/stale.
+        if is_record(lol_owner) is no then
+            give back "dead"
+        end
         set lol_owner_pid to number_field(lol_owner, "pid", 0)
         if lol_owner_pid <= 0 or lol_owner_pid > STATE_MAX_SAFE_INTEGER then
-            give back no
+            give back "dead"
         end
         set lol_identity to proc_identity(lol_owner_pid, lol_root)
         if lol_identity.available is no or lol_identity.alive is no then
-            give back no
+            give back "dead"
         end
         // Verify against the same configured proc root that supplied the
         // identity fields. Host /proc remains strict (identity fields are
@@ -4658,33 +4944,42 @@ module BtopState
         set lol_owner_boot to text_field(lol_owner, "boot_id", "")
         if proc_root_is_host(lol_root) is yes then
             if lol_identity.start_time is "" then
-                give back no
+                give back "unknown"
             end
             if lol_owner_start is "" then
-                give back no
+                give back "unknown"
             end
             if lol_identity.start_time is not lol_owner_start then
-                give back no
+                give back "dead"
             end
-            if lol_identity.boot_id is not "" then
-                if lol_owner_boot is "" then
-                    give back no
-                end
-                if lol_identity.boot_id is not lol_owner_boot then
-                    give back no
-                end
+            if lol_identity.boot_id is "" then
+                give back "unknown"
+            end
+            if lol_owner_boot is "" then
+                give back "unknown"
+            end
+            if lol_identity.boot_id is not lol_owner_boot then
+                give back "dead"
             end
         else
             if lol_owner_start is not "" then
                 if lol_identity.start_time is "" or lol_identity.start_time is not lol_owner_start then
-                    give back no
+                    give back "dead"
                 end
                 if lol_owner_boot is not "" and lol_identity.boot_id is not "" and lol_identity.boot_id is not lol_owner_boot then
-                    give back no
+                    give back "dead"
                 end
+            else if lol_identity.boot_id is not "" then
+                // Custom roots that expose boot identity are strict too:
+                // missing owner identity evidence is an unknown conflict.
+                give back "unknown"
             end
         end
-        give back yes
+        give back "live"
+    end
+
+    to lock_owner_live(lol_owner, lol_root)
+        give back lock_owner_liveness(lol_owner, lol_root) is "live"
     end
 
     to lock_active_record(lock_active_record_records, lock_active_record_root, lock_active_record_max_age)
@@ -4692,7 +4987,13 @@ module BtopState
             give back nothing
         end
         for each lock_active_record_record in lock_active_record_records
-            if lock_owner_live(lock_active_record_record, lock_active_record_root) is yes then
+            set lock_active_record_liveness to lock_owner_liveness(lock_active_record_record, lock_active_record_root)
+            if lock_active_record_liveness is "unknown" then
+                // Unknown identity blocks takeover as a conflict; it is never
+                // aged or reclaimed as stale.
+                give back lock_active_record_record
+            end
+            if lock_active_record_liveness is "live" then
                 set lock_active_record_aged to no
                 if number_or_value(lock_active_record_max_age, 0) > 0 then
                     set lock_active_record_heartbeat to number_field(lock_active_record_record, "heartbeat", nothing)
@@ -4723,18 +5024,24 @@ module BtopState
                 end
                 // An older record from the same process (for example a previous
                 // session in this run) is superseded by our new claim.
-            else if lock_owner_live(lock_claim_won_record, lock_claim_won_root) is yes then
-                set lock_claim_won_aged to no
-                if number_or_value(lock_claim_won_max_age, 0) > 0 then
-                    set lock_claim_won_heartbeat to number_field(lock_claim_won_record, "heartbeat", nothing)
-                    if lock_claim_won_heartbeat is not nothing then
-                        if time.now().seconds - lock_claim_won_heartbeat > number_or_value(lock_claim_won_max_age, 0) then
-                            set lock_claim_won_aged to yes
+            else
+                set lock_claim_won_liveness to lock_owner_liveness(lock_claim_won_record, lock_claim_won_root)
+                if lock_claim_won_liveness is "unknown" then
+                    give back no
+                end
+                if lock_claim_won_liveness is "live" then
+                    set lock_claim_won_aged to no
+                    if number_or_value(lock_claim_won_max_age, 0) > 0 then
+                        set lock_claim_won_heartbeat to number_field(lock_claim_won_record, "heartbeat", nothing)
+                        if lock_claim_won_heartbeat is not nothing then
+                            if time.now().seconds - lock_claim_won_heartbeat > number_or_value(lock_claim_won_max_age, 0) then
+                                set lock_claim_won_aged to yes
+                            end
                         end
                     end
-                end
-                if lock_claim_won_aged is no then
-                    give back no
+                    if lock_claim_won_aged is no then
+                        give back no
+                    end
                 end
             end
         end
@@ -4761,7 +5068,10 @@ module BtopState
         if lrv_version is STATE_APP_VERSION then
             give back no
         end
-        set lrv_copy to lrv_owner
+        set lrv_copy to clone_state(lrv_owner)
+        if is_record(lrv_copy) is no then
+            give back no
+        end
         set lrv_copy.version to STATE_APP_VERSION
         give back lock_valid(lrv_copy)
     end
@@ -4871,7 +5181,10 @@ module BtopState
         if lock_stale_owner_pid <= 0 then
             give back yes
         end
-        give back not lock_owner_live(lock_stale_owner, lock_stale_root)
+        // Tri-state liveness: only a confirmed dead/unreadable/zombie owner is
+        // stale. Unknown identity evidence (for example a host lock missing
+        // proc_start/boot_id) is a conflict and must never be auto-retired.
+        give back lock_owner_liveness(lock_stale_owner, lock_stale_root) is "dead"
     end
 
     to lock_stale_aged(lock_stale_aged_path, lock_stale_aged_root, lock_stale_aged_max_age)
@@ -4889,8 +5202,12 @@ module BtopState
             end
             set lock_stale_aged_owner to lock_stale_aged_tolerant.records[0]
         end
-        if lock_owner_live(lock_stale_aged_owner, lock_stale_aged_root) is no then
+        set lock_stale_aged_liveness to lock_owner_liveness(lock_stale_aged_owner, lock_stale_aged_root)
+        if lock_stale_aged_liveness is "dead" then
             give back yes
+        end
+        if lock_stale_aged_liveness is not "live" then
+            give back no
         end
         set lock_stale_aged_heartbeat to number_field(lock_stale_aged_owner, "heartbeat", nothing)
         if lock_stale_aged_heartbeat is nothing then
@@ -4940,8 +5257,16 @@ module BtopState
         end
         set aclc_result.owner to aclc_owner
         set aclc_owner_pid to number_field(aclc_owner, "pid", 0)
+        set aclc_liveness to lock_owner_liveness(aclc_owner, aclc_root)
+        if aclc_liveness is "unknown" then
+            // Missing/incomplete identity evidence is a conflict, never a
+            // stale/dead decision. Fail closed and preserve the lock file.
+            set aclc_result.conflict to yes
+            set aclc_result.message to "lock owner liveness is unknown; refusing to retire (pid " + to_text(aclc_owner_pid) + ")"
+            give back aclc_result
+        end
         if aclc_owner_pid > 0 and aclc_owner_pid is not aclc_pid then
-            if lock_owner_live(aclc_owner, aclc_root) is yes then
+            if aclc_liveness is "live" then
                 set aclc_reclaim to no
                 if number_or_value(aclc_max_age, 0) > 0 then
                     set aclc_reclaim to lock_stale_aged(aclc_path, aclc_root, aclc_max_age)
@@ -4957,11 +5282,36 @@ module BtopState
             end
         else if aclc_owner_pid is not aclc_pid then
             set aclc_result.stale to yes
-        else if lock_owner_live(aclc_owner, aclc_root) is no then
+        else if aclc_liveness is "dead" then
             // Same PID but different process start time/boot id: PID reuse.
             set aclc_result.stale to yes
         end
         give back aclc_result
+    end
+
+    to lock_record_expected_matches(lrem_owner, lrem_expected)
+        if is_record(lrem_owner) is no or is_record(lrem_expected) is no then
+            give back no
+        end
+        if number_field(lrem_owner, "pid", 0) is not number_field(lrem_expected, "pid", 0) then
+            give back no
+        end
+        if text_field(lrem_owner, "session", "") is not text_field(lrem_expected, "session", "") then
+            give back no
+        end
+        if text_field(lrem_owner, "proc_start", "") is not text_field(lrem_expected, "proc_start", "") then
+            give back no
+        end
+        if text_field(lrem_owner, "boot_id", "") is not text_field(lrem_expected, "boot_id", "") then
+            give back no
+        end
+        if text_field(lrem_owner, "version", "") is not text_field(lrem_expected, "version", "") then
+            give back no
+        end
+        if number_field(lrem_owner, "heartbeat", -1) is not number_field(lrem_expected, "heartbeat", -1) then
+            give back no
+        end
+        give back yes
     end
 
     to lock_file_owner_matches(lfom_path, lfom_expected)
@@ -4979,9 +5329,11 @@ module BtopState
             end
             give back yes
         end
-        // Valid append logs can include a torn final record; accept those via
-        // the normal reader, then fall back to the version-tolerant reader
-        // for structurally valid records from other builds.
+        // Retirement requires the expected record to be the sole valid record
+        // in the current lock log. An append log with any extra/newer record
+        // after (or alongside) the expected owner is refused so retirement can
+        // never destroy a newer owner's appended claim. A torn final tail is
+        // ignored by the readers and does not count as an extra record.
         set lfom_read to read_lock_records(lfom_path)
         if lfom_read.ok is no then
             set lfom_read to read_lock_records_tolerant(lfom_path)
@@ -4989,54 +5341,86 @@ module BtopState
         if lfom_read.ok is no then
             give back no
         end
-        set lfom_expected_pid to number_field(lfom_expected, "pid", 0)
-        set lfom_expected_session to text_field(lfom_expected, "session", "")
-        set lfom_expected_start to text_field(lfom_expected, "proc_start", "")
-        set lfom_expected_version to text_field(lfom_expected, "version", "")
-        set lfom_expected_heartbeat to number_field(lfom_expected, "heartbeat", -1)
-        for each lfom_owner in lfom_read.records
-            if number_field(lfom_owner, "pid", 0) is lfom_expected_pid and text_field(lfom_owner, "session", "") is lfom_expected_session and text_field(lfom_owner, "proc_start", "") is lfom_expected_start and text_field(lfom_owner, "version", "") is lfom_expected_version and number_field(lfom_owner, "heartbeat", -1) is lfom_expected_heartbeat then
-                give back yes
-            end
+        if length(lfom_read.records) is not 1 then
+            give back no
         end
-        give back no
+        give back lock_record_expected_matches(lfom_read.records[0], lfom_expected)
     end
 
-    to retire_lock_file_checked(rmf_path, rmf_expected)
+    to lock_retire_target_matches(lrtm_path, lrtm_expected, lrtm_expected_records, lrtm_root, lrtm_max_age)
+        if is_list(lrtm_expected_records) is yes then
+            // Verified stale-log retirement: the complete record list must
+            // still match exactly, and every record must remain dead/aged (no
+            // live or unknown owner) at the moment of retirement.
+            set lrtm_read to read_lock_records(lrtm_path)
+            if lrtm_read.ok is no then
+                set lrtm_read to read_lock_records_tolerant(lrtm_path)
+            end
+            if lrtm_read.ok is no then
+                give back no
+            end
+            if length(lrtm_read.records) is not length(lrtm_expected_records) then
+                give back no
+            end
+            set lrtm_index to 0
+            while lrtm_index < length(lrtm_expected_records)
+                if lock_record_expected_matches(lrtm_read.records[lrtm_index], lrtm_expected_records[lrtm_index]) is no then
+                    give back no
+                end
+                set lrtm_index to lrtm_index + 1
+            end
+            if lock_active_record(lrtm_read.records, lrtm_root, lrtm_max_age) is not nothing then
+                give back no
+            end
+            give back yes
+        end
+        give back lock_file_owner_matches(lrtm_path, lrtm_expected)
+    end
+
+    to retire_lock_file_mode(rmfm_path, rmfm_expected, rmfm_expected_records, rmfm_root, rmfm_max_age)
         set rmf_result to {ok: no, message: ""}
-        if is_text(rmf_path) is no or text.trim(rmf_path) is "" or path_valid(rmf_path) is no then
+        if is_text(rmfm_path) is no or text.trim(rmfm_path) is "" or path_valid(rmfm_path) is no then
             set rmf_result.message to "invalid lock path"
             give back rmf_result
         end
-        set rmf_stat to path_stat_status(rmf_path)
+        if path_parent_has_symlink(rmfm_path) is yes then
+            set rmf_result.message to "refusing to retire lock through a symlinked directory: " + rmfm_path
+            give back rmf_result
+        end
+        set rmf_stat to path_stat_status(rmfm_path)
         if rmf_stat.ok is no then
             set rmf_result.message to "cannot stat lock for retirement: " + rmf_stat.message
             give back rmf_result
         end
         if rmf_stat.is_symlink is yes or rmf_stat.kind is not "file" then
-            set rmf_result.message to "refusing to retire non-regular lock path " + rmf_path
+            set rmf_result.message to "refusing to retire non-regular lock path " + rmfm_path
             give back rmf_result
         end
-        if lock_file_owner_matches(rmf_path, rmf_expected) is no then
-            set rmf_result.message to "lock changed before retirement: " + rmf_path
+        if lock_retire_target_matches(rmfm_path, rmfm_expected, rmfm_expected_records, rmfm_root, rmfm_max_age) is no then
+            set rmf_result.message to "lock changed before retirement: " + rmfm_path
             give back rmf_result
         end
-        set rmf_reserved to write_temp_exclusive(rmf_path, "reclaim", "")
+        set rmf_reserved to write_temp_exclusive(rmfm_path, "reclaim", "")
         if rmf_reserved.ok is no then
             set rmf_result.message to "cannot reserve retirement temp: " + rmf_reserved.message
             give back rmf_result
         end
         set rmf_rotate to rmf_reserved.path
         // Re-read and re-check immediately before moving the canonical path.
-        set rmf_pre_move to path_stat_status(rmf_path)
-        if rmf_pre_move.ok is no or rmf_pre_move.is_symlink is yes or rmf_pre_move.kind is not "file" or lock_file_owner_matches(rmf_path, rmf_expected) is no then
+        if path_parent_has_symlink(rmfm_path) is yes or path_parent_has_symlink(rmf_rotate) is yes then
             remove_file_quiet(rmf_rotate)
-            set rmf_result.message to "lock changed before retirement: " + rmf_path
+            set rmf_result.message to "refusing to retire lock through a symlinked directory: " + rmfm_path
+            give back rmf_result
+        end
+        set rmf_pre_move to path_stat_status(rmfm_path)
+        if rmf_pre_move.ok is no or rmf_pre_move.is_symlink is yes or rmf_pre_move.kind is not "file" or lock_retire_target_matches(rmfm_path, rmfm_expected, rmfm_expected_records, rmfm_root, rmfm_max_age) is no then
+            remove_file_quiet(rmf_rotate)
+            set rmf_result.message to "lock changed before retirement: " + rmfm_path
             give back rmf_result
         end
         set rmf_moved to no
         try
-            files.rename(rmf_path, rmf_rotate)
+            files.rename(rmfm_path, rmf_rotate)
             set rmf_moved to yes
         catch error of Error rmf_move_problem
             set rmf_result.message to "cannot move lock for retirement: " + rmf_move_problem.message
@@ -5052,8 +5436,21 @@ module BtopState
             set rmf_result.message to "retired lock temp changed unexpectedly: " + rmf_rotate
             give back rmf_result
         end
-        if lock_file_owner_matches(rmf_rotate, rmf_expected) is no then
-            set rmf_result.message to "lock changed during retirement: " + rmf_path
+        if lock_retire_target_matches(rmf_rotate, rmfm_expected, rmfm_expected_records, rmfm_root, rmfm_max_age) is no then
+            // A newer claim was appended/swapped between the pre-check and the
+            // rename. Restore the detached regular object if the canonical
+            // path is still free; otherwise retain it at the staging path.
+            if files.exists(rmfm_path) is no then
+                try
+                    files.rename(rmf_rotate, rmfm_path)
+                catch rmf_restore_problem
+                    set rmf_result.message to "lock changed during retirement: " + rmfm_path + "; retained at " + rmf_rotate
+                    give back rmf_result
+                end
+                set rmf_result.message to "lock changed during retirement: " + rmfm_path
+                give back rmf_result
+            end
+            set rmf_result.message to "lock changed during retirement: " + rmfm_path + "; retained at " + rmf_rotate
             give back rmf_result
         end
         try
@@ -5067,6 +5464,14 @@ module BtopState
         end
         set rmf_result.ok to yes
         give back rmf_result
+    end
+
+    to retire_lock_file_checked(rmf_path, rmf_expected)
+        give back retire_lock_file_mode(rmf_path, rmf_expected, nothing, "/proc", 0)
+    end
+
+    to retire_lock_file_stale_log(rmfl_path, rmfl_records, rmfl_root, rmfl_max_age)
+        give back retire_lock_file_mode(rmfl_path, nothing, rmfl_records, rmfl_root, rmfl_max_age)
     end
 
     to retire_lock_file(retire_lock_file_path)
@@ -5108,7 +5513,19 @@ module BtopState
             set ali_existed to yes
         end
         set ali_stale to no
+        if path_parent_has_symlink(acquire_lock_internal_path) is yes then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "refusing to use lock through a symlinked directory " + acquire_lock_internal_path}
+        end
+        // Build and validate the complete payload before any read/retire/write.
+        // Invalid PIDs, sessions, identity fields, or a payload that lock_valid
+        // would reject must fail closed and never be written to disk.
         set ali_payload to lock_payload_for_root(acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root)
+        if is_record(ali_payload) is no then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "cannot build a valid lock payload for pid " + to_text(acquire_lock_internal_pid)}
+        end
+        if lock_valid(ali_payload) is no then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "refusing to write an invalid lock payload"}
+        end
         if ali_existed is yes then
             set ali_existing to read_lock_records(acquire_lock_internal_path)
             set ali_torn_only to no
@@ -5126,23 +5543,31 @@ module BtopState
                     set ali_active to lock_active_record(ali_existing.records, acquire_lock_internal_root, acquire_lock_internal_max_age)
                     if ali_active is not nothing then
                         set ali_active_pid to number_field(ali_active, "pid", 0)
+                        set ali_active_liveness to lock_owner_liveness(ali_active, acquire_lock_internal_root)
+                        if ali_active_liveness is "unknown" then
+                            give back {ok: no, acquired: no, stale: no, owner: ali_active, message: "lock owner liveness is unknown; refusing to retire (pid " + to_text(ali_active_pid) + ")"}
+                        end
                         if ali_active_pid is not acquire_lock_internal_pid then
                             give back {ok: no, acquired: no, stale: no, owner: ali_active, message: "another btop-rb is already running (pid " + to_text(ali_active_pid) + ")"}
                         end
-                        // Same process: retire the old record before appending a new session.
+                        // Same live process: retire the sole old record before
+                        // creating a fresh exclusive lock. Multi-record logs
+                        // fail closed in strict ownership matching.
                         set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_active)
                         if ali_retire.ok is no then
                             give back {ok: no, acquired: no, stale: ali_stale, owner: ali_active, message: "cannot retire existing lock " + acquire_lock_internal_path + ": " + ali_retire.message}
                         end
                     else
                         set ali_stale to yes
-                        // Retire the stale or torn lock before creating a fresh
+                        // Retire the verified-stale log before creating a fresh
                         // exclusive lock; never append onto an existing path.
+                        // The recheck inside retirement requires the exact same
+                        // record list and no live/unknown owner.
                         set ali_stale_expected to nothing
                         if length(ali_existing.records) > 0 then
                             set ali_stale_expected to ali_existing.records[0]
                         end
-                        set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_stale_expected)
+                        set ali_retire to retire_lock_file_stale_log(acquire_lock_internal_path, ali_existing.records, acquire_lock_internal_root, acquire_lock_internal_max_age)
                         if ali_retire.ok is no then
                             give back {ok: no, acquired: no, stale: ali_stale, owner: ali_stale_expected, message: "cannot retire stale lock " + acquire_lock_internal_path + ": " + ali_retire.message}
                         end
@@ -5160,6 +5585,10 @@ module BtopState
                     set ali_tolerant_active to lock_active_record(ali_tolerant.records, acquire_lock_internal_root, acquire_lock_internal_max_age)
                     if ali_tolerant_active is not nothing then
                         set ali_tolerant_pid to number_field(ali_tolerant_active, "pid", 0)
+                        set ali_tolerant_liveness to lock_owner_liveness(ali_tolerant_active, acquire_lock_internal_root)
+                        if ali_tolerant_liveness is "unknown" then
+                            give back {ok: no, acquired: no, stale: no, owner: ali_tolerant_active, message: "lock owner liveness is unknown; refusing to retire version-mismatched lock (pid " + to_text(ali_tolerant_pid) + ")"}
+                        end
                         if ali_tolerant_pid is not acquire_lock_internal_pid then
                             give back {ok: no, acquired: no, stale: no, owner: ali_tolerant_active, message: "another btop-rb is already running (pid " + to_text(ali_tolerant_pid) + ")"}
                         end
@@ -5169,7 +5598,7 @@ module BtopState
                         end
                     else
                         set ali_stale to yes
-                        set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_tolerant.records[0])
+                        set ali_retire to retire_lock_file_stale_log(acquire_lock_internal_path, ali_tolerant.records, acquire_lock_internal_root, acquire_lock_internal_max_age)
                         if ali_retire.ok is no then
                             give back {ok: no, acquired: no, stale: ali_stale, owner: ali_tolerant.records[0], message: "cannot retire version-mismatched lock " + acquire_lock_internal_path + ": " + ali_retire.message}
                         end
@@ -5232,6 +5661,13 @@ module BtopState
         if path_valid(heartbeat_lock_path) is no then
             give back {ok: no, updated: no, beats: 0, owner: nothing, message: "invalid path"}
         end
+        if path_parent_has_symlink(heartbeat_lock_path) is yes then
+            give back {ok: no, updated: no, beats: 0, owner: nothing, message: "refusing to update lock through a symlinked directory"}
+        end
+        set heartbeat_lock_start_stat to path_stat_status(heartbeat_lock_path)
+        if heartbeat_lock_start_stat.ok is no or heartbeat_lock_start_stat.is_symlink is yes or heartbeat_lock_start_stat.kind is not "file" then
+            give back {ok: no, updated: no, beats: 0, owner: nothing, message: "refusing to update non-regular lock path"}
+        end
         set heartbeat_lock_current to read_lock(heartbeat_lock_path)
         if heartbeat_lock_current.ok is no then
             give back {ok: no, updated: no, beats: 0, owner: nothing, message: heartbeat_lock_current.message}
@@ -5269,11 +5705,24 @@ module BtopState
             remove_file_quiet(heartbeat_lock_temporary)
             give back {ok: no, updated: no, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_recheck.owner, message: "lock changed during heartbeat"}
         end
+        if path_parent_has_symlink(heartbeat_lock_path) is yes or path_parent_has_symlink(heartbeat_lock_temporary) is yes then
+            remove_file_quiet(heartbeat_lock_temporary)
+            give back {ok: no, updated: no, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_next, message: "refusing to update lock through a symlinked directory"}
+        end
+        set heartbeat_lock_pre_stat to path_stat_status(heartbeat_lock_path)
+        if heartbeat_lock_pre_stat.ok is no or heartbeat_lock_pre_stat.is_symlink is yes or heartbeat_lock_pre_stat.kind is not "file" then
+            remove_file_quiet(heartbeat_lock_temporary)
+            give back {ok: no, updated: no, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_next, message: "refusing to update non-regular lock path"}
+        end
         try
             files.rename(heartbeat_lock_temporary, heartbeat_lock_path)
         catch error of Error heartbeat_lock_problem
             remove_file_quiet(heartbeat_lock_temporary)
             give back {ok: no, updated: no, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_next, message: "cannot update lock " + heartbeat_lock_path + ": " + heartbeat_lock_problem.message}
+        end
+        set heartbeat_lock_verify_stat to path_stat_status(heartbeat_lock_path)
+        if heartbeat_lock_verify_stat.ok is no or heartbeat_lock_verify_stat.is_symlink is yes or heartbeat_lock_verify_stat.kind is not "file" then
+            give back {ok: no, updated: no, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_next, message: "lock changed during heartbeat"}
         end
         set heartbeat_lock_verify to read_lock(heartbeat_lock_path)
         if heartbeat_lock_verify.ok is no then
@@ -5297,6 +5746,13 @@ module BtopState
         end
         if files.exists(release_lock_session_path) is no then
             give back {ok: yes, released: no, message: ""}
+        end
+        if path_parent_has_symlink(release_lock_session_path) is yes then
+            give back {ok: no, released: no, message: "refusing to release lock through a symlinked directory"}
+        end
+        set release_lock_session_start_stat to path_stat_status(release_lock_session_path)
+        if release_lock_session_start_stat.ok is no or release_lock_session_start_stat.is_symlink is yes or release_lock_session_start_stat.kind is not "file" then
+            give back {ok: no, released: no, message: "refusing to release non-regular lock path"}
         end
         set release_lock_session_current to read_lock(release_lock_session_path)
         if release_lock_session_current.ok is no then
@@ -5344,21 +5800,36 @@ module BtopState
         if release_lock_session_hold is "" then
             give back {ok: no, released: no, message: "cannot reserve release staging path"}
         end
+        if path_parent_has_symlink(release_lock_session_path) is yes or path_parent_has_symlink(release_lock_session_hold) is yes then
+            remove_file_quiet(release_lock_session_hold)
+            give back {ok: no, released: no, message: "refusing to release lock through a symlinked directory"}
+        end
+        set release_lock_session_pre_stat to path_stat_status(release_lock_session_path)
+        if release_lock_session_pre_stat.ok is no or release_lock_session_pre_stat.is_symlink is yes or release_lock_session_pre_stat.kind is not "file" then
+            remove_file_quiet(release_lock_session_hold)
+            give back {ok: no, released: no, message: "refusing to release non-regular lock path"}
+        end
         try
             files.rename(release_lock_session_path, release_lock_session_hold)
         catch error of Error release_lock_session_move_problem
             remove_file_quiet(release_lock_session_hold)
             give back {ok: no, released: no, message: "cannot detach lock " + release_lock_session_path + ": " + release_lock_session_move_problem.message}
         end
+        set release_lock_session_held_stat to path_stat_status(release_lock_session_hold)
         set release_lock_session_held to read_lock(release_lock_session_hold)
         set release_lock_session_owned to no
-        if release_lock_session_held.ok is yes then
-            if number_field(release_lock_session_held.owner, "pid", 0) is release_lock_session_pid and text_field(release_lock_session_held.owner, "session", "") is release_lock_session_session then
-                set release_lock_session_owned to yes
+        if release_lock_session_held_stat.ok is yes and release_lock_session_held_stat.is_symlink is no and release_lock_session_held_stat.kind is "file" then
+            if release_lock_session_held.ok is yes then
+                if number_field(release_lock_session_held.owner, "pid", 0) is release_lock_session_pid and text_field(release_lock_session_held.owner, "session", "") is release_lock_session_session then
+                    set release_lock_session_owned to yes
+                end
             end
         end
         if release_lock_session_owned is no then
             if files.exists(release_lock_session_path) is no then
+                if path_parent_has_symlink(release_lock_session_path) is yes then
+                    give back {ok: no, released: no, message: "lock changed during release; swapped object retained at " + release_lock_session_hold}
+                end
                 try
                     files.rename(release_lock_session_hold, release_lock_session_path)
                 catch error of Error release_lock_session_restore_problem
@@ -5476,7 +5947,7 @@ module BtopState
     end
 
     to lock_status(lock_status_path, lock_status_root)
-        set lock_status_result to {path: "", present: no, valid: no, owner: nothing, pid: 0, alive: no, stale: yes, has_heartbeat: no, heartbeat_age: 0, message: ""}
+        set lock_status_result to {path: "", present: no, valid: no, owner: nothing, pid: 0, alive: no, stale: yes, liveness: "", conflict: no, has_heartbeat: no, heartbeat_age: 0, message: ""}
         if is_text(lock_status_path) is no then
             set lock_status_result.message to "no lock path given"
             give back lock_status_result
@@ -5508,9 +5979,20 @@ module BtopState
         set lock_status_result.valid to yes
         set lock_status_result.owner to lock_status_current.owner
         set lock_status_result.pid to number_field(lock_status_current.owner, "pid", 0)
-        set lock_status_result.alive to lock_owner_live(lock_status_current.owner, lock_status_root)
-        if lock_status_result.alive is yes then
+        set lock_status_liveness to lock_owner_liveness(lock_status_current.owner, lock_status_root)
+        set lock_status_result.liveness to lock_status_liveness
+        if lock_status_liveness is "live" then
+            set lock_status_result.alive to yes
             set lock_status_result.stale to no
+        else if lock_status_liveness is "dead" then
+            set lock_status_result.alive to no
+            set lock_status_result.stale to yes
+        else
+            // Unknown identity evidence is conflict, not alive and not stale.
+            set lock_status_result.alive to no
+            set lock_status_result.stale to no
+            set lock_status_result.conflict to yes
+            set lock_status_result.message to "lock owner liveness is unknown"
         end
         set lock_status_heartbeat to number_field(lock_status_current.owner, "heartbeat", nothing)
         if lock_status_heartbeat is not nothing then

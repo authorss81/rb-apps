@@ -15,7 +15,7 @@ test "btop slice8: counters saturate at the safe integer cap"
     set sat_history.errors to max_safe
     set sat_history.loads to max_safe
     set sat_history.corruptions to max_safe
-    set sat_options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
+    set sat_options to btop_core.parse_args(["--capacity=2", "--interval=0.01", "--no-lock"])
     set sat_saved to BtopState.save_checkpoint("tests/fixtures/tmp-btop-s8-sat.ckpt", sat_history, sat_options)
     expect sat_saved.ok to be yes
     expect sat_saved.history.saves to be max_safe
@@ -127,7 +127,7 @@ test "btop slice8: runtime per-core history stays within checkpoint sample budge
     set budget_path to "tests/fixtures/tmp-btop-s8-budget.ckpt"
     BtopState.remove_file_quiet(budget_path)
     BtopState.remove_file_quiet(budget_path + ".bak")
-    set budget_options to btop_core.parse_args(["--capacity=10000", "--history=" + budget_path, "--interval=0", "--no-lock", "--force"])
+    set budget_options to btop_core.parse_args(["--capacity=10000", "--history=" + budget_path, "--interval=0.01", "--no-lock", "--force"])
     set budget_saved to BtopState.save_checkpoint(budget_path, budget_history, budget_options)
     expect budget_saved.ok to be yes
     expect BtopState.read_checkpoint(budget_path).ok to be yes

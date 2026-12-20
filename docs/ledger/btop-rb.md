@@ -94,3 +94,20 @@ and formally downgraded checkpoint trust (`checkpoint_trust_status`,
 marked `trusted: no`) with adversarial tests for recomputed-digest malicious
 checkpoints and lstat/read/lstat identity-swap conditions. Descriptor-based
 no-follow I/O remains the unresolved core gap in BTOP-006/007/010.
+
+Slice 43/44 review hardening: made slice43 liveness/identity coverage
+fixture-only (`tests/fixtures/fake-proc-self`), rejected zero and `-0` sampling
+intervals, stopped treating single-dash next tokens as option values, and
+hardened `clamp_value` to fail closed on non-number/NaN/Infinity inputs and
+bounds. The remaining BLOCKER-class residual risks are genuine core capability
+gaps recorded above as `[BLOCKED_BY_CORE]`: path-based state/lock TOCTOU and
+live-owner stale-takeover races (BTOP-006, BTOP-007, BTOP-010) require
+descriptor-relative `O_NOFOLLOW`/`openat`/`fstat`/rename-no-replace and advisory
+locking; unbounded `files.read` allocation before post-read checks (BTOP-007,
+BTOP-010) requires a bounded/streaming descriptor read; and power-loss
+checkpoint durability (BTOP-005) requires `fsync`/`fdatasync`/directory sync.
+Within available core APIs btop-rb fails closed via lstat pre/post checks,
+content-digest binding, exclusive staging, rename-then-verify release, size caps,
+and explicit capability reporting (`race_free: no`, `descriptor_io: no`,
+`no_follow_open: no`), and it requires callers not to share writable state
+directories with hostile local writers.

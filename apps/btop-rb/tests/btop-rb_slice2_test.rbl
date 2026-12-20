@@ -17,7 +17,7 @@ test "btop slice2: checkpoint round trip preserves history and metadata"
     set rtp_history.loads to 3
     set rtp_history.corruptions to 1
     set rtp_history.errors to 4
-    set rtp_options to btop_core.parse_args(["--capacity=4", "--history=" + rtp_path, "--interval=0", "--width=60", "--page-size=4"])
+    set rtp_options to btop_core.parse_args(["--capacity=4", "--history=" + rtp_path, "--interval=0.01", "--width=60", "--page-size=4"])
     set rtp_saved to BtopState.save_checkpoint(rtp_path, rtp_history, rtp_options)
     expect rtp_saved.ok to be yes
     expect rtp_saved.history.saves to be 3
@@ -56,7 +56,7 @@ test "btop slice2: backup rotation restores a corrupt primary"
         end
     end
     set rec_path to "tests/fixtures/tmp-btop-s2-recover.ckpt"
-    set rec_options to btop_core.parse_args(["--capacity=3", "--history=" + rec_path, "--interval=0"])
+    set rec_options to btop_core.parse_args(["--capacity=3", "--history=" + rec_path, "--interval=0.01"])
     set rec_first to btop_core.initial_history(3)
     set rec_first to btop_core.update_history(rec_first, 10, 20, 30, [{name: "cpu0", usage: 10}])
     expect BtopState.save_checkpoint(rec_path, rec_first, rec_options).ok to be yes
@@ -95,7 +95,7 @@ test "btop slice2: a missing primary is restored from the backup"
         end
     end
     set mp_path to "tests/fixtures/tmp-btop-s2-missing.ckpt"
-    set mp_options to btop_core.parse_args(["--capacity=3", "--history=" + mp_path, "--interval=0"])
+    set mp_options to btop_core.parse_args(["--capacity=3", "--history=" + mp_path, "--interval=0.01"])
     set mp_first to btop_core.initial_history(3)
     set mp_first to btop_core.update_history(mp_first, 10, 20, 30, [])
     expect BtopState.save_checkpoint(mp_path, mp_first, mp_options).ok to be yes
@@ -124,7 +124,7 @@ test "btop slice2: corrupt primary and backup fall back to fresh history"
         end
     end
     set cb_path to "tests/fixtures/tmp-btop-s2-double.ckpt"
-    set cb_options to btop_core.parse_args(["--capacity=5", "--history=" + cb_path, "--interval=0"])
+    set cb_options to btop_core.parse_args(["--capacity=5", "--history=" + cb_path, "--interval=0.01"])
     set cb_line to BtopState.format_checkpoint(BtopState.checkpoint_payload(btop_core.initial_history(5), cb_options))
     set cb_sep to text.index_of(cb_line, " ")
     set cb_body to text.slice(cb_line, cb_sep + 1, length(cb_line) - cb_sep - 1)
@@ -156,7 +156,7 @@ test "btop slice2: checkpoint decoding rejects damage and tolerates BOM and CRLF
     set enc_path to "tests/fixtures/tmp-btop-s2-encoding.ckpt"
     set enc_history to btop_core.initial_history(3)
     set enc_history.session to "encoded"
-    set enc_options to btop_core.parse_args(["--capacity=3", "--history=" + enc_path, "--interval=0"])
+    set enc_options to btop_core.parse_args(["--capacity=3", "--history=" + enc_path, "--interval=0.01"])
     expect BtopState.save_checkpoint(enc_path, enc_history, enc_options).ok to be yes
     set enc_line to files.read(enc_path)
     expect BtopState.read_checkpoint(enc_path).ok to be yes
@@ -190,7 +190,7 @@ test "btop slice2: checkpoint schema rejects wrong headers and unsafe values"
     import BtopState
     set sch_history to btop_core.initial_history(4)
     set sch_history to btop_core.update_history(sch_history, 25, 50, 5, [{name: "cpu0", usage: 25}])
-    set sch_options to btop_core.parse_args(["--capacity=4", "--interval=0", "--width=60", "--page-size=4"])
+    set sch_options to btop_core.parse_args(["--capacity=4", "--interval=0.01", "--width=60", "--page-size=4"])
     set sch_payload to BtopState.checkpoint_payload(sch_history, sch_options)
     expect BtopState.checkpoint_valid(sch_payload) to be yes
     set sch_bad_app to BtopState.checkpoint_payload(sch_history, sch_options)
@@ -456,7 +456,7 @@ test "btop slice2: one-shot output persists and resumes a history file"
         end
     end
     set os_path to "tests/fixtures/tmp-btop-s2-once.ckpt"
-    set os_options to btop_core.parse_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + os_path, "--capacity=4", "--summary"])
+    set os_options to btop_core.parse_args(["--once", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--history=" + os_path, "--capacity=4", "--summary"])
     set os_first to btop_core.once_output(os_options)
     expect text.contains(os_first, "BT-TOP-RB") to be yes
     expect text.contains(os_first, "summary") to be yes
@@ -471,13 +471,13 @@ test "btop slice2: one-shot output persists and resumes a history file"
     set os_reloaded to BtopState.read_checkpoint(os_path)
     expect os_reloaded.history.cpu to be [0, 0]
     expect os_reloaded.history.mem to be [60, 60]
-    set os_json_options to btop_core.parse_args(["--json", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + os_path, "--capacity=4", "--summary"])
+    set os_json_options to btop_core.parse_args(["--json", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--history=" + os_path, "--capacity=4", "--summary"])
     set os_json to btop_core.once_output(os_json_options)
     set os_decoded to json.parse(os_json)
     expect os_decoded.history.cpu to be [0, 0, 0]
     expect os_decoded.summary.samples to be 3
     expect os_decoded.proc_root to be "tests/fixtures/proc"
-    set os_csv_options to btop_core.parse_args(["--csv", "--interval=0", "--proc-root=tests/fixtures/proc", "--no-history"])
+    set os_csv_options to btop_core.parse_args(["--csv", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--no-history"])
     set os_csv to btop_core.once_output(os_csv_options)
     expect text.contains(os_csv, "name,cpu_percent,mem_percent,swap_percent,degraded") to be yes
     expect text.contains(os_csv, "total,") to be yes
@@ -499,7 +499,7 @@ test "btop slice2: one-shot output recovers a corrupt history without crashing"
         end
     end
     set or_path to "tests/fixtures/tmp-btop-s2-once-recover.ckpt"
-    set or_options to btop_core.parse_args(["--capacity=3", "--history=" + or_path, "--interval=0"])
+    set or_options to btop_core.parse_args(["--capacity=3", "--history=" + or_path, "--interval=0.01"])
     set or_first to btop_core.initial_history(3)
     set or_first to btop_core.update_history(or_first, 10, 20, 30, [])
     expect BtopState.save_checkpoint(or_path, or_first, or_options).ok to be yes
@@ -508,7 +508,7 @@ test "btop slice2: one-shot output recovers a corrupt history without crashing"
     set or_line to BtopState.format_checkpoint(BtopState.checkpoint_payload(or_second, or_options))
     set or_sep to text.index_of(or_line, " ")
     files.write(or_path, "0000000000000000000000000000000000000000000000000000000000000000 " + text.slice(or_line, or_sep + 1, length(or_line) - or_sep - 1))
-    set or_once to btop_core.parse_args(["--json", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + or_path, "--capacity=3"])
+    set or_once to btop_core.parse_args(["--json", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--history=" + or_path, "--capacity=3"])
     set or_output to btop_core.once_output(or_once)
     set or_decoded to json.parse(or_output)
     expect or_decoded.degraded to be yes
@@ -531,7 +531,7 @@ test "btop slice2: reset and repair commands operate on persisted files"
         end
     end
     set rr_path to "tests/fixtures/tmp-btop-s2-reset.ckpt"
-    set rr_options to btop_core.parse_args(["--capacity=3", "--history=" + rr_path, "--interval=0"])
+    set rr_options to btop_core.parse_args(["--capacity=3", "--history=" + rr_path, "--interval=0.01"])
     set rr_first to btop_core.initial_history(3)
     set rr_first to btop_core.update_history(rr_first, 10, 20, 30, [])
     expect BtopState.save_checkpoint(rr_path, rr_first, rr_options).ok to be yes
@@ -595,9 +595,9 @@ test "btop slice2: explicit capacity trims loaded history and stamps a session"
     set cap_history to btop_core.update_history(cap_history, 20, 30, 40, [])
     set cap_history to btop_core.update_history(cap_history, 30, 40, 50, [])
     set cap_history to btop_core.update_history(cap_history, 40, 50, 60, [])
-    set cap_options to btop_core.parse_args(["--capacity=4", "--history=" + cap_path, "--interval=0"])
+    set cap_options to btop_core.parse_args(["--capacity=4", "--history=" + cap_path, "--interval=0.01"])
     expect BtopState.save_checkpoint(cap_path, cap_history, cap_options).ok to be yes
-    set cap_loaded to btop_core.open_history(btop_core.parse_args(["--capacity=2", "--history=" + cap_path, "--interval=0"]))
+    set cap_loaded to btop_core.open_history(btop_core.parse_args(["--capacity=2", "--history=" + cap_path, "--interval=0.01"]))
     expect cap_loaded.history.capacity to be 2
     expect cap_loaded.history.cpu to be [30, 40]
     expect cap_loaded.history.mem to be [40, 50]
@@ -619,7 +619,7 @@ test "btop slice2: invalid or unwritable checkpoints fail without corrupting sta
         end
     end
     set safe_path to "tests/fixtures/tmp-btop-s2-safe.ckpt"
-    set safe_options to btop_core.parse_args(["--capacity=3", "--history=" + safe_path, "--interval=0"])
+    set safe_options to btop_core.parse_args(["--capacity=3", "--history=" + safe_path, "--interval=0.01"])
     set safe_history to btop_core.initial_history(3)
     set safe_history.capacity to 0
     set safe_bad to BtopState.save_checkpoint(safe_path, safe_history, safe_options)

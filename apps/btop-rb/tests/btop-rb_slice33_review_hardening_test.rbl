@@ -109,7 +109,7 @@ test "btop slice33: lock and history writes reject final-component symlinks"
     import BtopState
     set s33_victim_before to files.read("tests/fixtures/proc/stat")
     set s33_history to btop_core.initial_history(3)
-    set s33_options to btop_core.parse_args(["--capacity=3", "--interval=0", "--no-lock"])
+    set s33_options to btop_core.parse_args(["--capacity=3", "--interval=0.01", "--no-lock"])
     set s33_payload to BtopState.checkpoint_payload(s33_history, s33_options)
     for each s33_link in ["tests/fixtures/symlink-state.ckpt", "tests/fixtures/dangling-state.ckpt"]
         set s33_write to BtopState.write_checkpoint_with_force(s33_link, s33_payload, yes)

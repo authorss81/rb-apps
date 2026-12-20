@@ -1,0 +1,111 @@
+// Btop-rb Slice 44 review hardening: reject zero/negative-zero intervals,
+// never consume single-dash options as values, fail-closed clamp_value on
+// hostile/non-finite inputs, deterministic fixture-only slice43 coverage, and
+// explicit core-blocker ledger coverage for residual path TOCTOU, unbounded
+// reads, and missing fsync durability.
+
+test "btop slice44: zero and negative-zero intervals are rejected"
+    import btop_core
+    for each s44_zero in ["--interval=0", "--interval=-0", "--interval=0.0", "--interval=+0"]
+        set s44_opts to btop_core.parse_args([s44_zero, "--no-lock"])
+        expect length(s44_opts.errors) >= 1 to be yes
+        expect text.contains(s44_opts.errors[0], "invalid value for --interval") to be yes
+    end
+    set s44_sep_zero to btop_core.parse_args(["--interval", "0", "--no-lock"])
+    expect length(s44_sep_zero.errors) >= 1 to be yes
+    expect text.contains(s44_sep_zero.errors[0], "invalid value for --interval") to be yes
+    set s44_tiny to btop_core.parse_args(["--interval=0.009", "--no-lock"])
+    expect length(s44_tiny.errors) >= 1 to be yes
+    set s44_ok to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    expect s44_ok.errors to be []
+    expect s44_ok.interval to be 0.01
+end
+
+test "btop slice44: dash-prefixed next token is never consumed as an option value"
+    import btop_core
+    set s44_missing_cases to [
+        ["--history", "-h"],
+        ["--width", "-h"],
+        ["--width", "-1"],
+        ["--format", "-v"],
+        ["--proc-root", "-i"],
+        ["--lock", "-L"],
+        ["--interval", "-i"],
+        ["--capacity", "-w"]
+    ]
+    for each s44_case in s44_missing_cases
+        set s44_opts to btop_core.parse_args(s44_case)
+        expect length(s44_opts.errors) >= 1 to be yes
+        expect text.contains(text.join(s44_opts.errors, "; "), "missing value for ") to be yes
+    end
+    set s44_hist to btop_core.parse_args(["--history", "-h"])
+    expect s44_hist.history to be nothing
+    expect s44_hist.help to be yes
+    set s44_width to btop_core.parse_args(["--width", "-v"])
+    expect s44_width.width to be 52
+    expect s44_width.version to be yes
+    set s44_eq_ok to btop_core.parse_args(["--width=-20"])
+    expect length(s44_eq_ok.errors) >= 1 to be yes
+    expect text.contains(s44_eq_ok.errors[0], "invalid value for --width") to be yes
+end
+
+test "btop slice44: clamp_value fails closed on hostile types and non-finite numbers"
+    import BtopState
+    expect BtopState.clamp_value(5, 0, 10) to be 5
+    expect BtopState.clamp_value(-3, 0, 10) to be 0
+    expect BtopState.clamp_value(99, 0, 10) to be 10
+    expect BtopState.clamp_value("5", 2, 10) to be 2
+    expect BtopState.clamp_value(nothing, 2, 10) to be 2
+    expect BtopState.clamp_value([], 2, 10) to be 2
+    expect BtopState.clamp_value(5, "bad", 10) to be 5
+    expect BtopState.clamp_value(5, 10, 2) to be 10
+    set s44_nan to nothing
+    set s44_inf to nothing
+    try
+        set s44_nan to 0.0 / 0.0
+    catch s44_nan_error
+        set s44_nan to nothing
+    end
+    try
+        set s44_inf to 1.0 / 0.0
+    catch s44_inf_error
+        set s44_inf to nothing
+    end
+    if s44_nan is not nothing then
+        set s44_nan_clamped to BtopState.clamp_value(s44_nan, 2, 10)
+        expect is_number(s44_nan_clamped) to be yes
+        expect s44_nan_clamped is 2 to be yes
+        expect BtopState.clamp_value(5, s44_nan, 10) to be 5
+        expect BtopState.clamp_value(5, 0, s44_nan) to be 0
+    end
+    if s44_inf is not nothing then
+        set s44_inf_clamped to BtopState.clamp_value(s44_inf, 2, 10)
+        expect is_number(s44_inf_clamped) to be yes
+        expect s44_inf_clamped is 2 to be yes
+        expect BtopState.clamp_value(-s44_inf, 2, 10) to be 2
+        expect BtopState.clamp_value(5, 0, s44_inf) to be 0
+    end
+    expect BtopState.clamp_value(1.0e308, 0, 10) to be 10
+end
+
+test "btop slice44: slice43 hardening is fixture-only and core gaps are ledgered"
+    import BtopState
+    set s44_s43_src to files.read("tests/btop-rb_slice43_review_hardening_test.rbl")
+    expect text.contains(s44_s43_src, "\"/proc\"") to be no
+    expect text.contains(s44_s43_src, "current_pid(\"/proc\")") to be no
+    expect text.contains(s44_s43_src, "tests/fixtures/fake-proc-identity") to be yes
+    set s44_ledger to files.read("../../docs/ledger/btop-rb.md")
+    for each s44_mark in ["BTOP-005", "BTOP-006", "BTOP-007", "BTOP-010", "[BLOCKED_BY_CORE]", "fsync", "O_NOFOLLOW", "TOCTOU"]
+        expect text.contains(s44_ledger, s44_mark) to be yes
+    end
+    set s44_io to BtopState.io_hardening_status()
+    expect s44_io.race_free to be no
+    expect s44_io.descriptor_io to be no
+    expect s44_io.no_follow_open to be no
+    expect s44_io.fail_closed_lstat to be yes
+    expect s44_io.post_read_relstat to be yes
+    set s44_lock to BtopState.lock_enforcement_status()
+    expect s44_lock.race_free to be no
+    expect s44_lock.security_boundary to be no
+    expect s44_lock.descriptor_io to be no
+end

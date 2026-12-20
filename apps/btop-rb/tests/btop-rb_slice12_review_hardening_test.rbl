@@ -42,7 +42,7 @@ test "btop slice12: symlinked parent directories are rejected for state paths"
     expect btop_core.read_proc_text_status(bad_parent).ok to be no
     expect text.contains(btop_core.read_proc_text_status(bad_parent).message, "invalid path") to be yes
     set history to btop_core.initial_history(2)
-    set options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
+    set options to btop_core.parse_args(["--capacity=2", "--interval=0.01", "--no-lock"])
     set payload to BtopState.checkpoint_payload(history, options)
     set escape_target to "tests/fixtures/symlink-dir/btop-s12-escape.ckpt"
     set escaped_write to BtopState.write_checkpoint_with_force(escape_target, payload, yes)
@@ -85,7 +85,7 @@ test "btop slice12: deterministic checkpoint quarantine and lock lifecycle"
     BtopState.remove_file_quiet(lock)
     set history to btop_core.initial_history(3)
     set history to btop_core.update_history(history, 10, 20, 30, [{name: "cpu0", usage: 10}])
-    set options to btop_core.parse_args(["--capacity=3", "--history=" + ckpt, "--interval=0", "--no-lock"])
+    set options to btop_core.parse_args(["--capacity=3", "--history=" + ckpt, "--interval=0.01", "--no-lock"])
     expect BtopState.save_checkpoint(ckpt, history, options).ok to be yes
     set second to btop_core.update_history(history, 11, 21, 31, [{name: "cpu0", usage: 11}])
     expect BtopState.save_checkpoint(ckpt, second, options).ok to be yes

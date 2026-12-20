@@ -1,0 +1,208 @@
+// Btop-rb Slice 42 review hardening: padded core IDs stay distinct with
+// collision-free slots, real cap coverage for orphaned proc fixtures, CSV
+// injection guard tests, state style validation, format_decimal rounding edge
+// cases, byte-budgeted truncate_display_text, and non-text key fail-closed
+// behavior.
+
+test "btop slice42: padded core IDs are distinct, collision-free, and malformed rows fail closed"
+    import btop_core
+    import BtopState
+    set s42_padded to btop_core.parse_cpu_line("cpu00 1 2 3 4 5 6 7 8 9 0")
+    expect s42_padded.invalid to be no
+    expect s42_padded.name to be "cpu00"
+    set s42_parsed to btop_core.parse_cpu_lines([
+        "cpu 4 4 4 8 0 0 0 0 0 0",
+        "cpu0 1 2 3 4 5 6 7 8 9 0",
+        "cpu00 1 2 3 4 5 6 7 8 9 0",
+        "cpu1 1 2 3 4 5 6 7 8 9 0",
+        "cpu0001 1 2 3 4 5 6 7 8 9 0",
+        "cpu2 1 2 3 4 5 6 7 8 9 0"
+    ])
+    expect length(s42_parsed.cores) to be 5
+    expect s42_parsed.cores[0].name to be "cpu0"
+    expect s42_parsed.cores[1].name to be "cpu00"
+    expect s42_parsed.cores[2].name to be "cpu1"
+    expect s42_parsed.cores[3].name to be "cpu0001"
+    expect s42_parsed.cores[4].name to be "cpu2"
+    expect s42_parsed.duplicate_cores to be no
+    expect s42_parsed.malformed_names to be no
+    // Malformed/duplicate fixture rows fail closed.
+    for each s42_bad in ["cpu-1 1 2 3 4 5 6 7 8 9 0", "cpu12345 1 2 3 4 5 6 7 8 9 0", "cpu00000 1 2 3 4 5 6 7 8 9 0", "cpu0 1 2 3", "cpu0 1 2 3 4 5 6 7 8 9 0 99"]
+        expect btop_core.parse_cpu_line(s42_bad).invalid to be yes
+    end
+    set s42_malformed to btop_core.parse_cpu_lines([
+        "cpu0 1 2 3 4 5 6 7 8 9 0",
+        "cpu-1 1 2 3 4 5 6 7 8 9 0",
+        "cpu12345 1 2 3 4 5 6 7 8 9 0"
+    ])
+    expect length(s42_malformed.cores) to be 1
+    expect s42_malformed.malformed_names to be yes
+    // History and persisted checkpoints accept padded IDs as distinct names.
+    set s42_hist to btop_core.update_core_history([], [{name: "cpu00", usage: 5}, {name: "cpu0", usage: 9}, {name: "cpu1", usage: 2}], 4)
+    expect length(s42_hist) to be 3
+    expect s42_hist[0].name to be "cpu00"
+    expect s42_hist[0].values to be [5]
+    expect s42_hist[1].name to be "cpu0"
+    expect s42_hist[2].name to be "cpu1"
+    expect BtopState.core_slot_name_valid("cpu0") to be yes
+    expect BtopState.core_slot_name_valid("cpu10") to be yes
+    expect BtopState.core_slot_name_valid("cpu00") to be yes
+    expect BtopState.core_slot_name_valid("cpu01") to be yes
+    expect BtopState.core_slot_name_valid("cpu00000") to be no
+    set s42_payload to BtopState.checkpoint_payload(btop_core.initial_history(2), btop_core.parse_args(["--capacity=2"]))
+    set s42_inner to s42_payload.payload
+    set s42_inner.cores to [{name: "cpu00", values: [1]}]
+    set s42_payload.payload to s42_inner
+    expect BtopState.checkpoint_valid(s42_payload) to be yes
+end
+
+test "btop slice42: CSV sanitizer and render_csv block formula and delimiter injection"
+    import btop_core
+    expect btop_core.sanitize_csv_text("=1+1") to be "'=1+1"
+    expect btop_core.sanitize_csv_text("+cmd") to be "'+cmd"
+    expect btop_core.sanitize_csv_text("-2") to be "'-2"
+    expect btop_core.sanitize_csv_text("@SUM(A1)") to be "'@SUM(A1)"
+    expect btop_core.sanitize_csv_text("|cmd") to be "'|cmd"
+    expect btop_core.sanitize_csv_text("  =1") to be "'=1"
+    expect btop_core.sanitize_csv_text(bytes.text([9]) + "+1") to be "'+1"
+    expect btop_core.sanitize_csv_text(bytes.text([239, 187, 191]) + "@x") to be "'@x"
+    expect btop_core.sanitize_csv_text(bytes.text([226, 128, 174]) + "=x") to be "'=x"
+    expect btop_core.sanitize_csv_text("a,b") to be "\"a,b\""
+    expect btop_core.sanitize_csv_text("a\"b") to be "\"a\"\"b\""
+    expect btop_core.sanitize_csv_text("a" + bytes.text([10]) + "=1") to be "a?=1"
+    expect btop_core.sanitize_csv_text(bytes.text([226, 136, 146]) + "1") to be "'−1"
+    expect btop_core.sanitize_csv_text(nothing) to be ""
+    set s42_view to {cpu_usage: 1, cores: [{name: "=cmd", usage: 5}, {name: "+1,2", usage: 6}, {name: "a\"b", usage: 7}], memory: {used_percent: 10, swap_percent: 0}, degraded: no}
+    set s42_csv to btop_core.render_csv(s42_view)
+    expect text.contains(s42_csv, "'=cmd,5") to be yes
+    expect text.contains(s42_csv, "\"'+1,2\",6") to be yes
+    expect text.contains(s42_csv, "\"a\"\"b\",7") to be yes
+    set s42_lines to btop_core.split_lines_status(s42_csv).lines
+    expect length(s42_lines) to be 5
+end
+
+test "btop slice42: format_decimal normalizes negative zero and rounds halves"
+    import btop_core
+    expect btop_core.format_decimal(-0.04, 1) to be "0"
+    expect btop_core.format_decimal(-0.0, 1) to be "0"
+    expect btop_core.format_decimal(0, 2) to be "0"
+    expect btop_core.format_decimal(1.25, 1) to be "1.3"
+    expect btop_core.format_decimal(-1.25, 1) to be "-1.3"
+    expect btop_core.format_decimal(2.5, 0) to be "3"
+    expect btop_core.format_decimal(-2.5, 0) to be "-3"
+    expect btop_core.format_decimal(1.2345, 2) to be "1.23"
+end
+
+test "btop slice42: state_for validates style and initial_state uses shared width bounds"
+    import btop_core
+    expect btop_core.initial_state(9999, 8).width to be 400
+    expect btop_core.initial_state(1, 8).width to be 20
+    expect btop_core.initial_state(52, 0).page_size to be 1
+    expect btop_core.initial_state(52, 9999).page_size to be 500
+    set s42_bad_style to {width: 9999, page_size: 0, ascii: no, style: "evil"}
+    set s42_state_bad to btop_core.state_for(s42_bad_style)
+    expect s42_state_bad.width to be 400
+    expect s42_state_bad.page_size to be 1
+    expect s42_state_bad.style to be "block"
+    set s42_ascii_style to {width: 60, page_size: 8, ascii: no, style: "ascii"}
+    expect btop_core.state_for(s42_ascii_style).style to be "ascii"
+    set s42_nontext_style to {width: 60, page_size: 8, ascii: no, style: nothing}
+    expect btop_core.state_for(s42_nontext_style).style to be "block"
+end
+
+test "btop slice42: non-text keys fail closed without quitting or mutating input"
+    import btop_core
+    set s42_state to btop_core.initial_state(60, 8)
+    for each s42_bad_key in [nothing, 42, [], {}]
+        set s42_next to btop_core.apply_key(s42_state, s42_bad_key, 4)
+        expect s42_next.running to be yes
+        expect s42_next.message to be "Unknown key"
+        expect s42_next.focus to be "cpu"
+        expect s42_next.core_offset to be 0
+    end
+    expect s42_state.running to be yes
+    expect s42_state.message to be ""
+    set s42_quit to btop_core.apply_key(s42_state, "q", 4)
+    expect s42_quit.running to be no
+    set s42_eof to btop_core.apply_key(s42_state, "", 4)
+    expect s42_eof.running to be no
+    set s42_scrolled to btop_core.initial_state(60, 2)
+    set s42_scrolled.core_offset to 999
+    set s42_up to btop_core.apply_key(s42_scrolled, "j", 4)
+    expect s42_up.core_offset to be 2
+end
+
+test "btop slice42: truncate_display_text enforces a byte budget and split_words stays bounded"
+    import btop_core
+    set s42_astral_parts to []
+    repeat 20000 times
+        set s42_astral_parts to push(s42_astral_parts, "😀")
+    end
+    set s42_astral to text.join(s42_astral_parts, "")
+    set s42_trunc to btop_core.truncate_display_text(s42_astral, 4)
+    expect btop_core.display_text_width(s42_trunc) <= 4 to be yes
+    expect length(bytes.from_text(s42_trunc)) <= 80 to be yes
+    set s42_tabs to btop_core.split_words_status("a\tb\nc\rd")
+    expect s42_tabs.words to be ["a", "b", "c", "d"]
+    expect s42_tabs.truncated to be no
+    set s42_unicode to btop_core.split_words_status("cpu0\tok\n")
+    expect s42_unicode.words to be ["cpu0", "ok"]
+    // Oversized token streams still fail closed through both parser entry points.
+    set s42_long to ""
+    repeat 300 times
+        set s42_long to s42_long + "0"
+    end
+    expect btop_core.split_words_status(s42_long).truncated to be yes
+    expect btop_core.parse_cpu_line("cpu0 " + s42_long + " 1 2 3 4 5 6 7 8 9").invalid to be yes
+end
+
+test "btop slice42: orphaned oversize, flood, and malformed fixtures stay bounded"
+    import btop_core
+    import BtopState
+    // Token-flood and oversize proc stat files fail closed.
+    expect BtopState.proc_identity(42, "tests/fixtures/fake-proc-token-flood").available to be no
+    expect BtopState.proc_identity(42, "tests/fixtures/fake-proc-oversize-stat").available to be no
+    expect btop_core.read_proc_text_status("tests/fixtures/proc-oversize-huge/stat").ok to be no
+    // Huge but valid-size fixture parses to finite capped values.
+    set s42_huge to btop_core.collect_snapshot_from("tests/fixtures/proc-huge")
+    expect s42_huge.cpu.total <= 9007199254740991 to be yes
+    expect text.contains(text.lowercase(text.join(s42_huge.errors, "; ")), "infinity") to be no
+    expect text.contains(text.lowercase(text.join(s42_huge.errors, "; ")), "nan") to be no
+    // Non-finite fixture never leaks NaN/Infinity into rendered output.
+    set s42_nf to btop_core.collect_snapshot_from("tests/fixtures/proc-nonfinite")
+    expect s42_nf.degraded to be yes
+    expect s42_nf.load.one is 0 to be yes
+    expect s42_nf.memory.used_percent is 0 to be yes
+    expect s42_nf.cpu.total is 0 to be yes
+    set s42_nf_view to btop_core.build_view({}, s42_nf, btop_core.initial_history(4))
+    set s42_nf_text to btop_core.render_screen(s42_nf_view, btop_core.initial_state(60, 8))
+    expect text.contains(text.lowercase(s42_nf_text), "nan") to be no
+    expect text.contains(text.lowercase(s42_nf_text), "infinity") to be no
+    // Many cores are capped and malformed/missing data degrades.
+    set s42_many to btop_core.collect_snapshot_from("tests/fixtures/proc-many-cores")
+    expect length(s42_many.cores) <= 1024 to be yes
+    expect s42_many.degraded to be yes
+    set s42_extra to btop_core.collect_snapshot_from("tests/fixtures/proc-extra-stat-columns")
+    expect s42_extra.degraded to be yes
+    set s42_trunc to btop_core.collect_snapshot_from("tests/fixtures/proc-truncated-cpu")
+    expect s42_trunc.degraded to be yes
+    expect s42_trunc.cpu.invalid to be yes
+    set s42_empty_load to btop_core.collect_snapshot_from("tests/fixtures/proc-empty-load")
+    expect s42_empty_load.degraded to be yes
+    set s42_empty_uptime to btop_core.collect_snapshot_from("tests/fixtures/proc-empty-uptime")
+    expect s42_empty_uptime.degraded to be yes
+    set s42_nonnum to btop_core.collect_snapshot_from("tests/fixtures/proc-nonnumeric-loadavg")
+    expect s42_nonnum.degraded to be yes
+    set s42_negcpu to btop_core.collect_snapshot_from("tests/fixtures/proc-negative-cpu")
+    expect s42_negcpu.degraded to be yes
+    set s42_negmem to btop_core.collect_snapshot_from("tests/fixtures/proc-negative-meminfo")
+    expect s42_negmem.degraded to be yes
+    set s42_memspoof to btop_core.collect_snapshot_from("tests/fixtures/proc-meminfo-spoof")
+    expect s42_memspoof.degraded to be yes
+    set s42_memtotal to btop_core.collect_snapshot_from("tests/fixtures/proc-memtotal-only")
+    expect s42_memtotal.degraded to be yes
+    set s42_partial to btop_core.collect_snapshot_from("tests/fixtures/proc-partial")
+    expect s42_partial.degraded to be yes
+    set s42_short to btop_core.collect_snapshot_from("tests/fixtures/proc-short-uptime")
+    expect s42_short.degraded to be yes
+end

@@ -15,6 +15,7 @@ constant CORE_MAX_CORES to 1024
 constant CORE_MAX_PROC_BYTES to 1000000
 constant CORE_MAX_HISTORY_CAPACITY to 10000
 constant CORE_MAX_HISTORY_SAMPLES to 200000
+constant RENDER_MIN_WIDTH to 20
 constant RENDER_MAX_WIDTH to 400
 constant RENDER_MAX_PAGE to 500
 constant MAX_KEY_TEXT_LENGTH to 128
@@ -713,6 +714,22 @@ to text_is_printable_ascii(tpa_value)
     end
     give back yes
 end
+to text_is_printable_ascii_whitespace(tpaw_value)
+    // Single-pass ASCII check that also permits tokenizer whitespace
+    // (space, tab, CR, LF) without building normalized copies of the input.
+    if is_text(tpaw_value) is no then
+        give back no
+    end
+    set tpaw_bytes to bytes.from_text(tpaw_value)
+    for each tpaw_byte in tpaw_bytes
+        if tpaw_byte is 9 or tpaw_byte is 10 or tpaw_byte is 13 then
+            // allowed token separators
+        else if tpaw_byte < 32 or tpaw_byte > 126 then
+            give back no
+        end
+    end
+    give back yes
+end
 to display_text_width(dtw_value)
     if is_text(dtw_value) is no then
         give back 0
@@ -794,6 +811,26 @@ to digits_to_number(dtn_text, dtn_max)
         give back nothing
     end
     give back dtn_number
+end
+to canonical_core_name(ccn_value)
+    // Canonical logical ID: cpu0, cpu1, ... with no leading-zero padding.
+    // Padded /proc rows such as cpu00 therefore alias cpu0 instead of
+    // creating a second identity for the same logical core.
+    if is_text(ccn_value) is no then
+        give back ccn_value
+    end
+    if ccn_value is "cpu" then
+        give back "cpu"
+    end
+    if is_core_name(ccn_value) is no then
+        give back ccn_value
+    end
+    set ccn_digits to text.slice(ccn_value, 3, length(ccn_value) - 3)
+    set ccn_number to digits_to_number(ccn_digits, 9999)
+    if ccn_number is nothing then
+        give back ccn_value
+    end
+    give back "cpu" + to_text(ccn_number)
 end
 to zwj_next_is_emoji(zne_bytes, zne_index)
     import BtopState
@@ -1410,7 +1447,7 @@ to split_words_status(sws_value)
         set sws_result.truncated to yes
     end
     set sws_bytes to bytes.from_text(sws_source)
-    set sws_ascii to text_is_printable_ascii(text.replace(text.replace(text.replace(sws_source, "\t", " "), "\r", " "), "\n", " "))
+    set sws_ascii to text_is_printable_ascii_whitespace(sws_source)
     set sws_scan_len to length(sws_bytes)
     if sws_scan_len > CORE_MAX_WORD_SCAN_CHARS then
         set sws_scan_len to CORE_MAX_WORD_SCAN_CHARS
@@ -1754,8 +1791,16 @@ to format_decimal(fdc_value, fdc_places)
     if fdc_rounded is not fdc_rounded or fdc_rounded > MAX_FINITE_NUMBER or fdc_rounded < -MAX_FINITE_NUMBER then
         give back to_text(fdc_safe)
     end
+    // Normalize negative zero produced by rounding a small negative value
+    // (for example -0.04 at 1 decimal place) to plain "0".
+    if fdc_rounded is 0 then
+        give back "0"
+    end
     set fdc_result to fdc_rounded / fdc_factor
     set fdc_result to finite_or(fdc_result, 0)
+    if fdc_result is 0 then
+        give back "0"
+    end
     give back to_text(fdc_result)
 end
 to format_size(fsz_kilobytes)
@@ -1794,6 +1839,7 @@ to format_duration(fdu_seconds)
 end
 // ---- /proc/stat and CPU usage -------------------------------------------
 to truncate_display_text(tdt_value, tdt_limit)
+    import BtopState
     if is_text(tdt_value) is no then
         give back ""
     end
@@ -1807,13 +1853,11 @@ to truncate_display_text(tdt_value, tdt_limit)
         end
         give back text.slice(tdt_value, 0, tdt_limit_safe)
     end
-    // Bound the raw codepoint prefix before sanitizer allocation; a cell
-    // limit cannot need more than the bounded codepoint budget below.
-    set tdt_max_codepoints to tdt_limit_safe * 16 + 16
-    set tdt_raw to tdt_value
-    if length(tdt_raw) > tdt_max_codepoints then
-        set tdt_raw to text.slice(tdt_raw, 0, tdt_max_codepoints)
-    end
+    // Bound the raw prefix by real UTF-8 bytes (not characters) before
+    // sanitizer allocation so a 4-byte codepoint cannot inflate the working
+    // buffer to 4x the documented byte budget.
+    set tdt_max_bytes to tdt_limit_safe * 16 + 16
+    set tdt_raw to BtopState.truncate_text_bytes(tdt_value, tdt_max_bytes)
     set tdt_text to sanitize_display_text_preserving_zwj(tdt_raw)
     set tdt_bytes to bytes.from_text(tdt_text)
     set tdt_out to []
@@ -1836,7 +1880,7 @@ to truncate_display_text(tdt_value, tdt_limit)
             set tdt_cps to 1
             set tdt_cell to 1
         end
-        if tdt_emitted >= tdt_max_codepoints then
+        if tdt_emitted >= tdt_max_bytes then
             set tdt_full to yes
         else if tdt_cell is 0 then
             if tdt_has_visible is no then
@@ -1892,15 +1936,17 @@ to truncate_display_text(tdt_value, tdt_limit)
     end
     give back bytes.text(tdt_out)
 end
-to parse_cpu_line(pcl_line)
-    set pcl_split to split_words_status(pcl_line)
-    set pcl_words to pcl_split.words
+to parse_cpu_words(pcw_words, pcw_truncated)
+    set pcl_words to pcw_words
+    if is_list(pcl_words) is no then
+        set pcl_words to []
+    end
     set pcl_invalid to no
     // Linux /proc/stat has exactly 11 whitespace-separated fields per cpu row:
     // the name plus 10 counters. Extra or missing columns are malformed and
     // must degrade instead of being silently ignored. A tokenizer that hit its
     // byte/token/length cap is equally untrustworthy and fails closed.
-    if pcl_split.truncated is yes then
+    if pcw_truncated is yes then
         set pcl_invalid to yes
     end
     if length(pcl_words) is not 11 then
@@ -1909,10 +1955,13 @@ to parse_cpu_line(pcl_line)
     // The first token is an identity, not free-form display text. Accept only
     // the aggregate "cpu" row or "cpu<1-4 digits>"; any other/overlong token
     // must not be able to inject an arbitrary or spoofed core identity.
-    set pcl_name_raw to text_at(pcl_words, 0, "cpu")
-    if pcl_name_raw is not "cpu" and is_core_name(pcl_name_raw) is no then
+    set pcl_name_source to text_at(pcl_words, 0, "cpu")
+    if pcl_name_source is not "cpu" and is_core_name(pcl_name_source) is no then
         set pcl_invalid to yes
     end
+    // Padded decimal suffixes remain distinct logical IDs with collision-free
+    // slots (matching core_name_slot); do not collapse cpu00 onto cpu0.
+    set pcl_name_raw to pcl_name_source
     set pcl_counts to []
     set pcl_index to 1
     while pcl_index <= 10
@@ -1949,6 +1998,10 @@ to parse_cpu_line(pcl_line)
         set pcl_cpu.invalid to yes
     end
     give back pcl_cpu
+end
+to parse_cpu_line(pcl_line)
+    set pcl_split to split_words_status(pcl_line)
+    give back parse_cpu_words(pcl_split.words, pcl_split.truncated)
 end
 to cpu_usage(cus_previous, cus_current)
     import BtopState
@@ -2004,59 +2057,79 @@ to cpu_usage(cus_previous, cus_current)
     give back clamp(finite_or(cus_busy_delta / cus_total_delta * 100, 0), 0, 100)
 end
 to zero_cpu(zcp_name)
-    give back {name: zcp_name, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0, invalid: no}
+    set zcp_name_safe to "cpu"
+    if is_text(zcp_name) is yes then
+        set zcp_name_clean to truncate_display_text(zcp_name, MAX_CORE_NAME_LENGTH)
+        if zcp_name_clean is not "" then
+            set zcp_name_safe to zcp_name_clean
+        end
+    end
+    give back {name: zcp_name_safe, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0, invalid: no}
+end
+to safe_cpu_field(scf_record, scf_name)
+    import BtopState
+    give back safe_cpu_number(BtopState.field(scf_record, scf_name, 0))
 end
 to add_cpu(acp_left, acp_right)
-    set acp_out to {name: acp_left.name, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0, invalid: no}
-    if acp_left.invalid is yes or acp_right.invalid is yes then
+    import BtopState
+    set acp_left_safe to acp_left
+    if is_record(acp_left_safe) is no then
+        set acp_left_safe to {}
+    end
+    set acp_right_safe to acp_right
+    if is_record(acp_right_safe) is no then
+        set acp_right_safe to {}
+    end
+    set acp_out to zero_cpu(BtopState.field(acp_left_safe, "name", "cpu"))
+    if BtopState.field(acp_left_safe, "invalid", no) is yes or BtopState.field(acp_right_safe, "invalid", no) is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.user, acp_right.user)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "user"), safe_cpu_field(acp_right_safe, "user"))
     set acp_out.user to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.nice, acp_right.nice)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "nice"), safe_cpu_field(acp_right_safe, "nice"))
     set acp_out.nice to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.system, acp_right.system)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "system"), safe_cpu_field(acp_right_safe, "system"))
     set acp_out.system to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.idle, acp_right.idle)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "idle"), safe_cpu_field(acp_right_safe, "idle"))
     set acp_out.idle to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.iowait, acp_right.iowait)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "iowait"), safe_cpu_field(acp_right_safe, "iowait"))
     set acp_out.iowait to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.irq, acp_right.irq)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "irq"), safe_cpu_field(acp_right_safe, "irq"))
     set acp_out.irq to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.softirq, acp_right.softirq)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "softirq"), safe_cpu_field(acp_right_safe, "softirq"))
     set acp_out.softirq to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.steal, acp_right.steal)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "steal"), safe_cpu_field(acp_right_safe, "steal"))
     set acp_out.steal to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.guest, acp_right.guest)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "guest"), safe_cpu_field(acp_right_safe, "guest"))
     set acp_out.guest to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
     end
-    set acp_sum to sane_proc_sum(acp_left.guest_nice, acp_right.guest_nice)
+    set acp_sum to sane_proc_sum(safe_cpu_field(acp_left_safe, "guest_nice"), safe_cpu_field(acp_right_safe, "guest_nice"))
     set acp_out.guest_nice to acp_sum.value
     if acp_sum.overflow is yes then
         set acp_out.invalid to yes
@@ -2231,14 +2304,15 @@ to parse_cpu_lines(pcs_lines)
             break
         end
         set pcs_scanned to pcs_scanned + 1
-        set pcs_words to split_words(pcs_line)
+        set pcs_split to split_words_status(pcs_line)
+        set pcs_words to pcs_split.words
         if length(pcs_words) > 0 then
             if text.starts_with(pcs_words[0], "cpu") then
                 if pcs_words[0] is "cpu" then
                     if pcs_aggregate is not nothing then
                         set pcs_duplicate_aggregate to yes
                     end
-                    set pcs_aggregate to parse_cpu_line(pcs_line)
+                    set pcs_aggregate to parse_cpu_words(pcs_words, pcs_split.truncated)
                 else
                     set pcs_clean_name to truncate_display_text(pcs_words[0], MAX_CORE_NAME_LENGTH)
                     if pcs_clean_name is not pcs_words[0] then
@@ -2254,7 +2328,7 @@ to parse_cpu_lines(pcs_lines)
                             set pcs_duplicate_cores to yes
                         else
                             set pcs_seen_slots to sorted_slot_insert(pcs_seen_slots, pcs_clean_slot)
-                            set pcs_cores to push(pcs_cores, parse_cpu_line(pcs_line))
+                            set pcs_cores to push(pcs_cores, parse_cpu_words(pcs_words, pcs_split.truncated))
                         end
                     end
                 end
@@ -2941,9 +3015,12 @@ to collect_snapshot()
 end
 to snapshot_cpu_safe(scs_value, scs_fallback_name)
     import BtopState
-    set scs_name to scs_fallback_name
-    if is_text(scs_name) is no or scs_name is "" then
-        set scs_name to "cpu"
+    set scs_name to "cpu"
+    if is_text(scs_fallback_name) is yes then
+        set scs_fallback_clean to truncate_display_text(scs_fallback_name, MAX_CORE_NAME_LENGTH)
+        if scs_fallback_clean is not "" then
+            set scs_name to scs_fallback_clean
+        end
     end
     if is_record(scs_value) is no then
         give back zero_cpu(scs_name)
@@ -3234,7 +3311,7 @@ to fit_right(frt_value, frt_width)
 end
 // ---- Navigation state ----------------------------------------------------
 to initial_state(ist_width, ist_page_size)
-    set ist_width_safe to clamp(math.floor(finite_or(ist_width, 52)), 20, 400)
+    set ist_width_safe to clamp(math.floor(finite_or(ist_width, 52)), RENDER_MIN_WIDTH, RENDER_MAX_WIDTH)
     set ist_page_safe to clamp(math.floor(finite_or(ist_page_size, 8)), 1, 500)
     give back {focus: "cpu", show_help: no, paused: no, running: yes, width: ist_width_safe, page_size: ist_page_safe, core_offset: 0, message: "", style: "block"}
 end
@@ -3293,13 +3370,22 @@ to keep_cores_visible_with_clone_limit(kcvl_state, kcvl_count, kcvl_limit)
         give back clone_failure_state(kcvl_state, "clone budget exhausted while scrolling", nothing)
     end
     set kcvl_state to kcvl_checked.value
-    set kcvl_state.core_offset to clamp(math.floor(finite_or(BtopState.field(kcvl_state, "core_offset", 0), 0)), 0, 1000000)
-    if kcvl_count <= 0 then
-        set kcvl_state.core_offset to 0
-        give back kcvl_state
+    give back clamp_core_offset(kcvl_state, kcvl_count)
+end
+to clamp_core_offset(cco_state, cco_count)
+    import BtopState
+    if is_record(cco_state) is no then
+        give back {focus: "cpu", show_help: no, paused: no, running: yes, width: 52, page_size: 8, core_offset: 0, message: "", style: "block"}
     end
-    set kcvl_state.core_offset to clamp(kcvl_state.core_offset, 0, larger(0, kcvl_count - kcvl_state.page_size))
-    give back kcvl_state
+    set cco_count_safe to clamp(math.floor(finite_or(cco_count, 0)), 0, 1000000)
+    set cco_state.core_offset to clamp(math.floor(finite_or(BtopState.field(cco_state, "core_offset", 0), 0)), 0, 1000000)
+    if cco_count_safe <= 0 then
+        set cco_state.core_offset to 0
+        give back cco_state
+    end
+    set cco_page to clamp(math.floor(finite_or(BtopState.field(cco_state, "page_size", 8), 8)), 1, RENDER_MAX_PAGE)
+    set cco_state.core_offset to clamp(cco_state.core_offset, 0, larger(0, cco_count_safe - cco_page))
+    give back cco_state
 end
 to keep_cores_visible(kcv_state, kcv_count)
     import BtopState
@@ -3308,8 +3394,12 @@ end
 to apply_key_with_clone_limit(aky_state, aky_key, aky_core_count, aky_limit)
     import BtopState
     set aky_key_safe to aky_key
+    set aky_nontext to no
     if is_text(aky_key_safe) is no then
-        set aky_key_safe to "q"
+        // Non-text input must fail closed as an unknown key, never quit or
+        // mutate navigation state.
+        set aky_nontext to yes
+        set aky_key_safe to ""
     end
     if length(aky_key_safe) > MAX_KEY_TEXT_LENGTH then
         set aky_key_safe to text.slice(aky_key_safe, 0, MAX_KEY_TEXT_LENGTH)
@@ -3320,7 +3410,7 @@ to apply_key_with_clone_limit(aky_state, aky_key, aky_core_count, aky_limit)
     end
     set aky_command to text.lowercase(text.trim(aky_key_safe))
     set aky_quit_key to no
-    if aky_command is "q" or aky_command is "quit" or aky_command is "exit" or aky_command is "" then
+    if aky_nontext is no and (aky_command is "q" or aky_command is "quit" or aky_command is "exit" or aky_command is "") then
         set aky_quit_key to yes
     end
     set aky_cloned to BtopState.clone_state_structural_with_limit(aky_state, aky_limit)
@@ -3330,11 +3420,13 @@ to apply_key_with_clone_limit(aky_state, aky_key, aky_core_count, aky_limit)
         end
         give back clone_failure_state(aky_state, "clone budget exhausted", yes)
     end
+    set aky_core_count_safe to clamp(math.floor(finite_or(aky_core_count, 0)), 0, 1000000)
     set aky_state to aky_cloned.value
-    // Never trust an unvalidated core_offset from a hostile cloned state:
-    // text/NaN/negative offsets would otherwise raise on "+1" or scroll out
-    // of the clamped page range. Normalize before any navigation arithmetic.
+    // Never trust unvalidated core_offset/page_size from a hostile cloned
+    // state: text/NaN/negative values would otherwise raise on arithmetic or
+    // scroll out of the clamped page range. Normalize before any navigation.
     set aky_state.core_offset to clamp(math.floor(finite_or(BtopState.field(aky_state, "core_offset", 0), 0)), 0, 1000000)
+    set aky_state.page_size to clamp(math.floor(finite_or(BtopState.field(aky_state, "page_size", 8), 8)), 1, RENDER_MAX_PAGE)
     if aky_quit_key is yes then
         set aky_state.running to no
         give back aky_state
@@ -3352,7 +3444,7 @@ to apply_key_with_clone_limit(aky_state, aky_key, aky_core_count, aky_limit)
         set aky_state.core_offset to 0
         set aky_state.message to ""
     else if aky_command is "end" then
-        set aky_state.core_offset to larger(0, aky_core_count - aky_state.page_size)
+        set aky_state.core_offset to larger(0, aky_core_count_safe - aky_state.page_size)
         set aky_state.message to ""
     else if aky_command is "p" or aky_command is "pause" then
         if aky_state.paused is yes then
@@ -3382,9 +3474,15 @@ to apply_key_with_clone_limit(aky_state, aky_key, aky_core_count, aky_limit)
     else if aky_command is "r" or aky_command is "refresh" then
         set aky_state.message to "Refreshed"
     else
-        set aky_state.message to truncate_display_text("Unknown key: " + aky_command, MAX_MESSAGE_TEXT_LENGTH)
+        if aky_nontext is yes then
+            set aky_state.message to "Unknown key"
+        else
+            set aky_state.message to truncate_display_text("Unknown key: " + aky_command, MAX_MESSAGE_TEXT_LENGTH)
+        end
     end
-    give back keep_cores_visible(aky_state, aky_core_count)
+    // The state was already detached by clone_state_structural_with_limit
+    // above; clamp in place instead of cloning a second time per keystroke.
+    give back clamp_core_offset(aky_state, aky_core_count_safe)
 end
 to apply_key(aky_state, aky_key, aky_core_count)
     import BtopState
@@ -3718,9 +3816,11 @@ to parse_numeric_option(pno_options, pno_name, pno_value)
     if pno_name is "interval" then
         // Keep the raw value so the caller-visible effective config still
         // clamps defensively, but reject values that would be silently
-        // changed. Interval 0 is the documented "no delay" one-shot value.
+        // changed. Interval 0 is rejected too: the sampler enforces a
+        // positive minimum floor and a zero value would otherwise mask a
+        // tight-loop or config-drift bug.
         set pno_options.interval to pno_number
-        if pno_number < 0 or pno_number > 3600 or (pno_number > 0 and pno_number < CORE_MIN_INTERVAL) then
+        if pno_number <= 0 or pno_number > 3600 or pno_number < CORE_MIN_INTERVAL then
             set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
         end
     else if pno_name is "width" then
@@ -4027,7 +4127,9 @@ to parse_args(par_arg)
         set par_has_next to par_index + 1 < par_arg_limit
         if par_has_next then
             set par_next to par_arg_list[par_index + 1]
-            if text.starts_with(par_next, "--") then
+            if text.starts_with(par_next, "-") then
+                // Any dash-prefixed token (including single-dash short flags
+                // and negative numbers) is treated as an option, not a value.
                 set par_has_next to no
             end
         end
@@ -4214,12 +4316,15 @@ to version_text()
 end
 to state_for(stf_options)
     import BtopState
-    set stf_state to initial_state(stf_options.width, stf_options.page_size)
-    if stf_options.ascii then
+    set stf_width to BtopState.field(stf_options, "width", 52)
+    set stf_page_size to BtopState.field(stf_options, "page_size", 8)
+    set stf_state to initial_state(stf_width, stf_page_size)
+    if BtopState.field(stf_options, "ascii", no) is yes then
         set stf_state.style to "ascii"
     end
-    if is_text(BtopState.field(stf_options, "style", nothing)) then
-        set stf_state.style to stf_options.style
+    set stf_style to BtopState.field(stf_options, "style", nothing)
+    if stf_style is "ascii" or stf_style is "block" then
+        set stf_state.style to stf_style
     end
     give back stf_state
 end
@@ -4242,9 +4347,23 @@ to trim_history_capacity(thc_history, thc_capacity)
     set thc_history.mem to thc_mem
     set thc_history.swap to thc_swap
     set thc_cores to []
-    for each thc_core in BtopState.field(thc_history, "cores", [])
-        set thc_values to list_tail(BtopState.field(thc_core, "values", []), thc_cap)
-        set thc_cores to push(thc_cores, {name: BtopState.field(thc_core, "name", "cpu"), values: thc_values})
+    set thc_cores_input to BtopState.field(thc_history, "cores", [])
+    if is_list(thc_cores_input) is yes then
+        set thc_core_scanned to 0
+        for each thc_core in thc_cores_input
+            if thc_core_scanned >= CORE_MAX_LIST_SCAN then
+                break
+            end
+            set thc_core_scanned to thc_core_scanned + 1
+            if is_record(thc_core) is yes then
+                set thc_name to BtopState.field(thc_core, "name", "cpu")
+                if is_text(thc_name) is no then
+                    set thc_name to "cpu"
+                end
+                set thc_values to list_tail(BtopState.field(thc_core, "values", []), thc_cap)
+                set thc_cores to push(thc_cores, {name: thc_name, values: thc_values})
+            end
+        end
     end
     set thc_history.cores to thc_cores
     give back thc_history
@@ -4252,10 +4371,8 @@ end
 to ensure_run_session(ers_options)
     import BtopState
     set ers_session to BtopState.field(ers_options, "session", nothing)
-    if is_text(ers_session) is yes then
-        if text.trim(ers_session) is not "" and BtopState.state_has_control_chars(ers_session) is no and length(ers_session) <= 256 then
-            give back ers_session
-        end
+    if BtopState.session_valid(ers_session) is yes then
+        give back ers_session
     end
     set ers_root to BtopState.field(ers_options, "proc_root", "/proc")
     if is_text(ers_root) is no then

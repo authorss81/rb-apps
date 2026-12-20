@@ -36,7 +36,7 @@ test "btop slice13: reset_history refuses symlinks, dangling links, and director
     import BtopState
     set victim_before to files.read("tests/fixtures/proc/stat")
     for each bad_path in ["tests/fixtures/symlink-state.ckpt", "tests/fixtures/dangling-state.ckpt", "tests/fixtures/proc"]
-        set bad_options to btop_core.parse_args(["--reset-history", "--history=" + bad_path, "--force", "--interval=0"])
+        set bad_options to btop_core.parse_args(["--reset-history", "--history=" + bad_path, "--force", "--interval=0.01"])
         set bad_reset to btop_core.reset_history(bad_options)
         expect bad_reset.ok to be no
         expect bad_reset.deleted to be no
