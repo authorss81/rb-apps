@@ -1,14 +1,16 @@
 # app-miller ledger
 
-## [BLOCKED_BY_CORE] Pre-read file size metadata (`files.size` / `fstat`)
+## [BLOCKED_BY_CORE] Pre-read file size metadata and input kind identity
 
-Redblue v0.17 does not expose `files.size` (calling it fails with
-"Module 'files' has no function 'size'"), so `mi_precheck_input_size` cannot
-reject an oversized regular file from metadata before `files.read` loads it.
-The helper catches the missing API and falls back safely; every oversized file
-is still rejected with the bounded `input is too large` diagnostic by the
-post-read UTF-8 byte cap before CSV/JSON parsing or rendering begins. Real
-pre-read rejection needs a core size/stat call or chunked reader.
+Redblue v0.17 path.lstat exposes only kind/size/is_symlink, and files.size may
+be absent. app-miller uses path.lstat to reject non-regular named inputs
+(FIFOs, sockets, devices) before reading and uses lstat size as a pre-read
+oversize hint when files.size is unavailable; the post-read 16 MiB UTF-8 byte
+cap remains the authoritative limit. Residual: there is no fd-bound stat or
+no-follow open, so a path can be swapped after the kind check, an anonymous
+stdin pipe cannot be size-capped, and a growing regular file can still allocate
+before the post-read cap rejects it. Closing this needs chunked reads or
+open-by-descriptor metadata.
 
 ## [BLOCKED_BY_CORE] Chunked file reads
 
@@ -21,37 +23,32 @@ offset-aware `files.read`); without it the input line list is the floor.
 `--stream`/`--no-stream` were removed rather than accepted as misleading no-op
 flags; they now fail as unknown options.
 
-## [BLOCKED_BY_CORE] lstat/readlink/realpath, exclusive create/no-follow rename, and fsync
+## [BLOCKED_BY_CORE] No-follow rename/open and fsync (O_EXCL staging is available)
 
-Redblue v0.16 exposes `files.write`, `files.read`, `files.exists`, `files.delete`
-and `files.rename`, but not `files.lstat`, `files.readlink`, `files.realpath`,
-an `O_EXCL` create or `openat`/no-follow open, a no-replace/no-follow rename, or
-a directory `fsync` handle (`files.lstat`/`files.realpath` calls fail with
-"Module 'files' has no function ..."). app-miller therefore:
+Redblue v0.17 exposes `path.lstat` and `files.create_exclusive` but not
+`files.openat`/dirfd-relative no-follow opens, a no-follow rename, `readlink`,
+`files.realpath`, or `fsync`. app-miller therefore:
 
 - rejects absolute paths, `..` traversal segments, backslashes, drive prefixes,
-  and control characters in output paths, and sanitizes path text in
-  diagnostics;
-- writes output to a unique sibling temporary file whose name includes 128 bits
-  from `uuid.generate()` mixed with a SHA-256 of time/counter entropy, and
-  rechecks parent listing, existence, and symlink probes before writing and
-  again before rename; failures remove the temporary file and preserve any
-  existing target;
+  C0/C1 controls, and Unicode line/paragraph separators, bidi overrides, and
+  invisible format controls (U+2028/U+2029, U+202A-U+202E, U+2066-U+2069,
+  U+FEFF and related Cf characters) in output paths, and sanitizes path text
+  in diagnostics;
+- rejects symlinked components and targets with `path.lstat`
+  (`is_symlink`/`kind`) plus best-effort parent listing probes;
+- stages output with `files.create_exclusive` (`O_EXCL|O_CREAT`), which never
+  follows or overwrites an existing file or symlink at the chosen unique
+  sibling name, retries on name collision, verifies temp content, revalidates
+  parent/target symlinks immediately before rename, and removes only its own
+  temp file on failure;
 - renames the temporary file over the target, so a final-component symlink
-  entry is replaced rather than followed;
-- uses best-effort parent/component symlink probing to reject detectable
-  symlinked directories.
+  entry is replaced rather than followed.
 
-The core `files.write` cannot atomically create-exclusive (`O_EXCL`), so a
-same-user attacker who can write the destination directory could still race
-the temporary filename between the pre-write existence check and `files.write`;
-the unpredictable sibling name, repeated pre/post-write checks, and temporary
-content read-back verification mitigate but do not eliminate that TOCTOU
-race. Likewise, final-component symlink metadata checks
-and crash-durable directory fsync require core `lstat`/`readlink`/`realpath`,
-exclusive-create/no-follow open/rename, and a file/directory sync primitive.
-Callers should still sandbox untrusted callers and select trusted output
-directories.
+Residual: the core API still lacks `openat`/dirfd-relative no-follow open and
+rename and `fsync`, so a same-user attacker with destination-directory write
+access can still swap a parent directory between validation and
+`files.rename` and redirect the final rename. Callers should still sandbox
+untrusted writers and select trusted output directories.
 
 ## Design notes
 
@@ -66,7 +63,12 @@ directories.
   explicit opt-out for trusted pipelines. Numeric cells are never prefixed.
 - `put` comparisons use an explicit numeric domain for numbers, booleans and
   finite numeric text; mixed text/number ordering fails with an actionable
-  diagnostic, and unrelated types compare unequal.
+  diagnostic, and unrelated types compare unequal. String comparisons and
+  equality charge materialised and compared UTF-8 bytes against the evaluator
+  work budget, including failed comparison operations.
+- Duplicate CSV headers survive projections and JSON output keeps keys globally
+  collision-free (`x`, `x`, `x_2` becomes `x`, `x_2`, `x_2_2`; `x`, `x_2`, `x`
+  becomes `x`, `x_2`, `x_3`).
 - Input/output byte caps, 100,000 cell/record/JSON value caps, JSON depth,
   lexical JSON number syntax, exact-number and safe-integer validation fail
   closed before unbounded buffering, and diagnostics are

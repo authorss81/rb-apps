@@ -109,18 +109,18 @@ the temporary file and preserve any existing target. Output paths must be
 non-empty, relative, and free of control characters, backslashes, drive
 prefixes, and `..` path segments. Absolute and traversal output paths are
 rejected (there is currently no absolute-path allowlist). Symlinked path
-components and detectable symlink targets are refused; because Redblue does
-not currently expose `lstat`/`readlink`/`realpath`, exclusive temp creation,
-or no-follow open/rename primitives, final-component symlink detection and
-exclusive temp creation are best-effort and recorded as `[BLOCKED_BY_CORE]` in
-`docs/ledger/app-miller.md`. Temporary outputs are checked for existence,
-symlink components, and read-back content before rename, and a same-user
-attacker with write access to the destination directory could still win the
-non-exclusive-create race window. The atomic rename replaces a symlink entry
-itself rather than writing through it. Callers remain responsible for choosing
-trusted output directories and for sandboxing untrusted inputs; app-miller is
-not a sandbox and does not prevent reading files the process is allowed to
-read.
+components and targets are rejected through `path.lstat` plus parent-listing
+probes, and staging files are created exclusively with
+`files.create_exclusive` (`O_EXCL|O_CREAT`). The temporary output is verified
+and revalidated immediately before rename, and the atomic rename replaces a
+symlink entry itself rather than writing through it. Redblue does not expose
+dirfd-relative no-follow open/rename or `fsync`, so a same-user attacker with
+write access to the destination directory could still swap a parent component
+between validation and rename; this residual limitation is recorded as
+`[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md`. Callers remain responsible
+for choosing trusted output directories and for sandboxing untrusted inputs;
+app-miller is not a sandbox and does not prevent reading files the process is
+allowed to read.
 
 Diagnostics are single-line, control-character-escaped and truncated to a
 bounded length, so untrusted field or path bytes cannot forge log lines or
@@ -134,7 +134,12 @@ bytes, records at 1,048,576 bytes, JSON depth at 64, and rendered output at
 multibyte text cannot exceed a cap by character count. Tables are capped at
 100,000 input records, 100,000 cells, and 100,000 JSON values; CSV parsing also
 rejects more than 262,144 quote characters before newline normalization.
-`sort` additionally caps buffered input at 10,000 records and 100,000 cells.
+`sort` additionally caps buffered input at 10,000 records and 100,000 cells,
+and fails closed when comparison work exceeds 200,000 key comparisons or
+262,144 bytes compared, preventing long shared key prefixes from amplifying
+CPU. `--ignore-case` keys are folded in bounded byte chunks and charged against
+a fixed key-scan work budget before sorting. Direct validation APIs cap
+returned diagnostics at 32 errors / 4 KiB.
 Output amplification from `put` expressions is checked before writing,
 including table-wide value (100,000) and byte (16 MiB) budgets, plus a
 table-wide evaluator work budget. Chains are capped at 32 verbs and each
@@ -147,12 +152,19 @@ required to be finite and exact.
 
 Known unbounded devices such as `/dev/zero`, `/dev/random`, `/dev/urandom`,
 `/dev/full`, and `/dev/mem` are rejected before reading, as are detected
-symlink inputs and directories. Testing proves these limits fail closed with
-clear errors. Because Redblue currently exposes only whole-file
-`files.read`, large-file, FIFO, and special-file caps are enforced after the
-runtime reads a path until core provides file-size or chunked-read APIs; this
-is recorded as `[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md` and
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+symlink inputs and directories. `path.lstat` kind checks also reject non-regular
+inputs (FIFOs, sockets, devices outside the special roots) and lstat size is
+used as a pre-read size hint when `files.size` is unavailable. Expression
+evaluation charges byte-sized string work, compared bytes for ordering and
+equality, and exact-decimal digit/exponent loop work to the table-wide
+evaluator budget, so intermediate amplification inside `replace`/`concat`/
+comparison/decimal arithmetic cannot hide behind tiny outputs. Testing proves
+these limits fail closed with clear errors. Residual: core still exposes
+only whole-file `files.read`, so a path swapped between the kind check and the
+read, an anonymous stdin pipe, or a growing regular file can still be
+materialised before the post-read 16 MiB cap rejects it; this needs a stat/fd
+identity or chunked-read API and is recorded as `[BLOCKED_BY_CORE]` in
+`docs/ledger/app-miller.md` and `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 
 ## Processing model
 

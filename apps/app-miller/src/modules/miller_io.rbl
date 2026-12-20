@@ -13,6 +13,8 @@ module miller_io
     constant MI_MAX_CELLS to 100000
     constant MI_MAX_QUOTE_MARKS to 262144
     constant MI_MAX_NUMBER_CHARS to 64
+    constant MI_MAX_DECIMAL_EXPONENT to 10000
+    constant MI_MAX_DECIMAL_PLAIN_CHARS to 65536
     constant MI_MAX_SAFE_INTEGER to 9007199254740991
     constant MI_MAX_INPUT_BYTES to 16777216
     constant MI_MAX_OUTPUT_BYTES to 16777216
@@ -20,6 +22,70 @@ module miller_io
     constant MI_MAX_JSON_DEPTH to 64
     constant MI_MAX_JSON_VALUES to 100000
     constant MI_MAX_PATH_CHARS to 4096
+    constant MI_MAX_COMPARE_BYTES to 1048576
+
+    to mi_is_line_or_format_separator(lf_mi_is_line_or_format_separator_code)
+        // Line/paragraph separators (Zl/Zp) and invisible format controls
+        // (Cf) must never be accepted as CSV delimiters: they can split rows
+        // or inject bidirectional/unprintable state into output.
+        if lf_mi_is_line_or_format_separator_code is 8232 or lf_mi_is_line_or_format_separator_code is 8233 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code is 173 or lf_mi_is_line_or_format_separator_code is 1564 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code is 6158 or lf_mi_is_line_or_format_separator_code is 65279 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 1536 and lf_mi_is_line_or_format_separator_code <= 1541 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code is 1757 or lf_mi_is_line_or_format_separator_code is 1807 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 2192 and lf_mi_is_line_or_format_separator_code <= 2193 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code is 2274 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 8203 and lf_mi_is_line_or_format_separator_code <= 8207 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 8234 and lf_mi_is_line_or_format_separator_code <= 8238 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 8288 and lf_mi_is_line_or_format_separator_code <= 8292 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 8294 and lf_mi_is_line_or_format_separator_code <= 8303 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 65529 and lf_mi_is_line_or_format_separator_code <= 65531 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code is 69821 or lf_mi_is_line_or_format_separator_code is 69837 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 78896 and lf_mi_is_line_or_format_separator_code <= 78943 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 113824 and lf_mi_is_line_or_format_separator_code <= 113827 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code is 917505 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 917536 and lf_mi_is_line_or_format_separator_code <= 917631 then
+            give back yes
+        end
+        if lf_mi_is_line_or_format_separator_code >= 119155 and lf_mi_is_line_or_format_separator_code <= 119162 then
+            give back yes
+        end
+        // U+1F462..U+1F469 are ordinary emoji (people), not format controls;
+        // they were previously rejected as dangerous delimiters by mistake.
+        give back no
+    end
 
     to mi_validate_delimiter(lf_mi_validate_delimiter_value)
         if is_text(lf_mi_validate_delimiter_value) is no or length(lf_mi_validate_delimiter_value) is not 1 then
@@ -28,9 +94,12 @@ module miller_io
         if lf_mi_validate_delimiter_value is "\"" then
             give back "delimiter cannot be a quote or newline"
         end
+        set lf_mi_validate_delimiter_code to miller_io.mi_char_code(lf_mi_validate_delimiter_value)
+        if lf_mi_validate_delimiter_code < 0 then
+            give back "delimiter must be valid UTF-8"
+        end
         // Reject every control character except TAB (the TSV delimiter) so a
         // delimiter can never inject escapes or line breaks into output.
-        set lf_mi_validate_delimiter_code to miller_io.mi_char_code(lf_mi_validate_delimiter_value)
         if lf_mi_validate_delimiter_code is not 9 then
             if lf_mi_validate_delimiter_code < 32 or lf_mi_validate_delimiter_code == 127 then
                 give back "delimiter cannot be a control character"
@@ -38,8 +107,18 @@ module miller_io
             if lf_mi_validate_delimiter_code >= 128 and lf_mi_validate_delimiter_code <= 159 then
                 give back "delimiter cannot be a control character"
             end
+            if miller_io.mi_is_line_or_format_separator(lf_mi_validate_delimiter_code) is yes then
+                give back "delimiter cannot be a line or format separator"
+            end
         end
         give back ""
+    end
+
+    to mi_text_has_nul(lf_mi_text_has_nul_value)
+        if is_text(lf_mi_text_has_nul_value) is no then
+            give back no
+        end
+        give back text.contains(lf_mi_text_has_nul_value, "\u0000")
     end
 
     to mi_check_input_size(lf_mi_check_input_size_body)
@@ -52,18 +131,93 @@ module miller_io
 
     // Reject oversized regular inputs from metadata before loading the body.
     // Streams/pipes that cannot report a size fall through to the post-read
-    // byte check in mi_check_input_size.
+    // byte check in mi_check_input_size. Named non-regular paths (FIFOs,
+    // devices, sockets) are rejected separately by mi_input_kind_problem.
     to mi_precheck_input_size(lf_mi_precheck_input_size_path)
         set lf_mi_precheck_input_size_size to -1
         try
             set lf_mi_precheck_input_size_size to files.size(lf_mi_precheck_input_size_path)
-        catch error
-            give back {ok: yes, message: ""}
+        catch error of Error lf_mi_precheck_input_size_size_problem
+            set lf_mi_precheck_input_size_size to -1
+        end
+        if is_number(lf_mi_precheck_input_size_size) is no or lf_mi_precheck_input_size_size < 0 then
+            try
+                set lf_mi_precheck_input_size_meta to path.lstat(lf_mi_precheck_input_size_path)
+                if is_record(lf_mi_precheck_input_size_meta) then
+                    set lf_mi_precheck_input_size_size to mi_number_field_or_zero(lf_mi_precheck_input_size_meta, "size")
+                end
+            catch error of Error lf_mi_precheck_input_size_stat_problem
+                set lf_mi_precheck_input_size_size to -1
+            end
         end
         if is_number(lf_mi_precheck_input_size_size) is yes and lf_mi_precheck_input_size_size > MI_MAX_INPUT_BYTES then
             give back {ok: no, message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
         end
         give back {ok: yes, message: ""}
+    end
+
+    to mi_number_field_or_zero(lf_mi_number_field_or_zero_record, lf_mi_number_field_or_zero_name)
+        if is_record(lf_mi_number_field_or_zero_record) is no then
+            give back 0
+        end
+        for each lf_mi_number_field_or_zero_key in keys(lf_mi_number_field_or_zero_record)
+            if lf_mi_number_field_or_zero_key is lf_mi_number_field_or_zero_name then
+                set lf_mi_number_field_or_zero_value to collections.field(lf_mi_number_field_or_zero_record, lf_mi_number_field_or_zero_key)
+                if is_number(lf_mi_number_field_or_zero_value) and miller_io.mi_is_finite_number(lf_mi_number_field_or_zero_value) is yes then
+                    give back lf_mi_number_field_or_zero_value
+                end
+                give back 0
+            end
+        end
+        give back 0
+    end
+
+    // Reject non-regular inputs before any read. FIFOs, sockets, block/char
+    // devices, and symlinks report kind "other"/"symlink" through path.lstat
+    // and cannot be size-bounded, so a pre-read size check alone would let an
+    // attacker force unbounded allocation (or an indefinite block) before the
+    // post-read cap rejects the body.
+    to mi_record_field(lf_mi_record_field_record, lf_mi_record_field_name, lf_mi_record_field_fallback)
+        if is_record(lf_mi_record_field_record) is no then
+            give back lf_mi_record_field_fallback
+        end
+        set lf_mi_record_field_keys to keys(lf_mi_record_field_record)
+        for each lf_mi_record_field_key in lf_mi_record_field_keys
+            if lf_mi_record_field_key is lf_mi_record_field_name then
+                set lf_mi_record_field_value to collections.field(lf_mi_record_field_record, lf_mi_record_field_key)
+                if lf_mi_record_field_value is not nothing then
+                    give back lf_mi_record_field_value
+                end
+                give back lf_mi_record_field_fallback
+            end
+        end
+        give back lf_mi_record_field_fallback
+    end
+
+    to mi_input_kind_problem(lf_mi_input_kind_problem_path)
+        if is_text(lf_mi_input_kind_problem_path) is no or lf_mi_input_kind_problem_path is "" then
+            give back ""
+        end
+        set lf_mi_input_kind_problem_meta to nothing
+        try
+            set lf_mi_input_kind_problem_meta to path.lstat(lf_mi_input_kind_problem_path)
+        catch error of Error lf_mi_input_kind_problem_stat_problem
+            // No metadata is available (for example an unreadable path); let
+            // the read path report its own typed error.
+            give back ""
+        end
+        if is_record(lf_mi_input_kind_problem_meta) is no then
+            give back ""
+        end
+        set lf_mi_input_kind_problem_kind to to_text(miller_io.mi_record_field(lf_mi_input_kind_problem_meta, "kind", ""))
+        set lf_mi_input_kind_problem_symlink to miller_io.mi_record_field(lf_mi_input_kind_problem_meta, "is_symlink", no)
+        if lf_mi_input_kind_problem_symlink is yes or lf_mi_input_kind_problem_kind is "symlink" then
+            give back "symlink input is not allowed"
+        end
+        if lf_mi_input_kind_problem_kind is "file" or lf_mi_input_kind_problem_kind is "" then
+            give back ""
+        end
+        give back "input is not a regular file"
     end
 
     to mi_check_output_size(lf_mi_check_output_size_body)
@@ -74,24 +228,119 @@ module miller_io
         give back {ok: yes, bytes: lf_mi_check_output_size_bytes, message: ""}
     end
 
+    to mi_is_utf8_continuation_byte(lf_mi_is_utf8_continuation_byte_value)
+        if is_number(lf_mi_is_utf8_continuation_byte_value) is no then
+            give back no
+        end
+        if lf_mi_is_utf8_continuation_byte_value < 128 or lf_mi_is_utf8_continuation_byte_value > 191 then
+            give back no
+        end
+        give back yes
+    end
+
+    // Decode exactly one UTF-8 scalar value from a raw byte list. Rejects
+    // truncated sequences, bad continuation bytes, overlong encodings,
+    // surrogate code points, and values above U+10FFFF instead of returning
+    // the raw lead byte.
+    to mi_utf8_decode_bytes(lf_mi_utf8_decode_bytes_bytes, lf_mi_utf8_decode_bytes_index)
+        if is_list(lf_mi_utf8_decode_bytes_bytes) is no or is_number(lf_mi_utf8_decode_bytes_index) is no then
+            give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 sequence"}
+        end
+        set lf_mi_utf8_decode_bytes_total to length(lf_mi_utf8_decode_bytes_bytes)
+        if lf_mi_utf8_decode_bytes_index < 0 or lf_mi_utf8_decode_bytes_index >= lf_mi_utf8_decode_bytes_total then
+            give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 sequence"}
+        end
+        set lf_mi_utf8_decode_bytes_b0 to lf_mi_utf8_decode_bytes_bytes[lf_mi_utf8_decode_bytes_index]
+        if is_number(lf_mi_utf8_decode_bytes_b0) is no then
+            give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 sequence"}
+        end
+        if lf_mi_utf8_decode_bytes_b0 < 0 or lf_mi_utf8_decode_bytes_b0 > 255 then
+            give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 sequence"}
+        end
+        if lf_mi_utf8_decode_bytes_b0 < 128 then
+            give back {ok: yes, code: lf_mi_utf8_decode_bytes_b0, length: 1, message: ""}
+        end
+        set lf_mi_utf8_decode_bytes_remaining to lf_mi_utf8_decode_bytes_total - lf_mi_utf8_decode_bytes_index
+        if lf_mi_utf8_decode_bytes_b0 >= 194 and lf_mi_utf8_decode_bytes_b0 <= 223 then
+            if lf_mi_utf8_decode_bytes_remaining < 2 then
+                give back {ok: no, code: -1, length: 0, message: "truncated UTF-8 sequence"}
+            end
+            set lf_mi_utf8_decode_bytes_b1 to lf_mi_utf8_decode_bytes_bytes[lf_mi_utf8_decode_bytes_index + 1]
+            if miller_io.mi_is_utf8_continuation_byte(lf_mi_utf8_decode_bytes_b1) is no then
+                give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 continuation byte"}
+            end
+            give back {ok: yes, code: (lf_mi_utf8_decode_bytes_b0 - 192) * 64 + (lf_mi_utf8_decode_bytes_b1 - 128), length: 2, message: ""}
+        end
+        if lf_mi_utf8_decode_bytes_b0 >= 224 and lf_mi_utf8_decode_bytes_b0 <= 239 then
+            if lf_mi_utf8_decode_bytes_remaining < 3 then
+                give back {ok: no, code: -1, length: 0, message: "truncated UTF-8 sequence"}
+            end
+            set lf_mi_utf8_decode_bytes_b1 to lf_mi_utf8_decode_bytes_bytes[lf_mi_utf8_decode_bytes_index + 1]
+            set lf_mi_utf8_decode_bytes_b2 to lf_mi_utf8_decode_bytes_bytes[lf_mi_utf8_decode_bytes_index + 2]
+            if miller_io.mi_is_utf8_continuation_byte(lf_mi_utf8_decode_bytes_b1) is no or miller_io.mi_is_utf8_continuation_byte(lf_mi_utf8_decode_bytes_b2) is no then
+                give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 continuation byte"}
+            end
+            if lf_mi_utf8_decode_bytes_b0 is 224 and lf_mi_utf8_decode_bytes_b1 < 160 then
+                give back {ok: no, code: -1, length: 0, message: "overlong UTF-8 sequence"}
+            end
+            if lf_mi_utf8_decode_bytes_b0 is 237 and lf_mi_utf8_decode_bytes_b1 >= 160 then
+                give back {ok: no, code: -1, length: 0, message: "UTF-8 surrogate is not allowed"}
+            end
+            set lf_mi_utf8_decode_bytes_code3 to (lf_mi_utf8_decode_bytes_b0 - 224) * 4096 + (lf_mi_utf8_decode_bytes_b1 - 128) * 64 + (lf_mi_utf8_decode_bytes_b2 - 128)
+            if lf_mi_utf8_decode_bytes_code3 < 2048 or lf_mi_utf8_decode_bytes_code3 > 65535 then
+                give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 code point"}
+            end
+            if lf_mi_utf8_decode_bytes_code3 >= 55296 and lf_mi_utf8_decode_bytes_code3 <= 57343 then
+                give back {ok: no, code: -1, length: 0, message: "UTF-8 surrogate is not allowed"}
+            end
+            give back {ok: yes, code: lf_mi_utf8_decode_bytes_code3, length: 3, message: ""}
+        end
+        if lf_mi_utf8_decode_bytes_b0 >= 240 and lf_mi_utf8_decode_bytes_b0 <= 244 then
+            if lf_mi_utf8_decode_bytes_remaining < 4 then
+                give back {ok: no, code: -1, length: 0, message: "truncated UTF-8 sequence"}
+            end
+            set lf_mi_utf8_decode_bytes_b1 to lf_mi_utf8_decode_bytes_bytes[lf_mi_utf8_decode_bytes_index + 1]
+            set lf_mi_utf8_decode_bytes_b2 to lf_mi_utf8_decode_bytes_bytes[lf_mi_utf8_decode_bytes_index + 2]
+            set lf_mi_utf8_decode_bytes_b3 to lf_mi_utf8_decode_bytes_bytes[lf_mi_utf8_decode_bytes_index + 3]
+            if miller_io.mi_is_utf8_continuation_byte(lf_mi_utf8_decode_bytes_b1) is no or miller_io.mi_is_utf8_continuation_byte(lf_mi_utf8_decode_bytes_b2) is no or miller_io.mi_is_utf8_continuation_byte(lf_mi_utf8_decode_bytes_b3) is no then
+                give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 continuation byte"}
+            end
+            if lf_mi_utf8_decode_bytes_b0 is 240 and lf_mi_utf8_decode_bytes_b1 < 144 then
+                give back {ok: no, code: -1, length: 0, message: "overlong UTF-8 sequence"}
+            end
+            if lf_mi_utf8_decode_bytes_b0 is 244 and lf_mi_utf8_decode_bytes_b1 > 143 then
+                give back {ok: no, code: -1, length: 0, message: "UTF-8 code point is out of range"}
+            end
+            set lf_mi_utf8_decode_bytes_code4 to (lf_mi_utf8_decode_bytes_b0 - 240) * 262144 + (lf_mi_utf8_decode_bytes_b1 - 128) * 4096 + (lf_mi_utf8_decode_bytes_b2 - 128) * 64 + (lf_mi_utf8_decode_bytes_b3 - 128)
+            if lf_mi_utf8_decode_bytes_code4 < 65536 or lf_mi_utf8_decode_bytes_code4 > 1114111 then
+                give back {ok: no, code: -1, length: 0, message: "UTF-8 code point is out of range"}
+            end
+            give back {ok: yes, code: lf_mi_utf8_decode_bytes_code4, length: 4, message: ""}
+        end
+        give back {ok: no, code: -1, length: 0, message: "invalid UTF-8 leading byte"}
+    end
+
     // Bound and neutralize untrusted text before it reaches diagnostics.
     to mi_is_dangerous_unicode(lf_mi_is_dangerous_unicode_code)
-        if lf_mi_is_dangerous_unicode_code == 1564 then
-            give back yes
-        end
-        if lf_mi_is_dangerous_unicode_code == 8206 or lf_mi_is_dangerous_unicode_code == 8207 then
+        if miller_io.mi_is_line_or_format_separator(lf_mi_is_dangerous_unicode_code) is yes then
             give back yes
         end
         if lf_mi_is_dangerous_unicode_code >= 8232 and lf_mi_is_dangerous_unicode_code <= 8238 then
-            give back yes
-        end
-        if lf_mi_is_dangerous_unicode_code >= 8294 and lf_mi_is_dangerous_unicode_code <= 8297 then
             give back yes
         end
         give back no
     end
 
     to mi_sanitize_token(lf_mi_sanitize_token_value, lf_mi_sanitize_token_ch, lf_mi_sanitize_token_code)
+        if is_number(lf_mi_sanitize_token_code) is no or lf_mi_sanitize_token_code < 0 then
+            give back "?"
+        end
+        if lf_mi_sanitize_token_code >= 55296 and lf_mi_sanitize_token_code <= 57343 then
+            give back "?"
+        end
+        if lf_mi_sanitize_token_code > 1114111 then
+            give back "?"
+        end
         if lf_mi_sanitize_token_ch is "\n" then
             give back "\\n"
         end
@@ -115,6 +364,7 @@ module miller_io
 
     to mi_sanitize_text(lf_mi_sanitize_text_value, lf_mi_sanitize_text_max)
         set lf_mi_sanitize_text_source to to_text(lf_mi_sanitize_text_value)
+        set lf_mi_sanitize_text_source_bytes to bytes.from_text(lf_mi_sanitize_text_source)
         set lf_mi_sanitize_text_limit to lf_mi_sanitize_text_max
         if lf_mi_sanitize_text_limit < 1 then
             set lf_mi_sanitize_text_limit to 1
@@ -122,19 +372,31 @@ module miller_io
         set lf_mi_sanitize_text_parts to []
         set lf_mi_sanitize_text_i to 0
         set lf_mi_sanitize_text_used to 0
-        while lf_mi_sanitize_text_i < length(lf_mi_sanitize_text_source)
-            set lf_mi_sanitize_text_ch to text.slice(lf_mi_sanitize_text_source, lf_mi_sanitize_text_i, 1)
-            set lf_mi_sanitize_text_code to miller_io.mi_char_code(lf_mi_sanitize_text_ch)
-            set lf_mi_sanitize_text_token to miller_io.mi_sanitize_token(lf_mi_sanitize_text_ch, lf_mi_sanitize_text_ch, lf_mi_sanitize_text_code)
+        set lf_mi_sanitize_text_total to length(lf_mi_sanitize_text_source_bytes)
+        while lf_mi_sanitize_text_i < lf_mi_sanitize_text_total
+            set lf_mi_sanitize_text_decoded to miller_io.mi_utf8_decode_bytes(lf_mi_sanitize_text_source_bytes, lf_mi_sanitize_text_i)
+            set lf_mi_sanitize_text_token to "?"
+            set lf_mi_sanitize_text_step to 1
+            if lf_mi_sanitize_text_decoded.ok is yes then
+                set lf_mi_sanitize_text_step to lf_mi_sanitize_text_decoded.length
+                set lf_mi_sanitize_text_char_bytes to []
+                set lf_mi_sanitize_text_k to 0
+                while lf_mi_sanitize_text_k < lf_mi_sanitize_text_step
+                    append("lf_mi_sanitize_text_char_bytes", lf_mi_sanitize_text_source_bytes[lf_mi_sanitize_text_i + lf_mi_sanitize_text_k])
+                    set lf_mi_sanitize_text_k to lf_mi_sanitize_text_k + 1
+                end
+                set lf_mi_sanitize_text_ch to bytes.text(lf_mi_sanitize_text_char_bytes)
+                set lf_mi_sanitize_text_token to miller_io.mi_sanitize_token(lf_mi_sanitize_text_ch, lf_mi_sanitize_text_ch, lf_mi_sanitize_text_decoded.code)
+            end
             set lf_mi_sanitize_text_token_bytes to length(bytes.from_text(lf_mi_sanitize_text_token))
             if lf_mi_sanitize_text_used + lf_mi_sanitize_text_token_bytes > lf_mi_sanitize_text_limit then
                 break
             end
             append("lf_mi_sanitize_text_parts", lf_mi_sanitize_text_token)
             set lf_mi_sanitize_text_used to lf_mi_sanitize_text_used + lf_mi_sanitize_text_token_bytes
-            set lf_mi_sanitize_text_i to lf_mi_sanitize_text_i + 1
+            set lf_mi_sanitize_text_i to lf_mi_sanitize_text_i + lf_mi_sanitize_text_step
         end
-        if lf_mi_sanitize_text_i < length(lf_mi_sanitize_text_source) then
+        if lf_mi_sanitize_text_i < lf_mi_sanitize_text_total then
             while length(lf_mi_sanitize_text_parts) > 0 and lf_mi_sanitize_text_used + 3 > lf_mi_sanitize_text_limit
                 set lf_mi_sanitize_text_last to lf_mi_sanitize_text_parts[length(lf_mi_sanitize_text_parts) - 1]
                 set lf_mi_sanitize_text_used to lf_mi_sanitize_text_used - length(bytes.from_text(lf_mi_sanitize_text_last))
@@ -148,6 +410,31 @@ module miller_io
     end
 
     to mi_validate_table(lf_mi_validate_table_table)
+        if is_record(lf_mi_validate_table_table) is no then
+            give back {ok: no, message: "output table must be a record with headers and rows lists"}
+        end
+        set lf_mi_validate_table_has_headers to no
+        set lf_mi_validate_table_has_rows to no
+        for each lf_mi_validate_table_key in keys(lf_mi_validate_table_table)
+            if lf_mi_validate_table_key is "headers" then
+                set lf_mi_validate_table_has_headers to yes
+            end
+            if lf_mi_validate_table_key is "rows" then
+                set lf_mi_validate_table_has_rows to yes
+            end
+        end
+        if lf_mi_validate_table_has_headers is no then
+            give back {ok: no, message: "output table is missing a headers list"}
+        end
+        if lf_mi_validate_table_has_rows is no then
+            give back {ok: no, message: "output table is missing a rows list"}
+        end
+        if is_list(lf_mi_validate_table_table.headers) is no then
+            give back {ok: no, message: "output table headers must be a list"}
+        end
+        if is_list(lf_mi_validate_table_table.rows) is no then
+            give back {ok: no, message: "output table rows must be a list"}
+        end
         if length(lf_mi_validate_table_table.headers) > MI_MAX_FIELDS then
             give back {ok: no, message: "output table has too many fields (max " + to_text(MI_MAX_FIELDS) + ")"}
         end
@@ -169,7 +456,14 @@ module miller_io
             if lf_mi_validate_table_header_problem is not "" then
                 give back {ok: no, message: "output header contains " + lf_mi_validate_table_header_problem}
             end
-            set lf_mi_validate_table_header_text to miller_io.mi_value_text(lf_mi_validate_table_header)
+            set lf_mi_validate_table_header_value to miller_io.mi_value_text_checked(lf_mi_validate_table_header)
+            if lf_mi_validate_table_header_value.ok is no then
+                give back {ok: no, message: "output header: " + lf_mi_validate_table_header_value.message}
+            end
+            set lf_mi_validate_table_header_text to lf_mi_validate_table_header_value.value
+            if miller_io.mi_text_has_nul(lf_mi_validate_table_header_text) is yes then
+                give back {ok: no, message: "output header contains a NUL byte"}
+            end
             set lf_mi_validate_table_header_bytes to length(bytes.from_text(lf_mi_validate_table_header_text))
             if lf_mi_validate_table_header_bytes > MI_MAX_FIELD_CHARS then
                 give back {ok: no, message: "output header exceeds maximum cell size (" + to_text(MI_MAX_FIELD_CHARS) + " bytes)"}
@@ -206,7 +500,14 @@ module miller_io
                 if lf_mi_validate_table_cell_problem is not "" then
                     give back {ok: no, message: "output record " + to_text(lf_mi_validate_table_record_no) + " contains " + lf_mi_validate_table_cell_problem}
                 end
-                set lf_mi_validate_table_text to miller_io.mi_value_text(lf_mi_validate_table_cell)
+                set lf_mi_validate_table_cell_value to miller_io.mi_value_text_checked(lf_mi_validate_table_cell)
+                if lf_mi_validate_table_cell_value.ok is no then
+                    give back {ok: no, message: "output record " + to_text(lf_mi_validate_table_record_no) + ": " + lf_mi_validate_table_cell_value.message}
+                end
+                set lf_mi_validate_table_text to lf_mi_validate_table_cell_value.value
+                if miller_io.mi_text_has_nul(lf_mi_validate_table_text) is yes then
+                    give back {ok: no, message: "output record " + to_text(lf_mi_validate_table_record_no) + " contains a NUL byte"}
+                end
                 set lf_mi_validate_table_cell_bytes to length(bytes.from_text(lf_mi_validate_table_text))
                 if lf_mi_validate_table_cell_bytes > MI_MAX_FIELD_CHARS then
                     give back {ok: no, message: "output record " + to_text(lf_mi_validate_table_record_no) + " exceeds maximum cell size (" + to_text(MI_MAX_FIELD_CHARS) + " bytes)"}
@@ -272,6 +573,64 @@ module miller_io
         if lf_mi_collect_rows_delimiter_error is not "" then
             give back {ok: no, rows: [], message: lf_mi_collect_rows_delimiter_error}
         end
+        if is_list(lf_mi_collect_rows_lines) is no then
+            give back {ok: no, rows: [], message: "input lines must be a list"}
+        end
+        // Fast-fail oversized unquoted line lists before the per-line byte and
+        // quote precheck loop. Without quotes every non-trailing-blank line is
+        // a record, so the record cap is a simple line-count bound.
+        if length(lf_mi_collect_rows_lines) > MI_MAX_RECORDS then
+            set lf_mi_collect_rows_fast_quotes to no
+            for each lf_mi_collect_rows_fast_line in lf_mi_collect_rows_lines
+                if text.contains(to_text(lf_mi_collect_rows_fast_line), "\"") then
+                    set lf_mi_collect_rows_fast_quotes to yes
+                    break
+                end
+            end
+            if lf_mi_collect_rows_fast_quotes is no then
+                set lf_mi_collect_rows_fast_end to length(lf_mi_collect_rows_lines)
+                while lf_mi_collect_rows_fast_end > 0
+                    set lf_mi_collect_rows_fast_last to mi_strip_cr(to_text(lf_mi_collect_rows_lines[lf_mi_collect_rows_fast_end - 1]))
+                    if lf_mi_collect_rows_fast_end is 1 then
+                        set lf_mi_collect_rows_fast_last to mi_strip_bom(lf_mi_collect_rows_fast_last)
+                    end
+                    if lf_mi_collect_rows_fast_last is not "" then
+                        break
+                    end
+                    set lf_mi_collect_rows_fast_end to lf_mi_collect_rows_fast_end - 1
+                end
+                if lf_mi_collect_rows_fast_end > MI_MAX_RECORDS then
+                    give back {ok: no, rows: [], message: "input has too many records (max " + to_text(MI_MAX_RECORDS) + ")"}
+                end
+            end
+        end
+        // Direct callers of mi_collect_rows must hit the same aggregate caps as
+        // text/file parsers before any line splitting or per-character scan.
+        set lf_mi_collect_rows_pre_bytes to 0
+        set lf_mi_collect_rows_pre_quotes to 0
+        set lf_mi_collect_rows_pre_i to 0
+        while lf_mi_collect_rows_pre_i < length(lf_mi_collect_rows_lines)
+            set lf_mi_collect_rows_pre_text to to_text(lf_mi_collect_rows_lines[lf_mi_collect_rows_pre_i])
+            if miller_io.mi_text_has_nul(lf_mi_collect_rows_pre_text) is yes then
+                give back {ok: no, rows: [], message: "input contains NUL byte"}
+            end
+            set lf_mi_collect_rows_pre_len to length(bytes.from_text(lf_mi_collect_rows_pre_text))
+            set lf_mi_collect_rows_pre_bytes to lf_mi_collect_rows_pre_bytes + lf_mi_collect_rows_pre_len
+            if lf_mi_collect_rows_pre_i > 0 then
+                set lf_mi_collect_rows_pre_bytes to lf_mi_collect_rows_pre_bytes + 1
+            end
+            if lf_mi_collect_rows_pre_bytes > MI_MAX_INPUT_BYTES then
+                give back {ok: no, rows: [], message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+            end
+            if lf_mi_collect_rows_pre_len > MI_MAX_RECORD_CHARS then
+                give back {ok: no, rows: [], message: "record " + to_text(lf_mi_collect_rows_pre_i + 1) + " (line " + to_text(lf_mi_collect_rows_pre_i + 1) + "): record exceeds maximum size (" + to_text(MI_MAX_RECORD_CHARS) + " bytes)"}
+            end
+            set lf_mi_collect_rows_pre_quotes to lf_mi_collect_rows_pre_quotes + text.count(lf_mi_collect_rows_pre_text, "\"")
+            if lf_mi_collect_rows_pre_quotes > MI_MAX_QUOTE_MARKS then
+                give back {ok: no, rows: [], message: "input has too many quote characters (max " + to_text(MI_MAX_QUOTE_MARKS) + ")"}
+            end
+            set lf_mi_collect_rows_pre_i to lf_mi_collect_rows_pre_i + 1
+        end
         set lf_mi_collect_rows_rows to []
         set lf_mi_collect_rows_total to length(lf_mi_collect_rows_lines)
         set lf_mi_collect_rows_i to 0
@@ -312,7 +671,11 @@ module miller_io
                 // closed, but a run of trailing newlines never invents records.
                 set lf_mi_collect_rows_blank_end to lf_mi_collect_rows_i
                 while lf_mi_collect_rows_blank_end < lf_mi_collect_rows_total
-                    if mi_strip_cr(lf_mi_collect_rows_lines[lf_mi_collect_rows_blank_end]) is not "" then
+                    set lf_mi_collect_rows_blank_probe to mi_strip_cr(lf_mi_collect_rows_lines[lf_mi_collect_rows_blank_end])
+                    if lf_mi_collect_rows_blank_end is 0 then
+                        set lf_mi_collect_rows_blank_probe to mi_strip_bom(lf_mi_collect_rows_blank_probe)
+                    end
+                    if lf_mi_collect_rows_blank_probe is not "" then
                         break
                     end
                     set lf_mi_collect_rows_blank_end to lf_mi_collect_rows_blank_end + 1
@@ -501,11 +864,14 @@ module miller_io
         if is_text(lf_mi_is_integer_text_value) is no then
             give back no
         end
-        set lf_mi_is_integer_text_len to length(lf_mi_is_integer_text_value)
+        set lf_mi_is_integer_text_bytes to bytes.from_text(lf_mi_is_integer_text_value)
+        if is_list(lf_mi_is_integer_text_bytes) is no then
+            give back no
+        end
+        set lf_mi_is_integer_text_len to length(lf_mi_is_integer_text_bytes)
         if lf_mi_is_integer_text_len is 0 or lf_mi_is_integer_text_len > MI_MAX_NUMBER_CHARS then
             give back no
         end
-        set lf_mi_is_integer_text_bytes to bytes.from_text(lf_mi_is_integer_text_value)
         set lf_mi_is_integer_text_i to 0
         if lf_mi_is_integer_text_bytes[0] is 45 then
             if lf_mi_is_integer_text_len is 1 then
@@ -527,20 +893,46 @@ module miller_io
         if is_text(lf_mi_is_number_text_value) is no then
             give back no
         end
-        set lf_mi_is_number_text_len to length(lf_mi_is_number_text_value)
+        set lf_mi_is_number_text_bytes to bytes.from_text(lf_mi_is_number_text_value)
+        if is_list(lf_mi_is_number_text_bytes) is no then
+            give back no
+        end
+        set lf_mi_is_number_text_len to length(lf_mi_is_number_text_bytes)
         if lf_mi_is_number_text_len is 0 or lf_mi_is_number_text_len > MI_MAX_NUMBER_CHARS then
             give back no
         end
-        set lf_mi_is_number_text_first to bytes.from_text(lf_mi_is_number_text_value)[0]
-        if lf_mi_is_number_text_first is not 45 and lf_mi_is_number_text_first is not 46 then
-            if lf_mi_is_number_text_first < 48 or lf_mi_is_number_text_first > 57 then
+        give back miller_io.mi_is_number_syntax_text(lf_mi_is_number_text_value)
+    end
+
+    // Syntax-only numeric predicate. It is exported, so it enforces the same
+    // byte cap as mi_is_number_text to keep untrusted input bounded.
+    to mi_is_number_syntax_text_bounded(lf_mi_is_number_syntax_text_value, lf_mi_is_number_syntax_text_max_chars)
+        if is_text(lf_mi_is_number_syntax_text_value) is no then
+            give back no
+        end
+        set lf_mi_is_number_syntax_text_bytes to bytes.from_text(lf_mi_is_number_syntax_text_value)
+        if is_list(lf_mi_is_number_syntax_text_bytes) is no then
+            give back no
+        end
+        set lf_mi_is_number_syntax_text_len to length(lf_mi_is_number_syntax_text_bytes)
+        if lf_mi_is_number_syntax_text_len is 0 or lf_mi_is_number_syntax_text_len > lf_mi_is_number_syntax_text_max_chars then
+            give back no
+        end
+        set lf_mi_is_number_syntax_text_i to 0
+        while lf_mi_is_number_syntax_text_i < lf_mi_is_number_syntax_text_len
+            if lf_mi_is_number_syntax_text_bytes[lf_mi_is_number_syntax_text_i] >= 128 then
                 give back no
             end
+            set lf_mi_is_number_syntax_text_i to lf_mi_is_number_syntax_text_i + 1
         end
-        if mi_is_integer_text(lf_mi_is_number_text_value) then
+        if miller_io.mi_is_integer_text(lf_mi_is_number_syntax_text_value) then
             give back yes
         end
-        give back regex.is_match(lf_mi_is_number_text_value, "^-?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$")
+        give back regex.is_match(lf_mi_is_number_syntax_text_value, "^-?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$")
+    end
+
+    to mi_is_number_syntax_text(lf_mi_is_number_syntax_text_value)
+        give back miller_io.mi_is_number_syntax_text_bounded(lf_mi_is_number_syntax_text_value, MI_MAX_NUMBER_CHARS)
     end
 
     to mi_normalize_integer_text(lf_mi_normalize_integer_text_value)
@@ -611,47 +1003,88 @@ module miller_io
         give back to_text(lf_mi_integer_text_is_exact_number) is lf_mi_integer_text_is_exact_normal
     end
 
-    to mi_canonical_decimal_text(lf_mi_canonical_decimal_text_value)
+    to mi_canonical_decimal_text_bounded(lf_mi_canonical_decimal_text_value, lf_mi_canonical_decimal_text_max_chars)
         if is_text(lf_mi_canonical_decimal_text_value) is no then
             give back {ok: no, canonical: "", message: "number must be text"}
         end
-        set lf_mi_canonical_decimal_text_raw to lf_mi_canonical_decimal_text_value
+        set lf_mi_canonical_decimal_text_bytes to bytes.from_text(lf_mi_canonical_decimal_text_value)
+        if is_list(lf_mi_canonical_decimal_text_bytes) is no then
+            give back {ok: no, canonical: "", message: "invalid number"}
+        end
+        set lf_mi_canonical_decimal_text_len to length(lf_mi_canonical_decimal_text_bytes)
+        if lf_mi_canonical_decimal_text_len is 0 then
+            give back {ok: no, canonical: "", message: "invalid number"}
+        end
+        if lf_mi_canonical_decimal_text_len > lf_mi_canonical_decimal_text_max_chars then
+            give back {ok: no, canonical: "", message: "number is too long"}
+        end
+        if miller_io.mi_is_number_syntax_text_bounded(lf_mi_canonical_decimal_text_value, lf_mi_canonical_decimal_text_max_chars) is no then
+            give back {ok: no, canonical: "", message: "invalid number"}
+        end
+        // The input is now known to be ASCII numeric syntax within the byte
+        // cap. All scans below use indexes and slice at most once per part so
+        // canonicalization stays linear in the input size.
         set lf_mi_canonical_decimal_text_negative to no
-        if starts_with(lf_mi_canonical_decimal_text_raw, "-") then
+        set lf_mi_canonical_decimal_text_start to 0
+        if lf_mi_canonical_decimal_text_bytes[0] is 45 then
             set lf_mi_canonical_decimal_text_negative to yes
-            set lf_mi_canonical_decimal_text_raw to text.slice(lf_mi_canonical_decimal_text_raw, 1, length(lf_mi_canonical_decimal_text_raw) - 1)
+            set lf_mi_canonical_decimal_text_start to 1
+        end
+        set lf_mi_canonical_decimal_text_exp_at to -1
+        set lf_mi_canonical_decimal_text_i to lf_mi_canonical_decimal_text_start
+        while lf_mi_canonical_decimal_text_i < lf_mi_canonical_decimal_text_len
+            set lf_mi_canonical_decimal_text_byte to lf_mi_canonical_decimal_text_bytes[lf_mi_canonical_decimal_text_i]
+            if lf_mi_canonical_decimal_text_byte is 101 or lf_mi_canonical_decimal_text_byte is 69 then
+                if lf_mi_canonical_decimal_text_exp_at >= 0 then
+                    give back {ok: no, canonical: "", message: "invalid exponent"}
+                end
+                set lf_mi_canonical_decimal_text_exp_at to lf_mi_canonical_decimal_text_i
+            end
+            set lf_mi_canonical_decimal_text_i to lf_mi_canonical_decimal_text_i + 1
         end
         set lf_mi_canonical_decimal_text_exp to 0
-        if text.contains(lf_mi_canonical_decimal_text_raw, "e") or text.contains(lf_mi_canonical_decimal_text_raw, "E") then
-            set lf_mi_canonical_decimal_text_e_at to -1
-            if text.contains(lf_mi_canonical_decimal_text_raw, "e") then
-                set lf_mi_canonical_decimal_text_e_at to text.index_of(lf_mi_canonical_decimal_text_raw, "e")
-            else
-                set lf_mi_canonical_decimal_text_e_at to text.index_of(lf_mi_canonical_decimal_text_raw, "E")
-            end
-            if lf_mi_canonical_decimal_text_e_at <= 0 then
+        set lf_mi_canonical_decimal_text_mant_end to lf_mi_canonical_decimal_text_len
+        if lf_mi_canonical_decimal_text_exp_at >= 0 then
+            set lf_mi_canonical_decimal_text_mant_end to lf_mi_canonical_decimal_text_exp_at
+            set lf_mi_canonical_decimal_text_exp_i to lf_mi_canonical_decimal_text_exp_at + 1
+            if lf_mi_canonical_decimal_text_exp_i >= lf_mi_canonical_decimal_text_len then
                 give back {ok: no, canonical: "", message: "invalid exponent"}
             end
-            set lf_mi_canonical_decimal_text_exp_text to text.slice(lf_mi_canonical_decimal_text_raw, lf_mi_canonical_decimal_text_e_at + 1, length(lf_mi_canonical_decimal_text_raw) - lf_mi_canonical_decimal_text_e_at - 1)
-            set lf_mi_canonical_decimal_text_raw to text.slice(lf_mi_canonical_decimal_text_raw, 0, lf_mi_canonical_decimal_text_e_at)
             set lf_mi_canonical_decimal_text_exp_negative to no
-            if starts_with(lf_mi_canonical_decimal_text_exp_text, "+") then
-                set lf_mi_canonical_decimal_text_exp_text to text.slice(lf_mi_canonical_decimal_text_exp_text, 1, length(lf_mi_canonical_decimal_text_exp_text) - 1)
-            else if starts_with(lf_mi_canonical_decimal_text_exp_text, "-") then
+            if lf_mi_canonical_decimal_text_bytes[lf_mi_canonical_decimal_text_exp_i] is 43 then
+                set lf_mi_canonical_decimal_text_exp_i to lf_mi_canonical_decimal_text_exp_i + 1
+            else if lf_mi_canonical_decimal_text_bytes[lf_mi_canonical_decimal_text_exp_i] is 45 then
                 set lf_mi_canonical_decimal_text_exp_negative to yes
-                set lf_mi_canonical_decimal_text_exp_text to text.slice(lf_mi_canonical_decimal_text_exp_text, 1, length(lf_mi_canonical_decimal_text_exp_text) - 1)
+                set lf_mi_canonical_decimal_text_exp_i to lf_mi_canonical_decimal_text_exp_i + 1
             end
-            while length(lf_mi_canonical_decimal_text_exp_text) > 1 and starts_with(lf_mi_canonical_decimal_text_exp_text, "0")
-                set lf_mi_canonical_decimal_text_exp_text to text.slice(lf_mi_canonical_decimal_text_exp_text, 1, length(lf_mi_canonical_decimal_text_exp_text) - 1)
+            if lf_mi_canonical_decimal_text_exp_i >= lf_mi_canonical_decimal_text_len then
+                give back {ok: no, canonical: "", message: "invalid exponent"}
             end
-            if length(lf_mi_canonical_decimal_text_exp_text) is 0 or length(lf_mi_canonical_decimal_text_exp_text) > 4 then
+            set lf_mi_canonical_decimal_text_exp_first to lf_mi_canonical_decimal_text_exp_i
+            while lf_mi_canonical_decimal_text_exp_i < lf_mi_canonical_decimal_text_len
+                set lf_mi_canonical_decimal_text_byte to lf_mi_canonical_decimal_text_bytes[lf_mi_canonical_decimal_text_exp_i]
+                if lf_mi_canonical_decimal_text_byte < 48 or lf_mi_canonical_decimal_text_byte > 57 then
+                    give back {ok: no, canonical: "", message: "invalid exponent"}
+                end
+                set lf_mi_canonical_decimal_text_exp_i to lf_mi_canonical_decimal_text_exp_i + 1
+            end
+            while lf_mi_canonical_decimal_text_exp_first < lf_mi_canonical_decimal_text_len - 1 and lf_mi_canonical_decimal_text_bytes[lf_mi_canonical_decimal_text_exp_first] is 48
+                set lf_mi_canonical_decimal_text_exp_first to lf_mi_canonical_decimal_text_exp_first + 1
+            end
+            // Guard the digit scan against an adversarial exponent string, then
+            // enforce the documented numeric limit. A four-digit cap here made
+            // MI_MAX_DECIMAL_EXPONENT (10000) unreachable.
+            if lf_mi_canonical_decimal_text_len - lf_mi_canonical_decimal_text_exp_first > 5 then
                 give back {ok: no, canonical: "", message: "exponent is out of range"}
             end
             set lf_mi_canonical_decimal_text_exp_num to 0
-            try
-                set lf_mi_canonical_decimal_text_exp_num to to_number(lf_mi_canonical_decimal_text_exp_text)
-            catch error of Error lf_mi_canonical_decimal_text_exp_problem
-                give back {ok: no, canonical: "", message: "invalid exponent"}
+            set lf_mi_canonical_decimal_text_i to lf_mi_canonical_decimal_text_exp_first
+            while lf_mi_canonical_decimal_text_i < lf_mi_canonical_decimal_text_len
+                set lf_mi_canonical_decimal_text_exp_num to lf_mi_canonical_decimal_text_exp_num * 10 + lf_mi_canonical_decimal_text_bytes[lf_mi_canonical_decimal_text_i] - 48
+                set lf_mi_canonical_decimal_text_i to lf_mi_canonical_decimal_text_i + 1
+            end
+            if lf_mi_canonical_decimal_text_exp_num > MI_MAX_DECIMAL_EXPONENT then
+                give back {ok: no, canonical: "", message: "exponent is out of range"}
             end
             if lf_mi_canonical_decimal_text_exp_negative is yes then
                 set lf_mi_canonical_decimal_text_exp to 0 - lf_mi_canonical_decimal_text_exp_num
@@ -659,35 +1092,60 @@ module miller_io
                 set lf_mi_canonical_decimal_text_exp to lf_mi_canonical_decimal_text_exp_num
             end
         end
-        set lf_mi_canonical_decimal_text_int to lf_mi_canonical_decimal_text_raw
-        set lf_mi_canonical_decimal_text_frac to ""
-        if text.contains(lf_mi_canonical_decimal_text_raw, ".") then
-            set lf_mi_canonical_decimal_text_dot to text.index_of(lf_mi_canonical_decimal_text_raw, ".")
-            set lf_mi_canonical_decimal_text_int to text.slice(lf_mi_canonical_decimal_text_raw, 0, lf_mi_canonical_decimal_text_dot)
-            set lf_mi_canonical_decimal_text_frac to text.slice(lf_mi_canonical_decimal_text_raw, lf_mi_canonical_decimal_text_dot + 1, length(lf_mi_canonical_decimal_text_raw) - lf_mi_canonical_decimal_text_dot - 1)
+        set lf_mi_canonical_decimal_text_dot_at to -1
+        set lf_mi_canonical_decimal_text_i to lf_mi_canonical_decimal_text_start
+        while lf_mi_canonical_decimal_text_i < lf_mi_canonical_decimal_text_mant_end
+            if lf_mi_canonical_decimal_text_bytes[lf_mi_canonical_decimal_text_i] is 46 then
+                if lf_mi_canonical_decimal_text_dot_at >= 0 then
+                    give back {ok: no, canonical: "", message: "invalid number"}
+                end
+                set lf_mi_canonical_decimal_text_dot_at to lf_mi_canonical_decimal_text_i
+            end
+            set lf_mi_canonical_decimal_text_i to lf_mi_canonical_decimal_text_i + 1
         end
-        set lf_mi_canonical_decimal_text_combined to lf_mi_canonical_decimal_text_int + lf_mi_canonical_decimal_text_frac
-        set lf_mi_canonical_decimal_text_k to lf_mi_canonical_decimal_text_exp - length(lf_mi_canonical_decimal_text_frac)
+        set lf_mi_canonical_decimal_text_int_end to lf_mi_canonical_decimal_text_mant_end
+        set lf_mi_canonical_decimal_text_frac_start to lf_mi_canonical_decimal_text_mant_end
+        if lf_mi_canonical_decimal_text_dot_at >= 0 then
+            set lf_mi_canonical_decimal_text_int_end to lf_mi_canonical_decimal_text_dot_at
+            set lf_mi_canonical_decimal_text_frac_start to lf_mi_canonical_decimal_text_dot_at + 1
+        end
+        set lf_mi_canonical_decimal_text_int_text to text.slice(lf_mi_canonical_decimal_text_value, lf_mi_canonical_decimal_text_start, lf_mi_canonical_decimal_text_int_end - lf_mi_canonical_decimal_text_start)
+        set lf_mi_canonical_decimal_text_frac_len to lf_mi_canonical_decimal_text_mant_end - lf_mi_canonical_decimal_text_frac_start
+        set lf_mi_canonical_decimal_text_frac_text to text.slice(lf_mi_canonical_decimal_text_value, lf_mi_canonical_decimal_text_frac_start, lf_mi_canonical_decimal_text_frac_len)
+        set lf_mi_canonical_decimal_text_combined to lf_mi_canonical_decimal_text_int_text + lf_mi_canonical_decimal_text_frac_text
+        set lf_mi_canonical_decimal_text_combined_bytes to bytes.from_text(lf_mi_canonical_decimal_text_combined)
+        set lf_mi_canonical_decimal_text_combined_len to length(lf_mi_canonical_decimal_text_combined_bytes)
         set lf_mi_canonical_decimal_text_first to 0
-        while lf_mi_canonical_decimal_text_first < length(lf_mi_canonical_decimal_text_combined)
-            if text.slice(lf_mi_canonical_decimal_text_combined, lf_mi_canonical_decimal_text_first, 1) is not "0" then
+        while lf_mi_canonical_decimal_text_first < lf_mi_canonical_decimal_text_combined_len
+            if lf_mi_canonical_decimal_text_combined_bytes[lf_mi_canonical_decimal_text_first] is not 48 then
                 break
             end
             set lf_mi_canonical_decimal_text_first to lf_mi_canonical_decimal_text_first + 1
         end
-        if lf_mi_canonical_decimal_text_first >= length(lf_mi_canonical_decimal_text_combined) then
+        if lf_mi_canonical_decimal_text_first >= lf_mi_canonical_decimal_text_combined_len then
             give back {ok: yes, canonical: "0e0", message: ""}
         end
-        set lf_mi_canonical_decimal_text_digits to text.slice(lf_mi_canonical_decimal_text_combined, lf_mi_canonical_decimal_text_first, length(lf_mi_canonical_decimal_text_combined) - lf_mi_canonical_decimal_text_first)
-        while length(lf_mi_canonical_decimal_text_digits) > 1 and ends_with(lf_mi_canonical_decimal_text_digits, "0")
-            set lf_mi_canonical_decimal_text_digits to text.slice(lf_mi_canonical_decimal_text_digits, 0, length(lf_mi_canonical_decimal_text_digits) - 1)
-            set lf_mi_canonical_decimal_text_k to lf_mi_canonical_decimal_text_k + 1
+        set lf_mi_canonical_decimal_text_last to lf_mi_canonical_decimal_text_combined_len - 1
+        while lf_mi_canonical_decimal_text_last > lf_mi_canonical_decimal_text_first and lf_mi_canonical_decimal_text_combined_bytes[lf_mi_canonical_decimal_text_last] is 48
+            set lf_mi_canonical_decimal_text_last to lf_mi_canonical_decimal_text_last - 1
         end
+        set lf_mi_canonical_decimal_text_digits to text.slice(lf_mi_canonical_decimal_text_combined, lf_mi_canonical_decimal_text_first, lf_mi_canonical_decimal_text_last - lf_mi_canonical_decimal_text_first + 1)
+        set lf_mi_canonical_decimal_text_k to lf_mi_canonical_decimal_text_exp - lf_mi_canonical_decimal_text_frac_len + (lf_mi_canonical_decimal_text_combined_len - 1 - lf_mi_canonical_decimal_text_last)
         set lf_mi_canonical_decimal_text_sign to ""
         if lf_mi_canonical_decimal_text_negative is yes then
             set lf_mi_canonical_decimal_text_sign to "-"
         end
         give back {ok: yes, canonical: lf_mi_canonical_decimal_text_sign + lf_mi_canonical_decimal_text_digits + "e" + to_text(lf_mi_canonical_decimal_text_k), message: ""}
+    end
+
+    to mi_canonical_decimal_text(lf_mi_canonical_decimal_text_value)
+        give back miller_io.mi_canonical_decimal_text_bounded(lf_mi_canonical_decimal_text_value, MI_MAX_NUMBER_CHARS)
+    end
+
+    // Internal helper for formatted numeric values such as to_text(1e308),
+    // which expands to a long plain integer but is still bounded and linear.
+    to mi_canonical_formatted_decimal_text(lf_mi_canonical_formatted_decimal_text_value)
+        give back miller_io.mi_canonical_decimal_text_bounded(lf_mi_canonical_formatted_decimal_text_value, MI_MAX_DECIMAL_PLAIN_CHARS)
     end
 
     to mi_decimal_canonical_is_integral(lf_mi_decimal_canonical_is_integral_canonical)
@@ -726,6 +1184,15 @@ module miller_io
         catch error of Error lf_mi_decimal_canonical_abs_digits_problem
             give back ""
         end
+        if miller_io.mi_is_finite_number(lf_mi_decimal_canonical_abs_digits_exp) is no then
+            give back ""
+        end
+        if lf_mi_decimal_canonical_abs_digits_exp < 0 or lf_mi_decimal_canonical_abs_digits_exp > MI_MAX_DECIMAL_EXPONENT then
+            give back ""
+        end
+        if length(lf_mi_decimal_canonical_abs_digits_digits) + lf_mi_decimal_canonical_abs_digits_exp > MI_MAX_DECIMAL_PLAIN_CHARS then
+            give back ""
+        end
         set lf_mi_decimal_canonical_abs_digits_out to lf_mi_decimal_canonical_abs_digits_digits
         set lf_mi_decimal_canonical_abs_digits_i to 0
         while lf_mi_decimal_canonical_abs_digits_i < lf_mi_decimal_canonical_abs_digits_exp
@@ -752,7 +1219,7 @@ module miller_io
         if lf_mi_decimal_text_is_exact_typed.ok is no then
             give back no
         end
-        set lf_mi_decimal_text_is_exact_roundtrip to mi_canonical_decimal_text(to_text(lf_mi_decimal_text_is_exact_number))
+        set lf_mi_decimal_text_is_exact_roundtrip to mi_canonical_formatted_decimal_text(to_text(lf_mi_decimal_text_is_exact_number))
         if lf_mi_decimal_text_is_exact_roundtrip.ok is no then
             give back no
         end
@@ -763,7 +1230,7 @@ module miller_io
         if is_text(lf_mi_parse_number_text_value) is no then
             give back {ok: no, value: 0, message: "number must be text"}
         end
-        if length(lf_mi_parse_number_text_value) > MI_MAX_NUMBER_CHARS then
+        if length(bytes.from_text(lf_mi_parse_number_text_value)) > MI_MAX_NUMBER_CHARS then
             give back {ok: no, value: 0, message: "cannot read '" + mi_sanitize_text(lf_mi_parse_number_text_value, MI_MAX_NUMBER_CHARS) + "' as a number (too long)"}
         end
         if mi_is_integer_text(lf_mi_parse_number_text_value) is yes then
@@ -778,6 +1245,9 @@ module miller_io
             end
             if mi_is_finite_number(lf_mi_parse_number_text_number) is no then
                 give back {ok: no, value: 0, message: "cannot read '" + mi_sanitize_text(lf_mi_parse_number_text_value, MI_MAX_NUMBER_CHARS) + "' as a finite number"}
+            end
+            if lf_mi_parse_number_text_number is 0 then
+                give back {ok: yes, value: 0, message: ""}
             end
             give back {ok: yes, value: lf_mi_parse_number_text_number, message: ""}
         end
@@ -796,18 +1266,22 @@ module miller_io
         if mi_decimal_text_is_exact(lf_mi_parse_number_text_value) is no then
             give back {ok: no, value: 0, message: "cannot read '" + mi_sanitize_text(lf_mi_parse_number_text_value, MI_MAX_NUMBER_CHARS) + "' as an exact number"}
         end
+        // Any finite IEEE-754 value outside the safe-integer range is already
+        // an integer-valued double (spacing >= 2), so reject it before any
+        // math.floor call that may fail on huge exponents.
+        if lf_mi_parse_number_text_number > MI_MAX_SAFE_INTEGER or lf_mi_parse_number_text_number < 0 - MI_MAX_SAFE_INTEGER then
+            give back {ok: no, value: 0, message: "cannot read '" + mi_sanitize_text(lf_mi_parse_number_text_value, MI_MAX_NUMBER_CHARS) + "' as an exact integer: exceeds safe integer range"}
+        end
         set lf_mi_parse_number_text_is_integral to no
         try
             if math.floor(lf_mi_parse_number_text_number) is lf_mi_parse_number_text_number then
                 set lf_mi_parse_number_text_is_integral to yes
             end
         catch error of Error lf_mi_parse_number_text_floor_problem
-            set lf_mi_parse_number_text_is_integral to no
+            give back {ok: no, value: 0, message: "cannot read '" + mi_sanitize_text(lf_mi_parse_number_text_value, MI_MAX_NUMBER_CHARS) + "' as an exact finite number: safe integer check failed"}
         end
-        if lf_mi_parse_number_text_is_integral is yes then
-            if lf_mi_parse_number_text_number > MI_MAX_SAFE_INTEGER or lf_mi_parse_number_text_number < 0 - MI_MAX_SAFE_INTEGER then
-                give back {ok: no, value: 0, message: "cannot read '" + mi_sanitize_text(lf_mi_parse_number_text_value, MI_MAX_NUMBER_CHARS) + "' as an exact integer: exceeds safe integer range"}
-            end
+        if lf_mi_parse_number_text_number is 0 then
+            set lf_mi_parse_number_text_number to 0
         end
         give back {ok: yes, value: lf_mi_parse_number_text_number, message: ""}
     end
@@ -821,18 +1295,18 @@ module miller_io
         if mi_is_finite_number(lf_mi_number_value_problem_value) is no then
             give back "a non-finite number"
         end
+        if lf_mi_number_value_problem_value > MI_MAX_SAFE_INTEGER or lf_mi_number_value_problem_value < 0 - MI_MAX_SAFE_INTEGER then
+            give back "a number that is not an exact finite number: exceeds safe integer range"
+        end
         set lf_mi_number_value_problem_integral to no
         try
             if math.floor(lf_mi_number_value_problem_value) is lf_mi_number_value_problem_value then
                 set lf_mi_number_value_problem_integral to yes
             end
         catch error of Error lf_mi_number_value_problem_floor_problem
-            set lf_mi_number_value_problem_integral to no
+            give back "a number that is not an exact finite number"
         end
         if lf_mi_number_value_problem_integral is yes then
-            if lf_mi_number_value_problem_value > MI_MAX_SAFE_INTEGER or lf_mi_number_value_problem_value < 0 - MI_MAX_SAFE_INTEGER then
-                give back "a number that is not an exact finite number: exceeds safe integer range"
-            end
             give back ""
         end
         set lf_mi_number_value_problem_parsed to mi_parse_number_text(to_text(lf_mi_number_value_problem_value))
@@ -866,12 +1340,19 @@ module miller_io
                 if lf_mi_value_numbers_problem_problem is not "" then
                     give back lf_mi_value_numbers_problem_problem
                 end
+            else if is_text(lf_mi_value_numbers_problem_value) then
+                if miller_io.mi_text_has_nul(lf_mi_value_numbers_problem_value) is yes then
+                    give back "a string containing a NUL byte"
+                end
             else if is_list(lf_mi_value_numbers_problem_value) then
                 for each lf_mi_value_numbers_problem_item in lf_mi_value_numbers_problem_value
                     append("lf_mi_value_numbers_problem_tasks", {value: lf_mi_value_numbers_problem_item, depth: lf_mi_value_numbers_problem_task.depth + 1})
                 end
             else if is_record(lf_mi_value_numbers_problem_value) then
                 for each lf_mi_value_numbers_problem_key in keys(lf_mi_value_numbers_problem_value)
+                    if miller_io.mi_text_has_nul(to_text(lf_mi_value_numbers_problem_key)) is yes then
+                        give back "an object key containing a NUL byte"
+                    end
                     append("lf_mi_value_numbers_problem_tasks", {value: collections.field(lf_mi_value_numbers_problem_value, lf_mi_value_numbers_problem_key), depth: lf_mi_value_numbers_problem_task.depth + 1})
                 end
             end
@@ -954,6 +1435,9 @@ module miller_io
                         give back lf_mi_infer_value_value
                     end
                     if mi_is_finite_number(lf_mi_infer_value_number) is yes then
+                        if lf_mi_infer_value_number is 0 then
+                            give back 0
+                        end
                         give back lf_mi_infer_value_number
                     end
                     give back lf_mi_infer_value_value
@@ -969,211 +1453,350 @@ module miller_io
         give back lf_mi_infer_value_value
     end
 
-    to mi_value_text(lf_mi_value_text_value)
-        if lf_mi_value_text_value is nothing then
-            give back ""
+    // json.stringify can raise on cyclic or otherwise non-serializable values;
+    // wrap it so API callers always receive a typed result instead of a throw.
+    to mi_json_stringify_checked(lf_mi_json_stringify_checked_value)
+        try
+            give back {ok: yes, value: json.stringify(lf_mi_json_stringify_checked_value), message: ""}
+        catch error of Error lf_mi_json_stringify_checked_problem
+            give back {ok: no, value: "", message: "cannot serialize a cyclic or non-serializable value"}
         end
-        if is_text(lf_mi_value_text_value) then
-            give back lf_mi_value_text_value
+    end
+
+    to mi_value_text_checked(lf_mi_value_text_checked_value)
+        if lf_mi_value_text_checked_value is nothing then
+            give back {ok: yes, value: "", message: ""}
         end
-        if is_number(lf_mi_value_text_value) then
-            set lf_mi_value_text_problem to miller_io.mi_number_value_problem(lf_mi_value_text_value)
-            if lf_mi_value_text_problem is not "" then
-                assert("cannot serialize " + lf_mi_value_text_problem, "")
+        if is_text(lf_mi_value_text_checked_value) then
+            if miller_io.mi_text_has_nul(lf_mi_value_text_checked_value) is yes then
+                give back {ok: no, value: "", message: "cannot serialize a string containing a NUL byte"}
             end
-            give back to_text(lf_mi_value_text_value)
+            give back {ok: yes, value: lf_mi_value_text_checked_value, message: ""}
         end
-        if lf_mi_value_text_value is yes then
-            give back "true"
+        if is_number(lf_mi_value_text_checked_value) then
+            set lf_mi_value_text_checked_problem to miller_io.mi_number_value_problem(lf_mi_value_text_checked_value)
+            if lf_mi_value_text_checked_problem is not "" then
+                give back {ok: no, value: "", message: "cannot serialize " + lf_mi_value_text_checked_problem}
+            end
+            if lf_mi_value_text_checked_value is 0 then
+                give back {ok: yes, value: "0", message: ""}
+            end
+            give back {ok: yes, value: to_text(lf_mi_value_text_checked_value), message: ""}
         end
-        if lf_mi_value_text_value is no then
-            give back "false"
+        if lf_mi_value_text_checked_value is yes then
+            give back {ok: yes, value: "true", message: ""}
         end
-        set lf_mi_value_text_nested to miller_io.mi_value_numbers_problem(lf_mi_value_text_value)
-        if lf_mi_value_text_nested is not "" then
-            assert("cannot serialize " + lf_mi_value_text_nested, "")
+        if lf_mi_value_text_checked_value is no then
+            give back {ok: yes, value: "false", message: ""}
         end
-        give back json.stringify(lf_mi_value_text_value)
+        set lf_mi_value_text_checked_nested to miller_io.mi_value_numbers_problem(lf_mi_value_text_checked_value)
+        if lf_mi_value_text_checked_nested is not "" then
+            give back {ok: no, value: "", message: "cannot serialize " + lf_mi_value_text_checked_nested}
+        end
+        give back miller_io.mi_json_stringify_checked(lf_mi_value_text_checked_value)
+    end
+
+    // Legacy throwing wrapper retained for direct API compatibility. Pipeline
+    // callers use mi_value_text_checked and propagate typed errors.
+    to mi_value_text(lf_mi_value_text_value)
+        set lf_mi_value_text_result to miller_io.mi_value_text_checked(lf_mi_value_text_value)
+        if lf_mi_value_text_result.ok is no then
+            assert(lf_mi_value_text_result.message, "")
+        end
+        give back lf_mi_value_text_result.value
     end
 
     to mi_char_code(lf_mi_char_code_value)
         if is_text(lf_mi_char_code_value) is no then
-            give back 0
+            give back -1
         end
         set lf_mi_char_code_codes to bytes.from_text(lf_mi_char_code_value)
-        set lf_mi_char_code_len to length(lf_mi_char_code_codes)
-        if is_list(lf_mi_char_code_codes) is no or lf_mi_char_code_len is 0 then
-            give back 0
+        if is_list(lf_mi_char_code_codes) is no or length(lf_mi_char_code_codes) is 0 then
+            give back -1
         end
-        set lf_mi_char_code_b0 to lf_mi_char_code_codes[0]
-        if lf_mi_char_code_b0 < 128 then
-            give back lf_mi_char_code_b0
+        set lf_mi_char_code_decoded to miller_io.mi_utf8_decode_bytes(lf_mi_char_code_codes, 0)
+        if lf_mi_char_code_decoded.ok is no then
+            give back -1
         end
-        if lf_mi_char_code_b0 >= 194 and lf_mi_char_code_b0 <= 223 and lf_mi_char_code_len >= 2 then
-            give back (lf_mi_char_code_b0 - 192) * 64 + (lf_mi_char_code_codes[1] - 128)
-        end
-        if lf_mi_char_code_b0 >= 224 and lf_mi_char_code_b0 <= 239 and lf_mi_char_code_len >= 3 then
-            give back (lf_mi_char_code_b0 - 224) * 4096 + (lf_mi_char_code_codes[1] - 128) * 64 + (lf_mi_char_code_codes[2] - 128)
-        end
-        if lf_mi_char_code_b0 >= 240 and lf_mi_char_code_b0 <= 244 and lf_mi_char_code_len >= 4 then
-            give back (lf_mi_char_code_b0 - 240) * 262144 + (lf_mi_char_code_codes[1] - 128) * 4096 + (lf_mi_char_code_codes[2] - 128) * 64 + (lf_mi_char_code_codes[3] - 128)
-        end
-        give back lf_mi_char_code_b0
+        give back lf_mi_char_code_decoded.code
     end
 
     // UTF-8 byte order is identical to Unicode code point order, so comparing
     // the complete byte sequence gives a total order over distinct characters.
     // Fold only ASCII A-Z for --ignore-case so non-ASCII code points keep
     // their bytewise identity instead of locale/Unicode case collisions.
-    to mi_fold_ascii_case(lf_mi_fold_ascii_case_value)
-        set lf_mi_fold_ascii_case_text to mi_value_text(lf_mi_fold_ascii_case_value)
+    to mi_fold_ascii_case_checked(lf_mi_fold_ascii_case_value)
+        set lf_mi_fold_ascii_case_text_result to miller_io.mi_value_text_checked(lf_mi_fold_ascii_case_value)
+        if lf_mi_fold_ascii_case_text_result.ok is no then
+            give back {ok: no, value: "", message: lf_mi_fold_ascii_case_text_result.message, work: 0}
+        end
+        set lf_mi_fold_ascii_case_text to lf_mi_fold_ascii_case_text_result.value
+        set lf_mi_fold_ascii_case_bytes to length(bytes.from_text(lf_mi_fold_ascii_case_text))
+        if lf_mi_fold_ascii_case_bytes > MI_MAX_INPUT_BYTES then
+            give back {ok: no, value: "", message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes", work: 0}
+        end
+        // Fold in bounded 4096-character chunks by mapping UTF-8 bytes in
+        // place. This avoids a per-character text list and keeps peak memory
+        // bounded by the chunk size; work is charged per scanned byte so the
+        // sort caller can enforce a preprocessing budget.
         set lf_mi_fold_ascii_case_parts to []
         set lf_mi_fold_ascii_case_i to 0
-        while lf_mi_fold_ascii_case_i < length(lf_mi_fold_ascii_case_text)
-            set lf_mi_fold_ascii_case_ch to text.slice(lf_mi_fold_ascii_case_text, lf_mi_fold_ascii_case_i, 1)
-            set lf_mi_fold_ascii_case_code to mi_char_code(lf_mi_fold_ascii_case_ch)
-            if lf_mi_fold_ascii_case_code >= 65 and lf_mi_fold_ascii_case_code <= 90 then
-                append("lf_mi_fold_ascii_case_parts", text.slice("abcdefghijklmnopqrstuvwxyz", lf_mi_fold_ascii_case_code - 65, 1))
-            else
-                append("lf_mi_fold_ascii_case_parts", lf_mi_fold_ascii_case_ch)
+        set lf_mi_fold_ascii_case_len to length(lf_mi_fold_ascii_case_text)
+        while lf_mi_fold_ascii_case_i < lf_mi_fold_ascii_case_len
+            set lf_mi_fold_ascii_case_chunk_len to lf_mi_fold_ascii_case_len - lf_mi_fold_ascii_case_i
+            if lf_mi_fold_ascii_case_chunk_len > 4096 then
+                set lf_mi_fold_ascii_case_chunk_len to 4096
             end
-            set lf_mi_fold_ascii_case_i to lf_mi_fold_ascii_case_i + 1
+            set lf_mi_fold_ascii_case_chunk to text.slice(lf_mi_fold_ascii_case_text, lf_mi_fold_ascii_case_i, lf_mi_fold_ascii_case_chunk_len)
+            set lf_mi_fold_ascii_case_chunk_bytes to bytes.from_text(lf_mi_fold_ascii_case_chunk)
+            set lf_mi_fold_ascii_case_mapped to []
+            for each lf_mi_fold_ascii_case_byte in lf_mi_fold_ascii_case_chunk_bytes
+                if lf_mi_fold_ascii_case_byte >= 65 and lf_mi_fold_ascii_case_byte <= 90 then
+                    append("lf_mi_fold_ascii_case_mapped", lf_mi_fold_ascii_case_byte + 32)
+                else
+                    append("lf_mi_fold_ascii_case_mapped", lf_mi_fold_ascii_case_byte)
+                end
+            end
+            append("lf_mi_fold_ascii_case_parts", bytes.text(lf_mi_fold_ascii_case_mapped))
+            set lf_mi_fold_ascii_case_i to lf_mi_fold_ascii_case_i + 4096
         end
-        give back text.join(lf_mi_fold_ascii_case_parts, "")
+        give back {ok: yes, value: text.join(lf_mi_fold_ascii_case_parts, ""), message: "", work: lf_mi_fold_ascii_case_bytes * 2}
     end
 
+    // Lenient compatibility wrapper: never throws, returns "" for values that
+    // cannot be serialized. Live evaluator/comparator paths use the checked
+    // variant above and propagate its typed error.
+    to mi_fold_ascii_case(lf_mi_fold_ascii_case_value)
+        set lf_mi_fold_ascii_case_result to miller_io.mi_fold_ascii_case_checked(lf_mi_fold_ascii_case_value)
+        if lf_mi_fold_ascii_case_result.ok is no then
+            give back ""
+        end
+        give back lf_mi_fold_ascii_case_result.value
+    end
+
+    // Byte-list form of a text value. Sorting precomputes these once per key so
+    // the comparator never re-encodes the same long string on every comparison.
+    to mi_text_bytes_checked(lf_mi_text_bytes_value)
+        set lf_mi_text_bytes_text_result to miller_io.mi_value_text_checked(lf_mi_text_bytes_value)
+        if lf_mi_text_bytes_text_result.ok is no then
+            give back {ok: no, value: [], message: lf_mi_text_bytes_text_result.message}
+        end
+        give back {ok: yes, value: bytes.from_text(lf_mi_text_bytes_text_result.value), message: ""}
+    end
+
+    to mi_text_bytes(lf_mi_text_bytes_value)
+        set lf_mi_text_bytes_result to miller_io.mi_text_bytes_checked(lf_mi_text_bytes_value)
+        if lf_mi_text_bytes_result.ok is no then
+            give back []
+        end
+        give back lf_mi_text_bytes_result.value
+    end
+
+    // Compare two already-encoded UTF-8 byte lists without slicing. Callers
+    // that compare the same key repeatedly should pass cached mi_text_bytes
+    // results instead of rebuilding them per comparison. The checked variant
+    // charges every compared byte pair against a caller-provided budget so long
+    // shared prefixes cannot make repeated comparisons unbounded.
+    to mi_compare_bytes_checked(lf_mi_compare_bytes_checked_left, lf_mi_compare_bytes_checked_right, lf_mi_compare_bytes_checked_max)
+        if is_list(lf_mi_compare_bytes_checked_left) is no or is_list(lf_mi_compare_bytes_checked_right) is no then
+            give back {ok: no, cmp: 0, bytes: 0, message: "comparison requires byte lists"}
+        end
+        if is_number(lf_mi_compare_bytes_checked_max) is no or mi_is_finite_number(lf_mi_compare_bytes_checked_max) is no or lf_mi_compare_bytes_checked_max < 0 then
+            give back {ok: no, cmp: 0, bytes: 0, message: "comparison work budget is invalid"}
+        end
+        set lf_mi_compare_bytes_checked_left_length to length(lf_mi_compare_bytes_checked_left)
+        set lf_mi_compare_bytes_checked_right_length to length(lf_mi_compare_bytes_checked_right)
+        set lf_mi_compare_bytes_checked_limit to lf_mi_compare_bytes_checked_left_length
+        if lf_mi_compare_bytes_checked_right_length < lf_mi_compare_bytes_checked_limit then
+            set lf_mi_compare_bytes_checked_limit to lf_mi_compare_bytes_checked_right_length
+        end
+        set lf_mi_compare_bytes_checked_i to 0
+        while lf_mi_compare_bytes_checked_i < lf_mi_compare_bytes_checked_limit
+            if lf_mi_compare_bytes_checked_i >= lf_mi_compare_bytes_checked_max then
+                give back {ok: no, cmp: 0, bytes: lf_mi_compare_bytes_checked_i, message: "comparison work budget exceeded (max " + to_text(lf_mi_compare_bytes_checked_max) + " bytes)"}
+            end
+            set lf_mi_compare_bytes_checked_left_byte to lf_mi_compare_bytes_checked_left[lf_mi_compare_bytes_checked_i]
+            set lf_mi_compare_bytes_checked_right_byte to lf_mi_compare_bytes_checked_right[lf_mi_compare_bytes_checked_i]
+            if lf_mi_compare_bytes_checked_left_byte < lf_mi_compare_bytes_checked_right_byte then
+                give back {ok: yes, cmp: -1, bytes: lf_mi_compare_bytes_checked_i + 1, message: ""}
+            end
+            if lf_mi_compare_bytes_checked_left_byte > lf_mi_compare_bytes_checked_right_byte then
+                give back {ok: yes, cmp: 1, bytes: lf_mi_compare_bytes_checked_i + 1, message: ""}
+            end
+            set lf_mi_compare_bytes_checked_i to lf_mi_compare_bytes_checked_i + 1
+        end
+        if lf_mi_compare_bytes_checked_left_length < lf_mi_compare_bytes_checked_right_length then
+            give back {ok: yes, cmp: -1, bytes: lf_mi_compare_bytes_checked_i, message: ""}
+        end
+        if lf_mi_compare_bytes_checked_left_length > lf_mi_compare_bytes_checked_right_length then
+            give back {ok: yes, cmp: 1, bytes: lf_mi_compare_bytes_checked_i, message: ""}
+        end
+        give back {ok: yes, cmp: 0, bytes: lf_mi_compare_bytes_checked_i, message: ""}
+    end
+
+    to mi_compare_bytes(lf_mi_compare_bytes_left, lf_mi_compare_bytes_right)
+        set lf_mi_compare_bytes_result to miller_io.mi_compare_bytes_checked(lf_mi_compare_bytes_left, lf_mi_compare_bytes_right, MI_MAX_COMPARE_BYTES)
+        if lf_mi_compare_bytes_result.ok is no then
+            give back 0
+        end
+        give back lf_mi_compare_bytes_result.cmp
+    end
+
+    to mi_compare_text_checked(lf_mi_compare_text_left, lf_mi_compare_text_right)
+        set lf_mi_compare_text_left_result to miller_io.mi_value_text_checked(lf_mi_compare_text_left)
+        if lf_mi_compare_text_left_result.ok is no then
+            give back {ok: no, cmp: 0, bytes: 0, message: lf_mi_compare_text_left_result.message}
+        end
+        set lf_mi_compare_text_right_result to miller_io.mi_value_text_checked(lf_mi_compare_text_right)
+        if lf_mi_compare_text_right_result.ok is no then
+            give back {ok: no, cmp: 0, bytes: 0, message: lf_mi_compare_text_right_result.message}
+        end
+        set lf_mi_compare_text_left_text to lf_mi_compare_text_left_result.value
+        set lf_mi_compare_text_right_text to lf_mi_compare_text_right_result.value
+        set lf_mi_compare_text_left_bytes to bytes.from_text(lf_mi_compare_text_left_text)
+        set lf_mi_compare_text_right_bytes to bytes.from_text(lf_mi_compare_text_right_text)
+        set lf_mi_compare_text_materialized to length(lf_mi_compare_text_left_bytes) + length(lf_mi_compare_text_right_bytes)
+        if lf_mi_compare_text_left_text is lf_mi_compare_text_right_text then
+            give back {ok: yes, cmp: 0, bytes: lf_mi_compare_text_materialized, message: ""}
+        end
+        set lf_mi_compare_text_compared to miller_io.mi_compare_bytes_checked(lf_mi_compare_text_left_bytes, lf_mi_compare_text_right_bytes, MI_MAX_COMPARE_BYTES)
+        if lf_mi_compare_text_compared.ok is no then
+            give back {ok: no, cmp: 0, bytes: lf_mi_compare_text_compared.bytes, message: lf_mi_compare_text_compared.message}
+        end
+        give back {ok: yes, cmp: lf_mi_compare_text_compared.cmp, bytes: lf_mi_compare_text_materialized + lf_mi_compare_text_compared.bytes, message: ""}
+    end
+
+    // Lenient compatibility wrapper: never throws; unserializable values
+    // compare equal so a caller that skipped pre-validation cannot crash.
     to mi_compare_text(lf_mi_compare_text_left, lf_mi_compare_text_right)
-        set lf_mi_compare_text_left_bytes to bytes.from_text(mi_value_text(lf_mi_compare_text_left))
-        set lf_mi_compare_text_right_bytes to bytes.from_text(mi_value_text(lf_mi_compare_text_right))
-        set lf_mi_compare_text_limit to length(lf_mi_compare_text_left_bytes)
-        if length(lf_mi_compare_text_right_bytes) < lf_mi_compare_text_limit then
-            set lf_mi_compare_text_limit to length(lf_mi_compare_text_right_bytes)
+        set lf_mi_compare_text_result to miller_io.mi_compare_text_checked(lf_mi_compare_text_left, lf_mi_compare_text_right)
+        if lf_mi_compare_text_result.ok is no then
+            give back 0
         end
-        set lf_mi_compare_text_i to 0
-        while lf_mi_compare_text_i < lf_mi_compare_text_limit
-            if lf_mi_compare_text_left_bytes[lf_mi_compare_text_i] < lf_mi_compare_text_right_bytes[lf_mi_compare_text_i] then
-                give back -1
-            end
-            if lf_mi_compare_text_left_bytes[lf_mi_compare_text_i] > lf_mi_compare_text_right_bytes[lf_mi_compare_text_i] then
-                give back 1
-            end
-            set lf_mi_compare_text_i to lf_mi_compare_text_i + 1
-        end
-        if length(lf_mi_compare_text_left_bytes) < length(lf_mi_compare_text_right_bytes) then
-            give back -1
-        end
-        if length(lf_mi_compare_text_left_bytes) > length(lf_mi_compare_text_right_bytes) then
-            give back 1
-        end
-        give back 0
+        give back lf_mi_compare_text_result.cmp
     end
 
-    to mi_convert_explicit(lf_mi_convert_explicit_value, lf_mi_convert_explicit_kind)
-        set lf_mi_convert_explicit_display to mi_sanitize_text(mi_value_text(lf_mi_convert_explicit_value), MI_MAX_ERROR_CHARS)
+    to mi_convert_explicit_checked(lf_mi_convert_explicit_value, lf_mi_convert_explicit_kind)
+        set lf_mi_convert_explicit_text_result to miller_io.mi_value_text_checked(lf_mi_convert_explicit_value)
+        if lf_mi_convert_explicit_text_result.ok is no then
+            give back {ok: no, value: nothing, message: lf_mi_convert_explicit_text_result.message}
+        end
+        set lf_mi_convert_explicit_text to lf_mi_convert_explicit_text_result.value
+        set lf_mi_convert_explicit_display to mi_sanitize_text(lf_mi_convert_explicit_text, MI_MAX_ERROR_CHARS)
         if lf_mi_convert_explicit_value is "" or lf_mi_convert_explicit_value is nothing then
             if lf_mi_convert_explicit_kind is "int" or lf_mi_convert_explicit_kind is "integer" or lf_mi_convert_explicit_kind is "float" or lf_mi_convert_explicit_kind is "number" or lf_mi_convert_explicit_kind is "double" then
-                give back nothing
+                give back {ok: yes, value: nothing, message: ""}
             end
             if lf_mi_convert_explicit_kind is "bool" or lf_mi_convert_explicit_kind is "boolean" then
-                give back nothing
+                give back {ok: yes, value: nothing, message: ""}
             end
-            give back lf_mi_convert_explicit_value
+            give back {ok: yes, value: lf_mi_convert_explicit_value, message: ""}
         end
         if lf_mi_convert_explicit_kind is "string" or lf_mi_convert_explicit_kind is "text" or lf_mi_convert_explicit_kind is "str" then
-            give back mi_value_text(lf_mi_convert_explicit_value)
+            give back {ok: yes, value: lf_mi_convert_explicit_text, message: ""}
         end
         if lf_mi_convert_explicit_kind is "int" or lf_mi_convert_explicit_kind is "integer" then
             if is_number(lf_mi_convert_explicit_value) then
                 if mi_is_finite_number(lf_mi_convert_explicit_value) is no then
-                    assert("cannot read " + lf_mi_convert_explicit_display + " as an integer", "")
+                    give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer"}
                 end
                 set lf_mi_convert_explicit_floored to 0
                 try
                     set lf_mi_convert_explicit_floored to math.floor(lf_mi_convert_explicit_value)
                 catch error of Error lf_mi_convert_explicit_int_problem
-                    assert("cannot read " + lf_mi_convert_explicit_display + " as an integer", "")
+                    give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer"}
                 end
                 if lf_mi_convert_explicit_floored is not lf_mi_convert_explicit_value then
-                    assert("cannot read " + lf_mi_convert_explicit_display + " as an integer", "")
+                    give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer"}
                 end
                 if lf_mi_convert_explicit_floored > MI_MAX_SAFE_INTEGER or lf_mi_convert_explicit_floored < 0 - MI_MAX_SAFE_INTEGER then
-                    assert("cannot read " + lf_mi_convert_explicit_display + " as an integer: exceeds safe integer range", "")
+                    give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer: exceeds safe integer range"}
                 end
-                give back lf_mi_convert_explicit_floored
+                give back {ok: yes, value: lf_mi_convert_explicit_floored, message: ""}
             end
-            set lf_mi_convert_explicit_raw to mi_value_text(lf_mi_convert_explicit_value)
+            set lf_mi_convert_explicit_raw to lf_mi_convert_explicit_text
             set lf_mi_convert_explicit_as_text to mi_parse_number_text(lf_mi_convert_explicit_raw)
             if lf_mi_convert_explicit_as_text.ok is yes then
                 set lf_mi_convert_explicit_floored to 0
                 try
                     set lf_mi_convert_explicit_floored to math.floor(lf_mi_convert_explicit_as_text.value)
                 catch error of Error lf_mi_convert_explicit_int_problem
-                    assert("cannot read " + lf_mi_convert_explicit_display + " as an integer", "")
+                    give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer"}
                 end
                 if lf_mi_convert_explicit_floored is not lf_mi_convert_explicit_as_text.value then
-                    assert("cannot read " + lf_mi_convert_explicit_display + " as an integer", "")
+                    give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer"}
                 end
                 if lf_mi_convert_explicit_floored > MI_MAX_SAFE_INTEGER or lf_mi_convert_explicit_floored < 0 - MI_MAX_SAFE_INTEGER then
-                    assert("cannot read " + lf_mi_convert_explicit_display + " as an integer: exceeds safe integer range", "")
+                    give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer: exceeds safe integer range"}
                 end
-                give back lf_mi_convert_explicit_floored
+                give back {ok: yes, value: lf_mi_convert_explicit_floored, message: ""}
             end
             // Preserve specific safe-range diagnostics for exact integral text like 1e20.
             if contains(lf_mi_convert_explicit_as_text.message, "exceeds safe integer range") then
-                assert("cannot read " + lf_mi_convert_explicit_display + " as an integer: exceeds safe integer range", "")
+                give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer: exceeds safe integer range"}
             end
             if mi_integer_text_is_exact(lf_mi_convert_explicit_raw) is no then
-                assert("cannot read " + lf_mi_convert_explicit_display + " as an integer", "")
+                give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer"}
             end
             set lf_mi_convert_explicit_parsed to mi_parse_number_text(lf_mi_convert_explicit_raw)
             if lf_mi_convert_explicit_parsed.ok is no then
-                assert("cannot read " + lf_mi_convert_explicit_display + " as an integer", "")
+                give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as an integer"}
             end
-            give back lf_mi_convert_explicit_parsed.value
+            give back {ok: yes, value: lf_mi_convert_explicit_parsed.value, message: ""}
         end
         if lf_mi_convert_explicit_kind is "float" or lf_mi_convert_explicit_kind is "number" or lf_mi_convert_explicit_kind is "double" then
             if is_number(lf_mi_convert_explicit_value) then
                 if mi_is_finite_number(lf_mi_convert_explicit_value) is no then
-                    assert("cannot read " + lf_mi_convert_explicit_display + " as a finite number", "")
+                    give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as a finite number"}
                 end
-                give back lf_mi_convert_explicit_value
+                give back {ok: yes, value: lf_mi_convert_explicit_value, message: ""}
             end
-            set lf_mi_convert_explicit_raw to mi_value_text(lf_mi_convert_explicit_value)
+            set lf_mi_convert_explicit_raw to lf_mi_convert_explicit_text
             set lf_mi_convert_explicit_parsed to mi_parse_number_text(lf_mi_convert_explicit_raw)
             if lf_mi_convert_explicit_parsed.ok is no then
-                assert("cannot read " + lf_mi_convert_explicit_display + " as a number", "")
+                give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as a number"}
             end
-            give back lf_mi_convert_explicit_parsed.value
+            give back {ok: yes, value: lf_mi_convert_explicit_parsed.value, message: ""}
         end
         if lf_mi_convert_explicit_kind is "bool" or lf_mi_convert_explicit_kind is "boolean" then
-            set lf_mi_convert_explicit_lowered to lowercase(mi_value_text(lf_mi_convert_explicit_value))
+            set lf_mi_convert_explicit_lowered to lowercase(lf_mi_convert_explicit_text)
             if lf_mi_convert_explicit_lowered is "true" or lf_mi_convert_explicit_lowered is "yes" or lf_mi_convert_explicit_lowered is "1" then
-                give back yes
+                give back {ok: yes, value: yes, message: ""}
             end
             if lf_mi_convert_explicit_lowered is "false" or lf_mi_convert_explicit_lowered is "no" or lf_mi_convert_explicit_lowered is "0" then
-                give back no
+                give back {ok: yes, value: no, message: ""}
             end
-            assert("cannot read " + lf_mi_convert_explicit_display + " as boolean", "")
+            give back {ok: no, value: nothing, message: "cannot read " + lf_mi_convert_explicit_display + " as boolean"}
         end
         if lf_mi_convert_explicit_kind is "json" then
-            set lf_mi_convert_explicit_json_text to mi_value_text(lf_mi_convert_explicit_value)
+            set lf_mi_convert_explicit_json_text to lf_mi_convert_explicit_text
             set lf_mi_convert_explicit_validated to miller_io.mi_json_validate_text(lf_mi_convert_explicit_json_text)
             if lf_mi_convert_explicit_validated.ok is no then
-                assert("cannot read value as JSON: " + lf_mi_convert_explicit_validated.message, "")
+                give back {ok: no, value: nothing, message: "cannot read value as JSON: " + lf_mi_convert_explicit_validated.message}
             end
             set lf_mi_convert_explicit_json to nothing
             try
                 set lf_mi_convert_explicit_json to json.parse(lf_mi_convert_explicit_json_text)
             catch error of Error lf_mi_convert_explicit_json_problem
-                assert("cannot read value as JSON", "")
+                give back {ok: no, value: nothing, message: "cannot read value as JSON"}
             end
             set lf_mi_convert_explicit_value_checked to miller_io.mi_json_validate_value(lf_mi_convert_explicit_json)
             if lf_mi_convert_explicit_value_checked.ok is no then
-                assert("cannot read value as JSON: " + lf_mi_convert_explicit_value_checked.message, "")
+                give back {ok: no, value: nothing, message: "cannot read value as JSON: " + lf_mi_convert_explicit_value_checked.message}
             end
-            give back lf_mi_convert_explicit_json
+            give back {ok: yes, value: lf_mi_convert_explicit_json, message: ""}
         end
-        assert("unknown type '" + to_text(lf_mi_convert_explicit_kind) + "'", "")
+        give back {ok: no, value: nothing, message: "unknown type '" + to_text(lf_mi_convert_explicit_kind) + "'"}
+    end
+
+    // Backwards-compatible throwing wrapper; new callers should prefer the
+    // typed error return from mi_convert_explicit_checked.
+    to mi_convert_explicit(lf_mi_convert_explicit_value, lf_mi_convert_explicit_kind)
+        set lf_mi_convert_explicit_result to miller_io.mi_convert_explicit_checked(lf_mi_convert_explicit_value, lf_mi_convert_explicit_kind)
+        if lf_mi_convert_explicit_result.ok is no then
+            assert(lf_mi_convert_explicit_result.message, "")
+        end
+        give back lf_mi_convert_explicit_result.value
     end
 
     // ---- CSV table assembly ---------------------------------------------
@@ -1192,10 +1815,15 @@ module miller_io
             end
             give back {ok: no, fields: [], message: lf_mi_fit_row_record_label + " (line " + to_text(lf_mi_fit_row_line) + "): expected " + to_text(lf_mi_fit_row_width) + " fields, found " + to_text(length(lf_mi_fit_row_fields)) + "; use --ragged=truncate to drop extras"}
         end
-        while length(lf_mi_fit_row_fields) < lf_mi_fit_row_width
-            append("lf_mi_fit_row_fields", "")
+        // Copy before padding so an aliased caller row is never mutated.
+        set lf_mi_fit_row_padded to []
+        for each lf_mi_fit_row_field in lf_mi_fit_row_fields
+            append("lf_mi_fit_row_padded", lf_mi_fit_row_field)
         end
-        give back {ok: yes, fields: lf_mi_fit_row_fields, message: ""}
+        while length(lf_mi_fit_row_padded) < lf_mi_fit_row_width
+            append("lf_mi_fit_row_padded", "")
+        end
+        give back {ok: yes, fields: lf_mi_fit_row_padded, message: ""}
     end
 
     to mi_assemble_csv(lf_mi_assemble_csv_collected, lf_mi_assemble_csv_delimiter, lf_mi_assemble_csv_has_headers, lf_mi_assemble_csv_ragged, lf_mi_assemble_csv_infer)
@@ -1272,10 +1900,10 @@ module miller_io
         give back text.join(lf_mi_normalize_crlf_text_parts, "")
     end
 
-    to mi_normalize_csv_newlines(lf_mi_normalize_csv_newlines_text, lf_mi_normalize_csv_newlines_delimiter)
+    to mi_normalize_csv_newlines_checked(lf_mi_normalize_csv_newlines_text, lf_mi_normalize_csv_newlines_delimiter)
         set lf_mi_normalize_csv_newlines_delimiter_error to miller_io.mi_validate_delimiter(lf_mi_normalize_csv_newlines_delimiter)
         if lf_mi_normalize_csv_newlines_delimiter_error is not "" then
-            assert(lf_mi_normalize_csv_newlines_delimiter_error, "")
+            give back {ok: no, text: "", message: lf_mi_normalize_csv_newlines_delimiter_error}
         end
         // Strip a leading BOM before quote state is tracked so a BOM-prefixed
         // quoted field still protects CRLF bytes inside the quotes.
@@ -1283,17 +1911,17 @@ module miller_io
         // CR normalization is only needed when CR exists. Returning early also
         // avoids splitting quote-heavy inputs that need no newline rewrite.
         if text.count(lf_mi_normalize_csv_newlines_text, "\r") is 0 then
-            give back lf_mi_normalize_csv_newlines_text
+            give back {ok: yes, text: lf_mi_normalize_csv_newlines_text, message: ""}
         end
         if text.count(lf_mi_normalize_csv_newlines_text, "\"") is 0 then
-            give back miller_io.mi_normalize_crlf_text(lf_mi_normalize_csv_newlines_text)
+            give back {ok: yes, text: miller_io.mi_normalize_crlf_text(lf_mi_normalize_csv_newlines_text), message: ""}
         end
         if text.count(lf_mi_normalize_csv_newlines_text, "\"") > MI_MAX_QUOTE_MARKS then
             // Callers validate the quote cap in mi_csv_precheck_records before
             // regular normalization. For direct callers, leave oversized
             // quote-heavy input untouched rather than splitting into up to
             // one segment per quote mark.
-            give back lf_mi_normalize_csv_newlines_text
+            give back {ok: yes, text: lf_mi_normalize_csv_newlines_text, message: ""}
         end
         set lf_mi_normalize_csv_newlines_segments to text.split(lf_mi_normalize_csv_newlines_text, "\"")
         set lf_mi_normalize_csv_newlines_out to []
@@ -1343,8 +1971,18 @@ module miller_io
                 end
             end
         end
-        give back text.join(lf_mi_normalize_csv_newlines_out, "")
+        give back {ok: yes, text: text.join(lf_mi_normalize_csv_newlines_out, ""), message: ""}
     end
+
+    // Legacy throwing wrapper retained for direct callers.
+    to mi_normalize_csv_newlines(lf_mi_normalize_csv_newlines_text, lf_mi_normalize_csv_newlines_delimiter)
+        set lf_mi_normalize_csv_newlines_result to miller_io.mi_normalize_csv_newlines_checked(lf_mi_normalize_csv_newlines_text, lf_mi_normalize_csv_newlines_delimiter)
+        if lf_mi_normalize_csv_newlines_result.ok is no then
+            assert(lf_mi_normalize_csv_newlines_result.message, "")
+        end
+        give back lf_mi_normalize_csv_newlines_result.text
+    end
+
 
     // Linear-time scanner removing CSV quoted fields (including doubled-quote
     // escapes). Unterminated quoted text is preserved verbatim.
@@ -1432,6 +2070,9 @@ module miller_io
         if lf_mi_csv_precheck_records_delimiter_error is not "" then
             give back {ok: no, message: lf_mi_csv_precheck_records_delimiter_error}
         end
+        if miller_io.mi_text_has_nul(to_text(lf_mi_csv_precheck_records_text)) is yes then
+            give back {ok: no, message: "input contains NUL byte"}
+        end
         if text.count(lf_mi_csv_precheck_records_text, "\"") > MI_MAX_QUOTE_MARKS then
             give back {ok: no, message: "input has too many quote characters (max " + to_text(MI_MAX_QUOTE_MARKS) + ")"}
         end
@@ -1465,12 +2106,18 @@ module miller_io
         if lf_mi_parse_csv_text_bytes > MI_MAX_INPUT_BYTES then
             give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_parse_csv_text_has_headers, delimiter: lf_mi_parse_csv_text_delimiter, message: "input is too large: " + to_text(lf_mi_parse_csv_text_bytes) + " bytes (max " + to_text(MI_MAX_INPUT_BYTES) + ")"}
         end
+        if miller_io.mi_text_has_nul(lf_mi_parse_csv_text_text) is yes then
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_parse_csv_text_has_headers, delimiter: lf_mi_parse_csv_text_delimiter, message: "input contains NUL byte"}
+        end
         set lf_mi_parse_csv_text_precheck to miller_io.mi_csv_precheck_records(lf_mi_parse_csv_text_text, lf_mi_parse_csv_text_delimiter)
         if lf_mi_parse_csv_text_precheck.ok is no then
             give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_parse_csv_text_has_headers, delimiter: lf_mi_parse_csv_text_delimiter, message: lf_mi_parse_csv_text_precheck.message}
         end
-        set lf_mi_parse_csv_text_normalized to miller_io.mi_normalize_csv_newlines(lf_mi_parse_csv_text_text, lf_mi_parse_csv_text_delimiter)
-        give back mi_parse_csv_lines(text.split(lf_mi_parse_csv_text_normalized, "\n"), lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
+        set lf_mi_parse_csv_text_normalized to miller_io.mi_normalize_csv_newlines_checked(lf_mi_parse_csv_text_text, lf_mi_parse_csv_text_delimiter)
+        if lf_mi_parse_csv_text_normalized.ok is no then
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: lf_mi_parse_csv_text_has_headers, delimiter: lf_mi_parse_csv_text_delimiter, message: lf_mi_parse_csv_text_normalized.message}
+        end
+        give back mi_parse_csv_lines(text.split(lf_mi_parse_csv_text_normalized.text, "\n"), lf_mi_parse_csv_text_delimiter, lf_mi_parse_csv_text_has_headers, lf_mi_parse_csv_text_ragged, lf_mi_parse_csv_text_infer)
     end
 
     to mi_read_csv_file(lf_mi_read_csv_file_path, lf_mi_read_csv_file_delimiter, lf_mi_read_csv_file_has_headers, lf_mi_read_csv_file_ragged, lf_mi_read_csv_file_infer)
@@ -1681,10 +2328,189 @@ module miller_io
         give back no
     end
 
+    to mi_json_skip_ws(lf_mi_json_skip_ws_text, lf_mi_json_skip_ws_index)
+        set lf_mi_json_skip_ws_i to lf_mi_json_skip_ws_index
+        set lf_mi_json_skip_ws_len to length(lf_mi_json_skip_ws_text)
+        while lf_mi_json_skip_ws_i < lf_mi_json_skip_ws_len
+            set lf_mi_json_skip_ws_ch to text.slice(lf_mi_json_skip_ws_text, lf_mi_json_skip_ws_i, 1)
+            if lf_mi_json_skip_ws_ch is " " or lf_mi_json_skip_ws_ch is "\t" or lf_mi_json_skip_ws_ch is "\r" or lf_mi_json_skip_ws_ch is "\n" then
+                set lf_mi_json_skip_ws_i to lf_mi_json_skip_ws_i + 1
+            else
+                break
+            end
+        end
+        give back lf_mi_json_skip_ws_i
+    end
+
+    to mi_json_skip_string(lf_mi_json_skip_string_text, lf_mi_json_skip_string_index)
+        set lf_mi_json_skip_string_i to lf_mi_json_skip_string_index + 1
+        set lf_mi_json_skip_string_len to length(lf_mi_json_skip_string_text)
+        while lf_mi_json_skip_string_i < lf_mi_json_skip_string_len
+            set lf_mi_json_skip_string_ch to text.slice(lf_mi_json_skip_string_text, lf_mi_json_skip_string_i, 1)
+            if lf_mi_json_skip_string_ch is "\\" then
+                set lf_mi_json_skip_string_i to lf_mi_json_skip_string_i + 2
+            else if lf_mi_json_skip_string_ch is "\"" then
+                give back lf_mi_json_skip_string_i + 1
+            else
+                set lf_mi_json_skip_string_i to lf_mi_json_skip_string_i + 1
+            end
+        end
+        give back lf_mi_json_skip_string_len
+    end
+
+    // Detect duplicate object keys (including escaped-equivalent spellings)
+    // before json.parse can silently keep only the last value.
+    to mi_json_find_duplicate_key(lf_mi_json_find_duplicate_key_text)
+        set lf_mi_json_find_duplicate_key_text_value to to_text(lf_mi_json_find_duplicate_key_text)
+        set lf_mi_json_find_duplicate_key_stack to []
+        set lf_mi_json_find_duplicate_key_seen to collections.defaultdict(no)
+        set lf_mi_json_find_duplicate_key_next_id to 1
+        set lf_mi_json_find_duplicate_key_expect to "value"
+        set lf_mi_json_find_duplicate_key_i to 0
+        set lf_mi_json_find_duplicate_key_len to length(lf_mi_json_find_duplicate_key_text_value)
+        while lf_mi_json_find_duplicate_key_i < lf_mi_json_find_duplicate_key_len
+            set lf_mi_json_find_duplicate_key_i to miller_io.mi_json_skip_ws(lf_mi_json_find_duplicate_key_text_value, lf_mi_json_find_duplicate_key_i)
+            if lf_mi_json_find_duplicate_key_i >= lf_mi_json_find_duplicate_key_len then
+                break
+            end
+            set lf_mi_json_find_duplicate_key_ch to text.slice(lf_mi_json_find_duplicate_key_text_value, lf_mi_json_find_duplicate_key_i, 1)
+            if lf_mi_json_find_duplicate_key_expect is "object_key_or_end" or lf_mi_json_find_duplicate_key_expect is "object_key" then
+                if lf_mi_json_find_duplicate_key_expect is "object_key_or_end" and lf_mi_json_find_duplicate_key_ch is "}" then
+                    set lf_mi_json_find_duplicate_key_stack to take(lf_mi_json_find_duplicate_key_stack, length(lf_mi_json_find_duplicate_key_stack) - 1)
+                    set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                    set lf_mi_json_find_duplicate_key_expect to "after_value"
+                else if lf_mi_json_find_duplicate_key_ch is not "\"" then
+                    break
+                else
+                    set lf_mi_json_find_duplicate_key_end to miller_io.mi_json_skip_string(lf_mi_json_find_duplicate_key_text_value, lf_mi_json_find_duplicate_key_i)
+                    set lf_mi_json_find_duplicate_key_token to text.slice(lf_mi_json_find_duplicate_key_text_value, lf_mi_json_find_duplicate_key_i, lf_mi_json_find_duplicate_key_end - lf_mi_json_find_duplicate_key_i)
+                    set lf_mi_json_find_duplicate_key_decoded to lf_mi_json_find_duplicate_key_token
+                    try
+                        set lf_mi_json_find_duplicate_key_parsed to json.parse(lf_mi_json_find_duplicate_key_token)
+                        if is_text(lf_mi_json_find_duplicate_key_parsed) then
+                            set lf_mi_json_find_duplicate_key_decoded to lf_mi_json_find_duplicate_key_parsed
+                        end
+                    catch error of Error lf_mi_json_find_duplicate_key_parse_problem
+                        set lf_mi_json_find_duplicate_key_decoded to lf_mi_json_find_duplicate_key_token
+                    end
+                    if length(lf_mi_json_find_duplicate_key_stack) is 0 then
+                        break
+                    end
+                    set lf_mi_json_find_duplicate_key_frame to lf_mi_json_find_duplicate_key_stack[length(lf_mi_json_find_duplicate_key_stack) - 1]
+                    set lf_mi_json_find_duplicate_key_map_key to to_text(lf_mi_json_find_duplicate_key_frame.id) + ":" + json.stringify(lf_mi_json_find_duplicate_key_decoded)
+                    if collections.get(lf_mi_json_find_duplicate_key_seen, lf_mi_json_find_duplicate_key_map_key).value is yes then
+                        give back {found: yes, key: lf_mi_json_find_duplicate_key_decoded}
+                    end
+                    set lf_mi_json_find_duplicate_key_seen to collections.put(lf_mi_json_find_duplicate_key_seen, lf_mi_json_find_duplicate_key_map_key, yes)
+                    set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_end
+                    set lf_mi_json_find_duplicate_key_expect to "colon"
+                end
+            else if lf_mi_json_find_duplicate_key_expect is "colon" then
+                if lf_mi_json_find_duplicate_key_ch is ":" then
+                    set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                    set lf_mi_json_find_duplicate_key_expect to "value"
+                else
+                    break
+                end
+            else if lf_mi_json_find_duplicate_key_expect is "value" then
+                if lf_mi_json_find_duplicate_key_ch is "{" then
+                    set lf_mi_json_find_duplicate_key_stack to push(lf_mi_json_find_duplicate_key_stack, {kind: "object", id: lf_mi_json_find_duplicate_key_next_id})
+                    set lf_mi_json_find_duplicate_key_next_id to lf_mi_json_find_duplicate_key_next_id + 1
+                    set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                    set lf_mi_json_find_duplicate_key_expect to "object_key_or_end"
+                else if lf_mi_json_find_duplicate_key_ch is "[" then
+                    set lf_mi_json_find_duplicate_key_stack to push(lf_mi_json_find_duplicate_key_stack, {kind: "array", id: lf_mi_json_find_duplicate_key_next_id})
+                    set lf_mi_json_find_duplicate_key_next_id to lf_mi_json_find_duplicate_key_next_id + 1
+                    set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                    set lf_mi_json_find_duplicate_key_expect to "array_value_or_end"
+                else if lf_mi_json_find_duplicate_key_ch is "\"" then
+                    set lf_mi_json_find_duplicate_key_i to miller_io.mi_json_skip_string(lf_mi_json_find_duplicate_key_text_value, lf_mi_json_find_duplicate_key_i)
+                    set lf_mi_json_find_duplicate_key_expect to "after_value"
+                else
+                    while lf_mi_json_find_duplicate_key_i < lf_mi_json_find_duplicate_key_len
+                        set lf_mi_json_find_duplicate_key_lit_ch to text.slice(lf_mi_json_find_duplicate_key_text_value, lf_mi_json_find_duplicate_key_i, 1)
+                        if lf_mi_json_find_duplicate_key_lit_ch is " " or lf_mi_json_find_duplicate_key_lit_ch is "\t" or lf_mi_json_find_duplicate_key_lit_ch is "\r" or lf_mi_json_find_duplicate_key_lit_ch is "\n" or lf_mi_json_find_duplicate_key_lit_ch is "," or lf_mi_json_find_duplicate_key_lit_ch is "]" or lf_mi_json_find_duplicate_key_lit_ch is "}" then
+                            break
+                        end
+                        set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                    end
+                    set lf_mi_json_find_duplicate_key_expect to "after_value"
+                end
+            else if lf_mi_json_find_duplicate_key_expect is "array_value_or_end" then
+                if lf_mi_json_find_duplicate_key_ch is "]" then
+                    set lf_mi_json_find_duplicate_key_stack to take(lf_mi_json_find_duplicate_key_stack, length(lf_mi_json_find_duplicate_key_stack) - 1)
+                    set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                    set lf_mi_json_find_duplicate_key_expect to "after_value"
+                else
+                    set lf_mi_json_find_duplicate_key_expect to "value"
+                end
+            else if lf_mi_json_find_duplicate_key_expect is "after_value" then
+                if length(lf_mi_json_find_duplicate_key_stack) is 0 then
+                    break
+                end
+                set lf_mi_json_find_duplicate_key_frame to lf_mi_json_find_duplicate_key_stack[length(lf_mi_json_find_duplicate_key_stack) - 1]
+                if lf_mi_json_find_duplicate_key_frame.kind is "object" then
+                    if lf_mi_json_find_duplicate_key_ch is "," then
+                        set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                        set lf_mi_json_find_duplicate_key_expect to "object_key"
+                    else if lf_mi_json_find_duplicate_key_ch is "}" then
+                        set lf_mi_json_find_duplicate_key_stack to take(lf_mi_json_find_duplicate_key_stack, length(lf_mi_json_find_duplicate_key_stack) - 1)
+                        set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                        set lf_mi_json_find_duplicate_key_expect to "after_value"
+                    else
+                        break
+                    end
+                else
+                    if lf_mi_json_find_duplicate_key_ch is "," then
+                        set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                        set lf_mi_json_find_duplicate_key_expect to "value"
+                    else if lf_mi_json_find_duplicate_key_ch is "]" then
+                        set lf_mi_json_find_duplicate_key_stack to take(lf_mi_json_find_duplicate_key_stack, length(lf_mi_json_find_duplicate_key_stack) - 1)
+                        set lf_mi_json_find_duplicate_key_i to lf_mi_json_find_duplicate_key_i + 1
+                        set lf_mi_json_find_duplicate_key_expect to "after_value"
+                    else
+                        break
+                    end
+                end
+            else
+                break
+            end
+        end
+        give back {found: no, key: ""}
+    end
+
+    to mi_json_validate_syntax_text(lf_mi_json_validate_syntax_text_text)
+        if is_text(lf_mi_json_validate_syntax_text_text) is no then
+            give back {ok: no, message: "input is not text"}
+        end
+        // Reject raw C0 controls that are never valid JSON whitespace; then
+        // reject raw tab/LF/CR inside a string (escaped forms remain valid).
+        // These are the lexical escapes a lenient core parser might accept.
+        if regex.is_match(lf_mi_json_validate_syntax_text_text, "[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]") is yes then
+            give back {ok: no, message: "unescaped control character"}
+        end
+        if regex.is_match(lf_mi_json_validate_syntax_text_text, "\"(?:\\\\.|[^\"\\\\])*[\\t\\n\\r](?:\\\\.|[^\"\\\\])*\"") is yes then
+            give back {ok: no, message: "unescaped control character in string"}
+        end
+        // Use the core full JSON parser for structural grammar while the
+        // lexical checks above cover the permissive cases (leading zeros,
+        // plus signs, trailing commas, and malformed numbers are also checked
+        // by mi_json_validate_numbers / mi_json_has_malformed_comma).
+        try
+            json.parse(lf_mi_json_validate_syntax_text_text)
+        catch error of Error lf_mi_json_validate_syntax_text_problem
+            give back {ok: no, message: "invalid JSON syntax"}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to mi_json_validate_text(lf_mi_json_validate_text_body)
         set lf_mi_json_validate_text_text to to_text(lf_mi_json_validate_text_body)
         if length(bytes.from_text(lf_mi_json_validate_text_text)) > MI_MAX_INPUT_BYTES then
             give back {ok: no, kind: "size", message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes", values: 0}
+        end
+        if miller_io.mi_text_has_nul(lf_mi_json_validate_text_text) is yes then
+            give back {ok: no, kind: "syntax", message: "input contains NUL byte", values: 0}
         end
         if length(lf_mi_json_validate_text_text) is 0 then
             give back {ok: no, kind: "syntax", message: "unexpected end of JSON input", values: 0}
@@ -1708,6 +2534,14 @@ module miller_io
             end
             give back {ok: no, kind: lf_mi_json_validate_text_number_kind, message: lf_mi_json_validate_text_numbers.message, values: 0}
         end
+        set lf_mi_json_validate_text_syntax to miller_io.mi_json_validate_syntax_text(lf_mi_json_validate_text_text)
+        if lf_mi_json_validate_text_syntax.ok is no then
+            give back {ok: no, kind: "syntax", message: "malformed JSON: " + lf_mi_json_validate_text_syntax.message, values: lf_mi_json_validate_text_values}
+        end
+        set lf_mi_json_validate_text_duplicates to miller_io.mi_json_find_duplicate_key(lf_mi_json_validate_text_text)
+        if lf_mi_json_validate_text_duplicates.found is yes then
+            give back {ok: no, kind: "syntax", message: "duplicate JSON object key '" + mi_sanitize_text(lf_mi_json_validate_text_duplicates.key, 64) + "'", values: lf_mi_json_validate_text_values}
+        end
         give back {ok: yes, kind: "", message: "", values: lf_mi_json_validate_text_values}
     end
 
@@ -1725,7 +2559,11 @@ module miller_io
                 give back {ok: no, message: "JSON nesting is too deep (max " + to_text(MI_MAX_JSON_DEPTH) + ")"}
             end
             set lf_mi_json_validate_value_value to lf_mi_json_validate_value_task.value
-            if is_number(lf_mi_json_validate_value_value) then
+            if is_text(lf_mi_json_validate_value_value) then
+                if miller_io.mi_text_has_nul(lf_mi_json_validate_value_value) is yes then
+                    give back {ok: no, message: "JSON contains a string with a NUL byte"}
+                end
+            else if is_number(lf_mi_json_validate_value_value) then
                 set lf_mi_json_validate_value_problem to miller_io.mi_number_value_problem(lf_mi_json_validate_value_value)
                 if lf_mi_json_validate_value_problem is not "" then
                     if mi_is_finite_number(lf_mi_json_validate_value_value) is no then
@@ -1739,6 +2577,9 @@ module miller_io
                 end
             else if is_record(lf_mi_json_validate_value_value) then
                 for each lf_mi_json_validate_value_key in keys(lf_mi_json_validate_value_value)
+                    if miller_io.mi_text_has_nul(to_text(lf_mi_json_validate_value_key)) is yes then
+                        give back {ok: no, message: "JSON contains an object key with a NUL byte"}
+                    end
                     append("lf_mi_json_validate_value_tasks", {value: collections.field(lf_mi_json_validate_value_value, lf_mi_json_validate_value_key), depth: lf_mi_json_validate_value_task.depth + 1})
                 end
             end
@@ -1748,6 +2589,9 @@ module miller_io
 
     to mi_parse_json_lines(lf_mi_parse_json_lines_body, lf_mi_parse_json_lines_infer)
         set lf_mi_parse_json_lines_text to mi_strip_bom(to_text(lf_mi_parse_json_lines_body))
+        if miller_io.mi_text_has_nul(lf_mi_parse_json_lines_text) is yes then
+            give back {ok: no, records: [], message: "input contains NUL byte"}
+        end
         if length(bytes.from_text(lf_mi_parse_json_lines_text)) > MI_MAX_INPUT_BYTES then
             give back {ok: no, records: [], message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
         end
@@ -1859,6 +2703,9 @@ module miller_io
 
     to mi_parse_json_text(lf_mi_parse_json_text_body, lf_mi_parse_json_text_format)
         set lf_mi_parse_json_text_raw to mi_strip_bom(to_text(lf_mi_parse_json_text_body))
+        if miller_io.mi_text_has_nul(lf_mi_parse_json_text_raw) is yes then
+            give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: "input contains NUL byte"}
+        end
         if length(bytes.from_text(lf_mi_parse_json_text_raw)) > MI_MAX_INPUT_BYTES then
             give back {ok: no, headers: [], rows: [], width: 0, has_headers: yes, delimiter: ",", message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
         end
@@ -1912,31 +2759,46 @@ module miller_io
     end
 
     // ---- rendering -------------------------------------------------------
-    to mi_value_json(lf_mi_value_json_value)
-        if lf_mi_value_json_value is nothing then
-            give back "null"
+    to mi_value_json_checked(lf_mi_value_json_checked_value)
+        if lf_mi_value_json_checked_value is nothing then
+            give back {ok: yes, value: "null", message: ""}
         end
-        if is_text(lf_mi_value_json_value) then
-            give back json.stringify(lf_mi_value_json_value)
-        end
-        if is_number(lf_mi_value_json_value) then
-            set lf_mi_value_json_problem to miller_io.mi_number_value_problem(lf_mi_value_json_value)
-            if lf_mi_value_json_problem is not "" then
-                assert("cannot serialize " + lf_mi_value_json_problem, "")
+        if is_text(lf_mi_value_json_checked_value) then
+            if miller_io.mi_text_has_nul(lf_mi_value_json_checked_value) is yes then
+                give back {ok: no, value: "", message: "cannot serialize a string containing a NUL byte"}
             end
-            give back to_text(lf_mi_value_json_value)
+            give back miller_io.mi_json_stringify_checked(lf_mi_value_json_checked_value)
         end
-        if lf_mi_value_json_value is yes then
-            give back "true"
+        if is_number(lf_mi_value_json_checked_value) then
+            set lf_mi_value_json_checked_problem to miller_io.mi_number_value_problem(lf_mi_value_json_checked_value)
+            if lf_mi_value_json_checked_problem is not "" then
+                give back {ok: no, value: "", message: "cannot serialize " + lf_mi_value_json_checked_problem}
+            end
+            if lf_mi_value_json_checked_value is 0 then
+                give back {ok: yes, value: "0", message: ""}
+            end
+            give back {ok: yes, value: to_text(lf_mi_value_json_checked_value), message: ""}
         end
-        if lf_mi_value_json_value is no then
-            give back "false"
+        if lf_mi_value_json_checked_value is yes then
+            give back {ok: yes, value: "true", message: ""}
         end
-        set lf_mi_value_json_nested to miller_io.mi_value_numbers_problem(lf_mi_value_json_value)
-        if lf_mi_value_json_nested is not "" then
-            assert("cannot serialize " + lf_mi_value_json_nested, "")
+        if lf_mi_value_json_checked_value is no then
+            give back {ok: yes, value: "false", message: ""}
         end
-        give back json.stringify(lf_mi_value_json_value)
+        set lf_mi_value_json_checked_nested to miller_io.mi_value_numbers_problem(lf_mi_value_json_checked_value)
+        if lf_mi_value_json_checked_nested is not "" then
+            give back {ok: no, value: "", message: "cannot serialize " + lf_mi_value_json_checked_nested}
+        end
+        give back miller_io.mi_json_stringify_checked(lf_mi_value_json_checked_value)
+    end
+
+    // Legacy throwing wrapper retained for direct API compatibility.
+    to mi_value_json(lf_mi_value_json_value)
+        set lf_mi_value_json_result to miller_io.mi_value_json_checked(lf_mi_value_json_value)
+        if lf_mi_value_json_result.ok is no then
+            assert(lf_mi_value_json_result.message, "")
+        end
+        give back lf_mi_value_json_result.value
     end
 
     // Spreadsheet consumers trim more than ASCII whitespace before deciding
@@ -2040,46 +2902,91 @@ module miller_io
         give back no
     end
 
+    to mi_encode_field_checked(lf_mi_encode_field_checked_value, lf_mi_encode_field_checked_delimiter, lf_mi_encode_field_checked_safe)
+        set lf_mi_encode_field_checked_delimiter_error to miller_io.mi_validate_delimiter(lf_mi_encode_field_checked_delimiter)
+        if lf_mi_encode_field_checked_delimiter_error is not "" then
+            give back {ok: no, value: "", message: lf_mi_encode_field_checked_delimiter_error}
+        end
+        set lf_mi_encode_field_checked_text to miller_io.mi_value_text_checked(lf_mi_encode_field_checked_value)
+        if lf_mi_encode_field_checked_text.ok is no then
+            give back {ok: no, value: "", message: lf_mi_encode_field_checked_text.message}
+        end
+        set lf_mi_encode_field_checked_out to lf_mi_encode_field_checked_text.value
+        if lf_mi_encode_field_checked_safe is yes and mi_field_needs_formula_escape(lf_mi_encode_field_checked_value) is yes then
+            set lf_mi_encode_field_checked_out to "'" + lf_mi_encode_field_checked_out
+        end
+        set lf_mi_encode_field_checked_needs to no
+        if text.contains(lf_mi_encode_field_checked_out, lf_mi_encode_field_checked_delimiter) then
+            set lf_mi_encode_field_checked_needs to yes
+        end
+        if text.contains(lf_mi_encode_field_checked_out, "\"") or text.contains(lf_mi_encode_field_checked_out, "\n") or text.contains(lf_mi_encode_field_checked_out, "\r") then
+            set lf_mi_encode_field_checked_needs to yes
+        end
+        if lf_mi_encode_field_checked_needs is yes then
+            set lf_mi_encode_field_checked_out to text.replace(lf_mi_encode_field_checked_out, "\"", "\"\"")
+            give back {ok: yes, value: "\"" + lf_mi_encode_field_checked_out + "\"", message: ""}
+        end
+        give back {ok: yes, value: lf_mi_encode_field_checked_out, message: ""}
+    end
+
+    // Legacy throwing wrapper retained for direct API compatibility.
     to mi_encode_field(lf_mi_encode_field_value, lf_mi_encode_field_delimiter, lf_mi_encode_field_safe)
-        set lf_mi_encode_field_delimiter_error to miller_io.mi_validate_delimiter(lf_mi_encode_field_delimiter)
-        if lf_mi_encode_field_delimiter_error is not "" then
-            assert(lf_mi_encode_field_delimiter_error, "")
+        set lf_mi_encode_field_result to miller_io.mi_encode_field_checked(lf_mi_encode_field_value, lf_mi_encode_field_delimiter, lf_mi_encode_field_safe)
+        if lf_mi_encode_field_result.ok is no then
+            assert(lf_mi_encode_field_result.message, "")
         end
-        set lf_mi_encode_field_out to mi_value_text(lf_mi_encode_field_value)
-        if lf_mi_encode_field_safe is yes and mi_field_needs_formula_escape(lf_mi_encode_field_value) is yes then
-            set lf_mi_encode_field_out to "'" + lf_mi_encode_field_out
+        give back lf_mi_encode_field_result.value
+    end
+
+    to mi_encode_row_checked(lf_mi_encode_row_checked_row, lf_mi_encode_row_checked_delimiter, lf_mi_encode_row_checked_safe)
+        set lf_mi_encode_row_checked_cells to []
+        for each lf_mi_encode_row_checked_value in lf_mi_encode_row_checked_row
+            set lf_mi_encode_row_checked_field to miller_io.mi_encode_field_checked(lf_mi_encode_row_checked_value, lf_mi_encode_row_checked_delimiter, lf_mi_encode_row_checked_safe)
+            if lf_mi_encode_row_checked_field.ok is no then
+                give back {ok: no, value: "", message: lf_mi_encode_row_checked_field.message}
+            end
+            append("lf_mi_encode_row_checked_cells", lf_mi_encode_row_checked_field.value)
         end
-        set lf_mi_encode_field_needs to no
-        if text.contains(lf_mi_encode_field_out, lf_mi_encode_field_delimiter) then
-            set lf_mi_encode_field_needs to yes
-        end
-        if text.contains(lf_mi_encode_field_out, "\"") or text.contains(lf_mi_encode_field_out, "\n") or text.contains(lf_mi_encode_field_out, "\r") then
-            set lf_mi_encode_field_needs to yes
-        end
-        if lf_mi_encode_field_needs is yes then
-            set lf_mi_encode_field_out to text.replace(lf_mi_encode_field_out, "\"", "\"\"")
-            give back "\"" + lf_mi_encode_field_out + "\""
-        end
-        give back lf_mi_encode_field_out
+        give back {ok: yes, value: text.join(lf_mi_encode_row_checked_cells, lf_mi_encode_row_checked_delimiter), message: ""}
     end
 
     to mi_encode_row(lf_mi_encode_row_row, lf_mi_encode_row_delimiter, lf_mi_encode_row_safe)
-        set lf_mi_encode_row_cells to []
-        for each lf_mi_encode_row_value in lf_mi_encode_row_row
-            append("lf_mi_encode_row_cells", mi_encode_field(lf_mi_encode_row_value, lf_mi_encode_row_delimiter, lf_mi_encode_row_safe))
+        set lf_mi_encode_row_result to miller_io.mi_encode_row_checked(lf_mi_encode_row_row, lf_mi_encode_row_delimiter, lf_mi_encode_row_safe)
+        if lf_mi_encode_row_result.ok is no then
+            assert(lf_mi_encode_row_result.message, "")
         end
-        give back text.join(lf_mi_encode_row_cells, lf_mi_encode_row_delimiter)
+        give back lf_mi_encode_row_result.value
+    end
+
+    to mi_encode_table_checked(lf_mi_encode_table_checked_headers, lf_mi_encode_table_checked_rows, lf_mi_encode_table_checked_delimiter, lf_mi_encode_table_checked_write_headers, lf_mi_encode_table_checked_safe)
+        set lf_mi_encode_table_checked_delimiter_error to miller_io.mi_validate_delimiter(lf_mi_encode_table_checked_delimiter)
+        if lf_mi_encode_table_checked_delimiter_error is not "" then
+            give back {ok: no, value: "", message: lf_mi_encode_table_checked_delimiter_error}
+        end
+        set lf_mi_encode_table_checked_out to []
+        if lf_mi_encode_table_checked_write_headers is yes then
+            set lf_mi_encode_table_checked_header_row to miller_io.mi_encode_row_checked(lf_mi_encode_table_checked_headers, lf_mi_encode_table_checked_delimiter, lf_mi_encode_table_checked_safe)
+            if lf_mi_encode_table_checked_header_row.ok is no then
+                give back {ok: no, value: "", message: lf_mi_encode_table_checked_header_row.message}
+            end
+            append("lf_mi_encode_table_checked_out", lf_mi_encode_table_checked_header_row.value)
+        end
+        for each lf_mi_encode_table_checked_row in lf_mi_encode_table_checked_rows
+            set lf_mi_encode_table_checked_encoded_row to miller_io.mi_encode_row_checked(lf_mi_encode_table_checked_row, lf_mi_encode_table_checked_delimiter, lf_mi_encode_table_checked_safe)
+            if lf_mi_encode_table_checked_encoded_row.ok is no then
+                give back {ok: no, value: "", message: lf_mi_encode_table_checked_encoded_row.message}
+            end
+            append("lf_mi_encode_table_checked_out", lf_mi_encode_table_checked_encoded_row.value)
+        end
+        give back {ok: yes, value: text.join(lf_mi_encode_table_checked_out, "\n"), message: ""}
     end
 
     to mi_encode_table(lf_mi_encode_table_headers, lf_mi_encode_table_rows, lf_mi_encode_table_delimiter, lf_mi_encode_table_write_headers, lf_mi_encode_table_safe)
-        set lf_mi_encode_table_out to []
-        if lf_mi_encode_table_write_headers is yes then
-            append("lf_mi_encode_table_out", mi_encode_row(lf_mi_encode_table_headers, lf_mi_encode_table_delimiter, lf_mi_encode_table_safe))
+        set lf_mi_encode_table_result to miller_io.mi_encode_table_checked(lf_mi_encode_table_headers, lf_mi_encode_table_rows, lf_mi_encode_table_delimiter, lf_mi_encode_table_write_headers, lf_mi_encode_table_safe)
+        if lf_mi_encode_table_result.ok is no then
+            assert(lf_mi_encode_table_result.message, "")
         end
-        for each lf_mi_encode_table_row in lf_mi_encode_table_rows
-            append("lf_mi_encode_table_out", mi_encode_row(lf_mi_encode_table_row, lf_mi_encode_table_delimiter, lf_mi_encode_table_safe))
-        end
-        give back text.join(lf_mi_encode_table_out, "\n")
+        give back lf_mi_encode_table_result.value
     end
 
     to mi_unique_headers(lf_mi_unique_headers_headers)
@@ -2107,31 +3014,50 @@ module miller_io
         give back lf_mi_unique_headers_out
     end
 
-    to mi_json_object(lf_mi_json_object_headers, lf_mi_json_object_row)
-        set lf_mi_json_object_names to mi_unique_headers(lf_mi_json_object_headers)
-        set lf_mi_json_object_parts to []
-        set lf_mi_json_object_i to 0
-        while lf_mi_json_object_i < length(lf_mi_json_object_names)
-            append("lf_mi_json_object_parts", json.stringify(lf_mi_json_object_names[lf_mi_json_object_i]) + ": " + mi_value_json(mi_cell(lf_mi_json_object_row, lf_mi_json_object_i)))
-            set lf_mi_json_object_i to lf_mi_json_object_i + 1
+    to mi_json_object_checked(lf_mi_json_object_checked_headers, lf_mi_json_object_checked_row)
+        set lf_mi_json_object_checked_names to mi_unique_headers(lf_mi_json_object_checked_headers)
+        set lf_mi_json_object_checked_parts to []
+        set lf_mi_json_object_checked_i to 0
+        while lf_mi_json_object_checked_i < length(lf_mi_json_object_checked_names)
+            set lf_mi_json_object_checked_value to miller_io.mi_value_json_checked(mi_cell(lf_mi_json_object_checked_row, lf_mi_json_object_checked_i))
+            if lf_mi_json_object_checked_value.ok is no then
+                give back {ok: no, value: "", message: lf_mi_json_object_checked_value.message}
+            end
+            append("lf_mi_json_object_checked_parts", json.stringify(lf_mi_json_object_checked_names[lf_mi_json_object_checked_i]) + ": " + lf_mi_json_object_checked_value.value)
+            set lf_mi_json_object_checked_i to lf_mi_json_object_checked_i + 1
         end
-        give back "{" + text.join(lf_mi_json_object_parts, ", ") + "}"
+        give back {ok: yes, value: "{" + text.join(lf_mi_json_object_checked_parts, ", ") + "}", message: ""}
+    end
+
+    to mi_json_object(lf_mi_json_object_headers, lf_mi_json_object_row)
+        set lf_mi_json_object_result to miller_io.mi_json_object_checked(lf_mi_json_object_headers, lf_mi_json_object_row)
+        if lf_mi_json_object_result.ok is no then
+            assert(lf_mi_json_object_result.message, "")
+        end
+        give back lf_mi_json_object_result.value
+    end
+
+    to mi_json_array_checked(lf_mi_json_array_checked_headers, lf_mi_json_array_checked_rows, lf_mi_json_array_checked_json_lines)
+        set lf_mi_json_array_checked_out to []
+        for each lf_mi_json_array_checked_row in lf_mi_json_array_checked_rows
+            set lf_mi_json_array_checked_encoded to miller_io.mi_json_object_checked(lf_mi_json_array_checked_headers, lf_mi_json_array_checked_row)
+            if lf_mi_json_array_checked_encoded.ok is no then
+                give back {ok: no, value: "", message: lf_mi_json_array_checked_encoded.message}
+            end
+            append("lf_mi_json_array_checked_out", lf_mi_json_array_checked_encoded.value)
+        end
+        if lf_mi_json_array_checked_json_lines is yes then
+            give back {ok: yes, value: text.join(lf_mi_json_array_checked_out, "\n"), message: ""}
+        end
+        give back {ok: yes, value: "[" + text.join(lf_mi_json_array_checked_out, ", ") + "]", message: ""}
     end
 
     to mi_json_array(lf_mi_json_array_headers, lf_mi_json_array_rows, lf_mi_json_array_json_lines)
-        set lf_mi_json_array_out to []
-        for each lf_mi_json_array_row in lf_mi_json_array_rows
-            set lf_mi_json_array_encoded to mi_json_object(lf_mi_json_array_headers, lf_mi_json_array_row)
-            if lf_mi_json_array_json_lines is yes then
-                append("lf_mi_json_array_out", lf_mi_json_array_encoded)
-            else
-                append("lf_mi_json_array_out", lf_mi_json_array_encoded)
-            end
+        set lf_mi_json_array_result to miller_io.mi_json_array_checked(lf_mi_json_array_headers, lf_mi_json_array_rows, lf_mi_json_array_json_lines)
+        if lf_mi_json_array_result.ok is no then
+            assert(lf_mi_json_array_result.message, "")
         end
-        if lf_mi_json_array_json_lines is yes then
-            give back text.join(lf_mi_json_array_out, "\n")
-        end
-        give back "[" + text.join(lf_mi_json_array_out, ", ") + "]"
+        give back lf_mi_json_array_result.value
     end
 
     to mi_validate_render(lf_mi_validate_render_table, lf_mi_validate_render_format, lf_mi_validate_render_delimiter, lf_mi_validate_render_write_headers, lf_mi_validate_render_safe)
@@ -2139,8 +3065,11 @@ module miller_io
         if lf_mi_validate_render_base.ok is no then
             give back lf_mi_validate_render_base
         end
-        set lf_mi_validate_render_total to 1
         if lf_mi_validate_render_format is "json" or lf_mi_validate_render_format is "jsonl" or lf_mi_validate_render_format is "ndjson" then
+            set lf_mi_validate_render_total to 0
+            if lf_mi_validate_render_format is "json" then
+                set lf_mi_validate_render_total to 2
+            end
             set lf_mi_validate_render_count to 0
             for each lf_mi_validate_render_row in lf_mi_validate_render_table.rows
                 if lf_mi_validate_render_count > 0 then
@@ -2150,8 +3079,11 @@ module miller_io
                         set lf_mi_validate_render_total to lf_mi_validate_render_total + 1
                     end
                 end
-                set lf_mi_validate_render_encoded to mi_json_object(lf_mi_validate_render_table.headers, lf_mi_validate_render_row)
-                set lf_mi_validate_render_total to lf_mi_validate_render_total + length(bytes.from_text(lf_mi_validate_render_encoded))
+                set lf_mi_validate_render_encoded to miller_io.mi_json_object_checked(lf_mi_validate_render_table.headers, lf_mi_validate_render_row)
+                if lf_mi_validate_render_encoded.ok is no then
+                    give back {ok: no, message: lf_mi_validate_render_encoded.message}
+                end
+                set lf_mi_validate_render_total to lf_mi_validate_render_total + length(bytes.from_text(lf_mi_validate_render_encoded.value))
                 if lf_mi_validate_render_total > MI_MAX_OUTPUT_BYTES then
                     give back {ok: no, message: "output is too large: exceeds " + to_text(MI_MAX_OUTPUT_BYTES) + " bytes"}
                 end
@@ -2167,17 +3099,33 @@ module miller_io
             if lf_mi_validate_render_delimiter_error is not "" then
                 give back {ok: no, message: lf_mi_validate_render_delimiter_error}
             end
+            set lf_mi_validate_render_total to 0
+            set lf_mi_validate_render_line_count to 0
             set lf_mi_validate_render_rows_to_write to lf_mi_validate_render_table.rows
             if lf_mi_validate_render_write_headers is yes then
-                set lf_mi_validate_render_headers_encoded to mi_encode_row(lf_mi_validate_render_table.headers, lf_mi_validate_render_delimiter, lf_mi_validate_render_safe)
-                set lf_mi_validate_render_total to lf_mi_validate_render_total + length(bytes.from_text(lf_mi_validate_render_headers_encoded))
-            end
-            for each lf_mi_validate_render_row in lf_mi_validate_render_rows_to_write
-                set lf_mi_validate_render_encoded to mi_encode_row(lf_mi_validate_render_row, lf_mi_validate_render_delimiter, lf_mi_validate_render_safe)
-                set lf_mi_validate_render_total to lf_mi_validate_render_total + length(bytes.from_text(lf_mi_validate_render_encoded)) + 1
+                set lf_mi_validate_render_headers_encoded to miller_io.mi_encode_row_checked(lf_mi_validate_render_table.headers, lf_mi_validate_render_delimiter, lf_mi_validate_render_safe)
+                if lf_mi_validate_render_headers_encoded.ok is no then
+                    give back {ok: no, message: lf_mi_validate_render_headers_encoded.message}
+                end
+                set lf_mi_validate_render_total to lf_mi_validate_render_total + length(bytes.from_text(lf_mi_validate_render_headers_encoded.value))
+                set lf_mi_validate_render_line_count to lf_mi_validate_render_line_count + 1
                 if lf_mi_validate_render_total > MI_MAX_OUTPUT_BYTES then
                     give back {ok: no, message: "output is too large: exceeds " + to_text(MI_MAX_OUTPUT_BYTES) + " bytes"}
                 end
+            end
+            for each lf_mi_validate_render_row in lf_mi_validate_render_rows_to_write
+                set lf_mi_validate_render_encoded to miller_io.mi_encode_row_checked(lf_mi_validate_render_row, lf_mi_validate_render_delimiter, lf_mi_validate_render_safe)
+                if lf_mi_validate_render_encoded.ok is no then
+                    give back {ok: no, message: lf_mi_validate_render_encoded.message}
+                end
+                if lf_mi_validate_render_line_count > 0 then
+                    set lf_mi_validate_render_total to lf_mi_validate_render_total + 1
+                end
+                set lf_mi_validate_render_total to lf_mi_validate_render_total + length(bytes.from_text(lf_mi_validate_render_encoded.value))
+                if lf_mi_validate_render_total > MI_MAX_OUTPUT_BYTES then
+                    give back {ok: no, message: "output is too large: exceeds " + to_text(MI_MAX_OUTPUT_BYTES) + " bytes"}
+                end
+                set lf_mi_validate_render_line_count to lf_mi_validate_render_line_count + 1
             end
             if lf_mi_validate_render_total > MI_MAX_OUTPUT_BYTES then
                 give back {ok: no, message: "output is too large: exceeds " + to_text(MI_MAX_OUTPUT_BYTES) + " bytes"}
@@ -2187,21 +3135,38 @@ module miller_io
         give back {ok: no, message: "unknown output format '" + to_text(lf_mi_validate_render_format) + "'"}
     end
 
-    to mi_render_table(lf_mi_render_table_headers, lf_mi_render_table_rows, lf_mi_render_table_format, lf_mi_render_table_delimiter, lf_mi_render_table_write_headers, lf_mi_render_table_safe)
-        if lf_mi_render_table_format is "json" then
-            give back mi_json_array(lf_mi_render_table_headers, lf_mi_render_table_rows, no)
-        end
-        if lf_mi_render_table_format is "jsonl" or lf_mi_render_table_format is "ndjson" then
-            give back mi_json_array(lf_mi_render_table_headers, lf_mi_render_table_rows, yes)
-        end
-        if lf_mi_render_table_format is "csv" or lf_mi_render_table_format is "tsv" then
-            set lf_mi_render_table_delimiter_error to miller_io.mi_validate_delimiter(lf_mi_render_table_delimiter)
-            if lf_mi_render_table_delimiter_error is not "" then
-                assert(lf_mi_render_table_delimiter_error, "")
+    to mi_render_table_checked(lf_mi_render_table_checked_headers, lf_mi_render_table_checked_rows, lf_mi_render_table_checked_format, lf_mi_render_table_checked_delimiter, lf_mi_render_table_checked_write_headers, lf_mi_render_table_checked_safe)
+        if lf_mi_render_table_checked_format is "json" then
+            set lf_mi_render_table_checked_json to miller_io.mi_json_array_checked(lf_mi_render_table_checked_headers, lf_mi_render_table_checked_rows, no)
+            if lf_mi_render_table_checked_json.ok is no then
+                give back {ok: no, value: "", message: lf_mi_render_table_checked_json.message}
             end
-            give back mi_encode_table(lf_mi_render_table_headers, lf_mi_render_table_rows, lf_mi_render_table_delimiter, lf_mi_render_table_write_headers, lf_mi_render_table_safe)
+            give back {ok: yes, value: lf_mi_render_table_checked_json.value, message: ""}
         end
-        assert("unknown output format '" + to_text(lf_mi_render_table_format) + "'", "")
+        if lf_mi_render_table_checked_format is "jsonl" or lf_mi_render_table_checked_format is "ndjson" then
+            set lf_mi_render_table_checked_jsonl to miller_io.mi_json_array_checked(lf_mi_render_table_checked_headers, lf_mi_render_table_checked_rows, yes)
+            if lf_mi_render_table_checked_jsonl.ok is no then
+                give back {ok: no, value: "", message: lf_mi_render_table_checked_jsonl.message}
+            end
+            give back {ok: yes, value: lf_mi_render_table_checked_jsonl.value, message: ""}
+        end
+        if lf_mi_render_table_checked_format is "csv" or lf_mi_render_table_checked_format is "tsv" then
+            set lf_mi_render_table_checked_csv to miller_io.mi_encode_table_checked(lf_mi_render_table_checked_headers, lf_mi_render_table_checked_rows, lf_mi_render_table_checked_delimiter, lf_mi_render_table_checked_write_headers, lf_mi_render_table_checked_safe)
+            if lf_mi_render_table_checked_csv.ok is no then
+                give back {ok: no, value: "", message: lf_mi_render_table_checked_csv.message}
+            end
+            give back {ok: yes, value: lf_mi_render_table_checked_csv.value, message: ""}
+        end
+        give back {ok: no, value: "", message: "unknown output format '" + to_text(lf_mi_render_table_checked_format) + "'"}
+    end
+
+    // Legacy throwing wrapper retained for direct API compatibility.
+    to mi_render_table(lf_mi_render_table_headers, lf_mi_render_table_rows, lf_mi_render_table_format, lf_mi_render_table_delimiter, lf_mi_render_table_write_headers, lf_mi_render_table_safe)
+        set lf_mi_render_table_result to miller_io.mi_render_table_checked(lf_mi_render_table_headers, lf_mi_render_table_rows, lf_mi_render_table_format, lf_mi_render_table_delimiter, lf_mi_render_table_write_headers, lf_mi_render_table_safe)
+        if lf_mi_render_table_result.ok is no then
+            assert(lf_mi_render_table_result.message, "")
+        end
+        give back lf_mi_render_table_result.value
     end
 
     // ---- safe atomic output ----------------------------------------------
@@ -2217,11 +3182,20 @@ module miller_io
         end
         set lf_mi_path_is_safe_i to 0
         while lf_mi_path_is_safe_i < length(lf_mi_path_is_safe_path)
-            set lf_mi_path_is_safe_code to mi_char_code(text.slice(lf_mi_path_is_safe_path, lf_mi_path_is_safe_i, 1))
+            set lf_mi_path_is_safe_code to miller_io.mi_char_code(text.slice(lf_mi_path_is_safe_path, lf_mi_path_is_safe_i, 1))
+            if lf_mi_path_is_safe_code < 0 then
+                give back no
+            end
             if lf_mi_path_is_safe_code < 32 or lf_mi_path_is_safe_code == 127 then
                 give back no
             end
             if lf_mi_path_is_safe_code >= 128 and lf_mi_path_is_safe_code <= 159 then
+                give back no
+            end
+            // Reject line/paragraph separators, bidi overrides and other
+            // invisible format controls so filenames cannot spoof or inject
+            // line breaks into logs and terminal output.
+            if miller_io.mi_is_dangerous_unicode(lf_mi_path_is_safe_code) is yes then
                 give back no
             end
             set lf_mi_path_is_safe_i to lf_mi_path_is_safe_i + 1
@@ -2265,6 +3239,10 @@ module miller_io
         if miller_io.mi_path_is_directory(lf_mi_read_input_text_path) is yes then
             give back {ok: no, text: "", message: "cannot read " + lf_mi_read_input_text_display + ": input is a directory"}
         end
+        set lf_mi_read_input_text_kind_problem to miller_io.mi_input_kind_problem(lf_mi_read_input_text_path)
+        if lf_mi_read_input_text_kind_problem is not "" then
+            give back {ok: no, text: "", message: "cannot read " + lf_mi_read_input_text_display + ": " + lf_mi_read_input_text_kind_problem}
+        end
         set lf_mi_read_input_text_presize to miller_io.mi_precheck_input_size(lf_mi_read_input_text_path)
         if lf_mi_read_input_text_presize.ok is no then
             give back {ok: no, text: "", message: lf_mi_read_input_text_presize.message}
@@ -2284,6 +3262,10 @@ module miller_io
         end
         if miller_io.mi_path_is_directory(lf_mi_read_input_text_path) is yes or miller_io.mi_path_is_special_input(lf_mi_read_input_text_path) is yes or miller_io.mi_path_is_unbounded_device(lf_mi_read_input_text_path) is yes then
             give back {ok: no, text: "", message: "cannot read " + lf_mi_read_input_text_display + ": special input device is not allowed"}
+        end
+        set lf_mi_read_input_text_postkind to miller_io.mi_input_kind_problem(lf_mi_read_input_text_path)
+        if lf_mi_read_input_text_postkind is not "" then
+            give back {ok: no, text: "", message: "cannot read " + lf_mi_read_input_text_display + ": " + lf_mi_read_input_text_postkind}
         end
         set lf_mi_read_input_text_postsize to miller_io.mi_precheck_input_size(lf_mi_read_input_text_path)
         if lf_mi_read_input_text_postsize.ok is no then
@@ -2401,9 +3383,9 @@ module miller_io
             give back no
         end
         try
-            set lf_mi_path_appears_symlink_meta to files.lstat(lf_mi_path_appears_symlink_path)
+            set lf_mi_path_appears_symlink_meta to path.lstat(lf_mi_path_appears_symlink_path)
             if is_record(lf_mi_path_appears_symlink_meta) then
-                if lf_mi_path_appears_symlink_meta.is_symlink is yes then
+                if lf_mi_path_appears_symlink_meta.is_symlink is yes or lf_mi_path_appears_symlink_meta.kind is "symlink" then
                     give back yes
                 end
             end
@@ -2471,7 +3453,34 @@ module miller_io
         if lf_mi_path_appears_symlink_is_dir is yes then
             try
                 set lf_mi_path_appears_symlink_link_names to path.list(lf_mi_path_appears_symlink_path + "/..")
-                if join(lf_mi_path_appears_symlink_link_names, "\n") is not join(lf_mi_path_appears_symlink_parent_names, "\n") then
+                set lf_mi_path_appears_symlink_same to yes
+                if length(lf_mi_path_appears_symlink_link_names) is not length(lf_mi_path_appears_symlink_parent_names) then
+                    set lf_mi_path_appears_symlink_same to no
+                else
+                    for each lf_mi_path_appears_symlink_parent_name in lf_mi_path_appears_symlink_parent_names
+                        set lf_mi_path_appears_symlink_found to no
+                        for each lf_mi_path_appears_symlink_link_name in lf_mi_path_appears_symlink_link_names
+                            if to_text(lf_mi_path_appears_symlink_link_name) is to_text(lf_mi_path_appears_symlink_parent_name) then
+                                set lf_mi_path_appears_symlink_found to yes
+                            end
+                        end
+                        if lf_mi_path_appears_symlink_found is no then
+                            set lf_mi_path_appears_symlink_same to no
+                        end
+                    end
+                    for each lf_mi_path_appears_symlink_link_name in lf_mi_path_appears_symlink_link_names
+                        set lf_mi_path_appears_symlink_found to no
+                        for each lf_mi_path_appears_symlink_parent_name in lf_mi_path_appears_symlink_parent_names
+                            if to_text(lf_mi_path_appears_symlink_parent_name) is to_text(lf_mi_path_appears_symlink_link_name) then
+                                set lf_mi_path_appears_symlink_found to yes
+                            end
+                        end
+                        if lf_mi_path_appears_symlink_found is no then
+                            set lf_mi_path_appears_symlink_same to no
+                        end
+                    end
+                end
+                if lf_mi_path_appears_symlink_same is no then
                     give back yes
                 end
             catch error of Error lf_mi_path_appears_symlink_probe_problem
@@ -2559,33 +3568,54 @@ module miller_io
         if mi_path_has_symlink_component(lf_mi_write_file_atomic_parent) is yes or mi_path_appears_symlink(lf_mi_write_file_atomic_parent) is yes then
             give back {ok: no, message: "unsafe output path: refuses symlink parent directory"}
         end
-        set lf_mi_write_file_atomic_temp to mi_unique_temp_path(lf_mi_write_file_atomic_path)
-        if lf_mi_write_file_atomic_temp is "" then
-            give back {ok: no, message: "cannot choose a temporary path for " + mi_path_diagnostic(lf_mi_write_file_atomic_path)}
+        if mi_path_is_directory(lf_mi_write_file_atomic_path) is yes then
+            give back {ok: no, message: "cannot write " + mi_path_diagnostic(lf_mi_write_file_atomic_path) + ": destination is a directory"}
+        end
+        // Create the staging file with an atomic exclusive create so a
+        // pre-existing file or symlink at the chosen name is never followed
+        // or overwritten. The core API has no O_NOFOLLOW open/rename or
+        // dirfd-relative variant, so the parent/target swap window is only
+        // narrowed (see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md, MILLER-002).
+        set lf_mi_write_file_atomic_temp to ""
+        set lf_mi_write_file_atomic_tries to 0
+        set lf_mi_write_file_atomic_created to no
+        set lf_mi_write_file_atomic_last_problem to ""
+        while lf_mi_write_file_atomic_tries < 8 and lf_mi_write_file_atomic_created is no
+            set lf_mi_write_file_atomic_candidate to mi_unique_temp_path(lf_mi_write_file_atomic_path)
+            if lf_mi_write_file_atomic_candidate is "" then
+                break
+            end
+            try
+                if files.create_exclusive(lf_mi_write_file_atomic_candidate, to_text(lf_mi_write_file_atomic_content)) is yes then
+                    set lf_mi_write_file_atomic_temp to lf_mi_write_file_atomic_candidate
+                    set lf_mi_write_file_atomic_created to yes
+                end
+            catch error of Error lf_mi_write_file_atomic_create_problem
+                set lf_mi_write_file_atomic_last_problem to mi_sanitize_text(to_text(lf_mi_write_file_atomic_create_problem), 256)
+                if text.contains(lf_mi_write_file_atomic_last_problem, "No such file") or text.contains(lf_mi_write_file_atomic_last_problem, "Not a directory") then
+                    break
+                end
+            end
+            set lf_mi_write_file_atomic_tries to lf_mi_write_file_atomic_tries + 1
+        end
+        if lf_mi_write_file_atomic_created is no then
+            if lf_mi_write_file_atomic_last_problem is not "" then
+                give back {ok: no, message: "cannot write " + mi_path_diagnostic(lf_mi_write_file_atomic_path) + ": " + lf_mi_write_file_atomic_last_problem}
+            end
+            give back {ok: no, message: "cannot write " + mi_path_diagnostic(lf_mi_write_file_atomic_path) + ": cannot choose a temporary path"}
         end
         try
             if mi_path_has_symlink_component(lf_mi_write_file_atomic_parent) is yes or mi_path_appears_symlink(lf_mi_write_file_atomic_parent) is yes then
+                mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
                 give back {ok: no, message: "unsafe output path: refuses symlink parent directory"}
             end
             if mi_path_has_symlink_component(lf_mi_write_file_atomic_path) is yes or mi_path_appears_symlink(lf_mi_write_file_atomic_path) is yes then
+                mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
                 give back {ok: no, message: "unsafe output path: refuses symlink target"}
             end
-            if mi_path_appears_symlink(lf_mi_write_file_atomic_temp) is yes or files.exists(lf_mi_write_file_atomic_temp) is yes then
-                mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
-                give back {ok: no, message: "cannot choose a temporary path for " + mi_path_diagnostic(lf_mi_write_file_atomic_path)}
-            end
-            files.write(lf_mi_write_file_atomic_temp, to_text(lf_mi_write_file_atomic_content))
             if mi_path_appears_symlink(lf_mi_write_file_atomic_temp) is yes then
                 mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
                 give back {ok: no, message: "unsafe output path: temporary file became a symlink"}
-            end
-            if mi_path_has_symlink_component(lf_mi_write_file_atomic_parent) is yes or mi_path_appears_symlink(lf_mi_write_file_atomic_parent) is yes then
-                mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
-                give back {ok: no, message: "unsafe output path: refuses symlink parent directory"}
-            end
-            if mi_path_has_symlink_component(lf_mi_write_file_atomic_path) is yes or mi_path_appears_symlink(lf_mi_write_file_atomic_path) is yes then
-                mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
-                give back {ok: no, message: "unsafe output path: refuses symlink target"}
             end
             if files.exists(lf_mi_write_file_atomic_temp) is no then
                 give back {ok: no, message: "cannot write " + mi_path_diagnostic(lf_mi_write_file_atomic_path) + ": temporary file disappeared"}
@@ -2593,6 +3623,16 @@ module miller_io
             if files.read(lf_mi_write_file_atomic_temp) is not to_text(lf_mi_write_file_atomic_content) then
                 mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
                 give back {ok: no, message: "cannot write " + mi_path_diagnostic(lf_mi_write_file_atomic_path) + ": temporary file changed before rename"}
+            end
+            // Revalidate immediately before the atomic rename to narrow the
+            // parent/target swap window. On refusal remove only our temp file.
+            if mi_path_has_symlink_component(lf_mi_write_file_atomic_parent) is yes or mi_path_appears_symlink(lf_mi_write_file_atomic_parent) is yes then
+                mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
+                give back {ok: no, message: "unsafe output path: refuses symlink parent directory"}
+            end
+            if mi_path_has_symlink_component(lf_mi_write_file_atomic_path) is yes or mi_path_appears_symlink(lf_mi_write_file_atomic_path) is yes then
+                mi_remove_file_quiet(lf_mi_write_file_atomic_temp)
+                give back {ok: no, message: "unsafe output path: refuses symlink target"}
             end
             files.rename(lf_mi_write_file_atomic_temp, lf_mi_write_file_atomic_path)
             // The rename atomically replaced the destination. Never probe or
