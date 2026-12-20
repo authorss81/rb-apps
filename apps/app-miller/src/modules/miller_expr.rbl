@@ -711,29 +711,40 @@ module miller_expr
     // - Other mixed-type orderings are rejected instead of falling back to
     //   surprising textual order; equality on them is false unless identical.
     to me_compare_pair(lf_me_compare_pair_left, lf_me_compare_pair_right)
+        // Charge text materialization before numeric coercion so mixed-type
+        // comparisons with huge text cannot bypass the work budget.
+        set lf_me_compare_pair_base_work to me_text_work_steps(lf_me_compare_pair_left) + me_text_work_steps(lf_me_compare_pair_right)
         set lf_me_compare_pair_left_num to me_as_number(lf_me_compare_pair_left)
         set lf_me_compare_pair_right_num to me_as_number(lf_me_compare_pair_right)
         if lf_me_compare_pair_left_num.ok is yes and lf_me_compare_pair_right_num.ok is yes then
             if lf_me_compare_pair_left_num.value < lf_me_compare_pair_right_num.value then
-                give back {ok: yes, cmp: -1, work: 0, message: ""}
+                give back {ok: yes, cmp: -1, work: lf_me_compare_pair_base_work, message: ""}
             end
             if lf_me_compare_pair_left_num.value > lf_me_compare_pair_right_num.value then
-                give back {ok: yes, cmp: 1, work: 0, message: ""}
+                give back {ok: yes, cmp: 1, work: lf_me_compare_pair_base_work, message: ""}
             end
-            give back {ok: yes, cmp: 0, work: 0, message: ""}
+            give back {ok: yes, cmp: 0, work: lf_me_compare_pair_base_work, message: ""}
         end
         if is_text(lf_me_compare_pair_left) and is_text(lf_me_compare_pair_right) then
             set lf_me_compare_pair_compared to miller_io.mi_compare_text_checked(lf_me_compare_pair_left, lf_me_compare_pair_right)
             if lf_me_compare_pair_compared.ok is no then
-                set lf_me_compare_pair_error_work to 0
+                set lf_me_compare_pair_error_work to lf_me_compare_pair_base_work
                 if is_number(lf_me_compare_pair_compared.bytes) and miller_io.mi_is_finite_number(lf_me_compare_pair_compared.bytes) then
-                    set lf_me_compare_pair_error_work to me_byte_work_steps(lf_me_compare_pair_compared.bytes)
+                    set lf_me_compare_pair_byte_work to me_byte_work_steps(lf_me_compare_pair_compared.bytes)
+                    if lf_me_compare_pair_byte_work > lf_me_compare_pair_error_work then
+                        set lf_me_compare_pair_error_work to lf_me_compare_pair_byte_work
+                    end
                 end
                 give back {ok: no, cmp: 0, work: lf_me_compare_pair_error_work, message: lf_me_compare_pair_compared.message}
             end
-            give back {ok: yes, cmp: lf_me_compare_pair_compared.cmp, work: me_byte_work_steps(lf_me_compare_pair_compared.bytes), message: ""}
+            set lf_me_compare_pair_work to lf_me_compare_pair_base_work
+            set lf_me_compare_pair_byte_work to me_byte_work_steps(lf_me_compare_pair_compared.bytes)
+            if lf_me_compare_pair_byte_work > lf_me_compare_pair_work then
+                set lf_me_compare_pair_work to lf_me_compare_pair_byte_work
+            end
+            give back {ok: yes, cmp: lf_me_compare_pair_compared.cmp, work: lf_me_compare_pair_work, message: ""}
         end
-        give back {ok: no, cmp: 0, work: 0, message: "cannot order mixed or unsupported value types; convert with string() or number()"}
+        give back {ok: no, cmp: 0, work: lf_me_compare_pair_base_work, message: "cannot order mixed or unsupported value types; convert with string() or number()"}
     end
 
     to me_compare(lf_me_compare_left, lf_me_compare_right)
@@ -745,14 +756,13 @@ module miller_expr
     end
 
     to me_equals_pair_checked(lf_me_equals_pair_checked_left, lf_me_equals_pair_checked_right)
+        // Charge both text operands before numeric coercion and even when
+        // types are mixed so `huge_cell == 1` cannot encode huge text for free.
+        set lf_me_equals_pair_checked_work to me_text_work_steps(lf_me_equals_pair_checked_left) + me_text_work_steps(lf_me_equals_pair_checked_right)
         set lf_me_equals_pair_checked_left_num to me_as_number(lf_me_equals_pair_checked_left)
         set lf_me_equals_pair_checked_right_num to me_as_number(lf_me_equals_pair_checked_right)
         if lf_me_equals_pair_checked_left_num.ok is yes and lf_me_equals_pair_checked_right_num.ok is yes then
-            give back {ok: yes, equal: lf_me_equals_pair_checked_left_num.value is lf_me_equals_pair_checked_right_num.value, work: 0, message: ""}
-        end
-        set lf_me_equals_pair_checked_work to 0
-        if is_text(lf_me_equals_pair_checked_left) and is_text(lf_me_equals_pair_checked_right) then
-            set lf_me_equals_pair_checked_work to me_text_work_steps(lf_me_equals_pair_checked_left) + me_text_work_steps(lf_me_equals_pair_checked_right)
+            give back {ok: yes, equal: lf_me_equals_pair_checked_left_num.value is lf_me_equals_pair_checked_right_num.value, work: lf_me_equals_pair_checked_work, message: ""}
         end
         give back {ok: yes, equal: lf_me_equals_pair_checked_left is lf_me_equals_pair_checked_right, work: lf_me_equals_pair_checked_work, message: ""}
     end

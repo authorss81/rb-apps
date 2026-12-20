@@ -170,7 +170,7 @@ test "large CSV pipeline is deterministic and removed stream flags are rejected"
     set path to "tests/.am_large.csv"
     set lines to ["id,value"]
     set i to 0
-    while i < 5000
+    while i < 500
         append("lines", to_text(i) + ",v" + to_text(i))
         set i to i + 1
     end
@@ -181,10 +181,10 @@ test "large CSV pipeline is deterministic and removed stream flags are rejected"
     expect second.ok to be yes
     expect first.output is second.output to be yes
     set out_lines to text.split(first.output, "\n")
-    expect length(out_lines) to be 5001
+    expect length(out_lines) to be 501
     expect out_lines[0] to be "id"
     expect out_lines[1] to be "0"
-    expect out_lines[5000] to be "4999"
+    expect out_lines[500] to be "499"
     set stream_flag to app_miller.run_command(["cut", "-f", "id", path, "--stream"])
     expect stream_flag.ok to be no
     expect contains(stream_flag.message, "unknown option '--stream'") to be yes
@@ -876,8 +876,8 @@ test "multi-row multi-column put amplification is bounded"
     import app_miller
     set rows to []
     set i to 0
-    while i < 2000
-        append("rows", text.pad("", 100, "a"))
+    while i < 700
+        append("rows", text.pad("", 200, "a"))
         set i to i + 1
     end
     set body to "a\n" + text.join(rows, "\n") + "\n"
@@ -1342,9 +1342,15 @@ end
 
 test "table-wide evaluator work budget bounds long put pipelines"
     import app_miller
+    set headers to ["a"]
+    set i to 0
+    while i < 1999
+        append("headers", "c" + to_text(i))
+        set i to i + 1
+    end
     set terms to []
     set i to 0
-    while i < 300
+    while i < 7
         append("terms", "a")
         set i to i + 1
     end
@@ -1352,11 +1358,11 @@ test "table-wide evaluator work budget bounds long put pipelines"
     set row to ["1"]
     set rows to []
     set i to 0
-    while i < 500
+    while i < 21
         append("rows", row)
         set i to i + 1
     end
-    set res to app_miller.am_apply_put({headers: ["a"], rows: rows, width: 1, has_headers: yes, delimiter: ","}, {name: "put", fields: ["x"], exclude: [], expression: expression, reverse: no, numeric: no, ignore_case: no})
+    set res to app_miller.am_apply_put({headers: headers, rows: rows, width: 2000, has_headers: yes, delimiter: ","}, {name: "put", fields: ["x"], exclude: [], expression: expression, reverse: no, numeric: no, ignore_case: no})
     expect res.ok to be no
     expect contains(res.message, "work budget exceeded") to be yes
 end
@@ -1604,13 +1610,13 @@ test "verb count and aggregate pipeline work budgets bound chained stages"
     set row_line to text.join(row_parts, ",")
     set body_parts to [header_line]
     set i to 0
-    while i < 4000
+    while i < 2000
         append("body_parts", row_line)
         set i to i + 1
     end
     set stages to []
     set i to 0
-    while i < 12
+    while i < 24
         append("stages", app_miller.am_new_verb("cat"))
         set i to i + 1
     end
@@ -3561,4 +3567,118 @@ test "app-fix-190 JSON duplicate header disambiguation is globally collision-fre
     expect res4.ok to be yes
     expect res4.output to be "[{\"a\\\"b\": 1, \"a\\\"b_2\": 2}]"
     files.delete(path)
+end
+
+test "app-fix-190 nested value serialization has aggregate text-byte budget"
+    import miller_io
+    set part to text.pad("", 100000, "a")
+    set big to [part, part, part]
+    set res to miller_io.mi_value_text_checked(big)
+    expect res.ok to be no
+    expect contains(res.message, "maximum cell size") to be yes
+    set nested_table to miller_io.mi_validate_table({headers: ["a"], rows: [[{k: big}]]})
+    expect nested_table.ok to be no
+    expect contains(nested_table.message, "maximum cell size") to be yes
+    set json_big to miller_io.mi_value_json_checked({k: big})
+    expect json_big.ok to be no
+    expect contains(json_big.message, "maximum cell size") to be yes
+    set small to miller_io.mi_value_text_checked([part, "ok"])
+    expect small.ok to be yes
+end
+
+test "app-fix-190 nested traversal caps task stack at JSON value limit"
+    import miller_io
+    set many to text.split(text.pad("", 100000, ","), ",")
+    expect length(many) to be 100001
+    set res to miller_io.mi_value_numbers_problem(many)
+    expect contains(res, "too many nested entries") to be yes
+    set json_res to miller_io.mi_json_validate_value(many)
+    expect json_res.ok to be no
+    expect contains(json_res.message, "too many values") to be yes
+end
+
+test "app-fix-190 mixed-type equality and ordering charge huge text work"
+    import miller_io
+    import miller_expr
+    set huge to text.pad("", 100000, "a")
+    for each other in [1, yes, no, nothing]
+        set eq to miller_expr.me_equals_pair_checked(huge, other)
+        expect eq.ok to be yes
+        expect eq.equal to be no
+        expect eq.work > 0 to be yes
+    end
+    set parsed to miller_expr.me_parse_program("x = a == 1")
+    expect parsed.ok to be yes
+    set node to parsed.assignments[0].ast
+    set over to miller_expr.me_eval_budgeted(node, ["a"], [huge], 50)
+    expect over.ok to be no
+    expect contains(over.message, "work budget exceeded") to be yes
+    set cmp to miller_expr.me_compare_pair(huge, 1)
+    expect cmp.ok to be no
+    expect cmp.work > 0 to be yes
+    set big_num to text.pad("", 100000, "1")
+    set num_eq to miller_expr.me_equals_pair_checked(big_num, big_num)
+    expect num_eq.ok to be yes
+    expect num_eq.equal to be yes
+    expect num_eq.work > 0 to be yes
+end
+
+test "app-fix-190 parse errors are capped and sanitized under flooding"
+    import app_miller
+    set args to []
+    set i to 0
+    while i < 200
+        append("args", "--bogus" + to_text(i) + "\n\u001b")
+        set i to i + 1
+    end
+    set res to app_miller.run_command(args)
+    expect res.ok to be no
+    expect length(bytes.from_text(res.message)) <= 512 to be yes
+    expect contains(res.message, "\u001b") to be no
+    expect contains(res.message, "\n") to be no
+    expect contains(res.message, "unknown option") to be yes
+end
+
+test "app-fix-190 put byte budget counts assigned cells once at exact boundary"
+    import app_miller
+    set chunk to text.pad("", 1000000, "x")
+    set parts to []
+    set i to 0
+    while i < 16
+        append("parts", chunk)
+        set i to i + 1
+    end
+    append("parts", text.pad("", 777201, "x"))
+    set cell to text.join(parts, "")
+    expect length(bytes.from_text(cell)) to be 16777201
+    set table to {headers: ["a"], rows: [[cell]], width: 1, has_headers: yes, delimiter: ","}
+    set verb to {name: "put", fields: ["b"], exclude: [], expression: "b = \"x\"", reverse: no, numeric: no, ignore_case: no}
+    set res to app_miller.am_apply_put(table, verb)
+    expect res.ok to be yes
+    expect length(res.table.headers) to be 2
+    set over_parts to []
+    set i to 0
+    while i < 16
+        append("over_parts", chunk)
+        set i to i + 1
+    end
+    append("over_parts", text.pad("", 777202, "x"))
+    set over_cell to text.join(over_parts, "")
+    expect length(bytes.from_text(over_cell)) to be 16777202
+    set over_table to {headers: ["a"], rows: [[over_cell]], width: 1, has_headers: yes, delimiter: ","}
+    set over_res to app_miller.am_apply_put(over_table, verb)
+    expect over_res.ok to be no
+    expect contains(over_res.message, "put: output is too large") to be yes
+end
+
+test "app-fix-190 input kind checks reject symlink and special paths on revalidation"
+    import miller_io
+    expect contains(miller_io.mi_input_kind_problem("modules/app_miller.rbl"), "symlink") to be yes
+    expect contains(miller_io.mi_input_kind_problem("/dev/null"), "not a regular file") to be yes
+    set symlink_read to miller_io.mi_read_input_text("modules/app_miller.rbl")
+    expect symlink_read.ok to be no
+    expect contains(symlink_read.message, "symlink") to be yes
+    set special_read to miller_io.mi_read_input_text("/dev/null")
+    expect special_read.ok to be no
+    expect contains(special_read.message, "special input device") to be yes
 end

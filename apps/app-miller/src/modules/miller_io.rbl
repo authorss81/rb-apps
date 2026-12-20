@@ -198,6 +198,11 @@ module miller_io
         if is_text(lf_mi_input_kind_problem_path) is no or lf_mi_input_kind_problem_path is "" then
             give back ""
         end
+        // Core lstat may follow links on some platforms, so combine metadata
+        // with the path-component/listing probes used by the read helpers.
+        if miller_io.mi_path_has_symlink_component(lf_mi_input_kind_problem_path) is yes or miller_io.mi_path_appears_symlink(lf_mi_input_kind_problem_path) is yes then
+            give back "symlink input is not allowed"
+        end
         set lf_mi_input_kind_problem_meta to nothing
         try
             set lf_mi_input_kind_problem_meta to path.lstat(lf_mi_input_kind_problem_path)
@@ -1230,6 +1235,11 @@ module miller_io
         if is_text(lf_mi_parse_number_text_value) is no then
             give back {ok: no, value: 0, message: "number must be text"}
         end
+        // UTF-8 bytes are at least as many as characters, so reject huge
+        // strings before materializing a byte copy just to measure them.
+        if length(lf_mi_parse_number_text_value) > MI_MAX_NUMBER_CHARS then
+            give back {ok: no, value: 0, message: "cannot read '" + mi_sanitize_text(lf_mi_parse_number_text_value, MI_MAX_NUMBER_CHARS) + "' as a number (too long)"}
+        end
         if length(bytes.from_text(lf_mi_parse_number_text_value)) > MI_MAX_NUMBER_CHARS then
             give back {ok: no, value: 0, message: "cannot read '" + mi_sanitize_text(lf_mi_parse_number_text_value, MI_MAX_NUMBER_CHARS) + "' as a number (too long)"}
         end
@@ -1324,6 +1334,9 @@ module miller_io
     to mi_value_numbers_problem(lf_mi_value_numbers_problem_root)
         set lf_mi_value_numbers_problem_tasks to [{value: lf_mi_value_numbers_problem_root, depth: 0}]
         set lf_mi_value_numbers_problem_count to 0
+        // Bound aggregate text bytes before json.stringify can allocate a
+        // serialized representation far larger than the cell cap.
+        set lf_mi_value_numbers_problem_bytes to 0
         while length(lf_mi_value_numbers_problem_tasks) > 0
             set lf_mi_value_numbers_problem_task to lf_mi_value_numbers_problem_tasks[length(lf_mi_value_numbers_problem_tasks) - 1]
             set lf_mi_value_numbers_problem_tasks to take(lf_mi_value_numbers_problem_tasks, length(lf_mi_value_numbers_problem_tasks) - 1)
@@ -1333,6 +1346,10 @@ module miller_io
             end
             if lf_mi_value_numbers_problem_task.depth > MI_MAX_JSON_DEPTH then
                 give back "a value nested too deeply (max " + to_text(MI_MAX_JSON_DEPTH) + ")"
+            end
+            set lf_mi_value_numbers_problem_bytes to lf_mi_value_numbers_problem_bytes + 3
+            if lf_mi_value_numbers_problem_bytes > MI_MAX_FIELD_CHARS then
+                give back "a value whose serialized text exceeds maximum cell size (max " + to_text(MI_MAX_FIELD_CHARS) + " bytes)"
             end
             set lf_mi_value_numbers_problem_value to lf_mi_value_numbers_problem_task.value
             if is_number(lf_mi_value_numbers_problem_value) then
@@ -1344,14 +1361,29 @@ module miller_io
                 if miller_io.mi_text_has_nul(lf_mi_value_numbers_problem_value) is yes then
                     give back "a string containing a NUL byte"
                 end
+                set lf_mi_value_numbers_problem_bytes to lf_mi_value_numbers_problem_bytes + length(bytes.from_text(lf_mi_value_numbers_problem_value))
+                if lf_mi_value_numbers_problem_bytes > MI_MAX_FIELD_CHARS then
+                    give back "a value whose serialized text exceeds maximum cell size (max " + to_text(MI_MAX_FIELD_CHARS) + " bytes)"
+                end
             else if is_list(lf_mi_value_numbers_problem_value) then
+                if lf_mi_value_numbers_problem_count + length(lf_mi_value_numbers_problem_tasks) + length(lf_mi_value_numbers_problem_value) > MI_MAX_JSON_VALUES then
+                    give back "a value with too many nested entries (max " + to_text(MI_MAX_JSON_VALUES) + ")"
+                end
                 for each lf_mi_value_numbers_problem_item in lf_mi_value_numbers_problem_value
                     append("lf_mi_value_numbers_problem_tasks", {value: lf_mi_value_numbers_problem_item, depth: lf_mi_value_numbers_problem_task.depth + 1})
                 end
             else if is_record(lf_mi_value_numbers_problem_value) then
-                for each lf_mi_value_numbers_problem_key in keys(lf_mi_value_numbers_problem_value)
+                set lf_mi_value_numbers_problem_keys to keys(lf_mi_value_numbers_problem_value)
+                if lf_mi_value_numbers_problem_count + length(lf_mi_value_numbers_problem_tasks) + length(lf_mi_value_numbers_problem_keys) > MI_MAX_JSON_VALUES then
+                    give back "a value with too many nested entries (max " + to_text(MI_MAX_JSON_VALUES) + ")"
+                end
+                for each lf_mi_value_numbers_problem_key in lf_mi_value_numbers_problem_keys
                     if miller_io.mi_text_has_nul(to_text(lf_mi_value_numbers_problem_key)) is yes then
                         give back "an object key containing a NUL byte"
+                    end
+                    set lf_mi_value_numbers_problem_bytes to lf_mi_value_numbers_problem_bytes + length(bytes.from_text(to_text(lf_mi_value_numbers_problem_key)))
+                    if lf_mi_value_numbers_problem_bytes > MI_MAX_FIELD_CHARS then
+                        give back "a value whose serialized text exceeds maximum cell size (max " + to_text(MI_MAX_FIELD_CHARS) + " bytes)"
                     end
                     append("lf_mi_value_numbers_problem_tasks", {value: collections.field(lf_mi_value_numbers_problem_value, lf_mi_value_numbers_problem_key), depth: lf_mi_value_numbers_problem_task.depth + 1})
                 end
@@ -2572,11 +2604,18 @@ module miller_io
                     give back {ok: no, message: "JSON contains " + lf_mi_json_validate_value_problem}
                 end
             else if is_list(lf_mi_json_validate_value_value) then
+                if lf_mi_json_validate_value_count + length(lf_mi_json_validate_value_tasks) + length(lf_mi_json_validate_value_value) > MI_MAX_JSON_VALUES then
+                    give back {ok: no, message: "JSON input has too many values (max " + to_text(MI_MAX_JSON_VALUES) + ")"}
+                end
                 for each lf_mi_json_validate_value_item in lf_mi_json_validate_value_value
                     append("lf_mi_json_validate_value_tasks", {value: lf_mi_json_validate_value_item, depth: lf_mi_json_validate_value_task.depth + 1})
                 end
             else if is_record(lf_mi_json_validate_value_value) then
-                for each lf_mi_json_validate_value_key in keys(lf_mi_json_validate_value_value)
+                set lf_mi_json_validate_value_keys to keys(lf_mi_json_validate_value_value)
+                if lf_mi_json_validate_value_count + length(lf_mi_json_validate_value_tasks) + length(lf_mi_json_validate_value_keys) > MI_MAX_JSON_VALUES then
+                    give back {ok: no, message: "JSON input has too many values (max " + to_text(MI_MAX_JSON_VALUES) + ")"}
+                end
+                for each lf_mi_json_validate_value_key in lf_mi_json_validate_value_keys
                     if miller_io.mi_text_has_nul(to_text(lf_mi_json_validate_value_key)) is yes then
                         give back {ok: no, message: "JSON contains an object key with a NUL byte"}
                     end
