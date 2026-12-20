@@ -2,15 +2,18 @@
 
 ## [BLOCKED_BY_CORE] Pre-read file size metadata and input kind identity
 
-Redblue v0.17 path.lstat exposes only kind/size/is_symlink, and files.size may
-be absent. app-miller uses path.lstat to reject non-regular named inputs
-(FIFOs, sockets, devices) before reading and uses lstat size as a pre-read
-oversize hint when files.size is unavailable; the post-read 16 MiB UTF-8 byte
-cap remains the authoritative limit. Residual: there is no fd-bound stat or
-no-follow open, so a path can be swapped after the kind check, an anonymous
-stdin pipe cannot be size-capped, and a growing regular file can still allocate
-before the post-read cap rejects it. Closing this needs chunked reads or
-open-by-descriptor metadata.
+Redblue v0.17 path.lstat exposes only kind/size/is_symlink, and files.size is
+absent. app-miller now fails closed on every input lstat error or missing
+kind/size: named inputs must be regular files with a known non-negative size
+within the 16 MiB cap before files.read runs, and the post-read 16 MiB UTF-8
+byte cap remains authoritative for anonymous stdin pipes. Before and after the
+read the lstat signature (kind, size, symlink state, plus any future
+device/inode/ownership/time fields exposed by core) must match and the returned
+byte length must equal the pre-read size, so a path swap that changes metadata
+is rejected as "input changed during read". Residual: there is no fd-bound
+no-follow open/fstat or chunked read, so a same-metadata in-place swap or
+growing regular file can still allocate before the post-read cap rejects it.
+Closing this needs openat/O_NOFOLLOW + fstat + bounded chunk reads.
 
 ## [BLOCKED_BY_CORE] Chunked file reads
 
@@ -73,10 +76,29 @@ untrusted writers and select trusted output directories.
   lexical JSON number syntax, exact-number and safe-integer validation fail
   closed before unbounded buffering, and diagnostics are
   control-character-escaped and truncated. CSV inputs with more than 262,144
-  quote marks are rejected before CR normalization. `sort` caps buffered input
+  quote marks or more than 262,144 physical line breaks are rejected before
+  CR normalization or text.split line amplification; the record precheck
+  scanner tracks field-start quote state exactly like mi_collect_rows and
+  rejects malformed bare quotes/trailing quote text instead of hiding newlines.
+  `sort` caps buffered input
   at 10,000 records / 100,000 cells; `put` enforces table-wide value, byte,
   and evaluator-step budgets. All field, record, table, and output limits
   compare UTF-8 byte lengths rather than character counts. Known unbounded
   input devices, directories, and detectable symlink inputs are rejected
-  before reading; `files.read` still materialises a path before post-read caps
-  until core exposes file-size or chunked reads.
+  before reading; input lstat failures and unknown sizes fail closed, and
+  pre/post lstat metadata signatures reject swaps that change size/kind,
+  while `files.read` still materialises a path before post-read caps until
+  core exposes no-follow fd opens and chunked reads.
+- **MILLER-003** `[BLOCKED_BY_CORE]`: no `chmod`, `umask`, or mode
+  argument on `files.create_exclusive`/`files.write` is available, and
+  `path.lstat` exposes no `mode` field, so atomic output staging files
+  inherit the process umask. app-miller fails closed via
+  `mi_check_output_mode_private` whenever metadata does report a numeric
+  `mode` with group/other bits; callers must run with a restrictive umask
+  (for example `077`) to guarantee private output files.
+- Stdin reads apply `mi_precheck_stream_input_size` against `/dev/stdin`
+  before `files.read`: redirected regular files over the 16 MiB cap are
+  rejected before allocation, while anonymous pipes/FIFOs rely on the
+  post-read cap (MILLER-001). The legacy `am_compare_decorated_rows`
+  wrapper fails closed through a runtime assert on comparator errors or
+  budget exhaustion instead of silently returning `0`.

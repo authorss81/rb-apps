@@ -117,7 +117,11 @@ symlink entry itself rather than writing through it. Redblue does not expose
 dirfd-relative no-follow open/rename or `fsync`, so a same-user attacker with
 write access to the destination directory could still swap a parent component
 between validation and rename; this residual limitation is recorded as
-`[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md`. Callers remain responsible
+`[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md`. Redblue exposes no
+`chmod`, `umask`, or mode argument, so staging files inherit the process
+umask; app-miller fails closed when lstat metadata reports group/other mode
+bits, and callers should run with a restrictive umask (for example `077`) so
+output files are not group/world readable. Callers remain responsible
 for choosing trusted output directories and for sandboxing untrusted inputs;
 app-miller is not a sandbox and does not prevent reading files the process is
 allowed to read.
@@ -152,19 +156,22 @@ required to be finite and exact.
 
 Known unbounded devices such as `/dev/zero`, `/dev/random`, `/dev/urandom`,
 `/dev/full`, and `/dev/mem` are rejected before reading, as are detected
-symlink inputs and directories. `path.lstat` kind checks also reject non-regular
-inputs (FIFOs, sockets, devices outside the special roots) and lstat size is
-used as a pre-read size hint when `files.size` is unavailable. Expression
+symlink inputs and directories. `path.lstat` kind and size checks reject
+non-regular inputs (FIFOs, sockets, devices outside the special roots), fail
+closed when metadata is missing or unreadable, and require a known non-negative
+size within the input cap before named files are read. Pre/post-read metadata
+signatures and the returned byte length must match, so a path swap that changes
+kind, size, or symlink state fails as `input changed during read`. Expression
 evaluation charges byte-sized string work, compared bytes for ordering and
 equality, and exact-decimal digit/exponent loop work to the table-wide
 evaluator budget, so intermediate amplification inside `replace`/`concat`/
 comparison/decimal arithmetic cannot hide behind tiny outputs. Testing proves
 these limits fail closed with clear errors. Residual: core still exposes
-only whole-file `files.read`, so a path swapped between the kind check and the
-read, an anonymous stdin pipe, or a growing regular file can still be
-materialised before the post-read 16 MiB cap rejects it; this needs a stat/fd
-identity or chunked-read API and is recorded as `[BLOCKED_BY_CORE]` in
-`docs/ledger/app-miller.md` and `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+only whole-file `files.read`, so an anonymous stdin pipe, a growing regular
+file, or a same-metadata in-place swap can still be materialised before the
+post-read 16 MiB cap rejects it; this needs an fd-bound no-follow open/fstat or
+chunked-read API and is recorded as `[BLOCKED_BY_CORE]` in
+`docs/ledger/app-miller.md`.
 
 ## Processing model
 
