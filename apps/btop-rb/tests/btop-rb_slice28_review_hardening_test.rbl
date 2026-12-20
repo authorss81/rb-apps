@@ -79,7 +79,7 @@ test "btop slice28: one canonical session covers lock options and history"
     set s28_bad_opts.session to "evil" + bytes.text([27]) + "[2J"
     set s28_bad_opened to btop_core.open_history(s28_bad_opts)
     expect s28_bad_opened.history.session is not s28_bad_opts.session to be yes
-    expect btop_core.has_control_chars(s28_bad_opened.history.session) to be no
+    expect btop_core.display_has_control_chars(s28_bad_opened.history.session) to be no
     // End-to-end once run records a concrete session in the checkpoint.
     BtopState.remove_file_quiet(s28_path)
     BtopState.remove_file_quiet(s28_path + ".bak")
@@ -277,7 +277,8 @@ test "btop slice28: path stat failures and leaf swaps fail closed"
     expect BtopState.stat_identity_consistent(s28_vol_a, s28_vol_b) to be yes
     expect BtopState.stat_identity_consistent(s28_vol_a, s28_regular) to be no
     expect BtopState.stat_identity_consistent(s28_regular, s28_vol_a) to be no
-    expect BtopState.stat_identity_matches(s28_vol_a, s28_vol_b) to be no
+    set s28_vol_changed to {kind: "file", size: 13, is_symlink: no, volatile_proc: yes}
+    expect BtopState.stat_identity_consistent(s28_vol_a, s28_vol_changed) to be no
 end
 
 test "btop slice28: malformed meminfo spoofing cannot hide degraded state"

@@ -9,7 +9,7 @@ test "btop slice19: core reader delegates to shared state reader semantics"
     set s19_empty to "tests/fixtures/tmp-btop-s19-empty-" + s19_nonce + ".ckpt"
     files.write(s19_empty, "")
     set s19_state_empty to BtopState.read_text_status(s19_empty)
-    set s19_core_empty to btop_core.read_text_status(s19_empty)
+    set s19_core_empty to btop_core.read_proc_text_status(s19_empty)
     expect s19_state_empty.ok to be no
     expect s19_core_empty.ok to be no
     expect s19_state_empty.irregular to be yes
@@ -20,7 +20,7 @@ test "btop slice19: core reader delegates to shared state reader semantics"
     set s19_nul to "tests/fixtures/tmp-btop-s19-nul-" + s19_nonce + ".ckpt"
     files.write(s19_nul, "A" + bytes.text([0]) + "B")
     set s19_state_nul to BtopState.read_text_status(s19_nul)
-    set s19_core_nul to btop_core.read_text_status(s19_nul)
+    set s19_core_nul to btop_core.read_proc_text_status(s19_nul)
     expect s19_state_nul.ok to be no
     expect s19_core_nul.ok to be no
     expect s19_state_nul.irregular to be yes
@@ -28,7 +28,7 @@ test "btop slice19: core reader delegates to shared state reader semantics"
     expect text.contains(s19_core_nul.message, "binary NUL") to be yes
     files.delete(s19_nul)
 
-    set s19_core_large to btop_core.read_text_status("tests/fixtures/proc-oversize-huge/stat")
+    set s19_core_large to btop_core.read_proc_text_status("tests/fixtures/proc-oversize-huge/stat")
     expect s19_core_large.ok to be no
     expect s19_core_large.too_large to be yes
     expect text.contains(s19_core_large.message, "too large") to be yes
@@ -105,27 +105,31 @@ test "btop slice19: repair_history validates unsafe path before files.exists"
     expect text.contains(s19_empty_path.message, "requires --history") to be yes
 end
 
-test "btop slice19: stat identity comparison enforces optional metadata when present"
+test "btop slice19: stat consistency requires digest and enforces optional metadata when present"
     import BtopState
-    set s19_id_a to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111}
-    set s19_id_b to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111}
-    expect BtopState.stat_identity_matches(s19_id_a, s19_id_b) to be yes
-    set s19_id_c to {kind: "file", size: 12, is_symlink: no, inode: 202, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111}
-    expect BtopState.stat_identity_matches(s19_id_a, s19_id_c) to be no
-    set s19_id_mode to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 384, mtime: 111}
-    expect BtopState.stat_identity_matches(s19_id_a, s19_id_mode) to be no
-    set s19_id_owner to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 0, gid: 1000, mode: 420, mtime: 111}
-    expect BtopState.stat_identity_matches(s19_id_a, s19_id_owner) to be no
-    set s19_id_size to {kind: "file", size: 13, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111}
-    expect BtopState.stat_identity_matches(s19_id_a, s19_id_size) to be no
-    set s19_id_legacy_a to {kind: "file", size: 12, is_symlink: no}
-    set s19_id_legacy_b to {kind: "file", size: 12, is_symlink: no}
-    // Missing inode/dev identity must now fail closed; shape-only fallback is
-    // available only through stat_identity_consistent when both sides lack it.
-    expect BtopState.stat_identity_matches(s19_id_legacy_a, s19_id_legacy_b) to be no
-    expect BtopState.stat_identity_matches(s19_id_legacy_a, s19_id_a) to be no
+    set s19_id_a to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    set s19_id_b to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    expect BtopState.stat_identity_consistent(s19_id_a, s19_id_b) to be yes
+    set s19_id_c to {kind: "file", size: 12, is_symlink: no, inode: 202, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    expect BtopState.stat_identity_consistent(s19_id_a, s19_id_c) to be no
+    set s19_id_mode to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 384, mtime: 111, digest: "digest-s19"}
+    expect BtopState.stat_identity_consistent(s19_id_a, s19_id_mode) to be no
+    set s19_id_owner to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 0, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    expect BtopState.stat_identity_consistent(s19_id_a, s19_id_owner) to be no
+    set s19_id_size to {kind: "file", size: 13, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    expect BtopState.stat_identity_consistent(s19_id_a, s19_id_size) to be no
+    set s19_id_digest to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "other-s19"}
+    expect BtopState.stat_identity_consistent(s19_id_a, s19_id_digest) to be no
+    set s19_id_legacy_a to {kind: "file", size: 12, is_symlink: no, digest: "digest-s19"}
+    set s19_id_legacy_b to {kind: "file", size: 12, is_symlink: no, digest: "digest-s19"}
+    // Digest-only binding is accepted when optional metadata is absent; a
+    // missing or non-text digest fails closed.
     expect BtopState.stat_identity_consistent(s19_id_legacy_a, s19_id_legacy_b) to be yes
-    expect BtopState.stat_identity_consistent(s19_id_legacy_a, s19_id_a) to be no
+    expect BtopState.stat_identity_consistent(s19_id_legacy_a, s19_id_a) to be yes
+    set s19_id_no_digest to {kind: "file", size: 12, is_symlink: no}
+    set s19_id_no_digest_b to {kind: "file", size: 12, is_symlink: no}
+    expect BtopState.stat_identity_consistent(s19_id_no_digest, s19_id_no_digest_b) to be no
+    expect BtopState.stat_identity_consistent(s19_id_no_digest, s19_id_a) to be no
 end
 
 test "btop slice19: same-size content swaps are re-read without stale caching"
@@ -137,11 +141,11 @@ test "btop slice19: same-size content swaps are re-read without stale caching"
     set s19_second to "other-payload-9876543210"
     expect length(bytes.from_text(s19_first)) to be length(bytes.from_text(s19_second))
     files.write(s19_swap, s19_first)
-    set s19_read_one to btop_core.read_text_status(s19_swap)
+    set s19_read_one to btop_core.read_proc_text_status(s19_swap)
     expect s19_read_one.ok to be yes
     expect s19_read_one.text to be s19_first
     files.write(s19_swap, s19_second)
-    set s19_read_two to btop_core.read_text_status(s19_swap)
+    set s19_read_two to btop_core.read_proc_text_status(s19_swap)
     expect s19_read_two.ok to be yes
     expect s19_read_two.text to be s19_second
     set s19_state_two to BtopState.read_text_status(s19_swap)

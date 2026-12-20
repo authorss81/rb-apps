@@ -4,10 +4,10 @@
 test "btop slice3: parsers tolerate missing or non-text input"
     import btop_core
     expect btop_core.split_words(nothing) to be []
-    expect btop_core.split_lines(nothing) to be []
+    expect btop_core.split_lines_text(nothing) to be []
     expect btop_core.split_key_value(nothing).key to be ""
     expect btop_core.split_key_value(nothing).value to be ""
-    expect btop_core.is_digits(nothing) to be no
+    expect btop_core.is_core_name(nothing) to be no
     expect btop_core.proc_root_path(nothing) to be ""
     expect btop_core.proc_root_path("") to be ""
     expect btop_core.proc_root_path("tests/fixtures/proc///") to be "tests/fixtures/proc"
@@ -353,7 +353,7 @@ test "btop slice3: csv escaping and degraded summary stay machine-readable"
     expect btop_core.csv_escape("plain") to be "plain"
     expect btop_core.csv_escape("a,b") to be "\"a,b\""
     expect btop_core.csv_escape("a\"b") to be "\"a\"\"b\""
-    expect btop_core.csv_escape("a\nb") to be "\"a\nb\""
+    expect btop_core.csv_escape("a\nb") to be "a?b"
     set cs_options to btop_core.parse_args(["--csv", "--interval=0", "--proc-root=tests/fixtures/proc-corrupt", "--no-history", "--summary"])
     set cs_output to btop_core.once_output(cs_options)
     expect text.contains(cs_output, "name,cpu_percent,mem_percent,swap_percent,degraded") to be yes

@@ -14,7 +14,7 @@ test "btop slice25: unified UTF-8 decoder rejects malformed sequences"
         expect s25_decoded.codepoint to be 0
         expect BtopState.utf8_valid_at(s25_bad, 0) to be no
         expect BtopState.utf8_codepoint_at(s25_bad, 0) to be 0
-        expect btop_core.decode_utf8_at(s25_bad, 0).ok to be no
+        expect BtopState.decode_utf8_at(s25_bad, 0).ok to be no
     end
     expect BtopState.decode_utf8_at(nothing, 0).ok to be no
     expect BtopState.decode_utf8_at(bytes.from_text("A"), -1).ok to be no
@@ -67,22 +67,43 @@ test "btop slice25: unified UTF-8 decoder rejects malformed sequences"
     expect s25_walk_codes to be [65, -1, 66]
 end
 
-test "btop slice25: raw C1 bytes are classified unsafe"
+test "btop slice25: raw C1 bytes are rejected and sanitized as unsafe"
     import btop_core
+    import BtopState
     for each s25_c1 in [128, 133, 155, 159]
-        expect btop_core.is_unsafe_control_byte(s25_c1) to be yes
+        expect BtopState.decode_utf8_at([s25_c1], 0).ok to be no
+        expect BtopState.utf8_valid_at([s25_c1], 0) to be no
+        expect BtopState.utf8_codepoint_at([s25_c1], 0) to be 0
+        expect BtopState.utf8_sequence_length(s25_c1) to be 0
+        expect btop_core.bytes_to_text_safe([65, s25_c1, 66]) to be "A?B"
     end
-    for each s25_safe in [32, 65, 126, 160, 255]
-        expect btop_core.is_unsafe_control_byte(s25_safe) to be no
+    for each s25_safe in [32, 65, 126]
+        expect BtopState.decode_utf8_at([s25_safe], 0).ok to be yes
+        expect BtopState.state_has_control_chars(bytes.text([s25_safe])) to be no
+        expect btop_core.display_has_control_chars(bytes.text([s25_safe])) to be no
     end
-    expect btop_core.is_unsafe_control_byte(0) to be yes
-    expect btop_core.is_unsafe_control_byte(31) to be yes
-    expect btop_core.is_unsafe_control_byte(127) to be yes
+    expect btop_core.display_has_control_chars(bytes.text([0])) to be yes
+    expect btop_core.display_has_control_chars(bytes.text([31])) to be yes
+    expect btop_core.display_has_control_chars(bytes.text([127])) to be yes
+    // UTF-8 encoded C1 controls (U+0080..U+009F) are recognized as controls.
+    for each s25_c1_text in [bytes.text([194, 128]), bytes.text([194, 155]), bytes.text([194, 159])]
+        expect BtopState.state_has_control_chars(s25_c1_text) to be yes
+        expect btop_core.display_has_control_chars(s25_c1_text) to be yes
+        expect btop_core.sanitize_csv_text(s25_c1_text) to be "?"
+        expect BtopState.sanitize_state_text(s25_c1_text) to be "?"
+    end
+    // U+0085 (NEL) is both a C1 control and leading Unicode whitespace; the
+    // CSV sanitizer trims it as padding while state sanitization neutralizes it.
+    set s25_c1_nel to bytes.text([194, 133])
+    expect BtopState.state_has_control_chars(s25_c1_nel) to be yes
+    expect BtopState.sanitize_state_text(s25_c1_nel) to be "?"
+    expect btop_core.sanitize_csv_text(s25_c1_nel) to be ""
     // UTF-8 encoded U+009B (C1 CSI) is also recognized as a control.
     set s25_csi to bytes.text([194, 155])
-    expect btop_core.has_control_chars(s25_csi) to be yes
+    expect BtopState.state_has_control_chars(s25_csi) to be yes
+    expect btop_core.display_has_control_chars(s25_csi) to be yes
     expect btop_core.sanitize_display_text("A" + s25_csi + "B") to be "A?B"
-    expect btop_core.has_control_chars(btop_core.sanitize_display_text("A" + s25_csi + "B")) to be no
+    expect btop_core.display_has_control_chars(btop_core.sanitize_display_text("A" + s25_csi + "B")) to be no
 end
 
 test "btop slice25: error lists signal truncation instead of hiding failures"
@@ -122,7 +143,7 @@ test "btop slice25: error lists signal truncation instead of hiding failures"
     expect text.contains(s25_parsed.errors[127], "omitted") to be yes
     for each s25_err in s25_parsed.errors
         expect length(bytes.from_text(s25_err)) <= 512 to be yes
-        expect btop_core.has_control_chars(s25_err) to be no
+        expect btop_core.display_has_control_chars(s25_err) to be no
     end
 end
 
@@ -148,7 +169,7 @@ test "btop slice25: trailing -- arguments stay bounded and preserve intent"
     expect s25_bounded.once to be yes
     for each s25_err in s25_bounded.errors
         expect length(bytes.from_text(s25_err)) <= 512 to be yes
-        expect btop_core.has_control_chars(s25_err) to be no
+        expect btop_core.display_has_control_chars(s25_err) to be no
     end
 end
 
@@ -173,27 +194,27 @@ test "btop slice25: max_refreshes is bounded and validated"
     expect btop_core.refresh_limit_reached("5", 5) to be no
 end
 
-test "btop slice25: stat identity fails closed without inode/dev"
+test "btop slice25: stat consistency is digest-bound and rejects missing/mismatched digests"
     import BtopState
-    set s25_base to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1}
-    expect BtopState.stat_identity_matches(s25_base, s25_base) to be yes
-    set s25_no_inode to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1}
-    set s25_no_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1}
-    expect BtopState.stat_identity_matches(s25_no_inode, s25_no_inode) to be no
-    expect BtopState.stat_identity_matches(s25_no_dev, s25_no_dev) to be no
-    expect BtopState.stat_identity_matches(s25_base, s25_no_inode) to be no
-    expect BtopState.stat_identity_matches(s25_no_dev, s25_base) to be no
-    set s25_changed_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 3, uid: 0, gid: 0, mode: 420, mtime: 1}
-    expect BtopState.stat_identity_matches(s25_base, s25_changed_dev) to be no
-    set s25_changed_inode to {kind: "file", size: 10, is_symlink: no, inode: 5, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1}
-    expect BtopState.stat_identity_matches(s25_base, s25_changed_inode) to be no
-    // Consistent path uses strict identity when available, shape fallback
-    // only when both sides lack identity fields, and rejects half-bound pairs.
+    set s25_base to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
     expect BtopState.stat_identity_consistent(s25_base, s25_base) to be yes
-    expect BtopState.stat_identity_consistent(s25_base, s25_changed_inode) to be no
+    set s25_no_inode to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    set s25_no_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    // Optional inode/dev are compared only when both sides provide them;
+    // digest and shape remain mandatory.
     expect BtopState.stat_identity_consistent(s25_no_inode, s25_no_inode) to be yes
-    expect BtopState.stat_identity_consistent(s25_no_inode, s25_base) to be no
-    expect BtopState.stat_identity_consistent(s25_no_inode, s25_no_dev) to be yes
-    set s25_shape_size to {kind: "file", size: 11, is_symlink: no, inode: nothing, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1}
+    expect BtopState.stat_identity_consistent(s25_no_dev, s25_no_dev) to be yes
+    expect BtopState.stat_identity_consistent(s25_base, s25_no_inode) to be yes
+    expect BtopState.stat_identity_consistent(s25_no_dev, s25_base) to be yes
+    set s25_changed_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 3, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    expect BtopState.stat_identity_consistent(s25_base, s25_changed_dev) to be no
+    set s25_changed_inode to {kind: "file", size: 10, is_symlink: no, inode: 5, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    expect BtopState.stat_identity_consistent(s25_base, s25_changed_inode) to be no
+    set s25_changed_digest to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "other-s25"}
+    expect BtopState.stat_identity_consistent(s25_base, s25_changed_digest) to be no
+    set s25_no_digest to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1}
+    expect BtopState.stat_identity_consistent(s25_base, s25_no_digest) to be no
+    expect BtopState.stat_identity_consistent(s25_no_digest, s25_no_digest) to be no
+    set s25_shape_size to {kind: "file", size: 11, is_symlink: no, inode: nothing, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
     expect BtopState.stat_identity_consistent(s25_no_inode, s25_shape_size) to be no
 end

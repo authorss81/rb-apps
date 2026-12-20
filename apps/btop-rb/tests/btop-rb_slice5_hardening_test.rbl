@@ -172,7 +172,7 @@ test "btop slice5: oversize proc files degrade instead of parsing"
     import btop_core
     set op_path to "tests/fixtures/proc-oversize-huge/stat"
     set op_original to files.read(op_path)
-    set op_status to btop_core.read_text_status(op_path)
+    set op_status to btop_core.read_proc_text_status(op_path)
     expect op_status.ok to be no
     expect text.contains(op_status.message, "too large") to be yes
     set op_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-oversize-huge")
@@ -209,7 +209,7 @@ test "btop slice5: control characters are sanitized in render and checkpoints"
     import BtopState
     set cc_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-control")
     expect cc_snapshot.degraded to be yes
-    expect btop_core.has_control_chars(cc_snapshot.cores[0].name) to be no
+    expect btop_core.display_has_control_chars(cc_snapshot.cores[0].name) to be no
     set cc_options to btop_core.parse_args(["--once", "--proc-root=tests/fixtures/proc-control", "--no-lock", "--no-history"])
     set cc_output to btop_core.once_output(cc_options)
     set cc_has_esc to no

@@ -1,0 +1,105 @@
+test "btop slice35: paths_collide fails closed on resolve failure and aliasing"
+    import BtopState
+    // identical paths collide
+    expect BtopState.paths_collide("/tmp/a.ckpt", "/tmp/a.ckpt") to be yes
+    // different normalized paths do not collide
+    expect BtopState.paths_collide("/tmp/a.ckpt", "/tmp/b.ckpt") to be no
+    // missing/non-text operands do not collide
+    expect BtopState.paths_collide(nothing, "/tmp/a.ckpt") to be no
+    expect BtopState.paths_collide("/tmp/a.ckpt", nothing) to be no
+    expect BtopState.paths_collide("", "") to be yes
+    // clearly different paths do not collide
+    expect BtopState.paths_collide("/tmp/a-s35.ckpt", "/tmp/b-s35.ckpt") to be no
+end
+
+test "btop slice35: render boundary sanitizes uptime/text and time_text unconditionally"
+    import btop_core
+    set snap to {cpu: {name: "cpu", user: 1, nice: 0, system: 1, idle: 10, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0}, cores: [], memory: {total: 1000, free: 100, available: 400, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 500, swap_free: 300}, load: {one: 0.1, five: 0.2, fifteen: 0.3, running: 1, total_tasks: 2, last_pid: 3}, uptime: {seconds: 61, text: "BAD
+TEXT	X"}, cpu_count: 1, time_text: "12:34:56
+PWN", proc_root: "tests/fixtures/proc", degraded: no, errors: []}
+    set view to btop_core.build_view({}, snap, btop_core.initial_history(4))
+    // control chars must be stripped at render boundary (sanitizer replaces with '?')
+    expect text.contains(view.uptime.text, "
+") to be no
+    expect text.contains(view.uptime.text, "	") to be no
+    expect text.contains(view.time_text, "
+") to be no
+    expect text.contains(view.time_text, "12:34:56") to be yes
+    expect text.contains(view.time_text, "PWN") to be yes
+    expect btop_core.display_has_control_chars(view.time_text) to be no
+    // uptime text should be sanitized but still meaningful
+    expect length(view.uptime.text) > 0 to be yes
+    expect btop_core.display_has_control_chars(view.uptime.text) to be no
+end
+
+test "btop slice35: render boundary falls back when uptime text empty/invalid"
+    import btop_core
+    set snap to {cpu: {name: "cpu", user: 1, nice: 0, system: 1, idle: 10, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0}, cores: [], memory: {total: 1000, free: 100, available: 400, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 500, swap_free: 300}, load: {one: 0.1, five: 0.2, fifteen: 0.3, running: 1, total_tasks: 2, last_pid: 3}, uptime: {seconds: 3661, text: ""}, cpu_count: 1, time_text: "", proc_root: "tests/fixtures/proc", degraded: no, errors: []}
+    set view to btop_core.build_view({}, snap, btop_core.initial_history(4))
+    // empty uptime text should fall back to formatted duration
+    expect text.contains(view.uptime.text, "1h") to be yes
+    // empty time_text falls back to default
+    expect view.time_text is "00:00:00" to be yes
+end
+
+test "btop slice35: remove_file_quiet is safe on missing/invalid paths and does not throw"
+    import BtopState
+    // missing path
+    set r1 to BtopState.remove_file_quiet("tests/fixtures/no-such-file-s35-" + text.replace(uuid.generate(), "-", "") + ".ckpt")
+    expect r1 is nothing to be yes
+    // invalid inputs
+    expect BtopState.remove_file_quiet(nothing) is nothing to be yes
+    expect BtopState.remove_file_quiet("") is nothing to be yes
+    expect BtopState.remove_file_quiet("   ") is nothing to be yes
+    // directory/symlink should not be removed
+    expect BtopState.remove_file_quiet("tests/fixtures/proc") is nothing to be yes
+    expect BtopState.remove_file_quiet("tests/fixtures/symlink-state.ckpt") is nothing to be yes
+end
+
+test "btop slice35: remove_file_quiet removes regular file and post-delete leaves path clear"
+    import BtopState
+    set p to "tests/fixtures/tmp-btop-s35-remove-" + text.replace(uuid.generate(), "-", "") + ".ckpt"
+    BtopState.remove_file_quiet(p)
+    files.write(p, "hello
+")
+    expect files.exists(p) to be yes
+    BtopState.remove_file_quiet(p)
+    expect files.exists(p) to be no
+    // post-delete re-lstat should see no regular file there
+    set st to BtopState.path_stat_status(p)
+    expect st.ok to be no
+end
+
+test "btop slice35: cleanup_state_temps reports missing dir as cleanup error without crashing"
+    import btop_core
+    set opts to btop_core.parse_args(["--clean-temps", "--history=tests/fixtures/no-such-dir-s35/state.ckpt", "--no-lock"])
+    set cleanup to btop_core.cleanup_state_temps(opts)
+    // missing dir yields a list error (ok false) but must not crash.
+    expect cleanup.ok to be no
+    expect cleanup.removed to be 0
+    expect cleanup.skipped to be 0
+    expect length(cleanup.messages) >= 1 to be yes
+    // check_state_text must render cleanup errors safely.
+    set report to btop_core.check_state_report(opts, cleanup)
+    set txt to btop_core.check_state_text(opts, report)
+    expect text.contains(txt, "btop-rb state check") to be yes
+    expect text.contains(txt, "cleanup error:") to be yes
+end
+
+test "btop slice35: clean_check_state_text strips control chars and bounds"
+    import btop_core
+    set bad to "ok" + "
+" + "	" + "x"
+    // sanitize_display_text/clean_check_state_text should remove control chars
+    set cleaned to btop_core.clean_check_state_text(bad, 64)
+    expect text.contains(cleaned, "
+") to be no
+    expect text.contains(cleaned, "	") to be no
+    expect btop_core.display_has_control_chars(cleaned) to be no
+    expect text.starts_with(cleaned, "ok") to be yes
+    expect text.ends_with(cleaned, "x") to be yes
+    // bounding works
+    set longv to "abcdefghijklmnopqrstuvwxyz0123456789"
+    set bounded to btop_core.clean_check_state_text(longv, 8)
+    expect length(bytes.from_text(bounded)) <= 11 to be yes
+end

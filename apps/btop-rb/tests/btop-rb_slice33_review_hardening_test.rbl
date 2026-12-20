@@ -11,17 +11,17 @@ test "btop slice33: ZWJ is preserved only inside emoji clusters"
     set s33_girl to bytes.text([240, 159, 145, 167])
     set s33_family to s33_man + s33_zwj + s33_woman + s33_zwj + s33_girl
     expect btop_core.sanitize_display_text_preserving_zwj(s33_family) to be s33_family
-    expect btop_core.has_control_chars(s33_family) to be no
+    expect btop_core.display_has_control_chars(s33_family) to be no
     expect btop_core.display_text_width(s33_family) to be 2
     // Lone, leading, trailing, and non-emoji ZWJ remain controls.
     expect btop_core.sanitize_display_text_preserving_zwj(s33_zwj) to be "?"
     expect btop_core.sanitize_display_text_preserving_zwj("A" + s33_zwj + "B") to be "A?B"
     expect btop_core.sanitize_display_text_preserving_zwj(s33_man + s33_zwj + "A") to be s33_man + "?A"
     expect btop_core.sanitize_display_text_preserving_zwj("A" + s33_zwj + s33_man) to be "A?" + s33_man
-    expect btop_core.has_control_chars("A" + s33_zwj + "B") to be yes
-    expect btop_core.has_control_chars(s33_man + s33_zwj + "A") to be yes
+    expect btop_core.display_has_control_chars("A" + s33_zwj + "B") to be yes
+    expect btop_core.display_has_control_chars(s33_man + s33_zwj + "A") to be yes
     expect btop_core.truncate_display_text(s33_family + "X" + s33_zwj + "Y", 8) to be s33_family + "X?" + "Y"
-    expect btop_core.has_control_chars(btop_core.truncate_display_text(s33_man + s33_zwj + "A", 8)) to be no
+    expect btop_core.display_has_control_chars(btop_core.truncate_display_text(s33_man + s33_zwj + "A", 8)) to be no
 end
 
 test "btop slice33: explicit MemAvailable zero is not replaced by MemFree"

@@ -1,0 +1,210 @@
+// Btop-rb Slice 34 review hardening: fail-closed collision resolution,
+// bounded path components plus validated-parent cache, configurable proc-root
+// volatility/identity, render-boundary sanitization, finite read limits, and
+// post-delete lstat assertions.
+
+test "btop slice34: paths_collide fails closed on resolve failure"
+    import BtopState
+    expect BtopState.paths_collide(nothing, "tests/fixtures/proc/stat") to be no
+    expect BtopState.paths_collide("tests/fixtures/proc/stat", 42) to be no
+    expect BtopState.paths_collide("tests/fixtures/proc/stat", "tests/fixtures/proc/stat") to be yes
+    expect BtopState.paths_collide("tests/fixtures/proc/stat", "tests/fixtures/./proc/stat") to be yes
+    expect BtopState.paths_collide("tests/fixtures/proc/stat", "tests/fixtures/proc/meminfo") to be no
+    expect BtopState.normalized_path_status(nothing).ok to be no
+    expect BtopState.normalized_path_status("tests/fixtures/proc/stat").ok to be yes
+end
+
+test "btop slice34: path validation caps components at 32 and stays consistent"
+    import BtopState
+    set s34_parts_33 to []
+    repeat 33 times
+        set s34_parts_33 to push(s34_parts_33, "x")
+    end
+    set s34_path_33 to text.join(s34_parts_33, "/")
+    expect BtopState.path_component_count(s34_path_33) to be 33
+    expect BtopState.path_has_traversal(s34_path_33) to be yes
+    expect BtopState.path_parent_has_symlink(s34_path_33) to be yes
+    expect BtopState.path_is_safe(s34_path_33) to be no
+    set s34_parts_32 to []
+    repeat 32 times
+        set s34_parts_32 to push(s34_parts_32, "x")
+    end
+    set s34_path_32 to text.join(s34_parts_32, "/")
+    expect BtopState.path_component_count(s34_path_32) to be 32
+    expect BtopState.path_has_traversal(s34_path_32) to be no
+    expect BtopState.path_parent_has_symlink(s34_path_32) to be no
+    expect BtopState.path_is_safe(s34_path_32) to be yes
+    // Repeated validation exercises the bounded parent cache consistently.
+    expect BtopState.path_parent_has_symlink("tests/fixtures/symlink-dir/stat") to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/symlink-dir/stat") to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/stat") to be no
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/stat") to be no
+end
+
+test "btop slice34: configured proc roots drive volatility and process identity"
+    import btop_core
+    import BtopState
+    set s34_root to "tests/fixtures/proc"
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/stat", s34_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/meminfo", s34_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/loadavg", s34_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/uptime", s34_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/self/stat", s34_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/1234/stat", s34_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/boot_id", s34_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/evil", s34_root) to be no
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/../stat", s34_root) to be no
+    expect BtopState.is_volatile_kernel_path_for_root(s34_root + "/notpid/stat", s34_root) to be no
+    // Custom --proc-root trees are attacker-controllable configuration and
+    // are no longer treated as volatile kernel pseudo-files: they are
+    // digest-bound and size-preflighted like ordinary files.
+    set s34_stat to BtopState.path_stat_status_for_root(s34_root + "/stat", s34_root)
+    expect s34_stat.ok to be yes
+    expect s34_stat.volatile_proc to be no
+    expect is_text(s34_stat.digest) to be yes
+    expect s34_stat.digest is not "" to be yes
+    set s34_read to BtopState.read_text_status_limited_for_root(s34_root + "/stat", 100000, s34_root)
+    expect s34_read.ok to be yes
+    expect text.contains(s34_read.text, "cpu") to be yes
+    set s34_snapshot to btop_core.collect_snapshot_from(s34_root)
+    expect s34_snapshot.proc_root to be s34_root
+    expect s34_snapshot.degraded to be no
+    expect s34_snapshot.cpu.total to be 618
+    // Custom root identity is read through the configured root, including the
+    // kernel self/stat path, instead of being hardcoded to host /proc.
+    expect BtopState.current_pid("tests/fixtures/fake-proc-self") to be 4242
+    set s34_identity to BtopState.proc_identity(42, "tests/fixtures/fake-proc-identity")
+    expect s34_identity.available to be yes
+    expect s34_identity.start_time to be "12345"
+    expect s34_identity.boot_id to be "forged-boot-id"
+    set s34_tokens to BtopState.temp_identity_tokens_for_root(42, "tests/fixtures/fake-proc-identity")
+    expect s34_tokens.ok to be yes
+    expect s34_tokens.start to be "12345"
+    expect length(s34_tokens.boot_sig) to be 16
+end
+
+test "btop slice34: render boundary sanitizes and byte-bounds display fields"
+    import btop_core
+    set s34_esc to bytes.text([27])
+    set s34_c1 to bytes.text([1])
+    set s34_huge to ""
+    repeat 5000 times
+        set s34_huge to s34_huge + "A"
+    end
+    set s34_raw to {memory: {}, load: {}, uptime: {seconds: 99, text: s34_esc + "[2J" + s34_c1 + "up"}, cpu_count: 1, time_text: s34_esc + "12:00" + s34_c1, proc_root: "tests/" + s34_esc + "/" + s34_huge, degraded: no, errors: []}
+    set s34_snapshot to btop_core.snapshot_view_safe(s34_raw)
+    expect btop_core.display_has_control_chars(s34_snapshot.uptime.text) to be no
+    expect btop_core.display_has_control_chars(s34_snapshot.time_text) to be no
+    expect btop_core.display_has_control_chars(s34_snapshot.proc_root) to be no
+    expect text.contains(s34_snapshot.uptime.text, "up") to be yes
+    expect length(s34_snapshot.uptime.text) <= 64 to be yes
+    expect length(s34_snapshot.time_text) <= 32 to be yes
+    expect length(s34_snapshot.proc_root) <= 4096 to be yes
+    expect length(bytes.from_text(s34_snapshot.proc_root)) <= 4096 to be yes
+    set s34_view_raw to btop_core.safe_render_view(s34_raw)
+    expect btop_core.display_has_control_chars(s34_view_raw.uptime.text) to be no
+    expect btop_core.display_has_control_chars(s34_view_raw.time_text) to be no
+    expect btop_core.display_has_control_chars(s34_view_raw.proc_root) to be no
+    expect length(bytes.from_text(s34_view_raw.proc_root)) <= 4096 to be yes
+    // Existing text is not replaced by an eagerly formatted fallback.
+    set s34_keep to btop_core.snapshot_view_safe({memory: {}, load: {}, uptime: {seconds: 999999, text: "keep-me"}, cpu_count: 1, time_text: "01:02:03", proc_root: "/proc", degraded: no, errors: []})
+    expect s34_keep.uptime.text to be "keep-me"
+    expect s34_keep.time_text to be "01:02:03"
+end
+
+test "btop slice34: read limits reject non-finite values and clamp finite maxima"
+    set tmp_run_nonce_34 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    set s34_nonce to text.replace(uuid.generate(), "-", "")
+    set s34_small to "/tmp/btop-rb-tmp-" + tmp_run_nonce_34 + "-btop-s34-small-" + s34_nonce + ".ckpt"
+    files.write(s34_small, "0123456789")
+    expect BtopState.read_text_status_limited(s34_small, 10).ok to be yes
+    expect BtopState.read_text_status_limited(s34_small, 1.7976931348623157e308).ok to be yes
+    for each s34_bad_limit in [nothing, "10", 0, -1, 0.5]
+        set s34_bad to BtopState.read_text_status_limited(s34_small, s34_bad_limit)
+        expect s34_bad.ok to be no
+        expect s34_bad.text to be ""
+        expect s34_bad.too_large to be yes
+        expect s34_bad.message to be "invalid read limit"
+    end
+    set s34_overflow to nothing
+    try
+        set s34_overflow to 1.7976931348623157e308 * 10
+    catch error of Error s34_overflow_error
+        set s34_overflow to nothing
+    end
+    if s34_overflow is not nothing then
+        set s34_overflow_read to BtopState.read_text_status_limited(s34_small, s34_overflow)
+        expect s34_overflow_read.ok to be no
+        expect s34_overflow_read.too_large to be yes
+        expect s34_overflow_read.message to be "invalid read limit"
+    end
+    set s34_nan to nothing
+    try
+        set s34_nan to 0.0 / 0.0
+    catch error of Error s34_nan_error
+        set s34_nan to nothing
+    end
+    if s34_nan is not nothing then
+        set s34_nan_read to BtopState.read_text_status_limited(s34_small, s34_nan)
+        expect s34_nan_read.ok to be no
+        expect s34_nan_read.too_large to be yes
+        expect s34_nan_read.message to be "invalid read limit"
+    end
+    files.delete(s34_small)
+end
+
+test "btop slice34: remove_file_quiet leaves no entry and post-delete lstat fails"
+    set tmp_run_nonce_34b to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    set s34_nonce_b to text.replace(uuid.generate(), "-", "")
+    set s34_file to "/tmp/btop-rb-tmp-" + tmp_run_nonce_34b + "-btop-s34-remove-" + s34_nonce_b + ".ckpt"
+    BtopState.remove_file_quiet(s34_file)
+    files.write(s34_file, "temporary\n")
+    expect files.exists(s34_file) to be yes
+    BtopState.remove_file_quiet(s34_file)
+    expect files.exists(s34_file) to be no
+    set s34_lstat_ok to yes
+    try
+        set s34_after_record to path.lstat(s34_file)
+        set s34_lstat_ok to no
+    catch error of Error s34_lstat_error
+        set s34_lstat_ok to yes
+    end
+    expect s34_lstat_ok to be yes
+    expect BtopState.path_stat_status(s34_file).ok to be no
+    // Missing paths and non-regular leaves are safe no-ops.
+    BtopState.remove_file_quiet(s34_file)
+    set s34_link_before to files.read("tests/fixtures/symlink-state.ckpt")
+    BtopState.remove_file_quiet("tests/fixtures/symlink-state.ckpt")
+    expect files.exists("tests/fixtures/symlink-state.ckpt") to be yes
+    expect files.read("tests/fixtures/symlink-state.ckpt") to be s34_link_before
+    BtopState.remove_file_quiet("tests/fixtures/proc")
+    expect files.exists("tests/fixtures/proc/stat") to be yes
+end
+
+test "btop slice34: empty basename is guarded before name concatenation"
+    import BtopState
+    expect BtopState.base_name("/") to be ""
+    expect BtopState.parent_dir("a/b/c.ckpt") to be "a/b"
+    expect BtopState.base_name("a/b/c.ckpt") to be "c.ckpt"
+    set s34_clean_ckpt to BtopState.cleanup_checkpoint_temps("/", "tests/fixtures/proc")
+    expect s34_clean_ckpt.ok to be no
+    expect text.contains(s34_clean_ckpt.message, "base name") to be yes
+    set s34_clean_lock to BtopState.cleanup_lock_temps("/", "tests/fixtures/proc")
+    expect s34_clean_lock.ok to be no
+    expect text.contains(s34_clean_lock.message, "base name") to be yes
+    expect BtopState.quarantine_count("/") to be 0
+    set s34_pruned to BtopState.prune_quarantine("/", 0)
+    expect s34_pruned.ok to be no
+    expect s34_pruned.removed to be 0
+    // Explicit character/byte units remain distinct for multibyte text.
+    set s34_accent to bytes.text([195, 169])
+    expect BtopState.text_chars(s34_accent) to be 1
+    expect BtopState.text_bytes(s34_accent) to be 2
+    expect BtopState.text_chars(nothing) to be 0
+    expect BtopState.text_bytes(nothing) to be 0
+    expect BtopState.truncate_text_bytes(s34_accent + s34_accent, 3) to be s34_accent
+    expect BtopState.base_name("dir/" + s34_accent) to be s34_accent
+    expect BtopState.parent_dir("dir/" + s34_accent) to be "dir"
+end

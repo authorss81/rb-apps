@@ -59,11 +59,11 @@ test "btop slice7: CLI errors sanitize control and bidi characters"
     set esc to bytes.text([27])
     set ctrl to btop_core.parse_args(["--unknown" + esc + "[31m"])
     expect length(ctrl.errors) to be 1
-    expect btop_core.has_control_chars(text.join(ctrl.errors, "; ")) to be no
+    expect btop_core.display_has_control_chars(text.join(ctrl.errors, "; ")) to be no
     set fmt to btop_core.parse_args(["--format=bad" + esc + "[0m"])
-    expect btop_core.has_control_chars(text.join(fmt.errors, "; ")) to be no
+    expect btop_core.display_has_control_chars(text.join(fmt.errors, "; ")) to be no
     set num to btop_core.parse_args(["--width=bad" + esc + "[0m"])
-    expect btop_core.has_control_chars(text.join(num.errors, "; ")) to be no
+    expect btop_core.display_has_control_chars(text.join(num.errors, "; ")) to be no
 end
 
 test "btop slice7: state rejects invalid paths and unsafe checkpoint integers"

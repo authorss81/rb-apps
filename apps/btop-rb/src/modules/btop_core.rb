@@ -79,7 +79,10 @@ to bounded_errors_list(bel_errors)
             set bel_out to push(bel_out, bounded_error_text(bel_error))
         end
     end
-    if bel_truncated is yes and length(bel_out) > 0 then
+    // Emit the overflow marker whenever truncation occurred, even if every
+    // scanned entry was rejected as non-text. Otherwise a hostile list of
+    // non-text errors would return [] and silently hide the overflow.
+    if bel_truncated is yes then
         set bel_out to push(bel_out, CORE_ERROR_OVERFLOW_MESSAGE)
     end
     give back bel_out
@@ -97,29 +100,19 @@ to add_option_error(aoe_options, aoe_message)
     if is_list(aoe_options.errors) is no then
         set aoe_options.errors to []
     else
-        set aoe_options.errors to clone_record(aoe_options.errors)
-        if is_list(aoe_options.errors) is no then
-            set aoe_options.errors to []
-        end
+        // Normalize and truncate any pre-existing list first so an already
+        // over-cap list can never bypass the error budget or silently drop new
+        // errors without an explicit overflow marker.
+        set aoe_options.errors to bounded_errors_list(aoe_options.errors)
     end
-    if length(aoe_options.errors) < CORE_MAX_ERRORS - 1 then
+    if length(aoe_options.errors) >= CORE_MAX_ERRORS - 1 then
+        if length(aoe_options.errors) < CORE_MAX_ERRORS then
+            set aoe_options.errors to push(aoe_options.errors, CORE_ERROR_OVERFLOW_MESSAGE)
+        end
+    else
         set aoe_options.errors to push(aoe_options.errors, bounded_error_text(aoe_message))
-    else if length(aoe_options.errors) is CORE_MAX_ERRORS - 1 then
-        // Reserve the final slot for an explicit truncation marker so a long
-        // attacker-controlled argv can never silently hide that errors were
-        // dropped while options were still partially applied.
-        set aoe_options.errors to push(aoe_options.errors, CORE_ERROR_OVERFLOW_MESSAGE)
     end
     give back aoe_options
-end
-to is_not_empty(ine_value)
-    give back ine_value is not ""
-end
-to is_digits(idg_value)
-    if is_text(idg_value) is no then
-        give back no
-    end
-    give back regex.is_match(idg_value, "\\A[0-9]+\\z")
 end
 to finite_or(fin_value, fin_fallback)
     if is_number(fin_value) is no then
@@ -223,67 +216,21 @@ to saturated_multiply(smu_left, smu_right)
     end
     give back smu_product
 end
-to is_unsafe_control_byte(iucb_byte)
-    if iucb_byte < 32 then
-        give back yes
-    end
-    if iucb_byte is 127 then
-        give back yes
-    end
-    // Raw C1 bytes (0x80..0x9F, including 0x9B CSI) are control bytes in
-    // Latin-1 and lead/continuation bytes that must never reach a terminal.
-    if iucb_byte >= 128 and iucb_byte <= 159 then
-        give back yes
-    end
-    give back no
-end
 to is_core_name(icn_value)
     if is_text(icn_value) is no then
         give back no
     end
+    if length(icn_value) > MAX_CORE_NAME_LENGTH then
+        give back no
+    end
     give back regex.is_match(icn_value, "\\Acpu[0-9]{1,4}\\z")
 end
-to path_has_traversal(pht_value)
-    // Path normalization lives in one place: BtopState.
-    import BtopState
-    give back BtopState.path_has_traversal(pht_value)
-end
-to path_is_safe(pis_value)
-    // Path validation lives in one place: BtopState.path_is_safe.
-    import BtopState
-    give back BtopState.path_is_safe(pis_value)
-end
-to utf8_sequence_length(usl_byte)
-    // Shared UTF-8 helpers live in BtopState so both modules stay in lockstep.
-    import BtopState
-    give back BtopState.utf8_sequence_length(usl_byte)
-end
-to utf8_valid_at(uva_bytes, uva_index)
-    import BtopState
-    give back BtopState.utf8_valid_at(uva_bytes, uva_index)
-end
-to is_format_control_at(fca_bytes, fca_index)
-    import BtopState
-    give back BtopState.is_format_control_at(fca_bytes, fca_index)
-end
-to decode_utf8_at(dua_bytes, dua_index)
-    import BtopState
-    give back BtopState.decode_utf8_at(dua_bytes, dua_index)
-end
-to utf8_codepoint_at(uca_bytes, uca_index)
-    // Rejecting decode: invalid or truncated input yields 0 instead of a
-    // fabricated codepoint from unchecked continuation bytes.
-    set uca_decoded to decode_utf8_at(uca_bytes, uca_index)
-    if uca_decoded.ok is no then
-        give back 0
-    end
-    give back uca_decoded.codepoint
-end
 to is_unicode_whitespace_at(uwa_bytes, uwa_index)
+    import BtopState
     // Decode only at valid UTF-8 boundaries so scanning never treats raw
     // continuation bytes as standalone whitespace. Invalid/truncated byte
     // sequences are never whitespace and callers advance by one byte.
-    set uwa_decoded to decode_utf8_at(uwa_bytes, uwa_index)
+    set uwa_decoded to BtopState.decode_utf8_at(uwa_bytes, uwa_index)
     if uwa_decoded.ok is no then
         give back no
     end
@@ -654,6 +601,7 @@ to is_emoji_pictographic(iep_cp)
     give back no
 end
 to grapheme_cluster_at(gca_bytes, gca_index)
+    import BtopState
     // Decode one bounded grapheme cluster: regional-indicator pairs form one
     // flag, ZWJ joins emoji pictographs without adding extra cell widths, and
     // combining/variation marks attach to their base up to a bounded run.
@@ -661,7 +609,7 @@ to grapheme_cluster_at(gca_bytes, gca_index)
     if is_list(gca_bytes) is no or gca_index < 0 or gca_index >= length(gca_bytes) then
         give back gca_result
     end
-    set gca_first to decode_utf8_at(gca_bytes, gca_index)
+    set gca_first to BtopState.decode_utf8_at(gca_bytes, gca_index)
     if gca_first.ok is no then
         give back gca_result
     end
@@ -669,7 +617,7 @@ to grapheme_cluster_at(gca_bytes, gca_index)
     if is_regional_indicator(gca_first_cp) is yes then
         set gca_next_index to gca_index + gca_first.length
         if gca_next_index < length(gca_bytes) then
-            set gca_next to decode_utf8_at(gca_bytes, gca_next_index)
+            set gca_next to BtopState.decode_utf8_at(gca_bytes, gca_next_index)
             if gca_next.ok is yes and is_regional_indicator(gca_next.codepoint) is yes then
                 set gca_result.ok to yes
                 set gca_result.length to gca_first.length + gca_next.length
@@ -693,7 +641,7 @@ to grapheme_cluster_at(gca_bytes, gca_index)
     set gca_join_pending to no
     set gca_prev_emoji to is_emoji_pictographic(gca_first_cp)
     while gca_scan < length(gca_bytes) and gca_zeros < CORE_MAX_GRAPHEME_EXTENDS
-        set gca_decoded to decode_utf8_at(gca_bytes, gca_scan)
+        set gca_decoded to BtopState.decode_utf8_at(gca_bytes, gca_scan)
         if gca_decoded.ok is no then
             break
         end
@@ -760,21 +708,6 @@ to text_is_printable_ascii(tpa_value)
     set tpa_bytes to bytes.from_text(tpa_value)
     for each tpa_byte in tpa_bytes
         if tpa_byte < 32 or tpa_byte > 126 then
-            give back no
-        end
-    end
-    give back yes
-end
-to text_is_simple_ascii(tsa_value)
-    // Printable ASCII plus TAB/LF/CR can be processed with character==byte
-    // offsets, avoiding per-token UTF-8 decode allocation on /proc data.
-    if is_text(tsa_value) is no then
-        give back no
-    end
-    set tsa_bytes to bytes.from_text(tsa_value)
-    for each tsa_byte in tsa_bytes
-        if tsa_byte is 9 or tsa_byte is 10 or tsa_byte is 13 then
-        else if tsa_byte < 32 or tsa_byte > 126 then
             give back no
         end
     end
@@ -863,12 +796,13 @@ to digits_to_number(dtn_text, dtn_max)
     give back dtn_number
 end
 to zwj_next_is_emoji(zne_bytes, zne_index)
+    import BtopState
     // A ZWJ is only display-safe when it actually joins two emoji
     // pictographs (allowing an optional VS16 before the second pictograph).
     if zne_index < 0 or zne_index >= length(zne_bytes) then
         give back no
     end
-    set zne_decoded to decode_utf8_at(zne_bytes, zne_index)
+    set zne_decoded to BtopState.decode_utf8_at(zne_bytes, zne_index)
     set zne_guard to 0
     while zne_decoded.ok is yes and zne_decoded.codepoint is 65039 and zne_guard < 4
         set zne_index to zne_index + zne_decoded.length
@@ -876,7 +810,7 @@ to zwj_next_is_emoji(zne_bytes, zne_index)
         if zne_index >= length(zne_bytes) then
             give back no
         end
-        set zne_decoded to decode_utf8_at(zne_bytes, zne_index)
+        set zne_decoded to BtopState.decode_utf8_at(zne_bytes, zne_index)
     end
     if zne_decoded.ok is no then
         give back no
@@ -884,6 +818,7 @@ to zwj_next_is_emoji(zne_bytes, zne_index)
     give back is_emoji_pictographic(zne_decoded.codepoint)
 end
 to is_display_control_codepoint(idcc_bytes, idcc_index, idcc_decoded, idcc_prev_emoji)
+    import BtopState
     // Display-safe control predicate: C0/C1, separators and all Cf codepoints
     // are controls except U+200D when it joins emoji pictographs. A lone or
     // non-emoji ZWJ remains a control and must be replaced.
@@ -899,6 +834,7 @@ to is_display_control_codepoint(idcc_bytes, idcc_index, idcc_decoded, idcc_prev_
     give back BtopState.is_control_codepoint(idcc_decoded.codepoint)
 end
 to display_text_has_control_chars(dthc_value)
+    import BtopState
     if is_text(dthc_value) is no then
         give back no
     end
@@ -909,7 +845,7 @@ to display_text_has_control_chars(dthc_value)
     set dthc_index to 0
     set dthc_prev_emoji to no
     while dthc_index < length(dthc_bytes)
-        set dthc_decoded to decode_utf8_at(dthc_bytes, dthc_index)
+        set dthc_decoded to BtopState.decode_utf8_at(dthc_bytes, dthc_index)
         if dthc_decoded.ok is no then
             give back yes
         end
@@ -928,11 +864,18 @@ to display_text_has_control_chars(dthc_value)
     end
     give back no
 end
-to has_control_chars(hcc_value)
-    // Display-safe: allows ZWJ only inside well-formed emoji clusters.
+to display_has_control_chars(hcc_value)
+    import BtopState
+    // Display-policy predicate: fail closed on wrong types, then allow ZWJ
+    // only inside well-formed emoji clusters. Strict input gates must call
+    // BtopState.state_has_control_chars explicitly instead of relying on this.
+    if is_text(hcc_value) is no then
+        give back yes
+    end
     give back display_text_has_control_chars(hcc_value)
 end
 to sanitize_display_text_preserving_zwj(sdpz_value)
+    import BtopState
     if is_text(sdpz_value) is no then
         give back ""
     end
@@ -955,7 +898,7 @@ to sanitize_display_text_preserving_zwj(sdpz_value)
     set sdpz_index to 0
     set sdpz_prev_emoji to no
     while sdpz_index < length(sdpz_bytes) and sdpz_out_count < CORE_MAX_DISPLAY_SANITIZE_BYTES
-        set sdpz_decoded to decode_utf8_at(sdpz_bytes, sdpz_index)
+        set sdpz_decoded to BtopState.decode_utf8_at(sdpz_bytes, sdpz_index)
         if sdpz_decoded.ok is no then
             set sdpz_batch to push(sdpz_batch, 63)
             set sdpz_out_count to sdpz_out_count + 1
@@ -997,33 +940,71 @@ to sanitize_display_text_preserving_zwj(sdpz_value)
     give back text.join(sdpz_chunks, "")
 end
 to sanitize_display_text(sdt_value)
+    import BtopState
     // Display sanitization shares the exact grapheme/ZWJ rules used by
-    // display_text_width and has_control_chars: well-formed emoji ZWJ clusters
+    // display_text_width and display_has_control_chars: well-formed emoji ZWJ clusters
     // survive, while lone/non-emoji ZWJ and every other Cf/C0/C1 control become
     // '?'. State-only sanitization (checkpoint text) stays strict in
     // BtopState.sanitize_state_text.
     give back sanitize_display_text_preserving_zwj(sdt_value)
 end
 to sanitize_csv_text(sct_value)
+    import BtopState
     if is_text(sct_value) is no then
         give back ""
     end
-    set sct_bytes to bytes.from_text(sct_value)
+    // Bound characters before byte materialization, then bound real UTF-8
+    // bytes so hostile input never scans an unbounded string. Output bytes
+    // are never larger than sanitized input bytes by construction.
+    set sct_raw to sct_value
+    if length(sct_raw) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
+        set sct_raw to text.slice(sct_raw, 0, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    end
+    set sct_raw to BtopState.truncate_text_bytes(sct_raw, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    // Single CSV sanitizer: trim leading Unicode whitespace and format
+    // controls (BOM, bidi, zero-width) before control sanitization and
+    // formula neutralization so callers cannot bypass the guard with padding.
+    set sct_trim_bytes to bytes.from_text(sct_raw)
+    set sct_trim_pos to 0
+    set sct_trim_start to 0
+    set sct_trim_leading to yes
+    while sct_trim_pos < length(sct_trim_bytes) and sct_trim_leading is yes
+        set sct_trim_byte to sct_trim_bytes[sct_trim_pos]
+        if BtopState.is_format_control_at(sct_trim_bytes, sct_trim_pos) is yes or is_unicode_whitespace_at(sct_trim_bytes, sct_trim_pos) is yes then
+            set sct_trim_len to BtopState.utf8_sequence_length(sct_trim_byte)
+            if sct_trim_len < 1 then
+                set sct_trim_len to 1
+            end
+            set sct_trim_pos to sct_trim_pos + sct_trim_len
+            set sct_trim_start to sct_trim_pos
+        else
+            set sct_trim_leading to no
+        end
+    end
+    if sct_trim_start > 0 then
+        set sct_trimmed to []
+        set sct_trim_index to sct_trim_start
+        while sct_trim_index < length(sct_trim_bytes)
+            set sct_trimmed to push(sct_trimmed, sct_trim_bytes[sct_trim_index])
+            set sct_trim_index to sct_trim_index + 1
+        end
+        set sct_raw to bytes.text(sct_trimmed)
+    end
+    set sct_bytes to bytes.from_text(sct_raw)
     set sct_out to []
     set sct_index to 0
     while sct_index < length(sct_bytes)
         set sct_byte to sct_bytes[sct_index]
-        if is_format_control_at(sct_bytes, sct_index) is yes then
+        if BtopState.is_format_control_at(sct_bytes, sct_index) is yes then
             set sct_out to push(sct_out, 63)
-            set sct_len to utf8_sequence_length(sct_byte)
+            set sct_len to BtopState.utf8_sequence_length(sct_byte)
             if sct_len < 1 then
                 set sct_len to 1
             end
             set sct_index to sct_index + sct_len
-        else if sct_byte is 9 or sct_byte is 10 or sct_byte is 13 then
-            set sct_out to push(sct_out, sct_byte)
-            set sct_index to sct_index + 1
         else if sct_byte < 32 or sct_byte is 127 then
+            // CR/LF/TAB (and every other C0/DEL) are neutralized rather than
+            // emitted raw into CSV cells, preventing row/formula injection.
             set sct_out to push(sct_out, 63)
             set sct_index to sct_index + 1
         else if sct_byte is 194 then
@@ -1034,8 +1015,8 @@ to sanitize_csv_text(sct_value)
             if sct_index + 1 < length(sct_bytes) and sct_next >= 128 and sct_next <= 159 then
                 set sct_out to push(sct_out, 63)
                 set sct_index to sct_index + 2
-            else if utf8_valid_at(sct_bytes, sct_index) is yes then
-                set sct_length to utf8_sequence_length(sct_byte)
+            else if BtopState.utf8_valid_at(sct_bytes, sct_index) is yes then
+                set sct_length to BtopState.utf8_sequence_length(sct_byte)
                 set sct_seq to 0
                 while sct_seq < sct_length
                     set sct_out to push(sct_out, sct_bytes[sct_index + sct_seq])
@@ -1063,8 +1044,8 @@ to sanitize_csv_text(sct_value)
             if sct_bidi is yes then
                 set sct_out to push(sct_out, 63)
                 set sct_index to sct_index + 3
-            else if utf8_valid_at(sct_bytes, sct_index) is yes then
-                set sct_length to utf8_sequence_length(sct_byte)
+            else if BtopState.utf8_valid_at(sct_bytes, sct_index) is yes then
+                set sct_length to BtopState.utf8_sequence_length(sct_byte)
                 set sct_seq to 0
                 while sct_seq < sct_length
                     set sct_out to push(sct_out, sct_bytes[sct_index + sct_seq])
@@ -1076,8 +1057,8 @@ to sanitize_csv_text(sct_value)
                 set sct_index to sct_index + 1
             end
         else if sct_byte >= 128 then
-            if utf8_valid_at(sct_bytes, sct_index) is yes then
-                set sct_length to utf8_sequence_length(sct_byte)
+            if BtopState.utf8_valid_at(sct_bytes, sct_index) is yes then
+                set sct_length to BtopState.utf8_sequence_length(sct_byte)
                 set sct_seq to 0
                 while sct_seq < sct_length
                     set sct_out to push(sct_out, sct_bytes[sct_index + sct_seq])
@@ -1093,13 +1074,42 @@ to sanitize_csv_text(sct_value)
             set sct_index to sct_index + 1
         end
     end
-    give back bytes.text(sct_out)
-end
-to decimal_token_exceeds_safe(dtes_value)
-    import BtopState
-    give back BtopState.decimal_token_exceeds_safe(dtes_value)
+    set sct_text to bytes.text(sct_out)
+    // Neutralize spreadsheet formula triggers after skipping leading
+    // whitespace/format controls, then quote/escape the cell so commas and
+    // quotes cannot break out into another column/row. This makes direct
+    // sanitize_csv_text callers safe, not just csv_escape.
+    set sct_text_bytes to bytes.from_text(sct_text)
+    set sct_trigger_index to nothing
+    set sct_scan to 0
+    while sct_scan < length(sct_text_bytes)
+        if is_unicode_whitespace_at(sct_text_bytes, sct_scan) is yes then
+            set sct_len to BtopState.utf8_sequence_length(sct_text_bytes[sct_scan])
+            if sct_len < 1 then
+                set sct_len to 1
+            end
+            set sct_scan to sct_scan + sct_len
+        else
+            set sct_trigger_index to sct_scan
+            set sct_scan to length(sct_text_bytes)
+        end
+    end
+    if sct_trigger_index is not nothing then
+        set sct_trigger to BtopState.utf8_codepoint_at(sct_text_bytes, sct_trigger_index)
+        // Spreadsheet formula triggers and their fullwidth/sign variants:
+        // = + - @ | U+2212 minus, U+FF0B/FF0D/FF1D/FF20/FF5C.
+        if sct_trigger is 61 or sct_trigger is 43 or sct_trigger is 45 or sct_trigger is 64 or sct_trigger is 124 or sct_trigger is 8722 or sct_trigger is 65291 or sct_trigger is 65293 or sct_trigger is 65309 or sct_trigger is 65312 or sct_trigger is 65372 then
+            set sct_text to "'" + sct_text
+        end
+    end
+    set sct_text to text.replace(sct_text, "\"", "\"\"")
+    if text.contains(sct_text, ",") or text.contains(sct_text, "\"") or text.contains(sct_text, "\n") or text.contains(sct_text, "\r") then
+        give back "\"" + sct_text + "\""
+    end
+    give back sct_text
 end
 to number_or(nor_value, nor_fallback)
+    import BtopState
     if is_number(nor_value) then
         if nor_value is not nor_value then
             give back nor_fallback
@@ -1118,14 +1128,14 @@ to number_or(nor_value, nor_fallback)
     if length(nor_value) > MAX_NUMBER_TEXT_LENGTH then
         give back nor_fallback
     end
-    if has_control_chars(nor_value) is yes then
+    if BtopState.state_has_control_chars(nor_value) is yes then
         give back nor_fallback
     end
     set nor_text to text.trim(nor_value)
     if length(nor_text) > MAX_NUMBER_TEXT_LENGTH then
         give back nor_fallback
     end
-    if regex.is_match(nor_text, "\\A[+-]?[0-9]+(\\.[0-9]+)?\\z") then
+    if regex.is_match(nor_text, "\\A-?[0-9]+(\\.[0-9]+)?\\z") then
         set nor_number to nothing
         try
             set nor_number to to_number(nor_text)
@@ -1138,7 +1148,7 @@ to number_or(nor_value, nor_fallback)
         if nor_number is not nor_number then
             give back nor_fallback
         end
-        if decimal_token_exceeds_safe(nor_text) is yes then
+        if BtopState.decimal_token_exceeds_safe(nor_text) is yes then
             give back nor_fallback
         end
         if nor_number > MAX_FINITE_NUMBER or nor_number < -MAX_FINITE_NUMBER then
@@ -1173,38 +1183,108 @@ to is_task_counts(itc_value)
     if is_text(itc_value) is no then
         give back no
     end
+    if length(itc_value) > MAX_NUMBER_TEXT_LENGTH * 2 + 1 then
+        give back no
+    end
     give back regex.is_match(itc_value, "\\A[0-9]+/[0-9]+\\z")
 end
-to bytes_to_text_safe(btst_bytes)
+to bytes_to_text_safe_status(btst_bytes)
+    import BtopState
     // Convert a byte slice to text without ever raising on malformed UTF-8:
     // each invalid byte advances exactly one byte and becomes '?', matching
-    // the display sanitizer's one-byte fail-closed policy.
+    // the display sanitizer's one-byte fail-closed policy. The input is capped
+    // before any scanning/copying; valid UTF-8 uses the native fast path and
+    // malformed input emits fixed-size chunks to avoid quadratic allocation.
+    // A cut at CORE_MAX_PROC_BYTES is surfaced as truncated: yes and decoded
+    // through the rejecting byte-wise path so a split multibyte tail cannot
+    // be silently accepted (callers such as split_lines_status fail closed).
+    set btst_status to {text: "", truncated: no}
     if is_list(btst_bytes) is no then
-        give back ""
+        give back btst_status
     end
-    set btst_out to []
+    set btst_limit to length(btst_bytes)
+    if btst_limit > CORE_MAX_PROC_BYTES then
+        set btst_limit to CORE_MAX_PROC_BYTES
+        set btst_status.truncated to yes
+    end
+    set btst_prefix to btst_bytes
+    if btst_limit < length(btst_bytes) then
+        set btst_prefix to take(btst_bytes, btst_limit)
+    end
+    // An incomplete multibyte sequence at the end of the prefix means the
+    // input/tail was cut mid-codepoint (even when within the byte cap).
+    // Mark truncation so callers fail closed instead of accepting a '?' tail.
+    set btst_tail_len to length(btst_prefix)
+    if btst_tail_len > 0 then
+        set btst_tail_i to btst_tail_len - 1
+        set btst_tail_checked to 0
+        set btst_tail_lead to -1
+        while btst_tail_i >= 0 and btst_tail_checked < 4
+            set btst_tail_byte to btst_prefix[btst_tail_i]
+            if btst_tail_byte >= 128 and btst_tail_byte <= 191 then
+                set btst_tail_i to btst_tail_i - 1
+                set btst_tail_checked to btst_tail_checked + 1
+            else
+                if btst_tail_byte >= 194 and btst_tail_byte <= 244 then
+                    set btst_tail_lead to btst_tail_i
+                end
+                set btst_tail_i to -1
+            end
+        end
+        if btst_tail_lead >= 0 then
+            set btst_tail_need to BtopState.utf8_sequence_length(btst_prefix[btst_tail_lead])
+            if btst_tail_need < 1 then
+                set btst_tail_need to 1
+            end
+            if btst_tail_lead + btst_tail_need > btst_tail_len then
+                set btst_status.truncated to yes
+            end
+        end
+    end
+    try
+        set btst_status.text to bytes.text(btst_prefix)
+        give back btst_status
+    catch btst_valid_problem
+        // An incomplete/malformed tail falls through to the byte-wise
+        // replacement decoder below; truncation remains marked when a cut
+        // occurred or the trailing sequence was incomplete.
+    end
+    set btst_chunks to []
+    set btst_batch to []
     set btst_index to 0
-    set btst_length to length(btst_bytes)
-    while btst_index < btst_length
-        set btst_decoded to decode_utf8_at(btst_bytes, btst_index)
-        if btst_decoded.ok is yes then
+    while btst_index < btst_limit
+        set btst_decoded to BtopState.decode_utf8_at(btst_prefix, btst_index)
+        if btst_decoded.ok is yes and btst_index + btst_decoded.length <= btst_limit then
             set btst_seq to 0
             while btst_seq < btst_decoded.length
-                set btst_out to push(btst_out, btst_bytes[btst_index + btst_seq])
+                set btst_batch to push(btst_batch, btst_prefix[btst_index + btst_seq])
                 set btst_seq to btst_seq + 1
             end
             set btst_index to btst_index + btst_decoded.length
         else
-            set btst_out to push(btst_out, 63)
+            set btst_batch to push(btst_batch, 63)
             set btst_index to btst_index + 1
         end
+        if length(btst_batch) >= 64 then
+            set btst_chunks to push(btst_chunks, bytes.text(btst_batch))
+            set btst_batch to []
+        end
     end
-    give back bytes.text(btst_out)
+    if length(btst_batch) > 0 then
+        set btst_chunks to push(btst_chunks, bytes.text(btst_batch))
+    end
+    set btst_status.text to text.join(btst_chunks, "")
+    give back btst_status
+end
+to bytes_to_text_safe(btst_bytes)
+    give back bytes_to_text_safe_status(btst_bytes).text
 end
 to split_lines_bytes(slnb_value)
     // Split directly on LF bytes so line boundaries never depend on a
     // character offset derived from UTF-8 lead-byte guesses. Malformed input
-    // is preserved byte-for-byte in the returned byte lines.
+    // is preserved byte-for-byte in the returned byte lines. Both the byte
+    // window and the line list are bounded during scanning: no text.split or
+    // whole-input list materialization happens before the caps are applied.
     set slnb_result to {lines: [], truncated: no}
     if is_list(slnb_value) is no then
         give back slnb_result
@@ -1213,35 +1293,59 @@ to split_lines_bytes(slnb_value)
         set slnb_result.lines to [[]]
         give back slnb_result
     end
+    set slnb_total to length(slnb_value)
+    set slnb_scan_limit to slnb_total
+    if slnb_scan_limit > CORE_MAX_PROC_BYTES then
+        set slnb_scan_limit to CORE_MAX_PROC_BYTES
+        set slnb_result.truncated to yes
+    end
+    set slnb_prefix to slnb_value
+    if slnb_scan_limit < slnb_total then
+        set slnb_prefix to take(slnb_value, slnb_scan_limit)
+    end
+    // Bounded single-pass LF scan. Each line is materialized as one slice so
+    // a newline flood allocates at most CORE_MAX_PROC_LINES line lists.
     set slnb_out to []
-    set slnb_current to []
     set slnb_index to 0
-    set slnb_count to length(slnb_value)
-    while slnb_index < slnb_count and length(slnb_out) < CORE_MAX_PROC_LINES
-        set slnb_byte to slnb_value[slnb_index]
-        if slnb_byte is 10 then
-            set slnb_out to push(slnb_out, slnb_current)
-            set slnb_current to []
-        else
-            set slnb_current to push(slnb_current, slnb_byte)
+    set slnb_line_start to 0
+    while slnb_index < slnb_scan_limit and length(slnb_out) < CORE_MAX_PROC_LINES
+        if slnb_prefix[slnb_index] is 10 then
+            set slnb_line_len to slnb_index - slnb_line_start
+            if slnb_line_len is 0 then
+                set slnb_out to push(slnb_out, [])
+            else
+                set slnb_out to push(slnb_out, take(skip(slnb_prefix, slnb_line_start), slnb_line_len))
+            end
+            set slnb_line_start to slnb_index + 1
         end
         set slnb_index to slnb_index + 1
     end
     if length(slnb_out) < CORE_MAX_PROC_LINES then
-        set slnb_out to push(slnb_out, slnb_current)
-    else if slnb_index < slnb_count then
+        set slnb_line_len to slnb_scan_limit - slnb_line_start
+        if slnb_line_len <= 0 then
+            set slnb_out to push(slnb_out, [])
+        else
+            set slnb_out to push(slnb_out, take(skip(slnb_prefix, slnb_line_start), slnb_line_len))
+        end
+    end
+    if slnb_index < slnb_total then
         set slnb_result.truncated to yes
     end
     set slnb_result.lines to slnb_out
     give back slnb_result
 end
 to split_lines_status(sls_value)
+    import BtopState
     set sls_result to {lines: [], truncated: no}
     if is_list(sls_value) is yes then
         set sls_byte_result to split_lines_bytes(sls_value)
         set sls_out to []
         for each sls_line_bytes in sls_byte_result.lines
-            set sls_out to push(sls_out, bytes_to_text_safe(sls_line_bytes))
+            set sls_line_status to bytes_to_text_safe_status(sls_line_bytes)
+            set sls_out to push(sls_out, sls_line_status.text)
+            if sls_line_status.truncated is yes then
+                set sls_byte_result.truncated to yes
+            end
         end
         set sls_result.lines to sls_out
         set sls_result.truncated to sls_byte_result.truncated
@@ -1254,36 +1358,37 @@ to split_lines_status(sls_value)
         set sls_result.lines to [""]
         give back sls_result
     end
-    if text_is_simple_ascii(sls_value) is yes then
-        set sls_fast_lines to text.split(sls_value, "\n")
-        if length(sls_fast_lines) > CORE_MAX_PROC_LINES then
-            set sls_fast_limited to []
-            set sls_fast_i to 0
-            while sls_fast_i < CORE_MAX_PROC_LINES
-                set sls_fast_limited to push(sls_fast_limited, sls_fast_lines[sls_fast_i])
-                set sls_fast_i to sls_fast_i + 1
-            end
-            set sls_result.lines to sls_fast_limited
-            set sls_result.truncated to yes
-        else
-            set sls_result.lines to sls_fast_lines
-        end
-        give back sls_result
+    // Bound the input before any split/byte materialization so an unbounded
+    // attacker string cannot force full-copy splitting ahead of line limits.
+    set sls_input to sls_value
+    set sls_input_truncated to no
+    if length(sls_input) > CORE_MAX_PROC_BYTES then
+        set sls_input to text.slice(sls_input, 0, CORE_MAX_PROC_BYTES)
+        set sls_input_truncated to yes
     end
-    // Bound the payload once, split bytes on LF, then decode each line with
-    // the rejecting/one-byte-replacing decoder. Never mix byte offsets with
-    // text character offsets. Preserve the truncation flag for callers that
-    // must degrade when lines beyond CORE_MAX_PROC_LINES were dropped.
-    set sls_byte_result to split_lines_bytes(bytes.from_text(sls_value))
+    if length(bytes.from_text(sls_input)) > CORE_MAX_PROC_BYTES then
+        set sls_input to BtopState.truncate_text_bytes(sls_input, CORE_MAX_PROC_BYTES)
+        set sls_input_truncated to yes
+    end
+    // Reuse the bounded byte line scanner instead of text.split on the full
+    // bounded text: a newline flood must allocate only up to the line cap.
+    set sls_byte_result to split_lines_bytes(bytes.from_text(sls_input))
     set sls_out to []
     for each sls_line_bytes in sls_byte_result.lines
-        set sls_out to push(sls_out, bytes_to_text_safe(sls_line_bytes))
+        set sls_line_status to bytes_to_text_safe_status(sls_line_bytes)
+        set sls_out to push(sls_out, sls_line_status.text)
+        if sls_line_status.truncated is yes then
+            set sls_byte_result.truncated to yes
+        end
     end
     set sls_result.lines to sls_out
     set sls_result.truncated to sls_byte_result.truncated
+    if sls_input_truncated is yes then
+        set sls_result.truncated to yes
+    end
     give back sls_result
 end
-to split_lines(sln_value)
+to split_lines_text(sln_value)
     give back split_lines_status(sln_value).lines
 end
 to split_words_status(sws_value)
@@ -1294,11 +1399,18 @@ to split_words_status(sws_value)
     // Bounded single-pass byte scanner: no whole-buffer regex split and
     // explicit caps on scanned bytes, token count, and token bytes so hostile
     // multibyte whitespace-separated payloads cannot amplify memory or mix
-    // character offsets with byte caps. Truncation is reported to the caller
-    // instead of silently accepting a partial token stream: /proc parsers
-    // must fail closed when a token or the scan window was cut short.
-    set sws_bytes to bytes.from_text(sws_value)
-    set sws_ascii to text_is_printable_ascii(text.replace(text.replace(text.replace(sws_value, "\t", " "), "\r", " "), "\n", " "))
+    // character offsets with byte caps. Pre-cap characters before byte
+    // materialization and text normalization so an unbounded caller string
+    // cannot allocate multiple full-size copies first. Truncation is reported
+    // to the caller instead of silently accepting a partial token stream:
+    // /proc parsers must fail closed when a token or scan window was cut.
+    set sws_source to sws_value
+    if length(sws_source) > CORE_MAX_WORD_SCAN_CHARS then
+        set sws_source to text.slice(sws_source, 0, CORE_MAX_WORD_SCAN_CHARS)
+        set sws_result.truncated to yes
+    end
+    set sws_bytes to bytes.from_text(sws_source)
+    set sws_ascii to text_is_printable_ascii(text.replace(text.replace(text.replace(sws_source, "\t", " "), "\r", " "), "\n", " "))
     set sws_scan_len to length(sws_bytes)
     if sws_scan_len > CORE_MAX_WORD_SCAN_CHARS then
         set sws_scan_len to CORE_MAX_WORD_SCAN_CHARS
@@ -1319,7 +1431,7 @@ to split_words_status(sws_value)
                     set sws_result.truncated to yes
                 end
                 if sws_ascii is yes then
-                    set sws_out to push(sws_out, text.slice(sws_value, sws_token_start, sws_token_len))
+                    set sws_out to push(sws_out, text.slice(sws_source, sws_token_start, sws_token_len))
                 else
                     set sws_token_bytes to []
                     set sws_token_i to 0
@@ -1327,7 +1439,11 @@ to split_words_status(sws_value)
                         set sws_token_bytes to push(sws_token_bytes, sws_bytes[sws_token_start + sws_token_i])
                         set sws_token_i to sws_token_i + 1
                     end
-                    set sws_out to push(sws_out, bytes_to_text_safe(sws_token_bytes))
+                    set sws_token_status to bytes_to_text_safe_status(sws_token_bytes)
+                    set sws_out to push(sws_out, sws_token_status.text)
+                    if sws_token_status.truncated is yes then
+                        set sws_result.truncated to yes
+                    end
                 end
                 set sws_in_token to no
             end
@@ -1344,7 +1460,7 @@ to split_words_status(sws_value)
             set sws_result.truncated to yes
         end
         if sws_ascii is yes then
-            set sws_out to push(sws_out, text.slice(sws_value, sws_token_start, sws_token_len))
+            set sws_out to push(sws_out, text.slice(sws_source, sws_token_start, sws_token_len))
         else
             set sws_token_bytes to []
             set sws_token_i to 0
@@ -1352,7 +1468,11 @@ to split_words_status(sws_value)
                 set sws_token_bytes to push(sws_token_bytes, sws_bytes[sws_token_start + sws_token_i])
                 set sws_token_i to sws_token_i + 1
             end
-            set sws_out to push(sws_out, bytes_to_text_safe(sws_token_bytes))
+            set sws_token_status to bytes_to_text_safe_status(sws_token_bytes)
+            set sws_out to push(sws_out, sws_token_status.text)
+            if sws_token_status.truncated is yes then
+                set sws_result.truncated to yes
+            end
         end
     else if sws_in_token is yes then
         set sws_result.truncated to yes
@@ -1543,10 +1663,12 @@ to list_tail(lta_values, lta_capacity)
     if lta_cap <= 0 then
         give back []
     end
-    if length(lta_values) <= lta_cap then
-        give back lta_values
+    set lta_start to 0
+    if length(lta_values) > lta_cap then
+        set lta_start to length(lta_values) - lta_cap
     end
-    set lta_start to length(lta_values) - lta_cap
+    // Always return a detached copy: sharing the caller's list allows later
+    // mutations to corrupt history invariants through an alias.
     set lta_out to []
     set lta_index to 0
     for each lta_item in lta_values
@@ -1584,6 +1706,11 @@ to repeat_text(rpt_character, rpt_count)
     end
     set rpt_unit_decoded to BtopState.decode_utf8_at(rpt_unit_bytes, 0)
     if rpt_unit_decoded.ok is no or rpt_unit_decoded.length is not rpt_unit_len then
+        give back rpt_out
+    end
+    // Reject control, terminal escape, format, and bidi codepoints before
+    // repeating so callers cannot amplify hostile characters into output.
+    if BtopState.is_control_codepoint(rpt_unit_decoded.codepoint) is yes then
         give back rpt_out
     end
     set rpt_count_safe to clamp(math.floor(finite_or(rpt_count, 0)), 0, RENDER_MAX_WIDTH)
@@ -2055,7 +2182,12 @@ to sorted_slot_insert(ssi_slots, ssi_slot)
         give back [ssi_slot]
     end
     if ssi_slot > ssi_slots[length(ssi_slots) - 1] then
-        give back push(ssi_slots, ssi_slot)
+        set ssi_fast to []
+        for each ssi_old in ssi_slots
+            set ssi_fast to push(ssi_fast, ssi_old)
+        end
+        set ssi_fast to push(ssi_fast, ssi_slot)
+        give back ssi_fast
     end
     if ssi_slot < ssi_slots[0] then
         set ssi_fast to [ssi_slot]
@@ -2169,9 +2301,14 @@ to core_usages(cusg_previous, cusg_current)
 end
 // ---- /proc/meminfo -------------------------------------------------------
 to parse_meminfo(pmi_value)
+    import BtopState
     set pmi_memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0, cache: 0, swap_used: 0, swap_percent: 0, has_mem_total: no, has_mem_free: no, has_mem_available: no, invalid: no}
     set pmi_invalid to no
     if is_text(pmi_value) is no then
+        give back pmi_memory
+    end
+    if length(pmi_value) > CORE_MAX_PROC_BYTES then
+        set pmi_memory.invalid to yes
         give back pmi_memory
     end
     if length(bytes.from_text(pmi_value)) > CORE_MAX_PROC_BYTES then
@@ -2192,7 +2329,7 @@ to parse_meminfo(pmi_value)
         if pmi_words_split.truncated is yes then
             set pmi_invalid to yes
         end
-        if pmi_key is not "" and has_control_chars(pmi_key) is yes then
+        if pmi_key is not "" and BtopState.state_has_control_chars(pmi_key) is yes then
             set pmi_invalid to yes
         end
         if pmi_key is not "" then
@@ -2308,10 +2445,12 @@ to parse_loadavg(pla_value)
     if is_text(pla_value) is no then
         give back pla_empty
     end
-    // Enforce the proc byte ceiling before the tokenizer runs. split_words
-    // itself scans at most CORE_MAX_WORD_SCAN_CHARS bytes, but converting a
-    // caller-supplied multi-hundred-MB string to bytes first is unbounded, so
-    // oversized input fails closed before any allocation-heavy tokenization.
+    // Enforce the proc byte ceiling before the tokenizer runs. Pre-cap
+    // characters before byte materialization so a caller-supplied
+    // multi-hundred-MB string cannot allocate a full byte list first.
+    if length(pla_value) > CORE_MAX_PROC_BYTES then
+        give back pla_empty
+    end
     if length(bytes.from_text(pla_value)) > CORE_MAX_PROC_BYTES then
         give back pla_empty
     end
@@ -2323,6 +2462,12 @@ to parse_loadavg(pla_value)
         give back pla_empty
     end
     set pla_words to pla_split.words
+    // /proc/loadavg has at most five fields. Reject rows with extra tokens
+    // consistently with collect_snapshot_from instead of silently ignoring
+    // trailing garbage; short rows still degrade while exposing prefix fields.
+    if length(pla_words) > 5 then
+        give back pla_empty
+    end
     set pla_last_pid to 0
     if length(pla_words) > 4 then
         set pla_last_text to pla_words[4]
@@ -2334,26 +2479,31 @@ to parse_loadavg(pla_value)
     // Clamp non-finite/negative load averages at parse time so degraded
     // snapshots never render negative or non-finite load values.
     set pla_load to {one: finite_or(nonnegative(number_at(pla_words, 0)), 0), five: finite_or(nonnegative(number_at(pla_words, 1)), 0), fifteen: finite_or(nonnegative(number_at(pla_words, 2)), 0), running: 0, total_tasks: 0, last_pid: pla_last_pid}
-    set pla_counts to []
+    // Task counts must be exactly <digits>/<digits> (is_task_counts), so
+    // malformed rows such as 1/2/3 cannot silently parse as running=1,
+    // total=2. Oversized fields fail closed to zero individually.
     if length(pla_words) > 3 then
-        set pla_counts to text.split(pla_words[3], "/")
-    end
-    if length(pla_counts) > 0 then
-        set pla_running to digits_to_number(pla_counts[0], MAX_SANE_PROC_NUMBER)
-        if pla_running is not nothing then
-            set pla_load.running to pla_running
-        end
-    end
-    if length(pla_counts) > 1 then
-        set pla_total to digits_to_number(pla_counts[1], MAX_SANE_PROC_NUMBER)
-        if pla_total is not nothing then
-            set pla_load.total_tasks to pla_total
+        if is_task_counts(pla_words[3]) is yes then
+            set pla_counts to text.split(pla_words[3], "/")
+            if length(pla_counts) is 2 then
+                set pla_running to digits_to_number(pla_counts[0], MAX_SANE_PROC_NUMBER)
+                if pla_running is not nothing then
+                    set pla_load.running to pla_running
+                end
+                set pla_total to digits_to_number(pla_counts[1], MAX_SANE_PROC_NUMBER)
+                if pla_total is not nothing then
+                    set pla_load.total_tasks to pla_total
+                end
+            end
         end
     end
     give back pla_load
 end
 to parse_uptime(pup_value)
     if is_text(pup_value) is no then
+        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+    end
+    if length(pup_value) > CORE_MAX_PROC_BYTES then
         give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
     end
     if length(bytes.from_text(pup_value)) > CORE_MAX_PROC_BYTES then
@@ -2494,6 +2644,7 @@ end
 to update_history_with_baseline(uhb_history, uhb_cpu, uhb_mem, uhb_swap, uhb_cores, uhb_baseline)
     import BtopState
     set uhb_capacity to clamp(math.floor(finite_or(BtopState.field(uhb_history, "capacity", 1), 1)), 1, CORE_MAX_HISTORY_CAPACITY)
+    set uhb_meta to BtopState.sanitize_history_metadata(uhb_history)
     set uhb_baseline_clone to nothing
     if uhb_baseline is not nothing then
         set uhb_baseline_clone to clone_record(uhb_baseline)
@@ -2501,7 +2652,7 @@ to update_history_with_baseline(uhb_history, uhb_cpu, uhb_mem, uhb_swap, uhb_cor
             set uhb_baseline_clone to nothing
         end
     end
-    give back {capacity: uhb_capacity, cpu: append_sample(BtopState.field(uhb_history, "cpu", []), uhb_cpu, uhb_capacity), mem: append_sample(BtopState.field(uhb_history, "mem", []), uhb_mem, uhb_capacity), swap: append_sample(BtopState.field(uhb_history, "swap", []), uhb_swap, uhb_capacity), cores: update_core_history(BtopState.field(uhb_history, "cores", []), uhb_cores, uhb_capacity), baseline: uhb_baseline_clone, session: BtopState.field(uhb_history, "session", ""), started_at: BtopState.field(uhb_history, "started_at", ""), saves: BtopState.field(uhb_history, "saves", 0), errors: BtopState.field(uhb_history, "errors", 0), loads: BtopState.field(uhb_history, "loads", 0), corruptions: BtopState.field(uhb_history, "corruptions", 0)}
+    give back {capacity: uhb_capacity, cpu: append_sample(BtopState.field(uhb_history, "cpu", []), uhb_cpu, uhb_capacity), mem: append_sample(BtopState.field(uhb_history, "mem", []), uhb_mem, uhb_capacity), swap: append_sample(BtopState.field(uhb_history, "swap", []), uhb_swap, uhb_capacity), cores: update_core_history(BtopState.field(uhb_history, "cores", []), uhb_cores, uhb_capacity), baseline: uhb_baseline_clone, session: uhb_meta.session, started_at: uhb_meta.started_at, saves: uhb_meta.saves, errors: uhb_meta.errors, loads: uhb_meta.loads, corruptions: uhb_meta.corruptions}
 end
 to update_history(uhs_history, uhs_cpu, uhs_mem, uhs_swap, uhs_cores)
     import BtopState
@@ -2516,7 +2667,13 @@ to core_values(cvl_histories, cvl_name)
         if is_record(cvl_entry) is yes and BtopState.field(cvl_entry, "name", nothing) is cvl_name then
             set cvl_values to BtopState.field(cvl_entry, "values", nothing)
             if is_list(cvl_values) is yes then
-                give back cvl_values
+                // Return a detached copy so callers cannot mutate shared
+                // history through the returned alias.
+                set cvl_out to []
+                for each cvl_value in cvl_values
+                    set cvl_out to push(cvl_out, cvl_value)
+                end
+                give back cvl_out
             end
             give back []
         end
@@ -2524,15 +2681,24 @@ to core_values(cvl_histories, cvl_name)
     give back []
 end
 // ---- Snapshots and views -------------------------------------------------
-to read_text_status(rts_path)
-    // Single shared reader lives in BtopState so proc and state paths enforce
-    // identical path validation, lstat pre/post checks, empty-file rejection,
-    // NUL/binary rejection, and bounded-read limits.
+to read_proc_text_status(rts_path)
+    // Proc-limited shared reader lives in BtopState so proc and state paths
+    // enforce identical path validation, lstat pre/post checks, empty-file
+    // rejection, NUL/binary rejection, and bounded-read limits.
     import BtopState
     set rts_status to BtopState.read_text_status_limited(rts_path, CORE_MAX_PROC_BYTES)
     give back {ok: rts_status.ok, text: rts_status.text, message: rts_status.message, too_large: rts_status.too_large, irregular: rts_status.irregular}
 end
+to read_text_status_for_root(rtsr_path, rtsr_proc_root)
+    // Root-aware reader classifies proc pseudo-files as volatile relative to
+    // the configured proc root instead of hardcoded /proc, so bind-mounted
+    // roots do not fail content-digest binding on every refresh.
+    import BtopState
+    set rtsr_status to BtopState.read_text_status_limited_for_root(rtsr_path, CORE_MAX_PROC_BYTES, rtsr_proc_root)
+    give back {ok: rtsr_status.ok, text: rtsr_status.text, message: rtsr_status.message, too_large: rtsr_status.too_large, irregular: rtsr_status.irregular}
+end
 to proc_root_path(prp_root)
+    import BtopState
     // Lexical validation only; callers must fail closed on an empty result
     // instead of silently falling back to the host /proc.
     if is_text(prp_root) is no then
@@ -2548,17 +2714,20 @@ to proc_root_path(prp_root)
     if length(bytes.from_text(prp_clean)) > MAX_PATH_TEXT_LENGTH then
         give back ""
     end
-    if has_control_chars(prp_clean) is yes then
+    if BtopState.state_has_control_chars(prp_clean) is yes then
         give back ""
     end
     if text.contains(prp_clean, "\\") is yes then
         give back ""
     end
-    if path_has_traversal(prp_clean) is yes then
+    if BtopState.path_has_traversal(prp_clean) is yes then
         give back ""
     end
     while length(prp_clean) > 1 and text.ends_with(prp_clean, "/")
         set prp_clean to text.slice(prp_clean, 0, length(prp_clean) - 1)
+    end
+    if BtopState.path_is_canonical_lexical(prp_clean) is no then
+        give back ""
     end
     give back prp_clean
 end
@@ -2574,10 +2743,10 @@ to proc_file(prf_root, prf_name)
 end
 to collect_snapshot_from(csf_root)
     set csf_root_path to proc_root_path(csf_root)
-    set csf_stat_file to read_text_status(proc_file(csf_root_path, "stat"))
-    set csf_meminfo_file to read_text_status(proc_file(csf_root_path, "meminfo"))
-    set csf_load_file to read_text_status(proc_file(csf_root_path, "loadavg"))
-    set csf_uptime_file to read_text_status(proc_file(csf_root_path, "uptime"))
+    set csf_stat_file to read_text_status_for_root(proc_file(csf_root_path, "stat"), csf_root_path)
+    set csf_meminfo_file to read_text_status_for_root(proc_file(csf_root_path, "meminfo"), csf_root_path)
+    set csf_load_file to read_text_status_for_root(proc_file(csf_root_path, "loadavg"), csf_root_path)
+    set csf_uptime_file to read_text_status_for_root(proc_file(csf_root_path, "uptime"), csf_root_path)
     set csf_stat_text to csf_stat_file.text
     set csf_meminfo_text to csf_meminfo_file.text
     set csf_stat_split to split_lines_status(csf_stat_text)
@@ -2833,6 +3002,25 @@ to snapshot_cores_safe(scns_value)
     end
     give back scns_out
 end
+to clean_render_text(crt_value, crt_fallback, crt_limit)
+    // Render-boundary hardening: sanitize unconditionally and bound both
+    // fields even when the producer already cleaned them. The byte cap uses
+    // the explicit UTF-8 byte helper so multibyte input stays bounded too.
+    import BtopState
+    if is_text(crt_value) is no then
+        give back crt_fallback
+    end
+    if crt_value is "" then
+        give back crt_fallback
+    end
+    set crt_clean to sanitize_display_text(crt_value)
+    set crt_clean to truncate_display_text(crt_clean, crt_limit)
+    set crt_clean to BtopState.truncate_text_bytes(crt_clean, crt_limit)
+    if crt_clean is "" then
+        give back crt_fallback
+    end
+    give back crt_clean
+end
 to snapshot_view_safe(svs_value)
     import BtopState
     set svs_view to svs_value
@@ -2854,23 +3042,24 @@ to snapshot_view_safe(svs_value)
         set svs_uptime_input to {}
     end
     set svs_uptime_seconds to clamp(finite_or(BtopState.field(svs_uptime_input, "seconds", 0), 0), 0, 315360000000)
-    set svs_uptime_text to BtopState.field(svs_uptime_input, "text", format_duration(svs_uptime_seconds))
-    if is_text(svs_uptime_text) is no then
-        set svs_uptime_text to format_duration(svs_uptime_seconds)
-    end
-    set svs_uptime_text to truncate_display_text(svs_uptime_text, 64)
-    if svs_uptime_text is "" then
-        set svs_uptime_text to format_duration(svs_uptime_seconds)
+    // Lazily format only when the field is absent/invalid; sanitize the
+    // render boundary unconditionally rather than trusting the producer.
+    set svs_uptime_text_raw to BtopState.field(svs_uptime_input, "text", nothing)
+    if is_text(svs_uptime_text_raw) is no or svs_uptime_text_raw is "" then
+        set svs_uptime_text to clean_render_text(format_duration(svs_uptime_seconds), "0s", 64)
+    else
+        set svs_uptime_text to clean_render_text(svs_uptime_text_raw, "", 64)
+        if svs_uptime_text is "" then
+            set svs_uptime_text to clean_render_text(format_duration(svs_uptime_seconds), "0s", 64)
+        end
     end
     set svs_uptime to {seconds: svs_uptime_seconds, days: math.floor(svs_uptime_seconds / 86400), hours: math.floor(svs_uptime_seconds % 86400 / 3600), minutes: math.floor(svs_uptime_seconds % 3600 / 60), text: svs_uptime_text}
     set svs_cpu_count to clamp(math.floor(finite_or(BtopState.field(svs_view, "cpu_count", 1), 1)), 1, CORE_MAX_CORES)
-    set svs_time_text to BtopState.field(svs_view, "time_text", "00:00:00")
-    if is_text(svs_time_text) is no then
+    set svs_time_text_raw to BtopState.field(svs_view, "time_text", nothing)
+    if is_text(svs_time_text_raw) is no or svs_time_text_raw is "" then
         set svs_time_text to "00:00:00"
-    end
-    set svs_time_text to truncate_display_text(svs_time_text, 32)
-    if svs_time_text is "" then
-        set svs_time_text to "00:00:00"
+    else
+        set svs_time_text to clean_render_text(svs_time_text_raw, "00:00:00", 32)
     end
     set svs_degraded to no
     if BtopState.field(svs_view, "degraded", no) is yes then
@@ -2881,14 +3070,7 @@ to snapshot_view_safe(svs_value)
         set svs_errors_input to []
     end
     set svs_errors to bounded_errors_list(svs_errors_input)
-    set svs_proc_root to BtopState.field(svs_view, "proc_root", "/proc")
-    if is_text(svs_proc_root) is no then
-        set svs_proc_root to "/proc"
-    end
-    set svs_proc_root to truncate_display_text(svs_proc_root, MAX_PATH_TEXT_LENGTH)
-    if svs_proc_root is "" then
-        set svs_proc_root to "/proc"
-    end
+    set svs_proc_root to clean_render_text(BtopState.field(svs_view, "proc_root", nothing), "/proc", MAX_PATH_TEXT_LENGTH)
     give back {memory: svs_memory, load: svs_load, uptime: svs_uptime, cpu_count: svs_cpu_count, time_text: svs_time_text, proc_root: svs_proc_root, degraded: svs_degraded, errors: svs_errors}
 end
 to build_view(bvw_previous, bvw_current, bvw_history)
@@ -3111,6 +3293,7 @@ to keep_cores_visible_with_clone_limit(kcvl_state, kcvl_count, kcvl_limit)
         give back clone_failure_state(kcvl_state, "clone budget exhausted while scrolling", nothing)
     end
     set kcvl_state to kcvl_checked.value
+    set kcvl_state.core_offset to clamp(math.floor(finite_or(BtopState.field(kcvl_state, "core_offset", 0), 0)), 0, 1000000)
     if kcvl_count <= 0 then
         set kcvl_state.core_offset to 0
         give back kcvl_state
@@ -3148,6 +3331,10 @@ to apply_key_with_clone_limit(aky_state, aky_key, aky_core_count, aky_limit)
         give back clone_failure_state(aky_state, "clone budget exhausted", yes)
     end
     set aky_state to aky_cloned.value
+    // Never trust an unvalidated core_offset from a hostile cloned state:
+    // text/NaN/negative offsets would otherwise raise on "+1" or scroll out
+    // of the clamped page range. Normalize before any navigation arithmetic.
+    set aky_state.core_offset to clamp(math.floor(finite_or(BtopState.field(aky_state, "core_offset", 0), 0)), 0, 1000000)
     if aky_quit_key is yes then
         set aky_state.running to no
         give back aky_state
@@ -3312,21 +3499,19 @@ to safe_render_view(srv_view)
         set srv_uptime_input to {}
     end
     set srv_uptime_seconds to clamp(finite_or(BtopState.field(srv_uptime_input, "seconds", 0), 0), 0, 315360000000)
-    set srv_uptime_text to BtopState.field(srv_uptime_input, "text", format_duration(srv_uptime_seconds))
-    if is_text(srv_uptime_text) is no then
+    set srv_uptime_text_raw to BtopState.field(srv_uptime_input, "text", nothing)
+    if is_text(srv_uptime_text_raw) is no or srv_uptime_text_raw is "" then
         set srv_uptime_text to format_duration(srv_uptime_seconds)
     else
-        set srv_uptime_text to truncate_display_text(srv_uptime_text, 64)
+        set srv_uptime_text to clean_render_text(srv_uptime_text_raw, "", 64)
+        if srv_uptime_text is "" then
+            set srv_uptime_text to format_duration(srv_uptime_seconds)
+        end
     end
     set srv_uptime to {seconds: srv_uptime_seconds, text: srv_uptime_text}
     set srv_cpu_count_input to clamp(math.floor(finite_or(BtopState.field(srv_view, "cpu_count", 1), 1)), 1, CORE_MAX_CORES)
     set srv_cpu_count to clamp(larger(srv_cpu_count_input, length(srv_cores)), 1, CORE_MAX_CORES)
-    set srv_time_text to BtopState.field(srv_view, "time_text", "00:00:00")
-    if is_text(srv_time_text) is no then
-        set srv_time_text to "00:00:00"
-    else
-        set srv_time_text to truncate_display_text(srv_time_text, 32)
-    end
+    set srv_time_text to clean_render_text(BtopState.field(srv_view, "time_text", nothing), "00:00:00", 32)
     set srv_history_input to BtopState.field(srv_view, "history", {})
     if is_record(srv_history_input) is no then
         set srv_history_input to {}
@@ -3376,12 +3561,7 @@ to safe_render_view(srv_view)
         set srv_errors_input to []
     end
     set srv_errors to bounded_errors_list(srv_errors_input)
-    set srv_proc_root to BtopState.field(srv_view, "proc_root", "/proc")
-    if is_text(srv_proc_root) is no then
-        set srv_proc_root to "/proc"
-    else
-        set srv_proc_root to truncate_display_text(srv_proc_root, MAX_PATH_TEXT_LENGTH)
-    end
+    set srv_proc_root to clean_render_text(BtopState.field(srv_view, "proc_root", nothing), "/proc", MAX_PATH_TEXT_LENGTH)
     give back {cpu_usage: srv_cpu_usage, cores: srv_cores, memory: srv_memory, load: srv_load, uptime: srv_uptime, cpu_count: srv_cpu_count, time_text: srv_time_text, history: srv_history, total_cores: length(srv_cores), proc_root: srv_proc_root, degraded: srv_degraded, errors: srv_errors}
 end
 to panel_label(pnl_title, pnl_state, pnl_focus)
@@ -3608,6 +3788,7 @@ to set_output_format(sof_options, sof_name)
     give back sof_options
 end
 to parse_proc_root_option(ppr_options, ppr_value)
+    import BtopState
     set ppr_cloned to clone_record(ppr_options)
     if is_record(ppr_cloned) is no then
         give back ppr_options
@@ -3622,7 +3803,7 @@ to parse_proc_root_option(ppr_options, ppr_value)
     if ppr_clean is "" then
         set ppr_options to add_option_error(ppr_options, "proc root must not be empty")
         set ppr_options.proc_root to ""
-    else if has_control_chars(ppr_clean) is yes then
+    else if BtopState.state_has_control_chars(ppr_clean) is yes then
         set ppr_options to add_option_error(ppr_options, "proc root must not contain control characters")
         set ppr_options.proc_root to ""
     else if length(ppr_clean) > MAX_PATH_TEXT_LENGTH then
@@ -3634,7 +3815,7 @@ to parse_proc_root_option(ppr_options, ppr_value)
     else if text.contains(ppr_clean, "\\") is yes then
         set ppr_options to add_option_error(ppr_options, "proc root must not contain backslash separators")
         set ppr_options.proc_root to ""
-    else if path_has_traversal(ppr_clean) is yes then
+    else if BtopState.path_has_traversal(ppr_clean) is yes then
         set ppr_options to add_option_error(ppr_options, "proc root must not contain '..' path components")
         set ppr_options.proc_root to ""
     else
@@ -3684,7 +3865,7 @@ to sanitize_options(sop_options)
                 set sop_options to add_option_error(sop_options, "proc root must not be empty")
             end
             set sop_options.proc_root to ""
-        else if has_control_chars(sop_root_raw) is yes then
+        else if BtopState.state_has_control_chars(sop_root_raw) is yes then
             if sop_root_existing_error is no then
                 set sop_options to add_option_error(sop_options, "proc root must not contain control characters")
             end
@@ -3704,7 +3885,7 @@ to sanitize_options(sop_options)
                 set sop_options to add_option_error(sop_options, "proc root must not contain backslash separators")
             end
             set sop_options.proc_root to ""
-        else if path_has_traversal(sop_root_raw) is yes then
+        else if BtopState.path_has_traversal(sop_root_raw) is yes then
             if sop_root_existing_error is no then
                 set sop_options to add_option_error(sop_options, "proc root must not contain '..' path components")
             end
@@ -3740,10 +3921,10 @@ to sanitize_options(sop_options)
         if sop_options.history is "" then
             set sop_options to add_option_error(sop_options, "--history must not be empty")
             set sop_options.history to nothing
-        else if has_control_chars(sop_options.history) is yes then
+        else if BtopState.state_has_control_chars(sop_options.history) is yes then
             set sop_options to add_option_error(sop_options, "--history must not contain control characters")
             set sop_options.history to nothing
-        else if path_has_traversal(sop_options.history) is yes then
+        else if BtopState.path_has_traversal(sop_options.history) is yes then
             set sop_options to add_option_error(sop_options, "--history must not contain '..' path components")
             set sop_options.history to nothing
         end
@@ -3770,10 +3951,10 @@ to sanitize_options(sop_options)
                 end
             end
             if is_text(sop_options.lock_path) then
-                if has_control_chars(sop_options.lock_path) is yes then
+                if BtopState.state_has_control_chars(sop_options.lock_path) is yes then
                     set sop_options to add_option_error(sop_options, "--lock must not contain control characters")
                     set sop_options.lock_path to nothing
-                else if path_has_traversal(sop_options.lock_path) is yes then
+                else if BtopState.path_has_traversal(sop_options.lock_path) is yes then
                     set sop_options to add_option_error(sop_options, "--lock must not contain '..' path components")
                     set sop_options.lock_path to nothing
                 end
@@ -3802,6 +3983,7 @@ to sanitize_options(sop_options)
     give back sop_options
 end
 to parse_args(par_arg)
+    import BtopState
     set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, force: no, use_lock: yes, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, summary: no, dump_config: no, repair: no, check_state: no, clean_temps: no, errors: []}
     // Cap both argument count and aggregate argument bytes before option
     // parsing so an argv flood cannot amplify clone_record/add_option_error
@@ -3822,11 +4004,14 @@ to parse_args(par_arg)
             if is_text(par_arg_scan_value) is no then
                 set par_arg_total to par_arg_total + 1
             else
-                set par_arg_scan_chars to length(par_arg_scan_value)
-                if par_arg_scan_chars > CORE_MAX_ARG_BYTES - par_arg_total then
+                // Budget is enforced in real UTF-8 bytes, not codepoints:
+                // astral/CJK arguments cost 3-4 bytes each and must not slip
+                // a 4x larger argv past CORE_MAX_ARG_BYTES.
+                set par_arg_scan_bytes to BtopState.text_bytes(par_arg_scan_value)
+                if par_arg_scan_bytes > CORE_MAX_ARG_BYTES - par_arg_total then
                     set par_arg_overflow to yes
                 else
-                    set par_arg_total to par_arg_total + par_arg_scan_chars
+                    set par_arg_total to par_arg_total + par_arg_scan_bytes
                 end
             end
             if par_arg_overflow is no then
@@ -4068,7 +4253,7 @@ to ensure_run_session(ers_options)
     import BtopState
     set ers_session to BtopState.field(ers_options, "session", nothing)
     if is_text(ers_session) is yes then
-        if text.trim(ers_session) is not "" and has_control_chars(ers_session) is no and length(ers_session) <= 256 then
+        if text.trim(ers_session) is not "" and BtopState.state_has_control_chars(ers_session) is no and length(ers_session) <= 256 then
             give back ers_session
         end
     end
@@ -4192,60 +4377,8 @@ to persist_warning(pw_view)
     give back ""
 end
 to csv_escape(csv_value)
-    // Strip leading Unicode whitespace/BOM/format controls before checking
-    // spreadsheet formula triggers, then sanitize remaining controls.
-    set csv_raw_bytes to bytes.from_text(to_text(csv_value))
-    set csv_start to 0
-    set csv_scan to 0
-    set csv_leading to yes
-    while csv_scan < length(csv_raw_bytes) and csv_leading is yes
-        set csv_scan_byte to csv_raw_bytes[csv_scan]
-        if is_format_control_at(csv_raw_bytes, csv_scan) is yes or is_unicode_whitespace_at(csv_raw_bytes, csv_scan) is yes then
-            set csv_len to utf8_sequence_length(csv_scan_byte)
-            if csv_len < 1 then
-                set csv_len to 1
-            end
-            set csv_scan to csv_scan + csv_len
-            set csv_start to csv_scan
-        else
-            set csv_leading to no
-        end
-    end
-    set csv_trimmed_bytes to []
-    set csv_trim_index to csv_start
-    while csv_trim_index < length(csv_raw_bytes)
-        set csv_trimmed_bytes to push(csv_trimmed_bytes, csv_raw_bytes[csv_trim_index])
-        set csv_trim_index to csv_trim_index + 1
-    end
-    set csv_text to sanitize_csv_text(bytes.text(csv_trimmed_bytes))
-    set csv_bytes to bytes.from_text(csv_text)
-    set csv_check_index to nothing
-    set csv_index to 0
-    while csv_index < length(csv_bytes)
-        if is_unicode_whitespace_at(csv_bytes, csv_index) is yes then
-            set csv_len to utf8_sequence_length(csv_bytes[csv_index])
-            if csv_len < 1 then
-                set csv_len to 1
-            end
-            set csv_index to csv_index + csv_len
-        else
-            set csv_check_index to csv_index
-            set csv_index to length(csv_bytes)
-        end
-    end
-    if csv_check_index is not nothing then
-        set csv_trigger to utf8_codepoint_at(csv_bytes, csv_check_index)
-        // Spreadsheet formula triggers and their fullwidth/sign variants:
-        // = + - @ | U+2212 minus, U+FF0B/FF0D/FF1D/FF20/FF5C.
-        if csv_trigger is 61 or csv_trigger is 43 or csv_trigger is 45 or csv_trigger is 64 or csv_trigger is 124 or csv_trigger is 8722 or csv_trigger is 65291 or csv_trigger is 65293 or csv_trigger is 65309 or csv_trigger is 65312 or csv_trigger is 65372 then
-            set csv_text to "'" + csv_text
-        end
-    end
-    set csv_text to text.replace(csv_text, "\"", "\"\"")
-    if text.contains(csv_text, ",") or text.contains(csv_text, "\"") or text.contains(csv_text, "\n") or text.contains(csv_text, "\r") then
-        give back "\"" + csv_text + "\""
-    end
-    give back csv_text
+    // Compatibility name for the single CSV cell sanitizer.
+    give back sanitize_csv_text(csv_value)
 end
 to render_csv(rcsv_view)
     set rcsv_view to safe_render_view(rcsv_view)
@@ -4677,7 +4810,19 @@ to main_with_args(mwa_args)
             if BtopState.field(mnt_options, "force", no) is yes then
                 set mnt_force to yes
             end
-            set mnt_acquired to BtopState.acquire_lock_with_force(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root, mnt_options.lock_stale_age, mnt_force)
+            try
+                set mnt_acquired to BtopState.acquire_lock_with_force(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root, mnt_options.lock_stale_age, mnt_force)
+            catch error of Error mnt_acquire_problem
+                // Acquisition can raise after creating the lock file (e.g.
+                // verification read failure). Best-effort ownership-checked
+                // release so the exception cannot leak our own lock.
+                try
+                    BtopState.release_lock_session_for_root(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
+                catch error of Error mnt_acquire_release_problem
+                    set mnt_acquire_cleanup to sanitize_display_text(mnt_acquire_release_problem.message)
+                end
+                set mnt_acquired to {ok: no, acquired: no, message: "cannot acquire lock: " + mnt_acquire_problem.message}
+            end
             if mnt_acquired.ok is no then
                 set mnt_acquired_message to sanitize_display_text(mnt_acquired.message)
                 console.error("Error: " + mnt_acquired_message)
@@ -4718,7 +4863,22 @@ to main_with_args(mwa_args)
     end
     if mnt_acquired is not nothing then
         if mnt_acquired.acquired is yes then
-            BtopState.release_lock_session_for_root(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
+            try
+                set mnt_released to BtopState.release_lock_session_for_root(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
+                if BtopState.field(mnt_released, "ok", yes) is no then
+                    set mnt_release_message to sanitize_display_text("cannot release lock: " + to_text(BtopState.field(mnt_released, "message", "unknown error")))
+                    console.error("Error: " + mnt_release_message)
+                    if mnt_run_result.ok is yes then
+                        set mnt_run_result to {ok: no, status: 1, message: mnt_release_message}
+                    end
+                end
+            catch error of Error mnt_release_problem
+                set mnt_release_message to sanitize_display_text("cannot release lock: " + mnt_release_problem.message)
+                console.error("Error: " + mnt_release_message)
+                if mnt_run_result.ok is yes then
+                    set mnt_run_result to {ok: no, status: 1, message: mnt_release_message}
+                end
+            end
         end
     end
     give back mnt_run_result
@@ -4728,23 +4888,51 @@ to main()
 end
 to exit_code(exc_result)
     import BtopState
+    // Fail closed on any non-success record: ok must be yes AND a numeric
+    // status must be exactly 0. A record such as {ok: yes, status: 2} or
+    // {ok: nothing, status: 0} must not silently exit 0.
+    set exc_failed to no
+    set exc_message to ""
     if is_record(exc_result) is yes then
-        if BtopState.field(exc_result, "ok", yes) is no then
-            set exc_message to BtopState.field(exc_result, "message", "failed")
-            if is_text(exc_message) is no then
-                set exc_message to "command failed"
-            else if text.trim(exc_message) is "" then
-                set exc_message to "command failed"
+        if BtopState.has_field(exc_result, "ok") is no then
+            set exc_failed to yes
+        else if BtopState.field(exc_result, "ok", no) is not yes then
+            set exc_failed to yes
+        end
+        if BtopState.has_field(exc_result, "status") is yes then
+            set exc_status to collections.field(exc_result, "status")
+            if is_number(exc_status) is no then
+                set exc_failed to yes
+            else if exc_status is not 0 then
+                set exc_failed to yes
             end
-            // Redblue exposes no process-exit/status API (BTOP-004). Trigger a
-            // numeric-conversion runtime error with a bounded, sanitized
-            // diagnostic rather than assert() so failure paths do not dump an
-            // assertion stack or raw caller-controlled text.
-            set exc_safe_message to bounded_error_text(sanitize_display_text(exc_message))
-            if text.trim(exc_safe_message) is "" then
-                set exc_safe_message to "command failed"
-            end
-            set exc_exit_trigger to to_number("btop-rb: " + exc_safe_message)
+        end
+        set exc_message to BtopState.field(exc_result, "message", "")
+    else if exc_result is not nothing then
+        // Non-record, non-nothing results are malformed contract violations.
+        set exc_failed to yes
+        set exc_message to "invalid command result"
+    end
+    if exc_failed is yes then
+        if is_text(exc_message) is no then
+            set exc_message to "command failed"
+        else if text.trim(exc_message) is "" then
+            set exc_message to "command failed"
+        end
+        // Redblue exposes no process-exit/status API (BTOP-004). Trigger a
+        // numeric-conversion runtime error with a bounded, sanitized
+        // diagnostic rather than assert() so failure paths do not dump an
+        // assertion stack or raw caller-controlled text.
+        set exc_safe_message to bounded_error_text(sanitize_display_text(exc_message))
+        if text.trim(exc_safe_message) is "" then
+            set exc_safe_message to "command failed"
+        end
+        set exc_exit_trigger to to_number("btop-rb: " + exc_safe_message)
+        // Fail closed even if a runtime ever made string-to-number lenient:
+        // a successful conversion would otherwise fall through to exit 0.
+        // math.floor of nothing is a type error that cannot succeed.
+        if is_number(exc_exit_trigger) is yes then
+            set exc_exit_trigger to math.floor(nothing)
         end
     end
     give back 0

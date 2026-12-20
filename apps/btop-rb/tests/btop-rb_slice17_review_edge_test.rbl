@@ -81,23 +81,20 @@ end
 test "btop slice17: descriptor-less I/O is reported and hostile paths fail closed"
     import btop_core
     import BtopState
-    set io_status to BtopState.io_hardening_status()
-    expect io_status.ok to be yes
-    expect io_status.descriptor_io to be no
-    expect io_status.no_follow_open to be no
-    expect io_status.race_free to be no
-    expect io_status.exclusive_create to be yes
-    expect io_status.atomic_rename to be yes
-    expect text.contains(io_status.message, "unavailable") to be yes
+    // Behavioural baseline: a normal fixture file still reads and is
+    // content-bound, while every hostile path below fails closed.
+    set honest_read to BtopState.read_text_status("tests/fixtures/proc/stat")
+    expect honest_read.ok to be yes
+    expect text.contains(honest_read.text, "cpu") to be yes
     for each hostile_path in ["tests/fixtures/symlink-state.ckpt", "tests/fixtures/dangling-state.ckpt", "tests/fixtures/proc", "tests/fixtures/symlink-dir/stat"]
         set hostile_read to BtopState.read_text_status(hostile_path)
         expect hostile_read.ok to be no
         expect hostile_read.text to be ""
-        set hostile_core to btop_core.read_text_status(hostile_path)
+        set hostile_core to btop_core.read_proc_text_status(hostile_path)
         expect hostile_core.ok to be no
         expect hostile_core.text to be ""
     end
-    set oversize_core to btop_core.read_text_status("tests/fixtures/proc-oversize-huge/stat")
+    set oversize_core to btop_core.read_proc_text_status("tests/fixtures/proc-oversize-huge/stat")
     expect oversize_core.ok to be no
     expect oversize_core.text to be ""
     expect text.contains(oversize_core.message, "too large") to be yes

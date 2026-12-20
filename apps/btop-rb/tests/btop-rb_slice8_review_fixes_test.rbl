@@ -58,9 +58,9 @@ end
 test "btop slice8: digit and token validators reject trailing newlines"
     import btop_core
     import BtopState
-    expect btop_core.is_digits("123") to be yes
-    expect btop_core.is_digits("123\n") to be no
-    expect btop_core.is_digits("123\r\n") to be no
+    expect BtopState.integer_or_value("123", -1) to be 123
+    expect BtopState.integer_or_value("123\n", -1) to be -1
+    expect BtopState.integer_or_value("123\r\n", -1) to be -1
     expect btop_core.is_core_name("cpu12") to be yes
     expect btop_core.is_core_name("cpu12\n") to be no
     expect btop_core.is_task_counts("2/3") to be yes
@@ -93,7 +93,7 @@ test "btop slice8: TUI key and message text is bounded and sanitized"
     set esc to bytes.text([27])
     set state to btop_core.initial_state(60, 8)
     set state to btop_core.apply_key(state, esc + "[31m" + long_text, 0)
-    expect btop_core.has_control_chars(state.message) to be no
+    expect btop_core.display_has_control_chars(state.message) to be no
     expect length(state.message) <= 256 to be yes
     set memory to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
     set history to btop_core.initial_history(4)
@@ -103,11 +103,11 @@ test "btop slice8: TUI key and message text is bounded and sanitized"
     set huge_state.message to long_text + "\n" + esc + "[2J"
     set safe_state to btop_core.safe_render_state(huge_state)
     expect length(safe_state.message) <= 256 to be yes
-    expect btop_core.has_control_chars(safe_state.message) to be no
+    expect btop_core.display_has_control_chars(safe_state.message) to be no
     set screen to btop_core.render_screen(view, huge_state)
-    for each line in btop_core.split_lines(screen)
+    for each line in btop_core.split_lines_text(screen)
         expect length(line) <= 52 to be yes
-        expect btop_core.has_control_chars(line) to be no
+        expect btop_core.display_has_control_chars(line) to be no
     end
 end
 
@@ -141,10 +141,10 @@ test "btop slice8: Unicode line separators are sanitized in text and CSV"
     set sep2028 to bytes.text([226, 128, 168])
     set sep2029 to bytes.text([226, 128, 169])
     set mixed to "A" + sep2028 + "B" + sep2029 + "C"
-    expect btop_core.has_control_chars(sep2028) to be yes
-    expect btop_core.has_control_chars(sep2029) to be yes
+    expect btop_core.display_has_control_chars(sep2028) to be yes
+    expect btop_core.display_has_control_chars(sep2029) to be yes
     expect btop_core.sanitize_display_text(mixed) to be "A?B?C"
     expect btop_core.csv_escape(mixed) to be "A?B?C"
-    expect BtopState.has_control_chars(mixed) to be yes
+    expect BtopState.state_has_control_chars(mixed) to be yes
     expect BtopState.sanitize_state_text(mixed) to be "A?B?C"
 end

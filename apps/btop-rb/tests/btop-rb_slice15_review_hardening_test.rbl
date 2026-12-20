@@ -69,7 +69,7 @@ test "btop slice15: path validation rejects trimmed and raw control mismatches"
         expect BtopState.path_is_safe(padded) to be no
         expect BtopState.path_valid(padded) to be no
         expect BtopState.read_text_status(padded).ok to be no
-        expect btop_core.path_is_safe(padded) to be no
+        expect BtopState.path_is_safe(padded) to be no
     end
     expect BtopState.path_is_safe("tests/fixtures/proc/stat") to be yes
     set reset_padded to {reset_history: yes, history: " tests/fixtures/tmp-btop-s15-reset.ckpt ", force: yes}

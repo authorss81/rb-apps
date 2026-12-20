@@ -129,20 +129,20 @@ end
 test "btop slice31: constant-time comparison pads to fixed width and caps input"
     set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
     import BtopState
-    expect BtopState.constant_time_equal("", "") to be yes
-    expect BtopState.constant_time_equal("", "a") to be no
-    expect BtopState.constant_time_equal("abc", "abc") to be yes
-    expect BtopState.constant_time_equal("abc", "abd") to be no
-    expect BtopState.constant_time_equal("abc", "abcd") to be no
-    expect BtopState.constant_time_equal("", nothing) to be no
-    expect BtopState.constant_time_equal(nothing, "") to be no
+    expect BtopState.checksum_corruption_equal("", "") to be yes
+    expect BtopState.checksum_corruption_equal("", "a") to be no
+    expect BtopState.checksum_corruption_equal("abc", "abc") to be yes
+    expect BtopState.checksum_corruption_equal("abc", "abd") to be no
+    expect BtopState.checksum_corruption_equal("abc", "abcd") to be no
+    expect BtopState.checksum_corruption_equal("", nothing) to be no
+    expect BtopState.checksum_corruption_equal(nothing, "") to be no
     // Every single-byte position difference is detected across a checksum-size input.
     set s31_hash_a to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    expect BtopState.constant_time_equal(s31_hash_a, s31_hash_a) to be yes
+    expect BtopState.checksum_corruption_equal(s31_hash_a, s31_hash_a) to be yes
     set s31_hash_b to "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    expect BtopState.constant_time_equal(s31_hash_a, s31_hash_b) to be no
+    expect BtopState.checksum_corruption_equal(s31_hash_a, s31_hash_b) to be no
     set s31_hash_c to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
-    expect BtopState.constant_time_equal(s31_hash_a, s31_hash_c) to be no
+    expect BtopState.checksum_corruption_equal(s31_hash_a, s31_hash_c) to be no
     // Inputs longer than the fixed comparison budget fail closed.
     set s31_long_a to ""
     set s31_repeat_i to 0
@@ -151,10 +151,10 @@ test "btop slice31: constant-time comparison pads to fixed width and caps input"
         set s31_repeat_i to s31_repeat_i + 1
     end
     expect length(s31_long_a) is 1025 to be yes
-    expect BtopState.constant_time_equal(s31_long_a, s31_long_a) to be no
+    expect BtopState.checksum_corruption_equal(s31_long_a, s31_long_a) to be no
     set s31_pad_len to 1024
     set s31_at_cap to text.slice(s31_long_a, 0, s31_pad_len)
-    expect BtopState.constant_time_equal(s31_at_cap, s31_at_cap) to be yes
+    expect BtopState.checksum_corruption_equal(s31_at_cap, s31_at_cap) to be yes
 end
 
 test "btop slice31: managed detection requires strict full-file checkpoint validity"
@@ -253,15 +253,12 @@ end
 test "btop slice31: descriptor-less I/O reports fail-closed mitigations"
     set tmp_run_nonce_6 to text.replace(uuid.generate(), "-", "")
     import BtopState
-    set s31_io to BtopState.io_hardening_status()
-    expect s31_io.ok to be yes
-    expect s31_io.descriptor_io to be no
-    expect s31_io.no_follow_open to be no
-    expect s31_io.race_free to be no
-    expect s31_io.fail_closed_lstat to be yes
-    expect s31_io.content_digest_bound to be yes
-    expect s31_io.post_read_relstat to be yes
-    expect text.contains(s31_io.message, "unavailable") to be yes
+    // Observable content-binding checks replace capability-report literals:
+    // a real fixture read succeeds, and digest-mismatch/missing-digest
+    // comparisons fail closed below.
+    set s31_honest_read to BtopState.read_text_status("tests/fixtures/proc/stat")
+    expect s31_honest_read.ok to be yes
+    expect text.contains(s31_honest_read.text, "cpu") to be yes
     // Digest binding is mandatory and rejects missing/empty digests.
     set s31_bound to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: "abc", volatile_proc: no}
     set s31_nodigest to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: nothing, volatile_proc: no}

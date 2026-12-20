@@ -1,0 +1,145 @@
+// Btop-rb Slice 39 review hardening: bounded line/token/parser input caps,
+// canonical path validation shared by path_is_safe/path_valid, non-finite
+// truncate limits, and proc-exemption pathname/symlink bypass refusal.
+
+test "btop slice39: line splitters cap newline floods and preserve edge lines"
+    import btop_core
+    set s39_nl_bytes to []
+    repeat 9000 times
+        set s39_nl_bytes to push(s39_nl_bytes, 10)
+    end
+    set s39_nl_result to btop_core.split_lines_bytes(s39_nl_bytes)
+    expect s39_nl_result.truncated to be yes
+    expect length(s39_nl_result.lines) to be 8192
+    expect s39_nl_result.lines[0] to be []
+    set s39_nl_parts to []
+    repeat 9000 times
+        set s39_nl_parts to push(s39_nl_parts, "")
+    end
+    set s39_nl_text to text.join(s39_nl_parts, "\n")
+    set s39_nl_text_result to btop_core.split_lines_status(s39_nl_text)
+    expect s39_nl_text_result.truncated to be yes
+    expect length(s39_nl_text_result.lines) to be 8192
+    expect btop_core.split_lines_status("a\n").lines to be ["a", ""]
+    expect btop_core.split_lines_bytes([65, 10]).lines to be [[65], []]
+    expect btop_core.split_lines_status("a\nb").truncated to be no
+end
+
+test "btop slice39: public proc parsers and tokenizer fail closed on huge character input"
+    import btop_core
+    set s39_chunk to ""
+    repeat 1000 times
+        set s39_chunk to s39_chunk + "0"
+    end
+    set s39_parts to []
+    repeat 1001 times
+        set s39_parts to push(s39_parts, s39_chunk)
+    end
+    set s39_big to text.join(s39_parts, "")
+    expect length(s39_big) > 1000000 to be yes
+    set s39_mem to btop_core.parse_meminfo(s39_big)
+    expect s39_mem.invalid to be yes
+    expect s39_mem.total to be 0
+    set s39_load to btop_core.parse_loadavg(s39_big)
+    expect s39_load.one to be 0
+    expect s39_load.total_tasks to be 0
+    set s39_uptime to btop_core.parse_uptime(s39_big)
+    expect s39_uptime.seconds to be 0
+    // Tokenizer pre-caps characters before byte materialization and reports
+    // truncation for an over-cap multibyte stream.
+    set s39_multi_chunk to ""
+    repeat 1000 times
+        set s39_multi_chunk to s39_multi_chunk + bytes.text([195, 169])
+    end
+    set s39_multi_parts to []
+    repeat 70 times
+        set s39_multi_parts to push(s39_multi_parts, s39_multi_chunk)
+    end
+    set s39_multi_big to text.join(s39_multi_parts, "")
+    set s39_words to btop_core.split_words_status(s39_multi_big)
+    expect s39_words.truncated to be yes
+    expect length(s39_words.words) <= 1024 to be yes
+    expect btop_core.split_words_status("a b").truncated to be no
+end
+
+test "btop slice39: path_is_safe and path_valid reject all non-canonical forms"
+    import BtopState
+    import btop_core
+    for each s39_bad_path in [".", "..", "./x", "x/./y", "x/", "x/y/", "x//y", " /x", "x ", "/./x"]
+        expect BtopState.path_is_safe(s39_bad_path) to be no
+        expect BtopState.path_valid(s39_bad_path) to be no
+        expect BtopState.path_is_safe(s39_bad_path) to be no
+    end
+    expect BtopState.path_has_traversal("a/./b") to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/./stat") to be yes
+    expect BtopState.path_is_safe("/") to be yes
+    expect BtopState.path_is_safe("tests/fixtures/proc/stat") to be yes
+    expect BtopState.path_valid("tests/fixtures/proc/stat") to be yes
+    expect BtopState.path_stat_status("tests/fixtures/./proc/stat").ok to be no
+    expect BtopState.path_stat_status("tests/fixtures/proc/stat/").ok to be no
+    expect BtopState.path_stat_status("tests/fixtures/proc/stat").ok to be yes
+end
+
+test "btop slice39: proc volatility exemption rejects pathname and symlink-root bypasses"
+    import BtopState
+    set s39_root to "tests/fixtures/proc"
+    expect BtopState.is_volatile_kernel_path_for_root(s39_root + "/stat", s39_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root(s39_root + "/1234/stat", s39_root) to be yes
+    expect BtopState.is_volatile_kernel_path_for_root("./stat", ".") to be no
+    expect BtopState.is_volatile_kernel_path_for_root(s39_root + "/stat", s39_root + "/") to be no
+    expect BtopState.is_volatile_kernel_path_for_root(s39_root + "/stat", s39_root + "/.") to be no
+    expect BtopState.is_volatile_kernel_path_for_root(s39_root + "/./stat", s39_root) to be no
+    expect BtopState.is_volatile_kernel_path_for_root(s39_root + "/stat/", s39_root) to be no
+    expect BtopState.is_volatile_kernel_path_for_root(s39_root + "//stat", s39_root) to be no
+    expect BtopState.is_volatile_kernel_path_for_root("tests/fixtures/symlink-dir/stat", "tests/fixtures/symlink-dir") to be no
+    set s39_bad_stat to BtopState.path_stat_status_for_root(s39_root + "/./stat", s39_root)
+    expect s39_bad_stat.ok to be no
+    expect s39_bad_stat.volatile_proc to be no
+    set s39_sym_root_stat to BtopState.path_stat_status_for_root("tests/fixtures/symlink-dir/stat", "tests/fixtures/symlink-dir")
+    expect s39_sym_root_stat.volatile_proc to be no
+    set s39_sym_read to BtopState.read_text_status_limited_for_root("tests/fixtures/symlink-dir/stat", 1000, "tests/fixtures/symlink-dir")
+    expect s39_sym_read.ok to be no
+    expect text.contains(s39_sym_read.message, "invalid path") to be yes
+    expect BtopState.proc_root_normalized(s39_root + "//x") to be ""
+end
+
+test "btop slice39: proc root canonicalization rejects empty interior segments"
+    import btop_core
+    import BtopState
+    expect btop_core.proc_root_path("tests/fixtures/proc///") to be "tests/fixtures/proc"
+    expect btop_core.proc_root_path("tests/fixtures//proc") to be ""
+    expect btop_core.proc_root_path("tests/fixtures/./proc") to be ""
+    expect btop_core.proc_root_path("./proc") to be ""
+    expect BtopState.proc_root_normalized("tests/fixtures//proc") to be ""
+end
+
+test "btop slice39: truncate_text_bytes clamps non-finite limits and huge finite values"
+    import BtopState
+    expect BtopState.truncate_text_bytes("abcdef", nothing) to be ""
+    expect BtopState.truncate_text_bytes("abcdef", -1) to be ""
+    set s39_inf to nothing
+    try
+        set s39_inf to 1.0 / 0.0
+    catch s39_inf_error
+        set s39_inf to nothing
+    end
+    if s39_inf is not nothing then
+        expect BtopState.truncate_text_bytes("abcdef", s39_inf) to be "abcdef"
+        expect length(bytes.from_text(BtopState.truncate_text_bytes("abcdef", s39_inf))) <= 5000000 to be yes
+    end
+    expect BtopState.truncate_text_bytes(bytes.text([195, 169]) + "x", 2) to be bytes.text([195, 169])
+    // Finite limit beyond the state byte ceiling is clamped without error.
+    expect BtopState.truncate_text_bytes("abcdef", 1.0e308) to be "abcdef"
+end
+
+test "btop slice39: CSV control neutralization composes with formula escaping"
+    import btop_core
+    set s39_sanitized to btop_core.sanitize_csv_text(bytes.text([9]) + "=cmd" + bytes.text([13, 10]) + "x")
+    expect text.contains(s39_sanitized, bytes.text([9])) to be no
+    expect text.contains(s39_sanitized, bytes.text([13])) to be no
+    expect text.contains(s39_sanitized, bytes.text([10])) to be no
+    expect btop_core.csv_escape("=cmd") to be "'=cmd"
+    expect btop_core.csv_escape("+cmd") to be "'+cmd"
+    expect btop_core.csv_escape("-1") to be "'-1"
+    expect btop_core.csv_escape("@sum") to be "'@sum"
+end

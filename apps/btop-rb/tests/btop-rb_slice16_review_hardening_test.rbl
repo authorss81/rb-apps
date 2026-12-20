@@ -111,9 +111,13 @@ test "btop slice16: lock release detaches and verifies without leftovers"
         end
     end
     expect length(leftovers) to be 0
-    set io_status to BtopState.io_hardening_status()
-    expect io_status.descriptor_io to be no
-    expect io_status.race_free to be no
-    expect io_status.exclusive_create to be yes
-    expect io_status.atomic_rename to be yes
+    // Observable exclusive-create and symlink-refusal behaviour replaces
+    // assertions on capability-report literals.
+    set io_existing to "tests/fixtures/tmp-btop-s16-" + rel_nonce + "-existing.txt"
+    BtopState.remove_file_quiet(io_existing)
+    files.write(io_existing, "keep\n")
+    expect BtopState.write_exclusive_file(io_existing, "clobber").ok to be no
+    expect files.read(io_existing) to be "keep\n"
+    expect BtopState.write_exclusive_file("tests/fixtures/symlink-state.ckpt", "nope").ok to be no
+    BtopState.remove_file_quiet(io_existing)
 end

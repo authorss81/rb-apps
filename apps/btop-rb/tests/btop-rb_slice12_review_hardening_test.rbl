@@ -36,11 +36,11 @@ test "btop slice12: symlinked parent directories are rejected for state paths"
     set bad_parent to "tests/fixtures/symlink-dir/stat"
     expect BtopState.path_is_safe(bad_parent) to be no
     expect BtopState.path_valid(bad_parent) to be no
-    expect btop_core.path_is_safe(bad_parent) to be no
+    expect BtopState.path_is_safe(bad_parent) to be no
     expect BtopState.read_text_status(bad_parent).ok to be no
     expect text.contains(BtopState.read_text_status(bad_parent).message, "invalid path") to be yes
-    expect btop_core.read_text_status(bad_parent).ok to be no
-    expect text.contains(btop_core.read_text_status(bad_parent).message, "invalid path") to be yes
+    expect btop_core.read_proc_text_status(bad_parent).ok to be no
+    expect text.contains(btop_core.read_proc_text_status(bad_parent).message, "invalid path") to be yes
     set history to btop_core.initial_history(2)
     set options to btop_core.parse_args(["--capacity=2", "--interval=0", "--no-lock"])
     set payload to BtopState.checkpoint_payload(history, options)
@@ -69,7 +69,7 @@ test "btop slice12: symlink, dangling symlink, and directory lock paths are refu
     set dangling_state to BtopState.read_text_status("tests/fixtures/dangling-state.ckpt")
     expect dangling_state.ok to be no
     expect text.contains(dangling_state.message, "not a regular file") to be yes
-    set dangling_core to btop_core.read_text_status("tests/fixtures/dangling-state.ckpt")
+    set dangling_core to btop_core.read_proc_text_status("tests/fixtures/dangling-state.ckpt")
     expect dangling_core.ok to be no
     expect text.contains(dangling_core.message, "not a regular file") to be yes
 end
@@ -132,7 +132,7 @@ test "btop slice12: sanitizer and truncation handle UTF-8, bidi, C1 and zero-wid
     set c1 to bytes.text([194, 133])
     set mixed to "A" + rlo + c1 + "B"
     set clean to btop_core.sanitize_display_text(mixed)
-    expect btop_core.has_control_chars(clean) to be no
+    expect btop_core.display_has_control_chars(clean) to be no
     expect clean to be "A??B"
     expect BtopState.sanitize_state_text(mixed) to be clean
     expect btop_core.truncate_display_text("e" + combining + wide + "Z", 3) to be "e" + combining + wide

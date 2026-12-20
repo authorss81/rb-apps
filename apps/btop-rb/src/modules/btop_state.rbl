@@ -55,6 +55,7 @@ module BtopState
     constant MAX_HEARTBEAT_SKEW to 3600
     constant MAX_STATE_TEXT_LENGTH to 256
     constant MAX_STATE_PATH_LENGTH to 4096
+    constant MAX_STATE_PATH_COMPONENTS to 32
     constant MAX_STATE_ERRORS to 128
     constant MAX_STATE_ERROR_LENGTH to 512
     constant MAX_LOCK_RECORDS to 1024
@@ -75,25 +76,45 @@ module BtopState
 
     // ---- Small defensive helpers -----------------------------------------
 
+    to text_chars(text_chars_value)
+        // Explicit UTF-8 character (codepoint) count unit for slicing and
+        // character budgets. Never mix this with text_bytes for byte caps.
+        if is_text(text_chars_value) is no then
+            give back 0
+        end
+        give back length(text_chars_value)
+    end
+
+    to text_bytes(text_bytes_value)
+        // Explicit UTF-8 byte count unit for allocation/input byte budgets.
+        if is_text(text_bytes_value) is no then
+            give back 0
+        end
+        give back length(bytes.from_text(text_bytes_value))
+    end
+
     to trim_trailing_slashes(trim_trailing_slashes_value)
         if is_text(trim_trailing_slashes_value) is no then
             give back to_text(trim_trailing_slashes_value)
         end
         set trim_trailing_slashes_text to trim_trailing_slashes_value
-        set trim_trailing_slashes_length to length(trim_trailing_slashes_text)
-        if trim_trailing_slashes_length <= 1 then
+        set trim_trailing_slashes_chars to text_chars(trim_trailing_slashes_text)
+        if trim_trailing_slashes_chars <= 1 then
             give back trim_trailing_slashes_text
         end
+        // Trailing slashes are ASCII (one byte, one char), so the byte scan
+        // yields the same count as a character scan for this removed suffix.
         set trim_trailing_slashes_bytes to bytes.from_text(trim_trailing_slashes_text)
-        set trim_trailing_slashes_index to length(trim_trailing_slashes_bytes)
+        set trim_trailing_slashes_byte_count to length(trim_trailing_slashes_bytes)
+        set trim_trailing_slashes_index to trim_trailing_slashes_byte_count
         while trim_trailing_slashes_index > 1 and trim_trailing_slashes_bytes[trim_trailing_slashes_index - 1] is 47
             set trim_trailing_slashes_index to trim_trailing_slashes_index - 1
         end
-        if trim_trailing_slashes_index is length(trim_trailing_slashes_bytes) then
+        if trim_trailing_slashes_index is trim_trailing_slashes_byte_count then
             give back trim_trailing_slashes_text
         end
-        set trim_trailing_slashes_removed to length(trim_trailing_slashes_bytes) - trim_trailing_slashes_index
-        give back text.slice(trim_trailing_slashes_text, 0, trim_trailing_slashes_length - trim_trailing_slashes_removed)
+        set trim_trailing_slashes_removed_chars to trim_trailing_slashes_byte_count - trim_trailing_slashes_index
+        give back text.slice(trim_trailing_slashes_text, 0, trim_trailing_slashes_chars - trim_trailing_slashes_removed_chars)
     end
 
     to proc_root_is_host(prih_root)
@@ -109,16 +130,6 @@ module BtopState
             give back yes
         end
         give back no
-    end
-
-    to clone_list_without_last(clwl_values)
-        set clwl_out to []
-        set clwl_i to 0
-        while clwl_i < length(clwl_values) - 1
-            set clwl_out to push(clwl_out, clwl_values[clwl_i])
-            set clwl_i to clwl_i + 1
-        end
-        give back clwl_out
     end
 
     to clone_node_budget()
@@ -272,7 +283,7 @@ module BtopState
         // release remain check-then-use at the syscall boundary. Writes use
         // create_exclusive plus rename and lock release moves the directory
         // entry to a fresh exclusive name before verifying ownership.
-        give back {ok: yes, descriptor_io: no, no_follow_open: no, exclusive_create: yes, atomic_rename: yes, race_free: no, fail_closed_lstat: yes, content_digest_bound: yes, post_read_relstat: yes, checkpoint_trusted: no, checkpoint_authenticated: no, checkpoint_trust: "untrusted", message: "path-based state I/O narrowed by fail-closed lstat, content-digest binding, post-read re-lstat, create_exclusive and atomic rename, but descriptor identity binding is unavailable in core; checkpoints are untrusted input because unkeyed checksums are not authentication"}
+        give back {ok: yes, descriptor_io: no, no_follow_open: no, exclusive_create: yes, atomic_rename: yes, race_free: no, fail_closed_lstat: yes, content_digest_bound: yes, post_read_relstat: yes, checkpoint_trusted: no, checkpoint_authenticated: no, checkpoint_trust: "untrusted", message: "path-based state I/O narrowed by fail-closed lstat, hash-of-path content-digest re-read binding (not descriptor identity), post-read re-lstat, create_exclusive and atomic rename; residual TOCTOU remains between post-read relstat and consumer open, and descriptor identity binding is unavailable in core; checkpoints are untrusted input because unkeyed checksums are not authentication"}
     end
 
     to corruption_digest_equal(cde_left, cde_right)
@@ -302,14 +313,6 @@ module BtopState
             set cde_index to cde_index + 1
         end
         give back cde_difference is 0
-    end
-
-    to constant_time_equal(cte_left, cte_right)
-        // Deprecated compatibility alias. The historical name over-promised:
-        // this is NOT a constant-time or security primitive. New code must call
-        // corruption_digest_equal or checksum_corruption_equal for unkeyed
-        // corruption checks; never use it for secrets, sessions, or ownership.
-        give back corruption_digest_equal(cte_left, cte_right)
     end
 
     to checksum_corruption_equal(cce_left, cce_right)
@@ -346,22 +349,6 @@ module BtopState
             give back no
         end
         give back yes
-    end
-
-    to temp_identity_tokens(tit_pid)
-        set tit_result to {ok: no, start: "", boot_sig: ""}
-        if proc_root_is_host("/proc") is no then
-            give back tit_result
-        end
-        set tit_identity to proc_identity(tit_pid, "/proc")
-        if tit_identity.available is no or tit_identity.start_time is "" then
-            give back tit_result
-        end
-        set tit_boot_hash to text.replace(hash.sha256(tit_identity.boot_id), "-", "")
-        set tit_result.ok to yes
-        set tit_result.start to tit_identity.start_time
-        set tit_result.boot_sig to text.slice(tit_boot_hash, 0, 16)
-        give back tit_result
     end
 
     to field(field_record, field_name, field_fallback)
@@ -527,7 +514,7 @@ module BtopState
         if length(number_or_value_text) > STATE_MAX_NUMBER_TEXT_LENGTH then
             give back number_or_value_fallback
         end
-        if not regex.is_match(number_or_value_text, "\\A[+-]?[0-9]+(\\.[0-9]+)?\\z") then
+        if not regex.is_match(number_or_value_text, "\\A-?[0-9]+(\\.[0-9]+)?\\z") then
             give back number_or_value_fallback
         end
         // Reject out-of-range decimal tokens from their exact text before
@@ -586,7 +573,7 @@ module BtopState
         if length(iov_text) > STATE_MAX_NUMBER_TEXT_LENGTH then
             give back iov_fallback
         end
-        if not regex.is_match(iov_text, "\\A[+-]?[0-9]+\\z") then
+        if not regex.is_match(iov_text, "\\A-?[0-9]+\\z") then
             give back iov_fallback
         end
         set iov_parsed to number_or_value(iov_text, nothing)
@@ -893,9 +880,11 @@ module BtopState
         give back decode_utf8_at(uva_bytes, uva_index).ok
     end
 
-    to has_control_chars(has_control_chars_value)
+    to state_has_control_chars(has_control_chars_value)
+        // Fail closed on wrong types: non-text input cannot be proven free of
+        // control characters.
         if is_text(has_control_chars_value) is no then
-            give back no
+            give back yes
         end
         set has_control_chars_bytes to bytes.from_text(has_control_chars_value)
         set has_control_chars_index to 0
@@ -924,7 +913,7 @@ module BtopState
         if is_text(twl_value) is no then
             give back no
         end
-        if has_control_chars(twl_value) is yes then
+        if state_has_control_chars(twl_value) is yes then
             give back no
         end
         if length(bytes.from_text(twl_value)) > twl_limit then
@@ -935,6 +924,9 @@ module BtopState
 
     to core_slot_name_valid(csn_name)
         if is_text(csn_name) is no then
+            give back no
+        end
+        if length(csn_name) > 32 then
             give back no
         end
         give back regex.is_match(csn_name, "\\Acpu[0-9]{1,4}\\z")
@@ -963,6 +955,27 @@ module BtopState
         give back no
     end
 
+    to path_component_count(pcc_value)
+        // Count non-empty slash-separated components without allocating a
+        // split list, so an oversized path cannot amplify component work.
+        if is_text(pcc_value) is no then
+            give back 0
+        end
+        set pcc_count to 0
+        set pcc_in_component to no
+        for each pcc_byte in bytes.from_text(pcc_value)
+            if pcc_byte is 47 then
+                set pcc_in_component to no
+            else
+                if pcc_in_component is no then
+                    set pcc_count to pcc_count + 1
+                    set pcc_in_component to yes
+                end
+            end
+        end
+        give back pcc_count
+    end
+
     to path_has_traversal(pht_value)
         if is_text(pht_value) is no then
             give back yes
@@ -973,36 +986,102 @@ module BtopState
         if path_rejects_backslash(pht_value) is yes then
             give back yes
         end
+        if path_component_count(pht_value) > MAX_STATE_PATH_COMPONENTS then
+            give back yes
+        end
         for each pht_segment in text.split(pht_value, "/")
-            if pht_segment is ".." then
+            if pht_segment is ".." or pht_segment is "." then
                 give back yes
             end
         end
         give back no
     end
 
+    to path_is_canonical_lexical(pcl_value)
+        // Lexically strict path form shared by state validation, proc root
+        // matching, and stat preflights. Rejects whitespace padding, control
+        // characters, backslashes, '.'/'..' segments, trailing slashes (except
+        // the root itself), and empty interior segments such as '//'.
+        if is_text(pcl_value) is no then
+            give back no
+        end
+        if length(pcl_value) > MAX_STATE_PATH_LENGTH then
+            give back no
+        end
+        if length(bytes.from_text(pcl_value)) > MAX_STATE_PATH_LENGTH then
+            give back no
+        end
+        if state_has_control_chars(pcl_value) is yes then
+            give back no
+        end
+        if pcl_value is "" then
+            give back no
+        end
+        if text.trim(pcl_value) is not pcl_value then
+            give back no
+        end
+        if path_rejects_backslash(pcl_value) is yes then
+            give back no
+        end
+        if path_has_traversal(pcl_value) is yes then
+            give back no
+        end
+        if pcl_value is "/" then
+            give back yes
+        end
+        if text.ends_with(pcl_value, "/") is yes then
+            give back no
+        end
+        set pcl_parts to text.split(pcl_value, "/")
+        set pcl_absolute to text.starts_with(pcl_value, "/")
+        set pcl_index to 0
+        for each pcl_segment in pcl_parts
+            if pcl_segment is "" then
+                if pcl_index is not 0 or pcl_absolute is no then
+                    give back no
+                end
+            end
+            set pcl_index to pcl_index + 1
+        end
+        give back yes
+    end
+
     to path_parent_has_symlink(pphs_value)
         // Walk existing parent components with lstat so a symlinked directory
         // component cannot redirect state I/O outside the intended location.
+        // Fail closed on non-text input.
         if is_text(pphs_value) is no then
-            give back no
+            give back yes
         end
         if length(pphs_value) > MAX_STATE_PATH_LENGTH then
+            give back yes
+        end
+        if state_has_control_chars(pphs_value) is yes then
             give back yes
         end
         if path_rejects_backslash(pphs_value) is yes then
             give back yes
         end
+        if path_has_traversal(pphs_value) is yes then
+            give back yes
+        end
         set pphs_clean to text.trim(pphs_value)
+        // Reject non-canonical whitespace-padded input so validation and the
+        // caller's eventual syscall always operate on identical path bytes.
+        if pphs_value is not pphs_clean then
+            give back yes
+        end
         if pphs_clean is "" then
             give back no
         end
         if length(bytes.from_text(pphs_clean)) > MAX_STATE_PATH_LENGTH then
             give back yes
         end
-        // Validate separators through the shared policy above before
-        // extracting the parent so mixed separator paths fail closed.
-        set pphs_clean to text.replace(pphs_clean, "\\", "/")
+        if path_component_count(pphs_clean) > MAX_STATE_PATH_COMPONENTS then
+            give back yes
+        end
+        // Backslashes were already rejected above, so the normalized path is
+        // exactly pphs_clean; do not re-normalize separators (dead policy).
         set pphs_slash to text.last_index_of(pphs_clean, "/")
         if pphs_slash is nothing then
             give back no
@@ -1018,12 +1097,17 @@ module BtopState
         if pphs_parent is "/" then
             give back no
         end
+        // Re-walk every ancestor on each call. Caching the decision (even keyed
+        // by the immediate parent signature + one-second generation) can serve
+        // stale "safe" results after an ancestor is swapped for a symlink
+        // within the same second; correctness wins over the syscall savings.
         set pphs_absolute to text.starts_with(pphs_parent, "/")
         set pphs_prefix to ""
         if pphs_absolute is yes then
             set pphs_prefix to "/"
         end
-        for each pphs_segment in text.split(text.replace(pphs_parent, "\\", "/"), "/")
+        set pphs_result to no
+        for each pphs_segment in text.split(pphs_parent, "/")
             if pphs_segment is not "" and pphs_segment is not "." then
                 if pphs_prefix is "/" then
                     set pphs_prefix to pphs_prefix + pphs_segment
@@ -1055,70 +1139,43 @@ module BtopState
                     set pphs_is_symlink to field(pphs_record, "is_symlink", no)
                     set pphs_kind to to_text(field(pphs_record, "kind", ""))
                     if pphs_is_symlink is yes or pphs_kind is not "directory" then
-                        give back yes
+                        set pphs_result to yes
+                        break
                     end
                 else
                     // Fail closed on every lstat error other than explicit
                     // ENOENT: permission/race/NotADirectory/NUL errors must
                     // never be treated as a safe absent parent component.
                     if pphs_missing is no then
-                        give back yes
+                        set pphs_result to yes
+                        break
                     end
                     try
                         if files.exists(pphs_prefix) is yes then
-                            give back yes
+                            set pphs_result to yes
+                            break
                         end
                     catch pphs_exists_problem
-                        give back yes
+                        set pphs_result to yes
+                        break
                     end
                 end
             end
         end
-        give back no
+        give back pphs_result
     end
 
     to path_is_safe(pis_value)
-        if is_text(pis_value) is no then
-            give back no
-        end
-        if length(pis_value) > MAX_STATE_PATH_LENGTH then
-            give back no
-        end
-        if length(bytes.from_text(pis_value)) > MAX_STATE_PATH_LENGTH then
-            give back no
-        end
-        if has_control_chars(pis_value) is yes then
-            give back no
-        end
-        set pis_clean to text.trim(pis_value)
-        if pis_clean is "" then
-            give back no
-        end
-        // Validation and callers must agree on the exact path bytes: reject
-        // whitespace-padded paths instead of validating the trimmed form and
-        // then operating on the untrimmed original.
-        if pis_value is not pis_clean then
-            give back no
-        end
-        if length(pis_clean) > MAX_STATE_PATH_LENGTH then
-            give back no
-        end
-        if length(bytes.from_text(pis_clean)) > MAX_STATE_PATH_LENGTH then
-            give back no
-        end
-        if has_control_chars(pis_clean) is yes then
-            give back no
-        end
-        if path_rejects_backslash(pis_clean) is yes then
-            give back no
-        end
-        if path_has_traversal(pis_clean) is yes then
+        // Exported safety predicate shares the full canonical lexical check
+        // with path_valid so callers cannot bypass '.'/trailing-slash/empty
+        // segment rejection by calling path_is_safe directly.
+        if path_is_canonical_lexical(pis_value) is no then
             give back no
         end
         // Every externally supplied path must have real parent directories
         // that lstat confirms are actual directories. The internal /proc PID
         // identity reader below has its own dedicated scoped read path.
-        if path_parent_has_symlink(pis_clean) is yes then
+        if path_parent_has_symlink(pis_value) is yes then
             give back no
         end
         give back yes
@@ -1165,25 +1222,47 @@ module BtopState
         if is_number(truncate_text_bytes_cap) is no then
             set truncate_text_bytes_cap to 0
         end
-        if truncate_text_bytes_cap is not truncate_text_bytes_cap or truncate_text_bytes_cap < 0 then
+        // Clamp NaN and both infinities (and any out-of-range limit) to a
+        // finite bound before math.floor: math.floor(Infinity) stays Infinity
+        // and would otherwise disable the byte budget and return full input.
+        if truncate_text_bytes_cap is not truncate_text_bytes_cap then
             set truncate_text_bytes_cap to 0
+        else if truncate_text_bytes_cap < 0 then
+            set truncate_text_bytes_cap to 0
+        else if truncate_text_bytes_cap > MAX_STATE_BYTES then
+            set truncate_text_bytes_cap to MAX_STATE_BYTES
         end
         set truncate_text_bytes_cap to math.floor(truncate_text_bytes_cap)
-        if length(bytes.from_text(truncate_text_bytes_value)) <= truncate_text_bytes_cap then
-            give back truncate_text_bytes_value
+        // Pre-cap the character count to limit+1 BEFORE byte materialization
+        // and slices so a direct call with a huge string cannot force an O(n)
+        // allocation or O(n log n) full-prefix scans before the cap applies.
+        if truncate_text_bytes_cap < 1 then
+            give back ""
         end
-        set truncate_text_bytes_low to 0
-        set truncate_text_bytes_high to length(truncate_text_bytes_value)
-        while truncate_text_bytes_low < truncate_text_bytes_high
-            set truncate_text_bytes_mid to math.floor((truncate_text_bytes_low + truncate_text_bytes_high + 1) / 2)
-            set truncate_text_bytes_prefix to text.slice(truncate_text_bytes_value, 0, truncate_text_bytes_mid)
-            if length(bytes.from_text(truncate_text_bytes_prefix)) <= truncate_text_bytes_cap then
-                set truncate_text_bytes_low to truncate_text_bytes_mid
+        set truncate_text_bytes_char_cap to truncate_text_bytes_cap + 1
+        set truncate_text_bytes_bounded to truncate_text_bytes_value
+        if text_chars(truncate_text_bytes_bounded) > truncate_text_bytes_char_cap then
+            set truncate_text_bytes_bounded to text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_char_cap)
+        end
+        set truncate_text_bytes_bytes to bytes.from_text(truncate_text_bytes_bounded)
+        if length(truncate_text_bytes_bytes) <= truncate_text_bytes_cap then
+            give back truncate_text_bytes_bounded
+        end
+        // The bounded input is at most cap+1 characters, so this binary search
+        // and its prefix slices are capped by the limit regardless of how
+        // large the original input was.
+        set truncate_text_bytes_out_low to 0
+        set truncate_text_bytes_out_high to text_chars(truncate_text_bytes_bounded)
+        while truncate_text_bytes_out_low < truncate_text_bytes_out_high
+            set truncate_text_bytes_out_mid to math.floor((truncate_text_bytes_out_low + truncate_text_bytes_out_high + 1) / 2)
+            set truncate_text_bytes_out_prefix to text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_out_mid)
+            if length(bytes.from_text(truncate_text_bytes_out_prefix)) <= truncate_text_bytes_cap then
+                set truncate_text_bytes_out_low to truncate_text_bytes_out_mid
             else
-                set truncate_text_bytes_high to truncate_text_bytes_mid - 1
+                set truncate_text_bytes_out_high to truncate_text_bytes_out_mid - 1
             end
         end
-        give back text.slice(truncate_text_bytes_value, 0, truncate_text_bytes_low)
+        give back text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_out_low)
     end
 
     to sanitize_state_text(sanitize_state_text_value)
@@ -1194,11 +1273,13 @@ module BtopState
         // That bounds the initial allocation to at most 4x this constant for
         // astral input; the output is then hard-capped in UTF-8 bytes below.
         set sanitize_state_text_raw to sanitize_state_text_value
-        if length(sanitize_state_text_raw) > MAX_SANITIZE_TEXT_CHARS then
+        if text_chars(sanitize_state_text_raw) > MAX_SANITIZE_TEXT_CHARS then
             set sanitize_state_text_raw to text.slice(sanitize_state_text_raw, 0, MAX_SANITIZE_TEXT_CHARS)
         end
         if text_is_state_printable_ascii(sanitize_state_text_raw) is yes then
-            if length(sanitize_state_text_raw) > MAX_SANITIZE_TEXT_BYTES then
+            // Printable ASCII fast path: one char is exactly one byte, so the
+            // byte cap and character slice coincide here by construction.
+            if text_bytes(sanitize_state_text_raw) > MAX_SANITIZE_TEXT_BYTES then
                 give back text.slice(sanitize_state_text_raw, 0, MAX_SANITIZE_TEXT_BYTES)
             end
             give back sanitize_state_text_raw
@@ -1264,6 +1345,81 @@ module BtopState
         give back text.join(sanitize_state_text_chunks, "")
     end
 
+    to history_metadata_text(hmt_value)
+        // History metadata text is persisted into checkpoints and rendered in
+        // status output, so bound it in characters and bytes and replace every
+        // control/format codepoint before it can propagate anywhere.
+        if is_text(hmt_value) is no then
+            give back ""
+        end
+        set hmt_raw to hmt_value
+        if text_chars(hmt_raw) > MAX_STATE_TEXT_LENGTH then
+            set hmt_raw to text.slice(hmt_raw, 0, MAX_STATE_TEXT_LENGTH)
+        end
+        set hmt_clean to sanitize_state_text(hmt_raw)
+        give back truncate_text_bytes(hmt_clean, MAX_STATE_TEXT_LENGTH)
+    end
+
+    to history_counter_value(hcv_value)
+        // Validate/saturate persisted history counters: non-finite, negative,
+        // fractional, oversized, or non-numeric values must never leak into
+        // checkpoints or summaries.
+        set hcv_current to 0
+        if is_text(hcv_value) then
+            set hcv_current to integer_or_value(hcv_value, nothing)
+            if hcv_current is nothing then
+                set hcv_trimmed to text.trim(hcv_value)
+                if regex.is_match(hcv_trimmed, "\\A[0-9]+\\z") then
+                    set hcv_strip to 0
+                    while hcv_strip < length(hcv_trimmed) - 1 and text.slice(hcv_trimmed, hcv_strip, 1) is "0"
+                        set hcv_strip to hcv_strip + 1
+                    end
+                    set hcv_digits to text.slice(hcv_trimmed, hcv_strip, length(hcv_trimmed) - hcv_strip)
+                    if length(hcv_digits) > length("9007199254740991") then
+                        give back STATE_MAX_SAFE_INTEGER
+                    end
+                    if length(hcv_digits) is length("9007199254740991") and hcv_digits > "9007199254740991" then
+                        give back STATE_MAX_SAFE_INTEGER
+                    end
+                    set hcv_parsed to number_or_value(hcv_digits, 0)
+                    give back history_counter_value(hcv_parsed)
+                end
+                give back 0
+            end
+        else if is_number(hcv_value) then
+            set hcv_current to finite_number(hcv_value, 0)
+        else
+            give back 0
+        end
+        if is_number(hcv_current) is no then
+            give back 0
+        end
+        if hcv_current is not hcv_current then
+            give back 0
+        end
+        if hcv_current < 0 then
+            give back 0
+        end
+        if hcv_current >= STATE_MAX_SAFE_INTEGER then
+            give back STATE_MAX_SAFE_INTEGER
+        end
+        set hcv_floored to math.floor(hcv_current)
+        if hcv_floored < 0 then
+            give back 0
+        end
+        if hcv_floored > STATE_MAX_SAFE_INTEGER then
+            give back STATE_MAX_SAFE_INTEGER
+        end
+        give back hcv_floored
+    end
+
+    to sanitize_history_metadata(shm_history)
+        if is_record(shm_history) is no then
+            give back {session: "", started_at: "", saves: 0, errors: 0, loads: 0, corruptions: 0}
+        end
+        give back {session: history_metadata_text(field(shm_history, "session", "")), started_at: history_metadata_text(field(shm_history, "started_at", "")), saves: history_counter_value(field(shm_history, "saves", 0)), errors: history_counter_value(field(shm_history, "errors", 0)), loads: history_counter_value(field(shm_history, "loads", 0)), corruptions: history_counter_value(field(shm_history, "corruptions", 0))}
+    end
+
     to bounded_state_error_text(bset_value)
         // Sanitize control/ANSI/format characters and cap the UTF-8 byte
         // length before embedding untrusted paths or errors in messages.
@@ -1283,15 +1439,29 @@ module BtopState
         // components are already checked by path_valid; this closes the
         // final-symlink and non-regular-leaf cases for history, backup, and
         // lock paths even when --force is supplied.
-        set path_leaf_refusal_result to {refuse: no, message: ""}
+        set path_leaf_refusal_result to {refuse: no, reason: "ok", message: ""}
         if is_text(path_leaf_refusal_path) is no then
             set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.reason to "invalid_path"
             set path_leaf_refusal_result.message to "refusing to use invalid path"
             give back path_leaf_refusal_result
         end
         if text.trim(path_leaf_refusal_path) is "" then
             set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.reason to "empty_path"
             set path_leaf_refusal_result.message to "refusing to use empty path"
+            give back path_leaf_refusal_result
+        end
+        if path_leaf_refusal_path is not text.trim(path_leaf_refusal_path) then
+            set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.reason to "non_canonical_path"
+            set path_leaf_refusal_result.message to "refusing to use non-canonical path " + bounded_state_error_text(path_leaf_refusal_path)
+            give back path_leaf_refusal_result
+        end
+        if state_has_control_chars(path_leaf_refusal_path) is yes or path_rejects_backslash(path_leaf_refusal_path) is yes or path_has_traversal(path_leaf_refusal_path) is yes then
+            set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.reason to "invalid_path"
+            set path_leaf_refusal_result.message to "refusing to use invalid path " + bounded_state_error_text(path_leaf_refusal_path)
             give back path_leaf_refusal_result
         end
         set path_leaf_refusal_stat to {ok: no, kind: "", is_symlink: no, message: ""}
@@ -1326,14 +1496,26 @@ module BtopState
                 give back path_leaf_refusal_result
             end
             set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.reason to "uninspectable_path"
             set path_leaf_refusal_result.message to "refusing to use uninspectable path " + bounded_state_error_text(path_leaf_refusal_path) + ": " + bounded_state_error_text(path_leaf_refusal_stat.message)
+            give back path_leaf_refusal_result
+        end
+        // Leaf validation must be self-contained: path.lstat follows
+        // intermediate symlinks, so an existing regular leaf under a
+        // symlinked ancestor must be refused even when called directly.
+        if path_parent_has_symlink(path_leaf_refusal_path) is yes then
+            set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.reason to "symlink_path"
+            set path_leaf_refusal_result.message to "refusing to use path with symlinked parent " + bounded_state_error_text(path_leaf_refusal_path)
             give back path_leaf_refusal_result
         end
         if path_leaf_refusal_stat.is_symlink is yes then
             set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.reason to "symlink_path"
             set path_leaf_refusal_result.message to "refusing to use symlink path " + bounded_state_error_text(path_leaf_refusal_path)
         else if path_leaf_refusal_stat.kind is not "file" then
             set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.reason to "non_regular_path"
             set path_leaf_refusal_result.message to "refusing to use non-regular path " + bounded_state_error_text(path_leaf_refusal_path)
         end
         give back path_leaf_refusal_result
@@ -1342,6 +1524,9 @@ module BtopState
     to text_too_large(text_too_large_value)
         if is_text(text_too_large_value) is no then
             give back no
+        end
+        if length(text_too_large_value) > MAX_STATE_BYTES then
+            give back yes
         end
         give back length(bytes.from_text(text_too_large_value)) > MAX_STATE_BYTES
     end
@@ -1453,11 +1638,12 @@ module BtopState
 
     to base_name(base_name_value)
         set base_name_name to trim_trailing_slashes(to_text(base_name_value))
+        set base_name_chars to text_chars(base_name_name)
         set base_name_slash to text.last_index_of(base_name_name, "/")
         if base_name_slash is nothing then
             give back base_name_name
         end
-        give back text.slice(base_name_name, base_name_slash + 1, length(base_name_name) - base_name_slash - 1)
+        give back text.slice(base_name_name, base_name_slash + 1, base_name_chars - base_name_slash - 1)
     end
 
     to parent_dir(parent_dir_value)
@@ -1472,17 +1658,38 @@ module BtopState
         give back text.slice(parent_dir_dir, 0, parent_dir_slash)
     end
 
-    to normalized_path(normalized_path_value)
-        set normalized_path_result to to_text(normalized_path_value)
-        try
-            set normalized_path_result to to_text(path.resolve(normalized_path_value))
-        catch normalized_path_error
-            set normalized_path_result to to_text(normalized_path_value)
+    to normalized_path_status(normalized_path_status_value)
+        set normalized_path_status_result to {ok: no, path: ""}
+        if is_text(normalized_path_status_value) is no then
+            give back normalized_path_status_result
         end
-        give back normalized_path_result
+        try
+            set normalized_path_status_result.path to to_text(path.resolve(normalized_path_status_value))
+            set normalized_path_status_result.ok to yes
+        catch normalized_path_error
+            set normalized_path_status_result.ok to no
+            set normalized_path_status_result.path to ""
+        end
+        give back normalized_path_status_result
+    end
+
+    to normalized_path(normalized_path_value)
+        // Fail closed: a resolve failure yields "" rather than echoing raw,
+        // unnormalized input that could alias another path string.
+        set normalized_path_status_result to normalized_path_status(normalized_path_value)
+        if normalized_path_status_result.ok is no then
+            give back ""
+        end
+        give back normalized_path_status_result.path
     end
 
     to paths_collide(paths_collide_left, paths_collide_right)
+        // Collision checks guard lock-vs-history aliasing. Missing/non-text
+        // operands mean there is no path to alias (callers already reject
+        // them as absent config). Any resolve failure fails closed: comparing
+        // raw strings on resolve failure could miss a real alias. When
+        // resolved paths differ we also compare inode/dev when both sides
+        // expose strong identity so hardlinked aliases are detected.
         if is_text(paths_collide_left) is no or is_text(paths_collide_right) is no then
             give back no
         end
@@ -1491,7 +1698,38 @@ module BtopState
         if paths_collide_left_text is paths_collide_right_text then
             give back yes
         end
-        give back normalized_path(paths_collide_left_text) is normalized_path(paths_collide_right_text)
+        set paths_collide_left_status to normalized_path_status(paths_collide_left_text)
+        if paths_collide_left_status.ok is no then
+            give back yes
+        end
+        set paths_collide_right_status to normalized_path_status(paths_collide_right_text)
+        if paths_collide_right_status.ok is no then
+            give back yes
+        end
+        if paths_collide_left_status.path is paths_collide_right_status.path then
+            give back yes
+        end
+        // Best-effort hardlink alias detection: if both sides expose inode/dev
+        // and they match, treat as colliding. Any stat failure is ignored here
+        // (the path-level resolve check above already handled fail-closed).
+        try
+            set paths_collide_left_info to path.lstat(paths_collide_left_text)
+            set paths_collide_right_info to path.lstat(paths_collide_right_text)
+            if is_record(paths_collide_left_info) is yes and is_record(paths_collide_right_info) is yes then
+                set paths_collide_left_inode to field(paths_collide_left_info, "inode", nothing)
+                set paths_collide_right_inode to field(paths_collide_right_info, "inode", nothing)
+                set paths_collide_left_dev to field(paths_collide_left_info, "dev", nothing)
+                set paths_collide_right_dev to field(paths_collide_right_info, "dev", nothing)
+                if paths_collide_left_inode is not nothing and paths_collide_right_inode is not nothing and paths_collide_left_dev is not nothing and paths_collide_right_dev is not nothing then
+                    if paths_collide_left_inode is paths_collide_right_inode and paths_collide_left_dev is paths_collide_right_dev then
+                        give back yes
+                    end
+                end
+            end
+        catch paths_collide_stat_error
+            set paths_collide_left_info to nothing
+        end
+        give back no
     end
 
     to default_lock_path(default_lock_path_history)
@@ -1568,31 +1806,107 @@ module BtopState
         give back yes
     end
 
-    to is_volatile_kernel_path(ivkp_path)
+    to is_volatile_kernel_path_for_root(ivkpr_path, ivkpr_root)
         // Kernel procfs/sysfs files mutate on read, so the content digest
-        // cannot bind them. Restrict the exemption to the exact kernel-owned
-        // identity/telemetry paths this module actually reads; arbitrary
-        // attacker-lexical "/proc/...", "/sys/...", or "/self/..." strings
-        // must still be content-bound or rejected.
-        if is_text(ivkp_path) is no then
+        // cannot bind them. Derive the exact reserved paths from the
+        // configured proc root instead of hardcoding /proc so bind-mounted or
+        // custom proc roots still work without exempting arbitrary paths.
+        if is_text(ivkpr_path) is no then
             give back no
         end
-        if ivkp_path is "/proc/stat" or ivkp_path is "/proc/meminfo" or ivkp_path is "/proc/loadavg" or ivkp_path is "/proc/uptime" then
+        if is_text(ivkpr_root) is no then
+            give back no
+        end
+        // Both sides must be canonical lexical paths before the exact-name
+        // exemption is considered; './' or trailing/double-slash forms must
+        // never obtain volatile_proc digest exemption.
+        if path_is_canonical_lexical(ivkpr_root) is no then
+            give back no
+        end
+        if path_is_canonical_lexical(ivkpr_path) is no then
+            give back no
+        end
+        // The configured proc root itself must be a real, non-symlink
+        // directory with no symlinked parents; otherwise a symlinked root
+        // could grant digest exemption to an arbitrary tree.
+        if path_parent_has_symlink(ivkpr_root) is yes then
+            give back no
+        end
+        set ivkpr_root_stat to nothing
+        try
+            set ivkpr_root_stat to path.lstat(ivkpr_root)
+        catch ivkpr_root_problem
+            give back no
+        end
+        if is_record(ivkpr_root_stat) is no then
+            give back no
+        end
+        if field(ivkpr_root_stat, "is_symlink", no) is yes or to_text(field(ivkpr_root_stat, "kind", "")) is not "directory" then
+            give back no
+        end
+        set ivkpr_base to ivkpr_root
+        if ivkpr_base is "" then
+            give back no
+        end
+        if ivkpr_base is "/" then
+            if ivkpr_path is "/stat" or ivkpr_path is "/meminfo" or ivkpr_path is "/loadavg" or ivkpr_path is "/uptime" then
+                give back yes
+            end
+            if ivkpr_path is "/sys/kernel/random/boot_id" or ivkpr_path is "/self/stat" then
+                give back yes
+            end
+        else
+            if ivkpr_path is ivkpr_base + "/stat" or ivkpr_path is ivkpr_base + "/meminfo" or ivkpr_path is ivkpr_base + "/loadavg" or ivkpr_path is ivkpr_base + "/uptime" then
+                give back yes
+            end
+            if ivkpr_path is ivkpr_base + "/sys/kernel/random/boot_id" or ivkpr_path is ivkpr_base + "/boot_id" then
+                give back yes
+            end
+            if ivkpr_path is ivkpr_base + "/self/stat" then
+                give back yes
+            end
+        end
+        // Exact <root>/<pid>/stat form, digits-only PID (1..12 digits).
+        set ivkpr_prefix to ivkpr_base + "/"
+        if ivkpr_base is "/" then
+            set ivkpr_prefix to "/"
+        end
+        if text.starts_with(ivkpr_path, ivkpr_prefix) is yes and text.ends_with(ivkpr_path, "/stat") is yes then
+            set ivkpr_path_chars to text_chars(ivkpr_path)
+            set ivkpr_prefix_chars to text_chars(ivkpr_prefix)
+            if ivkpr_path_chars > ivkpr_prefix_chars + 5 then
+                set ivkpr_middle to text.slice(ivkpr_path, ivkpr_prefix_chars, ivkpr_path_chars - ivkpr_prefix_chars - 5)
+                if text_chars(ivkpr_middle) >= 1 and text_chars(ivkpr_middle) <= 12 then
+                    set ivkpr_digits_ok to yes
+                    for each ivkpr_byte in bytes.from_text(ivkpr_middle)
+                        if ivkpr_byte < 48 or ivkpr_byte > 57 then
+                            set ivkpr_digits_ok to no
+                            break
+                        end
+                    end
+                    if ivkpr_digits_ok is yes then
+                        give back yes
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
+    to is_volatile_kernel_path(ivkp_path)
+        // Host-compatible wrapper: exact kernel identity/telemetry paths under
+        // /proc (plus the host-root /self and /sys boot aliases) remain the
+        // only default exemptions. Custom roots use the root-aware helper.
+        if is_volatile_kernel_path_for_root(ivkp_path, "/proc") is yes then
             give back yes
         end
-        if ivkp_path is "/proc/sys/kernel/random/boot_id" or ivkp_path is "/sys/kernel/random/boot_id" then
-            give back yes
-        end
-        if ivkp_path is "/proc/self/stat" or ivkp_path is "/self/stat" then
-            give back yes
-        end
-        if regex.is_match(ivkp_path, "\\A/proc/[0-9]{1,12}/stat\\z") then
+        if is_volatile_kernel_path_for_root(ivkp_path, "/") is yes then
             give back yes
         end
         give back no
     end
 
-    to path_stat_status(pss_path)
+    to path_stat_status_with_root(pss_path, pss_root)
         set pss_result to {ok: no, kind: "", size: 0, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: nothing, volatile_proc: no, message: ""}
         if is_text(pss_path) is no then
             set pss_result.message to "no path given"
@@ -1600,6 +1914,10 @@ module BtopState
         end
         if text.trim(pss_path) is "" then
             set pss_result.message to "no path given"
+            give back pss_result
+        end
+        if path_is_canonical_lexical(pss_path) is no then
+            set pss_result.message to "invalid path"
             give back pss_result
         end
         try
@@ -1637,7 +1955,15 @@ module BtopState
             // Kernel procfs/sysfs pseudo-files mutate on every read and cannot
             // be content-bound; they are identified by their reserved mount
             // path instead of a digest. All ordinary files require a digest.
-            if is_volatile_kernel_path(pss_path) is yes then
+            if is_text(pss_root) and pss_root is not "" then
+                // Only the real kernel proc/sys view is volatile. An
+                // attacker-controlled custom --proc-root must be content-bound
+                // and size-checked like ordinary files so a size-0/FUSE/racy
+                // file cannot bypass digest binding or bounded-read preflight.
+                if (pss_root is "/proc" or pss_root is "/") and is_volatile_kernel_path_for_root(pss_path, pss_root) is yes then
+                    set pss_result.volatile_proc to yes
+                end
+            else if is_volatile_kernel_path(pss_path) is yes then
                 set pss_result.volatile_proc to yes
             end
             if pss_result.volatile_proc is no and pss_result.kind is "file" and pss_result.is_symlink is no and pss_result.size > 0 and pss_result.size <= MAX_STATE_BYTES then
@@ -1656,61 +1982,18 @@ module BtopState
         give back pss_result
     end
 
-    to stat_identity_matches(stat_identity_before, stat_identity_after)
-        if is_record(stat_identity_before) is no or is_record(stat_identity_after) is no then
-            give back no
-        end
-        if field(stat_identity_before, "kind", "") is not field(stat_identity_after, "kind", "") then
-            give back no
-        end
-        if field(stat_identity_before, "is_symlink", no) is not field(stat_identity_after, "is_symlink", no) then
-            give back no
-        end
-        if number_field(stat_identity_before, "size", 0) is not number_field(stat_identity_after, "size", 0) then
-            give back no
-        end
-        for each stat_identity_key in ["inode", "dev"]
-            // Identity binding is mandatory: missing inode/dev must fail
-            // closed rather than silently accepting an unbound comparison.
-            set stat_identity_left to field(stat_identity_before, stat_identity_key, nothing)
-            set stat_identity_right to field(stat_identity_after, stat_identity_key, nothing)
-            if stat_identity_left is nothing or stat_identity_right is nothing then
-                give back no
-            end
-            if stat_identity_left is not stat_identity_right then
-                give back no
-            end
-        end
-        for each stat_identity_key in ["uid", "gid", "mode", "mtime"]
-            set stat_identity_left to field(stat_identity_before, stat_identity_key, nothing)
-            set stat_identity_right to field(stat_identity_after, stat_identity_key, nothing)
-            if stat_identity_left is not nothing and stat_identity_right is not nothing then
-                if stat_identity_left is not stat_identity_right then
-                    give back no
-                end
-            end
-        end
-        set stat_identity_digest_before to field(stat_identity_before, "digest", nothing)
-        set stat_identity_digest_after to field(stat_identity_after, "digest", nothing)
-        if stat_identity_digest_before is not nothing or stat_identity_digest_after is not nothing then
-            if is_text(stat_identity_digest_before) is no or is_text(stat_identity_digest_after) is no then
-                give back no
-            end
-            if stat_identity_digest_before is "" or stat_identity_digest_after is "" then
-                give back no
-            end
-            if stat_identity_digest_before is not stat_identity_digest_after then
-                give back no
-            end
-        end
-        give back yes
+    to path_stat_status(pss_path)
+        give back path_stat_status_with_root(pss_path, "")
+    end
+
+    to path_stat_status_for_root(pssr_path, pssr_root)
+        give back path_stat_status_with_root(pssr_path, pssr_root)
     end
 
     to stat_shape_matches(stat_shape_before, stat_shape_after)
-        // Shape-only comparison used solely when the runtime exposes no
-        // inode/dev identity fields at all. It never upgrades an unbound
-        // identity into a trusted one; stat_identity_matches still fails
-        // closed for callers that need strong identity binding.
+        // Shape-only comparison used for volatile pseudo-files after their
+        // scoped path exemption. Ordinary reads require the content-digest
+        // binding in stat_identity_consistent in addition to this shape check.
         if is_record(stat_shape_before) is no or is_record(stat_shape_after) is no then
             give back no
         end
@@ -1727,6 +2010,15 @@ module BtopState
     end
 
     to stat_identity_consistent(stat_consistent_before, stat_consistent_after)
+        // Path-based pre/post comparison. Redblue 0.17 path.lstat exposes no
+        // inode/dev/uid/gid/mode/mtime, so the real binding is the mandatory
+        // matching content digest from path_stat_status_with_root plus shape
+        // equality. Optional metadata is checked only when both sides expose
+        // the same field; it is never required. This remains a hash-of-a-path
+        // re-read mitigation, NOT descriptor identity pinning: a swap after
+        // the post-read relstat and before the consumer opens the path is an
+        // explicit residual TOCTOU window documented in the ledger
+        // (BTOP-006/BTOP-007/BTOP-010).
         if is_record(stat_consistent_before) is no or is_record(stat_consistent_after) is no then
             give back no
         end
@@ -1738,44 +2030,40 @@ module BtopState
         if stat_consistent_volatile_before is yes then
             give back stat_shape_matches(stat_consistent_before, stat_consistent_after)
         end
+        if stat_shape_matches(stat_consistent_before, stat_consistent_after) is no then
+            give back no
+        end
         set stat_consistent_digest_before to field(stat_consistent_before, "digest", nothing)
         set stat_consistent_digest_after to field(stat_consistent_after, "digest", nothing)
-        if stat_consistent_digest_before is not nothing or stat_consistent_digest_after is not nothing then
-            if is_text(stat_consistent_digest_before) is no or is_text(stat_consistent_digest_after) is no then
-                give back no
-            end
-            if stat_consistent_digest_before is "" or stat_consistent_digest_after is "" then
-                give back no
-            end
-            if stat_consistent_digest_before is not stat_consistent_digest_after then
-                give back no
+        // Every non-volatile file must carry a non-empty content digest on
+        // both sides. Missing, empty, or non-text digests fail closed.
+        if is_text(stat_consistent_digest_before) is no or is_text(stat_consistent_digest_after) is no then
+            give back no
+        end
+        if stat_consistent_digest_before is "" or stat_consistent_digest_after is "" then
+            give back no
+        end
+        if stat_consistent_digest_before is not stat_consistent_digest_after then
+            give back no
+        end
+        for each stat_consistent_key in ["inode", "dev", "uid", "gid", "mode", "mtime"]
+            set stat_consistent_left to field(stat_consistent_before, stat_consistent_key, nothing)
+            set stat_consistent_right to field(stat_consistent_after, stat_consistent_key, nothing)
+            if stat_consistent_left is not nothing and stat_consistent_right is not nothing then
+                if stat_consistent_left is not stat_consistent_right then
+                    give back no
+                end
             end
         end
-        set stat_consistent_before_bound to field(stat_consistent_before, "inode", nothing) is not nothing and field(stat_consistent_before, "dev", nothing) is not nothing
-        set stat_consistent_after_bound to field(stat_consistent_after, "inode", nothing) is not nothing and field(stat_consistent_after, "dev", nothing) is not nothing
-        if stat_consistent_before_bound is yes and stat_consistent_after_bound is yes then
-            give back stat_identity_matches(stat_consistent_before, stat_consistent_after)
-        end
-        if stat_consistent_before_bound is no and stat_consistent_after_bound is no then
-            // Core path.lstat lacks inode/dev; fall back to exact shape/size
-            // comparison, which is the historical read pre/post contract.
-            give back stat_shape_matches(stat_consistent_before, stat_consistent_after)
-        end
-        // One side lost or gained identity metadata mid-read: fail closed.
-        give back no
+        give back yes
     end
 
-    to read_text_status_limited(read_text_status_path, read_text_status_limit)
+    to read_text_status_limited_with_root(read_text_status_path, read_text_status_limit, read_text_status_root)
         set read_text_status_result to {ok: no, text: "", message: "", too_large: no, irregular: no}
-        // Invalid limits (non-number, NaN, non-finite, or < 1) fail closed:
-        // reject immediately instead of expanding the read budget to the
-        // global maximum cap.
-        if is_number(read_text_status_limit) is no then
-            set read_text_status_result.too_large to yes
-            set read_text_status_result.message to "invalid read limit"
-            give back read_text_status_result
-        end
-        if read_text_status_limit is not read_text_status_limit then
+        // Invalid limits (non-number, NaN, +Infinity/-Infinity, or < 1) fail
+        // closed: reject immediately instead of expanding the read budget to
+        // the global maximum cap.
+        if finite_number(read_text_status_limit, nothing) is nothing then
             set read_text_status_result.too_large to yes
             set read_text_status_result.message to "invalid read limit"
             give back read_text_status_result
@@ -1803,7 +2091,7 @@ module BtopState
             set read_text_status_result.message to "invalid path"
             give back read_text_status_result
         end
-        set read_text_status_stat to path_stat_status(read_text_status_path)
+        set read_text_status_stat to path_stat_status_with_root(read_text_status_path, read_text_status_root)
         // Fail closed on any lstat failure. Proceeding to files.read after a
         // failed probe would bypass the symlink/kind/size preflight entirely.
         if read_text_status_stat.ok is no then
@@ -1872,7 +2160,7 @@ module BtopState
             // size in between it is rejected rather than trusted. Redblue has
             // no O_NOFOLLOW/fstat API, so this remains mitigation, not a race
             // proof (see ledger BTOP-006/BTOP-007).
-            set read_text_status_after to path_stat_status(read_text_status_path)
+            set read_text_status_after to path_stat_status_with_root(read_text_status_path, read_text_status_root)
             if read_text_status_after.ok is no then
                 set read_text_status_result.ok to no
                 set read_text_status_result.text to ""
@@ -1922,6 +2210,14 @@ module BtopState
         give back read_text_status_result
     end
 
+    to read_text_status_limited(read_text_status_path, read_text_status_limit)
+        give back read_text_status_limited_with_root(read_text_status_path, read_text_status_limit, "")
+    end
+
+    to read_text_status_limited_for_root(read_text_status_root_path, read_text_status_root_limit, read_text_status_proc_root)
+        give back read_text_status_limited_with_root(read_text_status_root_path, read_text_status_root_limit, read_text_status_proc_root)
+    end
+
     to read_text_status(read_text_status_path)
         give back read_text_status_limited(read_text_status_path, MAX_STATE_BYTES)
     end
@@ -1948,13 +2244,62 @@ module BtopState
         catch remove_file_quiet_error
             give back nothing
         end
+        // Best-effort post-delete re-lstat: if the leaf vanished the path is
+        // clear; if a racing writer re-created it we do not delete the new
+        // object (descriptor-bound unlink is unavailable in core). The check
+        // is explicit so behavior is testable/auditable.
+        set remove_file_quiet_after to path_stat_status(remove_file_quiet_path)
+        if remove_file_quiet_after.ok is yes then
+            // A new object appeared at the path after our delete; leave it
+            // alone (no second delete) to avoid unlinking a swapped-in file.
+            give back nothing
+        end
         give back nothing
     end
 
-    to internal_pid_stat_text(ipst_path)
-        // Dedicated kernel /proc/<root>/self/stat reader used only for PID
+    to proc_root_normalized(prn_root)
+        if is_text(prn_root) is no then
+            give back ""
+        end
+        if prn_root is "" then
+            give back ""
+        end
+        if text.trim(prn_root) is not prn_root then
+            give back ""
+        end
+        if length(prn_root) > MAX_STATE_PATH_LENGTH then
+            give back ""
+        end
+        if length(bytes.from_text(prn_root)) > MAX_STATE_PATH_LENGTH then
+            give back ""
+        end
+        if state_has_control_chars(prn_root) is yes then
+            give back ""
+        end
+        if path_rejects_backslash(prn_root) is yes then
+            give back ""
+        end
+        if path_has_traversal(prn_root) is yes then
+            give back ""
+        end
+        if prn_root is not "/" and text.ends_with(prn_root, "/") is yes then
+            give back ""
+        end
+        if path_is_canonical_lexical(prn_root) is no then
+            give back ""
+        end
+        give back prn_root
+    end
+
+    to internal_pid_stat_text_for_root(ipst_path, ipst_root)
+        // Dedicated kernel <proc-root>/self/stat reader used only for PID
         // identity. This is the sole path allowed to traverse the kernel-owned
         // self symlink, and it is never reachable from general path validation.
+        // Root is derived from the configured proc root rather than a literal.
+        set ipst_root_clean to proc_root_normalized(ipst_root)
+        if ipst_root_clean is "" then
+            give back ""
+        end
         if is_text(ipst_path) is no then
             give back ""
         end
@@ -1964,7 +2309,7 @@ module BtopState
         if length(bytes.from_text(ipst_path)) > MAX_STATE_PATH_LENGTH then
             give back ""
         end
-        if has_control_chars(ipst_path) is yes then
+        if state_has_control_chars(ipst_path) is yes then
             give back ""
         end
         if text.trim(ipst_path) is not ipst_path then
@@ -1973,24 +2318,27 @@ module BtopState
         if path_has_traversal(ipst_path) is yes then
             give back ""
         end
-        // Allow only the exact kernel-owned identity paths. Any arbitrary
-        // attacker-selected */self/stat path is rejected rather than read.
-        if ipst_path is not "/proc/self/stat" and ipst_path is not "/self/stat" then
+        set ipst_expected to "/self/stat"
+        set ipst_parent to "/"
+        if ipst_root_clean is "/proc" then
+            set ipst_expected to "/proc/self/stat"
+            set ipst_parent to "/proc"
+        else if ipst_root_clean is not "/" then
+            set ipst_expected to ipst_root_clean + "/self/stat"
+            set ipst_parent to ipst_root_clean
+        end
+        if ipst_path is not ipst_expected then
             give back ""
         end
         // lstat every parent component except the kernel-owned final `self`
         // symlink; fail closed if a parent is a symlink or non-directory.
-        set ipst_parent to "/proc"
-        if ipst_path is "/self/stat" then
-            set ipst_parent to "/"
-        end
         if ipst_parent is not "/" then
-            set ipst_parent_stat to path_stat_status(ipst_parent)
+            set ipst_parent_stat to path_stat_status_with_root(ipst_parent, ipst_root_clean)
             if ipst_parent_stat.ok is no or ipst_parent_stat.is_symlink is yes or ipst_parent_stat.kind is not "directory" then
                 give back ""
             end
         end
-        set ipst_before to path_stat_status(ipst_path)
+        set ipst_before to path_stat_status_with_root(ipst_path, ipst_root_clean)
         if ipst_before.ok is no or ipst_before.is_symlink is yes or ipst_before.kind is not "file" then
             give back ""
         end
@@ -2006,7 +2354,7 @@ module BtopState
         if length(bytes.from_text(ipst_text)) > MAX_PID_STAT_BYTES then
             give back ""
         end
-        set ipst_after to path_stat_status(ipst_path)
+        set ipst_after to path_stat_status_with_root(ipst_path, ipst_root_clean)
         if ipst_after.ok is no or ipst_after.is_symlink is yes or ipst_after.kind is not "file" then
             give back ""
         end
@@ -2019,23 +2367,40 @@ module BtopState
         give back ipst_text
     end
 
+    to internal_pid_stat_text(ipst_path)
+        // Strict compatibility reader: only the exact host kernel paths.
+        if ipst_path is "/proc/self/stat" then
+            give back internal_pid_stat_text_for_root(ipst_path, "/proc")
+        end
+        if ipst_path is "/self/stat" then
+            give back internal_pid_stat_text_for_root(ipst_path, "/")
+        end
+        give back ""
+    end
+
     to current_pid(current_pid_root)
-        set current_pid_stat_path to "/proc/self/stat"
+        set current_pid_root_clean to "/proc"
         if is_text(current_pid_root) then
             if length(current_pid_root) > MAX_STATE_PATH_LENGTH then
                 give back 0
             end
-            if current_pid_root is "/" then
-                set current_pid_stat_path to "/self/stat"
-            else if current_pid_root is "/proc" then
-                set current_pid_stat_path to "/proc/self/stat"
-            else if current_pid_root is not "" then
-                // Reject relative or attacker-controlled proc roots.
-                give back 0
+            if current_pid_root is "" then
+                set current_pid_root_clean to "/proc"
+            else
+                set current_pid_root_clean to proc_root_normalized(current_pid_root)
+                if current_pid_root_clean is "" then
+                    give back 0
+                end
             end
         end
+        set current_pid_stat_path to "/proc/self/stat"
+        if current_pid_root_clean is "/" then
+            set current_pid_stat_path to "/self/stat"
+        else if current_pid_root_clean is not "/proc" then
+            set current_pid_stat_path to current_pid_root_clean + "/self/stat"
+        end
         set current_pid_pid to 0
-        set current_pid_status_text to internal_pid_stat_text(current_pid_stat_path)
+        set current_pid_status_text to internal_pid_stat_text_for_root(current_pid_stat_path, current_pid_root_clean)
         if is_text(current_pid_status_text) is yes and length(bytes.from_text(current_pid_status_text)) <= MAX_STATE_BYTES then
             set current_pid_words to text.split(text.replace(current_pid_status_text, "\t", " "), " ")
             if length(current_pid_words) > 0 then
@@ -2064,12 +2429,20 @@ module BtopState
         set ppp_pid_text to to_text(math.floor(ppp_number))
         set ppp_path to "/proc/" + ppp_pid_text
         if is_text(ppp_root) then
-            set ppp_root_clean to text.trim(ppp_root)
-            if ppp_root_clean is not "" and ppp_root_clean is not "/proc" then
+            set ppp_root_clean to ppp_root
+            if text.trim(ppp_root) is "" then
+                set ppp_root_clean to "/proc"
+            else
+                set ppp_root_clean to proc_root_normalized(ppp_root)
+            end
+            if ppp_root_clean is "" then
+                give back ""
+            end
+            if ppp_root_clean is not "/proc" then
                 if ppp_root_clean is "/" then
                     set ppp_path to "/" + ppp_pid_text
                 else
-                    set ppp_path to trim_trailing_slashes(ppp_root_clean) + "/" + ppp_pid_text
+                    set ppp_path to ppp_root_clean + "/" + ppp_pid_text
                 end
             end
         end
@@ -2087,11 +2460,15 @@ module BtopState
                 set pbi_candidates to [pbi_root_trim + "/sys/kernel/random/boot_id", pbi_root_trim + "/boot_id"]
             end
         end
+        set pbi_root_effective to "/proc"
+        if is_text(pbi_root) and text.trim(pbi_root) is not "" then
+            set pbi_root_effective to text.trim(pbi_root)
+        end
         for each pbi_candidate in pbi_candidates
-            set pbi_read to read_text_status(pbi_candidate)
+            set pbi_read to read_text_status_limited_for_root(pbi_candidate, MAX_STATE_BYTES, pbi_root_effective)
             if pbi_read.ok is yes then
                 set pbi_value to text.trim(pbi_read.text)
-                if pbi_value is not "" and text_within_limit(pbi_value, MAX_STATE_TEXT_LENGTH) is yes and has_control_chars(pbi_value) is no then
+                if pbi_value is not "" and text_within_limit(pbi_value, MAX_STATE_TEXT_LENGTH) is yes and state_has_control_chars(pbi_value) is no then
                     give back pbi_value
                 end
             end
@@ -2158,7 +2535,7 @@ module BtopState
         // Liveness requires a readable, structurally parsed stat record.
         // Existing-but-unreadable PID entries (hidepid, permissions, races,
         // or a regular file named <pid>) are not live evidence.
-        set pi_stat_read to read_text_status_limited(pi_pid_path + "/stat", MAX_PID_STAT_BYTES)
+        set pi_stat_read to read_text_status_limited_for_root(pi_pid_path + "/stat", MAX_PID_STAT_BYTES, pi_root)
         if pi_stat_read.ok is no then
             give back pi_result
         end
@@ -2187,12 +2564,39 @@ module BtopState
         if pi_fields[0] is "Z" then
             set pi_result.zombie to yes
             set pi_result.alive to no
+        else if pi_fields[0] is "X" or pi_fields[0] is "x" then
+            // Linux dead states (X/x) are not alive; treating them as alive
+            // would misreport liveness and keep stale locks/DoS windows open.
+            set pi_result.alive to no
         else if pi_fields[0] is "" then
             set pi_result.alive to no
         else
             set pi_result.alive to yes
         end
         give back pi_result
+    end
+
+    to temp_identity_tokens_for_root(tit_pid, tit_root)
+        set tit_result to {ok: no, start: "", boot_sig: ""}
+        if is_text(tit_root) is no or text.trim(tit_root) is "" then
+            give back tit_result
+        end
+        set tit_identity to proc_identity(tit_pid, tit_root)
+        if tit_identity.available is no or tit_identity.start_time is "" then
+            give back tit_result
+        end
+        if tit_identity.boot_id is "" then
+            give back tit_result
+        end
+        set tit_boot_hash to text.replace(hash.sha256(tit_identity.boot_id), "-", "")
+        set tit_result.ok to yes
+        set tit_result.start to tit_identity.start_time
+        set tit_result.boot_sig to text.slice(tit_boot_hash, 0, 16)
+        give back tit_result
+    end
+
+    to temp_identity_tokens(tit_pid)
+        give back temp_identity_tokens_for_root(tit_pid, "/proc")
     end
 
     to pid_alive(pid_alive_pid, pid_alive_root)
@@ -2438,7 +2842,7 @@ module BtopState
         if is_text(baseline_cpu_valid_name) is no then
             give back no
         end
-        if has_control_chars(baseline_cpu_valid_name) is yes then
+        if state_has_control_chars(baseline_cpu_valid_name) is yes then
             give back no
         end
         if baseline_cpu_valid_name is not "cpu" and core_slot_name_valid(baseline_cpu_valid_name) is no then
@@ -2807,7 +3211,8 @@ module BtopState
     end
 
     to history_payload(history_payload_history)
-        give back {capacity: number_field(history_payload_history, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_payload_history, "cpu", []), mem: field(history_payload_history, "mem", []), swap: field(history_payload_history, "swap", []), cores: field(history_payload_history, "cores", []), baseline: field(history_payload_history, "baseline", nothing), session: text_field(history_payload_history, "session", ""), started_at: text_field(history_payload_history, "started_at", ""), stats: {saves: number_field(history_payload_history, "saves", 0), errors: number_field(history_payload_history, "errors", 0), loads: number_field(history_payload_history, "loads", 0), corruptions: number_field(history_payload_history, "corruptions", 0)}}
+        set history_payload_meta to sanitize_history_metadata(history_payload_history)
+        give back {capacity: number_field(history_payload_history, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_payload_history, "cpu", []), mem: field(history_payload_history, "mem", []), swap: field(history_payload_history, "swap", []), cores: field(history_payload_history, "cores", []), baseline: field(history_payload_history, "baseline", nothing), session: history_payload_meta.session, started_at: history_payload_meta.started_at, stats: {saves: history_payload_meta.saves, errors: history_payload_meta.errors, loads: history_payload_meta.loads, corruptions: history_payload_meta.corruptions}}
     end
 
     to checkpoint_payload(checkpoint_payload_history, checkpoint_payload_options)
@@ -3038,7 +3443,8 @@ module BtopState
     to history_from_payload(history_from_payload_payload)
         set history_from_payload_inner to field(history_from_payload_payload, "payload", {})
         set history_from_payload_stats to field(history_from_payload_inner, "stats", {})
-        set history_from_payload_history to {capacity: number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_from_payload_inner, "cpu", []), mem: field(history_from_payload_inner, "mem", []), swap: field(history_from_payload_inner, "swap", []), cores: field(history_from_payload_inner, "cores", []), baseline: field(history_from_payload_inner, "baseline", nothing), session: text_field(history_from_payload_inner, "session", ""), started_at: text_field(history_from_payload_inner, "started_at", ""), saves: number_field(history_from_payload_stats, "saves", 0), errors: number_field(history_from_payload_stats, "errors", 0), loads: bounded_counter_increment(number_field(history_from_payload_stats, "loads", 0)), corruptions: number_field(history_from_payload_stats, "corruptions", 0)}
+        set history_from_payload_meta to sanitize_history_metadata({session: field(history_from_payload_inner, "session", ""), started_at: field(history_from_payload_inner, "started_at", ""), saves: field(history_from_payload_stats, "saves", 0), errors: field(history_from_payload_stats, "errors", 0), loads: 0, corruptions: field(history_from_payload_stats, "corruptions", 0)})
+        set history_from_payload_history to {capacity: number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_from_payload_inner, "cpu", []), mem: field(history_from_payload_inner, "mem", []), swap: field(history_from_payload_inner, "swap", []), cores: field(history_from_payload_inner, "cores", []), baseline: field(history_from_payload_inner, "baseline", nothing), session: history_from_payload_meta.session, started_at: history_from_payload_meta.started_at, saves: history_from_payload_meta.saves, errors: history_from_payload_meta.errors, loads: bounded_counter_increment(number_field(history_from_payload_stats, "loads", 0)), corruptions: history_from_payload_meta.corruptions}
         // Detach the returned history from the parsed checkpoint payload:
         // returning cpu/mem/swap/cores/baseline references directly let callers
         // mutate the retained read_checkpoint payload.
@@ -3049,6 +3455,22 @@ module BtopState
         // Never return the payload-aliased record or nothing when clone fails:
         // fall back to a fresh canonical record with bounded counters.
         give back empty_history_record(number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), bounded_counter_increment(number_field(history_from_payload_stats, "errors", 0)))
+    end
+
+    to history_summary_saturated_add(hssa_left, hssa_right)
+        set hssa_left_safe to finite_number(hssa_left, 0)
+        set hssa_right_safe to finite_number(hssa_right, 0)
+        set hssa_sum to hssa_left_safe + hssa_right_safe
+        if hssa_sum is not hssa_sum then
+            give back 0
+        end
+        if hssa_sum > STATE_MAX_SAFE_INTEGER then
+            give back STATE_MAX_SAFE_INTEGER
+        end
+        if hssa_sum < -STATE_MAX_SAFE_INTEGER then
+            give back -STATE_MAX_SAFE_INTEGER
+        end
+        give back hssa_sum
     end
 
     to history_summary(history_summary_history)
@@ -3074,6 +3496,11 @@ module BtopState
         end
         if history_summary_count is 0 then
             give back history_summary_summary
+        end
+        // Bound direct-caller scans to the checkpoint sample ceiling so a
+        // hostile unbounded list cannot make summary computation unbounded.
+        if history_summary_count > MAX_HISTORY_SAMPLES then
+            set history_summary_count to MAX_HISTORY_SAMPLES
         end
         set history_summary_cpu_min to 0
         set history_summary_cpu_max to 0
@@ -3125,9 +3552,9 @@ module BtopState
                     set history_summary_swap_max to history_summary_swap_value
                 end
             end
-            set history_summary_cpu_sum to history_summary_cpu_sum + history_summary_cpu_value
-            set history_summary_mem_sum to history_summary_mem_sum + history_summary_mem_value
-            set history_summary_swap_sum to history_summary_swap_sum + history_summary_swap_value
+            set history_summary_cpu_sum to history_summary_saturated_add(history_summary_cpu_sum, history_summary_cpu_value)
+            set history_summary_mem_sum to history_summary_saturated_add(history_summary_mem_sum, history_summary_mem_value)
+            set history_summary_swap_sum to history_summary_saturated_add(history_summary_swap_sum, history_summary_swap_value)
             set history_summary_index to history_summary_index + 1
         end
         give back {samples: history_summary_count, cpu_min: history_summary_cpu_min, cpu_max: history_summary_cpu_max, cpu_avg: history_summary_cpu_sum / history_summary_count, mem_min: history_summary_mem_min, mem_max: history_summary_mem_max, mem_avg: history_summary_mem_sum / history_summary_count, swap_min: history_summary_swap_min, swap_max: history_summary_swap_max, swap_avg: history_summary_swap_sum / history_summary_count}
@@ -3562,24 +3989,24 @@ module BtopState
         set qnv_tokens to text.split(qnv_rest, ".")
         set qnv_count to length(qnv_tokens)
         if qnv_count is 1 or qnv_count is 2 then
-            if not regex.is_match(qnv_tokens[0], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[0]) > 16 or not regex.is_match(qnv_tokens[0], "\\A[0-9]+\\z") then
                 give back no
             end
             if qnv_count is 2 then
-                if not regex.is_match(qnv_tokens[1], "\\A[0-9]+\\z") then
+                if length(qnv_tokens[1]) > 16 or not regex.is_match(qnv_tokens[1], "\\A[0-9]+\\z") then
                     give back no
                 end
             end
             give back yes
         end
         if qnv_count is 9 or qnv_count is 10 then
-            if not regex.is_match(qnv_tokens[0], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[0]) > 16 or not regex.is_match(qnv_tokens[0], "\\A[0-9]+\\z") then
                 give back no
             end
             if qnv_tokens[1] is not "quarantine" then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[2], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[2]) > 16 or not regex.is_match(qnv_tokens[2], "\\A[0-9]+\\z") then
                 give back no
             end
             if qnv_tokens[3] is not "v2" then
@@ -3591,36 +4018,36 @@ module BtopState
             if length(qnv_tokens[5]) is not 16 or not regex.is_match(qnv_tokens[5], "\\A[0-9a-f]+\\z") then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[6], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[6]) > 16 or not regex.is_match(qnv_tokens[6], "\\A[0-9]+\\z") then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[7], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[7]) > 16 or not regex.is_match(qnv_tokens[7], "\\A[0-9]+\\z") then
                 give back no
             end
             if length(qnv_tokens[8]) is not 16 or not regex.is_match(qnv_tokens[8], "\\A[0-9a-f]+\\z") then
                 give back no
             end
             if qnv_count is 10 then
-                if not regex.is_match(qnv_tokens[9], "\\A[0-9]+\\z") then
+                if length(qnv_tokens[9]) > 16 or not regex.is_match(qnv_tokens[9], "\\A[0-9]+\\z") then
                     give back no
                 end
             end
             give back yes
         end
         if qnv_count is 6 or qnv_count is 7 then
-            if not regex.is_match(qnv_tokens[0], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[0]) > 16 or not regex.is_match(qnv_tokens[0], "\\A[0-9]+\\z") then
                 give back no
             end
             if qnv_tokens[1] is not "quarantine" then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[2], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[2]) > 16 or not regex.is_match(qnv_tokens[2], "\\A[0-9]+\\z") then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[3], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[3]) > 16 or not regex.is_match(qnv_tokens[3], "\\A[0-9]+\\z") then
                 give back no
             end
-            if not regex.is_match(qnv_tokens[4], "\\A[0-9]+\\z") then
+            if length(qnv_tokens[4]) > 16 or not regex.is_match(qnv_tokens[4], "\\A[0-9]+\\z") then
                 give back no
             end
             if length(qnv_tokens[5]) is not 16 then
@@ -3630,7 +4057,7 @@ module BtopState
                 give back no
             end
             if qnv_count is 7 then
-                if not regex.is_match(qnv_tokens[6], "\\A[0-9]+\\z") then
+                if length(qnv_tokens[6]) > 16 or not regex.is_match(qnv_tokens[6], "\\A[0-9]+\\z") then
                     give back no
                 end
             end
@@ -3664,7 +4091,11 @@ module BtopState
         end
         set prune_quarantine_keep_count to math.floor(clamp_value(integer_or_value(prune_quarantine_keep, 0), 0, MAX_HISTORY_CAPACITY))
         set prune_quarantine_directory to parent_dir(prune_quarantine_path)
-        set prune_quarantine_prefix to base_name(prune_quarantine_path) + QUARANTINE_MARK
+        set prune_quarantine_base to base_name(prune_quarantine_path)
+        if prune_quarantine_base is "" then
+            give back {ok: no, removed: 0, message: "cannot derive quarantine base name"}
+        end
+        set prune_quarantine_prefix to prune_quarantine_base + QUARANTINE_MARK
         set prune_quarantine_names to []
         try
             set prune_quarantine_names to path.list(prune_quarantine_directory)
@@ -3682,11 +4113,16 @@ module BtopState
         set prune_quarantine_index to 0
         set prune_quarantine_limit to length(prune_quarantine_ordered) - prune_quarantine_keep_count
         while prune_quarantine_index < prune_quarantine_limit
-            try
-                files.delete(prune_quarantine_ordered[prune_quarantine_index].full)
-                set prune_quarantine_removed to prune_quarantine_removed + 1
-            catch prune_quarantine_error
-                set prune_quarantine_removed to prune_quarantine_removed
+            // Only prune regular, non-symlink quarantine files; never follow a
+            // hostile leaf swap (symlink/dir/FIFO) planted under a matching name.
+            set prune_quarantine_stat to path_stat_status(prune_quarantine_ordered[prune_quarantine_index].full)
+            if prune_quarantine_stat.ok is yes and prune_quarantine_stat.kind is "file" and prune_quarantine_stat.is_symlink is no then
+                try
+                    files.delete(prune_quarantine_ordered[prune_quarantine_index].full)
+                    set prune_quarantine_removed to prune_quarantine_removed + 1
+                catch prune_quarantine_error
+                    set prune_quarantine_removed to prune_quarantine_removed
+                end
             end
             set prune_quarantine_index to prune_quarantine_index + 1
         end
@@ -3928,11 +4364,16 @@ module BtopState
 
     to lock_payload_for_root(lpfr_pid, lpfr_session, lpfr_root)
         set lpfr_payload to lock_payload(lpfr_pid, lpfr_session)
-        // Non-/proc roots are fixture/untrusted trees: liveness can still be
-        // queried for diagnostics, but process identity must not be recorded
-        // as trusted boot/start evidence from them.
-        if proc_root_is_host(lpfr_root) is yes then
-            set lpfr_identity to proc_identity(lpfr_pid, "/proc")
+        // Derive identity evidence from the configured proc root itself.
+        // Custom/bind-mounted proc roots are queried through that root instead
+        // of silently dropping start-time/boot-id identity; host and custom
+        // roots are never cross-checked against each other.
+        set lpfr_identity_root to "/proc"
+        if is_text(lpfr_root) and text.trim(lpfr_root) is not "" then
+            set lpfr_identity_root to text.trim(lpfr_root)
+        end
+        set lpfr_identity to proc_identity(lpfr_pid, lpfr_identity_root)
+        if lpfr_identity.available is yes then
             set lpfr_payload.proc_start to lpfr_identity.start_time
             set lpfr_payload.boot_id to lpfr_identity.boot_id
         end
@@ -4078,7 +4519,7 @@ module BtopState
             if is_text(lock_valid_boot_id) is no then
                 give back no
             end
-            if has_control_chars(lock_valid_boot_id) is yes then
+            if state_has_control_chars(lock_valid_boot_id) is yes then
                 give back no
             end
             if text_within_limit(lock_valid_boot_id, MAX_STATE_TEXT_LENGTH) is no then
@@ -4209,11 +4650,13 @@ module BtopState
         if lol_identity.available is no or lol_identity.alive is no then
             give back no
         end
-        // Only the host /proc tree is trusted as process-identity evidence.
-        // Custom fixture roots may still answer liveness for diagnostics, but
-        // their proc_start/boot_id values cannot prove ownership across clocks.
-        if proc_root_is_host(lol_root) is yes and lol_identity.available is yes then
-            set lol_owner_start to text_field(lol_owner, "proc_start", "")
+        // Verify against the same configured proc root that supplied the
+        // identity fields. Host /proc remains strict (identity fields are
+        // mandatory); custom roots verify fields when present and still allow
+        // legacy bare {pid, session} records for diagnostics.
+        set lol_owner_start to text_field(lol_owner, "proc_start", "")
+        set lol_owner_boot to text_field(lol_owner, "boot_id", "")
+        if proc_root_is_host(lol_root) is yes then
             if lol_identity.start_time is "" then
                 give back no
             end
@@ -4223,12 +4666,20 @@ module BtopState
             if lol_identity.start_time is not lol_owner_start then
                 give back no
             end
-            set lol_owner_boot to text_field(lol_owner, "boot_id", "")
             if lol_identity.boot_id is not "" then
                 if lol_owner_boot is "" then
                     give back no
                 end
                 if lol_identity.boot_id is not lol_owner_boot then
+                    give back no
+                end
+            end
+        else
+            if lol_owner_start is not "" then
+                if lol_identity.start_time is "" or lol_identity.start_time is not lol_owner_start then
+                    give back no
+                end
+                if lol_owner_boot is not "" and lol_identity.boot_id is not "" and lol_identity.boot_id is not lol_owner_boot then
                     give back no
                 end
             end
@@ -4858,19 +5309,24 @@ module BtopState
         end
         set release_lock_session_owner_start to text_field(release_lock_session_current.owner, "proc_start", "")
         set release_lock_session_owner_boot to text_field(release_lock_session_current.owner, "boot_id", "")
-        // Only host /proc can prove process identity. Custom proc roots are
-        // fixture trees and must not be cross-checked against the host /proc.
-        if proc_root_is_host(release_lock_session_root) is yes then
-            if release_lock_session_owner_start is not "" then
-                set release_lock_session_identity to proc_identity(release_lock_session_owner_pid, "/proc")
-                if release_lock_session_identity.available is yes then
-                    if release_lock_session_identity.start_time is "" or release_lock_session_identity.start_time is not release_lock_session_owner_start then
-                        give back {ok: no, released: no, message: "lock is owned by another process"}
-                    end
-                    if release_lock_session_owner_boot is not "" and release_lock_session_identity.boot_id is not "" and release_lock_session_identity.boot_id is not release_lock_session_owner_boot then
-                        give back {ok: no, released: no, message: "lock is owned by another process"}
-                    end
+        // Query identity from the configured proc root, never by
+        // cross-checking a custom root against host /proc. Host /proc release
+        // remains strict; custom roots verify when identity is available.
+        set release_lock_session_identity_root to "/proc"
+        if is_text(release_lock_session_root) and text.trim(release_lock_session_root) is not "" then
+            set release_lock_session_identity_root to text.trim(release_lock_session_root)
+        end
+        if release_lock_session_owner_start is not "" then
+            set release_lock_session_identity to proc_identity(release_lock_session_owner_pid, release_lock_session_identity_root)
+            if release_lock_session_identity.available is yes then
+                if release_lock_session_identity.start_time is "" or release_lock_session_identity.start_time is not release_lock_session_owner_start then
+                    give back {ok: no, released: no, message: "lock is owned by another process"}
                 end
+                if release_lock_session_owner_boot is not "" and release_lock_session_identity.boot_id is not "" and release_lock_session_identity.boot_id is not release_lock_session_owner_boot then
+                    give back {ok: no, released: no, message: "lock is owned by another process"}
+                end
+            else if proc_root_is_host(release_lock_session_root) is yes then
+                give back {ok: no, released: no, message: "lock is owned by another process"}
             end
         end
         set release_lock_session_recheck to read_lock(release_lock_session_path)
@@ -4958,7 +5414,11 @@ module BtopState
             give back 0
         end
         set quarantine_count_directory to parent_dir(quarantine_count_path)
-        set quarantine_count_prefix to base_name(quarantine_count_path) + QUARANTINE_MARK
+        set quarantine_count_base to base_name(quarantine_count_path)
+        if quarantine_count_base is "" then
+            give back 0
+        end
+        set quarantine_count_prefix to quarantine_count_base + QUARANTINE_MARK
         set quarantine_count_names to []
         try
             set quarantine_count_names to path.list(quarantine_count_directory)
@@ -5134,19 +5594,19 @@ module BtopState
                 set temp_file_info_entropy_token to temp_file_info_tokens[8]
                 set temp_file_info_legacy to no
             else if temp_file_info_count is 6 or temp_file_info_count is 7 then
-                if not regex.is_match(temp_file_info_tokens[0], "\\A[0-9]+\\z") then
+                if length(temp_file_info_tokens[0]) > 16 or not regex.is_match(temp_file_info_tokens[0], "\\A[0-9]+\\z") then
                     give back temp_file_info_result
                 end
                 if temp_file_info_tokens[1] is not "quarantine" then
                     give back temp_file_info_result
                 end
-                if not regex.is_match(temp_file_info_tokens[2], "\\A[0-9]+\\z") then
+                if length(temp_file_info_tokens[2]) > 16 or not regex.is_match(temp_file_info_tokens[2], "\\A[0-9]+\\z") then
                     give back temp_file_info_result
                 end
-                if not regex.is_match(temp_file_info_tokens[3], "\\A[0-9]+\\z") then
+                if length(temp_file_info_tokens[3]) > 16 or not regex.is_match(temp_file_info_tokens[3], "\\A[0-9]+\\z") then
                     give back temp_file_info_result
                 end
-                if not regex.is_match(temp_file_info_tokens[4], "\\A[0-9]+\\z") then
+                if length(temp_file_info_tokens[4]) > 16 or not regex.is_match(temp_file_info_tokens[4], "\\A[0-9]+\\z") then
                     give back temp_file_info_result
                 end
                 if length(temp_file_info_tokens[5]) is not 16 or not regex.is_match(temp_file_info_tokens[5], "\\A[0-9a-f]+\\z") then
@@ -5166,7 +5626,7 @@ module BtopState
             end
         else
             if temp_file_info_count is 7 or temp_file_info_count is 8 then
-                if not regex.is_match(temp_file_info_tokens[0], "\\A[0-9]+\\z") then
+                if length(temp_file_info_tokens[0]) > 16 or not regex.is_match(temp_file_info_tokens[0], "\\A[0-9]+\\z") then
                     give back temp_file_info_result
                 end
                 if temp_file_info_tokens[1] is not "v2" then
@@ -5200,13 +5660,13 @@ module BtopState
                 set temp_file_info_entropy_token to temp_file_info_tokens[6]
                 set temp_file_info_legacy to no
             else if temp_file_info_count is 4 or temp_file_info_count is 5 then
-                if not regex.is_match(temp_file_info_tokens[0], "\\A[0-9]+\\z") then
+                if length(temp_file_info_tokens[0]) > 16 or not regex.is_match(temp_file_info_tokens[0], "\\A[0-9]+\\z") then
                     give back temp_file_info_result
                 end
-                if not regex.is_match(temp_file_info_tokens[1], "\\A[0-9]+\\z") then
+                if length(temp_file_info_tokens[1]) > 16 or not regex.is_match(temp_file_info_tokens[1], "\\A[0-9]+\\z") then
                     give back temp_file_info_result
                 end
-                if not regex.is_match(temp_file_info_tokens[2], "\\A[0-9]+\\z") then
+                if length(temp_file_info_tokens[2]) > 16 or not regex.is_match(temp_file_info_tokens[2], "\\A[0-9]+\\z") then
                     give back temp_file_info_result
                 end
                 if length(temp_file_info_tokens[3]) is not 16 or not regex.is_match(temp_file_info_tokens[3], "\\A[0-9a-f]+\\z") then
@@ -5359,6 +5819,9 @@ module BtopState
             give back {ok: no, removed: 0, skipped: 0, message: "invalid path"}
         end
         set cleanup_checkpoint_temps_base to base_name(cleanup_checkpoint_temps_path)
+        if cleanup_checkpoint_temps_base is "" then
+            give back {ok: no, removed: 0, skipped: 0, message: "cannot derive checkpoint base name"}
+        end
         give back cleanup_orphan_prefixes(cleanup_checkpoint_temps_path, [cleanup_checkpoint_temps_base + ".tmp.", cleanup_checkpoint_temps_base + BACKUP_SUFFIX + ".tmp.", cleanup_checkpoint_temps_base + ".restore.", cleanup_checkpoint_temps_base + QUARANTINE_MARK], cleanup_checkpoint_temps_root)
     end
 
@@ -5373,6 +5836,9 @@ module BtopState
             give back {ok: no, removed: 0, skipped: 0, message: "invalid path"}
         end
         set cleanup_lock_temps_base to base_name(cleanup_lock_temps_path)
+        if cleanup_lock_temps_base is "" then
+            give back {ok: no, removed: 0, skipped: 0, message: "cannot derive lock base name"}
+        end
         give back cleanup_orphan_prefixes(cleanup_lock_temps_path, [cleanup_lock_temps_base + LOCK_SUFFIX + "."], cleanup_lock_temps_root)
     end
 

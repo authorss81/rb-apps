@@ -44,11 +44,11 @@ test "btop slice9: Unicode format controls and separators are sanitized everywhe
     set shy to bytes.text([194, 173])
     set wj to bytes.text([226, 129, 160])
     for each u_seq in [lrm, rlm, alm, zwsp, lsep, psep, bom, shy, wj]
-        expect btop_core.has_control_chars("A" + u_seq + "B") to be yes
+        expect btop_core.display_has_control_chars("A" + u_seq + "B") to be yes
         expect btop_core.sanitize_display_text("A" + u_seq + "B") to be "A?B"
         expect btop_core.sanitize_csv_text("A" + u_seq + "B") to be "A?B"
         expect BtopState.sanitize_state_text("A" + u_seq + "B") to be "A?B"
-        expect BtopState.has_control_chars("A" + u_seq + "B") to be yes
+        expect BtopState.state_has_control_chars("A" + u_seq + "B") to be yes
     end
     set nbsp to bytes.text([194, 160])
     set emsp to bytes.text([226, 128, 131])
@@ -90,7 +90,7 @@ test "btop slice9: strict digit validation rejects decimal and rounded proc inte
     expect mem_rounded.total to be 0
     set load_decimal to btop_core.parse_loadavg("1 2 3 1.0/2 3.0")
     expect load_decimal.running to be 0
-    expect load_decimal.total_tasks to be 2
+    expect load_decimal.total_tasks to be 0
     expect load_decimal.last_pid to be 0
     set load_both_decimal to btop_core.parse_loadavg("1 2 3 1.0/2.0 3.0")
     expect load_both_decimal.running to be 0

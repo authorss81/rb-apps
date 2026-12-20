@@ -31,15 +31,15 @@ test "btop slice14: complete Unicode Cf controls are rejected and sanitized"
     set cf_controls to [bytes.text([240, 155, 178, 160]), bytes.text([240, 155, 178, 163]), bytes.text([240, 157, 133, 179]), bytes.text([240, 157, 133, 186]), bytes.text([240, 147, 144, 176]), bytes.text([240, 147, 144, 184]), bytes.text([240, 147, 145, 149]), bytes.text([240, 145, 130, 189])]
     for each cf_char in cf_controls
         set cf_value to "A" + cf_char + "B"
-        expect BtopState.has_control_chars(cf_value) to be yes
-        expect btop_core.has_control_chars(cf_value) to be yes
+        expect BtopState.state_has_control_chars(cf_value) to be yes
+        expect btop_core.display_has_control_chars(cf_value) to be yes
         expect BtopState.sanitize_state_text(cf_value) to be "A?B"
         expect btop_core.sanitize_display_text(cf_value) to be "A?B"
         expect btop_core.sanitize_csv_text(cf_value) to be "A?B"
     end
     // Neighboring non-Cf code points stay intact.
     set cf_private to bytes.text([238, 128, 128])
-    expect BtopState.has_control_chars("A" + cf_private + "B") to be no
+    expect BtopState.state_has_control_chars("A" + cf_private + "B") to be no
     expect btop_core.sanitize_display_text("A" + cf_private + "B") to be "A" + cf_private + "B"
 end
 
@@ -137,17 +137,17 @@ test "btop slice14: missing paths fail closed at lstat instead of reading"
     set ls_state to BtopState.read_text_status(ls_missing)
     expect ls_state.ok to be no
     expect text.contains(ls_state.message, "cannot stat path") to be yes
-    set ls_core to btop_core.read_text_status(ls_missing)
+    set ls_core to btop_core.read_proc_text_status(ls_missing)
     expect ls_core.ok to be no
     expect text.contains(ls_core.message, "cannot stat path") to be yes
     expect BtopState.read_lock(ls_missing).ok to be no
-    set ls_core_large to btop_core.read_text_status("tests/fixtures/proc-oversize-huge/stat")
+    set ls_core_large to btop_core.read_proc_text_status("tests/fixtures/proc-oversize-huge/stat")
     expect ls_core_large.ok to be no
     expect text.contains(ls_core_large.message, "too large") to be yes
     set ls_link to BtopState.read_text_status("tests/fixtures/symlink-state.ckpt")
     expect ls_link.ok to be no
     expect text.contains(ls_link.message, "not a regular file") to be yes
-    set ls_core_link to btop_core.read_text_status("tests/fixtures/symlink-state.ckpt")
+    set ls_core_link to btop_core.read_proc_text_status("tests/fixtures/symlink-state.ckpt")
     expect ls_core_link.ok to be no
     expect text.contains(ls_core_link.message, "not a regular file") to be yes
 end
@@ -183,13 +183,13 @@ test "btop slice14: snapshot_view_safe sanitizes every direct text field"
     set sv_c1 to bytes.text([194, 133])
     set sv_raw to {memory: {total: "bad", used_percent: 60, swap_percent: 40}, load: {one: "bad", running: 2, total_tasks: 3}, uptime: {seconds: 12, text: sv_esc + "3h" + sv_c1}, cpu_count: 2, time_text: sv_esc + "09:59" + sv_c1, proc_root: "tests/fixtures/proc" + sv_esc, errors: [sv_esc + "bad" + sv_c1, 7], degraded: yes}
     set sv_safe to btop_core.snapshot_view_safe(sv_raw)
-    expect btop_core.has_control_chars(sv_safe.time_text) to be no
+    expect btop_core.display_has_control_chars(sv_safe.time_text) to be no
     expect length(sv_safe.time_text) <= 32 to be yes
-    expect btop_core.has_control_chars(sv_safe.uptime.text) to be no
+    expect btop_core.display_has_control_chars(sv_safe.uptime.text) to be no
     expect length(sv_safe.uptime.text) <= 64 to be yes
-    expect btop_core.has_control_chars(sv_safe.proc_root) to be no
+    expect btop_core.display_has_control_chars(sv_safe.proc_root) to be no
     expect length(sv_safe.errors) to be 1
-    expect btop_core.has_control_chars(sv_safe.errors[0]) to be no
+    expect btop_core.display_has_control_chars(sv_safe.errors[0]) to be no
     expect sv_safe.memory.used_percent to be 60
     expect sv_safe.load.total_tasks to be 3
     set sv_empty to btop_core.snapshot_view_safe(nothing)

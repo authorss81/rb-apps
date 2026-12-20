@@ -29,7 +29,7 @@ test "btop slice23: error and sanitizer caps are enforced in UTF-8 bytes"
     set s23_clean to BtopState.sanitize_state_text(s23_many)
     expect length(bytes.from_text(s23_clean)) <= 65536 to be yes
     expect length(bytes.from_text(s23_clean)) >= 65532 to be yes
-    expect btop_core.has_control_chars(s23_clean) to be no
+    expect btop_core.display_has_control_chars(s23_clean) to be no
 end
 
 test "btop slice23: byte line splitting keeps malformed UTF-8 boundaries exact"

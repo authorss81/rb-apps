@@ -240,10 +240,17 @@ path is freshly created, with no `files.append` path (legacy append logs remain
 readable). Full tag-character stripping, NUL/binary rejection, bounded
 combining-run truncation with grapheme-aware ZWJ/flag width, byte-bounded word
 scanning, shared path validation, and extended CSV formula guards harden
-parsing and rendering. The historical `BtopState.constant_time_equal` helper is
-documented as non-security equality: Redblue interpreter execution and
-variable-size UTF-8 transcoding are not timing-safe, so it is used only for
-bounded unkeyed checksum comparisons and must not protect secrets or tokens.
+parsing and rendering. The bounded unkeyed checksum comparison helper
+(`BtopState.checksum_corruption_equal`) is documented as non-security
+equality: Redblue interpreter execution and variable-size UTF-8 transcoding
+are not timing-safe, so it is used only for bounded unkeyed checksum
+comparisons and must not protect secrets or tokens; the historical
+`constant_time_equal` alias has been removed. Ordinary non-volatile file reads
+are bound by a matching non-empty content digest (hash of a separate path
+re-read) plus `kind`/`size`/`is_symlink` shape checks, and compare optional
+inode/dev/uid/gid/mode/mtime metadata only when both sides expose the same
+field; this leaves an explicitly documented TOCTOU residual between the
+post-read relstat and the consumer open.
 These gaps are
 logged in the app-local `docs/ledger/btop-rb.md`; the shared cross-app ledger is
 left unchanged.

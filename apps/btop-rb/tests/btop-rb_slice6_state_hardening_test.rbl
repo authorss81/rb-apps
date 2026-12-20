@@ -157,7 +157,7 @@ test "btop slice6: oversize proc reads degrade without mutating the fixture"
     import btop_core
     set os_stat to "tests/fixtures/proc-oversize-huge/stat"
     set os_before to files.read(os_stat)
-    set os_check to btop_core.read_text_status(os_stat)
+    set os_check to btop_core.read_proc_text_status(os_stat)
     expect os_check.ok to be no
     expect text.contains(os_check.message, "too large") to be yes
     set os_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-oversize-huge")

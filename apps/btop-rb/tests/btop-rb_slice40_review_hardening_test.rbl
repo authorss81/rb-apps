@@ -1,0 +1,118 @@
+// Btop-rb Slice 40 review hardening: CSV cell formula/delimiter injection,
+// core fail-closed control predicate, overflow marker for all-rejected error
+// lists, single path_valid definition, dead separator renormalization removal,
+// X/x process liveness, custom proc-root digest binding, and bounded
+// truncate_text_bytes pre-allocation.
+
+test "btop slice40: sanitize_csv_text neutralizes formulas and escapes delimiters"
+    import btop_core
+    expect btop_core.sanitize_csv_text("=1+1") to be "'=1+1"
+    expect btop_core.sanitize_csv_text("+cmd") to be "'+cmd"
+    expect btop_core.sanitize_csv_text("-2") to be "'-2"
+    expect btop_core.sanitize_csv_text("@x") to be "'@x"
+    expect btop_core.sanitize_csv_text("|cmd") to be "'|cmd"
+    expect btop_core.sanitize_csv_text("=cmd") to be "'=cmd"
+    expect btop_core.sanitize_csv_text("  =1") to be "'=1"
+    expect btop_core.sanitize_csv_text("a,b") to be "\"a,b\""
+    expect btop_core.sanitize_csv_text("a\"b") to be "\"a\"\"b\""
+    expect btop_core.sanitize_csv_text("a,b\"c") to be "\"a,b\"\"c\""
+    expect btop_core.sanitize_csv_text("plain") to be "plain"
+    expect btop_core.csv_escape("a,b") to be "\"a,b\""
+    expect btop_core.csv_escape("=1,2") to be "\"'=1,2\""
+end
+
+test "btop slice40: core display_has_control_chars fails closed on non-text input"
+    import btop_core
+    import BtopState
+    expect btop_core.display_has_control_chars(nothing) to be yes
+    expect btop_core.display_has_control_chars(42) to be yes
+    expect btop_core.display_has_control_chars([]) to be yes
+    expect btop_core.display_has_control_chars({a: 1}) to be yes
+    expect BtopState.state_has_control_chars(nothing) to be yes
+    expect btop_core.display_has_control_chars("clean") to be no
+    expect btop_core.display_has_control_chars("bad" + bytes.text([1])) to be yes
+end
+
+test "btop slice40: bounded_errors_list emits overflow marker even when all entries rejected"
+    import btop_core
+    set s40_non_text to []
+    repeat 6000 times
+        set s40_non_text to push(s40_non_text, nothing)
+    end
+    set s40_bounded to btop_core.bounded_errors_list(s40_non_text)
+    expect length(s40_bounded) to be 1
+    expect text.contains(s40_bounded[0], "omitted") to be yes
+    set s40_small_non_text to [nothing, 7, [], {}]
+    expect btop_core.bounded_errors_list(s40_small_non_text) to be []
+end
+
+test "btop slice40: path_valid single definition rejects traversal and padding"
+    import BtopState
+    expect BtopState.path_valid("tests/fixtures/proc") to be yes
+    expect BtopState.path_valid("tests/fixtures/proc/stat") to be yes
+    expect BtopState.path_valid(".") to be no
+    expect BtopState.path_valid("..") to be no
+    expect BtopState.path_valid("tests/fixtures/proc/") to be no
+    expect BtopState.path_valid(" tests/fixtures/proc") to be no
+    expect BtopState.path_valid("tests/fixtures\\proc\\stat") to be no
+    expect BtopState.path_parent_has_symlink("tests/fixtures\\proc\\stat") to be yes
+end
+
+test "btop slice40: dead X/x process states are not alive"
+    import BtopState
+    set s40_x to BtopState.proc_identity(51, "tests/fixtures/fake-proc-dead-X")
+    expect s40_x.available to be yes
+    expect s40_x.alive to be no
+    expect s40_x.zombie to be no
+    set s40_lower_x to BtopState.proc_identity(52, "tests/fixtures/fake-proc-dead-x")
+    expect s40_lower_x.available to be yes
+    expect s40_lower_x.alive to be no
+    set s40_live to BtopState.proc_identity(42, "tests/fixtures/fake-proc-identity")
+    expect s40_live.available to be yes
+    expect s40_live.alive to be yes
+end
+
+test "btop slice40: custom proc roots are digest-bound, not volatile kernel paths"
+    import BtopState
+    set s40_custom_stat to BtopState.path_stat_status_for_root("tests/fixtures/proc/stat", "tests/fixtures/proc")
+    expect s40_custom_stat.ok to be yes
+    expect s40_custom_stat.volatile_proc to be no
+    expect is_text(s40_custom_stat.digest) to be yes
+    expect s40_custom_stat.digest is not "" to be yes
+    set s40_custom_read to BtopState.read_text_status_limited_for_root("tests/fixtures/proc/stat", 1000000, "tests/fixtures/proc")
+    expect s40_custom_read.ok to be yes
+    // Custom proc roots must not receive the volatile kernel-path size-0
+    // exemption; a non-file path under the root still fails closed.
+    set s40_custom_dir to BtopState.read_text_status_limited_for_root("tests/fixtures/proc", 1000000, "tests/fixtures/proc")
+    expect s40_custom_dir.ok to be no
+end
+
+test "btop slice40: truncate_text_bytes pre-caps huge direct input"
+    import BtopState
+    set s40_chunk to ""
+    repeat 1000 times
+        set s40_chunk to s40_chunk + "x"
+    end
+    set s40_parts to []
+    repeat 2000 times
+        set s40_parts to push(s40_parts, s40_chunk)
+    end
+    set s40_huge to text.join(s40_parts, "")
+    expect length(s40_huge) to be 2000000
+    expect BtopState.truncate_text_bytes(s40_huge, 5) to be "xxxxx"
+    expect BtopState.truncate_text_bytes(s40_huge, 0) to be ""
+    set s40_astral to bytes.text([240, 159, 153, 130])
+    expect BtopState.truncate_text_bytes(s40_astral + s40_astral, 3) to be ""
+    expect BtopState.truncate_text_bytes(s40_astral + s40_astral, 4) to be s40_astral
+end
+
+test "btop slice40: capability status remains explicitly non-race-free"
+    import BtopState
+    set s40_io to BtopState.io_hardening_status()
+    expect s40_io.race_free to be no
+    expect s40_io.descriptor_io to be no
+    expect s40_io.fail_closed_lstat to be yes
+    set s40_lock to BtopState.lock_enforcement_status()
+    expect s40_lock.race_free to be no
+    expect s40_lock.security_boundary to be no
+end

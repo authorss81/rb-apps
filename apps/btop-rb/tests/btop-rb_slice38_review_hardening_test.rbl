@@ -1,0 +1,155 @@
+// Btop-rb Slice 38 review hardening: fail-closed exit status (ok + status),
+// argv UTF-8 byte budget, core_offset normalization on hostile state,
+// lock release on failure/success paths, quarantine name epoch caps and
+// regular-file-only pruning, and the extra-stat-column degradation surface.
+
+test "btop slice38: exit_code fails closed on non-yes ok and nonzero status"
+    import btop_core
+    expect btop_core.exit_code({ok: yes, status: 0, message: ""}) to be 0
+    expect btop_core.exit_code({ok: yes, message: ""}) to be 0
+    expect btop_core.exit_code(nothing) to be 0
+    set s38_exit_cases to [
+        {ok: no, status: 1, message: "fail"},
+        {ok: yes, status: 2, message: "status nonzero"},
+        {ok: yes, status: "0", message: "non-numeric status"},
+        {ok: nothing, status: 0, message: "ok not yes"},
+        "bad result"
+    ]
+    for each s38_exit_case in s38_exit_cases
+        set s38_exit_caught to ""
+        try
+            set s38_exit_ignored to btop_core.exit_code(s38_exit_case)
+        catch error of Error s38_exit_error
+            set s38_exit_caught to s38_exit_error.message
+        end
+        expect s38_exit_caught is not "" to be yes
+        expect text.contains(s38_exit_caught, "btop-rb:") to be yes
+    end
+end
+
+test "btop slice38: argv byte budget counts UTF-8 bytes not codepoints"
+    import btop_core
+    // 20000 astral chars cost 80000 UTF-8 bytes (over 65536) while the
+    // codepoint count stays well under the old byte-as-char budget.
+    set s38_glpyh_chunks to []
+    repeat 2500 times
+        set s38_glpyh_chunks to push(s38_glpyh_chunks, "😀😀😀😀😀😀😀😀")
+    end
+    set s38_big to text.join(s38_glpyh_chunks, "")
+    expect length(s38_big) < 65536 to be yes
+    expect length(bytes.from_text(s38_big)) > 65536 to be yes
+    set s38_over to btop_core.parse_args(["--no-lock", "--history=/tmp/" + s38_big])
+    set s38_over_text to text.join(s38_over.errors, "; ")
+    expect text.contains(s38_over_text, "exceeds limit") to be yes
+    // ASCII input under the cap still parses without an overflow error.
+    set s38_ascii_chunks to []
+    repeat 6000 times
+        set s38_ascii_chunks to push(s38_ascii_chunks, "aaaaaaaaaa")
+    end
+    set s38_ascii to text.join(s38_ascii_chunks, "")
+    expect length(bytes.from_text(s38_ascii)) < 65536 to be yes
+    set s38_under to btop_core.parse_args(["--no-lock", "--history=/tmp/" + s38_ascii])
+    expect text.contains(text.join(s38_under.errors, "; "), "exceeds limit") to be no
+end
+
+test "btop slice38: hostile core_offset values are normalized before navigation"
+    import btop_core
+    for each s38_offset in ["bad", nothing, -5, 1000000000000, 1.5, "3"]
+        set s38_state to btop_core.initial_state(52, 8)
+        set s38_state.core_offset to s38_offset
+        set s38_next to btop_core.apply_key(s38_state, "j", 4)
+        expect is_number(s38_next.core_offset) to be yes
+        expect s38_next.core_offset >= 0 to be yes
+        expect s38_next.core_offset <= 3 to be yes
+        set s38_render to btop_core.safe_render_state(s38_state)
+        expect is_number(s38_render.core_offset) to be yes
+        expect s38_render.core_offset >= 0 to be yes
+    end
+    set s38_many to btop_core.initial_state(52, 2)
+    set s38_many.core_offset to 999999
+    set s38_kept to btop_core.keep_cores_visible(s38_many, 5)
+    expect s38_kept.core_offset to be 3
+    set s38_bad_keep to btop_core.initial_state(52, 2)
+    set s38_bad_keep.core_offset to "bad"
+    set s38_kept_bad to btop_core.keep_cores_visible(s38_bad_keep, 5)
+    expect s38_kept_bad.core_offset to be 0
+end
+
+test "btop slice38: lock is released on failed and successful runs"
+    import btop_core
+    import BtopState
+    set s38_nonce to text.replace(uuid.generate(), "-", "")
+    set s38_lock to "/tmp/btop-rb-s38-" + s38_nonce + ".lock"
+    set s38_hist to "/tmp/btop-rb-s38-" + s38_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s38_lock)
+    BtopState.remove_file_quiet(s38_hist)
+    BtopState.remove_file_quiet(s38_hist + ".bak")
+    files.write(s38_hist, "not a checkpoint\n")
+    set s38_fail to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=/proc", "--history=" + s38_hist, "--lock=" + s38_lock])
+    expect s38_fail.ok to be no
+    expect s38_fail.status to be 1
+    expect files.exists(s38_lock) to be no
+    BtopState.remove_file_quiet(s38_hist)
+    BtopState.remove_file_quiet(s38_hist + ".bak")
+    set s38_ok to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=/proc", "--history=" + s38_hist, "--lock=" + s38_lock])
+    expect s38_ok.ok to be yes
+    expect s38_ok.status to be 0
+    expect files.exists(s38_lock) to be no
+    BtopState.remove_file_quiet(s38_hist)
+    BtopState.remove_file_quiet(s38_hist + ".bak")
+end
+
+test "btop slice38: quarantine names cap epochs and pruning keeps newest regular files"
+    import BtopState
+    set q38_prefix to "q38.ckpt.corrupt."
+    expect BtopState.quarantine_name_valid(q38_prefix + "123", q38_prefix) to be yes
+    expect BtopState.quarantine_name_valid(q38_prefix + "123.456", q38_prefix) to be yes
+    expect BtopState.quarantine_name_valid(q38_prefix + "99999999999999999", q38_prefix) to be no
+    set q38_v2_valid to q38_prefix + "123.quarantine.456.v2.1234567890123456.0123456789abcdef.111.222.0123456789abcdef"
+    expect BtopState.quarantine_name_valid(q38_v2_valid, q38_prefix) to be yes
+    set q38_v2_bad to q38_prefix + "99999999999999999.quarantine.456.v2.1234567890123456.0123456789abcdef.111.222.0123456789abcdef"
+    expect BtopState.quarantine_name_valid(q38_v2_bad, q38_prefix) to be no
+    set q38_legacy_valid to q38_prefix + "123.quarantine.456.789.111.0123456789abcdef"
+    expect BtopState.quarantine_name_valid(q38_legacy_valid, q38_prefix) to be yes
+    set q38_legacy_bad to q38_prefix + "123.quarantine.99999999999999999.789.111.0123456789abcdef"
+    expect BtopState.quarantine_name_valid(q38_legacy_bad, q38_prefix) to be no
+
+    set q38_nonce to text.replace(uuid.generate(), "-", "")
+    set q38_base to "/tmp/btop-rb-q38-" + q38_nonce + ".ckpt"
+    set q38_files to []
+    for each q38_epoch in [1, 2, 3, 4, 5, 6, 7]
+        set q38_path to q38_base + ".corrupt." + to_text(q38_epoch)
+        files.write(q38_path, "corrupt " + to_text(q38_epoch) + "\n")
+        set q38_files to push(q38_files, q38_path)
+    end
+    set q38_oversized to q38_base + ".corrupt.99999999999999999"
+    files.write(q38_oversized, "oversized epoch stays\n")
+    set q38_files to push(q38_files, q38_oversized)
+    set q38_prune to BtopState.prune_quarantine(q38_base, 5)
+    expect q38_prune.ok to be yes
+    expect q38_prune.removed to be 2
+    expect files.exists(q38_base + ".corrupt.1") to be no
+    expect files.exists(q38_base + ".corrupt.2") to be no
+    expect files.exists(q38_base + ".corrupt.3") to be yes
+    expect files.exists(q38_base + ".corrupt.7") to be yes
+    expect files.exists(q38_oversized) to be yes
+    for each q38_cleanup in q38_files
+        BtopState.remove_file_quiet(q38_cleanup)
+    end
+end
+
+test "btop slice38: extra stat columns degrade the CPU surface with a message"
+    import btop_core
+    set s38_snap to btop_core.collect_snapshot_from("tests/fixtures/proc-extra-stat-columns")
+    expect s38_snap.degraded to be yes
+    expect s38_snap.cpu.invalid to be yes
+    expect s38_snap.cores[0].invalid to be yes
+    set s38_errors to text.join(s38_snap.errors, "; ")
+    expect text.contains(s38_errors, "invalid aggregate cpu counters") to be yes
+    expect text.contains(s38_errors, "invalid per-core cpu counters") to be yes
+    set s38_view to btop_core.collect_view_from(btop_core.initial_history(10), 0, "tests/fixtures/proc-extra-stat-columns")
+    expect s38_view.degraded to be yes
+    expect text.contains(text.join(s38_view.errors, "; "), "invalid aggregate cpu counters") to be yes
+    set s38_screen to btop_core.render_screen(s38_view, btop_core.initial_state(52, 8))
+    expect length(s38_screen) > 0 to be yes
+end

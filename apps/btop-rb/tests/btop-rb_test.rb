@@ -15,13 +15,6 @@ test "btop: split_key_value separates a meminfo line"
     expect missing.key to be ""
     expect missing.value to be ""
 end
-test "btop: is_digits accepts only decimal process names"
-    import btop_core
-    expect btop_core.is_digits("123") to be yes
-    expect btop_core.is_digits("12a") to be no
-    expect btop_core.is_digits("") to be no
-    expect btop_core.is_digits("-1") to be no
-end
 test "btop: parse_cpu_line reads every counter and totals them"
     import btop_core
     set cpu to btop_core.parse_cpu_line("cpu  100 20 30 400 50 5 6 7 8 9")
@@ -485,7 +478,7 @@ test "btop: number_or rejects malformed tokens without raising"
     import btop_core
     expect btop_core.number_or("42", 0) to be 42
     expect btop_core.number_or(" 2.5 ", 0) to be 2.5
-    expect btop_core.number_or("+3", 0) to be 3
+    expect btop_core.number_or("+3", 0) to be 0
     expect btop_core.number_or("-4", 0) to be -4
     expect btop_core.number_or("12x", -1) to be -1
     expect btop_core.number_or("1e3", -1) to be -1
@@ -801,10 +794,10 @@ test "btop: render_screen fits every line to the configured width"
         set state to btop_core.initial_state(width, 8)
         set state.show_help to yes
         set screen to btop_core.render_screen(view, state)
-        for each line in btop_core.split_lines(screen)
+        for each line in btop_core.split_lines_text(screen)
             expect length(line) <= width to be yes
             expect btop_core.display_text_width(line) <= width to be yes
-            expect btop_core.has_control_chars(line) to be no
+            expect btop_core.display_has_control_chars(line) to be no
         end
     end
 end
@@ -822,7 +815,7 @@ test "btop: render_screen width holds for wide, combining, bidi and C1 text"
     expect btop_core.display_text_width(truncated_wide) <= 5 to be yes
     expect btop_core.truncate_display_text("A" + rlo + "B", 4) to be "A?B"
     expect btop_core.truncate_display_text("A" + c1 + "B", 4) to be "A?B"
-    expect btop_core.has_control_chars(btop_core.truncate_display_text("A" + rlo + c1 + "B", 8)) to be no
+    expect btop_core.display_has_control_chars(btop_core.truncate_display_text("A" + rlo + c1 + "B", 8)) to be no
     set memory to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
     set history to btop_core.initial_history(4)
     set history to btop_core.update_history(history, 42.5, 60, 40, [{name: wide + emoji + combining + rlo, usage: 42.5}])
@@ -830,8 +823,8 @@ test "btop: render_screen width holds for wide, combining, bidi and C1 text"
     set state to btop_core.initial_state(24, 8)
     set state.message to "msg " + wide + emoji + combining + rlo + c1
     set screen to btop_core.render_screen(view, state)
-    for each line in btop_core.split_lines(screen)
+    for each line in btop_core.split_lines_text(screen)
         expect btop_core.display_text_width(line) <= 24 to be yes
-        expect btop_core.has_control_chars(line) to be no
+        expect btop_core.display_has_control_chars(line) to be no
     end
 end

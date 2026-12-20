@@ -14,7 +14,7 @@ test "btop slice13: proc symlink paths fail closed in general validation"
         expect BtopState.path_valid(bad_proc) to be no
         expect BtopState.read_text_status(bad_proc).ok to be no
         expect text.contains(BtopState.read_text_status(bad_proc).message, "invalid path") to be yes
-        expect btop_core.path_is_safe(bad_proc) to be no
+        expect BtopState.path_is_safe(bad_proc) to be no
     end
     set long_path to ""
     set long_i to 0
@@ -27,8 +27,8 @@ test "btop slice13: proc symlink paths fail closed in general validation"
     expect BtopState.path_valid(long_path) to be no
     expect BtopState.read_text_status(long_path).ok to be no
     expect text.contains(BtopState.read_text_status(long_path).message, "invalid path") to be yes
-    expect btop_core.read_text_status(long_path).ok to be no
-    expect btop_core.path_is_safe(long_path) to be no
+    expect btop_core.read_proc_text_status(long_path).ok to be no
+    expect BtopState.path_is_safe(long_path) to be no
 end
 
 test "btop slice13: reset_history refuses symlinks, dangling links, and directories with force"
@@ -154,10 +154,10 @@ test "btop slice13: render inputs sanitize and bound controls and huge text"
         set hi to hi + 1
     end
     set spark to btop_core.render_spark([0, 50, 100], 12, [esc + "[31mX", huge, "", "B"])
-    expect btop_core.has_control_chars(spark) to be no
+    expect btop_core.display_has_control_chars(spark) to be no
     expect btop_core.display_text_width(spark) <= 12 to be yes
     set fallback_spark to btop_core.render_spark([100], 4, ["", nothing, 5])
-    expect btop_core.has_control_chars(fallback_spark) to be no
+    expect btop_core.display_has_control_chars(fallback_spark) to be no
     expect btop_core.display_text_width(fallback_spark) <= 4 to be yes
     set mem to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
     set hist to btop_core.initial_history(2)
@@ -167,27 +167,27 @@ test "btop slice13: render inputs sanitize and bound controls and huge text"
     set hist.cores to [{name: esc + "cpu0" + huge, values: [1, 2, 3]}, {name: "cpu1", values: [1]}]
     set raw_view to {cpu_usage: 1, cores: [{name: esc + "[2J" + "cpu0" + huge, usage: 5}, {name: "cpu1", usage: 6}], memory: mem, load: {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}, uptime: {seconds: 1, text: esc + huge}, cpu_count: 2, time_text: c1 + huge, history: hist}
     set safe to btop_core.safe_render_view(raw_view)
-    expect btop_core.has_control_chars(safe.cores[0].name) to be no
+    expect btop_core.display_has_control_chars(safe.cores[0].name) to be no
     expect length(safe.cores[0].name) <= 32 to be yes
     expect length(safe.cores[0].name) > 0 to be yes
-    expect btop_core.has_control_chars(safe.uptime.text) to be no
+    expect btop_core.display_has_control_chars(safe.uptime.text) to be no
     expect length(safe.uptime.text) <= 64 to be yes
-    expect btop_core.has_control_chars(safe.time_text) to be no
+    expect btop_core.display_has_control_chars(safe.time_text) to be no
     expect length(safe.time_text) <= 32 to be yes
     expect length(safe.history.cpu) <= 2 to be yes
     expect length(safe.history.mem) <= 2 to be yes
     expect length(safe.history.swap) <= 2 to be yes
     expect length(safe.history.cores) <= 2 to be yes
-    expect btop_core.has_control_chars(safe.history.cores[0].name) to be no
+    expect btop_core.display_has_control_chars(safe.history.cores[0].name) to be no
     set panel_lines to btop_core.render_system_panel(raw_view, btop_core.initial_state(60, 10))
     for each panel_line in panel_lines
-        expect btop_core.has_control_chars(panel_line) to be no
+        expect btop_core.display_has_control_chars(panel_line) to be no
     end
     set truncated to btop_core.truncate_display_text(esc + huge, 8)
-    expect btop_core.has_control_chars(truncated) to be no
+    expect btop_core.display_has_control_chars(truncated) to be no
     expect btop_core.display_text_width(truncated) <= 8 to be yes
     set bounded_err to btop_core.bounded_error_text(esc + huge)
-    expect btop_core.has_control_chars(bounded_err) to be no
+    expect btop_core.display_has_control_chars(bounded_err) to be no
     expect length(bounded_err) <= 512 to be yes
 end
 
@@ -213,7 +213,7 @@ test "btop slice13: decimal magnitude and strict checksum validation"
     set bad_hex to BtopState.load_payload(nonhex_checksum + " {}")
     expect bad_hex.ok to be no
     expect text.contains(bad_hex.message, "checksum mismatch") to be yes
-    expect BtopState.constant_time_equal("abc", "abc") to be yes
-    expect BtopState.constant_time_equal("abc", "abd") to be no
-    expect BtopState.constant_time_equal("abc", "abcd") to be no
+    expect BtopState.checksum_corruption_equal("abc", "abc") to be yes
+    expect BtopState.checksum_corruption_equal("abc", "abd") to be no
+    expect BtopState.checksum_corruption_equal("abc", "abcd") to be no
 end

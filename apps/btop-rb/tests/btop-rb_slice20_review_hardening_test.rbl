@@ -23,7 +23,7 @@ test "btop slice20: hostile list traversal is capped for errors and cores"
     repeat 6000 times
         set hostile_non_text to push(hostile_non_text, nothing)
     end
-    expect btop_core.bounded_errors_list(hostile_non_text) to be []
+    expect btop_core.bounded_errors_list(hostile_non_text) to be ["additional errors omitted due to limit"]
     set err_fill to []
     repeat 7000 times
         set err_fill to push(err_fill, "hostile-error")
@@ -52,12 +52,12 @@ test "btop slice20: line count and cpu line parsing are bounded"
         set line_parts to push(line_parts, "cpu")
     end
     set huge_lines to text.join(line_parts, "\n")
-    set parsed_lines to btop_core.split_lines(huge_lines)
+    set parsed_lines to btop_core.split_lines_text(huge_lines)
     expect length(parsed_lines) <= 8192 to be yes
     expect length(parsed_lines) >= 1 to be yes
-    expect btop_core.split_lines("") to be [""]
-    expect btop_core.split_lines("a\n\nb") to be ["a", "", "b"]
-    expect btop_core.split_lines("é\nb") to be ["é", "b"]
+    expect btop_core.split_lines_text("") to be [""]
+    expect btop_core.split_lines_text("a\n\nb") to be ["a", "", "b"]
+    expect btop_core.split_lines_text("é\nb") to be ["é", "b"]
     set huge_cpu_lines to []
     repeat 9000 times
         set huge_cpu_lines to push(huge_cpu_lines, "cpu 1 2 3 4 5 6 7 8 9")
@@ -88,7 +88,7 @@ test "btop slice20: /proc/self/stat symlink exemption is scoped to PID reader"
     expect BtopState.path_valid("/proc/self/stat") to be no
     expect BtopState.read_text_status("/proc/self/stat").ok to be no
     expect text.contains(BtopState.read_text_status("/proc/self/stat").message, "invalid path") to be yes
-    expect btop_core.read_text_status("/proc/self/stat").ok to be no
+    expect btop_core.read_proc_text_status("/proc/self/stat").ok to be no
     expect BtopState.current_pid("/proc") > 0 to be yes
     expect BtopState.current_pid("/definitely/not/a/proc/root") to be 0
 end

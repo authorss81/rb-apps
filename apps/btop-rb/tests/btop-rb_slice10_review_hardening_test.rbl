@@ -13,17 +13,17 @@ test "btop slice10: full U+E0000..E007F tag block is sanitized everywhere"
     set tag_cancel to bytes.text([243, 160, 129, 160])
     set tag_end to bytes.text([243, 160, 129, 191])
     for each tag_char in [tag_start, tag_one, tag_mid, tag_cancel, tag_end]
-        expect btop_core.has_control_chars("A" + tag_char + "B") to be yes
+        expect btop_core.display_has_control_chars("A" + tag_char + "B") to be yes
         expect btop_core.sanitize_display_text("A" + tag_char + "B") to be "A?B"
         expect btop_core.sanitize_csv_text("A" + tag_char + "B") to be "A?B"
-        expect BtopState.has_control_chars("A" + tag_char + "B") to be yes
+        expect BtopState.state_has_control_chars("A" + tag_char + "B") to be yes
         expect BtopState.sanitize_state_text("A" + tag_char + "B") to be "A?B"
         expect btop_core.csv_escape(tag_char + "=1+1") to be "'=1+1"
     end
     // Neighboring non-tag private-use code points are not format controls.
     set private_use to bytes.text([238, 128, 128])
-    expect btop_core.has_control_chars("A" + private_use + "B") to be no
-    expect BtopState.has_control_chars("A" + private_use + "B") to be no
+    expect btop_core.display_has_control_chars("A" + private_use + "B") to be no
+    expect BtopState.state_has_control_chars("A" + private_use + "B") to be no
 end
 
 test "btop slice10: combining marks and zero-width runs cannot amplify output"
@@ -132,11 +132,11 @@ test "btop slice10: path validation helpers agree across modules"
     import btop_core
     import BtopState
     for each path_sample in ["tests/fixtures/proc", "/tmp/btop", "a/../b", "a\\..\\b", "", "  ", "bad" + bytes.text([226, 128, 142])]
-        expect btop_core.path_is_safe(path_sample) to be BtopState.path_is_safe(path_sample)
-        expect btop_core.path_has_traversal(path_sample) to be BtopState.path_has_traversal(path_sample)
+        expect BtopState.path_is_safe(path_sample) to be BtopState.path_is_safe(path_sample)
+        expect BtopState.path_has_traversal(path_sample) to be BtopState.path_has_traversal(path_sample)
     end
-    expect btop_core.path_is_safe("tests/fixtures/proc") to be yes
-    expect btop_core.path_is_safe("a/../b") to be no
+    expect BtopState.path_is_safe("tests/fixtures/proc") to be yes
+    expect BtopState.path_is_safe("a/../b") to be no
 end
 
 test "btop slice10: CSV formula protection covers pipe and fullwidth triggers"

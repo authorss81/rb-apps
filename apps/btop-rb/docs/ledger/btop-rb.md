@@ -13,8 +13,8 @@
 - Workaround: `/proc` parsers with defensive degraded-mode handling and `--proc-root` for fixtures/mounted proc trees.
 
 ## [BLOCKED_BY_CORE] Filesystem durability, metadata, and bounded-read primitives
-- Impact: no `fsync`/directory-sync API; `path.lstat` in Redblue 0.17 exposes only `kind`/`size`/`is_symlink` (the code captures inode/dev/uid/gid/mode/mtime when a future runtime exposes them, but they are unavailable today); there is no `O_NOFOLLOW`/open-at-fd read or append, no chunked/bounded-read API, no descriptor identity/stat call, and `files.rename` has no rename-no-replace variant. `path.lstat` + `files.create_exclusive` let btop-rb reject symlinked/non-directory parent components, final symlinks and dangling symlinks, FIFOs/devices/directories, pre-check size before reading, post-read re-check kind/symlink/size plus mandatory inode/dev identity checks when a runtime exposes them, optional uid/gid/mode/mtime consistency when present, and bounded SHA-256 content-digest binding for ordinary file reads, and prevent temp-name/lock symlink clobbering, but a hostile writer can still swap a path between `lstat` and `files.read`/`files.append`/`files.delete` or replace a renamed target; because the digest probe is also a separate path read, a transient swap between probe and consume can still pass, and `remove_file_quiet` can delete a swapped target. Both `read_text_status_limited` and `path_stat_status` still call whole-file `files.read` after an `lstat` size check (with post-read cap/digest verification), so a file that grows after the pre-check can allocate before rejection, and a special file swapped into the path after preflight can still block without a non-blocking no-follow fd read. Atomic rename+checksum verifies staged content and reduces process-crash windows but cannot guarantee power-loss writeback, close the lstat/read TOCTOU window, or replace `files.rename` with a no-replace primitive. This is a formal release blocker (BTOP-010).
-- Workaround: shared `read_text_status_limited` reader with symlinked/non-directory parent-component `path.lstat` walk that fails closed on every lstat error except explicit ENOENT, final-component symlink/non-regular rejection, leaf-refusal fail-closed on unknown lstat errors, `path.lstat` regular-file/size pre-check and post-read kind/symlink/size plus inode/dev/uid/gid/mode/mtime identity comparison with mandatory inode/dev identity when present, optional metadata consistency, and mandatory non-empty digest binding to the consumed text for ordinary (non-volatile) state/proc reads, pre- and post-read byte caps (invalid/NaN/non-positive limits fail closed to rejection), NUL/binary and empty-file rejection, exact 11-field `/proc/stat` row validation, saturated near-`MAX_FINITE` `cpu_usage` idle sums, parser-tracked meminfo presence flags (`has_mem_total`/`has_mem_free`/`has_mem_available`) that cannot be spoofed by raw substrings, pre-`files.exists` path validation in repair, `files.create_exclusive` exclusive temp siblings + staged read validation + rename, strict valid-payload managed-file checks, checksum validation, rolling `.bak`, quarantine/prune of corrupt files, bounded JSON depth/node pre-scan, full U+E0000..U+E007F tag stripping, bounded combining/zero-width truncation, shared path validation, and fullwidth CSV formula guards. No secret/environment API exists for keyed checkpoint integrity either, so checkpoints are explicitly documented and reported as untrusted input whose unkeyed checksums detect corruption only. Residual gaps are recorded as BTOP-006/BTOP-007/BTOP-010 in this app ledger. **Release is formally BLOCKED on BTOP-010 until Redblue core exposes descriptor-bound/no-follow bounded I/O (`openat`/`O_NOFOLLOW`, `read_bounded`, `fstat`, `unlink_at`); path-based mitigations cannot close the TOCTOU/symlink-swap and unbounded-growth windows.**
+- Impact: no `fsync`/directory-sync API; `path.lstat` in Redblue 0.17 exposes only `kind`/`size`/`is_symlink` (the code captures inode/dev/uid/gid/mode/mtime when a future runtime exposes them, but they are unavailable today); there is no `O_NOFOLLOW`/open-at-fd read or append, no chunked/bounded-read API, no descriptor identity/stat call, and `files.rename` has no rename-no-replace variant. `path.lstat` + `files.create_exclusive` let btop-rb reject symlinked/non-directory parent components, final symlinks and dangling symlinks, FIFOs/devices/directories, pre-check size before reading, post-read re-check kind/symlink/size, mandatory matching non-empty SHA-256 content-digest binding to the consumed text for ordinary file reads, and optional inode/dev/uid/gid/mode/mtime consistency only when both sides expose the same metadata field, and prevent temp-name/lock symlink clobbering, but a hostile writer can still swap a path between `lstat` and `files.read`/`files.append`/`files.delete` or replace a renamed target; because the digest is a hash-of-path re-read rather than descriptor identity, a transient swap between the post-read relstat/digest check and consumer open can still pass (explicit residual TOCTOU window), and `remove_file_quiet` can delete a swapped target. Both `read_text_status_limited` and `path_stat_status` still call whole-file `files.read` after an `lstat` size check (with post-read cap/digest verification), so a file that grows after the pre-check can allocate before rejection, and a special file swapped into the path after preflight can still block without a non-blocking no-follow fd read. Atomic rename+checksum verifies staged content and reduces process-crash windows but cannot guarantee power-loss writeback, close the lstat/read TOCTOU window, or replace `files.rename` with a no-replace primitive. This is a formal release blocker (BTOP-010).
+- Workaround: shared `read_text_status_limited` reader with symlinked/non-directory parent-component `path.lstat` walk that fails closed on every lstat error except explicit ENOENT, final-component symlink/non-regular rejection, leaf-refusal fail-closed on unknown lstat errors, `path.lstat` regular-file/size pre-check and post-read kind/symlink/size shape comparison, mandatory matching non-empty digest binding to the consumed text for ordinary (non-volatile) state/proc reads, and optional inode/dev/uid/gid/mode/mtime consistency only when both sides expose the same field (volatile proc records remain shape-only), pre- and post-read byte caps (invalid/NaN/non-positive limits fail closed to rejection), NUL/binary and empty-file rejection, exact 11-field `/proc/stat` row validation, saturated near-`MAX_FINITE` `cpu_usage` idle sums, parser-tracked meminfo presence flags (`has_mem_total`/`has_mem_free`/`has_mem_available`) that cannot be spoofed by raw substrings, pre-`files.exists` path validation in repair, `files.create_exclusive` exclusive temp siblings + staged read validation + rename, strict valid-payload managed-file checks, checksum validation, rolling `.bak`, quarantine/prune of corrupt files, bounded JSON depth/node pre-scan, full U+E0000..U+E007F tag stripping, bounded combining/zero-width truncation, shared path validation, and fullwidth CSV formula guards. No secret/environment API exists for keyed checkpoint integrity either, so checkpoints are explicitly documented and reported as untrusted input whose unkeyed checksums detect corruption only. Residual gaps are recorded as BTOP-006/BTOP-007/BTOP-010 in this app ledger. **Release is formally BLOCKED on BTOP-010 until Redblue core exposes descriptor-bound/no-follow bounded I/O (`openat`/`O_NOFOLLOW`, `read_bounded`, `fstat`, `unlink_at`); path-based mitigations cannot close the TOCTOU/symlink-swap and unbounded-growth windows.**
 
 ## [BLOCKED_BY_CORE] Advisory file locking / process-exit status API
 - Impact: no process-exit status API, advisory `flock`, owner-checked atomic unlock, no-follow append, or rename-no-replace for lock compaction. Without an exit primitive the CLI cannot return a clean non-zero status: `exit_code` uses a bounded, sanitized `to_number("btop-rb: " + message)` runtime error (no `assert` stack dump) so failed entry-point runs exit non-zero, recorded as BTOP-004 in this app ledger. Lock acquisition rejects symlink/dangling-symlink/non-regular lock paths via `path.lstat`, creates only through `files.create_exclusive`, and retires stale/non-regular/version-mismatched locks by exclusive temp reservation, rename, owner verification, and delete before creating a fresh exclusive lock; there is no `files.append` path. Legacy append-ordered logs are still readable for compatibility, but acquisition never appends and never overwrites a live lock by rename. The remaining gap is a hostile non-cooperating writer racing the lstat-to-create/retire path, swapping the lock path after preflight; release stays read-check-rename-verify-delete. Residual gaps are recorded as BTOP-009 in this app ledger.
@@ -92,3 +92,71 @@ argv parsing caps both argument count (512) and aggregate argument characters
 (65536) before option cloning; and tests cover final-component symlink refusal
 for history and lock writes. Descriptor-bound `O_NOFOLLOW`/`fstat`/`openat` I/O
 remains formally [BLOCKED_BY_CORE] (BTOP-006/BTOP-007/BTOP-010).
+
+Slice 34 review hardening: `paths_collide` now fails closed (returns collision)
+when either operand is non-text or `path.resolve` fails instead of falling back
+to raw-string comparison; path validation rejects paths with more than 32
+components (the per-path validated-parent cache introduced here was removed as
+dead/global-mutable state in slice 41, leaving uncached repeated ancestor
+validation); configured proc roots now drive
+volatile pseudo-file classification and PID/session identity end-to-end
+(including root-aware `path_stat_status_for_root`,
+`read_text_status_limited_for_root`, `is_volatile_kernel_path_for_root`,
+`temp_identity_tokens_for_root`, and root-derived `current_pid` while keeping
+host `/proc` identity checks strict); `read_text_status_limited` rejects all
+non-finite limits including `+Infinity` and NaN; `text_chars`/`text_bytes`
+helper units document and route character-slice versus byte-budget arithmetic;
+`base_name("/")` empty results are guarded before quarantine/temp concatenation;
+render-boundary fields (`uptime.text`, `time_text`, `proc_root`) are sanitized
+and character/byte bounded unconditionally with lazy duration formatting; and
+`remove_file_quiet` performs a best-effort post-delete re-lstat with tests
+asserting post-delete lstat absence. Capability-report literal assertions in
+slice tests were replaced with observable behavioural checks. Descriptor-bound
+no-follow I/O and unlink remain formally [BLOCKED_BY_CORE]
+(BTOP-006/BTOP-007/BTOP-010).
+
+Slice 40 review hardening: `sanitize_csv_text` now neutralizes formula-leading
+cells and quotes/doubles CSV delimiters itself (with `csv_escape` delegating to
+it without double escaping); core control checks fail closed on non-text input
+matching `BtopState`; `bounded_errors_list` always emits the overflow
+marker on truncation even when every scanned entry is rejected; removed the
+duplicate `path_valid` definition and dead backslash renormalization in
+`path_parent_has_symlink`; `proc_identity` treats Linux dead states `X`/`x` as
+not alive; `truncate_text_bytes` pre-caps characters to limit+1 before byte
+materialization and bounds its binary search to that prefix; and custom
+`--proc-root` trees are no longer given the volatile kernel-path exemption, so
+they require size preflight and content-digest binding rather than bypassing
+digest checks. Descriptor-bound/no-follow state/lock TOCTOU and whole-file
+`files.read` allocation races remain formally [BLOCKED_BY_CORE]
+(BTOP-006/BTOP-007/BTOP-009/BTOP-010); capability status continues to report
+`race_free: no`.
+
+Slice 41 round-2 review hardening: each top-level helper now has a single
+owning module (core delegating wrappers for `utf8_sequence_length`,
+`utf8_valid_at`, `is_format_control_at`, `decode_utf8_at`,
+`path_has_traversal`, `path_is_safe`, and `decimal_token_exceeds_safe` removed;
+core call sites use qualified `BtopState.*` with local imports); the divergent
+control predicate is split into `display_has_control_chars` (emoji-ZWJ display
+policy) and `BtopState.state_has_control_chars` (strict input policy) with
+explicit qualification at every call site; `sorted_slot_insert` fast append now
+returns a detached list; `stat_identity_matches` was removed and
+`stat_identity_consistent` requires a matching non-empty content digest plus
+shape equality for ordinary files, comparing optional metadata only when both
+sides expose the same field, with the digest-only hash-of-path re-read and
+residual TOCTOU window explicitly documented in `io_hardening_status` (no
+mandatory inode/dev claim remains); UTF-8 tail cuts in
+`bytes_to_text_safe_status` are marked truncated and propagated by
+`split_lines_status`/`split_words_status`; dead helpers (`is_not_empty`,
+`is_digits`, `is_unsafe_control_byte`, `text_is_simple_ascii`,
+`clone_list_without_last`), the dead global path-validation cache, and the
+`constant_time_equal` alias were removed; numeric grammar now rejects leading
+`+`; and CSV handling uses one sanitizer that trims leading Unicode
+whitespace/format controls before control neutralization, formula guards, and
+quoting, with `csv_escape` as a thin alias. Tests added in slice 41 cover
+non-mutating insertion, deterministic display-vs-strict policies, UTF-8 tail
+truncation propagation, single-sanitizer behavior, removed symbols, and
+digest-bound stat consistency. Descriptor-bound/no-follow state/lock TOCTOU and
+whole-file `files.read` allocation races remain formally [BLOCKED_BY_CORE]
+(BTOP-006/BTOP-007/BTOP-009/BTOP-010); capability status continues to report
+`race_free: no` and `content_digest_bound: yes` with the explicit residual
+message.

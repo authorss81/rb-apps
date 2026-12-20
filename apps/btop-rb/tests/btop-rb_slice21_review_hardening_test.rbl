@@ -124,6 +124,11 @@ test "btop slice21: path normalization rejects backslash separators and normaliz
     expect BtopState.path_is_safe("tests/fixtures/symlink-dir/./escape.ckpt") to be no
     expect BtopState.path_is_safe("tests/fixtures/symlink-dir//escape.ckpt") to be no
     expect BtopState.path_valid("tests/fixtures/proc/stat") to be yes
-    expect BtopState.io_hardening_status().race_free to be no
-    expect BtopState.io_hardening_status().descriptor_io to be no
+    // Observable fail-closed behaviour: symlink dir/leaf paths are refused
+    // rather than reading outside the intended tree.
+    set s21_link_parent_read to BtopState.read_text_status("tests/fixtures/symlink-dir/stat")
+    expect s21_link_parent_read.ok to be no
+    set s21_symlink_read to BtopState.read_text_status("tests/fixtures/symlink-state.ckpt")
+    expect s21_symlink_read.ok to be no
+    expect s21_symlink_read.text to be ""
 end

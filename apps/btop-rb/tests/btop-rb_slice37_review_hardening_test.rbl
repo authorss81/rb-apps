@@ -1,0 +1,247 @@
+// Btop-rb Slice 37 review hardening: capped option-error normalization,
+// bounded text validators, detached history aliases, fail-closed path/type
+// checks, uncached ancestor walks, bounded line splitting, size-0 volatile
+// pseudo-files, and adversarial CSV/traversal regression tests.
+
+test "btop slice37: add_option_error truncates pre-existing overflow and signals truncation"
+    import btop_core
+    set s37_opts to {errors: []}
+    set s37_i to 0
+    while s37_i < 200
+        set s37_opts.errors to push(s37_opts.errors, "err-" + to_text(s37_i))
+        set s37_i to s37_i + 1
+    end
+    set s37_added to btop_core.add_option_error(s37_opts, "new-error")
+    expect length(s37_added.errors) to be 128
+    expect s37_added.errors[127] to be "additional errors omitted due to limit"
+    // The original caller list is not mutated by the sanitizing path.
+    expect length(s37_opts.errors) to be 200
+    // Exactly at the reserved slot: the incoming message must not be lost
+    // silently; the final slot remains the explicit overflow marker.
+    set s37_full to {errors: []}
+    set s37_j to 0
+    while s37_j < 127
+        set s37_full.errors to push(s37_full.errors, "full-" + to_text(s37_j))
+        set s37_j to s37_j + 1
+    end
+    set s37_full_added to btop_core.add_option_error(s37_full, "dropped")
+    expect length(s37_full_added.errors) to be 128
+    expect s37_full_added.errors[127] to be "additional errors omitted due to limit"
+    // One slot below the cap still appends the actual new error.
+    set s37_ok to {errors: []}
+    set s37_k to 0
+    while s37_k < 126
+        set s37_ok.errors to push(s37_ok.errors, "ok-" + to_text(s37_k))
+        set s37_k to s37_k + 1
+    end
+    set s37_ok_added to btop_core.add_option_error(s37_ok, "kept")
+    expect length(s37_ok_added.errors) to be 127
+    expect s37_ok_added.errors[126] to be "kept"
+    // Wrong-typed errors list is reset instead of crashing or dropping the message.
+    set s37_wrong to btop_core.add_option_error({errors: "not-a-list"}, "fresh")
+    expect s37_wrong.errors to be ["fresh"]
+end
+
+test "btop slice37: text validators cap length before regex evaluation"
+    import btop_core
+    import BtopState
+    set s37_huge to ""
+    repeat 20 times
+        set s37_huge to s37_huge + "0000000000"
+    end
+    set s37_digits_huge to ""
+    repeat 1000 times
+        set s37_digits_huge to s37_digits_huge + "9"
+    end
+    expect BtopState.integer_or_value("123", -1) to be 123
+    expect BtopState.integer_or_value("123\n", -1) to be -1
+    expect BtopState.integer_or_value(s37_digits_huge, -1) to be -1
+    expect btop_core.is_core_name("cpu0") to be yes
+    expect btop_core.is_core_name("cpu0" + s37_huge) to be no
+    expect btop_core.is_core_name("cpu" + s37_digits_huge) to be no
+    expect btop_core.is_core_name(nothing) to be no
+    expect BtopState.core_slot_name_valid("cpu12") to be yes
+    expect BtopState.core_slot_name_valid("cpu" + s37_huge) to be no
+    expect BtopState.core_slot_name_valid(nothing) to be no
+    expect btop_core.is_task_counts("2/3") to be yes
+    expect btop_core.is_task_counts(s37_digits_huge + "/3") to be no
+    expect btop_core.is_task_counts("2/" + s37_digits_huge) to be no
+    expect btop_core.is_task_counts(nothing) to be no
+    // update_core_history drops non-canonical/oversized names from untrusted cores.
+    set s37_hist to btop_core.update_history(btop_core.initial_history(3), 1, 1, 1, [{name: "cpu" + s37_huge, usage: 50}, {name: "cpu0", usage: 10}])
+    expect length(s37_hist.cores) to be 1
+    expect s37_hist.cores[0].name to be "cpu0"
+end
+
+test "btop slice37: list_tail and core_values return detached history copies"
+    import btop_core
+    set s37_source to [1, 2, 3]
+    set s37_tail to btop_core.list_tail(s37_source, 5)
+    expect s37_tail to be [1, 2, 3]
+    set s37_tail_pushed to push(s37_tail, 99)
+    expect s37_tail_pushed to be [1, 2, 3, 99]
+    expect length(s37_source) to be 3
+    expect btop_core.list_tail(s37_source, 2) to be [2, 3]
+    expect btop_core.list_tail(s37_source, 0) to be []
+    expect btop_core.list_tail(nothing, 2) to be []
+    set s37_histories to [{name: "cpu0", values: [4, 5, 6]}]
+    set s37_values to btop_core.core_values(s37_histories, "cpu0")
+    expect s37_values to be [4, 5, 6]
+    set s37_values_pushed to push(s37_values, 77)
+    expect s37_values_pushed to be [4, 5, 6, 77]
+    expect length(s37_histories[0].values) to be 3
+    expect btop_core.core_values(s37_histories, "cpu1") to be []
+    expect btop_core.core_values(nothing, "cpu0") to be []
+end
+
+test "btop slice37: path helpers and type checks fail closed on hostile input"
+    import btop_core
+    import BtopState
+    expect BtopState.state_has_control_chars(nothing) to be yes
+    expect BtopState.state_has_control_chars(42) to be yes
+    expect BtopState.state_has_control_chars([]) to be yes
+    expect BtopState.state_has_control_chars("plain") to be no
+    expect BtopState.state_has_control_chars("x" + bytes.text([27]) + "y") to be yes
+    expect BtopState.path_parent_has_symlink(nothing) to be yes
+    expect BtopState.path_parent_has_symlink(42) to be yes
+    expect BtopState.path_parent_has_symlink([]) to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc\\stat") to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/../fixtures/proc/stat") to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/stat" + bytes.text([0])) to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/stat") to be no
+    expect BtopState.path_parent_has_symlink(" tests/fixtures/proc/stat") to be yes
+    expect BtopState.path_has_traversal("tests/fixtures/../fixtures/proc/stat") to be yes
+    expect BtopState.path_is_safe("tests/fixtures/../fixtures/proc/stat") to be no
+    expect BtopState.path_is_safe("tests/fixtures/proc/stat" + bytes.text([7])) to be no
+    // Full path validation applies to leaf refusal too.
+    expect BtopState.path_leaf_refusal("tests/fixtures/../fixtures/proc/stat").reason to be "invalid_path"
+    expect BtopState.path_leaf_refusal("tests/fixtures/proc\\stat").reason to be "invalid_path"
+    expect BtopState.path_leaf_refusal("tests/fixtures/proc/stat" + bytes.text([7])).reason to be "invalid_path"
+    // Existing regular leaf under a symlinked ancestor must be refused.
+    expect BtopState.path_leaf_refusal("tests/fixtures/symlink-dir/stat").reason to be "symlink_path"
+    // Normalization fails closed instead of echoing raw input.
+    expect BtopState.normalized_path(nothing) to be ""
+    expect BtopState.normalized_path(42) to be ""
+    expect BtopState.normalized_path_status(42).ok to be no
+    set s37_normalized to BtopState.normalized_path("tests/fixtures/proc/stat")
+    expect s37_normalized is not "" to be yes
+    expect s37_normalized to be BtopState.normalized_path_status("tests/fixtures/proc/stat").path
+end
+
+test "btop slice37: ancestor validation is uncached and re-checks every call"
+    import BtopState
+    expect BtopState.path_parent_has_symlink("tests/fixtures/symlink-dir/stat") to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/symlink-dir/stat") to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/stat") to be no
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/stat") to be no
+    // The removed path-validation cache symbols must not be exported back.
+    set s37_core_src to files.read("src/modules/btop_core.rb")
+    set s37_state_src to files.read("src/modules/btop_state.rbl")
+    expect text.contains(s37_state_src, "to path_lstat_signature(") to be no
+    expect text.contains(s37_state_src, "to path_validation_cache_put(") to be no
+    expect text.contains(s37_state_src, "PATH_VALIDATION_CACHE") to be no
+end
+
+test "btop slice37: split_lines_status bounds huge ASCII and multibyte input"
+    import btop_core
+    set s37_chunk to ""
+    repeat 1000 times
+        set s37_chunk to s37_chunk + "A"
+    end
+    set s37_parts to []
+    repeat 1200 times
+        set s37_parts to push(s37_parts, s37_chunk)
+    end
+    set s37_big_ascii to text.join(s37_parts, "")
+    set s37_ascii_split to btop_core.split_lines_status(s37_big_ascii)
+    expect s37_ascii_split.truncated to be yes
+    expect length(s37_ascii_split.lines) <= 8192 to be yes
+    expect length(bytes.from_text(s37_ascii_split.lines[0])) <= 1000000 to be yes
+    // Multibyte input: 600k chars but 1.2MB of UTF-8 must also be capped.
+    set s37_multi_chunk to ""
+    repeat 1000 times
+        set s37_multi_chunk to s37_multi_chunk + bytes.text([195, 169])
+    end
+    set s37_multi_parts to []
+    repeat 600 times
+        set s37_multi_parts to push(s37_multi_parts, s37_multi_chunk)
+    end
+    set s37_big_multi to text.join(s37_multi_parts, "")
+    set s37_multi_split to btop_core.split_lines_status(s37_big_multi)
+    expect s37_multi_split.truncated to be yes
+    expect length(bytes.from_text(s37_multi_split.lines[0])) <= 1000000 to be yes
+    expect btop_core.split_lines_status("a\nb").truncated to be no
+end
+
+test "btop slice37: size-0 volatile pseudo-files are distinguished from empty regular files"
+    set tmp_run_nonce_37 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s37_vroot to "tests/fixtures/proc-empty-load"
+    set s37_vpath to "tests/fixtures/proc-empty-load/loadavg"
+    set s37_plain to "/tmp/btop-rb-tmp-" + tmp_run_nonce_37 + "-btop-s37-empty.ckpt"
+    BtopState.remove_file_quiet(s37_plain)
+    files.write(s37_plain, "")
+    set s37_vstat to BtopState.path_stat_status_for_root(s37_vpath, s37_vroot)
+    expect s37_vstat.ok to be yes
+    expect s37_vstat.size to be 0
+    expect s37_vstat.volatile_proc to be no
+    expect s37_vstat.digest is nothing to be yes
+    set s37_vol_a to {kind: "file", size: 0, is_symlink: no, volatile_proc: yes}
+    set s37_vol_b to {kind: "file", size: 0, is_symlink: no, volatile_proc: yes}
+    set s37_plain_stat to {kind: "file", size: 0, is_symlink: no, volatile_proc: no}
+    expect BtopState.stat_identity_consistent(s37_vol_a, s37_vol_b) to be yes
+    expect BtopState.stat_identity_consistent(s37_vol_a, s37_plain_stat) to be no
+    set s37_vread to BtopState.read_text_status_limited_for_root(s37_vpath, 1000, s37_vroot)
+    expect s37_vread.ok to be no
+    expect text.contains(s37_vread.message, "no trustworthy size") to be yes
+    set s37_pread to BtopState.read_text_status_limited(s37_plain, 1000)
+    expect s37_pread.ok to be no
+    expect s37_pread.irregular to be yes
+    expect text.contains(s37_pread.message, "no trustworthy size") to be yes
+    BtopState.remove_file_quiet(s37_plain)
+end
+
+test "btop slice37: repeat_text rejects controls and list helpers enforce byte caps"
+    import btop_core
+    expect btop_core.repeat_text(bytes.text([27]), 400) to be ""
+    expect btop_core.repeat_text(bytes.text([0]), 400) to be ""
+    expect btop_core.repeat_text(bytes.text([127]), 400) to be ""
+    expect btop_core.repeat_text(bytes.text([194, 128]), 400) to be ""
+    expect btop_core.repeat_text(bytes.text([226, 128, 174]), 400) to be ""
+    expect btop_core.repeat_text(bytes.text([226, 128, 143]), 400) to be ""
+    expect btop_core.repeat_text("x", 4) to be "xxxx"
+    set s37_chunk to ""
+    repeat 1000 times
+        set s37_chunk to s37_chunk + "A"
+    end
+    set s37_parts to []
+    repeat 1001 times
+        set s37_parts to push(s37_parts, s37_chunk)
+    end
+    set s37_bytes_big to bytes.from_text(text.join(s37_parts, ""))
+    set s37_bytes_text to btop_core.bytes_to_text_safe(s37_bytes_big)
+    expect length(bytes.from_text(s37_bytes_text)) <= 1000000 to be yes
+    expect btop_core.bytes_to_text_safe_status(s37_bytes_big).truncated to be yes
+    set s37_list_split to btop_core.split_lines_status(s37_bytes_big)
+    expect s37_list_split.truncated to be yes
+    expect length(bytes.from_text(s37_list_split.lines[0])) <= 1000000 to be yes
+    expect btop_core.split_lines_bytes(s37_bytes_big).truncated to be yes
+    expect btop_core.bytes_to_text_safe([65, 255, 66]) to be "A?B"
+end
+
+test "btop slice37: CSV sanitization handles whitespace, control bytes, and encoding edges"
+    import btop_core
+    expect btop_core.sanitize_csv_text("a" + bytes.text([0]) + "b" + bytes.text([127]) + "c") to be "a?b?c"
+    expect btop_core.sanitize_csv_text("x" + bytes.text([11]) + "y" + bytes.text([13]) + "z") to be "x?y?z"
+    expect btop_core.sanitize_csv_text("q" + bytes.text([27]) + "w") to be "q?w"
+    expect btop_core.sanitize_csv_text("a,b") to be "\"a,b\""
+    expect btop_core.sanitize_csv_text(nothing) to be ""
+    expect btop_core.csv_escape(bytes.text([194, 160]) + "=1+1") to be "'=1+1"
+    expect btop_core.csv_escape(bytes.text([239, 187, 191]) + "+cmd") to be "'+cmd"
+    expect btop_core.csv_escape("  @risk") to be "'@risk"
+    expect btop_core.csv_escape("a" + bytes.text([9]) + "=1") to be "a?=1"
+    expect btop_core.csv_escape("a,b") to be "\"a,b\""
+    expect btop_core.csv_escape("a\"b") to be "\"a\"\"b\""
+    expect btop_core.csv_escape(bytes.text([194, 160]) + "plain") to be "plain"
+end

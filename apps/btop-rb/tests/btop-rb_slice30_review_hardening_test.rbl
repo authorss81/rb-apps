@@ -37,7 +37,7 @@ test "btop slice30: split_words scans bytes with bounded multibyte tokens"
     set s30_long_words to btop_core.split_words(s30_long)
     expect length(s30_long_words) to be 1
     expect length(bytes.from_text(s30_long_words[0])) <= 256 to be yes
-    expect btop_core.has_control_chars(s30_long_words[0]) to be no
+    expect btop_core.display_has_control_chars(s30_long_words[0]) to be no
     // Byte scan cap bounds even a very large multibyte payload.
     set s30_many to ""
     repeat 30000 times

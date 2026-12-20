@@ -110,13 +110,13 @@ test "btop slice4: sanitize_display_text strips C1 and bidi controls"
     set c1 to bytes.text([67, 194, 133, 80, 85]) // C1 NEL U+0085
     set cleaned to btop_core.sanitize_display_text(c1)
     expect cleaned to be "C?PU"
-    expect btop_core.has_control_chars(c1) to be yes
-    expect btop_core.has_control_chars(cleaned) to be no
+    expect btop_core.display_has_control_chars(c1) to be yes
+    expect btop_core.display_has_control_chars(cleaned) to be no
     set bidi to bytes.text([65, 226, 128, 174, 66]) // U+202E RLO
     set cleaned2 to btop_core.sanitize_display_text(bidi)
     expect cleaned2 to be "A?B"
-    expect btop_core.has_control_chars(bidi) to be yes
-    expect btop_core.has_control_chars(cleaned2) to be no
+    expect btop_core.display_has_control_chars(bidi) to be yes
+    expect btop_core.display_has_control_chars(cleaned2) to be no
 end
 
 test "btop slice4: csv sanitization strips control bytes and preserves tabs/newlines safely"
