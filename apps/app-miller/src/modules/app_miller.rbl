@@ -1887,23 +1887,32 @@ module app_miller
 
     to am_sort_key_text_budgeted(lf_am_sort_key_text_budgeted_value, lf_am_sort_key_text_budgeted_ignore_case, lf_am_sort_key_text_budgeted_max_work)
         import miller_io
+        if is_number(lf_am_sort_key_text_budgeted_max_work) is no or miller_io.mi_is_finite_number(lf_am_sort_key_text_budgeted_max_work) is no or lf_am_sort_key_text_budgeted_max_work < 0 then
+            give back {ok: no, text: "", work: 0, message: "key scan work budget is invalid"}
+        end
+        if lf_am_sort_key_text_budgeted_ignore_case is not yes and lf_am_sort_key_text_budgeted_ignore_case is not no then
+            give back {ok: no, text: "", work: 0, message: "sort ignore-case flag must be boolean"}
+        end
         set lf_am_sort_key_text_budgeted_result to miller_io.mi_value_text_checked(lf_am_sort_key_text_budgeted_value)
         if lf_am_sort_key_text_budgeted_result.ok is no then
             give back {ok: no, text: "", work: 0, message: lf_am_sort_key_text_budgeted_result.message}
         end
-        if lf_am_sort_key_text_budgeted_ignore_case is no then
-            give back {ok: yes, text: lf_am_sort_key_text_budgeted_result.value, work: 0, message: ""}
-        end
         set lf_am_sort_key_text_budgeted_bytes to length(bytes.from_text(lf_am_sort_key_text_budgeted_result.value))
+        // Charge validation and normalization scans for both case-sensitive
+        // and folded keys. Case-sensitive keys must not bypass the key work
+        // budget while still materializing a full byte list for comparisons.
         set lf_am_sort_key_text_budgeted_work to lf_am_sort_key_text_budgeted_bytes * 2
-        if is_number(lf_am_sort_key_text_budgeted_max_work) is no or lf_am_sort_key_text_budgeted_work > lf_am_sort_key_text_budgeted_max_work then
-            give back {ok: no, text: "", work: 0, message: "key scan work budget exceeded (max " + to_text(AM_MAX_SORT_KEY_WORK) + " work units)"}
+        if lf_am_sort_key_text_budgeted_work > lf_am_sort_key_text_budgeted_max_work then
+            give back {ok: no, text: "", work: 0, message: "key scan work budget exceeded (max " + to_text(lf_am_sort_key_text_budgeted_max_work) + " work units)"}
+        end
+        if lf_am_sort_key_text_budgeted_ignore_case is no then
+            give back {ok: yes, text: lf_am_sort_key_text_budgeted_result.value, work: lf_am_sort_key_text_budgeted_work, message: ""}
         end
         set lf_am_sort_key_text_budgeted_folded to miller_io.mi_fold_ascii_case_checked(lf_am_sort_key_text_budgeted_result.value)
         if lf_am_sort_key_text_budgeted_folded.ok is no then
-            give back {ok: no, text: "", work: lf_am_sort_key_text_budgeted_folded.work, message: lf_am_sort_key_text_budgeted_folded.message}
+            give back {ok: no, text: "", work: 0, message: lf_am_sort_key_text_budgeted_folded.message}
         end
-        give back {ok: yes, text: lf_am_sort_key_text_budgeted_folded.value, work: lf_am_sort_key_text_budgeted_folded.work, message: ""}
+        give back {ok: yes, text: lf_am_sort_key_text_budgeted_folded.value, work: lf_am_sort_key_text_budgeted_work, message: ""}
     end
 
     to am_sort_key_text(lf_am_sort_key_text_value, lf_am_sort_key_text_ignore_case)
@@ -1912,6 +1921,18 @@ module app_miller
 
     to am_sort_row_keys_budgeted(lf_am_sort_row_keys_budgeted_row, lf_am_sort_row_keys_budgeted_indexes, lf_am_sort_row_keys_budgeted_flags, lf_am_sort_row_keys_budgeted_ignore_case, lf_am_sort_row_keys_budgeted_max_work)
         import miller_io
+        if lf_am_sort_row_keys_budgeted_ignore_case is not yes and lf_am_sort_row_keys_budgeted_ignore_case is not no then
+            give back {ok: no, keys: nothing, work: 0, message: "sort ignore-case flag must be boolean"}
+        end
+        if is_number(lf_am_sort_row_keys_budgeted_max_work) is no or miller_io.mi_is_finite_number(lf_am_sort_row_keys_budgeted_max_work) is no or lf_am_sort_row_keys_budgeted_max_work < 0 then
+            give back {ok: no, keys: nothing, work: 0, message: "key scan work budget is invalid"}
+        end
+        if is_list(lf_am_sort_row_keys_budgeted_indexes) is no or is_list(lf_am_sort_row_keys_budgeted_flags) is no then
+            give back {ok: no, keys: nothing, work: 0, message: "sort key indexes and flags must be lists"}
+        end
+        if length(lf_am_sort_row_keys_budgeted_indexes) is not length(lf_am_sort_row_keys_budgeted_flags) then
+            give back {ok: no, keys: nothing, work: 0, message: "sort key indexes and flags lengths do not match"}
+        end
         set lf_am_sort_row_keys_budgeted_values to []
         set lf_am_sort_row_keys_budgeted_groups to []
         set lf_am_sort_row_keys_budgeted_numbers to []
@@ -1920,6 +1941,9 @@ module app_miller
         set lf_am_sort_row_keys_budgeted_work to 0
         set lf_am_sort_row_keys_budgeted_key_no to 0
         while lf_am_sort_row_keys_budgeted_key_no < length(lf_am_sort_row_keys_budgeted_indexes)
+            if lf_am_sort_row_keys_budgeted_flags[lf_am_sort_row_keys_budgeted_key_no] is not yes and lf_am_sort_row_keys_budgeted_flags[lf_am_sort_row_keys_budgeted_key_no] is not no then
+                give back {ok: no, keys: nothing, work: lf_am_sort_row_keys_budgeted_work, message: "sort flags must contain only booleans"}
+            end
             set lf_am_sort_row_keys_budgeted_index to lf_am_sort_row_keys_budgeted_indexes[lf_am_sort_row_keys_budgeted_key_no]
             set lf_am_sort_row_keys_budgeted_value to miller_io.mi_cell(lf_am_sort_row_keys_budgeted_row, lf_am_sort_row_keys_budgeted_index)
             append("lf_am_sort_row_keys_budgeted_values", lf_am_sort_row_keys_budgeted_value)
@@ -1941,8 +1965,15 @@ module app_miller
                     give back {ok: no, keys: nothing, work: lf_am_sort_row_keys_budgeted_work, message: lf_am_sort_row_keys_budgeted_text.message}
                 end
                 set lf_am_sort_row_keys_budgeted_work to lf_am_sort_row_keys_budgeted_work + lf_am_sort_row_keys_budgeted_text.work
-                append("lf_am_sort_row_keys_budgeted_texts", lf_am_sort_row_keys_budgeted_text.text)
                 // Encode the normalized key once; comparisons then reuse it.
+                // Charge the validation/encoding scan so both case-sensitive
+                // and folded keys consume the same kind of work budget.
+                set lf_am_sort_row_keys_budgeted_encode_work to length(bytes.from_text(lf_am_sort_row_keys_budgeted_text.text)) * 2
+                if lf_am_sort_row_keys_budgeted_encode_work > lf_am_sort_row_keys_budgeted_max_work - lf_am_sort_row_keys_budgeted_work then
+                    give back {ok: no, keys: nothing, work: lf_am_sort_row_keys_budgeted_work, message: "key scan work budget exceeded (max " + to_text(lf_am_sort_row_keys_budgeted_max_work) + " work units)"}
+                end
+                set lf_am_sort_row_keys_budgeted_work to lf_am_sort_row_keys_budgeted_work + lf_am_sort_row_keys_budgeted_encode_work
+                append("lf_am_sort_row_keys_budgeted_texts", lf_am_sort_row_keys_budgeted_text.text)
                 set lf_am_sort_row_keys_budgeted_bytes to miller_io.mi_text_bytes_checked(lf_am_sort_row_keys_budgeted_text.text)
                 if lf_am_sort_row_keys_budgeted_bytes.ok is no then
                     give back {ok: no, keys: nothing, work: lf_am_sort_row_keys_budgeted_work, message: lf_am_sort_row_keys_budgeted_bytes.message}
@@ -1951,59 +1982,188 @@ module app_miller
             end
             set lf_am_sort_row_keys_budgeted_key_no to lf_am_sort_row_keys_budgeted_key_no + 1
         end
-        give back {ok: yes, keys: {values: lf_am_sort_row_keys_budgeted_values, groups: lf_am_sort_row_keys_budgeted_groups, numbers: lf_am_sort_row_keys_budgeted_numbers, texts: lf_am_sort_row_keys_budgeted_texts, key_bytes: lf_am_sort_row_keys_budgeted_key_bytes}, work: lf_am_sort_row_keys_budgeted_work, message: ""}
+        set lf_am_sort_row_keys_budgeted_record to {values: lf_am_sort_row_keys_budgeted_values, groups: lf_am_sort_row_keys_budgeted_groups, numbers: lf_am_sort_row_keys_budgeted_numbers, texts: lf_am_sort_row_keys_budgeted_texts, key_bytes: lf_am_sort_row_keys_budgeted_key_bytes}
+        // Validate the constructed decorated row once here so comparisons can
+        // trust it. The byte lists come straight from bytes.from_text and are
+        // already charged during encoding, so only metadata is rechecked here.
+        set lf_am_sort_row_keys_budgeted_structure_cost to length(lf_am_sort_row_keys_budgeted_indexes) * 4
+        if lf_am_sort_row_keys_budgeted_structure_cost > lf_am_sort_row_keys_budgeted_max_work - lf_am_sort_row_keys_budgeted_work then
+            give back {ok: no, keys: nothing, work: lf_am_sort_row_keys_budgeted_work, message: "key scan work budget exceeded (max " + to_text(lf_am_sort_row_keys_budgeted_max_work) + " work units)"}
+        end
+        set lf_am_sort_row_keys_budgeted_structure_problem to app_miller.am_decorated_row_structure_problem(lf_am_sort_row_keys_budgeted_record, length(lf_am_sort_row_keys_budgeted_indexes))
+        if lf_am_sort_row_keys_budgeted_structure_problem is not "" then
+            give back {ok: no, keys: nothing, work: lf_am_sort_row_keys_budgeted_work, message: lf_am_sort_row_keys_budgeted_structure_problem}
+        end
+        set lf_am_sort_row_keys_budgeted_work to lf_am_sort_row_keys_budgeted_work + lf_am_sort_row_keys_budgeted_structure_cost
+        if lf_am_sort_row_keys_budgeted_work > lf_am_sort_row_keys_budgeted_max_work then
+            give back {ok: no, keys: nothing, work: lf_am_sort_row_keys_budgeted_work, message: "key scan work budget exceeded (max " + to_text(lf_am_sort_row_keys_budgeted_max_work) + " work units)"}
+        end
+        give back {ok: yes, keys: lf_am_sort_row_keys_budgeted_record, work: lf_am_sort_row_keys_budgeted_work, message: ""}
     end
 
     to am_sort_row_keys(lf_am_sort_row_keys_row, lf_am_sort_row_keys_indexes, lf_am_sort_row_keys_flags, lf_am_sort_row_keys_ignore_case)
         give back app_miller.am_sort_row_keys_budgeted(lf_am_sort_row_keys_row, lf_am_sort_row_keys_indexes, lf_am_sort_row_keys_flags, lf_am_sort_row_keys_ignore_case, AM_MAX_SORT_KEY_WORK)
     end
 
-    to am_decorated_row_problem(lf_am_decorated_row_problem_row, lf_am_decorated_row_problem_keys)
+    // Fast metadata validation for decorated rows constructed internally.
+    // Byte-list contents are produced by bytes.from_text and validated during
+    // encoding, so only the row shape and scalar key metadata are rechecked.
+    to am_decorated_row_structure_problem(lf_am_decorated_row_structure_problem_row, lf_am_decorated_row_structure_problem_keys)
         import miller_io
-        if is_record(lf_am_decorated_row_problem_row) is no then
+        if is_record(lf_am_decorated_row_structure_problem_row) is no then
             give back "decorated row must be a record"
         end
-        for each lf_am_decorated_row_problem_field in ["groups", "numbers", "texts", "key_bytes"]
-            if app_miller.am_list_contains(keys(lf_am_decorated_row_problem_row), lf_am_decorated_row_problem_field) is no then
-                give back "decorated row is missing '" + lf_am_decorated_row_problem_field + "'"
+        for each lf_am_decorated_row_structure_problem_field in ["groups", "numbers", "texts", "key_bytes"]
+            if app_miller.am_list_contains(keys(lf_am_decorated_row_structure_problem_row), lf_am_decorated_row_structure_problem_field) is no then
+                give back "decorated row is missing '" + lf_am_decorated_row_structure_problem_field + "'"
             end
-            set lf_am_decorated_row_problem_value to collections.field(lf_am_decorated_row_problem_row, lf_am_decorated_row_problem_field)
-            if is_list(lf_am_decorated_row_problem_value) is no then
-                give back "decorated row field '" + lf_am_decorated_row_problem_field + "' must be a list"
+            set lf_am_decorated_row_structure_problem_value to collections.field(lf_am_decorated_row_structure_problem_row, lf_am_decorated_row_structure_problem_field)
+            if is_list(lf_am_decorated_row_structure_problem_value) is no then
+                give back "decorated row field '" + lf_am_decorated_row_structure_problem_field + "' must be a list"
             end
-            if length(lf_am_decorated_row_problem_value) is not lf_am_decorated_row_problem_keys then
-                give back "decorated row field '" + lf_am_decorated_row_problem_field + "' length does not match comparison flags"
+            if length(lf_am_decorated_row_structure_problem_value) is not lf_am_decorated_row_structure_problem_keys then
+                give back "decorated row field '" + lf_am_decorated_row_structure_problem_field + "' length does not match comparison flags"
             end
         end
-        set lf_am_decorated_row_problem_i to 0
-        while lf_am_decorated_row_problem_i < lf_am_decorated_row_problem_keys
-            set lf_am_decorated_row_problem_group to lf_am_decorated_row_problem_row.groups[lf_am_decorated_row_problem_i]
-            if is_number(lf_am_decorated_row_problem_group) is no or miller_io.mi_is_finite_integer(lf_am_decorated_row_problem_group) is no or lf_am_decorated_row_problem_group < 0 or lf_am_decorated_row_problem_group > 2 then
+        set lf_am_decorated_row_structure_problem_i to 0
+        while lf_am_decorated_row_structure_problem_i < lf_am_decorated_row_structure_problem_keys
+            set lf_am_decorated_row_structure_problem_group to lf_am_decorated_row_structure_problem_row.groups[lf_am_decorated_row_structure_problem_i]
+            if is_number(lf_am_decorated_row_structure_problem_group) is no or miller_io.mi_is_finite_integer(lf_am_decorated_row_structure_problem_group) is no or lf_am_decorated_row_structure_problem_group < 0 or lf_am_decorated_row_structure_problem_group > 2 then
                 give back "decorated row group must be a finite integer in 0..2"
             end
-            set lf_am_decorated_row_problem_number to lf_am_decorated_row_problem_row.numbers[lf_am_decorated_row_problem_i]
-            if is_number(lf_am_decorated_row_problem_number) is no or miller_io.mi_is_finite_number(lf_am_decorated_row_problem_number) is no then
+            set lf_am_decorated_row_structure_problem_number to lf_am_decorated_row_structure_problem_row.numbers[lf_am_decorated_row_structure_problem_i]
+            if is_number(lf_am_decorated_row_structure_problem_number) is no or miller_io.mi_is_finite_number(lf_am_decorated_row_structure_problem_number) is no then
                 give back "decorated row number must be finite"
             end
-            set lf_am_decorated_row_problem_text to lf_am_decorated_row_problem_row.texts[lf_am_decorated_row_problem_i]
-            if is_text(lf_am_decorated_row_problem_text) is no then
+            set lf_am_decorated_row_structure_problem_text to lf_am_decorated_row_structure_problem_row.texts[lf_am_decorated_row_structure_problem_i]
+            if is_text(lf_am_decorated_row_structure_problem_text) is no then
                 give back "decorated row text must be text"
             end
-            set lf_am_decorated_row_problem_bytes to lf_am_decorated_row_problem_row.key_bytes[lf_am_decorated_row_problem_i]
-            if is_list(lf_am_decorated_row_problem_bytes) is no then
+            if is_list(lf_am_decorated_row_structure_problem_row.key_bytes[lf_am_decorated_row_structure_problem_i]) is no then
                 give back "decorated row key_bytes entries must be byte lists"
             end
-            set lf_am_decorated_row_problem_j to 0
-            while lf_am_decorated_row_problem_j < length(lf_am_decorated_row_problem_bytes)
-                set lf_am_decorated_row_problem_byte to lf_am_decorated_row_problem_bytes[lf_am_decorated_row_problem_j]
-                if is_number(lf_am_decorated_row_problem_byte) is no or miller_io.mi_is_finite_integer(lf_am_decorated_row_problem_byte) is no or lf_am_decorated_row_problem_byte < 0 or lf_am_decorated_row_problem_byte > 255 then
-                    give back "decorated row key_bytes contains an invalid byte"
-                end
-                set lf_am_decorated_row_problem_j to lf_am_decorated_row_problem_j + 1
-            end
-            set lf_am_decorated_row_problem_i to lf_am_decorated_row_problem_i + 1
+            set lf_am_decorated_row_structure_problem_i to lf_am_decorated_row_structure_problem_i + 1
         end
         give back ""
+    end
+
+    to am_decorated_row_problem_budgeted(lf_am_decorated_row_problem_budgeted_row, lf_am_decorated_row_problem_budgeted_keys, lf_am_decorated_row_problem_budgeted_max_bytes)
+        import miller_io
+        if is_number(lf_am_decorated_row_problem_budgeted_max_bytes) is no or miller_io.mi_is_finite_integer(lf_am_decorated_row_problem_budgeted_max_bytes) is no or lf_am_decorated_row_problem_budgeted_max_bytes < 0 then
+            give back {ok: no, bytes: 0, message: "comparison work budget is invalid"}
+        end
+        if is_number(lf_am_decorated_row_problem_budgeted_keys) is no or miller_io.mi_is_finite_integer(lf_am_decorated_row_problem_budgeted_keys) is no or lf_am_decorated_row_problem_budgeted_keys < 0 then
+            give back {ok: no, bytes: 0, message: "comparison key count is invalid"}
+        end
+        // Charge four units per key for field/shape validation so wide rows
+        // cannot bypass the comparison budget even when key bytes are empty.
+        set lf_am_decorated_row_problem_budgeted_bytes to lf_am_decorated_row_problem_budgeted_keys * 4
+        if lf_am_decorated_row_problem_budgeted_bytes > lf_am_decorated_row_problem_budgeted_max_bytes then
+            give back {ok: no, bytes: 0, message: "comparison work budget exceeded (max " + to_text(lf_am_decorated_row_problem_budgeted_max_bytes) + " bytes)"}
+        end
+        if is_record(lf_am_decorated_row_problem_budgeted_row) is no then
+            give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row must be a record"}
+        end
+        for each lf_am_decorated_row_problem_budgeted_field in ["groups", "numbers", "texts", "key_bytes"]
+            if app_miller.am_list_contains(keys(lf_am_decorated_row_problem_budgeted_row), lf_am_decorated_row_problem_budgeted_field) is no then
+                give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row is missing '" + lf_am_decorated_row_problem_budgeted_field + "'"}
+            end
+            set lf_am_decorated_row_problem_budgeted_value to collections.field(lf_am_decorated_row_problem_budgeted_row, lf_am_decorated_row_problem_budgeted_field)
+            if is_list(lf_am_decorated_row_problem_budgeted_value) is no then
+                give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row field '" + lf_am_decorated_row_problem_budgeted_field + "' must be a list"}
+            end
+            if length(lf_am_decorated_row_problem_budgeted_value) is not lf_am_decorated_row_problem_budgeted_keys then
+                give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row field '" + lf_am_decorated_row_problem_budgeted_field + "' length does not match comparison flags"}
+            end
+        end
+        set lf_am_decorated_row_problem_budgeted_i to 0
+        while lf_am_decorated_row_problem_budgeted_i < lf_am_decorated_row_problem_budgeted_keys
+            set lf_am_decorated_row_problem_budgeted_group to lf_am_decorated_row_problem_budgeted_row.groups[lf_am_decorated_row_problem_budgeted_i]
+            if is_number(lf_am_decorated_row_problem_budgeted_group) is no or miller_io.mi_is_finite_integer(lf_am_decorated_row_problem_budgeted_group) is no or lf_am_decorated_row_problem_budgeted_group < 0 or lf_am_decorated_row_problem_budgeted_group > 2 then
+                give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row group must be a finite integer in 0..2"}
+            end
+            set lf_am_decorated_row_problem_budgeted_number to lf_am_decorated_row_problem_budgeted_row.numbers[lf_am_decorated_row_problem_budgeted_i]
+            if is_number(lf_am_decorated_row_problem_budgeted_number) is no or miller_io.mi_is_finite_number(lf_am_decorated_row_problem_budgeted_number) is no then
+                give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row number must be finite"}
+            end
+            set lf_am_decorated_row_problem_budgeted_text to lf_am_decorated_row_problem_budgeted_row.texts[lf_am_decorated_row_problem_budgeted_i]
+            if is_text(lf_am_decorated_row_problem_budgeted_text) is no then
+                give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row text must be text"}
+            end
+            set lf_am_decorated_row_problem_budgeted_key_bytes to lf_am_decorated_row_problem_budgeted_row.key_bytes[lf_am_decorated_row_problem_budgeted_i]
+            if is_list(lf_am_decorated_row_problem_budgeted_key_bytes) is no then
+                give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row key_bytes entries must be byte lists"}
+            end
+            set lf_am_decorated_row_problem_budgeted_key_len to length(lf_am_decorated_row_problem_budgeted_key_bytes)
+            if lf_am_decorated_row_problem_budgeted_bytes + lf_am_decorated_row_problem_budgeted_key_len > lf_am_decorated_row_problem_budgeted_max_bytes then
+                give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "comparison work budget exceeded (max " + to_text(lf_am_decorated_row_problem_budgeted_max_bytes) + " bytes)"}
+            end
+            set lf_am_decorated_row_problem_budgeted_j to 0
+            while lf_am_decorated_row_problem_budgeted_j < lf_am_decorated_row_problem_budgeted_key_len
+                set lf_am_decorated_row_problem_budgeted_byte to lf_am_decorated_row_problem_budgeted_key_bytes[lf_am_decorated_row_problem_budgeted_j]
+                if is_number(lf_am_decorated_row_problem_budgeted_byte) is no or miller_io.mi_is_finite_integer(lf_am_decorated_row_problem_budgeted_byte) is no or lf_am_decorated_row_problem_budgeted_byte < 0 or lf_am_decorated_row_problem_budgeted_byte > 255 then
+                    give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row key_bytes contains an invalid byte"}
+                end
+                set lf_am_decorated_row_problem_budgeted_j to lf_am_decorated_row_problem_budgeted_j + 1
+            end
+            set lf_am_decorated_row_problem_budgeted_bytes to lf_am_decorated_row_problem_budgeted_bytes + lf_am_decorated_row_problem_budgeted_key_len
+            set lf_am_decorated_row_problem_budgeted_i to lf_am_decorated_row_problem_budgeted_i + 1
+        end
+        give back {ok: yes, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: ""}
+    end
+
+    // Legacy shape validator retained for direct callers. It applies the same
+    // conservative budget so unknown callers cannot force unbounded scans.
+    to am_decorated_row_problem(lf_am_decorated_row_problem_row, lf_am_decorated_row_problem_keys)
+        set lf_am_decorated_row_problem_result to app_miller.am_decorated_row_problem_budgeted(lf_am_decorated_row_problem_row, lf_am_decorated_row_problem_keys, AM_MAX_SORT_COMPARE_BYTES)
+        give back lf_am_decorated_row_problem_result.message
+    end
+
+    // Compare decorated rows already validated during construction. Callers
+    // are internal sort paths; the only budgeted cost left is the byte compare
+    // itself, charged against the remaining comparison budget.
+    to am_compare_decorated_rows_trusted(lf_am_compare_decorated_rows_trusted_left, lf_am_compare_decorated_rows_trusted_right, lf_am_compare_decorated_rows_trusted_flags, lf_am_compare_decorated_rows_trusted_reverse, lf_am_compare_decorated_rows_trusted_max_bytes)
+        import miller_io
+        if is_number(lf_am_compare_decorated_rows_trusted_max_bytes) is no or miller_io.mi_is_finite_integer(lf_am_compare_decorated_rows_trusted_max_bytes) is no or lf_am_compare_decorated_rows_trusted_max_bytes < 0 then
+            give back {ok: no, cmp: 0, bytes: 0, message: "comparison work budget is invalid"}
+        end
+        set lf_am_compare_decorated_rows_trusted_bytes to 0
+        set lf_am_compare_decorated_rows_trusted_key_no to 0
+        while lf_am_compare_decorated_rows_trusted_key_no < length(lf_am_compare_decorated_rows_trusted_flags)
+            set lf_am_compare_decorated_rows_trusted_comparison to 0
+            if lf_am_compare_decorated_rows_trusted_flags[lf_am_compare_decorated_rows_trusted_key_no] is yes then
+                set lf_am_compare_decorated_rows_trusted_left_group to lf_am_compare_decorated_rows_trusted_left.groups[lf_am_compare_decorated_rows_trusted_key_no]
+                set lf_am_compare_decorated_rows_trusted_right_group to lf_am_compare_decorated_rows_trusted_right.groups[lf_am_compare_decorated_rows_trusted_key_no]
+                if lf_am_compare_decorated_rows_trusted_left_group < lf_am_compare_decorated_rows_trusted_right_group then
+                    set lf_am_compare_decorated_rows_trusted_comparison to -1
+                else if lf_am_compare_decorated_rows_trusted_left_group > lf_am_compare_decorated_rows_trusted_right_group then
+                    set lf_am_compare_decorated_rows_trusted_comparison to 1
+                else if lf_am_compare_decorated_rows_trusted_left_group is 1 then
+                    set lf_am_compare_decorated_rows_trusted_left_number to lf_am_compare_decorated_rows_trusted_left.numbers[lf_am_compare_decorated_rows_trusted_key_no]
+                    set lf_am_compare_decorated_rows_trusted_right_number to lf_am_compare_decorated_rows_trusted_right.numbers[lf_am_compare_decorated_rows_trusted_key_no]
+                    if lf_am_compare_decorated_rows_trusted_left_number < lf_am_compare_decorated_rows_trusted_right_number then
+                        set lf_am_compare_decorated_rows_trusted_comparison to -1
+                    else if lf_am_compare_decorated_rows_trusted_left_number > lf_am_compare_decorated_rows_trusted_right_number then
+                        set lf_am_compare_decorated_rows_trusted_comparison to 1
+                    end
+                end
+            else
+                set lf_am_compare_decorated_rows_trusted_compared to miller_io.mi_compare_bytes_checked(lf_am_compare_decorated_rows_trusted_left.key_bytes[lf_am_compare_decorated_rows_trusted_key_no], lf_am_compare_decorated_rows_trusted_right.key_bytes[lf_am_compare_decorated_rows_trusted_key_no], lf_am_compare_decorated_rows_trusted_max_bytes - lf_am_compare_decorated_rows_trusted_bytes)
+                if lf_am_compare_decorated_rows_trusted_compared.ok is no then
+                    give back {ok: no, cmp: 0, bytes: lf_am_compare_decorated_rows_trusted_bytes, message: lf_am_compare_decorated_rows_trusted_compared.message}
+                end
+                set lf_am_compare_decorated_rows_trusted_bytes to lf_am_compare_decorated_rows_trusted_bytes + lf_am_compare_decorated_rows_trusted_compared.bytes
+                set lf_am_compare_decorated_rows_trusted_comparison to lf_am_compare_decorated_rows_trusted_compared.cmp
+            end
+            if lf_am_compare_decorated_rows_trusted_comparison is not 0 then
+                if lf_am_compare_decorated_rows_trusted_reverse is yes then
+                    give back {ok: yes, cmp: 0 - lf_am_compare_decorated_rows_trusted_comparison, bytes: lf_am_compare_decorated_rows_trusted_bytes, message: ""}
+                end
+                give back {ok: yes, cmp: lf_am_compare_decorated_rows_trusted_comparison, bytes: lf_am_compare_decorated_rows_trusted_bytes, message: ""}
+            end
+            set lf_am_compare_decorated_rows_trusted_key_no to lf_am_compare_decorated_rows_trusted_key_no + 1
+        end
+        give back {ok: yes, cmp: 0, bytes: lf_am_compare_decorated_rows_trusted_bytes, message: ""}
     end
 
     to am_compare_decorated_rows_checked(lf_am_compare_decorated_rows_left, lf_am_compare_decorated_rows_right, lf_am_compare_decorated_rows_flags, lf_am_compare_decorated_rows_reverse, lf_am_compare_decorated_rows_max_bytes)
@@ -2022,51 +2182,24 @@ module app_miller
                 give back {ok: no, cmp: 0, bytes: 0, message: "comparison flags must contain only booleans"}
             end
         end
-        set lf_am_compare_decorated_rows_left_problem to am_decorated_row_problem(lf_am_compare_decorated_rows_left, length(lf_am_compare_decorated_rows_flags))
-        if lf_am_compare_decorated_rows_left_problem is not "" then
-            give back {ok: no, cmp: 0, bytes: 0, message: lf_am_compare_decorated_rows_left_problem}
+        // Validation scans both decorated rows and is charged against the
+        // comparison budget before any key bytes are compared. Sort paths
+        // validate rows once at construction and use the trusted comparator.
+        set lf_am_compare_decorated_rows_left_validation to app_miller.am_decorated_row_problem_budgeted(lf_am_compare_decorated_rows_left, length(lf_am_compare_decorated_rows_flags), lf_am_compare_decorated_rows_max_bytes)
+        if lf_am_compare_decorated_rows_left_validation.ok is no then
+            give back {ok: no, cmp: 0, bytes: lf_am_compare_decorated_rows_left_validation.bytes, message: lf_am_compare_decorated_rows_left_validation.message}
         end
-        set lf_am_compare_decorated_rows_right_problem to am_decorated_row_problem(lf_am_compare_decorated_rows_right, length(lf_am_compare_decorated_rows_flags))
-        if lf_am_compare_decorated_rows_right_problem is not "" then
-            give back {ok: no, cmp: 0, bytes: 0, message: lf_am_compare_decorated_rows_right_problem}
+        set lf_am_compare_decorated_rows_bytes to lf_am_compare_decorated_rows_left_validation.bytes
+        set lf_am_compare_decorated_rows_right_validation to app_miller.am_decorated_row_problem_budgeted(lf_am_compare_decorated_rows_right, length(lf_am_compare_decorated_rows_flags), lf_am_compare_decorated_rows_max_bytes - lf_am_compare_decorated_rows_bytes)
+        if lf_am_compare_decorated_rows_right_validation.ok is no then
+            give back {ok: no, cmp: 0, bytes: lf_am_compare_decorated_rows_bytes + lf_am_compare_decorated_rows_right_validation.bytes, message: lf_am_compare_decorated_rows_right_validation.message}
         end
-        set lf_am_compare_decorated_rows_bytes to 0
-        set lf_am_compare_decorated_rows_key_no to 0
-        while lf_am_compare_decorated_rows_key_no < length(lf_am_compare_decorated_rows_flags)
-            set lf_am_compare_decorated_rows_comparison to 0
-            if lf_am_compare_decorated_rows_flags[lf_am_compare_decorated_rows_key_no] is yes then
-                set lf_am_compare_decorated_rows_left_group to lf_am_compare_decorated_rows_left.groups[lf_am_compare_decorated_rows_key_no]
-                set lf_am_compare_decorated_rows_right_group to lf_am_compare_decorated_rows_right.groups[lf_am_compare_decorated_rows_key_no]
-                if lf_am_compare_decorated_rows_left_group < lf_am_compare_decorated_rows_right_group then
-                    set lf_am_compare_decorated_rows_comparison to -1
-                else if lf_am_compare_decorated_rows_left_group > lf_am_compare_decorated_rows_right_group then
-                    set lf_am_compare_decorated_rows_comparison to 1
-                else if lf_am_compare_decorated_rows_left_group is 1 then
-                    set lf_am_compare_decorated_rows_left_number to lf_am_compare_decorated_rows_left.numbers[lf_am_compare_decorated_rows_key_no]
-                    set lf_am_compare_decorated_rows_right_number to lf_am_compare_decorated_rows_right.numbers[lf_am_compare_decorated_rows_key_no]
-                    if lf_am_compare_decorated_rows_left_number < lf_am_compare_decorated_rows_right_number then
-                        set lf_am_compare_decorated_rows_comparison to -1
-                    else if lf_am_compare_decorated_rows_left_number > lf_am_compare_decorated_rows_right_number then
-                        set lf_am_compare_decorated_rows_comparison to 1
-                    end
-                end
-            else
-                set lf_am_compare_decorated_rows_compared to miller_io.mi_compare_bytes_checked(lf_am_compare_decorated_rows_left.key_bytes[lf_am_compare_decorated_rows_key_no], lf_am_compare_decorated_rows_right.key_bytes[lf_am_compare_decorated_rows_key_no], lf_am_compare_decorated_rows_max_bytes - lf_am_compare_decorated_rows_bytes)
-                if lf_am_compare_decorated_rows_compared.ok is no then
-                    give back {ok: no, cmp: 0, bytes: lf_am_compare_decorated_rows_bytes, message: lf_am_compare_decorated_rows_compared.message}
-                end
-                set lf_am_compare_decorated_rows_bytes to lf_am_compare_decorated_rows_bytes + lf_am_compare_decorated_rows_compared.bytes
-                set lf_am_compare_decorated_rows_comparison to lf_am_compare_decorated_rows_compared.cmp
-            end
-            if lf_am_compare_decorated_rows_comparison is not 0 then
-                if lf_am_compare_decorated_rows_reverse is yes then
-                    give back {ok: yes, cmp: 0 - lf_am_compare_decorated_rows_comparison, bytes: lf_am_compare_decorated_rows_bytes, message: ""}
-                end
-                give back {ok: yes, cmp: lf_am_compare_decorated_rows_comparison, bytes: lf_am_compare_decorated_rows_bytes, message: ""}
-            end
-            set lf_am_compare_decorated_rows_key_no to lf_am_compare_decorated_rows_key_no + 1
+        set lf_am_compare_decorated_rows_bytes to lf_am_compare_decorated_rows_bytes + lf_am_compare_decorated_rows_right_validation.bytes
+        set lf_am_compare_decorated_rows_compared to app_miller.am_compare_decorated_rows_trusted(lf_am_compare_decorated_rows_left, lf_am_compare_decorated_rows_right, lf_am_compare_decorated_rows_flags, lf_am_compare_decorated_rows_reverse, lf_am_compare_decorated_rows_max_bytes - lf_am_compare_decorated_rows_bytes)
+        if lf_am_compare_decorated_rows_compared.ok is no then
+            give back {ok: no, cmp: 0, bytes: lf_am_compare_decorated_rows_bytes + lf_am_compare_decorated_rows_compared.bytes, message: lf_am_compare_decorated_rows_compared.message}
         end
-        give back {ok: yes, cmp: 0, bytes: lf_am_compare_decorated_rows_bytes, message: ""}
+        give back {ok: yes, cmp: lf_am_compare_decorated_rows_compared.cmp, bytes: lf_am_compare_decorated_rows_bytes + lf_am_compare_decorated_rows_compared.bytes, message: ""}
     end
 
     // Legacy comparator wrapper retained for direct API compatibility. New
@@ -2083,6 +2216,26 @@ module app_miller
     end
 
     to am_sort_rows(lf_am_sort_rows_rows, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_ignore_case)
+        if is_list(lf_am_sort_rows_rows) is no then
+            give back {ok: no, rows: [], message: "sort: rows must be a list"}
+        end
+        if lf_am_sort_rows_reverse is not yes and lf_am_sort_rows_reverse is not no then
+            give back {ok: no, rows: [], message: "sort: reverse flag must be boolean"}
+        end
+        if lf_am_sort_rows_ignore_case is not yes and lf_am_sort_rows_ignore_case is not no then
+            give back {ok: no, rows: [], message: "sort: ignore-case flag must be boolean"}
+        end
+        if is_list(lf_am_sort_rows_indexes) is no or is_list(lf_am_sort_rows_flags) is no then
+            give back {ok: no, rows: [], message: "sort: key indexes and flags must be lists"}
+        end
+        if length(lf_am_sort_rows_indexes) is not length(lf_am_sort_rows_flags) then
+            give back {ok: no, rows: [], message: "sort: key indexes and flags lengths do not match"}
+        end
+        for each lf_am_sort_rows_flag in lf_am_sort_rows_flags
+            if lf_am_sort_rows_flag is not yes and lf_am_sort_rows_flag is not no then
+                give back {ok: no, rows: [], message: "sort: flags must contain only booleans"}
+            end
+        end
         set lf_am_sort_rows_comparisons to 0
         set lf_am_sort_rows_compared_bytes to 0
         set lf_am_sort_rows_key_work to 0
@@ -2122,7 +2275,7 @@ module app_miller
                         give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(AM_MAX_SORT_COMPARISONS) + ")"}
                     end
                     set lf_am_sort_rows_comparisons to lf_am_sort_rows_comparisons + 1
-                    set lf_am_sort_rows_compared to app_miller.am_compare_decorated_rows_checked(lf_am_sort_rows_work[lf_am_sort_rows_left], lf_am_sort_rows_work[lf_am_sort_rows_right], lf_am_sort_rows_flags, lf_am_sort_rows_reverse, AM_MAX_SORT_COMPARE_BYTES - lf_am_sort_rows_compared_bytes)
+                    set lf_am_sort_rows_compared to app_miller.am_compare_decorated_rows_trusted(lf_am_sort_rows_work[lf_am_sort_rows_left], lf_am_sort_rows_work[lf_am_sort_rows_right], lf_am_sort_rows_flags, lf_am_sort_rows_reverse, AM_MAX_SORT_COMPARE_BYTES - lf_am_sort_rows_compared_bytes)
                     if lf_am_sort_rows_compared.ok is no then
                         give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(AM_MAX_SORT_COMPARE_BYTES) + " bytes): " + lf_am_sort_rows_compared.message}
                     end

@@ -12,8 +12,8 @@ module miller_expr
     constant ME_MAX_EVAL_DEPTH to 2048
     constant ME_MAX_EVAL_STEPS to 100000
     constant ME_MAX_VALUE_BYTES to 1048576
-    // Evaluation work is charged per 256 characters of string materialized or
-    // scanned, so byte amplification cannot hide behind a single AST step.
+    // Evaluation work is charged per 256 UTF-8 bytes of string materialized
+    // or scanned, so multibyte text cannot undercharge memory/CPU work.
     constant ME_WORK_CHARS_PER_STEP to 256
     constant ME_MAX_SAFE_INTEGER to 9007199254740991
     constant ME_MAX_DECIMAL_EXPONENT to 10000
@@ -96,9 +96,51 @@ module miller_expr
         give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unterminated string"}
     end
 
+    to me_is_safe_field_char(lf_me_is_safe_field_char_ch)
+        import miller_io
+        if is_text(lf_me_is_safe_field_char_ch) is no or length(lf_me_is_safe_field_char_ch) is not 1 then
+            give back no
+        end
+        set lf_me_is_safe_field_char_code to miller_io.mi_char_code(lf_me_is_safe_field_char_ch)
+        if lf_me_is_safe_field_char_code < 0 then
+            give back no
+        end
+        if lf_me_is_safe_field_char_code < 32 or lf_me_is_safe_field_char_code == 127 then
+            give back no
+        end
+        if lf_me_is_safe_field_char_code >= 128 and lf_me_is_safe_field_char_code <= 159 then
+            give back no
+        end
+        if lf_me_is_safe_field_char_code is 65279 then
+            give back no
+        end
+        if miller_io.mi_is_dangerous_unicode(lf_me_is_safe_field_char_code) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to me_field_reference_is_safe(lf_me_field_reference_is_safe_name)
+        if is_text(lf_me_field_reference_is_safe_name) is no then
+            give back no
+        end
+        set lf_me_field_reference_is_safe_i to 0
+        while lf_me_field_reference_is_safe_i < length(lf_me_field_reference_is_safe_name)
+            set lf_me_field_reference_is_safe_ch to text.slice(lf_me_field_reference_is_safe_name, lf_me_field_reference_is_safe_i, 1)
+            if me_is_safe_field_char(lf_me_field_reference_is_safe_ch) is no then
+                give back no
+            end
+            set lf_me_field_reference_is_safe_i to lf_me_field_reference_is_safe_i + 1
+        end
+        give back yes
+    end
+
     to me_tokenize(lf_me_tokenize_body)
         import miller_io
-        set lf_me_tokenize_text to to_text(lf_me_tokenize_body)
+        if is_text(lf_me_tokenize_body) is no then
+            give back {ok: no, tokens: [], message: "expression must be text"}
+        end
+        set lf_me_tokenize_text to lf_me_tokenize_body
         if length(lf_me_tokenize_text) > ME_MAX_EXPR_LENGTH then
             give back {ok: no, tokens: [], message: "expression is too long (max " + to_text(ME_MAX_EXPR_LENGTH) + " characters)"}
         end
@@ -155,7 +197,11 @@ module miller_expr
                 if me_char_at(lf_me_tokenize_text, lf_me_tokenize_i) is "{" then
                     set lf_me_tokenize_i to lf_me_tokenize_i + 1
                     set lf_me_tokenize_start to lf_me_tokenize_i
-                    while me_char_at(lf_me_tokenize_text, lf_me_tokenize_i) is not "" and me_char_at(lf_me_tokenize_text, lf_me_tokenize_i) is not "}"
+                    while lf_me_tokenize_i < length(lf_me_tokenize_text)
+                        set lf_me_tokenize_brace_ch to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
+                        if lf_me_tokenize_brace_ch is "}" then
+                            break
+                        end
                         set lf_me_tokenize_i to lf_me_tokenize_i + 1
                     end
                     if lf_me_tokenize_i >= length(lf_me_tokenize_text) then
@@ -377,6 +423,9 @@ module miller_expr
                     set lf_me_parse_expression_i to lf_me_parse_expression_i + 1
                     set lf_me_parse_expression_expect to no
                 else if lf_me_parse_expression_tok.kind is "field" then
+                    if me_field_reference_is_safe(lf_me_parse_expression_tok.value) is no then
+                        give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "invalid brace field reference: field name contains an unsafe character"}
+                    end
                     set lf_me_parse_expression_values to push(lf_me_parse_expression_values, {kind: "field", ident: lf_me_parse_expression_tok.value})
                     set lf_me_parse_expression_i to lf_me_parse_expression_i + 1
                     set lf_me_parse_expression_expect to no
@@ -554,7 +603,10 @@ module miller_expr
 
     to me_parse_program(lf_me_parse_program_body)
         import miller_io
-        set lf_me_parse_program_tokenized to me_tokenize(to_text(lf_me_parse_program_body))
+        if is_text(lf_me_parse_program_body) is no then
+            give back {ok: no, assignments: [], message: "expression must be text"}
+        end
+        set lf_me_parse_program_tokenized to me_tokenize(lf_me_parse_program_body)
         if lf_me_parse_program_tokenized.ok is no then
             give back {ok: no, assignments: [], message: lf_me_parse_program_tokenized.message}
         end
@@ -573,6 +625,9 @@ module miller_expr
             set lf_me_parse_program_assign_tok to me_peek(lf_me_parse_program_tokens, lf_me_parse_program_at)
             if lf_me_parse_program_assign_tok.kind is not "op" or (lf_me_parse_program_assign_tok.value is not "=" and lf_me_parse_program_assign_tok.value is not ":=") then
                 give back {ok: no, assignments: [], message: "expected '=' after field '" + miller_io.mi_sanitize_text(lf_me_parse_program_target.value, 128) + "'"}
+            end
+            if lf_me_parse_program_target.kind is "field" and me_field_reference_is_safe(lf_me_parse_program_target.value) is no then
+                give back {ok: no, assignments: [], message: "invalid brace field reference: field name contains an unsafe character"}
             end
             set lf_me_parse_program_parsed to me_parse_expression(lf_me_parse_program_tokens, lf_me_parse_program_at + 1)
             if lf_me_parse_program_parsed.ok is no then
@@ -689,16 +744,22 @@ module miller_expr
 
     // Charge evaluation work for byte-sized string operations. A single AST
     // step can materialize up to ME_MAX_VALUE_BYTES, so charging only AST nodes
-    // let tiny inputs amplify into gigabytes of transient allocation.
+    // let tiny inputs amplify into gigabytes of transient allocation. Work is
+    // measured in UTF-8 bytes, not characters, so multibyte text is not
+    // undercharged by up to 4x.
     to me_text_work_steps(lf_me_text_work_steps_value)
         if is_text(lf_me_text_work_steps_value) is no then
             give back 0
         end
-        set lf_me_text_work_steps_chars to length(lf_me_text_work_steps_value)
-        if lf_me_text_work_steps_chars <= ME_WORK_CHARS_PER_STEP then
+        set lf_me_text_work_steps_bytes to bytes.from_text(lf_me_text_work_steps_value)
+        if is_list(lf_me_text_work_steps_bytes) is no then
             give back 0
         end
-        give back math.floor(lf_me_text_work_steps_chars / ME_WORK_CHARS_PER_STEP)
+        set lf_me_text_work_steps_len to length(lf_me_text_work_steps_bytes)
+        if lf_me_text_work_steps_len <= ME_WORK_CHARS_PER_STEP then
+            give back 0
+        end
+        give back math.floor(lf_me_text_work_steps_len / ME_WORK_CHARS_PER_STEP)
     end
 
     to me_byte_work_steps(lf_me_byte_work_steps_value)
@@ -759,10 +820,13 @@ module miller_expr
         give back {ok: no, cmp: 0, work: lf_me_compare_pair_base_work, message: "cannot order mixed or unsupported value types; convert with string() or number()"}
     end
 
+    // Legacy comparator wrapper retained for direct API compatibility. Failed
+    // comparisons fail closed with a catchable runtime error instead of
+    // silently collapsing mixed/unsupported values to equality (0).
     to me_compare(lf_me_compare_left, lf_me_compare_right)
         set lf_me_compare_pair to me_compare_pair(lf_me_compare_left, lf_me_compare_right)
         if lf_me_compare_pair.ok is no then
-            give back 0
+            assert({comparator_failed: yes}, "me_compare failed: " + to_text(lf_me_compare_pair.message))
         end
         give back lf_me_compare_pair.cmp
     end
