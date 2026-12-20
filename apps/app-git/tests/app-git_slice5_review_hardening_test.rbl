@@ -1,0 +1,99 @@
+// Slice 5 review hardening: Git-compatible ref-name component rules and
+// atomic refs-file validation so ambiguous or unreadable refs cannot be saved.
+
+test "ref names reject dot components and .lock suffixes like git check-ref-format"
+    import AppGit
+    set root to "tests/.app_git_s5_refnames"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "refname\n")
+    expect AppGit.valid_ref_name("refs/heads/main") to be yes
+    expect AppGit.valid_ref_name("refs/heads/ok.lock.txt") to be yes
+    expect AppGit.valid_ref_name("refs/heads/a.locked") to be yes
+    expect AppGit.valid_ref_name("refs/tags/v1.0.0") to be yes
+    expect AppGit.valid_ref_name("refs/heads/.hidden") to be no
+    expect AppGit.valid_ref_name("refs/heads/.hidden/nested") to be no
+    expect AppGit.valid_ref_name("refs/.heads/main") to be no
+    expect AppGit.valid_ref_name("refs/heads/main.lock") to be no
+    expect AppGit.valid_ref_name("refs/heads/dir.lock/main") to be no
+    expect AppGit.valid_ref_name("refs/heads/..lock") to be no
+    expect AppGit.valid_ref_name("refs/heads/") to be no
+    expect AppGit.valid_ref_name("@") to be no
+    expect AppGit.set_head(repo, "refs/heads/.hidden").ok to be no
+    expect AppGit.set_head(repo, "refs/heads/main.lock").ok to be no
+    expect AppGit.ref_set(repo, "refs/heads/.hidden", blob.id).ok to be no
+    expect AppGit.ref_set(repo, "refs/tags/v1.lock", blob.id).ok to be no
+    expect AppGit.set_head(repo, "refs/heads/main").ok to be yes
+    expect AppGit.ref_set(repo, "refs/heads/ok.lock.txt", blob.id).ok to be no
+    expect AppGit.ref_set(repo, "refs/tags/ok.lock.txt", blob.id).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "save_refs rejects malformed duplicate and unloadable refs atomically"
+    import AppGit
+    set root to "tests/.app_git_s5_saverefs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "saverefs\n")
+    expect AppGit.save_refs(repo, [{name: "refs/heads/keep", id: blob.id}]).ok to be yes
+    set before to files.read(repo.refs_path)
+    expect AppGit.save_refs(repo, [{name: "refs/heads/k", id: blob.id}, {name: "refs/heads/k", id: blob.id}]).ok to be no
+    expect contains(AppGit.save_refs(repo, [{name: "refs/heads/k", id: blob.id}, {name: "refs/heads/k", id: blob.id}]).message, "Duplicate ref") to be yes
+    expect AppGit.save_refs(repo, [{name: "refs/heads/bad name", id: blob.id}]).ok to be no
+    expect AppGit.save_refs(repo, [{name: "refs/heads/x.lock", id: blob.id}]).ok to be no
+    expect AppGit.save_refs(repo, [{name: "refs/heads/.x", id: blob.id}]).ok to be no
+    expect AppGit.save_refs(repo, [{name: "refs/heads/x", id: ""}]).ok to be no
+    expect AppGit.save_refs(repo, [{name: "refs/heads/x", id: 7}]).ok to be no
+    expect AppGit.save_refs(repo, [nothing]).ok to be no
+    expect files.read(repo.refs_path) to be before
+    // Dangling ids remain a low-level primitive that fsck can report.
+    expect AppGit.save_refs(repo, [{name: "refs/heads/dangling", id: "deadbeef"}]).ok to be yes
+    expect AppGit.load_refs(repo).ok to be yes
+    expect AppGit.verify_repo(repo).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "load_refs rejects duplicate ref records instead of silently picking one"
+    import AppGit
+    set root to "tests/.app_git_s5_duprefs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "duprefs\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "d.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada", "dup refs", 1)
+    files.write(repo.refs_path, json.stringify([{name: "refs/heads/main", id: commit.id}, {name: "refs/heads/main", id: blob.id}]))
+    set loaded to AppGit.load_refs(repo)
+    expect loaded.ok to be no
+    expect contains(loaded.message, "Duplicate ref") to be yes
+    expect AppGit.ref_get(repo, "refs/heads/main").ok to be no
+    set verified to AppGit.verify_repo(repo)
+    expect verified.ok to be no
+    expect contains(verified.message, "Duplicate ref") to be yes
+    files.write(repo.refs_path, json.stringify([{name: "refs/heads/main", id: commit.id}]))
+    expect AppGit.load_refs(repo).ok to be yes
+    expect AppGit.ref_get(repo, "refs/heads/main").id to be commit.id
+    AppGit.remove_repo(root)
+end
+
+test "bundles reject ref names with dot components and lock suffixes"
+    import AppGit
+    set root to "tests/.app_git_s5_bundlerefs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "bundlerefs\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "b.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada", "bundle refs", 1)
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be yes
+    set objects_raw to files.read(repo.objects_path)
+    set lock_refs to json.stringify([{name: "refs/heads/topic.lock", id: commit.id}])
+    set lock_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: lock_refs, head: commit.id, index: "[]"})
+    expect contains(AppGit.validate_bundle_text(lock_bundle).message, "invalid ref name") to be yes
+    set dot_refs to json.stringify([{name: "refs/heads/.topic", id: commit.id}])
+    set dot_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: dot_refs, head: commit.id, index: "[]"})
+    expect contains(AppGit.validate_bundle_text(dot_bundle).message, "invalid ref name") to be yes
+    set dup_refs to json.stringify([{name: "refs/heads/topic", id: commit.id}, {name: "refs/heads/topic", id: commit.id}])
+    set dup_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: dup_refs, head: commit.id, index: "[]"})
+    expect contains(AppGit.validate_bundle_text(dup_bundle).message, "duplicate ref") to be yes
+    AppGit.remove_repo(root)
+end

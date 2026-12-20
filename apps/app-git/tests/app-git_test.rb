@@ -17,7 +17,11 @@ test "object ids are deterministic and blobs are content addressed"
     set other to AppGit.write_blob(repo, "hello")
     expect other.id is not first.id to be yes
     expect AppGit.read_blob(repo, first.id).content to be "hello\n"
+    // content_hash is a raw text digest, so bind object identity through the
+    // framed payload and confirm it matches the stored blob id.
     expect AppGit.content_hash("hello\n") to be hash_sha256("hello\n")
+    expect AppGit.object_id({type: "blob", content: "hello\n"}) to be first.id
+    expect AppGit.content_hash(AppGit.object_payload({type: "blob", content: "hello\n"})) to be first.id
     expect AppGit.object_exists(repo, first.id) to be yes
     expect AppGit.object_exists(repo, other.id) to be yes
     expect AppGit.object_exists(repo, "missing") to be no
@@ -213,18 +217,17 @@ end
 test "commit from the work tree records a clean working state"
     import AppGit
     set root to "tests/fixtures/work"
-    AppGit.remove_repo(root)
-    if files.exists("tests/fixtures/work/a.txt") then
-        files.delete("tests/fixtures/work/a.txt")
-    end
-    if files.exists("tests/fixtures/work/nested/b.txt") then
-        files.delete("tests/fixtures/work/nested/b.txt")
+    expect AppGit.remove_repo(root).ok to be yes
+    for each name in ["a.txt", "nested/b.txt", "new.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
     end
     set opened to AppGit.init(root)
     expect opened.ok to be yes
     set repo to opened.repo
-    files.write("tests/fixtures/work/a.txt", "first\n")
-    files.write("tests/fixtures/work/nested/b.txt", "nested\n")
+    files.write(root + "/a.txt", "first\n")
+    files.write(root + "/nested/b.txt", "nested\n")
     set first to AppGit.commit(repo, "first work commit", "Ada <ada@example.test>", 1000)
     expect first.ok to be yes
     expect length(first.files) to be 2
@@ -235,15 +238,15 @@ test "commit from the work tree records a clean working state"
     expect length(clean.changed) to be 0
     expect length(clean.untracked) to be 0
     expect length(clean.missing) to be 0
-    files.write("tests/fixtures/work/a.txt", "second\n")
+    files.write(root + "/a.txt", "second\n")
     set dirty to AppGit.status(repo)
     expect dirty.clean to be no
     expect dirty.changed to be ["a.txt"]
-    files.write("tests/fixtures/work/new.txt", "new\n")
+    files.write(root + "/new.txt", "new\n")
     set untracked to AppGit.status(repo)
     expect untracked.untracked to be ["new.txt"]
-    if files.exists("tests/fixtures/work/new.txt") then
-        files.delete("tests/fixtures/work/new.txt")
+    if files.exists(root + "/new.txt") then
+        files.delete(root + "/new.txt")
     end
     set second to AppGit.commit(repo, "second work commit", "Ada <ada@example.test>", 2000)
     expect second.ok to be yes
@@ -252,65 +255,60 @@ test "commit from the work tree records a clean working state"
     set history to AppGit.history(repo, nothing)
     expect length(history.commits) to be 2
     expect history.commits[0].message to be "second work commit"
-    if files.exists("tests/fixtures/work/a.txt") then
-        files.delete("tests/fixtures/work/a.txt")
+    for each name in ["a.txt", "nested/b.txt", "new.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+        expect files.exists(root + "/" + name) to be no
     end
-    if files.exists("tests/fixtures/work/nested/b.txt") then
-        files.delete("tests/fixtures/work/nested/b.txt")
-    end
-    AppGit.remove_repo(root)
+    expect AppGit.remove_repo(root).ok to be yes
 end
 
 test "checkout writes a commit to an existing directory and restores it"
     import AppGit
     set root to "tests/fixtures/work"
-    AppGit.remove_repo(root)
-    if files.exists("tests/fixtures/work/a.txt") then
-        files.delete("tests/fixtures/work/a.txt")
-    end
-    if files.exists("tests/fixtures/work/nested/b.txt") then
-        files.delete("tests/fixtures/work/nested/b.txt")
-    end
-    if files.exists("tests/fixtures/checkout/a.txt") then
-        files.delete("tests/fixtures/checkout/a.txt")
-    end
-    if files.exists("tests/fixtures/checkout/nested/b.txt") then
-        files.delete("tests/fixtures/checkout/nested/b.txt")
+    set target to "tests/fixtures/checkout"
+    expect AppGit.remove_repo(root).ok to be yes
+    for each name in ["a.txt", "nested/b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+        if files.exists(target + "/" + name) then
+            files.delete(target + "/" + name)
+        end
     end
     set repo to AppGit.init(root).repo
-    files.write("tests/fixtures/work/a.txt", "version one\n")
-    files.write("tests/fixtures/work/nested/b.txt", "nested one\n")
+    files.write(root + "/a.txt", "version one\n")
+    files.write(root + "/nested/b.txt", "nested one\n")
     set committed to AppGit.commit(repo, "checkout source", "Ada <ada@example.test>", 1000)
     expect committed.ok to be yes
-    set checked to AppGit.checkout(repo, committed.id, "tests/fixtures/checkout")
+    set checked to AppGit.checkout(repo, committed.id, target)
     expect checked.ok to be yes
     expect checked.files to be 2
-    expect checked.target to be "tests/fixtures/checkout"
-    expect files.read("tests/fixtures/checkout/a.txt") to be "version one\n"
-    expect files.read("tests/fixtures/checkout/nested/b.txt") to be "nested one\n"
-    files.write("tests/fixtures/work/a.txt", "changed\n")
+    expect checked.target to be target
+    expect files.read(target + "/a.txt") to be "version one\n"
+    expect files.read(target + "/nested/b.txt") to be "nested one\n"
+    files.write(root + "/a.txt", "changed\n")
     set dirty to AppGit.status(repo)
     expect dirty.changed to be ["a.txt"]
     set restored to AppGit.checkout(repo, committed.id, nothing)
     expect restored.ok to be yes
-    expect files.read("tests/fixtures/work/a.txt") to be "version one\n"
+    expect files.read(root + "/a.txt") to be "version one\n"
     expect AppGit.status(repo).clean to be yes
     set missing_target to AppGit.checkout(repo, committed.id, "tests/fixtures/no-such-directory")
     expect missing_target.ok to be no
     expect contains(missing_target.message, "does not exist") to be yes
-    if files.exists("tests/fixtures/work/a.txt") then
-        files.delete("tests/fixtures/work/a.txt")
+    for each name in ["a.txt", "nested/b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+        if files.exists(target + "/" + name) then
+            files.delete(target + "/" + name)
+        end
+        expect files.exists(root + "/" + name) to be no
+        expect files.exists(target + "/" + name) to be no
     end
-    if files.exists("tests/fixtures/work/nested/b.txt") then
-        files.delete("tests/fixtures/work/nested/b.txt")
-    end
-    if files.exists("tests/fixtures/checkout/a.txt") then
-        files.delete("tests/fixtures/checkout/a.txt")
-    end
-    if files.exists("tests/fixtures/checkout/nested/b.txt") then
-        files.delete("tests/fixtures/checkout/nested/b.txt")
-    end
-    AppGit.remove_repo(root)
+    expect AppGit.remove_repo(root).ok to be yes
 end
 
 test "CLI object commands hash read build trees and create commits"
@@ -356,15 +354,18 @@ end
 test "CLI work tree commands commit log branch checkout and status"
     import AppGit
     set root to "tests/fixtures/work"
-    AppGit.remove_repo(root)
-    if files.exists("tests/fixtures/work/cli.txt") then
-        files.delete("tests/fixtures/work/cli.txt")
-    end
-    if files.exists("tests/fixtures/checkout/cli.txt") then
-        files.delete("tests/fixtures/checkout/cli.txt")
+    set target to "tests/fixtures/checkout"
+    expect AppGit.remove_repo(root).ok to be yes
+    for each name in ["cli.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+        if files.exists(target + "/" + name) then
+            files.delete(target + "/" + name)
+        end
     end
     expect AppGit.run_command(root, ["init"]).ok to be yes
-    files.write("tests/fixtures/work/cli.txt", "cli one\n")
+    files.write(root + "/cli.txt", "cli one\n")
     set first to AppGit.run_command(root, ["commit", "-m", "cli first", "--author", "Ada <ada@example.test>", "--time", "100"])
     expect first.ok to be yes
     expect contains(first.output, "cli first") to be yes
@@ -381,21 +382,25 @@ test "CLI work tree commands commit log branch checkout and status"
     set history to AppGit.run_command(root, ["log"])
     expect history.ok to be yes
     expect contains(history.output, "cli first") to be yes
-    set checked to AppGit.run_command(root, ["checkout", commit_id, "--target", "tests/fixtures/checkout"])
+    set checked to AppGit.run_command(root, ["checkout", commit_id, "--target", target])
     expect checked.ok to be yes
-    expect files.read("tests/fixtures/checkout/cli.txt") to be "cli one\n"
+    expect files.read(target + "/cli.txt") to be "cli one\n"
     set refs to AppGit.run_command(root, ["refs"])
     expect refs.ok to be yes
     expect contains(refs.output, "HEAD") to be yes
     expect contains(refs.output, "refs/heads/main") to be yes
     expect contains(refs.output, "refs/heads/feature") to be yes
-    if files.exists("tests/fixtures/work/cli.txt") then
-        files.delete("tests/fixtures/work/cli.txt")
+    for each name in ["cli.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+        if files.exists(target + "/" + name) then
+            files.delete(target + "/" + name)
+        end
+        expect files.exists(root + "/" + name) to be no
+        expect files.exists(target + "/" + name) to be no
     end
-    if files.exists("tests/fixtures/checkout/cli.txt") then
-        files.delete("tests/fixtures/checkout/cli.txt")
-    end
-    AppGit.remove_repo(root)
+    expect AppGit.remove_repo(root).ok to be yes
 end
 
 test "CLI reports invalid commands arguments and missing objects"
@@ -489,13 +494,7 @@ end
 test "checkout and commit handle missing targets and empty repos safely"
     import AppGit
     set root to "tests/fixtures/work"
-    AppGit.remove_repo(root)
-    if files.exists("tests/fixtures/work/a.txt") then
-        files.delete("tests/fixtures/work/a.txt")
-    end
-    if files.exists("tests/fixtures/work/nested/b.txt") then
-        files.delete("tests/fixtures/work/nested/b.txt")
-    end
+    expect AppGit.remove_repo(root).ok to be yes
     set repo to AppGit.init(root).repo
     set status to AppGit.status(repo)
     expect status.ok to be yes
@@ -514,7 +513,7 @@ test "checkout and commit handle missing targets and empty repos safely"
     set bad_head to AppGit.head_commit(repo)
     expect bad_head.ok to be yes
     expect bad_head.id to be nothing
-    AppGit.remove_repo(root)
+    expect AppGit.remove_repo(root).ok to be yes
 end
 
 test "mutating CLI commands refuse when repository lock exists"

@@ -1,0 +1,201 @@
+// Review fix 189: total path byte caps, content_hash contract binding,
+// unpredictable temp ownership checks, and safe-integer boundaries.
+
+test "content_hash is documented raw digest and object ids bind to stored blobs"
+    import AppGit
+    set root to "tests/.app_git_fix189_hash"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set written to AppGit.write_blob(repo, "hello\n")
+    expect written.ok to be yes
+    expect AppGit.object_id({type: "blob", content: "hello\n"}) to be written.id
+    set payload to AppGit.object_payload({type: "blob", content: "hello\n"})
+    expect payload to be "blob 6\nhello\n"
+    expect AppGit.content_hash(payload) to be written.id
+    // Raw text digest intentionally differs from the framed object id.
+    expect AppGit.content_hash("hello\n") to be hash_sha256("hello\n")
+    expect AppGit.content_hash("hello\n") is not written.id to be yes
+    expect AppGit.read_blob(repo, written.id).content to be "hello\n"
+    expect AppGit.object_id(nothing) to be ""
+    expect AppGit.object_id({type: "unknown", content: "x"}) to be ""
+    expect AppGit.object_id({type: "blob", content: 5}) to be ""
+    expect AppGit.content_hash(nothing) to be ""
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "path byte cap applies to relative paths, index ingestion, and flattened trees"
+    import AppGit
+    set root to "tests/.app_git_fix189_path_cap"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    set segment to ""
+    set i to 0
+    while i < 4000
+        set segment to segment + "a"
+        set i to i + 1
+    end
+    set segments to []
+    set i to 0
+    while i < 20
+        set segments to push(segments, segment)
+        set i to i + 1
+    end
+    set long_path to join(segments, "/")
+    expect AppGit.text_byte_length(long_path) > 65536 to be yes
+    set checked_path to AppGit.valid_relative_path(long_path)
+    expect checked_path.ok to be no
+    expect contains(checked_path.message, "maximum length") to be yes
+    expect AppGit.write_index(repo, [{path: long_path, id: blob, mode: "100644"}]).ok to be no
+
+    // Each segment is legal, but the concatenated tree path exceeds the cap.
+    set leaf to AppGit.write_tree(repo, [{mode: "100644", name: segment, id: blob}])
+    expect leaf.ok to be yes
+    set inner to leaf.id
+    set i to 0
+    while i < 16
+        set built to AppGit.write_tree(repo, [{mode: "40000", name: segment, id: inner}])
+        expect built.ok to be yes
+        set inner to built.id
+        set i to i + 1
+    end
+    set flat to AppGit.flatten_tree(repo, inner)
+    expect flat.ok to be no
+    expect contains(flat.message, "maximum length") to be yes
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "temporary names are unpredictable and cleanup refuses symlinks"
+    import AppGit
+    set base to "tests/.app_git_fix189_temp"
+    set first to AppGit.unique_temp_path(base, "tmp")
+    set second to AppGit.unique_temp_path(base, "tmp")
+    expect first is not "" to be yes
+    expect second is not "" to be yes
+    expect first is not second to be yes
+    expect AppGit.write_temp_verified(first, "owned\n") to be yes
+    expect files.read(first) to be "owned\n"
+    set cleaned to AppGit.temp_cleanup(first)
+    expect cleaned.ok to be yes
+    expect cleaned.removed to be yes
+    expect files.exists(first) to be no
+    set symlink_path to "tests/fixtures_symlink/work/leak.txt"
+    set refused to AppGit.temp_cleanup(symlink_path)
+    expect refused.ok to be no
+    expect refused.removed to be no
+    expect files.exists(symlink_path) to be yes
+    expect AppGit.write_temp_verified(symlink_path, "pwned") to be no
+end
+
+test "safe integer parsing rejects values beyond 2^53-1"
+    import AppGit
+    expect AppGit.parse_uint_text("9007199254740991") to be 9007199254740991
+    expect AppGit.parse_uint_text("9007199254740992") to be nothing
+    expect AppGit.parse_uint_text("99999999999999999999") to be nothing
+    expect AppGit.number_or_nothing("9007199254740992") to be nothing
+    expect AppGit.number_or_nothing("-9007199254740992") to be nothing
+    expect AppGit.valid_positive_integer(9007199254740992) to be no
+end
+
+
+test "non-ASCII multiline objects round-trip through byte-offset object index"
+    import AppGit
+    set root to "tests/.app_git_fix189_utf8"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set first_content to "héllo\nline two 🙂\n"
+    set second_content to "日本語\nthird é\n"
+    set first to AppGit.write_blob(repo, first_content)
+    expect first.ok to be yes
+    set second to AppGit.write_blob(repo, second_content)
+    expect second.ok to be yes
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "café.txt", id: first.id}])
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "message é\nsecond line", 123)
+    expect commit.ok to be yes
+
+    set raw to files.read(repo.objects_path)
+    set raw_bytes to AppGit.text_byte_length(raw)
+    set first_line_end to text.index_of(raw, "\n")
+    set first_line_text to text.slice(raw, 0, first_line_end + 1)
+    set expected_second_offset to AppGit.text_byte_length(first_line_text)
+    set second_rest to text.slice(raw, first_line_end + 1, length(raw) - first_line_end - 1)
+    set second_line_end to text.index_of(second_rest, "\n")
+    set second_line_text to text.slice(raw, first_line_end + 1, second_line_end + 1)
+    set expected_second_len to AppGit.text_byte_length(second_line_text)
+    set layout to AppGit.object_db_layout(raw)
+    expect layout.offsets[0] to be 0
+    expect layout.offsets[1] to be expected_second_offset
+    expect layout.lengths[0] to be expected_second_offset
+    expect layout.lengths[1] to be expected_second_len
+
+    set index to AppGit.read_object_index(repo)
+    expect index.ok to be yes
+    expect index.present to be yes
+    expect index.has_offsets to be yes
+    expect index.has_length to be yes
+    expect index.length to be raw_bytes
+    expect index.offsets[0] to be 0
+    expect index.offsets[1] to be expected_second_offset
+    expect index.lengths[0] to be expected_second_offset
+    expect index.lengths[1] to be expected_second_len
+    set index_raw to files.read(repo.object_index_path)
+    expect contains(index_raw, second.id + " " + to_text(expected_second_offset) + " ") to be yes
+    expect starts_with(AppGit.text_byte_slice_from(raw, expected_second_offset), second.id) to be yes
+    expect AppGit.text_byte_range(raw, expected_second_offset, 64) to be second.id
+
+    expect AppGit.read_blob(repo, first.id).content to be first_content
+    expect AppGit.read_blob(repo, second.id).content to be second_content
+    set read_tree to AppGit.read_tree(repo, tree.id)
+    expect read_tree.ok to be yes
+    expect read_tree.entries[0].name to be "café.txt"
+    set read_commit to AppGit.read_commit(repo, commit.id)
+    expect read_commit.ok to be yes
+    expect read_commit.commit.message to be "message é\nsecond line"
+
+    // Malformed/non-monotonic/out-of-range offsets must fail closed without
+    // rewriting the valid persisted index.
+    set before_index to files.read(repo.object_index_path)
+    set bad_nonmonotonic to AppGit.write_object_index_state(repo, [first.id, second.id], raw_bytes, [expected_second_offset, 1])
+    expect bad_nonmonotonic.ok to be no
+    expect contains(bad_nonmonotonic.message, "strictly increasing") to be yes
+    set bad_out_of_range to AppGit.write_object_index_state(repo, [first.id, second.id], raw_bytes, [0, raw_bytes])
+    expect bad_out_of_range.ok to be no
+    expect contains(bad_out_of_range.message, "outside") to be yes
+    set bad_past_end to AppGit.write_object_index_state(repo, [first.id, second.id], raw_bytes, [0, raw_bytes + 1])
+    expect bad_past_end.ok to be no
+    set bad_negative to AppGit.write_object_index_state(repo, [first.id, second.id], raw_bytes, [0, -1])
+    expect bad_negative.ok to be no
+    set bad_length to AppGit.write_object_index_state(repo, [first.id, second.id], 0, [0, expected_second_offset])
+    expect bad_length.ok to be no
+    set bad_count to AppGit.write_object_index_state(repo, [first.id, second.id], raw_bytes, [0])
+    expect bad_count.ok to be no
+    expect files.read(repo.object_index_path) to be before_index
+
+    // A valid helper rewrite with byte offsets keeps indexed reads correct.
+    set rewritten to AppGit.write_object_index_state(repo, [first.id, second.id], raw_bytes, [0, expected_second_offset])
+    expect rewritten.ok to be yes
+    expect AppGit.read_blob(repo, second.id).content to be second_content
+
+    // Corrupt on-disk non-monotonic index falls back to a full scan safely.
+    files.write(repo.object_index_path, second.id + " " + to_text(expected_second_offset) + " 10\n" + first.id + " 0 10\n")
+    expect AppGit.read_blob(repo, second.id).content to be second_content
+    expect AppGit.read_blob(repo, first.id).content to be first_content
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "temporary cleanup and writes refuse symlinked ancestors and leaves"
+    import AppGit
+    set through_link to "tests/fixtures_symlink/work/linkdir/escape.txt"
+    expect AppGit.remove_if_exists(through_link) to be no
+    set cleaned_ancestor to AppGit.temp_cleanup(through_link)
+    expect cleaned_ancestor.ok to be no
+    expect cleaned_ancestor.removed to be no
+    expect AppGit.atomic_write_text(through_link, "pwned\n").ok to be no
+    expect files.read("tests/fixtures_symlink/work/sub/ok.txt") to be "ok\n"
+    set leaf to "tests/fixtures_symlink/work/leak.txt"
+    set cleaned_leaf to AppGit.temp_cleanup(leaf)
+    expect cleaned_leaf.ok to be no
+    expect cleaned_leaf.removed to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+end

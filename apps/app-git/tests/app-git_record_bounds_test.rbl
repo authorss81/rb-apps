@@ -57,7 +57,8 @@ test "commit ids and bundle ref ids enforce tree-entry boundaries"
     expect AppGit.text_byte_length(long_id) to be 4097
 
     set identity to {name: "Ada", email: "ada@example.test", time: 1}
-    set base to {type: "commit", tree: "tree-id", parents: [], author: identity, committer: identity, message: "base"}
+    set tree_id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set base to {type: "commit", tree: tree_id, parents: [], author: identity, committer: identity, message: "base"}
     expect AppGit.object_valid(base).ok to be yes
 
     set long_tree to {type: "commit", tree: long_id, parents: [], author: identity, committer: identity, message: "base"}
@@ -65,12 +66,12 @@ test "commit ids and bundle ref ids enforce tree-entry boundaries"
     expect tree_checked.ok to be no
     expect contains(tree_checked.message, "tree id is too long") to be yes
 
-    set long_parent to {type: "commit", tree: "tree-id", parents: [long_id], author: identity, committer: identity, message: "base"}
+    set long_parent to {type: "commit", tree: tree_id, parents: [long_id], author: identity, committer: identity, message: "base"}
     set parent_checked to AppGit.object_valid(long_parent)
     expect parent_checked.ok to be no
     expect contains(parent_checked.message, "parent id is too long") to be yes
 
-    set control_parent to {type: "commit", tree: "tree-id", parents: ["bad\u0007id"], author: identity, committer: identity, message: "base"}
+    set control_parent to {type: "commit", tree: tree_id, parents: ["bad\u0007id"], author: identity, committer: identity, message: "base"}
     expect AppGit.object_valid(control_parent).ok to be no
 
     set root to "tests/.app_git_record_bounds_refs"

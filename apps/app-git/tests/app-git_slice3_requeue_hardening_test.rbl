@@ -485,3 +485,75 @@ test "restore_tree aliases checkout and repository lifecycle helpers stay safe"
     expect AppGit.open_repo(root).ok to be no
     expect AppGit.remove_repo(root).ok to be yes
 end
+
+test "save_refs rejects control and oversized ids without corrupting refs"
+    import AppGit
+    set root to "tests/.app_git_requeue_save_refs_ids"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "ref-id\n")
+    expect AppGit.save_refs(repo, [{name: "refs/heads/keep", id: blob.id}]).ok to be yes
+    set before to files.read(repo.refs_path)
+    set bad_control to AppGit.save_refs(repo, [{name: "refs/heads/x", id: "bad\nid"}])
+    expect bad_control.ok to be no
+    expect contains(bad_control.message, "invalid ref id") to be yes
+    expect AppGit.save_refs(repo, [{name: "refs/heads/x", id: "bad\u00adin"}]).ok to be no
+    expect AppGit.save_refs(repo, [{name: "refs/heads/x", id: "bad\u034fid"}]).ok to be no
+    set huge to "a"
+    while AppGit.text_byte_length(huge) <= 4096
+        set huge to huge + huge
+    end
+    expect AppGit.save_refs(repo, [{name: "refs/heads/x", id: huge}]).ok to be no
+    expect files.read(repo.refs_path) to be before
+    expect AppGit.load_refs(repo).ok to be yes
+    expect AppGit.load_refs(repo).refs[0].id to be blob.id
+    AppGit.remove_repo(root)
+end
+
+test "plain-id object index fallback is readable and still scans safely"
+    import AppGit
+    set root to "tests/.app_git_requeue_plain_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set first to AppGit.write_blob(repo, "plain one\n")
+    set second to AppGit.write_blob(repo, "plain two\n")
+    set fallback to AppGit.write_object_index(repo, [second.id])
+    expect fallback.ok to be yes
+    set parsed to AppGit.read_object_index(repo)
+    expect parsed.ok to be yes
+    expect parsed.present to be yes
+    expect parsed.ids to be [second.id]
+    expect parsed.has_offsets to be no
+    expect parsed.has_length to be no
+    expect AppGit.read_blob(repo, second.id).content to be "plain two\n"
+    expect AppGit.read_blob(repo, first.id).content to be "plain one\n"
+    set third to AppGit.write_blob(repo, "plain three\n")
+    expect third.ok to be yes
+    set healed to AppGit.read_object_index(repo)
+    expect healed.ok to be yes
+    expect healed.has_offsets to be yes
+    expect healed.has_length to be yes
+    expect contains(healed.ids, first.id) to be yes
+    expect contains(healed.ids, second.id) to be yes
+    expect contains(healed.ids, third.id) to be yes
+    expect AppGit.read_blob(repo, third.id).content to be "plain three\n"
+    AppGit.remove_repo(root)
+end
+
+test "unique temp paths stay within the total target path byte cap"
+    import AppGit
+    set root to "tests/.app_git_requeue_temp_cap"
+    AppGit.remove_repo(root)
+    set base to "tests/"
+    while AppGit.text_byte_length(base) < 65000
+        set base to base + base
+    end
+    set base to text.slice(base, 0, 65000)
+    set tag to text.slice(base, 0, 256)
+    set within_cap to AppGit.unique_temp_path(base, tag)
+    expect within_cap is not "" to be yes
+    expect AppGit.text_byte_length(within_cap) <= 65536 to be yes
+    set at_base_cap to text.slice(base + base, 0, 65280)
+    expect AppGit.unique_temp_path(at_base_cap, tag) to be ""
+    AppGit.remove_repo(root)
+end

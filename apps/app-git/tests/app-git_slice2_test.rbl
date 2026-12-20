@@ -31,7 +31,8 @@ test "fsck verifies commit tree and parent references"
     set bad_tree to AppGit.write_object(repo, {type: "commit", tree: blob, parents: [], author: {name: "Ada", email: "ada@example.test", time: 1}, committer: {name: "Ada", email: "ada@example.test", time: 1}, message: "bad tree"})
     expect bad_tree.ok to be yes
     set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob}]).id
-    set bad_parent to AppGit.write_object(repo, {type: "commit", tree: tree, parents: ["deadbeef"], author: {name: "Ada", email: "ada@example.test", time: 2}, committer: {name: "Ada", email: "ada@example.test", time: 2}, message: "bad parent"})
+    set missing_parent to "2222222222222222222222222222222222222222222222222222222222222222"
+    set bad_parent to AppGit.write_object(repo, {type: "commit", tree: tree, parents: [missing_parent], author: {name: "Ada", email: "ada@example.test", time: 2}, committer: {name: "Ada", email: "ada@example.test", time: 2}, message: "bad parent"})
     expect bad_parent.ok to be yes
     set result to AppGit.verify_repo(repo)
     expect result.ok to be no

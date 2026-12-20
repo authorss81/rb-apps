@@ -1,0 +1,94 @@
+// Final app-fix-189 review: byte-accurate object indexing for multibyte
+// records, bounded unique temporary names, and Unicode tree round-trips.
+
+test "object index offsets count bytes not characters for utf8 records"
+    import AppGit
+    set root to "tests/.app_git_fix189_final_bytes"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+
+    set first to AppGit.write_blob(repo, "caf\u00e9\n")
+    expect first.ok to be yes
+    expect first.size to be 6
+    set second to AppGit.write_blob(repo, "plain\n")
+    expect second.ok to be yes
+    expect AppGit.read_blob(repo, first.id).content to be "caf\u00e9\n"
+    expect AppGit.read_blob(repo, second.id).content to be "plain\n"
+
+    set index_text to files.read(repo.object_index_path)
+    set index_lines to text.split(trim(index_text), "\n")
+    expect length(index_lines) to be 2
+    set first_fields to text.split(index_lines[0], " ")
+    set second_fields to text.split(index_lines[1], " ")
+    expect length(first_fields) to be 3
+    expect length(second_fields) to be 3
+    expect first_fields[0] to be first.id
+    expect second_fields[0] to be second.id
+    set first_offset to to_number(first_fields[1])
+    set first_length to to_number(first_fields[2])
+    set second_offset to to_number(second_fields[1])
+    expect first_offset to be 0
+    expect second_offset to be first_offset + first_length
+    set raw_objects to files.read(repo.objects_path)
+    set raw_first_line to text.split(raw_objects, "\n")[0]
+    expect second_offset to be AppGit.text_byte_length(raw_first_line) + 1
+    expect (second_offset > length(raw_first_line) + 1) to be yes
+    expect (AppGit.text_byte_length(raw_objects) > second_offset) to be yes
+
+    expect AppGit.verify_repo(repo).ok to be yes
+    set repaired to AppGit.repair_repo(repo)
+    expect repaired.ok to be yes
+    expect AppGit.read_blob(repo, first.id).content to be "caf\u00e9\n"
+    expect AppGit.read_blob(repo, second.id).content to be "plain\n"
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "temporary paths are unique bounded and keep their requested prefix"
+    import AppGit
+    set root to "tests/.app_git_fix189_final_temp"
+    expect AppGit.remove_repo(root).ok to be yes
+    set first to AppGit.unique_temp_path(root, "bundle")
+    set second to AppGit.unique_temp_path(root, "bundle")
+    expect first is not "" to be yes
+    expect second is not "" to be yes
+    expect first is not second to be yes
+    expect starts_with(first, root) to be yes
+    expect starts_with(second, root) to be yes
+    expect AppGit.unique_temp_path("", "bundle") to be ""
+
+    set huge to "tests/"
+    while AppGit.text_byte_length(huge) < 66000
+        set huge to huge + huge
+    end
+    expect AppGit.unique_temp_path(huge, "bundle") to be ""
+    expect AppGit.unique_temp_path(root, huge) to be ""
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "multibyte tree names and staged commits round-trip through checkout"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    set target to "tests/fixtures/checkout"
+    expect AppGit.remove_repo(root).ok to be yes
+    set staged_file to root + "/caf\u00e9.txt"
+    set checked_file to target + "/caf\u00e9.txt"
+    if files.exists(staged_file) then
+        files.delete(staged_file)
+    end
+    if files.exists(checked_file) then
+        files.delete(checked_file)
+    end
+    set repo to AppGit.init(root).repo
+    files.write(staged_file, "utf8\n")
+    set staged to AppGit.run_command(root, ["add", "caf\u00e9.txt"])
+    expect staged.ok to be yes
+    set committed to AppGit.run_command(root, ["commit", "--staged", "-m", "unicode", "--author", "Ada <ada@example.test>", "--time", "100"])
+    expect committed.ok to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+    set checked_out to AppGit.checkout(repo, AppGit.head_commit(repo).id, target)
+    expect checked_out.ok to be yes
+    expect files.read(checked_file) to be "utf8\n"
+    files.delete(staged_file)
+    files.delete(checked_file)
+    expect AppGit.remove_repo(root).ok to be yes
+end

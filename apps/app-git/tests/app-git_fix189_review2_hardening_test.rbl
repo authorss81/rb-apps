@@ -1,0 +1,137 @@
+// Review 189 round 2: non-regular file rejection, quarantine stale-lock
+// takeover, SHA-256 commit ids, complete Unicode Cf table, and safe deletion.
+
+test "commit objects require lowercase sha256 tree and parent ids"
+    import AppGit
+    set root to "tests/.app_git_fix189_r2_commit_ids"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set identity to {name: "Ada", email: "ada@example.test", time: 1}
+    set before to files.read(repo.objects_path)
+    set bad_tree to {type: "commit", tree: "tree foo", parents: [], author: identity, committer: identity, message: "msg"}
+    set bad_tree_valid to AppGit.object_valid(bad_tree)
+    expect bad_tree_valid.ok to be no
+    expect contains(bad_tree_valid.message, "SHA-256") to be yes
+    set bad_parent to {type: "commit", tree: tree.id, parents: ["parent foo"], author: identity, committer: identity, message: "msg"}
+    set bad_parent_valid to AppGit.object_valid(bad_parent)
+    expect bad_parent_valid.ok to be no
+    expect contains(bad_parent_valid.message, "SHA-256") to be yes
+    set upper_tree to {type: "commit", tree: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", parents: [], author: identity, committer: identity, message: "msg"}
+    expect AppGit.object_valid(upper_tree).ok to be no
+    expect AppGit.write_commit(repo, "tree foo", [], "Ada", "bad", 1).ok to be no
+    expect AppGit.write_commit(repo, tree.id, ["parent foo"], "Ada", "bad", 1).ok to be no
+    expect AppGit.write_commit(repo, tree.id, ["deadbeef"], "Ada", "bad", 1).ok to be no
+    expect files.read(repo.objects_path) to be before
+    set first to AppGit.write_commit(repo, tree.id, [], "Ada", "ok", 1)
+    expect first.ok to be yes
+    set second to AppGit.write_commit(repo, tree.id, [first.id], "Ada", "ok2", 2)
+    expect second.ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "complete unicode format controls are rejected everywhere"
+    import AppGit
+    set root to "tests/.app_git_fix189_r2_unicode"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    expect tree.ok to be yes
+    for each cp in [1536, 1541, 1757, 1807, 2192, 2193, 2274, 69821, 69837, 78896, 78911, 119155, 119162]
+        expect AppGit.codepoint_in_ranges(cp, AppGit.invisible_control_ranges()) to be yes
+    end
+    // Neighboring non-format characters remain allowed.
+    expect AppGit.codepoint_in_ranges(1542, AppGit.invisible_control_ranges()) to be no
+    expect AppGit.codepoint_in_ranges(69822, AppGit.invisible_control_ranges()) to be no
+    set controls to ["\u0600", "\u06dd", "\u070f", "\u0890", "\u08e2", "𑂽", "𓐰", "𝅳"]
+    for each ctrl in controls
+        set msg to "bad" + ctrl + "message"
+        expect AppGit.has_control_char(msg) to be yes
+        set rejected to AppGit.write_commit(repo, tree.id, [], "Ada", msg, 1)
+        expect rejected.ok to be no
+        expect contains(rejected.message, "control") to be yes
+        set bad_tree to {type: "tree", entries: [{mode: "100644", name: "x" + ctrl + "y", id: blob.id}]}
+        expect AppGit.object_valid(bad_tree).ok to be no
+        expect AppGit.ref_set(repo, "refs/heads/bad" + ctrl + "name", blob.id).ok to be no
+    end
+    expect AppGit.write_commit(repo, tree.id, [], "Ada", "clean\nmessage\twith tabs", 1).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "non-regular files are rejected before metadata and work tree reads"
+    import AppGit
+    set root to "tests/.app_git_fix189_r2_nonregular"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect AppGit.path_stat_is_regular_file(AppGit.path_lstat_safe("/dev/null")) to be no
+    expect AppGit.path_text_size_bounded("/dev/null", 1048576) to be no
+    expect AppGit.path_text_size_bounded("tests/fixtures_symlink/work/leak.txt", 1048576) to be no
+    expect AppGit.path_stat_is_regular_file(AppGit.path_lstat_safe("tests/fixtures_symlink/work")) to be no
+    expect AppGit.remove_if_exists("/dev/null") to be no
+    expect files.exists("/dev/null") to be yes
+    expect AppGit.remove_if_exists("tests/fixtures_symlink/work/leak.txt") to be no
+    expect files.exists("tests/fixtures_symlink/work/leak.txt") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+    set strict_dev to AppGit.read_metadata_strict("/dev/null", "", 1048576)
+    expect strict_dev.ok to be no
+    expect contains(strict_dev.message, "non-regular") to be yes
+    set strict_dir to AppGit.read_metadata_strict("tests", "", 1048576)
+    expect strict_dir.ok to be no
+    expect contains(strict_dir.message, "non-regular") to be yes
+    set fake_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: "/dev/null", lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+    expect AppGit.read_index(fake_repo).ok to be no
+    set hashed to AppGit.run_command(root, ["hash-object", "/dev/null"])
+    expect hashed.ok to be no
+    expect contains(hashed.message, "non-regular") to be yes
+    set added to AppGit.run_command(root, ["add", "/dev/null"])
+    expect added.ok to be no
+    set scanned to AppGit.scan_directory("/dev", "", [])
+    expect scanned.ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "stale lock takeover quarantines payload and restore never clobbers"
+    import AppGit
+    set root to "tests/.app_git_fix189_r2_stale"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set old_time to floor(time_now().seconds) - 5000
+    set payload to AppGit.lock_payload(999999, "stale-token")
+    set payload.start to "12345"
+    set payload.time to old_time
+    files.write(repo.lock_path, json.stringify(payload) + "\n")
+    set status to AppGit.lock_status(repo, 60)
+    expect status.exists to be yes
+    expect status.valid to be yes
+    expect status.stale to be yes
+    set acquired to AppGit.acquire_lock_aged(repo, 60)
+    expect acquired.ok to be yes
+    expect acquired.stale to be yes
+    expect AppGit.lock_info(repo).stale to be no
+    expect AppGit.lock_info(repo).token to be acquired.token
+    set leftovers to []
+    for each name in path.list("tests")
+        if starts_with(name, ".app_git_fix189_r2_stale-lock.stale.") then
+            set leftovers to push(leftovers, name)
+        end
+    end
+    expect length(leftovers) to be 0
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    set hold to root + "-lock.hold-test"
+    files.write(hold, "old-stale\n")
+    files.write(repo.lock_path, "new-owner\n")
+    set blocked_restore to AppGit.restore_quarantined_path(repo.lock_path, hold)
+    expect blocked_restore.ok to be no
+    expect files.read(repo.lock_path) to be "new-owner\n"
+    expect files.exists(hold) to be yes
+    files.delete(repo.lock_path)
+    set restored to AppGit.restore_quarantined_path(repo.lock_path, hold)
+    expect restored.ok to be yes
+    expect files.read(repo.lock_path) to be "old-stale\n"
+    expect files.exists(hold) to be no
+    files.delete(repo.lock_path)
+    AppGit.remove_repo(root)
+end

@@ -182,6 +182,21 @@ deliberate assertion instead of dereferencing a nothing result on every run.
 This reuses existing CLI result and option parsing APIs and adds no new
 `[BLOCKED_BY_CORE]` entries.
 
+Over-sized
+object reads are now bounded in UTF-8 bytes rather than characters, tree,
+commit, index, ref and bundle paths enforce total byte limits, and object-index
+offsets are computed from on-disk UTF-8 byte lengths so multibyte records remain
+addressable. Commit objects require lowercase 64-hex SHA-256 tree and parent
+ids, the invisible-control table covers the remaining Unicode 15.1 `Cf`
+format/bidi characters (including Egyptian Hieroglyph format controls and
+musical formatting), and non-regular files (symlinks, FIFOs, sockets, devices,
+directories) are rejected before metadata or work-tree reads and deletes.
+Stale-lock takeover quarantines the previous payload instead of dropping it,
+restoring quarantined files never clobbers a new owner, ref names reject dot
+components and `.lock` suffixes per Git's `check-ref-format`, and `save_refs`
+validates every record atomically. `unique_temp_path` mixes fresh entropy and
+bounds its retry loop so temporary names stay unpredictable and finite.
+
 The app-fix-189 final review pass replaces the mutating rename-based symlink
 probe with non-mutating `path.lstat` checks (`path_appears_symlink`,
 `path_entry_exists`), so repository and checkout paths below symlinked system

@@ -159,6 +159,11 @@ Redblue does not expose SHA-1 or zlib compression.
   parsing, failure results, and the historical nothing-returning `main` API.
 - `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
 - `tests/app-git_scan_lock_edgecases_test.rbl` - non-mutating lstat symlink checks, hidden-path scan warnings, scan depth boundary, oversized lock metadata rejection, non-Linux lock pid fallback, and set-indexed history/rev-list/status/bundle behavior.
+- `tests/app-git_slice3_requeue_hardening_test.rbl` - direct edge and failure coverage for exported path, lock, object, tree, commit, ref, index, scan, formatting, bundle, CLI, persistence, and lifecycle helpers.
+- `tests/app-git_fix189_hardening_test.rbl` - raw `content_hash` versus framed object-id contract, total path byte caps, unpredictable temp ownership checks, and safe-integer boundaries.
+- `tests/app-git_fix189_review2_hardening_test.rbl` - lowercase SHA-256 commit tree/parent ids, complete Unicode format-control rejection, non-regular file rejection for metadata and work-tree reads, and quarantined stale-lock takeover.
+- `tests/app-git_fix189_final_test.rbl` - byte-accurate object-index offsets for multibyte records, bounded unique temporary names, and Unicode tree round-trips.
+- `tests/app-git_slice5_review_hardening_test.rbl` - Git-compatible `.lock`/dot ref-name rules, atomic `save_refs` validation, duplicate-ref rejection in `load_refs`/fsck, and bundle ref-name validation.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
