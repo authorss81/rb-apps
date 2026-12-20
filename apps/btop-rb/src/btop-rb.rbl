@@ -2,7 +2,6 @@
 //
 // The production implementation stays in src/modules/btop_core.rb so the
 // existing .rb entry and both module import links keep working. New runs use
-// this .rbl entry, which delegates to the same implementation.
-import btop_core
-set entry_result to btop_core.main()
-btop_core.exit_code(entry_result)
+// this .rbl entry, which delegates to the shared importable entry module.
+import btop_entry
+btop_entry.run()

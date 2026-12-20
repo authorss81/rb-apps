@@ -1,0 +1,131 @@
+// Btop-rb Slice 32 review hardening: bounded /proc tokenization fails closed,
+// history boundaries sanitize canonical core IDs and 0..100 values, bounded
+// display byte budget conversion, and zero-size files fail closed.
+
+test "btop slice32: oversized and truncated /proc token streams fail closed"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s32_block to ""
+    repeat 100 times
+        set s32_block to s32_block + "1234567890"
+    end
+    set s32_parts to []
+    repeat 1001 times
+        set s32_parts to push(s32_parts, s32_block)
+    end
+    set s32_huge to text.join(s32_parts, "")
+    expect length(bytes.from_text(s32_huge)) > 1000000 to be yes
+    set s32_load to btop_core.parse_loadavg(s32_huge)
+    expect s32_load.one to be 0
+    expect s32_load.five to be 0
+    expect s32_load.fifteen to be 0
+    expect s32_load.running to be 0
+    expect s32_load.total_tasks to be 0
+    expect s32_load.last_pid to be 0
+    set s32_uptime to btop_core.parse_uptime(s32_huge)
+    expect s32_uptime.seconds to be 0
+    // A token longer than CORE_MAX_WORD_LENGTH is marked truncated by the
+    // tokenizer; previously the prefix was silently accepted and the remaining
+    // loadavg fields parsed as if the row were valid.
+    set s32_zero_pad to ""
+    repeat 260 times
+        set s32_zero_pad to s32_zero_pad + "0"
+    end
+    set s32_padded to btop_core.parse_loadavg(s32_zero_pad + "5 1 2 1/2 9")
+    expect s32_padded.one to be 0
+    expect s32_padded.five to be 0
+    expect s32_padded.fifteen to be 0
+    expect s32_padded.running to be 0
+    expect s32_padded.total_tasks to be 0
+    expect s32_padded.last_pid to be 0
+    // Normal rows still parse.
+    set s32_ok to btop_core.parse_loadavg("0.5 0.25 0.125 3/9 77")
+    expect s32_ok.one to be 0.5
+    expect s32_ok.last_pid to be 77
+    // Meminfo line with an overlong numeric token is flagged invalid rather
+    // than silently parsing a truncated prefix.
+    set s32_zero_token to ""
+    repeat 300 times
+        set s32_zero_token to s32_zero_token + "0"
+    end
+    set s32_mem to btop_core.parse_meminfo("MemTotal: " + s32_zero_token + "1 kB\nMemFree: 5 kB\n")
+    expect s32_mem.invalid to be yes
+    // Truncation flag is exposed for callers of the tokenizer.
+    set s32_split to btop_core.split_words_status("a " + s32_zero_token)
+    expect s32_split.truncated to be yes
+    set s32_split_ok to btop_core.split_words_status("a b")
+    expect s32_split_ok.truncated to be no
+end
+
+test "btop slice32: history updates validate names and clamp/sanitize values"
+    set tmp_run_nonce_2 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s32_cores to [
+        {name: "cpu00", usage: 10},
+        {name: "cpu0", usage: 10},
+        {name: "cpu0", usage: 20},
+        {name: "cpu1", usage: 150},
+        {name: "cpu\n", usage: 5},
+        {name: nothing, usage: 5},
+        {name: "cpu2", usage: -5},
+        {name: "cpu3", usage: 1.0e308}
+    ]
+    set s32_hist to btop_core.update_core_history([], s32_cores, 8)
+    // Padded cpu00 is a distinct logical ID under the core name contract;
+    // exact duplicate cpu0 is dropped, and values clamp into 0..100.
+    expect length(s32_hist) to be 5
+    expect s32_hist[0].name to be "cpu00"
+    expect s32_hist[0].values to be [10]
+    expect s32_hist[1].name to be "cpu0"
+    expect s32_hist[1].values to be [10]
+    expect s32_hist[2].name to be "cpu1"
+    expect s32_hist[2].values to be [100]
+    expect s32_hist[3].name to be "cpu2"
+    expect s32_hist[3].values to be [0]
+    expect s32_hist[4].name to be "cpu3"
+    expect s32_hist[4].values to be [100]
+    // Top-level cpu/mem/swap samples go through the same range sanitizer and
+    // the resulting in-memory history remains valid for checkpointing.
+    set s32_seed to btop_core.initial_history(4)
+    set s32_updated to btop_core.update_history(s32_seed, 1.0e308, -5, 100, s32_cores)
+    expect s32_updated.cpu to be [100]
+    expect s32_updated.mem to be [0]
+    expect s32_updated.swap to be [100]
+    expect length(s32_updated.cores) to be 5
+    set s32_options to btop_core.parse_args(["--capacity=4", "--interval=1"])
+    expect BtopState.checkpoint_valid(BtopState.checkpoint_payload(s32_updated, s32_options)) to be yes
+end
+
+test "btop slice32: display sanitizer enforces byte budget on astral input"
+    set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    // A percent-encoded or constructed astral input cannot expand the working
+    // buffer across an unbounded character slice before the byte cap.
+    set s32_astral_parts to []
+    repeat 20000 times
+        set s32_astral_parts to push(s32_astral_parts, "😀")
+    end
+    set s32_astral to text.join(s32_astral_parts, "")
+    set s32_clean to btop_core.sanitize_display_text_preserving_zwj(s32_astral)
+    expect length(s32_clean) > 0 to be yes
+    expect length(bytes.from_text(s32_clean)) <= 65536 to be yes
+    expect btop_core.sanitize_display_text_preserving_zwj(nothing) to be ""
+    expect btop_core.sanitize_display_text_preserving_zwj("ok") to be "ok"
+end
+
+test "btop slice32: zero-size regular files fail closed without bounded read"
+    set tmp_run_nonce_4 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    set s32_nonce to text.replace(uuid.generate(), "-", "")
+    set s32_empty to "/tmp/btop-rb-tmp-" + tmp_run_nonce_4 + "-btop-s32-empty-" + s32_nonce + ".ckpt"
+    files.write(s32_empty, "")
+    set s32_empty_read to BtopState.read_text_status(s32_empty)
+    expect s32_empty_read.ok to be no
+    expect s32_empty_read.irregular to be yes
+    expect text.contains(s32_empty_read.message, "empty") to be yes
+    files.delete(s32_empty)
+    // Normal sized fixture files still read successfully.
+    set s32_proc_read to BtopState.read_text_status("tests/fixtures/proc/stat")
+    expect s32_proc_read.ok to be yes
+end

@@ -26,8 +26,9 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
   `path.lstat` and `files.create_exclusive`, which btop-rb uses for
   symlink/non-regular preflight and atomic initial lock/temp creation, but it
   lacks `O_NOFOLLOW`/fd-relative opens and rename-no-replace, so TOCTOU and
-  special-file races are narrowed but not fully eliminable (see shared ledger
-  BTOP-006/007/009 and `docs/ledger/btop-rb.md`).
+  special-file races are narrowed but not fully eliminable (see app ledger
+  `docs/ledger/btop-rb.md`; production release is formally blocked on BTOP-010,
+  descriptor-bound/no-follow bounded I/O unavailable in core).
 - `--repair` is applied before the monitor starts: a corrupt or missing primary
   is restored from `FILE.bak`, while a valid primary is left untouched.
   `--reset-history` requires an explicit `--history FILE` so a mistyped flag
@@ -133,9 +134,11 @@ edited by this app slice.
 
 ## Layout
 
-- `src/btop-rb.rbl` — canonical entry point; imports the core and starts the
-  CLI.
+- `src/btop-rb.rbl` — canonical entry point; imports the shared entry module
+  and starts the CLI.
 - `src/btop-rb.rb` — compatible legacy entry point.
+- `src/modules/btop_entry.rbl` — shared importable entry wiring exercised by
+  tests for real import-to-exit-code behavior.
 - `src/modules/btop_core.rb` — `/proc` parsers, rolling history, sparkline
   scaling, navigation state, panel renderer, persistence orchestration, and CLI.
 - `src/modules/btop_state.rbl` — checkpoint encoding/validation, atomic writes,
@@ -167,13 +170,14 @@ edited by this app slice.
   `tests/btop-rb_slice10_review_hardening_test.rbl` — safe-integer saturation,
   bounded JSON/display sanitization, bounded parsing and history trimming,
   unique test paths, full Unicode tag-block rejection, bounded combining-mark
-  truncation, NUL/directory read rejection, and append-ordered lock claims.
+  truncation, NUL/directory read rejection, and strict lock claim parsing.
 - `tests/fixtures/proc` — deterministic `/proc/stat`, `/proc/meminfo`,
   `/proc/loadavg`, and `/proc/uptime` snapshots used by the collector tests.
 - `tests/fixtures/proc-partial`, `proc-corrupt`, `proc-memtotal-only`,
   `proc-malformed-samples`, `proc-empty-load`, `proc-empty-uptime`,
   `proc-short-uptime`, `proc-truncated-loadavg`, `proc-nonnumeric-loadavg`,
-  `proc-aggregate-only`, `proc-negative-meminfo`, and `proc-negative-cpu` —
+  `proc-aggregate-only`, `proc-negative-meminfo`, `proc-negative-cpu`, and
+  `proc-long-negative-padded` —
   partial, empty, truncated, aggregate-only, and negative-value proc trees used
   to assert `DEGRADED` handling.
 - `tests/fixtures/fake-proc` — numeric PID directories used by the lock tests
@@ -225,12 +229,21 @@ directory sync, owner/mode/inode identity, descriptor-relative `O_NOFOLLOW`
 open/append, bounded pre-read I/O, rename-no-replace, advisory `flock`, and
 keyed-integrity secret access are also unavailable; `path.lstat` and
 `files.create_exclusive` are available and used for symlink/non-regular
-preflight and atomic initial lock/temp creation, but durability still depends
+preflight and atomic initial lock/temp creation, but release is formally
+blocked on BTOP-010 because descriptor-bound/no-follow bounded I/O is required
+to close the stat/read/append/rename/delete race, and durability still depends
 on OS writeback, checkpoints are untrusted input whose unkeyed checksums detect
 only accidental corruption (not authentication), and lock takeover is
-cooperative. Lock acquisition serializes concurrent startup through an atomic
-initial exclusive create or an append-ordered `files.append` first-record-wins
-claim (and compacts the transient log), while full tag-character stripping,
-NUL/binary rejection, bounded combining-run truncation, shared path validation,
-and extended CSV formula guards harden parsing and rendering. These gaps are
-logged in `docs/ledger/btop-rb.md` and `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+cooperative. Lock acquisition serializes concurrent startup through `files.create_exclusive`
+only: stale or unsafe locks are retired by rename-then-verify and the canonical
+path is freshly created, with no `files.append` path (legacy append logs remain
+readable). Full tag-character stripping, NUL/binary rejection, bounded
+combining-run truncation with grapheme-aware ZWJ/flag width, byte-bounded word
+scanning, shared path validation, and extended CSV formula guards harden
+parsing and rendering. The historical `BtopState.constant_time_equal` helper is
+documented as non-security equality: Redblue interpreter execution and
+variable-size UTF-8 transcoding are not timing-safe, so it is used only for
+bounded unkeyed checksum comparisons and must not protect secrets or tokens.
+These gaps are
+logged in the app-local `docs/ledger/btop-rb.md`; the shared cross-app ledger is
+left unchanged.

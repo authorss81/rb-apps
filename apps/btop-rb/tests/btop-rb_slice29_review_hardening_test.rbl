@@ -1,0 +1,110 @@
+// Btop-rb Slice 29 review hardening: reject non-canonical /proc/stat core
+// identities, surface out-of-range numeric CLI options instead of silently
+// clamping them, and refuse unsafe final components before checkpoint reads.
+
+test "btop slice29: parse_cpu_line rejects arbitrary or overlong core names"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s29_aggregate to btop_core.parse_cpu_line("cpu 100 20 30 400 50 5 6 7 8 9")
+    expect s29_aggregate.invalid to be no
+    expect s29_aggregate.name to be "cpu"
+    set s29_core to btop_core.parse_cpu_line("cpu0 100 20 30 400 50 5 6 7 8 9")
+    expect s29_core.invalid to be no
+    set s29_max_core to btop_core.parse_cpu_line("cpu9999 100 20 30 400 50 5 6 7 8 9")
+    expect s29_max_core.invalid to be no
+    for each s29_bad_name in ["evil", "cpu-1", "cpu_1", "cpu 0", "cpu12345", "CPU0", "cpu00000", "cpu0x", "stat0"]
+        set s29_bad to btop_core.parse_cpu_line(s29_bad_name + " 1 2 3 4 5 6 7 8 9 0")
+        expect s29_bad.invalid to be yes
+    end
+    // A row with a valid name but the wrong column count stays invalid.
+    set s29_short to btop_core.parse_cpu_line("cpu0 1 2 3")
+    expect s29_short.invalid to be yes
+    // The multi-row parser never exposes an invalid identity as a core.
+    set s29_lines to ["cpu 1 2 3 4 5 6 7 8 9 0", "cpu99999 1 2 3 4 5 6 7 8 9 0", "cpu1 1 2 3 4 5 6 7 8 9 0"]
+    set s29_parsed to btop_core.parse_cpu_lines(s29_lines)
+    expect s29_parsed.malformed_names to be yes
+    expect length(s29_parsed.cores) to be 1
+    expect s29_parsed.cores[0].name to be "cpu1"
+    expect s29_parsed.cores[0].invalid to be no
+end
+
+test "btop slice29: out-of-range numeric options are reported, not silently clamped"
+    set tmp_run_nonce_2 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s29_width to btop_core.parse_args(["--width=401"])
+    expect length(s29_width.errors) to be 1
+    expect text.contains(s29_width.errors[0], "invalid value for --width") to be yes
+    expect s29_width.width to be 400
+    set s29_width_fraction to btop_core.parse_args(["--width=20.5"])
+    expect length(s29_width_fraction.errors) to be 1
+    expect s29_width_fraction.width to be 20
+    set s29_page to btop_core.parse_args(["--page-size=0"])
+    expect length(s29_page.errors) to be 1
+    expect text.contains(s29_page.errors[0], "invalid value for --page-size") to be yes
+    expect s29_page.page_size to be 1
+    set s29_capacity to btop_core.parse_args(["--capacity=10001"])
+    expect length(s29_capacity.errors) to be 1
+    expect text.contains(s29_capacity.errors[0], "invalid value for --capacity") to be yes
+    expect s29_capacity.capacity to be 10000
+    set s29_interval_high to btop_core.parse_args(["--interval=3601"])
+    expect length(s29_interval_high.errors) to be 1
+    expect text.contains(s29_interval_high.errors[0], "invalid value for --interval") to be yes
+    expect s29_interval_high.interval to be 3600
+    set s29_interval_negative to btop_core.parse_args(["--interval=-1"])
+    expect length(s29_interval_negative.errors) to be 1
+    expect s29_interval_negative.interval > 0 to be yes
+    set s29_interval_tiny to btop_core.parse_args(["--interval=0.000001"])
+    expect length(s29_interval_tiny.errors) to be 1
+    // Interval 0 remains the documented no-delay value for one-shot runs.
+    set s29_interval_zero to btop_core.parse_args(["--interval=0"])
+    expect length(s29_interval_zero.errors) to be 0
+    expect s29_interval_zero.interval > 0 to be yes
+    set s29_lock_age to btop_core.parse_args(["--lock-stale-age=604801"])
+    expect length(s29_lock_age.errors) to be 1
+    expect text.contains(s29_lock_age.errors[0], "invalid value for --lock-stale-age") to be yes
+    expect s29_lock_age.lock_stale_age to be 604800
+    // Valid boundary values stay error-free.
+    set s29_valid to btop_core.parse_args(["--width=20", "--page-size=1", "--capacity=1", "--interval=0.01", "--lock-stale-age=0"])
+    expect length(s29_valid.errors) to be 0
+    expect s29_valid.width to be 20
+    expect s29_valid.page_size to be 1
+    expect s29_valid.capacity to be 1
+    expect s29_valid.interval to be 0.01
+    expect s29_valid.lock_stale_age to be 0
+end
+
+test "btop slice29: read_checkpoint refuses symlink, dangling, and non-regular leaves"
+    set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s29_link to BtopState.read_checkpoint("tests/fixtures/symlink-state.ckpt")
+    expect s29_link.ok to be no
+    expect s29_link.kind to be "corrupt"
+    expect text.contains(s29_link.message, "symlink") to be yes
+    set s29_dangling to BtopState.read_checkpoint("tests/fixtures/dangling-state.ckpt")
+    expect s29_dangling.ok to be no
+    expect s29_dangling.kind to be "corrupt"
+    expect text.contains(s29_dangling.message, "symlink") to be yes
+    set s29_dir to BtopState.read_checkpoint("tests/fixtures/proc")
+    expect s29_dir.ok to be no
+    expect s29_dir.kind to be "read_error"
+    expect text.contains(s29_dir.message, "regular file") to be yes
+    set s29_missing to BtopState.read_checkpoint("tests/fixtures/no-such-slice29.ckpt")
+    expect s29_missing.ok to be no
+    expect s29_missing.kind to be "missing"
+    // A normal regular checkpoint still round-trips through the new leaf
+    // preflight and remains explicitly untrusted.
+    set s29_nonce to text.replace(uuid.generate(), "-", "")
+    set s29_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_3 + "-btop-s29-" + s29_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s29_path)
+    BtopState.remove_file_quiet(s29_path + ".bak")
+    set s29_options to btop_core.parse_args(["--capacity=2", "--interval=1"])
+    set s29_payload to BtopState.checkpoint_payload(btop_core.initial_history(2), s29_options)
+    files.write(s29_path, BtopState.format_checkpoint(s29_payload))
+    set s29_loaded to BtopState.read_checkpoint(s29_path)
+    expect s29_loaded.ok to be yes
+    expect s29_loaded.trusted to be no
+    expect s29_loaded.authenticated to be no
+    BtopState.remove_file_quiet(s29_path)
+    BtopState.remove_file_quiet(s29_path + ".bak")
+end

@@ -1,0 +1,111 @@
+// Btop-rb Slice 27 review hardening: saturated synthesized aggregates,
+// bounded proc stat tokenization/reads, truncation propagation into degraded
+// snapshots, and exact kernel-path volatile classification.
+
+test "btop slice27: synthesized aggregate saturates and fails closed"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s27_snap to btop_core.collect_snapshot_from("tests/fixtures/proc-missing-aggregate")
+    expect s27_snap.degraded to be yes
+    expect s27_snap.cpu.invalid to be yes
+    expect s27_snap.cpu.total <= 9007199254740991 to be yes
+    expect s27_snap.cpu.busy <= 9007199254740991 to be yes
+    expect length(s27_snap.cores) to be 2
+    expect s27_snap.cores[0].invalid to be no
+    expect s27_snap.cores[1].invalid to be no
+    set s27_seen_error to no
+    for each s27_error in s27_snap.errors
+        if text.contains(s27_error, "invalid aggregate cpu counters") then
+            set s27_seen_error to yes
+        end
+    end
+    expect s27_seen_error to be yes
+    // Direct add_cpu saturation marks the synthesized record invalid.
+    set s27_core_a to btop_core.parse_cpu_line("cpu0 9007199254740991 0 0 0 0 0 0 0 0 0")
+    set s27_core_b to btop_core.parse_cpu_line("cpu1 9007199254740991 0 0 0 0 0 0 0 0 0")
+    set s27_added to btop_core.add_cpu(s27_core_a, s27_core_b)
+    expect s27_added.user <= 9007199254740991 to be yes
+    expect s27_added.total <= 9007199254740991 to be yes
+    expect s27_added.busy <= 9007199254740991 to be yes
+    expect s27_added.invalid to be yes
+end
+
+test "btop slice27: proc stat tokenization is bounded and fails closed"
+    set tmp_run_nonce_2 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    expect BtopState.split_state_words("S 1 2 3") to be ["S", "1", "2", "3"]
+    expect BtopState.split_state_words(nothing) to be []
+    // Field-count cap fails closed rather than returning a partial list.
+    set s27_many to []
+    repeat 70 times
+        set s27_many to push(s27_many, "1")
+    end
+    expect BtopState.split_state_words(text.join(s27_many, " ")) to be []
+    // Token-length cap fails closed.
+    set s27_long_token to ""
+    repeat 140 times
+        set s27_long_token to s27_long_token + "x"
+    end
+    expect BtopState.split_state_words("S " + s27_long_token) to be []
+    // Scan-length cap fails closed.
+    set s27_scan to ""
+    repeat 4200 times
+        set s27_scan to s27_scan + "x"
+    end
+    expect BtopState.split_state_words(s27_scan) to be []
+    // Oversized and token-flood stat files are rejected by proc_identity.
+    expect BtopState.proc_identity(42, "tests/fixtures/fake-proc-oversize-stat").available to be no
+    expect BtopState.proc_identity(42, "tests/fixtures/fake-proc-token-flood").available to be no
+end
+
+test "btop slice27: line truncation propagates into degraded snapshots"
+    set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s27_parts to []
+    repeat 9000 times
+        set s27_parts to push(s27_parts, "cpu")
+    end
+    set s27_split to btop_core.split_lines_status(text.join(s27_parts, "\n"))
+    expect s27_split.truncated to be yes
+    expect length(s27_split.lines) <= 8192 to be yes
+    expect btop_core.split_lines_status("a\nb").truncated to be no
+    set s27_stat_snap to btop_core.collect_snapshot_from("tests/fixtures/proc-many-lines-stat")
+    expect s27_stat_snap.degraded to be yes
+    set s27_seen_stat_error to no
+    for each s27_stat_error in s27_stat_snap.errors
+        if text.contains(s27_stat_error, "line limit") then
+            set s27_seen_stat_error to yes
+        end
+    end
+    expect s27_seen_stat_error to be yes
+    set s27_mem_snap to btop_core.collect_snapshot_from("tests/fixtures/proc-many-lines-meminfo")
+    expect s27_mem_snap.memory.invalid to be yes
+    expect s27_mem_snap.degraded to be yes
+    set s27_mem_parse to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB")
+    expect s27_mem_parse.invalid to be no
+end
+
+test "btop slice27: volatile_proc exemption is restricted to exact kernel paths"
+    set tmp_run_nonce_4 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    expect BtopState.is_volatile_kernel_path("/proc/stat") to be yes
+    expect BtopState.is_volatile_kernel_path("/proc/meminfo") to be yes
+    expect BtopState.is_volatile_kernel_path("/proc/loadavg") to be yes
+    expect BtopState.is_volatile_kernel_path("/proc/uptime") to be yes
+    expect BtopState.is_volatile_kernel_path("/proc/self/stat") to be yes
+    expect BtopState.is_volatile_kernel_path("/self/stat") to be yes
+    expect BtopState.is_volatile_kernel_path("/proc/1234/stat") to be yes
+    expect BtopState.is_volatile_kernel_path("/proc/sys/kernel/random/boot_id") to be yes
+    expect BtopState.is_volatile_kernel_path("/sys/kernel/random/boot_id") to be yes
+    expect BtopState.is_volatile_kernel_path("/proc/evil") to be no
+    expect BtopState.is_volatile_kernel_path("/proc/../etc/passwd") to be no
+    expect BtopState.is_volatile_kernel_path("/proc/stat/../../etc/passwd") to be no
+    expect BtopState.is_volatile_kernel_path("/proc/123/status") to be no
+    expect BtopState.is_volatile_kernel_path("/proc/notpid/stat") to be no
+    expect BtopState.is_volatile_kernel_path("/sys/class/net") to be no
+    expect BtopState.is_volatile_kernel_path("/self/foo") to be no
+    set s27_fixture_stat to BtopState.path_stat_status("tests/fixtures/proc/stat")
+    expect s27_fixture_stat.ok to be yes
+    expect s27_fixture_stat.volatile_proc to be no
+    expect is_text(s27_fixture_stat.digest) to be yes
+end

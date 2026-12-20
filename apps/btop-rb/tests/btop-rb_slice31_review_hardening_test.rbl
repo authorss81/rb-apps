@@ -1,0 +1,324 @@
+// Btop-rb Slice 31 review hardening: canonical logical core IDs, emoji
+// modifier/keycap/tag-flag grapheme widths, bounded fixed-width constant-time
+// comparison, strict full-file managed checkpoint detection, minimum interval
+// validation, and descriptor-less TOCTOU fail-closed invariant checks.
+
+test "btop slice31: padded core IDs are accepted with collision-free slots"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    for each s31_name in ["cpu0", "cpu1", "cpu10", "cpu9999", "cpu00", "cpu000", "cpu0000", "cpu01", "cpu0010"]
+        expect btop_core.is_core_name(s31_name) to be yes
+        expect BtopState.core_slot_name_valid(s31_name) to be yes
+    end
+    for each s31_bad_name in ["cpu", "cpu00000", "cpu-1", "cpu12345", "cup0", ""]
+        expect btop_core.is_core_name(s31_bad_name) to be no
+        expect BtopState.core_slot_name_valid(s31_bad_name) to be no
+        if s31_bad_name is not "cpu" then
+            set s31_bad_line to s31_bad_name + " 1 2 3 4 5 6 7 8 9 0"
+            expect btop_core.parse_cpu_line(s31_bad_line).invalid to be yes
+        end
+    end
+    // Padded decimal suffixes remain distinct logical IDs in collision-free
+    // slots rather than collapsing onto an unpadded core.
+    expect btop_core.core_name_slot("cpu0") to be 0
+    expect btop_core.core_name_slot("cpu1") to be 1
+    expect btop_core.core_name_slot("cpu12") to be 22
+    expect btop_core.core_name_slot("cpu00") to be 10
+    expect btop_core.core_name_slot("cpu01") to be 11
+    expect btop_core.core_name_slot("cpu000") to be 110
+    expect btop_core.core_name_slot("cpu0001") to be 1111
+    expect btop_core.core_name_slot("cpu00000") to be -1
+    // Distinct padded IDs are kept in order and are not duplicates.
+    set s31_lines to ["cpu0 1 2 3 4 5 6 7 8 9 0", "cpu00 1 2 3 4 5 6 7 8 9 0", "cpu000 1 2 3 4 5 6 7 8 9 0", "cpu0000 1 2 3 4 5 6 7 8 9 0"]
+    set s31_parsed to btop_core.parse_cpu_lines(s31_lines)
+    expect length(s31_parsed.cores) to be 4
+    expect s31_parsed.cores[0].name to be "cpu0"
+    expect s31_parsed.cores[1].name to be "cpu00"
+    expect s31_parsed.cores[2].name to be "cpu000"
+    expect s31_parsed.cores[3].name to be "cpu0000"
+    expect s31_parsed.malformed_names to be no
+    expect s31_parsed.duplicate_cores to be no
+    set s31_reverse to btop_core.parse_cpu_lines(["cpu00 1 2 3 4 5 6 7 8 9 0", "cpu0 1 2 3 4 5 6 7 8 9 0"])
+    expect length(s31_reverse.cores) to be 2
+    expect s31_reverse.cores[0].name to be "cpu00"
+    expect s31_reverse.cores[1].name to be "cpu0"
+    expect s31_reverse.duplicate_cores to be no
+    // Exact logical duplicates are still detected once and dropped.
+    set s31_exact_dups to btop_core.parse_cpu_lines(["cpu0 1 2 3 4 5 6 7 8 9 0", "cpu0 1 2 3 4 5 6 7 8 9 0"])
+    expect length(s31_exact_dups.cores) to be 1
+    expect s31_exact_dups.cores[0].name to be "cpu0"
+    expect s31_exact_dups.duplicate_cores to be yes
+    // Checkpoint history cores and baseline cores accept padded IDs and
+    // reject names outside the cpu[0-9]{1,4} contract.
+    set s31_history to btop_core.initial_history(2)
+    set s31_options to btop_core.parse_args(["--capacity=2", "--interval=1"])
+    set s31_payload to BtopState.checkpoint_payload(s31_history, s31_options)
+    expect BtopState.checkpoint_valid(s31_payload) to be yes
+    set s31_padded_payload to BtopState.clone_state(s31_payload)
+    set s31_padded_inner to s31_padded_payload.payload
+    set s31_padded_inner.cores to [{name: "cpu00", values: [1]}]
+    set s31_padded_payload.payload to s31_padded_inner
+    expect BtopState.checkpoint_valid(s31_padded_payload) to be yes
+    set s31_bad_payload to BtopState.clone_state(s31_payload)
+    set s31_bad_inner to s31_bad_payload.payload
+    set s31_bad_inner.cores to [{name: "cpu12345", values: [1]}]
+    set s31_bad_payload.payload to s31_bad_inner
+    expect BtopState.checkpoint_valid(s31_bad_payload) to be no
+    set s31_baseline to BtopState.clone_state(btop_core.collect_snapshot_from("tests/fixtures/proc"))
+    set s31_padded_base to BtopState.clone_state(s31_baseline)
+    set s31_padded_core to s31_padded_base.cores[0]
+    set s31_padded_core.name to "cpu00"
+    set s31_padded_base.cores to [s31_padded_core, s31_padded_base.cores[1]]
+    expect BtopState.baseline_valid(s31_padded_base) to be yes
+    set s31_bad_base to BtopState.clone_state(s31_baseline)
+    set s31_bad_core to s31_bad_base.cores[0]
+    set s31_bad_core.name to "cpu12345"
+    set s31_bad_base.cores to [s31_bad_core, s31_bad_base.cores[1]]
+    expect BtopState.baseline_valid(s31_bad_base) to be no
+end
+
+test "btop slice31: emoji modifiers, keycaps, tags and flags use single clusters"
+    set tmp_run_nonce_2 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s31_modifier to bytes.text([240, 159, 143, 189])
+    set s31_thumb to bytes.text([240, 159, 145, 141])
+    set s31_woman to bytes.text([240, 159, 145, 169])
+    set s31_laptop to bytes.text([240, 159, 146, 187])
+    set s31_zwj to bytes.text([226, 128, 141])
+    set s31_vs16 to bytes.text([239, 184, 143])
+    set s31_keycap_mark to bytes.text([226, 131, 163])
+    set s31_key_one to "1" + s31_vs16 + s31_keycap_mark
+    set s31_key_hash to "#" + s31_keycap_mark
+    set s31_key_star to "*" + s31_vs16 + s31_keycap_mark
+    expect btop_core.display_text_width(s31_key_one) to be 2
+    expect btop_core.display_text_width(s31_key_hash) to be 2
+    expect btop_core.display_text_width(s31_key_star) to be 2
+    expect btop_core.display_text_width("1") to be 1
+    expect btop_core.truncate_display_text(s31_key_one + "x", 2) to be s31_key_one
+    expect btop_core.truncate_display_text(s31_key_one + "x", 3) to be s31_key_one + "x"
+    // Emoji modifier attaches to the base cluster and keeps total width 2.
+    set s31_thumb_skin to s31_thumb + s31_modifier
+    expect btop_core.display_text_width(s31_thumb_skin) to be 2
+    expect btop_core.display_text_width("A" + s31_thumb_skin + "B") to be 4
+    expect btop_core.truncate_display_text(s31_thumb_skin + "x", 2) to be s31_thumb_skin
+    expect btop_core.truncate_display_text(s31_thumb_skin + "x", 3) to be s31_thumb_skin + "x"
+    // ZWJ sequence with a skin-tone modifier stays one two-cell cluster.
+    set s31_zwj_skin to s31_woman + s31_modifier + s31_zwj + s31_laptop
+    expect btop_core.display_text_width(s31_zwj_skin) to be 2
+    expect btop_core.truncate_display_text(s31_zwj_skin + "x", 2) to be s31_zwj_skin
+    // Regional-indicator flag pair remains width 2 and truncates atomically.
+    set s31_flag to bytes.text([240, 159, 135, 186, 240, 159, 135, 184])
+    expect btop_core.display_text_width(s31_flag) to be 2
+    expect btop_core.truncate_display_text(s31_flag + "x", 2) to be s31_flag
+    // Tag sequence for a subdivision flag stays width 2 with tag chars attached.
+    set s31_black_flag to bytes.text([240, 159, 143, 180])
+    set s31_tag_g to bytes.text([243, 160, 129, 167])
+    set s31_tag_b to bytes.text([243, 160, 129, 162])
+    set s31_tag_e to bytes.text([243, 160, 129, 165])
+    set s31_tag_n to bytes.text([243, 160, 129, 174])
+    set s31_tag_cancel to bytes.text([243, 160, 129, 191])
+    set s31_tag_flag to s31_black_flag + s31_tag_g + s31_tag_b + s31_tag_e + s31_tag_n + s31_tag_g + s31_tag_cancel
+    // Tag characters are zero-width in width accounting, while the
+    // sanitizer still replaces them with "?" before terminal rendering.
+    expect btop_core.display_text_width(s31_tag_flag) to be 2
+    expect btop_core.sanitize_display_text(s31_tag_flag) to be s31_black_flag + "??????"
+    expect btop_core.truncate_display_text(s31_tag_flag + "x", 2) to be s31_black_flag
+end
+
+test "btop slice31: constant-time comparison pads to fixed width and caps input"
+    set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    expect BtopState.constant_time_equal("", "") to be yes
+    expect BtopState.constant_time_equal("", "a") to be no
+    expect BtopState.constant_time_equal("abc", "abc") to be yes
+    expect BtopState.constant_time_equal("abc", "abd") to be no
+    expect BtopState.constant_time_equal("abc", "abcd") to be no
+    expect BtopState.constant_time_equal("", nothing) to be no
+    expect BtopState.constant_time_equal(nothing, "") to be no
+    // Every single-byte position difference is detected across a checksum-size input.
+    set s31_hash_a to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    expect BtopState.constant_time_equal(s31_hash_a, s31_hash_a) to be yes
+    set s31_hash_b to "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    expect BtopState.constant_time_equal(s31_hash_a, s31_hash_b) to be no
+    set s31_hash_c to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
+    expect BtopState.constant_time_equal(s31_hash_a, s31_hash_c) to be no
+    // Inputs longer than the fixed comparison budget fail closed.
+    set s31_long_a to ""
+    set s31_repeat_i to 0
+    while s31_repeat_i < 1025
+        set s31_long_a to s31_long_a + "a"
+        set s31_repeat_i to s31_repeat_i + 1
+    end
+    expect length(s31_long_a) is 1025 to be yes
+    expect BtopState.constant_time_equal(s31_long_a, s31_long_a) to be no
+    set s31_pad_len to 1024
+    set s31_at_cap to text.slice(s31_long_a, 0, s31_pad_len)
+    expect BtopState.constant_time_equal(s31_at_cap, s31_at_cap) to be yes
+end
+
+test "btop slice31: managed detection requires strict full-file checkpoint validity"
+    set tmp_run_nonce_4 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s31_nonce to text.replace(uuid.generate(), "-", "")
+    set s31_base to "/tmp/btop-rb-tmp-" + tmp_run_nonce_4 + "-btop-s31-" + s31_nonce + ".ckpt"
+    set s31_backup to s31_base + ".bak"
+    BtopState.remove_file_quiet(s31_base)
+    BtopState.remove_file_quiet(s31_backup)
+    set s31_history to btop_core.initial_history(2)
+    set s31_options to btop_core.parse_args(["--capacity=2", "--interval=1", "--no-lock"])
+    set s31_payload to BtopState.checkpoint_payload(s31_history, s31_options)
+    expect BtopState.write_checkpoint(s31_base, s31_payload).ok to be yes
+    expect BtopState.checkpoint_path_managed(s31_base) to be yes
+    expect BtopState.checkpoint_path_managed(s31_base + ".bak") to be no
+    // Valid first line plus arbitrary trailing garbage is not managed.
+    set s31_valid_text to files.read(s31_base)
+    files.write(s31_backup, s31_valid_text + "trailing-garbage\n")
+    expect files.exists(s31_backup) to be yes
+    expect BtopState.read_checkpoint(s31_backup).ok to be no
+    expect BtopState.checkpoint_path_managed(s31_backup) to be no
+    expect BtopState.checkpoint_path_recoverable(s31_backup) to be no
+    // Backup overwrite without --force must refuse trailing-garbage backup.
+    set s31_refused to BtopState.backup_checkpoint_with_force(s31_base, no)
+    expect s31_refused.ok to be no
+    expect text.contains(s31_refused.message, "non-checkpoint") to be yes
+    expect files.read(s31_backup) to be s31_valid_text + "trailing-garbage\n"
+    // Trailing blank lines remain valid because read_checkpoint permits them.
+    files.write(s31_backup, s31_valid_text + "\n\n")
+    expect BtopState.checkpoint_path_managed(s31_backup) to be yes
+    expect BtopState.backup_checkpoint_with_force(s31_base, no).ok to be yes
+    BtopState.remove_file_quiet(s31_base)
+    BtopState.remove_file_quiet(s31_backup)
+end
+
+test "btop slice31: checkpoint and config validation reject sub-minimum intervals"
+    set tmp_run_nonce_5 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s31_history to btop_core.initial_history(2)
+    set s31_options to btop_core.parse_args(["--capacity=2", "--interval=0"])
+    expect s31_options.interval to be 0.01
+    set s31_payload to BtopState.checkpoint_payload(s31_history, s31_options)
+    expect s31_payload.interval to be 0.01
+    expect s31_payload.config.interval to be 0.01
+    expect BtopState.checkpoint_valid(s31_payload) to be yes
+    set s31_zero_top to BtopState.clone_state(s31_payload)
+    set s31_zero_top.interval to 0
+    set s31_zero_top_cfg to s31_zero_top.config
+    set s31_zero_top_cfg.interval to 0
+    set s31_zero_top.config to s31_zero_top_cfg
+    expect BtopState.checkpoint_valid(s31_zero_top) to be no
+    set s31_tiny_top to BtopState.clone_state(s31_payload)
+    set s31_tiny_top.interval to 0.009
+    set s31_tiny_top_cfg to s31_tiny_top.config
+    set s31_tiny_top_cfg.interval to 0.009
+    set s31_tiny_top.config to s31_tiny_top_cfg
+    expect BtopState.checkpoint_valid(s31_tiny_top) to be no
+    set s31_zero_cfg to BtopState.clone_state(s31_payload)
+    set s31_zero_cfg_cfg to s31_zero_cfg.config
+    set s31_zero_cfg_cfg.interval to 0
+    set s31_zero_cfg.config to s31_zero_cfg_cfg
+    expect BtopState.checkpoint_valid(s31_zero_cfg) to be no
+    set s31_tiny_cfg to BtopState.clone_state(s31_payload)
+    set s31_tiny_cfg_cfg to s31_tiny_cfg.config
+    set s31_tiny_cfg_cfg.interval to 0.009
+    set s31_tiny_cfg.config to s31_tiny_cfg_cfg
+    expect BtopState.checkpoint_valid(s31_tiny_cfg) to be no
+    expect BtopState.config_valid({interval: 0}, nothing, nothing) to be no
+    expect BtopState.config_valid({interval: 0.009}, nothing, nothing) to be no
+    expect BtopState.config_valid({interval: 0.01}, nothing, nothing) to be yes
+    expect BtopState.config_valid({interval: 3600}, nothing, nothing) to be yes
+    expect BtopState.config_valid({interval: 3600.01}, nothing, nothing) to be no
+    // Direct raw options with interval 0 are sanitized by the producer so
+    // the emitted checkpoint and persisted config never encode a tight loop.
+    set s31_raw_opts to {capacity: 2, interval: 0, width: 52, page_size: 8, style: "block", force: no, no_lock: yes}
+    set s31_raw_payload to BtopState.checkpoint_payload(s31_history, s31_raw_opts)
+    expect s31_raw_payload.interval to be 0.01
+    expect s31_raw_payload.config.interval to be 0.01
+    expect BtopState.checkpoint_valid(s31_raw_payload) to be yes
+    set s31_nonce to text.replace(uuid.generate(), "-", "")
+    set s31_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_5 + "-btop-s31-int-" + s31_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s31_path)
+    BtopState.remove_file_quiet(s31_path + ".bak")
+    set s31_save to BtopState.save_checkpoint(s31_path, s31_history, s31_raw_opts)
+    expect s31_save.ok to be yes
+    set s31_reloaded to BtopState.read_checkpoint(s31_path)
+    expect s31_reloaded.ok to be yes
+    expect s31_reloaded.payload.interval to be 0.01
+    BtopState.remove_file_quiet(s31_path)
+    BtopState.remove_file_quiet(s31_path + ".bak")
+end
+
+test "btop slice31: descriptor-less I/O reports fail-closed mitigations"
+    set tmp_run_nonce_6 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    set s31_io to BtopState.io_hardening_status()
+    expect s31_io.ok to be yes
+    expect s31_io.descriptor_io to be no
+    expect s31_io.no_follow_open to be no
+    expect s31_io.race_free to be no
+    expect s31_io.fail_closed_lstat to be yes
+    expect s31_io.content_digest_bound to be yes
+    expect s31_io.post_read_relstat to be yes
+    expect text.contains(s31_io.message, "unavailable") to be yes
+    // Digest binding is mandatory and rejects missing/empty digests.
+    set s31_bound to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: "abc", volatile_proc: no}
+    set s31_nodigest to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: nothing, volatile_proc: no}
+    expect BtopState.stat_identity_consistent(s31_bound, s31_bound) to be yes
+    expect BtopState.stat_identity_consistent(s31_bound, s31_nodigest) to be no
+    // Invalid read limits fail closed even when the path is valid.
+    set s31_limited to BtopState.read_text_status_limited("tests/fixtures/proc/stat", 0)
+    expect s31_limited.ok to be no
+    expect s31_limited.too_large to be yes
+    set s31_negative_limit to BtopState.read_text_status_limited("tests/fixtures/proc/stat", -1)
+    expect s31_negative_limit.ok to be no
+
+end
+
+test "btop slice31: refusal messages sanitize paths and helpers stay bounded"
+    import btop_core
+    import BtopState
+    set s31_ansi to bytes.text([27]) + "[31m" + "evil"
+    set s31_clean to BtopState.bounded_state_error_text("path-" + s31_ansi)
+    expect text.contains(s31_clean, bytes.text([27])) to be no
+    expect text.contains(s31_clean, "?[31mevil") to be yes
+    set s31_huge to ""
+    repeat 2000 times
+        set s31_huge to s31_huge + "x"
+    end
+    expect length(bytes.from_text(BtopState.bounded_state_error_text(s31_huge))) <= 512 to be yes
+    set s31_refusal to BtopState.path_leaf_refusal("/tmp")
+    expect s31_refusal.refuse to be yes
+    expect text.contains(s31_refusal.message, "non-regular path") to be yes
+    // Repeat units must be one valid UTF-8 codepoint and total bytes bounded.
+    set s31_big_unit to ""
+    repeat 1000 times
+        set s31_big_unit to s31_big_unit + "x"
+    end
+    expect btop_core.repeat_text(s31_big_unit, 400) to be ""
+    expect btop_core.repeat_text("ab", 400) to be ""
+    expect length(btop_core.repeat_text(bytes.text([195, 169]), 400)) to be 200
+    expect length(btop_core.repeat_text(" ", 999999)) to be 400
+    expect length(bytes.from_text(btop_core.repeat_text(bytes.text([240, 159, 152, 128]), 400))) <= 400 to be yes
+    // Backslash paths are rejected consistently by traversal and parent walk.
+    expect BtopState.path_has_traversal("a\\b") to be yes
+    expect BtopState.path_has_traversal("a\\..\\b") to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc\\stat") to be yes
+    expect BtopState.path_is_safe("tests/fixtures/proc\\stat") to be no
+    // Whitespace detection refuses continuation-byte boundaries.
+    set s31_nbsp to [194, 160]
+    expect btop_core.is_unicode_whitespace_at(s31_nbsp, 0) to be yes
+    expect btop_core.is_unicode_whitespace_at(s31_nbsp, 1) to be no
+    expect btop_core.is_unicode_whitespace_at([226, 128, 142], 1) to be no
+end
+
+test "btop slice31: fixture tree has no leftover mutable temp artifacts"
+    set s31_leftovers to []
+    for each s31_name in path.list("tests/fixtures")
+        if text.starts_with(s31_name, "tmp-btop-") or text.contains(s31_name, ".corrupt.") or text.ends_with(s31_name, ".lock") then
+            set s31_leftovers to push(s31_leftovers, s31_name)
+        end
+    end
+    expect length(s31_leftovers) to be 0
+end

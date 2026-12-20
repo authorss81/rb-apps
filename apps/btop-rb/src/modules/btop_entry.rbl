@@ -1,0 +1,17 @@
+// Btop-rb entry wiring shared by the canonical .rbl and legacy .rb entry
+// points. Keeping the CLI invocation in an importable module lets tests
+// exercise the real import-to-exit-code contract instead of matching source
+// text.
+// Imports are repeated inside each function, matching btop_core's pattern so
+// module functions work regardless of what the caller imported first.
+to run_with_args(ewa_args)
+    import btop_core
+    set ewa_result to btop_core.main_with_args(ewa_args)
+    give back btop_core.exit_code(ewa_result)
+end
+
+to run()
+    import btop_core
+    set entry_result to btop_core.main()
+    give back btop_core.exit_code(entry_result)
+end

@@ -28,12 +28,16 @@ constant CORE_MAX_REFRESHES to 1000000
 constant CORE_MAX_ERROR_LENGTH to 512
 constant CORE_MAX_ERROR_BYTES to 512
 constant CORE_MAX_ERROR_SCAN to 512
+constant CORE_MAX_ARGS to 512
+constant CORE_MAX_ARG_BYTES to 65536
 constant CORE_MAX_LIST_SCAN to 4096
 constant CORE_MIN_INTERVAL to 0.01
 constant CORE_MAX_PROC_LINES to 8192
 constant CORE_MAX_WORD_TOKENS to 1024
 constant CORE_MAX_WORD_LENGTH to 256
 constant CORE_MAX_WORD_SCAN_CHARS to 65536
+constant CORE_MAX_GRAPHEME_EXTENDS to 8
+constant CORE_MAX_DISPLAY_SANITIZE_BYTES to 65536
 constant SPARK_LEVELS to ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 constant ASCII_LEVELS to [".", ":", "-", "=", "+", "*", "#", "@"]
 // ---- Shared helpers ------------------------------------------------------
@@ -84,8 +88,19 @@ to add_option_error(aoe_options, aoe_message)
     if is_record(aoe_options) is no then
         give back aoe_options
     end
+    // Return a detached copy: callers sharing an options record must not see
+    // errors alias-mutated through another parse path.
+    set aoe_options to clone_record(aoe_options)
+    if is_record(aoe_options) is no then
+        give back {errors: [bounded_error_text(aoe_message)]}
+    end
     if is_list(aoe_options.errors) is no then
         set aoe_options.errors to []
+    else
+        set aoe_options.errors to clone_record(aoe_options.errors)
+        if is_list(aoe_options.errors) is no then
+            set aoe_options.errors to []
+        end
     end
     if length(aoe_options.errors) < CORE_MAX_ERRORS - 1 then
         set aoe_options.errors to push(aoe_options.errors, bounded_error_text(aoe_message))
@@ -159,6 +174,15 @@ to saturated_add(sad_left, sad_right)
         give back -MAX_FINITE_NUMBER
     end
     give back sad_sum
+end
+to sane_proc_sum(sps_left, sps_right)
+    set sps_sum to saturated_add(sps_left, sps_right)
+    set sps_result to {value: sps_sum, overflow: no}
+    if sps_sum > MAX_SANE_PROC_NUMBER then
+        set sps_result.value to MAX_SANE_PROC_NUMBER
+        set sps_result.overflow to yes
+    end
+    give back sps_result
 end
 to saturated_multiply(smu_left, smu_right)
     set smu_a to finite_or(smu_left, 0)
@@ -256,37 +280,26 @@ to utf8_codepoint_at(uca_bytes, uca_index)
     give back uca_decoded.codepoint
 end
 to is_unicode_whitespace_at(uwa_bytes, uwa_index)
-    if uwa_index < 0 or uwa_index >= length(uwa_bytes) then
+    // Decode only at valid UTF-8 boundaries so scanning never treats raw
+    // continuation bytes as standalone whitespace. Invalid/truncated byte
+    // sequences are never whitespace and callers advance by one byte.
+    set uwa_decoded to decode_utf8_at(uwa_bytes, uwa_index)
+    if uwa_decoded.ok is no then
         give back no
     end
-    set uwa_b1 to uwa_bytes[uwa_index]
-    set uwa_b2 to 0
-    set uwa_b3 to 0
-    if uwa_index + 1 < length(uwa_bytes) then
-        set uwa_b2 to uwa_bytes[uwa_index + 1]
-    end
-    if uwa_index + 2 < length(uwa_bytes) then
-        set uwa_b3 to uwa_bytes[uwa_index + 2]
-    end
-    if uwa_b1 is 32 or (uwa_b1 >= 9 and uwa_b1 <= 13) then
+    set uwa_cp to uwa_decoded.codepoint
+    if uwa_cp is 32 or (uwa_cp >= 9 and uwa_cp <= 13) then
         give back yes
     end
-    if uwa_b1 is 194 and (uwa_b2 is 133 or uwa_b2 is 160) then
+    // U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029,
+    // U+202F, U+205F, U+3000.
+    if uwa_cp is 133 or uwa_cp is 160 or uwa_cp is 5760 then
         give back yes
     end
-    if uwa_b1 is 225 and uwa_b2 is 154 and uwa_b3 is 128 then
+    if uwa_cp >= 8192 and uwa_cp <= 8202 then
         give back yes
     end
-    if uwa_b1 is 226 and uwa_b2 is 128 and uwa_b3 >= 128 and uwa_b3 <= 138 then
-        give back yes
-    end
-    if uwa_b1 is 226 and uwa_b2 is 128 and (uwa_b3 is 168 or uwa_b3 is 169 or uwa_b3 is 175) then
-        give back yes
-    end
-    if uwa_b1 is 226 and uwa_b2 is 129 and uwa_b3 is 159 then
-        give back yes
-    end
-    if uwa_b1 is 227 and uwa_b2 is 128 and uwa_b3 is 128 then
+    if uwa_cp is 8232 or uwa_cp is 8233 or uwa_cp is 8239 or uwa_cp is 8287 or uwa_cp is 12288 then
         give back yes
     end
     give back no
@@ -597,23 +610,196 @@ to codepoint_cell_width(ccw_cp)
     end
     give back 1
 end
+to is_regional_indicator(iri_cp)
+    if iri_cp >= 127462 and iri_cp <= 127487 then
+        give back yes
+    end
+    give back no
+end
+to is_emoji_modifier(iem_cp)
+    // Fitzpatrick skin-tone modifiers U+1F3FB..U+1F3FF are Grapheme_Extend
+    // when following an emoji base and must not add a second cell cluster.
+    if iem_cp >= 127995 and iem_cp <= 127999 then
+        give back yes
+    end
+    give back no
+end
+to is_keycap_base(ikb_cp)
+    if ikb_cp >= 48 and ikb_cp <= 57 then
+        give back yes
+    end
+    if ikb_cp is 35 or ikb_cp is 42 then
+        give back yes
+    end
+    give back no
+end
+to is_emoji_pictographic(iep_cp)
+    // Broad Extended_Pictographic approximation used only for ZWJ cluster
+    // joining and VS16 emoji-presentation width promotion.
+    if iep_cp >= 126976 and iep_cp <= 129791 then
+        give back yes
+    end
+    if iep_cp >= 9728 and iep_cp <= 10175 then
+        give back yes
+    end
+    if iep_cp >= 8960 and iep_cp <= 9215 then
+        give back yes
+    end
+    if iep_cp >= 11008 and iep_cp <= 11263 then
+        give back yes
+    end
+    if iep_cp is 169 or iep_cp is 174 then
+        give back yes
+    end
+    give back no
+end
+to grapheme_cluster_at(gca_bytes, gca_index)
+    // Decode one bounded grapheme cluster: regional-indicator pairs form one
+    // flag, ZWJ joins emoji pictographs without adding extra cell widths, and
+    // combining/variation marks attach to their base up to a bounded run.
+    set gca_result to {ok: no, length: 1, width: 1, codepoints: 1, zeros: 0}
+    if is_list(gca_bytes) is no or gca_index < 0 or gca_index >= length(gca_bytes) then
+        give back gca_result
+    end
+    set gca_first to decode_utf8_at(gca_bytes, gca_index)
+    if gca_first.ok is no then
+        give back gca_result
+    end
+    set gca_first_cp to gca_first.codepoint
+    if is_regional_indicator(gca_first_cp) is yes then
+        set gca_next_index to gca_index + gca_first.length
+        if gca_next_index < length(gca_bytes) then
+            set gca_next to decode_utf8_at(gca_bytes, gca_next_index)
+            if gca_next.ok is yes and is_regional_indicator(gca_next.codepoint) is yes then
+                set gca_result.ok to yes
+                set gca_result.length to gca_first.length + gca_next.length
+                set gca_result.width to 2
+                set gca_result.codepoints to 2
+                give back gca_result
+            end
+        end
+        set gca_result.ok to yes
+        set gca_result.length to gca_first.length
+        set gca_result.width to codepoint_cell_width(gca_first_cp)
+        give back gca_result
+    end
+    set gca_width to codepoint_cell_width(gca_first_cp)
+    set gca_scan to gca_index + gca_first.length
+    set gca_codepoints to 1
+    set gca_zeros to 0
+    set gca_saw_vs16 to no
+    set gca_saw_modifier to no
+    set gca_saw_keycap to no
+    set gca_join_pending to no
+    set gca_prev_emoji to is_emoji_pictographic(gca_first_cp)
+    while gca_scan < length(gca_bytes) and gca_zeros < CORE_MAX_GRAPHEME_EXTENDS
+        set gca_decoded to decode_utf8_at(gca_bytes, gca_scan)
+        if gca_decoded.ok is no then
+            break
+        end
+        set gca_cp to gca_decoded.codepoint
+        if gca_cp is 65039 then
+            set gca_saw_vs16 to yes
+            set gca_zeros to gca_zeros + 1
+            set gca_codepoints to gca_codepoints + 1
+            set gca_scan to gca_scan + gca_decoded.length
+        else if gca_cp is 8205 then
+            set gca_join_pending to yes
+            set gca_zeros to gca_zeros + 1
+            set gca_codepoints to gca_codepoints + 1
+            set gca_scan to gca_scan + gca_decoded.length
+        else if is_emoji_modifier(gca_cp) is yes then
+            set gca_saw_modifier to yes
+            set gca_zeros to gca_zeros + 1
+            set gca_codepoints to gca_codepoints + 1
+            set gca_scan to gca_scan + gca_decoded.length
+        else if gca_cp is 8419 then
+            set gca_saw_keycap to yes
+            set gca_zeros to gca_zeros + 1
+            set gca_codepoints to gca_codepoints + 1
+            set gca_scan to gca_scan + gca_decoded.length
+        else if codepoint_cell_width(gca_cp) is 0 then
+            set gca_zeros to gca_zeros + 1
+            set gca_codepoints to gca_codepoints + 1
+            set gca_scan to gca_scan + gca_decoded.length
+        else if gca_join_pending is yes and gca_prev_emoji is yes and is_emoji_pictographic(gca_cp) is yes then
+            set gca_join_pending to no
+            set gca_prev_emoji to yes
+            set gca_zeros to gca_zeros + 1
+            set gca_codepoints to gca_codepoints + 1
+            set gca_scan to gca_scan + gca_decoded.length
+        else
+            break
+        end
+    end
+    if gca_width is 0 and is_regional_indicator(gca_first_cp) is yes then
+        set gca_width to 2
+    end
+    if gca_saw_vs16 is yes and gca_width is 1 and is_emoji_pictographic(gca_first_cp) is yes then
+        set gca_width to 2
+    end
+    if gca_saw_modifier is yes and gca_width is 1 and is_emoji_pictographic(gca_first_cp) is yes then
+        set gca_width to 2
+    end
+    if gca_saw_keycap is yes and is_keycap_base(gca_first_cp) is yes and gca_width < 2 then
+        set gca_width to 2
+    end
+    set gca_result.ok to yes
+    set gca_result.length to gca_scan - gca_index
+    set gca_result.width to gca_width
+    set gca_result.codepoints to gca_codepoints
+    set gca_result.zeros to gca_zeros
+    give back gca_result
+end
+to text_is_printable_ascii(tpa_value)
+    // Fast path for the overwhelmingly common plain-ASCII case: avoids the
+    // per-codepoint Unicode table walk while preserving exact semantics.
+    if is_text(tpa_value) is no then
+        give back no
+    end
+    set tpa_bytes to bytes.from_text(tpa_value)
+    for each tpa_byte in tpa_bytes
+        if tpa_byte < 32 or tpa_byte > 126 then
+            give back no
+        end
+    end
+    give back yes
+end
+to text_is_simple_ascii(tsa_value)
+    // Printable ASCII plus TAB/LF/CR can be processed with character==byte
+    // offsets, avoiding per-token UTF-8 decode allocation on /proc data.
+    if is_text(tsa_value) is no then
+        give back no
+    end
+    set tsa_bytes to bytes.from_text(tsa_value)
+    for each tsa_byte in tsa_bytes
+        if tsa_byte is 9 or tsa_byte is 10 or tsa_byte is 13 then
+        else if tsa_byte < 32 or tsa_byte > 126 then
+            give back no
+        end
+    end
+    give back yes
+end
 to display_text_width(dtw_value)
     if is_text(dtw_value) is no then
         give back 0
+    end
+    if text_is_printable_ascii(dtw_value) is yes then
+        give back length(dtw_value)
     end
     set dtw_bytes to bytes.from_text(dtw_value)
     set dtw_index to 0
     set dtw_width to 0
     while dtw_index < length(dtw_bytes)
-        set dtw_decoded to decode_utf8_at(dtw_bytes, dtw_index)
-        if dtw_decoded.ok is no then
+        set dtw_cluster to grapheme_cluster_at(dtw_bytes, dtw_index)
+        if dtw_cluster.ok is no then
             // Invalid continuation bytes display as one replacement cell each
             // and must never consume the following valid character.
             set dtw_width to dtw_width + 1
             set dtw_index to dtw_index + 1
         else
-            set dtw_width to dtw_width + codepoint_cell_width(dtw_decoded.codepoint)
-            set dtw_index to dtw_index + dtw_decoded.length
+            set dtw_width to dtw_width + dtw_cluster.width
+            set dtw_index to dtw_index + dtw_cluster.length
         end
     end
     give back dtw_width
@@ -676,15 +862,147 @@ to digits_to_number(dtn_text, dtn_max)
     end
     give back dtn_number
 end
+to zwj_next_is_emoji(zne_bytes, zne_index)
+    // A ZWJ is only display-safe when it actually joins two emoji
+    // pictographs (allowing an optional VS16 before the second pictograph).
+    if zne_index < 0 or zne_index >= length(zne_bytes) then
+        give back no
+    end
+    set zne_decoded to decode_utf8_at(zne_bytes, zne_index)
+    set zne_guard to 0
+    while zne_decoded.ok is yes and zne_decoded.codepoint is 65039 and zne_guard < 4
+        set zne_index to zne_index + zne_decoded.length
+        set zne_guard to zne_guard + 1
+        if zne_index >= length(zne_bytes) then
+            give back no
+        end
+        set zne_decoded to decode_utf8_at(zne_bytes, zne_index)
+    end
+    if zne_decoded.ok is no then
+        give back no
+    end
+    give back is_emoji_pictographic(zne_decoded.codepoint)
+end
+to is_display_control_codepoint(idcc_bytes, idcc_index, idcc_decoded, idcc_prev_emoji)
+    // Display-safe control predicate: C0/C1, separators and all Cf codepoints
+    // are controls except U+200D when it joins emoji pictographs. A lone or
+    // non-emoji ZWJ remains a control and must be replaced.
+    if idcc_decoded.ok is no then
+        give back yes
+    end
+    if idcc_decoded.codepoint is 8205 then
+        if idcc_prev_emoji is yes and zwj_next_is_emoji(idcc_bytes, idcc_index + idcc_decoded.length) is yes then
+            give back no
+        end
+        give back yes
+    end
+    give back BtopState.is_control_codepoint(idcc_decoded.codepoint)
+end
+to display_text_has_control_chars(dthc_value)
+    if is_text(dthc_value) is no then
+        give back no
+    end
+    if text_is_printable_ascii(dthc_value) is yes then
+        give back no
+    end
+    set dthc_bytes to bytes.from_text(dthc_value)
+    set dthc_index to 0
+    set dthc_prev_emoji to no
+    while dthc_index < length(dthc_bytes)
+        set dthc_decoded to decode_utf8_at(dthc_bytes, dthc_index)
+        if dthc_decoded.ok is no then
+            give back yes
+        end
+        if is_display_control_codepoint(dthc_bytes, dthc_index, dthc_decoded, dthc_prev_emoji) is yes then
+            give back yes
+        end
+        set dthc_cp to dthc_decoded.codepoint
+        if is_emoji_pictographic(dthc_cp) is yes then
+            set dthc_prev_emoji to yes
+        else if dthc_cp is 65039 or is_emoji_modifier(dthc_cp) is yes or dthc_cp is 8419 or codepoint_cell_width(dthc_cp) is 0 then
+            // Attach marks keep the preceding emoji base eligible for a ZWJ.
+        else
+            set dthc_prev_emoji to no
+        end
+        set dthc_index to dthc_index + dthc_decoded.length
+    end
+    give back no
+end
 to has_control_chars(hcc_value)
-    import BtopState
-    give back BtopState.has_control_chars(hcc_value)
+    // Display-safe: allows ZWJ only inside well-formed emoji clusters.
+    give back display_text_has_control_chars(hcc_value)
+end
+to sanitize_display_text_preserving_zwj(sdpz_value)
+    if is_text(sdpz_value) is no then
+        give back ""
+    end
+    if length(sdpz_value) <= CORE_MAX_DISPLAY_SANITIZE_BYTES and text_is_printable_ascii(sdpz_value) is yes then
+        give back sdpz_value
+    end
+    // Display truncation keeps U+200D ZERO WIDTH JOINER so emoji grapheme
+    // clusters survive; every other control/format codepoint still becomes ?.
+    set sdpz_raw to sdpz_value
+    if length(sdpz_raw) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
+        set sdpz_raw to text.slice(sdpz_raw, 0, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    end
+    // Decode once and scan with explicit byte accounting. Output is built in
+    // bounded batches and joined once so a hostile astral stream cannot make
+    // per-byte list appends quadratic.
+    set sdpz_bytes to bytes.from_text(sdpz_raw)
+    set sdpz_chunks to []
+    set sdpz_batch to []
+    set sdpz_out_count to 0
+    set sdpz_index to 0
+    set sdpz_prev_emoji to no
+    while sdpz_index < length(sdpz_bytes) and sdpz_out_count < CORE_MAX_DISPLAY_SANITIZE_BYTES
+        set sdpz_decoded to decode_utf8_at(sdpz_bytes, sdpz_index)
+        if sdpz_decoded.ok is no then
+            set sdpz_batch to push(sdpz_batch, 63)
+            set sdpz_out_count to sdpz_out_count + 1
+            set sdpz_prev_emoji to no
+            set sdpz_index to sdpz_index + 1
+        else if is_display_control_codepoint(sdpz_bytes, sdpz_index, sdpz_decoded, sdpz_prev_emoji) is yes then
+            set sdpz_batch to push(sdpz_batch, 63)
+            set sdpz_out_count to sdpz_out_count + 1
+            set sdpz_prev_emoji to no
+            set sdpz_index to sdpz_index + sdpz_decoded.length
+        else
+            if sdpz_out_count + sdpz_decoded.length > CORE_MAX_DISPLAY_SANITIZE_BYTES then
+                break
+            end
+            set sdpz_seq to 0
+            while sdpz_seq < sdpz_decoded.length
+                set sdpz_batch to push(sdpz_batch, sdpz_bytes[sdpz_index + sdpz_seq])
+                set sdpz_seq to sdpz_seq + 1
+            end
+            set sdpz_out_count to sdpz_out_count + sdpz_decoded.length
+            set sdpz_cp to sdpz_decoded.codepoint
+            if is_emoji_pictographic(sdpz_cp) is yes then
+                set sdpz_prev_emoji to yes
+            else if sdpz_cp is 65039 or is_emoji_modifier(sdpz_cp) is yes or sdpz_cp is 8419 or codepoint_cell_width(sdpz_cp) is 0 then
+                // keep prior emoji base eligibility across attached marks
+            else
+                set sdpz_prev_emoji to no
+            end
+            set sdpz_index to sdpz_index + sdpz_decoded.length
+        end
+        if length(sdpz_batch) >= 256 then
+            set sdpz_chunks to push(sdpz_chunks, bytes.text(sdpz_batch))
+            set sdpz_batch to []
+        end
+    end
+    if length(sdpz_batch) > 0 then
+        set sdpz_chunks to push(sdpz_chunks, bytes.text(sdpz_batch))
+    end
+    give back text.join(sdpz_chunks, "")
 end
 to sanitize_display_text(sdt_value)
-    import BtopState
-    // Single shared codepoint-based sanitizer: complete Unicode Cf table,
-    // C0/C1 controls, and invalid UTF-8 replacement.
-    give back BtopState.sanitize_state_text(sdt_value)
+    // Display sanitization shares the exact grapheme/ZWJ rules used by
+    // display_text_width and has_control_chars: well-formed emoji ZWJ clusters
+    // survive, while lone/non-emoji ZWJ and every other Cf/C0/C1 control become
+    // '?'. State-only sanitization (checkpoint text) stays strict in
+    // BtopState.sanitize_state_text.
+    give back sanitize_display_text_preserving_zwj(sdt_value)
 end
 to sanitize_csv_text(sct_value)
     if is_text(sct_value) is no then
@@ -834,6 +1152,18 @@ to number_or(nor_value, nor_fallback)
     give back nor_fallback
 end
 to nonnegative(nng_value)
+    // Fail closed for non-numeric, NaN, and +/-Infinity inputs: comparisons
+    // with NaN are false, so the old `< 0` guard would have returned NaN and
+    // poisoned downstream render/history arithmetic.
+    if is_number(nng_value) is no then
+        give back 0
+    end
+    if nng_value is not nng_value then
+        give back 0
+    end
+    if nng_value > MAX_FINITE_NUMBER or nng_value < -MAX_FINITE_NUMBER then
+        give back 0
+    end
     if nng_value < 0 then
         give back 0
     end
@@ -845,78 +1175,201 @@ to is_task_counts(itc_value)
     end
     give back regex.is_match(itc_value, "\\A[0-9]+/[0-9]+\\z")
 end
+to bytes_to_text_safe(btst_bytes)
+    // Convert a byte slice to text without ever raising on malformed UTF-8:
+    // each invalid byte advances exactly one byte and becomes '?', matching
+    // the display sanitizer's one-byte fail-closed policy.
+    if is_list(btst_bytes) is no then
+        give back ""
+    end
+    set btst_out to []
+    set btst_index to 0
+    set btst_length to length(btst_bytes)
+    while btst_index < btst_length
+        set btst_decoded to decode_utf8_at(btst_bytes, btst_index)
+        if btst_decoded.ok is yes then
+            set btst_seq to 0
+            while btst_seq < btst_decoded.length
+                set btst_out to push(btst_out, btst_bytes[btst_index + btst_seq])
+                set btst_seq to btst_seq + 1
+            end
+            set btst_index to btst_index + btst_decoded.length
+        else
+            set btst_out to push(btst_out, 63)
+            set btst_index to btst_index + 1
+        end
+    end
+    give back bytes.text(btst_out)
+end
+to split_lines_bytes(slnb_value)
+    // Split directly on LF bytes so line boundaries never depend on a
+    // character offset derived from UTF-8 lead-byte guesses. Malformed input
+    // is preserved byte-for-byte in the returned byte lines.
+    set slnb_result to {lines: [], truncated: no}
+    if is_list(slnb_value) is no then
+        give back slnb_result
+    end
+    if length(slnb_value) is 0 then
+        set slnb_result.lines to [[]]
+        give back slnb_result
+    end
+    set slnb_out to []
+    set slnb_current to []
+    set slnb_index to 0
+    set slnb_count to length(slnb_value)
+    while slnb_index < slnb_count and length(slnb_out) < CORE_MAX_PROC_LINES
+        set slnb_byte to slnb_value[slnb_index]
+        if slnb_byte is 10 then
+            set slnb_out to push(slnb_out, slnb_current)
+            set slnb_current to []
+        else
+            set slnb_current to push(slnb_current, slnb_byte)
+        end
+        set slnb_index to slnb_index + 1
+    end
+    if length(slnb_out) < CORE_MAX_PROC_LINES then
+        set slnb_out to push(slnb_out, slnb_current)
+    else if slnb_index < slnb_count then
+        set slnb_result.truncated to yes
+    end
+    set slnb_result.lines to slnb_out
+    give back slnb_result
+end
+to split_lines_status(sls_value)
+    set sls_result to {lines: [], truncated: no}
+    if is_list(sls_value) is yes then
+        set sls_byte_result to split_lines_bytes(sls_value)
+        set sls_out to []
+        for each sls_line_bytes in sls_byte_result.lines
+            set sls_out to push(sls_out, bytes_to_text_safe(sls_line_bytes))
+        end
+        set sls_result.lines to sls_out
+        set sls_result.truncated to sls_byte_result.truncated
+        give back sls_result
+    end
+    if is_text(sls_value) is no then
+        give back sls_result
+    end
+    if length(sls_value) is 0 then
+        set sls_result.lines to [""]
+        give back sls_result
+    end
+    if text_is_simple_ascii(sls_value) is yes then
+        set sls_fast_lines to text.split(sls_value, "\n")
+        if length(sls_fast_lines) > CORE_MAX_PROC_LINES then
+            set sls_fast_limited to []
+            set sls_fast_i to 0
+            while sls_fast_i < CORE_MAX_PROC_LINES
+                set sls_fast_limited to push(sls_fast_limited, sls_fast_lines[sls_fast_i])
+                set sls_fast_i to sls_fast_i + 1
+            end
+            set sls_result.lines to sls_fast_limited
+            set sls_result.truncated to yes
+        else
+            set sls_result.lines to sls_fast_lines
+        end
+        give back sls_result
+    end
+    // Bound the payload once, split bytes on LF, then decode each line with
+    // the rejecting/one-byte-replacing decoder. Never mix byte offsets with
+    // text character offsets. Preserve the truncation flag for callers that
+    // must degrade when lines beyond CORE_MAX_PROC_LINES were dropped.
+    set sls_byte_result to split_lines_bytes(bytes.from_text(sls_value))
+    set sls_out to []
+    for each sls_line_bytes in sls_byte_result.lines
+        set sls_out to push(sls_out, bytes_to_text_safe(sls_line_bytes))
+    end
+    set sls_result.lines to sls_out
+    set sls_result.truncated to sls_byte_result.truncated
+    give back sls_result
+end
 to split_lines(sln_value)
-    if is_text(sln_value) is no then
-        give back []
+    give back split_lines_status(sln_value).lines
+end
+to split_words_status(sws_value)
+    set sws_result to {words: [], truncated: no}
+    if is_text(sws_value) is no then
+        give back sws_result
     end
-    if length(sln_value) is 0 then
-        give back [""]
+    // Bounded single-pass byte scanner: no whole-buffer regex split and
+    // explicit caps on scanned bytes, token count, and token bytes so hostile
+    // multibyte whitespace-separated payloads cannot amplify memory or mix
+    // character offsets with byte caps. Truncation is reported to the caller
+    // instead of silently accepting a partial token stream: /proc parsers
+    // must fail closed when a token or the scan window was cut short.
+    set sws_bytes to bytes.from_text(sws_value)
+    set sws_ascii to text_is_printable_ascii(text.replace(text.replace(text.replace(sws_value, "\t", " "), "\r", " "), "\n", " "))
+    set sws_scan_len to length(sws_bytes)
+    if sws_scan_len > CORE_MAX_WORD_SCAN_CHARS then
+        set sws_scan_len to CORE_MAX_WORD_SCAN_CHARS
+        set sws_result.truncated to yes
     end
-    // Scan bytes once and stop at the deterministic line cap instead of
-    // materializing every newline-separated row in a hostile 1 MB payload.
-    set sln_out to []
-    set sln_bytes to bytes.from_text(sln_value)
-    set sln_byte_count to length(sln_bytes)
-    set sln_byte_index to 0
-    set sln_char_index to 0
-    set sln_line_start to 0
-    while sln_byte_index < sln_byte_count and length(sln_out) < CORE_MAX_PROC_LINES
-        set sln_byte to sln_bytes[sln_byte_index]
-        if sln_byte is 10 then
-            set sln_out to push(sln_out, text.slice(sln_value, sln_line_start, sln_char_index - sln_line_start))
-            set sln_line_start to sln_char_index + 1
+    set sws_out to []
+    set sws_index to 0
+    set sws_token_start to 0
+    set sws_in_token to no
+    while sws_index < sws_scan_len and length(sws_out) < CORE_MAX_WORD_TOKENS
+        set sws_byte to sws_bytes[sws_index]
+        set sws_is_space to sws_byte is 32 or sws_byte is 9 or sws_byte is 13 or sws_byte is 10
+        if sws_is_space is yes then
+            if sws_in_token is yes then
+                set sws_token_len to sws_index - sws_token_start
+                if sws_token_len > CORE_MAX_WORD_LENGTH then
+                    set sws_token_len to CORE_MAX_WORD_LENGTH
+                    set sws_result.truncated to yes
+                end
+                if sws_ascii is yes then
+                    set sws_out to push(sws_out, text.slice(sws_value, sws_token_start, sws_token_len))
+                else
+                    set sws_token_bytes to []
+                    set sws_token_i to 0
+                    while sws_token_i < sws_token_len
+                        set sws_token_bytes to push(sws_token_bytes, sws_bytes[sws_token_start + sws_token_i])
+                        set sws_token_i to sws_token_i + 1
+                    end
+                    set sws_out to push(sws_out, bytes_to_text_safe(sws_token_bytes))
+                end
+                set sws_in_token to no
+            end
+        else if sws_in_token is no then
+            set sws_token_start to sws_index
+            set sws_in_token to yes
         end
-        if sln_byte < 128 or sln_byte >= 192 then
-            set sln_char_index to sln_char_index + 1
+        set sws_index to sws_index + 1
+    end
+    if sws_in_token is yes and length(sws_out) < CORE_MAX_WORD_TOKENS then
+        set sws_token_len to sws_scan_len - sws_token_start
+        if sws_token_len > CORE_MAX_WORD_LENGTH then
+            set sws_token_len to CORE_MAX_WORD_LENGTH
+            set sws_result.truncated to yes
         end
-        set sln_byte_index to sln_byte_index + 1
+        if sws_ascii is yes then
+            set sws_out to push(sws_out, text.slice(sws_value, sws_token_start, sws_token_len))
+        else
+            set sws_token_bytes to []
+            set sws_token_i to 0
+            while sws_token_i < sws_token_len
+                set sws_token_bytes to push(sws_token_bytes, sws_bytes[sws_token_start + sws_token_i])
+                set sws_token_i to sws_token_i + 1
+            end
+            set sws_out to push(sws_out, bytes_to_text_safe(sws_token_bytes))
+        end
+    else if sws_in_token is yes then
+        set sws_result.truncated to yes
     end
-    if length(sln_out) < CORE_MAX_PROC_LINES then
-        set sln_out to push(sln_out, text.slice(sln_value, sln_line_start, sln_char_index - sln_line_start))
+    // Any non-whitespace byte beyond the scan window means the token stream
+    // was cut even though the loop ended on the byte budget.
+    if sws_scan_len < length(sws_bytes) and sws_index < length(sws_bytes) then
+        set sws_result.truncated to yes
     end
-    give back sln_out
+    if length(sws_out) >= CORE_MAX_WORD_TOKENS and sws_index < length(sws_bytes) then
+        set sws_result.truncated to yes
+    end
+    set sws_result.words to sws_out
+    give back sws_result
 end
 to split_words(swd_value)
-    if is_text(swd_value) is no then
-        give back []
-    end
-    // Bounded single-pass character scanner: no whole-buffer regex split and
-    // explicit caps on scanned characters, token count, and token length so a
-    // hostile whitespace-separated payload cannot amplify memory.
-    set swd_scan_len to length(swd_value)
-    if swd_scan_len > CORE_MAX_WORD_SCAN_CHARS then
-        set swd_scan_len to CORE_MAX_WORD_SCAN_CHARS
-    end
-    set swd_out to []
-    set swd_index to 0
-    set swd_token_start to 0
-    set swd_in_token to no
-    while swd_index < swd_scan_len and length(swd_out) < CORE_MAX_WORD_TOKENS
-        set swd_char to text.slice(swd_value, swd_index, 1)
-        set swd_is_space to swd_char is " " or swd_char is "\t" or swd_char is "\r" or swd_char is "\n"
-        if swd_is_space is yes then
-            if swd_in_token is yes then
-                set swd_token_len to swd_index - swd_token_start
-                if swd_token_len > CORE_MAX_WORD_LENGTH then
-                    set swd_token_len to CORE_MAX_WORD_LENGTH
-                end
-                set swd_out to push(swd_out, text.slice(swd_value, swd_token_start, swd_token_len))
-                set swd_in_token to no
-            end
-        else if swd_in_token is no then
-            set swd_token_start to swd_index
-            set swd_in_token to yes
-        end
-        set swd_index to swd_index + 1
-    end
-    if swd_in_token is yes and length(swd_out) < CORE_MAX_WORD_TOKENS then
-        set swd_token_len to swd_scan_len - swd_token_start
-        if swd_token_len > CORE_MAX_WORD_LENGTH then
-            set swd_token_len to CORE_MAX_WORD_LENGTH
-        end
-        set swd_out to push(swd_out, text.slice(swd_value, swd_token_start, swd_token_len))
-    end
-    give back swd_out
+    give back split_words_status(swd_value).words
 end
 to has_negative_number(hnn_text)
     if is_text(hnn_text) is no then
@@ -942,7 +1395,7 @@ to has_negative_number(hnn_text)
                 set hnn_index to hnn_index + 1
             end
             set hnn_token_len to hnn_index - hnn_start
-            if hnn_token_len >= 2 and hnn_token_len <= MAX_NUMBER_TEXT_LENGTH then
+            if hnn_token_len >= 2 then
                 if hnn_bytes[hnn_start] is 45 then
                     set hnn_next to hnn_bytes[hnn_start + 1]
                     if hnn_next >= 48 and hnn_next <= 57 then
@@ -1023,25 +1476,52 @@ to text_at(tat_words, tat_index, tat_fallback)
     give back tat_fallback
 end
 to clamp(clp_value, clp_low, clp_high)
-    if clp_value < clp_low then
-        give back clp_low
+    // Non-finite bounds/values fail closed to a bounded finite result rather
+    // than propagating NaN/Infinity through layout or history math.
+    set clp_low_safe to finite_or(clp_low, 0)
+    set clp_high_safe to finite_or(clp_high, clp_low_safe)
+    set clp_value_safe to finite_or(clp_value, clp_low_safe)
+    if clp_value_safe < clp_low_safe then
+        give back clp_low_safe
     end
-    if clp_value > clp_high then
-        give back clp_high
+    if clp_value_safe > clp_high_safe then
+        give back clp_high_safe
     end
-    give back clp_value
+    give back clp_value_safe
 end
 to smaller(sml_left, sml_right)
-    if sml_left < sml_right then
-        give back sml_left
+    set sml_left_safe to finite_or(sml_left, nothing)
+    set sml_right_safe to finite_or(sml_right, nothing)
+    if sml_left_safe is nothing and sml_right_safe is nothing then
+        give back 0
     end
-    give back sml_right
+    if sml_left_safe is nothing then
+        give back sml_right_safe
+    end
+    if sml_right_safe is nothing then
+        give back sml_left_safe
+    end
+    if sml_left_safe < sml_right_safe then
+        give back sml_left_safe
+    end
+    give back sml_right_safe
 end
 to larger(lrg_left, lrg_right)
-    if lrg_left > lrg_right then
-        give back lrg_left
+    set lrg_left_safe to finite_or(lrg_left, nothing)
+    set lrg_right_safe to finite_or(lrg_right, nothing)
+    if lrg_left_safe is nothing and lrg_right_safe is nothing then
+        give back 0
     end
-    give back lrg_right
+    if lrg_left_safe is nothing then
+        give back lrg_right_safe
+    end
+    if lrg_right_safe is nothing then
+        give back lrg_left_safe
+    end
+    if lrg_left_safe > lrg_right_safe then
+        give back lrg_left_safe
+    end
+    give back lrg_right_safe
 end
 to refresh_limit_reached(rlr_refreshes, rlr_max)
     if is_number(rlr_refreshes) is no or is_number(rlr_max) is no then
@@ -1089,15 +1569,32 @@ to drop_first(dfr_values)
     give back dfr_out
 end
 to repeat_text(rpt_character, rpt_count)
+    import BtopState
     set rpt_out to ""
-    set rpt_character_safe to rpt_character
-    if is_text(rpt_character_safe) is no then
-        set rpt_character_safe to ""
+    if is_text(rpt_character) is no then
+        give back rpt_out
+    end
+    // Validate the repeated unit is exactly one well-formed UTF-8 codepoint
+    // before iterating so a large attacker-controlled unit cannot amplify
+    // output by RENDER_MAX_WIDTH times.
+    set rpt_unit_bytes to bytes.from_text(rpt_character)
+    set rpt_unit_len to length(rpt_unit_bytes)
+    if rpt_unit_len < 1 or rpt_unit_len > 4 then
+        give back rpt_out
+    end
+    set rpt_unit_decoded to BtopState.decode_utf8_at(rpt_unit_bytes, 0)
+    if rpt_unit_decoded.ok is no or rpt_unit_decoded.length is not rpt_unit_len then
+        give back rpt_out
     end
     set rpt_count_safe to clamp(math.floor(finite_or(rpt_count, 0)), 0, RENDER_MAX_WIDTH)
+    // Bound total output bytes as well as repeat count.
+    set rpt_byte_cap_count to math.floor(RENDER_MAX_WIDTH / rpt_unit_len)
+    if rpt_count_safe > rpt_byte_cap_count then
+        set rpt_count_safe to rpt_byte_cap_count
+    end
     set rpt_index to 0
     while rpt_index < rpt_count_safe
-        set rpt_out to rpt_out + rpt_character_safe
+        set rpt_out to rpt_out + rpt_character
         set rpt_index to rpt_index + 1
     end
     give back rpt_out
@@ -1174,6 +1671,15 @@ to truncate_display_text(tdt_value, tdt_limit)
         give back ""
     end
     set tdt_limit_safe to clamp(math.floor(finite_or(tdt_limit, 0)), 0, 1024)
+    if tdt_limit_safe <= 0 then
+        give back ""
+    end
+    if text_is_printable_ascii(tdt_value) is yes then
+        if length(tdt_value) <= tdt_limit_safe then
+            give back tdt_value
+        end
+        give back text.slice(tdt_value, 0, tdt_limit_safe)
+    end
     // Bound the raw codepoint prefix before sanitizer allocation; a cell
     // limit cannot need more than the bounded codepoint budget below.
     set tdt_max_codepoints to tdt_limit_safe * 16 + 16
@@ -1181,7 +1687,7 @@ to truncate_display_text(tdt_value, tdt_limit)
     if length(tdt_raw) > tdt_max_codepoints then
         set tdt_raw to text.slice(tdt_raw, 0, tdt_max_codepoints)
     end
-    set tdt_text to sanitize_display_text(tdt_raw)
+    set tdt_text to sanitize_display_text_preserving_zwj(tdt_raw)
     set tdt_bytes to bytes.from_text(tdt_text)
     set tdt_out to []
     set tdt_index to 0
@@ -1189,23 +1695,56 @@ to truncate_display_text(tdt_value, tdt_limit)
     set tdt_emitted to 0
     set tdt_zero_run to 0
     set tdt_full to no
+    set tdt_has_visible to no
+    set tdt_leading_zero_cps to 0
     // Bound output even when a small cell width is paired with an unbounded
     // stream of combining marks or format characters (amplification defense).
     while tdt_index < length(tdt_bytes) and tdt_full is no
-        set tdt_decoded to decode_utf8_at(tdt_bytes, tdt_index)
-        set tdt_len to tdt_decoded.length
-        if tdt_decoded.ok is no then
+        set tdt_cluster to grapheme_cluster_at(tdt_bytes, tdt_index)
+        set tdt_len to tdt_cluster.length
+        set tdt_cell to tdt_cluster.width
+        set tdt_cps to tdt_cluster.codepoints
+        if tdt_cluster.ok is no then
             set tdt_len to 1
+            set tdt_cps to 1
             set tdt_cell to 1
-        else
-            set tdt_cell to codepoint_cell_width(tdt_decoded.codepoint)
         end
         if tdt_emitted >= tdt_max_codepoints then
             set tdt_full to yes
-        else if tdt_cell is 0 and (tdt_emitted is 0 or tdt_zero_run >= 8) then
-            // Drop leading zero-width marks and cap combining runs; keep
-            // scanning for the next visible base character.
-            set tdt_index to tdt_index + tdt_len
+        else if tdt_cell is 0 then
+            if tdt_has_visible is no then
+                // Preserve a short leading zero-width run (for example a
+                // combining mark before visible text), but drop an all-zero
+                // unbounded stream and keep scanning for a visible base.
+                if tdt_leading_zero_cps + tdt_cps > CORE_MAX_GRAPHEME_EXTENDS then
+                    set tdt_leading_zero_cps to tdt_leading_zero_cps + tdt_cps
+                    set tdt_index to tdt_index + tdt_len
+                else if tdt_width + tdt_cell > tdt_limit_safe then
+                    set tdt_full to yes
+                else
+                    set tdt_seq to 0
+                    while tdt_seq < tdt_len and tdt_index + tdt_seq < length(tdt_bytes)
+                        set tdt_out to push(tdt_out, tdt_bytes[tdt_index + tdt_seq])
+                        set tdt_seq to tdt_seq + 1
+                    end
+                    set tdt_emitted to tdt_emitted + tdt_cps
+                    set tdt_leading_zero_cps to tdt_leading_zero_cps + tdt_cps
+                    set tdt_index to tdt_index + tdt_len
+                end
+            else if tdt_zero_run >= CORE_MAX_GRAPHEME_EXTENDS then
+                set tdt_index to tdt_index + tdt_len
+            else if tdt_width + tdt_cell > tdt_limit_safe then
+                set tdt_full to yes
+            else
+                set tdt_seq to 0
+                while tdt_seq < tdt_len and tdt_index + tdt_seq < length(tdt_bytes)
+                    set tdt_out to push(tdt_out, tdt_bytes[tdt_index + tdt_seq])
+                    set tdt_seq to tdt_seq + 1
+                end
+                set tdt_emitted to tdt_emitted + tdt_cps
+                set tdt_zero_run to tdt_zero_run + tdt_cps
+                set tdt_index to tdt_index + tdt_len
+            end
         else if tdt_width + tdt_cell > tdt_limit_safe then
             set tdt_full to yes
         else
@@ -1215,24 +1754,36 @@ to truncate_display_text(tdt_value, tdt_limit)
                 set tdt_seq to tdt_seq + 1
             end
             set tdt_width to tdt_width + tdt_cell
-            set tdt_emitted to tdt_emitted + 1
-            if tdt_cell is 0 then
-                set tdt_zero_run to tdt_zero_run + 1
-            else
-                set tdt_zero_run to 0
-            end
+            set tdt_emitted to tdt_emitted + tdt_cps
+            set tdt_zero_run to tdt_cluster.zeros
+            set tdt_has_visible to yes
             set tdt_index to tdt_index + tdt_len
         end
+    end
+    if tdt_has_visible is no and tdt_leading_zero_cps > CORE_MAX_GRAPHEME_EXTENDS then
+        give back ""
     end
     give back bytes.text(tdt_out)
 end
 to parse_cpu_line(pcl_line)
-    set pcl_words to split_words(pcl_line)
+    set pcl_split to split_words_status(pcl_line)
+    set pcl_words to pcl_split.words
     set pcl_invalid to no
     // Linux /proc/stat has exactly 11 whitespace-separated fields per cpu row:
     // the name plus 10 counters. Extra or missing columns are malformed and
-    // must degrade instead of being silently ignored.
+    // must degrade instead of being silently ignored. A tokenizer that hit its
+    // byte/token/length cap is equally untrustworthy and fails closed.
+    if pcl_split.truncated is yes then
+        set pcl_invalid to yes
+    end
     if length(pcl_words) is not 11 then
+        set pcl_invalid to yes
+    end
+    // The first token is an identity, not free-form display text. Accept only
+    // the aggregate "cpu" row or "cpu<1-4 digits>"; any other/overlong token
+    // must not be able to inject an arbitrary or spoofed core identity.
+    set pcl_name_raw to text_at(pcl_words, 0, "cpu")
+    if pcl_name_raw is not "cpu" and is_core_name(pcl_name_raw) is no then
         set pcl_invalid to yes
     end
     set pcl_counts to []
@@ -1252,7 +1803,7 @@ to parse_cpu_line(pcl_line)
         set pcl_counts to push(pcl_counts, pcl_value)
         set pcl_index to pcl_index + 1
     end
-    set pcl_cpu to {name: truncate_display_text(text_at(pcl_words, 0, "cpu"), MAX_CORE_NAME_LENGTH), user: pcl_counts[0], nice: pcl_counts[1], system: pcl_counts[2], idle: pcl_counts[3], iowait: pcl_counts[4], irq: pcl_counts[5], softirq: pcl_counts[6], steal: pcl_counts[7], guest: pcl_counts[8], guest_nice: pcl_counts[9], total: 0, busy: 0, invalid: pcl_invalid}
+    set pcl_cpu to {name: truncate_display_text(pcl_name_raw, MAX_CORE_NAME_LENGTH), user: pcl_counts[0], nice: pcl_counts[1], system: pcl_counts[2], idle: pcl_counts[3], iowait: pcl_counts[4], irq: pcl_counts[5], softirq: pcl_counts[6], steal: pcl_counts[7], guest: pcl_counts[8], guest_nice: pcl_counts[9], total: 0, busy: 0, invalid: pcl_invalid}
     set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.user)
     set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.nice)
     set pcl_cpu.total to saturated_add(pcl_cpu.total, pcl_cpu.system)
@@ -1329,24 +1880,120 @@ to zero_cpu(zcp_name)
     give back {name: zcp_name, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0, invalid: no}
 end
 to add_cpu(acp_left, acp_right)
-    set acp_out to {name: acp_left.name, user: saturated_add(acp_left.user, acp_right.user), nice: saturated_add(acp_left.nice, acp_right.nice), system: saturated_add(acp_left.system, acp_right.system), idle: saturated_add(acp_left.idle, acp_right.idle), iowait: saturated_add(acp_left.iowait, acp_right.iowait), irq: saturated_add(acp_left.irq, acp_right.irq), softirq: saturated_add(acp_left.softirq, acp_right.softirq), steal: saturated_add(acp_left.steal, acp_right.steal), guest: saturated_add(acp_left.guest, acp_right.guest), guest_nice: saturated_add(acp_left.guest_nice, acp_right.guest_nice), total: 0, busy: 0, invalid: no}
+    set acp_out to {name: acp_left.name, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0, invalid: no}
     if acp_left.invalid is yes or acp_right.invalid is yes then
         set acp_out.invalid to yes
     end
-    set acp_out.total to saturated_add(acp_out.total, acp_out.user)
-    set acp_out.total to saturated_add(acp_out.total, acp_out.nice)
-    set acp_out.total to saturated_add(acp_out.total, acp_out.system)
-    set acp_out.total to saturated_add(acp_out.total, acp_out.idle)
-    set acp_out.total to saturated_add(acp_out.total, acp_out.iowait)
-    set acp_out.total to saturated_add(acp_out.total, acp_out.irq)
-    set acp_out.total to saturated_add(acp_out.total, acp_out.softirq)
-    set acp_out.total to saturated_add(acp_out.total, acp_out.steal)
-    set acp_out.busy to saturated_add(acp_out.busy, acp_out.user)
-    set acp_out.busy to saturated_add(acp_out.busy, acp_out.nice)
-    set acp_out.busy to saturated_add(acp_out.busy, acp_out.system)
-    set acp_out.busy to saturated_add(acp_out.busy, acp_out.irq)
-    set acp_out.busy to saturated_add(acp_out.busy, acp_out.softirq)
-    set acp_out.busy to saturated_add(acp_out.busy, acp_out.steal)
+    set acp_sum to sane_proc_sum(acp_left.user, acp_right.user)
+    set acp_out.user to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.nice, acp_right.nice)
+    set acp_out.nice to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.system, acp_right.system)
+    set acp_out.system to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.idle, acp_right.idle)
+    set acp_out.idle to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.iowait, acp_right.iowait)
+    set acp_out.iowait to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.irq, acp_right.irq)
+    set acp_out.irq to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.softirq, acp_right.softirq)
+    set acp_out.softirq to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.steal, acp_right.steal)
+    set acp_out.steal to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.guest, acp_right.guest)
+    set acp_out.guest to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_left.guest_nice, acp_right.guest_nice)
+    set acp_out.guest_nice to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.user, acp_out.nice)
+    set acp_out.total to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.total, acp_out.system)
+    set acp_out.total to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.total, acp_out.idle)
+    set acp_out.total to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.total, acp_out.iowait)
+    set acp_out.total to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.total, acp_out.irq)
+    set acp_out.total to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.total, acp_out.softirq)
+    set acp_out.total to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.total, acp_out.steal)
+    set acp_out.total to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.user, acp_out.nice)
+    set acp_out.busy to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.busy, acp_out.system)
+    set acp_out.busy to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.busy, acp_out.irq)
+    set acp_out.busy to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.busy, acp_out.softirq)
+    set acp_out.busy to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
+    set acp_sum to sane_proc_sum(acp_out.busy, acp_out.steal)
+    set acp_out.busy to acp_sum.value
+    if acp_sum.overflow is yes then
+        set acp_out.invalid to yes
+    end
     give back acp_out
 end
 to find_core(fcr_cores, fcr_name)
@@ -1404,6 +2051,19 @@ to sorted_slot_has(ssh_slots, ssh_slot)
     give back no
 end
 to sorted_slot_insert(ssi_slots, ssi_slot)
+    if length(ssi_slots) is 0 then
+        give back [ssi_slot]
+    end
+    if ssi_slot > ssi_slots[length(ssi_slots) - 1] then
+        give back push(ssi_slots, ssi_slot)
+    end
+    if ssi_slot < ssi_slots[0] then
+        set ssi_fast to [ssi_slot]
+        for each ssi_old in ssi_slots
+            set ssi_fast to push(ssi_fast, ssi_old)
+        end
+        give back ssi_fast
+    end
     set ssi_out to []
     set ssi_i to 0
     set ssi_inserted to no
@@ -1509,7 +2169,7 @@ to core_usages(cusg_previous, cusg_current)
 end
 // ---- /proc/meminfo -------------------------------------------------------
 to parse_meminfo(pmi_value)
-    set pmi_memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0, cache: 0, swap_used: 0, swap_percent: 0, invalid: no}
+    set pmi_memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0, cache: 0, swap_used: 0, swap_percent: 0, has_mem_total: no, has_mem_free: no, has_mem_available: no, invalid: no}
     set pmi_invalid to no
     if is_text(pmi_value) is no then
         give back pmi_memory
@@ -1520,10 +2180,18 @@ to parse_meminfo(pmi_value)
     end
     set pmi_seen to []
     set pmi_committed to []
-    for each pmi_line in split_lines(pmi_value)
+    set pmi_split to split_lines_status(pmi_value)
+    if pmi_split.truncated is yes then
+        set pmi_invalid to yes
+    end
+    for each pmi_line in pmi_split.lines
         set pmi_pair to split_key_value(pmi_line)
         set pmi_key to pmi_pair.key
-        set pmi_words to split_words(pmi_pair.value)
+        set pmi_words_split to split_words_status(pmi_pair.value)
+        set pmi_words to pmi_words_split.words
+        if pmi_words_split.truncated is yes then
+            set pmi_invalid to yes
+        end
         if pmi_key is not "" and has_control_chars(pmi_key) is yes then
             set pmi_invalid to yes
         end
@@ -1573,10 +2241,13 @@ to parse_meminfo(pmi_value)
                             set pmi_committed to push(pmi_committed, pmi_key)
                             if pmi_key is "MemTotal" then
                                 set pmi_memory.total to pmi_amount
+                                set pmi_memory.has_mem_total to yes
                             else if pmi_key is "MemFree" then
                                 set pmi_memory.free to pmi_amount
+                                set pmi_memory.has_mem_free to yes
                             else if pmi_key is "MemAvailable" then
                                 set pmi_memory.available to pmi_amount
+                                set pmi_memory.has_mem_available to yes
                             else if pmi_key is "Buffers" then
                                 set pmi_memory.buffers to pmi_amount
                             else if pmi_key is "Cached" then
@@ -1598,7 +2269,9 @@ to parse_meminfo(pmi_value)
             end
         end
     end
-    if pmi_memory.available <= 0 then
+    if pmi_memory.has_mem_available is no then
+        // Fall back to MemFree only when MemAvailable was absent/invalid; an
+        // explicit MemAvailable: 0 means genuinely zero available memory.
         set pmi_memory.available to pmi_memory.free
     end
     set pmi_memory.used to saturated_add(pmi_memory.total, -pmi_memory.available)
@@ -1631,7 +2304,25 @@ to parse_meminfo(pmi_value)
 end
 // ---- /proc/loadavg and /proc/uptime -------------------------------------
 to parse_loadavg(pla_value)
-    set pla_words to split_words(pla_value)
+    set pla_empty to {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}
+    if is_text(pla_value) is no then
+        give back pla_empty
+    end
+    // Enforce the proc byte ceiling before the tokenizer runs. split_words
+    // itself scans at most CORE_MAX_WORD_SCAN_CHARS bytes, but converting a
+    // caller-supplied multi-hundred-MB string to bytes first is unbounded, so
+    // oversized input fails closed before any allocation-heavy tokenization.
+    if length(bytes.from_text(pla_value)) > CORE_MAX_PROC_BYTES then
+        give back pla_empty
+    end
+    set pla_split to split_words_status(pla_value)
+    // A truncated token stream can silently drop or shorten fields (for
+    // example a huge last-pid token); reject it instead of returning a
+    // partially parsed load record.
+    if pla_split.truncated is yes then
+        give back pla_empty
+    end
+    set pla_words to pla_split.words
     set pla_last_pid to 0
     if length(pla_words) > 4 then
         set pla_last_text to pla_words[4]
@@ -1668,7 +2359,11 @@ to parse_uptime(pup_value)
     if length(bytes.from_text(pup_value)) > CORE_MAX_PROC_BYTES then
         give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
     end
-    set pup_words to split_words(pup_value)
+    set pup_split to split_words_status(pup_value)
+    if pup_split.truncated is yes then
+        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+    end
+    set pup_words to pup_split.words
     // /proc/uptime has at most two numeric fields (uptime, idle); reject
     // extra-token rows rather than silently parsing only the leading token.
     if length(pup_words) < 1 or length(pup_words) > 2 then
@@ -1689,6 +2384,27 @@ to initial_history(ihs_capacity)
     set ihs_capacity_safe to clamp(math.floor(finite_or(ihs_capacity, 1)), 1, CORE_MAX_HISTORY_CAPACITY)
     give back {capacity: ihs_capacity_safe, cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), saves: 0, errors: 0, loads: 0, corruptions: 0}
 end
+to sanitize_history_value(shv_value)
+    // History samples are finite percentages in 0..100 for checkpoint_valid.
+    // Map non-finite/non-numeric/negative input to 0 and clamp finite values
+    // above 100 so crafted views cannot poison in-memory history.
+    if is_number(shv_value) is no then
+        give back 0
+    end
+    if shv_value is not shv_value then
+        give back 0
+    end
+    if shv_value < 0 then
+        give back 0
+    end
+    if shv_value >= MAX_FINITE_NUMBER then
+        give back 0
+    end
+    if shv_value > 100 then
+        give back 100
+    end
+    give back shv_value
+end
 to append_sample(asp_values, asp_value, asp_capacity)
     set asp_values_safe to asp_values
     if is_list(asp_values_safe) is no then
@@ -1703,11 +2419,12 @@ to append_sample(asp_values, asp_value, asp_capacity)
     set asp_index to 0
     for each asp_item in asp_values_safe
         if asp_index >= asp_start then
-            set asp_out to push(asp_out, asp_item)
+            set asp_out to push(asp_out, sanitize_history_value(asp_item))
         end
         set asp_index to asp_index + 1
     end
-    set asp_out to push(asp_out, asp_value)
+    set asp_value_safe to sanitize_history_value(asp_value)
+    set asp_out to push(asp_out, asp_value_safe)
     give back asp_out
 end
 to max_history_cores(mhc_capacity)
@@ -1736,6 +2453,7 @@ to update_core_history(uch_previous, uch_cores, uch_capacity)
         set uch_cores_safe to []
     end
     set uch_out to []
+    set uch_seen to []
     set uch_max_cores to max_history_cores(uch_capacity)
     set uch_scanned to 0
     for each uch_core in uch_cores_safe
@@ -1744,20 +2462,31 @@ to update_core_history(uch_previous, uch_cores, uch_capacity)
         end
         set uch_scanned to uch_scanned + 1
         if length(uch_out) < uch_max_cores and is_record(uch_core) then
-            set uch_name to BtopState.field(uch_core, "name", "cpu0")
-            if is_text(uch_name) is no then
-                set uch_name to "cpu0"
-            end
-            set uch_values to []
-            set uch_prior to find_core(uch_previous_safe, uch_name)
-            if uch_prior is not nothing then
-                set uch_prior_values to BtopState.field(uch_prior, "values", nothing)
-                if is_record(uch_prior) and is_list(uch_prior_values) then
-                    set uch_values to uch_prior_values
+            set uch_name to BtopState.field(uch_core, "name", nothing)
+            // Only canonical logical core IDs (cpu0, cpu1, ...) may enter
+            // persisted history; noncanonical/control/non-text names are
+            // dropped rather than carried until checkpoint validation fails.
+            if is_text(uch_name) is yes and is_core_name(uch_name) is yes then
+                set uch_duplicate to no
+                for each uch_seen_name in uch_seen
+                    if uch_seen_name is uch_name then
+                        set uch_duplicate to yes
+                    end
+                end
+                if uch_duplicate is no then
+                    set uch_seen to push(uch_seen, uch_name)
+                    set uch_values to []
+                    set uch_prior to find_core(uch_previous_safe, uch_name)
+                    if uch_prior is not nothing then
+                        set uch_prior_values to BtopState.field(uch_prior, "values", nothing)
+                        if is_list(uch_prior_values) is yes then
+                            set uch_values to uch_prior_values
+                        end
+                    end
+                    set uch_next to append_sample(uch_values, BtopState.field(uch_core, "usage", 0), uch_capacity)
+                    set uch_out to push(uch_out, {name: uch_name, values: uch_next})
                 end
             end
-            set uch_next to append_sample(uch_values, BtopState.field(uch_core, "usage", 0), uch_capacity)
-            set uch_out to push(uch_out, {name: uch_name, values: uch_next})
         end
     end
     give back uch_out
@@ -1851,7 +2580,8 @@ to collect_snapshot_from(csf_root)
     set csf_uptime_file to read_text_status(proc_file(csf_root_path, "uptime"))
     set csf_stat_text to csf_stat_file.text
     set csf_meminfo_text to csf_meminfo_file.text
-    set csf_parsed to parse_cpu_lines(split_lines(csf_stat_text))
+    set csf_stat_split to split_lines_status(csf_stat_text)
+    set csf_parsed to parse_cpu_lines(csf_stat_split.lines)
     set csf_memory to parse_meminfo(csf_meminfo_text)
     set csf_load to parse_loadavg(csf_load_file.text)
     set csf_uptime to parse_uptime(csf_uptime_file.text)
@@ -1887,6 +2617,9 @@ to collect_snapshot_from(csf_root)
     if csf_stat_text is not "" and csf_parsed.cores_truncated is yes then
         set csf_degraded to yes
     end
+    if csf_stat_split.truncated is yes then
+        set csf_degraded to yes
+    end
     if csf_stat_text is not "" and csf_parsed.sanitized_names is yes then
         set csf_degraded to yes
     end
@@ -1900,10 +2633,10 @@ to collect_snapshot_from(csf_root)
         set csf_degraded to yes
     end
     if csf_meminfo_text is not "" then
-        if csf_memory.total <= 0 then
+        if csf_memory.total <= 0 or csf_memory.has_mem_total is no then
             set csf_degraded to yes
         end
-        if not text.contains(csf_meminfo_text, "MemFree:") and not text.contains(csf_meminfo_text, "MemAvailable:") then
+        if csf_memory.has_mem_free is no and csf_memory.has_mem_available is no then
             set csf_degraded to yes
         end
     end
@@ -1922,7 +2655,11 @@ to collect_snapshot_from(csf_root)
     if has_negative_number(csf_stat_text) is yes or has_negative_number(csf_meminfo_text) is yes then
         set csf_degraded to yes
     end
-    set csf_load_words to split_words(csf_load_file.text)
+    set csf_load_split to split_words_status(csf_load_file.text)
+    set csf_load_words to csf_load_split.words
+    if csf_load_split.truncated is yes then
+        set csf_degraded to yes
+    end
     if length(csf_load_words) is not 5 then
         set csf_degraded to yes
     else
@@ -1958,7 +2695,11 @@ to collect_snapshot_from(csf_root)
     if math.floor(csf_load.running) is not csf_load.running or math.floor(csf_load.total_tasks) is not csf_load.total_tasks or math.floor(csf_load.last_pid) is not csf_load.last_pid then
         set csf_degraded to yes
     end
-    set csf_uptime_words to split_words(csf_uptime_file.text)
+    set csf_uptime_split to split_words_status(csf_uptime_file.text)
+    set csf_uptime_words to csf_uptime_split.words
+    if csf_uptime_split.truncated is yes then
+        set csf_degraded to yes
+    end
     if length(csf_uptime_words) is not 2 then
         set csf_degraded to yes
     else
@@ -2002,6 +2743,9 @@ to collect_snapshot_from(csf_root)
     end
     if csf_parsed.cores_truncated is yes then
         set csf_errors to push(csf_errors, "core count exceeded " + to_text(CORE_MAX_CORES) + " limit in stat")
+    end
+    if csf_stat_split.truncated is yes then
+        set csf_errors to push(csf_errors, "stat exceeded " + to_text(CORE_MAX_PROC_LINES) + " line limit")
     end
     if csf_parsed.sanitized_names is yes then
         set csf_errors to push(csf_errors, "control characters sanitized in core names")
@@ -2321,25 +3065,65 @@ to cycle_focus(cfc_focus)
     end
     give back "cpu"
 end
-to keep_cores_visible(kcv_state, kcv_count)
-    set kcv_cloned to clone_record(kcv_state)
-    if is_record(kcv_cloned) is no then
-        give back kcv_state
+to clone_failure_state(cfs_state, cfs_reason, cfs_running_override)
+    import BtopState
+    if is_record(cfs_state) is no then
+        give back nothing
     end
-    set kcv_state to kcv_cloned
-    if kcv_count <= 0 then
-        set kcv_state.core_offset to 0
-        give back kcv_state
+    // Never return the aliased input record when cloning fails: build a fresh,
+    // bounded state with an explicit error message so node-budget pressure is
+    // visible in the UI instead of silently dropping every keypress.
+    set cfs_focus to BtopState.field(cfs_state, "focus", "cpu")
+    if cfs_focus is not "cpu" and cfs_focus is not "memory" and cfs_focus is not "system" then
+        set cfs_focus to "cpu"
     end
-    set kcv_state.core_offset to clamp(kcv_state.core_offset, 0, larger(0, kcv_count - kcv_state.page_size))
-    give back kcv_state
+    set cfs_style to BtopState.field(cfs_state, "style", "block")
+    if cfs_style is not "block" and cfs_style is not "ascii" then
+        set cfs_style to "block"
+    end
+    set cfs_width to clamp(math.floor(finite_or(BtopState.field(cfs_state, "width", 52), 52)), 20, RENDER_MAX_WIDTH)
+    set cfs_page_size to clamp(math.floor(finite_or(BtopState.field(cfs_state, "page_size", 8), 8)), 1, RENDER_MAX_PAGE)
+    set cfs_core_offset to clamp(math.floor(finite_or(BtopState.field(cfs_state, "core_offset", 0), 0)), 0, 1000000)
+    set cfs_running to BtopState.field(cfs_state, "running", yes)
+    if cfs_running is not yes then
+        set cfs_running to no
+    end
+    if cfs_running_override is not nothing then
+        if cfs_running_override is yes then
+            set cfs_running to yes
+        else
+            set cfs_running to no
+        end
+    end
+    set cfs_reason_text to "state update failed"
+    if is_text(cfs_reason) is yes then
+        if text.trim(cfs_reason) is not "" then
+            set cfs_reason_text to "state update failed: " + cfs_reason
+        end
+    end
+    set cfs_message to truncate_display_text(bounded_error_text(cfs_reason_text), MAX_MESSAGE_TEXT_LENGTH)
+    give back {focus: cfs_focus, show_help: no, paused: yes, running: cfs_running, width: cfs_width, page_size: cfs_page_size, core_offset: cfs_core_offset, message: cfs_message, style: cfs_style, degraded: yes}
 end
-to apply_key(aky_state, aky_key, aky_core_count)
-    set aky_cloned to clone_record(aky_state)
-    if is_record(aky_cloned) is no then
-        give back aky_state
+to keep_cores_visible_with_clone_limit(kcvl_state, kcvl_count, kcvl_limit)
+    import BtopState
+    set kcvl_checked to BtopState.clone_state_structural_with_limit(kcvl_state, kcvl_limit)
+    if kcvl_checked.ok is no or is_record(kcvl_checked.value) is no then
+        give back clone_failure_state(kcvl_state, "clone budget exhausted while scrolling", nothing)
     end
-    set aky_state to aky_cloned
+    set kcvl_state to kcvl_checked.value
+    if kcvl_count <= 0 then
+        set kcvl_state.core_offset to 0
+        give back kcvl_state
+    end
+    set kcvl_state.core_offset to clamp(kcvl_state.core_offset, 0, larger(0, kcvl_count - kcvl_state.page_size))
+    give back kcvl_state
+end
+to keep_cores_visible(kcv_state, kcv_count)
+    import BtopState
+    give back keep_cores_visible_with_clone_limit(kcv_state, kcv_count, BtopState.clone_node_budget())
+end
+to apply_key_with_clone_limit(aky_state, aky_key, aky_core_count, aky_limit)
+    import BtopState
     set aky_key_safe to aky_key
     if is_text(aky_key_safe) is no then
         set aky_key_safe to "q"
@@ -2352,7 +3136,19 @@ to apply_key(aky_state, aky_key, aky_core_count)
         set aky_key_safe to text.slice(aky_key_safe, 0, MAX_KEY_TEXT_LENGTH)
     end
     set aky_command to text.lowercase(text.trim(aky_key_safe))
+    set aky_quit_key to no
     if aky_command is "q" or aky_command is "quit" or aky_command is "exit" or aky_command is "" then
+        set aky_quit_key to yes
+    end
+    set aky_cloned to BtopState.clone_state_structural_with_limit(aky_state, aky_limit)
+    if aky_cloned.ok is no or is_record(aky_cloned.value) is no then
+        if aky_quit_key is yes then
+            give back clone_failure_state(aky_state, "clone budget exhausted", no)
+        end
+        give back clone_failure_state(aky_state, "clone budget exhausted", yes)
+    end
+    set aky_state to aky_cloned.value
+    if aky_quit_key is yes then
         set aky_state.running to no
         give back aky_state
     end
@@ -2402,6 +3198,10 @@ to apply_key(aky_state, aky_key, aky_core_count)
         set aky_state.message to truncate_display_text("Unknown key: " + aky_command, MAX_MESSAGE_TEXT_LENGTH)
     end
     give back keep_cores_visible(aky_state, aky_core_count)
+end
+to apply_key(aky_state, aky_key, aky_core_count)
+    import BtopState
+    give back apply_key_with_clone_limit(aky_state, aky_key, aky_core_count, BtopState.clone_node_budget())
 end
 // ---- Rendering -----------------------------------------------------------
 to safe_render_state(srs_state)
@@ -2714,7 +3514,9 @@ to render_screen(rsc_view, rsc_state)
     set rsc_lines to push(rsc_lines, fit(rsc_status, rsc_state.width))
     set rsc_clean_lines to []
     for each rsc_clean_line in rsc_lines
-        set rsc_clean_lines to push(rsc_clean_lines, sanitize_display_text(rsc_clean_line))
+        // Keep ZWJ only inside emoji clusters; the display-safe sanitizer
+        // validates cluster context instead of stripping or over-expanding.
+        set rsc_clean_lines to push(rsc_clean_lines, sanitize_display_text_preserving_zwj(rsc_clean_line))
     end
     give back text.join(rsc_clean_lines, "\n")
 end
@@ -2734,18 +3536,36 @@ to parse_numeric_option(pno_options, pno_name, pno_value)
         give back pno_options
     end
     if pno_name is "interval" then
+        // Keep the raw value so the caller-visible effective config still
+        // clamps defensively, but reject values that would be silently
+        // changed. Interval 0 is the documented "no delay" one-shot value.
         set pno_options.interval to pno_number
+        if pno_number < 0 or pno_number > 3600 or (pno_number > 0 and pno_number < CORE_MIN_INTERVAL) then
+            set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
+        end
     else if pno_name is "width" then
         set pno_options.width to pno_number
+        if pno_number < 20 or pno_number > RENDER_MAX_WIDTH or math.floor(pno_number) is not pno_number then
+            set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
+        end
     else if pno_name is "page-size" then
         set pno_options.page_size to pno_number
+        if pno_number < 1 or pno_number > RENDER_MAX_PAGE or math.floor(pno_number) is not pno_number then
+            set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
+        end
     else if pno_name is "capacity" then
         set pno_options.capacity to pno_number
         set pno_options.capacity_explicit to yes
+        if pno_number < 1 or pno_number > CORE_MAX_HISTORY_CAPACITY or math.floor(pno_number) is not pno_number then
+            set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
+        end
     else if pno_name is "lock-stale-age" then
         set pno_options.lock_stale_age to pno_number
+        if pno_number < 0 or pno_number > 604800 or math.floor(pno_number) is not pno_number then
+            set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
+        end
     else if pno_name is "max-refreshes" then
-        if pno_number > CORE_MAX_REFRESHES then
+        if pno_number < 0 or pno_number > CORE_MAX_REFRESHES or math.floor(pno_number) is not pno_number then
             set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
         else
             set pno_options.max_refreshes to pno_number
@@ -2907,7 +3727,14 @@ to sanitize_options(sop_options)
         set sop_options.style to "block"
     end
     set sop_options.lock_stale_age to clamp(math.floor(number_or(sop_options.lock_stale_age, 0)), 0, 604800)
-    set sop_options.max_refreshes to clamp(math.floor(finite_or(number_or(sop_options.max_refreshes, 0), 0)), 0, CORE_MAX_REFRESHES)
+    set sop_max_refreshes_raw to finite_or(number_or(sop_options.max_refreshes, nothing), nothing)
+    if sop_max_refreshes_raw is nothing then
+        set sop_max_refreshes_raw to 0
+    else if sop_max_refreshes_raw < 0 or math.floor(sop_max_refreshes_raw) is not sop_max_refreshes_raw then
+        set sop_options to add_option_error(sop_options, "invalid value for --max-refreshes: " + bounded_error_text(sop_options.max_refreshes))
+        set sop_max_refreshes_raw to 0
+    end
+    set sop_options.max_refreshes to clamp(math.floor(sop_max_refreshes_raw), 0, CORE_MAX_REFRESHES)
     if is_text(sop_options.history) then
         set sop_options.history to text.trim(sop_options.history)
         if sop_options.history is "" then
@@ -2976,27 +3803,59 @@ to sanitize_options(sop_options)
 end
 to parse_args(par_arg)
     set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, force: no, use_lock: yes, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, summary: no, dump_config: no, repair: no, check_state: no, clean_temps: no, errors: []}
+    // Cap both argument count and aggregate argument bytes before option
+    // parsing so an argv flood cannot amplify clone_record/add_option_error
+    // work across tens of thousands of entries.
+    set par_arg_list to par_arg
+    if is_list(par_arg_list) is no then
+        set par_options to add_option_error(par_options, "argument list must be a list")
+        set par_arg_list to []
+    end
+    set par_arg_total to 0
+    set par_arg_overflow to no
+    set par_arg_scan to 0
+    while par_arg_scan < length(par_arg_list) and par_arg_overflow is no
+        if par_arg_scan >= CORE_MAX_ARGS then
+            set par_arg_overflow to yes
+        else
+            set par_arg_scan_value to par_arg_list[par_arg_scan]
+            if is_text(par_arg_scan_value) is no then
+                set par_arg_total to par_arg_total + 1
+            else
+                set par_arg_scan_chars to length(par_arg_scan_value)
+                if par_arg_scan_chars > CORE_MAX_ARG_BYTES - par_arg_total then
+                    set par_arg_overflow to yes
+                else
+                    set par_arg_total to par_arg_total + par_arg_scan_chars
+                end
+            end
+            if par_arg_overflow is no then
+                set par_arg_scan to par_arg_scan + 1
+            end
+        end
+    end
+    set par_arg_limit to par_arg_scan
     set par_index to 0
-    while par_index < length(par_arg)
-        set par_argument to par_arg[par_index]
+    while par_index < par_arg_limit
+        set par_argument to par_arg_list[par_index]
         set par_next to ""
-        set par_has_next to par_index + 1 < length(par_arg)
+        set par_has_next to par_index + 1 < par_arg_limit
         if par_has_next then
-            set par_next to par_arg[par_index + 1]
+            set par_next to par_arg_list[par_index + 1]
             if text.starts_with(par_next, "--") then
                 set par_has_next to no
             end
         end
         if par_argument is "--" then
             set par_index to par_index + 1
-            while par_index < length(par_arg) and length(par_options.errors) < CORE_MAX_ERRORS - 1
-                set par_options to add_option_error(par_options, "unexpected argument: " + bounded_error_text(par_arg[par_index]))
+            while par_index < par_arg_limit and length(par_options.errors) < CORE_MAX_ERRORS - 1
+                set par_options to add_option_error(par_options, "unexpected argument: " + bounded_error_text(par_arg_list[par_index]))
                 set par_index to par_index + 1
             end
-            if par_index < length(par_arg) then
+            if par_index < par_arg_limit then
                 set par_options to add_option_error(par_options, "additional unexpected arguments omitted")
             end
-            set par_index to length(par_arg)
+            set par_index to par_arg_limit
         else if par_argument is "--once" or par_argument is "-1" then
             set par_options.once to yes
         else if par_argument is "--json" then
@@ -3135,6 +3994,30 @@ to parse_args(par_arg)
         end
         set par_index to par_index + 1
     end
+    if par_arg_overflow is yes then
+        // Preserve the earliest concrete errors while ensuring an argv flood
+        // always reports that the argument list was capped.
+        set par_overflow_message to "argument list exceeds limit; additional errors omitted"
+        if length(par_options.errors) < CORE_MAX_ERRORS - 1 then
+            set par_options to add_option_error(par_options, par_overflow_message)
+        else
+            // Keep the earliest concrete errors, slot the cap warning before
+            // the terminal overflow marker that bounded_errors_list appends.
+            set par_overflow_errors to []
+            set par_overflow_index to 0
+            while par_overflow_index < CORE_MAX_ERRORS - 2 and par_overflow_index < length(par_options.errors)
+                set par_overflow_errors to push(par_overflow_errors, par_options.errors[par_overflow_index])
+                set par_overflow_index to par_overflow_index + 1
+            end
+            set par_overflow_errors to push(par_overflow_errors, par_overflow_message)
+            if length(par_options.errors) >= CORE_MAX_ERRORS then
+                set par_overflow_errors to push(par_overflow_errors, par_options.errors[CORE_MAX_ERRORS - 1])
+            else
+                set par_overflow_errors to push(par_overflow_errors, par_options.errors[CORE_MAX_ERRORS - 2])
+            end
+            set par_options.errors to par_overflow_errors
+        end
+    end
     give back sanitize_options(par_options)
 end
 to help_text()
@@ -3181,6 +4064,20 @@ to trim_history_capacity(thc_history, thc_capacity)
     set thc_history.cores to thc_cores
     give back thc_history
 end
+to ensure_run_session(ers_options)
+    import BtopState
+    set ers_session to BtopState.field(ers_options, "session", nothing)
+    if is_text(ers_session) is yes then
+        if text.trim(ers_session) is not "" and has_control_chars(ers_session) is no and length(ers_session) <= 256 then
+            give back ers_session
+        end
+    end
+    set ers_root to BtopState.field(ers_options, "proc_root", "/proc")
+    if is_text(ers_root) is no then
+        set ers_root to "/proc"
+    end
+    give back BtopState.new_session(BtopState.current_pid(ers_root))
+end
 to open_history(oh_options)
     import BtopState
     set oh_history to initial_history(oh_options.capacity)
@@ -3202,7 +4099,12 @@ to open_history(oh_options)
     if oh_options.capacity_explicit is yes then
         set oh_history to trim_history_capacity(oh_history, oh_options.capacity)
     end
-    set oh_history.session to BtopState.new_session(BtopState.current_pid(oh_options.proc_root))
+    // Use one canonical session per run: main_with_args / run_tui / once_result
+    // place the session used for lock ownership on the options record, and
+    // open_history stamps that same session into persisted history so lock and
+    // checkpoint ownership can be correlated during recovery.
+    set oh_session to ensure_run_session(oh_options)
+    set oh_history.session to oh_session
     set oh_loaded.history to oh_history
     give back {history: oh_history, loaded: oh_loaded}
 end
@@ -3427,7 +4329,7 @@ to reset_history(rsh_options)
         try
             files.delete(rsh_options.history)
             set rsh_deleted to yes
-        catch rsh_error of Error rsh_problem
+        catch error of Error rsh_problem
             give back {ok: no, deleted: no, message: "cannot reset history " + rsh_options.history + ": " + rsh_problem.message}
         end
         if BtopState.path_stat_status(rsh_options.history).ok is yes then
@@ -3441,7 +4343,7 @@ to reset_history(rsh_options)
         end
         try
             files.delete(rsh_backup_path)
-        catch rsh_backup_error of Error rsh_backup_problem
+        catch error of Error rsh_backup_problem
             give back {ok: no, deleted: rsh_deleted, message: "cannot reset history backup " + rsh_backup_path + ": " + rsh_backup_problem.message}
         end
         if BtopState.path_stat_status(rsh_backup_path).ok is yes then
@@ -3620,6 +4522,7 @@ to repair_history(rph_options, rph_loaded)
 end
 to once_result(ocr_options)
     import BtopState
+    set ocr_options.session to ensure_run_session(ocr_options)
     set ocr_opened to open_history(ocr_options)
     set ocr_view to collect_view_from(ocr_opened.history, ocr_options.interval, ocr_options.proc_root)
     set ocr_view to apply_recovery_errors(ocr_view, ocr_opened.loaded)
@@ -3675,6 +4578,7 @@ to run_once(ron_options)
 end
 to run_tui(rtu_options)
     import BtopState
+    set rtu_options.session to ensure_run_session(rtu_options)
     set rtu_opened to open_history(rtu_options)
     set rtu_view to collect_view_from(rtu_opened.history, rtu_options.interval, rtu_options.proc_root)
     set rtu_view to apply_recovery_errors(rtu_view, rtu_opened.loaded)
@@ -3807,7 +4711,7 @@ to main_with_args(mwa_args)
                 set mnt_run_result to {ok: mnt_tui_result.ok, status: BtopState.field(mnt_tui_result, "status", 0), message: sanitize_display_text(BtopState.field(mnt_tui_result, "message", ""))}
             end
         end
-    catch mnt_error of Error mnt_problem
+    catch error of Error mnt_problem
         set mnt_problem_message to sanitize_display_text(mnt_problem.message)
         console.error("Error: " + mnt_problem_message)
         set mnt_run_result to {ok: no, status: 1, message: mnt_problem_message}
@@ -3832,9 +4736,15 @@ to exit_code(exc_result)
             else if text.trim(exc_message) is "" then
                 set exc_message to "command failed"
             end
-            // Redblue has no process-exit/status API; deliberately trigger a
-            // runtime assertion failure so a failed CLI result exits non-zero.
-            assert(no, "btop-rb: " + exc_message)
+            // Redblue exposes no process-exit/status API (BTOP-004). Trigger a
+            // numeric-conversion runtime error with a bounded, sanitized
+            // diagnostic rather than assert() so failure paths do not dump an
+            // assertion stack or raw caller-controlled text.
+            set exc_safe_message to bounded_error_text(sanitize_display_text(exc_message))
+            if text.trim(exc_safe_message) is "" then
+                set exc_safe_message to "command failed"
+            end
+            set exc_exit_trigger to to_number("btop-rb: " + exc_safe_message)
         end
     end
     give back 0

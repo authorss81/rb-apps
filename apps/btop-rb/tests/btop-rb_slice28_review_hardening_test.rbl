@@ -1,0 +1,302 @@
+// Btop-rb Slice 28 review hardening: capacity/config round-trip invariant,
+// single canonical session across lock and checkpoint, non-assert exit
+// failure, and explicit degraded state when cloning the key state fails.
+
+test "btop slice28: capacity/config round-trip survives default-capacity reload"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s28_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_1 + "-btop-s28-capacity.ckpt"
+    BtopState.remove_file_quiet(s28_path)
+    BtopState.remove_file_quiet(s28_path + ".bak")
+    set s28_history to btop_core.initial_history(4)
+    set s28_history to btop_core.update_history(s28_history, 10, 20, 30, [])
+    set s28_history to btop_core.update_history(s28_history, 20, 30, 40, [])
+    set s28_options to btop_core.parse_args(["--capacity=4", "--history=" + s28_path, "--interval=0", "--no-lock"])
+    expect BtopState.save_checkpoint(s28_path, s28_history, s28_options).ok to be yes
+    // Reload and persist without an explicit --capacity: the CLI option still
+    // holds the default 60 but the loaded history capacity is 4. The saved
+    // config capacity must match the payload capacity or the next read fails.
+    set s28_reload to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--no-lock"])
+    expect s28_reload.ok to be yes
+    expect s28_reload.status to be 0
+    set s28_read to BtopState.read_checkpoint(s28_path)
+    expect s28_read.ok to be yes
+    expect s28_read.payload.payload.capacity to be 4
+    expect s28_read.payload.config.capacity to be 4
+    expect length(s28_read.payload.payload.cpu) to be 3
+    // Direct payload construction with a mismatched option capacity still
+    // pairs config.capacity to the history capacity.
+    set s28_default_opts to btop_core.parse_args(["--interval=0", "--no-lock"])
+    set s28_payload to BtopState.checkpoint_payload(btop_core.initial_history(4), s28_default_opts)
+    expect BtopState.checkpoint_valid(s28_payload) to be yes
+    expect s28_payload.config.capacity to be 4
+    expect s28_payload.payload.capacity to be 4
+    // Explicit capacity trimming remains valid and round-trips.
+    expect BtopState.save_checkpoint(s28_path, s28_history, s28_options).ok to be yes
+    set s28_trimmed to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--capacity=2", "--no-lock"])
+    expect s28_trimmed.ok to be yes
+    set s28_trim_read to BtopState.read_checkpoint(s28_path)
+    expect s28_trim_read.ok to be yes
+    expect s28_trim_read.payload.payload.capacity to be 2
+    expect s28_trim_read.payload.config.capacity to be 2
+    expect length(s28_trim_read.payload.payload.cpu) to be 2
+    BtopState.remove_file_quiet(s28_path)
+    BtopState.remove_file_quiet(s28_path + ".bak")
+end
+
+test "btop slice28: one canonical session covers lock options and history"
+    set tmp_run_nonce_2 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s28_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_2 + "-btop-s28-session.ckpt"
+    BtopState.remove_file_quiet(s28_path)
+    BtopState.remove_file_quiet(s28_path + ".bak")
+    set s28_options to btop_core.parse_args(["--capacity=2", "--history=" + s28_path, "--interval=0", "--no-lock"])
+    set s28_options.session to "canonical-session-s28"
+    set s28_opened to btop_core.open_history(s28_options)
+    expect s28_opened.history.session to be "canonical-session-s28"
+    expect s28_options.session to be "canonical-session-s28"
+    set s28_view to btop_core.collect_view_from(s28_opened.history, 0, "tests/fixtures/proc")
+    set s28_view to btop_core.persist_view(s28_options, s28_view)
+    expect s28_view.save_ok to be yes
+    set s28_read to BtopState.read_checkpoint(s28_path)
+    expect s28_read.ok to be yes
+    expect s28_read.history.session to be "canonical-session-s28"
+    // Without a preassigned session, open_history generates a stable session
+    // that callers can reuse for lock heartbeats via ensure_run_session.
+    set s28_gen_opts to btop_core.parse_args(["--interval=0", "--no-lock"])
+    set s28_first to btop_core.open_history(s28_gen_opts)
+    expect s28_first.history.session is not "" to be yes
+    set s28_claimed to btop_core.ensure_run_session(s28_gen_opts)
+    expect s28_claimed is not "" to be yes
+    set s28_gen_opts.session to s28_claimed
+    set s28_second to btop_core.open_history(s28_gen_opts)
+    expect s28_second.history.session to be s28_claimed
+    expect btop_core.ensure_run_session(s28_gen_opts) to be s28_claimed
+    // Invalid/control-character options session falls back to a fresh one.
+    set s28_bad_opts to btop_core.parse_args(["--interval=0", "--no-lock"])
+    set s28_bad_opts.session to "evil" + bytes.text([27]) + "[2J"
+    set s28_bad_opened to btop_core.open_history(s28_bad_opts)
+    expect s28_bad_opened.history.session is not s28_bad_opts.session to be yes
+    expect btop_core.has_control_chars(s28_bad_opened.history.session) to be no
+    // End-to-end once run records a concrete session in the checkpoint.
+    BtopState.remove_file_quiet(s28_path)
+    BtopState.remove_file_quiet(s28_path + ".bak")
+    set s28_run to btop_core.main_with_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc", "--history=" + s28_path, "--capacity=2", "--no-lock"])
+    expect s28_run.ok to be yes
+    set s28_run_read to BtopState.read_checkpoint(s28_path)
+    expect s28_run_read.ok to be yes
+    expect s28_run_read.history.session is not "" to be yes
+    BtopState.remove_file_quiet(s28_path)
+    BtopState.remove_file_quiet(s28_path + ".bak")
+end
+
+test "btop slice28: exit_code fails via bounded runtime error not assert"
+    set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    expect btop_core.exit_code({ok: yes, status: 0, message: ""}) to be 0
+    set s28_fail to {ok: no, status: 1, message: "bad " + bytes.text([27]) + "[31m" + " boom"}
+    set s28_caught to ""
+    try
+        set s28_ignored to btop_core.exit_code(s28_fail)
+    catch error of Error s28_error
+        set s28_caught to s28_error.message
+    end
+    expect s28_caught is not "" to be yes
+    expect text.contains(s28_caught, "btop-rb:") to be yes
+    expect text.contains(s28_caught, "Cannot read") to be yes
+    expect text.contains(s28_caught, "bad") to be yes
+    expect text.contains(s28_caught, bytes.text([27])) to be no
+    expect text.contains(s28_caught, "assert") to be no
+    // Oversized failure messages remain bounded in the exit diagnostic.
+    set s28_huge_parts to []
+    repeat 800 times
+        set s28_huge_parts to push(s28_huge_parts, "x")
+    end
+    set s28_huge_message to text.join(s28_huge_parts, "")
+    set s28_huge_caught to ""
+    try
+        set s28_ignored2 to btop_core.exit_code({ok: no, status: 2, message: s28_huge_message})
+    catch error of Error s28_huge_error
+        set s28_huge_caught to s28_huge_error.message
+    end
+    expect s28_huge_caught is not "" to be yes
+    expect length(bytes.from_text(s28_huge_caught)) <= 1024 to be yes
+end
+
+test "btop slice28: clone exhaustion surfaces degraded state instead of freezing"
+    set tmp_run_nonce_4 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s28_state to btop_core.initial_state(52, 8)
+    set s28_failed_key to btop_core.apply_key_with_clone_limit(s28_state, "tab", 2, 1)
+    expect s28_failed_key.message is not "" to be yes
+    expect text.contains(s28_failed_key.message, "clone budget exhausted") to be yes
+    expect s28_failed_key.degraded to be yes
+    expect s28_failed_key.paused to be yes
+    expect s28_failed_key.running to be yes
+    expect s28_failed_key.focus to be "cpu"
+    expect s28_state.message to be ""
+    expect s28_state.focus to be "cpu"
+    // Quit still works under clone exhaustion rather than trapping the user.
+    set s28_failed_quit to btop_core.apply_key_with_clone_limit(s28_state, "q", 2, 1)
+    expect s28_failed_quit.running to be no
+    expect s28_failed_quit.degraded to be yes
+    expect s28_failed_quit.message is not "" to be yes
+    // Scroll helper also reports clone failure instead of silently dropping it.
+    set s28_failed_scroll to btop_core.keep_cores_visible_with_clone_limit(s28_state, 5, 1)
+    expect s28_failed_scroll.degraded to be yes
+    expect s28_failed_scroll.message is not "" to be yes
+    expect text.contains(s28_failed_scroll.message, "clone budget exhausted") to be yes
+    // Normal cloning path still behaves unchanged.
+    set s28_normal to btop_core.apply_key(s28_state, "tab", 2)
+    expect s28_normal.focus to be "memory"
+    expect s28_normal.running to be yes
+end
+
+test "btop slice28: canonical and legacy entry points import and run to exit code"
+    set tmp_run_nonce_5 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import btop_entry
+    // Real import-to-exit-code execution of the shared entry wiring used by
+    // both src/btop-rb.rbl and src/btop-rb.rb.
+    set s28_version_code to btop_entry.run_with_args(["--version"])
+    expect s28_version_code to be 0
+    set s28_once_code to btop_entry.run_with_args(["--once", "--json", "--interval=0", "--proc-root=tests/fixtures/proc", "--no-lock"])
+    expect s28_once_code to be 0
+    set s28_bad_caught to ""
+    try
+        set s28_bad_code to btop_entry.run_with_args(["--bogus-flag"])
+    catch error of Error s28_bad_error
+        set s28_bad_caught to s28_bad_error.message
+    end
+    expect s28_bad_caught is not "" to be yes
+    expect text.contains(s28_bad_caught, "btop-rb:") to be yes
+    // The on-disk entry files must delegate through the exercised module.
+    set s28_rbl to files.read("src/btop-rb.rbl")
+    set s28_rb to files.read("src/btop-rb.rb")
+    for each s28_entry in [s28_rbl, s28_rb]
+        expect text.contains(s28_entry, "import btop_entry") to be yes
+        expect text.contains(s28_entry, "btop_entry.run()") to be yes
+    end
+    set s28_version to btop_core.main_with_args(["--version"])
+    expect s28_version.ok to be yes
+    expect s28_version.status to be 0
+    set s28_once to btop_core.main_with_args(["--once", "--json", "--interval=0", "--proc-root=tests/fixtures/proc", "--no-lock"])
+    expect s28_once.ok to be yes
+    expect s28_once.status to be 0
+end
+
+test "btop slice28: invalid read limits and post-read size caps fail closed"
+    set tmp_run_nonce_6 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    set s28_nonce to text.replace(uuid.generate(), "-", "")
+    set s28_small to "/tmp/btop-rb-tmp-" + tmp_run_nonce_6 + "-btop-s28-small-" + s28_nonce + ".ckpt"
+    files.write(s28_small, "0123456789")
+    set s28_ok to BtopState.read_text_status_limited(s28_small, 10)
+    expect s28_ok.ok to be yes
+    expect s28_ok.text to be "0123456789"
+    set s28_short_limit to BtopState.read_text_status_limited(s28_small, 9)
+    expect s28_short_limit.ok to be no
+    expect s28_short_limit.text to be ""
+    expect s28_short_limit.too_large to be yes
+    for each s28_bad_limit in [nothing, "10", 0, -1, -100, 0.5]
+        set s28_bad to BtopState.read_text_status_limited(s28_small, s28_bad_limit)
+        expect s28_bad.ok to be no
+        expect s28_bad.text to be ""
+        expect s28_bad.too_large to be yes
+        expect s28_bad.message to be "invalid read limit"
+    end
+    // An oversized file is rejected as too large before any content read.
+    set s28_large to BtopState.read_text_status_limited("tests/fixtures/proc-oversize-huge/stat", 500000)
+    expect s28_large.ok to be no
+    expect s28_large.too_large to be yes
+    expect text.contains(s28_large.message, "too large") to be yes
+    files.delete(s28_small)
+end
+
+test "btop slice28: growing files and symlink swaps fail closed"
+    set tmp_run_nonce_7 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    set s28_nonce to text.replace(uuid.generate(), "-", "")
+    set s28_grow_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_7 + "-btop-s28-grow-" + s28_nonce + ".ckpt"
+    files.write(s28_grow_path, "0123456789")
+    set s28_before_grow to BtopState.path_stat_status(s28_grow_path)
+    expect s28_before_grow.ok to be yes
+    files.write(s28_grow_path, "0123456789ABCDEFGHIJ")
+    set s28_after_grow to BtopState.path_stat_status(s28_grow_path)
+    expect s28_after_grow.ok to be yes
+    expect s28_after_grow.size to be 20
+    expect BtopState.stat_identity_consistent(s28_before_grow, s28_after_grow) to be no
+    // A grown file exceeding the caller limit is rejected before use.
+    set s28_grown_capped to BtopState.read_text_status_limited(s28_grow_path, 10)
+    expect s28_grown_capped.ok to be no
+    expect s28_grown_capped.too_large to be yes
+    expect text.contains(s28_grown_capped.message, "too large") to be yes
+    expect BtopState.read_text_status_limited(s28_grow_path, 20).ok to be yes
+    // A path swapped from a regular file to a symlink cannot match the prior
+    // identity, and the symlink leaf is rejected by the limited reader.
+    set s28_before_swap to BtopState.path_stat_status(s28_grow_path)
+    set s28_sym_after to BtopState.path_stat_status("tests/fixtures/symlink-state.ckpt")
+    expect s28_before_swap.ok to be yes
+    expect s28_sym_after.ok to be yes
+    expect s28_sym_after.is_symlink to be yes
+    expect BtopState.stat_identity_consistent(s28_before_swap, s28_sym_after) to be no
+    set s28_sym_read to BtopState.read_text_status_limited("tests/fixtures/symlink-state.ckpt", 100000)
+    expect s28_sym_read.ok to be no
+    expect text.contains(s28_sym_read.message, "regular file") to be yes
+    files.delete(s28_grow_path)
+end
+
+test "btop slice28: path stat failures and leaf swaps fail closed"
+    set tmp_run_nonce_8 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    // Explicit ENOENT permits creating a missing leaf, while any other lstat
+    // failure (ENOTDIR/unknown) refuses writes.
+    set s28_nonce to text.replace(uuid.generate(), "-", "")
+    set s28_absent to "tests/fixtures/no-such-dir-s28-" + s28_nonce + "/state.ckpt"
+    expect BtopState.path_leaf_refusal(s28_absent).refuse to be no
+    set s28_enotdir to "tests/fixtures/proc/stat/child.ckpt"
+    expect BtopState.path_leaf_refusal(s28_enotdir).refuse to be yes
+    expect text.contains(BtopState.path_leaf_refusal(s28_enotdir).message, "uninspectable") to be yes
+    expect BtopState.path_leaf_refusal(nothing).refuse to be yes
+    expect BtopState.path_leaf_refusal("").refuse to be yes
+    // Parent walk also fails closed on lstat errors other than ENOENT.
+    expect BtopState.path_parent_has_symlink(s28_enotdir) to be yes
+    expect BtopState.path_parent_has_symlink("tests/fixtures/symlink-dir/stat") to be yes
+    expect BtopState.path_parent_has_symlink(s28_absent) to be no
+    // Final-component symlink, dangling symlink, and directory leaf refusal.
+    expect BtopState.path_leaf_refusal("tests/fixtures/symlink-state.ckpt").refuse to be yes
+    expect BtopState.path_leaf_refusal("tests/fixtures/dangling-state.ckpt").refuse to be yes
+    expect BtopState.path_leaf_refusal("tests/fixtures/proc").refuse to be yes
+    // One-sided volatile_proc flag and forged same-shape volatile-only halves
+    // behave consistently: both volatile yes is the only accepted exemption.
+    set s28_vol_a to {kind: "file", size: 12, is_symlink: no, volatile_proc: yes}
+    set s28_vol_b to {kind: "file", size: 12, is_symlink: no, volatile_proc: yes}
+    set s28_regular to {kind: "file", size: 12, is_symlink: no}
+    expect BtopState.stat_identity_consistent(s28_vol_a, s28_vol_b) to be yes
+    expect BtopState.stat_identity_consistent(s28_vol_a, s28_regular) to be no
+    expect BtopState.stat_identity_consistent(s28_regular, s28_vol_a) to be no
+    expect BtopState.stat_identity_matches(s28_vol_a, s28_vol_b) to be no
+end
+
+test "btop slice28: malformed meminfo spoofing cannot hide degraded state"
+    set tmp_run_nonce_9 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    // Raw substring MemFree:/MemAvailable: inside garbage lines must not
+    // satisfy the parser-tracked presence flags.
+    set s28_spoof to btop_core.collect_snapshot_from("tests/fixtures/proc-meminfo-spoof")
+    expect s28_spoof.degraded to be yes
+    expect s28_spoof.memory.has_mem_total to be yes
+    expect s28_spoof.memory.has_mem_free to be no
+    expect s28_spoof.memory.has_mem_available to be no
+    set s28_valid_parse to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB\nMemAvailable: 200 kB")
+    expect s28_valid_parse.has_mem_total to be yes
+    expect s28_valid_parse.has_mem_free to be yes
+    expect s28_valid_parse.has_mem_available to be yes
+    expect s28_valid_parse.invalid to be no
+    set s28_bad_parse to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: not-a-number kB")
+    expect s28_bad_parse.invalid to be yes
+    expect s28_bad_parse.has_mem_free to be no
+    expect s28_bad_parse.has_mem_total to be yes
+end

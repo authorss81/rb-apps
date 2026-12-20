@@ -1,0 +1,104 @@
+// Btop-rb Slice 26 review hardening: byte-safe legacy line splitting,
+// fail-closed stat identity metadata/digest binding, and strict
+// --max-refreshes validation that cannot silently disable the cap.
+
+test "btop slice26: split_lines splits validated byte slices without desync"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    // Malformed bytes decode byte-for-byte to '?' and never swallow the
+    // following ASCII bytes or merge lines.
+    expect btop_core.bytes_to_text_safe([65, 255, 66]) to be "A?B"
+    expect btop_core.bytes_to_text_safe([]) to be ""
+    expect btop_core.bytes_to_text_safe(nothing) to be ""
+    set s26_split_bytes to btop_core.split_lines_bytes([65, 255, 66, 10, 67, 192, 128, 68])
+    expect s26_split_bytes.truncated to be no
+    expect s26_split_bytes.lines to be [[65, 255, 66], [67, 192, 128, 68]]
+    expect btop_core.bytes_to_text_safe(s26_split_bytes.lines[0]) to be "A?B"
+    expect btop_core.bytes_to_text_safe(s26_split_bytes.lines[1]) to be "C??D"
+    // Valid text still splits at LF with multi-byte and trailing-empty
+    // semantics preserved.
+    expect btop_core.split_lines("") to be [""]
+    expect btop_core.split_lines("a\n\nb") to be ["a", "", "b"]
+    expect btop_core.split_lines("é\nb") to be ["é", "b"]
+    set s26_astral to bytes.text([240, 159, 152, 128])
+    expect btop_core.split_lines(s26_astral + "\n" + s26_astral) to be [s26_astral, s26_astral]
+    // Malformed byte-list input goes through the same byte-safe splitter and
+    // cannot drop bytes after an invalid byte.
+    expect btop_core.split_lines([65, 255, 66, 10, 67]) to be ["A?B", "C"]
+end
+
+test "btop slice26: invalid max-refreshes is an option error, not unlimited"
+    set tmp_run_nonce_2 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    for each s26_bad in ["-1", "-2", "-0.5", "2.5", "1000000.5"]
+        set s26_opts to btop_core.parse_args(["--max-refreshes=" + s26_bad, "--no-lock"])
+        expect length(s26_opts.errors) >= 1 to be yes
+        expect text.contains(s26_opts.errors[0], "invalid value for --max-refreshes") to be yes
+        expect s26_opts.max_refreshes to be 0
+    end
+    set s26_zero to btop_core.parse_args(["--max-refreshes=0", "--no-lock"])
+    expect length(s26_zero.errors) to be 0
+    expect s26_zero.max_refreshes to be 0
+    set s26_ok to btop_core.parse_args(["--max-refreshes=5", "--no-lock"])
+    expect length(s26_ok.errors) to be 0
+    expect s26_ok.max_refreshes to be 5
+    set s26_raw to btop_core.clone_record(s26_ok)
+    set s26_raw.max_refreshes to -3
+    set s26_raw.errors to []
+    set s26_safe to btop_core.sanitize_options(s26_raw)
+    expect s26_safe.max_refreshes to be 0
+    expect length(s26_safe.errors) >= 1 to be yes
+    expect text.contains(s26_safe.errors[0], "max-refreshes") to be yes
+end
+
+test "btop slice26: stat identity fails closed on missing metadata or shape swaps"
+    set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
+    import BtopState
+    set s26_base to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 12, digest: "digest-s26"}
+    expect BtopState.stat_identity_matches(s26_base, s26_base) to be yes
+    set s26_no_mtime to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, digest: "digest-s26"}
+    set s26_no_mode to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mtime: 12, digest: "digest-s26"}
+    // Optional metadata is enforced whenever present on both sides; absent
+    // metadata does not by itself invalidate an otherwise bound identity.
+    expect BtopState.stat_identity_matches(s26_no_mtime, s26_no_mtime) to be yes
+    expect BtopState.stat_identity_matches(s26_no_mode, s26_no_mode) to be yes
+    expect BtopState.stat_identity_matches(s26_base, s26_no_mtime) to be yes
+    expect BtopState.stat_identity_matches(s26_no_mode, s26_base) to be yes
+    set s26_changed_mtime to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 13, digest: "digest-s26"}
+    set s26_changed_mode to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 384, mtime: 12, digest: "digest-s26"}
+    expect BtopState.stat_identity_matches(s26_base, s26_changed_mtime) to be no
+    expect BtopState.stat_identity_matches(s26_base, s26_changed_mode) to be no
+    // Missing digest fails closed even when all metadata matches; a forged
+    // metadata record without digest binding is never accepted.
+    set s26_no_digest to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 12}
+    set s26_empty_digest to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 12, digest: ""}
+    set s26_number_digest to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 12, digest: 42}
+    expect BtopState.stat_identity_matches(s26_base, s26_no_digest) to be no
+    expect BtopState.stat_identity_matches(s26_no_digest, s26_base) to be no
+    expect BtopState.stat_identity_matches(s26_base, s26_empty_digest) to be no
+    expect BtopState.stat_identity_matches(s26_base, s26_number_digest) to be no
+    expect BtopState.stat_identity_consistent(s26_base, s26_no_digest) to be no
+    // Without inode/dev and without a digest, the baseline shape fallback is
+    // the historical pre/post contract; a content digest still binds swaps.
+    set s26_shape_only to {kind: "file", size: 16, is_symlink: no}
+    expect BtopState.stat_identity_consistent(s26_shape_only, s26_shape_only) to be yes
+    set s26_digest_a to {kind: "file", size: 16, is_symlink: no, digest: "digest-a"}
+    set s26_digest_b to {kind: "file", size: 16, is_symlink: no, digest: "digest-b"}
+    expect BtopState.stat_identity_consistent(s26_digest_a, s26_digest_a) to be yes
+    expect BtopState.stat_identity_consistent(s26_digest_a, s26_digest_b) to be no
+    // Real pre/post stat of a same-size content swap must fail closed.
+    set s26_nonce to text.replace(uuid.generate(), "-", "")
+    set s26_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_3 + "-btop-s26-swap-" + s26_nonce + ".ckpt"
+    set s26_first to "first-payload-0123456789"
+    set s26_second to "other-payload-9876543210"
+    files.write(s26_path, s26_first)
+    set s26_before to BtopState.path_stat_status(s26_path)
+    expect s26_before.ok to be yes
+    expect is_text(s26_before.digest) to be yes
+    expect BtopState.stat_identity_consistent(s26_before, s26_before) to be yes
+    files.write(s26_path, s26_second)
+    set s26_after_swap to BtopState.path_stat_status(s26_path)
+    expect s26_after_swap.ok to be yes
+    expect BtopState.stat_identity_consistent(s26_before, s26_after_swap) to be no
+    files.delete(s26_path)
+end

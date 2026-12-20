@@ -22,17 +22,32 @@ module BtopState
     constant LOCK_SUFFIX to ".lock"
     constant QUARANTINE_MARK to ".corrupt."
     constant MAX_STATE_BYTES to 5000000
+    // Single shared structural node budget for checkpoint JSON pre-scan and
+    // structural cloning. Keeping these equal prevents a validated checkpoint
+    // tree from exceeding the clone budget (no silent clone failure/fallback),
+    // while bounding parsing and cloning of hostile 5 MB inputs to the same
+    // ceiling. MAX_HISTORY_SAMPLES (200k) plus records/cores fits comfortably.
+    constant MAX_STATE_NODES to 1000000
     constant MAX_SANITIZE_TEXT_CHARS to 65536
     constant MAX_SANITIZE_TEXT_BYTES to 65536
     constant MAX_PID_STAT_BYTES to 4096
+    constant MAX_PID_STAT_FIELDS to 64
+    constant MAX_PID_STAT_TOKEN_LENGTH to 128
+    constant MAX_PID_STAT_SCAN_CHARS to 4096
     constant STATE_MAX_FINITE_NUMBER to 1.7976931348623157e308
     constant STATE_MAX_SAFE_INTEGER to 9007199254740991
     constant MIN_HISTORY_CAPACITY to 1
     constant MAX_HISTORY_CAPACITY to 10000
     constant MAX_PAGE_SIZE to 500
     constant MAX_WIDTH to 400
+    constant MIN_INTERVAL to 0.01
     constant MAX_INTERVAL to 3600
     constant MAX_LOCK_STALE_AGE to 604800
+    constant CONSTANT_TIME_MAX_BYTES to 1024
+    constant CONSTANT_TIME_Z16 to "0000000000000000"
+    constant CONSTANT_TIME_Z64 to CONSTANT_TIME_Z16 + CONSTANT_TIME_Z16 + CONSTANT_TIME_Z16 + CONSTANT_TIME_Z16
+    constant CONSTANT_TIME_Z256 to CONSTANT_TIME_Z64 + CONSTANT_TIME_Z64 + CONSTANT_TIME_Z64 + CONSTANT_TIME_Z64
+    constant CONSTANT_TIME_PAD_TEXT to CONSTANT_TIME_Z256 + CONSTANT_TIME_Z256 + CONSTANT_TIME_Z256 + CONSTANT_TIME_Z256
     constant QUARANTINE_KEEP to 5
     constant QUARANTINE_MAX_SUFFIX to 64
     constant MAX_CORES to 1024
@@ -49,11 +64,11 @@ module BtopState
     constant STATE_MAX_NUMBER_TEXT_LENGTH to 32
     constant MAX_TEMP_TAG_LENGTH to 32
     constant ORPHAN_SAFE_AGE to 3600
-    // Clone budget must exceed the largest validated state tree (bounded by
-    // MAX_HISTORY_SAMPLES values plus list/record wrappers, baseline, cores,
-    // and stats). Keep generous headroom so a valid near-limit checkpoint can
-    // always be cloned and never falls back to an aliased/nothing history.
-    constant MAX_CLONE_NODES to 4000000
+    // Clone budget is aligned with the JSON structural validator node budget
+    // (and exceeds the maximum validated history tree). Keep generous headroom
+    // so a valid near-limit checkpoint can always be cloned and never falls
+    // back to an aliased/nothing history.
+    constant MAX_CLONE_NODES to MAX_STATE_NODES
     constant SECURE_DESCRIPTOR_IO_AVAILABLE to no
     constant CHECKPOINT_TRUSTED to no
     constant CHECKPOINT_AUTHENTICATED to no
@@ -257,35 +272,67 @@ module BtopState
         // release remain check-then-use at the syscall boundary. Writes use
         // create_exclusive plus rename and lock release moves the directory
         // entry to a fresh exclusive name before verifying ownership.
-        give back {ok: yes, descriptor_io: no, no_follow_open: no, exclusive_create: yes, atomic_rename: yes, race_free: no, checkpoint_trusted: no, checkpoint_authenticated: no, checkpoint_trust: "untrusted", message: "path-based state I/O narrowed by lstat/create_exclusive/atomic rename, but descriptor identity binding is unavailable in core; checkpoints are untrusted input because unkeyed checksums are not authentication"}
+        give back {ok: yes, descriptor_io: no, no_follow_open: no, exclusive_create: yes, atomic_rename: yes, race_free: no, fail_closed_lstat: yes, content_digest_bound: yes, post_read_relstat: yes, checkpoint_trusted: no, checkpoint_authenticated: no, checkpoint_trust: "untrusted", message: "path-based state I/O narrowed by fail-closed lstat, content-digest binding, post-read re-lstat, create_exclusive and atomic rename, but descriptor identity binding is unavailable in core; checkpoints are untrusted input because unkeyed checksums are not authentication"}
+    end
+
+    to corruption_digest_equal(cde_left, cde_right)
+        // NON-SECURITY CORRUPTION-CHECK HELPER. Unkeyed SHA-256 digests only
+        // detect accidental corruption; they are not authentication or secret
+        // comparisons. Interpreter branches/allocations are not timing-safe,
+        // and no side-channel resistance is claimed. Bounded equal-width
+        // padding avoids variable-length early-exit string comparison only.
+        if is_text(cde_left) is no or is_text(cde_right) is no then
+            give back no
+        end
+        set cde_left_bytes to bytes.from_text(cde_left)
+        set cde_right_bytes to bytes.from_text(cde_right)
+        set cde_left_len to length(cde_left_bytes)
+        set cde_right_len to length(cde_right_bytes)
+        if cde_left_len > CONSTANT_TIME_MAX_BYTES or cde_right_len > CONSTANT_TIME_MAX_BYTES then
+            give back no
+        end
+        set cde_left_padded_text to cde_left + text.slice(CONSTANT_TIME_PAD_TEXT, 0, CONSTANT_TIME_MAX_BYTES - cde_left_len)
+        set cde_right_padded_text to cde_right + text.slice(CONSTANT_TIME_PAD_TEXT, 0, CONSTANT_TIME_MAX_BYTES - cde_right_len)
+        set cde_left_padded to bytes.from_text(cde_left_padded_text)
+        set cde_right_padded to bytes.from_text(cde_right_padded_text)
+        set cde_difference to math.abs(cde_left_len - cde_right_len)
+        set cde_index to 0
+        while cde_index < CONSTANT_TIME_MAX_BYTES
+            set cde_difference to cde_difference + math.abs(cde_left_padded[cde_index] - cde_right_padded[cde_index])
+            set cde_index to cde_index + 1
+        end
+        give back cde_difference is 0
     end
 
     to constant_time_equal(cte_left, cte_right)
-        if is_text(cte_left) is no or is_text(cte_right) is no then
-            give back no
-        end
-        set cte_left_bytes to bytes.from_text(cte_left)
-        set cte_right_bytes to bytes.from_text(cte_right)
-        set cte_difference to 0
-        set cte_left_len to length(cte_left_bytes)
-        set cte_right_len to length(cte_right_bytes)
-        if cte_left_len is not cte_right_len then
-            set cte_difference to 1
-        end
-        set cte_limit to cte_left_len
-        if cte_right_len > cte_limit then
-            set cte_limit to cte_right_len
-        end
-        set cte_index to 0
-        while cte_index < cte_limit
-            if cte_index >= cte_left_len or cte_index >= cte_right_len then
-                set cte_difference to 1
-            else if cte_left_bytes[cte_index] is not cte_right_bytes[cte_index] then
-                set cte_difference to 1
-            end
-            set cte_index to cte_index + 1
-        end
-        give back cte_difference is 0
+        // Deprecated compatibility alias. The historical name over-promised:
+        // this is NOT a constant-time or security primitive. New code must call
+        // corruption_digest_equal or checksum_corruption_equal for unkeyed
+        // corruption checks; never use it for secrets, sessions, or ownership.
+        give back corruption_digest_equal(cte_left, cte_right)
+    end
+
+    to checksum_corruption_equal(cce_left, cce_right)
+        // Clear-name alias for unkeyed checkpoint checksum corruption checks.
+        give back corruption_digest_equal(cce_left, cce_right)
+    end
+
+    to lock_enforcement_status()
+        // Explicit scope report: the PID/session lock is cooperative
+        // single-instance hygiene, NOT a security boundary. Acquisition and
+        // retirement are check-then-rename/check-then-delete at path level
+        // because Redblue exposes no descriptor-bound no-follow I/O, O_EXCL
+        // rename-no-replace, or advisory file lock. A hostile local process can
+        // create/hold a lock (denial of service) or swap the path between
+        // lstat/read/rename; stale/aged takeover can retire a live owner during
+        // a race. Release detaches by rename and verifies ownership before
+        // delete so a swapped object is retained/restored rather than removed.
+        give back {ok: yes, cooperative: yes, security_boundary: no, single_instance_security: no, race_free: no, descriptor_io: no, exclusive_create: yes, atomic_rename: yes, stale_takeover_races_live_owner: yes, hostile_local_dos: yes, message: "cooperative best-effort single-instance lock, not a security boundary; descriptor-bound locking/rename-no-replace unavailable in core so hostile local writers can DoS or race path checks; release refuses or preserves swapped objects"}
+    end
+
+    to checkpoint_budget_status()
+        // Single-source report of aligned checkpoint memory/node bounds.
+        give back {ok: yes, max_state_bytes: MAX_STATE_BYTES, max_history_samples: MAX_HISTORY_SAMPLES, max_json_nodes: MAX_STATE_NODES, max_clone_nodes: MAX_CLONE_NODES, aligned: yes}
     end
 
     to temp_tag_valid(ttv_tag)
@@ -766,7 +813,7 @@ module BtopState
                 else if jsb_byte is 44 or jsb_byte is 58 then
                     set jsb_nodes to jsb_nodes + 1
                 end
-                if jsb_nodes > 100000 then
+                if jsb_nodes > MAX_STATE_NODES then
                     give back no
                 end
             end
@@ -785,7 +832,15 @@ module BtopState
         else if is_number(bci_value) then
             // Counter clamping intentionally saturates huge finite numbers at
             // the safe-integer ceiling rather than rejecting them as fallback.
-            set bci_current to finite_number(bci_value, 0)
+            // NaN/Infinity are malformed and fail closed to a zero counter, not
+            // silently incrementing the fallback to 1.
+            set bci_current to finite_number(bci_value, nothing)
+            if bci_current is nothing then
+                give back 0
+            end
+        end
+        if is_number(bci_current) is no then
+            give back 0
         end
         if bci_current < 0 then
             give back 0
@@ -895,6 +950,19 @@ module BtopState
         give back core_slot_name_valid(con_name)
     end
 
+    to path_rejects_backslash(prb_value)
+        // One shared separator policy for every path validator: backslashes
+        // are rejected rather than silently normalized so validation and the
+        // eventual syscall always operate on identical path bytes.
+        if is_text(prb_value) is no then
+            give back yes
+        end
+        if text.contains(prb_value, "\\") is yes then
+            give back yes
+        end
+        give back no
+    end
+
     to path_has_traversal(pht_value)
         if is_text(pht_value) is no then
             give back yes
@@ -902,8 +970,10 @@ module BtopState
         if length(pht_value) > MAX_STATE_PATH_LENGTH then
             give back yes
         end
-        set pht_normalized to text.replace(pht_value, "\\", "/")
-        for each pht_segment in text.split(pht_normalized, "/")
+        if path_rejects_backslash(pht_value) is yes then
+            give back yes
+        end
+        for each pht_segment in text.split(pht_value, "/")
             if pht_segment is ".." then
                 give back yes
             end
@@ -920,6 +990,9 @@ module BtopState
         if length(pphs_value) > MAX_STATE_PATH_LENGTH then
             give back yes
         end
+        if path_rejects_backslash(pphs_value) is yes then
+            give back yes
+        end
         set pphs_clean to text.trim(pphs_value)
         if pphs_clean is "" then
             give back no
@@ -927,8 +1000,8 @@ module BtopState
         if length(bytes.from_text(pphs_clean)) > MAX_STATE_PATH_LENGTH then
             give back yes
         end
-        // Normalize separators before extracting the parent so mixed
-        // backslash/slash paths cannot skip the component symlink walk.
+        // Validate separators through the shared policy above before
+        // extracting the parent so mixed separator paths fail closed.
         set pphs_clean to text.replace(pphs_clean, "\\", "/")
         set pphs_slash to text.last_index_of(pphs_clean, "/")
         if pphs_slash is nothing then
@@ -961,11 +1034,22 @@ module BtopState
                 end
                 set pphs_have_stat to no
                 set pphs_record to nothing
+                set pphs_missing to no
                 try
                     set pphs_record to path.lstat(pphs_prefix)
                     set pphs_have_stat to yes
-                catch pphs_problem
+                catch error of Error pphs_problem
                     set pphs_have_stat to no
+                    // Do not classify failures by OS error-message text.
+                    // Re-check existence directly; any unexpected failure
+                    // leaves pphs_missing as no and fails closed below.
+                    try
+                        if files.exists(pphs_prefix) is no then
+                            set pphs_missing to yes
+                        end
+                    catch pphs_exists_probe_problem
+                        set pphs_missing to no
+                    end
                 end
                 if pphs_have_stat is yes then
                     set pphs_is_symlink to field(pphs_record, "is_symlink", no)
@@ -973,11 +1057,20 @@ module BtopState
                     if pphs_is_symlink is yes or pphs_kind is not "directory" then
                         give back yes
                     end
-                else if files.exists(pphs_prefix) is yes then
-                    // Fail closed: a component exists but lstat could not
-                    // classify it (permissions/race), so do not treat it as
-                    // a safe absent directory.
-                    give back yes
+                else
+                    // Fail closed on every lstat error other than explicit
+                    // ENOENT: permission/race/NotADirectory/NUL errors must
+                    // never be treated as a safe absent parent component.
+                    if pphs_missing is no then
+                        give back yes
+                    end
+                    try
+                        if files.exists(pphs_prefix) is yes then
+                            give back yes
+                        end
+                    catch pphs_exists_problem
+                        give back yes
+                    end
                 end
             end
         end
@@ -1016,7 +1109,7 @@ module BtopState
         if has_control_chars(pis_clean) is yes then
             give back no
         end
-        if text.contains(pis_clean, "\\") is yes then
+        if path_rejects_backslash(pis_clean) is yes then
             give back no
         end
         if path_has_traversal(pis_clean) is yes then
@@ -1048,27 +1141,17 @@ module BtopState
         give back yes
     end
 
-    to path_leaf_refusal(path_leaf_refusal_path)
-        // lstat the final component before any state write/rename. Parent
-        // components are already checked by path_valid; this closes the
-        // final-symlink and non-regular-leaf cases for history, backup, and
-        // lock paths even when --force is supplied.
-        set path_leaf_refusal_result to {refuse: no, message: ""}
-        if is_text(path_leaf_refusal_path) is no then
-            give back path_leaf_refusal_result
+    to text_is_state_printable_ascii(tspa_value)
+        if is_text(tspa_value) is no then
+            give back no
         end
-        set path_leaf_refusal_stat to path_stat_status(path_leaf_refusal_path)
-        if path_leaf_refusal_stat.ok is no then
-            give back path_leaf_refusal_result
+        set tspa_bytes to bytes.from_text(tspa_value)
+        for each tspa_byte in tspa_bytes
+            if tspa_byte < 32 or tspa_byte > 126 then
+                give back no
+            end
         end
-        if path_leaf_refusal_stat.is_symlink is yes then
-            set path_leaf_refusal_result.refuse to yes
-            set path_leaf_refusal_result.message to "refusing to use symlink path " + path_leaf_refusal_path
-        else if path_leaf_refusal_stat.kind is not "file" then
-            set path_leaf_refusal_result.refuse to yes
-            set path_leaf_refusal_result.message to "refusing to use non-regular path " + path_leaf_refusal_path
-        end
-        give back path_leaf_refusal_result
+        give back yes
     end
 
     to truncate_text_bytes(truncate_text_bytes_value, truncate_text_bytes_limit)
@@ -1109,58 +1192,151 @@ module BtopState
         end
         // Pre-cap the character prefix before materializing the byte list.
         // That bounds the initial allocation to at most 4x this constant for
-        // astral input; the output byte list is then hard-capped below so the
-        // returned text can never exceed MAX_SANITIZE_TEXT_BYTES bytes.
+        // astral input; the output is then hard-capped in UTF-8 bytes below.
         set sanitize_state_text_raw to sanitize_state_text_value
         if length(sanitize_state_text_raw) > MAX_SANITIZE_TEXT_CHARS then
             set sanitize_state_text_raw to text.slice(sanitize_state_text_raw, 0, MAX_SANITIZE_TEXT_CHARS)
         end
+        if text_is_state_printable_ascii(sanitize_state_text_raw) is yes then
+            if length(sanitize_state_text_raw) > MAX_SANITIZE_TEXT_BYTES then
+                give back text.slice(sanitize_state_text_raw, 0, MAX_SANITIZE_TEXT_BYTES)
+            end
+            give back sanitize_state_text_raw
+        end
         set sanitize_state_text_bytes to bytes.from_text(sanitize_state_text_raw)
-        set sanitize_state_text_out to []
+        set sanitize_state_text_chunks to []
+        set sanitize_state_text_batch to []
+        set sanitize_state_text_count to 0
         set sanitize_state_text_index to 0
         set sanitize_state_text_full to no
         while sanitize_state_text_index < length(sanitize_state_text_bytes) and sanitize_state_text_full is no
             set sanitize_state_text_byte to sanitize_state_text_bytes[sanitize_state_text_index]
             if sanitize_state_text_byte < 128 then
-                if length(sanitize_state_text_out) >= MAX_SANITIZE_TEXT_BYTES then
+                if sanitize_state_text_count >= MAX_SANITIZE_TEXT_BYTES then
                     set sanitize_state_text_full to yes
                 else
                     if sanitize_state_text_byte < 32 or sanitize_state_text_byte is 127 then
-                        set sanitize_state_text_out to push(sanitize_state_text_out, 63)
+                        set sanitize_state_text_batch to push(sanitize_state_text_batch, 63)
                     else
-                        set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_byte)
+                        set sanitize_state_text_batch to push(sanitize_state_text_batch, sanitize_state_text_byte)
                     end
+                    set sanitize_state_text_count to sanitize_state_text_count + 1
                     set sanitize_state_text_index to sanitize_state_text_index + 1
                 end
             else
                 set sanitize_state_text_decoded to decode_utf8_at(sanitize_state_text_bytes, sanitize_state_text_index)
                 if sanitize_state_text_decoded.ok is no then
-                    if length(sanitize_state_text_out) >= MAX_SANITIZE_TEXT_BYTES then
+                    if sanitize_state_text_count >= MAX_SANITIZE_TEXT_BYTES then
                         set sanitize_state_text_full to yes
                     else
-                        set sanitize_state_text_out to push(sanitize_state_text_out, 63)
+                        set sanitize_state_text_batch to push(sanitize_state_text_batch, 63)
+                        set sanitize_state_text_count to sanitize_state_text_count + 1
                         set sanitize_state_text_index to sanitize_state_text_index + 1
                     end
                 else if is_control_codepoint(sanitize_state_text_decoded.codepoint) is yes then
-                    if length(sanitize_state_text_out) >= MAX_SANITIZE_TEXT_BYTES then
+                    if sanitize_state_text_count >= MAX_SANITIZE_TEXT_BYTES then
                         set sanitize_state_text_full to yes
                     else
-                        set sanitize_state_text_out to push(sanitize_state_text_out, 63)
+                        set sanitize_state_text_batch to push(sanitize_state_text_batch, 63)
+                        set sanitize_state_text_count to sanitize_state_text_count + 1
                         set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_decoded.length
                     end
-                else if length(sanitize_state_text_out) + sanitize_state_text_decoded.length > MAX_SANITIZE_TEXT_BYTES then
+                else if sanitize_state_text_count + sanitize_state_text_decoded.length > MAX_SANITIZE_TEXT_BYTES then
                     set sanitize_state_text_full to yes
                 else
                     set sanitize_state_text_seq to 0
                     while sanitize_state_text_seq < sanitize_state_text_decoded.length
-                        set sanitize_state_text_out to push(sanitize_state_text_out, sanitize_state_text_bytes[sanitize_state_text_index + sanitize_state_text_seq])
+                        set sanitize_state_text_batch to push(sanitize_state_text_batch, sanitize_state_text_bytes[sanitize_state_text_index + sanitize_state_text_seq])
                         set sanitize_state_text_seq to sanitize_state_text_seq + 1
                     end
+                    set sanitize_state_text_count to sanitize_state_text_count + sanitize_state_text_decoded.length
                     set sanitize_state_text_index to sanitize_state_text_index + sanitize_state_text_decoded.length
                 end
             end
+            if length(sanitize_state_text_batch) >= 256 then
+                set sanitize_state_text_chunks to push(sanitize_state_text_chunks, bytes.text(sanitize_state_text_batch))
+                set sanitize_state_text_batch to []
+            end
         end
-        give back bytes.text(sanitize_state_text_out)
+        if length(sanitize_state_text_batch) > 0 then
+            set sanitize_state_text_chunks to push(sanitize_state_text_chunks, bytes.text(sanitize_state_text_batch))
+        end
+        give back text.join(sanitize_state_text_chunks, "")
+    end
+
+    to bounded_state_error_text(bset_value)
+        // Sanitize control/ANSI/format characters and cap the UTF-8 byte
+        // length before embedding untrusted paths or errors in messages.
+        if is_text(bset_value) is no then
+            give back ""
+        end
+        set bset_raw to bset_value
+        if length(bset_raw) > MAX_STATE_ERROR_LENGTH then
+            set bset_raw to text.slice(bset_raw, 0, MAX_STATE_ERROR_LENGTH)
+        end
+        set bset_clean to sanitize_state_text(bset_raw)
+        give back truncate_text_bytes(bset_clean, MAX_STATE_ERROR_LENGTH)
+    end
+
+    to path_leaf_refusal(path_leaf_refusal_path)
+        // lstat the final component before any state write/rename. Parent
+        // components are already checked by path_valid; this closes the
+        // final-symlink and non-regular-leaf cases for history, backup, and
+        // lock paths even when --force is supplied.
+        set path_leaf_refusal_result to {refuse: no, message: ""}
+        if is_text(path_leaf_refusal_path) is no then
+            set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.message to "refusing to use invalid path"
+            give back path_leaf_refusal_result
+        end
+        if text.trim(path_leaf_refusal_path) is "" then
+            set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.message to "refusing to use empty path"
+            give back path_leaf_refusal_result
+        end
+        set path_leaf_refusal_stat to {ok: no, kind: "", is_symlink: no, message: ""}
+        try
+            set path_leaf_refusal_record to path.lstat(path_leaf_refusal_path)
+            set path_leaf_refusal_stat.kind to to_text(field(path_leaf_refusal_record, "kind", ""))
+            set path_leaf_refusal_stat.is_symlink to field(path_leaf_refusal_record, "is_symlink", no)
+            if path_leaf_refusal_stat.is_symlink is not yes then
+                set path_leaf_refusal_stat.is_symlink to no
+            end
+            set path_leaf_refusal_stat.ok to yes
+        catch error of Error path_leaf_refusal_problem
+            set path_leaf_refusal_stat.ok to no
+            set path_leaf_refusal_stat.message to path_leaf_refusal_problem.message
+        end
+        if path_leaf_refusal_stat.ok is no then
+            // Only a confirmed absent leaf may be created. Check existence
+            // directly instead of matching OS error message strings; any
+            // unexpected probe failure or existing path fails closed.
+            set path_leaf_refusal_absent to no
+            try
+                // A missing leaf is only creatable when the parent walk
+                // confirms no existing ancestor is a symlink or non-directory
+                // (so ENOTDIR/unknown failures fail closed).
+                if files.exists(path_leaf_refusal_path) is no and path_parent_has_symlink(path_leaf_refusal_path) is no then
+                    set path_leaf_refusal_absent to yes
+                end
+            catch path_leaf_refusal_probe_problem
+                set path_leaf_refusal_absent to no
+            end
+            if path_leaf_refusal_absent is yes then
+                give back path_leaf_refusal_result
+            end
+            set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.message to "refusing to use uninspectable path " + bounded_state_error_text(path_leaf_refusal_path) + ": " + bounded_state_error_text(path_leaf_refusal_stat.message)
+            give back path_leaf_refusal_result
+        end
+        if path_leaf_refusal_stat.is_symlink is yes then
+            set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.message to "refusing to use symlink path " + bounded_state_error_text(path_leaf_refusal_path)
+        else if path_leaf_refusal_stat.kind is not "file" then
+            set path_leaf_refusal_result.refuse to yes
+            set path_leaf_refusal_result.message to "refusing to use non-regular path " + bounded_state_error_text(path_leaf_refusal_path)
+        end
+        give back path_leaf_refusal_result
     end
 
     to text_too_large(text_too_large_value)
@@ -1392,8 +1568,32 @@ module BtopState
         give back yes
     end
 
+    to is_volatile_kernel_path(ivkp_path)
+        // Kernel procfs/sysfs files mutate on read, so the content digest
+        // cannot bind them. Restrict the exemption to the exact kernel-owned
+        // identity/telemetry paths this module actually reads; arbitrary
+        // attacker-lexical "/proc/...", "/sys/...", or "/self/..." strings
+        // must still be content-bound or rejected.
+        if is_text(ivkp_path) is no then
+            give back no
+        end
+        if ivkp_path is "/proc/stat" or ivkp_path is "/proc/meminfo" or ivkp_path is "/proc/loadavg" or ivkp_path is "/proc/uptime" then
+            give back yes
+        end
+        if ivkp_path is "/proc/sys/kernel/random/boot_id" or ivkp_path is "/sys/kernel/random/boot_id" then
+            give back yes
+        end
+        if ivkp_path is "/proc/self/stat" or ivkp_path is "/self/stat" then
+            give back yes
+        end
+        if regex.is_match(ivkp_path, "\\A/proc/[0-9]{1,12}/stat\\z") then
+            give back yes
+        end
+        give back no
+    end
+
     to path_stat_status(pss_path)
-        set pss_result to {ok: no, kind: "", size: 0, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, message: ""}
+        set pss_result to {ok: no, kind: "", size: 0, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: nothing, volatile_proc: no, message: ""}
         if is_text(pss_path) is no then
             set pss_result.message to "no path given"
             give back pss_result
@@ -1430,6 +1630,26 @@ module BtopState
                 set pss_result.mtime to field(pss_record, "mtime_ns", nothing)
             end
             set pss_result.ok to yes
+            // Redblue path.lstat exposes only kind/size/is_symlink. Bind the
+            // pre/post identity with a bounded SHA-256 content digest so a
+            // same-size swap cannot pass as the same object. Files above the
+            // state cap or unreadable files stay unbound and fail closed.
+            // Kernel procfs/sysfs pseudo-files mutate on every read and cannot
+            // be content-bound; they are identified by their reserved mount
+            // path instead of a digest. All ordinary files require a digest.
+            if is_volatile_kernel_path(pss_path) is yes then
+                set pss_result.volatile_proc to yes
+            end
+            if pss_result.volatile_proc is no and pss_result.kind is "file" and pss_result.is_symlink is no and pss_result.size > 0 and pss_result.size <= MAX_STATE_BYTES then
+                try
+                    set pss_digest_text to files.read(pss_path)
+                    if length(bytes.from_text(pss_digest_text)) <= MAX_STATE_BYTES then
+                        set pss_result.digest to hash.sha256(pss_digest_text)
+                    end
+                catch pss_digest_error
+                    set pss_result.digest to nothing
+                end
+            end
         catch error of Error pss_problem
             set pss_result.message to pss_problem.message
         end
@@ -1470,6 +1690,19 @@ module BtopState
                 end
             end
         end
+        set stat_identity_digest_before to field(stat_identity_before, "digest", nothing)
+        set stat_identity_digest_after to field(stat_identity_after, "digest", nothing)
+        if stat_identity_digest_before is not nothing or stat_identity_digest_after is not nothing then
+            if is_text(stat_identity_digest_before) is no or is_text(stat_identity_digest_after) is no then
+                give back no
+            end
+            if stat_identity_digest_before is "" or stat_identity_digest_after is "" then
+                give back no
+            end
+            if stat_identity_digest_before is not stat_identity_digest_after then
+                give back no
+            end
+        end
         give back yes
     end
 
@@ -1494,8 +1727,32 @@ module BtopState
     end
 
     to stat_identity_consistent(stat_consistent_before, stat_consistent_after)
-        set stat_consistent_before_bound to is_record(stat_consistent_before) is yes and field(stat_consistent_before, "inode", nothing) is not nothing and field(stat_consistent_before, "dev", nothing) is not nothing
-        set stat_consistent_after_bound to is_record(stat_consistent_after) is yes and field(stat_consistent_after, "inode", nothing) is not nothing and field(stat_consistent_after, "dev", nothing) is not nothing
+        if is_record(stat_consistent_before) is no or is_record(stat_consistent_after) is no then
+            give back no
+        end
+        set stat_consistent_volatile_before to field(stat_consistent_before, "volatile_proc", no) is yes
+        set stat_consistent_volatile_after to field(stat_consistent_after, "volatile_proc", no) is yes
+        if stat_consistent_volatile_before is not stat_consistent_volatile_after then
+            give back no
+        end
+        if stat_consistent_volatile_before is yes then
+            give back stat_shape_matches(stat_consistent_before, stat_consistent_after)
+        end
+        set stat_consistent_digest_before to field(stat_consistent_before, "digest", nothing)
+        set stat_consistent_digest_after to field(stat_consistent_after, "digest", nothing)
+        if stat_consistent_digest_before is not nothing or stat_consistent_digest_after is not nothing then
+            if is_text(stat_consistent_digest_before) is no or is_text(stat_consistent_digest_after) is no then
+                give back no
+            end
+            if stat_consistent_digest_before is "" or stat_consistent_digest_after is "" then
+                give back no
+            end
+            if stat_consistent_digest_before is not stat_consistent_digest_after then
+                give back no
+            end
+        end
+        set stat_consistent_before_bound to field(stat_consistent_before, "inode", nothing) is not nothing and field(stat_consistent_before, "dev", nothing) is not nothing
+        set stat_consistent_after_bound to field(stat_consistent_after, "inode", nothing) is not nothing and field(stat_consistent_after, "dev", nothing) is not nothing
         if stat_consistent_before_bound is yes and stat_consistent_after_bound is yes then
             give back stat_identity_matches(stat_consistent_before, stat_consistent_after)
         end
@@ -1510,20 +1767,34 @@ module BtopState
 
     to read_text_status_limited(read_text_status_path, read_text_status_limit)
         set read_text_status_result to {ok: no, text: "", message: "", too_large: no, irregular: no}
+        // Invalid limits (non-number, NaN, non-finite, or < 1) fail closed:
+        // reject immediately instead of expanding the read budget to the
+        // global maximum cap.
+        if is_number(read_text_status_limit) is no then
+            set read_text_status_result.too_large to yes
+            set read_text_status_result.message to "invalid read limit"
+            give back read_text_status_result
+        end
+        if read_text_status_limit is not read_text_status_limit then
+            set read_text_status_result.too_large to yes
+            set read_text_status_result.message to "invalid read limit"
+            give back read_text_status_result
+        end
+        if read_text_status_limit < 1 then
+            set read_text_status_result.too_large to yes
+            set read_text_status_result.message to "invalid read limit"
+            give back read_text_status_result
+        end
         set read_text_status_limit_safe to read_text_status_limit
-        if is_number(read_text_status_limit_safe) is no then
-            set read_text_status_limit_safe to MAX_STATE_BYTES
-        end
-        if read_text_status_limit_safe is not read_text_status_limit_safe then
-            set read_text_status_limit_safe to MAX_STATE_BYTES
-        end
-        if read_text_status_limit_safe < 1 then
-            set read_text_status_limit_safe to MAX_STATE_BYTES
-        end
         if read_text_status_limit_safe > MAX_STATE_BYTES then
             set read_text_status_limit_safe to MAX_STATE_BYTES
         end
         set read_text_status_limit_safe to math.floor(read_text_status_limit_safe)
+        if read_text_status_limit_safe < 1 then
+            set read_text_status_result.too_large to yes
+            set read_text_status_result.message to "invalid read limit"
+            give back read_text_status_result
+        end
         if is_text(read_text_status_path) is no then
             set read_text_status_result.message to "no path given"
             give back read_text_status_result
@@ -1548,11 +1819,52 @@ module BtopState
             set read_text_status_result.too_large to yes
             give back read_text_status_result
         end
+        // Core exposes no bounded/chunked read, so files.read materializes the
+        // entire file. A regular file reporting size 0 (pseudo-file/FUSE) or a
+        // negative/absent size cannot be pre-bounded and must fail closed rather
+        // than streaming an unbounded payload into memory before the post-read
+        // byte check. Kernel procfs paths are the only exempt class because
+        // their exact paths are scoped in is_volatile_kernel_path.
+        if read_text_status_stat.size < 0 or (read_text_status_stat.size is 0 and read_text_status_stat.volatile_proc is no) then
+            set read_text_status_result.ok to no
+            set read_text_status_result.text to ""
+            set read_text_status_result.irregular to yes
+            set read_text_status_result.message to "file is empty or has no trustworthy size for bounded read"
+            give back read_text_status_result
+        end
         try
             set read_text_status_result.text to files.read(read_text_status_path)
             set read_text_status_result.ok to yes
         catch error of Error read_text_status_problem
             set read_text_status_result.message to read_text_status_problem.message
+        end
+        if read_text_status_result.ok is yes then
+            // Enforce the byte cap on the returned text as well: a file that
+            // grew between pre-lstat and files.read must be rejected here
+            // before it can be used or parsed.
+            if length(bytes.from_text(read_text_status_result.text)) > read_text_status_limit_safe then
+                set read_text_status_result.ok to no
+                set read_text_status_result.text to ""
+                set read_text_status_result.too_large to yes
+                set read_text_status_result.message to "file is too large (limit " + to_text(read_text_status_limit_safe) + " bytes)"
+            end
+        end
+        if read_text_status_result.ok is yes then
+            // Bind the actual consumed text to the pre-read digest for
+            // ordinary files so a transient swap between digest probe and
+            // content read is detected. Volatile kernel pseudo-files have no
+            // digest by design (scoped exact-path exemption).
+            if read_text_status_stat.volatile_proc is no then
+                if is_text(read_text_status_stat.digest) is no or read_text_status_stat.digest is "" then
+                    set read_text_status_result.ok to no
+                    set read_text_status_result.text to ""
+                    set read_text_status_result.message to "path has no content digest"
+                else if hash.sha256(read_text_status_result.text) is not read_text_status_stat.digest then
+                    set read_text_status_result.ok to no
+                    set read_text_status_result.text to ""
+                    set read_text_status_result.message to "path changed during read"
+                end
+            end
         end
         if read_text_status_result.ok is yes then
             // Post-read re-lstat narrows the check/read race: if the path was
@@ -1788,17 +2100,48 @@ module BtopState
     end
 
     to split_state_words(ssw_value)
+        // Bounded single-pass tokenizer: cap scan length, token count, and
+        // token length, failing closed with [] if any cap is exceeded so a
+        // hostile stat payload can never allocate an unbounded token list.
         if is_text(ssw_value) is no then
             give back []
         end
-        set ssw_normalized to text.replace(ssw_value, "\t", " ")
-        set ssw_normalized to text.replace(ssw_normalized, "\r", " ")
-        set ssw_normalized to text.replace(ssw_normalized, "\n", " ")
+        set ssw_scan_len to length(ssw_value)
+        if ssw_scan_len > MAX_PID_STAT_SCAN_CHARS then
+            give back []
+        end
         set ssw_out to []
-        for each ssw_word in text.split(ssw_normalized, " ")
-            if ssw_word is not "" then
-                set ssw_out to push(ssw_out, ssw_word)
+        set ssw_index to 0
+        set ssw_token_start to 0
+        set ssw_in_token to no
+        set ssw_token_len to 0
+        while ssw_index < ssw_scan_len
+            set ssw_char to text.slice(ssw_value, ssw_index, 1)
+            set ssw_is_space to ssw_char is " " or ssw_char is "\t" or ssw_char is "\r" or ssw_char is "\n"
+            if ssw_is_space is yes then
+                if ssw_in_token is yes then
+                    set ssw_out to push(ssw_out, text.slice(ssw_value, ssw_token_start, ssw_token_len))
+                    set ssw_in_token to no
+                    set ssw_token_len to 0
+                end
+            else
+                if ssw_in_token is no then
+                    if length(ssw_out) >= MAX_PID_STAT_FIELDS then
+                        give back []
+                    end
+                    set ssw_token_start to ssw_index
+                    set ssw_token_len to 0
+                    set ssw_in_token to yes
+                end
+                set ssw_token_len to ssw_token_len + 1
+                if ssw_token_len > MAX_PID_STAT_TOKEN_LENGTH then
+                    give back []
+                end
             end
+            set ssw_index to ssw_index + 1
+        end
+        if ssw_in_token is yes then
+            set ssw_out to push(ssw_out, text.slice(ssw_value, ssw_token_start, ssw_token_len))
         end
         give back ssw_out
     end
@@ -1815,7 +2158,7 @@ module BtopState
         // Liveness requires a readable, structurally parsed stat record.
         // Existing-but-unreadable PID entries (hidepid, permissions, races,
         // or a regular file named <pid>) are not live evidence.
-        set pi_stat_read to read_text_status(pi_pid_path + "/stat")
+        set pi_stat_read to read_text_status_limited(pi_pid_path + "/stat", MAX_PID_STAT_BYTES)
         if pi_stat_read.ok is no then
             give back pi_result
         end
@@ -1921,7 +2264,7 @@ module BtopState
     to write_exclusive_file(wef_path, wef_content)
         // Create exactly this path without clobbering/following an existing
         // path (O_CREAT|O_EXCL semantics surfaced by files.create_exclusive).
-        set wef_result to {ok: no, path: "", message: ""}
+        set wef_result to {ok: no, path: "", message: "", exists: no}
         if is_text(wef_path) is no or text.trim(wef_path) is "" or path_valid(wef_path) is no then
             set wef_result.message to "invalid path"
             give back wef_result
@@ -1936,10 +2279,18 @@ module BtopState
                 set wef_result.ok to yes
                 set wef_result.path to wef_path
             else
+                set wef_result.exists to yes
                 set wef_result.message to "path already exists"
             end
         catch error of Error wef_problem
             set wef_result.message to wef_problem.message
+            try
+                if files.exists(wef_path) is yes then
+                    set wef_result.exists to yes
+                end
+            catch wef_exists_problem
+                set wef_result.exists to no
+            end
         end
         give back wef_result
     end
@@ -1989,7 +2340,7 @@ module BtopState
                 give back wte_written
             end
             // A collision (existing file/symlink) simply tries a fresh name.
-            if wte_written.message is not "path already exists" then
+            if field(wte_written, "exists", no) is not yes then
                 set wte_result.message to wte_written.message
                 give back wte_result
             end
@@ -2039,6 +2390,9 @@ module BtopState
                 give back no
             end
             if text_within_limit(cores_valid_name, MAX_STATE_TEXT_LENGTH) is no then
+                give back no
+            end
+            if core_slot_name_valid(cores_valid_name) is no then
                 give back no
             end
             for each cores_valid_known in cores_valid_seen
@@ -2440,7 +2794,7 @@ module BtopState
             if finite_number(config_valid_interval, nothing) is nothing then
                 give back no
             end
-            if config_valid_interval < 0 or config_valid_interval > MAX_INTERVAL then
+            if config_valid_interval < MIN_INTERVAL or config_valid_interval > MAX_INTERVAL then
                 give back no
             end
             if config_valid_expected_interval is not nothing then
@@ -2458,7 +2812,17 @@ module BtopState
 
     to checkpoint_payload(checkpoint_payload_history, checkpoint_payload_options)
         set checkpoint_payload_now to time.now()
-        give back {version: STATE_VERSION, app: STATE_APP, app_version: text_field(checkpoint_payload_options, "app_version", "0.2.0"), saved_at: time.format(checkpoint_payload_now.seconds, "%Y-%m-%d %H:%M:%S"), epoch: checkpoint_payload_now.seconds, interval: number_field(checkpoint_payload_options, "interval", 1), payload: history_payload(checkpoint_payload_history), config: {width: number_field(checkpoint_payload_options, "width", 52), page_size: number_field(checkpoint_payload_options, "page_size", 8), capacity: number_field(checkpoint_payload_options, "capacity", 60), style: text_field(checkpoint_payload_options, "style", "block"), interval: number_field(checkpoint_payload_options, "interval", 1)}}
+        // The config capacity must describe the payload history it is paired
+        // with. Callers can load a checkpoint with a non-default capacity and
+        // persist it while the CLI option still holds the default, so deriving
+        // config.capacity from the option alone broke checkpoint_valid's
+        // config/payload capacity equality invariant on the next save.
+        set checkpoint_payload_capacity to number_field(checkpoint_payload_history, "capacity", number_field(checkpoint_payload_options, "capacity", 60))
+        // Sanitize the emitted interval so a malformed direct caller cannot
+        // produce a checkpoint that fails its own validation or encodes a zero
+        // busy-loop interval.
+        set checkpoint_payload_interval to clamp_value(finite_number(number_field(checkpoint_payload_options, "interval", 1), 1), MIN_INTERVAL, MAX_INTERVAL)
+        give back {version: STATE_VERSION, app: STATE_APP, app_version: text_field(checkpoint_payload_options, "app_version", "0.2.0"), saved_at: time.format(checkpoint_payload_now.seconds, "%Y-%m-%d %H:%M:%S"), epoch: checkpoint_payload_now.seconds, interval: checkpoint_payload_interval, payload: history_payload(checkpoint_payload_history), config: {width: number_field(checkpoint_payload_options, "width", 52), page_size: number_field(checkpoint_payload_options, "page_size", 8), capacity: checkpoint_payload_capacity, style: text_field(checkpoint_payload_options, "style", "block"), interval: checkpoint_payload_interval}}
     end
 
     to format_checkpoint(format_checkpoint_payload)
@@ -2492,7 +2856,7 @@ module BtopState
             give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
         end
         set load_payload_body to text.slice(load_payload_line_text, load_payload_separator + 1, length(load_payload_line_text) - load_payload_separator - 1)
-        if constant_time_equal(hash.sha256(load_payload_body), load_payload_checksum) is no then
+        if checksum_corruption_equal(hash.sha256(load_payload_body), load_payload_checksum) is no then
             give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
         end
         if json_structure_bounded(load_payload_body) is no then
@@ -2579,7 +2943,7 @@ module BtopState
         if checkpoint_valid_interval >= STATE_MAX_FINITE_NUMBER or checkpoint_valid_interval <= -STATE_MAX_FINITE_NUMBER then
             give back no
         end
-        if checkpoint_valid_interval < 0 or checkpoint_valid_interval > MAX_INTERVAL then
+        if checkpoint_valid_interval < MIN_INTERVAL or checkpoint_valid_interval > MAX_INTERVAL then
             give back no
         end
         set checkpoint_valid_inner to field(checkpoint_valid_payload, "payload", nothing)
@@ -2781,6 +3145,15 @@ module BtopState
         if path_valid(read_checkpoint_path) is no then
             give back {ok: no, kind: "invalid", payload: nothing, history: nothing, message: "invalid path"}
         end
+        // Validate the final component before files.exists/read_text_status:
+        // a symlink (including dangling), FIFO, device, or directory leaf must
+        // be refused instead of being followed or allowed to block the read.
+        set read_checkpoint_leaf to path_leaf_refusal(read_checkpoint_path)
+        if read_checkpoint_leaf.refuse is yes then
+            if text.contains(read_checkpoint_leaf.message, "symlink") is yes or text.contains(read_checkpoint_leaf.message, "uninspectable") is yes then
+                give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "refusing unsafe checkpoint path: " + read_checkpoint_leaf.message}
+            end
+        end
         if files.exists(read_checkpoint_path) is no then
             give back {ok: no, kind: "missing", payload: nothing, history: nothing, message: "checkpoint not found: " + read_checkpoint_path}
         end
@@ -2819,6 +3192,14 @@ module BtopState
         give back {ok: yes, kind: "ok", payload: read_checkpoint_loaded.payload, history: history_from_payload(read_checkpoint_loaded.payload), message: "", trusted: no, authenticated: no}
     end
 
+
+    to checkpoint_path_managed(managed_path)
+        // Managed detection must be exactly as strict as read_checkpoint:
+        // checksum, schema, size/type, and zero non-blank trailing lines. A
+        // valid first line plus arbitrary trailing garbage is NOT managed.
+        set managed_checked to read_checkpoint(managed_path)
+        give back managed_checked.ok is yes
+    end
 
     to backup_checkpoint_with_force(backup_checkpoint_path, backup_checkpoint_force)
         if is_text(backup_checkpoint_path) is no then
@@ -2910,37 +3291,6 @@ module BtopState
         give back backup_checkpoint_with_force(backup_checkpoint_path, no)
     end
 
-    to checkpoint_path_managed(managed_path)
-        if is_text(managed_path) is no then
-            give back no
-        end
-        if text.trim(managed_path) is "" then
-            give back no
-        end
-        if path_valid(managed_path) is no then
-            give back no
-        end
-        if files.exists(managed_path) is no then
-            give back no
-        end
-        set managed_read to read_text_status(managed_path)
-        if managed_read.ok is yes then
-            set managed_split to split_lines_bounded(managed_read.text)
-            if managed_split.truncated is no then
-                set managed_lines to managed_split.lines
-                if length(managed_lines) > 0 then
-                    set managed_loaded to load_payload(managed_lines[0])
-                    if managed_loaded.ok is yes then
-                        if checkpoint_valid(managed_loaded.payload) is yes then
-                            give back yes
-                        end
-                    end
-                end
-            end
-        end
-        give back no
-    end
-
     to checkpoint_path_recoverable(managed_path)
         if checkpoint_path_managed(managed_path) is yes then
             give back yes
@@ -3023,23 +3373,7 @@ module BtopState
         end
         set write_checkpoint_backup to backup_checkpoint_with_force(write_checkpoint_path, write_checkpoint_force)
         if write_checkpoint_backup.ok is no and files.exists(write_checkpoint_path) is yes then
-            set write_checkpoint_existing_valid to no
-            set write_checkpoint_read to read_text_status(write_checkpoint_path)
-            if write_checkpoint_read.ok is yes then
-                set write_checkpoint_split to split_lines_bounded(write_checkpoint_read.text)
-                if write_checkpoint_split.truncated is no then
-                    set write_checkpoint_lines to write_checkpoint_split.lines
-                    if length(write_checkpoint_lines) > 0 then
-                        set write_checkpoint_loaded to load_payload(write_checkpoint_lines[0])
-                        if write_checkpoint_loaded.ok is yes then
-                            if checkpoint_valid(write_checkpoint_loaded.payload) is yes then
-                                set write_checkpoint_existing_valid to yes
-                            end
-                        end
-                    end
-                end
-            end
-            if write_checkpoint_existing_valid is yes then
+            if checkpoint_path_managed(write_checkpoint_path) is yes then
                 give back {ok: no, message: "refusing to replace a valid checkpoint without a backup: " + write_checkpoint_backup.message}
             end
         end
@@ -3061,6 +3395,18 @@ module BtopState
                         give back {ok: no, message: "refusing to overwrite non-checkpoint file " + write_checkpoint_path + " without --force"}
                     end
                 end
+            end
+            // Revalidate both directory components and the destination leaf
+            // immediately before rename. Redblue has no dirfd/openat, so this
+            // narrows (but cannot eliminate) the lstat-to-rename swap window.
+            if path_parent_has_symlink(write_checkpoint_path) is yes or path_parent_has_symlink(write_checkpoint_temporary) is yes then
+                remove_file_quiet(write_checkpoint_temporary)
+                give back {ok: no, message: "refusing to rename checkpoint through a symlinked directory: " + write_checkpoint_path}
+            end
+            set write_checkpoint_recheck to path_leaf_refusal(write_checkpoint_path)
+            if write_checkpoint_recheck.refuse is yes then
+                remove_file_quiet(write_checkpoint_temporary)
+                give back {ok: no, message: "refusing to replace unsafe checkpoint path: " + write_checkpoint_recheck.message}
             end
             files.rename(write_checkpoint_temporary, write_checkpoint_path)
         catch error of Error write_checkpoint_problem
@@ -4339,18 +4685,15 @@ module BtopState
                         end
                     else
                         set ali_stale to yes
-                        // A torn trailing append must be cleared before appending
-                        // a fresh record, otherwise the new line concatenates onto
-                        // the partial JSON and corrupts the whole log.
-                        if ali_existing.torn is yes then
-                            set ali_torn_expected to nothing
-                            if length(ali_existing.records) > 0 then
-                                set ali_torn_expected to ali_existing.records[0]
-                            end
-                            set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_torn_expected)
-                            if ali_retire.ok is no then
-                                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_torn_expected, message: "cannot retire stale lock " + acquire_lock_internal_path + ": " + ali_retire.message}
-                            end
+                        // Retire the stale or torn lock before creating a fresh
+                        // exclusive lock; never append onto an existing path.
+                        set ali_stale_expected to nothing
+                        if length(ali_existing.records) > 0 then
+                            set ali_stale_expected to ali_existing.records[0]
+                        end
+                        set ali_retire to retire_lock_file_checked(acquire_lock_internal_path, ali_stale_expected)
+                        if ali_retire.ok is no then
+                            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_stale_expected, message: "cannot retire stale lock " + acquire_lock_internal_path + ": " + ali_retire.message}
                         end
                     end
                 end
@@ -4391,74 +4734,33 @@ module BtopState
                 end
             end
         end
-        // Create a missing lock atomically with O_CREAT|O_EXCL via
-        // files.create_exclusive so a pre-planted symlink cannot be followed.
-        // When a regular lock already exists, O_APPEND gives a
-        // first-writer-wins claim log: concurrent acquirers append complete
-        // JSON lines, and the earliest live record owns the lock.
-        set ali_claim_created to no
-        set ali_pre_append_stat to path_stat_status(acquire_lock_internal_path)
-        if ali_pre_append_stat.ok is yes then
-            if ali_pre_append_stat.is_symlink is yes or ali_pre_append_stat.kind is not "file" then
+        // Create the lock atomically with O_CREAT|O_EXCL via
+        // files.create_exclusive only. There is no append and no overwrite
+        // rename: an existing stale lock was retired above via exclusive temp
+        // plus rename, and any concurrent creator that wins the create race is
+        // observed by the bounded iterative retry in acquire_lock_internal.
+        set ali_pre_create_stat to path_stat_status(acquire_lock_internal_path)
+        if ali_pre_create_stat.ok is yes then
+            if ali_pre_create_stat.is_symlink is yes or ali_pre_create_stat.kind is not "file" then
                 give back {ok: no, acquired: no, stale: ali_stale, owner: nothing, message: "refusing to use non-regular lock path " + acquire_lock_internal_path}
             end
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock create contended", retry: yes}
         end
-        if ali_pre_append_stat.ok is no then
-            set ali_created to write_exclusive_file(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
-            if ali_created.ok is yes then
-                set ali_claim_created to yes
-            else if text.contains(ali_created.message, "already exists") then
+        set ali_created to write_exclusive_file(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
+        if ali_created.ok is no then
+            if field(ali_created, "exists", no) is yes then
                 // Another writer won the create race. Signal the bounded
                 // iterative retry in acquire_lock_internal without recursion.
                 give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock create contended", retry: yes}
-            else
-                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_created.message}
             end
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_created.message}
         end
-        if ali_claim_created is no then
-            try
-                files.append(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
-            catch error of Error ali_append_problem
-                give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_append_problem.message}
-            end
-        end
-        set ali_after to read_lock_records(acquire_lock_internal_path)
+        set ali_after to read_lock(acquire_lock_internal_path)
         if ali_after.ok is no then
             give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot verify lock " + acquire_lock_internal_path + ": " + ali_after.message}
         end
-        if lock_claim_won(ali_after.records, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age) is no then
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_after.records[0], message: "another btop-rb won the lock claim"}
-        end
-        // Compact the transient claim log to one canonical record using an
-        // exclusive-create staging file so a pre-planted symlink cannot make us
-        // overwrite an arbitrary victim file. A loser that appended after us
-        // already observed our earlier record and backs off.
-        set ali_temp to write_temp_exclusive(acquire_lock_internal_path, "lock", json.stringify(ali_payload) + "\n")
-        if ali_temp.ok is no then
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_temp.message}
-        end
-        set ali_temporary to ali_temp.path
-        set ali_pre to read_lock_records(acquire_lock_internal_path)
-        if ali_pre.ok is no then
-            remove_file_quiet(ali_temporary)
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock changed during acquisition: " + ali_pre.message}
-        end
-        if lock_claim_won(ali_pre.records, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age) is no then
-            remove_file_quiet(ali_temporary)
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_pre.records[0], message: "lock changed during acquisition"}
-        end
-        try
-            files.rename(ali_temporary, acquire_lock_internal_path)
-        catch error of Error ali_rename_problem
-            remove_file_quiet(ali_temporary)
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + ali_rename_problem.message}
-        end
-        set ali_verify to read_lock(acquire_lock_internal_path)
-        if ali_verify.ok is no then
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock changed during acquisition: " + ali_verify.message}
-        end
-        if number_field(ali_verify.owner, "pid", 0) is not acquire_lock_internal_pid or text_field(ali_verify.owner, "session", "") is not acquire_lock_internal_session then
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_verify.owner, message: "lock changed during acquisition"}
+        if number_field(ali_after.owner, "pid", 0) is not acquire_lock_internal_pid or text_field(ali_after.owner, "session", "") is not acquire_lock_internal_session then
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_after.owner, message: "lock changed during acquisition"}
         end
         give back {ok: yes, acquired: yes, stale: ali_stale, owner: ali_payload, message: ""}
     end

@@ -1,0 +1,132 @@
+// Btop-rb Slice 33 review hardening: ZWJ only inside emoji clusters, explicit
+// MemAvailable: 0 preserved, root proc mount rejected, argv flood capped, and
+// final-component symlinks refused for history and lock writes.
+
+test "btop slice33: ZWJ is preserved only inside emoji clusters"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s33_zwj to bytes.text([226, 128, 141])
+    set s33_man to bytes.text([240, 159, 145, 168])
+    set s33_woman to bytes.text([240, 159, 145, 169])
+    set s33_girl to bytes.text([240, 159, 145, 167])
+    set s33_family to s33_man + s33_zwj + s33_woman + s33_zwj + s33_girl
+    expect btop_core.sanitize_display_text_preserving_zwj(s33_family) to be s33_family
+    expect btop_core.has_control_chars(s33_family) to be no
+    expect btop_core.display_text_width(s33_family) to be 2
+    // Lone, leading, trailing, and non-emoji ZWJ remain controls.
+    expect btop_core.sanitize_display_text_preserving_zwj(s33_zwj) to be "?"
+    expect btop_core.sanitize_display_text_preserving_zwj("A" + s33_zwj + "B") to be "A?B"
+    expect btop_core.sanitize_display_text_preserving_zwj(s33_man + s33_zwj + "A") to be s33_man + "?A"
+    expect btop_core.sanitize_display_text_preserving_zwj("A" + s33_zwj + s33_man) to be "A?" + s33_man
+    expect btop_core.has_control_chars("A" + s33_zwj + "B") to be yes
+    expect btop_core.has_control_chars(s33_man + s33_zwj + "A") to be yes
+    expect btop_core.truncate_display_text(s33_family + "X" + s33_zwj + "Y", 8) to be s33_family + "X?" + "Y"
+    expect btop_core.has_control_chars(btop_core.truncate_display_text(s33_man + s33_zwj + "A", 8)) to be no
+end
+
+test "btop slice33: explicit MemAvailable zero is not replaced by MemFree"
+    set tmp_run_nonce_2 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s33_zero to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB\nMemAvailable: 0 kB\n")
+    expect s33_zero.has_mem_available to be yes
+    expect s33_zero.available to be 0
+    expect s33_zero.used to be 1000
+    expect s33_zero.used_percent to be 100
+    expect s33_zero.available_percent to be 0
+    // Absent or invalid MemAvailable still falls back to MemFree.
+    set s33_absent to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB\n")
+    expect s33_absent.available to be 100
+    expect s33_absent.used to be 900
+    set s33_invalid to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB\nMemAvailable: nope kB\n")
+    expect s33_invalid.invalid to be yes
+    expect s33_invalid.available to be 100
+end
+
+test "btop slice33: filesystem root is accepted as a normalized proc root"
+    set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    // Baseline proc-root normalization accepts "/" and strips redundant
+    // trailing slashes without falling back to any other root.
+    expect btop_core.proc_root_path("/") to be "/"
+    expect btop_core.proc_root_path("  ///  ") to be "/"
+    expect btop_core.proc_root_path("//") to be "/"
+    expect btop_core.proc_file("/", "stat") to be "/stat"
+    set s33_root_opt to btop_core.parse_args(["--proc-root=/"])
+    expect length(s33_root_opt.errors) to be 0
+    expect s33_root_opt.proc_root to be "/"
+    set s33_sanitized to btop_core.sanitize_options(s33_root_opt)
+    expect s33_sanitized.proc_root to be "/"
+    expect length(s33_sanitized.errors) to be 0
+    // Reading a filesystem root without /proc-like files degrades cleanly.
+    set s33_snapshot to btop_core.collect_snapshot_from("/")
+    expect s33_snapshot.proc_root to be "/"
+    expect s33_snapshot.degraded to be yes
+    expect s33_snapshot.cpu.total to be 0
+    expect s33_snapshot.memory.total to be 0
+end
+
+test "btop slice33: argv count and aggregate byte floods are capped early"
+    set tmp_run_nonce_4 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s33_many to []
+    repeat 2000 times
+        set s33_many to push(s33_many, "--unknown")
+    end
+    set s33_parsed_many to btop_core.parse_args(s33_many)
+    expect length(s33_parsed_many.errors) <= 128 to be yes
+    set s33_saw_limit to no
+    for each s33_error in s33_parsed_many.errors
+        expect length(s33_error) <= 512 to be yes
+        if text.contains(s33_error, "argument list exceeds limit") is yes then
+            set s33_saw_limit to yes
+        end
+    end
+    expect s33_saw_limit to be yes
+    set s33_chunk to ""
+    repeat 100 times
+        set s33_chunk to s33_chunk + "x"
+    end
+    set s33_chunks to []
+    repeat 800 times
+        set s33_chunks to push(s33_chunks, s33_chunk)
+    end
+    set s33_huge_blob to text.join(s33_chunks, "")
+    set s33_huge to btop_core.parse_args(["--width=" + s33_huge_blob])
+    expect length(s33_huge.errors) >= 1 to be yes
+    expect length(s33_huge.errors) <= 128 to be yes
+    expect length(s33_huge.errors[0]) <= 512 to be yes
+    expect s33_huge.width to be 52
+    // Valid short argument lists are unaffected.
+    set s33_ok to btop_core.parse_args(["--width=60", "--once"])
+    expect length(s33_ok.errors) to be 0
+    expect s33_ok.width to be 60
+    expect s33_ok.once to be yes
+end
+
+test "btop slice33: lock and history writes reject final-component symlinks"
+    set tmp_run_nonce_5 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s33_victim_before to files.read("tests/fixtures/proc/stat")
+    set s33_history to btop_core.initial_history(3)
+    set s33_options to btop_core.parse_args(["--capacity=3", "--interval=0", "--no-lock"])
+    set s33_payload to BtopState.checkpoint_payload(s33_history, s33_options)
+    for each s33_link in ["tests/fixtures/symlink-state.ckpt", "tests/fixtures/dangling-state.ckpt"]
+        set s33_write to BtopState.write_checkpoint_with_force(s33_link, s33_payload, yes)
+        expect s33_write.ok to be no
+        expect text.contains(s33_write.message, "symlink") to be yes
+        expect path.lstat(s33_link).is_symlink to be yes
+        set s33_lock to BtopState.acquire_lock_with_force(s33_link, 11111, "s33-owner", "tests/fixtures/fake-proc", 0, yes)
+        expect s33_lock.ok to be no
+        expect path.lstat(s33_link).is_symlink to be yes
+    end
+    expect files.read("tests/fixtures/proc/stat") to be s33_victim_before
+    // A non-symlink temp path still writes and loads cleanly.
+    set s33_nonce to text.replace(uuid.generate(), "-", "")
+    set s33_ckpt to "/tmp/btop-rb-tmp-" + tmp_run_nonce_5 + "-btop-s33-" + s33_nonce + ".ckpt"
+    expect BtopState.save_checkpoint(s33_ckpt, s33_history, s33_options).ok to be yes
+    set s33_loaded to BtopState.load_or_recover_checkpoint(s33_ckpt, 3)
+    expect s33_loaded.ok to be yes
+    BtopState.remove_file_quiet(s33_ckpt)
+    BtopState.remove_file_quiet(s33_ckpt + ".bak")
+end

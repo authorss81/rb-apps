@@ -1,0 +1,136 @@
+// Btop-rb Slice 30 review hardening: long padded negative tokens, byte-based
+// bounded word scanning, grapheme-aware ZWJ/flag width and truncation,
+// preserved leading combining marks, detached option errors, and an
+// exclusive-create-only lock acquisition protocol with no append.
+
+test "btop slice30: long padded negative numeric tokens are still detected"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s30_zeros to ""
+    repeat 80 times
+        set s30_zeros to s30_zeros + "0"
+    end
+    expect btop_core.has_negative_number("-" + s30_zeros + "1") to be yes
+    expect btop_core.has_negative_number("cpu -" + s30_zeros + "5 1 2 3") to be yes
+    expect btop_core.has_negative_number("-0." + s30_zeros + "1") to be yes
+    expect btop_core.has_negative_number("+" + s30_zeros + "1") to be no
+    expect btop_core.has_negative_number(s30_zeros + "1") to be no
+    expect btop_core.has_negative_number("-" + s30_zeros) to be no
+    // End-to-end fixture: the long negative token only appears in an ignored
+    // meminfo field, so detection must come from the bounded negative scan.
+    set s30_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-long-negative-padded")
+    expect s30_snapshot.degraded to be yes
+end
+
+test "btop slice30: split_words scans bytes with bounded multibyte tokens"
+    set tmp_run_nonce_2 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s30_words to btop_core.split_words("  日本語\tαβγ\nemoji😀  ")
+    expect length(s30_words) to be 3
+    expect s30_words[0] to be "日本語"
+    expect s30_words[1] to be "αβγ"
+    expect s30_words[2] to be "emoji😀"
+    set s30_long to ""
+    repeat 200 times
+        set s30_long to s30_long + "界"
+    end
+    set s30_long_words to btop_core.split_words(s30_long)
+    expect length(s30_long_words) to be 1
+    expect length(bytes.from_text(s30_long_words[0])) <= 256 to be yes
+    expect btop_core.has_control_chars(s30_long_words[0]) to be no
+    // Byte scan cap bounds even a very large multibyte payload.
+    set s30_many to ""
+    repeat 30000 times
+        set s30_many to s30_many + "é"
+    end
+    set s30_many_words to btop_core.split_words(s30_many)
+    expect length(s30_many_words) >= 1 to be yes
+    expect length(s30_many_words) <= 1024 to be yes
+end
+
+test "btop slice30: grapheme-aware width and truncation handle ZWJ and flags"
+    set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s30_zwj to bytes.text([226, 128, 141])
+    set s30_man to bytes.text([240, 159, 145, 168])
+    set s30_woman to bytes.text([240, 159, 145, 169])
+    set s30_girl to bytes.text([240, 159, 145, 167])
+    set s30_family to s30_man + s30_zwj + s30_woman + s30_zwj + s30_girl
+    expect btop_core.display_text_width(s30_family) to be 2
+    expect btop_core.truncate_display_text(s30_family + "x", 2) to be s30_family
+    expect btop_core.truncate_display_text(s30_family + "x", 3) to be s30_family + "x"
+    set s30_flag to bytes.text([240, 159, 135, 186, 240, 159, 135, 184])
+    expect btop_core.display_text_width(s30_flag) to be 2
+    expect btop_core.truncate_display_text(s30_flag + "x", 2) to be s30_flag
+    expect btop_core.truncate_display_text("A" + s30_flag + "B", 3) to be "A" + s30_flag
+    set s30_ri1 to bytes.text([240, 159, 135, 186])
+    set s30_ri2 to bytes.text([240, 159, 135, 184])
+    expect btop_core.display_text_width(s30_ri1) to be 2
+    expect btop_core.display_text_width(s30_ri1 + s30_ri2 + s30_ri1) to be 4
+    // Leading combining marks are preserved, but the run stays bounded.
+    set s30_combining to bytes.text([204, 129])
+    expect btop_core.truncate_display_text(s30_combining + "abc", 2) to be s30_combining + "ab"
+    expect btop_core.truncate_display_text(s30_combining, 1) to be s30_combining
+    set s30_run to ""
+    repeat 100 times
+        set s30_run to s30_run + s30_combining
+    end
+    set s30_run_out to btop_core.truncate_display_text(s30_run, 1)
+    expect btop_core.display_text_width(s30_run_out) to be 0
+    expect length(bytes.from_text(s30_run_out)) <= 18 to be yes
+    expect btop_core.truncate_display_text("abc", 0) to be ""
+end
+
+test "btop slice30: digits_to_number pins padded-token fail-closed bounds"
+    set tmp_run_nonce_4 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    expect btop_core.digits_to_number("0000000000000001", 9007199254740991) to be 1
+    expect btop_core.digits_to_number("00000000000000001", 9007199254740991) is nothing to be yes
+    expect btop_core.digits_to_number("-0000000000000001", 9007199254740991) is nothing to be yes
+    expect btop_core.digits_to_number("0000000000000010x", 9007199254740991) is nothing to be yes
+end
+
+test "btop slice30: add_option_error returns a detached record"
+    set tmp_run_nonce_5 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    set s30_original to {errors: ["first"], width: 80}
+    set s30_updated to btop_core.add_option_error(s30_original, "second")
+    expect length(s30_original.errors) to be 1
+    expect s30_original.errors[0] to be "first"
+    expect length(s30_updated.errors) to be 2
+    expect s30_updated.errors[1] to be "second"
+    expect s30_updated.width to be 80
+    expect s30_updated is not s30_original to be yes
+end
+
+test "btop slice30: lock acquisition uses create-exclusive replacement, no append"
+    set tmp_run_nonce_6 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s30_nonce to text.replace(uuid.generate(), "-", "")
+    set s30_lock to "/tmp/btop-rb-tmp-" + tmp_run_nonce_6 + "-btop-s30-" + s30_nonce + ".lock"
+    set s30_root to "tests/fixtures/fake-proc"
+    BtopState.remove_file_quiet(s30_lock)
+    set s30_dead to BtopState.lock_payload_for_root(99999999, "old-dead-session", s30_root)
+    files.write(s30_lock, json.stringify(s30_dead) + "\n")
+    set s30_acquired to BtopState.acquire_lock(s30_lock, 11111, "fresh-session", s30_root)
+    expect s30_acquired.ok to be yes
+    expect s30_acquired.acquired to be yes
+    expect s30_acquired.stale to be yes
+    set s30_after to BtopState.read_lock_records(s30_lock)
+    expect s30_after.ok to be yes
+    // Fresh exclusive create replaces the stale file with exactly one record;
+    // no old line is retained by an append path.
+    expect length(s30_after.records) to be 1
+    expect s30_after.records[0].session to be "fresh-session"
+    expect BtopState.read_lock(s30_lock).owner.session to be "fresh-session"
+    set s30_leftovers to []
+    for each s30_name in path.list("/tmp")
+        if text.starts_with(s30_name, "btop-rb-tmp-" + tmp_run_nonce_6 + "-btop-s30-" + s30_nonce) and s30_name is not "btop-rb-tmp-" + tmp_run_nonce_6 + "-btop-s30-" + s30_nonce + ".lock" then
+            set s30_leftovers to push(s30_leftovers, s30_name)
+        end
+    end
+    expect length(s30_leftovers) to be 0
+    expect BtopState.release_lock_session_for_root(s30_lock, 11111, "fresh-session", s30_root).ok to be yes
+    expect files.exists(s30_lock) to be no
+end

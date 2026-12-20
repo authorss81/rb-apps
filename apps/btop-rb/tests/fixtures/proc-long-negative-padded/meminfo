@@ -1,0 +1,6 @@
+MemTotal:       1000 kB
+MemFree:         100 kB
+MemAvailable:    400 kB
+SwapTotal:       500 kB
+SwapFree:        300 kB
+HugePages_Total: -0000000000000000000000000000000000000000000000001 kB
