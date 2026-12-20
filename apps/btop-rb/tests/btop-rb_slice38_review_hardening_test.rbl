@@ -79,8 +79,8 @@ test "btop slice38: lock is released on failed and successful runs"
     import btop_core
     import BtopState
     set s38_nonce to text.replace(uuid.generate(), "-", "")
-    set s38_lock to "/tmp/btop-rb-s38-" + s38_nonce + ".lock"
-    set s38_hist to "/tmp/btop-rb-s38-" + s38_nonce + ".ckpt"
+    set s38_lock to "tests/fixtures/tmp-btop-rb-s38-" + s38_nonce + ".lock"
+    set s38_hist to "tests/fixtures/tmp-btop-rb-s38-" + s38_nonce + ".ckpt"
     BtopState.remove_file_quiet(s38_lock)
     BtopState.remove_file_quiet(s38_hist)
     BtopState.remove_file_quiet(s38_hist + ".bak")
@@ -115,7 +115,7 @@ test "btop slice38: quarantine names cap epochs and pruning keeps newest regular
     expect BtopState.quarantine_name_valid(q38_legacy_bad, q38_prefix) to be no
 
     set q38_nonce to text.replace(uuid.generate(), "-", "")
-    set q38_base to "/tmp/btop-rb-q38-" + q38_nonce + ".ckpt"
+    set q38_base to "tests/fixtures/tmp-btop-rb-q38-" + q38_nonce + ".ckpt"
     set q38_files to []
     for each q38_epoch in [1, 2, 3, 4, 5, 6, 7]
         set q38_path to q38_base + ".corrupt." + to_text(q38_epoch)

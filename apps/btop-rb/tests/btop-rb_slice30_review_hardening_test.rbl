@@ -108,7 +108,7 @@ test "btop slice30: lock acquisition uses create-exclusive replacement, no appen
     import btop_core
     import BtopState
     set s30_nonce to text.replace(uuid.generate(), "-", "")
-    set s30_lock to "/tmp/btop-rb-tmp-" + tmp_run_nonce_6 + "-btop-s30-" + s30_nonce + ".lock"
+    set s30_lock to "tests/fixtures/btop-rb-tmp-" + tmp_run_nonce_6 + "-btop-s30-" + s30_nonce + ".lock"
     set s30_root to "tests/fixtures/fake-proc"
     BtopState.remove_file_quiet(s30_lock)
     set s30_dead to BtopState.lock_payload_for_root(99999999, "old-dead-session", s30_root)
@@ -125,7 +125,7 @@ test "btop slice30: lock acquisition uses create-exclusive replacement, no appen
     expect s30_after.records[0].session to be "fresh-session"
     expect BtopState.read_lock(s30_lock).owner.session to be "fresh-session"
     set s30_leftovers to []
-    for each s30_name in path.list("/tmp")
+    for each s30_name in path.list("tests/fixtures")
         if text.starts_with(s30_name, "btop-rb-tmp-" + tmp_run_nonce_6 + "-btop-s30-" + s30_nonce) and s30_name is not "btop-rb-tmp-" + tmp_run_nonce_6 + "-btop-s30-" + s30_nonce + ".lock" then
             set s30_leftovers to push(s30_leftovers, s30_name)
         end

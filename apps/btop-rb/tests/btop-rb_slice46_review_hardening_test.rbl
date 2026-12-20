@@ -1,0 +1,60 @@
+// Btop-rb Slice 46 review hardening: display/width/control-scan helpers must
+// pre-cap character and UTF-8 byte materialization before bytes.from_text so
+// hostile oversized or astral inputs stay bounded and fail closed.
+
+test "btop slice46: display helpers cap oversized ASCII and astral input before byte materialization"
+    import btop_core
+    set s46_ascii to "A"
+    repeat 17 times
+        set s46_ascii to s46_ascii + s46_ascii
+    end
+    set s46_astral to "😀"
+    repeat 17 times
+        set s46_astral to s46_astral + s46_astral
+    end
+    expect length(s46_ascii) > 65536 to be yes
+    expect length(s46_astral) > 65536 to be yes
+    // Oversized input cannot be certified printable/control-free: fail closed.
+    expect btop_core.text_is_printable_ascii(s46_ascii) to be no
+    expect btop_core.text_is_printable_ascii_whitespace(s46_ascii) to be no
+    expect btop_core.display_text_has_control_chars(s46_ascii) to be yes
+    expect btop_core.display_has_control_chars(s46_astral) to be yes
+    // Width scan is bounded by the display sanitizer budget, not input length.
+    expect btop_core.display_text_width(s46_ascii) to be 65536
+    set s46_astral_width to btop_core.display_text_width(s46_astral)
+    expect s46_astral_width > 0 to be yes
+    expect s46_astral_width <= 65536 to be yes
+    // Sanitization remains bounded for oversized astral streams.
+    set s46_sanitized to btop_core.sanitize_display_text(s46_astral)
+    expect length(s46_sanitized) <= 65536 to be yes
+    expect btop_core.display_text_has_control_chars(s46_sanitized) to be no
+end
+
+test "btop slice46: display helper boundaries preserve normal behavior"
+    import btop_core
+    expect btop_core.text_is_printable_ascii("hello") to be yes
+    expect btop_core.text_is_printable_ascii("") to be yes
+    expect btop_core.text_is_printable_ascii("bad" + bytes.text([27])) to be no
+    expect btop_core.text_is_printable_ascii("é") to be no
+    expect btop_core.text_is_printable_ascii(nothing) to be no
+    expect btop_core.text_is_printable_ascii_whitespace("a\tb\nc\r") to be yes
+    expect btop_core.text_is_printable_ascii_whitespace("a" + bytes.text([27])) to be no
+    expect btop_core.text_is_printable_ascii_whitespace(42) to be no
+    expect btop_core.display_text_width("hello") to be 5
+    expect btop_core.display_text_width("") to be 0
+    expect btop_core.display_text_width(nothing) to be 0
+    expect btop_core.display_text_width("😀") to be 2
+    expect btop_core.display_text_has_control_chars("hello") to be no
+    expect btop_core.display_text_has_control_chars("bad" + bytes.text([27])) to be yes
+    expect btop_core.display_text_has_control_chars(nothing) to be no
+    expect btop_core.display_has_control_chars(nothing) to be yes
+    // Exact-cap printable ASCII remains accepted.
+    set s46_at_cap to "A"
+    repeat 16 times
+        set s46_at_cap to s46_at_cap + s46_at_cap
+    end
+    expect length(s46_at_cap) is 65536 to be yes
+    expect btop_core.text_is_printable_ascii(s46_at_cap) to be yes
+    expect btop_core.display_text_width(s46_at_cap) is 65536 to be yes
+    expect btop_core.display_text_has_control_chars(s46_at_cap) to be no
+end

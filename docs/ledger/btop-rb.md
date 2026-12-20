@@ -111,3 +111,21 @@ content-digest binding, exclusive staging, rename-then-verify release, size caps
 and explicit capability reporting (`race_free: no`, `descriptor_io: no`,
 `no_follow_open: no`), and it requires callers not to share writable state
 directories with hostile local writers.
+
+Slice 48 review hardening: `has_negative_number` now pre-caps caller text by
+characters and real UTF-8 bytes before `bytes.from_text` and fails closed
+(returns yes) when the scan budget is exceeded, closing the ~4x allocation and
+unbounded-scan amplification; `--history` and `--lock` now enforce the same
+character and UTF-8 byte `MAX_PATH_TEXT_LENGTH` bounds as `--proc-root` at the
+option boundary; `sanitize_options` tests `ascii is yes` so non-boolean truthy
+values cannot silently select ASCII mode; and `canonical_core_name` is now the
+single padding-preserving core-identity gate shared by `/proc/stat` parsing,
+history dedupe, and core lookup (padded `cpu00` stays distinct from `cpu0`,
+invalid/non-text input maps to `""` and is rejected uniformly). Tests in slice
+48 replace hardcoded capability self-attestations with behavioral checkpoint
+save/read/backup and lock acquire/conflict/heartbeat/release lifecycle tests.
+Descriptor-less toctou state/lock I/O and unkeyed checkpoint trust remain
+formally [BLOCKED_BY_CORE] (BTOP-006/BTOP-007/BTOP-009/BTOP-010): Redblue core
+still lacks descriptor-relative `openat`/`O_NOFOLLOW`/`read_bounded`/`fstat`/
+`unlink_at` and keyed authentication/secret storage, so path-based mitigations
+cannot close the TOCTOU swap window and checkpoint trust stays unauthenticated.

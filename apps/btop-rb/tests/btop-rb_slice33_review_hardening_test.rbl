@@ -123,7 +123,7 @@ test "btop slice33: lock and history writes reject final-component symlinks"
     expect files.read("tests/fixtures/proc/stat") to be s33_victim_before
     // A non-symlink temp path still writes and loads cleanly.
     set s33_nonce to text.replace(uuid.generate(), "-", "")
-    set s33_ckpt to "/tmp/btop-rb-tmp-" + tmp_run_nonce_5 + "-btop-s33-" + s33_nonce + ".ckpt"
+    set s33_ckpt to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_5 + "-btop-s33-" + s33_nonce + ".ckpt"
     expect BtopState.save_checkpoint(s33_ckpt, s33_history, s33_options).ok to be yes
     set s33_loaded to BtopState.load_or_recover_checkpoint(s33_ckpt, 3)
     expect s33_loaded.ok to be yes

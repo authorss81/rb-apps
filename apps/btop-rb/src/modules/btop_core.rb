@@ -701,12 +701,25 @@ to grapheme_cluster_at(gca_bytes, gca_index)
     give back gca_result
 end
 to text_is_printable_ascii(tpa_value)
+    import BtopState
     // Fast path for the overwhelmingly common plain-ASCII case: avoids the
     // per-codepoint Unicode table walk while preserving exact semantics.
     if is_text(tpa_value) is no then
         give back no
     end
-    set tpa_bytes to bytes.from_text(tpa_value)
+    // Pre-cap by characters, then by real UTF-8 bytes BEFORE materializing
+    // bytes so a hostile caller-supplied string cannot allocate an unbounded
+    // byte list (or take an unbounded scan). Inputs beyond the display
+    // sanitizer budget cannot be certified printable and fail closed.
+    set tpa_bounded to tpa_value
+    if length(tpa_bounded) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
+        give back no
+    end
+    set tpa_bounded to BtopState.truncate_text_bytes(tpa_bounded, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    if length(tpa_bounded) is not length(tpa_value) then
+        give back no
+    end
+    set tpa_bytes to bytes.from_text(tpa_bounded)
     for each tpa_byte in tpa_bytes
         if tpa_byte < 32 or tpa_byte > 126 then
             give back no
@@ -715,12 +728,22 @@ to text_is_printable_ascii(tpa_value)
     give back yes
 end
 to text_is_printable_ascii_whitespace(tpaw_value)
+    import BtopState
     // Single-pass ASCII check that also permits tokenizer whitespace
     // (space, tab, CR, LF) without building normalized copies of the input.
     if is_text(tpaw_value) is no then
         give back no
     end
-    set tpaw_bytes to bytes.from_text(tpaw_value)
+    // Pre-cap before byte materialization; oversized input cannot be fully
+    // verified and fails closed just like the strict printable-ASCII helper.
+    if length(tpaw_value) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
+        give back no
+    end
+    set tpaw_bounded to BtopState.truncate_text_bytes(tpaw_value, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    if length(tpaw_bounded) is not length(tpaw_value) then
+        give back no
+    end
+    set tpaw_bytes to bytes.from_text(tpaw_bounded)
     for each tpaw_byte in tpaw_bytes
         if tpaw_byte is 9 or tpaw_byte is 10 or tpaw_byte is 13 then
             // allowed token separators
@@ -731,13 +754,22 @@ to text_is_printable_ascii_whitespace(tpaw_value)
     give back yes
 end
 to display_text_width(dtw_value)
+    import BtopState
     if is_text(dtw_value) is no then
         give back 0
     end
-    if text_is_printable_ascii(dtw_value) is yes then
-        give back length(dtw_value)
+    // Cap the character prefix and then the UTF-8 byte budget before any
+    // bytes.from_text call so width scans stay O(CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    // even for multi-hundred-MB astral inputs.
+    set dtw_bounded to dtw_value
+    if length(dtw_bounded) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
+        set dtw_bounded to text.slice(dtw_bounded, 0, CORE_MAX_DISPLAY_SANITIZE_BYTES)
     end
-    set dtw_bytes to bytes.from_text(dtw_value)
+    set dtw_bounded to BtopState.truncate_text_bytes(dtw_bounded, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    if text_is_printable_ascii(dtw_bounded) is yes then
+        give back length(dtw_bounded)
+    end
+    set dtw_bytes to bytes.from_text(dtw_bounded)
     set dtw_index to 0
     set dtw_width to 0
     while dtw_index < length(dtw_bytes)
@@ -813,24 +845,19 @@ to digits_to_number(dtn_text, dtn_max)
     give back dtn_number
 end
 to canonical_core_name(ccn_value)
-    // Canonical logical ID: cpu0, cpu1, ... with no leading-zero padding.
-    // Padded /proc rows such as cpu00 therefore alias cpu0 instead of
-    // creating a second identity for the same logical core.
+    // Single core-identity gate shared by /proc parsing, history dedupe, and
+    // core lookup. Only cpu[0-9]{1,4} is an accepted identity; any leading-zero
+    // padded ID (cpu00) stays distinct from cpu0 because /proc/stat reports
+    // them as separate rows and core_name_slot assigns each a collision-free
+    // key, so collapsing them would merge distinct rows. Invalid/non-text
+    // input maps to "" so callers can reject it uniformly.
     if is_text(ccn_value) is no then
-        give back ccn_value
-    end
-    if ccn_value is "cpu" then
-        give back "cpu"
+        give back ""
     end
     if is_core_name(ccn_value) is no then
-        give back ccn_value
+        give back ""
     end
-    set ccn_digits to text.slice(ccn_value, 3, length(ccn_value) - 3)
-    set ccn_number to digits_to_number(ccn_digits, 9999)
-    if ccn_number is nothing then
-        give back ccn_value
-    end
-    give back "cpu" + to_text(ccn_number)
+    give back ccn_value
 end
 to zwj_next_is_emoji(zne_bytes, zne_index)
     import BtopState
@@ -875,10 +902,21 @@ to display_text_has_control_chars(dthc_value)
     if is_text(dthc_value) is no then
         give back no
     end
-    if text_is_printable_ascii(dthc_value) is yes then
+    // Pre-cap by characters and UTF-8 bytes before bytes.from_text so a
+    // hostile oversized string cannot force unbounded byte materialization
+    // or scans. Truncated input fails closed because the suffix cannot be
+    // proven control-free.
+    if length(dthc_value) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
+        give back yes
+    end
+    set dthc_bounded to BtopState.truncate_text_bytes(dthc_value, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    if length(dthc_bounded) is not length(dthc_value) then
+        give back yes
+    end
+    if text_is_printable_ascii(dthc_bounded) is yes then
         give back no
     end
-    set dthc_bytes to bytes.from_text(dthc_value)
+    set dthc_bytes to bytes.from_text(dthc_bounded)
     set dthc_index to 0
     set dthc_prev_emoji to no
     while dthc_index < length(dthc_bytes)
@@ -1120,7 +1158,7 @@ to sanitize_csv_text(sct_value)
     set sct_trigger_index to nothing
     set sct_scan to 0
     while sct_scan < length(sct_text_bytes)
-        if is_unicode_whitespace_at(sct_text_bytes, sct_scan) is yes then
+        if is_unicode_whitespace_at(sct_text_bytes, sct_scan) is yes or BtopState.is_format_control_at(sct_text_bytes, sct_scan) is yes then
             set sct_len to BtopState.utf8_sequence_length(sct_text_bytes[sct_scan])
             if sct_len < 1 then
                 set sct_len to 1
@@ -1529,13 +1567,27 @@ to split_words(swd_value)
     give back split_words_status(swd_value).words
 end
 to has_negative_number(hnn_text)
+    import BtopState
     if is_text(hnn_text) is no then
         give back no
     end
-    // Single-pass byte scan with no token-list allocation and no length or
-    // token-count fail-closed shortcut: valid large proc files keep working
-    // while real negative tokens anywhere in the input are still detected.
-    set hnn_bytes to bytes.from_text(hnn_text)
+    // Pre-cap by characters, then by real UTF-8 bytes BEFORE materializing
+    // bytes, exactly like split_words_status and text_is_printable_ascii, so a
+    // hostile caller-supplied string cannot allocate an unbounded byte list
+    // (~4x amplification) or force an unbounded scan. Inputs beyond the scan
+    // budget cannot be certified negative-free, so fail closed: a truncated
+    // scan must never report "no negative number" for data it did not read.
+    if length(hnn_text) > CORE_MAX_WORD_SCAN_CHARS then
+        give back yes
+    end
+    set hnn_source to BtopState.truncate_text_bytes(hnn_text, CORE_MAX_WORD_SCAN_CHARS)
+    if length(hnn_source) is not length(hnn_text) then
+        give back yes
+    end
+    // Single-pass byte scan with no token-list allocation: valid large proc
+    // files keep working while real negative tokens anywhere in the input are
+    // still detected.
+    set hnn_bytes to bytes.from_text(hnn_source)
     set hnn_len to length(hnn_bytes)
     set hnn_index to 0
     while hnn_index < hnn_len
@@ -1752,7 +1804,9 @@ to repeat_text(rpt_character, rpt_count)
     end
     set rpt_count_safe to clamp(math.floor(finite_or(rpt_count, 0)), 0, RENDER_MAX_WIDTH)
     // Bound total output bytes as well as repeat count.
-    set rpt_byte_cap_count to math.floor(RENDER_MAX_WIDTH / rpt_unit_len)
+    // Defensive clamp: rpt_unit_len was validated to 1..4 above, so the
+    // divisor is always positive; clamp again so floor can never divide by 0.
+    set rpt_byte_cap_count to math.floor(RENDER_MAX_WIDTH / larger(1, rpt_unit_len))
     if rpt_count_safe > rpt_byte_cap_count then
         set rpt_count_safe to rpt_byte_cap_count
     end
@@ -1956,7 +2010,7 @@ to parse_cpu_words(pcw_words, pcw_truncated)
     // the aggregate "cpu" row or "cpu<1-4 digits>"; any other/overlong token
     // must not be able to inject an arbitrary or spoofed core identity.
     set pcl_name_source to text_at(pcl_words, 0, "cpu")
-    if pcl_name_source is not "cpu" and is_core_name(pcl_name_source) is no then
+    if pcl_name_source is not "cpu" and canonical_core_name(pcl_name_source) is not pcl_name_source then
         set pcl_invalid to yes
     end
     // Padded decimal suffixes remain distinct logical IDs with collision-free
@@ -2202,7 +2256,7 @@ to find_core(fcr_cores, fcr_name)
         give back nothing
     end
     for each fcr_core in fcr_cores
-        if is_record(fcr_core) is yes and BtopState.field(fcr_core, "name", nothing) is fcr_name then
+        if is_record(fcr_core) is yes and canonical_core_name(fcr_name) is not "" and canonical_core_name(BtopState.field(fcr_core, "name", nothing)) is canonical_core_name(fcr_name) then
             give back fcr_core
         end
     end
@@ -2211,6 +2265,11 @@ end
 to core_name_slot(cns_name)
     // Perfect, collision-free small integer key for cpu[0-9]{1,4} names.
     if is_text(cns_name) is no then
+        give back -1
+    end
+    // Only canonical cpu[0-9]{1,4} identities may receive slots: a non-cpu
+    // prefix such as "abc1" would otherwise collide with cpu1's slot.
+    if canonical_core_name(cns_name) is not cns_name then
         give back -1
     end
     set cns_len to length(cns_name)
@@ -2314,12 +2373,12 @@ to parse_cpu_lines(pcs_lines)
                     end
                     set pcs_aggregate to parse_cpu_words(pcs_words, pcs_split.truncated)
                 else
-                    set pcs_clean_name to truncate_display_text(pcs_words[0], MAX_CORE_NAME_LENGTH)
+                    set pcs_clean_name to canonical_core_name(pcs_words[0])
                     if pcs_clean_name is not pcs_words[0] then
                         set pcs_sanitized_names to yes
                     end
                     set pcs_clean_slot to core_name_slot(pcs_clean_name)
-                    if is_core_name(pcs_clean_name) is no or pcs_clean_slot < 0 then
+                    if pcs_clean_name is not pcs_words[0] or pcs_clean_slot < 0 then
                         set pcs_malformed_names to yes
                     else if length(pcs_cores) >= CORE_MAX_CORES then
                         set pcs_cores_truncated to yes
@@ -2690,7 +2749,7 @@ to update_core_history(uch_previous, uch_cores, uch_capacity)
             // Only canonical logical core IDs (cpu0, cpu1, ...) may enter
             // persisted history; noncanonical/control/non-text names are
             // dropped rather than carried until checkpoint validation fails.
-            if is_text(uch_name) is yes and is_core_name(uch_name) is yes then
+            if is_text(uch_name) is yes and canonical_core_name(uch_name) is uch_name then
                 set uch_duplicate to no
                 for each uch_seen_name in uch_seen
                     if uch_seen_name is uch_name then
@@ -2815,8 +2874,151 @@ to proc_file(prf_root, prf_name)
     end
     give back prf_base + "/" + prf_name
 end
+to clock_sample_valid(csv_clock)
+    import BtopState
+    if is_record(csv_clock) is no then
+        give back no
+    end
+    set csv_seconds to finite_or(BtopState.field(csv_clock, "seconds", nothing), nothing)
+    set csv_nanos to finite_or(BtopState.field(csv_clock, "nanoseconds", 0), nothing)
+    if csv_seconds is nothing or csv_nanos is nothing then
+        give back no
+    end
+    if csv_seconds < 0 or csv_nanos < 0 or csv_nanos >= 1000000000 then
+        give back no
+    end
+    if math.floor(csv_seconds) is not csv_seconds or math.floor(csv_nanos) is not csv_nanos then
+        give back no
+    end
+    give back yes
+end
+to clock_regression_detected(crd_start, crd_end)
+    // Wall-clock readings are not monotonic; a backwards jump or invalid
+    // reading cannot bound elapsed time and must degrade the sample.
+    if clock_sample_valid(crd_start) is no or clock_sample_valid(crd_end) is no then
+        give back yes
+    end
+    if crd_end.seconds < crd_start.seconds then
+        give back yes
+    end
+    if crd_end.seconds is crd_start.seconds and crd_end.nanoseconds < crd_start.nanoseconds then
+        give back yes
+    end
+    give back no
+end
+to snapshot_generation_digest(sgd_stat, sgd_meminfo, sgd_load, sgd_uptime)
+    if is_text(sgd_stat) is no or is_text(sgd_meminfo) is no or is_text(sgd_load) is no or is_text(sgd_uptime) is no then
+        give back ""
+    end
+    set sgd_stat_hash to hash.sha256(sgd_stat)
+    set sgd_mem_hash to hash.sha256(sgd_meminfo)
+    set sgd_load_hash to hash.sha256(sgd_load)
+    set sgd_uptime_hash to hash.sha256(sgd_uptime)
+    give back hash.sha256(sgd_stat_hash + "|" + sgd_mem_hash + "|" + sgd_load_hash + "|" + sgd_uptime_hash)
+end
+to snapshot_generation_matches(sgm_first, sgm_second)
+    if is_text(sgm_first) is no or is_text(sgm_second) is no then
+        give back no
+    end
+    if sgm_first is "" or sgm_second is "" then
+        give back no
+    end
+    give back sgm_first is sgm_second
+end
+to snapshot_cpu_invariants(sci_cpu, sci_cores)
+    // Cross-validate aggregate counters against the per-core rows. In /proc/stat
+    // the aggregate is not necessarily the exact sum (hotplug/offline cores),
+    // but it must never be smaller than the readable per-core totals, and every
+    // counter must be finite/non-negative. A mismatch indicates torn or
+    // inconsistent generation reads and degrades the snapshot.
+    set sci_result to {ok: no, total_ok: no, busy_ok: no, core_count_ok: no, aggregate_total: 0, aggregate_busy: 0, core_total: 0, core_busy: 0, reason: ""}
+    if is_record(sci_cpu) is no or is_list(sci_cores) is no then
+        set sci_result.reason to "malformed_shape"
+        give back sci_result
+    end
+    set sci_aggregate_total to finite_or(BtopState.field(sci_cpu, "total", nothing), nothing)
+    set sci_aggregate_busy to finite_or(BtopState.field(sci_cpu, "busy", nothing), nothing)
+    if sci_aggregate_total is nothing or sci_aggregate_busy is nothing then
+        set sci_result.reason to "nonfinite_aggregate"
+        give back sci_result
+    end
+    if sci_aggregate_total < 0 or sci_aggregate_busy < 0 then
+        set sci_result.reason to "negative_aggregate"
+        give back sci_result
+    end
+    set sci_result.aggregate_total to sci_aggregate_total
+    set sci_result.aggregate_busy to sci_aggregate_busy
+    set sci_core_total to 0
+    set sci_core_busy to 0
+    set sci_core_seen to 0
+    for each sci_core in sci_cores
+        if is_record(sci_core) is no then
+            set sci_result.reason to "malformed_core"
+            give back sci_result
+        end
+        set sci_one_total to finite_or(BtopState.field(sci_core, "total", nothing), nothing)
+        set sci_one_busy to finite_or(BtopState.field(sci_core, "busy", nothing), nothing)
+        if sci_one_total is nothing or sci_one_busy is nothing then
+            set sci_result.reason to "nonfinite_core"
+            give back sci_result
+        end
+        if sci_one_total < 0 or sci_one_busy < 0 then
+            set sci_result.reason to "negative_core"
+            give back sci_result
+        end
+        set sci_core_total to saturated_add(sci_core_total, sci_one_total)
+        if sci_core_total > MAX_SANE_PROC_NUMBER then
+            set sci_core_total to MAX_SANE_PROC_NUMBER
+        end
+        set sci_core_busy to saturated_add(sci_core_busy, sci_one_busy)
+        if sci_core_busy > MAX_SANE_PROC_NUMBER then
+            set sci_core_busy to MAX_SANE_PROC_NUMBER
+        end
+        set sci_core_seen to sci_core_seen + 1
+    end
+    set sci_result.core_total to sci_core_total
+    set sci_result.core_busy to sci_core_busy
+    set sci_result.total_ok to sci_aggregate_total >= sci_core_total
+    set sci_result.busy_ok to sci_aggregate_busy >= sci_core_busy
+    set sci_result.core_count_ok to sci_core_seen is length(sci_cores)
+    if sci_result.total_ok is yes and sci_result.busy_ok is yes and sci_result.core_count_ok is yes then
+        set sci_result.ok to yes
+        set sci_result.reason to "ok"
+    else if sci_result.total_ok is no or sci_result.busy_ok is no then
+        set sci_result.reason to "aggregate_below_cores"
+    else
+        set sci_result.reason to "core_count_mismatch"
+    end
+    give back sci_result
+end
+to snapshot_generation_status(sgs_clock_start, sgs_clock_end, sgs_generation_first, sgs_generation_second, sgs_generation_checked, sgs_cpu, sgs_cores)
+    // Pure aggregation seam combining clock monotonicity, generation stability,
+    // and CPU counter invariants so deterministic tests can inject races and
+    // clock rollbacks without relying on host scheduling.
+    set sgs_clock_ok to clock_regression_detected(sgs_clock_start, sgs_clock_end) is no
+    set sgs_generation_ok to yes
+    if sgs_generation_checked is yes then
+        set sgs_generation_ok to snapshot_generation_matches(sgs_generation_first, sgs_generation_second)
+    end
+    set sgs_invariants to snapshot_cpu_invariants(sgs_cpu, sgs_cores)
+    set sgs_degraded to yes
+    set sgs_reason to "ok"
+    if sgs_clock_ok is no then
+        set sgs_reason to "clock_regression"
+    else if sgs_generation_ok is no then
+        set sgs_reason to "generation_mismatch"
+    else if sgs_invariants.ok is no then
+        set sgs_reason to "cpu_invariant_mismatch"
+    else
+        set sgs_degraded to no
+    end
+    give back {ok: sgs_degraded is no, degraded: sgs_degraded, clock_ok: sgs_clock_ok, generation_ok: sgs_generation_ok, cpu_invariants_ok: sgs_invariants.ok, reason: sgs_reason}
+end
 to collect_snapshot_from(csf_root)
     set csf_root_path to proc_root_path(csf_root)
+    // Bind the sample window to wall-clock start/end readings so a clock
+    // regression during collection is detected and degrades the snapshot.
+    set csf_clock_start to time.now()
     set csf_stat_file to read_text_status_for_root(proc_file(csf_root_path, "stat"), csf_root_path)
     set csf_meminfo_file to read_text_status_for_root(proc_file(csf_root_path, "meminfo"), csf_root_path)
     set csf_load_file to read_text_status_for_root(proc_file(csf_root_path, "loadavg"), csf_root_path)
@@ -2828,10 +3030,40 @@ to collect_snapshot_from(csf_root)
     set csf_memory to parse_meminfo(csf_meminfo_text)
     set csf_load to parse_loadavg(csf_load_file.text)
     set csf_uptime to parse_uptime(csf_uptime_file.text)
+    set csf_generation_first to snapshot_generation_digest(csf_stat_text, csf_meminfo_text, csf_load_file.text, csf_uptime_file.text)
+    set csf_generation_checked to no
+    set csf_generation_second to csf_generation_first
+    set csf_generation_mismatch to no
+    // Custom roots contain regular files whose content can be swapped between
+    // the four individual reads. Re-read once and compare combined digests to
+    // bind the sample to a consistent generation. The real kernel /proc view
+    // is volatile by design, so its cross-file generation check is skipped.
+    if csf_stat_file.ok is yes and csf_meminfo_file.ok is yes and csf_load_file.ok is yes and csf_uptime_file.ok is yes and csf_root_path is not "/proc" and csf_root_path is not "/" then
+        set csf_stat_again to read_text_status_for_root(proc_file(csf_root_path, "stat"), csf_root_path)
+        set csf_meminfo_again to read_text_status_for_root(proc_file(csf_root_path, "meminfo"), csf_root_path)
+        set csf_load_again to read_text_status_for_root(proc_file(csf_root_path, "loadavg"), csf_root_path)
+        set csf_uptime_again to read_text_status_for_root(proc_file(csf_root_path, "uptime"), csf_root_path)
+        set csf_generation_checked to yes
+        if csf_stat_again.ok is no or csf_meminfo_again.ok is no or csf_load_again.ok is no or csf_uptime_again.ok is no then
+            set csf_generation_mismatch to yes
+        else
+            set csf_generation_second to snapshot_generation_digest(csf_stat_again.text, csf_meminfo_again.text, csf_load_again.text, csf_uptime_again.text)
+            if snapshot_generation_matches(csf_generation_first, csf_generation_second) is no then
+                set csf_generation_mismatch to yes
+            end
+        end
+    end
     set csf_now to time.now()
+    set csf_clock_regressed to clock_regression_detected(csf_clock_start, csf_now)
     set csf_cpu_count to larger(1, length(csf_parsed.cores))
     set csf_degraded to no
     if csf_stat_file.ok is no or csf_meminfo_file.ok is no or csf_load_file.ok is no or csf_uptime_file.ok is no then
+        set csf_degraded to yes
+    end
+    if csf_clock_regressed is yes then
+        set csf_degraded to yes
+    end
+    if csf_generation_mismatch is yes then
         set csf_degraded to yes
     end
     if csf_stat_text is "" or csf_meminfo_text is "" then
@@ -2867,6 +3099,10 @@ to collect_snapshot_from(csf_root)
         set csf_degraded to yes
     end
     if csf_stat_text is not "" and csf_parsed.malformed_names is yes then
+        set csf_degraded to yes
+    end
+    set csf_cpu_invariants to snapshot_cpu_invariants(csf_parsed.aggregate, csf_parsed.cores)
+    if csf_stat_text is not "" and csf_cpu_invariants.ok is no then
         set csf_degraded to yes
     end
     if csf_memory.invalid is yes then
@@ -3005,10 +3241,19 @@ to collect_snapshot_from(csf_root)
     if finite_or(csf_load.one, -1) < 0 or finite_or(csf_load.five, -1) < 0 or finite_or(csf_load.fifteen, -1) < 0 then
         set csf_errors to push(csf_errors, "loadavg contains non-finite values")
     end
+    if csf_clock_regressed is yes then
+        set csf_errors to push(csf_errors, "wall clock regressed during snapshot collection")
+    end
+    if csf_generation_mismatch is yes then
+        set csf_errors to push(csf_errors, "proc generation changed during snapshot collection")
+    end
+    if csf_stat_text is not "" and csf_cpu_invariants.ok is no then
+        set csf_errors to push(csf_errors, "cpu aggregate/core counter invariant mismatch: " + csf_cpu_invariants.reason)
+    end
     if csf_degraded is yes and length(csf_errors) is 0 then
         set csf_errors to push(csf_errors, "proc data is incomplete or malformed")
     end
-    give back {cpu: csf_parsed.aggregate, cores: csf_parsed.cores, cpu_count: csf_cpu_count, memory: csf_memory, load: csf_load, uptime: csf_uptime, time_text: time.format(csf_now.seconds, "%H:%M:%S"), epoch: csf_now.seconds, proc_root: csf_root_path, degraded: csf_degraded, errors: bounded_errors_list(csf_errors)}
+    give back {cpu: csf_parsed.aggregate, cores: csf_parsed.cores, cpu_count: csf_cpu_count, memory: csf_memory, load: csf_load, uptime: csf_uptime, time_text: time.format(csf_now.seconds, "%H:%M:%S"), epoch: csf_now.seconds, clock_start_epoch: csf_clock_start.seconds, clock_end_epoch: csf_now.seconds, clock_monotonic: csf_clock_regressed is no, generation_checked: csf_generation_checked, generation_ok: csf_generation_mismatch is no, proc_root: csf_root_path, degraded: csf_degraded, errors: bounded_errors_list(csf_errors)}
 end
 to collect_snapshot()
     give back collect_snapshot_from("/proc")
@@ -3168,9 +3413,35 @@ to build_view(bvw_previous, bvw_current, bvw_history)
     set bvw_cores to core_usages(bvw_prev_cores, bvw_cur_cores)
     set bvw_normalized to snapshot_view_safe(bvw_current_safe)
     set bvw_snapshot_cpu_count to clamp(larger(bvw_normalized.cpu_count, length(bvw_cur_cores)), 1, CORE_MAX_CORES)
-    set bvw_snapshot to {cpu: bvw_cur_cpu, cores: bvw_cur_cores, cpu_count: bvw_snapshot_cpu_count, memory: bvw_normalized.memory, load: bvw_normalized.load, uptime: bvw_normalized.uptime, time_text: bvw_normalized.time_text, proc_root: bvw_normalized.proc_root, degraded: bvw_normalized.degraded, errors: bvw_normalized.errors}
+    set bvw_epoch to finite_or(BtopState.field(bvw_current_safe, "epoch", nothing), nothing)
+    set bvw_prev_epoch to finite_or(BtopState.field(bvw_previous_safe, "epoch", nothing), nothing)
+    set bvw_degraded to bvw_normalized.degraded
+    set bvw_errors to bvw_normalized.errors
+    if bvw_epoch is nothing then
+        set bvw_epoch to nothing
+    else if bvw_epoch < 0 or math.floor(bvw_epoch) is not bvw_epoch then
+        set bvw_epoch to nothing
+        set bvw_degraded to yes
+        if length(bvw_errors) < CORE_MAX_ERRORS and length(bvw_errors) < CORE_MAX_ERROR_SCAN then
+            set bvw_errors to push(bvw_errors, "snapshot epoch is invalid")
+        end
+    end
+    if bvw_prev_epoch is not nothing then
+        if bvw_epoch is not nothing then
+            if bvw_epoch < bvw_prev_epoch then
+                set bvw_degraded to yes
+                if length(bvw_errors) < CORE_MAX_ERRORS and length(bvw_errors) < CORE_MAX_ERROR_SCAN then
+                    set bvw_errors to push(bvw_errors, "wall clock regressed since previous sample")
+                end
+            end
+        end
+    end
+    set bvw_errors to bounded_errors_list(bvw_errors)
+    set bvw_normalized.degraded to bvw_degraded
+    set bvw_normalized.errors to bvw_errors
+    set bvw_snapshot to {cpu: bvw_cur_cpu, cores: bvw_cur_cores, cpu_count: bvw_snapshot_cpu_count, memory: bvw_normalized.memory, load: bvw_normalized.load, uptime: bvw_normalized.uptime, time_text: bvw_normalized.time_text, epoch: bvw_epoch, proc_root: bvw_normalized.proc_root, degraded: bvw_degraded, errors: bvw_errors}
     set bvw_next_history to update_history_with_baseline(bvw_history, bvw_usage, bvw_normalized.memory.used_percent, bvw_normalized.memory.swap_percent, bvw_cores, bvw_snapshot)
-    give back {cpu_usage: bvw_usage, cores: bvw_cores, memory: bvw_normalized.memory, load: bvw_normalized.load, uptime: bvw_normalized.uptime, cpu_count: bvw_normalized.cpu_count, time_text: bvw_normalized.time_text, history: bvw_next_history, total_cores: length(bvw_cores), proc_root: bvw_normalized.proc_root, degraded: bvw_normalized.degraded, errors: bvw_normalized.errors}
+    give back {cpu_usage: bvw_usage, cores: bvw_cores, memory: bvw_normalized.memory, load: bvw_normalized.load, uptime: bvw_normalized.uptime, cpu_count: bvw_normalized.cpu_count, time_text: bvw_normalized.time_text, history: bvw_next_history, total_cores: length(bvw_cores), proc_root: bvw_normalized.proc_root, degraded: bvw_degraded, errors: bvw_errors}
 end
 to baseline_for_history(bfh_history, bfh_root)
     import BtopState
@@ -3189,16 +3460,26 @@ to baseline_for_history(bfh_history, bfh_root)
     end
     give back collect_snapshot_from(bfh_root)
 end
+to sample_interval_safe(sis_interval)
+    set sis_interval_safe to finite_or(sis_interval, CORE_MIN_INTERVAL)
+    if sis_interval_safe < CORE_MIN_INTERVAL then
+        set sis_interval_safe to CORE_MIN_INTERVAL
+    end
+    if sis_interval_safe > 3600 then
+        set sis_interval_safe to 3600
+    end
+    give back sis_interval_safe
+end
+to sleep_between_samples(sbs_interval)
+    // Sleep only between an already-displayed sample and a subsequent refresh.
+    // One-shot paths and the initial TUI sample never call this helper.
+    time.sleep(sample_interval_safe(sbs_interval))
+end
 to collect_view_from(cvf_history, cvf_interval, cvf_root)
+    // Collection is always immediate. Intervals are enforced only between
+    // subsequent TUI refreshes via sleep_between_samples, so one-shot paths
+    // cannot block for up to an hour on --interval values.
     set cvf_previous to baseline_for_history(cvf_history, cvf_root)
-    set cvf_interval_safe to finite_or(cvf_interval, CORE_MIN_INTERVAL)
-    if cvf_interval_safe < CORE_MIN_INTERVAL then
-        set cvf_interval_safe to CORE_MIN_INTERVAL
-    end
-    if cvf_interval_safe > 3600 then
-        set cvf_interval_safe to 3600
-    end
-    time.sleep(cvf_interval_safe)
     set cvf_current to collect_snapshot_from(cvf_root)
     give back build_view(cvf_previous, cvf_current, cvf_history)
 end
@@ -4002,7 +4283,9 @@ to sanitize_options(sop_options)
             end
         end
     end
-    if sop_options.ascii then
+    // Strict boolean test: a caller-supplied non-boolean truthy value must not
+    // silently select ASCII style (parity with `no_history is yes` below).
+    if sop_options.ascii is yes then
         set sop_options.style to "ascii"
     else
         set sop_options.style to "block"
@@ -4023,6 +4306,12 @@ to sanitize_options(sop_options)
             set sop_options.history to nothing
         else if BtopState.state_has_control_chars(sop_options.history) is yes then
             set sop_options to add_option_error(sop_options, "--history must not contain control characters")
+            set sop_options.history to nothing
+        else if length(sop_options.history) > MAX_PATH_TEXT_LENGTH then
+            set sop_options to add_option_error(sop_options, "--history exceeds maximum length")
+            set sop_options.history to nothing
+        else if length(bytes.from_text(sop_options.history)) > MAX_PATH_TEXT_LENGTH then
+            set sop_options to add_option_error(sop_options, "--history exceeds maximum length")
             set sop_options.history to nothing
         else if BtopState.path_has_traversal(sop_options.history) is yes then
             set sop_options to add_option_error(sop_options, "--history must not contain '..' path components")
@@ -4053,6 +4342,12 @@ to sanitize_options(sop_options)
             if is_text(sop_options.lock_path) then
                 if BtopState.state_has_control_chars(sop_options.lock_path) is yes then
                     set sop_options to add_option_error(sop_options, "--lock must not contain control characters")
+                    set sop_options.lock_path to nothing
+                else if length(sop_options.lock_path) > MAX_PATH_TEXT_LENGTH then
+                    set sop_options to add_option_error(sop_options, "--lock exceeds maximum length")
+                    set sop_options.lock_path to nothing
+                else if length(bytes.from_text(sop_options.lock_path)) > MAX_PATH_TEXT_LENGTH then
+                    set sop_options to add_option_error(sop_options, "--lock exceeds maximum length")
                     set sop_options.lock_path to nothing
                 else if BtopState.path_has_traversal(sop_options.lock_path) is yes then
                     set sop_options to add_option_error(sop_options, "--lock must not contain '..' path components")
@@ -4849,6 +5144,7 @@ to run_tui(rtu_options)
         set rtu_state to apply_key(rtu_state, rtu_key, length(rtu_view.cores))
         if rtu_state.running is yes then
             if rtu_state.paused is no then
+                sleep_between_samples(rtu_options.interval)
                 set rtu_view to collect_view_from(rtu_view.history, rtu_options.interval, rtu_options.proc_root)
                 set rtu_refreshes to rtu_refreshes + 1
                 BtopState.pulse_lock(rtu_options.lock_path, rtu_options.pid, rtu_options.session)

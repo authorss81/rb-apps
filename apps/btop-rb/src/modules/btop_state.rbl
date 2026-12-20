@@ -93,6 +93,60 @@ module BtopState
         give back length(bytes.from_text(text_bytes_value))
     end
 
+    to truncate_text_bytes(truncate_text_bytes_value, truncate_text_bytes_limit)
+        // Return the longest character prefix whose UTF-8 encoding fits the
+        // byte budget. Binary search over characters keeps this bounded even
+        // for the sanitizer's maximum input size.
+        if is_text(truncate_text_bytes_value) is no then
+            give back ""
+        end
+        set truncate_text_bytes_cap to truncate_text_bytes_limit
+        if is_number(truncate_text_bytes_cap) is no then
+            set truncate_text_bytes_cap to 0
+        end
+        // Clamp NaN and both infinities (and any out-of-range limit) to a
+        // finite bound before math.floor: math.floor(Infinity) stays Infinity
+        // and would otherwise disable the byte budget and return full input.
+        if truncate_text_bytes_cap is not truncate_text_bytes_cap then
+            set truncate_text_bytes_cap to 0
+        else if truncate_text_bytes_cap < 0 then
+            set truncate_text_bytes_cap to 0
+        else if truncate_text_bytes_cap > MAX_STATE_BYTES then
+            set truncate_text_bytes_cap to MAX_STATE_BYTES
+        end
+        set truncate_text_bytes_cap to math.floor(truncate_text_bytes_cap)
+        // Pre-cap the character count to limit+1 BEFORE byte materialization
+        // and slices so a direct call with a huge string cannot force an O(n)
+        // allocation or O(n log n) full-prefix scans before the cap applies.
+        if truncate_text_bytes_cap < 1 then
+            give back ""
+        end
+        set truncate_text_bytes_char_cap to truncate_text_bytes_cap + 1
+        set truncate_text_bytes_bounded to truncate_text_bytes_value
+        if text_chars(truncate_text_bytes_bounded) > truncate_text_bytes_char_cap then
+            set truncate_text_bytes_bounded to text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_char_cap)
+        end
+        set truncate_text_bytes_bytes to bytes.from_text(truncate_text_bytes_bounded)
+        if length(truncate_text_bytes_bytes) <= truncate_text_bytes_cap then
+            give back truncate_text_bytes_bounded
+        end
+        // The bounded input is at most cap+1 characters, so this binary search
+        // and its prefix slices are capped by the limit regardless of how
+        // large the original input was.
+        set truncate_text_bytes_out_low to 0
+        set truncate_text_bytes_out_high to text_chars(truncate_text_bytes_bounded)
+        while truncate_text_bytes_out_low < truncate_text_bytes_out_high
+            set truncate_text_bytes_out_mid to math.floor((truncate_text_bytes_out_low + truncate_text_bytes_out_high + 1) / 2)
+            set truncate_text_bytes_out_prefix to text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_out_mid)
+            if length(bytes.from_text(truncate_text_bytes_out_prefix)) <= truncate_text_bytes_cap then
+                set truncate_text_bytes_out_low to truncate_text_bytes_out_mid
+            else
+                set truncate_text_bytes_out_high to truncate_text_bytes_out_mid - 1
+            end
+        end
+        give back text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_out_low)
+    end
+
     to trim_trailing_slashes(trim_trailing_slashes_value)
         if is_text(trim_trailing_slashes_value) is no then
             give back to_text(trim_trailing_slashes_value)
@@ -274,7 +328,7 @@ module BtopState
         // recompute it. Every managed checkpoint is therefore treated as
         // untrusted input and must pass full schema, size, type, numeric,
         // control-character, and path hygiene validation before use.
-        give back {ok: yes, trusted: no, authenticated: no, checksum: "sha256-unkeyed-corruption-detection-only", input_policy: "untrusted-validate-always", message: "managed checkpoints are untrusted input; unkeyed checksums detect accidental corruption only and local writers can recompute them"}
+        give back {ok: yes, trusted: no, authenticated: no, checksum: "sha256-unkeyed-corruption-detection-only", input_policy: "untrusted-validate-always", trust_policy: "untrusted-reject-unsafe-parent", shared_temp_rejected: yes, parent_directory_policy: "owner-only-non-group-world-writable", keyed_auth_available: no, message: "managed checkpoints are untrusted input; unkeyed checksums detect accidental corruption only and local writers can recompute them; hard policy rejects shared temp and unsafe parent directories"}
     end
 
     to io_hardening_status()
@@ -283,7 +337,7 @@ module BtopState
         // release remain check-then-use at the syscall boundary. Writes use
         // create_exclusive plus rename and lock release moves the directory
         // entry to a fresh exclusive name before verifying ownership.
-        give back {ok: yes, descriptor_io: no, no_follow_open: no, exclusive_create: yes, atomic_rename: yes, race_free: no, fail_closed_lstat: yes, content_digest_bound: yes, post_read_relstat: yes, checkpoint_trusted: no, checkpoint_authenticated: no, checkpoint_trust: "untrusted", message: "path-based state I/O narrowed by fail-closed lstat, hash-of-path content-digest re-read binding (not descriptor identity), post-read re-lstat, create_exclusive and atomic rename; residual TOCTOU remains between post-read relstat and consumer open, and descriptor identity binding is unavailable in core; checkpoints are untrusted input because unkeyed checksums are not authentication"}
+        give back {ok: yes, descriptor_io: no, no_follow_open: no, exclusive_create: yes, atomic_rename: yes, race_free: no, fail_closed_lstat: yes, content_digest_bound: yes, post_read_relstat: yes, shared_temp_rejected: yes, parent_directory_policy: "owner-only-non-group-world-writable", parent_mode_verifiable: no, checkpoint_trusted: no, checkpoint_authenticated: no, checkpoint_trust: "untrusted", trust_policy: "untrusted-reject-unsafe-parent", message: "path-based state I/O narrowed by fail-closed lstat, shared-temp/unsafe-parent rejection, hash-of-path content-digest re-read binding (not descriptor identity), post-read re-lstat, create_exclusive and atomic rename; residual TOCTOU remains between post-read relstat and consumer open, and descriptor identity binding is unavailable in core; checkpoints are untrusted input because unkeyed checksums are not authentication"}
     end
 
     to corruption_digest_equal(cde_left, cde_right)
@@ -680,7 +734,10 @@ module BtopState
 
     to is_format_control_cp(fcc_cp)
         // Complete Unicode General_Category=Cf table (through Unicode 16),
-        // expressed as codepoint ranges instead of a partial byte blacklist.
+        // expressed as decimal codepoint ranges. Covers Arabic/Kaithi/Mongolian
+        // format controls as well as bidi, zero-width, BOM, shorthand, musical,
+        // Egyptian hieroglyph, and tag controls so state/display/CSV paths all
+        // classify consistently.
         if fcc_cp is 173 then
             give back yes
         end
@@ -717,21 +774,15 @@ module BtopState
         if fcc_cp is 69821 or fcc_cp is 69837 then
             give back yes
         end
-        // Egyptian hieroglyph format controls (U+13430..U+1345F covers
-        // through Unicode 16 additions U+13440..U+13455).
         if fcc_cp >= 78896 and fcc_cp <= 78943 then
             give back yes
         end
-        // Shorthand format controls U+1BCA0..U+1BCA3.
         if fcc_cp >= 113824 and fcc_cp <= 113827 then
             give back yes
         end
-        // Musical symbol format controls U+1D173..U+1D17A.
         if fcc_cp >= 119155 and fcc_cp <= 119162 then
             give back yes
         end
-        // Full U+E0000..U+E007F tag-character block (including U+E0001 and
-        // U+E0020..U+E007F).
         if fcc_cp >= 917504 and fcc_cp <= 917631 then
             give back yes
         end
@@ -815,7 +866,44 @@ module BtopState
     to bounded_counter_increment(bci_value)
         set bci_current to 0
         if is_text(bci_value) then
-            set bci_current to integer_or_value(bci_value, 0)
+            // Parse text counters with the same saturation semantics as numeric
+            // counters: syntactically valid decimal integers beyond the safe
+            // range saturate (positive -> ceiling, negative -> 0) instead of
+            // falling back to zero and resetting the counter to 1. Malformed
+            // text still falls back to zero.
+            if number_text_has_controls(bci_value) is yes then
+                give back 1
+            end
+            set bci_text to text.trim(bci_value)
+            if length(bci_text) > STATE_MAX_NUMBER_TEXT_LENGTH then
+                // Longer syntactically valid decimal strings still saturate;
+                // cap the syntactic scan so hostile huge input stays bounded.
+                if length(bci_text) > 256 then
+                    give back 1
+                end
+                if regex.is_match(bci_text, "\\A-?[0-9]+\\z") is no then
+                    give back 1
+                end
+                if text.starts_with(bci_text, "-") is yes then
+                    give back 0
+                end
+                give back STATE_MAX_SAFE_INTEGER
+            end
+            if regex.is_match(bci_text, "\\A-?[0-9]+\\z") is no then
+                give back 1
+            end
+            set bci_parsed to integer_or_value(bci_text, nothing)
+            if bci_parsed is nothing then
+                if text.starts_with(bci_text, "-") is yes then
+                    give back 0
+                end
+                // Distinguish positive overflow from a genuine zero value.
+                if regex.is_match(bci_text, "\\A0+\\z") is yes then
+                    give back 1
+                end
+                give back STATE_MAX_SAFE_INTEGER
+            end
+            set bci_current to bci_parsed
         else if is_number(bci_value) then
             // Counter clamping intentionally saturates huge finite numbers at
             // the safe-integer ceiling rather than rejecting them as fallback.
@@ -894,7 +982,17 @@ module BtopState
         if is_text(has_control_chars_value) is no then
             give back yes
         end
-        set has_control_chars_bytes to bytes.from_text(has_control_chars_value)
+        // Pre-cap by characters and then UTF-8 bytes BEFORE materializing the
+        // full byte list. Inputs beyond the state budget cannot be certified
+        // control-free, so fail closed instead of allocating/scaning unbounded input.
+        if length(has_control_chars_value) > MAX_STATE_BYTES then
+            give back yes
+        end
+        set has_control_chars_bounded to truncate_text_bytes(has_control_chars_value, MAX_STATE_BYTES)
+        if length(has_control_chars_bounded) is not length(has_control_chars_value) then
+            give back yes
+        end
+        set has_control_chars_bytes to bytes.from_text(has_control_chars_bounded)
         set has_control_chars_index to 0
         while has_control_chars_index < length(has_control_chars_bytes)
             set has_control_chars_byte to has_control_chars_bytes[has_control_chars_index]
@@ -921,10 +1019,26 @@ module BtopState
         if is_text(twl_value) is no then
             give back no
         end
+        if is_number(twl_limit) is no or twl_limit is not twl_limit then
+            give back no
+        end
+        set twl_limit_safe to twl_limit
+        if twl_limit_safe < 0 then
+            set twl_limit_safe to 0
+        end
+        if twl_limit_safe > MAX_STATE_BYTES then
+            set twl_limit_safe to MAX_STATE_BYTES
+        end
+        // Pre-cap by characters before control scanning/byte materialization:
+        // UTF-8 byte length is at least the character count, so oversized input
+        // can be rejected without an unbounded scan or allocation.
+        if length(twl_value) > twl_limit_safe then
+            give back no
+        end
         if state_has_control_chars(twl_value) is yes then
             give back no
         end
-        if length(bytes.from_text(twl_value)) > twl_limit then
+        if length(bytes.from_text(twl_value)) > twl_limit_safe then
             give back no
         end
         give back yes
@@ -1223,71 +1337,216 @@ module BtopState
         give back yes
     end
 
+    to state_parent_policy_check(sppc_stat, sppc_uid)
+        // Pure parent-directory policy seam: Redblue 0.22 lstat exposes only
+        // kind/size/is_symlink, but when a runtime/fixture supplies mode or uid
+        // this helper enforces owner-only non-group/world-writable parents.
+        set sppc_result to {ok: no, reason: "", message: "", mode_verifiable: no, group_world_writable: no}
+        if is_record(sppc_stat) is no then
+            set sppc_result.reason to "unverifiable_parent"
+            set sppc_result.message to "state parent stat is not a record"
+            give back sppc_result
+        end
+        set sppc_kind to to_text(field(sppc_stat, "kind", ""))
+        if field(sppc_stat, "is_symlink", no) is yes or (sppc_kind is not "" and sppc_kind is not "directory") then
+            set sppc_result.reason to "unsafe_parent"
+            set sppc_result.message to "state parent is a symlink or not a directory"
+            give back sppc_result
+        end
+        set sppc_mode_raw to field(sppc_stat, "mode", nothing)
+        if sppc_mode_raw is not nothing and is_number(sppc_mode_raw) is no then
+            set sppc_result.reason to "unverifiable_parent"
+            set sppc_result.message to "state parent mode metadata is invalid"
+            give back sppc_result
+        end
+        if is_number(sppc_mode_raw) is yes then
+            if sppc_mode_raw is sppc_mode_raw and sppc_mode_raw >= 0 and sppc_mode_raw <= 100000 then
+                set sppc_result.mode_verifiable to yes
+                set sppc_perm to sppc_mode_raw - math.floor(sppc_mode_raw / 512) * 512
+                set sppc_group_write to math.floor(sppc_perm / 16) - math.floor(sppc_perm / 32) * 2
+                set sppc_other_write to math.floor(sppc_perm / 2) - math.floor(sppc_perm / 4) * 2
+                if sppc_group_write > 0 or sppc_other_write > 0 then
+                    set sppc_result.group_world_writable to yes
+                    set sppc_result.reason to "group_world_writable_parent"
+                    set sppc_result.message to "state parent directory is group or world writable"
+                    give back sppc_result
+                end
+            else
+                set sppc_result.reason to "unverifiable_parent"
+                set sppc_result.message to "state parent mode metadata is invalid"
+                give back sppc_result
+            end
+        end
+        set sppc_uid_raw to field(sppc_stat, "uid", nothing)
+        if sppc_uid_raw is not nothing then
+            if is_number(sppc_uid_raw) is no then
+                set sppc_result.reason to "unverifiable_parent"
+                set sppc_result.message to "state parent uid metadata is invalid"
+                give back sppc_result
+            end
+            if is_number(sppc_uid) is yes then
+                if sppc_uid_raw is not sppc_uid then
+                    set sppc_result.reason to "foreign_owner_parent"
+                    set sppc_result.message to "state parent directory is not owned by the current user"
+                    give back sppc_result
+                end
+            end
+        end
+        set sppc_result.ok to yes
+        set sppc_result.reason to "ok"
+        set sppc_result.message to ""
+        give back sppc_result
+    end
+
+    to state_path_policy(state_path_policy_path)
+        // Explicit hard policy for state/checkpoint/lock paths. Redblue 0.22
+        // path.lstat does not expose owner/mode bits, so shared temp roots are
+        // rejected lexically and optional mode metadata is enforced when a
+        // future runtime provides it. Paths under shared/writable temp trees
+        // can never be trusted for checkpoints because an unkeyed checksum is
+        // forgeable by any local writer.
+        set state_path_policy_result to {ok: no, path: "", resolved_path: "", parent: "", shared_temp: no, parent_mode_verifiable: no, group_world_writable: no, reason: "", message: ""}
+        if is_text(state_path_policy_path) is no then
+            set state_path_policy_result.reason to "invalid_path"
+            set state_path_policy_result.message to "state path must be text"
+            give back state_path_policy_result
+        end
+        set state_path_policy_result.path to state_path_policy_path
+        if state_path_policy_path is "" or text.trim(state_path_policy_path) is "" then
+            set state_path_policy_result.reason to "empty_path"
+            set state_path_policy_result.message to "state path must not be empty"
+            give back state_path_policy_result
+        end
+        if path_is_canonical_lexical(state_path_policy_path) is no then
+            set state_path_policy_result.reason to "invalid_path"
+            set state_path_policy_result.message to "invalid state path"
+            give back state_path_policy_result
+        end
+        set state_path_policy_resolved to state_path_policy_path
+        try
+            set state_path_policy_resolved to to_text(path.resolve(state_path_policy_path))
+        catch error of Error state_path_policy_resolve_problem
+            set state_path_policy_result.reason to "resolve_failed"
+            set state_path_policy_result.message to "cannot resolve state path"
+            give back state_path_policy_result
+        end
+        if state_path_policy_resolved is "" then
+            set state_path_policy_result.reason to "resolve_failed"
+            set state_path_policy_result.message to "cannot resolve state path"
+            give back state_path_policy_result
+        end
+        set state_path_policy_result.resolved_path to state_path_policy_resolved
+        set state_path_policy_parent to text.slice(state_path_policy_resolved, 0, text.last_index_of(state_path_policy_resolved, "/"))
+        if text.last_index_of(state_path_policy_resolved, "/") is 0 then
+            set state_path_policy_parent to "/"
+        end
+        set state_path_policy_result.parent to state_path_policy_parent
+        // Reject shared temp roots and any descendant, even when they happen
+        // to have restrictive modes on this host. Canonical path comparison
+        // prevents /tmp/../tmp style aliases.
+        for each state_path_temp_root in ["/tmp", "/var/tmp", "/dev/shm", "/run/shm", "/run/lock", "/run/user", "/var/run", "/private/tmp", "/private/var/tmp"]
+            if state_path_policy_resolved is state_path_temp_root or text.starts_with(state_path_policy_resolved, state_path_temp_root + "/") is yes then
+                set state_path_policy_result.shared_temp to yes
+                set state_path_policy_result.reason to "shared_temp_dir"
+                set state_path_policy_result.message to "state paths under shared temp directory " + state_path_temp_root + " are rejected"
+                give back state_path_policy_result
+            end
+        end
+        // Walk parent components. If lstat exposes mode bits, reject
+        // group/world-writable directories; if uid is exposed, require it to
+        // match our effective uid from /proc/self/status when available.
+        set state_path_policy_uid to nothing
+        try
+            set state_path_policy_status_text to files.read("/proc/self/status")
+            for each state_path_policy_line in text.split(state_path_policy_status_text, "\n")
+                if text.starts_with(state_path_policy_line, "Uid:") is yes then
+                    set state_path_policy_uid_tokens to text.split(text.trim(text.slice(state_path_policy_line, 4, length(state_path_policy_line) - 4)), " ")
+                    for each state_path_policy_uid_token in state_path_policy_uid_tokens
+                        if state_path_policy_uid_token is not "" and state_path_policy_uid is nothing then
+                            set state_path_policy_uid to digits_to_number(state_path_policy_uid_token, MAX_STATE_SAFE_INTEGER)
+                        end
+                    end
+                end
+            end
+        catch error of Error state_path_policy_uid_problem
+            set state_path_policy_uid to nothing
+        end
+        set state_path_policy_parent_current to state_path_policy_parent
+        set state_path_policy_walk_guard to 0
+        while state_path_policy_parent_current is not "" and state_path_policy_parent_current is not "/" and state_path_policy_parent_current is not "." and state_path_policy_walk_guard < MAX_STATE_PATH_COMPONENTS
+            set state_path_policy_walk_guard to state_path_policy_walk_guard + 1
+            try
+                set state_path_policy_stat to path.lstat(state_path_policy_parent_current)
+                set state_path_policy_check to state_parent_policy_check(state_path_policy_stat, state_path_policy_uid)
+                if state_path_policy_check.mode_verifiable is yes then
+                    set state_path_policy_result.parent_mode_verifiable to yes
+                end
+                if state_path_policy_check.ok is no then
+                    set state_path_policy_result.group_world_writable to state_path_policy_check.group_world_writable
+                    set state_path_policy_result.reason to state_path_policy_check.reason
+                    set state_path_policy_result.message to state_path_policy_check.message + ": " + state_path_policy_parent_current
+                    give back state_path_policy_result
+                end
+            catch error of Error state_path_policy_lstat_problem
+                // Missing ancestors will fail when the state operation tries
+                // to create/read; lstat permission/race errors fail closed.
+                try
+                    if files.exists(state_path_policy_parent_current) is yes then
+                        set state_path_policy_result.reason to "unverifiable_parent"
+                        set state_path_policy_result.message to "cannot inspect state parent directory: " + state_path_policy_parent_current
+                        give back state_path_policy_result
+                    end
+                catch error of Error state_path_policy_exists_problem
+                    set state_path_policy_result.reason to "unverifiable_parent"
+                    set state_path_policy_result.message to "cannot inspect state parent directory: " + state_path_policy_parent_current
+                    give back state_path_policy_result
+                end
+            end
+            // Always advance to the next ancestor so intermediate/upper
+            // parents are checked instead of terminating on the first step.
+            set state_path_policy_parent_next to path.parent(state_path_policy_parent_current)
+            if state_path_policy_parent_next is nothing then
+                set state_path_policy_parent_current to ""
+            else
+                set state_path_policy_parent_current to to_text(state_path_policy_parent_next)
+            end
+        end
+        set state_path_policy_result.ok to yes
+        set state_path_policy_result.reason to "ok"
+        set state_path_policy_result.message to ""
+        give back state_path_policy_result
+    end
+
+    to state_path_allowed(state_path_allowed_path)
+        set state_path_allowed_policy to state_path_policy(state_path_allowed_path)
+        give back state_path_allowed_policy.ok is yes
+    end
+
+    to state_path_policy_status()
+        give back {ok: yes, shared_temp_rejected: yes, owner_only_parent_required: yes, parent_mode_verifiable: no, trust_policy: "untrusted-reject-unsafe-parent", keyed_auth_available: no, checkpoint_trusted: no, checkpoint_authenticated: no, message: "state paths must be canonical, non-symlinked, outside shared temp trees, and (when lstat exposes mode/uid) owned by the current user without group/world write; checkpoints remain untrusted input with unkeyed corruption checksums"}
+    end
+
     to text_is_state_printable_ascii(tspa_value)
         if is_text(tspa_value) is no then
             give back no
         end
-        set tspa_bytes to bytes.from_text(tspa_value)
+        // Pre-cap before byte materialization so a direct hostile oversized
+        // input cannot allocate/scan an unbounded byte list; cannot certify
+        // printable ASCII past the sanitizer budget, so fail closed.
+        if length(tspa_value) > MAX_SANITIZE_TEXT_BYTES then
+            give back no
+        end
+        set tspa_bounded to truncate_text_bytes(tspa_value, MAX_SANITIZE_TEXT_BYTES)
+        if length(tspa_bounded) is not length(tspa_value) then
+            give back no
+        end
+        set tspa_bytes to bytes.from_text(tspa_bounded)
         for each tspa_byte in tspa_bytes
             if tspa_byte < 32 or tspa_byte > 126 then
                 give back no
             end
         end
         give back yes
-    end
-
-    to truncate_text_bytes(truncate_text_bytes_value, truncate_text_bytes_limit)
-        // Return the longest character prefix whose UTF-8 encoding fits the
-        // byte budget. Binary search over characters keeps this bounded even
-        // for the sanitizer's maximum input size.
-        if is_text(truncate_text_bytes_value) is no then
-            give back ""
-        end
-        set truncate_text_bytes_cap to truncate_text_bytes_limit
-        if is_number(truncate_text_bytes_cap) is no then
-            set truncate_text_bytes_cap to 0
-        end
-        // Clamp NaN and both infinities (and any out-of-range limit) to a
-        // finite bound before math.floor: math.floor(Infinity) stays Infinity
-        // and would otherwise disable the byte budget and return full input.
-        if truncate_text_bytes_cap is not truncate_text_bytes_cap then
-            set truncate_text_bytes_cap to 0
-        else if truncate_text_bytes_cap < 0 then
-            set truncate_text_bytes_cap to 0
-        else if truncate_text_bytes_cap > MAX_STATE_BYTES then
-            set truncate_text_bytes_cap to MAX_STATE_BYTES
-        end
-        set truncate_text_bytes_cap to math.floor(truncate_text_bytes_cap)
-        // Pre-cap the character count to limit+1 BEFORE byte materialization
-        // and slices so a direct call with a huge string cannot force an O(n)
-        // allocation or O(n log n) full-prefix scans before the cap applies.
-        if truncate_text_bytes_cap < 1 then
-            give back ""
-        end
-        set truncate_text_bytes_char_cap to truncate_text_bytes_cap + 1
-        set truncate_text_bytes_bounded to truncate_text_bytes_value
-        if text_chars(truncate_text_bytes_bounded) > truncate_text_bytes_char_cap then
-            set truncate_text_bytes_bounded to text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_char_cap)
-        end
-        set truncate_text_bytes_bytes to bytes.from_text(truncate_text_bytes_bounded)
-        if length(truncate_text_bytes_bytes) <= truncate_text_bytes_cap then
-            give back truncate_text_bytes_bounded
-        end
-        // The bounded input is at most cap+1 characters, so this binary search
-        // and its prefix slices are capped by the limit regardless of how
-        // large the original input was.
-        set truncate_text_bytes_out_low to 0
-        set truncate_text_bytes_out_high to text_chars(truncate_text_bytes_bounded)
-        while truncate_text_bytes_out_low < truncate_text_bytes_out_high
-            set truncate_text_bytes_out_mid to math.floor((truncate_text_bytes_out_low + truncate_text_bytes_out_high + 1) / 2)
-            set truncate_text_bytes_out_prefix to text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_out_mid)
-            if length(bytes.from_text(truncate_text_bytes_out_prefix)) <= truncate_text_bytes_cap then
-                set truncate_text_bytes_out_low to truncate_text_bytes_out_mid
-            else
-                set truncate_text_bytes_out_high to truncate_text_bytes_out_mid - 1
-            end
-        end
-        give back text.slice(truncate_text_bytes_bounded, 0, truncate_text_bytes_out_low)
     end
 
     to sanitize_state_text(sanitize_state_text_value)
@@ -1788,6 +2047,11 @@ module BtopState
 
     to checkpoint_envelope_shaped(ces_value)
         if is_text(ces_value) is no then
+            give back no
+        end
+        // Reject oversized envelopes BEFORE stripping/noise scans or regex work:
+        // strip_encoding_noise materializes the full input bytes.
+        if text_too_large(ces_value) is yes then
             give back no
         end
         set ces_clean to strip_encoding_noise(ces_value)
@@ -2661,6 +2925,9 @@ module BtopState
         if path_valid(unique_temp_path_base) is no then
             give back ""
         end
+        if state_path_policy(unique_temp_path_base).ok is no then
+            give back ""
+        end
         if temp_tag_valid(unique_temp_path_tag) is no then
             give back ""
         end
@@ -2713,6 +2980,11 @@ module BtopState
             set wef_result.message to "refusing to create file through a symlinked directory"
             give back wef_result
         end
+        set wef_policy to state_path_policy(wef_path)
+        if wef_policy.ok is no then
+            set wef_result.message to "refusing unsafe state path: " + wef_policy.message
+            give back wef_result
+        end
         try
             set wef_created to files.create_exclusive(wef_path, wef_content)
             if wef_created is yes then
@@ -2754,6 +3026,11 @@ module BtopState
         end
         if path_valid(wte_base) is no then
             set wte_result.message to "invalid temp base path"
+            give back wte_result
+        end
+        set wte_policy to state_path_policy(wte_base)
+        if wte_policy.ok is no then
+            set wte_result.message to "refusing unsafe temp base path: " + wte_policy.message
             give back wte_result
         end
         if temp_tag_valid(wte_tag) is no then
@@ -3803,10 +4080,18 @@ module BtopState
                 give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "refusing unsafe checkpoint path: " + read_checkpoint_leaf.message}
             end
         end
+        set read_checkpoint_policy to state_path_policy(read_checkpoint_path)
+        if read_checkpoint_policy.ok is no then
+            give back {ok: no, kind: "invalid", payload: nothing, history: nothing, message: "refusing unsafe checkpoint path: " + read_checkpoint_policy.message}
+        end
         if files.exists(read_checkpoint_path) is no then
             give back {ok: no, kind: "missing", payload: nothing, history: nothing, message: "checkpoint not found: " + read_checkpoint_path}
         end
         set read_checkpoint_content to read_text_status_limited_for_root(read_checkpoint_path, MAX_STATE_BYTES, read_checkpoint_proc_root)
+        set read_checkpoint_policy_after to state_path_policy(read_checkpoint_path)
+        if read_checkpoint_policy_after.ok is no then
+            give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "refusing unsafe checkpoint path: " + read_checkpoint_policy_after.message}
+        end
         if read_checkpoint_content.ok is no then
             if read_checkpoint_content.too_large is yes then
                 give back {ok: no, kind: "corrupt", payload: nothing, history: nothing, message: "checkpoint is too large"}
@@ -3879,6 +4164,14 @@ module BtopState
             end
             give back {ok: no, message: "refusing to overwrite non-checkpoint backup " + backup_checkpoint_path + BACKUP_SUFFIX + " without --force"}
         end
+        set backup_checkpoint_policy to state_path_policy(backup_checkpoint_path)
+        if backup_checkpoint_policy.ok is no then
+            give back {ok: no, message: "refusing unsafe checkpoint backup path: " + backup_checkpoint_policy.message}
+        end
+        set backup_checkpoint_policy_suffix to state_path_policy(backup_checkpoint_path + BACKUP_SUFFIX)
+        if backup_checkpoint_policy_suffix.ok is no then
+            give back {ok: no, message: "refusing unsafe checkpoint backup path: " + backup_checkpoint_policy_suffix.message}
+        end
         if files.exists(backup_checkpoint_path) is no then
             give back {ok: no, message: "checkpoint not found: " + backup_checkpoint_path}
         end
@@ -3932,6 +4225,12 @@ module BtopState
                         give back {ok: no, message: "refusing to overwrite non-checkpoint backup " + backup_checkpoint_backup + " without --force"}
                     end
                 end
+            end
+            set backup_checkpoint_recheck to state_path_policy(backup_checkpoint_path)
+            set backup_checkpoint_recheck_suffix to state_path_policy(backup_checkpoint_backup)
+            if backup_checkpoint_recheck.ok is no or backup_checkpoint_recheck_suffix.ok is no then
+                remove_file_quiet(backup_checkpoint_temporary)
+                give back {ok: no, message: "refusing to rename backup through an unsafe directory: " + backup_checkpoint_backup}
             end
             files.rename(backup_checkpoint_temporary, backup_checkpoint_backup)
         catch error of Error backup_checkpoint_problem
@@ -4019,6 +4318,10 @@ module BtopState
             end
             give back {ok: no, message: "refusing to overwrite non-checkpoint file " + write_checkpoint_path + " without --force"}
         end
+        set write_checkpoint_policy to state_path_policy(write_checkpoint_path)
+        if write_checkpoint_policy.ok is no then
+            give back {ok: no, message: "refusing unsafe checkpoint path: " + write_checkpoint_policy.message}
+        end
         if checkpoint_valid(write_checkpoint_payload) is no then
             give back {ok: no, message: "refusing to write an invalid checkpoint"}
         end
@@ -4069,6 +4372,12 @@ module BtopState
             if write_checkpoint_recheck.refuse is yes then
                 remove_file_quiet(write_checkpoint_temporary)
                 give back {ok: no, message: "refusing to replace unsafe checkpoint path: " + write_checkpoint_recheck.message}
+            end
+            set write_checkpoint_policy_recheck to state_path_policy(write_checkpoint_path)
+            set write_checkpoint_policy_temp to state_path_policy(write_checkpoint_temporary)
+            if write_checkpoint_policy_recheck.ok is no or write_checkpoint_policy_temp.ok is no then
+                remove_file_quiet(write_checkpoint_temporary)
+                give back {ok: no, message: "refusing to rename checkpoint through an unsafe directory: " + write_checkpoint_path}
             end
             files.rename(write_checkpoint_temporary, write_checkpoint_path)
         catch error of Error write_checkpoint_problem
@@ -4172,6 +4481,9 @@ module BtopState
             give back ""
         end
         if path_valid(quarantine_checkpoint_path) is no then
+            give back ""
+        end
+        if state_path_policy(quarantine_checkpoint_path).ok is no then
             give back ""
         end
         if files.exists(quarantine_checkpoint_path) is no then
@@ -4329,6 +4641,10 @@ module BtopState
         if path_valid(prune_quarantine_path) is no then
             give back {ok: no, removed: 0, message: "invalid path"}
         end
+        set prune_quarantine_policy to state_path_policy(prune_quarantine_path)
+        if prune_quarantine_policy.ok is no then
+            give back {ok: no, removed: 0, message: "refusing unsafe checkpoint path: " + prune_quarantine_policy.message}
+        end
         set prune_quarantine_keep_count to math.floor(clamp_value(integer_or_value(prune_quarantine_keep, 0), 0, MAX_HISTORY_CAPACITY))
         set prune_quarantine_directory to parent_dir(prune_quarantine_path)
         set prune_quarantine_base to base_name(prune_quarantine_path)
@@ -4374,6 +4690,9 @@ module BtopState
             give back no
         end
         if path_valid(recover_missing_primary_backup_path) is no then
+            give back no
+        end
+        if state_path_policy(recover_missing_primary_target).ok is no or state_path_policy(recover_missing_primary_backup_path).ok is no then
             give back no
         end
         if files.exists(recover_missing_primary_target) is yes then
@@ -4429,6 +4748,14 @@ module BtopState
         end
         if path_valid(restore_backup_path + BACKUP_SUFFIX) is no then
             give back {ok: no, restored: no, quarantined: "", message: "invalid path"}
+        end
+        set restore_backup_policy to state_path_policy(restore_backup_path)
+        if restore_backup_policy.ok is no then
+            give back {ok: no, restored: no, quarantined: "", message: "refusing unsafe checkpoint path: " + restore_backup_policy.message}
+        end
+        set restore_backup_policy_suffix to state_path_policy(restore_backup_path + BACKUP_SUFFIX)
+        if restore_backup_policy_suffix.ok is no then
+            give back {ok: no, restored: no, quarantined: "", message: "refusing unsafe checkpoint path: " + restore_backup_policy_suffix.message}
         end
         set restore_backup_backup_path to restore_backup_path + BACKUP_SUFFIX
         if files.exists(restore_backup_backup_path) is no then
@@ -4512,6 +4839,14 @@ module BtopState
         end
         if path_valid(load_or_recover_checkpoint_path + BACKUP_SUFFIX) is no then
             give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: no, message: "invalid path"}
+        end
+        set load_or_recover_checkpoint_policy to state_path_policy(load_or_recover_checkpoint_path)
+        if load_or_recover_checkpoint_policy.ok is no then
+            give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: no, message: "refusing unsafe checkpoint path: " + load_or_recover_checkpoint_policy.message}
+        end
+        set load_or_recover_checkpoint_policy_suffix to state_path_policy(load_or_recover_checkpoint_path + BACKUP_SUFFIX)
+        if load_or_recover_checkpoint_policy_suffix.ok is no then
+            give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, read_error: no, message: "refusing unsafe checkpoint path: " + load_or_recover_checkpoint_policy_suffix.message}
         end
         if files.exists(load_or_recover_checkpoint_path) is no then
             set load_or_recover_checkpoint_backup_path to load_or_recover_checkpoint_path + BACKUP_SUFFIX
@@ -4816,6 +5151,11 @@ module BtopState
         // can tear the final unterminated append; such a JSON-shaped partial
         // final line is ignored so it cannot permanently wedge startup.
         set read_lock_records_result to {ok: no, records: [], message: "", torn: no}
+        set read_lock_records_policy to state_path_policy(read_lock_records_path)
+        if read_lock_records_policy.ok is no then
+            set read_lock_records_result.message to "refusing unsafe lock path: " + read_lock_records_policy.message
+            give back read_lock_records_result
+        end
         set read_lock_records_read to read_text_status(read_lock_records_path)
         if read_lock_records_read.ok is no then
             set read_lock_records_result.message to read_lock_records_read.message
@@ -5078,6 +5418,11 @@ module BtopState
 
     to read_lock_records_tolerant(rlrt_path)
         set rlrt_result to {ok: no, records: [], version_mismatch: no, torn: no, message: ""}
+        set rlrt_policy to state_path_policy(rlrt_path)
+        if rlrt_policy.ok is no then
+            set rlrt_result.message to "refusing unsafe lock path: " + rlrt_policy.message
+            give back rlrt_result
+        end
         set rlrt_read to read_text_status(rlrt_path)
         if rlrt_read.ok is no then
             set rlrt_result.message to rlrt_read.message
@@ -5516,6 +5861,10 @@ module BtopState
         if path_parent_has_symlink(acquire_lock_internal_path) is yes then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "refusing to use lock through a symlinked directory " + acquire_lock_internal_path}
         end
+        set ali_policy to state_path_policy(acquire_lock_internal_path)
+        if ali_policy.ok is no then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "refusing unsafe lock path: " + ali_policy.message}
+        end
         // Build and validate the complete payload before any read/retire/write.
         // Invalid PIDs, sessions, identity fields, or a payload that lock_valid
         // would reject must fail closed and never be written to disk.
@@ -5619,6 +5968,10 @@ module BtopState
         // rename: an existing stale lock was retired above via exclusive temp
         // plus rename, and any concurrent creator that wins the create race is
         // observed by the bounded iterative retry in acquire_lock_internal.
+        set ali_policy_pre_create to state_path_policy(acquire_lock_internal_path)
+        if ali_policy_pre_create.ok is no then
+            give back {ok: no, acquired: no, stale: ali_stale, owner: nothing, message: "refusing unsafe lock path: " + ali_policy_pre_create.message}
+        end
         set ali_pre_create_stat to path_stat_status(acquire_lock_internal_path)
         if ali_pre_create_stat.ok is yes then
             if ali_pre_create_stat.is_symlink is yes or ali_pre_create_stat.kind is not "file" then
@@ -5660,6 +6013,10 @@ module BtopState
     to heartbeat_lock(heartbeat_lock_path, heartbeat_lock_pid, heartbeat_lock_session)
         if path_valid(heartbeat_lock_path) is no then
             give back {ok: no, updated: no, beats: 0, owner: nothing, message: "invalid path"}
+        end
+        set heartbeat_lock_policy to state_path_policy(heartbeat_lock_path)
+        if heartbeat_lock_policy.ok is no then
+            give back {ok: no, updated: no, beats: 0, owner: nothing, message: "refusing unsafe lock path: " + heartbeat_lock_policy.message}
         end
         if path_parent_has_symlink(heartbeat_lock_path) is yes then
             give back {ok: no, updated: no, beats: 0, owner: nothing, message: "refusing to update lock through a symlinked directory"}
@@ -5743,6 +6100,10 @@ module BtopState
         end
         if path_valid(release_lock_session_path) is no then
             give back {ok: no, released: no, message: "invalid path"}
+        end
+        set release_lock_session_policy to state_path_policy(release_lock_session_path)
+        if release_lock_session_policy.ok is no then
+            give back {ok: no, released: no, message: "refusing unsafe lock path: " + release_lock_session_policy.message}
         end
         if files.exists(release_lock_session_path) is no then
             give back {ok: yes, released: no, message: ""}

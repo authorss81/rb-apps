@@ -118,7 +118,7 @@ test "btop slice32: zero-size regular files fail closed without bounded read"
     set tmp_run_nonce_4 to text.replace(uuid.generate(), "-", "")
     import BtopState
     set s32_nonce to text.replace(uuid.generate(), "-", "")
-    set s32_empty to "/tmp/btop-rb-tmp-" + tmp_run_nonce_4 + "-btop-s32-empty-" + s32_nonce + ".ckpt"
+    set s32_empty to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_4 + "-btop-s32-empty-" + s32_nonce + ".ckpt"
     files.write(s32_empty, "")
     set s32_empty_read to BtopState.read_text_status(s32_empty)
     expect s32_empty_read.ok to be no

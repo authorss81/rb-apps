@@ -179,7 +179,7 @@ test "btop slice37: size-0 volatile pseudo-files are distinguished from empty re
     import BtopState
     set s37_vroot to "tests/fixtures/proc-empty-load"
     set s37_vpath to "tests/fixtures/proc-empty-load/loadavg"
-    set s37_plain to "/tmp/btop-rb-tmp-" + tmp_run_nonce_37 + "-btop-s37-empty.ckpt"
+    set s37_plain to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_37 + "-btop-s37-empty.ckpt"
     BtopState.remove_file_quiet(s37_plain)
     files.write(s37_plain, "")
     set s37_vstat to BtopState.path_stat_status_for_root(s37_vpath, s37_vroot)

@@ -1,0 +1,338 @@
+// Btop-rb Slice 47 review hardening: one-shot interval timing bounds,
+// deterministic clock/generation/CPU-invariant seams, shared-temp and
+// unsafe-parent state path policy, crafted parent metadata policy, and
+// adversarial path-swap/symlink tests.
+
+test "btop slice47: one-shot with long interval returns promptly without sleeping"
+    set tmp_run_nonce_1 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    set s47_hist to "tests/fixtures/tmp-btop-rb-s47-" + tmp_run_nonce_1 + ".ckpt"
+    BtopState.remove_file_quiet(s47_hist)
+    BtopState.remove_file_quiet(s47_hist + ".bak")
+    // The collector itself must never sleep, even for a one-hour interval.
+    set s47_t0 to time.now()
+    set s47_view to btop_core.collect_view_from(btop_core.initial_history(2), 3600, "tests/fixtures/proc")
+    set s47_t1 to time.now()
+    set s47_view_elapsed to (s47_t1.seconds - s47_t0.seconds) + (s47_t1.nanoseconds - s47_t0.nanoseconds) / 1000000000
+    expect s47_view.degraded to be no
+    expect s47_view_elapsed < 5 to be yes
+    // The full CLI one-shot path must also return promptly.
+    set s47_t2 to time.now()
+    set s47_once to btop_core.main_with_args(["--once", "--json", "--interval=3600", "--proc-root=tests/fixtures/proc", "--history=" + s47_hist, "--no-lock"])
+    set s47_t3 to time.now()
+    set s47_once_elapsed to (s47_t3.seconds - s47_t2.seconds) + (s47_t3.nanoseconds - s47_t2.nanoseconds) / 1000000000
+    expect s47_once.ok to be yes
+    expect s47_once.status to be 0
+    expect s47_once_elapsed < 5 to be yes
+    // Delay sanitization stays bounded for malformed, tiny, and huge values.
+    expect btop_core.sample_interval_safe(3600) to be 3600
+    expect btop_core.sample_interval_safe(999999) to be 3600
+    expect btop_core.sample_interval_safe(0) to be 0.01
+    expect btop_core.sample_interval_safe(-3) to be 0.01
+    expect btop_core.sample_interval_safe(nothing) to be 0.01
+    BtopState.remove_file_quiet(s47_hist)
+    BtopState.remove_file_quiet(s47_hist + ".bak")
+end
+
+test "btop slice47: deterministic clock and changing-fixture generation races degrade"
+    import btop_core
+    set s47_start to {seconds: 100, nanoseconds: 500}
+    set s47_end to {seconds: 100, nanoseconds: 900}
+    expect btop_core.clock_sample_valid(s47_start) to be yes
+    expect btop_core.clock_sample_valid(nothing) to be no
+    expect btop_core.clock_sample_valid({seconds: -1, nanoseconds: 0}) to be no
+    expect btop_core.clock_sample_valid({seconds: 1.5, nanoseconds: 0}) to be no
+    expect btop_core.clock_sample_valid({seconds: 1, nanoseconds: 1000000000}) to be no
+    expect btop_core.clock_regression_detected(s47_start, s47_end) to be no
+    expect btop_core.clock_regression_detected(s47_end, s47_start) to be yes
+    expect btop_core.clock_regression_detected({seconds: 100, nanoseconds: 0}, {seconds: 99, nanoseconds: 999999999}) to be yes
+    expect btop_core.clock_regression_detected({seconds: 100, nanoseconds: 999999999}, {seconds: 101, nanoseconds: 0}) to be no
+    expect btop_core.clock_regression_detected(nothing, s47_end) to be yes
+    // Build digests from real fixture contents, then mutate one fixture input
+    // to simulate a generation split without depending on host scheduling.
+    set s47_stat to files.read("tests/fixtures/proc/stat")
+    set s47_mem to files.read("tests/fixtures/proc/meminfo")
+    set s47_load to files.read("tests/fixtures/proc/loadavg")
+    set s47_uptime to files.read("tests/fixtures/proc/uptime")
+    set s47_digest_a to btop_core.snapshot_generation_digest(s47_stat, s47_mem, s47_load, s47_uptime)
+    set s47_digest_b to btop_core.snapshot_generation_digest(s47_stat + "cpu2 1 1 1 1 1 1 1 1 1 1\n", s47_mem, s47_load, s47_uptime)
+    expect s47_digest_a is not "" to be yes
+    expect s47_digest_a is not s47_digest_b to be yes
+    expect btop_core.snapshot_generation_matches(s47_digest_a, s47_digest_a) to be yes
+    expect btop_core.snapshot_generation_matches(s47_digest_a, s47_digest_b) to be no
+    expect btop_core.snapshot_generation_matches("", "") to be no
+    expect btop_core.snapshot_generation_matches(nothing, s47_digest_a) to be no
+    expect btop_core.snapshot_generation_digest(nothing, s47_mem, s47_load, s47_uptime) to be ""
+    // Pure race injection: valid sample, generation split, clock rollback,
+    // and invariant mismatch each produce the expected degraded reason.
+    set s47_cpu to {total: 100, busy: 40}
+    set s47_cores to [{total: 60, busy: 20}, {total: 40, busy: 20}]
+    set s47_ok_status to btop_core.snapshot_generation_status(s47_start, s47_end, s47_digest_a, s47_digest_a, yes, s47_cpu, s47_cores)
+    expect s47_ok_status.ok to be yes
+    expect s47_ok_status.degraded to be no
+    expect s47_ok_status.reason to be "ok"
+    set s47_gen_status to btop_core.snapshot_generation_status(s47_start, s47_end, s47_digest_a, s47_digest_b, yes, s47_cpu, s47_cores)
+    expect s47_gen_status.ok to be no
+    expect s47_gen_status.degraded to be yes
+    expect s47_gen_status.generation_ok to be no
+    expect s47_gen_status.reason to be "generation_mismatch"
+    set s47_clock_status to btop_core.snapshot_generation_status(s47_end, s47_start, s47_digest_a, s47_digest_a, yes, s47_cpu, s47_cores)
+    expect s47_clock_status.ok to be no
+    expect s47_clock_status.clock_ok to be no
+    expect s47_clock_status.reason to be "clock_regression"
+    set s47_inv_status to btop_core.snapshot_generation_status(s47_start, s47_end, s47_digest_a, s47_digest_a, yes, {total: 50, busy: 20}, s47_cores)
+    expect s47_inv_status.ok to be no
+    expect s47_inv_status.cpu_invariants_ok to be no
+    expect s47_inv_status.reason to be "cpu_invariant_mismatch"
+    set s47_unchecked_status to btop_core.snapshot_generation_status(s47_start, s47_end, s47_digest_a, s47_digest_b, no, s47_cpu, s47_cores)
+    expect s47_unchecked_status.ok to be yes
+    expect s47_unchecked_status.generation_ok to be yes
+    // build_view independently detects backwards and invalid snapshot epochs.
+    set s47_prev_snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set s47_cur_snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set s47_prev_snap.epoch to 200
+    set s47_cur_snap.epoch to 100
+    set s47_regressed to btop_core.build_view(s47_prev_snap, s47_cur_snap, btop_core.initial_history(2))
+    expect s47_regressed.degraded to be yes
+    expect text.contains(text.join(s47_regressed.errors, "|"), "wall clock regressed") to be yes
+    set s47_bad_snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set s47_bad_snap.epoch to -5
+    set s47_invalid_epoch to btop_core.build_view(s47_bad_snap, s47_bad_snap, btop_core.initial_history(2))
+    expect s47_invalid_epoch.degraded to be yes
+    expect text.contains(text.join(s47_invalid_epoch.errors, "|"), "epoch is invalid") to be yes
+end
+
+test "btop slice47: snapshot CPU invariants cross-validate aggregate and cores"
+    import btop_core
+    import BtopState
+    set s47_good to btop_core.snapshot_cpu_invariants({total: 618, busy: 168}, [{total: 309, busy: 84}, {total: 309, busy: 84}])
+    expect s47_good.ok to be yes
+    expect s47_good.total_ok to be yes
+    expect s47_good.busy_ok to be yes
+    expect s47_good.core_count_ok to be yes
+    expect s47_good.aggregate_total to be 618
+    expect s47_good.core_total to be 618
+    expect s47_good.reason to be "ok"
+    set s47_below to btop_core.snapshot_cpu_invariants({total: 600, busy: 150}, [{total: 309, busy: 84}, {total: 309, busy: 84}])
+    expect s47_below.ok to be no
+    expect s47_below.total_ok to be no
+    expect s47_below.busy_ok to be no
+    expect s47_below.reason to be "aggregate_below_cores"
+    set s47_neg_core to btop_core.snapshot_cpu_invariants({total: 100, busy: 20}, [{total: -1, busy: 0}])
+    expect s47_neg_core.ok to be no
+    expect s47_neg_core.reason to be "negative_core"
+    set s47_neg_agg to btop_core.snapshot_cpu_invariants({total: -1, busy: 0}, [{total: 1, busy: 0}])
+    expect s47_neg_agg.ok to be no
+    expect s47_neg_agg.reason to be "negative_aggregate"
+    set s47_bad_shape to btop_core.snapshot_cpu_invariants(nothing, [])
+    expect s47_bad_shape.ok to be no
+    expect s47_bad_shape.reason to be "malformed_shape"
+    set s47_bad_core to btop_core.snapshot_cpu_invariants({total: 10, busy: 5}, [nothing])
+    expect s47_bad_core.ok to be no
+    expect s47_bad_core.reason to be "malformed_core"
+    set s47_nan to nothing
+    set s47_inf to nothing
+    try
+        set s47_nan to 0.0 / 0.0
+    catch s47_nan_error
+        set s47_nan to nothing
+    end
+    try
+        set s47_inf to 1.0 / 0.0
+    catch s47_inf_error
+        set s47_inf to nothing
+    end
+    if s47_nan is not nothing then
+        set s47_nan_agg to btop_core.snapshot_cpu_invariants({total: s47_nan, busy: 0}, [{total: 1, busy: 0}])
+        expect s47_nan_agg.ok to be no
+        expect s47_nan_agg.reason to be "nonfinite_aggregate"
+    end
+    if s47_inf is not nothing then
+        set s47_inf_core to btop_core.snapshot_cpu_invariants({total: 10, busy: 5}, [{total: s47_inf, busy: 0}])
+        expect s47_inf_core.ok to be no
+        expect s47_inf_core.reason to be "nonfinite_core"
+    end
+    // The real fixture snapshot exposes generation and clock status and its
+    // CPU aggregate is invariant-consistent.
+    set s47_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect s47_snapshot.degraded to be no
+    expect s47_snapshot.generation_checked to be yes
+    expect s47_snapshot.generation_ok to be yes
+    expect s47_snapshot.clock_monotonic to be yes
+    expect s47_snapshot.clock_start_epoch is not nothing to be yes
+    expect s47_snapshot.clock_end_epoch is not nothing to be yes
+    expect s47_snapshot.clock_start_epoch <= s47_snapshot.clock_end_epoch to be yes
+    set s47_fixture_invariants to btop_core.snapshot_cpu_invariants(s47_snapshot.cpu, s47_snapshot.cores)
+    expect s47_fixture_invariants.ok to be yes
+end
+
+test "btop slice47: shared temp roots and symlinked parents are rejected for state paths"
+    set tmp_run_nonce_4 to text.replace(uuid.generate(), "-", "")
+    import btop_core
+    import BtopState
+    for each s47_tmp in ["/tmp/btop-rb-s47.ckpt", "/var/tmp/btop-rb-s47.ckpt", "/dev/shm/btop-rb-s47.ckpt", "/run/lock/btop-rb-s47.ckpt"]
+        set s47_pol to BtopState.state_path_policy(s47_tmp)
+        expect s47_pol.ok to be no
+        expect s47_pol.shared_temp to be yes
+        expect s47_pol.reason to be "shared_temp_dir"
+        expect text.contains(s47_pol.message, "shared temp") to be yes
+        expect BtopState.state_path_allowed(s47_tmp) to be no
+    end
+    // Traversal aliases are rejected outright before resolution can hide them.
+    set s47_traversal to BtopState.state_path_policy("/tmp/../tmp/btop-rb-s47.ckpt")
+    expect s47_traversal.ok to be no
+    expect s47_traversal.reason to be "invalid_path"
+    expect BtopState.state_path_allowed("/tmp/../tmp/btop-rb-s47.ckpt") to be no
+    set s47_good to BtopState.state_path_policy("tests/fixtures/proc/stat")
+    expect s47_good.ok to be yes
+    expect s47_good.shared_temp to be no
+    expect BtopState.state_path_allowed("tests/fixtures/proc/stat") to be yes
+    set s47_symparent to BtopState.state_path_policy("tests/fixtures/symlink-dir/s47.ckpt")
+    expect s47_symparent.ok to be no
+    expect s47_symparent.reason to be "unsafe_parent"
+    expect BtopState.state_path_allowed("tests/fixtures/symlink-dir/s47.ckpt") to be no
+    expect BtopState.state_path_policy(nothing).ok to be no
+    expect BtopState.state_path_policy("").ok to be no
+    expect BtopState.state_path_policy("   ").ok to be no
+    // High-level state operations enforce the shared-temp policy before any
+    // read, create, lock, backup, quarantine, or recovery I/O.
+    set s47_bad_tmp to "/tmp/btop-rb-s47-" + tmp_run_nonce_4 + ".ckpt"
+    set s47_bad_lock to "/tmp/btop-rb-s47-" + tmp_run_nonce_4 + ".lock"
+    set s47_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    set s47_save to BtopState.save_checkpoint(s47_bad_tmp, btop_core.initial_history(2), s47_opts)
+    expect s47_save.ok to be no
+    expect text.contains(s47_save.message, "shared temp") to be yes
+    expect files.exists(s47_bad_tmp) to be no
+    set s47_read to BtopState.read_checkpoint(s47_bad_tmp)
+    expect s47_read.ok to be no
+    expect text.contains(s47_read.message, "shared temp") to be yes
+    set s47_lock to BtopState.acquire_lock(s47_bad_lock, 1, "s47")
+    expect s47_lock.ok to be no
+    expect s47_lock.acquired to be no
+    expect text.contains(s47_lock.message, "shared temp") to be yes
+    expect files.exists(s47_bad_lock) to be no
+    set s47_temp to BtopState.write_temp_exclusive("/tmp", "s47", "x")
+    expect s47_temp.ok to be no
+    expect text.contains(s47_temp.message, "shared temp") to be yes
+    expect BtopState.unique_temp_path("/tmp", "s47") to be ""
+    set s47_prune to BtopState.prune_quarantine(s47_bad_tmp, 2)
+    expect s47_prune.ok to be no
+    expect text.contains(s47_prune.message, "shared temp") to be yes
+    set s47_restore to BtopState.restore_backup(s47_bad_tmp)
+    expect s47_restore.ok to be no
+    expect text.contains(s47_restore.message, "shared temp") to be yes
+    set s47_loadrec to BtopState.load_or_recover_checkpoint(s47_bad_tmp, 2)
+    expect s47_loadrec.ok to be no
+    expect text.contains(s47_loadrec.message, "shared temp") to be yes
+    expect BtopState.quarantine_checkpoint(s47_bad_tmp) to be ""
+    expect files.exists(s47_bad_tmp) to be no
+end
+
+test "btop slice47: crafted parent metadata enforces owner-only non-writable policy"
+    import BtopState
+    set s47_uid to 1000
+    set s47_ok to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: 1000}, s47_uid)
+    expect s47_ok.ok to be yes
+    expect s47_ok.mode_verifiable to be yes
+    expect s47_ok.group_world_writable to be no
+    set s47_runtime_meta to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no}, s47_uid)
+    expect s47_runtime_meta.ok to be yes
+    expect s47_runtime_meta.mode_verifiable to be no
+    set s47_group_write to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16893, uid: 1000}, s47_uid)
+    expect s47_group_write.ok to be no
+    expect s47_group_write.reason to be "group_world_writable_parent"
+    expect s47_group_write.group_world_writable to be yes
+    set s47_other_write to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16879, uid: 1000}, s47_uid)
+    expect s47_other_write.ok to be no
+    expect s47_other_write.reason to be "group_world_writable_parent"
+    expect s47_other_write.group_world_writable to be yes
+    set s47_world_sticky to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 17407, uid: 1000}, s47_uid)
+    expect s47_world_sticky.ok to be no
+    expect s47_world_sticky.reason to be "group_world_writable_parent"
+    set s47_foreign to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: 1001}, s47_uid)
+    expect s47_foreign.ok to be no
+    expect s47_foreign.reason to be "foreign_owner_parent"
+    set s47_symlink to BtopState.state_parent_policy_check({kind: "symlink", is_symlink: yes, mode: 16877, uid: 1000}, s47_uid)
+    expect s47_symlink.ok to be no
+    expect s47_symlink.reason to be "unsafe_parent"
+    set s47_non_dir to BtopState.state_parent_policy_check({kind: "file", is_symlink: no, mode: 16877, uid: 1000}, s47_uid)
+    expect s47_non_dir.ok to be no
+    expect s47_non_dir.reason to be "unsafe_parent"
+    expect BtopState.state_parent_policy_check(nothing, s47_uid).reason to be "unverifiable_parent"
+    expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: -1, uid: 1000}, s47_uid).reason to be "unverifiable_parent"
+    expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: "0777", uid: 1000}, s47_uid).reason to be "unverifiable_parent"
+    expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: "1000"}, s47_uid).reason to be "unverifiable_parent"
+    set s47_policy_status to BtopState.state_path_policy_status()
+    expect s47_policy_status.ok to be yes
+    expect s47_policy_status.shared_temp_rejected to be yes
+    expect s47_policy_status.owner_only_parent_required to be yes
+    expect s47_policy_status.parent_mode_verifiable to be no
+    expect s47_policy_status.keyed_auth_available to be no
+    expect s47_policy_status.checkpoint_trusted to be no
+    expect s47_policy_status.checkpoint_authenticated to be no
+    set s47_trust to BtopState.checkpoint_trust_status()
+    expect s47_trust.trusted to be no
+    expect s47_trust.authenticated to be no
+    expect s47_trust.shared_temp_rejected to be yes
+    expect s47_trust.trust_policy to be "untrusted-reject-unsafe-parent"
+    expect s47_trust.parent_directory_policy to be "owner-only-non-group-world-writable"
+    set s47_io to BtopState.io_hardening_status()
+    expect s47_io.descriptor_io to be no
+    expect s47_io.race_free to be no
+    expect s47_io.shared_temp_rejected to be yes
+    expect s47_io.parent_directory_policy to be "owner-only-non-group-world-writable"
+    expect s47_io.checkpoint_trusted to be no
+    expect s47_io.checkpoint_authenticated to be no
+    expect s47_io.trust_policy to be "untrusted-reject-unsafe-parent"
+end
+
+test "btop slice47: adversarial symlink parent and leaf swaps fail closed"
+    import btop_core
+    import BtopState
+    set s47_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    set s47_hist to btop_core.initial_history(2)
+    set s47_sym_parent_file to "tests/fixtures/symlink-dir/s47-swap.ckpt"
+    set s47_sym_parent_lock to "tests/fixtures/symlink-dir/s47-swap.lock"
+    set s47_read_parent to BtopState.read_checkpoint(s47_sym_parent_file)
+    expect s47_read_parent.ok to be no
+    expect text.contains(s47_read_parent.message, "invalid path") to be yes
+    set s47_save_parent to BtopState.save_checkpoint(s47_sym_parent_file, s47_hist, s47_opts)
+    expect s47_save_parent.ok to be no
+    expect text.contains(s47_save_parent.message, "invalid path") to be yes
+    set s47_lock_parent to BtopState.acquire_lock(s47_sym_parent_lock, 1, "s47")
+    expect s47_lock_parent.ok to be no
+    expect text.contains(s47_lock_parent.message, "invalid path") to be yes
+    set s47_heartbeat_parent to BtopState.heartbeat_lock(s47_sym_parent_lock, 1, "s47")
+    expect s47_heartbeat_parent.ok to be no
+    expect s47_heartbeat_parent.updated to be no
+    expect text.contains(s47_heartbeat_parent.message, "invalid path") to be yes
+    set s47_release_parent to BtopState.release_lock_session(s47_sym_parent_lock, 1, "s47")
+    expect s47_release_parent.ok to be no
+    expect text.contains(s47_release_parent.message, "invalid path") to be yes
+    set s47_temp_parent to BtopState.write_temp_exclusive("tests/fixtures/symlink-dir/evil", "s47", "x")
+    expect s47_temp_parent.ok to be no
+    expect text.contains(s47_temp_parent.message, "invalid") to be yes
+    set s47_restore_parent to BtopState.restore_backup(s47_sym_parent_file)
+    expect s47_restore_parent.ok to be no
+    expect text.contains(s47_restore_parent.message, "invalid path") to be yes
+    set s47_load_parent to BtopState.load_or_recover_checkpoint(s47_sym_parent_file, 2)
+    expect s47_load_parent.ok to be no
+    expect text.contains(s47_load_parent.message, "invalid path") to be yes
+    set s47_prune_parent to BtopState.prune_quarantine(s47_sym_parent_file, 2)
+    expect s47_prune_parent.ok to be no
+    expect text.contains(s47_prune_parent.message, "invalid path") to be yes
+    expect BtopState.quarantine_checkpoint(s47_sym_parent_file) to be ""
+    // Final-component symlinks are still refused before read/write.
+    set s47_read_leaf to BtopState.read_checkpoint("tests/fixtures/symlink-state.ckpt")
+    expect s47_read_leaf.ok to be no
+    expect text.contains(s47_read_leaf.message, "symlink") to be yes
+    set s47_save_leaf to BtopState.save_checkpoint("tests/fixtures/symlink-state.ckpt", s47_hist, s47_opts)
+    expect s47_save_leaf.ok to be no
+    expect text.contains(s47_save_leaf.message, "refusing") to be yes
+    set s47_leaf_stat to path.lstat("tests/fixtures/symlink-state.ckpt")
+    expect s47_leaf_stat.is_symlink to be yes
+    // Direct low-level path-policy seams reject the same adversarial shapes.
+    expect BtopState.state_path_allowed(s47_sym_parent_file) to be no
+    expect BtopState.state_path_policy(s47_sym_parent_file).reason to be "unsafe_parent"
+end

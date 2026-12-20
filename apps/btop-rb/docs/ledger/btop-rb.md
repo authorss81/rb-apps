@@ -160,3 +160,40 @@ whole-file `files.read` allocation races remain formally [BLOCKED_BY_CORE]
 (BTOP-006/BTOP-007/BTOP-009/BTOP-010); capability status continues to report
 `race_free: no` and `content_digest_bound: yes` with the explicit residual
 message.
+
+Slice 46-47 review hardening: display/width/control-scan helpers pre-cap
+character and UTF-8 byte materialization before `bytes.from_text`, failing
+closed on oversized inputs while keeping exact-cap ASCII behavior; one-shot
+collection never sleeps for long intervals and sanitizes delay bounds;
+snapshot collection records wall-clock start/end epochs, validates reading
+shape/monotonicity, compares before/after content digests for custom
+`/proc`-style fixture roots, cross-validates aggregate vs per-core CPU
+invariants, and degrades with explicit reasons on clock regression,
+generation split, or invalid counters (with pure deterministic seam
+helpers); state/checkpoint/lock/temp operations enforce a shared-temp and
+unsafe-parent path policy (canonical lexical checks, symlink rejection,
+owner-only non-group/world-writable parent metadata policy when exposed,
+rejecting `/tmp`, `/var/tmp`, `/dev/shm`, `/run/lock` and aliases) and
+report the policy through `state_path_policy_status`,
+`checkpoint_trust_status`, and `io_hardening_status`. Descriptor-relative
+no-follow I/O, per-file generation snapshots, and a monotonic clock API
+remain formally [BLOCKED_BY_CORE] (BTOP-010); residual TOCTOU and volatile
+`/proc` cross-read races remain documented.
+
+Slice 48 review hardening: `has_negative_number` now pre-caps caller text by
+characters and real UTF-8 bytes before `bytes.from_text` and fails closed
+(returns yes) when the scan budget is exceeded, closing the ~4x allocation and
+unbounded-scan amplification; `--history` and `--lock` now enforce the same
+character and UTF-8 byte `MAX_PATH_TEXT_LENGTH` bounds as `--proc-root` at the
+option boundary; `sanitize_options` tests `ascii is yes` so non-boolean truthy
+values cannot silently select ASCII mode; and `canonical_core_name` is now the
+single padding-preserving core-identity gate shared by `/proc/stat` parsing,
+history dedupe, and core lookup (padded `cpu00` stays distinct from `cpu0`,
+invalid/non-text input maps to `""` and is rejected uniformly). Tests in slice
+48 replace hardcoded capability self-attestations with behavioral checkpoint
+save/read/backup and lock acquire/conflict/heartbeat/release lifecycle tests.
+Descriptor-less toctou state/lock I/O and unkeyed checkpoint trust remain
+formally [BLOCKED_BY_CORE] (BTOP-006/BTOP-007/BTOP-009/BTOP-010): Redblue core
+still lacks descriptor-relative `openat`/`O_NOFOLLOW`/`read_bounded`/`fstat`/
+`unlink_at` and keyed authentication/secret storage, so path-based mitigations
+cannot close the TOCTOU swap window and checkpoint trust stays unauthenticated.

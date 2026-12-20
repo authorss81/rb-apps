@@ -1,0 +1,254 @@
+// Btop-rb Slice 48 review hardening: bounded negative-token scan pre-cap,
+// --history/--lock path length parity (chars and UTF-8 bytes), strict boolean
+// option sanitization, unified core-name canonicalization across parse, dedupe
+// and lookup, plus behavioral checkpoint state-I/O and lock lifecycle tests.
+
+test "btop slice48: has_negative_number pre-caps chars and UTF-8 bytes fail-closed"
+    import btop_core
+    set s48_one_k to ""
+    repeat 1024 times
+        set s48_one_k to s48_one_k + "1"
+    end
+    set s48_parts to []
+    repeat 64 times
+        set s48_parts to push(s48_parts, s48_one_k)
+    end
+    set s48_exact to text.join(s48_parts, "")
+    // Exactly at the scan budget: clean content is still certified negative-free.
+    expect length(s48_exact) to be 65536
+    expect btop_core.has_negative_number(s48_exact) to be no
+    // One character past the budget fails closed (cannot certify).
+    expect btop_core.has_negative_number(s48_exact + "a") to be yes
+    // Multibyte input under the character cap but over the byte cap must also
+    // fail closed BEFORE materializing an oversized byte list.
+    set s48_multi_chunk_parts to []
+    repeat 40 times
+        set s48_multi_chunk_parts to push(s48_multi_chunk_parts, s48_one_k)
+    end
+    set s48_multibyte to ""
+    repeat 40 times
+        set s48_multibyte to s48_multibyte + "12"
+    end
+    expect length(s48_multibyte) <= 65536 to be yes
+    // A saturated 4-byte astral run: 20000 chars == 80000 UTF-8 bytes > cap.
+    set s48_astral to ""
+    repeat 20000 times
+        set s48_astral to s48_astral + "😀"
+    end
+    expect length(s48_astral) to be 20000
+    expect btop_core.has_negative_number(s48_astral) to be yes
+    // Normal-size inputs still detect negative tokens and ignore non-numeric.
+    expect btop_core.has_negative_number("cpu -1 2 3") to be yes
+    expect btop_core.has_negative_number("cpu 1 2 3") to be no
+end
+
+test "btop slice48: --history and --lock enforce char and UTF-8 byte length parity"
+    import btop_core
+    set s48_chunk to ""
+    repeat 4096 times
+        set s48_chunk to s48_chunk + "a"
+    end
+    // Character cap boundary: 4096 ASCII chars is accepted (no length error).
+    set s48_boundary_hist to btop_core.parse_args(["--history=" + s48_chunk, "--no-lock"])
+    expect text.contains(text.join(s48_boundary_hist.errors, " | "), "exceeds maximum length") to be no
+    expect s48_boundary_hist.history is s48_chunk to be yes
+    // One char over the cap is rejected at the option boundary.
+    set s48_long_hist to btop_core.parse_args(["--history=" + s48_chunk + "a", "--no-lock"])
+    expect text.contains(text.join(s48_long_hist.errors, " | "), "--history exceeds maximum length") to be yes
+    expect s48_long_hist.history is nothing to be yes
+    set s48_long_lock to btop_core.parse_args(["--lock=" + s48_chunk + "a", "--no-history", "--no-lock"])
+    expect text.contains(text.join(s48_long_lock.errors, " | "), "--lock exceeds maximum length") to be yes
+    expect s48_long_lock.lock_path is nothing to be yes
+    // Multibyte path under 4096 chars but over 4096 UTF-8 bytes is rejected too.
+    set s48_accent to "é"
+    set s48_multi to ""
+    repeat 4096 times
+        set s48_multi to s48_multi + s48_accent
+    end
+    expect length(s48_multi) to be 4096
+    expect length(bytes.from_text(s48_multi)) > 4096 to be yes
+    set s48_multi_hist to btop_core.parse_args(["--history=" + s48_multi, "--no-lock"])
+    expect text.contains(text.join(s48_multi_hist.errors, " | "), "--history exceeds maximum length") to be yes
+    expect s48_multi_hist.history is nothing to be yes
+    set s48_multi_lock to btop_core.parse_args(["--lock=" + s48_multi, "--no-history", "--no-lock"])
+    expect text.contains(text.join(s48_multi_lock.errors, " | "), "--lock exceeds maximum length") to be yes
+    expect s48_multi_lock.lock_path is nothing to be yes
+end
+
+test "btop slice48: option sanitization requires strict boolean ascii"
+    import btop_core
+    set s48_base to btop_core.parse_args(["--once"])
+    expect s48_base.style to be "block"
+    set s48_truthy to btop_core.parse_args(["--once"])
+    set s48_truthy.ascii to "yes"
+    set s48_truthy_sanitized to btop_core.sanitize_options(s48_truthy)
+    expect s48_truthy_sanitized.style to be "block"
+    set s48_nonzero to btop_core.parse_args(["--once"])
+    set s48_nonzero.ascii to 1
+    expect btop_core.sanitize_options(s48_nonzero).style to be "block"
+    set s48_real to btop_core.parse_args(["--once"])
+    set s48_real.ascii to yes
+    expect btop_core.sanitize_options(s48_real).style to be "ascii"
+end
+
+test "btop slice48: core-name canonicalization is unified across parse, dedupe and lookup"
+    import btop_core
+    expect btop_core.canonical_core_name("cpu0") to be "cpu0"
+    expect btop_core.canonical_core_name("cpu12") to be "cpu12"
+    // Padded IDs stay distinct identities (matching core_name_slot keys).
+    expect btop_core.canonical_core_name("cpu00") to be "cpu00"
+    expect btop_core.canonical_core_name("cpu") to be ""
+    expect btop_core.canonical_core_name("cpuX") to be ""
+    expect btop_core.canonical_core_name("cpu0\n") to be ""
+    expect btop_core.canonical_core_name(nothing) to be ""
+    // Parse accepts only identities the canonical gate certifies.
+    set s48_bad_row to btop_core.parse_cpu_line("cpuX1 1 2 3 4 5 6 7 8 9 0")
+    expect s48_bad_row.invalid to be yes
+    set s48_padded_row to btop_core.parse_cpu_line("cpu00 1 2 3 4 5 6 7 8 9 0")
+    expect s48_padded_row.invalid to be no
+    expect s48_padded_row.name to be "cpu00"
+    // Lookup resolves padded and canonical IDs as distinct records.
+    set s48_cores to [
+        {name: "cpu00", usage: 11},
+        {name: "cpu0", usage: 22}
+    ]
+    expect btop_core.find_core(s48_cores, "cpu00").usage to be 11
+    expect btop_core.find_core(s48_cores, "cpu0").usage to be 22
+    expect btop_core.find_core(s48_cores, "cpu00") is btop_core.find_core(s48_cores, "cpu0") to be no
+    // Invalid lookup names never alias a stored invalid name.
+    set s48_invalid_cores to [{name: "bad", usage: 33}]
+    expect btop_core.find_core(s48_invalid_cores, "bad") to be nothing
+    // History dedupe uses the same gate: padded stays, duplicates and invalid
+    // names are dropped.
+    set s48_hist_in to [
+        {name: "cpu00", usage: 10},
+        {name: "cpu00", usage: 20},
+        {name: "cpu0", usage: 30},
+        {name: "bad", usage: 40},
+        {name: nothing, usage: 50}
+    ]
+    set s48_hist_out to btop_core.update_core_history([], s48_hist_in, 4)
+    expect length(s48_hist_out) to be 2
+    expect s48_hist_out[0].name to be "cpu00"
+    expect s48_hist_out[0].values to be [10]
+    expect s48_hist_out[1].name to be "cpu0"
+    expect s48_hist_out[1].values to be [30]
+end
+
+test "btop slice48: behavioral checkpoint save/read/backup round-trip"
+    import btop_core
+    import BtopState
+    set s48_nonce to text.replace(uuid.generate(), "-", "")
+    set s48_ckpt to "tests/fixtures/tmp-btop-rb-s48-" + s48_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s48_ckpt)
+    BtopState.remove_file_quiet(s48_ckpt + ".bak")
+    set s48_opts to btop_core.parse_args(["--capacity=4", "--interval=0.01", "--history=" + s48_ckpt, "--no-lock", "--proc-root=tests/fixtures/proc"])
+    set s48_hist to btop_core.initial_history(4)
+    set s48_hist to btop_core.update_history(s48_hist, 10, 20, 30, [{name: "cpu0", usage: 10}])
+    set s48_saved to BtopState.save_checkpoint(s48_ckpt, s48_hist, s48_opts)
+    expect s48_saved.ok to be yes
+    expect s48_saved.history.saves to be 1
+    expect files.exists(s48_ckpt) to be yes
+    // Read back through the real I/O path: values persist and trust stays
+    // explicitly unauthenticated/untrusted (unkeyed checkpoint, ledgered).
+    set s48_loaded to BtopState.read_checkpoint_for_root(s48_ckpt, "tests/fixtures/proc")
+    expect s48_loaded.ok to be yes
+    expect s48_loaded.kind to be "ok"
+    expect s48_loaded.trusted to be no
+    expect s48_loaded.authenticated to be no
+    expect s48_loaded.history.cpu to be [10]
+    expect s48_loaded.history.mem to be [20]
+    expect s48_loaded.history.swap to be [30]
+    expect s48_loaded.history.cores[0].name to be "cpu0"
+    expect s48_loaded.history.cores[0].values to be [10]
+    expect s48_loaded.history.saves to be 0
+    // A second save rotates the previous valid file into .bak.
+    set s48_hist2 to btop_core.update_history(s48_loaded.history, 15, 25, 35, [])
+    expect BtopState.save_checkpoint(s48_ckpt, s48_hist2, s48_opts).ok to be yes
+    expect files.exists(s48_ckpt + ".bak") to be yes
+    set s48_bak to BtopState.read_checkpoint(s48_ckpt + ".bak")
+    expect s48_bak.ok to be yes
+    // .bak holds the previous generation; the primary holds the new samples.
+    expect s48_bak.history.cpu to be [10]
+    set s48_primary2 to BtopState.read_checkpoint_for_root(s48_ckpt, "tests/fixtures/proc")
+    expect s48_primary2.ok to be yes
+    expect s48_primary2.history.cpu to be [10, 15]
+    // A corrupt primary is reported as corrupt (never silently trusted), while
+    // the rotated backup remains independently readable.
+    files.write(s48_ckpt, "not-a-valid-checkpoint\n")
+    set s48_corrupt to BtopState.read_checkpoint(s48_ckpt)
+    expect s48_corrupt.ok to be no
+    expect s48_corrupt.kind to be "corrupt"
+    set s48_loaded2 to BtopState.read_checkpoint(s48_ckpt + ".bak")
+    expect s48_loaded2.ok to be yes
+    expect s48_loaded2.history.cpu to be [10]
+    BtopState.remove_file_quiet(s48_ckpt)
+    BtopState.remove_file_quiet(s48_ckpt + ".bak")
+end
+
+test "btop slice48: behavioral lock acquire/conflict/heartbeat/release lifecycle"
+    import BtopState
+    set s48_nonce to text.replace(uuid.generate(), "-", "")
+    set s48_lock to "tests/fixtures/tmp-btop-rb-s48-" + s48_nonce + ".lock"
+    BtopState.remove_file_quiet(s48_lock)
+    set s48_root to "tests/fixtures/fake-proc"
+    set s48_pid to 11111
+    set s48_acq to BtopState.acquire_lock(s48_lock, s48_pid, "s48-session", s48_root)
+    expect s48_acq.ok to be yes
+    expect files.exists(s48_lock) to be yes
+    set s48_status to BtopState.lock_status(s48_lock, s48_root)
+    expect s48_status.present to be yes
+    expect s48_status.valid to be yes
+    expect s48_status.stale to be no
+    expect s48_status.alive to be yes
+    expect s48_status.liveness to be "live"
+    expect s48_status.pid to be s48_pid
+    expect s48_status.owner.session to be "s48-session"
+    // A competing owner is refused while the lock is live.
+    set s48_second to BtopState.acquire_lock(s48_lock, 22222, "other-session", s48_root)
+    expect s48_second.ok to be no
+    expect files.exists(s48_lock) to be yes
+    // Heartbeat updates the live lock in place.
+    set s48_beat to BtopState.heartbeat_lock(s48_lock, s48_pid, "s48-session")
+    expect s48_beat.ok to be yes
+    expect s48_beat.updated to be yes
+    expect BtopState.lock_status(s48_lock, s48_root).has_heartbeat to be yes
+    // A mismatched session cannot release someone else's lock.
+    set s48_wrong to BtopState.release_lock_session_for_root(s48_lock, s48_pid, "wrong-session", s48_root)
+    expect s48_wrong.released to be no
+    expect files.exists(s48_lock) to be yes
+    // The owning session releases it and the path disappears.
+    set s48_rel to BtopState.release_lock_session_for_root(s48_lock, s48_pid, "s48-session", s48_root)
+    expect s48_rel.ok to be yes
+    expect s48_rel.released to be yes
+    expect files.exists(s48_lock) to be no
+    expect BtopState.lock_status(s48_lock, s48_root).present to be no
+    // The released path can be reacquired by a fresh session.
+    expect BtopState.acquire_lock(s48_lock, 22222, "next-session", s48_root).ok to be yes
+    BtopState.remove_file_quiet(s48_lock)
+    // Hostile/corrupt lock content fails closed on read and status.
+    files.write(s48_lock, "{not json\n")
+    expect BtopState.read_lock(s48_lock).ok to be no
+    set s48_bad_status to BtopState.lock_status(s48_lock, s48_root)
+    expect s48_bad_status.present to be yes
+    expect s48_bad_status.valid to be no
+    BtopState.remove_file_quiet(s48_lock)
+end
+
+test "btop slice48: ledger records descriptor-less TOCTOU and unkeyed checkpoint trust"
+    import BtopState
+    set s48_ledger to files.read("../../docs/ledger/btop-rb.md")
+    for each s48_mark in ["[BLOCKED_BY_CORE]", "TOCTOU", "unkeyed", "checkpoint trust", "O_NOFOLLOW"]
+        expect text.contains(s48_ledger, s48_mark) to be yes
+    end
+    // The capability report must not self-attest guarantees the core cannot
+    // provide; it stays honest and the behavioral tests above cover the real
+    // I/O and locking behavior.
+    set s48_trust to BtopState.checkpoint_trust_status()
+    expect s48_trust.trusted to be no
+    expect s48_trust.authenticated to be no
+    expect s48_trust.keyed_auth_available to be no
+    set s48_io to BtopState.io_hardening_status()
+    expect s48_io.race_free to be no
+    expect s48_io.descriptor_io to be no
+end

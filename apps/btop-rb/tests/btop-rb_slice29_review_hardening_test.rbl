@@ -96,7 +96,7 @@ test "btop slice29: read_checkpoint refuses symlink, dangling, and non-regular l
     // A normal regular checkpoint still round-trips through the new leaf
     // preflight and remains explicitly untrusted.
     set s29_nonce to text.replace(uuid.generate(), "-", "")
-    set s29_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_3 + "-btop-s29-" + s29_nonce + ".ckpt"
+    set s29_path to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_3 + "-btop-s29-" + s29_nonce + ".ckpt"
     BtopState.remove_file_quiet(s29_path)
     BtopState.remove_file_quiet(s29_path + ".bak")
     set s29_options to btop_core.parse_args(["--capacity=2", "--interval=1"])

@@ -85,7 +85,7 @@ test "btop slice14: bounded counters and checkpoint numeric guards handle extrem
     import BtopState
     expect BtopState.bounded_counter_increment(1e308) to be 9007199254740991
     expect BtopState.bounded_counter_increment("9007199254740991") to be 9007199254740991
-    expect BtopState.bounded_counter_increment("9999999999999999") to be 1
+    expect BtopState.bounded_counter_increment("9999999999999999") to be 9007199254740991
     expect BtopState.bounded_counter_increment(0) to be 1
     expect BtopState.bounded_counter_increment(-5) to be 0
     expect BtopState.bounded_counter_increment(2.9) to be 3

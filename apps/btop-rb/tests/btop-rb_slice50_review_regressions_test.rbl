@@ -1,0 +1,70 @@
+// Btop-rb Slice 50 review regressions: complete Cf coverage across state,
+// display and CSV paths, formula-guard bypass via leading format controls,
+// full ancestor path-policy walk, and text counter safe-integer saturation.
+
+test "btop slice50: listed Unicode Cf controls are rejected across state, display and CSV"
+    import btop_core
+    import BtopState
+    // U+0600..U+0605, U+061C, U+06DD, U+070F, U+0890..U+0891, U+08E2,
+    // U+180E, U+110BD and U+110CD encoded as UTF-8.
+    set s50_cf_controls to [
+        bytes.text([216, 128]), bytes.text([216, 133]),
+        bytes.text([216, 156]), bytes.text([219, 157]),
+        bytes.text([220, 143]), bytes.text([224, 162, 144]),
+        bytes.text([224, 162, 145]), bytes.text([224, 163, 162]),
+        bytes.text([225, 160, 142]), bytes.text([240, 145, 130, 189]),
+        bytes.text([240, 145, 131, 141])
+    ]
+    for each s50_cf in s50_cf_controls
+        set s50_value to "A" + s50_cf + "B"
+        expect BtopState.state_has_control_chars(s50_value) to be yes
+        expect btop_core.display_has_control_chars(s50_value) to be yes
+        expect BtopState.sanitize_state_text(s50_value) to be "A?B"
+        expect btop_core.sanitize_display_text(s50_value) to be "A?B"
+        expect btop_core.sanitize_csv_text(s50_value) to be "A?B"
+        // Leading format controls must not hide a spreadsheet formula trigger.
+        expect btop_core.sanitize_csv_text(s50_cf + "=1+1") to be "'=1+1"
+        expect btop_core.csv_escape(s50_cf + "=1+1") to be "'=1+1"
+    end
+    // Adjacent non-Cf codepoints remain accepted and intact.
+    set s50_private to bytes.text([238, 128, 128])
+    set s50_clean to "A" + s50_private + "B"
+    expect BtopState.state_has_control_chars(s50_clean) to be no
+    expect btop_core.display_has_control_chars(s50_clean) to be no
+    expect BtopState.sanitize_state_text(s50_clean) to be s50_clean
+    expect btop_core.sanitize_csv_text(s50_clean) to be s50_clean
+end
+
+test "btop slice50: state path policy walks unsafe intermediate symlink ancestor"
+    import BtopState
+    // Immediate parent real-sub is a directory, but the intermediate ancestor
+    // symlink-ancestor is a symlink. Full ancestor traversal must reject it.
+    set s50_policy to BtopState.state_path_policy("tests/fixtures/symlink-ancestor/real-sub/leaf.ckpt")
+    expect s50_policy.ok to be no
+    expect s50_policy.reason to be "unsafe_parent"
+    expect text.contains(s50_policy.message, "symlink-ancestor") to be yes
+    expect BtopState.state_path_allowed("tests/fixtures/symlink-ancestor/real-sub/leaf.ckpt") to be no
+    // Ordinary ancestors remain allowed.
+    expect BtopState.state_path_policy("tests/fixtures/proc/stat").ok to be yes
+    expect BtopState.state_path_allowed("tests/fixtures/proc/stat") to be yes
+end
+
+test "btop slice50: text counters saturate at safe-integer boundaries"
+    import BtopState
+    set s50_max to 9007199254740991
+    expect BtopState.bounded_counter_increment("9007199254740990") to be s50_max
+    expect BtopState.bounded_counter_increment("9007199254740991") to be s50_max
+    expect BtopState.bounded_counter_increment("9007199254740992") to be s50_max
+    expect BtopState.bounded_counter_increment("9999999999999999") to be s50_max
+    expect BtopState.bounded_counter_increment("99999999999999999999999999999999") to be s50_max
+    expect BtopState.bounded_counter_increment("-9007199254740992") to be 0
+    expect BtopState.bounded_counter_increment("-99999999999999999999999999999999") to be 0
+    expect BtopState.bounded_counter_increment("0") to be 1
+    expect BtopState.bounded_counter_increment("-0") to be 1
+    expect BtopState.bounded_counter_increment("0000000000000000000000000") to be 1
+    expect BtopState.bounded_counter_increment("1.5") to be 1
+    expect BtopState.bounded_counter_increment("abc") to be 1
+    expect BtopState.bounded_counter_increment("not-a-number") to be 1
+    expect BtopState.bounded_counter_increment("1" + bytes.text([27])) to be 1
+    expect BtopState.bounded_counter_increment(s50_max) to be s50_max
+end

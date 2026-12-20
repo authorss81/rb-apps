@@ -116,7 +116,7 @@ test "btop slice34: read limits reject non-finite values and clamp finite maxima
     set tmp_run_nonce_34 to text.replace(uuid.generate(), "-", "")
     import BtopState
     set s34_nonce to text.replace(uuid.generate(), "-", "")
-    set s34_small to "/tmp/btop-rb-tmp-" + tmp_run_nonce_34 + "-btop-s34-small-" + s34_nonce + ".ckpt"
+    set s34_small to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_34 + "-btop-s34-small-" + s34_nonce + ".ckpt"
     files.write(s34_small, "0123456789")
     expect BtopState.read_text_status_limited(s34_small, 10).ok to be yes
     expect BtopState.read_text_status_limited(s34_small, 1.7976931348623157e308).ok to be yes
@@ -158,7 +158,7 @@ test "btop slice34: remove_file_quiet leaves no entry and post-delete lstat fail
     set tmp_run_nonce_34b to text.replace(uuid.generate(), "-", "")
     import BtopState
     set s34_nonce_b to text.replace(uuid.generate(), "-", "")
-    set s34_file to "/tmp/btop-rb-tmp-" + tmp_run_nonce_34b + "-btop-s34-remove-" + s34_nonce_b + ".ckpt"
+    set s34_file to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_34b + "-btop-s34-remove-" + s34_nonce_b + ".ckpt"
     BtopState.remove_file_quiet(s34_file)
     files.write(s34_file, "temporary\n")
     expect files.exists(s34_file) to be yes

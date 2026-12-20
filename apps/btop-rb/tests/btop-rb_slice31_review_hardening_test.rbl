@@ -162,7 +162,7 @@ test "btop slice31: managed detection requires strict full-file checkpoint valid
     import btop_core
     import BtopState
     set s31_nonce to text.replace(uuid.generate(), "-", "")
-    set s31_base to "/tmp/btop-rb-tmp-" + tmp_run_nonce_4 + "-btop-s31-" + s31_nonce + ".ckpt"
+    set s31_base to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_4 + "-btop-s31-" + s31_nonce + ".ckpt"
     set s31_backup to s31_base + ".bak"
     BtopState.remove_file_quiet(s31_base)
     BtopState.remove_file_quiet(s31_backup)
@@ -238,7 +238,7 @@ test "btop slice31: checkpoint and config validation reject sub-minimum interval
     expect s31_raw_payload.config.interval to be 0.01
     expect BtopState.checkpoint_valid(s31_raw_payload) to be yes
     set s31_nonce to text.replace(uuid.generate(), "-", "")
-    set s31_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_5 + "-btop-s31-int-" + s31_nonce + ".ckpt"
+    set s31_path to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_5 + "-btop-s31-int-" + s31_nonce + ".ckpt"
     BtopState.remove_file_quiet(s31_path)
     BtopState.remove_file_quiet(s31_path + ".bak")
     set s31_save to BtopState.save_checkpoint(s31_path, s31_history, s31_raw_opts)

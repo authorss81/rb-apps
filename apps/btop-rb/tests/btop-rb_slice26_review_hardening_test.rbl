@@ -90,7 +90,7 @@ test "btop slice26: stat consistency fails closed on missing digest or shape swa
     expect BtopState.stat_identity_consistent(s26_digest_a, s26_digest_b) to be no
     // Real pre/post stat of a same-size content swap must fail closed.
     set s26_nonce to text.replace(uuid.generate(), "-", "")
-    set s26_path to "/tmp/btop-rb-tmp-" + tmp_run_nonce_3 + "-btop-s26-swap-" + s26_nonce + ".ckpt"
+    set s26_path to "tests/fixtures/tmp-btop-rb-" + tmp_run_nonce_3 + "-btop-s26-swap-" + s26_nonce + ".ckpt"
     set s26_first to "first-payload-0123456789"
     set s26_second to "other-payload-9876543210"
     files.write(s26_path, s26_first)

@@ -1,0 +1,95 @@
+// Btop-rb Slice 49 review hardening: fail-closed state text/envelope pre-caps,
+// canonical core slot validation, and huge-finite math.floor clamp regressions.
+
+test "btop slice49: state text helpers pre-cap oversized inputs fail-closed"
+    import BtopState
+    // 8,388,608 chars > MAX_STATE_BYTES (5,000,000).
+    set s49_big to "A"
+    repeat 23 times
+        set s49_big to s49_big + s49_big
+    end
+    expect length(s49_big) > 5000000 to be yes
+    // Oversized input cannot be proven control-free: fail closed.
+    expect BtopState.state_has_control_chars(s49_big) to be yes
+    // text_within_limit rejects on the char pre-cap without scanning all input.
+    expect BtopState.text_within_limit(s49_big, 16) to be no
+    expect BtopState.text_within_limit("safe", 16) to be yes
+    expect BtopState.text_within_limit("bad" + bytes.text([27]), 16) to be no
+    expect BtopState.text_within_limit("safe", -1) to be no
+    expect BtopState.text_within_limit("safe", nothing) to be no
+    // Printable-ASCII check caps at the sanitizer byte budget (65536).
+    set s49_64k to "A"
+    repeat 16 times
+        set s49_64k to s49_64k + s49_64k
+    end
+    expect length(s49_64k) is 65536 to be yes
+    expect BtopState.text_is_state_printable_ascii(s49_64k) to be yes
+    expect BtopState.text_is_state_printable_ascii(s49_64k + "A") to be no
+    expect BtopState.text_is_state_printable_ascii(s49_big) to be no
+    expect BtopState.text_is_state_printable_ascii("hi") to be yes
+    expect BtopState.text_is_state_printable_ascii("h" + bytes.text([27])) to be no
+end
+
+test "btop slice49: checkpoint envelope rejects oversized input before stripping"
+    import BtopState
+    set s49_big to "A"
+    repeat 23 times
+        set s49_big to s49_big + s49_big
+    end
+    expect length(s49_big) > 5000000 to be yes
+    // Oversized even with a valid-looking prefix must fail closed.
+    set s49_prefix to ""
+    repeat 64 times
+        set s49_prefix to s49_prefix + "a"
+    end
+    expect BtopState.checkpoint_envelope_shaped(s49_prefix + " " + s49_big) to be no
+    expect BtopState.checkpoint_envelope_shaped(s49_big) to be no
+    expect BtopState.checkpoint_envelope_shaped(nothing) to be no
+    expect BtopState.checkpoint_envelope_shaped(42) to be no
+    // Small malformed envelopes still fail closed before body validation.
+    expect BtopState.checkpoint_envelope_shaped(s49_prefix + " not-json") to be no
+    expect BtopState.checkpoint_envelope_shaped(s49_prefix + " {bad") to be no
+    expect BtopState.checkpoint_envelope_shaped(s49_prefix + " []") to be no
+end
+
+test "btop slice49: core_name_slot rejects non-canonical and non-cpu prefixes"
+    import btop_core
+    expect btop_core.core_name_slot("cpu0") to be 0
+    expect btop_core.core_name_slot("cpu1") to be 1
+    expect btop_core.core_name_slot("cpu00") to be 10
+    expect btop_core.core_name_slot("cpu9999") to be 11109
+    // Non-cpu prefixes must not alias cpu slots.
+    expect btop_core.core_name_slot("abc1") to be -1
+    expect btop_core.core_name_slot("abc0") to be -1
+    expect btop_core.core_name_slot("CPU1") to be -1
+    expect btop_core.core_name_slot("cpuX1") to be -1
+    expect btop_core.core_name_slot("cpu 1") to be -1
+    expect btop_core.core_name_slot("cpu1\n") to be -1
+    expect btop_core.core_name_slot("cpu00000") to be -1
+    expect btop_core.core_name_slot("") to be -1
+    expect btop_core.core_name_slot(nothing) to be -1
+end
+
+test "btop slice49: huge finite values are bounded around math.floor clamp helpers"
+    import btop_core
+    // Pass huge finite values (not Infinity) through every floor-then-clamp
+    // helper; results must remain finite and within their documented bounds.
+    set s49_huge to 1.7976931348623157e308
+    expect btop_core.safe_cpu_number(s49_huge) to be 9007199254740991
+    expect btop_core.safe_cpu_number(-s49_huge) to be 0
+    expect btop_core.safe_cpu_number(5.9) to be 5
+    set s49_list to btop_core.list_tail([1, 2, 3], s49_huge)
+    expect s49_list to be [1, 2, 3]
+    expect btop_core.list_tail([1, 2, 3], -s49_huge) to be []
+    set s49_repeated to btop_core.repeat_text("x", s49_huge)
+    expect length(s49_repeated) to be 400
+    expect btop_core.repeat_text("x", -s49_huge) to be ""
+    set s49_text to "A"
+    repeat 11 times
+        set s49_text to s49_text + s49_text
+    end
+    expect length(s49_text) is 2048 to be yes
+    set s49_truncated to btop_core.truncate_display_text(s49_text, s49_huge)
+    expect length(s49_truncated) is 1024 to be yes
+    expect btop_core.truncate_display_text(s49_text, -s49_huge) to be ""
+end

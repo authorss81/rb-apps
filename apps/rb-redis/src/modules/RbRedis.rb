@@ -476,33 +476,35 @@ module RbRedis
         if not is_text(pcb_path) then
             give back {ok: no, path: "", message: "path must be text"}
         end
-        try
-            set pcb_files to files.realpath(pcb_path)
-            if is_text(pcb_files) and trim(pcb_files) is not "" then
-                give back {ok: yes, path: pcb_files, message: ""}
-            end
-        catch error of Error pcb_files_error
-            if contains(lowercase(pcb_files_error.message), "no function") is no then
-                give back {ok: no, path: "", message: "cannot canonicalize path: " + pcb_files_error.message}
-            end
-        end
-        try
-            set pcb_paths to path.realpath(pcb_path)
-            if is_text(pcb_paths) and trim(pcb_paths) is not "" then
-                give back {ok: yes, path: pcb_paths, message: ""}
-            end
-        catch error of Error pcb_paths_error
-            if contains(lowercase(pcb_paths_error.message), "no function") is no then
-                give back {ok: no, path: "", message: "cannot canonicalize path: " + pcb_paths_error.message}
-            end
-        end
         if path_has_symlink_component(pcb_path) is yes then
             give back {ok: no, path: "", message: "path must not traverse symlink components"}
         end
+        // Prefer realpath when the leaf exists so canonical containment is
+        // checked against the filesystem view. New output files (snapshot,
+        // AOF, backup) legitimately do not exist yet, so a missing-leaf
+        // realpath error falls back to lexical resolution after every
+        // existing prefix has been checked for symlinks above.
         try
-            give back {ok: yes, path: to_text(path.resolve(pcb_path)), message: ""}
+            set pcb_paths to path.realpath(pcb_path)
+            if is_text(pcb_paths) and pcb_paths is not "" then
+                give back {ok: yes, path: pcb_paths, message: ""}
+            end
+        catch error of Error pcb_paths_error
+            set pcb_error_text to lowercase(to_text(pcb_paths_error.message))
+            set pcb_is_missing to contains(pcb_error_text, "no such file") is yes or contains(pcb_error_text, "failed to resolve") is yes or contains(pcb_error_text, "not found") is yes
+            set pcb_is_unsupported to contains(pcb_error_text, "no function") is yes
+            if pcb_is_missing is no and pcb_is_unsupported is no then
+                give back {ok: no, path: "", message: "cannot canonicalize path: " + to_text(pcb_paths_error.message)}
+            end
+        end
+        try
+            set pcb_resolved to to_text(path.resolve(pcb_path))
+            if pcb_resolved is "" then
+                give back {ok: no, path: "", message: "cannot resolve path"}
+            end
+            give back {ok: yes, path: pcb_resolved, message: ""}
         catch error of Error pcb_resolve_problem
-            give back {ok: no, path: "", message: "cannot resolve path: " + pcb_resolve_problem.message}
+            give back {ok: no, path: "", message: "cannot resolve path: " + to_text(pcb_resolve_problem.message)}
         end
     end
     to path_resolve_under(prs_base, prs_path)
