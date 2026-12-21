@@ -2,4 +2,7 @@
 // TUI state machine live in src/modules/duf_core.rbl.
 import duf_core
 
-duf_core.main(sys.argv())
+set duf_entry_result to duf_core.main(sys.argv())
+if duf_entry_result.ok is no then
+    sys.exit(duf_entry_result.exit_code)
+end
