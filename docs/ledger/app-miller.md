@@ -20,6 +20,28 @@ same-metadata file or growing regular file can allocate before the post-read
 cap rejects it; closing that needs openat/O_NOFOLLOW + fstat + bounded chunk
 reads.
 
+## [BLOCKED_BY_CORE] Path-based TOCTOU gap for named inputs and outputs
+
+All named-file validation in app-miller is path-based, not descriptor-bound.
+`path.lstat`, symlink-component/listing probes, `files.size`-style checks and
+the pre/post metadata signature all re-resolve the same path that
+`files.read` later resolves; output validation and the immediate pre-rename
+recheck similarly re-resolve parent components while the staging file was
+created with `files.create_exclusive` and is renamed with `files.rename`.
+Core exposes no `openat`/dirfd-relative no-follow open, no `fstat` on an open
+handle, no fd identity/dev/inode binding, no no-follow rename, and no chunked
+read. Consequently a local same-user attacker with write access to a path
+component can swap a named input between the precheck/signature and
+`files.read` (for example to a FIFO/device/oversized/symlink target), or swap
+a parent component between output validation and `files.rename`. app-miller
+fails closed on lstat/read errors, rejects known unbounded devices, symlinks,
+directories and non-regular inputs, revalidates post-read metadata and byte
+caps, stages outputs with `O_EXCL`, verifies staged content and revalidates
+parents/targets immediately before rename, but these narrow rather than close
+the race. Until core exposes descriptor-bound no-follow open/fstat/fd-relative
+rename (MILLER-001, MILLER-002) callers must treat named paths as trusted
+inputs/outputs and sandbox untrusted writers.
+
 ## [BLOCKED_BY_CORE] Chunked file reads
 
 `files.read` and `files.lines` materialise a whole file (or its full line
@@ -59,6 +81,15 @@ access can still swap a parent directory between validation and
 `files.rename` and redirect the final rename. Callers should still sandbox
 untrusted writers and select trusted output directories.
 
+## [BLOCKED_BY_CORE] No directory-creation API for test fixtures
+
+`files.mkdir` / `files.mkdir_all` are not exposed by core, so the test suite
+cannot create `tests/fixtures/tmp` at runtime. The directory is committed with a
+`.keep` marker and tests write only unique files beneath it, cleaning each
+fixture up in `finally`. Production code likewise requires output parent
+directories to exist and reports a bounded write failure instead of creating
+them.
+
 ## Design notes
 
 - Sorting is the only buffering verb; it uses a stable bottom-up merge sort and
@@ -94,7 +125,10 @@ untrusted writers and select trusted output directories.
   rejects malformed bare quotes/trailing quote text instead of hiding newlines.
   `sort` caps buffered input
   at 100,000 records / 100,000 cells (aligned with the parser table caps) and
-  caps comparison work at 2,000,000 key comparisons / 262,144 bytes; `put`
+  caps comparison work at 2,000,000 key comparisons with a separate 16 MiB
+  compared-byte cap; each comparison also costs 4 work units against an
+  aggregate sort work budget (128 MiB) with per-record (1 MiB) and aggregate
+  (64 MiB) key-scan budgets; `put`
   enforces table-wide value, byte, and evaluator-step budgets. Delimiter
   validation rejects ASCII letters and digits in addition to quotes, controls,
   separators and format characters, preventing ambiguous splits such as

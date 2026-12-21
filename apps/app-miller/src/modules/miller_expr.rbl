@@ -141,16 +141,27 @@ module miller_expr
             give back {ok: no, tokens: [], message: "expression must be text"}
         end
         set lf_me_tokenize_text to lf_me_tokenize_body
-        if length(lf_me_tokenize_text) > ME_MAX_EXPR_LENGTH then
-            give back {ok: no, tokens: [], message: "expression is too long (max " + to_text(ME_MAX_EXPR_LENGTH) + " characters)"}
+        // The length cap is measured in UTF-8 bytes, matching the byte-based
+        // work accounting elsewhere; multibyte text cannot smuggle 4x the
+        // documented expression budget past a code-point count.
+        set lf_me_tokenize_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_tokenize_text, ME_MAX_EXPR_LENGTH)
+        if lf_me_tokenize_measure.ok is no then
+            give back {ok: no, tokens: [], message: "expression must be valid UTF-8 text"}
+        end
+        if lf_me_tokenize_measure.exceeded is yes then
+            give back {ok: no, tokens: [], message: "expression is too long (max " + to_text(ME_MAX_EXPR_LENGTH) + " bytes)"}
         end
         set lf_me_tokenize_tokens to []
         set lf_me_tokenize_i to 0
         while lf_me_tokenize_i < length(lf_me_tokenize_text)
-            if length(lf_me_tokenize_tokens) >= ME_MAX_TOKENS then
+            set lf_me_tokenize_ch to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
+            // Permit exactly ME_MAX_TOKENS real tokens. The guard runs only
+            // when the next character starts a non-whitespace token, so
+            // trailing whitespace after a legal maximum-size expression is
+            // still accepted.
+            if length(lf_me_tokenize_tokens) >= ME_MAX_TOKENS and lf_me_tokenize_ch is not " " and lf_me_tokenize_ch is not "\t" and lf_me_tokenize_ch is not "\r" and lf_me_tokenize_ch is not "\n" then
                 give back {ok: no, tokens: [], message: "expression has too many tokens (max " + to_text(ME_MAX_TOKENS) + ")"}
             end
-            set lf_me_tokenize_ch to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
             if lf_me_tokenize_ch is " " or lf_me_tokenize_ch is "\t" or lf_me_tokenize_ch is "\r" or lf_me_tokenize_ch is "\n" then
                 set lf_me_tokenize_i to lf_me_tokenize_i + 1
             else if lf_me_tokenize_ch is "\"" or lf_me_tokenize_ch is "'" then
@@ -243,12 +254,8 @@ module miller_expr
                 end
             end
         end
-        // The loop above permits exactly ME_MAX_TOKENS real tokens (it rejects
-        // only before pushing token number ME_MAX_TOKENS + 1). Do not use >=
-        // here or the documented maximum would silently become one less.
-        if length(lf_me_tokenize_tokens) > ME_MAX_TOKENS then
-            give back {ok: no, tokens: [], message: "expression has too many tokens (max " + to_text(ME_MAX_TOKENS) + ")"}
-        end
+        // The guard inside the loop rejects before pushing token number
+        // ME_MAX_TOKENS + 1, so length is always <= ME_MAX_TOKENS here.
         set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "eof", "")
         give back {ok: yes, tokens: lf_me_tokenize_tokens, message: ""}
     end
@@ -355,6 +362,7 @@ module miller_expr
     to me_reduce_for_binary(lf_me_reduce_for_binary_values, lf_me_reduce_for_binary_ops, lf_me_reduce_for_binary_prec)
         set lf_me_reduce_for_binary_values_cur to lf_me_reduce_for_binary_values
         set lf_me_reduce_for_binary_ops_cur to lf_me_reduce_for_binary_ops
+        set lf_me_reduce_for_binary_unary_popped to 0
         while length(lf_me_reduce_for_binary_ops_cur) > 0
             set lf_me_reduce_for_binary_top to lf_me_reduce_for_binary_ops_cur[length(lf_me_reduce_for_binary_ops_cur) - 1]
             if lf_me_reduce_for_binary_top.kind is "unary" then
@@ -364,6 +372,7 @@ module miller_expr
                 end
                 set lf_me_reduce_for_binary_values_cur to lf_me_reduce_for_binary_step.values
                 set lf_me_reduce_for_binary_ops_cur to lf_me_reduce_for_binary_step.ops
+                set lf_me_reduce_for_binary_unary_popped to lf_me_reduce_for_binary_unary_popped + 1
             else if lf_me_reduce_for_binary_top.kind is "op" and me_op_precedence(lf_me_reduce_for_binary_top.value) >= lf_me_reduce_for_binary_prec then
                 set lf_me_reduce_for_binary_step to me_reduce_one(lf_me_reduce_for_binary_values_cur, lf_me_reduce_for_binary_ops_cur)
                 if lf_me_reduce_for_binary_step.ok is no then
@@ -375,7 +384,7 @@ module miller_expr
                 break
             end
         end
-        give back {ok: yes, values: lf_me_reduce_for_binary_values_cur, ops: lf_me_reduce_for_binary_ops_cur, message: ""}
+        give back {ok: yes, values: lf_me_reduce_for_binary_values_cur, ops: lf_me_reduce_for_binary_ops_cur, unary_popped: lf_me_reduce_for_binary_unary_popped, message: ""}
     end
 
     to me_parse_expression(lf_me_parse_expression_tokens, lf_me_parse_expression_start)
@@ -384,6 +393,7 @@ module miller_expr
         set lf_me_parse_expression_i to lf_me_parse_expression_start
         set lf_me_parse_expression_expect to yes
         set lf_me_parse_expression_nesting to 0
+        set lf_me_parse_expression_unary_depth to 0
         while lf_me_parse_expression_i < length(lf_me_parse_expression_tokens)
             set lf_me_parse_expression_tok to lf_me_parse_expression_tokens[lf_me_parse_expression_i]
             if lf_me_parse_expression_tok.kind is "eof" then
@@ -459,19 +469,14 @@ module miller_expr
                     set lf_me_parse_expression_ops to push(lf_me_parse_expression_ops, {kind: "lparen", base: length(lf_me_parse_expression_values)})
                     set lf_me_parse_expression_i to lf_me_parse_expression_i + 1
                 else if lf_me_parse_expression_tok.kind is "op" and (lf_me_parse_expression_tok.value is "-" or lf_me_parse_expression_tok.value is "+" or lf_me_parse_expression_tok.value is "!") then
-                    set lf_me_parse_expression_unary_count to 0
-                    for each lf_me_parse_expression_ops_item in lf_me_parse_expression_ops
-                        if lf_me_parse_expression_ops_item.kind is "unary" then
-                            set lf_me_parse_expression_unary_count to lf_me_parse_expression_unary_count + 1
-                        end
-                    end
-                    if lf_me_parse_expression_unary_count >= ME_MAX_PARSE_DEPTH then
+                    if lf_me_parse_expression_unary_depth >= ME_MAX_PARSE_DEPTH then
                         give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "expression nesting is too deep (max " + to_text(ME_MAX_PARSE_DEPTH) + ")"}
                     end
                     if length(lf_me_parse_expression_ops) >= ME_MAX_TOKENS then
                         give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "expression is too complex"}
                     end
                     set lf_me_parse_expression_ops to push(lf_me_parse_expression_ops, {kind: "unary", value: lf_me_parse_expression_tok.value})
+                    set lf_me_parse_expression_unary_depth to lf_me_parse_expression_unary_depth + 1
                     set lf_me_parse_expression_i to lf_me_parse_expression_i + 1
                 else if lf_me_parse_expression_tok.kind is "op" and lf_me_parse_expression_tok.value is ")" then
                     if length(lf_me_parse_expression_ops) is 0 then
@@ -500,6 +505,7 @@ module miller_expr
                     end
                     set lf_me_parse_expression_values to lf_me_parse_expression_reduced.values
                     set lf_me_parse_expression_ops to lf_me_parse_expression_reduced.ops
+                    set lf_me_parse_expression_unary_depth to lf_me_parse_expression_unary_depth - lf_me_parse_expression_reduced.unary_popped
                     set lf_me_parse_expression_ops to push(lf_me_parse_expression_ops, {kind: "op", value: lf_me_parse_expression_opname})
                     set lf_me_parse_expression_i to lf_me_parse_expression_i + 1
                     set lf_me_parse_expression_expect to yes
@@ -511,6 +517,9 @@ module miller_expr
                         end
                         set lf_me_parse_expression_top to lf_me_parse_expression_ops[length(lf_me_parse_expression_ops) - 1]
                         if lf_me_parse_expression_top.kind is "unary" or lf_me_parse_expression_top.kind is "op" then
+                            if lf_me_parse_expression_top.kind is "unary" then
+                                set lf_me_parse_expression_unary_depth to lf_me_parse_expression_unary_depth - 1
+                            end
                             set lf_me_parse_expression_step to me_reduce_one(lf_me_parse_expression_values, lf_me_parse_expression_ops)
                             if lf_me_parse_expression_step.ok is no then
                                 give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: lf_me_parse_expression_step.message}
@@ -547,6 +556,9 @@ module miller_expr
                         end
                         set lf_me_parse_expression_top to lf_me_parse_expression_ops[length(lf_me_parse_expression_ops) - 1]
                         if lf_me_parse_expression_top.kind is "unary" or lf_me_parse_expression_top.kind is "op" then
+                            if lf_me_parse_expression_top.kind is "unary" then
+                                set lf_me_parse_expression_unary_depth to lf_me_parse_expression_unary_depth - 1
+                            end
                             set lf_me_parse_expression_step to me_reduce_one(lf_me_parse_expression_values, lf_me_parse_expression_ops)
                             if lf_me_parse_expression_step.ok is no then
                                 give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: lf_me_parse_expression_step.message}
@@ -864,11 +876,16 @@ module miller_expr
     end
 
     // Convert a caller-supplied digit operand to validated ASCII digits.
-    // Returns "" for anything invalid or longer than the plain-decimal cap,
-    // so exported digit helpers cannot be driven into unbounded work.
-    to me_decimal_digit_text(lf_me_decimal_digit_text_value)
+    // Returns "" for anything invalid or longer than max_digits. Exported
+    // primitives use ME_MAX_DECIMAL_DIGITS; internal arithmetic uses the
+    // raw helper for already-aligned intermediates which may be longer than
+    // a single input operand.
+    to me_decimal_digit_text_limited(lf_me_decimal_digit_text_text_value, lf_me_decimal_digit_text_limited_max)
         import miller_io
-        set lf_me_decimal_digit_text_text to lf_me_decimal_digit_text_value
+        set lf_me_decimal_digit_text_text to lf_me_decimal_digit_text_text_value
+        if is_number(lf_me_decimal_digit_text_limited_max) is no or miller_io.mi_is_finite_integer(lf_me_decimal_digit_text_limited_max) is no or lf_me_decimal_digit_text_limited_max < 1 then
+            give back ""
+        end
         if is_text(lf_me_decimal_digit_text_text) is no then
             if is_number(lf_me_decimal_digit_text_text) is yes and miller_io.mi_is_finite_integer(lf_me_decimal_digit_text_text) is yes and lf_me_decimal_digit_text_text >= 0 then
                 set lf_me_decimal_digit_text_text to to_text(lf_me_decimal_digit_text_text)
@@ -876,7 +893,7 @@ module miller_expr
                 give back ""
             end
         end
-        if length(lf_me_decimal_digit_text_text) is 0 or length(lf_me_decimal_digit_text_text) > ME_MAX_DECIMAL_PLAIN_CHARS then
+        if length(lf_me_decimal_digit_text_text) is 0 or length(lf_me_decimal_digit_text_text) > lf_me_decimal_digit_text_limited_max then
             give back ""
         end
         set lf_me_decimal_digit_text_bytes to bytes.from_text(lf_me_decimal_digit_text_text)
@@ -891,6 +908,15 @@ module miller_expr
             set lf_me_decimal_digit_text_i to lf_me_decimal_digit_text_i + 1
         end
         give back lf_me_decimal_digit_text_text
+    end
+
+    to me_decimal_digit_text(lf_me_decimal_digit_text_value)
+        give back me_decimal_digit_text_limited(lf_me_decimal_digit_text_value, ME_MAX_DECIMAL_DIGITS)
+    end
+
+    // Internal raw validator used by arithmetic on aligned intermediates.
+    to me_decimal_digit_text_raw(lf_me_decimal_digit_text_raw_value)
+        give back me_decimal_digit_text_limited(lf_me_decimal_digit_text_raw_value, ME_MAX_DECIMAL_PLAIN_CHARS)
     end
 
     to me_decimal_operand_problem(lf_me_decimal_operand_problem_operand)
@@ -1156,10 +1182,15 @@ module miller_expr
         if lf_me_decimal_to_plain_exp_integral is no then
             give back {ok: no, text: "", work: 0, message: "decimal exponent is out of range"}
         end
-        set lf_me_decimal_to_plain_d to lf_me_decimal_to_plain_digits
-        while length(lf_me_decimal_to_plain_d) > 1 and ends_with(lf_me_decimal_to_plain_d, "0")
-            set lf_me_decimal_to_plain_d to text.slice(lf_me_decimal_to_plain_d, 0, length(lf_me_decimal_to_plain_d) - 1)
+        set lf_me_decimal_to_plain_dlen to length(lf_me_decimal_to_plain_digits)
+        while lf_me_decimal_to_plain_dlen > 1 and lf_me_decimal_to_plain_digit_bytes[lf_me_decimal_to_plain_dlen - 1] is 48
+            set lf_me_decimal_to_plain_dlen to lf_me_decimal_to_plain_dlen - 1
             set lf_me_decimal_to_plain_exp to lf_me_decimal_to_plain_exp + 1
+        end
+        if lf_me_decimal_to_plain_dlen is length(lf_me_decimal_to_plain_digits) then
+            set lf_me_decimal_to_plain_d to lf_me_decimal_to_plain_digits
+        else
+            set lf_me_decimal_to_plain_d to text.slice(lf_me_decimal_to_plain_digits, 0, lf_me_decimal_to_plain_dlen)
         end
         if lf_me_decimal_to_plain_d is "0" then
             give back {ok: yes, text: "0", work: 1, message: ""}
@@ -1256,43 +1287,119 @@ module miller_expr
         give back {ok: yes, value: lf_me_decimal_result_parsed.value, work: lf_me_decimal_result_work, message: ""}
     end
 
+    // Index-based trimming: linear in the digit count regardless of how many
+    // leading zeros are present.
+    to me_decimal_strip_zeros_validated(lf_me_decimal_strip_zeros_validated_value)
+        set lf_me_decimal_strip_zeros_validated_bytes to bytes.from_text(lf_me_decimal_strip_zeros_validated_value)
+        if is_list(lf_me_decimal_strip_zeros_validated_bytes) is no then
+            give back "0"
+        end
+        set lf_me_decimal_strip_zeros_validated_len to length(lf_me_decimal_strip_zeros_validated_bytes)
+        if lf_me_decimal_strip_zeros_validated_len is 0 then
+            give back "0"
+        end
+        set lf_me_decimal_strip_zeros_validated_i to 0
+        while lf_me_decimal_strip_zeros_validated_i < lf_me_decimal_strip_zeros_validated_len - 1 and lf_me_decimal_strip_zeros_validated_bytes[lf_me_decimal_strip_zeros_validated_i] is 48
+            set lf_me_decimal_strip_zeros_validated_i to lf_me_decimal_strip_zeros_validated_i + 1
+        end
+        if lf_me_decimal_strip_zeros_validated_i is 0 then
+            give back lf_me_decimal_strip_zeros_validated_value
+        end
+        give back text.slice(lf_me_decimal_strip_zeros_validated_value, lf_me_decimal_strip_zeros_validated_i, lf_me_decimal_strip_zeros_validated_len - lf_me_decimal_strip_zeros_validated_i)
+    end
+
     to me_decimal_strip_zeros(lf_me_decimal_strip_zeros_value)
         set lf_me_decimal_strip_zeros_checked to me_decimal_digit_text(lf_me_decimal_strip_zeros_value)
         if lf_me_decimal_strip_zeros_checked is "" then
             give back "0"
         end
-        set lf_me_decimal_strip_zeros_out to lf_me_decimal_strip_zeros_checked
-        while length(lf_me_decimal_strip_zeros_out) > 1 and starts_with(lf_me_decimal_strip_zeros_out, "0")
-            set lf_me_decimal_strip_zeros_out to text.slice(lf_me_decimal_strip_zeros_out, 1, length(lf_me_decimal_strip_zeros_out) - 1)
+        give back me_decimal_strip_zeros_validated(lf_me_decimal_strip_zeros_checked)
+    end
+
+    to me_decimal_strip_zeros_raw(lf_me_decimal_strip_zeros_raw_value)
+        set lf_me_decimal_strip_zeros_raw_checked to me_decimal_digit_text_raw(lf_me_decimal_strip_zeros_raw_value)
+        if lf_me_decimal_strip_zeros_raw_checked is "" then
+            give back "0"
         end
-        give back lf_me_decimal_strip_zeros_out
+        give back me_decimal_strip_zeros_validated(lf_me_decimal_strip_zeros_raw_checked)
+    end
+
+    to me_decimal_compare_digits_raw(lf_me_decimal_compare_digits_raw_left, lf_me_decimal_compare_digits_raw_right)
+        set lf_me_decimal_compare_digits_raw_l to me_decimal_strip_zeros_raw(lf_me_decimal_compare_digits_raw_left)
+        set lf_me_decimal_compare_digits_raw_r to me_decimal_strip_zeros_raw(lf_me_decimal_compare_digits_raw_right)
+        if length(lf_me_decimal_compare_digits_raw_l) > length(lf_me_decimal_compare_digits_raw_r) then
+            give back 1
+        end
+        if length(lf_me_decimal_compare_digits_raw_l) < length(lf_me_decimal_compare_digits_raw_r) then
+            give back -1
+        end
+        set lf_me_decimal_compare_digits_raw_lb to bytes.from_text(lf_me_decimal_compare_digits_raw_l)
+        set lf_me_decimal_compare_digits_raw_rb to bytes.from_text(lf_me_decimal_compare_digits_raw_r)
+        if is_list(lf_me_decimal_compare_digits_raw_lb) is no or is_list(lf_me_decimal_compare_digits_raw_rb) is no then
+            give back 0
+        end
+        set lf_me_decimal_compare_digits_raw_i to 0
+        while lf_me_decimal_compare_digits_raw_i < length(lf_me_decimal_compare_digits_raw_lb) and lf_me_decimal_compare_digits_raw_i < length(lf_me_decimal_compare_digits_raw_rb)
+            if lf_me_decimal_compare_digits_raw_lb[lf_me_decimal_compare_digits_raw_i] > lf_me_decimal_compare_digits_raw_rb[lf_me_decimal_compare_digits_raw_i] then
+                give back 1
+            end
+            if lf_me_decimal_compare_digits_raw_lb[lf_me_decimal_compare_digits_raw_i] < lf_me_decimal_compare_digits_raw_rb[lf_me_decimal_compare_digits_raw_i] then
+                give back -1
+            end
+            set lf_me_decimal_compare_digits_raw_i to lf_me_decimal_compare_digits_raw_i + 1
+        end
+        give back 0
     end
 
     to me_decimal_compare_digits(lf_me_decimal_compare_digits_left, lf_me_decimal_compare_digits_right)
-        set lf_me_decimal_compare_digits_l to me_decimal_strip_zeros(lf_me_decimal_compare_digits_left)
-        set lf_me_decimal_compare_digits_r to me_decimal_strip_zeros(lf_me_decimal_compare_digits_right)
-        if length(lf_me_decimal_compare_digits_l) > length(lf_me_decimal_compare_digits_r) then
-            give back 1
-        end
-        if length(lf_me_decimal_compare_digits_l) < length(lf_me_decimal_compare_digits_r) then
-            give back -1
-        end
-        set lf_me_decimal_compare_digits_lb to bytes.from_text(lf_me_decimal_compare_digits_l)
-        set lf_me_decimal_compare_digits_rb to bytes.from_text(lf_me_decimal_compare_digits_r)
-        if is_list(lf_me_decimal_compare_digits_lb) is no or is_list(lf_me_decimal_compare_digits_rb) is no then
+        set lf_me_decimal_compare_digits_l to me_decimal_digit_text(lf_me_decimal_compare_digits_left)
+        set lf_me_decimal_compare_digits_r to me_decimal_digit_text(lf_me_decimal_compare_digits_right)
+        if lf_me_decimal_compare_digits_l is "" or lf_me_decimal_compare_digits_r is "" then
             give back 0
         end
-        set lf_me_decimal_compare_digits_i to 0
-        while lf_me_decimal_compare_digits_i < length(lf_me_decimal_compare_digits_lb) and lf_me_decimal_compare_digits_i < length(lf_me_decimal_compare_digits_rb)
-            if lf_me_decimal_compare_digits_lb[lf_me_decimal_compare_digits_i] > lf_me_decimal_compare_digits_rb[lf_me_decimal_compare_digits_i] then
-                give back 1
-            end
-            if lf_me_decimal_compare_digits_lb[lf_me_decimal_compare_digits_i] < lf_me_decimal_compare_digits_rb[lf_me_decimal_compare_digits_i] then
-                give back -1
-            end
-            set lf_me_decimal_compare_digits_i to lf_me_decimal_compare_digits_i + 1
+        give back me_decimal_compare_digits_raw(lf_me_decimal_compare_digits_l, lf_me_decimal_compare_digits_r)
+    end
+
+    to me_decimal_sub_digits_raw(lf_me_decimal_sub_digits_raw_left, lf_me_decimal_sub_digits_raw_right)
+        set lf_me_decimal_sub_digits_raw_l to me_decimal_digit_text_raw(lf_me_decimal_sub_digits_raw_left)
+        set lf_me_decimal_sub_digits_raw_r to me_decimal_digit_text_raw(lf_me_decimal_sub_digits_raw_right)
+        if lf_me_decimal_sub_digits_raw_l is "" or lf_me_decimal_sub_digits_raw_r is "" then
+            give back "0"
         end
-        give back 0
+        set lf_me_decimal_sub_digits_raw_l to me_decimal_strip_zeros_validated(lf_me_decimal_sub_digits_raw_l)
+        set lf_me_decimal_sub_digits_raw_r to me_decimal_strip_zeros_validated(lf_me_decimal_sub_digits_raw_r)
+        if me_decimal_compare_digits_raw(lf_me_decimal_sub_digits_raw_l, lf_me_decimal_sub_digits_raw_r) < 0 then
+            give back "0"
+        end
+        set lf_me_decimal_sub_digits_raw_lb to bytes.from_text(lf_me_decimal_sub_digits_raw_l)
+        set lf_me_decimal_sub_digits_raw_rb to bytes.from_text(lf_me_decimal_sub_digits_raw_r)
+        if is_list(lf_me_decimal_sub_digits_raw_lb) is no or is_list(lf_me_decimal_sub_digits_raw_rb) is no then
+            give back "0"
+        end
+        set lf_me_decimal_sub_digits_raw_parts to []
+        set lf_me_decimal_sub_digits_raw_borrow to 0
+        set lf_me_decimal_sub_digits_raw_i to 0
+        while lf_me_decimal_sub_digits_raw_i < length(lf_me_decimal_sub_digits_raw_lb)
+            set lf_me_decimal_sub_digits_raw_digit to lf_me_decimal_sub_digits_raw_lb[length(lf_me_decimal_sub_digits_raw_lb) - 1 - lf_me_decimal_sub_digits_raw_i] - 48 - lf_me_decimal_sub_digits_raw_borrow
+            if lf_me_decimal_sub_digits_raw_i < length(lf_me_decimal_sub_digits_raw_rb) then
+                set lf_me_decimal_sub_digits_raw_digit to lf_me_decimal_sub_digits_raw_digit - (lf_me_decimal_sub_digits_raw_rb[length(lf_me_decimal_sub_digits_raw_rb) - 1 - lf_me_decimal_sub_digits_raw_i] - 48)
+            end
+            if lf_me_decimal_sub_digits_raw_digit < 0 then
+                set lf_me_decimal_sub_digits_raw_digit to lf_me_decimal_sub_digits_raw_digit + 10
+                set lf_me_decimal_sub_digits_raw_borrow to 1
+            else
+                set lf_me_decimal_sub_digits_raw_borrow to 0
+            end
+            append("lf_me_decimal_sub_digits_raw_parts", to_text(lf_me_decimal_sub_digits_raw_digit))
+            set lf_me_decimal_sub_digits_raw_i to lf_me_decimal_sub_digits_raw_i + 1
+        end
+        set lf_me_decimal_sub_digits_raw_rev to []
+        set lf_me_decimal_sub_digits_raw_j to length(lf_me_decimal_sub_digits_raw_parts) - 1
+        while lf_me_decimal_sub_digits_raw_j >= 0
+            append("lf_me_decimal_sub_digits_raw_rev", lf_me_decimal_sub_digits_raw_parts[lf_me_decimal_sub_digits_raw_j])
+            set lf_me_decimal_sub_digits_raw_j to lf_me_decimal_sub_digits_raw_j - 1
+        end
+        give back me_decimal_strip_zeros_validated(text.join(lf_me_decimal_sub_digits_raw_rev, ""))
     end
 
     to me_decimal_sub_digits(lf_me_decimal_sub_digits_left, lf_me_decimal_sub_digits_right)
@@ -1301,40 +1408,47 @@ module miller_expr
         if lf_me_decimal_sub_digits_l is "" or lf_me_decimal_sub_digits_r is "" then
             give back "0"
         end
-        set lf_me_decimal_sub_digits_l to me_decimal_strip_zeros(lf_me_decimal_sub_digits_l)
-        set lf_me_decimal_sub_digits_r to me_decimal_strip_zeros(lf_me_decimal_sub_digits_r)
-        if me_decimal_compare_digits(lf_me_decimal_sub_digits_l, lf_me_decimal_sub_digits_r) < 0 then
+        give back me_decimal_sub_digits_raw(lf_me_decimal_sub_digits_l, lf_me_decimal_sub_digits_r)
+    end
+
+    to me_decimal_add_unsigned_digits_raw(lf_me_decimal_add_unsigned_digits_raw_left, lf_me_decimal_add_unsigned_digits_raw_right)
+        set lf_me_decimal_add_unsigned_digits_raw_l to me_decimal_digit_text_raw(lf_me_decimal_add_unsigned_digits_raw_left)
+        set lf_me_decimal_add_unsigned_digits_raw_r to me_decimal_digit_text_raw(lf_me_decimal_add_unsigned_digits_raw_right)
+        if lf_me_decimal_add_unsigned_digits_raw_l is "" or lf_me_decimal_add_unsigned_digits_raw_r is "" then
             give back "0"
         end
-        set lf_me_decimal_sub_digits_lb to bytes.from_text(lf_me_decimal_sub_digits_l)
-        set lf_me_decimal_sub_digits_rb to bytes.from_text(lf_me_decimal_sub_digits_r)
-        if is_list(lf_me_decimal_sub_digits_lb) is no or is_list(lf_me_decimal_sub_digits_rb) is no then
+        set lf_me_decimal_add_unsigned_digits_raw_l to me_decimal_strip_zeros_validated(lf_me_decimal_add_unsigned_digits_raw_l)
+        set lf_me_decimal_add_unsigned_digits_raw_r to me_decimal_strip_zeros_validated(lf_me_decimal_add_unsigned_digits_raw_r)
+        if length(lf_me_decimal_add_unsigned_digits_raw_l) + length(lf_me_decimal_add_unsigned_digits_raw_r) > ME_MAX_DECIMAL_WORK then
             give back "0"
         end
-        set lf_me_decimal_sub_digits_parts to []
-        set lf_me_decimal_sub_digits_borrow to 0
-        set lf_me_decimal_sub_digits_i to 0
-        while lf_me_decimal_sub_digits_i < length(lf_me_decimal_sub_digits_lb)
-            set lf_me_decimal_sub_digits_digit to lf_me_decimal_sub_digits_lb[length(lf_me_decimal_sub_digits_lb) - 1 - lf_me_decimal_sub_digits_i] - 48 - lf_me_decimal_sub_digits_borrow
-            if lf_me_decimal_sub_digits_i < length(lf_me_decimal_sub_digits_rb) then
-                set lf_me_decimal_sub_digits_digit to lf_me_decimal_sub_digits_digit - (lf_me_decimal_sub_digits_rb[length(lf_me_decimal_sub_digits_rb) - 1 - lf_me_decimal_sub_digits_i] - 48)
-            end
-            if lf_me_decimal_sub_digits_digit < 0 then
-                set lf_me_decimal_sub_digits_digit to lf_me_decimal_sub_digits_digit + 10
-                set lf_me_decimal_sub_digits_borrow to 1
-            else
-                set lf_me_decimal_sub_digits_borrow to 0
-            end
-            append("lf_me_decimal_sub_digits_parts", to_text(lf_me_decimal_sub_digits_digit))
-            set lf_me_decimal_sub_digits_i to lf_me_decimal_sub_digits_i + 1
+        set lf_me_decimal_add_unsigned_digits_raw_lb to bytes.from_text(lf_me_decimal_add_unsigned_digits_raw_l)
+        set lf_me_decimal_add_unsigned_digits_raw_rb to bytes.from_text(lf_me_decimal_add_unsigned_digits_raw_r)
+        if is_list(lf_me_decimal_add_unsigned_digits_raw_lb) is no or is_list(lf_me_decimal_add_unsigned_digits_raw_rb) is no then
+            give back "0"
         end
-        set lf_me_decimal_sub_digits_out to ""
-        set lf_me_decimal_sub_digits_j to length(lf_me_decimal_sub_digits_parts) - 1
-        while lf_me_decimal_sub_digits_j >= 0
-            set lf_me_decimal_sub_digits_out to lf_me_decimal_sub_digits_out + lf_me_decimal_sub_digits_parts[lf_me_decimal_sub_digits_j]
-            set lf_me_decimal_sub_digits_j to lf_me_decimal_sub_digits_j - 1
+        set lf_me_decimal_add_unsigned_digits_raw_parts to []
+        set lf_me_decimal_add_unsigned_digits_raw_carry to 0
+        set lf_me_decimal_add_unsigned_digits_raw_i to 0
+        while lf_me_decimal_add_unsigned_digits_raw_i < length(lf_me_decimal_add_unsigned_digits_raw_lb) or lf_me_decimal_add_unsigned_digits_raw_i < length(lf_me_decimal_add_unsigned_digits_raw_rb) or lf_me_decimal_add_unsigned_digits_raw_carry > 0
+            set lf_me_decimal_add_unsigned_digits_raw_sum to lf_me_decimal_add_unsigned_digits_raw_carry
+            if lf_me_decimal_add_unsigned_digits_raw_i < length(lf_me_decimal_add_unsigned_digits_raw_lb) then
+                set lf_me_decimal_add_unsigned_digits_raw_sum to lf_me_decimal_add_unsigned_digits_raw_sum + lf_me_decimal_add_unsigned_digits_raw_lb[length(lf_me_decimal_add_unsigned_digits_raw_lb) - 1 - lf_me_decimal_add_unsigned_digits_raw_i] - 48
+            end
+            if lf_me_decimal_add_unsigned_digits_raw_i < length(lf_me_decimal_add_unsigned_digits_raw_rb) then
+                set lf_me_decimal_add_unsigned_digits_raw_sum to lf_me_decimal_add_unsigned_digits_raw_sum + lf_me_decimal_add_unsigned_digits_raw_rb[length(lf_me_decimal_add_unsigned_digits_raw_rb) - 1 - lf_me_decimal_add_unsigned_digits_raw_i] - 48
+            end
+            append("lf_me_decimal_add_unsigned_digits_raw_parts", to_text(lf_me_decimal_add_unsigned_digits_raw_sum mod 10))
+            set lf_me_decimal_add_unsigned_digits_raw_carry to math.floor(lf_me_decimal_add_unsigned_digits_raw_sum / 10)
+            set lf_me_decimal_add_unsigned_digits_raw_i to lf_me_decimal_add_unsigned_digits_raw_i + 1
         end
-        give back me_decimal_strip_zeros(lf_me_decimal_sub_digits_out)
+        set lf_me_decimal_add_unsigned_digits_raw_rev to []
+        set lf_me_decimal_add_unsigned_digits_raw_j to length(lf_me_decimal_add_unsigned_digits_raw_parts) - 1
+        while lf_me_decimal_add_unsigned_digits_raw_j >= 0
+            append("lf_me_decimal_add_unsigned_digits_raw_rev", lf_me_decimal_add_unsigned_digits_raw_parts[lf_me_decimal_add_unsigned_digits_raw_j])
+            set lf_me_decimal_add_unsigned_digits_raw_j to lf_me_decimal_add_unsigned_digits_raw_j - 1
+        end
+        give back me_decimal_strip_zeros_validated(text.join(lf_me_decimal_add_unsigned_digits_raw_rev, ""))
     end
 
     to me_decimal_add_unsigned_digits(lf_me_decimal_add_unsigned_digits_left, lf_me_decimal_add_unsigned_digits_right)
@@ -1343,38 +1457,81 @@ module miller_expr
         if lf_me_decimal_add_unsigned_digits_l is "" or lf_me_decimal_add_unsigned_digits_r is "" then
             give back "0"
         end
-        set lf_me_decimal_add_unsigned_digits_l to me_decimal_strip_zeros(lf_me_decimal_add_unsigned_digits_l)
-        set lf_me_decimal_add_unsigned_digits_r to me_decimal_strip_zeros(lf_me_decimal_add_unsigned_digits_r)
-        if length(lf_me_decimal_add_unsigned_digits_l) + length(lf_me_decimal_add_unsigned_digits_r) > ME_MAX_DECIMAL_WORK then
+        give back me_decimal_add_unsigned_digits_raw(lf_me_decimal_add_unsigned_digits_l, lf_me_decimal_add_unsigned_digits_r)
+    end
+
+    // Schoolbook multiplication with a single shared step counter across all
+    // outer/inner/carry loops. Output is assembled once with text.join so
+    // intermediate additions cannot become repeated string concatenations.
+    to me_decimal_mul_unsigned_digits_raw(lf_me_decimal_mul_unsigned_digits_raw_left, lf_me_decimal_mul_unsigned_digits_raw_right)
+        set lf_me_decimal_mul_unsigned_digits_raw_l to me_decimal_digit_text_raw(lf_me_decimal_mul_unsigned_digits_raw_left)
+        set lf_me_decimal_mul_unsigned_digits_raw_r to me_decimal_digit_text_raw(lf_me_decimal_mul_unsigned_digits_raw_right)
+        if lf_me_decimal_mul_unsigned_digits_raw_l is "" or lf_me_decimal_mul_unsigned_digits_raw_r is "" then
             give back "0"
         end
-        set lf_me_decimal_add_unsigned_digits_lb to bytes.from_text(lf_me_decimal_add_unsigned_digits_l)
-        set lf_me_decimal_add_unsigned_digits_rb to bytes.from_text(lf_me_decimal_add_unsigned_digits_r)
-        if is_list(lf_me_decimal_add_unsigned_digits_lb) is no or is_list(lf_me_decimal_add_unsigned_digits_rb) is no then
+        set lf_me_decimal_mul_unsigned_digits_raw_l to me_decimal_strip_zeros_validated(lf_me_decimal_mul_unsigned_digits_raw_l)
+        set lf_me_decimal_mul_unsigned_digits_raw_r to me_decimal_strip_zeros_validated(lf_me_decimal_mul_unsigned_digits_raw_r)
+        if lf_me_decimal_mul_unsigned_digits_raw_l is "0" or lf_me_decimal_mul_unsigned_digits_raw_r is "0" then
             give back "0"
         end
-        set lf_me_decimal_add_unsigned_digits_parts to []
-        set lf_me_decimal_add_unsigned_digits_carry to 0
-        set lf_me_decimal_add_unsigned_digits_i to 0
-        while lf_me_decimal_add_unsigned_digits_i < length(lf_me_decimal_add_unsigned_digits_lb) or lf_me_decimal_add_unsigned_digits_i < length(lf_me_decimal_add_unsigned_digits_rb) or lf_me_decimal_add_unsigned_digits_carry > 0
-            set lf_me_decimal_add_unsigned_digits_sum to lf_me_decimal_add_unsigned_digits_carry
-            if lf_me_decimal_add_unsigned_digits_i < length(lf_me_decimal_add_unsigned_digits_lb) then
-                set lf_me_decimal_add_unsigned_digits_sum to lf_me_decimal_add_unsigned_digits_sum + lf_me_decimal_add_unsigned_digits_lb[length(lf_me_decimal_add_unsigned_digits_lb) - 1 - lf_me_decimal_add_unsigned_digits_i] - 48
-            end
-            if lf_me_decimal_add_unsigned_digits_i < length(lf_me_decimal_add_unsigned_digits_rb) then
-                set lf_me_decimal_add_unsigned_digits_sum to lf_me_decimal_add_unsigned_digits_sum + lf_me_decimal_add_unsigned_digits_rb[length(lf_me_decimal_add_unsigned_digits_rb) - 1 - lf_me_decimal_add_unsigned_digits_i] - 48
-            end
-            append("lf_me_decimal_add_unsigned_digits_parts", to_text(lf_me_decimal_add_unsigned_digits_sum mod 10))
-            set lf_me_decimal_add_unsigned_digits_carry to math.floor(lf_me_decimal_add_unsigned_digits_sum / 10)
-            set lf_me_decimal_add_unsigned_digits_i to lf_me_decimal_add_unsigned_digits_i + 1
+        set lf_me_decimal_mul_unsigned_digits_raw_llen to length(lf_me_decimal_mul_unsigned_digits_raw_l)
+        set lf_me_decimal_mul_unsigned_digits_raw_rlen to length(lf_me_decimal_mul_unsigned_digits_raw_r)
+        if lf_me_decimal_mul_unsigned_digits_raw_llen * lf_me_decimal_mul_unsigned_digits_raw_rlen > ME_MAX_DECIMAL_WORK then
+            give back "0"
         end
-        set lf_me_decimal_add_unsigned_digits_out to ""
-        set lf_me_decimal_add_unsigned_digits_j to length(lf_me_decimal_add_unsigned_digits_parts) - 1
-        while lf_me_decimal_add_unsigned_digits_j >= 0
-            set lf_me_decimal_add_unsigned_digits_out to lf_me_decimal_add_unsigned_digits_out + lf_me_decimal_add_unsigned_digits_parts[lf_me_decimal_add_unsigned_digits_j]
-            set lf_me_decimal_add_unsigned_digits_j to lf_me_decimal_add_unsigned_digits_j - 1
+        set lf_me_decimal_mul_unsigned_digits_raw_lb to bytes.from_text(lf_me_decimal_mul_unsigned_digits_raw_l)
+        set lf_me_decimal_mul_unsigned_digits_raw_rb to bytes.from_text(lf_me_decimal_mul_unsigned_digits_raw_r)
+        if is_list(lf_me_decimal_mul_unsigned_digits_raw_lb) is no or is_list(lf_me_decimal_mul_unsigned_digits_raw_rb) is no then
+            give back "0"
         end
-        give back me_decimal_strip_zeros(lf_me_decimal_add_unsigned_digits_out)
+        set lf_me_decimal_mul_unsigned_digits_raw_lsd to []
+        set lf_me_decimal_mul_unsigned_digits_raw_work to 0
+        set lf_me_decimal_mul_unsigned_digits_raw_carry to 0
+        set lf_me_decimal_mul_unsigned_digits_raw_k to 0
+        while lf_me_decimal_mul_unsigned_digits_raw_k < lf_me_decimal_mul_unsigned_digits_raw_llen + lf_me_decimal_mul_unsigned_digits_raw_rlen - 1 or lf_me_decimal_mul_unsigned_digits_raw_carry > 0
+            set lf_me_decimal_mul_unsigned_digits_raw_work to lf_me_decimal_mul_unsigned_digits_raw_work + 1
+            if lf_me_decimal_mul_unsigned_digits_raw_work > ME_MAX_DECIMAL_WORK then
+                give back "0"
+            end
+            set lf_me_decimal_mul_unsigned_digits_raw_sum to lf_me_decimal_mul_unsigned_digits_raw_carry
+            if lf_me_decimal_mul_unsigned_digits_raw_k < lf_me_decimal_mul_unsigned_digits_raw_llen + lf_me_decimal_mul_unsigned_digits_raw_rlen - 1 then
+                set lf_me_decimal_mul_unsigned_digits_raw_p to 0
+                set lf_me_decimal_mul_unsigned_digits_raw_klo to lf_me_decimal_mul_unsigned_digits_raw_k - (lf_me_decimal_mul_unsigned_digits_raw_rlen - 1)
+                if lf_me_decimal_mul_unsigned_digits_raw_klo > 0 then
+                    set lf_me_decimal_mul_unsigned_digits_raw_p to lf_me_decimal_mul_unsigned_digits_raw_klo
+                end
+                set lf_me_decimal_mul_unsigned_digits_raw_phi to lf_me_decimal_mul_unsigned_digits_raw_llen - 1
+                if lf_me_decimal_mul_unsigned_digits_raw_k < lf_me_decimal_mul_unsigned_digits_raw_phi then
+                    set lf_me_decimal_mul_unsigned_digits_raw_phi to lf_me_decimal_mul_unsigned_digits_raw_k
+                end
+                while lf_me_decimal_mul_unsigned_digits_raw_p <= lf_me_decimal_mul_unsigned_digits_raw_phi
+                    set lf_me_decimal_mul_unsigned_digits_raw_work to lf_me_decimal_mul_unsigned_digits_raw_work + 1
+                    if lf_me_decimal_mul_unsigned_digits_raw_work > ME_MAX_DECIMAL_WORK then
+                        give back "0"
+                    end
+                    set lf_me_decimal_mul_unsigned_digits_raw_q to lf_me_decimal_mul_unsigned_digits_raw_k - lf_me_decimal_mul_unsigned_digits_raw_p
+                    set lf_me_decimal_mul_unsigned_digits_raw_sum to lf_me_decimal_mul_unsigned_digits_raw_sum + (lf_me_decimal_mul_unsigned_digits_raw_lb[lf_me_decimal_mul_unsigned_digits_raw_llen - 1 - lf_me_decimal_mul_unsigned_digits_raw_p] - 48) * (lf_me_decimal_mul_unsigned_digits_raw_rb[lf_me_decimal_mul_unsigned_digits_raw_rlen - 1 - lf_me_decimal_mul_unsigned_digits_raw_q] - 48)
+                    set lf_me_decimal_mul_unsigned_digits_raw_p to lf_me_decimal_mul_unsigned_digits_raw_p + 1
+                end
+            end
+            append("lf_me_decimal_mul_unsigned_digits_raw_lsd", to_text(lf_me_decimal_mul_unsigned_digits_raw_sum mod 10))
+            set lf_me_decimal_mul_unsigned_digits_raw_carry to math.floor(lf_me_decimal_mul_unsigned_digits_raw_sum / 10)
+            set lf_me_decimal_mul_unsigned_digits_raw_k to lf_me_decimal_mul_unsigned_digits_raw_k + 1
+        end
+        set lf_me_decimal_mul_unsigned_digits_raw_top to length(lf_me_decimal_mul_unsigned_digits_raw_lsd) - 1
+        while lf_me_decimal_mul_unsigned_digits_raw_top > 0 and lf_me_decimal_mul_unsigned_digits_raw_lsd[lf_me_decimal_mul_unsigned_digits_raw_top] is "0"
+            set lf_me_decimal_mul_unsigned_digits_raw_top to lf_me_decimal_mul_unsigned_digits_raw_top - 1
+        end
+        if lf_me_decimal_mul_unsigned_digits_raw_top is 0 and lf_me_decimal_mul_unsigned_digits_raw_lsd[0] is "0" then
+            give back "0"
+        end
+        set lf_me_decimal_mul_unsigned_digits_raw_parts to []
+        set lf_me_decimal_mul_unsigned_digits_raw_d to lf_me_decimal_mul_unsigned_digits_raw_top
+        while lf_me_decimal_mul_unsigned_digits_raw_d >= 0
+            append("lf_me_decimal_mul_unsigned_digits_raw_parts", lf_me_decimal_mul_unsigned_digits_raw_lsd[lf_me_decimal_mul_unsigned_digits_raw_d])
+            set lf_me_decimal_mul_unsigned_digits_raw_d to lf_me_decimal_mul_unsigned_digits_raw_d - 1
+        end
+        give back text.join(lf_me_decimal_mul_unsigned_digits_raw_parts, "")
     end
 
     to me_decimal_mul_unsigned_digits(lf_me_decimal_mul_unsigned_digits_left, lf_me_decimal_mul_unsigned_digits_right)
@@ -1383,54 +1540,66 @@ module miller_expr
         if lf_me_decimal_mul_unsigned_digits_l is "" or lf_me_decimal_mul_unsigned_digits_r is "" then
             give back "0"
         end
-        set lf_me_decimal_mul_unsigned_digits_l to me_decimal_strip_zeros(lf_me_decimal_mul_unsigned_digits_l)
-        set lf_me_decimal_mul_unsigned_digits_r to me_decimal_strip_zeros(lf_me_decimal_mul_unsigned_digits_r)
-        if lf_me_decimal_mul_unsigned_digits_l is "0" or lf_me_decimal_mul_unsigned_digits_r is "0" then
-            give back "0"
+        give back me_decimal_mul_unsigned_digits_raw(lf_me_decimal_mul_unsigned_digits_l, lf_me_decimal_mul_unsigned_digits_r)
+    end
+
+    // Charge every remainder append, compare and subtract to one shared step
+    // counter instead of relying on an upfront digit-product estimate. The
+    // budgeted raw entry lets callers such as gcd compose work safely.
+    to me_decimal_divmod_unsigned_digits_budgeted(lf_me_decimal_divmod_unsigned_digits_budgeted_dividend, lf_me_decimal_divmod_unsigned_digits_budgeted_divisor, lf_me_decimal_divmod_unsigned_digits_budgeted_budget)
+        import miller_io
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_budget_error to "decimal work budget exceeded (max " + to_text(ME_MAX_DECIMAL_WORK) + " steps)"
+        if is_number(lf_me_decimal_divmod_unsigned_digits_budgeted_budget) is no or miller_io.mi_is_finite_number(lf_me_decimal_divmod_unsigned_digits_budgeted_budget) is no or lf_me_decimal_divmod_unsigned_digits_budgeted_budget < 1 then
+            give back {ok: no, quotient: "0", remainder: "0", message: lf_me_decimal_divmod_unsigned_digits_budgeted_budget_error, work: 0}
         end
-        if length(lf_me_decimal_mul_unsigned_digits_l) * length(lf_me_decimal_mul_unsigned_digits_r) > ME_MAX_DECIMAL_WORK then
-            give back "0"
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_d to me_decimal_digit_text_raw(lf_me_decimal_divmod_unsigned_digits_budgeted_dividend)
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_v to me_decimal_digit_text_raw(lf_me_decimal_divmod_unsigned_digits_budgeted_divisor)
+        if lf_me_decimal_divmod_unsigned_digits_budgeted_d is "" or lf_me_decimal_divmod_unsigned_digits_budgeted_v is "" then
+            give back {ok: no, quotient: "0", remainder: "0", message: "invalid decimal operand", work: 0}
         end
-        set lf_me_decimal_mul_unsigned_digits_lb to bytes.from_text(lf_me_decimal_mul_unsigned_digits_l)
-        set lf_me_decimal_mul_unsigned_digits_rb to bytes.from_text(lf_me_decimal_mul_unsigned_digits_r)
-        if is_list(lf_me_decimal_mul_unsigned_digits_lb) is no or is_list(lf_me_decimal_mul_unsigned_digits_rb) is no then
-            give back "0"
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_d to me_decimal_strip_zeros_validated(lf_me_decimal_divmod_unsigned_digits_budgeted_d)
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_v to me_decimal_strip_zeros_validated(lf_me_decimal_divmod_unsigned_digits_budgeted_v)
+        if lf_me_decimal_divmod_unsigned_digits_budgeted_v is "0" then
+            give back {ok: no, quotient: "0", remainder: "0", message: "division by zero", work: 0}
         end
-        set lf_me_decimal_mul_unsigned_digits_out to "0"
-        set lf_me_decimal_mul_unsigned_digits_shift to 0
-        set lf_me_decimal_mul_unsigned_digits_i to length(lf_me_decimal_mul_unsigned_digits_rb) - 1
-        while lf_me_decimal_mul_unsigned_digits_i >= 0
-            set lf_me_decimal_mul_unsigned_digits_d to lf_me_decimal_mul_unsigned_digits_rb[lf_me_decimal_mul_unsigned_digits_i] - 48
-            if lf_me_decimal_mul_unsigned_digits_d > 0 then
-                set lf_me_decimal_mul_unsigned_digits_parts to []
-                set lf_me_decimal_mul_unsigned_digits_carry to 0
-                set lf_me_decimal_mul_unsigned_digits_j to length(lf_me_decimal_mul_unsigned_digits_lb) - 1
-                while lf_me_decimal_mul_unsigned_digits_j >= 0
-                    set lf_me_decimal_mul_unsigned_digits_prod to (lf_me_decimal_mul_unsigned_digits_lb[lf_me_decimal_mul_unsigned_digits_j] - 48) * lf_me_decimal_mul_unsigned_digits_d + lf_me_decimal_mul_unsigned_digits_carry
-                    append("lf_me_decimal_mul_unsigned_digits_parts", to_text(lf_me_decimal_mul_unsigned_digits_prod mod 10))
-                    set lf_me_decimal_mul_unsigned_digits_carry to math.floor(lf_me_decimal_mul_unsigned_digits_prod / 10)
-                    set lf_me_decimal_mul_unsigned_digits_j to lf_me_decimal_mul_unsigned_digits_j - 1
-                end
-                if lf_me_decimal_mul_unsigned_digits_carry > 0 then
-                    append("lf_me_decimal_mul_unsigned_digits_parts", to_text(lf_me_decimal_mul_unsigned_digits_carry))
-                end
-                set lf_me_decimal_mul_unsigned_digits_partial to ""
-                set lf_me_decimal_mul_unsigned_digits_k to length(lf_me_decimal_mul_unsigned_digits_parts) - 1
-                while lf_me_decimal_mul_unsigned_digits_k >= 0
-                    set lf_me_decimal_mul_unsigned_digits_partial to lf_me_decimal_mul_unsigned_digits_partial + lf_me_decimal_mul_unsigned_digits_parts[lf_me_decimal_mul_unsigned_digits_k]
-                    set lf_me_decimal_mul_unsigned_digits_k to lf_me_decimal_mul_unsigned_digits_k - 1
-                end
-                set lf_me_decimal_mul_unsigned_digits_z to 0
-                while lf_me_decimal_mul_unsigned_digits_z < lf_me_decimal_mul_unsigned_digits_shift
-                    set lf_me_decimal_mul_unsigned_digits_partial to lf_me_decimal_mul_unsigned_digits_partial + "0"
-                    set lf_me_decimal_mul_unsigned_digits_z to lf_me_decimal_mul_unsigned_digits_z + 1
-                end
-                set lf_me_decimal_mul_unsigned_digits_out to me_decimal_add_unsigned_digits(lf_me_decimal_mul_unsigned_digits_out, lf_me_decimal_mul_unsigned_digits_partial)
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_work to 0
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_qparts to []
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_rem to "0"
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_db to bytes.from_text(lf_me_decimal_divmod_unsigned_digits_budgeted_d)
+        if is_list(lf_me_decimal_divmod_unsigned_digits_budgeted_db) is no then
+            give back {ok: no, quotient: "0", remainder: "0", message: "invalid decimal operand", work: 0}
+        end
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_vlen to length(lf_me_decimal_divmod_unsigned_digits_budgeted_v)
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_i to 0
+        while lf_me_decimal_divmod_unsigned_digits_budgeted_i < length(lf_me_decimal_divmod_unsigned_digits_budgeted_db)
+            set lf_me_decimal_divmod_unsigned_digits_budgeted_digit to to_text(lf_me_decimal_divmod_unsigned_digits_budgeted_db[lf_me_decimal_divmod_unsigned_digits_budgeted_i] - 48)
+            set lf_me_decimal_divmod_unsigned_digits_budgeted_work to lf_me_decimal_divmod_unsigned_digits_budgeted_work + length(lf_me_decimal_divmod_unsigned_digits_budgeted_rem) + 2
+            if lf_me_decimal_divmod_unsigned_digits_budgeted_work > lf_me_decimal_divmod_unsigned_digits_budgeted_budget then
+                give back {ok: no, quotient: "0", remainder: "0", message: lf_me_decimal_divmod_unsigned_digits_budgeted_budget_error, work: lf_me_decimal_divmod_unsigned_digits_budgeted_work}
             end
-            set lf_me_decimal_mul_unsigned_digits_shift to lf_me_decimal_mul_unsigned_digits_shift + 1
-            set lf_me_decimal_mul_unsigned_digits_i to lf_me_decimal_mul_unsigned_digits_i - 1
+            if lf_me_decimal_divmod_unsigned_digits_budgeted_rem is "0" then
+                set lf_me_decimal_divmod_unsigned_digits_budgeted_rem to lf_me_decimal_divmod_unsigned_digits_budgeted_digit
+            else
+                set lf_me_decimal_divmod_unsigned_digits_budgeted_rem to lf_me_decimal_divmod_unsigned_digits_budgeted_rem + lf_me_decimal_divmod_unsigned_digits_budgeted_digit
+            end
+            set lf_me_decimal_divmod_unsigned_digits_budgeted_rem to me_decimal_strip_zeros_validated(lf_me_decimal_divmod_unsigned_digits_budgeted_rem)
+            set lf_me_decimal_divmod_unsigned_digits_budgeted_qdigit to 0
+            while me_decimal_compare_digits_raw(lf_me_decimal_divmod_unsigned_digits_budgeted_rem, lf_me_decimal_divmod_unsigned_digits_budgeted_v) >= 0
+                set lf_me_decimal_divmod_unsigned_digits_budgeted_work to lf_me_decimal_divmod_unsigned_digits_budgeted_work + length(lf_me_decimal_divmod_unsigned_digits_budgeted_rem) + lf_me_decimal_divmod_unsigned_digits_budgeted_vlen + 2
+                if lf_me_decimal_divmod_unsigned_digits_budgeted_work > lf_me_decimal_divmod_unsigned_digits_budgeted_budget then
+                    give back {ok: no, quotient: "0", remainder: "0", message: lf_me_decimal_divmod_unsigned_digits_budgeted_budget_error, work: lf_me_decimal_divmod_unsigned_digits_budgeted_work}
+                end
+                set lf_me_decimal_divmod_unsigned_digits_budgeted_rem to me_decimal_sub_digits_raw(lf_me_decimal_divmod_unsigned_digits_budgeted_rem, lf_me_decimal_divmod_unsigned_digits_budgeted_v)
+                set lf_me_decimal_divmod_unsigned_digits_budgeted_qdigit to lf_me_decimal_divmod_unsigned_digits_budgeted_qdigit + 1
+            end
+            append("lf_me_decimal_divmod_unsigned_digits_budgeted_qparts", to_text(lf_me_decimal_divmod_unsigned_digits_budgeted_qdigit))
+            set lf_me_decimal_divmod_unsigned_digits_budgeted_i to lf_me_decimal_divmod_unsigned_digits_budgeted_i + 1
         end
-        give back me_decimal_strip_zeros(lf_me_decimal_mul_unsigned_digits_out)
+        give back {ok: yes, quotient: me_decimal_strip_zeros_validated(text.join(lf_me_decimal_divmod_unsigned_digits_budgeted_qparts, "")), remainder: me_decimal_strip_zeros_validated(lf_me_decimal_divmod_unsigned_digits_budgeted_rem), message: "", work: lf_me_decimal_divmod_unsigned_digits_budgeted_work}
+    end
+
+    to me_decimal_divmod_unsigned_digits_raw(lf_me_decimal_divmod_unsigned_digits_raw_dividend, lf_me_decimal_divmod_unsigned_digits_raw_divisor)
+        give back me_decimal_divmod_unsigned_digits_budgeted(lf_me_decimal_divmod_unsigned_digits_raw_dividend, lf_me_decimal_divmod_unsigned_digits_raw_divisor, ME_MAX_DECIMAL_WORK)
     end
 
     to me_decimal_divmod_unsigned_digits(lf_me_decimal_divmod_unsigned_digits_dividend, lf_me_decimal_divmod_unsigned_digits_divisor)
@@ -1439,68 +1608,73 @@ module miller_expr
         if lf_me_decimal_divmod_unsigned_digits_d is "" or lf_me_decimal_divmod_unsigned_digits_v is "" then
             give back {ok: no, quotient: "0", remainder: "0", message: "invalid decimal operand"}
         end
-        set lf_me_decimal_divmod_unsigned_digits_d to me_decimal_strip_zeros(lf_me_decimal_divmod_unsigned_digits_d)
-        set lf_me_decimal_divmod_unsigned_digits_v to me_decimal_strip_zeros(lf_me_decimal_divmod_unsigned_digits_v)
-        if lf_me_decimal_divmod_unsigned_digits_v is "0" then
-            give back {ok: no, quotient: "0", remainder: "0", message: "division by zero"}
+        set lf_me_decimal_divmod_unsigned_digits_result to me_decimal_divmod_unsigned_digits_raw(lf_me_decimal_divmod_unsigned_digits_d, lf_me_decimal_divmod_unsigned_digits_v)
+        if lf_me_decimal_divmod_unsigned_digits_result.ok is no then
+            give back {ok: no, quotient: "0", remainder: "0", message: lf_me_decimal_divmod_unsigned_digits_result.message}
         end
-        if length(lf_me_decimal_divmod_unsigned_digits_d) * (length(lf_me_decimal_divmod_unsigned_digits_v) + 1) > ME_MAX_DECIMAL_WORK then
-            give back {ok: no, quotient: "0", remainder: "0", message: "decimal work budget exceeded (max " + to_text(ME_MAX_DECIMAL_WORK) + " steps)"}
+        give back {ok: yes, quotient: lf_me_decimal_divmod_unsigned_digits_result.quotient, remainder: lf_me_decimal_divmod_unsigned_digits_result.remainder, message: ""}
+    end
+
+    to me_decimal_div_small_digits_raw(lf_me_decimal_div_small_digits_raw_dividend, lf_me_decimal_div_small_digits_raw_divisor)
+        import miller_io
+        set lf_me_decimal_div_small_digits_raw_d to me_decimal_digit_text_raw(lf_me_decimal_div_small_digits_raw_dividend)
+        if lf_me_decimal_div_small_digits_raw_d is "" then
+            give back {ok: no, quotient: "0", remainder: 0, message: "invalid decimal operand"}
         end
-        set lf_me_decimal_divmod_unsigned_digits_qparts to []
-        set lf_me_decimal_divmod_unsigned_digits_rem to "0"
-        set lf_me_decimal_divmod_unsigned_digits_db to bytes.from_text(lf_me_decimal_divmod_unsigned_digits_d)
-        if is_list(lf_me_decimal_divmod_unsigned_digits_db) is no then
-            give back {ok: no, quotient: "0", remainder: "0", message: "invalid decimal operand"}
+        set lf_me_decimal_div_small_digits_raw_d to me_decimal_strip_zeros_validated(lf_me_decimal_div_small_digits_raw_d)
+        set lf_me_decimal_div_small_digits_raw_small to lf_me_decimal_div_small_digits_raw_divisor
+        if is_number(lf_me_decimal_div_small_digits_raw_small) is no or miller_io.mi_is_finite_integer(lf_me_decimal_div_small_digits_raw_small) is no or lf_me_decimal_div_small_digits_raw_small < 1 or lf_me_decimal_div_small_digits_raw_small > 9 then
+            give back {ok: no, quotient: "0", remainder: 0, message: "decimal divisor must be a single digit"}
         end
-        set lf_me_decimal_divmod_unsigned_digits_i to 0
-        while lf_me_decimal_divmod_unsigned_digits_i < length(lf_me_decimal_divmod_unsigned_digits_db)
-            set lf_me_decimal_divmod_unsigned_digits_digit to to_text(lf_me_decimal_divmod_unsigned_digits_db[lf_me_decimal_divmod_unsigned_digits_i] - 48)
-            if lf_me_decimal_divmod_unsigned_digits_rem is "0" then
-                set lf_me_decimal_divmod_unsigned_digits_rem to lf_me_decimal_divmod_unsigned_digits_digit
-            else
-                set lf_me_decimal_divmod_unsigned_digits_rem to lf_me_decimal_divmod_unsigned_digits_rem + lf_me_decimal_divmod_unsigned_digits_digit
-            end
-            set lf_me_decimal_divmod_unsigned_digits_rem to me_decimal_strip_zeros(lf_me_decimal_divmod_unsigned_digits_rem)
-            set lf_me_decimal_divmod_unsigned_digits_qdigit to 0
-            while me_decimal_compare_digits(lf_me_decimal_divmod_unsigned_digits_rem, lf_me_decimal_divmod_unsigned_digits_v) >= 0
-                set lf_me_decimal_divmod_unsigned_digits_rem to me_decimal_sub_digits(lf_me_decimal_divmod_unsigned_digits_rem, lf_me_decimal_divmod_unsigned_digits_v)
-                set lf_me_decimal_divmod_unsigned_digits_qdigit to lf_me_decimal_divmod_unsigned_digits_qdigit + 1
-            end
-            append("lf_me_decimal_divmod_unsigned_digits_qparts", to_text(lf_me_decimal_divmod_unsigned_digits_qdigit))
-            set lf_me_decimal_divmod_unsigned_digits_i to lf_me_decimal_divmod_unsigned_digits_i + 1
+        set lf_me_decimal_div_small_digits_raw_db to bytes.from_text(lf_me_decimal_div_small_digits_raw_d)
+        if is_list(lf_me_decimal_div_small_digits_raw_db) is no then
+            give back {ok: no, quotient: "0", remainder: 0, message: "invalid decimal operand"}
         end
-        give back {ok: yes, quotient: me_decimal_strip_zeros(text.join(lf_me_decimal_divmod_unsigned_digits_qparts, "")), remainder: me_decimal_strip_zeros(lf_me_decimal_divmod_unsigned_digits_rem), message: ""}
+        set lf_me_decimal_div_small_digits_raw_parts to []
+        set lf_me_decimal_div_small_digits_raw_rem to 0
+        set lf_me_decimal_div_small_digits_raw_i to 0
+        while lf_me_decimal_div_small_digits_raw_i < length(lf_me_decimal_div_small_digits_raw_db)
+            set lf_me_decimal_div_small_digits_raw_cur to lf_me_decimal_div_small_digits_raw_rem * 10 + lf_me_decimal_div_small_digits_raw_db[lf_me_decimal_div_small_digits_raw_i] - 48
+            append("lf_me_decimal_div_small_digits_raw_parts", to_text(math.floor(lf_me_decimal_div_small_digits_raw_cur / lf_me_decimal_div_small_digits_raw_small)))
+            set lf_me_decimal_div_small_digits_raw_rem to lf_me_decimal_div_small_digits_raw_cur mod lf_me_decimal_div_small_digits_raw_small
+            set lf_me_decimal_div_small_digits_raw_i to lf_me_decimal_div_small_digits_raw_i + 1
+        end
+        give back {ok: yes, quotient: me_decimal_strip_zeros_validated(text.join(lf_me_decimal_div_small_digits_raw_parts, "")), remainder: lf_me_decimal_div_small_digits_raw_rem, message: ""}
     end
 
     to me_decimal_div_small_digits(lf_me_decimal_div_small_digits_dividend, lf_me_decimal_div_small_digits_divisor)
-        import miller_io
         set lf_me_decimal_div_small_digits_d to me_decimal_digit_text(lf_me_decimal_div_small_digits_dividend)
         if lf_me_decimal_div_small_digits_d is "" then
             give back {ok: no, quotient: "0", remainder: 0, message: "invalid decimal operand"}
         end
-        set lf_me_decimal_div_small_digits_d to me_decimal_strip_zeros(lf_me_decimal_div_small_digits_d)
-        set lf_me_decimal_div_small_digits_small to lf_me_decimal_div_small_digits_divisor
-        if is_number(lf_me_decimal_div_small_digits_small) is no or miller_io.mi_is_finite_integer(lf_me_decimal_div_small_digits_small) is no or lf_me_decimal_div_small_digits_small < 1 or lf_me_decimal_div_small_digits_small > 9 then
-            give back {ok: no, quotient: "0", remainder: 0, message: "decimal divisor must be a single digit"}
+        give back me_decimal_div_small_digits_raw(lf_me_decimal_div_small_digits_d, lf_me_decimal_div_small_digits_divisor)
+    end
+
+    to me_decimal_gcd_digits_raw(lf_me_decimal_gcd_digits_raw_left, lf_me_decimal_gcd_digits_raw_right)
+        set lf_me_decimal_gcd_digits_raw_x to me_decimal_digit_text_raw(lf_me_decimal_gcd_digits_raw_left)
+        set lf_me_decimal_gcd_digits_raw_y to me_decimal_digit_text_raw(lf_me_decimal_gcd_digits_raw_right)
+        if lf_me_decimal_gcd_digits_raw_x is "" or lf_me_decimal_gcd_digits_raw_y is "" then
+            give back "0"
         end
-        if length(lf_me_decimal_div_small_digits_d) > ME_MAX_DECIMAL_PLAIN_CHARS then
-            give back {ok: no, quotient: "0", remainder: 0, message: "decimal operand exceeds maximum size"}
+        set lf_me_decimal_gcd_digits_raw_x to me_decimal_strip_zeros_validated(lf_me_decimal_gcd_digits_raw_x)
+        set lf_me_decimal_gcd_digits_raw_y to me_decimal_strip_zeros_validated(lf_me_decimal_gcd_digits_raw_y)
+        if length(lf_me_decimal_gcd_digits_raw_x) > 256 or length(lf_me_decimal_gcd_digits_raw_y) > 256 then
+            give back "1"
         end
-        set lf_me_decimal_div_small_digits_db to bytes.from_text(lf_me_decimal_div_small_digits_d)
-        if is_list(lf_me_decimal_div_small_digits_db) is no then
-            give back {ok: no, quotient: "0", remainder: 0, message: "invalid decimal operand"}
+        set lf_me_decimal_gcd_digits_raw_budget to ME_MAX_DECIMAL_WORK
+        while lf_me_decimal_gcd_digits_raw_y is not "0"
+            set lf_me_decimal_gcd_digits_raw_dm to me_decimal_divmod_unsigned_digits_budgeted(lf_me_decimal_gcd_digits_raw_x, lf_me_decimal_gcd_digits_raw_y, lf_me_decimal_gcd_digits_raw_budget)
+            if lf_me_decimal_gcd_digits_raw_dm.ok is no then
+                give back "1"
+            end
+            set lf_me_decimal_gcd_digits_raw_budget to lf_me_decimal_gcd_digits_raw_budget - lf_me_decimal_gcd_digits_raw_dm.work
+            if lf_me_decimal_gcd_digits_raw_budget < 0 then
+                give back "1"
+            end
+            set lf_me_decimal_gcd_digits_raw_x to lf_me_decimal_gcd_digits_raw_y
+            set lf_me_decimal_gcd_digits_raw_y to lf_me_decimal_gcd_digits_raw_dm.remainder
         end
-        set lf_me_decimal_div_small_digits_parts to []
-        set lf_me_decimal_div_small_digits_rem to 0
-        set lf_me_decimal_div_small_digits_i to 0
-        while lf_me_decimal_div_small_digits_i < length(lf_me_decimal_div_small_digits_db)
-            set lf_me_decimal_div_small_digits_cur to lf_me_decimal_div_small_digits_rem * 10 + lf_me_decimal_div_small_digits_db[lf_me_decimal_div_small_digits_i] - 48
-            append("lf_me_decimal_div_small_digits_parts", to_text(math.floor(lf_me_decimal_div_small_digits_cur / lf_me_decimal_div_small_digits_small)))
-            set lf_me_decimal_div_small_digits_rem to lf_me_decimal_div_small_digits_cur mod lf_me_decimal_div_small_digits_small
-            set lf_me_decimal_div_small_digits_i to lf_me_decimal_div_small_digits_i + 1
-        end
-        give back {ok: yes, quotient: me_decimal_strip_zeros(text.join(lf_me_decimal_div_small_digits_parts, "")), remainder: lf_me_decimal_div_small_digits_rem, message: ""}
+        give back lf_me_decimal_gcd_digits_raw_x
     end
 
     to me_decimal_gcd_digits(lf_me_decimal_gcd_digits_left, lf_me_decimal_gcd_digits_right)
@@ -1509,20 +1683,7 @@ module miller_expr
         if lf_me_decimal_gcd_digits_x is "" or lf_me_decimal_gcd_digits_y is "" then
             give back "0"
         end
-        set lf_me_decimal_gcd_digits_x to me_decimal_strip_zeros(lf_me_decimal_gcd_digits_x)
-        set lf_me_decimal_gcd_digits_y to me_decimal_strip_zeros(lf_me_decimal_gcd_digits_y)
-        if length(lf_me_decimal_gcd_digits_x) > 256 or length(lf_me_decimal_gcd_digits_y) > 256 then
-            give back "1"
-        end
-        while lf_me_decimal_gcd_digits_y is not "0"
-            set lf_me_decimal_gcd_digits_dm to me_decimal_divmod_unsigned_digits(lf_me_decimal_gcd_digits_x, lf_me_decimal_gcd_digits_y)
-            if lf_me_decimal_gcd_digits_dm.ok is no then
-                give back "1"
-            end
-            set lf_me_decimal_gcd_digits_x to lf_me_decimal_gcd_digits_y
-            set lf_me_decimal_gcd_digits_y to lf_me_decimal_gcd_digits_dm.remainder
-        end
-        give back lf_me_decimal_gcd_digits_x
+        give back me_decimal_gcd_digits_raw(lf_me_decimal_gcd_digits_x, lf_me_decimal_gcd_digits_y)
     end
 
     to me_decimal_add(lf_me_decimal_add_left, lf_me_decimal_add_right, lf_me_decimal_add_sub)
@@ -1566,20 +1727,20 @@ module miller_expr
             set lf_me_decimal_add_rd to lf_me_decimal_add_rd + text.pad("", lf_me_decimal_add_rpad, "0")
         end
         if lf_me_decimal_add_l.sign is lf_me_decimal_add_rsign then
-            set lf_me_decimal_add_sum to me_decimal_add_unsigned_digits(lf_me_decimal_add_ld, lf_me_decimal_add_rd)
+            set lf_me_decimal_add_sum to me_decimal_add_unsigned_digits_raw(lf_me_decimal_add_ld, lf_me_decimal_add_rd)
             if lf_me_decimal_add_sum is "0" then
                 give back {ok: yes, value: 0, message: ""}
             end
             give back me_decimal_result(lf_me_decimal_add_l.sign, lf_me_decimal_add_sum, lf_me_decimal_add_common_exp)
         end
-        set lf_me_decimal_add_cmp to me_decimal_compare_digits(lf_me_decimal_add_ld, lf_me_decimal_add_rd)
+        set lf_me_decimal_add_cmp to me_decimal_compare_digits_raw(lf_me_decimal_add_ld, lf_me_decimal_add_rd)
         if lf_me_decimal_add_cmp is 0 then
             give back {ok: yes, value: 0, message: ""}
         end
         if lf_me_decimal_add_cmp > 0 then
-            give back me_decimal_result(lf_me_decimal_add_l.sign, me_decimal_sub_digits(lf_me_decimal_add_ld, lf_me_decimal_add_rd), lf_me_decimal_add_common_exp)
+            give back me_decimal_result(lf_me_decimal_add_l.sign, me_decimal_sub_digits_raw(lf_me_decimal_add_ld, lf_me_decimal_add_rd), lf_me_decimal_add_common_exp)
         end
-        give back me_decimal_result(lf_me_decimal_add_rsign, me_decimal_sub_digits(lf_me_decimal_add_rd, lf_me_decimal_add_ld), lf_me_decimal_add_common_exp)
+        give back me_decimal_result(lf_me_decimal_add_rsign, me_decimal_sub_digits_raw(lf_me_decimal_add_rd, lf_me_decimal_add_ld), lf_me_decimal_add_common_exp)
     end
 
     to me_decimal_mul(lf_me_decimal_mul_left, lf_me_decimal_mul_right)
@@ -1598,7 +1759,7 @@ module miller_expr
         if lf_me_decimal_mul_l.digits is "0" or lf_me_decimal_mul_r.digits is "0" then
             give back {ok: yes, value: 0, message: ""}
         end
-        set lf_me_decimal_mul_prod to me_decimal_mul_unsigned_digits(lf_me_decimal_mul_l.digits, lf_me_decimal_mul_r.digits)
+        set lf_me_decimal_mul_prod to me_decimal_mul_unsigned_digits_raw(lf_me_decimal_mul_l.digits, lf_me_decimal_mul_r.digits)
         set lf_me_decimal_mul_sign to lf_me_decimal_mul_l.sign * lf_me_decimal_mul_r.sign
         give back me_decimal_result(lf_me_decimal_mul_sign, lf_me_decimal_mul_prod, lf_me_decimal_mul_l.exp + lf_me_decimal_mul_r.exp)
     end
@@ -1622,13 +1783,13 @@ module miller_expr
         if lf_me_decimal_div_l.digits is "0" then
             give back {ok: yes, value: 0, message: ""}
         end
-        set lf_me_decimal_div_num to me_decimal_strip_zeros(lf_me_decimal_div_l.digits)
-        set lf_me_decimal_div_den to me_decimal_strip_zeros(lf_me_decimal_div_r.digits)
+        set lf_me_decimal_div_num to me_decimal_strip_zeros_validated(lf_me_decimal_div_l.digits)
+        set lf_me_decimal_div_den to me_decimal_strip_zeros_validated(lf_me_decimal_div_r.digits)
         set lf_me_decimal_div_exp to lf_me_decimal_div_l.exp - lf_me_decimal_div_r.exp
-        set lf_me_decimal_div_gcd to me_decimal_gcd_digits(lf_me_decimal_div_num, lf_me_decimal_div_den)
+        set lf_me_decimal_div_gcd to me_decimal_gcd_digits_raw(lf_me_decimal_div_num, lf_me_decimal_div_den)
         if lf_me_decimal_div_gcd is not "1" then
-            set lf_me_decimal_div_num_dm to me_decimal_divmod_unsigned_digits(lf_me_decimal_div_num, lf_me_decimal_div_gcd)
-            set lf_me_decimal_div_den_dm to me_decimal_divmod_unsigned_digits(lf_me_decimal_div_den, lf_me_decimal_div_gcd)
+            set lf_me_decimal_div_num_dm to me_decimal_divmod_unsigned_digits_raw(lf_me_decimal_div_num, lf_me_decimal_div_gcd)
+            set lf_me_decimal_div_den_dm to me_decimal_divmod_unsigned_digits_raw(lf_me_decimal_div_den, lf_me_decimal_div_gcd)
             if lf_me_decimal_div_num_dm.ok is no or lf_me_decimal_div_den_dm.ok is no then
                 give back {ok: no, value: 0, message: "numeric result is not an exact decimal value"}
             end
@@ -1639,14 +1800,14 @@ module miller_expr
             set lf_me_decimal_div_last_index to length(lf_me_decimal_div_den) - 1
             set lf_me_decimal_div_last_ch to text.slice(lf_me_decimal_div_den, lf_me_decimal_div_last_index, 1)
             if lf_me_decimal_div_last_ch is "0" or lf_me_decimal_div_last_ch is "2" or lf_me_decimal_div_last_ch is "4" or lf_me_decimal_div_last_ch is "6" or lf_me_decimal_div_last_ch is "8" then
-                set lf_me_decimal_div_small_dm to me_decimal_div_small_digits(lf_me_decimal_div_den, 2)
+                set lf_me_decimal_div_small_dm to me_decimal_div_small_digits_raw(lf_me_decimal_div_den, 2)
                 set lf_me_decimal_div_den to lf_me_decimal_div_small_dm.quotient
-                set lf_me_decimal_div_num to me_decimal_mul_unsigned_digits(lf_me_decimal_div_num, "5")
+                set lf_me_decimal_div_num to me_decimal_mul_unsigned_digits_raw(lf_me_decimal_div_num, "5")
                 set lf_me_decimal_div_exp to lf_me_decimal_div_exp - 1
             else if lf_me_decimal_div_last_ch is "5" then
-                set lf_me_decimal_div_small_dm to me_decimal_div_small_digits(lf_me_decimal_div_den, 5)
+                set lf_me_decimal_div_small_dm to me_decimal_div_small_digits_raw(lf_me_decimal_div_den, 5)
                 set lf_me_decimal_div_den to lf_me_decimal_div_small_dm.quotient
-                set lf_me_decimal_div_num to me_decimal_mul_unsigned_digits(lf_me_decimal_div_num, "2")
+                set lf_me_decimal_div_num to me_decimal_mul_unsigned_digits_raw(lf_me_decimal_div_num, "2")
                 set lf_me_decimal_div_exp to lf_me_decimal_div_exp - 1
             else
                 give back {ok: no, value: 0, message: "numeric result is not an exact decimal value"}
@@ -1656,36 +1817,56 @@ module miller_expr
         give back me_decimal_result(lf_me_decimal_div_sign, lf_me_decimal_div_num, lf_me_decimal_div_exp)
     end
 
+    to me_decimal_mod_digits_raw(lf_me_decimal_mod_digits_raw_dividend, lf_me_decimal_mod_digits_raw_divisor)
+        set lf_me_decimal_mod_digits_raw_d to me_decimal_digit_text_raw(lf_me_decimal_mod_digits_raw_dividend)
+        set lf_me_decimal_mod_digits_raw_v to me_decimal_digit_text_raw(lf_me_decimal_mod_digits_raw_divisor)
+        if lf_me_decimal_mod_digits_raw_d is "" or lf_me_decimal_mod_digits_raw_v is "" then
+            give back "0"
+        end
+        set lf_me_decimal_mod_digits_raw_d to me_decimal_strip_zeros_validated(lf_me_decimal_mod_digits_raw_d)
+        set lf_me_decimal_mod_digits_raw_v to me_decimal_strip_zeros_validated(lf_me_decimal_mod_digits_raw_v)
+        if lf_me_decimal_mod_digits_raw_v is "0" then
+            give back "0"
+        end
+        set lf_me_decimal_mod_digits_raw_db to bytes.from_text(lf_me_decimal_mod_digits_raw_d)
+        if is_list(lf_me_decimal_mod_digits_raw_db) is no then
+            give back "0"
+        end
+        set lf_me_decimal_mod_digits_raw_vlen to length(lf_me_decimal_mod_digits_raw_v)
+        set lf_me_decimal_mod_digits_raw_work to 0
+        set lf_me_decimal_mod_digits_raw_rem to "0"
+        set lf_me_decimal_mod_digits_raw_i to 0
+        while lf_me_decimal_mod_digits_raw_i < length(lf_me_decimal_mod_digits_raw_db)
+            set lf_me_decimal_mod_digits_raw_digit to to_text(lf_me_decimal_mod_digits_raw_db[lf_me_decimal_mod_digits_raw_i] - 48)
+            set lf_me_decimal_mod_digits_raw_work to lf_me_decimal_mod_digits_raw_work + length(lf_me_decimal_mod_digits_raw_rem) + 2
+            if lf_me_decimal_mod_digits_raw_work > ME_MAX_DECIMAL_WORK then
+                give back "0"
+            end
+            if lf_me_decimal_mod_digits_raw_rem is "0" then
+                set lf_me_decimal_mod_digits_raw_rem to lf_me_decimal_mod_digits_raw_digit
+            else
+                set lf_me_decimal_mod_digits_raw_rem to lf_me_decimal_mod_digits_raw_rem + lf_me_decimal_mod_digits_raw_digit
+            end
+            set lf_me_decimal_mod_digits_raw_rem to me_decimal_strip_zeros_validated(lf_me_decimal_mod_digits_raw_rem)
+            while me_decimal_compare_digits_raw(lf_me_decimal_mod_digits_raw_rem, lf_me_decimal_mod_digits_raw_v) >= 0
+                set lf_me_decimal_mod_digits_raw_work to lf_me_decimal_mod_digits_raw_work + length(lf_me_decimal_mod_digits_raw_rem) + lf_me_decimal_mod_digits_raw_vlen + 2
+                if lf_me_decimal_mod_digits_raw_work > ME_MAX_DECIMAL_WORK then
+                    give back "0"
+                end
+                set lf_me_decimal_mod_digits_raw_rem to me_decimal_sub_digits_raw(lf_me_decimal_mod_digits_raw_rem, lf_me_decimal_mod_digits_raw_v)
+            end
+            set lf_me_decimal_mod_digits_raw_i to lf_me_decimal_mod_digits_raw_i + 1
+        end
+        give back me_decimal_strip_zeros_validated(lf_me_decimal_mod_digits_raw_rem)
+    end
+
     to me_decimal_mod_digits(lf_me_decimal_mod_digits_dividend, lf_me_decimal_mod_digits_divisor)
         set lf_me_decimal_mod_digits_d to me_decimal_digit_text(lf_me_decimal_mod_digits_dividend)
         set lf_me_decimal_mod_digits_v to me_decimal_digit_text(lf_me_decimal_mod_digits_divisor)
         if lf_me_decimal_mod_digits_d is "" or lf_me_decimal_mod_digits_v is "" then
             give back "0"
         end
-        set lf_me_decimal_mod_digits_d to me_decimal_strip_zeros(lf_me_decimal_mod_digits_d)
-        set lf_me_decimal_mod_digits_v to me_decimal_strip_zeros(lf_me_decimal_mod_digits_v)
-        if lf_me_decimal_mod_digits_v is "0" then
-            give back "0"
-        end
-        if length(lf_me_decimal_mod_digits_d) * (length(lf_me_decimal_mod_digits_v) + 1) > ME_MAX_DECIMAL_WORK then
-            give back "0"
-        end
-        set lf_me_decimal_mod_digits_rem to "0"
-        set lf_me_decimal_mod_digits_i to 0
-        while lf_me_decimal_mod_digits_i < length(lf_me_decimal_mod_digits_d)
-            set lf_me_decimal_mod_digits_digit to text.slice(lf_me_decimal_mod_digits_d, lf_me_decimal_mod_digits_i, 1)
-            if lf_me_decimal_mod_digits_rem is "0" then
-                set lf_me_decimal_mod_digits_rem to lf_me_decimal_mod_digits_digit
-            else
-                set lf_me_decimal_mod_digits_rem to lf_me_decimal_mod_digits_rem + lf_me_decimal_mod_digits_digit
-            end
-            set lf_me_decimal_mod_digits_rem to me_decimal_strip_zeros(lf_me_decimal_mod_digits_rem)
-            while me_decimal_compare_digits(lf_me_decimal_mod_digits_rem, lf_me_decimal_mod_digits_v) >= 0
-                set lf_me_decimal_mod_digits_rem to me_decimal_sub_digits(lf_me_decimal_mod_digits_rem, lf_me_decimal_mod_digits_v)
-            end
-            set lf_me_decimal_mod_digits_i to lf_me_decimal_mod_digits_i + 1
-        end
-        give back me_decimal_strip_zeros(lf_me_decimal_mod_digits_rem)
+        give back me_decimal_mod_digits_raw(lf_me_decimal_mod_digits_d, lf_me_decimal_mod_digits_v)
     end
 
     to me_decimal_mod(lf_me_decimal_mod_left, lf_me_decimal_mod_right)
@@ -1709,16 +1890,16 @@ module miller_expr
             set lf_me_decimal_mod_exp to lf_me_decimal_mod_r.exp
         end
         set lf_me_decimal_mod_ld to lf_me_decimal_mod_l.digits
-        while lf_me_decimal_mod_l.exp > lf_me_decimal_mod_exp
-            set lf_me_decimal_mod_ld to lf_me_decimal_mod_ld + "0"
-            set lf_me_decimal_mod_l.exp to lf_me_decimal_mod_l.exp - 1
+        set lf_me_decimal_mod_lpad to lf_me_decimal_mod_l.exp - lf_me_decimal_mod_exp
+        if lf_me_decimal_mod_lpad > 0 then
+            set lf_me_decimal_mod_ld to lf_me_decimal_mod_ld + text.pad("", lf_me_decimal_mod_lpad, "0")
         end
         set lf_me_decimal_mod_rd to lf_me_decimal_mod_r.digits
-        while lf_me_decimal_mod_r.exp > lf_me_decimal_mod_exp
-            set lf_me_decimal_mod_rd to lf_me_decimal_mod_rd + "0"
-            set lf_me_decimal_mod_r.exp to lf_me_decimal_mod_r.exp - 1
+        set lf_me_decimal_mod_rpad to lf_me_decimal_mod_r.exp - lf_me_decimal_mod_exp
+        if lf_me_decimal_mod_rpad > 0 then
+            set lf_me_decimal_mod_rd to lf_me_decimal_mod_rd + text.pad("", lf_me_decimal_mod_rpad, "0")
         end
-        set lf_me_decimal_mod_rem to me_decimal_mod_digits(lf_me_decimal_mod_ld, lf_me_decimal_mod_rd)
+        set lf_me_decimal_mod_rem to me_decimal_mod_digits_raw(lf_me_decimal_mod_ld, lf_me_decimal_mod_rd)
         if lf_me_decimal_mod_rem is "0" then
             give back {ok: yes, value: 0, message: ""}
         end

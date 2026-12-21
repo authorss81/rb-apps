@@ -126,9 +126,23 @@ output is verified and revalidated immediately before rename, and the atomic
 rename replaces a symlink entry itself rather than writing through it. Redblue
 does not expose dirfd-relative no-follow open/rename or `fsync`, so a same-user
 attacker with write access to the destination directory could still swap a
-parent component between validation and rename; this residual limitation is
-recorded as `[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md`. Redblue exposes
-no `chmod`, `umask`, or mode argument, so staging files inherit the process
+parent component between validation and rename; the input precheck/metadata
+signature and post-read revalidation are likewise path-based, so a named input
+path can still be swapped between lstat validation and `files.read`. This
+path-based TOCTOU limitation for both named inputs and named outputs is
+recorded as `[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md`; callers must
+treat named paths as trusted or sandbox untrusted writers until core exposes
+descriptor-bound no-follow open/fstat/fd-relative rename APIs.
+
+**Threat-model contract.** The path guards above are advisory checks, not an
+isolation boundary. app-miller promises fail-closed rejection of symlinks,
+non-regular inputs, oversized files, and metadata changes it can observe, but
+it cannot pin validation to the later `files.read`/`files.rename` without
+descriptor APIs. Treat named input and output paths as trusted: place them in
+directories that untrusted same-user writers cannot modify, or sandbox those
+writers. Do not relax the guards on the assumption that they close the race.
+
+Redblue exposes no `chmod`, `umask`, or mode argument, so staging files inherit the process
 umask; app-miller fails closed when lstat metadata reports group/other mode
 bits, and callers should run with a restrictive umask (for example `077`) so
 output files are not group/world readable. When the platform exposes no `mode`
@@ -153,10 +167,14 @@ multibyte text cannot exceed a cap by character count. Tables are capped at
 rejects more than 262,144 quote characters before newline normalization.
 `sort` additionally caps buffered input at 100,000 records and 100,000 cells
 (matching the general table caps), and fails closed when comparison work
-exceeds 2,000,000 key comparisons or 262,144 bytes compared, preventing long
-shared key prefixes from amplifying CPU. `--ignore-case` keys are folded in
-bounded byte chunks and charged against
-a fixed key-scan work budget before sorting. Direct validation APIs cap
+exceeds 2,000,000 key comparisons or a separate 16 MiB compared-byte cap,
+preventing long shared key prefixes from amplifying CPU while allowing
+100,000-row short-key sorts. Each comparison is charged a fixed 4-unit work
+cost against the aggregate sort work budget (key validation/encoding plus
+comparison units), independent of the compared-byte cap; the aggregate key
+scan budget is 64 MiB with a 1 MiB per-record cap. `--ignore-case` keys are
+folded in bounded byte chunks and charged against that key-scan work budget
+before sorting. Direct validation APIs cap
 returned diagnostics at 32 errors / 4 KiB.
 Output amplification from `put` expressions is checked before writing,
 including table-wide value (100,000) and byte (16 MiB) budgets, plus a
@@ -164,9 +182,10 @@ table-wide evaluator work budget. Chains are capped at 32 verbs and each
 pipeline has an aggregate row-copy work budget of 1,000,000 cells across all
 stages, so repeating `cut`/`put`/`sort` cannot multiply CPU and memory cost.
 Output size accounting measures exact UTF-8 encoded bytes, including the
-trailing newline added when writing `-o FILE`. Expression evaluation and `put` arithmetic
-reject integral results outside the safe integer range. Numeric results are
-required to be finite and exact.
+trailing newline added when writing `-o FILE`. Expression source is capped at 4096 UTF-8 bytes and 1024 real tokens
+(trailing whitespace after the final token is allowed); expression evaluation
+and `put` arithmetic reject integral results outside the safe integer range.
+Numeric results are required to be finite and exact.
 
 Known unbounded devices such as `/dev/zero`, `/dev/random`, `/dev/urandom`,
 `/dev/full`, and `/dev/mem` are rejected before reading, as are detected

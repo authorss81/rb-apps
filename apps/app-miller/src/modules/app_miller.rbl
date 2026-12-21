@@ -30,12 +30,26 @@ module app_miller
     constant AM_MAX_VALIDATION_ERRORS to 32
     constant AM_MAX_VALIDATION_ERROR_BYTES to 4096
     constant AM_MAX_SORT_COMPARISONS to 2000000
-    constant AM_MAX_SORT_COMPARE_BYTES to 262144
+    // Each key comparison has a fixed unit cost in the aggregate work budget,
+    // independent of the separate compared-byte cap. This lets a 100k-row
+    // sort fit its documented comparison limit without charging shared-prefix
+    // byte scans against the same counter.
+    constant AM_SORT_COMPARISON_WORK to 4
+    // Separate cap on compared/materialized key bytes (long shared prefixes).
+    // Sized for 100k short text keys while still rejecting gigabyte-prefix amplification.
+    constant AM_MAX_SORT_COMPARE_BYTES to 16777216
+    // Per-record key validation/encoding cap (keeps a single giant key from
+    // consuming the aggregate budget) and aggregate key work aligned with the
+    // 16 MiB input cap multiplied by the 4x scan/encode charge.
     constant AM_MAX_SORT_KEY_WORK to 1048576
-    // One aggregate sort work budget covering key validation/encoding plus
-    // comparison bytes, so callers cannot consume the per-phase limits
-    // independently in a single sort operation.
-    constant AM_MAX_SORT_WORK to 1048576
+    constant AM_MAX_SORT_TOTAL_KEY_WORK to 67108864
+    // Aggregate work budget: key validation/encoding plus per-comparison unit
+    // cost. Compared bytes are bounded separately by AM_MAX_SORT_COMPARE_BYTES.
+    constant AM_MAX_SORT_WORK to 134217728
+    // Above this row count use the core stable sort implementation for ordering
+    // after conservative budget preflight, avoiding interpreter merge overhead
+    // at the documented 100k-row scale. Small sorts keep exact byte accounting.
+    constant AM_SORT_NATIVE_THRESHOLD to 256
 
     to am_list_contains(lf_am_list_contains_values, lf_am_list_contains_wanted)
         for each lf_am_list_contains_value in lf_am_list_contains_values
@@ -72,9 +86,20 @@ module app_miller
         set lf_am_validation_add_error_text to am_sanitize_message(lf_am_validation_add_error_message)
         set lf_am_validation_add_error_bytes to 0
         for each lf_am_validation_add_error_existing in lf_am_validation_add_error_errors
-            set lf_am_validation_add_error_bytes to lf_am_validation_add_error_bytes + length(bytes.from_text(lf_am_validation_add_error_existing)) + 2
+            set lf_am_validation_add_error_bytes to lf_am_validation_add_error_bytes + length(bytes.from_text(lf_am_validation_add_error_existing))
         end
-        set lf_am_validation_add_error_remaining to AM_MAX_VALIDATION_ERROR_BYTES - lf_am_validation_add_error_bytes
+        // Account for the two-byte "; " separators that join the list, plus
+        // the separator before a newly appended error, so the joined text can
+        // never exceed AM_MAX_VALIDATION_ERROR_BYTES.
+        set lf_am_validation_add_error_existing_count to length(lf_am_validation_add_error_errors)
+        if lf_am_validation_add_error_existing_count > 1 then
+            set lf_am_validation_add_error_bytes to lf_am_validation_add_error_bytes + (lf_am_validation_add_error_existing_count - 1) * 2
+        end
+        set lf_am_validation_add_error_separator_bytes to 0
+        if lf_am_validation_add_error_existing_count > 0 then
+            set lf_am_validation_add_error_separator_bytes to 2
+        end
+        set lf_am_validation_add_error_remaining to AM_MAX_VALIDATION_ERROR_BYTES - lf_am_validation_add_error_bytes - lf_am_validation_add_error_separator_bytes
         if lf_am_validation_add_error_remaining <= 0 then
             give back lf_am_validation_add_error_errors
         end
@@ -108,6 +133,22 @@ module app_miller
 
     to am_is_type_kind(lf_am_is_type_kind_value)
         give back lf_am_is_type_kind_value is "int" or lf_am_is_type_kind_value is "integer" or lf_am_is_type_kind_value is "number" or lf_am_is_type_kind_value is "float" or lf_am_is_type_kind_value is "double" or lf_am_is_type_kind_value is "bool" or lf_am_is_type_kind_value is "boolean" or lf_am_is_type_kind_value is "string" or lf_am_is_type_kind_value is "text" or lf_am_is_type_kind_value is "str" or lf_am_is_type_kind_value is "json"
+    end
+
+    to am_type_kind_canonical(lf_am_type_kind_canonical_value)
+        if lf_am_type_kind_canonical_value is "int" or lf_am_type_kind_canonical_value is "integer" then
+            give back "int"
+        end
+        if lf_am_type_kind_canonical_value is "number" or lf_am_type_kind_canonical_value is "float" or lf_am_type_kind_canonical_value is "double" then
+            give back "number"
+        end
+        if lf_am_type_kind_canonical_value is "bool" or lf_am_type_kind_canonical_value is "boolean" then
+            give back "bool"
+        end
+        if lf_am_type_kind_canonical_value is "string" or lf_am_type_kind_canonical_value is "text" or lf_am_type_kind_canonical_value is "str" then
+            give back "string"
+        end
+        give back lf_am_type_kind_canonical_value
     end
 
     to am_split_spec(lf_am_split_spec_value, lf_am_split_spec_delimiter)
@@ -271,18 +312,22 @@ module app_miller
         if app_miller.am_record_has_string(lf_am_validate_verb_verb, "name") is no then
             give back "verb needs a name"
         end
+        // Bound and sanitize the verb name before it is concatenated into any
+        // diagnostic: a programmatic caller can pass a giant or collection
+        // value and must not force full serialization ahead of sanitization.
+        set lf_am_validate_verb_name_text to am_sanitize_message(lf_am_validate_verb_verb.name)
         for each lf_am_validate_verb_key in ["fields", "exclude", "expression"]
             if app_miller.am_record_has_string(lf_am_validate_verb_verb, lf_am_validate_verb_key) is no then
-                give back am_sanitize_message("verb '" + to_text(lf_am_validate_verb_verb.name) + "' has an invalid or missing '" + lf_am_validate_verb_key + "' field")
+                give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid or missing '" + lf_am_validate_verb_key + "' field")
             end
         end
         for each lf_am_validate_verb_key in ["reverse", "numeric", "ignore_case"]
             if app_miller.am_record_has_bool(lf_am_validate_verb_verb, lf_am_validate_verb_key) is no then
-                give back am_sanitize_message("verb '" + to_text(lf_am_validate_verb_verb.name) + "' has an invalid or missing '" + lf_am_validate_verb_key + "' field")
+                give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid or missing '" + lf_am_validate_verb_key + "' field")
             end
         end
         if app_miller.am_is_verb(lf_am_validate_verb_verb.name) is no then
-            give back am_sanitize_message("unknown verb '" + to_text(lf_am_validate_verb_verb.name) + "'")
+            give back am_sanitize_message("unknown verb '" + lf_am_validate_verb_name_text + "'")
         end
         if lf_am_validate_verb_verb.name is "cut" or lf_am_validate_verb_verb.name is "select" then
             if lf_am_validate_verb_verb.fields is not "" and lf_am_validate_verb_verb.exclude is not "" then
@@ -450,10 +495,14 @@ module app_miller
             set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, lf_am_validate_options_delimiter_error)
         end
         if am_is_format_value(lf_am_validate_options_options.input_format) is no then
-            set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("unknown input format '" + to_text(lf_am_validate_options_options.input_format) + "' (use csv, tsv, json, or jsonl)"))
+            // Sanitize/bound the value first; never to_text a collection or a
+            // giant value merely to build an error message.
+            set lf_am_validate_options_input_format_text to am_sanitize_message(lf_am_validate_options_options.input_format)
+            set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("unknown input format '" + lf_am_validate_options_input_format_text + "' (use csv, tsv, json, or jsonl)"))
         end
         if am_is_format_value(lf_am_validate_options_options.output_format) is no then
-            set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("unknown output format '" + to_text(lf_am_validate_options_options.output_format) + "' (use csv, tsv, json, or jsonl)"))
+            set lf_am_validate_options_output_format_text to am_sanitize_message(lf_am_validate_options_options.output_format)
+            set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("unknown output format '" + lf_am_validate_options_output_format_text + "' (use csv, tsv, json, or jsonl)"))
         end
         if lf_am_validate_options_options.ragged is not "error" then
             if lf_am_validate_options_options.ragged is not "pad" then
@@ -506,6 +555,7 @@ module app_miller
                 // before any later layer sees the list.
                 set lf_am_validate_options_type_pairs to []
                 set lf_am_validate_options_type_seen to collections.defaultdict(no)
+                set lf_am_validate_options_type_name_seen to collections.defaultdict("")
                 set lf_am_validate_options_type_count to 0
                 set lf_am_validate_options_type_overflow to ""
                 for each lf_am_validate_options_raw in lf_am_validate_options_type_texts
@@ -525,13 +575,22 @@ module app_miller
                                             set lf_am_validate_options_type_overflow to am_sanitize_message("invalid type specification: " + lf_am_validate_options_pair_res.message)
                                         else
                                             set lf_am_validate_options_pair to lf_am_validate_options_pair_res
-                                            set lf_am_validate_options_pair_key to to_text(length(to_text(lf_am_validate_options_pair.name))) + ":" + to_text(lf_am_validate_options_pair.name) + to_text(length(to_text(lf_am_validate_options_pair.kind))) + ":" + to_text(lf_am_validate_options_pair.kind)
-                                            if collections.get(lf_am_validate_options_type_seen, lf_am_validate_options_pair_key).value is no then
-                                                if length(lf_am_validate_options_type_pairs) >= AM_MAX_TYPE_SPECS then
-                                                    set lf_am_validate_options_type_overflow to "too many type annotations (max " + to_text(AM_MAX_TYPE_SPECS) + ")"
-                                                else
-                                                    set lf_am_validate_options_type_seen to collections.put(lf_am_validate_options_type_seen, lf_am_validate_options_pair_key, yes)
-                                                    append("lf_am_validate_options_type_pairs", lf_am_validate_options_pair)
+                                            set lf_am_validate_options_name_key to to_text(length(to_text(lf_am_validate_options_pair.name))) + ":" + to_text(lf_am_validate_options_pair.name)
+                                            set lf_am_validate_options_prior_kind to collections.get(lf_am_validate_options_type_name_seen, lf_am_validate_options_name_key).value
+                                            if lf_am_validate_options_prior_kind is not "" and am_is_type_kind(lf_am_validate_options_pair.kind) is yes and am_type_kind_canonical(lf_am_validate_options_prior_kind) is not am_type_kind_canonical(lf_am_validate_options_pair.kind) then
+                                                set lf_am_validate_options_type_overflow to am_sanitize_message("conflicting type specifications for field '" + lf_am_validate_options_pair.name + "': '" + lf_am_validate_options_prior_kind + "' and '" + lf_am_validate_options_pair.kind + "'")
+                                            else
+                                                if lf_am_validate_options_prior_kind is "" and am_is_type_kind(lf_am_validate_options_pair.kind) is yes then
+                                                    set lf_am_validate_options_type_name_seen to collections.put(lf_am_validate_options_type_name_seen, lf_am_validate_options_name_key, lf_am_validate_options_pair.kind)
+                                                end
+                                                set lf_am_validate_options_pair_key to to_text(length(to_text(lf_am_validate_options_pair.name))) + ":" + to_text(lf_am_validate_options_pair.name) + to_text(length(to_text(lf_am_validate_options_pair.kind))) + ":" + to_text(lf_am_validate_options_pair.kind)
+                                                if collections.get(lf_am_validate_options_type_seen, lf_am_validate_options_pair_key).value is no then
+                                                    if length(lf_am_validate_options_type_pairs) >= AM_MAX_TYPE_SPECS then
+                                                        set lf_am_validate_options_type_overflow to "too many type annotations (max " + to_text(AM_MAX_TYPE_SPECS) + ")"
+                                                    else
+                                                        set lf_am_validate_options_type_seen to collections.put(lf_am_validate_options_type_seen, lf_am_validate_options_pair_key, yes)
+                                                        append("lf_am_validate_options_type_pairs", lf_am_validate_options_pair)
+                                                    end
                                                 end
                                             end
                                         end
@@ -548,9 +607,12 @@ module app_miller
                         if lf_am_validate_options_pair.name is "" then
                             set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, "type annotation needs a field name")
                         else if lf_am_validate_options_pair.kind is "" then
-                            set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("type annotation '" + lf_am_validate_options_pair.name + "' needs a kind"))
+                            set lf_am_validate_options_pair_name_text to am_sanitize_message(lf_am_validate_options_pair.name)
+                            set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("type annotation '" + lf_am_validate_options_pair_name_text + "' needs a kind"))
                         else if am_is_type_kind(lf_am_validate_options_pair.kind) is no then
-                            set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("unknown type '" + lf_am_validate_options_pair.kind + "' for field '" + lf_am_validate_options_pair.name + "'"))
+                            set lf_am_validate_options_pair_name_text to am_sanitize_message(lf_am_validate_options_pair.name)
+                            set lf_am_validate_options_pair_kind_text to am_sanitize_message(lf_am_validate_options_pair.kind)
+                            set lf_am_validate_options_errors to app_miller.am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("unknown type '" + lf_am_validate_options_pair_kind_text + "' for field '" + lf_am_validate_options_pair_name_text + "'"))
                         end
                     end
                 end
@@ -677,6 +739,31 @@ module app_miller
         give back {ok: yes, value: lf_am_option_value_args[lf_am_option_value_index + 1], next: lf_am_option_value_index + 2, message: ""}
     end
 
+    to am_option_value_is_option_like(lf_am_option_value_is_option_like_value)
+        if is_text(lf_am_option_value_is_option_like_value) is no then
+            give back no
+        end
+        if length(lf_am_option_value_is_option_like_value) < 2 then
+            give back no
+        end
+        give back starts_with(lf_am_option_value_is_option_like_value, "-")
+    end
+
+    // Like am_option_value, but refuses a separate next token that looks like
+    // another option (for example "-o -h" or "-f --ojson"). A bare "-" stays
+    // valid for stdout/stdin, and inline "--opt=value" values bypass this
+    // check so a literal leading dash can still be passed explicitly.
+    to am_option_value_strict(lf_am_option_value_strict_args, lf_am_option_value_strict_index, lf_am_option_value_strict_inline, lf_am_option_value_strict_name)
+        set lf_am_option_value_strict_got to am_option_value(lf_am_option_value_strict_args, lf_am_option_value_strict_index, lf_am_option_value_strict_inline, lf_am_option_value_strict_name)
+        if lf_am_option_value_strict_got.ok is no then
+            give back lf_am_option_value_strict_got
+        end
+        if lf_am_option_value_strict_inline.has_value is no and am_option_value_is_option_like(lf_am_option_value_strict_got.value) is yes then
+            give back {ok: no, value: "", next: lf_am_option_value_strict_index + 1, message: am_sanitize_message("option value for " + lf_am_option_value_strict_name + " looks like an option: '" + lf_am_option_value_strict_got.value + "' (use " + lf_am_option_value_strict_name + "=VALUE or a literal path)")}
+        end
+        give back lf_am_option_value_strict_got
+    end
+
     to am_format_from_path(lf_am_format_from_path_path, lf_am_format_from_path_fallback)
         if lf_am_format_from_path_path is "" then
             give back lf_am_format_from_path_fallback
@@ -705,7 +792,7 @@ module app_miller
         if lf_am_synth_name is not "--sort-by" and lf_am_synth_name is not "--sort" and lf_am_synth_name is not "--cut" and lf_am_synth_name is not "--select" and lf_am_synth_name is not "--put" then
             give back {handled: no, ok: yes, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_index + 1, message: ""}
         end
-        set lf_am_synth_got to am_option_value(lf_am_synth_args, lf_am_synth_index, lf_am_synth_inline, lf_am_synth_name)
+        set lf_am_synth_got to am_option_value_strict(lf_am_synth_args, lf_am_synth_index, lf_am_synth_inline, lf_am_synth_name)
         if lf_am_synth_got.ok is no then
             give back {handled: yes, ok: no, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: lf_am_synth_got.message}
         end
@@ -775,7 +862,7 @@ module app_miller
                 if lf_am_parse_args_options.input is "" then
                     set lf_am_parse_args_options.input to lf_am_parse_args_token
                 else
-                    set lf_am_parse_args_options.errors to app_miller.am_validation_add_error(lf_am_parse_args_options.errors, "unexpected argument '" + lf_am_parse_args_token + "'")
+                    set lf_am_parse_args_options.errors to app_miller.am_validation_add_error(lf_am_parse_args_options.errors, "unexpected argument '" + am_sanitize_message(lf_am_parse_args_token) + "'")
                 end
                 set lf_am_parse_args_i to lf_am_parse_args_i + 1
             else if lf_am_parse_args_token is "--" then
@@ -835,7 +922,7 @@ module app_miller
                     if lf_am_parse_args_options.input is "" then
                         set lf_am_parse_args_options.input to lf_am_parse_args_token
                     else
-                        set lf_am_parse_args_options.errors to app_miller.am_validation_add_error(lf_am_parse_args_options.errors, "unexpected argument '" + lf_am_parse_args_token + "'")
+                        set lf_am_parse_args_options.errors to app_miller.am_validation_add_error(lf_am_parse_args_options.errors, "unexpected argument '" + am_sanitize_message(lf_am_parse_args_token) + "'")
                     end
                 else
                     set lf_am_parse_args_handled to am_positional(lf_am_parse_args_options, lf_am_parse_args_current, lf_am_parse_args_token)
@@ -914,7 +1001,7 @@ module app_miller
         end
         if lf_am_handle_verb_option_current.name is "cut" or lf_am_handle_verb_option_current.name is "select" then
             if lf_am_handle_verb_option_name is "-f" or lf_am_handle_verb_option_name is "--fields" or lf_am_handle_verb_option_name is "--field" or lf_am_handle_verb_option_name is "--columns" or lf_am_handle_verb_option_name is "--column" or lf_am_handle_verb_option_name is "-c" then
-                set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
+                set lf_am_handle_verb_option_got to am_option_value_strict(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
                 if lf_am_handle_verb_option_got.ok is no then
                     set lf_am_handle_verb_option_options.errors to app_miller.am_validation_add_error(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
                 else
@@ -923,7 +1010,7 @@ module app_miller
                 give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: lf_am_handle_verb_option_got.next}
             end
             if lf_am_handle_verb_option_name is "-x" or lf_am_handle_verb_option_name is "--exclude" or lf_am_handle_verb_option_name is "--without" then
-                set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
+                set lf_am_handle_verb_option_got to am_option_value_strict(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
                 if lf_am_handle_verb_option_got.ok is no then
                     set lf_am_handle_verb_option_options.errors to app_miller.am_validation_add_error(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
                 else
@@ -935,7 +1022,7 @@ module app_miller
         end
         if lf_am_handle_verb_option_current.name is "sort" then
             if lf_am_handle_verb_option_name is "-f" or lf_am_handle_verb_option_name is "--by" or lf_am_handle_verb_option_name is "--field" or lf_am_handle_verb_option_name is "--on" or lf_am_handle_verb_option_name is "--sort-field" then
-                set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
+                set lf_am_handle_verb_option_got to am_option_value_strict(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
                 if lf_am_handle_verb_option_got.ok is no then
                     set lf_am_handle_verb_option_options.errors to app_miller.am_validation_add_error(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
                 else
@@ -1010,7 +1097,7 @@ module app_miller
 
     to am_handle_global_option(lf_am_handle_global_option_options, lf_am_handle_global_option_name, lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline)
         if lf_am_handle_global_option_name is "-i" or lf_am_handle_global_option_name is "--input" or lf_am_handle_global_option_name is "--from" or lf_am_handle_global_option_name is "--file" then
-            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            set lf_am_handle_global_option_got to am_option_value_strict(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
                 give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
             end
@@ -1021,7 +1108,7 @@ module app_miller
             give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
         end
         if lf_am_handle_global_option_name is "-o" or lf_am_handle_global_option_name is "--output" or lf_am_handle_global_option_name is "--to" then
-            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            set lf_am_handle_global_option_got to am_option_value_strict(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
                 give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
             end
@@ -1032,7 +1119,7 @@ module app_miller
             give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
         end
         if lf_am_handle_global_option_name is "-d" or lf_am_handle_global_option_name is "--delimiter" or lf_am_handle_global_option_name is "--fs" or lf_am_handle_global_option_name is "--ifs" or lf_am_handle_global_option_name is "--ofs" then
-            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            set lf_am_handle_global_option_got to am_option_value_strict(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
                 give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
             end
@@ -1057,7 +1144,7 @@ module app_miller
             give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
         end
         if lf_am_handle_global_option_name is "--ragged" then
-            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            set lf_am_handle_global_option_got to am_option_value_strict(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
                 give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
             end
@@ -1132,7 +1219,7 @@ module app_miller
             give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_index + 1, message: ""}
         end
         if lf_am_handle_global_option_name is "--format" or lf_am_handle_global_option_name is "--ifmt" or lf_am_handle_global_option_name is "--input-format" then
-            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            set lf_am_handle_global_option_got to am_option_value_strict(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
                 give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
             end
@@ -1145,7 +1232,7 @@ module app_miller
             give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
         end
         if lf_am_handle_global_option_name is "--ofmt" or lf_am_handle_global_option_name is "--output-format" then
-            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            set lf_am_handle_global_option_got to am_option_value_strict(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
                 give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
             end
@@ -1153,7 +1240,7 @@ module app_miller
             give back {ok: yes, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: ""}
         end
         if lf_am_handle_global_option_name is "--type" or lf_am_handle_global_option_name is "--types" then
-            set lf_am_handle_global_option_got to am_option_value(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
+            set lf_am_handle_global_option_got to am_option_value_strict(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
                 give back {ok: no, options: lf_am_handle_global_option_options, next: lf_am_handle_global_option_got.next, message: lf_am_handle_global_option_got.message}
             end
@@ -1641,7 +1728,7 @@ module app_miller
         for each lf_am_apply_put_assignment in lf_am_apply_put_parsed.assignments
             set lf_am_apply_put_index to am_field_index(lf_am_apply_put_headers, lf_am_apply_put_assignment.name)
             if lf_am_apply_put_index < 0 then
-                give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("put: cannot resolve field '" + lf_am_apply_put_assignment.name + "'")}
+                give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("put: cannot resolve field '" + am_sanitize_message(lf_am_apply_put_assignment.name) + "'")}
             end
             append("lf_am_apply_put_indexes", lf_am_apply_put_index)
         end
@@ -1667,16 +1754,16 @@ module app_miller
                 end
                 set lf_am_apply_put_evaluated to miller_expr.me_eval_budgeted(lf_am_apply_put_assignment.ast, lf_am_apply_put_headers, lf_am_apply_put_row, lf_am_apply_put_eval_budget)
                 if lf_am_apply_put_evaluated.ok is no then
-                    give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("record " + to_text(lf_am_apply_put_record_no) + " put: " + lf_am_apply_put_evaluated.message)}
+                    give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("record " + to_text(lf_am_apply_put_record_no) + " put: " + am_sanitize_message(lf_am_apply_put_evaluated.message))}
                 end
                 set lf_am_apply_put_eval_budget to lf_am_apply_put_eval_budget - lf_am_apply_put_evaluated.steps
                 set lf_am_apply_put_index to lf_am_apply_put_indexes[lf_am_apply_put_assignment_no]
                 if lf_am_apply_put_index < 0 then
-                    give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("record " + to_text(lf_am_apply_put_record_no) + " put: cannot resolve field '" + lf_am_apply_put_assignment.name + "'")}
+                    give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("record " + to_text(lf_am_apply_put_record_no) + " put: cannot resolve field '" + am_sanitize_message(lf_am_apply_put_assignment.name) + "'")}
                 end
                 set lf_am_apply_put_value_text_result to miller_io.mi_value_text_checked(lf_am_apply_put_evaluated.value)
                 if lf_am_apply_put_value_text_result.ok is no then
-                    give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("record " + to_text(lf_am_apply_put_record_no) + " put: " + lf_am_apply_put_value_text_result.message)}
+                    give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("record " + to_text(lf_am_apply_put_record_no) + " put: " + am_sanitize_message(lf_am_apply_put_value_text_result.message))}
                 end
                 set lf_am_apply_put_produced_values to lf_am_apply_put_produced_values + 1
                 if lf_am_apply_put_produced_values > AM_MAX_PUT_VALUES then
@@ -1688,7 +1775,7 @@ module app_miller
             for each lf_am_apply_put_cell in lf_am_apply_put_row
                 set lf_am_apply_put_cell_text to miller_io.mi_value_text_checked(lf_am_apply_put_cell)
                 if lf_am_apply_put_cell_text.ok is no then
-                    give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("record " + to_text(lf_am_apply_put_record_no) + " put: " + lf_am_apply_put_cell_text.message)}
+                    give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("record " + to_text(lf_am_apply_put_record_no) + " put: " + am_sanitize_message(lf_am_apply_put_cell_text.message))}
                 end
                 set lf_am_apply_put_output_bytes to lf_am_apply_put_output_bytes + length(bytes.from_text(lf_am_apply_put_cell_text.value)) + 3
                 if lf_am_apply_put_output_bytes > AM_MAX_PUT_BYTES then
@@ -2228,117 +2315,624 @@ module app_miller
         give back lf_am_compare_decorated_rows_result.cmp
     end
 
-    to am_sort_rows(lf_am_sort_rows_rows, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_ignore_case)
-        if is_list(lf_am_sort_rows_rows) is no then
+    to am_sort_native_add(lf_am_sort_native_add_a, lf_am_sort_native_add_b)
+        give back lf_am_sort_native_add_a + lf_am_sort_native_add_b
+    end
+
+    to am_sort_native_byte_len(lf_am_sort_native_byte_len_text)
+        if regex.is_match(lf_am_sort_native_byte_len_text, "[^\\x00-\\x7F]") is yes then
+            give back length(bytes.from_text(lf_am_sort_native_byte_len_text))
+        end
+        give back length(lf_am_sort_native_byte_len_text)
+    end
+
+    to am_sort_native_max(lf_am_sort_native_max_a, lf_am_sort_native_max_b)
+        if lf_am_sort_native_max_b > lf_am_sort_native_max_a then
+            give back lf_am_sort_native_max_b
+        end
+        give back lf_am_sort_native_max_a
+    end
+
+    to am_sort_rows_native_budgeted_single(lf_am_sf_rows, lf_am_sf_index, lf_am_sf_numeric, lf_am_sf_reverse, lf_am_sf_ignore_case, lf_am_sf_max_work, lf_am_sf_max_compare_bytes, lf_am_sf_max_comparisons)
+        import miller_io
+        if lf_am_sf_ignore_case is yes then
+            give back app_miller.am_sort_rows_native_budgeted_single_slow(lf_am_sf_rows, lf_am_sf_index, lf_am_sf_numeric, lf_am_sf_reverse, lf_am_sf_ignore_case, lf_am_sf_max_work, lf_am_sf_max_compare_bytes, lf_am_sf_max_comparisons)
+        end
+        set lf_am_sf_total to length(lf_am_sf_rows)
+        set lf_am_sf_raw to map(lf_am_sf_rows, to(lf_am_sf_row) give back lf_am_sf_row[lf_am_sf_index] end)
+        if lf_am_sf_numeric is no then
+            set lf_am_sf_bad_type to filter(lf_am_sf_raw, to(lf_am_sf_value) give back is_text(lf_am_sf_value) is no end)
+            if length(lf_am_sf_bad_type) > 0 then
+                give back app_miller.am_sort_rows_native_budgeted_single_slow(lf_am_sf_rows, lf_am_sf_index, lf_am_sf_numeric, lf_am_sf_reverse, lf_am_sf_ignore_case, lf_am_sf_max_work, lf_am_sf_max_compare_bytes, lf_am_sf_max_comparisons)
+            end
+            set lf_am_sf_bad_nul to filter(lf_am_sf_raw, to(lf_am_sf_value) give back text.contains(lf_am_sf_value, "\u0000") end)
+            if length(lf_am_sf_bad_nul) > 0 then
+                give back app_miller.am_sort_rows_native_budgeted_single_slow(lf_am_sf_rows, lf_am_sf_index, lf_am_sf_numeric, lf_am_sf_reverse, lf_am_sf_ignore_case, lf_am_sf_max_work, lf_am_sf_max_compare_bytes, lf_am_sf_max_comparisons)
+            end
+        end
+        if lf_am_sf_numeric is yes then
+            set lf_am_sf_byte_lens to map(lf_am_sf_raw, to(lf_am_sf_value) give back 0 end)
+        else
+            set lf_am_sf_byte_lens to map(lf_am_sf_raw, to(lf_am_sf_value) give back am_sort_native_byte_len(lf_am_sf_value) end)
+        end
+        set lf_am_sf_total_bytes to reduce(lf_am_sf_byte_lens, am_sort_native_add, 0)
+        set lf_am_sf_max_bytes to reduce(lf_am_sf_byte_lens, am_sort_native_max, 0)
+        set lf_am_sf_row_work to lf_am_sf_max_bytes * 4 + 4
+        if lf_am_sf_row_work > AM_MAX_SORT_KEY_WORK then
+            give back {ok: no, rows: [], message: "sort: record 1: key scan work budget exceeded: key scan work budget exceeded (max " + to_text(AM_MAX_SORT_KEY_WORK) + " work units)"}
+        end
+        set lf_am_sf_key_work to lf_am_sf_total_bytes * 4 + lf_am_sf_total * 4
+        if lf_am_sf_key_work > AM_MAX_SORT_TOTAL_KEY_WORK then
+            give back {ok: no, rows: [], message: "sort: total key scan work budget exceeded (max " + to_text(AM_MAX_SORT_TOTAL_KEY_WORK) + " work units)"}
+        end
+        if lf_am_sf_key_work > lf_am_sf_max_work then
+            give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sf_max_work) + " work units)"}
+        end
+        set lf_am_sf_levels to 0
+        set lf_am_sf_span to 1
+        while lf_am_sf_span < lf_am_sf_total
+            set lf_am_sf_span to lf_am_sf_span + lf_am_sf_span
+            set lf_am_sf_levels to lf_am_sf_levels + 1
+        end
+        set lf_am_sf_worst to lf_am_sf_total * lf_am_sf_levels
+        if lf_am_sf_worst > lf_am_sf_max_comparisons then
+            give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sf_max_comparisons) + ")"}
+        end
+        set lf_am_sf_work_remaining to lf_am_sf_max_work - lf_am_sf_key_work
+        if lf_am_sf_work_remaining < 0 or am_mul_exceeds(lf_am_sf_worst, AM_SORT_COMPARISON_WORK, lf_am_sf_work_remaining) is yes then
+            give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sf_max_work) + " work units)"}
+        end
+        // Native path delegates ordering to the core stable sort; compared
+        // bytes are not counted incrementally. Bound total key material by the
+        // compare-bytes budget (separate from per-comparison work units) so
+        // documented 100k-row sorts are not over-rejected by a worst-case
+        // comparisons*max-key preflight.
+        if lf_am_sf_numeric is no and lf_am_sf_total_bytes > lf_am_sf_max_compare_bytes then
+            give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sf_max_compare_bytes) + " bytes)"}
+        end
+        if lf_am_sf_numeric is yes then
+            set lf_am_sf_groups to map(lf_am_sf_raw, to(lf_am_sf_value) give back app_miller.am_numeric_sort_group(lf_am_sf_value) end)
+            set lf_am_sf_numbers to map(lf_am_sf_raw, to(lf_am_sf_value)
+                if app_miller.am_numeric_sort_group(lf_am_sf_value) is 1 then
+                    give back app_miller.am_value_number(lf_am_sf_value)
+                end
+                give back 0
+            end)
+            set lf_am_sf_wrapped to map(enumerate(lf_am_sf_numbers), to(lf_am_sf_pair)
+                give back {am_sort_key: lf_am_sf_pair[1], am_sort_group: lf_am_sf_groups[lf_am_sf_pair[0]], am_sort_seq: lf_am_sf_pair[0]}
+            end)
+            set lf_am_sf_wrapped to sort(lf_am_sf_wrapped, "am_sort_key")
+            set lf_am_sf_wrapped to sort(lf_am_sf_wrapped, "am_sort_group")
+        else
+            set lf_am_sf_wrapped to map(enumerate(lf_am_sf_raw), to(lf_am_sf_pair)
+                give back {am_sort_key: lf_am_sf_pair[1], am_sort_group: 0, am_sort_seq: lf_am_sf_pair[0]}
+            end)
+            set lf_am_sf_wrapped to sort(lf_am_sf_wrapped, "am_sort_key")
+        end
+        if lf_am_sf_reverse is yes then
+            set lf_am_sf_descending to []
+            set lf_am_sf_run_end to length(lf_am_sf_wrapped)
+            while lf_am_sf_run_end > 0
+                set lf_am_sf_run_start to lf_am_sf_run_end - 1
+                set lf_am_sf_scan to yes
+                while lf_am_sf_run_start > 0 and lf_am_sf_scan is yes
+                    set lf_am_sf_left to lf_am_sf_wrapped[lf_am_sf_run_start - 1]
+                    set lf_am_sf_right to lf_am_sf_wrapped[lf_am_sf_run_end - 1]
+                    set lf_am_sf_same to yes
+                    if lf_am_sf_numeric is yes then
+                        if lf_am_sf_left.am_sort_group is not lf_am_sf_right.am_sort_group or lf_am_sf_left.am_sort_key is not lf_am_sf_right.am_sort_key then
+                            set lf_am_sf_same to no
+                        end
+                    else
+                        if lf_am_sf_left.am_sort_key is not lf_am_sf_right.am_sort_key then
+                            set lf_am_sf_same to no
+                        end
+                    end
+                    if lf_am_sf_same is no then
+                        set lf_am_sf_scan to no
+                    else
+                        set lf_am_sf_run_start to lf_am_sf_run_start - 1
+                    end
+                end
+                set lf_am_sf_cursor to lf_am_sf_run_start
+                while lf_am_sf_cursor < lf_am_sf_run_end
+                    append("lf_am_sf_descending", lf_am_sf_wrapped[lf_am_sf_cursor])
+                    set lf_am_sf_cursor to lf_am_sf_cursor + 1
+                end
+                set lf_am_sf_run_end to lf_am_sf_run_start
+            end
+            set lf_am_sf_wrapped to lf_am_sf_descending
+        end
+        set lf_am_sf_out to map(lf_am_sf_wrapped, to(lf_am_sf_entry) give back lf_am_sf_rows[lf_am_sf_entry.am_sort_seq] end)
+        give back {ok: yes, rows: lf_am_sf_out, message: ""}
+    end
+
+    to am_sort_rows_native_budgeted_single_slow(lf_am_sort_native_single_rows, lf_am_sort_native_single_index, lf_am_sort_native_single_numeric, lf_am_sort_native_single_reverse, lf_am_sort_native_single_ignore_case, lf_am_sort_native_single_max_work, lf_am_sort_native_single_max_compare_bytes, lf_am_sort_native_single_max_comparisons)
+        import miller_io
+        set lf_am_sort_native_single_total to length(lf_am_sort_native_single_rows)
+        set lf_am_sort_native_single_flat_keys to []
+        set lf_am_sort_native_single_flat_numbers to []
+        set lf_am_sort_native_single_flat_groups to []
+        set lf_am_sort_native_single_wrapped to []
+        set lf_am_sort_native_single_key_work to 0
+        set lf_am_sort_native_single_max_key_bytes to 0
+        set lf_am_sort_native_single_index_pos to 0
+        for each lf_am_sort_native_single_row in lf_am_sort_native_single_rows
+            set lf_am_sort_native_single_row_remaining to AM_MAX_SORT_KEY_WORK
+            set lf_am_sort_native_single_total_key_remaining to AM_MAX_SORT_TOTAL_KEY_WORK - lf_am_sort_native_single_key_work
+            if lf_am_sort_native_single_total_key_remaining < lf_am_sort_native_single_row_remaining then
+                set lf_am_sort_native_single_row_remaining to lf_am_sort_native_single_total_key_remaining
+            end
+            set lf_am_sort_native_single_total_work_remaining to lf_am_sort_native_single_max_work - lf_am_sort_native_single_key_work
+            if lf_am_sort_native_single_total_work_remaining < lf_am_sort_native_single_row_remaining then
+                set lf_am_sort_native_single_row_remaining to lf_am_sort_native_single_total_work_remaining
+            end
+            if lf_am_sort_native_single_row_remaining < 0 then
+                give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_native_single_max_work) + " work units)"}
+            end
+            set lf_am_sort_native_single_value to miller_io.mi_cell(lf_am_sort_native_single_row, lf_am_sort_native_single_index)
+            set lf_am_sort_native_single_row_used to 4
+            if lf_am_sort_native_single_numeric is yes then
+                set lf_am_sort_native_single_group to app_miller.am_numeric_sort_group(lf_am_sort_native_single_value)
+                if lf_am_sort_native_single_group is 1 then
+                    set lf_am_sort_native_single_number to app_miller.am_value_number(lf_am_sort_native_single_value)
+                else
+                    set lf_am_sort_native_single_number to 0
+                end
+                append("lf_am_sort_native_single_flat_numbers", lf_am_sort_native_single_number)
+                append("lf_am_sort_native_single_flat_groups", lf_am_sort_native_single_group)
+            else
+                set lf_am_sort_native_single_text_result to miller_io.mi_value_text_checked(lf_am_sort_native_single_value)
+                if lf_am_sort_native_single_text_result.ok is no then
+                    give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_native_single_index_pos + 1) + ": key scan work budget exceeded: " + lf_am_sort_native_single_text_result.message}
+                end
+                set lf_am_sort_native_single_key_text to lf_am_sort_native_single_text_result.value
+                set lf_am_sort_native_single_key_bytes to length(bytes.from_text(lf_am_sort_native_single_key_text))
+                set lf_am_sort_native_single_validation_work to lf_am_sort_native_single_key_bytes * 2
+                if lf_am_sort_native_single_validation_work > lf_am_sort_native_single_row_remaining - lf_am_sort_native_single_row_used then
+                    give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_native_single_index_pos + 1) + ": key scan work budget exceeded: key scan work budget exceeded (max " + to_text(lf_am_sort_native_single_row_remaining) + " work units)"}
+                end
+                if lf_am_sort_native_single_ignore_case is yes then
+                    set lf_am_sort_native_single_fold_result to miller_io.mi_fold_ascii_case_checked(lf_am_sort_native_single_key_text)
+                    if lf_am_sort_native_single_fold_result.ok is no then
+                        give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_native_single_index_pos + 1) + ": key scan work budget exceeded: " + lf_am_sort_native_single_fold_result.message}
+                    end
+                    set lf_am_sort_native_single_key_text to lf_am_sort_native_single_fold_result.value
+                end
+                set lf_am_sort_native_single_encode_work to lf_am_sort_native_single_key_bytes * 2
+                if lf_am_sort_native_single_encode_work > lf_am_sort_native_single_row_remaining - lf_am_sort_native_single_row_used - lf_am_sort_native_single_validation_work then
+                    give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_native_single_index_pos + 1) + ": key scan work budget exceeded: key scan work budget exceeded (max " + to_text(lf_am_sort_native_single_row_remaining) + " work units)"}
+                end
+                set lf_am_sort_native_single_row_used to lf_am_sort_native_single_row_used + lf_am_sort_native_single_validation_work + lf_am_sort_native_single_encode_work
+                if lf_am_sort_native_single_key_bytes > lf_am_sort_native_single_max_key_bytes then
+                    set lf_am_sort_native_single_max_key_bytes to lf_am_sort_native_single_key_bytes
+                end
+                append("lf_am_sort_native_single_flat_keys", lf_am_sort_native_single_key_text)
+            end
+            if lf_am_sort_native_single_row_used > lf_am_sort_native_single_row_remaining then
+                give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_native_single_index_pos + 1) + ": key scan work budget exceeded: key scan work budget exceeded (max " + to_text(lf_am_sort_native_single_row_remaining) + " work units)"}
+            end
+            set lf_am_sort_native_single_key_work to lf_am_sort_native_single_key_work + lf_am_sort_native_single_row_used
+            if lf_am_sort_native_single_key_work > AM_MAX_SORT_TOTAL_KEY_WORK then
+                give back {ok: no, rows: [], message: "sort: total key scan work budget exceeded (max " + to_text(AM_MAX_SORT_TOTAL_KEY_WORK) + " work units)"}
+            end
+            if lf_am_sort_native_single_key_work > lf_am_sort_native_single_max_work then
+                give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_native_single_max_work) + " work units)"}
+            end
+            set lf_am_sort_native_single_index_pos to lf_am_sort_native_single_index_pos + 1
+        end
+        set lf_am_sort_native_single_levels to 0
+        set lf_am_sort_native_single_span to 1
+        while lf_am_sort_native_single_span < lf_am_sort_native_single_total
+            set lf_am_sort_native_single_span to lf_am_sort_native_single_span + lf_am_sort_native_single_span
+            set lf_am_sort_native_single_levels to lf_am_sort_native_single_levels + 1
+        end
+        set lf_am_sort_native_single_worst to lf_am_sort_native_single_total * lf_am_sort_native_single_levels
+        if lf_am_sort_native_single_worst > lf_am_sort_native_single_max_comparisons then
+            give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sort_native_single_max_comparisons) + ")"}
+        end
+        set lf_am_sort_native_single_work_remaining to lf_am_sort_native_single_max_work - lf_am_sort_native_single_key_work
+        if lf_am_sort_native_single_work_remaining < 0 or am_mul_exceeds(lf_am_sort_native_single_worst, AM_SORT_COMPARISON_WORK, lf_am_sort_native_single_work_remaining) is yes then
+            give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_native_single_max_work) + " work units)"}
+        end
+        // Native path delegates ordering to the core stable sort; compared
+        // bytes are not counted incrementally. Bound total key material by the
+        // compare-bytes budget (separate from per-comparison work units).
+        if lf_am_sort_native_single_numeric is no then
+            set lf_am_sort_native_single_total_bytes to 0
+            for each lf_am_sort_native_single_key in lf_am_sort_native_single_flat_keys
+                set lf_am_sort_native_single_total_bytes to lf_am_sort_native_single_total_bytes + length(bytes.from_text(lf_am_sort_native_single_key))
+            end
+            if lf_am_sort_native_single_total_bytes > lf_am_sort_native_single_max_compare_bytes then
+                give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sort_native_single_max_compare_bytes) + " bytes)"}
+            end
+        end
+        set lf_am_sort_native_single_seq to 0
+        while lf_am_sort_native_single_seq < lf_am_sort_native_single_total
+            if lf_am_sort_native_single_numeric is yes then
+                append("lf_am_sort_native_single_wrapped", {am_sort_key: lf_am_sort_native_single_flat_numbers[lf_am_sort_native_single_seq], am_sort_group: lf_am_sort_native_single_flat_groups[lf_am_sort_native_single_seq], am_sort_seq: lf_am_sort_native_single_seq})
+            else
+                append("lf_am_sort_native_single_wrapped", {am_sort_key: lf_am_sort_native_single_flat_keys[lf_am_sort_native_single_seq], am_sort_group: 0, am_sort_seq: lf_am_sort_native_single_seq})
+            end
+            set lf_am_sort_native_single_seq to lf_am_sort_native_single_seq + 1
+        end
+        if lf_am_sort_native_single_numeric is yes then
+            set lf_am_sort_native_single_wrapped to sort(lf_am_sort_native_single_wrapped, "am_sort_key")
+            set lf_am_sort_native_single_wrapped to sort(lf_am_sort_native_single_wrapped, "am_sort_group")
+        else
+            set lf_am_sort_native_single_wrapped to sort(lf_am_sort_native_single_wrapped, "am_sort_key")
+        end
+        if lf_am_sort_native_single_reverse is yes then
+            set lf_am_sort_native_single_descending to []
+            set lf_am_sort_native_single_run_end to length(lf_am_sort_native_single_wrapped)
+            while lf_am_sort_native_single_run_end > 0
+                set lf_am_sort_native_single_run_start to lf_am_sort_native_single_run_end - 1
+                set lf_am_sort_native_single_scan to yes
+                while lf_am_sort_native_single_run_start > 0 and lf_am_sort_native_single_scan is yes
+                    set lf_am_sort_native_single_left to lf_am_sort_native_single_wrapped[lf_am_sort_native_single_run_start - 1]
+                    set lf_am_sort_native_single_right to lf_am_sort_native_single_wrapped[lf_am_sort_native_single_run_end - 1]
+                    set lf_am_sort_native_single_same to yes
+                    if lf_am_sort_native_single_numeric is yes then
+                        if lf_am_sort_native_single_left.am_sort_group is not lf_am_sort_native_single_right.am_sort_group or lf_am_sort_native_single_left.am_sort_key is not lf_am_sort_native_single_right.am_sort_key then
+                            set lf_am_sort_native_single_same to no
+                        end
+                    else
+                        if lf_am_sort_native_single_left.am_sort_key is not lf_am_sort_native_single_right.am_sort_key then
+                            set lf_am_sort_native_single_same to no
+                        end
+                    end
+                    if lf_am_sort_native_single_same is no then
+                        set lf_am_sort_native_single_scan to no
+                    else
+                        set lf_am_sort_native_single_run_start to lf_am_sort_native_single_run_start - 1
+                    end
+                end
+                set lf_am_sort_native_single_cursor to lf_am_sort_native_single_run_start
+                while lf_am_sort_native_single_cursor < lf_am_sort_native_single_run_end
+                    append("lf_am_sort_native_single_descending", lf_am_sort_native_single_wrapped[lf_am_sort_native_single_cursor])
+                    set lf_am_sort_native_single_cursor to lf_am_sort_native_single_cursor + 1
+                end
+                set lf_am_sort_native_single_run_end to lf_am_sort_native_single_run_start
+            end
+            set lf_am_sort_native_single_wrapped to lf_am_sort_native_single_descending
+        end
+        set lf_am_sort_native_single_out to []
+        for each lf_am_sort_native_single_entry in lf_am_sort_native_single_wrapped
+            append("lf_am_sort_native_single_out", lf_am_sort_native_single_rows[lf_am_sort_native_single_entry.am_sort_seq])
+        end
+        give back {ok: yes, rows: lf_am_sort_native_single_out, message: ""}
+    end
+
+    to am_sort_rows_native_budgeted(lf_am_sort_rows_native_budgeted_rows, lf_am_sort_rows_native_budgeted_indexes, lf_am_sort_rows_native_budgeted_flags, lf_am_sort_rows_native_budgeted_reverse, lf_am_sort_rows_native_budgeted_ignore_case, lf_am_sort_rows_native_budgeted_max_work, lf_am_sort_rows_native_budgeted_max_compare_bytes, lf_am_sort_rows_native_budgeted_max_comparisons)
+        import miller_io
+        if length(lf_am_sort_rows_native_budgeted_indexes) is 1 then
+            give back app_miller.am_sort_rows_native_budgeted_single(lf_am_sort_rows_native_budgeted_rows, lf_am_sort_rows_native_budgeted_indexes[0], lf_am_sort_rows_native_budgeted_flags[0], lf_am_sort_rows_native_budgeted_reverse, lf_am_sort_rows_native_budgeted_ignore_case, lf_am_sort_rows_native_budgeted_max_work, lf_am_sort_rows_native_budgeted_max_compare_bytes, lf_am_sort_rows_native_budgeted_max_comparisons)
+        end
+        set lf_am_sort_rows_native_budgeted_total to length(lf_am_sort_rows_native_budgeted_rows)
+        set lf_am_sort_rows_native_budgeted_key_count to length(lf_am_sort_rows_native_budgeted_indexes)
+        set lf_am_sort_rows_native_budgeted_flat_texts to []
+        set lf_am_sort_rows_native_budgeted_flat_numbers to []
+        set lf_am_sort_rows_native_budgeted_flat_groups to []
+        set lf_am_sort_rows_native_budgeted_flat_key_lens to []
+        set lf_am_sort_rows_native_budgeted_key_work to 0
+        set lf_am_sort_rows_native_budgeted_index to 0
+        for each lf_am_sort_rows_native_budgeted_row in lf_am_sort_rows_native_budgeted_rows
+            set lf_am_sort_rows_native_budgeted_row_remaining to AM_MAX_SORT_KEY_WORK
+            set lf_am_sort_rows_native_budgeted_total_key_remaining to AM_MAX_SORT_TOTAL_KEY_WORK - lf_am_sort_rows_native_budgeted_key_work
+            if lf_am_sort_rows_native_budgeted_total_key_remaining < lf_am_sort_rows_native_budgeted_row_remaining then
+                set lf_am_sort_rows_native_budgeted_row_remaining to lf_am_sort_rows_native_budgeted_total_key_remaining
+            end
+            set lf_am_sort_rows_native_budgeted_total_work_remaining to lf_am_sort_rows_native_budgeted_max_work - lf_am_sort_rows_native_budgeted_key_work
+            if lf_am_sort_rows_native_budgeted_total_work_remaining < lf_am_sort_rows_native_budgeted_row_remaining then
+                set lf_am_sort_rows_native_budgeted_row_remaining to lf_am_sort_rows_native_budgeted_total_work_remaining
+            end
+            if lf_am_sort_rows_native_budgeted_row_remaining < 0 then
+                give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_rows_native_budgeted_max_work) + " work units)"}
+            end
+            set lf_am_sort_rows_native_budgeted_row_used to 0
+            set lf_am_sort_rows_native_budgeted_key_no to 0
+            while lf_am_sort_rows_native_budgeted_key_no < lf_am_sort_rows_native_budgeted_key_count
+                set lf_am_sort_rows_native_budgeted_cell_index to lf_am_sort_rows_native_budgeted_indexes[lf_am_sort_rows_native_budgeted_key_no]
+                set lf_am_sort_rows_native_budgeted_value to miller_io.mi_cell(lf_am_sort_rows_native_budgeted_row, lf_am_sort_rows_native_budgeted_cell_index)
+                if lf_am_sort_rows_native_budgeted_flags[lf_am_sort_rows_native_budgeted_key_no] is yes then
+                    set lf_am_sort_rows_native_budgeted_group to app_miller.am_numeric_sort_group(lf_am_sort_rows_native_budgeted_value)
+                    append("lf_am_sort_rows_native_budgeted_flat_groups", lf_am_sort_rows_native_budgeted_group)
+                    if lf_am_sort_rows_native_budgeted_group is 1 then
+                        append("lf_am_sort_rows_native_budgeted_flat_numbers", app_miller.am_value_number(lf_am_sort_rows_native_budgeted_value))
+                    else
+                        append("lf_am_sort_rows_native_budgeted_flat_numbers", 0)
+                    end
+                    append("lf_am_sort_rows_native_budgeted_flat_texts", "")
+                    append("lf_am_sort_rows_native_budgeted_flat_key_lens", 0)
+                else
+                    set lf_am_sort_rows_native_budgeted_key_remaining to lf_am_sort_rows_native_budgeted_row_remaining - lf_am_sort_rows_native_budgeted_row_used
+                    set lf_am_sort_rows_native_budgeted_text_result to miller_io.mi_value_text_checked(lf_am_sort_rows_native_budgeted_value)
+                    if lf_am_sort_rows_native_budgeted_text_result.ok is no then
+                        give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_rows_native_budgeted_index + 1) + ": key scan work budget exceeded: " + lf_am_sort_rows_native_budgeted_text_result.message}
+                    end
+                    set lf_am_sort_rows_native_budgeted_key_text to lf_am_sort_rows_native_budgeted_text_result.value
+                    set lf_am_sort_rows_native_budgeted_key_bytes to length(bytes.from_text(lf_am_sort_rows_native_budgeted_key_text))
+                    set lf_am_sort_rows_native_budgeted_validation_work to lf_am_sort_rows_native_budgeted_key_bytes * 2
+                    if lf_am_sort_rows_native_budgeted_validation_work > lf_am_sort_rows_native_budgeted_key_remaining then
+                        give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_rows_native_budgeted_index + 1) + ": key scan work budget exceeded: key scan work budget exceeded (max " + to_text(lf_am_sort_rows_native_budgeted_key_remaining) + " work units)"}
+                    end
+                    if lf_am_sort_rows_native_budgeted_ignore_case is yes then
+                        set lf_am_sort_rows_native_budgeted_fold_result to miller_io.mi_fold_ascii_case_checked(lf_am_sort_rows_native_budgeted_key_text)
+                        if lf_am_sort_rows_native_budgeted_fold_result.ok is no then
+                            give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_rows_native_budgeted_index + 1) + ": key scan work budget exceeded: " + lf_am_sort_rows_native_budgeted_fold_result.message}
+                        end
+                        set lf_am_sort_rows_native_budgeted_key_text to lf_am_sort_rows_native_budgeted_fold_result.value
+                    end
+                    set lf_am_sort_rows_native_budgeted_encode_work to lf_am_sort_rows_native_budgeted_key_bytes * 2
+                    if lf_am_sort_rows_native_budgeted_encode_work > lf_am_sort_rows_native_budgeted_key_remaining - lf_am_sort_rows_native_budgeted_validation_work then
+                        give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_rows_native_budgeted_index + 1) + ": key scan work budget exceeded: key scan work budget exceeded (max " + to_text(lf_am_sort_rows_native_budgeted_key_remaining) + " work units)"}
+                    end
+                    set lf_am_sort_rows_native_budgeted_row_used to lf_am_sort_rows_native_budgeted_row_used + lf_am_sort_rows_native_budgeted_validation_work + lf_am_sort_rows_native_budgeted_encode_work
+                    append("lf_am_sort_rows_native_budgeted_flat_groups", 0)
+                    append("lf_am_sort_rows_native_budgeted_flat_numbers", 0)
+                    append("lf_am_sort_rows_native_budgeted_flat_texts", lf_am_sort_rows_native_budgeted_key_text)
+                    append("lf_am_sort_rows_native_budgeted_flat_key_lens", lf_am_sort_rows_native_budgeted_key_bytes)
+                end
+                set lf_am_sort_rows_native_budgeted_key_no to lf_am_sort_rows_native_budgeted_key_no + 1
+            end
+            set lf_am_sort_rows_native_budgeted_structure_cost to lf_am_sort_rows_native_budgeted_key_count * 4
+            if lf_am_sort_rows_native_budgeted_structure_cost > lf_am_sort_rows_native_budgeted_row_remaining - lf_am_sort_rows_native_budgeted_row_used then
+                give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_rows_native_budgeted_index + 1) + ": key scan work budget exceeded: key scan work budget exceeded (max " + to_text(lf_am_sort_rows_native_budgeted_row_remaining) + " work units)"}
+            end
+            set lf_am_sort_rows_native_budgeted_row_used to lf_am_sort_rows_native_budgeted_row_used + lf_am_sort_rows_native_budgeted_structure_cost
+            set lf_am_sort_rows_native_budgeted_key_work to lf_am_sort_rows_native_budgeted_key_work + lf_am_sort_rows_native_budgeted_row_used
+            if lf_am_sort_rows_native_budgeted_key_work > AM_MAX_SORT_TOTAL_KEY_WORK then
+                give back {ok: no, rows: [], message: "sort: total key scan work budget exceeded (max " + to_text(AM_MAX_SORT_TOTAL_KEY_WORK) + " work units)"}
+            end
+            if lf_am_sort_rows_native_budgeted_key_work > lf_am_sort_rows_native_budgeted_max_work then
+                give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_rows_native_budgeted_max_work) + " work units)"}
+            end
+            set lf_am_sort_rows_native_budgeted_index to lf_am_sort_rows_native_budgeted_index + 1
+        end
+        set lf_am_sort_rows_native_budgeted_levels to 0
+        set lf_am_sort_rows_native_budgeted_span to 1
+        while lf_am_sort_rows_native_budgeted_span < lf_am_sort_rows_native_budgeted_total
+            set lf_am_sort_rows_native_budgeted_span to lf_am_sort_rows_native_budgeted_span + lf_am_sort_rows_native_budgeted_span
+            set lf_am_sort_rows_native_budgeted_levels to lf_am_sort_rows_native_budgeted_levels + 1
+        end
+        // Conservative comparison bound for a stable comparison sort.
+        set lf_am_sort_rows_native_budgeted_worst to lf_am_sort_rows_native_budgeted_total * lf_am_sort_rows_native_budgeted_levels
+        if lf_am_sort_rows_native_budgeted_worst > lf_am_sort_rows_native_budgeted_max_comparisons then
+            give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sort_rows_native_budgeted_max_comparisons) + ")"}
+        end
+        set lf_am_sort_rows_native_budgeted_work_remaining to lf_am_sort_rows_native_budgeted_max_work - lf_am_sort_rows_native_budgeted_key_work
+        if lf_am_sort_rows_native_budgeted_work_remaining < 0 or am_mul_exceeds(lf_am_sort_rows_native_budgeted_worst, AM_SORT_COMPARISON_WORK, lf_am_sort_rows_native_budgeted_work_remaining) is yes then
+            give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_rows_native_budgeted_max_work) + " work units)"}
+        end
+        // Native path delegates ordering to the core stable sort; compared
+        // bytes are not counted incrementally. Bound total key material by the
+        // compare-bytes budget (separate from per-comparison work units).
+        set lf_am_sort_rows_native_budgeted_total_bytes to 0
+        for each lf_am_sort_rows_native_budgeted_key_len in lf_am_sort_rows_native_budgeted_flat_key_lens
+            set lf_am_sort_rows_native_budgeted_total_bytes to lf_am_sort_rows_native_budgeted_total_bytes + lf_am_sort_rows_native_budgeted_key_len
+        end
+        if lf_am_sort_rows_native_budgeted_total_bytes > lf_am_sort_rows_native_budgeted_max_compare_bytes then
+            give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sort_rows_native_budgeted_max_compare_bytes) + " bytes)"}
+        end
+        // Native stable multi-pass sort from least-significant key to most.
+        // Ordered entries are lightweight original seq indexes; flat key arrays
+        // keep every access O(1) without copying decorated payloads.
+        set lf_am_sort_rows_native_budgeted_ordered to []
+        set lf_am_sort_rows_native_budgeted_seq to 0
+        while lf_am_sort_rows_native_budgeted_seq < lf_am_sort_rows_native_budgeted_total
+            append("lf_am_sort_rows_native_budgeted_ordered", lf_am_sort_rows_native_budgeted_seq)
+            set lf_am_sort_rows_native_budgeted_seq to lf_am_sort_rows_native_budgeted_seq + 1
+        end
+        set lf_am_sort_rows_native_budgeted_pass to lf_am_sort_rows_native_budgeted_key_count - 1
+        while lf_am_sort_rows_native_budgeted_pass >= 0
+            if lf_am_sort_rows_native_budgeted_flags[lf_am_sort_rows_native_budgeted_pass] is yes then
+                set lf_am_sort_rows_native_budgeted_wrapped to []
+                for each lf_am_sort_rows_native_budgeted_item in lf_am_sort_rows_native_budgeted_ordered
+                    append("lf_am_sort_rows_native_budgeted_wrapped", {am_sort_key: lf_am_sort_rows_native_budgeted_flat_numbers[lf_am_sort_rows_native_budgeted_item * lf_am_sort_rows_native_budgeted_key_count + lf_am_sort_rows_native_budgeted_pass], am_sort_seq: lf_am_sort_rows_native_budgeted_item})
+                end
+                set lf_am_sort_rows_native_budgeted_wrapped to sort(lf_am_sort_rows_native_budgeted_wrapped, "am_sort_key")
+                set lf_am_sort_rows_native_budgeted_grouped to []
+                for each lf_am_sort_rows_native_budgeted_entry in lf_am_sort_rows_native_budgeted_wrapped
+                    append("lf_am_sort_rows_native_budgeted_grouped", {am_sort_key: lf_am_sort_rows_native_budgeted_flat_groups[lf_am_sort_rows_native_budgeted_entry.am_sort_seq * lf_am_sort_rows_native_budgeted_key_count + lf_am_sort_rows_native_budgeted_pass], am_sort_seq: lf_am_sort_rows_native_budgeted_entry.am_sort_seq})
+                end
+                set lf_am_sort_rows_native_budgeted_grouped to sort(lf_am_sort_rows_native_budgeted_grouped, "am_sort_key")
+                set lf_am_sort_rows_native_budgeted_ordered to []
+                for each lf_am_sort_rows_native_budgeted_entry in lf_am_sort_rows_native_budgeted_grouped
+                    append("lf_am_sort_rows_native_budgeted_ordered", lf_am_sort_rows_native_budgeted_entry.am_sort_seq)
+                end
+            else
+                set lf_am_sort_rows_native_budgeted_wrapped to []
+                for each lf_am_sort_rows_native_budgeted_item in lf_am_sort_rows_native_budgeted_ordered
+                    append("lf_am_sort_rows_native_budgeted_wrapped", {am_sort_key: lf_am_sort_rows_native_budgeted_flat_texts[lf_am_sort_rows_native_budgeted_item * lf_am_sort_rows_native_budgeted_key_count + lf_am_sort_rows_native_budgeted_pass], am_sort_seq: lf_am_sort_rows_native_budgeted_item})
+                end
+                set lf_am_sort_rows_native_budgeted_wrapped to sort(lf_am_sort_rows_native_budgeted_wrapped, "am_sort_key")
+                set lf_am_sort_rows_native_budgeted_ordered to []
+                for each lf_am_sort_rows_native_budgeted_entry in lf_am_sort_rows_native_budgeted_wrapped
+                    append("lf_am_sort_rows_native_budgeted_ordered", lf_am_sort_rows_native_budgeted_entry.am_sort_seq)
+                end
+            end
+            set lf_am_sort_rows_native_budgeted_pass to lf_am_sort_rows_native_budgeted_pass - 1
+        end
+        if lf_am_sort_rows_native_budgeted_reverse is yes then
+            // Descending order: iterate equal-key runs from highest to lowest,
+            // preserving ascending seq order inside each stable tie run.
+            set lf_am_sort_rows_native_budgeted_descending to []
+            set lf_am_sort_rows_native_budgeted_run_end to length(lf_am_sort_rows_native_budgeted_ordered)
+            while lf_am_sort_rows_native_budgeted_run_end > 0
+                set lf_am_sort_rows_native_budgeted_run_start to lf_am_sort_rows_native_budgeted_run_end - 1
+                set lf_am_sort_rows_native_budgeted_scan to yes
+                while lf_am_sort_rows_native_budgeted_run_start > 0 and lf_am_sort_rows_native_budgeted_scan is yes
+                    set lf_am_sort_rows_native_budgeted_same to yes
+                    set lf_am_sort_rows_native_budgeted_cmp_key to 0
+                    while lf_am_sort_rows_native_budgeted_cmp_key < lf_am_sort_rows_native_budgeted_key_count
+                        set lf_am_sort_rows_native_budgeted_left_seq to lf_am_sort_rows_native_budgeted_ordered[lf_am_sort_rows_native_budgeted_run_start - 1]
+                        set lf_am_sort_rows_native_budgeted_right_seq to lf_am_sort_rows_native_budgeted_ordered[lf_am_sort_rows_native_budgeted_run_end - 1]
+                        set lf_am_sort_rows_native_budgeted_left_flat to lf_am_sort_rows_native_budgeted_left_seq * lf_am_sort_rows_native_budgeted_key_count + lf_am_sort_rows_native_budgeted_cmp_key
+                        set lf_am_sort_rows_native_budgeted_right_flat to lf_am_sort_rows_native_budgeted_right_seq * lf_am_sort_rows_native_budgeted_key_count + lf_am_sort_rows_native_budgeted_cmp_key
+                        if lf_am_sort_rows_native_budgeted_flags[lf_am_sort_rows_native_budgeted_cmp_key] is yes then
+                            if lf_am_sort_rows_native_budgeted_flat_groups[lf_am_sort_rows_native_budgeted_left_flat] is not lf_am_sort_rows_native_budgeted_flat_groups[lf_am_sort_rows_native_budgeted_right_flat] or lf_am_sort_rows_native_budgeted_flat_numbers[lf_am_sort_rows_native_budgeted_left_flat] is not lf_am_sort_rows_native_budgeted_flat_numbers[lf_am_sort_rows_native_budgeted_right_flat] then
+                                set lf_am_sort_rows_native_budgeted_same to no
+                            end
+                        else
+                            if lf_am_sort_rows_native_budgeted_flat_texts[lf_am_sort_rows_native_budgeted_left_flat] is not lf_am_sort_rows_native_budgeted_flat_texts[lf_am_sort_rows_native_budgeted_right_flat] then
+                                set lf_am_sort_rows_native_budgeted_same to no
+                            end
+                        end
+                        if lf_am_sort_rows_native_budgeted_same is no then
+                            set lf_am_sort_rows_native_budgeted_cmp_key to lf_am_sort_rows_native_budgeted_key_count
+                        else
+                            set lf_am_sort_rows_native_budgeted_cmp_key to lf_am_sort_rows_native_budgeted_cmp_key + 1
+                        end
+                    end
+                    if lf_am_sort_rows_native_budgeted_same is no then
+                        set lf_am_sort_rows_native_budgeted_scan to no
+                    else
+                        set lf_am_sort_rows_native_budgeted_run_start to lf_am_sort_rows_native_budgeted_run_start - 1
+                    end
+                end
+                set lf_am_sort_rows_native_budgeted_cursor to lf_am_sort_rows_native_budgeted_run_start
+                while lf_am_sort_rows_native_budgeted_cursor < lf_am_sort_rows_native_budgeted_run_end
+                    append("lf_am_sort_rows_native_budgeted_descending", lf_am_sort_rows_native_budgeted_ordered[lf_am_sort_rows_native_budgeted_cursor])
+                    set lf_am_sort_rows_native_budgeted_cursor to lf_am_sort_rows_native_budgeted_cursor + 1
+                end
+                set lf_am_sort_rows_native_budgeted_run_end to lf_am_sort_rows_native_budgeted_run_start
+            end
+            set lf_am_sort_rows_native_budgeted_ordered to lf_am_sort_rows_native_budgeted_descending
+        end
+        set lf_am_sort_rows_native_budgeted_out to []
+        for each lf_am_sort_rows_native_budgeted_item in lf_am_sort_rows_native_budgeted_ordered
+            append("lf_am_sort_rows_native_budgeted_out", lf_am_sort_rows_native_budgeted_rows[lf_am_sort_rows_native_budgeted_item])
+        end
+        give back {ok: yes, rows: lf_am_sort_rows_native_budgeted_out, message: ""}
+    end
+
+    to am_sort_rows_budgeted(lf_am_sort_rows_budgeted_rows, lf_am_sort_rows_budgeted_indexes, lf_am_sort_rows_budgeted_flags, lf_am_sort_rows_budgeted_reverse, lf_am_sort_rows_budgeted_ignore_case, lf_am_sort_rows_budgeted_max_work, lf_am_sort_rows_budgeted_max_compare_bytes, lf_am_sort_rows_budgeted_max_comparisons)
+        import miller_io
+        if is_list(lf_am_sort_rows_budgeted_rows) is no then
             give back {ok: no, rows: [], message: "sort: rows must be a list"}
         end
-        if lf_am_sort_rows_reverse is not yes and lf_am_sort_rows_reverse is not no then
+        if lf_am_sort_rows_budgeted_reverse is not yes and lf_am_sort_rows_budgeted_reverse is not no then
             give back {ok: no, rows: [], message: "sort: reverse flag must be boolean"}
         end
-        if lf_am_sort_rows_ignore_case is not yes and lf_am_sort_rows_ignore_case is not no then
+        if lf_am_sort_rows_budgeted_ignore_case is not yes and lf_am_sort_rows_budgeted_ignore_case is not no then
             give back {ok: no, rows: [], message: "sort: ignore-case flag must be boolean"}
         end
-        if is_list(lf_am_sort_rows_indexes) is no or is_list(lf_am_sort_rows_flags) is no then
+        if is_list(lf_am_sort_rows_budgeted_indexes) is no or is_list(lf_am_sort_rows_budgeted_flags) is no then
             give back {ok: no, rows: [], message: "sort: key indexes and flags must be lists"}
         end
-        if length(lf_am_sort_rows_indexes) is not length(lf_am_sort_rows_flags) then
+        if length(lf_am_sort_rows_budgeted_indexes) is not length(lf_am_sort_rows_budgeted_flags) then
             give back {ok: no, rows: [], message: "sort: key indexes and flags lengths do not match"}
         end
-        for each lf_am_sort_rows_flag in lf_am_sort_rows_flags
-            if lf_am_sort_rows_flag is not yes and lf_am_sort_rows_flag is not no then
+        if miller_io.mi_is_finite_integer(lf_am_sort_rows_budgeted_max_work) is no or lf_am_sort_rows_budgeted_max_work < 0 or miller_io.mi_is_finite_integer(lf_am_sort_rows_budgeted_max_compare_bytes) is no or lf_am_sort_rows_budgeted_max_compare_bytes < 0 or miller_io.mi_is_finite_integer(lf_am_sort_rows_budgeted_max_comparisons) is no or lf_am_sort_rows_budgeted_max_comparisons < 0 then
+            give back {ok: no, rows: [], message: "sort: work budget is invalid"}
+        end
+        for each lf_am_sort_rows_budgeted_flag in lf_am_sort_rows_budgeted_flags
+            if lf_am_sort_rows_budgeted_flag is not yes and lf_am_sort_rows_budgeted_flag is not no then
                 give back {ok: no, rows: [], message: "sort: flags must contain only booleans"}
             end
         end
-        set lf_am_sort_rows_comparisons to 0
-        set lf_am_sort_rows_compared_bytes to 0
-        set lf_am_sort_rows_key_work to 0
-        set lf_am_sort_rows_work to []
-        set lf_am_sort_rows_index to 0
-        for each lf_am_sort_rows_row in lf_am_sort_rows_rows
-            set lf_am_sort_rows_key_remaining to AM_MAX_SORT_KEY_WORK - lf_am_sort_rows_key_work
-            set lf_am_sort_rows_total_remaining to AM_MAX_SORT_WORK - lf_am_sort_rows_key_work - lf_am_sort_rows_compared_bytes
-            if lf_am_sort_rows_total_remaining < lf_am_sort_rows_key_remaining then
-                set lf_am_sort_rows_key_remaining to lf_am_sort_rows_total_remaining
-            end
-            set lf_am_sort_rows_keys_result to app_miller.am_sort_row_keys_budgeted(lf_am_sort_rows_row, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_ignore_case, lf_am_sort_rows_key_remaining)
-            if lf_am_sort_rows_keys_result.ok is no then
-                give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_rows_index + 1) + ": key scan work budget exceeded (max " + to_text(AM_MAX_SORT_KEY_WORK) + " work units): " + lf_am_sort_rows_keys_result.message}
-            end
-            set lf_am_sort_rows_key_work to lf_am_sort_rows_key_work + lf_am_sort_rows_keys_result.work
-            if lf_am_sort_rows_key_work > AM_MAX_SORT_KEY_WORK then
-                give back {ok: no, rows: [], message: "sort: key scan work budget exceeded (max " + to_text(AM_MAX_SORT_KEY_WORK) + " work units)"}
-            end
-            if lf_am_sort_rows_key_work + lf_am_sort_rows_compared_bytes > AM_MAX_SORT_WORK then
-                give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(AM_MAX_SORT_WORK) + " work units)"}
-            end
-            set lf_am_sort_rows_keys to lf_am_sort_rows_keys_result.keys
-            append("lf_am_sort_rows_work", {row: lf_am_sort_rows_row, seq: lf_am_sort_rows_index, groups: lf_am_sort_rows_keys.groups, numbers: lf_am_sort_rows_keys.numbers, texts: lf_am_sort_rows_keys.texts, key_bytes: lf_am_sort_rows_keys.key_bytes})
-            set lf_am_sort_rows_index to lf_am_sort_rows_index + 1
+        if length(lf_am_sort_rows_budgeted_rows) >= AM_SORT_NATIVE_THRESHOLD and length(lf_am_sort_rows_budgeted_rows) > 1 then
+            give back app_miller.am_sort_rows_native_budgeted(lf_am_sort_rows_budgeted_rows, lf_am_sort_rows_budgeted_indexes, lf_am_sort_rows_budgeted_flags, lf_am_sort_rows_budgeted_reverse, lf_am_sort_rows_budgeted_ignore_case, lf_am_sort_rows_budgeted_max_work, lf_am_sort_rows_budgeted_max_compare_bytes, lf_am_sort_rows_budgeted_max_comparisons)
         end
-        set lf_am_sort_rows_total to length(lf_am_sort_rows_work)
-        set lf_am_sort_rows_width to 1
-        while lf_am_sort_rows_width < lf_am_sort_rows_total
-            set lf_am_sort_rows_merged to []
-            set lf_am_sort_rows_start to 0
-            while lf_am_sort_rows_start < lf_am_sort_rows_total
-                set lf_am_sort_rows_middle to lf_am_sort_rows_start + lf_am_sort_rows_width
-                if lf_am_sort_rows_middle > lf_am_sort_rows_total then
-                    set lf_am_sort_rows_middle to lf_am_sort_rows_total
+        set lf_am_sort_rows_budgeted_comparisons to 0
+        set lf_am_sort_rows_budgeted_compared_bytes to 0
+        set lf_am_sort_rows_budgeted_key_work to 0
+        set lf_am_sort_rows_budgeted_work to []
+        set lf_am_sort_rows_budgeted_index to 0
+        for each lf_am_sort_rows_budgeted_row in lf_am_sort_rows_budgeted_rows
+            set lf_am_sort_rows_budgeted_key_remaining to AM_MAX_SORT_KEY_WORK
+            set lf_am_sort_rows_budgeted_total_key_remaining to AM_MAX_SORT_TOTAL_KEY_WORK - lf_am_sort_rows_budgeted_key_work
+            if lf_am_sort_rows_budgeted_total_key_remaining < lf_am_sort_rows_budgeted_key_remaining then
+                set lf_am_sort_rows_budgeted_key_remaining to lf_am_sort_rows_budgeted_total_key_remaining
+            end
+            set lf_am_sort_rows_budgeted_total_work_remaining to lf_am_sort_rows_budgeted_max_work - lf_am_sort_rows_budgeted_key_work
+            if lf_am_sort_rows_budgeted_total_work_remaining < lf_am_sort_rows_budgeted_key_remaining then
+                set lf_am_sort_rows_budgeted_key_remaining to lf_am_sort_rows_budgeted_total_work_remaining
+            end
+            if lf_am_sort_rows_budgeted_key_remaining < 0 then
+                give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_rows_budgeted_max_work) + " work units)"}
+            end
+            set lf_am_sort_rows_budgeted_keys_result to app_miller.am_sort_row_keys_budgeted(lf_am_sort_rows_budgeted_row, lf_am_sort_rows_budgeted_indexes, lf_am_sort_rows_budgeted_flags, lf_am_sort_rows_budgeted_ignore_case, lf_am_sort_rows_budgeted_key_remaining)
+            if lf_am_sort_rows_budgeted_keys_result.ok is no then
+                give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_rows_budgeted_index + 1) + ": key scan work budget exceeded: " + lf_am_sort_rows_budgeted_keys_result.message}
+            end
+            set lf_am_sort_rows_budgeted_key_work to lf_am_sort_rows_budgeted_key_work + lf_am_sort_rows_budgeted_keys_result.work
+            if lf_am_sort_rows_budgeted_key_work > AM_MAX_SORT_TOTAL_KEY_WORK then
+                give back {ok: no, rows: [], message: "sort: total key scan work budget exceeded (max " + to_text(AM_MAX_SORT_TOTAL_KEY_WORK) + " work units)"}
+            end
+            if lf_am_sort_rows_budgeted_key_work > lf_am_sort_rows_budgeted_max_work then
+                give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_rows_budgeted_max_work) + " work units)"}
+            end
+            set lf_am_sort_rows_budgeted_keys to lf_am_sort_rows_budgeted_keys_result.keys
+            append("lf_am_sort_rows_budgeted_work", {row: lf_am_sort_rows_budgeted_row, seq: lf_am_sort_rows_budgeted_index, groups: lf_am_sort_rows_budgeted_keys.groups, numbers: lf_am_sort_rows_budgeted_keys.numbers, texts: lf_am_sort_rows_budgeted_keys.texts, key_bytes: lf_am_sort_rows_budgeted_keys.key_bytes})
+            set lf_am_sort_rows_budgeted_index to lf_am_sort_rows_budgeted_index + 1
+        end
+        set lf_am_sort_rows_budgeted_total to length(lf_am_sort_rows_budgeted_work)
+        set lf_am_sort_rows_budgeted_width to 1
+        while lf_am_sort_rows_budgeted_width < lf_am_sort_rows_budgeted_total
+            set lf_am_sort_rows_budgeted_merged to []
+            set lf_am_sort_rows_budgeted_start to 0
+            while lf_am_sort_rows_budgeted_start < lf_am_sort_rows_budgeted_total
+                set lf_am_sort_rows_budgeted_middle to lf_am_sort_rows_budgeted_start + lf_am_sort_rows_budgeted_width
+                if lf_am_sort_rows_budgeted_middle > lf_am_sort_rows_budgeted_total then
+                    set lf_am_sort_rows_budgeted_middle to lf_am_sort_rows_budgeted_total
                 end
-                set lf_am_sort_rows_stop to lf_am_sort_rows_start + lf_am_sort_rows_width + lf_am_sort_rows_width
-                if lf_am_sort_rows_stop > lf_am_sort_rows_total then
-                    set lf_am_sort_rows_stop to lf_am_sort_rows_total
+                set lf_am_sort_rows_budgeted_stop to lf_am_sort_rows_budgeted_start + lf_am_sort_rows_budgeted_width + lf_am_sort_rows_budgeted_width
+                if lf_am_sort_rows_budgeted_stop > lf_am_sort_rows_budgeted_total then
+                    set lf_am_sort_rows_budgeted_stop to lf_am_sort_rows_budgeted_total
                 end
-                set lf_am_sort_rows_left to lf_am_sort_rows_start
-                set lf_am_sort_rows_right to lf_am_sort_rows_middle
-                while lf_am_sort_rows_left < lf_am_sort_rows_middle and lf_am_sort_rows_right < lf_am_sort_rows_stop
-                    if lf_am_sort_rows_comparisons >= AM_MAX_SORT_COMPARISONS then
-                        give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(AM_MAX_SORT_COMPARISONS) + ")"}
+                set lf_am_sort_rows_budgeted_left to lf_am_sort_rows_budgeted_start
+                set lf_am_sort_rows_budgeted_right to lf_am_sort_rows_budgeted_middle
+                while lf_am_sort_rows_budgeted_left < lf_am_sort_rows_budgeted_middle and lf_am_sort_rows_budgeted_right < lf_am_sort_rows_budgeted_stop
+                    if lf_am_sort_rows_budgeted_comparisons >= lf_am_sort_rows_budgeted_max_comparisons then
+                        give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sort_rows_budgeted_max_comparisons) + ")"}
                     end
-                    set lf_am_sort_rows_comparisons to lf_am_sort_rows_comparisons + 1
-                    set lf_am_sort_rows_compare_remaining to AM_MAX_SORT_COMPARE_BYTES - lf_am_sort_rows_compared_bytes
-                    set lf_am_sort_rows_total_remaining to AM_MAX_SORT_WORK - lf_am_sort_rows_key_work - lf_am_sort_rows_compared_bytes
-                    if lf_am_sort_rows_total_remaining < lf_am_sort_rows_compare_remaining then
-                        set lf_am_sort_rows_compare_remaining to lf_am_sort_rows_total_remaining
+                    set lf_am_sort_rows_budgeted_next_comparisons to lf_am_sort_rows_budgeted_comparisons + 1
+                    set lf_am_sort_rows_budgeted_work_remaining to lf_am_sort_rows_budgeted_max_work - lf_am_sort_rows_budgeted_key_work
+                    if am_mul_exceeds(lf_am_sort_rows_budgeted_next_comparisons, AM_SORT_COMPARISON_WORK, lf_am_sort_rows_budgeted_work_remaining) is yes then
+                        give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(lf_am_sort_rows_budgeted_max_work) + " work units)"}
                     end
-                    set lf_am_sort_rows_compared to app_miller.am_compare_decorated_rows_trusted(lf_am_sort_rows_work[lf_am_sort_rows_left], lf_am_sort_rows_work[lf_am_sort_rows_right], lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_compare_remaining)
-                    if lf_am_sort_rows_compared.ok is no then
-                        give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(AM_MAX_SORT_COMPARE_BYTES) + " bytes): " + lf_am_sort_rows_compared.message}
+                    set lf_am_sort_rows_budgeted_comparisons to lf_am_sort_rows_budgeted_next_comparisons
+                    set lf_am_sort_rows_budgeted_compare_remaining to lf_am_sort_rows_budgeted_max_compare_bytes - lf_am_sort_rows_budgeted_compared_bytes
+                    set lf_am_sort_rows_budgeted_compared to app_miller.am_compare_decorated_rows_trusted(lf_am_sort_rows_budgeted_work[lf_am_sort_rows_budgeted_left], lf_am_sort_rows_budgeted_work[lf_am_sort_rows_budgeted_right], lf_am_sort_rows_budgeted_flags, lf_am_sort_rows_budgeted_reverse, lf_am_sort_rows_budgeted_compare_remaining)
+                    if lf_am_sort_rows_budgeted_compared.ok is no then
+                        give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sort_rows_budgeted_max_compare_bytes) + " bytes): " + lf_am_sort_rows_budgeted_compared.message}
                     end
-                    set lf_am_sort_rows_compared_bytes to lf_am_sort_rows_compared_bytes + lf_am_sort_rows_compared.bytes
-                    if lf_am_sort_rows_compared_bytes > AM_MAX_SORT_COMPARE_BYTES then
-                        give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(AM_MAX_SORT_COMPARE_BYTES) + " bytes)"}
+                    set lf_am_sort_rows_budgeted_compared_bytes to lf_am_sort_rows_budgeted_compared_bytes + lf_am_sort_rows_budgeted_compared.bytes
+                    if lf_am_sort_rows_budgeted_compared_bytes > lf_am_sort_rows_budgeted_max_compare_bytes then
+                        give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(lf_am_sort_rows_budgeted_max_compare_bytes) + " bytes)"}
                     end
-                    if lf_am_sort_rows_key_work + lf_am_sort_rows_compared_bytes > AM_MAX_SORT_WORK then
-                        give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(AM_MAX_SORT_WORK) + " work units)"}
-                    end
-                    set lf_am_sort_rows_comparison to lf_am_sort_rows_compared.cmp
-                    if lf_am_sort_rows_comparison <= 0 then
-                        append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_left])
-                        set lf_am_sort_rows_left to lf_am_sort_rows_left + 1
+                    set lf_am_sort_rows_budgeted_comparison to lf_am_sort_rows_budgeted_compared.cmp
+                    if lf_am_sort_rows_budgeted_comparison <= 0 then
+                        append("lf_am_sort_rows_budgeted_merged", lf_am_sort_rows_budgeted_work[lf_am_sort_rows_budgeted_left])
+                        set lf_am_sort_rows_budgeted_left to lf_am_sort_rows_budgeted_left + 1
                     else
-                        append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_right])
-                        set lf_am_sort_rows_right to lf_am_sort_rows_right + 1
+                        append("lf_am_sort_rows_budgeted_merged", lf_am_sort_rows_budgeted_work[lf_am_sort_rows_budgeted_right])
+                        set lf_am_sort_rows_budgeted_right to lf_am_sort_rows_budgeted_right + 1
                     end
                 end
-                while lf_am_sort_rows_left < lf_am_sort_rows_middle
-                    append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_left])
-                    set lf_am_sort_rows_left to lf_am_sort_rows_left + 1
+                while lf_am_sort_rows_budgeted_left < lf_am_sort_rows_budgeted_middle
+                    append("lf_am_sort_rows_budgeted_merged", lf_am_sort_rows_budgeted_work[lf_am_sort_rows_budgeted_left])
+                    set lf_am_sort_rows_budgeted_left to lf_am_sort_rows_budgeted_left + 1
                 end
-                while lf_am_sort_rows_right < lf_am_sort_rows_stop
-                    append("lf_am_sort_rows_merged", lf_am_sort_rows_work[lf_am_sort_rows_right])
-                    set lf_am_sort_rows_right to lf_am_sort_rows_right + 1
+                while lf_am_sort_rows_budgeted_right < lf_am_sort_rows_budgeted_stop
+                    append("lf_am_sort_rows_budgeted_merged", lf_am_sort_rows_budgeted_work[lf_am_sort_rows_budgeted_right])
+                    set lf_am_sort_rows_budgeted_right to lf_am_sort_rows_budgeted_right + 1
                 end
-                set lf_am_sort_rows_start to lf_am_sort_rows_stop
+                set lf_am_sort_rows_budgeted_start to lf_am_sort_rows_budgeted_stop
             end
-            set lf_am_sort_rows_work to lf_am_sort_rows_merged
-            set lf_am_sort_rows_width to lf_am_sort_rows_width + lf_am_sort_rows_width
+            set lf_am_sort_rows_budgeted_work to lf_am_sort_rows_budgeted_merged
+            set lf_am_sort_rows_budgeted_width to lf_am_sort_rows_budgeted_width + lf_am_sort_rows_budgeted_width
         end
-        set lf_am_sort_rows_out to []
-        for each lf_am_sort_rows_item in lf_am_sort_rows_work
-            append("lf_am_sort_rows_out", lf_am_sort_rows_item.row)
+        set lf_am_sort_rows_budgeted_out to []
+        for each lf_am_sort_rows_budgeted_item in lf_am_sort_rows_budgeted_work
+            append("lf_am_sort_rows_budgeted_out", lf_am_sort_rows_budgeted_item.row)
         end
-        give back {ok: yes, rows: lf_am_sort_rows_out, message: ""}
+        give back {ok: yes, rows: lf_am_sort_rows_budgeted_out, message: ""}
+    end
+
+    to am_sort_rows(lf_am_sort_rows_rows, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_ignore_case)
+        give back app_miller.am_sort_rows_budgeted(lf_am_sort_rows_rows, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_ignore_case, AM_MAX_SORT_WORK, AM_MAX_SORT_COMPARE_BYTES, AM_MAX_SORT_COMPARISONS)
     end
 
     to am_apply_sort(lf_am_apply_sort_table, lf_am_apply_sort_verb)
@@ -2348,7 +2942,43 @@ module app_miller
         if am_mul_exceeds(length(lf_am_apply_sort_table.rows), length(lf_am_apply_sort_table.headers), AM_MAX_SORT_CELLS) is yes then
             give back {ok: no, table: lf_am_apply_sort_table, message: "sort: input has too many values (max " + to_text(AM_MAX_SORT_CELLS) + ")"}
         end
-        set lf_am_apply_sort_resolved to am_resolve_fields_bounded(lf_am_apply_sort_table.headers, lf_am_apply_sort_verb.fields, AM_MAX_SORT_KEYS)
+        // Put rejects numeric assignment targets that are not literal headers
+        // but resolve positionally; sort uses the same field resolver, so reject
+        // the equivalent numeric-name ambiguity explicitly instead of silently
+        // treating "2" as a positional reference when the caller meant a name.
+        set lf_am_apply_sort_header_map to collections.defaultdict(-1)
+        set lf_am_apply_sort_header_i to 0
+        while lf_am_apply_sort_header_i < length(lf_am_apply_sort_table.headers)
+            set lf_am_apply_sort_header_key to to_text(lf_am_apply_sort_table.headers[lf_am_apply_sort_header_i])
+            if collections.get(lf_am_apply_sort_header_map, lf_am_apply_sort_header_key).value is -1 then
+                set lf_am_apply_sort_header_map to collections.put(lf_am_apply_sort_header_map, lf_am_apply_sort_header_key, lf_am_apply_sort_header_i)
+            end
+            set lf_am_apply_sort_header_i to lf_am_apply_sort_header_i + 1
+        end
+        set lf_am_apply_sort_guard_split to app_miller.am_split_spec(lf_am_apply_sort_verb.fields, ",")
+        if lf_am_apply_sort_guard_split.ok is yes then
+            for each lf_am_apply_sort_guard_raw in lf_am_apply_sort_guard_split.parts
+                set lf_am_apply_sort_guard_unescaped to app_miller.am_unescape_token(text.trim(lf_am_apply_sort_guard_raw))
+                if lf_am_apply_sort_guard_unescaped.ok is yes then
+                    set lf_am_apply_sort_guard_token to lf_am_apply_sort_guard_unescaped.value
+                    if miller_io.mi_is_unsigned_digits_text(lf_am_apply_sort_guard_token) is yes and collections.get(lf_am_apply_sort_header_map, lf_am_apply_sort_guard_token).value < 0 then
+                        set lf_am_apply_sort_guard_parsed to miller_io.mi_parse_number_text(lf_am_apply_sort_guard_token)
+                        if lf_am_apply_sort_guard_parsed.ok is yes then
+                            set lf_am_apply_sort_guard_index to -1
+                            try
+                                set lf_am_apply_sort_guard_index to math.floor(lf_am_apply_sort_guard_parsed.value) - 1
+                            catch error of Error lf_am_apply_sort_guard_floor_problem
+                                set lf_am_apply_sort_guard_index to -1
+                            end
+                            if lf_am_apply_sort_guard_index >= 0 and lf_am_apply_sort_guard_index < length(lf_am_apply_sort_table.headers) then
+                                give back {ok: no, table: lf_am_apply_sort_table, message: am_sanitize_message("sort: numeric field name '" + lf_am_apply_sort_guard_token + "' is ambiguous with a positional column reference; rename the field to disambiguate")}
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        set lf_am_apply_sort_resolved to app_miller.am_resolve_fields_bounded(lf_am_apply_sort_table.headers, lf_am_apply_sort_verb.fields, AM_MAX_SORT_KEYS)
         if lf_am_apply_sort_resolved.ok is no then
             if text.contains(lf_am_apply_sort_resolved.message, "expands to too many columns") then
                 give back {ok: no, table: lf_am_apply_sort_table, message: "sort: too many sort keys (max " + to_text(AM_MAX_SORT_KEYS) + ")"}
@@ -2387,11 +3017,22 @@ module app_miller
         if lf_am_apply_sort_sorted.ok is no then
             give back {ok: no, table: lf_am_apply_sort_table, message: am_sanitize_message(lf_am_apply_sort_sorted.message)}
         end
-        set lf_am_apply_sort_rows to lf_am_apply_sort_sorted.rows
+        set lf_am_apply_sort_rows to []
+        for each lf_am_apply_sort_sorted_row in lf_am_apply_sort_sorted.rows
+            set lf_am_apply_sort_row_copy to []
+            for each lf_am_apply_sort_cell in lf_am_apply_sort_sorted_row
+                append("lf_am_apply_sort_row_copy", lf_am_apply_sort_cell)
+            end
+            append("lf_am_apply_sort_rows", lf_am_apply_sort_row_copy)
+        end
+        set lf_am_apply_sort_headers_out to []
+        for each lf_am_apply_sort_header in lf_am_apply_sort_table.headers
+            append("lf_am_apply_sort_headers_out", lf_am_apply_sort_header)
+        end
         give back {
             ok: yes,
             table: {
-                headers: lf_am_apply_sort_table.headers,
+                headers: lf_am_apply_sort_headers_out,
                 rows: lf_am_apply_sort_rows,
                 width: lf_am_apply_sort_table.width,
                 has_headers: lf_am_apply_sort_table.has_headers,
@@ -2427,7 +3068,7 @@ module app_miller
         if lf_am_apply_verb_verb.name is "cat" then
             give back {ok: yes, table: lf_am_apply_verb_table, message: ""}
         end
-        give back {ok: no, table: lf_am_apply_verb_table, message: am_sanitize_message("unknown verb '" + to_text(lf_am_apply_verb_verb.name) + "'")}
+        give back {ok: no, table: lf_am_apply_verb_table, message: am_sanitize_message("unknown verb '" + am_sanitize_message(lf_am_apply_verb_verb.name) + "'")}
     end
 
     // ---- explicit types --------------------------------------------------
@@ -2448,8 +3089,12 @@ module app_miller
                     set lf_am_apply_types_pair to lf_am_apply_types_pair_res
                     set lf_am_apply_types_seen to no
                     for each lf_am_apply_types_existing in lf_am_apply_types_specs
-                        if to_text(lf_am_apply_types_existing.name) is to_text(lf_am_apply_types_pair.name) and to_text(lf_am_apply_types_existing.kind) is to_text(lf_am_apply_types_pair.kind) then
-                            set lf_am_apply_types_seen to yes
+                        if to_text(lf_am_apply_types_existing.name) is to_text(lf_am_apply_types_pair.name) then
+                            if to_text(lf_am_apply_types_existing.kind) is to_text(lf_am_apply_types_pair.kind) then
+                                set lf_am_apply_types_seen to yes
+                            else if am_is_type_kind(lf_am_apply_types_existing.kind) is yes and am_is_type_kind(lf_am_apply_types_pair.kind) is yes and am_type_kind_canonical(to_text(lf_am_apply_types_existing.kind)) is not am_type_kind_canonical(to_text(lf_am_apply_types_pair.kind)) then
+                                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("conflicting type specifications for field '" + to_text(lf_am_apply_types_pair.name) + "': '" + to_text(lf_am_apply_types_existing.kind) + "' and '" + to_text(lf_am_apply_types_pair.kind) + "'")}
+                            end
                         end
                     end
                     if lf_am_apply_types_seen is no then
@@ -2469,10 +3114,10 @@ module app_miller
                 give back {ok: no, table: lf_am_apply_types_table, message: "type annotation needs a field name"}
             end
             if lf_am_apply_types_spec.kind is "" then
-                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("type annotation '" + lf_am_apply_types_spec.name + "' needs a kind")}
+                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("type annotation '" + am_sanitize_message(lf_am_apply_types_spec.name) + "' needs a kind")}
             end
             if am_is_type_kind(lf_am_apply_types_spec.kind) is no then
-                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("unknown type '" + lf_am_apply_types_spec.kind + "' for field '" + lf_am_apply_types_spec.name + "'")}
+                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("unknown type '" + am_sanitize_message(lf_am_apply_types_spec.kind) + "' for field '" + am_sanitize_message(lf_am_apply_types_spec.name) + "'")}
             end
         end
         set lf_am_apply_types_rows to lf_am_apply_types_table.rows
@@ -2500,7 +3145,7 @@ module app_miller
                     end
                     set lf_am_apply_types_converted_result to miller_io.mi_convert_explicit_checked(miller_io.mi_cell(lf_am_apply_types_row, lf_am_apply_types_col), lf_am_apply_types_spec.kind)
                     if lf_am_apply_types_converted_result.ok is no then
-                        give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("record " + to_text(lf_am_apply_types_record_no) + " field " + lf_am_apply_types_spec.name + ": " + lf_am_apply_types_converted_result.message)}
+                        give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("record " + to_text(lf_am_apply_types_record_no) + " field " + am_sanitize_message(lf_am_apply_types_spec.name) + ": " + am_sanitize_message(lf_am_apply_types_converted_result.message))}
                     end
                     append("lf_am_apply_types_converted", am_set_cell(lf_am_apply_types_row, lf_am_apply_types_col, lf_am_apply_types_converted_result.value))
                 end
@@ -2669,7 +3314,14 @@ module app_miller
         // Read the input exactly once. Sniffing and parsing both consume this
         // immutable snapshot, so a concurrently swapped path or symlink cannot
         // make the parser see bytes different from the validated content.
-        set lf_am_load_table_read to am_read_text_with_stdin(lf_am_load_table_options.input, lf_am_load_table_options.stdin_path)
+        // The default input sentinel "" still means standard input for CLI
+        // callers; resolve it to the real stdin descriptor before reading so
+        // an explicit empty path is rejected by the lower layer.
+        set lf_am_load_table_input to lf_am_load_table_options.input
+        if lf_am_load_table_input is "" then
+            set lf_am_load_table_input to miller_io.mi_stdin_path()
+        end
+        set lf_am_load_table_read to am_read_text_with_stdin(lf_am_load_table_input, lf_am_load_table_options.stdin_path)
         if lf_am_load_table_read.ok is no then
             give back {ok: no, table: nothing, format: "csv", message: am_sanitize_message(lf_am_load_table_read.message)}
         end
