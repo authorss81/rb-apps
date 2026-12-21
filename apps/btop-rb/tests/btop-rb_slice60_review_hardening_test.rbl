@@ -1,0 +1,215 @@
+// Btop-rb Slice 60 review hardening: adversarial coverage for TUI --no-lock
+// isolation, confirmed lock ownership, strict/real exit statuses, expected-
+// metadata reset/remove binding, repair symlink refusal, lock-gated cleanup,
+// forged unkeyed checkpoints, and negative sane_proc_sum overflow.
+
+test "btop slice60: TUI --no-lock never pulses locks and ownership must be confirmed"
+    import btop_core
+    import BtopState
+    set s60_nonce to text.replace(uuid.generate(), "-", "")
+    set s60_lock to "tests/fixtures/tmp-btop-s60-" + s60_nonce + ".lock"
+    BtopState.remove_file_quiet(s60_lock)
+    set s60_pid to BtopState.current_pid("/proc")
+    set s60_session to BtopState.new_session(s60_pid)
+    set s60_acquired to BtopState.acquire_lock(s60_lock, s60_pid, s60_session, "/proc")
+    expect s60_acquired.ok to be yes
+    expect s60_acquired.acquired to be yes
+    set s60_before to files.read(s60_lock)
+    set s60_opts to btop_core.parse_args(["--no-lock", "--no-history", "--proc-root=tests/fixtures/proc", "--interval=0.01"])
+    expect s60_opts.use_lock to be no
+    set s60_opts.lock_path to s60_lock
+    set s60_opts.lock_owned to yes
+    set s60_opts.pid to s60_pid
+    set s60_opts.session to s60_session
+    set s60_tui to btop_core.run_tui(s60_opts)
+    expect s60_tui.ok to be yes
+    expect files.read(s60_lock) to be s60_before
+    // Even with use_lock=yes, run_tui must only pulse when lock ownership was
+    // explicitly recorded (lock_owned=yes) by the entry point.
+    set s60_use_opts to btop_core.parse_args(["--no-history", "--lock=" + s60_lock, "--proc-root=tests/fixtures/proc", "--interval=0.01"])
+    set s60_use_opts.lock_owned to no
+    set s60_use_opts.pid to s60_pid
+    set s60_use_opts.session to s60_session
+    set s60_tui2 to btop_core.run_tui(s60_use_opts)
+    expect s60_tui2.ok to be yes
+    expect files.read(s60_lock) to be s60_before
+    // Acquisition is only confirmed when both ok and acquired are yes.
+    expect btop_core.lock_acquisition_confirmed({ok: yes, acquired: yes}) to be yes
+    expect btop_core.lock_acquisition_confirmed({ok: yes, acquired: no}) to be no
+    expect btop_core.lock_acquisition_confirmed({ok: no, acquired: yes}) to be no
+    expect btop_core.lock_acquisition_confirmed({ok: yes}) to be no
+    expect btop_core.lock_acquisition_confirmed(nothing) to be no
+    expect BtopState.release_lock_session_for_root(s60_lock, s60_pid, s60_session, "/proc").ok to be yes
+    BtopState.remove_file_quiet(s60_lock)
+end
+
+test "btop slice60: exit_code requires present ok and numeric status and exits real codes"
+    import btop_core
+    expect btop_core.exit_code({ok: yes, status: 0, message: ""}) to be 0
+    for each s60_bad in [nothing, {ok: yes, message: ""}, {status: 0}, {ok: yes, status: "0"}, {ok: no, status: 2}, {ok: yes, status: 1}]
+        set s60_caught to ""
+        try
+            set s60_ignored to btop_core.exit_code(s60_bad)
+        catch error of Error s60_error
+            set s60_caught to s60_error.message
+        end
+        expect text.contains(s60_caught, "program exited with status") to be yes
+    end
+    set s60_status2 to ""
+    try
+        set s60_ignored2 to btop_core.exit_code({ok: no, status: 2, message: "bad flags"})
+    catch error of Error s60_status_error
+        set s60_status2 to s60_status_error.message
+    end
+    expect s60_status2 to be "program exited with status 2"
+    set s60_status1 to ""
+    try
+        set s60_ignored3 to btop_core.exit_code({ok: yes, message: "missing status"})
+    catch error of Error s60_status1_error
+        set s60_status1 to s60_status1_error.message
+    end
+    expect s60_status1 to be "program exited with status 1"
+end
+
+test "btop slice60: expected-metadata removal refuses a swapped leaf"
+    import BtopState
+    set s60_nonce to text.replace(uuid.generate(), "-", "")
+    set s60_path to "tests/fixtures/tmp-btop-s60-rm-" + s60_nonce + ".tmp"
+    BtopState.remove_file_quiet(s60_path)
+    files.write(s60_path, "original")
+    set s60_expected to BtopState.path_stat_status(s60_path)
+    expect s60_expected.ok to be yes
+    // Swap the leaf after metadata capture; expected-bound removal must
+    // preserve the replacement instead of deleting it.
+    files.write(s60_path, "replacement")
+    BtopState.remove_file_quiet_expected(s60_path, s60_expected)
+    expect files.exists(s60_path) to be yes
+    expect files.read(s60_path) to be "replacement"
+    set s60_current to BtopState.path_stat_status(s60_path)
+    BtopState.remove_file_quiet_expected(s60_path, s60_current)
+    expect files.exists(s60_path) to be no
+end
+
+test "btop slice60: reset/repair refuse symlink destructive targets and restore safely"
+    import btop_core
+    import BtopState
+    set s60_nonce to text.replace(uuid.generate(), "-", "")
+    set s60_base to "tests/fixtures/tmp-btop-s60-rr-" + s60_nonce
+    set s60_ckpt to s60_base + ".ckpt"
+    set s60_bak to s60_ckpt + ".bak"
+    BtopState.remove_file_quiet(s60_ckpt)
+    BtopState.remove_file_quiet(s60_bak)
+    set s60_history to btop_core.initial_history(2)
+    set s60_opts to btop_core.parse_args(["--capacity=2", "--interval=0.01", "--history=" + s60_ckpt, "--no-lock"])
+    expect BtopState.save_checkpoint(s60_ckpt, s60_history, s60_opts).ok to be yes
+    expect BtopState.save_checkpoint(s60_ckpt, s60_history, s60_opts).ok to be yes
+    expect files.exists(s60_bak) to be yes
+    set s60_valid_line to files.read(s60_bak)
+    set s60_sep to text.index_of(s60_valid_line, " ")
+    files.write(s60_ckpt, "0000000000000000000000000000000000000000000000000000000000000000 " + text.slice(s60_valid_line, s60_sep + 1, length(s60_valid_line) - s60_sep - 1))
+    set s60_repair to btop_core.repair_history(btop_core.parse_args(["--repair", "--history=" + s60_ckpt]), nothing)
+    expect s60_repair.ok to be yes
+    expect s60_repair.restored to be yes
+    expect BtopState.read_checkpoint(s60_ckpt).ok to be yes
+    BtopState.remove_file_quiet(s60_ckpt)
+    BtopState.remove_file_quiet(s60_bak)
+    // A symlink primary with a valid backup and --force must still be refused
+    // and preserved by repair; no rename/quarantine may follow the link.
+    set s60_link_ckpt to "tests/fixtures/symlink-state.ckpt"
+    set s60_link_bak to s60_link_ckpt + ".bak"
+    BtopState.remove_file_quiet(s60_link_bak)
+    files.write(s60_link_bak, BtopState.format_checkpoint(BtopState.checkpoint_payload(s60_history, s60_opts)))
+    set s60_link_before to path.lstat(s60_link_ckpt)
+    set s60_link_target_before to files.read("tests/fixtures/proc/stat")
+    set s60_link_repair to btop_core.repair_history(btop_core.parse_args(["--repair", "--force", "--history=" + s60_link_ckpt]), nothing)
+    expect s60_link_repair.ok to be no
+    expect path.lstat(s60_link_ckpt).is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s60_link_target_before
+    expect files.exists(s60_link_bak) to be yes
+    set s60_link_reset to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--force", "--history=" + s60_link_ckpt]))
+    expect s60_link_reset.ok to be no
+    expect path.lstat(s60_link_ckpt).is_symlink to be yes
+    BtopState.remove_file_quiet(s60_link_bak)
+    for each s60_name in path.list("tests/fixtures")
+        if text.starts_with(s60_name, "tmp-btop-s60-rr-") then
+            BtopState.remove_file_quiet("tests/fixtures/" + s60_name)
+        end
+    end
+end
+
+test "btop slice60: clean-temps acquires/verifies locks and preserves active orphans"
+    import btop_core
+    import BtopState
+    set s60_nonce to text.replace(uuid.generate(), "-", "")
+    set s60_base to "tests/fixtures/tmp-btop-s60-clean-" + s60_nonce
+    set s60_ckpt to s60_base + ".ckpt"
+    set s60_lock to s60_base + ".lock"
+    set s60_orphan to s60_ckpt + ".tmp.99999999.1.1.0123456789abcdef"
+    set s60_live to s60_ckpt + ".tmp.1.1.1.0123456789abcdef"
+    for each s60_clean in [s60_ckpt, s60_lock, s60_orphan, s60_live]
+        BtopState.remove_file_quiet(s60_clean)
+    end
+    set s60_root to "/proc"
+    expect BtopState.acquire_lock(s60_lock, 1, "s60-foreign", s60_root).ok to be yes
+    set s60_lock_before to files.read(s60_lock)
+    files.write(s60_orphan, "orphan\n")
+    files.write(s60_live, "live\n")
+    set s60_opts to btop_core.parse_args(["--clean-temps", "--history=" + s60_ckpt, "--lock=" + s60_lock, "--proc-root=" + s60_root])
+    set s60_blocked to btop_core.main_with_args(["--clean-temps", "--history=" + s60_ckpt, "--lock=" + s60_lock, "--proc-root=" + s60_root])
+    expect s60_blocked.ok to be no
+    expect files.exists(s60_orphan) to be yes
+    expect files.read(s60_lock) to be s60_lock_before
+    // Once the live lock is gone, the run acquires the lock before cleanup,
+    // removes the aged dead-owner orphan and preserves the live-owner temp.
+    expect BtopState.release_lock_session_for_root(s60_lock, 1, "s60-foreign", s60_root).ok to be yes
+    set s60_clean to btop_core.main_with_args(["--clean-temps", "--history=" + s60_ckpt, "--lock=" + s60_lock, "--proc-root=" + s60_root])
+    expect s60_clean.ok to be yes
+    expect files.exists(s60_orphan) to be no
+    expect files.exists(s60_live) to be yes
+    expect files.exists(s60_lock) to be no
+    BtopState.remove_file_quiet(s60_live)
+    BtopState.remove_file_quiet(s60_lock)
+end
+
+test "btop slice60: forged recomputed checkpoints stay untrusted and unauthenticated"
+    import btop_core
+    import BtopState
+    set s60_nonce to text.replace(uuid.generate(), "-", "")
+    set s60_path to "tests/fixtures/tmp-btop-s60-forge-" + s60_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s60_path)
+    BtopState.remove_file_quiet(s60_path + ".bak")
+    set s60_history to btop_core.initial_history(2)
+    set s60_opts to btop_core.parse_args(["--interval=0.01", "--capacity=2", "--history=" + s60_path, "--no-lock"])
+    expect BtopState.save_checkpoint(s60_path, s60_history, s60_opts).ok to be yes
+    set s60_payload to BtopState.checkpoint_payload(s60_history, s60_opts)
+    set s60_payload_inner to s60_payload.payload
+    set s60_payload_inner.session to "forged-session"
+    set s60_payload.payload to s60_payload_inner
+    files.write(s60_path, BtopState.format_checkpoint(s60_payload))
+    set s60_forged to BtopState.read_checkpoint(s60_path)
+    expect s60_forged.ok to be yes
+    expect s60_forged.trusted to be no
+    expect s60_forged.authenticated to be no
+    set s60_sec to BtopState.corruption_checksum_security_status()
+    expect s60_sec.keyed to be no
+    expect s60_sec.authenticated to be no
+    expect s60_sec.timing_safe to be no
+    BtopState.remove_file_quiet(s60_path)
+    BtopState.remove_file_quiet(s60_path + ".bak")
+end
+
+test "btop slice60: sane_proc_sum clamps negative overflow and saturates bounds"
+    import btop_core
+    set s60_normal to btop_core.sane_proc_sum(5, 7)
+    expect s60_normal.value to be 12
+    expect s60_normal.overflow to be no
+    set s60_negative to btop_core.sane_proc_sum(-5, -1)
+    expect s60_negative.value to be 0
+    expect s60_negative.overflow to be yes
+    set s60_neg_extreme to btop_core.sane_proc_sum(-1.0e308, -1.0e308)
+    expect s60_neg_extreme.value to be 0
+    expect s60_neg_extreme.overflow to be yes
+    set s60_positive to btop_core.sane_proc_sum(9007199254740991, 1)
+    expect s60_positive.value to be 9007199254740991
+    expect s60_positive.overflow to be yes
+end

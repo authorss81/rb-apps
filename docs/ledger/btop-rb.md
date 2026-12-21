@@ -9,7 +9,7 @@ edited by the btop-rb slice.
 | BTOP-001 | [BLOCKED_BY_CORE] | btop-rb / core stdin | Redblue exposes line-oriented `input()` but no raw single-key reader or explicit EOF signal, so the TUI waits for Enter and treats a blank line as quit. |
 | BTOP-002 | [BLOCKED_BY_CORE] | btop-rb / stdlib terminal | No terminal-size, ioctl, or resize API exists, so btop-rb uses a fixed panel width and page size. |
 | BTOP-003 | [BLOCKED_BY_CORE] | btop-rb / stdlib metrics | No portable CPU, memory, load, or uptime metrics API exists, so btop-rb reads Linux `/proc` files directly. |
-| BTOP-004 | [BLOCKED_BY_CORE] | btop-rb / CLI exit status | No process-exit or status-code API exists. The CLI returns `{ok: no, status: ...}` for bad flags, failed repair/reset/lock paths, and failed persistence, and the entry point triggers a runtime `to_number` failure on failed results so the process exits non-zero. Library callers should still inspect `ok`/`status`; the runtime diagnostic is a workaround, not an exit API (`exit_code` calls `to_number("btop-rb: " + message)`). |
+| BTOP-004 | [RESOLVED] | btop-rb / CLI exit status | `sys.exit(code)` is available in Redblue v0.26.0 and btop-rb uses it for real nonzero process exit statuses. `exit_code` requires a record with `ok == yes` and a present numeric `status == 0`, fails closed on missing/malformed fields or `nothing`, emits a bounded sanitized `btop-rb:` diagnostic, and exits with the validated nonzero status (or 1). Library callers can still inspect `{ok, status, message}` from `main_with_args`. |
 | BTOP-005 | [BLOCKED_BY_CORE] | btop-rb / stdlib files | No `fsync`/`fdatasync` API exists. Checkpoints use a temp-file rename and `FILE.bak` rotation, so process crashes are handled but power-loss durability depends on OS writeback. |
 | BTOP-006 | [BLOCKED_BY_CORE] | btop-rb / core concurrency | No advisory file locking, threads, async tasks, timers, select, or poll API exists. btop-rb uses a cooperative PID lock with heartbeat, session-checked release, stale detection, and optional age-based takeover. Lock release now atomically renames the directory entry to a fresh exclusive sibling and verifies the detached owner before deleting it (restoring/retaining on mismatch), narrowing the check-to-unlink race; descriptor-relative identity binding still requires core APIs. |
 | BTOP-007 | [BLOCKED_BY_CORE] | btop-rb / stdlib files | Core exposes `path.lstat` (`kind`/`size`/`is_symlink`) and `files.create_exclusive`, but no inode/hardlink identity or descriptor-based `O_NOFOLLOW` APIs. Symlink and hardlink aliases of checkpoints, backups, or locks still cannot be fully proven, and same-directory swaps remain possible between lstat and path-based read/append/rename. Mitigations: `io_hardening_status` explicitly reports `race_free: no` and `descriptor_io: no`, checkpoint writes refuse to replace existing non-checkpoint paths without `--force`, lock acquisition refuses checkpoint paths, and lock release uses rename-then-verify. | `files.exists` and `files.read` follow links, `path.realpath(path)` / `path.same_file(a, b)` are unavailable; `path.resolve` only normalizes `.`/`..`. |
@@ -129,3 +129,49 @@ formally [BLOCKED_BY_CORE] (BTOP-006/BTOP-007/BTOP-009/BTOP-010): Redblue core
 still lacks descriptor-relative `openat`/`O_NOFOLLOW`/`read_bounded`/`fstat`/
 `unlink_at` and keyed authentication/secret storage, so path-based mitigations
 cannot close the TOCTOU swap window and checkpoint trust stays unauthenticated.
+
+## Round 58 hardening: decimal precision guard
+
+- `BTOP-010` remains `[BLOCKED_BY_CORE]`: Redblue still exposes no
+  descriptor-bound no-follow open/read/fstat/renameat/unlink-at, no fsync or
+  directory sync, and no keyed authentication primitive, so checkpoint/lock I/O
+  stays check-then-use and checkpoints stay untrusted (unkeyed SHA-256 is
+  corruption detection only).
+- Applied in app code: `BtopState.decimal_token_precision_exceeds` (exposed
+  via `BtopState.numeric_parsing_status`) rejects decimal text tokens whose
+  significant digits exceed 15 (the double round-trip budget) in
+  `BtopState.number_or_value` and `btop_core.number_or`, in addition to the
+  existing exact-text magnitude check. Long fractional strings such as
+  `"1.0000000000000001"` now fall back instead of being silently rounded by
+  `to_number`.
+- Adversarial tests: `tests/btop-rb_slice58_review_hardening_test.rbl`
+  exercises rounding boundaries, lock/tamper behavior, checksum comparison
+  semantics, and corrupt-checkpoint quarantine rather than only asserting
+  status markers.
+
+
+## Round 60 hardening: review fixes and adversarial edge cases
+
+- `BTOP-004` is resolved by `import sys; sys.exit(code)` (Redblue v0.26.0);
+  `exit_code` now fails closed unless `ok` is present and `yes` and `status`
+  is present, numeric, and exactly `0`, emitting only a bounded sanitized
+  stderr diagnostic before exiting with the validated nonzero status (or 1).
+- TUI lock heartbeats are skipped for `--no-lock`, blank lock paths, and
+  unconfirmed ownership (`lock_acquired` requires both `ok == yes` and
+  `acquired == yes`); `--clean-temps`/`--check-state` cleanup now runs only
+  after lock acquisition/verification and lock release covers those paths.
+- `reset_history`/`repair_history` bind detach/delete and restore operations
+  to expected metadata/content digests where available, avoid `files.exists`
+  check-then-use preflights, refuse symlink/non-regular destructive targets,
+  and preserve mismatches; orphan cleanup also uses detach-verify removal.
+  Path-level check-to-rename TOCTOU remains documented under BTOP-010.
+- `sane_proc_sum` clamps negative sums/negative overflow sentinels to 0 with
+  `overflow: yes`; forged unkeyed SHA-256 checkpoints remain explicitly
+  untrusted and unauthenticated (BTOP-008), while descriptor-bound no-follow
+  I/O, keyed integrity, and race-free locking remain `[BLOCKED_BY_CORE]`
+  (BTOP-006/BTOP-007/BTOP-009/BTOP-010).
+- Adversarial tests in `tests/btop-rb_slice60_review_hardening_test.rbl`
+  exercise TUI `--no-lock` pulse isolation, ownership confirmation, strict
+  real exit statuses, swapped-leaf removal refusal, repair symlink refusal,
+  lock-gated cleanup preserving live owners, forged checkpoints, and negative
+  `sane_proc_sum` overflow.

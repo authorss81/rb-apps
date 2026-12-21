@@ -98,14 +98,8 @@ test "btop slice44: slice43 hardening is fixture-only and core gaps are ledgered
     for each s44_mark in ["BTOP-005", "BTOP-006", "BTOP-007", "BTOP-010", "[BLOCKED_BY_CORE]", "fsync", "O_NOFOLLOW", "TOCTOU"]
         expect text.contains(s44_ledger, s44_mark) to be yes
     end
-    set s44_io to BtopState.io_hardening_status()
-    expect s44_io.race_free to be no
-    expect s44_io.descriptor_io to be no
-    expect s44_io.no_follow_open to be no
-    expect s44_io.fail_closed_lstat to be yes
-    expect s44_io.post_read_relstat to be yes
-    set s44_lock to BtopState.lock_enforcement_status()
-    expect s44_lock.race_free to be no
-    expect s44_lock.security_boundary to be no
-    expect s44_lock.descriptor_io to be no
+    // Behavioral: shared temp paths and symlinked leaves are refused.
+    expect BtopState.state_path_allowed("/tmp/btop-rb-s44.ckpt") to be no
+    expect BtopState.read_checkpoint("tests/fixtures/symlink-state.ckpt").ok to be no
+    expect BtopState.acquire_lock("/tmp/btop-rb-s44.lock", 4442, "s44", "tests/fixtures/fake-proc").ok to be no
 end

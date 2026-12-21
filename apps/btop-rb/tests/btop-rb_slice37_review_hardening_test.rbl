@@ -16,18 +16,19 @@ test "btop slice37: add_option_error truncates pre-existing overflow and signals
     expect s37_added.errors[127] to be "additional errors omitted due to limit"
     // The original caller list is not mutated by the sanitizing path.
     expect length(s37_opts.errors) to be 200
-    // Exactly at the reserved slot: the incoming message must not be lost
-    // silently; the final slot remains the explicit overflow marker.
+    // Exactly one slot below the cap: the incoming error fills the 128th slot
+    // instead of being replaced by a misleading overflow marker.
     set s37_full to {errors: []}
     set s37_j to 0
     while s37_j < 127
         set s37_full.errors to push(s37_full.errors, "full-" + to_text(s37_j))
         set s37_j to s37_j + 1
     end
-    set s37_full_added to btop_core.add_option_error(s37_full, "dropped")
+    set s37_full_added to btop_core.add_option_error(s37_full, "kept")
     expect length(s37_full_added.errors) to be 128
-    expect s37_full_added.errors[127] to be "additional errors omitted due to limit"
-    // One slot below the cap still appends the actual new error.
+    expect s37_full_added.errors[126] to be "full-126"
+    expect s37_full_added.errors[127] to be "kept"
+    // One slot below that still appends the actual new error.
     set s37_ok to {errors: []}
     set s37_k to 0
     while s37_k < 126

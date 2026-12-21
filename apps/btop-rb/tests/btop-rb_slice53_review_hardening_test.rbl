@@ -1,0 +1,172 @@
+// Btop-rb Slice 53 review hardening: bounded public /proc parser byte caps,
+// combining-mark Unicode width classification, render alignment, adversarial
+// symlink/filename/lock-replacement tests, malformed UTF-8, and CSV formula
+// payload regression coverage. Descriptor-bound no-follow I/O remains an
+// explicit [BLOCKED_BY_CORE] production blocker (BTOP-010).
+
+test "btop slice53: public proc parsers cap oversized and multibyte inputs"
+    import btop_core
+    set s53_huge to "A"
+    repeat 21 times
+        set s53_huge to s53_huge + s53_huge
+    end
+    expect length(s53_huge) > 1000000 to be yes
+    set s53_mem_huge to btop_core.parse_meminfo(s53_huge)
+    expect s53_mem_huge.invalid to be yes
+    expect s53_mem_huge.total to be 0
+    set s53_load_huge to btop_core.parse_loadavg(s53_huge)
+    expect s53_load_huge.one to be 0
+    expect s53_load_huge.running to be 0
+    expect s53_load_huge.last_pid to be 0
+    set s53_uptime_huge to btop_core.parse_uptime(s53_huge)
+    expect s53_uptime_huge.seconds to be 0
+    // Multibyte input under the character cap but over the UTF-8 byte cap
+    // must also fail closed without materializing a full byte list.
+    set s53_multibyte to "é"
+    repeat 19 times
+        set s53_multibyte to s53_multibyte + s53_multibyte
+    end
+    expect length(s53_multibyte) <= 1000000 to be yes
+    expect length(bytes.from_text(s53_multibyte)) > 1000000 to be yes
+    expect btop_core.parse_meminfo(s53_multibyte).invalid to be yes
+    expect btop_core.parse_loadavg(s53_multibyte).one to be 0
+    expect btop_core.parse_uptime(s53_multibyte).seconds to be 0
+    // Small valid inputs keep working.
+    set s53_mem_ok to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
+    expect s53_mem_ok.invalid to be no
+    expect s53_mem_ok.total to be 1000
+    expect btop_core.parse_loadavg("0.42 0.31 0.20 2/345 12345").running to be 2
+    expect btop_core.parse_uptime("12345.67 9999.00").seconds to be 12345.67
+end
+
+test "btop slice53: combining marks are zero-width and preserve render alignment"
+    import btop_core
+    set s53_music_start to bytes.text([240, 157, 133, 165])
+    set s53_music_end to bytes.text([240, 157, 133, 169])
+    set s53_music_mid_start to bytes.text([240, 157, 133, 173])
+    set s53_music_mid_end to bytes.text([240, 157, 133, 178])
+    set s53_half_voiced to bytes.text([239, 190, 158])
+    set s53_half_semi to bytes.text([239, 190, 159])
+    expect btop_core.codepoint_cell_width(119141) to be 0
+    expect btop_core.codepoint_cell_width(119145) to be 0
+    expect btop_core.codepoint_cell_width(119149) to be 0
+    expect btop_core.codepoint_cell_width(119154) to be 0
+    expect btop_core.codepoint_cell_width(65438) to be 0
+    expect btop_core.codepoint_cell_width(65439) to be 0
+    expect btop_core.display_text_width("A" + s53_music_start + "B") to be 2
+    expect btop_core.display_text_width("A" + s53_music_end + "B") to be 2
+    expect btop_core.display_text_width("A" + s53_music_mid_start + "B") to be 2
+    expect btop_core.display_text_width("A" + s53_music_mid_end + "B") to be 2
+    expect btop_core.display_text_width(s53_half_voiced + s53_half_semi) to be 0
+    expect btop_core.display_text_width("カ" + s53_half_voiced) to be 2
+    expect btop_core.truncate_display_text("A" + s53_music_start + "B", 2) to be "A" + s53_music_start + "B"
+    expect btop_core.fit("A" + s53_music_start + "B", 4) to be "A" + s53_music_start + "B  "
+    expect btop_core.display_text_width(btop_core.fit("A" + s53_music_start + "B", 4)) to be 4
+    expect btop_core.display_text_width(btop_core.fit_right(s53_half_voiced + "X", 3)) to be 3
+    // Panel rules and CPU rows stay cell-aligned after combining marks.
+    set s53_title to "A" + s53_music_start + "B"
+    expect btop_core.display_text_width(btop_core.panel_rule(s53_title, 24)) to be 24
+    expect btop_core.display_text_width(btop_core.panel_line(s53_title, 24)) to be 24
+    set s53_snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set s53_snapshot.cores to [{name: s53_title, usage: 12.5}]
+    set s53_view to btop_core.build_view(s53_snapshot, s53_snapshot, btop_core.initial_history(2))
+    set s53_state to btop_core.initial_state(24, 8)
+    for each s53_line in btop_core.render_cpu_panel(s53_view, s53_state)
+        expect btop_core.display_text_width(s53_line) <= 24 to be yes
+    end
+end
+
+test "btop slice53: hostile filenames, symlinks, and lock replacement fail closed"
+    import btop_core
+    import BtopState
+    // Existing symlink fixtures remain refused for state and lock operations.
+    set s53_sym_policy to BtopState.state_path_policy("tests/fixtures/symlink-dir/s53.ckpt")
+    expect s53_sym_policy.ok to be no
+    expect s53_sym_policy.reason to be "unsafe_parent"
+    set s53_sym_leaf to BtopState.read_checkpoint("tests/fixtures/symlink-state.ckpt")
+    expect s53_sym_leaf.ok to be no
+    set s53_sym_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    expect BtopState.save_checkpoint("tests/fixtures/symlink-state.ckpt", btop_core.initial_history(2), s53_sym_opts).ok to be no
+    expect BtopState.acquire_lock_with_force("tests/fixtures/symlink-state.ckpt", 11111, "s53", "tests/fixtures/fake-proc", 0, yes).ok to be no
+    expect BtopState.read_text_status_limited("tests/fixtures/symlink-state.ckpt", 4096).ok to be no
+    // Hostile filenames (controls, traversal, NUL, over-deep paths) are refused.
+    set s53_bad_paths to [
+        "tests/fixtures/bad" + bytes.text([10]) + ".ckpt",
+        "tests/fixtures/bad" + bytes.text([27]) + ".ckpt",
+        "tests/fixtures/bad" + bytes.text([0]) + ".ckpt",
+        "tests/fixtures/../fixtures/proc/stat",
+        "tests/fixtures/proc\\stat",
+        "/tmp/btop-rb-s53.ckpt",
+        ""
+    ]
+    for each s53_bad in s53_bad_paths
+        expect BtopState.state_path_allowed(s53_bad) to be no
+    end
+    // Concurrent lock replacement: overwrite the canonical lock with another
+    // live owner's payload; the original owner must not delete the new file.
+    set s53_nonce to text.replace(uuid.generate(), "-", "")
+    set s53_root to "tests/fixtures/fake-proc"
+    set s53_lock_a to "tests/fixtures/tmp-btop-rb-s53-a-" + s53_nonce + ".lock"
+    set s53_lock_b to "tests/fixtures/tmp-btop-rb-s53-b-" + s53_nonce + ".lock"
+    BtopState.remove_file_quiet(s53_lock_a)
+    BtopState.remove_file_quiet(s53_lock_b)
+    expect BtopState.acquire_lock(s53_lock_a, 11111, "s53-owner-a", s53_root).ok to be yes
+    expect BtopState.acquire_lock(s53_lock_b, 22222, "s53-owner-b", s53_root).ok to be yes
+    files.write(s53_lock_a, files.read(s53_lock_b))
+    set s53_rel_old to BtopState.release_lock_session_for_root(s53_lock_a, 11111, "s53-owner-a", s53_root)
+    expect s53_rel_old.ok to be no
+    expect s53_rel_old.released to be no
+    expect files.exists(s53_lock_a) to be yes
+    expect BtopState.read_lock(s53_lock_a).owner.session to be "s53-owner-b"
+    BtopState.remove_file_quiet(s53_lock_a)
+    BtopState.remove_file_quiet(s53_lock_b)
+    // Observable hardening: a regular fixture is removed with no leftover
+    // cleanup sibling, while a symlink leaf or special file is never removed.
+    set s53_regular to "tests/fixtures/tmp-btop-rb-s53-regular-" + s53_nonce + ".tmp"
+    files.write(s53_regular, "regular")
+    expect files.exists(s53_regular) to be yes
+    BtopState.remove_file_quiet(s53_regular)
+    expect files.exists(s53_regular) to be no
+    BtopState.remove_file_quiet("tests/fixtures/symlink-state.ckpt")
+    expect path.lstat("tests/fixtures/symlink-state.ckpt").is_symlink to be yes
+    BtopState.remove_file_quiet("/dev/null")
+    expect path.lstat("/dev/null").kind is not "file" to be yes
+    set s53_fixture_names to path.list("tests/fixtures")
+    for each s53_fixture_name in s53_fixture_names
+        expect text.starts_with(s53_fixture_name, "tmp-btop-rb-s53-regular-" + s53_nonce + ".cleanup.") to be no
+    end
+end
+
+test "btop slice53: malformed UTF-8 and CSV formula payloads stay bounded and neutralized"
+    import btop_core
+    import BtopState
+    // Malformed byte sequences are decoded safely to bounded replacement text
+    // and remain safe through display/CSV sanitization and truncation.
+    set s53_decoded to BtopState.decode_bytes_safe_status([65, 255, 128, 226, 130, 66])
+    expect s53_decoded.valid to be no
+    expect s53_decoded.truncated to be no
+    expect text.starts_with(s53_decoded.text, "A") to be yes
+    expect text.ends_with(s53_decoded.text, "B") to be yes
+    set s53_clean to btop_core.sanitize_display_text(s53_decoded.text)
+    expect btop_core.display_has_control_chars(s53_clean) to be no
+    expect btop_core.display_text_width(s53_clean) >= 1 to be yes
+    expect btop_core.display_text_width(btop_core.truncate_display_text(s53_decoded.text, 2)) <= 2 to be yes
+    expect btop_core.sanitize_csv_text(s53_decoded.text) is not "" to be yes
+    // Spreadsheet formula payloads and delimiter/quote injection are escaped.
+    set s53_formulas to ["=1+1", "+cmd", "-2", "@x", "|cmd"]
+    for each s53_formula in s53_formulas
+        expect btop_core.csv_escape(s53_formula) to be "'" + s53_formula
+        expect btop_core.sanitize_csv_text(s53_formula) to be "'" + s53_formula
+    end
+    expect btop_core.csv_escape(bytes.text([9]) + "=SUM(A1)") to be "'=SUM(A1)"
+    expect btop_core.csv_escape(bytes.text([239, 187, 191]) + "+cmd") to be "'+cmd"
+    expect btop_core.sanitize_csv_text("=1,2") to be "\"'=1,2\""
+    expect btop_core.sanitize_csv_text("=a\"b") to be "\"'=a\"\"b\""
+    // Rendered CSV neutralizes a hostile core name inside the cell.
+    set s53_snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    set s53_snap.cores to [{name: "=cmd,+evil", usage: 12.5}]
+    set s53_view to btop_core.build_view(s53_snap, s53_snap, btop_core.initial_history(2))
+    set s53_csv to btop_core.render_csv(s53_view)
+    expect text.contains(s53_csv, "'=cmd,+evil") to be yes
+    expect text.contains(s53_csv, "\n=cmd") to be no
+end

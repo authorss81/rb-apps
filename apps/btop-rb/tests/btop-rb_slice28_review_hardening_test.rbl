@@ -92,7 +92,7 @@ test "btop slice28: one canonical session covers lock options and history"
     BtopState.remove_file_quiet(s28_path + ".bak")
 end
 
-test "btop slice28: exit_code fails via bounded runtime error not assert"
+test "btop slice28: exit_code exits via real process status with bounded diagnostic"
     set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
     import btop_core
     expect btop_core.exit_code({ok: yes, status: 0, message: ""}) to be 0
@@ -103,13 +103,11 @@ test "btop slice28: exit_code fails via bounded runtime error not assert"
     catch error of Error s28_error
         set s28_caught to s28_error.message
     end
-    expect s28_caught is not "" to be yes
-    expect text.contains(s28_caught, "btop-rb:") to be yes
-    expect text.contains(s28_caught, "Cannot read") to be yes
-    expect text.contains(s28_caught, "bad") to be yes
-    expect text.contains(s28_caught, bytes.text([27])) to be no
+    expect s28_caught is "program exited with status 1" to be yes
+    expect btop_core.display_has_control_chars(s28_caught) to be no
     expect text.contains(s28_caught, "assert") to be no
-    // Oversized failure messages remain bounded in the exit diagnostic.
+    // Oversized failure messages never become part of the process status
+    // exception and remain bounded by the sanitized stderr diagnostic.
     set s28_huge_parts to []
     repeat 800 times
         set s28_huge_parts to push(s28_huge_parts, "x")
@@ -121,7 +119,7 @@ test "btop slice28: exit_code fails via bounded runtime error not assert"
     catch error of Error s28_huge_error
         set s28_huge_caught to s28_huge_error.message
     end
-    expect s28_huge_caught is not "" to be yes
+    expect s28_huge_caught is "program exited with status 2" to be yes
     expect length(bytes.from_text(s28_huge_caught)) <= 1024 to be yes
 end
 
@@ -171,7 +169,7 @@ test "btop slice28: canonical and legacy entry points import and run to exit cod
         set s28_bad_caught to s28_bad_error.message
     end
     expect s28_bad_caught is not "" to be yes
-    expect text.contains(s28_bad_caught, "btop-rb:") to be yes
+    expect text.contains(s28_bad_caught, "program exited with status 2") to be yes
     // The on-disk entry files must delegate through the exercised module.
     set s28_rbl to files.read("src/btop-rb.rbl")
     set s28_rb to files.read("src/btop-rb.rb")

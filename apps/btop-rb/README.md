@@ -61,6 +61,8 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
 From `apps/btop-rb`:
 
 ```sh
+mkdir -p "$HOME/.local/state/btop-rb"
+STATE_FILE="$HOME/.local/state/btop-rb/btop-rb.ckpt"
 rb run src/btop-rb.rbl
 rb run src/btop-rb.rbl --once
 rb run src/btop-rb.rbl --json
@@ -68,13 +70,19 @@ rb run src/btop-rb.rbl --format=csv
 rb run src/btop-rb.rbl --ascii
 rb run src/btop-rb.rbl --interval=2
 rb run src/btop-rb.rbl --width=72 --page-size=8
-rb run src/btop-rb.rbl --history=/var/tmp/btop-rb.ckpt
+rb run src/btop-rb.rbl --history="$STATE_FILE"
 rb run src/btop-rb.rbl --persist --summary
 rb run src/btop-rb.rbl --proc-root=/host/proc
-rb run src/btop-rb.rbl --history=/var/tmp/btop-rb.ckpt --check-state
-rb run src/btop-rb.rbl --history=/var/tmp/btop-rb.ckpt --clean-temps
+rb run src/btop-rb.rbl --history="$STATE_FILE" --check-state
+rb run src/btop-rb.rbl --history="$STATE_FILE" --clean-temps
 rb run src/btop-rb.rbl --version
 ```
+
+State/checkpoint/lock paths are rejected under shared temp directories such as
+`/tmp`, `/var/tmp`, `/dev/shm`, and `/run/lock`; the immediate parent directory
+must already exist as a real directory (create it with `mkdir -p`, as above).
+Because checkpoints use an unkeyed SHA-256 checksum for corruption detection
+only, treat them as untrusted input and restrict directory permissions.
 
 `src/btop-rb.rbl` is the canonical entry point; `src/btop-rb.rb` remains as a
 compatible entry for older tooling. `--once` prints one snapshot. `--json` and
@@ -223,8 +231,10 @@ assert machine-specific values.
 ## Notes
 
 The collector reads `/proc` directly because Redblue has no portable process or
-resource API. Raw single-key input, terminal-size detection, a portable metrics
-API, and a process-exit status API remain upstream core gaps. `fsync`,
+resource API. Raw single-key input, terminal-size detection, and a portable
+metrics API remain upstream core gaps. Redblue v0.26.0 exposes `sys.exit(code)`,
+which the entry point uses through `exit_code` for real nonzero CLI exit
+statuses (missing/malformed `ok`/`status` fields fail closed). `fsync`,
 directory sync, owner/mode/inode identity, descriptor-relative `O_NOFOLLOW`
 open/append, bounded pre-read I/O, rename-no-replace, advisory `flock`, and
 keyed-integrity secret access are also unavailable; `path.lstat` and

@@ -1,0 +1,166 @@
+// Btop-rb Slice 58 review hardening: adversarial numeric-rounding, lock
+// lifecycle, checksum, and tamper/quarantine behavior. These tests exercise
+// real behavior instead of only asserting known status markers. Residual
+// core blockers (descriptor-bound no-follow I/O, fsync, keyed auth) remain
+// explicit in BTOP-010 status reports.
+
+test "btop slice58: decimal precision guard blocks silent binary-float rounding"
+    import btop_core
+    import BtopState
+    // 16+ significant fractional digits would silently round to 1.0 via
+    // to_number; the precision guard must fall back instead.
+    expect btop_core.number_or("1.0000000000000001", -9) to be -9
+    expect BtopState.number_or_value("1.0000000000000001", -9) to be -9
+    expect btop_core.number_or("0.30000000000000004", -9) to be -9
+    expect BtopState.number_or_value("0.1234567890123456", -9) to be -9
+    expect btop_core.number_or("9007199254740991.5", -9) to be -9
+    // 15 significant digits still parse.
+    expect btop_core.number_or("1.23456789012345", -9) to be 1.23456789012345
+    expect BtopState.number_or_value("0.123456789012345", -9) to be 0.123456789012345
+    // Trailing/leading zeros are not significant digits and stay accepted.
+    expect btop_core.number_or("1.5000000000000000000000000000", -9) to be 1.5
+    expect btop_core.number_or("000000000000000000000000001.5", -9) to be 1.5
+    expect btop_core.number_or("0.0000000000000015000000000", -9) to be 0.0000000000000015
+    expect btop_core.number_or("1.0000000000000000000000000", -9) to be 1
+    // Existing zero handling and error paths still hold.
+    expect btop_core.number_or("0.0", -9) to be 0
+    expect btop_core.number_or(".5", -9) to be -9
+    expect btop_core.number_or("1.", -9) to be -9
+    expect btop_core.number_or("1..2", -9) to be -9
+    // Pure integers are exact up to MAX_SAFE_INTEGER and rejected beyond it.
+    expect btop_core.number_or("9007199254740991", -9) to be 9007199254740991
+    expect btop_core.number_or("-9007199254740991", -9) to be -9007199254740991
+    expect btop_core.number_or("9007199254740993", -9) to be -9
+    expect BtopState.number_or_value("9007199254740992", -9) to be -9
+    expect BtopState.number_or_value("-9007199254740991", 0) to be -9007199254740991
+    // Integer helpers keep rejecting fractions and preserve zero padding.
+    expect BtopState.integer_or_value("000000000000000000000000000001", -1) to be 1
+    expect BtopState.integer_or_value("1.0", -1) to be -1
+    expect BtopState.integer_or_value("9007199254740991", -1) to be 9007199254740991
+    expect BtopState.integer_or_value("9007199254740992", -1) to be -1
+    // Status report is honest about both guards and residual core blocker.
+    set nps to BtopState.numeric_parsing_status()
+    expect nps.ok to be yes
+    expect nps.magnitude_guard to be yes
+    expect nps.precision_guard to be yes
+    expect nps.max_significant_digits to be 15
+    expect nps.safe_integer to be 9007199254740991
+    expect nps.production_ready to be no
+    expect nps.release_blocked to be yes
+    expect nps.blocker to be "BTOP-010"
+end
+
+test "btop slice58: checksum helpers fail closed and disclaim authentication"
+    import BtopState
+    set ccs to BtopState.corruption_checksum_security_status()
+    expect ccs.purpose to be "accidental_corruption_detection_only"
+    expect ccs.security_boundary to be no
+    expect ccs.authenticated to be no
+    expect ccs.keyed to be no
+    expect ccs.timing_safe to be no
+    expect BtopState.corruption_digest_equal("abc", "abc") to be yes
+    expect BtopState.corruption_digest_equal("abc", "abd") to be no
+    expect BtopState.corruption_digest_equal("abc", "abcd") to be no
+    expect BtopState.corruption_digest_equal("", "") to be yes
+    expect BtopState.corruption_digest_equal(nothing, "abc") to be no
+    expect BtopState.corruption_digest_equal("abc", nothing) to be no
+    expect BtopState.checksum_corruption_equal("abc", "abc") to be yes
+    expect BtopState.checksum_corruption_equal("abc", "abd") to be no
+    // Over-budget inputs are refused instead of materializing comparisons.
+    set big to "a"
+    repeat 12 times
+        set big to big + big
+    end
+    expect length(big) > 1024 to be yes
+    expect BtopState.corruption_digest_equal(big, big) to be no
+    expect BtopState.checksum_corruption_equal(big, "a") to be no
+end
+
+test "btop slice58: lock lifecycle rejects foreign takeover and symlink leaves"
+    import BtopState
+    set l58_nonce to text.replace(uuid.generate(), "-", "")
+    set l58_path to "tests/fixtures/tmp-btop-s58-" + l58_nonce + ".lock"
+    BtopState.remove_file_quiet(l58_path)
+    set l58_pid to BtopState.current_pid("/proc")
+    set l58_s1 to BtopState.new_session(l58_pid)
+    set l58_s2 to BtopState.new_session(l58_pid)
+    set l58_first to BtopState.acquire_lock(l58_path, l58_pid, l58_s1, "/proc")
+    expect l58_first.ok to be yes
+    expect l58_first.acquired to be yes
+    // A different live PID must not take over.
+    set l58_foreign to BtopState.acquire_lock(l58_path, 1, "sess-foreign", "/proc")
+    expect l58_foreign.ok to be no
+    expect BtopState.heartbeat_lock(l58_path, 1, "sess-foreign").ok to be no
+    expect BtopState.release_lock_session(l58_path, 1, "sess-foreign").ok to be no
+    // Same PID (same owner process) may refresh the cooperative lock, after
+    // which the stale session nonce can neither heartbeat nor release it.
+    set l58_second to BtopState.acquire_lock(l58_path, l58_pid, l58_s2, "/proc")
+    expect l58_second.ok to be yes
+    expect BtopState.heartbeat_lock(l58_path, l58_pid, l58_s1).ok to be no
+    expect BtopState.release_lock_session(l58_path, l58_pid, l58_s1).ok to be no
+    expect files.exists(l58_path) to be yes
+    expect BtopState.lock_status(l58_path, "/proc").alive to be yes
+    // Owner heartbeat and release still work.
+    set l58_beat to BtopState.heartbeat_lock(l58_path, l58_pid, l58_s2)
+    expect l58_beat.ok to be yes
+    expect l58_beat.beats >= 1 to be yes
+    set l58_rel to BtopState.release_lock_session(l58_path, l58_pid, l58_s2)
+    expect l58_rel.ok to be yes
+    expect files.exists(l58_path) to be no
+    // Symlinked lock leaves are refused for read and acquisition.
+    expect BtopState.read_lock("tests/fixtures/symlink-state.ckpt").ok to be no
+    expect BtopState.acquire_lock("tests/fixtures/symlink-state.ckpt", l58_pid, l58_s1, "/proc").ok to be no
+    expect BtopState.release_lock_session("tests/fixtures/symlink-state.ckpt", l58_pid, l58_s1).ok to be no
+    set l58_status to BtopState.lock_enforcement_status()
+    expect l58_status.cooperative to be yes
+    expect l58_status.security_boundary to be no
+    expect l58_status.race_free to be no
+    expect l58_status.production_ready to be no
+    expect l58_status.blocker to be "BTOP-010"
+    BtopState.remove_file_quiet(l58_path)
+end
+
+test "btop slice58: tampered checkpoints are detected, quarantined, and never trusted"
+    import btop_core
+    import BtopState
+    set t58_nonce to text.replace(uuid.generate(), "-", "")
+    set t58_path to "tests/fixtures/tmp-btop-s58-" + t58_nonce + ".ckpt"
+    BtopState.remove_file_quiet(t58_path)
+    BtopState.remove_file_quiet(t58_path + ".bak")
+    set t58_hist to btop_core.initial_history(2)
+    set t58_opts to btop_core.parse_args(["--capacity=2", "--interval=0.01", "--history=" + t58_path, "--no-lock"])
+    set t58_saved to BtopState.save_checkpoint(t58_path, t58_hist, t58_opts)
+    expect t58_saved.ok to be yes
+    set t58_raw to files.read(t58_path)
+    // Corrupt payload without updating the checksum: detected as corrupt.
+    set t58_tampered to text.replace(t58_raw, "\"saves\": 0", "\"saves\": 1")
+    expect t58_tampered is not t58_raw to be yes
+    files.write(t58_path, t58_tampered)
+    set t58_bad to BtopState.read_checkpoint(t58_path)
+    expect t58_bad.ok to be no
+    expect t58_bad.kind to be "corrupt"
+    // Recomputing the unkeyed checksum is possible for any local writer, but
+    // the result is still explicitly untrusted/unauthenticated.
+    set t58_space to text.index_of(t58_tampered, " ")
+    set t58_body to text.slice(t58_tampered, t58_space + 1, length(t58_tampered) - t58_space - 1)
+    set t58_line to text.trim(t58_body)
+    files.write(t58_path, hash.sha256(t58_line) + " " + t58_line + "\n")
+    set t58_recomputed to BtopState.read_checkpoint(t58_path)
+    expect t58_recomputed.ok to be yes
+    expect t58_recomputed.trusted to be no
+    expect t58_recomputed.authenticated to be no
+    set t58_trust to BtopState.checkpoint_trust_status()
+    expect t58_trust.ok to be yes
+    expect t58_trust.trusted to be no
+    expect t58_trust.authenticated to be no
+    expect t58_trust.keyed_auth_available to be no
+    expect t58_trust.input_policy to be "untrusted-validate-always"
+    // Corrupt checkpoint is quarantined away from the managed path.
+    files.write(t58_path, t58_tampered)
+    set t58_q to BtopState.quarantine_checkpoint(t58_path)
+    expect t58_q is not "" to be yes
+    expect files.exists(t58_path) to be no
+    BtopState.remove_file_quiet(t58_q)
+    BtopState.remove_file_quiet(t58_path)
+    BtopState.remove_file_quiet(t58_path + ".bak")
+end

@@ -106,13 +106,19 @@ test "btop slice40: truncate_text_bytes pre-caps huge direct input"
     expect BtopState.truncate_text_bytes(s40_astral + s40_astral, 4) to be s40_astral
 end
 
-test "btop slice40: capability status remains explicitly non-race-free"
+test "btop slice40: unsafe state paths and lock ownership fail closed behaviorally"
     import BtopState
-    set s40_io to BtopState.io_hardening_status()
-    expect s40_io.race_free to be no
-    expect s40_io.descriptor_io to be no
-    expect s40_io.fail_closed_lstat to be yes
-    set s40_lock to BtopState.lock_enforcement_status()
-    expect s40_lock.race_free to be no
-    expect s40_lock.security_boundary to be no
+    // Shared temp and symlinked paths are rejected by observable behavior,
+    // not capability-report literals.
+    expect BtopState.state_path_allowed("/tmp/btop-rb-s40.ckpt") to be no
+    expect BtopState.state_path_allowed("tests/fixtures/symlink-dir/s40.ckpt") to be no
+    expect BtopState.state_path_allowed("tests/fixtures/symlink-ancestor/real-sub/s40.ckpt") to be no
+    set s40_nonce to text.replace(uuid.generate(), "-", "")
+    set s40_lock to "tests/fixtures/tmp-btop-rb-s40-" + s40_nonce + ".lock"
+    BtopState.remove_file_quiet(s40_lock)
+    expect BtopState.acquire_lock(s40_lock, 4441, "s40-a", "tests/fixtures/fake-proc").ok to be yes
+    set s40_release_wrong to BtopState.release_lock_session_for_root(s40_lock, 9999, "s40-other", "tests/fixtures/fake-proc")
+    expect s40_release_wrong.ok to be no
+    expect files.exists(s40_lock) to be yes
+    BtopState.remove_file_quiet(s40_lock)
 end

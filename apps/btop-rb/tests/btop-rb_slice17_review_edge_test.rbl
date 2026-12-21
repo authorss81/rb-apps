@@ -75,7 +75,8 @@ test "btop slice17: duplicate proc lines and core caps stay bounded"
     expect many_parsed.cores_truncated to be yes
     set dup_aggregate to btop_core.parse_cpu_lines(["cpu 1 0 1 8 0 0 0 0 0 0", "cpu 9 0 1 8 0 0 0 0 0 0"])
     expect dup_aggregate.duplicate_aggregate to be yes
-    expect dup_aggregate.aggregate.user to be 9
+    expect dup_aggregate.aggregate.user to be 1
+    expect dup_aggregate.aggregate.invalid to be yes
 end
 
 test "btop slice17: descriptor-less I/O is reported and hostile paths fail closed"

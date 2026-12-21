@@ -1,0 +1,73 @@
+// Btop-rb production hardening tests: CLI command errors, persistence save
+// failures, and interactive command errors must be surfaced with bounded,
+// sanitized diagnostics instead of being silently swallowed.
+
+test "btop prod-hardening: CLI command errors are surfaced and exit fails closed"
+    import btop_core
+    set ph_bad to btop_core.main_with_args(["--bogus-flag"])
+    expect ph_bad.ok to be no
+    expect ph_bad.status to be 2
+    expect is_text(ph_bad.message) to be yes
+    expect text.contains(ph_bad.message, "unknown option") to be yes
+    expect length(bytes.from_text(ph_bad.message)) <= 1024 to be yes
+    expect btop_core.display_has_control_chars(ph_bad.message) to be no
+    set ph_bad_num to btop_core.main_with_args(["--interval=NaN"])
+    expect ph_bad_num.ok to be no
+    expect ph_bad_num.status to be 2
+    expect text.contains(ph_bad_num.message, "interval") to be yes
+    set ph_exit_message to ""
+    try
+        set ph_ignored to btop_core.exit_code(ph_bad)
+    catch error of Error ph_error
+        set ph_exit_message to ph_error.message
+    end
+    expect ph_exit_message is not "" to be yes
+    expect text.contains(ph_exit_message, "program exited with status 2") to be yes
+    expect length(bytes.from_text(ph_exit_message)) <= 1024 to be yes
+end
+
+test "btop prod-hardening: history save failure is reported and warning bounded"
+    import btop_core
+    // Parent directory does not exist, so checkpoint persistence must fail
+    // without creating stray fixture files.
+    set ph_history to "tests/fixtures/no-such-prod-dir/history.ckpt"
+    set ph_args to ["--once", "--json", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--history=" + ph_history, "--no-lock"]
+    set ph_ran to btop_core.main_with_args(ph_args)
+    expect ph_ran.ok to be no
+    expect ph_ran.status to be 1
+    expect is_text(ph_ran.message) to be yes
+    expect text.contains(ph_ran.message, "Warning:") to be yes
+    expect length(bytes.from_text(ph_ran.message)) <= 1024 to be yes
+    expect btop_core.display_has_control_chars(ph_ran.message) to be no
+    expect files.exists(ph_history) to be no
+    set ph_exit_message to ""
+    try
+        set ph_ignored to btop_core.exit_code(ph_ran)
+    catch error of Error ph_error
+        set ph_exit_message to ph_error.message
+    end
+    expect ph_exit_message is not "" to be yes
+    expect text.contains(ph_exit_message, "program exited with status 1") to be yes
+end
+
+test "btop prod-hardening: interactive command errors stay bounded and safe"
+    import btop_core
+    set ph_state to btop_core.initial_state(60, 4)
+    set ph_unknown to btop_core.apply_key(ph_state, "not-a-command", 2)
+    expect ph_unknown.running to be yes
+    expect text.starts_with(ph_unknown.message, "Unknown key:") to be yes
+    expect length(bytes.from_text(ph_unknown.message)) <= 512 to be yes
+    expect btop_core.display_has_control_chars(ph_unknown.message) to be no
+    set ph_control to btop_core.apply_key(ph_state, "bad" + bytes.text([27]) + "[31m", 2)
+    expect ph_control.running to be yes
+    expect btop_core.display_has_control_chars(ph_control.message) to be no
+    expect length(bytes.from_text(ph_control.message)) <= 512 to be yes
+    // Non-text input is an unknown key, not quit and not a crash.
+    set ph_nothing to btop_core.apply_key(ph_state, nothing, 2)
+    expect ph_nothing.running to be yes
+    expect ph_nothing.message to be "Unknown key"
+    expect ph_state.running to be yes
+    expect ph_state.message to be ""
+    set ph_quit to btop_core.apply_key(ph_state, "q", 2)
+    expect ph_quit.running to be no
+end

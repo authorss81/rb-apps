@@ -1,6 +1,6 @@
 // Btop-rb Slice 31 review hardening: canonical logical core IDs, emoji
-// modifier/keycap/tag-flag grapheme widths, bounded fixed-width constant-time
-// comparison, strict full-file managed checkpoint detection, minimum interval
+// modifier/keycap/tag-flag grapheme widths, bounded fixed-width
+// corruption-checksum comparison, strict full-file managed checkpoint detection, minimum interval
 // validation, and descriptor-less TOCTOU fail-closed invariant checks.
 
 test "btop slice31: padded core IDs are accepted with collision-free slots"
@@ -126,7 +126,7 @@ test "btop slice31: emoji modifiers, keycaps, tags and flags use single clusters
     expect btop_core.truncate_display_text(s31_tag_flag + "x", 2) to be s31_black_flag
 end
 
-test "btop slice31: constant-time comparison pads to fixed width and caps input"
+test "btop slice31: bounded checksum comparison pads to fixed width and caps input"
     set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
     import BtopState
     expect BtopState.checksum_corruption_equal("", "") to be yes

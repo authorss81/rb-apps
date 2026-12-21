@@ -107,7 +107,7 @@ test "btop slice23: main and exit_code contract stays honest"
     catch error of Error s23_error
         set s23_message to s23_error.message
     end
-    expect text.contains(s23_message, "btop-rb:") to be yes
+    expect text.contains(s23_message, "program exited with status 2") to be yes
 end
 
 test "btop slice23: fixture proc roots sample deterministically but stay untrusted"

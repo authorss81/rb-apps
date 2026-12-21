@@ -3,16 +3,18 @@
 // lock release on failure/success paths, quarantine name epoch caps and
 // regular-file-only pruning, and the extra-stat-column degradation surface.
 
-test "btop slice38: exit_code fails closed on non-yes ok and nonzero status"
+test "btop slice38: exit_code fails closed on missing ok/status and nonzero status"
     import btop_core
     expect btop_core.exit_code({ok: yes, status: 0, message: ""}) to be 0
-    expect btop_core.exit_code({ok: yes, message: ""}) to be 0
-    expect btop_core.exit_code(nothing) to be 0
     set s38_exit_cases to [
-        {ok: no, status: 1, message: "fail"},
+        {ok: yes, message: ""},
+        nothing,
         {ok: yes, status: 2, message: "status nonzero"},
+        {ok: no, status: 1, message: "fail"},
         {ok: yes, status: "0", message: "non-numeric status"},
+        {ok: yes, status: nothing, message: "missing numeric status"},
         {ok: nothing, status: 0, message: "ok not yes"},
+        {status: 0, message: "missing ok"},
         "bad result"
     ]
     for each s38_exit_case in s38_exit_cases
@@ -22,9 +24,15 @@ test "btop slice38: exit_code fails closed on non-yes ok and nonzero status"
         catch error of Error s38_exit_error
             set s38_exit_caught to s38_exit_error.message
         end
-        expect s38_exit_caught is not "" to be yes
-        expect text.contains(s38_exit_caught, "btop-rb:") to be yes
+        expect text.contains(s38_exit_caught, "program exited with status") to be yes
     end
+    set s38_status2_caught to ""
+    try
+        set s38_status2_ignored to btop_core.exit_code({ok: no, status: 2, message: "parse failure"})
+    catch error of Error s38_status2_error
+        set s38_status2_caught to s38_status2_error.message
+    end
+    expect text.contains(s38_status2_caught, "program exited with status 2") to be yes
 end
 
 test "btop slice38: argv byte budget counts UTF-8 bytes not codepoints"

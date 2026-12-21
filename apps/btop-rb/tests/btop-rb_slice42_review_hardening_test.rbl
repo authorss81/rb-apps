@@ -78,7 +78,8 @@ test "btop slice42: CSV sanitizer and render_csv block formula and delimiter inj
     expect text.contains(s42_csv, "\"'+1,2\",6") to be yes
     expect text.contains(s42_csv, "\"a\"\"b\",7") to be yes
     set s42_lines to btop_core.split_lines_status(s42_csv).lines
-    expect length(s42_lines) to be 5
+    expect length(s42_lines) to be 6
+    expect text.ends_with(s42_csv, "\n") to be yes
 end
 
 test "btop slice42: format_decimal normalizes negative zero and rounds halves"

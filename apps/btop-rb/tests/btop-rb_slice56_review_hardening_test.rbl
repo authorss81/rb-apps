@@ -1,0 +1,105 @@
+// Btop-rb Slice 56 review hardening: counter text is pre-capped by characters
+// and bytes before trim/control scanning, line splitters append bytes exactly
+// once (no per-line skip()+take() suffix copies), and bare relative state paths
+// are anchored to the canonical current directory so their parent is validated
+// instead of being approved with no lstat inspection.
+
+test "btop slice56: hostile counter text is capped before trim and control scan"
+    import BtopState
+    // 2^18 digits: far beyond MAX_COUNTER_TEXT_SCAN (65536). The bounded prefix
+    // is still all digits, so positive saturates and negative saturates to 0.
+    set s56_digits to "1"
+    repeat 18 times
+        set s56_digits to s56_digits + s56_digits
+    end
+    expect length(s56_digits) > 200000 to be yes
+    expect BtopState.bounded_counter_increment(s56_digits) to be 9007199254740991
+    expect BtopState.bounded_counter_increment("-" + s56_digits) to be 0
+    // 2^18 spaces: the pre-cap runs before trim, so oversized padding fails
+    // closed to the reset-safe fallback instead of walking the whole value.
+    set s56_pad to " "
+    repeat 18 times
+        set s56_pad to s56_pad + s56_pad
+    end
+    expect length(s56_pad) > 200000 to be yes
+    expect BtopState.bounded_counter_increment(s56_pad) to be 1
+    expect BtopState.bounded_counter_increment(s56_pad + "5") to be 1
+    // A normal padded value inside the cap keeps its previous semantics.
+    expect BtopState.bounded_counter_increment(" 5 ") to be 6
+    expect BtopState.bounded_counter_increment("-7") to be 0
+end
+
+test "btop slice56: many-line splitters stay correct and bounded"
+    import btop_core
+    import BtopState
+    // 6000 short lines: total work must be linear in the byte prefix, and the
+    // trailing-newline empty segment must be preserved. Build the input text
+    // by doubling (constant-per-step rope concat) so the test itself does not
+    // spend quadratic time growing a byte list.
+    set s56_unit to "ab\n"
+    repeat 13 times
+        set s56_unit to s56_unit + s56_unit
+    end
+    set s56_bytes to bytes.from_text(text.slice(s56_unit, 0, 18000))
+    expect length(s56_bytes) to be 18000
+    set s56_core_split to btop_core.split_lines_bytes(s56_bytes)
+    expect s56_core_split.truncated to be no
+    expect length(s56_core_split.lines) to be 6001
+    expect s56_core_split.lines[0] to be [97, 98]
+    expect s56_core_split.lines[5999] to be [97, 98]
+    expect s56_core_split.lines[6000] to be []
+    set s56_state_split to BtopState.split_lines_bounded_bytes(s56_bytes)
+    expect s56_state_split.truncated to be no
+    expect length(s56_state_split.lines) to be 6001
+    expect s56_state_split.lines[0] to be [97, 98]
+    expect s56_state_split.lines[5999] to be [97, 98]
+    expect s56_state_split.lines[6000] to be []
+    // A newline flood exactly at the line cap produces capped empty lines and
+    // reports no truncation (nothing remains unconsumed).
+    set s56_nl_text to "\n"
+    repeat 13 times
+        set s56_nl_text to s56_nl_text + s56_nl_text
+    end
+    set s56_flood to bytes.from_text(s56_nl_text)
+    expect length(s56_flood) to be 8192
+    set s56_core_flood to btop_core.split_lines_bytes(s56_flood)
+    expect length(s56_core_flood.lines) to be 8192
+    expect s56_core_flood.truncated to be no
+    set s56_state_flood to BtopState.split_lines_bounded_bytes(s56_flood)
+    expect length(s56_state_flood.lines) to be 8192
+    expect s56_state_flood.truncated to be no
+    // One byte beyond the line cap must still be reported as truncated.
+    set s56_flood_plus to push(s56_flood, 10)
+    expect btop_core.split_lines_bytes(s56_flood_plus).truncated to be yes
+    expect BtopState.split_lines_bounded_bytes(s56_flood_plus).truncated to be yes
+end
+
+test "btop slice56: bare relative state paths validate a real parent"
+    import BtopState
+    // No explicit separator: the current directory is the parent and the
+    // result must track the host's actual parent state instead of assuming an
+    // absolute workspace path with no symlinked ancestor.
+    set s56_cwd to to_text(path.resolve("."))
+    set s56_bare_parent_expected to yes
+    try
+        set s56_cwd_stat to path.lstat(".")
+        if s56_cwd_stat.is_symlink is no and s56_cwd_stat.kind is "directory" then
+            set s56_bare_parent_expected to no
+        end
+    catch error of Error s56_cwd_problem
+        set s56_bare_parent_expected to yes
+    end
+    expect BtopState.path_parent_has_symlink("btop-rb-s56-bare.ckpt") to be s56_bare_parent_expected
+    set s56_bare_expected to no
+    if BtopState.path_parent_has_symlink(s56_cwd + "/btop-rb-s56-bare.ckpt") is no then
+        set s56_bare_expected to yes
+    end
+    expect BtopState.path_is_safe("btop-rb-s56-bare.ckpt") to be s56_bare_expected
+    expect BtopState.path_valid("btop-rb-s56-bare.ckpt") to be s56_bare_expected
+    expect BtopState.path_is_safe("/btop-rb-s56-bare.ckpt") to be yes
+    // Hostile bare forms are rejected before the parent walk.
+    expect BtopState.path_is_safe(" btop-rbb.ckpt") to be no
+    expect BtopState.path_is_safe("../btop-rb.ckpt") to be no
+    expect BtopState.path_is_safe("btop-rb.ckpt" + bytes.text([0])) to be no
+    expect BtopState.path_parent_has_symlink("btop-rb.ckpt" + bytes.text([0])) to be yes
+end

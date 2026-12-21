@@ -129,7 +129,8 @@ test "btop slice36: CSV sanitization is byte-bounded and neutralizes controls/fo
     set s36_view to {cpu_usage: 1.0, cores: [{name: "cpu" + bytes.text([10]) + "0", usage: 1.0}], memory: {used_percent: 1.0, swap_percent: 1.0}, degraded: no}
     set s36_csv to btop_core.render_csv(s36_view)
     expect text.contains(s36_csv, "cpu?0") to be yes
-    expect length(text.split(s36_csv, "\n")) to be 3
+    expect text.ends_with(s36_csv, "\n") to be yes
+    expect text.ends_with(s36_csv, "\n\n") to be no
 end
 
 test "btop slice36: path leaf refusal exposes structured reasons and canonical checks"

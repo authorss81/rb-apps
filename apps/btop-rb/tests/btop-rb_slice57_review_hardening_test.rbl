@@ -1,0 +1,102 @@
+// Btop-rb Slice 57 review hardening: partial/non-record options fail closed
+// with a complete schema, overflow markers are never duplicated, rendered CSV
+// records are newline-terminated, and argv rejects non-text entries before
+// text-only parsing while pre-capping oversized strings by characters.
+
+test "btop slice57: sanitize_options normalizes partial records and rejects non-records"
+    import btop_core
+    set s57_partial_raw to {width: 80, history: "state.ckpt"}
+    set s57_partial to btop_core.sanitize_options(s57_partial_raw)
+    expect s57_partial.width to be 80
+    expect s57_partial.page_size to be 8
+    expect s57_partial.capacity to be 60
+    expect s57_partial.interval to be 1
+    expect s57_partial.ascii to be no
+    expect s57_partial.style to be "block"
+    expect s57_partial.no_history to be no
+    expect s57_partial.use_lock to be yes
+    expect s57_partial.lock_stale_age to be 0
+    expect s57_partial.format to be "text"
+    expect s57_partial.proc_root to be "/proc"
+    expect length(s57_partial.errors) to be 0
+    expect s57_partial_raw.width to be 80
+    set s57_nonrec to btop_core.sanitize_options(nothing)
+    expect is_record(s57_nonrec) to be yes
+    expect s57_nonrec.width to be 52
+    expect length(s57_nonrec.errors) to be 1
+    expect text.contains(s57_nonrec.errors[0], "options must be a record") to be yes
+    // Direct config payload access on a partial record uses safe defaults.
+    set s57_cfg to btop_core.config_payload({width: 90})
+    expect s57_cfg.width to be 90
+    expect s57_cfg.page_size to be 8
+    expect s57_cfg.format to be "text"
+end
+
+test "btop slice57: overflow marker is never duplicated"
+    import btop_core
+    set s57_marker to "additional errors omitted due to limit"
+    set s57_errors to []
+    set s57_i to 0
+    while s57_i < 126
+        set s57_errors to push(s57_errors, "e-" + to_text(s57_i))
+        set s57_i to s57_i + 1
+    end
+    set s57_errors to push(s57_errors, s57_marker)
+    set s57_errors to push(s57_errors, "tail-real")
+    set s57_errors to push(s57_errors, "extra-real")
+    set s57_bounded to btop_core.bounded_errors_list(s57_errors)
+    set s57_marker_count to 0
+    for each s57_err in s57_bounded
+        if s57_err is s57_marker then
+            set s57_marker_count to s57_marker_count + 1
+        end
+    end
+    expect s57_marker_count to be 1
+    expect s57_bounded[length(s57_bounded) - 1] to be s57_marker
+    set s57_full to {errors: []}
+    set s57_j to 0
+    while s57_j < 126
+        set s57_full.errors to push(s57_full.errors, "full-" + to_text(s57_j))
+        set s57_j to s57_j + 1
+    end
+    set s57_full.errors to push(s57_full.errors, s57_marker)
+    set s57_full.errors to push(s57_full.errors, "last-real")
+    set s57_added to btop_core.add_option_error(s57_full, "new-error")
+    set s57_added_markers to 0
+    for each s57_added_err in s57_added.errors
+        if s57_added_err is s57_marker then
+            set s57_added_markers to s57_added_markers + 1
+        end
+    end
+    expect s57_added_markers to be 1
+    expect s57_added.errors[length(s57_added.errors) - 1] to be s57_marker
+end
+
+test "btop slice57: rendered CSV is newline-terminated"
+    import btop_core
+    set s57_view to {cpu_usage: 1, cores: [{name: "cpu0", usage: 5}, {name: "cpu1", usage: 6}], memory: {used_percent: 10, swap_percent: 0}, degraded: no}
+    set s57_csv to btop_core.render_csv(s57_view)
+    expect text.ends_with(s57_csv, "\n") to be yes
+    expect text.ends_with(s57_csv, "\n\n") to be no
+    expect text.starts_with(s57_csv, "name,cpu_percent,mem_percent,swap_percent,degraded\n") to be yes
+end
+
+test "btop slice57: argv rejects non-text entries and pre-caps oversized strings"
+    import btop_core
+    set s57_mixed to btop_core.parse_args(["--once", 42, nothing, ["nested"], "--width=70"])
+    expect s57_mixed.once to be yes
+    expect s57_mixed.width to be 70
+    expect length(s57_mixed.errors) to be 3
+    expect text.contains(text.join(s57_mixed.errors, " | "), "argument must be text") to be yes
+    set s57_huge to "x"
+    repeat 17 times
+        set s57_huge to s57_huge + s57_huge
+    end
+    expect length(s57_huge) > 65536 to be yes
+    set s57_overflow to btop_core.parse_args(["--once", s57_huge])
+    expect s57_overflow.once to be yes
+    expect length(s57_overflow.errors) >= 1 to be yes
+    expect text.contains(text.join(s57_overflow.errors, " | "), "argument list exceeds limit") to be yes
+    set s57_nonlist to btop_core.parse_args(nothing)
+    expect s57_nonlist.errors[0] to be "argument list must be a list"
+end

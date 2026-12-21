@@ -1,0 +1,152 @@
+// Btop-rb Slice 54 review hardening: behavioural adversarial coverage for
+// special-file/FIFO-swap rejection, unbounded-growth caps, forged-checkpoint
+// recomputed digests, lock-retirement races, and detach-verify delete.
+// Descriptor-bound no-follow I/O remains [BLOCKED_BY_CORE] (BTOP-010).
+
+test "btop slice54: special files and symlink leaves refuse bounded reads without blocking"
+    import BtopState
+    // Character devices must be rejected by the lstat preflight before any
+    // files.read call can block on them.
+    expect path.lstat("/dev/null").kind is not "file" to be yes
+    set s54_null_read to BtopState.read_text_status_limited("/dev/null", 4096)
+    expect s54_null_read.ok to be no
+    expect s54_null_read.irregular is not nothing to be yes
+    set s54_zero_read to BtopState.read_text_status_limited("/dev/zero", 4096)
+    expect s54_zero_read.ok to be no
+    set s54_sym_read to BtopState.read_text_status_limited("tests/fixtures/symlink-state.ckpt", 4096)
+    expect s54_sym_read.ok to be no
+    expect text.contains(s54_sym_read.message, "not a regular file") to be yes
+    set s54_dir_read to BtopState.read_text_status_limited("tests/fixtures/proc", 4096)
+    expect s54_dir_read.ok to be no
+    // Invalid/negative/zero/non-numeric limits fail closed before reads.
+    set s54_nonce to text.replace(uuid.generate(), "-", "")
+    set s54_small to "tests/fixtures/tmp-btop-rb-s54-" + s54_nonce + ".txt"
+    files.write(s54_small, "1234567890")
+    expect BtopState.read_text_status_limited(s54_small, 0).ok to be no
+    expect BtopState.read_text_status_limited(s54_small, -1).ok to be no
+    expect BtopState.read_text_status_limited(s54_small, nothing).ok to be no
+    expect BtopState.read_text_status_limited(s54_small, "10").ok to be no
+    expect BtopState.read_text_status_limited(s54_small, 10).ok to be yes
+    expect BtopState.read_text_status_limited(s54_small, 9).ok to be no
+    BtopState.remove_file_quiet(s54_small)
+end
+
+test "btop slice54: oversized fixtures fail closed against the bounded read cap"
+    import BtopState
+    // Large fixture is rejected on the lstat size preflight before content is
+    // parsed, and the oversized checkpoint parse path rejects it cleanly.
+    set s54_stat_stat to BtopState.path_stat_status("tests/fixtures/proc-oversize-huge/stat")
+    expect s54_stat_stat.ok to be yes
+    expect s54_stat_stat.size > 1000000 to be yes
+    set s54_capped to BtopState.read_text_status_limited("tests/fixtures/proc-oversize-huge/stat", 4096)
+    expect s54_capped.ok to be no
+    expect s54_capped.too_large to be yes
+    expect s54_capped.text to be ""
+    set s54_big_limit to BtopState.read_text_status_limited("tests/fixtures/proc-oversize-huge/stat", 2000000)
+    expect s54_big_limit.ok to be yes
+    expect length(bytes.from_text(s54_big_limit.text)) <= 2000000 to be yes
+end
+
+test "btop slice54: forged checkpoints with recomputed checksums remain untrusted and hostile payloads fail"
+    import btop_core
+    import BtopState
+    set s54_nonce to text.replace(uuid.generate(), "-", "")
+    set s54_path to "tests/fixtures/tmp-btop-rb-s54-" + s54_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s54_path)
+    BtopState.remove_file_quiet(s54_path + ".bak")
+    set s54_history to btop_core.initial_history(2)
+    set s54_opts to btop_core.parse_args(["--capacity=2", "--interval=1", "--no-lock"])
+    set s54_saved to BtopState.save_checkpoint(s54_path, s54_history, s54_opts)
+    expect s54_saved.ok to be yes
+    set s54_loaded to BtopState.read_checkpoint(s54_path)
+    expect s54_loaded.ok to be yes
+    expect s54_loaded.trusted to be no
+    expect s54_loaded.authenticated to be no
+    // A writer who rewrites the payload and recomputes the unkeyed SHA-256
+    // produces a schema-valid checkpoint that is still never trusted.
+    set s54_recomputed to BtopState.checkpoint_payload(s54_history, s54_opts)
+    set s54_payload to s54_recomputed.payload
+    set s54_payload.session to "forged" + s54_nonce
+    set s54_recomputed.payload to s54_payload
+    files.write(s54_path, BtopState.format_checkpoint(s54_recomputed))
+    set s54_forged_loaded to BtopState.read_checkpoint(s54_path)
+    expect s54_forged_loaded.ok to be yes
+    expect s54_forged_loaded.trusted to be no
+    expect s54_forged_loaded.authenticated to be no
+    // Control characters and out-of-range numbers stay rejected even with a
+    // matching freshly recomputed checksum.
+    set s54_evil to BtopState.checkpoint_payload(s54_history, s54_opts)
+    set s54_evil_payload to s54_evil.payload
+    set s54_evil_payload.session to "evil" + bytes.text([27]) + "[2J"
+    set s54_evil.payload to s54_evil_payload
+    files.write(s54_path, BtopState.format_checkpoint(s54_evil))
+    expect BtopState.read_checkpoint(s54_path).ok to be no
+    set s54_badcpu to BtopState.checkpoint_payload(s54_history, s54_opts)
+    set s54_badcpu_payload to s54_badcpu.payload
+    set s54_badcpu_payload.cpu to [999]
+    set s54_badcpu.payload to s54_badcpu_payload
+    files.write(s54_path, BtopState.format_checkpoint(s54_badcpu))
+    expect BtopState.read_checkpoint(s54_path).ok to be no
+    // Corrupt checksum envelope is rejected without touching the backup.
+    files.write(s54_path, "00000000 " + json.stringify(s54_recomputed.payload) + "\n")
+    expect BtopState.read_checkpoint(s54_path).ok to be no
+    BtopState.remove_file_quiet(s54_path)
+    BtopState.remove_file_quiet(s54_path + ".bak")
+    // Shared temp checkpoint writes are refused before creating any file.
+    set s54_tmp_path to "/tmp/btop-rb-s54-" + s54_nonce + ".ckpt"
+    set s54_tmp_save to BtopState.save_checkpoint(s54_tmp_path, s54_history, s54_opts)
+    expect s54_tmp_save.ok to be no
+    expect files.exists(s54_tmp_path) to be no
+end
+
+test "btop slice54: lock retirement refuses stale owners after concurrent replacement"
+    import BtopState
+    set s54_nonce to text.replace(uuid.generate(), "-", "")
+    set s54_root to "tests/fixtures/fake-proc"
+    set s54_lock to "tests/fixtures/tmp-btop-rb-s54-" + s54_nonce + ".lock"
+    BtopState.remove_file_quiet(s54_lock)
+    expect BtopState.acquire_lock(s54_lock, 11111, "s54-owner-a", s54_root).ok to be yes
+    set s54_owner_a to BtopState.read_lock(s54_lock).owner
+    // Simulate a concurrent replacement by another live owner.
+    files.write(s54_lock, json.stringify(BtopState.lock_payload(22222, "s54-owner-b")) + "\n")
+    set s54_owner_b to BtopState.read_lock(s54_lock).owner
+    expect s54_owner_b.session to be "s54-owner-b"
+    set s54_retire_old to BtopState.retire_lock_file_checked(s54_lock, s54_owner_a)
+    expect s54_retire_old.ok to be no
+    expect files.exists(s54_lock) to be yes
+    expect BtopState.read_lock(s54_lock).owner.session to be "s54-owner-b"
+    set s54_release_old to BtopState.release_lock_session_for_root(s54_lock, 11111, "s54-owner-a", s54_root)
+    expect s54_release_old.ok to be no
+    expect s54_release_old.released to be no
+    expect BtopState.read_lock(s54_lock).owner.session to be "s54-owner-b"
+    // Only the owner matching the current sole record may be retired.
+    set s54_retire_b to BtopState.retire_lock_file_checked(s54_lock, s54_owner_b)
+    expect s54_retire_b.ok to be yes
+    expect files.exists(s54_lock) to be no
+end
+
+test "btop slice54: remove_file_quiet detaches, verifies, and preserves non-regular files"
+    import BtopState
+    set s54_nonce to text.replace(uuid.generate(), "-", "")
+    set s54_path to "tests/fixtures/tmp-btop-rb-s54-del-" + s54_nonce + ".tmp"
+    files.write(s54_path, "delete-me")
+    set s54_before_list to path.list("tests/fixtures")
+    BtopState.remove_file_quiet(s54_path)
+    expect files.exists(s54_path) to be no
+    set s54_after_list to path.list("tests/fixtures")
+    for each s54_name in s54_after_list
+        expect text.starts_with(s54_name, "tmp-btop-rb-s54-del-" + s54_nonce + ".tmp.") to be no
+    end
+    // Symlinks, directories and character devices are never removed.
+    BtopState.remove_file_quiet("tests/fixtures/symlink-state.ckpt")
+    expect path.lstat("tests/fixtures/symlink-state.ckpt").is_symlink to be yes
+    BtopState.remove_file_quiet("tests/fixtures/proc")
+    expect path.lstat("tests/fixtures/proc").kind to be "directory"
+    BtopState.remove_file_quiet("/dev/null")
+    expect path.lstat("/dev/null").kind is not "file" to be yes
+    // Missing and invalid paths are no-ops.
+    BtopState.remove_file_quiet("tests/fixtures/no-such-file-" + s54_nonce + ".tmp")
+    BtopState.remove_file_quiet("")
+    BtopState.remove_file_quiet("/tmp/btop-rb-s54-" + s54_nonce + ".tmp")
+    expect files.exists("/tmp/btop-rb-s54-" + s54_nonce + ".tmp") to be no
+end

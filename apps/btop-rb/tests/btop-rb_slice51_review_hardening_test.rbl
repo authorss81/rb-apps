@@ -1,0 +1,192 @@
+// Btop-rb Slice 51 review hardening: exact decimal formatting, strict digit
+// bounds, empty proc identities, first-aggregate preservation, tab-correct
+// /proc/self/status UID parsing, bounded safe UTF-8 lines, corrected clone
+// budget accounting, and fail-closed hardlink identity handling.
+
+test "btop slice51: format_decimal rounds exact decimal boundaries"
+    import btop_core
+    // Classic binary-float mis-rounding boundaries must round half away from
+    // zero on the decimal representation, not the scaled binary float.
+    expect btop_core.format_decimal(1.005, 2) to be "1.01"
+    expect btop_core.format_decimal(0.145, 2) to be "0.15"
+    expect btop_core.format_decimal(2.675, 2) to be "2.68"
+    expect btop_core.format_decimal(1.015, 2) to be "1.02"
+    expect btop_core.format_decimal(-1.005, 2) to be "-1.01"
+    expect btop_core.format_decimal(-0.145, 2) to be "-0.15"
+    expect btop_core.format_decimal(1.005, 0) to be "1"
+    expect btop_core.format_decimal(1.5, 0) to be "2"
+    expect btop_core.format_decimal(-1.5, 0) to be "-2"
+    // Carry propagation and trailing-zero trimming.
+    expect btop_core.format_decimal(99.995, 2) to be "100"
+    expect btop_core.format_decimal(9.9999, 3) to be "10"
+    expect btop_core.format_decimal(1.999, 2) to be "2"
+    expect btop_core.format_decimal(0.005, 2) to be "0.01"
+    expect btop_core.format_decimal(-0.005, 2) to be "-0.01"
+    expect btop_core.format_decimal(0.004, 2) to be "0"
+    expect btop_core.format_decimal(-0.04, 1) to be "0"
+    expect btop_core.format_decimal(12.345, 1) to be "12.3"
+    expect btop_core.format_decimal(1.25, 1) to be "1.3"
+    expect btop_core.format_decimal(-2.5, 0) to be "-3"
+    expect btop_core.format_decimal(0, 8) to be "0"
+    expect btop_core.format_decimal(1.234567894, 8) to be "1.23456789"
+    expect btop_core.format_decimal(1.234567895, 8) to be "1.2345679"
+end
+
+test "btop slice51: digits_to_number rejects invalid maxima"
+    import btop_core
+    expect btop_core.digits_to_number("5", 10) to be 5
+    expect btop_core.digits_to_number("10", 10) to be 10
+    expect btop_core.digits_to_number("11", 10) is nothing to be yes
+    for each bad_max in [-1, -100, 1.5, "5", nothing, yes, no]
+        expect btop_core.digits_to_number("1", bad_max) is nothing to be yes
+    end
+    expect btop_core.digits_to_number("0", 0) to be 0
+    expect btop_core.digits_to_number("1", 0) is nothing to be yes
+end
+
+test "btop slice51: empty and non-canonical proc identities are invalid"
+    import btop_core
+    set counts to ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+    set empty_words to [""]
+    for each c in counts
+        set empty_words to push(empty_words, c)
+    end
+    set empty_cpu to btop_core.parse_cpu_words(empty_words, no)
+    expect empty_cpu.invalid to be yes
+    expect empty_cpu.name to be ""
+    set bad_words to ["cpuX"]
+    for each c in counts
+        set bad_words to push(bad_words, c)
+    end
+    expect btop_core.parse_cpu_words(bad_words, no).invalid to be yes
+    set nontext_words to [nothing]
+    for each c in counts
+        set nontext_words to push(nontext_words, c)
+    end
+    expect btop_core.parse_cpu_words(nontext_words, no).invalid to be yes
+    set aggregate_words to ["cpu"]
+    for each c in counts
+        set aggregate_words to push(aggregate_words, c)
+    end
+    set agg to btop_core.parse_cpu_words(aggregate_words, no)
+    expect agg.invalid to be no
+    expect agg.name to be "cpu"
+    set core_words to ["cpu0"]
+    for each c in counts
+        set core_words to push(core_words, c)
+    end
+    set core_cpu to btop_core.parse_cpu_words(core_words, no)
+    expect core_cpu.invalid to be no
+    expect core_cpu.name to be "cpu0"
+    expect btop_core.parse_cpu_line("").invalid to be yes
+end
+
+test "btop slice51: duplicate aggregate cpu row preserves the first row"
+    import btop_core
+    set dup to btop_core.parse_cpu_lines(["cpu 1 0 1 8 0 0 0 0 0 0", "cpu 9 0 1 8 0 0 0 0 0 0"])
+    expect dup.duplicate_aggregate to be yes
+    expect dup.aggregate.user to be 1
+    expect dup.aggregate.invalid to be yes
+    expect dup.aggregate.total to be 10
+end
+
+test "btop slice51: /proc/self/status UID parser handles tabs and effective UID"
+    import BtopState
+    set tabbed to BtopState.parse_proc_status_effective_uid("Name:\tbtop\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\t1000\t1000\t1000\n")
+    expect tabbed.ok to be yes
+    expect tabbed.uid to be 1001
+    set spaced to BtopState.parse_proc_status_effective_uid("Uid: 0 0 0 0\n")
+    expect spaced.ok to be yes
+    expect spaced.uid to be 0
+    // Multiple spaces/tabs in one separator run are accepted.
+    set mixed to BtopState.parse_proc_status_effective_uid("Uid: \t 42 \t 43 44 45\n")
+    expect mixed.ok to be yes
+    expect mixed.uid to be 43
+    // Fail closed on missing, truncated, non-numeric, oversized, or duplicate Uid lines.
+    expect BtopState.parse_proc_status_effective_uid("Gid:\t0\t0\n").ok to be no
+    expect BtopState.parse_proc_status_effective_uid("Uid:\t1000\n").ok to be no
+    expect BtopState.parse_proc_status_effective_uid("Uid:\t1000\tabc\t0\t0\n").ok to be no
+    expect BtopState.parse_proc_status_effective_uid("Uid:\t-1\t1\t1\t1\n").ok to be no
+    expect BtopState.parse_proc_status_effective_uid("Uid:\t1\t9007199254740992\t1\t1\n").ok to be no
+    expect BtopState.parse_proc_status_effective_uid("Uid:\t1\t2\t3\t4\nUid:\t5\t6\t7\t8\n").ok to be no
+    expect BtopState.parse_proc_status_effective_uid(nothing).ok to be no
+    // Normal path policy still resolves the host effective UID and permits a safe fixture path.
+    expect BtopState.state_path_policy("tests/fixtures/proc/stat").ok to be yes
+end
+
+test "btop slice51: bounded safe UTF-8 line decoding and trailing-line semantics"
+    import BtopState
+    // Malformed UTF-8 is replaced byte-for-byte without throwing or swallowing
+    // the following valid ASCII characters.
+    set malformed to BtopState.decode_bytes_safe_status([65, 255, 66])
+    expect malformed.text to be "A?B"
+    expect malformed.valid to be no
+    expect malformed.truncated to be no
+    expect BtopState.decode_bytes_safe([240, 159, 152, 128]) to be bytes.text([240, 159, 152, 128])
+    expect BtopState.decode_bytes_safe_status([240, 159, 152, 128]).valid to be yes
+    expect BtopState.decode_bytes_safe([65, 255, 240, 159, 152, 128, 66]) to be "A?" + bytes.text([240, 159, 152, 128]) + "B"
+    expect BtopState.decode_bytes_safe_status([226, 152]).valid to be no
+    // Byte splitter preserves malformed bytes exactly and keeps a trailing
+    // newline's empty final line, matching core split semantics.
+    expect BtopState.split_lines_bounded_bytes([65, 10]).lines to be [[65], []]
+    expect BtopState.split_lines_bounded_bytes([65, 255, 10, 66]).lines to be [[65, 255], [66]]
+    expect BtopState.split_lines_bounded_bytes([10]).lines to be [[], []]
+    expect BtopState.split_lines_bounded("a\n").lines to be ["a", ""]
+    expect BtopState.split_lines_bounded("a\n").truncated to be no
+    expect BtopState.split_lines_bounded("").lines to be [""]
+    expect BtopState.split_lines_bounded("a\nb").lines to be ["a", "b"]
+    // Malformed byte line decoded through the safe helper never throws.
+    expect BtopState.decode_bytes_safe([65, 255, 66]) to be "A?B"
+    // Valid UTF-8 text validation accepts clean text and rejects non-text.
+    expect BtopState.text_is_valid_utf8("plain") to be yes
+    expect BtopState.text_is_valid_utf8(bytes.text([240, 159, 152, 128])) to be yes
+    expect BtopState.text_is_valid_utf8(nothing) to be no
+end
+
+test "btop slice51: clone budget counts each node once at exact boundaries"
+    import BtopState
+    // [1,2] is 3 nodes: two scalars plus the list container.
+    set ok3 to BtopState.clone_state_structural_with_limit([1, 2], 3)
+    expect ok3.ok to be yes
+    expect ok3.value to be [1, 2]
+    set no2 to BtopState.clone_state_structural_with_limit([1, 2], 2)
+    expect no2.ok to be no
+    expect no2.value is nothing to be yes
+    expect text.contains(no2.message, "budget") to be yes
+    // Empty list and scalar roots use exactly one node.
+    expect BtopState.clone_state_structural_with_limit([], 1).ok to be yes
+    expect BtopState.clone_state_structural_with_limit([], 0).ok to be no
+    expect BtopState.clone_state_structural_with_limit(42, 1).ok to be yes
+    expect BtopState.clone_state_structural_with_limit(42, 0).ok to be no
+    // Record root + one scalar = 2 nodes.
+    expect BtopState.clone_state_structural_with_limit({a: 1}, 2).ok to be yes
+    expect BtopState.clone_state_structural_with_limit({a: 1}, 1).ok to be no
+    // Nested [[[]]] = 3 containers = 3 nodes (containers counted once each).
+    expect BtopState.clone_state_structural_with_limit([[[]]], 3).ok to be yes
+    expect BtopState.clone_state_structural_with_limit([[[]]], 2).ok to be no
+    // [1,[2]] = root list + scalar + child list + scalar = 4 nodes.
+    expect BtopState.clone_state_structural_with_limit([1, [2]], 4).ok to be yes
+    expect BtopState.clone_state_structural_with_limit([1, [2]], 3).ok to be no
+end
+
+test "btop slice51: paths_collide fails closed when identity metadata is unavailable"
+    import BtopState
+    set s51_left to "tests/fixtures/tmp-btop-s51-left.txt"
+    set s51_right to "tests/fixtures/tmp-btop-s51-right.txt"
+    set s51_other to "tests/fixtures/tmp-btop-s51-other.txt"
+    files.write(s51_left, "identical-payload\n")
+    files.write(s51_right, "identical-payload\n")
+    files.write(s51_other, "different-payload\n")
+    // Runtime lstat omits inode/dev; equal content (hardlink-compatible) must
+    // be treated as colliding rather than failing open.
+    expect BtopState.paths_collide(s51_left, s51_right) to be yes
+    // Distinct content proves the existing paths are not the same underlying file.
+    expect BtopState.paths_collide(s51_left, s51_other) to be no
+    // Same lexical/normalized path still collides.
+    expect BtopState.paths_collide(s51_left, "./" + s51_left) to be yes
+    // Missing paths remain non-colliding unless existing lstat cannot be proven safe.
+    expect BtopState.paths_collide("tests/fixtures/no-such-s51-a", "tests/fixtures/no-such-s51-b") to be no
+    files.delete(s51_left)
+    files.delete(s51_right)
+    files.delete(s51_other)
+end

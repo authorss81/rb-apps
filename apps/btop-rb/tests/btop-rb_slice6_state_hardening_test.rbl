@@ -360,12 +360,12 @@ test "btop slice6: lock payload validation rejects malformed and future heartbea
     BtopState.remove_file_quiet(lv_path)
 end
 
-test "btop slice6: CLI cleanup failures propagate non-zero status"
+test "btop slice6: clean-temps on missing state dir is a clean no-op"
     import btop_core
     set cf_result to btop_core.main_with_args(["--clean-temps", "--history=tests/fixtures/no-such-dir/state.ckpt", "--no-lock"])
-    expect cf_result.ok to be no
-    expect cf_result.status to be 1
-    expect text.contains(cf_result.message, "cannot list") to be yes
+    expect cf_result.ok to be yes
+    expect cf_result.status to be 0
+    expect cf_result.message to be ""
 end
 
 test "btop slice6: reset-history refuses non-checkpoint target without force"

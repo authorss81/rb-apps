@@ -1,0 +1,86 @@
+// Btop-rb Slice 59 review hardening: adversarial regressions for exact-decimal
+// UID parsing, bounded list indexing, signed-number detection, fail-closed
+// scientific expansion, and byte-bounded display sanitization.
+
+test "btop slice59: UID tokens use exact decimal magnitude before to_number"
+    import BtopState
+    // 9007199254740993 would round down to 9007199254740992 via binary
+    // floating point, so the textual guard must reject it before conversion.
+    expect BtopState.parse_proc_status_effective_uid("Uid:\t1\t9007199254740993\t1\t1\n").ok to be no
+    expect BtopState.parse_proc_status_effective_uid("Uid:\t1\t9007199254740992\t1\t1\n").ok to be no
+    expect BtopState.parse_proc_status_effective_uid("Uid:\t9007199254740993\t0\t0\t0\n").ok to be no
+    // The exact safe-integer boundary remains accepted.
+    set s59_uid to BtopState.parse_proc_status_effective_uid("Uid:\t0\t9007199254740991\t0\t0\n")
+    expect s59_uid.ok to be yes
+    expect s59_uid.uid to be 9007199254740991
+    // Ordinary four-field UID lines still parse.
+    set s59_uid_normal to BtopState.parse_proc_status_effective_uid("Uid:\t1000\t1001\t1002\t1003\n")
+    expect s59_uid_normal.ok to be yes
+    expect s59_uid_normal.uid to be 1001
+end
+
+test "btop slice59: number_at/text_at reject fractional and non-finite indexes"
+    import btop_core
+    expect btop_core.number_at([5, 6], 1.5) to be 0
+    expect btop_core.number_at([5, 6], 0.5) to be 0
+    expect btop_core.number_at([5, 6], 1.0e308) to be 0
+    expect btop_core.number_at([5, 6], -1.0e308) to be 0
+    expect btop_core.number_at([5, 6], -1.5) to be 0
+    expect btop_core.text_at(["a", "b"], 1.5, "fallback") to be "fallback"
+    expect btop_core.text_at(["a", "b"], 0.5, "fallback") to be "fallback"
+    expect btop_core.text_at(["a", "b"], 1.0e308, "fallback") to be "fallback"
+    expect btop_core.text_at(["a", "b"], -1.0e308, "fallback") to be "fallback"
+    // Integral indexes inside the list still work.
+    expect btop_core.number_at([5, 6], 1) to be 6
+    expect btop_core.text_at(["a", "b"], 1, "fallback") to be "b"
+    expect btop_core.number_at([5, 6], 2) to be 0
+    expect btop_core.text_at(["a", "b"], 2, "fallback") to be "fallback"
+end
+
+test "btop slice59: has_negative_number recognizes every signed-decimal spelling"
+    import btop_core
+    for each s59_neg in ["cpu -1e9 2", "cpu -.5 2", "cpu -1. 2", "cpu -1,000 2", "cpu -1e-3 2", "cpu -1E+9 2", "cpu -0.5e2 2"]
+        expect btop_core.has_negative_number(s59_neg) to be yes
+    end
+    // Zero-valued and malformed tokens are not reported as negatives.
+    for each s59_zero in ["cpu -0 2", "cpu -0.0 2", "cpu -0e5 2", "cpu -1e 2", "cpu -1e+ 2", "cpu -1abc 2", "cpu --1 2", "cpu 1 2"]
+        expect btop_core.has_negative_number(s59_zero) to be no
+    end
+    // Oversized input remains fail-closed.
+    set s59_oversized to "-1"
+    repeat 17 times
+        set s59_oversized to s59_oversized + s59_oversized
+    end
+    expect btop_core.has_negative_number(s59_oversized) to be yes
+end
+
+test "btop slice59: scientific expansion fails closed instead of truncating"
+    import btop_core
+    // Legitimate double-range values still expand to plain fixed-point text.
+    expect btop_core.expand_scientific_decimal("1e21") to be "1000000000000000000000"
+    expect btop_core.expand_scientific_decimal("-1e21") to be "-1000000000000000000000"
+    expect length(btop_core.expand_scientific_decimal("1e399")) to be 400
+    // Inputs whose expansion would exceed the numeric width budget must not
+    // return a silently truncated number.
+    expect btop_core.expand_scientific_decimal("1e400") to be "0"
+    expect btop_core.expand_scientific_decimal("-1e400") to be "0"
+    expect btop_core.expand_scientific_decimal("1e-400") to be "0"
+    expect btop_core.expand_scientific_decimal("12345678901234567890e400") to be "0"
+    expect btop_core.expand_scientific_decimal("0.123456789012345678901234567890e400") to be "0"
+    // Existing rounding and notation suppression remain intact.
+    expect btop_core.format_decimal(1e21, 2) to be "1000000000000000000000"
+    expect length(btop_core.format_decimal(1e308, 8)) to be 309
+end
+
+test "btop slice59: display sanitizer caps UTF-8 bytes before materialization"
+    import btop_core
+    set s59_astral to "😀"
+    repeat 16 times
+        set s59_astral to s59_astral + s59_astral
+    end
+    expect length(s59_astral) is 65536 to be yes
+    set s59_clean to btop_core.sanitize_display_text_preserving_zwj(s59_astral)
+    expect length(bytes.from_text(s59_clean)) <= 65536 to be yes
+    expect btop_core.display_has_control_chars(s59_clean) to be no
+    expect btop_core.display_text_width(s59_clean) <= 65536 to be yes
+end

@@ -70,20 +70,19 @@ test "btop slice35: remove_file_quiet removes regular file and post-delete leave
     expect st.ok to be no
 end
 
-test "btop slice35: cleanup_state_temps reports missing dir as cleanup error without crashing"
+test "btop slice35: cleanup_state_temps treats missing state dir as no orphan temps"
     import btop_core
     set opts to btop_core.parse_args(["--clean-temps", "--history=tests/fixtures/no-such-dir-s35/state.ckpt", "--no-lock"])
     set cleanup to btop_core.cleanup_state_temps(opts)
-    // missing dir yields a list error (ok false) but must not crash.
-    expect cleanup.ok to be no
+    // Missing parent dir means there are no orphan temp files to clean.
+    expect cleanup.ok to be yes
     expect cleanup.removed to be 0
     expect cleanup.skipped to be 0
-    expect length(cleanup.messages) >= 1 to be yes
-    // check_state_text must render cleanup errors safely.
+    expect length(cleanup.messages) to be 0
     set report to btop_core.check_state_report(opts, cleanup)
     set txt to btop_core.check_state_text(opts, report)
     expect text.contains(txt, "btop-rb state check") to be yes
-    expect text.contains(txt, "cleanup error:") to be yes
+    expect text.contains(txt, "cleanup removed 0 orphan temp file(s), skipped 0") to be yes
 end
 
 test "btop slice35: clean_check_state_text strips control chars and bounds"

@@ -1,0 +1,136 @@
+// Btop-rb Slice 52 review hardening: missing immediate-parent state paths fail
+// closed instead of being treated as safe, state write helpers never create a
+// missing parent directory, policy status reports ownership enforcement
+// honestly, and bounded helpers (repeat_text, split_lines_status, list_tail,
+// drop_first) pre-cap adversarial direct calls.
+
+test "btop slice52: state path policy rejects a missing immediate parent"
+    import btop_core
+    import BtopState
+    set s52_nonce to text.replace(uuid.generate(), "-", "")
+    set s52_base to "tests/fixtures/no-such-dir-s52-" + s52_nonce
+    set s52_leaf to s52_base + "/state.ckpt"
+    expect files.exists(s52_base) to be no
+    set s52_policy to BtopState.state_path_policy(s52_leaf)
+    expect s52_policy.ok to be no
+    expect s52_policy.reason to be "missing_parent"
+    expect text.contains(s52_policy.message, "must already exist") to be yes
+    expect BtopState.state_path_allowed(s52_leaf) to be no
+    // A policy check must never create the directory it refused.
+    expect files.exists(s52_base) to be no
+    // Every write seam that routes through the policy must also fail closed
+    // without creating the missing parent.
+    set s52_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    set s52_save to BtopState.save_checkpoint(s52_leaf, btop_core.initial_history(2), s52_opts)
+    expect s52_save.ok to be no
+    expect files.exists(s52_base) to be no
+    set s52_temp to BtopState.write_temp_exclusive(s52_leaf, "s52", "x")
+    expect s52_temp.ok to be no
+    expect files.exists(s52_base) to be no
+    expect BtopState.unique_temp_path(s52_leaf, "s52") to be ""
+    expect files.exists(s52_base) to be no
+end
+
+test "btop slice52: existing parents stay allowed and policy status is honest"
+    import BtopState
+    set s52_good to BtopState.state_path_policy("tests/fixtures/proc/stat")
+    expect s52_good.ok to be yes
+    expect s52_good.reason to be "ok"
+    // A symlinked immediate parent keeps the historical unsafe_parent reason
+    // instead of being misreported as merely missing.
+    set s52_sym to BtopState.state_path_policy("tests/fixtures/symlink-dir/s52.ckpt")
+    expect s52_sym.ok to be no
+    expect s52_sym.reason to be "unsafe_parent"
+    set s52_status to BtopState.state_path_policy_status()
+    expect s52_status.ok to be yes
+    expect s52_status.owner_only_parent_required to be yes
+    expect s52_status.owner_only_parent_enforced to be no
+    expect s52_status.immediate_parent_required to be yes
+    expect s52_status.staging_content_bound to be yes
+    expect s52_status.parent_mode_verifiable to be no
+end
+
+test "btop slice52: repeat_text pre-caps oversized units before byte work"
+    import btop_core
+    set s52_big to "A"
+    repeat 12 times
+        set s52_big to s52_big + s52_big
+    end
+    expect length(s52_big) is 4096 to be yes
+    expect btop_core.repeat_text(s52_big, 400) to be ""
+    expect btop_core.repeat_text("", 400) to be ""
+    expect btop_core.repeat_text("ab", 400) to be ""
+    expect btop_core.repeat_text(nothing, 400) to be ""
+    expect btop_core.repeat_text("x", 0) to be ""
+    expect btop_core.repeat_text("é", 3) to be "ééé"
+    expect btop_core.repeat_text("x", 4) to be "xxxx"
+end
+
+test "btop slice52: split_lines_status caps line count and input bytes"
+    import btop_core
+    set s52_lines to []
+    set s52_i to 0
+    while s52_i < 9000
+        set s52_lines to push(s52_lines, "line")
+        set s52_i to s52_i + 1
+    end
+    set s52_joined to text.join(s52_lines, "\n")
+    set s52_split to btop_core.split_lines_status(s52_joined)
+    expect s52_split.truncated to be yes
+    expect length(s52_split.lines) <= 8192 to be yes
+    expect length(s52_split.lines) > 0 to be yes
+    // Oversized single-line input is byte-capped before the line scan.
+    set s52_huge to "A"
+    repeat 21 times
+        set s52_huge to s52_huge + s52_huge
+    end
+    expect length(s52_huge) > 1000000 to be yes
+    set s52_huge_split to btop_core.split_lines_status(s52_huge)
+    expect s52_huge_split.truncated to be yes
+    expect length(s52_huge_split.lines) is 1 to be yes
+    expect length(bytes.from_text(s52_huge_split.lines[0])) <= 1000000 to be yes
+end
+
+test "btop slice52: list_tail and drop_first return detached bounded copies"
+    import btop_core
+    set s52_source to [1, 2, 3, 4, 5]
+    set s52_tail to btop_core.list_tail(s52_source, 2)
+    expect s52_tail to be [4, 5]
+    set s52_tail_pushed to push(s52_tail, 99)
+    expect s52_tail_pushed to be [4, 5, 99]
+    expect length(s52_source) is 5 to be yes
+    expect btop_core.list_tail(s52_source, 0) to be []
+    expect btop_core.list_tail(s52_source, -5) to be []
+    expect btop_core.list_tail(s52_source, 10000) to be [1, 2, 3, 4, 5]
+    expect btop_core.list_tail(nothing, 2) to be []
+    expect btop_core.list_tail([], 2) to be []
+    expect btop_core.drop_first(s52_source) to be [2, 3, 4, 5]
+    expect btop_core.drop_first([]) to be []
+    expect btop_core.drop_first(nothing) to be []
+    set s52_dropped to btop_core.drop_first(s52_source)
+    set s52_dropped_pushed to push(s52_dropped, 77)
+    expect s52_dropped_pushed to be [2, 3, 4, 5, 77]
+    expect length(s52_source) is 5 to be yes
+end
+
+test "btop slice52: successful checkpoint write leaves no staging temp and is readable"
+    import btop_core
+    import BtopState
+    set s52_path to "tests/fixtures/tmp-btop-s52-checkpoint.ckpt"
+    BtopState.remove_file_quiet(s52_path)
+    set s52_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    set s52_hist to btop_core.initial_history(2)
+    set s52_saved to BtopState.save_checkpoint(s52_path, s52_hist, s52_opts)
+    expect s52_saved.ok to be yes
+    set s52_loaded to BtopState.read_checkpoint(s52_path)
+    expect s52_loaded.ok to be yes
+    set s52_temps to 0
+    for each s52_name in path.list("tests/fixtures")
+        if text.starts_with(s52_name, "tmp-btop-s52-checkpoint.ckpt.tmp.") then
+            set s52_temps to s52_temps + 1
+        end
+    end
+    expect s52_temps to be 0
+    BtopState.remove_file_quiet(s52_path)
+    expect files.exists(s52_path) to be no
+end

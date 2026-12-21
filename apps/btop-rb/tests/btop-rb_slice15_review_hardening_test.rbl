@@ -8,10 +8,10 @@ test "btop slice15: wide containers fail clone budget before expansion"
     set failed to BtopState.clone_state_structural_with_limit(wide, 6)
     expect failed.ok to be no
     expect text.contains(failed.message, "budget") to be yes
-    set exact to BtopState.clone_state_structural_with_limit([1, 2], 4)
+    set exact to BtopState.clone_state_structural_with_limit([1, 2], 3)
     expect exact.ok to be yes
     expect exact.value[1] to be 2
-    set too_small to BtopState.clone_state_structural_with_limit([1, 2], 3)
+    set too_small to BtopState.clone_state_structural_with_limit([1, 2], 2)
     expect too_small.ok to be no
     set wide_record to {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8}
     set rec_failed to BtopState.clone_state_structural_with_limit(wide_record, 5)

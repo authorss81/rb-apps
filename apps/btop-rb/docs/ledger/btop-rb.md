@@ -13,12 +13,13 @@
 - Workaround: `/proc` parsers with defensive degraded-mode handling and `--proc-root` for fixtures/mounted proc trees.
 
 ## [BLOCKED_BY_CORE] Filesystem durability, metadata, and bounded-read primitives
-- Impact: no `fsync`/directory-sync API; `path.lstat` in Redblue 0.17 exposes only `kind`/`size`/`is_symlink` (the code captures inode/dev/uid/gid/mode/mtime when a future runtime exposes them, but they are unavailable today); there is no `O_NOFOLLOW`/open-at-fd read or append, no chunked/bounded-read API, no descriptor identity/stat call, and `files.rename` has no rename-no-replace variant. `path.lstat` + `files.create_exclusive` let btop-rb reject symlinked/non-directory parent components, final symlinks and dangling symlinks, FIFOs/devices/directories, pre-check size before reading, post-read re-check kind/symlink/size, mandatory matching non-empty SHA-256 content-digest binding to the consumed text for ordinary file reads, and optional inode/dev/uid/gid/mode/mtime consistency only when both sides expose the same metadata field, and prevent temp-name/lock symlink clobbering, but a hostile writer can still swap a path between `lstat` and `files.read`/`files.append`/`files.delete` or replace a renamed target; because the digest is a hash-of-path re-read rather than descriptor identity, a transient swap between the post-read relstat/digest check and consumer open can still pass (explicit residual TOCTOU window), and `remove_file_quiet` can delete a swapped target. Both `read_text_status_limited` and `path_stat_status` still call whole-file `files.read` after an `lstat` size check (with post-read cap/digest verification), so a file that grows after the pre-check can allocate before rejection, and a special file swapped into the path after preflight can still block without a non-blocking no-follow fd read. Atomic rename+checksum verifies staged content and reduces process-crash windows but cannot guarantee power-loss writeback, close the lstat/read TOCTOU window, or replace `files.rename` with a no-replace primitive. This is a formal release blocker (BTOP-010).
-- Workaround: shared `read_text_status_limited` reader with symlinked/non-directory parent-component `path.lstat` walk that fails closed on every lstat error except explicit ENOENT, final-component symlink/non-regular rejection, leaf-refusal fail-closed on unknown lstat errors, `path.lstat` regular-file/size pre-check and post-read kind/symlink/size shape comparison, mandatory matching non-empty digest binding to the consumed text for ordinary (non-volatile) state/proc reads, and optional inode/dev/uid/gid/mode/mtime consistency only when both sides expose the same field (volatile proc records remain shape-only), pre- and post-read byte caps (invalid/NaN/non-positive limits fail closed to rejection), NUL/binary and empty-file rejection, exact 11-field `/proc/stat` row validation, saturated near-`MAX_FINITE` `cpu_usage` idle sums, parser-tracked meminfo presence flags (`has_mem_total`/`has_mem_free`/`has_mem_available`) that cannot be spoofed by raw substrings, pre-`files.exists` path validation in repair, `files.create_exclusive` exclusive temp siblings + staged read validation + rename, strict valid-payload managed-file checks, checksum validation, rolling `.bak`, quarantine/prune of corrupt files, bounded JSON depth/node pre-scan, full U+E0000..U+E007F tag stripping, bounded combining/zero-width truncation, shared path validation, and fullwidth CSV formula guards. No secret/environment API exists for keyed checkpoint integrity either, so checkpoints are explicitly documented and reported as untrusted input whose unkeyed checksums detect corruption only. Residual gaps are recorded as BTOP-006/BTOP-007/BTOP-010 in this app ledger. **Release is formally BLOCKED on BTOP-010 until Redblue core exposes descriptor-bound/no-follow bounded I/O (`openat`/`O_NOFOLLOW`, `read_bounded`, `fstat`, `unlink_at`); path-based mitigations cannot close the TOCTOU/symlink-swap and unbounded-growth windows.**
+- Impact: no `fsync`/directory-sync API; `path.lstat` in Redblue 0.17 exposes only `kind`/`size`/`is_symlink` (the code captures inode/dev/uid/gid/mode/mtime when a future runtime exposes them, but they are unavailable today); there is no `O_NOFOLLOW`/open-at-fd read or append, no chunked/bounded-read API, no descriptor identity/stat call, and `files.rename` has no rename-no-replace variant. `path.lstat` + `files.create_exclusive` let btop-rb reject symlinked/non-directory parent components, final symlinks and dangling symlinks, FIFOs/devices/directories, pre-check size before reading, post-read re-check kind/symlink/size, mandatory matching non-empty SHA-256 content-digest binding to the consumed text for ordinary file reads, and optional inode/dev/uid/gid/mode/mtime consistency only when both sides expose the same metadata field, and prevent temp-name/lock symlink clobbering, but a hostile writer can still swap a path between `lstat` and `files.read`/`files.append`/`files.delete` or replace a renamed target; because the digest is a hash-of-path re-read rather than descriptor identity, a transient swap between the post-read relstat/digest check and consumer open can still pass (explicit residual TOCTOU window), and while `remove_file_quiet`/`remove_file_quiet_expected` detach through an exclusive sibling and verify the expected shape/content digest before deleting (preserving mismatches), a path-level swap before the detach rename remains possible. Both `read_text_status_limited` and `path_stat_status` still call whole-file `files.read` after an `lstat` size check (with post-read cap/digest verification), so a file that grows after the pre-check can allocate before rejection, and a special file swapped into the path after preflight can still block without a non-blocking no-follow fd read. Atomic rename+checksum verifies staged content and reduces process-crash windows but cannot guarantee power-loss writeback, close the lstat/read TOCTOU window, or replace `files.rename` with a no-replace primitive. This is a formal release blocker (BTOP-010).
+- Workaround: shared `read_text_status_limited` reader with symlinked/non-directory parent-component `path.lstat` walk that fails closed on every lstat error except explicit ENOENT, final-component symlink/non-regular rejection, leaf-refusal fail-closed on unknown lstat errors, `path.lstat` regular-file/size pre-check and post-read kind/symlink/size shape comparison, mandatory matching non-empty digest binding to the consumed text for ordinary (non-volatile) state/proc reads, and optional inode/dev/uid/gid/mode/mtime consistency only when both sides expose the same field (volatile proc records remain shape-only), pre- and post-read byte caps (invalid/NaN/non-positive limits fail closed to rejection), NUL/binary and empty-file rejection, exact 11-field `/proc/stat` row validation, saturated near-`MAX_FINITE` `cpu_usage` idle sums, parser-tracked meminfo presence flags (`has_mem_total`/`has_mem_free`/`has_mem_available`) that cannot be spoofed by raw substrings, stat-bound repair preflight without `files.exists` check-then-use, `files.create_exclusive` exclusive temp siblings + staged read validation + rename, strict valid-payload managed-file checks, checksum validation, rolling `.bak`, quarantine/prune of corrupt files, bounded JSON depth/node pre-scan, full U+E0000..U+E007F tag stripping, bounded combining/zero-width truncation, shared path validation, and fullwidth CSV formula guards. No secret/environment API exists for keyed checkpoint integrity either, so checkpoints are explicitly documented and reported as untrusted input whose unkeyed checksums detect corruption only. Residual gaps are recorded as BTOP-006/BTOP-007/BTOP-010 in this app ledger. **Release is formally BLOCKED on BTOP-010 until Redblue core exposes descriptor-bound/no-follow bounded I/O (`openat`/`O_NOFOLLOW`, `read_bounded`, `fstat`, `unlink_at`); path-based mitigations cannot close the TOCTOU/symlink-swap and unbounded-growth windows.**
 
-## [BLOCKED_BY_CORE] Advisory file locking / process-exit status API
-- Impact: no process-exit status API, advisory `flock`, owner-checked atomic unlock, no-follow append, or rename-no-replace for lock compaction. Without an exit primitive the CLI cannot return a clean non-zero status: `exit_code` uses a bounded, sanitized `to_number("btop-rb: " + message)` runtime error (no `assert` stack dump) so failed entry-point runs exit non-zero, recorded as BTOP-004 in this app ledger. Lock acquisition rejects symlink/dangling-symlink/non-regular lock paths via `path.lstat`, creates only through `files.create_exclusive`, and retires stale/non-regular/version-mismatched locks by exclusive temp reservation, rename, owner verification, and delete before creating a fresh exclusive lock; there is no `files.append` path. Legacy append-ordered logs are still readable for compatibility, but acquisition never appends and never overwrites a live lock by rename. The remaining gap is a hostile non-cooperating writer racing the lstat-to-create/retire path, swapping the lock path after preflight; release stays read-check-rename-verify-delete. Residual gaps are recorded as BTOP-009 in this app ledger.
+## [BLOCKED_BY_CORE] Advisory file locking
+- Impact: no advisory `flock`, owner-checked atomic unlock, no-follow append, or rename-no-replace for lock compaction. Lock acquisition rejects symlink/dangling-symlink/non-regular lock paths via `path.lstat`, creates only through `files.create_exclusive`, and retires stale/non-regular/version-mismatched locks by exclusive temp reservation, rename, owner verification, and delete before creating a fresh exclusive lock; there is no `files.append` path. Legacy append-ordered logs are still readable for compatibility, but acquisition never appends and never overwrites a live lock by rename. The remaining gap is a hostile non-cooperating writer racing the lstat-to-create/retire path, swapping the lock path after preflight; release stays read-check-rename-verify-delete. Residual gaps are recorded as BTOP-009 in this app ledger.
 - Workaround: `path.lstat` symlink/non-regular lock-path rejection, `files.create_exclusive` atomic create-only lock acquisition (no append/overwrite), legacy strict-schema (`app`, `version`, `heartbeat`, `beats`, PID/session) log compatibility with heartbeat aging, stale/dead-owner detection, host-`/proc` start-time/boot-id identity checks, untrusted custom `--proc-root` identity separation, root-aware session-checked release, and explicit age-based takeover.
+- Process-exit status (`BTOP-004`) is resolved: Redblue v0.26.0 exposes `sys.exit(code)`, and `exit_code` validates `ok == yes` plus a present numeric `status == 0`, fails closed on missing/malformed fields or `nothing`, emits a bounded sanitized diagnostic, and exits with the validated nonzero status (or 1). TUI heartbeats are gated on `use_lock == yes` and confirmed lock ownership, and cleanup/check-state runs after lock acquisition/verification.
 
 
 Slice 24 review hardening: bounded SafeRender history-core scanning with
@@ -197,3 +198,79 @@ formally [BLOCKED_BY_CORE] (BTOP-006/BTOP-007/BTOP-009/BTOP-010): Redblue core
 still lacks descriptor-relative `openat`/`O_NOFOLLOW`/`read_bounded`/`fstat`/
 `unlink_at` and keyed authentication/secret storage, so path-based mitigations
 cannot close the TOCTOU swap window and checkpoint trust stays unauthenticated.
+
+
+Slice 53 review hardening: public `/proc` parsers (`parse_meminfo`,
+`parse_loadavg`, `parse_uptime`) now enforce the character and UTF-8 byte cap
+through a bounded chunked helper before any full byte-list materialization;
+combining musical marks (U+1D165..U+1D169, U+1D16D..U+1D172 and related
+ranges) and halfwidth voiced/semi-voiced marks U+FF9E..U+FF9F are classified
+zero-width before wide ranges so panel/render cell counts stay aligned; and
+capability reports explicitly mark `production_ready: no`,
+`release_blocked: yes`, `blocker: BTOP-010` with BTOP-010 also recorded as
+`[BLOCKED_BY_CORE]` in the repository findings ledger. New adversarial tests
+cover oversized/multibyte parser inputs, combining-mark render alignment,
+symlink/hostile-path refusal, concurrent lock replacement preservation,
+malformed UTF-8, and CSV formula payloads.
+
+Slice 54 review hardening: `remove_file_quiet` now reserves an exclusive
+sibling, atomically renames the leaf into it, verifies the detached object's
+kind/size/content digest against the pre-detach stat, and only then deletes
+it; mismatched or non-regular objects are preserved/restored instead of
+unlinked blindly. Added behavioural adversarial tests (slice54) for character
+device/symlink/directory read refusal without blocking, oversized fixture
+caps, forged checkpoints with recomputed unkeyed SHA-256 checksums remaining
+untrusted while hostile control/range payloads fail, stale-owner lock
+retirement after concurrent replacement, and detach-verify delete cleanup.
+Tests that previously asserted capability-report literals were converted to
+observable behaviour checks. Descriptor-bound no-follow open/read/fstat/
+renameat/unlinkat and keyed integrity remain formally [BLOCKED_BY_CORE]
+(BTOP-006/BTOP-007/BTOP-008/BTOP-009/BTOP-010; BTOP-004 process-exit status was
+later resolved via `sys.exit`); path-level check-then-rename remains between
+preflight and rename, so release stays blocked on BTOP-010.
+
+Slice 55 review hardening: `MAX_STATE_NODES`/`MAX_CLONE_NODES` are aligned at
+850,000 (still above 4x the 200,000-sample history bound) and
+`json_structure_bounded` now counts JSON values rather than punctuation and
+scans 5 MB inputs in bounded chunks so hostile node floods fail cleanly
+instead of tripping the interpreter loop cap. Text counters longer than the
+32-digit exact window (including inputs past the 65,536-character bounded
+scan) now saturate positive to `STATE_MAX_SAFE_INTEGER` and negative to `0`
+instead of resetting to `1`, preserving all-zero semantics while fully scanned.
+`format_decimal` expands scientific-notation values (huge and tiny magnitudes)
+to fixed-point decimal text so no `e`/`E` output leaks into CSV/JSON/render
+paths. Effective-UID lookup for the state path policy is now scoped to the
+configured proc root and best-effort, failing closed only when parent `uid`
+metadata is actually exposed without a verifiable current UID; README state
+examples now use an operator-created private `$HOME/.local/state/btop-rb`
+directory instead of shared temp paths. New slice55 adversarial tests cover
+long-digit counter saturation, fixed-point formatting extremes and rounding,
+tightened node-budget alignment and node floods, proc-root-scoped/missing-UID
+policy behavior, pipeline save/read with a custom proc root, and README
+path-policy consistency. Descriptor-bound no-follow I/O, owner/mode lstat
+metadata, keyed checkpoint authentication, and race-free lock semantics remain
+formally [BLOCKED_BY_CORE] (BTOP-006/BTOP-007/BTOP-008/BTOP-009/BTOP-010);
+release stays blocked on BTOP-010 (BTOP-004 exit status is resolved via
+`sys.exit`).
+
+
+Slice 60 review hardening: `exit_code` now fails closed on missing/non-yes
+`ok`, missing/non-numeric/nonzero `status`, and `nothing`, using Redblue's
+`sys.exit(code)` for real process statuses with a bounded sanitized stderr
+diagnostic (resolving BTOP-004 while keeping BTOP-006/007/008/009/010 as the
+genuine `[BLOCKED_BY_CORE]` gaps). `run_tui` pulses locks only when
+`use_lock` is yes and confirmed ownership (`lock_owned`) is present, and
+`main_with_args` gates `--clean-temps`/`--check-state` cleanup behind lock
+acquisition/verification and preserves release on all paths. `reset_history`
+and `repair_history` bind destructive remove/quarantine/restore steps to
+expected metadata/content digests, avoid `files.exists` check-then-use
+preflights, and refuse symlink/non-regular destructive targets; orphan cleanup
+uses expected-stat detach-verify removal. `sane_proc_sum` clamps negative
+sums and the negative-overflow sentinel to 0 with `overflow: yes`. New
+adversarial slice60 tests cover TUI `--no-lock` isolation, lock ownership
+confirmation, strict real exit statuses, swapped-leaf removal refusal, repair
+symlink refusal, lock-gated cleanup preserving live owners/orphans, forged
+unkeyed SHA-256 checkpoints staying untrusted/unauthenticated, and negative
+`sane_proc_sum` overflow. Descriptor-bound no-follow I/O, keyed checkpoint
+authentication, and race-free advisory locking remain formally
+`[BLOCKED_BY_CORE]` (BTOP-006/BTOP-007/BTOP-008/BTOP-009/BTOP-010).

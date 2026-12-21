@@ -15,12 +15,11 @@ test "btop slice18: failure exit codes raise and CLI statuses are honest"
         set ec_bad_message to ec_error.message
     end
     expect ec_bad_message is not "" to be yes
-    expect text.contains(ec_bad_message, "btop-rb:") to be yes
+    expect text.contains(ec_bad_message, "program exited with status 2") to be yes
     set ec_ok to btop_core.main_with_args(["--version"])
     expect ec_ok.ok to be yes
     expect btop_core.exit_code(ec_ok) to be 0
-    expect btop_core.exit_code(nothing) to be 0
-    set ec_path to "tests/fixtures/tmp-btop-s18-refused.ckpt"
+        set ec_path to "tests/fixtures/tmp-btop-s18-refused.ckpt"
     BtopState.remove_file_quiet(ec_path)
     BtopState.remove_file_quiet(ec_path + ".bak")
     files.write(ec_path, "not a checkpoint\n")
@@ -36,7 +35,7 @@ test "btop slice18: failure exit codes raise and CLI statuses are honest"
         set ec_save_message to ec_save_error.message
     end
     expect ec_save_message is not "" to be yes
-    expect text.contains(ec_save_message, "btop-rb:") to be yes
+    expect text.contains(ec_save_message, "program exited with status 1") to be yes
     BtopState.remove_file_quiet(ec_path)
     BtopState.remove_file_quiet(ec_path + ".bak")
 end

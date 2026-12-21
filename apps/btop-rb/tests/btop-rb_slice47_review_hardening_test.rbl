@@ -230,6 +230,7 @@ test "btop slice47: shared temp roots and symlinked parents are rejected for sta
 end
 
 test "btop slice47: crafted parent metadata enforces owner-only non-writable policy"
+    import btop_core
     import BtopState
     set s47_uid to 1000
     set s47_ok to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: 1000}, s47_uid)
@@ -263,28 +264,28 @@ test "btop slice47: crafted parent metadata enforces owner-only non-writable pol
     expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: -1, uid: 1000}, s47_uid).reason to be "unverifiable_parent"
     expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: "0777", uid: 1000}, s47_uid).reason to be "unverifiable_parent"
     expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: "1000"}, s47_uid).reason to be "unverifiable_parent"
-    set s47_policy_status to BtopState.state_path_policy_status()
-    expect s47_policy_status.ok to be yes
-    expect s47_policy_status.shared_temp_rejected to be yes
-    expect s47_policy_status.owner_only_parent_required to be yes
-    expect s47_policy_status.parent_mode_verifiable to be no
-    expect s47_policy_status.keyed_auth_available to be no
-    expect s47_policy_status.checkpoint_trusted to be no
-    expect s47_policy_status.checkpoint_authenticated to be no
-    set s47_trust to BtopState.checkpoint_trust_status()
-    expect s47_trust.trusted to be no
-    expect s47_trust.authenticated to be no
-    expect s47_trust.shared_temp_rejected to be yes
-    expect s47_trust.trust_policy to be "untrusted-reject-unsafe-parent"
-    expect s47_trust.parent_directory_policy to be "owner-only-non-group-world-writable"
-    set s47_io to BtopState.io_hardening_status()
-    expect s47_io.descriptor_io to be no
-    expect s47_io.race_free to be no
-    expect s47_io.shared_temp_rejected to be yes
-    expect s47_io.parent_directory_policy to be "owner-only-non-group-world-writable"
-    expect s47_io.checkpoint_trusted to be no
-    expect s47_io.checkpoint_authenticated to be no
-    expect s47_io.trust_policy to be "untrusted-reject-unsafe-parent"
+    // Behavioral policy checks: shared temp, unsafe parents, and missing
+    // parents are refused while existing real fixture parents are allowed.
+    expect BtopState.state_path_allowed("/tmp/btop-rb-s47.ckpt") to be no
+    expect BtopState.state_path_allowed("/dev/shm/btop-rb-s47.ckpt") to be no
+    expect BtopState.state_path_policy("tests/fixtures/symlink-dir/s47.ckpt").reason to be "unsafe_parent"
+    expect BtopState.state_path_policy("tests/fixtures/symlink-ancestor/real-sub/s47.ckpt").reason to be "unsafe_parent"
+    expect BtopState.state_path_policy("tests/fixtures/no-such-dir-s47/state.ckpt").reason to be "missing_parent"
+    expect BtopState.state_path_allowed("tests/fixtures/proc/stat") to be yes
+    // Checkpoints are accepted only as untrusted validated data; injected
+    // control characters are rejected even with a recomputed checksum.
+    set s47_nonce to text.replace(uuid.generate(), "-", "")
+    set s47_ckpt to "tests/fixtures/tmp-btop-rb-s47-" + s47_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s47_ckpt)
+    set s47_opts to btop_core.parse_args(["--interval=0.01", "--no-lock"])
+    set s47_saved to BtopState.save_checkpoint(s47_ckpt, btop_core.initial_history(2), s47_opts)
+    expect s47_saved.ok to be yes
+    set s47_loaded to BtopState.read_checkpoint(s47_ckpt)
+    expect s47_loaded.ok to be yes
+    expect s47_loaded.trusted to be no
+    expect s47_loaded.authenticated to be no
+    BtopState.remove_file_quiet(s47_ckpt)
+    BtopState.remove_file_quiet(s47_ckpt + ".bak")
 end
 
 test "btop slice47: adversarial symlink parent and leaf swaps fail closed"
