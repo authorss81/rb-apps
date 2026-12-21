@@ -274,3 +274,62 @@ unkeyed SHA-256 checkpoints staying untrusted/unauthenticated, and negative
 `sane_proc_sum` overflow. Descriptor-bound no-follow I/O, keyed checkpoint
 authentication, and race-free advisory locking remain formally
 `[BLOCKED_BY_CORE]` (BTOP-006/BTOP-007/BTOP-008/BTOP-009/BTOP-010).
+
+Slice 61 review hardening: bounded counter parsing now validates suffixes
+beyond the 65,536-character scan window instead of silently truncating (hidden
+non-digit/control suffixes fall back, hidden non-zero digits saturate),
+`split_lines_bounded` applies the UTF-8 byte cap through `truncate_text_bytes`
+before materializing bytes, `csv_escape` quotes semicolon delimiters with
+formula neutralization, and blocked capability reports (`io_hardening_status`,
+`lock_enforcement_status`, `numeric_parsing_status`, `state_path_policy_status`,
+`file_mode_enforcement_status`) return `ok: no` alongside `production_ready:
+no` and `release_blocked: yes`. `file_mode_private_check` evaluates exposed
+mode bits without claiming core mode support. Descriptor-bound no-follow I/O,
+owner/mode lstat metadata, and unkeyed checksum trust remain formally
+`[BLOCKED_BY_CORE]` (BTOP-007/BTOP-010/BTOP-011).
+
+Slice 62 review hardening: the malformed-UTF-8 byte fallback loops in
+`btop_core.bytes_to_text_safe_status` and
+`BtopState.decode_bytes_safe_status`, plus `state_has_control_chars`, are
+chunked below the interpreter per-loop iteration ceiling (with inline ASCII and
+invalid-lead fast paths) so 1 MB/5 MB hostile inputs return bounded degraded
+results. `state_parent_policy_check` fails closed (`unverifiable_parent`) when
+kind/mode/uid metadata or a numeric current UID is missing/invalid, while
+`state_path_policy_for_root` enforces that strict check whenever real runtime
+metadata is exposed and keeps shape-only behavior with the BTOP-010 status gap
+reported honestly when core lstat exposes no mode/uid. Relative paths with
+separators are anchored to the absolute parent side before symlink walking
+(without changing caller-visible component caps), `corruption_digest_equal`
+pads/validates by real UTF-8 bytes to the 1,024-byte scan width,
+`decimal_token_exceeds_safe`/`decimal_token_precision_exceeds` cap direct input
+at `STATE_MAX_NUMBER_TEXT_LENGTH`, `clamp` normalizes inverted bounds, oversized
+`display_text_width` fails closed with the `65537` overflow sentinel, and
+`format_decimal` preserves huge finite values. Weak assertions in
+`btop-rb_test.rb` now exercise the interactive frame helper and `run_once`
+output/status, and slice62 adds adversarial regressions for all findings.
+
+Slice 68 review hardening: `decimal_token_precision_exceeds` rejects empty
+integer/fraction sides before any slice and replaces eager `and` slice guards
+with nested checks; `utf8_sequence_length` validates numeric type, finiteness,
+`0..255` byte range, and integrality before comparison; exported
+`expand_scientific_decimal` pre-caps character and UTF-8 byte length at
+`RENDER_MAX_WIDTH` and fails closed to `0`; checkpoint cloning chunks all
+task/child/rebuild loops below the interpreter per-loop ceiling; and state-I/O
+capability reports (`io_hardening_status`, `lock_enforcement_status`,
+`state_path_policy_status`, `file_mode_enforcement_status`, and
+`release_gate_status`) honestly report `production_ready: no`,
+`release_blocked: yes`, `contract_enforced: no`, and non-empty `blockers`
+(`BTOP-006/007/009/010/012`) instead of a false clean release signal. Slice 68
+tests cover malformed decimal tokens, non-numeric/NaN/fractional/out-of-range
+UTF-8 byte inputs, multi-megabyte scientific-expansion input, wide/deep clone
+and tight budgets, and status consistency with current enforced guarantees.
+
+Slice 69 review hardening: relative path validation anchors every relative path
+lexically to the cwd string and walks every original component without calling
+`path.resolve` on caller-supplied paths, closing relative symlink-parent
+bypasses. JSON structure pre-scan applies the UTF-8 byte budget via bounded
+`truncate_text_bytes` before `bytes.from_text`, and text line splitting applies
+the same pre-materialization byte cap before encoding; both reject/truncate
+astral inputs that fit characters but exceed bytes. Descriptor-bound no-follow
+state I/O remains unavailable in core (BTOP-006/007/009/010/012), so release
+capability reports stay honestly blocked.

@@ -1,0 +1,99 @@
+// Btop-rb Slice 71 (app-fix-128) review hardening: Unicode line-separator
+// neutralization at the CSV boundary and strict typing for option format
+// selectors / numeric option names. These are behavioral contracts, not
+// source-text checks, and they use only local records/temp paths.
+
+test "btop slice71: CSV neutralizes every Unicode line separator and C0 row break"
+    import btop_core
+    set s71_nel to bytes.text([194, 133])
+    set s71_2028 to bytes.text([226, 128, 168])
+    set s71_2029 to bytes.text([226, 128, 169])
+    set s71_vt to bytes.text([11])
+    set s71_ff to bytes.text([12])
+    set s71_fs to bytes.text([28])
+    set s71_gs to bytes.text([29])
+    set s71_rs to bytes.text([30])
+    set s71_seps to [s71_nel, s71_2028, s71_2029, s71_vt, s71_ff, s71_fs, s71_gs, s71_rs]
+    for each s71_sep in s71_seps
+        expect btop_core.csv_escape("A" + s71_sep + "B") to be "A?B"
+        expect btop_core.csv_escape("A" + s71_sep + "B,c") to be "\"A?B,c\""
+    end
+    // A leading separator cannot smuggle a formula trigger past the guard.
+    expect btop_core.csv_escape(s71_2028 + "=1+1") to be "'=1+1"
+    expect btop_core.csv_escape(s71_2029 + "+1+1") to be "'+1+1"
+    // Newline/CR still break out of the neutralizer and force quoting.
+    expect btop_core.csv_escape("A\nB") to be "A?B"
+    expect btop_core.csv_escape("A\rB") to be "A?B"
+    expect btop_core.csv_escape("A,B") to be "\"A,B\""
+    expect btop_core.csv_escape("A;=cmd") to be "\"A;=cmd\""
+    // Quotes are doubled as data rather than starting a new field.
+    expect btop_core.csv_escape("A\"B") to be "\"A\"\"B\""
+end
+
+test "btop slice71: format selectors reject untyped values instead of coercing them"
+    import btop_core
+    set s71_base to btop_core.default_options()
+    expect s71_base.format to be "text"
+    set s71_number_format to btop_core.set_output_format(s71_base, 123)
+    expect s71_number_format.format to be "text"
+    expect length(s71_number_format.errors) > 0 to be yes
+    expect text.contains(text.join(s71_number_format.errors, " | "), "expected text") to be yes
+    set s71_record_format to btop_core.set_output_format(s71_base, {name: "json"})
+    expect s71_record_format.format to be "text"
+    expect length(s71_record_format.errors) > 0 to be yes
+    set s71_list_format to btop_core.set_output_format(s71_base, ["json"])
+    expect s71_list_format.format to be "text"
+    expect length(s71_list_format.errors) > 0 to be yes
+    // Valid text formats still work and stay case/whitespace tolerant.
+    set s71_json to btop_core.set_output_format(s71_base, " JSON ")
+    expect s71_json.format to be "json"
+    expect length(s71_json.errors) to be 0
+    expect s71_base.errors to be []
+    // A caller-supplied record field cannot be stringified into a format.
+    set s71_raw to btop_core.default_options()
+    set s71_raw.format to {name: "json"}
+    set s71_raw.format_choice to [1, 2, 3]
+    set s71_safe to btop_core.sanitize_options(s71_raw)
+    expect s71_safe.format to be "text"
+    expect s71_safe.format_choice to be ""
+    expect text.contains(text.join(s71_safe.errors, " | "), "expected text") to be yes
+    expect btop_core.sanitize_options({format: "json"}).format to be "json"
+end
+
+test "btop slice71: numeric option parsing rejects unknown or untyped names"
+    import btop_core
+    set s71_base to btop_core.default_options()
+    set s71_unknown to btop_core.parse_numeric_option(s71_base, "not-a-real-option", "10")
+    expect length(s71_unknown.errors) > 0 to be yes
+    expect text.contains(text.join(s71_unknown.errors, " | "), "unknown numeric option") to be yes
+    set s71_untyped_name to btop_core.parse_numeric_option(s71_base, 42, "10")
+    expect length(s71_untyped_name.errors) > 0 to be yes
+    expect text.contains(text.join(s71_untyped_name.errors, " | "), "expected text") to be yes
+    // Known names keep their existing range validation and value coercion.
+    set s71_width to btop_core.parse_numeric_option(s71_base, "width", "88")
+    expect s71_width.width to be 88
+    expect length(s71_width.errors) to be 0
+    set s71_bad_width to btop_core.parse_numeric_option(s71_base, "width", "5")
+    expect text.contains(text.join(s71_bad_width.errors, " | "), "invalid value for --width") to be yes
+    set s71_bad_value to btop_core.parse_numeric_option(s71_base, "width", {value: 80})
+    expect text.contains(text.join(s71_bad_value.errors, " | "), "invalid value for --width") to be yes
+    expect s71_base.width to be 52
+end
+
+test "btop slice71: created-leaf cleanup only removes files and symlink leaves"
+    import BtopState
+    set s71_nonce to text.replace(uuid.generate(), "-", "")
+    set s71_path to "tests/fixtures/tmp-btop-s71-discard-" + s71_nonce + ".tmp"
+    BtopState.remove_file_quiet(s71_path)
+    files.write(s71_path, "discard-me\n")
+    expect files.exists(s71_path) to be yes
+    BtopState.discard_created_leaf(s71_path)
+    expect files.exists(s71_path) to be no
+    // Missing paths are a no-op, never an error or a parent traversal.
+    BtopState.discard_created_leaf(s71_path)
+    expect files.exists(s71_path) to be no
+    // Invalid input is ignored rather than raising.
+    BtopState.discard_created_leaf("")
+    BtopState.discard_created_leaf(nothing)
+    expect files.exists("tests/fixtures/proc/stat") to be yes
+end

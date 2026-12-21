@@ -1,0 +1,105 @@
+// Btop-rb Slice 64 review hardening: an explicit fail-closed release gate
+// keeps the app non-releasable while BTOP-010 (descriptor-bound no-follow I/O,
+// advisory flock, rename-no-replace) and BTOP-012 (enforced owner-only modes
+// plus fsync durability) remain unresolved in core. A committed forged-checksum
+// checkpoint fixture proves that a locally recomputed unkeyed SHA-256 envelope
+// is still treated as untrusted input everywhere and cannot create safety
+// claims from restored history.
+
+test "btop slice64: release gate fails closed while core state I/O gaps remain"
+    import BtopState
+    set s64_gate to BtopState.release_gate_status()
+    expect s64_gate.ok to be yes
+    expect s64_gate.releasable to be no
+    expect s64_gate.production_ready to be no
+    expect s64_gate.release_blocked to be yes
+    expect s64_gate.gate_enforced to be yes
+    expect s64_gate.gate_consistent to be yes
+    expect length(s64_gate.blockers) > 0 to be yes
+    expect s64_gate.contract to be "sandboxed-private-state-directory"
+    expect s64_gate.descriptor_io to be no
+    expect s64_gate.race_free to be no
+    expect s64_gate.race_free_under_contract to be no
+    expect s64_gate.owner_only_mode_guaranteed to be no
+    expect s64_gate.owner_only_mode_required_by_contract to be yes
+    expect s64_gate.checkpoint_trusted to be no
+    expect s64_gate.checkpoint_authenticated to be no
+    expect text.contains(s64_gate.message, "SANDBOX") to be yes
+    expect text.contains(s64_gate.message, "umask 077") to be yes
+    expect s64_gate.required_contract to be ["canonical-non-symlink-state-paths", "no-shared-temp-state-directory", "private-single-user-state-directory", "umask-077", "no-hostile-local-writer"]
+    // Every component capability report must agree release is blocked and
+    // name its blockers; a future inconsistent flip breaks gate consistency.
+    for each s64_status in [BtopState.io_hardening_status(), BtopState.lock_enforcement_status(), BtopState.state_path_policy_status(), BtopState.file_mode_enforcement_status()]
+        expect s64_status.ok to be yes
+        expect s64_status.production_ready to be no
+        expect s64_status.release_blocked to be yes
+        expect s64_status.contract_enforced to be no
+        expect length(s64_status.blockers) > 0 to be yes
+    end
+    set s64_num to BtopState.numeric_parsing_status()
+    expect s64_num.production_ready to be yes
+    expect s64_num.release_blocked to be no
+    expect BtopState.io_hardening_status().state_file_mode_blocker to be "BTOP-012"
+    expect BtopState.file_mode_enforcement_status().chmod_available to be no
+    // Residual mode metadata checks still fail closed on missing/unsafe input.
+    expect BtopState.file_mode_private_check(384).verifiable to be yes
+    expect BtopState.file_mode_private_check(384).group_world_writable to be no
+    expect BtopState.file_mode_private_check(384 + 16).group_world_writable to be yes
+    expect BtopState.file_mode_private_check(384 + 2).group_world_writable to be yes
+    expect BtopState.file_mode_private_check(384 + 18).group_world_writable to be yes
+    expect BtopState.file_mode_private_check(nothing).verifiable to be no
+    expect BtopState.file_mode_private_check(-1).verifiable to be no
+end
+
+test "btop slice64: forged-checksum fixture is valid-envelope but untrusted everywhere"
+    import BtopState
+    set s64_fixture to "tests/fixtures/forged-checksum.ckpt"
+    set s64_raw to files.read(s64_fixture)
+    set s64_sep to text.index_of(s64_raw, " ")
+    expect s64_sep is not nothing to be yes
+    set s64_prefix to text.slice(s64_raw, 0, s64_sep)
+    set s64_body_raw to text.slice(s64_raw, s64_sep + 1, length(s64_raw) - s64_sep - 1)
+    set s64_body to text.trim(s64_body_raw)
+    // The fixture is a genuine forged-checksum sample: its unkeyed envelope
+    // matches the forged payload, so only trust downgrade protects callers.
+    expect s64_prefix to be hash.sha256(s64_body)
+    set s64_read to BtopState.read_checkpoint(s64_fixture)
+    expect s64_read.ok to be yes
+    expect s64_read.trusted to be no
+    expect s64_read.authenticated to be no
+    expect s64_read.payload.payload.session to be "forged-session-0001"
+    expect s64_read.payload.payload.stats.saves to be 999999
+    // Health and recovery outputs carry the same untrusted downgrade.
+    set s64_health to BtopState.checkpoint_health(s64_fixture)
+    expect s64_health.found to be yes
+    expect s64_health.valid to be yes
+    expect s64_health.trusted to be no
+    expect s64_health.authenticated to be no
+    set s64_nonce to text.replace(uuid.generate(), "-", "")
+    set s64_copy to "tests/fixtures/tmp-btop-s64-forged-" + s64_nonce + ".ckpt"
+    BtopState.remove_file_quiet(s64_copy)
+    BtopState.remove_file_quiet(s64_copy + ".bak")
+    files.write(s64_copy, s64_raw)
+    set s64_recovered to BtopState.load_or_recover_checkpoint(s64_copy, 2)
+    expect s64_recovered.ok to be yes
+    expect s64_recovered.fresh to be no
+    expect s64_recovered.trusted to be no
+    expect s64_recovered.authenticated to be no
+    expect s64_recovered.history.saves >= 999999 to be yes
+    // Tampering without recomputing the checksum still fails as corruption.
+    set s64_tampered to text.replace(s64_body, "forged-session-0001", "forged-session-0002")
+    expect s64_tampered is not s64_body to be yes
+    BtopState.remove_file_quiet(s64_copy)
+    files.write(s64_copy, s64_prefix + " " + s64_tampered + "\n")
+    set s64_bad to BtopState.read_checkpoint(s64_copy)
+    expect s64_bad.ok to be no
+    expect s64_bad.kind to be "corrupt"
+    // The forged fixture is still rejected by path policy in shared temp and
+    // symlink locations even though its checksum envelope is valid.
+    expect BtopState.state_path_policy("/tmp/forged-checksum.ckpt").ok to be no
+    expect BtopState.state_path_policy("/tmp/forged-checksum.ckpt").reason to be "shared_temp_dir"
+    expect BtopState.read_checkpoint("tests/fixtures/symlink-state.ckpt").ok to be no
+    expect BtopState.read_checkpoint("tests/fixtures/dangling-state.ckpt").ok to be no
+    BtopState.remove_file_quiet(s64_copy)
+    BtopState.remove_file_quiet(s64_copy + ".bak")
+end

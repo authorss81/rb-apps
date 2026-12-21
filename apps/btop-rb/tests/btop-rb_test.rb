@@ -697,8 +697,22 @@ test "btop: ansi_clear is emitted only by the interactive loop"
     expect text.contains(clear, "[H") to be yes
     expect text.contains(clear, bytes.text([27])) to be yes
     set view to btop_core.collect_view_from(btop_core.initial_history(2), 0, "tests/fixtures/proc")
-    set screen to btop_core.render_screen(view, btop_core.initial_state(60, 8))
+    set state to btop_core.initial_state(60, 8)
+    set screen to btop_core.render_screen(view, state)
     expect text.contains(screen, bytes.text([27])) to be no
+    // The interactive frame helper is what run_tui emits: it must include
+    // the clear sequence and the full rendered screen, while plain output
+    // paths (render/json) remain escape-free.
+    set frame to btop_core.tui_frame(view, state)
+    expect text.starts_with(frame, clear) to be yes
+    expect text.contains(frame, screen) to be yes
+    // Invoke the real interactive loop once: EOF/blank input quits after the
+    // first frame, while the loop itself is what emits the clear frame.
+    set tui_options to btop_core.parse_args(["--no-lock", "--no-history", "--proc-root=tests/fixtures/proc", "--interval=0.01"])
+    set tui_result to btop_core.run_tui(tui_options)
+    expect tui_result.ok to be yes
+    expect tui_result.status to be 0
+    expect tui_result.refreshes to be 0
     set encoded to json.stringify(view)
     expect text.contains(encoded, bytes.text([27])) to be no
 end
@@ -722,8 +736,18 @@ test "btop: run_once handles a fixture proc root in text and json modes"
     expect decoded.proc_root to be "tests/fixtures/proc"
     expect decoded.degraded to be no
     expect decoded.cpu_count to be 2
-    btop_core.run_once(text_options)
-    btop_core.run_once(json_options)
+    set ran_text to btop_core.run_once(text_options)
+    expect text.contains(ran_text, "BT-TOP-RB") to be yes
+    expect text.contains(ran_text, "cpu0") to be yes
+    expect text.contains(ran_text, bytes.text([27])) to be no
+    set ran_json to btop_core.run_once(json_options)
+    set ran_decoded to json.parse(ran_json)
+    expect ran_decoded.proc_root to be "tests/fixtures/proc"
+    expect ran_decoded.degraded to be no
+    expect ran_decoded.cpu_count to be 2
+    set once_missing to btop_core.once_result(btop_core.parse_args(["--once", "--interval=0", "--proc-root=tests/fixtures/no-such-proc-root"]))
+    expect once_missing.ok to be yes
+    expect text.contains(once_missing.output, "DEGRADED") to be yes
 end
 test "btop: blank input quits so EOF cannot loop the TUI"
     import btop_core

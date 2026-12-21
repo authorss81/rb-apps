@@ -240,11 +240,14 @@ open/append, bounded pre-read I/O, rename-no-replace, advisory `flock`, and
 keyed-integrity secret access are also unavailable; `path.lstat` and
 `files.create_exclusive` are available and used for symlink/non-regular
 preflight and atomic initial lock/temp creation, but release is formally
-blocked on BTOP-010 because descriptor-bound/no-follow bounded I/O is required
-to close the stat/read/append/rename/delete race, and durability still depends
-on OS writeback, checkpoints are untrusted input whose unkeyed checksums detect
-only accidental corruption (not authentication), and lock takeover is
-cooperative. Lock acquisition serializes concurrent startup through `files.create_exclusive`
+blocked on BTOP-010 and BTOP-012 because descriptor-bound/no-follow bounded
+I/O, advisory locking, rename-no-replace, enforced owner-only modes, and fsync
+durability are required to close the stat/read/append/rename/delete race;
+`BtopState.release_gate_status()` enforces a fail-closed release gate while
+those blockers remain, durability still depends on OS writeback, checkpoints
+are untrusted input (including forged-checksum fixtures) whose unkeyed
+checksums detect only accidental corruption (not authentication), and lock
+takeover is cooperative. Lock acquisition serializes concurrent startup through `files.create_exclusive`
 only: stale or unsafe locks are retired by rename-then-verify and the canonical
 path is freshly created, with no `files.append` path (legacy append logs remain
 readable). Full tag-character stripping, NUL/binary rejection, bounded

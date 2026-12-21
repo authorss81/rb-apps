@@ -1,0 +1,136 @@
+// Btop-rb Slice 62 review hardening: chunked malformed-UTF-8/control scans
+// below the interpreter per-loop iteration ceiling, fail-closed decimal token
+// length caps, byte-accurate checksum comparison, relative-path parent
+// anchoring, inverted clamp bounds, huge format_decimal preservation, and
+// fail-closed oversized display width sentinel.
+
+test "btop slice62: malformed UTF-8 and control scans survive multi-chunk input"
+    import btop_core
+    import BtopState
+    set s62_ones to "A"
+    repeat 20 times
+        set s62_ones to s62_ones + s62_ones
+    end
+    expect length(s62_ones) > 1000000 to be yes
+    // Core fallback path: exactly the 1 MB proc cap with a malformed byte in
+    // the prefix must decode in chunks instead of hitting the loop ceiling.
+    set s62_core_malformed to push(bytes.from_text(text.slice(s62_ones, 0, 999999)), 255)
+    expect length(s62_core_malformed) is 1000000 to be yes
+    set s62_core_decoded to btop_core.bytes_to_text_safe_status(s62_core_malformed)
+    expect length(s62_core_decoded.text) is 1000000 to be yes
+    expect s62_core_decoded.truncated to be no
+    expect text.ends_with(s62_core_decoded.text, "?") to be yes
+    // State fallback path: one byte beyond the loop ceiling.
+    set s62_state_malformed to push(bytes.from_text(text.slice(s62_ones, 0, 1000000)), 255)
+    expect length(s62_state_malformed) is 1000001 to be yes
+    set s62_state_decoded to BtopState.decode_bytes_safe_status(s62_state_malformed)
+    expect length(s62_state_decoded.text) is 1000001 to be yes
+    expect s62_state_decoded.valid to be no
+    expect s62_state_decoded.truncated to be no
+    expect text.ends_with(s62_state_decoded.text, "?") to be yes
+    // Control scan also crosses the loop ceiling without raising and still
+    // certifies printable input as control-free.
+    set s62_ctrl_text to text.slice(s62_ones, 0, 1000001)
+    expect BtopState.state_has_control_chars(s62_ctrl_text) to be no
+end
+
+test "btop slice62: public decimal token guards cap oversized input"
+    import BtopState
+    set s62_long to "1"
+    repeat 10 times
+        set s62_long to s62_long + s62_long
+    end
+    expect length(s62_long) > 32 to be yes
+    expect BtopState.decimal_token_exceeds_safe(s62_long) to be yes
+    expect BtopState.decimal_token_precision_exceeds(s62_long) to be yes
+    // Multibyte text under the character cap but over the byte cap fails closed.
+    set s62_multi to "é"
+    repeat 5 times
+        set s62_multi to s62_multi + s62_multi
+    end
+    expect length(s62_multi) is 32 to be yes
+    expect length(bytes.from_text(s62_multi)) > 32 to be yes
+    expect BtopState.decimal_token_exceeds_safe(s62_multi) to be yes
+    expect BtopState.decimal_token_precision_exceeds(s62_multi) to be yes
+    // Valid in-cap tokens keep exact behavior.
+    expect BtopState.decimal_token_exceeds_safe("9007199254740991") to be no
+    expect BtopState.decimal_token_exceeds_safe("9007199254740992") to be yes
+    expect BtopState.decimal_token_precision_exceeds("1.23456789012345") to be no
+    expect BtopState.decimal_token_precision_exceeds("1.0000000000000001") to be yes
+end
+
+test "btop slice62: checksum comparison is byte-accurate for non-ASCII input"
+    import BtopState
+    set s62_uni to "é"
+    repeat 9 times
+        set s62_uni to s62_uni + s62_uni
+    end
+    // 512 chars / 1024 UTF-8 bytes; appending an ASCII char keeps the
+    // character count <= 1024 while pushing bytes beyond the scan width.
+    set s62_left to s62_uni + "A"
+    set s62_right to s62_uni + "B"
+    expect length(s62_left) <= 1024 to be yes
+    expect length(bytes.from_text(s62_left)) > 1024 to be yes
+    expect BtopState.corruption_digest_equal(s62_left, s62_right) to be no
+    expect BtopState.corruption_digest_equal(s62_left, s62_left) to be no
+    // Small non-ASCII inputs inside the byte width still compare correctly.
+    set s62_small to "éé"
+    expect BtopState.corruption_digest_equal(s62_small, s62_small) to be yes
+    expect BtopState.corruption_digest_equal(s62_small, "éè") to be no
+    expect BtopState.corruption_digest_equal("abc", "abc") to be yes
+    expect BtopState.corruption_digest_equal("abc", "abd") to be no
+end
+
+test "btop slice62: relative paths with separators validate real ancestors"
+    import BtopState
+    expect BtopState.path_parent_has_symlink("tests/fixtures/symlink-dir/s62.ckpt") to be yes
+    expect BtopState.path_is_safe("tests/fixtures/symlink-dir/s62.ckpt") to be no
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/stat") to be no
+    expect BtopState.path_is_safe("tests/fixtures/proc/stat") to be yes
+    expect BtopState.path_is_safe("tests/fixtures/symlink-dir/../proc/stat") to be no
+    expect BtopState.path_is_safe("tests/fixtures/proc/stat" + bytes.text([7])) to be no
+end
+
+test "btop slice62: clamp normalizes inverted bounds like state clamp_value"
+    import btop_core
+    import BtopState
+    expect btop_core.clamp(200, 100, 10) to be 100
+    expect btop_core.clamp(50, 100, 10) to be 100
+    expect btop_core.clamp(100, 100, 10) to be 100
+    expect BtopState.clamp_value(200, 100, 10) to be 100
+    expect btop_core.clamp(5, 0, 10) to be 5
+    expect btop_core.clamp(-5, 0, 10) to be 0
+end
+
+test "btop slice62: huge finite format_decimal preserves magnitude"
+    import btop_core
+    set s62_300 to btop_core.format_decimal(1e300, 8)
+    expect length(s62_300) is 301 to be yes
+    expect text.starts_with(s62_300, "10000000000000000000") to be yes
+    expect text.contains(s62_300, "e") to be no
+    expect text.contains(s62_300, "E") to be no
+    set s62_neg to btop_core.format_decimal(-1e300, 8)
+    expect text.starts_with(s62_neg, "-10000000000000000000") to be yes
+    set s62_max to btop_core.format_decimal(1e308, 8)
+    expect length(s62_max) is 309 to be yes
+    expect text.starts_with(s62_max, "1") to be yes
+end
+
+test "btop slice62: oversized display width fails closed with exact sentinel"
+    import btop_core
+    set s62_64k to "A"
+    repeat 16 times
+        set s62_64k to s62_64k + s62_64k
+    end
+    expect length(s62_64k) is 65536 to be yes
+    expect btop_core.display_text_width(s62_64k) to be 65536
+    expect btop_core.display_text_width(s62_64k + "A") to be 65537
+    // Character count under the cap but UTF-8 bytes over the cap.
+    set s62_astral to "😀"
+    repeat 15 times
+        set s62_astral to s62_astral + s62_astral
+    end
+    expect length(s62_astral) <= 65536 to be yes
+    expect length(bytes.from_text(s62_astral)) > 65536 to be yes
+    expect btop_core.display_text_width(s62_astral) to be 65537
+end

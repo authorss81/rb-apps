@@ -238,8 +238,14 @@ test "btop slice47: crafted parent metadata enforces owner-only non-writable pol
     expect s47_ok.mode_verifiable to be yes
     expect s47_ok.group_world_writable to be no
     set s47_runtime_meta to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no}, s47_uid)
-    expect s47_runtime_meta.ok to be yes
+    // Missing mode/uid metadata must fail closed instead of silently degrading.
+    expect s47_runtime_meta.ok to be no
     expect s47_runtime_meta.mode_verifiable to be no
+    expect s47_runtime_meta.reason to be "unverifiable_parent"
+    expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877}, s47_uid).reason to be "unverifiable_parent"
+    expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: 1000}, nothing).reason to be "unverifiable_parent"
+    expect BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: 1000}, "1000").reason to be "unverifiable_parent"
+    expect BtopState.state_parent_policy_check({is_symlink: no, mode: 16877, uid: 1000}, s47_uid).reason to be "unverifiable_parent"
     set s47_group_write to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16893, uid: 1000}, s47_uid)
     expect s47_group_write.ok to be no
     expect s47_group_write.reason to be "group_world_writable_parent"

@@ -102,15 +102,94 @@ to bounded_errors_list(bel_errors)
     end
     give back bel_out
 end
+to safe_option_scalar(sos_record, sos_name, sos_fallback)
+    import BtopState
+    // Preserve only detached scalar/text/nothing option values. Nested
+    // records/lists are deliberately not copied here: the clone budget has
+    // already failed, so aliasing them into a fallback would bypass the
+    // bounded clone contract.
+    set sos_value to BtopState.field(sos_record, sos_name, sos_fallback)
+    if sos_value is nothing then
+        give back nothing
+    end
+    if is_text(sos_value) is yes then
+        give back sos_value
+    end
+    if is_number(sos_value) is yes then
+        if sos_value is not sos_value then
+            give back sos_fallback
+        end
+        if sos_value > MAX_FINITE_NUMBER or sos_value < -MAX_FINITE_NUMBER then
+            give back sos_fallback
+        end
+        give back sos_value
+    end
+    if sos_value is yes or sos_value is no then
+        give back sos_value
+    end
+    give back sos_fallback
+end
+to option_json_scalar_text(ojst_value)
+    // Serialize one scalar through a one-element JSON array so escaping
+    // matches json.parse exactly, then strip the brackets. End index is
+    // inclusive in text.slice.
+    set ojst_text to json.stringify([ojst_value])
+    give back text.slice(ojst_text, 1, length(ojst_text) - 2)
+end
+to option_schema()
+    // Canonical ordered option schema: the single source of truth for
+    // default_options, and for the bounded clone-exhaustion fallback. Adding
+    // an option requires adding one entry here only; every derived record
+    // picks it up automatically.
+    give back [{name: "once", default: no}, {name: "json", default: no}, {name: "help", default: no}, {name: "version", default: no}, {name: "interval", default: 1}, {name: "width", default: 52}, {name: "page_size", default: 8}, {name: "capacity", default: 60}, {name: "capacity_explicit", default: no}, {name: "ascii", default: no}, {name: "proc_root", default: "/proc"}, {name: "history", default: nothing}, {name: "no_history", default: no}, {name: "reset_history", default: no}, {name: "force", default: no}, {name: "use_lock", default: yes}, {name: "lock_path", default: nothing}, {name: "lock_explicit", default: no}, {name: "lock_stale_age", default: 0}, {name: "max_refreshes", default: 0}, {name: "format", default: "text"}, {name: "format_explicit", default: no}, {name: "format_choice", default: ""}, {name: "format_conflict", default: no}, {name: "summary", default: no}, {name: "dump_config", default: no}, {name: "repair", default: no}, {name: "check_state", default: no}, {name: "clean_temps", default: no}, {name: "errors", default: []}]
+end
+to options_from_schema(ofs_source, ofs_use_source)
+    // Build the complete public options record strictly from the canonical
+    // schema list. When ofs_use_source is yes, preserve only detached finite
+    // scalar values from the caller; nested records/lists and unknown fields
+    // are dropped so the clone-budget fallback cannot alias hostile state.
+    set ofs_parts to []
+    for each ofs_entry in option_schema()
+        set ofs_value to ofs_entry.default
+        if ofs_use_source is yes then
+            set ofs_value to safe_option_scalar(ofs_source, ofs_entry.name, ofs_entry.default)
+        end
+        set ofs_parts to push(ofs_parts, "\"" + ofs_entry.name + "\": " + option_json_scalar_text(ofs_value))
+    end
+    set ofs_json to "{" + text.join(ofs_parts, ", ") + "}"
+    set ofs_built to nothing
+    try
+        set ofs_built to json.parse(ofs_json)
+    catch error of Error ofs_schema_problem
+        set ofs_built to nothing
+    end
+    give back ofs_built
+end
+to add_option_error_fallback(aoe_options, aoe_message)
+    // Fail-closed fallback when the bounded state clone is exhausted. The
+    // complete public schema is derived from option_schema() so a new option
+    // can never be silently missing here; the caller's safe scalar policy is
+    // preserved and only the new bounded error is reported.
+    set aoe_fallback to options_from_schema(aoe_options, yes)
+    if is_record(aoe_fallback) is no then
+        set aoe_fallback to options_from_schema(nothing, no)
+    end
+    if is_record(aoe_fallback) is no then
+        set aoe_fallback to {errors: []}
+    end
+    set aoe_fallback.errors to [bounded_error_text(aoe_message)]
+    give back aoe_fallback
+end
 to add_option_error(aoe_options, aoe_message)
     if is_record(aoe_options) is no then
         give back aoe_options
     end
     // Return a detached copy: callers sharing an options record must not see
     // errors alias-mutated through another parse path.
+    set aoe_original to aoe_options
     set aoe_options to clone_record(aoe_options)
     if is_record(aoe_options) is no then
-        give back {errors: [bounded_error_text(aoe_message)]}
+        give back add_option_error_fallback(aoe_original, aoe_message)
     end
     if is_list(aoe_options.errors) is no then
         set aoe_options.errors to []
@@ -166,83 +245,19 @@ to safe_cpu_number(scn_value)
     give back scn_number
 end
 to saturated_add(sad_left, sad_right)
-    set sad_a to finite_or(sad_left, 0)
-    set sad_b to finite_or(sad_right, 0)
-    if sad_a > 0 and sad_b > 0 then
-        if sad_a > MAX_FINITE_NUMBER - sad_b then
-            give back MAX_FINITE_NUMBER
-        end
-    end
-    if sad_a < 0 and sad_b < 0 then
-        if sad_a < -MAX_FINITE_NUMBER - sad_b then
-            give back -MAX_FINITE_NUMBER
-        end
-    end
-    set sad_sum to sad_a + sad_b
-    if sad_sum is not sad_sum then
-        give back 0
-    end
-    if sad_sum > MAX_FINITE_NUMBER then
-        give back MAX_FINITE_NUMBER
-    end
-    if sad_sum < -MAX_FINITE_NUMBER then
-        give back -MAX_FINITE_NUMBER
-    end
-    give back sad_sum
+    import BtopState
+    // Single shared implementation lives in BtopState to prevent parser drift.
+    give back BtopState.saturated_add(sad_left, sad_right)
 end
 to sane_proc_sum(sps_left, sps_right)
-    set sps_sum to saturated_add(sps_left, sps_right)
-    set sps_result to {value: sps_sum, overflow: no}
-    if sps_sum > MAX_SANE_PROC_NUMBER then
-        set sps_result.value to MAX_SANE_PROC_NUMBER
-        set sps_result.overflow to yes
-    else if sps_sum < 0 then
-        // Proc counters are non-negative. Negative inputs or a saturated
-        // negative overflow sentinel (-MAX_FINITE_NUMBER) must never leak as
-        // a counter: fail closed to zero and mark the saturation explicitly.
-        set sps_result.value to 0
-        set sps_result.overflow to yes
-    end
-    give back sps_result
+    import BtopState
+    // Single shared implementation lives in BtopState to prevent parser drift.
+    give back BtopState.sane_proc_sum(sps_left, sps_right)
 end
 to saturated_multiply(smu_left, smu_right)
-    set smu_a to finite_or(smu_left, 0)
-    set smu_b to finite_or(smu_right, 0)
-    if smu_a is 0 or smu_b is 0 then
-        give back 0
-    end
-    set smu_abs_a to smu_a
-    if smu_abs_a < 0 then
-        set smu_abs_a to -smu_abs_a
-    end
-    set smu_abs_b to smu_b
-    if smu_abs_b < 0 then
-        set smu_abs_b to -smu_abs_b
-    end
-    set smu_negative to no
-    if smu_a < 0 and smu_b > 0 then
-        set smu_negative to yes
-    end
-    if smu_a > 0 and smu_b < 0 then
-        set smu_negative to yes
-    end
-    if smu_abs_a > MAX_FINITE_NUMBER / smu_abs_b then
-        if smu_negative is yes then
-            give back -MAX_FINITE_NUMBER
-        end
-        give back MAX_FINITE_NUMBER
-    end
-    set smu_product to smu_a * smu_b
-    if smu_product is not smu_product then
-        give back 0
-    end
-    if smu_product > MAX_FINITE_NUMBER then
-        give back MAX_FINITE_NUMBER
-    end
-    if smu_product < -MAX_FINITE_NUMBER then
-        give back -MAX_FINITE_NUMBER
-    end
-    give back smu_product
+    import BtopState
+    // Single shared implementation lives in BtopState to prevent parser drift.
+    give back BtopState.saturated_multiply(smu_left, smu_right)
 end
 to is_core_name(icn_value)
     if is_text(icn_value) is no then
@@ -822,39 +837,6 @@ to text_is_printable_ascii_whitespace(tpaw_value)
     end
     give back yes
 end
-to display_text_width(dtw_value)
-    import BtopState
-    if is_text(dtw_value) is no then
-        give back 0
-    end
-    // Cap the character prefix and then the UTF-8 byte budget before any
-    // bytes.from_text call so width scans stay O(CORE_MAX_DISPLAY_SANITIZE_BYTES)
-    // even for multi-hundred-MB astral inputs.
-    set dtw_bounded to dtw_value
-    if length(dtw_bounded) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
-        set dtw_bounded to text.slice(dtw_bounded, 0, CORE_MAX_DISPLAY_SANITIZE_BYTES)
-    end
-    set dtw_bounded to BtopState.truncate_text_bytes(dtw_bounded, CORE_MAX_DISPLAY_SANITIZE_BYTES)
-    if text_is_printable_ascii(dtw_bounded) is yes then
-        give back length(dtw_bounded)
-    end
-    set dtw_bytes to bytes.from_text(dtw_bounded)
-    set dtw_index to 0
-    set dtw_width to 0
-    while dtw_index < length(dtw_bytes)
-        set dtw_cluster to grapheme_cluster_at(dtw_bytes, dtw_index)
-        if dtw_cluster.ok is no then
-            // Invalid continuation bytes display as one replacement cell each
-            // and must never consume the following valid character.
-            set dtw_width to dtw_width + 1
-            set dtw_index to dtw_index + 1
-        else
-            set dtw_width to dtw_width + dtw_cluster.width
-            set dtw_index to dtw_index + dtw_cluster.length
-        end
-    end
-    give back dtw_width
-end
 to digits_to_number(dtn_text, dtn_max)
     // Fail closed on an invalid bound before any range comparison: NaN makes
     // `<`/`>` both false, and negative/non-number/non-integer maxima could
@@ -1110,6 +1092,55 @@ to sanitize_display_text(sdt_value)
     // BtopState.sanitize_state_text.
     give back sanitize_display_text_preserving_zwj(sdt_value)
 end
+to display_text_width(dtw_value)
+    import BtopState
+    if is_text(dtw_value) is no then
+        give back 0
+    end
+    // Inputs beyond the display sanitizer byte budget cannot be measured
+    // accurately within bounded work. Fail closed with an overflow sentinel
+    // greater than every renderable width (instead of silently reporting a
+    // truncated prefix width that could appear to fit layout bounds), matching
+    // display_text_has_control_chars which also fails closed on oversized text.
+    if length(dtw_value) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
+        give back CORE_MAX_DISPLAY_SANITIZE_BYTES + 1
+    end
+    set dtw_bounded to BtopState.truncate_text_bytes(dtw_value, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    if length(dtw_bounded) is not length(dtw_value) then
+        give back CORE_MAX_DISPLAY_SANITIZE_BYTES + 1
+    end
+    if text_is_printable_ascii(dtw_bounded) is yes then
+        give back length(dtw_bounded)
+    end
+    // Share the display sanitizer predicate with rendering and truncation:
+    // every rejected control (C0/C1/Cf) and every lone, trailing, or
+    // non-joining ZWJ becomes a one-cell `?`. Measuring the sanitized text
+    // guarantees display_text_width(raw) equals the width of the rendered
+    // sanitized output instead of reporting zero cells for replaced controls.
+    set dtw_safe to sanitize_display_text_preserving_zwj(dtw_bounded)
+    if length(dtw_safe) is 0 then
+        give back 0
+    end
+    if text_is_printable_ascii(dtw_safe) is yes then
+        give back length(dtw_safe)
+    end
+    set dtw_bytes to bytes.from_text(dtw_safe)
+    set dtw_index to 0
+    set dtw_width to 0
+    while dtw_index < length(dtw_bytes)
+        set dtw_cluster to grapheme_cluster_at(dtw_bytes, dtw_index)
+        if dtw_cluster.ok is no then
+            // Invalid continuation bytes display as one replacement cell each
+            // and must never consume the following valid character.
+            set dtw_width to dtw_width + 1
+            set dtw_index to dtw_index + 1
+        else
+            set dtw_width to dtw_width + dtw_cluster.width
+            set dtw_index to dtw_index + dtw_cluster.length
+        end
+    end
+    give back dtw_width
+end
 to sanitize_csv_text(sct_value)
     import BtopState
     if is_text(sct_value) is no then
@@ -1175,6 +1206,8 @@ to sanitize_csv_text(sct_value)
                 set sct_next to sct_bytes[sct_index + 1]
             end
             if sct_index + 1 < length(sct_bytes) and sct_next >= 128 and sct_next <= 159 then
+                // C1 controls, including U+0085 NEL (C2 85), are row breaks
+                // in some CSV/spreadsheet parsers and must be neutralized.
                 set sct_out to push(sct_out, 63)
                 set sct_index to sct_index + 2
             else if BtopState.utf8_valid_at(sct_bytes, sct_index) is yes then
@@ -1194,6 +1227,8 @@ to sanitize_csv_text(sct_value)
             set sct_b3 to sct_bytes[sct_index + 2]
             set sct_bidi to no
             if sct_b2 is 128 then
+                // U+2028 LINE SEPARATOR (E2 80 A8), U+2029 PARAGRAPH SEPARATOR
+                // (E2 80 A9) and the U+202A..U+202E bidi overrides.
                 if sct_b3 >= 168 and sct_b3 <= 174 then
                     set sct_bidi to yes
                 end
@@ -1265,7 +1300,12 @@ to sanitize_csv_text(sct_value)
         end
     end
     set sct_text to text.replace(sct_text, "\"", "\"\"")
-    if text.contains(sct_text, ",") or text.contains(sct_text, "\"") or text.contains(sct_text, "\n") or text.contains(sct_text, "\r") then
+    // Quote every cell that contains a comma, semicolon, quote, or line break.
+    // Semicolon is a spreadsheet delimiter in many locales; leaving it raw
+    // would let a cell split into a second field that starts with a formula
+    // trigger (for example ";=cmd"). Quoting keeps the delimiter inside one
+    // field, so delimiter and formula neutralization compose.
+    if text.contains(sct_text, ",") or text.contains(sct_text, ";") or text.contains(sct_text, "\"") or text.contains(sct_text, "\n") or text.contains(sct_text, "\r") then
         give back "\"" + sct_text + "\""
     end
     give back sct_text
@@ -1424,22 +1464,42 @@ to bytes_to_text_safe_status(btst_bytes)
     set btst_chunks to []
     set btst_batch to []
     set btst_index to 0
+    // Chunk the byte-wise fallback scan below the interpreter per-loop
+    // iteration ceiling so a full 1 MB malformed proc input is decoded
+    // instead of raising a runtime loop-cap error.
     while btst_index < btst_limit
-        set btst_decoded to BtopState.decode_utf8_at_unchecked(btst_prefix, btst_index)
-        if btst_decoded.ok is yes and btst_index + btst_decoded.length <= btst_limit then
-            set btst_seq to 0
-            while btst_seq < btst_decoded.length
-                set btst_batch to push(btst_batch, btst_prefix[btst_index + btst_seq])
-                set btst_seq to btst_seq + 1
-            end
-            set btst_index to btst_index + btst_decoded.length
-        else
-            set btst_batch to push(btst_batch, 63)
-            set btst_index to btst_index + 1
+        set btst_chunk_end to btst_index + 500000
+        if btst_chunk_end > btst_limit then
+            set btst_chunk_end to btst_limit
         end
-        if length(btst_batch) >= 64 then
-            set btst_chunks to push(btst_chunks, bytes.text(btst_batch))
-            set btst_batch to []
+        while btst_index < btst_chunk_end
+            // Fast inline handling for ASCII and invalid lead bytes avoids a
+            // per-byte function call on hostile malformed megabyte payloads.
+            set btst_byte to btst_prefix[btst_index]
+            if btst_byte < 128 then
+                set btst_batch to push(btst_batch, btst_byte)
+                set btst_index to btst_index + 1
+            else if btst_byte < 194 or btst_byte > 244 then
+                set btst_batch to push(btst_batch, 63)
+                set btst_index to btst_index + 1
+            else
+                set btst_decoded to BtopState.decode_utf8_at_unchecked(btst_prefix, btst_index)
+                if btst_decoded.ok is yes and btst_index + btst_decoded.length <= btst_limit then
+                    set btst_seq to 0
+                    while btst_seq < btst_decoded.length
+                        set btst_batch to push(btst_batch, btst_prefix[btst_index + btst_seq])
+                        set btst_seq to btst_seq + 1
+                    end
+                    set btst_index to btst_index + btst_decoded.length
+                else
+                    set btst_batch to push(btst_batch, 63)
+                    set btst_index to btst_index + 1
+                end
+            end
+            if length(btst_batch) >= 64 then
+                set btst_chunks to push(btst_chunks, bytes.text(btst_batch))
+                set btst_batch to []
+            end
         end
     end
     if length(btst_batch) > 0 then
@@ -1459,77 +1519,10 @@ end
 // segment whose trailing (possibly empty) segment is terminated by an external
 // newline, so an exhausted budget still reports it as unconsumed input.
 to split_line_segments_bounded(slsb_seg, slsb_budget, slsb_hard_end)
-    // Iteratively split a bounded byte prefix into at most slsb_budget lines.
-    // Pending segments are held on a linked record stack (a list stack deep-
-    // cloned every pending segment on each push, turning the split quadratic).
-    // Each split occurs near the byte midpoint so take()/skip() copy each byte
-    // O(log lines) times; segments without LF are emitted without copying.
-    // Iterative because function locals are not recursion-safe in Redblue.
-    set slsb_result to {lines: [], remaining: no}
-    set slsb_stack to {seg: slsb_seg, hard: slsb_hard_end, next: nothing}
-    set slsb_remaining_budget to slsb_budget
-    set slsb_out to []
-    set slsb_remaining to no
-    while slsb_stack is not nothing
-        set slsb_entry to slsb_stack
-        set slsb_stack to slsb_entry.next
-        set slsb_cur to slsb_entry.seg
-        set slsb_cur_hard to slsb_entry.hard
-        set slsb_len to length(slsb_cur)
-        if slsb_remaining_budget <= 0 then
-            // Any bytes or externally terminated (even empty) line left on
-            // the stack is unconsumed input; a soft empty tail is not.
-            if slsb_len > 0 or slsb_cur_hard is yes then
-                set slsb_remaining to yes
-                break
-            end
-        else if slsb_len is 0 then
-            set slsb_out to push(slsb_out, [])
-            set slsb_remaining_budget to slsb_remaining_budget - 1
-        else
-            set slsb_mid to math.floor(slsb_len / 2)
-            set slsb_nl to -1
-            set slsb_i to slsb_mid
-            while slsb_i < slsb_len
-                if slsb_cur[slsb_i] is 10 then
-                    set slsb_nl to slsb_i
-                    break
-                end
-                set slsb_i to slsb_i + 1
-            end
-            if slsb_nl < 0 then
-                set slsb_i to slsb_mid - 1
-                while slsb_i >= 0
-                    if slsb_cur[slsb_i] is 10 then
-                        set slsb_nl to slsb_i
-                        break
-                    end
-                    set slsb_i to slsb_i - 1
-                end
-            end
-            if slsb_nl < 0 then
-                set slsb_out to push(slsb_out, slsb_cur)
-                set slsb_remaining_budget to slsb_remaining_budget - 1
-            else
-                set slsb_left to []
-                if slsb_nl > 0 then
-                    set slsb_left to take(slsb_cur, slsb_nl)
-                end
-                set slsb_right_len to slsb_len - slsb_nl - 1
-                set slsb_right to []
-                if slsb_right_len > 0 then
-                    set slsb_right to skip(slsb_cur, slsb_nl + 1)
-                end
-                // Right inherits the parent's hard-end flag; the split LF
-                // terminates the left segment's trailing line.
-                set slsb_stack to {seg: slsb_right, hard: slsb_cur_hard, next: slsb_stack}
-                set slsb_stack to {seg: slsb_left, hard: yes, next: slsb_stack}
-            end
-        end
-    end
-    set slsb_result.lines to slsb_out
-    set slsb_result.remaining to slsb_remaining
-    give back slsb_result
+    import BtopState
+    // Single shared midpoint LF splitter lives in BtopState so core /proc and
+    // state checkpoint parsers cannot drift on loop caps or hard-end semantics.
+    give back BtopState.split_line_segments_bounded(slsb_seg, slsb_budget, slsb_hard_end)
 end
 to split_lines_bytes(slnb_value)
     import BtopState
@@ -1604,28 +1597,38 @@ to split_lines_status(sls_value)
         set sls_input to text.slice(sls_input, 0, CORE_MAX_PROC_BYTES)
         set sls_input_truncated to yes
     end
+    // Apply the UTF-8 byte cap in bounded character windows BEFORE calling
+    // bytes.from_text on the whole input (astral text can be 4x character
+    // count; materializing first would allocate ~4 MB for a 1M-char flood).
+    set sls_bounded to BtopState.truncate_text_bytes(sls_input, CORE_MAX_PROC_BYTES)
+    if length(sls_bounded) is not length(sls_input) then
+        set sls_input to sls_bounded
+        set sls_input_truncated to yes
+    end
     set sls_input_bytes to bytes.from_text(sls_input)
     if length(sls_input_bytes) > CORE_MAX_PROC_BYTES then
         set sls_input to BtopState.truncate_text_bytes(sls_input, CORE_MAX_PROC_BYTES)
         set sls_input_truncated to yes
         set sls_input_bytes to bytes.from_text(sls_input)
     end
-    // Native line split on the already byte-capped, valid UTF-8 text. This
-    // avoids a per-byte interpreter scan of the full cap while still bounding
-    // the emitted line list. A newline-terminated input at the cap keeps its
-    // 8192 real lines and is not reported truncated; anything beyond is.
-    set sls_parts to text.split(sls_input, "\n")
-    if length(sls_parts) > CORE_MAX_PROC_LINES then
-        set sls_lines_truncated to yes
-        if length(sls_parts) is CORE_MAX_PROC_LINES + 1 and sls_parts[length(sls_parts) - 1] is "" then
-            set sls_lines_truncated to no
-        end
-        set sls_parts to take(sls_parts, CORE_MAX_PROC_LINES)
-        if sls_lines_truncated is yes then
-            set sls_result.truncated to yes
+    // Route the text path through the same bounded LF splitter as the byte
+    // path. A native text.split() would materialize one string element per
+    // newline (up to ~1,000,001 for a 1 MB flood) before the line cap trims
+    // the list, so the split itself must be budgeted. The capped bytes are
+    // valid UTF-8, so decoding each emitted line is lossless and preserves the
+    // exact-at-cap semantics: 8192 terminated lines are kept untruncated and
+    // anything beyond reports truncated.
+    set sls_byte_split to split_lines_bytes(sls_input_bytes)
+    set sls_out to []
+    for each sls_line_bytes in sls_byte_split.lines
+        set sls_line_status to bytes_to_text_safe_status(sls_line_bytes)
+        set sls_out to push(sls_out, sls_line_status.text)
+        if sls_line_status.truncated is yes then
+            set sls_byte_split.truncated to yes
         end
     end
-    set sls_result.lines to sls_parts
+    set sls_result.lines to sls_out
+    set sls_result.truncated to sls_byte_split.truncated
     if sls_input_truncated is yes then
         set sls_result.truncated to yes
     end
@@ -1897,9 +1900,14 @@ to text_at(tat_words, tat_index, tat_fallback)
 end
 to clamp(clp_value, clp_low, clp_high)
     // Non-finite bounds/values fail closed to a bounded finite result rather
-    // than propagating NaN/Infinity through layout or history math.
+    // than propagating NaN/Infinity through layout or history math. Inverted
+    // bounds normalize high to low (matching BtopState.clamp_value) so clamp
+    // never returns a value outside [low, high].
     set clp_low_safe to finite_or(clp_low, 0)
     set clp_high_safe to finite_or(clp_high, clp_low_safe)
+    if clp_high_safe < clp_low_safe then
+        set clp_high_safe to clp_low_safe
+    end
     set clp_value_safe to finite_or(clp_value, clp_low_safe)
     if clp_value_safe < clp_low_safe then
         give back clp_low_safe
@@ -2048,6 +2056,18 @@ to expand_scientific_decimal(esd_value)
     // CSV/JSON/rendered panels; this helper keeps the rounding contract even
     // when a runtime's to_text chooses scientific notation.
     if is_text(esd_value) is no then
+        give back "0"
+    end
+    // Exported helper: fail closed on oversized direct caller input before
+    // trim/slice/index work or repeat amplification. Character length is
+    // checked first so multi-megabyte text is rejected without materializing
+    // its UTF-8 byte list, then the byte cap rejects multibyte inflation. The
+    // cap matches the fixed-point render width so to_text of 1e308 still
+    // expands while hostile multi-megabyte input is rejected up front.
+    if length(esd_value) > RENDER_MAX_WIDTH then
+        give back "0"
+    end
+    if length(bytes.from_text(esd_value)) > RENDER_MAX_WIDTH then
         give back "0"
     end
     set esd_text to text.trim(esd_value)
@@ -4545,6 +4565,9 @@ to parse_numeric_option(pno_options, pno_name, pno_value)
         give back pno_options
     end
     set pno_options to pno_cloned
+    if is_text(pno_name) is no then
+        give back add_option_error(pno_options, "invalid numeric option name: expected text")
+    end
     set pno_number to number_or(pno_value, nothing)
     if pno_number is nothing or is_number(pno_number) is no or pno_number is not pno_number then
         set pno_options to add_option_error(pno_options, "invalid value for --" + pno_name + ": " + bounded_error_text(pno_value))
@@ -4587,6 +4610,10 @@ to parse_numeric_option(pno_options, pno_name, pno_value)
         else
             set pno_options.max_refreshes to pno_number
         end
+    else
+        // Fail closed instead of silently accepting a numeric value for an
+        // unknown/misspelled option name.
+        set pno_options to add_option_error(pno_options, "unknown numeric option: " + bounded_error_text(pno_name))
     end
     give back pno_options
 end
@@ -4597,7 +4624,12 @@ to note_output_format(nof_options, nof_name)
         give back nof_options
     end
     set nof_options to nof_cloned
-    set nof_choice to text.lowercase(text.trim(to_text(nof_name)))
+    // Format names are typed text; a record/number must not be silently
+    // stringified into a valid-looking output selector.
+    if is_text(nof_name) is no then
+        give back add_option_error(nof_options, "invalid output format: expected text")
+    end
+    set nof_choice to text.lowercase(text.trim(nof_name))
     if nof_choice is "" then
         give back nof_options
     end
@@ -4618,7 +4650,10 @@ to set_output_format(sof_options, sof_name)
         give back sof_options
     end
     set sof_options to sof_cloned
-    set sof_format to text.lowercase(text.trim(to_text(sof_name)))
+    if is_text(sof_name) is no then
+        give back add_option_error(sof_options, "invalid value for --format: expected text")
+    end
+    set sof_format to text.lowercase(text.trim(sof_name))
     set sof_options.format to sof_format
     set sof_options.format_explicit to yes
     set sof_options to note_output_format(sof_options, sof_format)
@@ -4667,7 +4702,7 @@ to parse_proc_root_option(ppr_options, ppr_value)
     give back ppr_options
 end
 to default_options()
-    give back {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, force: no, use_lock: yes, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, summary: no, dump_config: no, repair: no, check_state: no, clean_temps: no, errors: []}
+    give back options_from_schema(nothing, no)
 end
 to sanitize_options(sop_options)
     import BtopState
@@ -4848,6 +4883,13 @@ to sanitize_options(sop_options)
         set sop_max_refreshes_raw to 0
     end
     set sop_options.max_refreshes to clamp(math.floor(sop_max_refreshes_raw), 0, CORE_MAX_REFRESHES)
+    // Strict typing: a caller-supplied non-text history path must be rejected
+    // instead of silently surviving as an untyped option field.
+    set sop_history_raw to BtopState.field(sop_options, "history", nothing)
+    if sop_history_raw is not nothing and is_text(sop_history_raw) is no then
+        set sop_options to add_option_error(sop_options, "--history must be text")
+        set sop_options.history to nothing
+    end
     if is_text(sop_options.history) then
         set sop_options.history to text.trim(sop_options.history)
         if sop_options.history is "" then
@@ -4869,6 +4911,11 @@ to sanitize_options(sop_options)
     end
     if BtopState.field(sop_options, "no_history", no) is yes then
         set sop_options.history to nothing
+    end
+    set sop_lock_raw to BtopState.field(sop_options, "lock_path", nothing)
+    if sop_lock_raw is not nothing and is_text(sop_lock_raw) is no then
+        set sop_options to add_option_error(sop_options, "--lock must be text")
+        set sop_options.lock_path to nothing
     end
     if is_text(BtopState.field(sop_options, "lock_path", nothing)) then
         set sop_options.lock_path to text.trim(sop_options.lock_path)
@@ -4908,7 +4955,16 @@ to sanitize_options(sop_options)
     if sop_options.use_lock is yes and sop_options.lock_explicit is no and is_text(sop_options.history) and sop_options.lock_path is nothing then
         set sop_options.lock_path to BtopState.default_lock_path(sop_options.history)
     end
-    set sop_options.format to text.lowercase(text.trim(to_text(sop_options.format)))
+    // Never coerce an untyped format value (record/number/list) into text:
+    // that would turn an invalid value into a confusing error string later.
+    if is_text(sop_options.format) is no then
+        set sop_options to add_option_error(sop_options, "invalid --format: expected text")
+        set sop_options.format to "text"
+    end
+    if is_text(BtopState.field(sop_options, "format_choice", "")) is no then
+        set sop_options.format_choice to ""
+    end
+    set sop_options.format to text.lowercase(text.trim(sop_options.format))
     if sop_options.format_conflict is yes then
         set sop_options to add_option_error(sop_options, "conflicting output formats requested; choose one of text, json, or csv")
     end
@@ -5687,7 +5743,7 @@ end
 to once_output(oco_options)
     set oco_result to once_result(oco_options)
     if oco_result.message is not "" then
-        set oco_message to sanitize_display_text(oco_result.message)
+        set oco_message to bounded_error_text(sanitize_display_text(oco_result.message))
         if oco_message is not "" then
             console.error(oco_message)
         end
@@ -5695,7 +5751,9 @@ to once_output(oco_options)
     give back oco_result.output
 end
 to run_once(ron_options)
-    say once_output(ron_options)
+    set ron_output to once_output(ron_options)
+    say ron_output
+    give back ron_output
 end
 to bound_input_text(bit_raw)
     // input() returns a complete line and Redblue exposes no length-limited or
@@ -5723,6 +5781,12 @@ to bound_input_text(bit_raw)
     end
     give back bit_text
 end
+to tui_frame(tfrm_view, tfrm_state)
+    // Single interactive-loop frame emitter: the clear sequence is produced
+    // only here and is composed with the view renderer, never embedded in
+    // plain once/json/csv output.
+    give back ansi_clear() + render_screen(tfrm_view, tfrm_state)
+end
 to run_tui(rtu_options)
     import BtopState
     set rtu_options.session to ensure_run_session(rtu_options)
@@ -5741,8 +5805,7 @@ to run_tui(rtu_options)
         if rtu_lock_owned is yes then
             BtopState.pulse_lock(rtu_options.lock_path, rtu_options.pid, rtu_options.session)
         end
-        say ansi_clear()
-        say render_screen(rtu_view, rtu_state)
+        say tui_frame(rtu_view, rtu_state)
         print "> "
         set rtu_key to ""
         try
@@ -5771,7 +5834,7 @@ to run_tui(rtu_options)
     end
     set rtu_view to persist_view(rtu_options, rtu_view)
     set rtu_warning to persist_warning(rtu_view)
-    set rtu_safe_warning to sanitize_display_text(rtu_warning)
+    set rtu_safe_warning to bounded_error_text(sanitize_display_text(rtu_warning))
     if rtu_safe_warning is not "" then
         console.error(rtu_safe_warning)
     end
@@ -5812,7 +5875,7 @@ to main_with_args(mwa_args)
         give back {ok: yes, status: 0, message: ""}
     end
     if length(mnt_options.errors) > 0 then
-        set mnt_error_text to sanitize_display_text(text.join(mnt_options.errors, "; "))
+        set mnt_error_text to bounded_error_text(sanitize_display_text(text.join(mnt_options.errors, "; ")))
         console.error("Error: " + mnt_error_text)
         console.error("Run with --help for usage.")
         give back {ok: no, status: 2, message: mnt_error_text}
@@ -5846,7 +5909,7 @@ to main_with_args(mwa_args)
                 set mnt_acquired to {ok: no, acquired: no, message: "cannot acquire lock: " + mnt_acquire_problem.message}
             end
             if mnt_acquired.ok is no or lock_acquisition_confirmed(mnt_acquired) is no then
-                set mnt_acquired_message to sanitize_display_text(BtopState.field(mnt_acquired, "message", "cannot confirm lock ownership"))
+                set mnt_acquired_message to bounded_error_text(sanitize_display_text(BtopState.field(mnt_acquired, "message", "cannot confirm lock ownership")))
                 if text.trim(mnt_acquired_message) is "" then
                     set mnt_acquired_message to "cannot confirm lock ownership"
                 end
@@ -5857,7 +5920,7 @@ to main_with_args(mwa_args)
                     try
                         BtopState.release_lock_session_for_root(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
                     catch error of Error mnt_acquire_failure_release_problem
-                        console.error("Error: " + sanitize_display_text("cannot release lock: " + mnt_acquire_failure_release_problem.message))
+                        console.error("Error: " + bounded_error_text(sanitize_display_text("cannot release lock: " + mnt_acquire_failure_release_problem.message)))
                     end
                 end
                 give back {ok: no, status: 1, message: mnt_acquired_message}
@@ -5886,7 +5949,7 @@ to main_with_args(mwa_args)
                     if text.trim(mnt_cleanup_message) is "" then
                         set mnt_cleanup_message to "cleanup failed"
                     end
-                    set mnt_cleanup_message to sanitize_display_text(mnt_cleanup_message)
+                    set mnt_cleanup_message to bounded_error_text(sanitize_display_text(mnt_cleanup_message))
                     console.error("Error: " + mnt_cleanup_message)
                     set mnt_run_result to {ok: no, status: 1, message: mnt_cleanup_message}
                 end
@@ -5894,18 +5957,18 @@ to main_with_args(mwa_args)
         else
             set mnt_repair to repair_history(mnt_options, nothing)
             if mnt_repair.ok is no then
-                set mnt_repair_message to sanitize_display_text(mnt_repair.message)
+                set mnt_repair_message to bounded_error_text(sanitize_display_text(mnt_repair.message))
                 console.error("Error: " + mnt_repair_message)
                 set mnt_run_result to {ok: no, status: 1, message: mnt_repair_message}
             else
                 set mnt_reset to reset_history(mnt_options)
                 if mnt_reset.ok is no then
-                    set mnt_reset_message to sanitize_display_text(mnt_reset.message)
+                    set mnt_reset_message to bounded_error_text(sanitize_display_text(mnt_reset.message))
                     console.error("Error: " + mnt_reset_message)
                     set mnt_run_result to {ok: no, status: 1, message: mnt_reset_message}
                 else if mnt_options.once then
                     set mnt_once_result to once_result(mnt_options)
-                    set mnt_once_message to sanitize_display_text(mnt_once_result.message)
+                    set mnt_once_message to bounded_error_text(sanitize_display_text(mnt_once_result.message))
                     if mnt_once_message is not "" then
                         console.error(mnt_once_message)
                     end
@@ -5913,12 +5976,12 @@ to main_with_args(mwa_args)
                     set mnt_run_result to {ok: mnt_once_result.ok, status: mnt_once_result.status, message: mnt_once_message}
                 else
                     set mnt_tui_result to run_tui(mnt_options)
-                    set mnt_run_result to {ok: mnt_tui_result.ok, status: BtopState.field(mnt_tui_result, "status", 0), message: sanitize_display_text(BtopState.field(mnt_tui_result, "message", ""))}
+                    set mnt_run_result to {ok: mnt_tui_result.ok, status: BtopState.field(mnt_tui_result, "status", 0), message: bounded_error_text(sanitize_display_text(BtopState.field(mnt_tui_result, "message", "")))}
                 end
             end
         end
     catch error of Error mnt_problem
-        set mnt_problem_message to sanitize_display_text(mnt_problem.message)
+        set mnt_problem_message to bounded_error_text(sanitize_display_text(mnt_problem.message))
         console.error("Error: " + mnt_problem_message)
         set mnt_run_result to {ok: no, status: 1, message: mnt_problem_message}
     end
@@ -5927,14 +5990,14 @@ to main_with_args(mwa_args)
             try
                 set mnt_released to BtopState.release_lock_session_for_root(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
                 if BtopState.field(mnt_released, "ok", yes) is no then
-                    set mnt_release_message to sanitize_display_text("cannot release lock: " + to_text(BtopState.field(mnt_released, "message", "unknown error")))
+                    set mnt_release_message to bounded_error_text(sanitize_display_text("cannot release lock: " + to_text(BtopState.field(mnt_released, "message", "unknown error"))))
                     console.error("Error: " + mnt_release_message)
                     if mnt_run_result.ok is yes then
                         set mnt_run_result to {ok: no, status: 1, message: mnt_release_message}
                     end
                 end
             catch error of Error mnt_release_problem
-                set mnt_release_message to sanitize_display_text("cannot release lock: " + mnt_release_problem.message)
+                set mnt_release_message to bounded_error_text(sanitize_display_text("cannot release lock: " + mnt_release_problem.message))
                 console.error("Error: " + mnt_release_message)
                 if mnt_run_result.ok is yes then
                     set mnt_run_result to {ok: no, status: 1, message: mnt_release_message}

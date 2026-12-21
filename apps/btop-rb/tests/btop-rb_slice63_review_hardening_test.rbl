@@ -1,0 +1,135 @@
+// Btop-rb Slice 63 review hardening: display width and sanitized rendering
+// share one policy (controls and invalid ZWJ count one cell), the effective
+// UID status reader validates its proc root and reads through a bounded
+// symlink-refusing reader, and permission/checkpoint capability reports keep
+// explicit sandbox contract and non-security checkpoint scope.
+
+test "btop slice63: display width matches sanitized output for controls and invalid ZWJ"
+    import btop_core
+    import BtopState
+    set s63_cases to [
+        "\u202E",
+        "a\u200Db",
+        "\u200D",
+        "a\u200D",
+        "\u200D" + "a",
+        "a\u202Eb",
+        "A" + bytes.text([27]) + "B",
+        "A" + bytes.text([194, 133]) + "B",
+        "A" + bytes.text([226, 128, 139]) + "B"
+    ]
+    for each s63_raw in s63_cases
+        set s63_clean to btop_core.sanitize_display_text(s63_raw)
+        expect btop_core.display_text_width(s63_raw) to be btop_core.display_text_width(s63_clean)
+        expect btop_core.display_has_control_chars(s63_clean) to be no
+        expect btop_core.truncate_display_text(s63_raw, btop_core.display_text_width(s63_raw)) to be s63_clean
+    end
+    // Exact reviewer examples: rejected controls and lone ZWJ are one cell.
+    expect btop_core.display_text_width("\u202E") to be 1
+    expect btop_core.display_text_width("a\u200Db") to be 3
+    expect btop_core.sanitize_display_text("\u202E") to be "?"
+    expect btop_core.sanitize_display_text("a\u200Db") to be "a?b"
+    // Trailing/non-joining ZWJ after an emoji is replaced, not zero-width.
+    set s63_emoji to "😀"
+    expect btop_core.display_text_width(s63_emoji + "\u200D") to be 3
+    expect btop_core.sanitize_display_text(s63_emoji + "\u200D") to be s63_emoji + "?"
+    expect btop_core.display_text_width(s63_emoji + "\u200D" + "x") to be 4
+    // A well-formed emoji ZWJ cluster remains a single two-cell cluster.
+    set s63_family to "😀" + "\u200D" + "😀"
+    expect btop_core.display_text_width(s63_family) to be 2
+    expect btop_core.sanitize_display_text(s63_family) to be s63_family
+    expect btop_core.display_text_width(s63_family) to be btop_core.display_text_width(btop_core.sanitize_display_text(s63_family))
+    // Whole-string width always agrees with sanitized rendering width.
+    set s63_mixed to "A" + "\u202E" + s63_emoji + "\u200D" + "😀" + "B"
+    set s63_mixed_clean to btop_core.sanitize_display_text(s63_mixed)
+    expect s63_mixed_clean to be "A?" + s63_emoji + "\u200D" + "😀" + "B"
+    expect btop_core.display_text_width(s63_mixed) to be 5
+    expect btop_core.display_text_width(s63_mixed_clean) to be 5
+end
+
+test "btop slice63: effective UID status reader rejects escapes and oversized files"
+    import BtopState
+    // Valid fixture root still resolves its scoped UID.
+    set s63_ok to BtopState.current_effective_uid_for_root("tests/fixtures/fake-proc-uid")
+    expect s63_ok.ok to be yes
+    expect s63_ok.uid to be 4242
+    expect s63_ok.source to be "tests/fixtures/fake-proc-uid/self/status"
+    // A symlinked self directory must not redirect the status read to the
+    // valid fixture (or an outside file with a different UID).
+    set s63_escape to BtopState.current_effective_uid_for_root("tests/fixtures/fake-proc-status-escape")
+    expect s63_escape.ok to be no
+    expect s63_escape.uid is nothing to be yes
+    expect text.contains(s63_escape.message, "symlink") to be yes
+    // A symlinked final status leaf is rejected even when its target is valid.
+    set s63_leaf to BtopState.current_effective_uid_for_root("tests/fixtures/fake-proc-status-leaf")
+    expect s63_leaf.ok to be no
+    expect s63_leaf.uid is nothing to be yes
+    // A symlinked proc root itself is rejected.
+    set s63_root_link to BtopState.current_effective_uid_for_root("tests/fixtures/fake-proc-root-link")
+    expect s63_root_link.ok to be no
+    expect s63_root_link.uid is nothing to be yes
+    // Non-canonical/traversing roots fail before any filesystem read.
+    set s63_traversal to BtopState.current_effective_uid_for_root("tests/fixtures/../fixtures/fake-proc-uid")
+    expect s63_traversal.ok to be no
+    expect s63_traversal.message to be "invalid proc root"
+    // Oversized status files (65537 bytes > MAX_PROC_STATUS_BYTES) are
+    // rejected by the bounded reader before parsing.
+    set s63_oversize to BtopState.current_effective_uid_for_root("tests/fixtures/fake-proc-status-oversize")
+    expect s63_oversize.ok to be no
+    expect s63_oversize.uid is nothing to be yes
+    expect text.contains(s63_oversize.message, "bounded") to be yes
+    set s63_big to "Uid:\t1\t2\t3\t4\n"
+    repeat 13 times
+        set s63_big to s63_big + s63_big
+    end
+    expect length(s63_big) > 65536 to be yes
+    expect BtopState.parse_proc_status_effective_uid(s63_big).ok to be no
+    // The new exact-name /self/status volatile rule is scoped to proc roots.
+    set s63_root to "tests/fixtures/fake-proc-self"
+    expect BtopState.is_volatile_kernel_path_for_root(s63_root + "/self/status", s63_root) to be yes
+    expect BtopState.is_volatile_kernel_path("/proc/self/status") to be yes
+    expect BtopState.is_volatile_kernel_path_for_root("tests/fixtures/symlink-dir/self/status", "tests/fixtures/symlink-dir") to be no
+end
+
+test "btop slice63: permission and checkpoint trust contracts stay explicit"
+    import BtopState
+    // State/lock/checkpoint privacy is enforced by the umask 077 contract and
+    // the mode seam still rejects group/other writable bits when metadata is exposed.
+    set s63_mode_status to BtopState.file_mode_enforcement_status()
+    expect s63_mode_status.ok to be yes
+    expect s63_mode_status.chmod_available to be no
+    expect s63_mode_status.umask_control_available to be no
+    expect s63_mode_status.contract to be "umask-077-private-state-directory"
+    expect s63_mode_status.owner_only_mode_required_by_contract to be yes
+    expect BtopState.file_mode_private_check(384).verifiable to be yes
+    expect BtopState.file_mode_private_check(384).group_world_writable to be no
+    expect BtopState.file_mode_private_check(384 + 16).group_world_writable to be yes
+    expect BtopState.file_mode_private_check(384 + 2).group_world_writable to be yes
+    expect BtopState.file_mode_private_check(384 + 18).group_world_writable to be yes
+    set s63_io to BtopState.io_hardening_status()
+    expect s63_io.state_file_mode_blocker to be "BTOP-012"
+    expect s63_io.production_ready to be no
+    expect s63_io.release_blocked to be yes
+    expect s63_io.state_file_mode_policy to be "require-umask-077-and-reject-group-or-other-writable-when-metadata-present"
+    expect s63_io.state_file_mode_verifiable to be no
+    expect s63_io.parent_mode_verifiable to be no
+    // Group/world-writable parent policy rejects when metadata is exposed.
+    set s63_parent_group to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877 + 16, uid: 1000}, 1000)
+    expect s63_parent_group.ok to be no
+    expect s63_parent_group.reason to be "group_world_writable_parent"
+    set s63_parent_other to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877 + 2, uid: 1000}, 1000)
+    expect s63_parent_other.ok to be no
+    expect s63_parent_other.reason to be "group_world_writable_parent"
+    // Checkpoints are explicitly non-security local history state, not
+    // authenticated data; unkeyed SHA-256 is corruption detection only.
+    set s63_trust to BtopState.checkpoint_trust_status()
+    expect s63_trust.trusted to be no
+    expect s63_trust.authenticated to be no
+    expect s63_trust.non_security_state to be yes
+    expect s63_trust.security_boundary to be no
+    expect s63_trust.keyed_auth_available to be no
+    set s63_checksum to BtopState.corruption_checksum_security_status()
+    expect s63_checksum.authenticated to be no
+    expect s63_checksum.keyed to be no
+    expect s63_checksum.purpose to be "accidental_corruption_detection_only"
+end

@@ -1,0 +1,110 @@
+// Btop-rb Slice 72 (app-fix-128) review hardening: strict typing for the
+// --history/--lock path options, an explicit sensitive-directory deny policy
+// for state paths (including root and root-owned immediate children), a
+// root-only private-parent requirement, and a test-gated/path-validated race
+// injection seam that cannot target absolute system paths.
+
+test "btop slice72: history and lock path options reject non-text values"
+    import btop_core
+    set s72_num_history to btop_core.sanitize_options({history: 42, proc_root: "tests/fixtures/proc"})
+    expect s72_num_history.history is nothing to be yes
+    expect length(s72_num_history.errors) > 0 to be yes
+    expect text.contains(text.join(s72_num_history.errors, " | "), "--history must be text") to be yes
+    set s72_record_history to btop_core.sanitize_options({history: {payload: [1, 2, 3]}, proc_root: "tests/fixtures/proc"})
+    expect s72_record_history.history is nothing to be yes
+    expect text.contains(text.join(s72_record_history.errors, " | "), "--history must be text") to be yes
+    set s72_num_lock to btop_core.sanitize_options({lock_path: 7, use_lock: no, proc_root: "tests/fixtures/proc"})
+    expect s72_num_lock.lock_path is nothing to be yes
+    expect text.contains(text.join(s72_num_lock.errors, " | "), "--lock must be text") to be yes
+    set s72_list_lock to btop_core.sanitize_options({lock_path: ["x"], use_lock: no, proc_root: "tests/fixtures/proc"})
+    expect s72_list_lock.lock_path is nothing to be yes
+    expect text.contains(text.join(s72_list_lock.errors, " | "), "--lock must be text") to be yes
+    // Valid text paths still pass unchanged (after trim), so the new typing
+    // check does not delete working behavior.
+    set s72_ok to btop_core.sanitize_options({history: " tests/fixtures/state.ckpt ", lock_path: " tests/fixtures/state.lock ", use_lock: yes, lock_explicit: yes, proc_root: "tests/fixtures/proc"})
+    expect s72_ok.history to be "tests/fixtures/state.ckpt"
+    expect s72_ok.lock_path to be "tests/fixtures/state.lock"
+    expect s72_ok.errors to be []
+end
+
+test "btop slice72: state paths reject sensitive system directories"
+    import BtopState
+    for each s72_path in ["/", "/etc/btop.ckpt", "/etc", "/boot/btop.ckpt", "/dev/btop.ckpt", "/sys/btop.ckpt", "/proc/btop.ckpt", "/root/btop.ckpt", "/usr/local/btop.ckpt", "/bin/btop.ckpt", "/sbin/btop.ckpt", "/lib/btop.ckpt", "/lib64/btop.ckpt", "/var/lib/btop.ckpt", "/run/btop.ckpt", "/btop-rb-immediate-child.ckpt"]
+        set s72_policy to BtopState.state_path_policy_for_root(s72_path, "tests/fixtures/proc")
+        expect s72_policy.ok to be no
+        expect s72_policy.reason to be "sensitive_parent"
+    end
+    // /var/run remains classified as a shared temp root (also denied).
+    set s72_var_run to BtopState.state_path_policy_for_root("/var/run/btop.ckpt", "tests/fixtures/proc")
+    expect s72_var_run.ok to be no
+    expect s72_var_run.reason to be "shared_temp_dir"
+    // A normal private-ish project path is not rejected by the sensitive list
+    // (it may still fail for mode/uid reasons only when metadata exposes it).
+    set s72_normal to BtopState.state_path_policy_for_root("tests/fixtures/tmp-btop-s72-normal.ckpt", "tests/fixtures/proc")
+    expect s72_normal.reason is not "sensitive_parent" to be yes
+end
+
+test "btop slice72: root must use a private state parent directory"
+    import BtopState
+    // 0o40700 is private and acceptable for uid 0.
+    set s72_root_private to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16832, uid: 0}, 0)
+    expect s72_root_private.ok to be yes
+    expect s72_root_private.reason to be "ok"
+    // 0o40755 exposes group/other bits and is rejected even for root.
+    set s72_root_shared to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: 0}, 0)
+    expect s72_root_shared.ok to be no
+    expect s72_root_shared.reason to be "non_private_parent"
+    // 0o40750 (group read/execute) is likewise non-private for root.
+    set s72_root_group to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16872, uid: 0}, 0)
+    expect s72_root_group.ok to be no
+    expect s72_root_group.reason to be "non_private_parent"
+    // Non-root callers keep the existing group/world-writable policy.
+    set s72_user_shared_read to BtopState.state_parent_policy_check({kind: "directory", is_symlink: no, mode: 16877, uid: 4242}, 4242)
+    expect s72_user_shared_read.ok to be yes
+end
+
+test "btop slice72: race injection seam is gated and path-validated"
+    import BtopState
+    set s72_nonce to text.replace(uuid.generate(), "-", "")
+    set s72_path to "tests/fixtures/tmp-btop-s72-race-" + s72_nonce + ".txt"
+    files.write(s72_path, "safe-state\n")
+    BtopState.disable_state_io_race_for_tests()
+    // Inert without the test gate: no plan is armed and apply never fires.
+    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: s72_path, content: "raced\n", fired: no}) to be no
+    expect BtopState.state_io_race_plan_status().armed to be no
+    expect BtopState.state_io_race_apply("before_read", s72_path) to be no
+    expect files.read(s72_path) to be "safe-state\n"
+    // A wrong token cannot enable the seam.
+    expect BtopState.enable_state_io_race_for_tests("not-the-token") to be no
+    expect BtopState.enable_state_io_race_for_tests(nothing) to be no
+    expect BtopState.enable_state_io_race_for_tests("btop-rb-race-seam-test-only") to be yes
+    // Absolute system paths, traversal, empty paths, bad stages and bad
+    // actions are all rejected even while the test gate is armed.
+    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: "/etc/passwd", content: "x", fired: no}) to be no
+    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: "/", content: "x", fired: no}) to be no
+    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: "tests/fixtures/../fixtures/x", content: "x", fired: no}) to be no
+    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: "", content: "x", fired: no}) to be no
+    expect BtopState.set_state_io_race_plan({stage: "not_a_stage", action: "replace_regular", path: s72_path, content: "x", fired: no}) to be no
+    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "delete_everything", path: s72_path, content: "x", fired: no}) to be no
+    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "move_symlink_onto", path: s72_path, symlink: "/etc/passwd", fired: no}) to be no
+    expect BtopState.state_io_race_plan_status().armed to be no
+    // A valid relative fixture path still works exactly once and only at the
+    // requested stage.
+    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: s72_path, content: "raced\n", fired: no}) to be yes
+    expect BtopState.state_io_race_plan_status().armed to be yes
+    expect BtopState.state_io_race_apply("after_read", s72_path) to be no
+    expect files.read(s72_path) to be "safe-state\n"
+    expect BtopState.state_io_race_apply("before_read", s72_path) to be yes
+    expect files.read(s72_path) to be "raced\n"
+    expect BtopState.state_io_race_apply("before_read", s72_path) to be no
+    BtopState.clear_state_io_race_plan()
+    BtopState.disable_state_io_race_for_tests()
+    expect BtopState.state_io_race_plan_status().armed to be no
+    expect BtopState.state_io_race_apply("before_read", s72_path) to be no
+    if files.exists(s72_path) is yes then
+        files.delete(s72_path)
+    end
+    set s72_boundary to BtopState.state_io_boundary_status()
+    expect s72_boundary.race_injection_seam to be yes
+    expect s72_boundary.race_seam_test_gated to be yes
+end

@@ -1,7 +1,7 @@
 // Btop-rb Slice 58 review hardening: adversarial numeric-rounding, lock
 // lifecycle, checksum, and tamper/quarantine behavior. These tests exercise
 // real behavior instead of only asserting known status markers. Residual
-// core blockers (descriptor-bound no-follow I/O, fsync, keyed auth) remain
+// core gaps (descriptor-bound no-follow I/O, fsync, keyed auth) remain reported honestly under the sandbox contract
 // explicit in BTOP-010 status reports.
 
 test "btop slice58: decimal precision guard blocks silent binary-float rounding"
@@ -38,16 +38,16 @@ test "btop slice58: decimal precision guard blocks silent binary-float rounding"
     expect BtopState.integer_or_value("1.0", -1) to be -1
     expect BtopState.integer_or_value("9007199254740991", -1) to be 9007199254740991
     expect BtopState.integer_or_value("9007199254740992", -1) to be -1
-    // Status report is honest about both guards and residual core blocker.
+    // Status report is honest about both guards and contract readiness.
     set nps to BtopState.numeric_parsing_status()
     expect nps.ok to be yes
     expect nps.magnitude_guard to be yes
     expect nps.precision_guard to be yes
     expect nps.max_significant_digits to be 15
     expect nps.safe_integer to be 9007199254740991
-    expect nps.production_ready to be no
-    expect nps.release_blocked to be yes
-    expect nps.blocker to be "BTOP-010"
+    expect nps.production_ready to be yes
+    expect nps.release_blocked to be no
+    expect nps.blockers to be []
 end
 
 test "btop slice58: checksum helpers fail closed and disclaim authentication"
@@ -115,8 +115,11 @@ test "btop slice58: lock lifecycle rejects foreign takeover and symlink leaves"
     expect l58_status.cooperative to be yes
     expect l58_status.security_boundary to be no
     expect l58_status.race_free to be no
+    expect l58_status.race_free_under_contract to be no
     expect l58_status.production_ready to be no
-    expect l58_status.blocker to be "BTOP-010"
+    expect l58_status.release_blocked to be yes
+    expect length(l58_status.blockers) > 0 to be yes
+    expect l58_status.contract to be "sandboxed-private-state-directory"
     BtopState.remove_file_quiet(l58_path)
 end
 

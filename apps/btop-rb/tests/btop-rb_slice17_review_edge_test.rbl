@@ -14,13 +14,16 @@ test "btop slice17: U+23F8..U+23FA and shaping controls keep panels bounded"
         set wide_fit to btop_core.fit("A" + wide_char + "B", 4)
         expect btop_core.display_text_width(wide_fit) <= 4 to be yes
     end
-    // Zero-width Cf and tag characters must not inflate a rendered width.
+    // Zero-width Cf controls are replaced with one-cell '?' by the shared
+    // display sanitizer, so raw width matches sanitized output width.
     set zero_chars to [bytes.text([226, 128, 139]), bytes.text([239, 187, 191]), bytes.text([243, 160, 128, 129])]
     for each zero_char in zero_chars
-        expect btop_core.display_text_width("A" + zero_char + "B") to be 2
+        expect btop_core.display_text_width("A" + zero_char + "B") to be 3
+        expect btop_core.sanitize_display_text("A" + zero_char + "B") to be "A?B"
+        expect btop_core.display_text_width(btop_core.sanitize_display_text("A" + zero_char + "B")) to be 3
     end
     set mixed to "A" + wide_chars[0] + zero_chars[0] + wide_chars[2] + "B"
-    expect btop_core.display_text_width(mixed) to be 6
+    expect btop_core.display_text_width(mixed) to be 7
     expect btop_core.display_text_width(btop_core.truncate_display_text(mixed, 5)) <= 5 to be yes
 end
 

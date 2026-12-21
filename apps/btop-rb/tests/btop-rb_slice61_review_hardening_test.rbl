@@ -1,0 +1,92 @@
+// Btop-rb Slice 61 review hardening: counter suffixes beyond the bounded scan
+// window are validated instead of silently dropped, line splitting applies the
+// UTF-8 byte cap before materializing a byte list, blocked capability reports
+// no longer return ok, and CSV cells quote semicolon delimiters so formula
+// neutralization cannot be bypassed by locale-specific field splitting.
+
+test "btop slice61: counter suffix beyond the scan window is validated"
+    import BtopState
+    set s61_zeros to "0"
+    repeat 16 times
+        set s61_zeros to s61_zeros + s61_zeros
+    end
+    expect length(s61_zeros) is 65536 to be yes
+    // A non-zero digit hidden after an all-zero prefix is a huge magnitude,
+    // not the valid zero token that the old truncated-prefix scan returned.
+    expect BtopState.bounded_counter_increment(s61_zeros) to be 1
+    expect BtopState.bounded_counter_increment(s61_zeros + "0") to be 1
+    expect BtopState.bounded_counter_increment(s61_zeros + "1") to be 9007199254740991
+    expect BtopState.bounded_counter_increment("-" + s61_zeros + "1") to be 0
+    expect BtopState.bounded_counter_increment("-" + s61_zeros) to be 1
+    // Controls, whitespace, and junk in the uninspected suffix fail closed
+    // rather than being accepted as a control-free all-zero token.
+    expect BtopState.bounded_counter_increment(s61_zeros + "\n" + "1") to be 1
+    expect BtopState.bounded_counter_increment(s61_zeros + bytes.text([0])) to be 1
+    expect BtopState.bounded_counter_increment(s61_zeros + "x") to be 1
+    expect BtopState.bounded_counter_increment(s61_zeros + " ") to be 1
+    // A huge all-digit token still saturates; a hidden non-digit still fails.
+    set s61_digits to "1"
+    repeat 16 times
+        set s61_digits to s61_digits + s61_digits
+    end
+    expect BtopState.bounded_counter_increment(s61_digits + "0") to be 9007199254740991
+    expect BtopState.bounded_counter_increment(s61_digits + "\n") to be 1
+end
+
+test "btop slice61: split_lines_bounded applies the byte cap before byte materialization"
+    import BtopState
+    // 2^21 four-byte emoji characters encode to about 8 MB, comfortably above
+    // MAX_STATE_BYTES. The splitter must cap bytes before bytes.from_text and
+    // still return a single bounded line with truncation reported.
+    set s61_astral to bytes.text([240, 159, 152, 128])
+    repeat 21 times
+        set s61_astral to s61_astral + s61_astral
+    end
+    expect length(s61_astral) is 2097152 to be yes
+    set s61_split to BtopState.split_lines_bounded(s61_astral)
+    expect s61_split.truncated to be yes
+    expect length(s61_split.lines) to be 1
+    expect length(bytes.from_text(s61_split.lines[0])) <= 5000000 to be yes
+    expect length(bytes.from_text(s61_split.lines[0])) > 0 to be yes
+    // Ordinary inputs keep their exact line semantics.
+    expect BtopState.split_lines_bounded("a\nb").lines to be ["a", "b"]
+    expect BtopState.split_lines_bounded("a\n").lines to be ["a", ""]
+    expect BtopState.split_lines_bounded("a\n").truncated to be no
+end
+
+test "btop slice61: capability reports match enforced guarantees"
+    import BtopState
+    for each s61_status in [BtopState.io_hardening_status(), BtopState.lock_enforcement_status(), BtopState.state_path_policy_status(), BtopState.file_mode_enforcement_status()]
+        expect s61_status.ok to be yes
+        expect s61_status.production_ready to be no
+        expect s61_status.release_blocked to be yes
+        expect s61_status.contract_enforced to be no
+        expect length(s61_status.blockers) > 0 to be yes
+    end
+    set s61_num to BtopState.numeric_parsing_status()
+    expect s61_num.ok to be yes
+    expect s61_num.production_ready to be yes
+    expect s61_num.release_blocked to be no
+    expect s61_num.contract_enforced to be yes
+    expect s61_num.blockers to be []
+end
+
+test "btop slice61: mode metadata rejects group and world writable files"
+    import BtopState
+    // 0600 (384 decimal) is private; adding group/other write bits must fail.
+    expect BtopState.file_mode_private_check(384).verifiable to be yes
+    expect BtopState.file_mode_private_check(384).group_world_writable to be no
+    expect BtopState.file_mode_private_check(384 + 16).group_world_writable to be yes
+    expect BtopState.file_mode_private_check(384 + 2).group_world_writable to be yes
+    expect BtopState.file_mode_private_check(nothing).verifiable to be no
+end
+
+test "btop slice61: CSV semicolon delimiters and formula guards compose"
+    import btop_core
+    expect btop_core.csv_escape("a;b") to be "\"a;b\""
+    expect btop_core.csv_escape(";=cmd") to be "\";=cmd\""
+    expect btop_core.csv_escape("=cmd;x") to be "\"'=cmd;x\""
+    expect btop_core.csv_escape("a,b") to be "\"a,b\""
+    expect btop_core.csv_escape("a\"b") to be "\"a\"\"b\""
+    expect btop_core.csv_escape("plain") to be "plain"
+end

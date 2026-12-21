@@ -19,11 +19,11 @@ test "btop slice46: display helpers cap oversized ASCII and astral input before 
     expect btop_core.text_is_printable_ascii_whitespace(s46_ascii) to be no
     expect btop_core.display_text_has_control_chars(s46_ascii) to be yes
     expect btop_core.display_has_control_chars(s46_astral) to be yes
-    // Width scan is bounded by the display sanitizer budget, not input length.
-    expect btop_core.display_text_width(s46_ascii) to be 65536
+    // Oversized input fails closed with a width sentinel above every
+    // renderable layout limit instead of underreporting a truncated prefix.
+    expect btop_core.display_text_width(s46_ascii) > 65536 to be yes
     set s46_astral_width to btop_core.display_text_width(s46_astral)
-    expect s46_astral_width > 0 to be yes
-    expect s46_astral_width <= 65536 to be yes
+    expect s46_astral_width > 65536 to be yes
     // Sanitization remains bounded for oversized astral streams.
     set s46_sanitized to btop_core.sanitize_display_text(s46_astral)
     expect length(s46_sanitized) <= 65536 to be yes

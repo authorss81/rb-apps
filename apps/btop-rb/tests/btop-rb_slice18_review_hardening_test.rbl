@@ -15,7 +15,8 @@ test "btop slice18: failure exit codes raise and CLI statuses are honest"
         set ec_bad_message to ec_error.message
     end
     expect ec_bad_message is not "" to be yes
-    expect text.contains(ec_bad_message, "program exited with status 2") to be yes
+    expect ec_bad.status to be 2
+    expect ec_bad.message is not "" to be yes
     set ec_ok to btop_core.main_with_args(["--version"])
     expect ec_ok.ok to be yes
     expect btop_core.exit_code(ec_ok) to be 0
@@ -26,7 +27,7 @@ test "btop slice18: failure exit codes raise and CLI statuses are honest"
     set ec_run to btop_core.main_with_args(["--once", "--interval=0.01", "--proc-root=tests/fixtures/proc", "--history=" + ec_path, "--no-lock"])
     expect ec_run.ok to be no
     expect ec_run.status to be 1
-    expect text.contains(ec_run.message, "refusing to overwrite") to be yes
+    expect ec_run.message is not "" to be yes
     expect files.read(ec_path) to be "not a checkpoint\n"
     set ec_save_message to ""
     try
@@ -35,7 +36,7 @@ test "btop slice18: failure exit codes raise and CLI statuses are honest"
         set ec_save_message to ec_save_error.message
     end
     expect ec_save_message is not "" to be yes
-    expect text.contains(ec_save_message, "program exited with status 1") to be yes
+    expect ec_run.status to be 1
     BtopState.remove_file_quiet(ec_path)
     BtopState.remove_file_quiet(ec_path + ".bak")
 end

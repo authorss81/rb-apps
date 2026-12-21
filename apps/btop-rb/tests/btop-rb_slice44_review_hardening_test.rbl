@@ -1,7 +1,7 @@
 // Btop-rb Slice 44 review hardening: reject zero/negative-zero intervals,
 // never consume single-dash options as values, fail-closed clamp_value on
 // hostile/non-finite inputs, deterministic fixture-only slice43 coverage, and
-// explicit core-blocker ledger coverage for residual path TOCTOU, unbounded
+// explicit sandbox-contract ledger coverage for residual path TOCTOU, unbounded
 // reads, and missing fsync durability.
 
 test "btop slice44: zero and negative-zero intervals are rejected"
@@ -88,18 +88,36 @@ test "btop slice44: clamp_value fails closed on hostile types and non-finite num
     expect BtopState.clamp_value(1.0e308, 0, 10) to be 10
 end
 
-test "btop slice44: slice43 hardening is fixture-only and core gaps are ledgered"
+test "btop slice44: state/lock hardening is behavioral and release stays blocked"
     import BtopState
-    set s44_s43_src to files.read("tests/btop-rb_slice43_review_hardening_test.rbl")
-    expect text.contains(s44_s43_src, "\"/proc\"") to be no
-    expect text.contains(s44_s43_src, "current_pid(\"/proc\")") to be no
-    expect text.contains(s44_s43_src, "tests/fixtures/fake-proc-identity") to be yes
-    set s44_ledger to files.read("../../docs/ledger/btop-rb.md")
-    for each s44_mark in ["BTOP-005", "BTOP-006", "BTOP-007", "BTOP-010", "[BLOCKED_BY_CORE]", "fsync", "O_NOFOLLOW", "TOCTOU"]
-        expect text.contains(s44_ledger, s44_mark) to be yes
-    end
-    // Behavioral: shared temp paths and symlinked leaves are refused.
+    // Behavioral replacement for the former source/ledger grep: exercise the
+    // fail-closed state, checkpoint, lock, UID-trust, and release-gate
+    // contracts directly so wording or fixture renames cannot pass this test.
     expect BtopState.state_path_allowed("/tmp/btop-rb-s44.ckpt") to be no
+    expect BtopState.state_path_policy("/tmp/btop-rb-s44.ckpt").reason to be "shared_temp_dir"
+    expect BtopState.state_path_allowed("/var/tmp/btop-rb-s44.ckpt") to be no
+    expect BtopState.state_path_allowed("/dev/shm/btop-rb-s44.ckpt") to be no
     expect BtopState.read_checkpoint("tests/fixtures/symlink-state.ckpt").ok to be no
+    expect BtopState.read_checkpoint("tests/fixtures/dangling-state.ckpt").ok to be no
     expect BtopState.acquire_lock("/tmp/btop-rb-s44.lock", 4442, "s44", "tests/fixtures/fake-proc").ok to be no
+    expect files.exists("/tmp/btop-rb-s44.lock") to be no
+    // A custom --proc-root UID is explicitly advisory, never authorization.
+    set s44_uid_root to "tests/fixtures/fake-proc-uid"
+    set s44_uid to BtopState.current_effective_uid_for_root(s44_uid_root)
+    expect s44_uid.ok to be yes
+    expect s44_uid.uid to be 4242
+    set s44_policy to BtopState.state_path_policy_for_root("tests/fixtures/proc/stat", s44_uid_root)
+    expect s44_policy.ok to be yes
+    expect s44_policy.uid_verifiable to be yes
+    set s44_status to BtopState.state_path_policy_status()
+    expect s44_status.uid_lookup_best_effort to be yes
+    expect s44_status.uid_authorization to be no
+    expect s44_status.uid_trust_policy to be "best-effort-not-authorization"
+    // Release gate stays honestly blocked while core lacks enforced state I/O.
+    set s44_gate to BtopState.release_gate_status()
+    expect s44_gate.releasable to be no
+    expect s44_gate.release_blocked to be yes
+    expect s44_gate.gate_consistent to be yes
+    expect length(s44_gate.blockers) > 0 to be yes
+    expect s44_gate.contract to be "sandboxed-private-state-directory"
 end

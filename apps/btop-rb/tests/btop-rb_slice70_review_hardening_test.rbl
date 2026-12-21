@@ -1,0 +1,319 @@
+// Btop-rb Slice 70 (app-fix-128) review hardening: one canonical option
+// schema for defaults and clone-exhaustion fallback, behavioral checks for
+// the state/lock I/O boundary (symlink swap, post-create content binding and
+// cleanup), and isolated race-injection fixtures. No test asserts source
+// substrings, and no test mutates the shared symlink fixtures used by other
+// slices.
+
+test "btop slice70: option defaults and fallback derive from one canonical schema"
+    import btop_core
+    import BtopState
+    set s70_schema to btop_core.option_schema()
+    expect length(s70_schema) to be 30
+    set s70_names to []
+    for each s70_entry in s70_schema
+        expect BtopState.has_field(s70_entry, "name") to be yes
+        expect BtopState.has_field(s70_entry, "default") to be yes
+        expect s70_entry.name is not "" to be yes
+        set s70_names to push(s70_names, s70_entry.name)
+    end
+    expect length(s70_names) to be 30
+    // default_options() is exactly the schema-derived record.
+    set s70_defaults to btop_core.default_options()
+    expect length(keys(s70_defaults)) to be 30
+    for each s70_entry in s70_schema
+        expect BtopState.has_field(s70_defaults, s70_entry.name) to be yes
+        expect BtopState.field(s70_defaults, s70_entry.name, nothing) to be s70_entry.default
+    end
+    // Clone-exhaustion fallback derives the same complete schema and keeps
+    // only detached safe scalars from the caller.
+    set s70_opts to {once: yes, json: yes, interval: 0.5, width: 77, page_size: 9, capacity: 12, capacity_explicit: yes, ascii: yes, proc_root: "tests/fixtures/proc", history: "tests/fixtures/state.ckpt", force: yes, use_lock: no, lock_path: "tests/fixtures/state.lock", lock_explicit: yes, lock_stale_age: 9, max_refreshes: 4, format: "json", format_explicit: yes, format_choice: "json", summary: yes, repair: yes, check_state: yes, clean_temps: yes, nested: {payload: [1, 2, 3]}}
+    set s70_fallback to btop_core.add_option_error_fallback(s70_opts, "clone budget exhausted")
+    expect length(keys(s70_fallback)) to be 30
+    for each s70_entry in s70_schema
+        expect BtopState.has_field(s70_fallback, s70_entry.name) to be yes
+    end
+    expect s70_fallback.once to be yes
+    expect s70_fallback.interval to be 0.5
+    expect s70_fallback.width to be 77
+    expect s70_fallback.proc_root to be "tests/fixtures/proc"
+    expect s70_fallback.use_lock to be no
+    expect s70_fallback.format_choice to be "json"
+    expect s70_fallback.help to be no
+    expect s70_fallback.version to be no
+    expect s70_fallback.errors to be ["clone budget exhausted"]
+    expect BtopState.has_field(s70_fallback, "nested") to be no
+    expect s70_opts.errors is nothing to be yes
+    // The fallback is detached: mutating it must not change defaults or the
+    // caller's record.
+    set s70_fallback.width to 20
+    expect s70_defaults.width to be 52
+    expect s70_opts.width to be 77
+    // A non-record source still yields the complete schema, never a partial
+    // record with missing fields.
+    set s70_text_source to btop_core.add_option_error_fallback("not-a-record", "bad source")
+    expect length(keys(s70_text_source)) to be 30
+    expect s70_text_source.errors to be ["bad source"]
+    // Nested and non-finite values fail closed to schema defaults.
+    set s70_nan to nothing
+    try
+        set s70_nan to 0.0 / 0.0
+    catch s70_nan_error
+        set s70_nan to nothing
+    end
+    if s70_nan is not nothing then
+        set s70_bad to btop_core.add_option_error_fallback({history: {payload: [1, 2, 3]}, interval: s70_nan, width: 70}, "bad")
+        expect s70_bad.history is nothing to be yes
+        expect s70_bad.interval to be 1
+        expect s70_bad.width to be 70
+    end
+end
+
+test "btop slice70: read refuses a symlink leaf without following or mutating it"
+    import BtopState
+    set s70_stat_before to files.read("tests/fixtures/proc/stat")
+    set s70_link_before to path.lstat("tests/fixtures/symlink-state.ckpt")
+    expect s70_link_before.is_symlink to be yes
+    set s70_read to BtopState.read_text_status("tests/fixtures/symlink-state.ckpt")
+    expect s70_read.ok to be no
+    expect text.contains(s70_read.message, "regular file") to be yes
+    // The shared fixture and its target are untouched.
+    set s70_link_after to path.lstat("tests/fixtures/symlink-state.ckpt")
+    expect s70_link_after.is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s70_stat_before
+end
+
+test "btop slice70: symlink swap during state read fails closed and restores fixture"
+    import BtopState
+    set s70_nonce to text.replace(uuid.generate(), "-", "")
+    set s70_path to "tests/fixtures/tmp-btop-s70-read-" + s70_nonce + ".txt"
+    set s70_link to "tests/fixtures/slice70-link.ckpt"
+    set s70_stat_before to files.read("tests/fixtures/proc/stat")
+    // Start from a known-good dedicated fixture so a previous interrupted run
+    // cannot poison this one.
+    set s70_fixture_ok to no
+    try
+        set s70_fixture_ok to path.lstat(s70_link).is_symlink
+    catch s70_fixture_probe
+        set s70_fixture_ok to no
+    end
+    expect s70_fixture_ok to be yes
+    files.write(s70_path, "safe-state-content-" + s70_nonce + "\n")
+    BtopState.enable_state_io_race_for_tests("btop-rb-race-seam-test-only")
+    BtopState.set_state_io_race_plan({stage: "before_read", action: "move_symlink_onto", path: s70_path, symlink: s70_link, fired: no})
+    set s70_read to {ok: yes, message: ""}
+    try
+        set s70_read to BtopState.read_text_status(s70_path)
+    catch error of Error s70_read_problem
+        set s70_read to {ok: no, message: "read threw: " + s70_read_problem.message}
+    end
+    set s70_plan_state to BtopState.state_io_race_plan_status()
+    BtopState.clear_state_io_race_plan()
+    BtopState.disable_state_io_race_for_tests()
+    // Restore the dedicated fixture from wherever the seam moved it. This
+    // runs before any assertion so a failed expectation cannot leak state.
+    set s70_restored to no
+    try
+        set s70_canonical_ok to no
+        try
+            set s70_canonical_ok to path.lstat(s70_link).is_symlink
+        catch s70_canonical_probe
+            set s70_canonical_ok to no
+        end
+        if s70_canonical_ok is no then
+            if files.exists(s70_path) is yes then
+                files.rename(s70_path, s70_link)
+            end
+        end
+        set s70_restored to path.lstat(s70_link).is_symlink
+    catch error of Error s70_restore_problem
+        set s70_restored to no
+    end
+    if files.exists(s70_path) is yes then
+        BtopState.remove_file_quiet(s70_path)
+    end
+    if files.exists(s70_path + ".displaced") is yes then
+        try
+            files.delete(s70_path + ".displaced")
+        catch s70_displaced_problem
+            set s70_restored to no
+        end
+    end
+    expect s70_plan_state.fired to be yes
+    expect s70_read.ok to be no
+    expect s70_read.message is not "" to be yes
+    expect s70_restored to be yes
+    expect path.lstat(s70_link).is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s70_stat_before
+    // Inert seam: with no armed plan a normal bounded read still succeeds.
+    files.write(s70_path, "plain-state\n")
+    set s70_plain to BtopState.read_text_status(s70_path)
+    expect s70_plain.ok to be yes
+    expect s70_plain.text to be "plain-state\n"
+    BtopState.remove_file_quiet(s70_path)
+end
+
+test "btop slice70: symlink planted before exclusive create is not followed or clobbered"
+    import BtopState
+    set s70_nonce to text.replace(uuid.generate(), "-", "")
+    set s70_path to "tests/fixtures/tmp-btop-s70-create-" + s70_nonce + ".lock"
+    set s70_link to "tests/fixtures/slice70-link.ckpt"
+    set s70_stat_before to files.read("tests/fixtures/proc/stat")
+    BtopState.remove_file_quiet(s70_path)
+    BtopState.enable_state_io_race_for_tests("btop-rb-race-seam-test-only")
+    BtopState.set_state_io_race_plan({stage: "before_create", action: "move_symlink_onto", path: s70_path, symlink: s70_link, fired: no})
+    set s70_write to {ok: yes, message: "", exists: no}
+    try
+        set s70_write to BtopState.write_exclusive_file(s70_path, "planted-lock-payload\n")
+    catch error of Error s70_write_problem
+        set s70_write to {ok: no, message: "write threw: " + s70_write_problem.message, exists: no}
+    end
+    set s70_plan_state to BtopState.state_io_race_plan_status()
+    BtopState.clear_state_io_race_plan()
+    BtopState.disable_state_io_race_for_tests()
+    set s70_restored to no
+    try
+        set s70_canonical_ok to no
+        try
+            set s70_canonical_ok to path.lstat(s70_link).is_symlink
+        catch s70_canonical_probe
+            set s70_canonical_ok to no
+        end
+        if s70_canonical_ok is no then
+            if files.exists(s70_path) is yes then
+                files.rename(s70_path, s70_link)
+            end
+        end
+        set s70_restored to path.lstat(s70_link).is_symlink
+    catch error of Error s70_restore_problem
+        set s70_restored to no
+    end
+    if files.exists(s70_path) is yes then
+        BtopState.remove_file_quiet(s70_path)
+    end
+    if files.exists(s70_path + ".displaced") is yes then
+        try
+            files.delete(s70_path + ".displaced")
+        catch s70_displaced_problem
+            set s70_restored to no
+        end
+    end
+    expect s70_plan_state.fired to be yes
+    expect s70_write.ok to be no
+    expect s70_restored to be yes
+    expect path.lstat(s70_link).is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s70_stat_before
+end
+
+test "btop slice70: post-create content swap is rejected and the created leaf is deleted"
+    import BtopState
+    set s70_nonce to text.replace(uuid.generate(), "-", "")
+    set s70_path to "tests/fixtures/tmp-btop-s70-postcreate-" + s70_nonce + ".lock"
+    BtopState.remove_file_quiet(s70_path)
+    BtopState.enable_state_io_race_for_tests("btop-rb-race-seam-test-only")
+    BtopState.set_state_io_race_plan({stage: "after_create", action: "replace_regular", path: s70_path, content: "swapped-payload\n", fired: no})
+    set s70_write to {ok: yes, message: "", exists: no}
+    try
+        set s70_write to BtopState.write_exclusive_file(s70_path, "expected-payload\n")
+    catch error of Error s70_write_problem
+        set s70_write to {ok: no, message: "write threw: " + s70_write_problem.message, exists: no}
+    end
+    set s70_plan_state to BtopState.state_io_race_plan_status()
+    BtopState.clear_state_io_race_plan()
+    BtopState.disable_state_io_race_for_tests()
+    expect s70_plan_state.fired to be yes
+    expect s70_write.ok to be no
+    expect text.contains(s70_write.message, "content changed") to be yes
+    // A failed create must not leave an artifact that looks like managed
+    // state/lock content.
+    expect files.exists(s70_path) to be no
+    BtopState.remove_file_quiet(s70_path)
+    // The seam is inert without a plan: a normal create still succeeds and
+    // the written content is what the caller supplied.
+    set s70_plain to BtopState.write_exclusive_file(s70_path, "plain-payload\n")
+    expect s70_plain.ok to be yes
+    expect files.read(s70_path) to be "plain-payload\n"
+    BtopState.remove_file_quiet(s70_path)
+    expect files.exists(s70_path) to be no
+end
+
+test "btop slice70: live-owner takeover between retire check and rename is refused"
+    import BtopState
+    set s70_nonce to text.replace(uuid.generate(), "-", "")
+    set s70_path to "tests/fixtures/tmp-btop-s70-retire-" + s70_nonce + ".lock"
+    BtopState.remove_file_quiet(s70_path)
+    set s70_old_owner to BtopState.lock_payload_for_root(11111, "s70-old", "/proc")
+    set s70_new_owner to BtopState.lock_payload_for_root(22222, "s70-live", "/proc")
+    set s70_new_text to json.stringify(s70_new_owner) + "\n"
+    files.write(s70_path, json.stringify(s70_old_owner) + "\n")
+    BtopState.enable_state_io_race_for_tests("btop-rb-race-seam-test-only")
+    BtopState.set_state_io_race_plan({stage: "before_retire_rename", action: "replace_live_owner", path: s70_path, content: s70_new_text, fired: no})
+    set s70_retire to {ok: yes, message: ""}
+    try
+        set s70_retire to BtopState.retire_lock_file_checked(s70_path, s70_old_owner)
+    catch error of Error s70_retire_problem
+        set s70_retire to {ok: no, message: "retire threw: " + s70_retire_problem.message}
+    end
+    set s70_plan_state to BtopState.state_io_race_plan_status()
+    BtopState.clear_state_io_race_plan()
+    BtopState.disable_state_io_race_for_tests()
+    expect s70_plan_state.fired to be yes
+    expect s70_retire.ok to be no
+    expect files.exists(s70_path) to be yes
+    expect files.read(s70_path) to be s70_new_text
+    BtopState.remove_file_quiet(s70_path)
+end
+
+test "btop slice70: live-owner takeover between release recheck and detach is refused"
+    import BtopState
+    set s70_nonce to text.replace(uuid.generate(), "-", "")
+    set s70_path to "tests/fixtures/tmp-btop-s70-release-" + s70_nonce + ".lock"
+    BtopState.remove_file_quiet(s70_path)
+    set s70_pid to BtopState.current_pid("/proc")
+    expect s70_pid > 0 to be yes
+    set s70_owner to BtopState.lock_payload_for_root(s70_pid, "s70-release", "/proc")
+    set s70_new_owner to BtopState.lock_payload_for_root(s70_pid, "s70-intruder", "/proc")
+    set s70_new_text to json.stringify(s70_new_owner) + "\n"
+    files.write(s70_path, json.stringify(s70_owner) + "\n")
+    BtopState.enable_state_io_race_for_tests("btop-rb-race-seam-test-only")
+    BtopState.set_state_io_race_plan({stage: "before_release_detach", action: "replace_live_owner", path: s70_path, content: s70_new_text, fired: no})
+    set s70_release to {ok: yes, released: yes, message: ""}
+    try
+        set s70_release to BtopState.release_lock_session_for_root(s70_path, s70_pid, "s70-release", "/proc")
+    catch error of Error s70_release_problem
+        set s70_release to {ok: no, released: no, message: "release threw: " + s70_release_problem.message}
+    end
+    set s70_plan_state to BtopState.state_io_race_plan_status()
+    BtopState.clear_state_io_race_plan()
+    BtopState.disable_state_io_race_for_tests()
+    expect s70_plan_state.fired to be yes
+    expect s70_release.ok to be no
+    expect s70_release.released to be no
+    expect files.exists(s70_path) to be yes
+    expect files.read(s70_path) to be s70_new_text
+    BtopState.remove_file_quiet(s70_path)
+end
+
+test "btop slice70: canonical I/O boundary status stays honest"
+    import BtopState
+    set s70_boundary to BtopState.state_io_boundary_status()
+    expect s70_boundary.ok to be yes
+    expect s70_boundary.canonical_boundary to be yes
+    expect s70_boundary.verified_parent to be yes
+    expect s70_boundary.exclusive_create to be yes
+    expect s70_boundary.post_open_identity_recheck to be yes
+    expect s70_boundary.post_create_content_binding to be yes
+    expect s70_boundary.post_create_failure_cleanup to be yes
+    expect s70_boundary.symlink_traversal_refused to be yes
+    expect s70_boundary.race_injection_seam to be yes
+    expect s70_boundary.descriptor_io to be no
+    expect s70_boundary.race_free to be no
+    expect s70_boundary.production_ready to be no
+    expect s70_boundary.release_blocked to be yes
+    expect length(s70_boundary.blockers) > 0 to be yes
+    set s70_hardening to BtopState.io_hardening_status()
+    expect s70_hardening.ok to be yes
+    expect s70_hardening.release_blocked to be yes
+    expect s70_hardening.checkpoint_trusted to be no
+    expect s70_hardening.checkpoint_authenticated to be no
+end

@@ -119,10 +119,11 @@ test "btop slice31: emoji modifiers, keycaps, tags and flags use single clusters
     set s31_tag_n to bytes.text([243, 160, 129, 174])
     set s31_tag_cancel to bytes.text([243, 160, 129, 191])
     set s31_tag_flag to s31_black_flag + s31_tag_g + s31_tag_b + s31_tag_e + s31_tag_n + s31_tag_g + s31_tag_cancel
-    // Tag characters are zero-width in width accounting, while the
-    // sanitizer still replaces them with "?" before terminal rendering.
-    expect btop_core.display_text_width(s31_tag_flag) to be 2
+    // Tag characters are rejected Cf controls and sanitize to one-cell '?',
+    // so measured width matches rendered sanitized output (2 + 6 = 8).
+    expect btop_core.display_text_width(s31_tag_flag) to be 8
     expect btop_core.sanitize_display_text(s31_tag_flag) to be s31_black_flag + "??????"
+    expect btop_core.display_text_width(s31_tag_flag) to be btop_core.display_text_width(btop_core.sanitize_display_text(s31_tag_flag))
     expect btop_core.truncate_display_text(s31_tag_flag + "x", 2) to be s31_black_flag
 end
 

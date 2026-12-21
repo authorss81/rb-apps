@@ -43,6 +43,7 @@ test "btop slice52: existing parents stay allowed and policy status is honest"
     expect s52_sym.reason to be "unsafe_parent"
     set s52_status to BtopState.state_path_policy_status()
     expect s52_status.ok to be yes
+    expect s52_status.contract_enforced to be no
     expect s52_status.owner_only_parent_required to be yes
     expect s52_status.owner_only_parent_enforced to be no
     expect s52_status.immediate_parent_required to be yes

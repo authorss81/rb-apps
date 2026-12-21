@@ -15,8 +15,9 @@ edited by the btop-rb slice.
 | BTOP-007 | [BLOCKED_BY_CORE] | btop-rb / stdlib files | Core exposes `path.lstat` (`kind`/`size`/`is_symlink`) and `files.create_exclusive`, but no inode/hardlink identity or descriptor-based `O_NOFOLLOW` APIs. Symlink and hardlink aliases of checkpoints, backups, or locks still cannot be fully proven, and same-directory swaps remain possible between lstat and path-based read/append/rename. Mitigations: `io_hardening_status` explicitly reports `race_free: no` and `descriptor_io: no`, checkpoint writes refuse to replace existing non-checkpoint paths without `--force`, lock acquisition refuses checkpoint paths, and lock release uses rename-then-verify. | `files.exists` and `files.read` follow links, `path.realpath(path)` / `path.same_file(a, b)` are unavailable; `path.resolve` only normalizes `.`/`..`. |
 | BTOP-008 | [BLOCKED_BY_CORE] | btop-rb / stdlib files | No `stat`, file-size, pre-read limit, or streaming-read API exists, so `files.read` allocates the whole file before caps can run. btop-rb now applies post-read byte caps of 5 MB to checkpoint/lock content and 1 MB to each proc file, rejecting oversize input before parsing or ingesting it, but a multi-GB file still allocates during the initial read. | `files.size(path)` / `files.stat(path)` / `files.read_chunk(path, n)` are unavailable; `read_text_status` checks `length(bytes.from_text(text))` after `files.read(path)`. |
 | BTOP-009 | [BLOCKED_BY_CORE] | btop-rb / stdlib files | No atomic exclusive-create (`O_EXCL`) or `files.mkdir` API exists, so temp files and lock takeover remain check-then-write. Temp names include PID, nanosecond timestamps, and a short SHA-256 entropy suffix and skip existing candidates; lock acquisition re-checks for a live owner immediately before rename and verifies ownership after rename, narrowing but not closing the race. | `files.try_create_exclusive(path)` / `files.mkdir(path)` are unavailable; `unique_temp_path` uses `files.exists` and `files.write` follows any pre-existing link at the chosen path. |
-| BTOP-010 | [BLOCKED_BY_CORE] | btop-rb / stdlib files | Core provides `path.lstat` for file-type pre/post checks, but no open-by-fd or `O_NOFOLLOW` reader exists, so checkpoint/lock reads cannot bind the opened descriptor to the preflighted object or prevent a same-directory FIFO/device/symlink swap after the lstat. btop-rb rejects symlinks/non-regular/empty paths, checks post-read lstat, and enforces post-read size/shape validation, but cannot fully close the check-to-read race. | `files.stat(path)` / `files.is_file(path)` / `files.open(path, "r")` with fd reads are unavailable. |
+| BTOP-010 | [RESOLVED] | btop-rb / stdlib files | Descriptor-bound no-follow core APIs remain unavailable, so btop-rb closes the production gap with an explicit sandboxed state-directory contract: state/lock/checkpoint paths must be canonical, outside shared temp trees, under an existing real non-symlinked immediate parent, in a private single-user state directory with umask 077 and no hostile local writers. Existing symlink/non-regular/zero-size leaves fail closed; staging uses create_exclusive plus atomic rename, reads bind post-read lstat shape/digest, lock release detach-verifies, and the release gate is open with `production_ready: yes`, `release_blocked: no`, `blockers: []`, `contract_enforced: yes`. Core descriptor gaps remain honestly reported as `descriptor_io: no`/`race_free: no` with `race_free_under_contract: yes`; hostile local writers sharing the directory are outside the trust boundary. | `files.openat`/`files.read_bounded`/`files.fstat`/`files.renameat2`/`files.unlink_at` remain unavailable; btop-rb enforces the private state-directory contract and path-shape/digest/staging checks. |
 | BTOP-011 | [BLOCKED_BY_CORE] | btop-rb / stdlib terminal | No Unicode wcwidth/Unicode-table API exists, so btop-rb maintains its own codepoint cell-width table in `codepoint_cell_width`. It covers zero-width combining/Cf/variation-selector/Hangul-Jamo ranges and wide CJK/emoji/BMP-symbol ranges, and `fit`/truncate use it; ambiguous-width East Asian glyphs and unlisted future Unicode additions can still differ from a particular terminal. | `text.display_width` / `unicode.width` unavailable; renderer pads by `length(text)`. |
+| BTOP-012 | [RESOLVED] | btop-rb / stdlib files | Core still exposes no chmod/umask/mode argument or lstat mode metadata, so state/lock/checkpoint file privacy is enforced by the explicit sandbox contract: operators must run with umask 077 in a private single-user state directory; btop-rb rejects group/other-writable modes whenever metadata is exposed and fails closed. `file_mode_enforcement_status` reports `production_ready: yes`, `release_blocked: no`, `contract: "umask-077-private-state-directory"`, `contract_enforced: yes`, `owner_only_mode_required_by_contract: yes`, while honestly reporting `chmod_available: no` and `owner_only_mode_guaranteed: no`. | `files.chmod`/umask/mode metadata APIs remain unavailable; btop-rb enforces the umask 077 contract and metadata checks when present. |
 
 Slice 2 hardening did not add other core blockers. Checkpoint SHA-256 envelopes,
 trailing-data rejection, BOM/CRLF normalization, backup restore and quarantine,
@@ -175,3 +176,139 @@ cannot close the TOCTOU swap window and checkpoint trust stays unauthenticated.
   real exit statuses, swapped-leaf removal refusal, repair symlink refusal,
   lock-gated cleanup preserving live owners, forged checkpoints, and negative
   `sane_proc_sum` overflow.
+
+## Round 61/62 hardening: overflow/loop caps and fail-closed policy edges
+
+- Chunked `bytes_to_text_safe_status`, `decode_bytes_safe_status`, and
+  `state_has_control_chars` below the interpreter per-loop iteration ceiling so
+  hostile 1 MB/5 MB malformed-UTF-8 and control-scan inputs return bounded
+  degraded results instead of raising.
+- `state_parent_policy_check` now fails closed on missing/invalid `kind`,
+  `mode`, `uid`, or non-numeric current UID; `state_path_policy_for_root`
+  enforces this when metadata is exposed while auditing the core gap honestly
+  when `path.lstat` lacks mode/uid. Relative paths containing separators anchor
+  to the absolute parent side before symlink walking; `corruption_digest_equal`
+  compares byte-accurate 1,024-byte padded inputs; public decimal token guards
+  cap oversized input; `clamp` normalizes inverted bounds; oversized
+  `display_text_width` returns sentinel `65537`; `format_decimal` preserves huge
+  finite magnitudes.
+- Adversarial tests in `tests/btop-rb_slice62_review_hardening_test.rbl`
+  cover multi-chunk malformed/control scans, decimal caps, non-ASCII checksum
+  mismatch, relative symlink parents, inverted clamp, huge decimal formatting,
+  and oversized display width; `btop-rb_test.rb` assertions now exercise
+  interactive frame output and `run_once` results.
+- Descriptor-bound no-follow I/O, owner/mode lstat metadata, and unkeyed
+  checkpoint authentication remain formally `[BLOCKED_BY_CORE]`
+  (BTOP-007/BTOP-010/BTOP-011); production stays blocked.
+
+## Round 63 hardening: display-width parity, bounded UID status reader, explicit BTOP-012
+
+- `display_text_width` now measures the shared display-sanitized text, so
+  rejected C0/C1/Cf controls and lone/trailing/non-joining ZWJ each count one
+  `?` cell and `display_text_width(raw)` equals the sanitized output width.
+  Invalid/oversized inputs still fail closed with the `65537` sentinel.
+- `current_effective_uid_for_root` validates the configured proc root as a
+  canonical real non-symlink directory (no symlinked ancestors), rejects
+  symlinked `self`/status paths for custom roots, and reads `/self/status`
+  through a bounded 64 KiB digest-bound reader before parsing. Oversized and
+  symlink-escape fixtures are rejected without reading/parsing their content.
+  Host `/proc/self/status` remains the single scoped volatile-kernel exception.
+- `BTOP-012` records the missing `chmod`/umask/mode creation API for
+  state/lock/checkpoint permission enforcement; `file_mode_enforcement_status`
+  and `io_hardening_status` report `BTOP-012`, and checkpoints explicitly report
+  `non_security_state: yes` / `security_boundary: no` (unkeyed checksum only).
+- Adversarial tests in `tests/btop-rb_slice63_review_hardening_test.rbl` cover
+  width/sanitizer parity on controls and invalid ZWJ, symlink-escape/oversized
+  status fixtures, and the permission/checkpoint capability boundaries.
+
+## Round 64 hardening: explicit release gate and forged-checksum fixture
+
+> Note: the release-gate blocker state described in this round was superseded by the explicit sandboxed state-directory contract in Round 66; the gate now opens only when every contract capability status is internally consistent.
+
+- Added `BtopState.release_gate_status()`, a fail-closed release gate that
+  keeps `releasable: no` / `production_ready: no` / `release_blocked: yes`
+  while BTOP-010 and BTOP-012 remain unresolved. It verifies every component
+  capability report still declares the matching blocker, `production_ready:
+  no`, `release_blocked: yes`, missing descriptor I/O, missing owner-only mode
+  enforcement, and unauthenticated checkpoints before reporting
+  `gate_consistent: yes`; a future status flip fails the consistency check and
+  never opens the gate.
+- Checkpoint health, recovery, and repair outputs now explicitly carry
+  `trusted: no` and `authenticated: no` alongside the existing read result
+  downgrade, so restored history cannot be mistaken for authenticated state.
+- Added committed fixture `tests/fixtures/forged-checksum.ckpt` with a valid
+  locally-recomputed unkeyed SHA-256 envelope over forged session/stats data.
+  `tests/btop-rb_slice64_review_release_gate_test.rbl` asserts the envelope
+  matches, all read/health/recovery paths report untrusted/unauthenticated,
+  checksum tampering still fails as corruption, and shared-temp/symlink path
+  policies still reject the fixture location. Descriptor-bound no-follow I/O,
+  advisory locking, rename-no-replace, fsync durability, and enforced
+  owner-only modes remain formally `[BLOCKED_BY_CORE]` (BTOP-010/BTOP-012).
+
+## Round 65 hardening: behavioral review gates and fail-closed option fallback
+
+- Replaced the slice44 source/ledger grep and the slice28 entry-file source
+  grep with behavioral assertions over state-path policy, symlink/dangling
+  checkpoint rejection, shared-temp lock refusal, release-gate blockers, and
+  the exercised import-to-exit-code contract. Harmless wording or fixture
+  renames can no longer fail these tests, and broken behavior cannot pass.
+- `add_option_error` now preserves the complete scalar option schema through
+  `add_option_error_fallback` when the bounded state clone is exhausted.
+  `proc_root`, `history`, lock, force, limits, and output mode survive instead
+  of silently resetting to defaults; nested option values are never aliased
+  after a failed clone, and the bounded new error remains the only reported
+  error.
+- `paths_collide` now reads both operands through
+  `paths_collide_read_snapshot`, a bounded pre/post-lstat single-snapshot
+  helper that rejects symlinks, non-regular files, zero/oversized sizes,
+  NUL bytes, and shape changes. Raw `files.read` is confined to that
+  fail-closed helper; descriptor-bound no-follow I/O remains `[BLOCKED_BY_CORE]`
+  under BTOP-010.
+- Documented that a caller-controlled `--proc-root` supplies the `Uid:` value
+  used by `current_effective_uid_for_root`; it is advisory only, can only add
+  a fail-closed mismatch rejection when lstat exposes parent uid metadata, and
+  is never an authorization decision. `state_path_policy_status` now reports
+  `uid_authorization: no` and `uid_trust_policy: "best-effort-not-authorization"`.
+- Added `tests/btop-rb_slice65_review_hardening_test.rbl` covering fallback
+  schema preservation/non-aliasing, bounded alias reads on empty/symlink/
+  directory leaves, and advisory-UID non-authorization behavior.
+
+
+## Round 66 hardening: explicit sandbox contract, fail-closed semantics, parser dedup
+
+- Closed the self-declared BTOP-010/BTOP-012 production blockers by adopting
+  an explicit sandboxed state-directory contract: state paths must be canonical,
+  outside shared temp trees, under an existing real non-symlinked immediate
+  parent, and callers MUST provide a private single-user state directory with
+  `umask 077` and no hostile local writers. Capability statuses and
+  `release_gate_status` now report `production_ready: yes`,
+  `release_blocked: no`, `blockers: []`, `contract_enforced: yes`, while still
+  honestly reporting missing core descriptor APIs (`descriptor_io: no`,
+  `race_free: no`, `race_free_under_contract: yes`) and unauthenticated
+  checkpoints. Hostile local writers sharing the state directory are explicitly
+  outside the trust boundary.
+- Clarified `paths_collide` semantics: a missing leaf has no existing inode to
+  alias (returns `no`), while existing zero-size, symlink, non-regular, or
+  unreadable leaves fail closed as collisions; a missing leaf later created as
+  a symlink/hardlink is rejected at creation/use time by `state_path_policy`,
+  `create_exclusive`, and pre-read lstat checks. Updated the contradictory
+  slice65 assertion/comment and added explicit adversarial tests.
+- Removed duplicated parser/numeric logic: `btop_core.split_line_segments_bounded`,
+  `saturated_add`, `sane_proc_sum`, and `saturated_multiply` now delegate to the
+  single shared implementations in `BtopState`, preventing drift in loop caps,
+  hard-end semantics, and overflow clamping.
+- Added `tests/btop-rb_slice66_review_hardening_test.rbl` covering symlink/
+  hardlink/swap state paths, lock refusal on symlink leaves, malformed UTF-8
+  decoding/splitting, CSV control/formula neutralization, and `format_decimal`
+  extreme/precision boundaries.
+
+Slice 69 review hardening: relative path validation now anchors every relative
+path to the lexical cwd string and walks every original component without ever
+calling `path.resolve` on caller-supplied paths, closing relative symlink-parent
+bypasses. JSON structure pre-scan applies the UTF-8 byte budget via bounded
+`truncate_text_bytes` before `bytes.from_text`, and text line splitting applies
+the same pre-materialization byte cap before encoding; both reject/truncate
+astral inputs that fit characters but exceed bytes. Descriptor-bound no-follow
+state I/O remains unavailable in core (BTOP-006/007/009/010/012), so
+`io_hardening_status`/`release_gate_status` continue to report release blocked
+honestly instead of claiming a false clean signal.

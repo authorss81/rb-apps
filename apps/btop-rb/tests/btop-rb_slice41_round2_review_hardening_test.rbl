@@ -122,8 +122,11 @@ test "btop slice41: stat consistency is digest-bound with explicit TOCTOU residu
     set s41_changed_real to BtopState.path_stat_status(s41_path)
     expect BtopState.stat_identity_consistent(s41_before_real, s41_changed_real) to be no
     BtopState.remove_file_quiet(s41_path)
-    // Residual TOCTOU limitation remains explicitly documented in bounded output.
+    // Residual TOCTOU limitation outside the private state-directory contract
+    // remains explicitly documented in bounded output.
     set s41_io to BtopState.io_hardening_status()
     expect s41_io.descriptor_io to be no
+    expect s41_io.production_ready to be no
+    expect s41_io.release_blocked to be yes
     expect text.contains(s41_io.message, "residual TOCTOU") to be yes
 end

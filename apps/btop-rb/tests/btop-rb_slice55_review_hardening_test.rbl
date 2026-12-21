@@ -130,12 +130,12 @@ test "btop slice55: effective UID lookup is proc-root scoped and best effort"
     expect is_number(s55_host.uid) to be yes
     expect s55_host.uid >= 0 to be yes
     expect s55_host.message to be ""
-    // Policy status stays honest about residual core blockers.
+    // Policy status reports readiness under the explicit sandbox contract.
     set s55_status to BtopState.state_path_policy_status()
     expect s55_status.ok to be yes
     expect s55_status.production_ready to be no
     expect s55_status.release_blocked to be yes
-    expect s55_status.blocker to be "BTOP-010"
+    expect s55_status.contract to be "sandboxed-private-state-directory"
     expect s55_status.owner_only_parent_enforced to be no
     expect s55_status.effective_uid_scoped_to_proc_root to be yes
     expect s55_status.uid_lookup_best_effort to be yes

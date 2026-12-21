@@ -22,10 +22,22 @@ test "btop slice50: listed Unicode Cf controls are rejected across state, displa
         expect BtopState.sanitize_state_text(s50_value) to be "A?B"
         expect btop_core.sanitize_display_text(s50_value) to be "A?B"
         expect btop_core.sanitize_csv_text(s50_value) to be "A?B"
+        // Replaced controls charge one cell: raw width equals sanitized width.
+        expect btop_core.display_text_width(s50_value) to be 3
+        expect btop_core.display_text_width(s50_value) to be btop_core.display_text_width(btop_core.sanitize_display_text(s50_value))
         // Leading format controls must not hide a spreadsheet formula trigger.
         expect btop_core.sanitize_csv_text(s50_cf + "=1+1") to be "'=1+1"
         expect btop_core.csv_escape(s50_cf + "=1+1") to be "'=1+1"
     end
+    // Lone/trailing/non-joining ZWJ is replaced by one-cell '?' as well.
+    set s50_zwj to bytes.text([226, 128, 141])
+    set s50_zwj_raw to "a" + s50_zwj + "b"
+    expect btop_core.sanitize_display_text(s50_zwj_raw) to be "a?b"
+    expect btop_core.display_text_width(s50_zwj_raw) to be 3
+    expect btop_core.display_text_width(s50_zwj_raw) to be btop_core.display_text_width(btop_core.sanitize_display_text(s50_zwj_raw))
+    set s50_zwj_trailing to "a" + s50_zwj
+    expect btop_core.display_text_width(s50_zwj_trailing) to be 2
+    expect btop_core.display_text_width(s50_zwj_trailing) to be btop_core.display_text_width(btop_core.sanitize_display_text(s50_zwj_trailing))
     // Adjacent non-Cf codepoints remain accepted and intact.
     set s50_private to bytes.text([238, 128, 128])
     set s50_clean to "A" + s50_private + "B"

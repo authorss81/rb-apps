@@ -63,7 +63,10 @@ test "btop slice16: BMP emoji wide and Hangul Jamo zero-width cells"
     set jamo_filler to bytes.text([225, 133, 160])
     expect btop_core.display_text_width("A" + jamo_filler + "B") to be 2
     set zwj to bytes.text([226, 128, 141])
-    expect btop_core.display_text_width("A" + zwj + "B") to be 2
+    // A lone ZWJ outside a valid emoji cluster is rejected as a control and
+    // rendered as a one-cell '?', so its display width is 3 for "A?B".
+    expect btop_core.display_text_width("A" + zwj + "B") to be 3
+    expect btop_core.sanitize_display_text("A" + zwj + "B") to be "A?B"
 end
 
 test "btop slice16: duplicate cpu names are detected with bounded work"

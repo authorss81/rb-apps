@@ -2,7 +2,7 @@
 // combining-mark Unicode width classification, render alignment, adversarial
 // symlink/filename/lock-replacement tests, malformed UTF-8, and CSV formula
 // payload regression coverage. Descriptor-bound no-follow I/O remains an
-// explicit [BLOCKED_BY_CORE] production blocker (BTOP-010).
+// explicit sandboxed state-directory contract (BTOP-010 closed under contract).
 
 test "btop slice53: public proc parsers cap oversized and multibyte inputs"
     import btop_core

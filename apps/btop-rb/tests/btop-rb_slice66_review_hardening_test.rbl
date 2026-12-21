@@ -1,0 +1,152 @@
+// Btop-rb Slice 66 review hardening: explicit sandboxed state-directory
+// contract, fail-closed paths_collide semantics, adversarial symlink/hardlink/
+// swap state paths, malformed UTF-8/CSV/format_decimal boundaries, and parser
+// dedup parity between core and state.
+
+test "btop slice66: sandbox contract reports honest blocked status while core gaps remain"
+    import BtopState
+    for each s66_status in [BtopState.io_hardening_status(), BtopState.lock_enforcement_status(), BtopState.state_path_policy_status(), BtopState.file_mode_enforcement_status()]
+        expect s66_status.ok to be yes
+        expect s66_status.production_ready to be no
+        expect s66_status.release_blocked to be yes
+        expect s66_status.contract_enforced to be no
+        expect length(s66_status.blockers) > 0 to be yes
+    end
+    set s66_num to BtopState.numeric_parsing_status()
+    expect s66_num.ok to be yes
+    expect s66_num.production_ready to be yes
+    expect s66_num.release_blocked to be no
+    expect s66_num.contract_enforced to be yes
+    expect s66_num.blockers to be []
+    set s66_gate to BtopState.release_gate_status()
+    expect s66_gate.releasable to be no
+    expect s66_gate.production_ready to be no
+    expect s66_gate.release_blocked to be yes
+    expect s66_gate.gate_consistent to be yes
+    expect length(s66_gate.blockers) > 0 to be yes
+    expect s66_gate.contract to be "sandboxed-private-state-directory"
+    expect s66_gate.descriptor_io to be no
+    expect s66_gate.race_free to be no
+    expect s66_gate.race_free_under_contract to be no
+    expect s66_gate.checkpoint_trusted to be no
+    expect s66_gate.checkpoint_authenticated to be no
+    expect BtopState.io_hardening_status().state_file_mode_blocker to be "BTOP-012"
+    expect BtopState.file_mode_enforcement_status().owner_only_mode_required_by_contract to be yes
+end
+
+test "btop slice66: paths_collide missing is non-colliding while unsafe existing leaves fail closed"
+    import BtopState
+    set s66_nonce to text.replace(uuid.generate(), "-", "")
+    set s66_left to "tests/fixtures/tmp-btop-s66-left-" + s66_nonce + ".txt"
+    set s66_copy to "tests/fixtures/tmp-btop-s66-copy-" + s66_nonce + ".txt"
+    set s66_empty to "tests/fixtures/tmp-btop-s66-empty-" + s66_nonce + ".txt"
+    set s66_missing to "tests/fixtures/tmp-btop-s66-missing-" + s66_nonce + ".txt"
+    files.write(s66_left, "shared-payload\n")
+    files.copy(s66_left, s66_copy)
+    files.write(s66_empty, "")
+    // Identical content (hardlink-compatible) collides even without inode metadata.
+    expect BtopState.paths_collide(s66_left, s66_copy) to be yes
+    // Missing leaf has no inode to alias; existing unsafe leaves fail closed.
+    expect BtopState.paths_collide(s66_left, s66_missing) to be no
+    expect BtopState.paths_collide(s66_empty, s66_left) to be yes
+    expect BtopState.paths_collide("tests/fixtures/symlink-state.ckpt", s66_left) to be yes
+    expect BtopState.paths_collide("tests/fixtures/dangling-state.ckpt", s66_left) to be yes
+    expect BtopState.paths_collide("tests/fixtures/proc", s66_left) to be yes
+    files.delete(s66_left)
+    files.delete(s66_copy)
+    files.delete(s66_empty)
+end
+
+test "btop slice66: adversarial symlink/hardlink/swap state paths fail closed"
+    import BtopState
+    set s66_nonce to text.replace(uuid.generate(), "-", "")
+    set s66_ckpt to "tests/fixtures/tmp-btop-s66-state-" + s66_nonce + ".ckpt"
+    set s66_lock to "tests/fixtures/tmp-btop-s66-state-" + s66_nonce + ".lock"
+    // Missing lock path is not an alias, but once swapped to a symlink leaf
+    // acquisition/read/release must refuse it without touching the target.
+    expect BtopState.paths_collide(s66_ckpt, s66_lock) to be no
+    expect BtopState.acquire_lock("tests/fixtures/symlink-state.ckpt", 6601, "s66-sym", "tests/fixtures/fake-proc").ok to be no
+    expect BtopState.acquire_lock("tests/fixtures/dangling-state.ckpt", 6601, "s66-dang", "tests/fixtures/fake-proc").ok to be no
+    expect BtopState.read_lock("tests/fixtures/symlink-state.ckpt").ok to be no
+    expect BtopState.release_lock_session("tests/fixtures/symlink-state.ckpt", 6601, "s66-sym").ok to be no
+    // Hardlink-compatible alias (identical content) between checkpoint and lock
+    // is refused before lock creation; target content stays intact.
+    files.write(s66_ckpt, "state-payload\n")
+    files.copy(s66_ckpt, s66_lock)
+    expect BtopState.paths_collide(s66_ckpt, s66_lock) to be yes
+    expect BtopState.write_exclusive_file(s66_lock, "overwrite").ok to be no
+    expect files.read(s66_ckpt) to be "state-payload\n"
+    expect files.read(s66_lock) to be "state-payload\n"
+    files.delete(s66_ckpt)
+    files.delete(s66_lock)
+    // Policy-check then swap-to-symlink race simulation: a path accepted by
+    // policy is still rejected by read_checkpoint if its leaf becomes a symlink.
+    set s66_swap to "tests/fixtures/tmp-btop-s66-swap-" + s66_nonce + ".ckpt"
+    files.write(s66_swap, "not-a-checkpoint")
+    expect BtopState.state_path_policy(s66_swap).ok to be yes
+    expect BtopState.read_checkpoint(s66_swap).ok to be no
+    files.delete(s66_swap)
+    // Shared temp and symlinked parents remain rejected even under contract.
+    expect BtopState.state_path_policy("/tmp/btop-rb-s66.ckpt").reason to be "shared_temp_dir"
+    expect BtopState.state_path_policy("tests/fixtures/symlink-dir/s66.ckpt").reason to be "unsafe_parent"
+    expect BtopState.state_path_policy("tests/fixtures/missing-parent-s66/s66.ckpt").reason to be "missing_parent"
+end
+
+test "btop slice66: malformed UTF-8, CSV controls, and format_decimal boundaries"
+    import btop_core
+    import BtopState
+    // Malformed UTF-8: lone continuation, overlong, surrogate, and truncated
+    // sequences decode safely as replacement text and never validate as UTF-8.
+    for each s66_bad_bytes in [[128], [192, 175], [237, 160, 128], [226, 152], [255, 254]]
+        set s66_decoded to BtopState.decode_bytes_safe_status(s66_bad_bytes)
+        expect s66_decoded.valid to be no
+        expect is_text(s66_decoded.text) to be yes
+        expect BtopState.decode_bytes_safe_status(s66_bad_bytes).valid to be no
+        set s66_split to BtopState.split_lines_bounded_bytes(s66_bad_bytes)
+        expect is_list(s66_split.lines) to be yes
+    end
+    expect BtopState.split_lines_bounded_bytes([65, 255, 10, 66]).lines to be [[65, 255], [66]]
+    // CSV: control chars, BOM, Unicode whitespace/format controls, and formula
+    // prefixes are neutralized/escaped; empty/non-text inputs stay empty.
+    expect btop_core.sanitize_csv_text(nothing) to be ""
+    expect btop_core.sanitize_csv_text("=cmd") to be "'=cmd"
+    expect btop_core.sanitize_csv_text(bytes.text([239, 187, 191]) + "=cmd") to be "'=cmd"
+    expect btop_core.sanitize_csv_text("\t=SUM(A1)\r\n") to be "'=SUM(A1)??"
+    expect btop_core.sanitize_csv_text("=a,b\"c") to be "\"'=a,b\"\"c\""
+    expect btop_core.csv_escape("-2") to be "'-2"
+    // format_decimal: extreme magnitudes, negative zero, rounding boundaries,
+    // invalid/oversized precision, and non-finite-ish inputs stay finite text.
+    expect btop_core.format_decimal(nothing, 2) to be "0"
+    expect btop_core.format_decimal(-0.0, 2) to be "0"
+    expect btop_core.format_decimal(1.0e308, 0) is not "" to be yes
+    expect text.contains(btop_core.format_decimal(1.0e308, 8), "e") to be no
+    expect text.contains(btop_core.format_decimal(-1.0e308, 8), "e") to be no
+    expect btop_core.format_decimal(-1.0e-300, 8) to be "0"
+    expect btop_core.format_decimal(0.005, 2) to be "0.01"
+    expect btop_core.format_decimal(-0.005, 2) to be "-0.01"
+    expect btop_core.format_decimal(99.995, 2) to be "100"
+    expect btop_core.format_decimal(1.005, 0) to be "1"
+    expect btop_core.format_decimal(123.456, -5) to be "123"
+    expect btop_core.format_decimal(1.005, 100) to be "1.005"
+    expect btop_core.format_decimal("bad", "bad") to be "0"
+end
+
+test "btop slice66: core and state shared numeric/splitter implementations agree"
+    import btop_core
+    import BtopState
+    set s66_bytes to [65, 10, 66, 10, 10, 67]
+    for each s66_budget in [0, 1, 2, 3, 6]
+        set s66_core_seg to btop_core.split_line_segments_bounded(s66_bytes, s66_budget, no)
+        set s66_state_seg to BtopState.split_line_segments_bounded(s66_bytes, s66_budget, no)
+        expect s66_core_seg.lines to be s66_state_seg.lines
+        expect s66_core_seg.remaining to be s66_state_seg.remaining
+    end
+    set s66_hard_core to btop_core.split_line_segments_bounded([], 0, yes)
+    set s66_hard_state to BtopState.split_line_segments_bounded([], 0, yes)
+    expect s66_hard_core.remaining to be yes
+    expect s66_hard_state.remaining to be yes
+    expect btop_core.saturated_add(1.0e308, 1.0e308) to be BtopState.saturated_add(1.0e308, 1.0e308)
+    expect btop_core.sane_proc_sum(-5, -1).value to be BtopState.sane_proc_sum(-5, -1).value
+    expect btop_core.sane_proc_sum(9007199254740991, 1).overflow to be BtopState.sane_proc_sum(9007199254740991, 1).overflow
+    expect btop_core.saturated_multiply(-1.0e308, 10) to be BtopState.saturated_multiply(-1.0e308, 10)
+end

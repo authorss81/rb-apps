@@ -1,0 +1,75 @@
+// Btop-rb Slice 69 review hardening: lexical relative-path anchoring (no
+// symlink-dereferencing resolve) and pre-materialization UTF-8 byte budgets
+// for JSON structure scans and text line splitting.
+
+test "btop slice69: relative path validation anchors lexically without resolving input"
+    import BtopState
+    // Relative paths with a symlinked parent must fail closed, and the
+    // implementation must not call path.resolve on caller-supplied relative
+    // paths (which could dereference the link and hide the real components).
+    expect BtopState.path_parent_has_symlink("tests/fixtures/symlink-dir/s69.ckpt") to be yes
+    expect BtopState.path_is_safe("tests/fixtures/symlink-dir/s69.ckpt") to be no
+    expect BtopState.path_valid("tests/fixtures/symlink-dir/s69.ckpt") to be no
+    expect BtopState.path_parent_has_symlink("tests/fixtures/proc/s69.ckpt") to be no
+    expect BtopState.path_is_safe("tests/fixtures/proc/s69.ckpt") to be yes
+    // Absolute path with the same symlinked ancestor is rejected too.
+    set s69_cwd to to_text(path.resolve("."))
+    expect BtopState.path_parent_has_symlink(s69_cwd + "/tests/fixtures/symlink-dir/s69.ckpt") to be yes
+    expect BtopState.path_is_safe(s69_cwd + "/tests/fixtures/symlink-dir/s69.ckpt") to be no
+    // Lexical anchor helper preserves relative components without collapse.
+    expect BtopState.path_anchor_lexical("a/b/c") to be s69_cwd + "/a/b/c"
+    expect BtopState.path_anchor_lexical("/x/y") to be "/x/y"
+    expect BtopState.path_anchor_lexical(nothing) to be ""
+    // Source-level guard: path validation must not resolve caller paths.
+    set s69_state_src to files.read("src/modules/btop_state.rbl")
+    expect text.contains(s69_state_src, "to path_anchor_lexical(") to be yes
+    expect text.contains(s69_state_src, "path.resolve(pphs_path)") to be no
+    expect text.contains(s69_state_src, "path.resolve(pis_value)") to be no
+end
+
+test "btop slice69: json_structure_bounded enforces byte budget before bytes.from_text"
+    import BtopState
+    // 2^21 astral characters = ~8 MB UTF-8 while character count stays under
+    // MAX_STATE_BYTES. It must be rejected by a bounded pre-scan without
+    // materializing the full byte list.
+    set s69_astral to "😀"
+    repeat 21 times
+        set s69_astral to s69_astral + s69_astral
+    end
+    expect length(s69_astral) <= 5000000 to be yes
+    expect length(bytes.from_text(s69_astral)) > 5000000 to be yes
+    expect BtopState.json_structure_bounded(s69_astral) to be no
+    // Ordinary in-budget JSON remains accepted and malformed JSON rejected.
+    expect BtopState.json_structure_bounded("{\"a\":[1,2,3],\"b\":\"x,y\"}") to be yes
+    expect BtopState.json_structure_bounded("{\"a\":}") to be no
+    expect BtopState.json_structure_bounded(nothing) to be no
+    // Source-level guard: jsb_text must not be materialized directly.
+    set s69_state_src to files.read("src/modules/btop_state.rbl")
+    expect text.contains(s69_state_src, "bytes.from_text(jsb_text)") to be no
+    expect text.contains(s69_state_src, "bytes.from_text(jsb_bounded)") to be yes
+end
+
+test "btop slice69: split_lines_status caps astral text by bytes before materializing"
+    import btop_core
+    // 2^20 astral chars = ~4 MB while character slicing at 1M still leaves
+    // 4 MB. The bounded byte window cap must cut to <= CORE_MAX_PROC_BYTES
+    // before bytes.from_text is called on the full input.
+    set s69_wide to "😀"
+    repeat 20 times
+        set s69_wide to s69_wide + s69_wide
+    end
+    expect length(s69_wide) is 1048576 to be yes
+    set s69_split to btop_core.split_lines_status(s69_wide)
+    expect s69_split.truncated to be yes
+    expect length(s69_split.lines) is 1 to be yes
+    set s69_line_bytes to length(bytes.from_text(s69_split.lines[0]))
+    expect s69_line_bytes <= 1000000 to be yes
+    expect s69_line_bytes > 999990 to be yes
+    // ASCII and empty edge behavior is preserved.
+    expect btop_core.split_lines_status("a\nb\n").lines to be ["a", "b", ""]
+    expect btop_core.split_lines_status("").lines to be [""]
+    expect btop_core.split_lines_status(nothing).lines to be []
+    // Source-level guard: truncate before the bounded bytes materialization.
+    set s69_core_src to files.read("src/modules/btop_core.rb")
+    expect text.contains(s69_core_src, "set sls_bounded to BtopState.truncate_text_bytes(sls_input, CORE_MAX_PROC_BYTES)") to be yes
+end

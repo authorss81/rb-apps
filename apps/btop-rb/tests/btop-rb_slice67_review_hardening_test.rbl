@@ -1,0 +1,156 @@
+// Btop-rb Slice 67 review hardening: allocation-aware line-splitter floods,
+// bounded path component counting, and pinned decoder/tokenizer edge behavior.
+
+test "btop slice67: text line splitting uses the bounded splitter, not native split"
+    import btop_core
+    // Source-level guard: the text path must delegate to the budgeted LF
+    // splitter. A native text.split() materializes one element per newline
+    // before the line cap trims the list, which is the amplification vector
+    // this regression locks out.
+    set s67_core_src to files.read("src/modules/btop_core.rb")
+    expect text.contains(s67_core_src, "set sls_byte_split to split_lines_bytes(sls_input_bytes)") to be yes
+    expect text.contains(s67_core_src, "text.split(sls_input") to be no
+    // Byte and text paths must agree on cap and truncation semantics.
+    set s67_agreement_text to btop_core.split_lines_status("a\nb\n")
+    set s67_agreement_bytes to btop_core.split_lines_bytes([97, 10, 98, 10])
+    expect s67_agreement_text.lines to be ["a", "b", ""]
+    expect s67_agreement_text.truncated to be s67_agreement_bytes.truncated
+    expect length(s67_agreement_text.lines) to be length(s67_agreement_bytes.lines)
+end
+
+test "btop slice67: million-newline text flood is capped without unbounded line materialization"
+    import btop_core
+    // 2^20 newlines (~1 MB) would become ~1,000,001 native split elements.
+    // The bounded splitter must emit exactly the 8192-line budget and report
+    // the unconsumed remainder as truncated.
+    set s67_nl to "\n"
+    repeat 20 times
+        set s67_nl to s67_nl + s67_nl
+    end
+    expect length(s67_nl) is 1048576 to be yes
+    set s67_text_split to btop_core.split_lines_status(s67_nl)
+    expect s67_text_split.truncated to be yes
+    expect length(s67_text_split.lines) is 8192 to be yes
+    expect s67_text_split.lines[0] to be ""
+    expect s67_text_split.lines[8191] to be ""
+    set s67_bytes_split to btop_core.split_lines_bytes(bytes.from_text(s67_nl))
+    expect s67_bytes_split.truncated to be yes
+    expect length(s67_bytes_split.lines) is 8192 to be yes
+    // Both paths stop at the same budget rather than one materializing more.
+    expect length(s67_text_split.lines) to be length(s67_bytes_split.lines)
+    expect s67_text_split.truncated to be s67_bytes_split.truncated
+end
+
+test "btop slice67: multibyte newline flood keeps per-line text and caps at 8192"
+    import btop_core
+    set s67_pair to bytes.text([195, 169]) + "\n"
+    repeat 18 times
+        set s67_pair to s67_pair + s67_pair
+    end
+    // 2^18 "é\n" pairs = 262144 lines / 524288 bytes.
+    set s67_multi_split to btop_core.split_lines_status(s67_pair)
+    expect s67_multi_split.truncated to be yes
+    expect length(s67_multi_split.lines) is 8192 to be yes
+    expect s67_multi_split.lines[0] to be bytes.text([195, 169])
+    expect s67_multi_split.lines[8191] to be bytes.text([195, 169])
+    // Exact-cap semantics survive the bounded path: 8192 terminated lines are
+    // kept untruncated, one more newline is reported.
+    set s67_exact to "\n"
+    repeat 13 times
+        set s67_exact to s67_exact + s67_exact
+    end
+    set s67_exact_split to btop_core.split_lines_status(s67_exact)
+    expect length(s67_exact_split.lines) is 8192 to be yes
+    expect s67_exact_split.truncated to be no
+    set s67_over_split to btop_core.split_lines_status(s67_exact + "\n")
+    expect length(s67_over_split.lines) is 8192 to be yes
+    expect s67_over_split.truncated to be yes
+end
+
+test "btop slice67: path_component_count caps oversized input before byte materialization"
+    import BtopState
+    // Over the character budget fails closed as "too many components" without
+    // materializing a byte list for arbitrary caller input.
+    set s67_long to "x"
+    repeat 17 times
+        set s67_long to s67_long + s67_long
+    end
+    expect length(s67_long) is 131072 to be yes
+    expect BtopState.path_component_count(s67_long) to be 33
+    expect BtopState.path_has_traversal(s67_long) to be yes
+    expect BtopState.path_is_safe(s67_long) to be no
+    // Exactly at the character budget still counts normally.
+    set s67_at_cap to text.slice(s67_long, 0, 4096)
+    expect length(s67_at_cap) is 4096 to be yes
+    expect BtopState.path_component_count(s67_at_cap) to be 1
+    // One character over the budget fails closed.
+    expect BtopState.path_component_count(s67_at_cap + "x") to be 33
+    // Multibyte: 2048 'é' = 4096 bytes is inside both budgets, 2049 is over
+    // the byte budget even though it is inside the character budget.
+    set s67_multi to bytes.text([195, 169])
+    repeat 11 times
+        set s67_multi to s67_multi + s67_multi
+    end
+    expect length(s67_multi) is 2048 to be yes
+    expect length(bytes.from_text(s67_multi)) is 4096 to be yes
+    expect BtopState.path_component_count(s67_multi) to be 1
+    expect BtopState.path_component_count(s67_multi + bytes.text([195, 169])) to be 33
+    // Non-text and empty inputs keep their documented behavior.
+    expect BtopState.path_component_count(nothing) to be 0
+    expect BtopState.path_component_count("") to be 0
+    expect BtopState.path_component_count("/") to be 0
+    expect BtopState.path_component_count("a//b") to be 2
+end
+
+test "btop slice67: decoder replacement advances one byte per malformed unit"
+    import BtopState
+    // Malformed lead byte followed by a continuation and ASCII: the failed
+    // decode must advance by at least one so decoding always progresses, and
+    // every malformed byte maps to exactly one '?' replacement.
+    set s67_malformed to BtopState.decode_bytes_safe_status([65, 226, 128, 66])
+    expect s67_malformed.valid to be no
+    expect s67_malformed.text to be "A??B"
+    // A long run of lone continuation bytes yields one replacement each (no
+    // swallowing, no zero-length advance).
+    set s67_continuations to []
+    repeat 100 times
+        set s67_continuations to push(s67_continuations, 128)
+    end
+    set s67_run to BtopState.decode_bytes_safe_status(s67_continuations)
+    expect s67_run.valid to be no
+    expect length(s67_run.text) is 100 to be yes
+    expect text.replace(s67_run.text, "?", "") to be ""
+    // Valid multibyte input round-trips without replacements.
+    set s67_valid to BtopState.decode_bytes_safe_status([240, 159, 152, 128])
+    expect s67_valid.valid to be yes
+    expect s67_valid.text to be bytes.text([240, 159, 152, 128])
+end
+
+test "btop slice67: split_words_status keeps byte caps and truncation honest"
+    import btop_core
+    // 30000 'é' chars = 60000 bytes: inside the character cap but one token
+    // far beyond the byte-length cap, so the token must be cut and reported.
+    set s67_chunk to bytes.text([195, 169])
+    repeat 15 times
+        set s67_chunk to s67_chunk + s67_chunk
+    end
+    set s67_chunk to text.slice(s67_chunk, 0, 30000)
+    expect length(s67_chunk) is 30000 to be yes
+    set s67_words to btop_core.split_words_status(s67_chunk)
+    expect s67_words.truncated to be yes
+    expect length(s67_words.words) is 1 to be yes
+    expect length(bytes.from_text(s67_words.words[0])) is 256 to be yes
+    // Character-cap overflow is also reported and never returns the full input.
+    set s67_over to "x"
+    repeat 17 times
+        set s67_over to s67_over + s67_over
+    end
+    set s67_over to s67_over + s67_chunk
+    expect length(s67_over) > 65536 to be yes
+    set s67_over_words to btop_core.split_words_status(s67_over)
+    expect s67_over_words.truncated to be yes
+    expect length(bytes.from_text(s67_over_words.words[0])) <= 65536 to be yes
+    // Ordinary ASCII tokenization is unchanged.
+    expect btop_core.split_words_status("  a  b\nc  ").words to be ["a", "b", "c"]
+    expect btop_core.split_words_status("  a  b\nc  ").truncated to be no
+end

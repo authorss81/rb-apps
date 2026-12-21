@@ -1,7 +1,7 @@
 // Btop-rb Slice 54 review hardening: behavioural adversarial coverage for
 // special-file/FIFO-swap rejection, unbounded-growth caps, forged-checkpoint
 // recomputed digests, lock-retirement races, and detach-verify delete.
-// Descriptor-bound no-follow I/O remains [BLOCKED_BY_CORE] (BTOP-010).
+// Descriptor-bound no-follow I/O remains unavailable in core; BTOP-010 is closed under the explicit sandboxed state-directory contract.
 
 test "btop slice54: special files and symlink leaves refuse bounded reads without blocking"
     import BtopState

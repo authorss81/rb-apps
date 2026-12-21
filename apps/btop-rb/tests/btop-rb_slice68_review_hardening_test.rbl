@@ -1,0 +1,167 @@
+// Btop-rb Slice 68 review hardening: fail-closed malformed decimal-token
+// slices, typed/range validation for exported UTF-8 sequence length, bounded
+// scientific-expansion direct calls, loop-chunked checkpoint cloning, and
+// honest blocked capability status for unenforced state-I/O guarantees.
+
+test "btop slice68: malformed decimal tokens fail closed without out-of-range slices"
+    import BtopState
+    // Direct malformed tokens whose integer side is empty previously reached
+    // text.slice("", 0, 1) under eager `and` evaluation and risked a crash.
+    for each s68_bad in [".5", "+.5", "-.5", " .5 ", "5.", "+5.", "-5.", ".", "..5", "+.5 "]
+        expect BtopState.decimal_token_precision_exceeds(s68_bad) to be yes
+    end
+    // Valid in-cap decimal tokens retain exact precision semantics.
+    expect BtopState.decimal_token_precision_exceeds("0.5") to be no
+    expect BtopState.decimal_token_precision_exceeds("0.500000000000000") to be no
+    expect BtopState.decimal_token_precision_exceeds("10.25") to be no
+    expect BtopState.decimal_token_precision_exceeds("1.23456789012345") to be no
+    expect BtopState.decimal_token_precision_exceeds("1.0000000000000001") to be yes
+    expect BtopState.decimal_token_precision_exceeds("123") to be no
+end
+
+test "btop slice68: utf8_sequence_length validates type, finiteness, range, and integrality"
+    import BtopState
+    // Non-number values and malformed numeric values fail closed to 0 instead
+    // of raising comparison/type errors.
+    expect BtopState.utf8_sequence_length("128") to be 0
+    expect BtopState.utf8_sequence_length([128]) to be 0
+    expect BtopState.utf8_sequence_length(nothing) to be 0
+    expect BtopState.utf8_sequence_length({value: 128}) to be 0
+    expect BtopState.utf8_sequence_length(-1) to be 0
+    expect BtopState.utf8_sequence_length(65.5) to be 0
+    expect BtopState.utf8_sequence_length(256) to be 0
+    expect BtopState.utf8_sequence_length(1000) to be 0
+    // NaN and Infinity fail closed when the runtime can produce them.
+    set s68_nan to nothing
+    try
+        set s68_nan to 0.0 / 0.0
+    catch s68_nan_error
+        set s68_nan to nothing
+    end
+    if s68_nan is not nothing then
+        expect BtopState.utf8_sequence_length(s68_nan) to be 0
+        expect BtopState.utf8_sequence_length(1.0 / 0.0) to be 0
+        expect BtopState.utf8_sequence_length(-1.0 / 0.0) to be 0
+    end
+    // Every valid byte value keeps its UTF-8 sequence length classification.
+    expect BtopState.utf8_sequence_length(0) to be 1
+    expect BtopState.utf8_sequence_length(127) to be 1
+    expect BtopState.utf8_sequence_length(128) to be 0
+    expect BtopState.utf8_sequence_length(193) to be 0
+    expect BtopState.utf8_sequence_length(194) to be 2
+    expect BtopState.utf8_sequence_length(223) to be 2
+    expect BtopState.utf8_sequence_length(224) to be 3
+    expect BtopState.utf8_sequence_length(239) to be 3
+    expect BtopState.utf8_sequence_length(240) to be 4
+    expect BtopState.utf8_sequence_length(244) to be 4
+    expect BtopState.utf8_sequence_length(245) to be 0
+    expect BtopState.utf8_sequence_length(255) to be 0
+end
+
+test "btop slice68: expand_scientific_decimal caps oversized direct input before work"
+    import btop_core
+    // Multi-megabyte direct input must fail closed immediately to "0".
+    set s68_huge to "1"
+    repeat 21 times
+        set s68_huge to s68_huge + s68_huge
+    end
+    expect length(s68_huge) > 2000000 to be yes
+    expect btop_core.expand_scientific_decimal(s68_huge) to be "0"
+    expect btop_core.expand_scientific_decimal("1.23e+4") to be "12300"
+    expect btop_core.expand_scientific_decimal("1e-3") to be "0.001"
+    expect btop_core.expand_scientific_decimal("-5E2") to be "-500"
+    expect btop_core.expand_scientific_decimal(nothing) to be "0"
+    // Byte-cap rejection still applies to multibyte text that is otherwise
+    // near the character cap; in-cap formatting remains intact.
+    set s68_wide to "1.23e+4"
+    expect btop_core.expand_scientific_decimal(s68_wide) to be "12300"
+    expect btop_core.format_decimal(1.005, 2) to be "1.01"
+end
+
+test "btop slice68: checkpoint cloning chunks loops below interpreter loop ceilings"
+    import BtopState
+    // A wide flat list exercises deep structural cloning and tight-budget
+    // failure semantics while the implementation chunks all loops below the
+    // interpreter per-loop ceiling.
+    set s68_wide to []
+    set s68_i to 0
+    while s68_i < 1005
+        set s68_wide to push(s68_wide, s68_i)
+        set s68_i to s68_i + 1
+    end
+    expect length(s68_wide) is 1005 to be yes
+    set s68_cloned to BtopState.clone_state_checked(s68_wide)
+    expect s68_cloned.ok to be yes
+    expect is_list(s68_cloned.value) to be yes
+    expect length(s68_cloned.value) is 1005 to be yes
+    expect s68_cloned.value[0] to be 0
+    expect s68_cloned.value[1004] to be 1004
+    // Still fail closed above an explicit tight budget and preserve nested
+    // structural clone semantics.
+    set s68_tight to BtopState.clone_state_structural_with_limit(s68_wide, 1000)
+    expect s68_tight.ok to be no
+    expect s68_tight.value is nothing to be yes
+    set s68_small to {a: [1, {b: 2}], c: "x"}
+    set s68_small_clone to BtopState.clone_state(s68_small)
+    expect s68_small_clone.a[1].b to be 2
+    expect s68_small_clone.c to be "x"
+end
+
+test "btop slice68: capability reports honestly block release on unenforced state I/O"
+    import BtopState
+    set s68_io to BtopState.io_hardening_status()
+    expect s68_io.ok to be yes
+    expect s68_io.production_ready to be no
+    expect s68_io.release_blocked to be yes
+    expect s68_io.contract_enforced to be no
+    expect length(s68_io.blockers) > 0 to be yes
+    expect s68_io.race_free to be no
+    expect s68_io.race_free_under_contract to be no
+    expect s68_io.descriptor_io to be no
+    expect s68_io.parent_mode_verifiable to be no
+    expect s68_io.state_file_mode_verifiable to be no
+    expect s68_io.state_file_mode_blocker to be "BTOP-012"
+    expect s68_io.exclusive_create to be yes
+    expect s68_io.atomic_rename to be yes
+    expect text.contains(s68_io.message, "NOT production-ready") to be yes
+    set s68_lock to BtopState.lock_enforcement_status()
+    expect s68_lock.ok to be yes
+    expect s68_lock.production_ready to be no
+    expect s68_lock.release_blocked to be yes
+    expect s68_lock.contract_enforced to be no
+    expect length(s68_lock.blockers) > 0 to be yes
+    expect s68_lock.race_free to be no
+    expect s68_lock.security_boundary to be no
+    expect s68_lock.stale_takeover_races_live_owner to be yes
+    expect s68_lock.hostile_local_dos to be yes
+    set s68_path to BtopState.state_path_policy_status()
+    expect s68_path.production_ready to be no
+    expect s68_path.release_blocked to be yes
+    expect s68_path.contract_enforced to be no
+    expect length(s68_path.blockers) > 0 to be yes
+    set s68_mode to BtopState.file_mode_enforcement_status()
+    expect s68_mode.production_ready to be no
+    expect s68_mode.release_blocked to be yes
+    expect s68_mode.contract_enforced to be no
+    expect s68_mode.owner_only_mode_guaranteed to be no
+    expect s68_mode.blocker to be "BTOP-012"
+    set s68_gate to BtopState.release_gate_status()
+    expect s68_gate.ok to be yes
+    expect s68_gate.releasable to be no
+    expect s68_gate.production_ready to be no
+    expect s68_gate.release_blocked to be yes
+    expect s68_gate.gate_consistent to be yes
+    expect length(s68_gate.blockers) > 0 to be yes
+    expect s68_gate.race_free to be no
+    expect s68_gate.race_free_under_contract to be no
+    expect s68_gate.owner_only_mode_guaranteed to be no
+    expect s68_gate.checkpoint_trusted to be no
+    expect s68_gate.checkpoint_authenticated to be no
+    expect text.contains(s68_gate.message, "RELEASE BLOCKED") to be yes
+    // Numeric parsing itself is runtime-enforced and may honestly report ready.
+    set s68_num to BtopState.numeric_parsing_status()
+    expect s68_num.production_ready to be yes
+    expect s68_num.release_blocked to be no
+    expect s68_num.contract_enforced to be yes
+    expect s68_num.blockers to be []
+end
