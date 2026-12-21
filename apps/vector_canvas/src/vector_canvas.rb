@@ -30,6 +30,10 @@ module VectorCanvas
     constant MAX_CANVAS_CELLS to 1000000
     constant MAX_DRAW_CELLS to 2000000
     constant CELL_KEY_BASE to 4000000
+    constant MAX_FILE_BYTES to 8388608
+    constant MAX_LINE_CHARS to 16384
+    constant MAX_WARNING_TOKEN to 80
+    constant MAX_POINTS to 100000
 
     // ---- small shared helpers -------------------------------------------
     to smaller(f0_left, f0_right)
@@ -46,15 +50,37 @@ module VectorCanvas
         give back f1_right
     end
 
+    // Reject NaN and infinities while keeping finite whole numbers (including
+    // values beyond the exact-integer range) available to clamp helpers.
+    to is_finite_number(f2n_value)
+        if not is_number(f2n_value) then
+            give back no
+        end
+        if f2n_value is not f2n_value then
+            give back no
+        end
+        if f2n_value > 1e308 or f2n_value < -1e308 then
+            give back no
+        end
+        give back yes
+    end
+
     to to_int_or(f2_value, f2_fallback)
-        if is_number(f2_value) then
-            give back floor(f2_value)
+        if is_finite_number(f2_value) is yes then
+            set f2_floor to floor(f2_value)
+            if is_finite_number(f2_floor) is yes then
+                give back f2_floor
+            end
+            give back f2_fallback
         end
         if is_text(f2_value) then
             set f2_clean to trim(f2_value)
             set f2_result to f2_fallback
             try
                 set f2_result to floor(to_number(f2_clean))
+                if is_finite_number(f2_result) is no then
+                    set f2_result to f2_fallback
+                end
             catch f2_number_error
                 // Whole numbers beyond the finite float range would otherwise
                 // collapse to the fallback. Saturate them instead so range
@@ -117,9 +143,10 @@ module VectorCanvas
     end
 
     to spaces(f3_count)
-        if not is_number(f3_count) then
+        if is_finite_number(f3_count) is no then
             give back ""
         end
+        set f3_count to floor(f3_count)
         if f3_count <= 0 then
             give back ""
         end
@@ -211,6 +238,31 @@ module VectorCanvas
         give back f5b_out
     end
 
+    to is_valid_id_text(f5b2_value)
+        if not is_text(f5b2_value) then
+            give back no
+        end
+        if length(f5b2_value) < 1 or length(f5b2_value) > MAX_ID_CHARS then
+            give back no
+        end
+        if regex.is_match(f5b2_value, "^[A-Za-z0-9_-]+$") is no then
+            give back no
+        end
+        if sanitize_id(f5b2_value) is not f5b2_value then
+            give back no
+        end
+        give back yes
+    end
+
+    to warning_token(f5b3_value)
+        set f5b3_text to to_text(f5b3_value)
+        set f5b3_clean to trim(strip_control_chars(f5b3_text))
+        if length(f5b3_clean) > MAX_WARNING_TOKEN then
+            set f5b3_clean to text.slice(f5b3_clean, 0, MAX_WARNING_TOKEN) + "..."
+        end
+        give back f5b3_clean
+    end
+
     to is_integer_text(f5c_value)
         if not is_text(f5c_value) then
             give back no
@@ -226,28 +278,71 @@ module VectorCanvas
         set f5d_raw to bytes.from_text(to_text(f5d_value))
         set f5d_out to []
         set f5d_i to 0
+        set f5d_replacement to bytes.text([239, 191, 189])
         while f5d_i < length(f5d_raw)
-            set f5d_byte to f5d_raw[f5d_i]
-            set f5d_size to 1
-            if f5d_byte >= 240 then
-                set f5d_size to 4
-            else if f5d_byte >= 224 then
-                set f5d_size to 3
-            else if f5d_byte >= 192 then
-                set f5d_size to 2
+            set f5d_b0 to f5d_raw[f5d_i]
+            set f5d_size to 0
+            set f5d_valid to no
+            if f5d_b0 <= 127 then
+                set f5d_size to 1
+                set f5d_valid to yes
+            else if f5d_b0 >= 194 and f5d_b0 <= 223 then
+                if f5d_i + 1 < length(f5d_raw) then
+                    set f5d_b1 to f5d_raw[f5d_i + 1]
+                    if f5d_b1 >= 128 and f5d_b1 <= 191 then
+                        set f5d_size to 2
+                        set f5d_valid to yes
+                    end
+                end
+            else if f5d_b0 >= 224 and f5d_b0 <= 239 then
+                if f5d_i + 2 < length(f5d_raw) then
+                    set f5d_b1 to f5d_raw[f5d_i + 1]
+                    set f5d_b2 to f5d_raw[f5d_i + 2]
+                    set f5d_b1_ok to f5d_b1 >= 128 and f5d_b1 <= 191
+                    if f5d_b0 is 224 then
+                        set f5d_b1_ok to f5d_b1 >= 160 and f5d_b1 <= 191
+                    else if f5d_b0 is 237 then
+                        set f5d_b1_ok to f5d_b1 >= 128 and f5d_b1 <= 159
+                    end
+                    if f5d_b1_ok is yes and f5d_b2 >= 128 and f5d_b2 <= 191 then
+                        set f5d_size to 3
+                        set f5d_valid to yes
+                    end
+                end
+            else if f5d_b0 >= 240 and f5d_b0 <= 244 then
+                if f5d_i + 3 < length(f5d_raw) then
+                    set f5d_b1 to f5d_raw[f5d_i + 1]
+                    set f5d_b2 to f5d_raw[f5d_i + 2]
+                    set f5d_b3 to f5d_raw[f5d_i + 3]
+                    set f5d_b1_ok to f5d_b1 >= 128 and f5d_b1 <= 191
+                    if f5d_b0 is 240 then
+                        set f5d_b1_ok to f5d_b1 >= 144 and f5d_b1 <= 191
+                    else if f5d_b0 is 244 then
+                        set f5d_b1_ok to f5d_b1 >= 128 and f5d_b1 <= 143
+                    end
+                    if f5d_b1_ok is yes and f5d_b2 >= 128 and f5d_b2 <= 191 and f5d_b3 >= 128 and f5d_b3 <= 191 then
+                        set f5d_size to 4
+                        set f5d_valid to yes
+                    end
+                end
             end
-            set f5d_chunk to []
-            set f5d_k to 0
-            while f5d_k < f5d_size and f5d_i + f5d_k < length(f5d_raw)
-                set f5d_chunk to push(f5d_chunk, f5d_raw[f5d_i + f5d_k])
-                set f5d_k to f5d_k + 1
+            if f5d_valid is yes then
+                set f5d_chunk to []
+                set f5d_k to 0
+                while f5d_k < f5d_size
+                    set f5d_chunk to push(f5d_chunk, f5d_raw[f5d_i + f5d_k])
+                    set f5d_k to f5d_k + 1
+                end
+                try
+                    set f5d_out to push(f5d_out, bytes.text(f5d_chunk))
+                catch f5d_text_error
+                    set f5d_out to push(f5d_out, f5d_replacement)
+                end
+                set f5d_i to f5d_i + f5d_size
+            else
+                set f5d_out to push(f5d_out, f5d_replacement)
+                set f5d_i to f5d_i + 1
             end
-            try
-                set f5d_out to push(f5d_out, bytes.text(f5d_chunk))
-            catch f5d_text_error
-                set f5d_out to push(f5d_out, "?")
-            end
-            set f5d_i to f5d_i + f5d_size
         end
         give back f5d_out
     end
@@ -1479,9 +1574,21 @@ module VectorCanvas
                 if length(f5i_out) > 0 then
                     set f5i_last to f5i_out[length(f5i_out) - 1]
                     set f5i_out to list_replace(f5i_out, length(f5i_out) - 1, {text: f5i_last.text + f5i_char, width: f5i_last.width})
+                else
+                    set f5i_out to push(f5i_out, {text: f5i_char, width: 0})
                 end
             else
-                set f5i_out to push(f5i_out, {text: f5i_char, width: f5i_width})
+                set f5i_merged to no
+                if length(f5i_out) > 0 then
+                    if f5i_out[length(f5i_out) - 1].width is 0 then
+                        set f5i_last to f5i_out[length(f5i_out) - 1]
+                        set f5i_out to list_replace(f5i_out, length(f5i_out) - 1, {text: f5i_last.text + f5i_char, width: f5i_width})
+                        set f5i_merged to yes
+                    end
+                end
+                if f5i_merged is no then
+                    set f5i_out to push(f5i_out, {text: f5i_char, width: f5i_width})
+                end
             end
         end
         give back f5i_out
@@ -1499,6 +1606,9 @@ module VectorCanvas
         set f6_normalized to text.replace(to_text(f6_value), "\t", " ")
         set f6_normalized to text.replace(f6_normalized, "\r", " ")
         set f6_normalized to text.replace(f6_normalized, "\n", " ")
+        if length(f6_normalized) > MAX_LINE_CHARS then
+            set f6_normalized to text.slice(f6_normalized, 0, MAX_LINE_CHARS)
+        end
         set f6_parts to text.split(f6_normalized, " ")
         set f6_out to []
         for each f6_part in f6_parts
@@ -1511,10 +1621,18 @@ module VectorCanvas
 
     to join_range(f7_words, f7_start, f7_stop)
         set f7_out to []
+        if not is_list(f7_words) then
+            give back ""
+        end
+        if not is_finite_number(f7_start) or not is_finite_number(f7_stop) then
+            give back ""
+        end
+        set f7_start to floor(f7_start)
+        set f7_stop to floor(f7_stop)
         set f7_i to 0
-        for each f7_word in f7_words
-            if f7_i >= f7_start and f7_i < f7_stop then
-                set f7_out to push(f7_out, f7_word)
+        while f7_i < length(f7_words) and f7_i < f7_stop
+            if f7_i >= f7_start then
+                set f7_out to push(f7_out, f7_words[f7_i])
             end
             set f7_i to f7_i + 1
         end
@@ -1534,9 +1652,10 @@ module VectorCanvas
     end
 
     to center_text(f10_value, f10_width)
-        if not is_number(f10_width) then
+        if is_finite_number(f10_width) is no then
             give back ""
         end
+        set f10_width to floor(f10_width)
         if f10_width <= 0 then
             give back ""
         end
@@ -1569,6 +1688,73 @@ module VectorCanvas
         give back {title: f11_clean_title, nodes: [], edges: [], next_node: 1, next_edge: 1}
     end
 
+    to vc_text_field(value)
+        if is_text(value) then
+            if length(value) > MAX_LABEL_CHARS then
+                give back text.slice(value, 0, MAX_LABEL_CHARS)
+            end
+            give back value
+        end
+        give back ""
+    end
+
+    to vc_node_record(item)
+        if not is_record(item) then
+            give back nothing
+        end
+        set nn_id to vc_text_field(item.id)
+        set nn_label to vc_text_field(item.label)
+        set nn_x to 0
+        set nn_y to 0
+        set nn_width to MIN_NODE_WIDTH
+        set nn_height to NODE_HEIGHT
+        if is_finite_number(item.x) is yes then
+            set nn_x to floor(item.x)
+            if nn_x < -1000000000000 then
+                set nn_x to -1000000000000
+            else if nn_x > 1000000000000 then
+                set nn_x to 1000000000000
+            end
+        end
+        if is_finite_number(item.y) is yes then
+            set nn_y to floor(item.y)
+            if nn_y < -1000000000000 then
+                set nn_y to -1000000000000
+            else if nn_y > 1000000000000 then
+                set nn_y to 1000000000000
+            end
+        end
+        if is_finite_number(item.width) is yes then
+            set nn_width to floor(item.width)
+            if nn_width < -1000000000000 then
+                set nn_width to -1000000000000
+            else if nn_width > 1000000000000 then
+                set nn_width to 1000000000000
+            end
+        end
+        if is_finite_number(item.height) is yes then
+            set nn_height to floor(item.height)
+            if nn_height < -1000000000000 then
+                set nn_height to -1000000000000
+            else if nn_height > 1000000000000 then
+                set nn_height to 1000000000000
+            end
+        end
+        give back {id: nn_id, label: nn_label, x: nn_x, y: nn_y, width: nn_width, height: nn_height}
+    end
+
+    to vc_edge_record(item)
+        if not is_record(item) then
+            give back nothing
+        end
+        give back {
+            id: vc_text_field(item.id),
+            source: vc_text_field(item.source),
+            target: vc_text_field(item.target),
+            label: vc_text_field(item.label)
+        }
+    end
+
     to vc_as_document(value)
         if not is_record(value) then
             give back new_document("Untitled")
@@ -1576,10 +1762,25 @@ module VectorCanvas
         if not is_list(value.nodes) or not is_list(value.edges) then
             give back new_document("Untitled")
         end
-        if not is_text(value.title) then
-            give back {title: "Untitled", nodes: value.nodes, edges: value.edges, next_node: to_int_or(value.next_node, 1), next_edge: to_int_or(value.next_edge, 1)}
+        set va_title to vc_text_field(value.title)
+        if va_title is "" then
+            set va_title to "Untitled"
         end
-        give back value
+        set va_nodes to []
+        for each va_node in value.nodes
+            set va_clean_node to vc_node_record(va_node)
+            if va_clean_node is not nothing then
+                set va_nodes to push(va_nodes, va_clean_node)
+            end
+        end
+        set va_edges to []
+        for each va_edge in value.edges
+            set va_clean_edge to vc_edge_record(va_edge)
+            if va_clean_edge is not nothing then
+                set va_edges to push(va_edges, va_clean_edge)
+            end
+        end
+        give back {title: va_title, nodes: va_nodes, edges: va_edges, next_node: to_int_or(value.next_node, 1), next_edge: to_int_or(value.next_edge, 1)}
     end
 
     to node_width_for(f12_label)
@@ -1602,7 +1803,7 @@ module VectorCanvas
         end
         set f13_i to 0
         for each f13_node in f13_doc.nodes
-            if f13_node.id is f13_id then
+            if is_record(f13_node) and is_text(f13_node.id) and f13_node.id is f13_id then
                 give back f13_i
             end
             set f13_i to f13_i + 1
@@ -1619,7 +1820,7 @@ module VectorCanvas
         end
         set f14_i to 0
         for each f14_edge in f14_doc.edges
-            if f14_edge.id is f14_id then
+            if is_record(f14_edge) and is_text(f14_edge.id) and f14_edge.id is f14_id then
                 give back f14_i
             end
             set f14_i to f14_i + 1
@@ -1647,8 +1848,10 @@ module VectorCanvas
         set f16a_doc to vc_as_document(f16a_doc)
         set f16a_map to collections.defaultdict(nothing)
         for each f16a_node in f16a_doc.nodes
-            set f16a_slot to collections.get(f16a_map, f16a_node.id)
-            set f16a_map to collections.put(f16a_slot.dict, f16a_node.id, f16a_node)
+            if is_record(f16a_node) and is_text(f16a_node.id) then
+                set f16a_slot to collections.get(f16a_map, f16a_node.id)
+                set f16a_map to collections.put(f16a_slot.dict, f16a_node.id, f16a_node)
+            end
         end
         give back f16a_map
     end
@@ -1668,6 +1871,10 @@ module VectorCanvas
         if not is_list(f17_doc.nodes) then
             give back nothing
         end
+        if is_finite_number(f17_x) is no or is_finite_number(f17_y) is no then
+            give back nothing
+        end
+        set f17_doc to vc_as_document(f17_doc)
         set f17_i to length(f17_doc.nodes) - 1
         while f17_i >= 0
             set f17_node to f17_doc.nodes[f17_i]
@@ -1680,7 +1887,26 @@ module VectorCanvas
     end
 
     to node_center(f18_node)
-        give back {x: f18_node.x + floor(f18_node.width / 2), y: f18_node.y + floor(f18_node.height / 2)}
+        if not is_record(f18_node) then
+            give back {x: 0, y: 0}
+        end
+        set f18_x to 0
+        set f18_y to 0
+        set f18_width to 0
+        set f18_height to 0
+        if is_finite_number(f18_node.x) is yes then
+            set f18_x to f18_node.x
+        end
+        if is_finite_number(f18_node.y) is yes then
+            set f18_y to f18_node.y
+        end
+        if is_finite_number(f18_node.width) is yes then
+            set f18_width to f18_node.width
+        end
+        if is_finite_number(f18_node.height) is yes then
+            set f18_height to f18_node.height
+        end
+        give back {x: f18_x + floor(f18_width / 2), y: f18_y + floor(f18_height / 2)}
     end
 
     to bump_next(f19_current, f19_id, f19_prefix)
@@ -1795,7 +2021,9 @@ module VectorCanvas
         if f26_node is nothing then
             give back f26_doc
         end
-        give back move_node(f26_doc, f26_id, f26_node.x + to_int_or(f26_dx, 0), f26_node.y + to_int_or(f26_dy, 0))
+        set f26_new_x to clamp_coord(clamp_coord(f26_node.x, 0) + clamp_coord(f26_dx, 0), 0)
+        set f26_new_y to clamp_coord(clamp_coord(f26_node.y, 0) + clamp_coord(f26_dy, 0), 0)
+        give back move_node(f26_doc, f26_id, f26_new_x, f26_new_y)
     end
 
     to rename_node(f27_doc, f27_id, f27_label)
@@ -1869,11 +2097,13 @@ module VectorCanvas
             give back f32_out
         end
         for each f32_edge in f32_doc.edges
-            if f32_edge.source is f32_id and not (f32_edge.target is in f32_out) then
-                set f32_out to push(f32_out, f32_edge.target)
-            end
-            if f32_edge.target is f32_id and not (f32_edge.source is in f32_out) then
-                set f32_out to push(f32_out, f32_edge.source)
+            if is_record(f32_edge) and is_text(f32_edge.source) and is_text(f32_edge.target) then
+                if f32_edge.source is f32_id and not (f32_edge.target is in f32_out) then
+                    set f32_out to push(f32_out, f32_edge.target)
+                end
+                if f32_edge.target is f32_id and not (f32_edge.source is in f32_out) then
+                    set f32_out to push(f32_out, f32_edge.source)
+                end
             end
         end
         give back f32_out
@@ -1919,9 +2149,20 @@ module VectorCanvas
         if not is_record(f33_map) then
             set f33_map to node_map(f33_doc)
         end
-        set f33_source to node_from_map(f33_map, f33_edge.source)
-        set f33_target to node_from_map(f33_map, f33_edge.target)
+        if not is_text(f33_edge.source) or not is_text(f33_edge.target) then
+            give back []
+        end
+        set f33_source_raw to node_from_map(f33_map, f33_edge.source)
+        set f33_target_raw to node_from_map(f33_map, f33_edge.target)
+        if f33_source_raw is nothing or f33_target_raw is nothing then
+            give back []
+        end
+        set f33_source to vc_node_record(f33_source_raw)
+        set f33_target to vc_node_record(f33_target_raw)
         if f33_source is nothing or f33_target is nothing then
+            give back []
+        end
+        if not is_text(f33_source.id) or not is_text(f33_target.id) then
             give back []
         end
         if f33_source.id is f33_target.id then
@@ -2052,9 +2293,11 @@ module VectorCanvas
     end
 
     to blank_grid(f36_width, f36_height)
-        if not is_number(f36_width) or not is_number(f36_height) then
+        if is_finite_number(f36_width) is no or is_finite_number(f36_height) is no then
             give back []
         end
+        set f36_width to floor(f36_width)
+        set f36_height to floor(f36_height)
         if f36_width <= 0 or f36_height <= 0 then
             give back []
         end
@@ -2080,9 +2323,11 @@ module VectorCanvas
     end
 
     to rows_set(f37_rows, f37_x, f37_y, f37_ch)
-        if not is_list(f37_rows) or not is_number(f37_x) or not is_number(f37_y) then
+        if not is_list(f37_rows) or is_finite_number(f37_x) is no or is_finite_number(f37_y) is no then
             give back f37_rows
         end
+        set f37_x to floor(f37_x)
+        set f37_y to floor(f37_y)
         if f37_y < 0 or f37_y >= length(f37_rows) then
             give back f37_rows
         end
@@ -2097,9 +2342,11 @@ module VectorCanvas
     // Return the substring that occupies display columns [start, stop). It
     // walks display chunks so double-width characters never shift the slice.
     to text_slice_display(f37a_value, f37a_start, f37a_stop)
-        if not is_number(f37a_start) or not is_number(f37a_stop) then
+        if is_finite_number(f37a_start) is no or is_finite_number(f37a_stop) is no then
             give back ""
         end
+        set f37a_start to floor(f37a_start)
+        set f37a_stop to floor(f37a_stop)
         set f37a_out to ""
         set f37a_col to 0
         for each f37a_chunk in display_chunks(f37a_value)
@@ -2113,23 +2360,71 @@ module VectorCanvas
         give back f37a_out
     end
 
+    to point_is_finite(pt)
+        if not is_record(pt) then
+            give back no
+        end
+        if is_finite_number(pt.x) is no or is_finite_number(pt.y) is no then
+            give back no
+        end
+        if pt.x < -MAX_COORD or pt.x > MAX_COORD or pt.y < -MAX_COORD or pt.y > MAX_COORD then
+            give back no
+        end
+        give back yes
+    end
+
     to draw_segment(f38_rows, f38_start, f38_finish)
-        if f38_start.y is f38_finish.y then
-            set f38_first to smaller(f38_start.x, f38_finish.x)
-            set f38_last to larger(f38_start.x, f38_finish.x)
+        if not is_list(f38_rows) or point_is_finite(f38_start) is no or point_is_finite(f38_finish) is no then
+            give back f38_rows
+        end
+        set f38_sx to floor(f38_start.x)
+        set f38_sy to floor(f38_start.y)
+        set f38_fx to floor(f38_finish.x)
+        set f38_fy to floor(f38_finish.y)
+        if f38_sy is f38_fy then
+            if f38_sy < 0 or f38_sy >= length(f38_rows) then
+                give back f38_rows
+            end
+            set f38_row_len to length(f38_rows[f38_sy])
+            set f38_first to smaller(f38_sx, f38_fx)
+            set f38_last to larger(f38_sx, f38_fx)
+            if f38_last - f38_first > MAX_DRAW_CELLS then
+                give back f38_rows
+            end
+            if f38_first < 0 then
+                set f38_first to 0
+            end
+            if f38_last >= f38_row_len then
+                set f38_last to f38_row_len - 1
+            end
             set f38_x to f38_first
             while f38_x <= f38_last
-                set f38_rows to rows_set(f38_rows, f38_x, f38_start.y, "-")
+                set f38_rows to rows_set(f38_rows, f38_x, f38_sy, "-")
                 set f38_x to f38_x + 1
             end
             give back f38_rows
         end
-        if f38_start.x is f38_finish.x then
-            set f38_first to smaller(f38_start.y, f38_finish.y)
-            set f38_last to larger(f38_start.y, f38_finish.y)
+        if f38_sx is f38_fx then
+            if f38_sy < 0 or f38_sy >= length(f38_rows) then
+                give back f38_rows
+            end
+            if f38_sx < 0 or f38_sx >= length(f38_rows[f38_sy]) then
+                give back f38_rows
+            end
+            set f38_first to smaller(f38_sy, f38_fy)
+            set f38_last to larger(f38_sy, f38_fy)
+            if f38_last - f38_first > MAX_DRAW_CELLS then
+                give back f38_rows
+            end
+            if f38_first < 0 then
+                set f38_first to 0
+            end
+            if f38_last >= length(f38_rows) then
+                set f38_last to length(f38_rows) - 1
+            end
             set f38_y to f38_first
             while f38_y <= f38_last
-                set f38_rows to rows_set(f38_rows, f38_start.x, f38_y, "|")
+                set f38_rows to rows_set(f38_rows, f38_sx, f38_y, "|")
                 set f38_y to f38_y + 1
             end
         end
@@ -2137,6 +2432,12 @@ module VectorCanvas
     end
 
     to draw_path(f39_rows, f39_points, f39_arrow)
+        if not is_list(f39_points) then
+            give back f39_rows
+        end
+        if length(f39_points) < 1 or length(f39_points) > MAX_POINTS then
+            give back f39_rows
+        end
         set f39_i to 0
         while f39_i < length(f39_points) - 1
             set f39_rows to draw_segment(f39_rows, f39_points[f39_i], f39_points[f39_i + 1])
@@ -2144,19 +2445,47 @@ module VectorCanvas
         end
         set f39_i to 1
         while f39_i < length(f39_points) - 1
-            set f39_rows to rows_set(f39_rows, f39_points[f39_i].x, f39_points[f39_i].y, "+")
+            if point_is_finite(f39_points[f39_i]) is yes then
+                set f39_rows to rows_set(f39_rows, f39_points[f39_i].x, f39_points[f39_i].y, "+")
+            end
             set f39_i to f39_i + 1
         end
         set f39_last to f39_points[length(f39_points) - 1]
-        set f39_rows to rows_set(f39_rows, f39_last.x, f39_last.y, f39_arrow)
+        if point_is_finite(f39_last) is yes then
+            set f39_rows to rows_set(f39_rows, f39_last.x, f39_last.y, f39_arrow)
+        end
         give back f39_rows
     end
 
     to draw_box(f40_rows, f40_node, f40_offset_x, f40_offset_y)
-        set f40_left to f40_node.x + f40_offset_x
-        set f40_top to f40_node.y + f40_offset_y
-        set f40_width to f40_node.width
-        set f40_height to f40_node.height
+        if not is_record(f40_node) or not is_list(f40_rows) then
+            give back f40_rows
+        end
+        if is_finite_number(f40_node.x) is no or is_finite_number(f40_node.y) is no or is_finite_number(f40_node.width) is no or is_finite_number(f40_node.height) is no then
+            give back f40_rows
+        end
+        if is_finite_number(f40_offset_x) is no or is_finite_number(f40_offset_y) is no then
+            give back f40_rows
+        end
+        if f40_node.x < -MAX_COORD or f40_node.x > MAX_COORD or f40_node.y < -MAX_COORD or f40_node.y > MAX_COORD then
+            give back f40_rows
+        end
+        if f40_offset_x < -MAX_COORD or f40_offset_x > MAX_COORD or f40_offset_y < -MAX_COORD or f40_offset_y > MAX_COORD then
+            give back f40_rows
+        end
+        set f40_width to floor(f40_node.width)
+        set f40_height to floor(f40_node.height)
+        if f40_width <= 0 or f40_height <= 0 then
+            give back f40_rows
+        end
+        if f40_width > MAX_NODE_DIMENSION or f40_height > MAX_NODE_DIMENSION then
+            give back f40_rows
+        end
+        if f40_width * f40_height > MAX_DRAW_CELLS then
+            give back f40_rows
+        end
+        set f40_left to floor(f40_node.x + f40_offset_x)
+        set f40_top to floor(f40_node.y + f40_offset_y)
         set f40_x to 0
         while f40_x < f40_width
             set f40_edge to "-"
@@ -2192,6 +2521,15 @@ module VectorCanvas
     end
 
     to canvas_renderable(f41a_bounds)
+        if not is_record(f41a_bounds) then
+            give back no
+        end
+        if is_finite_number(f41a_bounds.width) is no or is_finite_number(f41a_bounds.height) is no then
+            give back no
+        end
+        if f41a_bounds.width <= 0 or f41a_bounds.height <= 0 then
+            give back no
+        end
         if f41a_bounds.width > MAX_CANVAS_WIDTH or f41a_bounds.height > MAX_CANVAS_HEIGHT then
             give back no
         end
@@ -2202,28 +2540,66 @@ module VectorCanvas
     end
 
     to cell_add(f41b_cells, f41b_x, f41b_y, f41b_ch, f41b_width, f41b_layer)
+        if not is_list(f41b_cells) then
+            give back f41b_cells
+        end
+        if length(f41b_cells) >= MAX_DRAW_CELLS then
+            give back f41b_cells
+        end
+        if is_finite_number(f41b_x) is no or is_finite_number(f41b_y) is no then
+            give back f41b_cells
+        end
+        if is_finite_number(f41b_width) is no or is_finite_number(f41b_layer) is no then
+            give back f41b_cells
+        end
+        if f41b_x < -MAX_COORD or f41b_x > MAX_COORD or f41b_y < -MAX_COORD or f41b_y > MAX_COORD then
+            give back f41b_cells
+        end
+        set f41b_x to floor(f41b_x)
+        set f41b_y to floor(f41b_y)
+        set f41b_width to floor(f41b_width)
+        set f41b_layer to floor(f41b_layer)
+        if f41b_layer < -100 or f41b_layer > 100 then
+            give back f41b_cells
+        end
         set f41b_key to (f41b_y * CELL_KEY_BASE + f41b_x) * 100 + (99 - f41b_layer)
         give back push(f41b_cells, {x: f41b_x, y: f41b_y, ch: f41b_ch, width: f41b_width, key: f41b_key})
     end
 
     to segment_cells(f41c_cells, f41c_start, f41c_finish, f41c_layer)
         set f41c_out to f41c_cells
-        if f41c_start.y is f41c_finish.y then
-            set f41c_first to smaller(f41c_start.x, f41c_finish.x)
-            set f41c_last to larger(f41c_start.x, f41c_finish.x)
+        if not is_list(f41c_out) or point_is_finite(f41c_start) is no or point_is_finite(f41c_finish) is no then
+            give back f41c_out
+        end
+        if is_finite_number(f41c_layer) is no then
+            give back f41c_out
+        end
+        set f41c_sx to floor(f41c_start.x)
+        set f41c_sy to floor(f41c_start.y)
+        set f41c_fx to floor(f41c_finish.x)
+        set f41c_fy to floor(f41c_finish.y)
+        if f41c_sy is f41c_fy then
+            set f41c_first to smaller(f41c_sx, f41c_fx)
+            set f41c_last to larger(f41c_sx, f41c_fx)
+            if f41c_last - f41c_first > MAX_DRAW_CELLS then
+                give back f41c_out
+            end
             set f41c_x to f41c_first
-            while f41c_x <= f41c_last
-                set f41c_out to cell_add(f41c_out, f41c_x, f41c_start.y, "-", 1, f41c_layer)
+            while f41c_x <= f41c_last and length(f41c_out) < MAX_DRAW_CELLS
+                set f41c_out to cell_add(f41c_out, f41c_x, f41c_sy, "-", 1, f41c_layer)
                 set f41c_x to f41c_x + 1
             end
             give back f41c_out
         end
-        if f41c_start.x is f41c_finish.x then
-            set f41c_first to smaller(f41c_start.y, f41c_finish.y)
-            set f41c_last to larger(f41c_start.y, f41c_finish.y)
+        if f41c_sx is f41c_fx then
+            set f41c_first to smaller(f41c_sy, f41c_fy)
+            set f41c_last to larger(f41c_sy, f41c_fy)
+            if f41c_last - f41c_first > MAX_DRAW_CELLS then
+                give back f41c_out
+            end
             set f41c_y to f41c_first
-            while f41c_y <= f41c_last
-                set f41c_out to cell_add(f41c_out, f41c_start.x, f41c_y, "|", 1, f41c_layer)
+            while f41c_y <= f41c_last and length(f41c_out) < MAX_DRAW_CELLS
+                set f41c_out to cell_add(f41c_out, f41c_sx, f41c_y, "|", 1, f41c_layer)
                 set f41c_y to f41c_y + 1
             end
         end
@@ -2232,6 +2608,12 @@ module VectorCanvas
 
     to path_cells(f41d_cells, f41d_points, f41d_arrow, f41d_layer)
         set f41d_out to f41d_cells
+        if not is_list(f41d_points) or not is_list(f41d_out) then
+            give back f41d_out
+        end
+        if length(f41d_points) < 1 or length(f41d_points) > MAX_POINTS then
+            give back f41d_out
+        end
         set f41d_i to 0
         while f41d_i < length(f41d_points) - 1
             set f41d_out to segment_cells(f41d_out, f41d_points[f41d_i], f41d_points[f41d_i + 1], f41d_layer)
@@ -2239,22 +2621,50 @@ module VectorCanvas
         end
         set f41d_i to 1
         while f41d_i < length(f41d_points) - 1
-            set f41d_out to cell_add(f41d_out, f41d_points[f41d_i].x, f41d_points[f41d_i].y, "+", 1, f41d_layer + 1)
+            if point_is_finite(f41d_points[f41d_i]) is yes then
+                set f41d_out to cell_add(f41d_out, f41d_points[f41d_i].x, f41d_points[f41d_i].y, "+", 1, f41d_layer + 1)
+            end
             set f41d_i to f41d_i + 1
         end
         set f41d_last to f41d_points[length(f41d_points) - 1]
-        set f41d_out to cell_add(f41d_out, f41d_last.x, f41d_last.y, f41d_arrow, 1, f41d_layer + 2)
+        if point_is_finite(f41d_last) is yes then
+            set f41d_out to cell_add(f41d_out, f41d_last.x, f41d_last.y, f41d_arrow, 1, f41d_layer + 2)
+        end
         give back f41d_out
     end
 
     to box_cells(f41e_cells, f41e_node, f41e_offset_x, f41e_offset_y)
         set f41e_out to f41e_cells
-        set f41e_left to f41e_node.x + f41e_offset_x
-        set f41e_top to f41e_node.y + f41e_offset_y
-        set f41e_width to f41e_node.width
-        set f41e_height to f41e_node.height
+        if not is_record(f41e_node) or not is_list(f41e_out) then
+            give back f41e_out
+        end
+        if is_finite_number(f41e_node.x) is no or is_finite_number(f41e_node.y) is no or is_finite_number(f41e_node.width) is no or is_finite_number(f41e_node.height) is no then
+            give back f41e_out
+        end
+        if is_finite_number(f41e_offset_x) is no or is_finite_number(f41e_offset_y) is no then
+            give back f41e_out
+        end
+        if f41e_node.x < -MAX_COORD or f41e_node.x > MAX_COORD or f41e_node.y < -MAX_COORD or f41e_node.y > MAX_COORD then
+            give back f41e_out
+        end
+        if f41e_offset_x < -MAX_COORD or f41e_offset_x > MAX_COORD or f41e_offset_y < -MAX_COORD or f41e_offset_y > MAX_COORD then
+            give back f41e_out
+        end
+        set f41e_width to floor(f41e_node.width)
+        set f41e_height to floor(f41e_node.height)
+        if f41e_width <= 0 or f41e_height <= 0 then
+            give back f41e_out
+        end
+        if f41e_width > MAX_NODE_DIMENSION or f41e_height > MAX_NODE_DIMENSION then
+            give back f41e_out
+        end
+        if f41e_width * f41e_height > MAX_DRAW_CELLS then
+            give back f41e_out
+        end
+        set f41e_left to floor(f41e_node.x + f41e_offset_x)
+        set f41e_top to floor(f41e_node.y + f41e_offset_y)
         set f41e_x to 0
-        while f41e_x < f41e_width
+        while f41e_x < f41e_width and length(f41e_out) < MAX_DRAW_CELLS
             set f41e_edge to "-"
             if f41e_x is 0 or f41e_x is f41e_width - 1 then
                 set f41e_edge to "+"
@@ -2264,11 +2674,11 @@ module VectorCanvas
             set f41e_x to f41e_x + 1
         end
         set f41e_y to 1
-        while f41e_y < f41e_height - 1
+        while f41e_y < f41e_height - 1 and length(f41e_out) < MAX_DRAW_CELLS
             set f41e_out to cell_add(f41e_out, f41e_left, f41e_top + f41e_y, "|", 1, 20)
             set f41e_out to cell_add(f41e_out, f41e_left + f41e_width - 1, f41e_top + f41e_y, "|", 1, 20)
             set f41e_x to 1
-            while f41e_x < f41e_width - 1
+            while f41e_x < f41e_width - 1 and length(f41e_out) < MAX_DRAW_CELLS
                 set f41e_out to cell_add(f41e_out, f41e_left + f41e_x, f41e_top + f41e_y, " ", 1, 21)
                 set f41e_x to f41e_x + 1
             end
@@ -2297,6 +2707,10 @@ module VectorCanvas
         if not is_list(f41_doc.nodes) or not is_list(f41_doc.edges) then
             give back ""
         end
+        if length(f41_doc.nodes) is 0 and length(f41_doc.edges) is 0 then
+            give back ""
+        end
+        set f41_doc to vc_as_document(f41_doc)
         if length(f41_doc.nodes) is 0 and length(f41_doc.edges) is 0 then
             give back ""
         end
@@ -2399,6 +2813,7 @@ module VectorCanvas
         if not is_list(f45_doc.nodes) or not is_list(f45_doc.edges) then
             give back ""
         end
+        set f45_doc to vc_as_document(f45_doc)
         set f45_map to node_map(f45_doc)
         set f45_bounds to canvas_bounds_map(f45_doc, f45_map)
         if canvas_renderable(f45_bounds) is no then
@@ -2482,6 +2897,10 @@ module VectorCanvas
         set f47_recognized to 0
         set f47_content to 0
         set f47_line_number to 0
+        if length(bytes.from_text(f47_text)) > MAX_FILE_BYTES then
+            set f47_warnings to push(f47_warnings, "input is larger than " + to_text(MAX_FILE_BYTES) + " bytes; ignoring the rest")
+            set f47_text to text.slice(f47_text, 0, MAX_FILE_BYTES)
+        end
         set f47_lines to text.split(f47_text, "\n")
         set f47_line_index to 0
         while f47_line_index < length(f47_lines)
@@ -2493,6 +2912,10 @@ module VectorCanvas
                 set f47_line_index to length(f47_lines)
             else
                 set f47_clean to trim(f47_lines[f47_line_index])
+                if length(f47_clean) > MAX_LINE_CHARS then
+                    set f47_clean to text.slice(f47_clean, 0, MAX_LINE_CHARS)
+                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": line is too long; truncated")
+                end
                 if f47_clean is not "" and not starts_with(f47_clean, "#") then
                     set f47_content to f47_content + 1
                     set f47_words to split_ws(f47_clean)
@@ -2512,7 +2935,7 @@ module VectorCanvas
                             if length(f47_words) >= 4 then
                                 set f47_recognized to f47_recognized + 1
                                 set f47_raw_id to f47_words[1]
-                                if length(f47_raw_id) > MAX_ID_CHARS or regex.is_match(f47_raw_id, "^[A-Za-z0-9_-]+$") is no then
+                                if is_valid_id_text(f47_raw_id) is no then
                                     set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": node id is invalid; skipping node")
                                 else if length(f47_pending_nodes) >= MAX_NODES then
                                     set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": too many nodes; ignoring extra node")
@@ -2522,12 +2945,12 @@ module VectorCanvas
                                     if is_integer_text(f47_words[2]) is yes then
                                         set f47_x to clamp_coord(f47_words[2], 0)
                                     else
-                                        set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": invalid x coordinate " + f47_words[2] + "; using 0")
+                                        set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": invalid x coordinate " + warning_token(f47_words[2]) + "; using 0")
                                     end
                                     if is_integer_text(f47_words[3]) is yes then
                                         set f47_y to clamp_coord(f47_words[3], 0)
                                     else
-                                        set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": invalid y coordinate " + f47_words[3] + "; using 0")
+                                        set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": invalid y coordinate " + warning_token(f47_words[3]) + "; using 0")
                                     end
                                     set f47_pending_nodes to push(f47_pending_nodes, {
                                         id: f47_raw_id,
@@ -2543,7 +2966,7 @@ module VectorCanvas
                         else if f47_keyword is "size" then
                             if length(f47_words) >= 4 then
                                 set f47_size_id to f47_words[1]
-                                if length(f47_size_id) > MAX_ID_CHARS or regex.is_match(f47_size_id, "^[A-Za-z0-9_-]+$") is no then
+                                if is_valid_id_text(f47_size_id) is no then
                                     set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": size id is invalid; ignoring size")
                                 else if is_integer_text(f47_words[2]) is no or is_integer_text(f47_words[3]) is no then
                                     set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": size needs whole-number <width> <height>")
@@ -2557,7 +2980,11 @@ module VectorCanvas
                         else if f47_keyword is "edge" then
                             if length(f47_words) >= 3 then
                                 set f47_recognized to f47_recognized + 1
-                                if length(f47_pending_edges) >= MAX_EDGES then
+                                if is_valid_id_text(f47_words[1]) is no then
+                                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": edge source id is invalid (" + warning_token(f47_words[1]) + "); skipping edge")
+                                else if is_valid_id_text(f47_words[2]) is no then
+                                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": edge target id is invalid (" + warning_token(f47_words[2]) + "); skipping edge")
+                                else if length(f47_pending_edges) >= MAX_EDGES then
                                     set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": too many edges; ignoring extra edge")
                                 else
                                     set f47_pending_edges to push(f47_pending_edges, {
@@ -2571,7 +2998,7 @@ module VectorCanvas
                                 set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": edge needs <from> <to> [label]")
                             end
                         else
-                            set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": unknown directive " + f47_words[0])
+                            set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": unknown directive " + warning_token(f47_words[0]))
                         end
                     end
                 end
@@ -2760,8 +3187,24 @@ module VectorCanvas
         if not is_record(doc) then
             give back ["document is not a record"]
         end
-        set doc to vc_as_document(doc)
         set vd_issues to []
+        if is_list(doc.nodes) then
+            for each vd_raw_node in doc.nodes
+                if is_record(vd_raw_node) then
+                    set vd_raw_id to warning_token(vd_raw_node.id)
+                    set vd_bad_number to no
+                    for each vd_raw_field in [vd_raw_node.x, vd_raw_node.y, vd_raw_node.width, vd_raw_node.height]
+                        if is_finite_number(vd_raw_field) is no then
+                            set vd_bad_number to yes
+                        end
+                    end
+                    if vd_bad_number is yes then
+                        set vd_issues to push(vd_issues, "node " + vd_raw_id + " has a non-finite or invalid number")
+                    end
+                end
+            end
+        end
+        set doc to vc_as_document(doc)
         set vd_seen to collections.defaultdict(0)
         for each vd_node in doc.nodes
             if trim(vd_node.id) is "" or length(vd_node.id) > MAX_ID_CHARS or regex.is_match(vd_node.id, "^[A-Za-z0-9_-]+$") is no then
@@ -2772,6 +3215,9 @@ module VectorCanvas
             end
             if vd_node.width < MIN_NODE_WIDTH or vd_node.height < NODE_HEIGHT then
                 set vd_issues to push(vd_issues, "node " + vd_node.id + " is smaller than the minimum box size")
+            end
+            if vd_node.width > MAX_NODE_DIMENSION or vd_node.height > MAX_NODE_DIMENSION then
+                set vd_issues to push(vd_issues, "node " + vd_node.id + " is larger than the maximum box size")
             end
             if vd_node.x < -MAX_COORD or vd_node.x > MAX_COORD or vd_node.y < -MAX_COORD or vd_node.y > MAX_COORD then
                 set vd_issues to push(vd_issues, "node " + vd_node.id + " is outside the supported coordinate range")
@@ -2791,6 +3237,13 @@ module VectorCanvas
             set vd_edges_seen to collections.put(vd_edge_slot.dict, vd_edge.id, vd_edge_slot.value + 1)
             if trim(vd_edge.source) is "" or trim(vd_edge.target) is "" then
                 set vd_issues to push(vd_issues, "edge " + vd_edge.id + " has an empty endpoint")
+            else
+                if is_valid_id_text(vd_edge.source) is no then
+                    set vd_issues to push(vd_issues, "edge " + vd_edge.id + " has an invalid source id")
+                end
+                if is_valid_id_text(vd_edge.target) is no then
+                    set vd_issues to push(vd_issues, "edge " + vd_edge.id + " has an invalid target id")
+                end
             end
             if collections.get(vd_seen, vd_edge.source).value is 0 then
                 set vd_issues to push(vd_issues, "edge " + vd_edge.id + " has unknown source " + vd_edge.source)
@@ -2841,18 +3294,11 @@ module VectorCanvas
         give back dh_out
     end
 
-    // FNV-style polynomial rolling hashes over the UTF-8 serialized document.
-    // Two independent 31-bit accumulators keep the arithmetic inside exact
-    // integer range while making accidental collisions very unlikely.
+    // Domain-separated SHA-256 over the serialized document. The explicit
+    // prefix keeps vector_canvas digests from colliding with hashes of the
+    // bare document text used elsewhere.
     to digest_text(value)
-        set dt_raw to bytes.from_text(to_text(value))
-        set dt_h1 to 1913347614
-        set dt_h2 to 5381
-        for each dt_byte in dt_raw
-            set dt_h1 to (dt_h1 * 131 + dt_byte + 1) % 2147483647
-            set dt_h2 to (dt_h2 * 65599 + dt_byte + 1) % 1000000007
-        end
-        give back digest_hex8(dt_h1) + digest_hex8(dt_h2)
+        give back lowercase(hash.sha256("vector_canvas:digest:v1:" + to_text(value)))
     end
 
     to document_digest(doc)
@@ -2860,11 +3306,16 @@ module VectorCanvas
     end
 
     to edge_signature(edge)
-        set es_label to ""
-        if edge.label is not "" then
-            set es_label to " [" + edge.label + "]"
+        if not is_record(edge) then
+            give back ""
         end
-        give back edge.source + " -> " + edge.target + es_label
+        set es_source to vc_text_field(edge.source)
+        set es_target to vc_text_field(edge.target)
+        set es_label to vc_text_field(edge.label)
+        if es_label is not "" then
+            set es_label to " [" + es_label + "]"
+        end
+        give back es_source + " -> " + es_target + es_label
     end
 
     to diff_documents(left, right)
@@ -3016,14 +3467,115 @@ module VectorCanvas
         give back vs_left is vs_right
     end
 
-    to vc_read_text_status(value)
-        set vc_result to {ok: no, text: "", message: ""}
-        try
-            set vc_result to {ok: yes, text: files.read(value), message: ""}
-        catch error of Error problem
-            set vc_result to {ok: no, text: "", message: to_text(problem.message)}
+    to vc_path_lstat_safe(value)
+        if not is_text(value) or value is "" then
+            give back nothing
         end
-        give back vc_result
+        try
+            set vls_stat to path.lstat(value)
+            if is_record(vls_stat) then
+                give back vls_stat
+            end
+        catch vls_error
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to vc_stat_is_regular(stat)
+        if not is_record(stat) then
+            give back no
+        end
+        if stat.is_symlink is yes or stat.kind is "symlink" then
+            give back no
+        end
+        if stat.kind is not "file" then
+            give back no
+        end
+        give back yes
+    end
+
+    to vc_path_appears_symlink(value)
+        set vas_stat to vc_path_lstat_safe(value)
+        if vas_stat is nothing then
+            give back no
+        end
+        if vas_stat.is_symlink is yes or vas_stat.kind is "symlink" then
+            give back yes
+        end
+        give back no
+    end
+
+    to vc_path_has_unsafe_ancestor(value)
+        if not is_text(value) or value is "" then
+            give back no
+        end
+        set vha_current to value
+        set vha_steps to 0
+        while vha_steps < 4097
+            set vha_steps to vha_steps + 1
+            set vha_parent_raw to path.parent(vha_current)
+            if vha_parent_raw is nothing then
+                give back no
+            end
+            set vha_parent to to_text(vha_parent_raw)
+            if vha_parent is "" or vha_parent is "." or vha_parent is vha_current then
+                give back no
+            end
+            set vha_stat to vc_path_lstat_safe(vha_parent)
+            if vha_stat is not nothing then
+                if vha_stat.is_symlink is yes or vha_stat.kind is "symlink" then
+                    give back yes
+                end
+                if is_text(vha_stat.kind) and vha_stat.kind is not "directory" then
+                    give back yes
+                end
+            end
+            if vha_parent is "/" then
+                give back no
+            end
+            set vha_current to vha_parent
+        end
+        give back yes
+    end
+
+    to vc_read_text_status(value)
+        if not is_text(value) or value is "" then
+            give back {ok: no, text: "", message: "path is not valid text"}
+        end
+        set vrt_stat to vc_path_lstat_safe(value)
+        if vrt_stat is nothing then
+            give back {ok: no, text: "", message: "file does not exist or cannot be inspected: " + value}
+        end
+        if vrt_stat.is_symlink is yes or vrt_stat.kind is "symlink" then
+            give back {ok: no, text: "", message: "refusing to read symbolic link: " + value}
+        end
+        if vc_stat_is_regular(vrt_stat) is no then
+            give back {ok: no, text: "", message: "path is not a regular file: " + value}
+        end
+        if not is_number(vrt_stat.size) or vrt_stat.size < 0 then
+            give back {ok: no, text: "", message: "file size is unavailable: " + value}
+        end
+        if vrt_stat.size > MAX_FILE_BYTES then
+            give back {ok: no, text: "", message: "file exceeds " + to_text(MAX_FILE_BYTES) + " bytes: " + value}
+        end
+        set vrt_text to ""
+        try
+            set vrt_text to files.read(value)
+        catch error of Error problem
+            give back {ok: no, text: "", message: to_text(problem.message)}
+        end
+        if length(bytes.from_text(vrt_text)) > MAX_FILE_BYTES then
+            give back {ok: no, text: "", message: "file exceeds " + to_text(MAX_FILE_BYTES) + " bytes: " + value}
+        end
+        set vrt_stat_after to vc_path_lstat_safe(value)
+        if vc_stat_is_regular(vrt_stat_after) is no then
+            give back {ok: no, text: "", message: "path is no longer a regular file: " + value}
+        end
+        if is_number(vrt_stat_after.size) and vrt_stat_after.size > MAX_FILE_BYTES then
+            give back {ok: no, text: "", message: "file exceeds " + to_text(MAX_FILE_BYTES) + " bytes: " + value}
+        end
+        give back {ok: yes, text: vrt_text, message: ""}
     end
 
     to vc_remove_quiet(value)
@@ -3033,7 +3585,14 @@ module VectorCanvas
         if trim(value) is "" then
             give back nothing
         end
-        if files.exists(value) is no then
+        if vc_path_lstat_safe(value) is nothing then
+            give back nothing
+        end
+        if vc_path_appears_symlink(value) is yes or vc_path_has_unsafe_ancestor(value) is yes then
+            give back nothing
+        end
+        set vrq_stat to vc_path_lstat_safe(value)
+        if vc_stat_is_regular(vrq_stat) is no then
             give back nothing
         end
         try
@@ -3098,36 +3657,136 @@ module VectorCanvas
         set utp_base to value + suffix + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
         set utp_candidate to utp_base
         set utp_attempt to 0
-        while files.exists(utp_candidate) and utp_attempt < 100
+        while (files.exists(utp_candidate) or vc_path_lstat_safe(utp_candidate) is not nothing) and utp_attempt < 100
             set utp_attempt to utp_attempt + 1
             set utp_candidate to utp_base + "-" + to_text(utp_attempt)
         end
-        if files.exists(utp_candidate) then
+        if files.exists(utp_candidate) or vc_path_lstat_safe(utp_candidate) is not nothing then
             give back nothing
         end
         give back utp_candidate
+    end
+
+    to vc_parent_of(value)
+        set vpo_raw to path.parent(to_text(value))
+        if vpo_raw is nothing then
+            give back "."
+        end
+        set vpo_parent to to_text(vpo_raw)
+        if vpo_parent is "" then
+            give back "."
+        end
+        give back vpo_parent
     end
 
     to write_text_atomic(value, body)
         if vc_is_blank_text(value) then
             give back {ok: no, error: "no diagram path given"}
         end
-        if vc_path_is_directory(value) is yes then
-            give back {ok: no, error: "cannot write " + to_text(value) + ": path is a directory"}
+        set wta_body to to_text(body)
+        if length(bytes.from_text(wta_body)) > MAX_FILE_BYTES then
+            give back {ok: no, error: "cannot write " + to_text(value) + ": content is too large"}
         end
-        if vc_path_is_special_device(value) is yes then
-            give back {ok: no, error: "cannot write " + to_text(value) + ": path is not a regular file"}
+        set wta_dest_stat to vc_path_lstat_safe(value)
+        if wta_dest_stat is not nothing then
+            if wta_dest_stat.is_symlink is yes or wta_dest_stat.kind is "symlink" then
+                give back {ok: no, error: "cannot write " + to_text(value) + ": path is a symbolic link"}
+            end
+            if is_text(wta_dest_stat.kind) and wta_dest_stat.kind is "directory" then
+                give back {ok: no, error: "cannot write " + to_text(value) + ": path is a directory"}
+            end
+            if vc_stat_is_regular(wta_dest_stat) is no then
+                give back {ok: no, error: "cannot write " + to_text(value) + ": path is not a regular file"}
+            end
         end
-        set wta_temporary to unique_temp_path(value, ".tmp")
-        if wta_temporary is nothing then
+        set wta_parent to vc_parent_of(value)
+        set wta_parent_stat to vc_path_lstat_safe(wta_parent)
+        if wta_parent_stat is not nothing then
+            if wta_parent_stat.is_symlink is yes or wta_parent_stat.kind is "symlink" then
+                give back {ok: no, error: "cannot write " + to_text(value) + ": parent is a symbolic link"}
+            end
+            if is_text(wta_parent_stat.kind) and wta_parent_stat.kind is not "directory" then
+                give back {ok: no, error: "cannot write " + to_text(value) + ": parent is not a directory"}
+            end
+        end
+        if vc_path_has_unsafe_ancestor(value) is yes then
+            give back {ok: no, error: "cannot write " + to_text(value) + ": path has a symlinked ancestor"}
+        end
+        set wta_base_temp to unique_temp_path(value, ".tmp")
+        if wta_base_temp is nothing then
             give back {ok: no, error: "cannot write " + to_text(value) + ": no unique temporary path available"}
         end
+        set wta_created to no
+        set wta_temporary to wta_base_temp
+        set wta_attempt to 0
+        set wta_create_message to ""
+        while wta_attempt < 8 and wta_created is no
+            if wta_attempt > 0 then
+                set wta_temporary to wta_base_temp + "-r" + to_text(wta_attempt)
+            end
+            if vc_path_lstat_safe(wta_temporary) is nothing then
+                try
+                    if files.create_exclusive(wta_temporary, wta_body) is yes then
+                        set wta_created to yes
+                    end
+                catch error of Error problem
+                    set wta_create_message to to_text(problem.message)
+                end
+            end
+            set wta_attempt to wta_attempt + 1
+        end
+        if wta_created is no then
+            set wta_reason to "temporary path is not available"
+            if wta_create_message is not "" then
+                set wta_reason to wta_create_message
+            end
+            give back {ok: no, error: "cannot write " + to_text(value) + ": " + wta_reason}
+        end
+        set wta_temp_stat to vc_path_lstat_safe(wta_temporary)
+        if vc_stat_is_regular(wta_temp_stat) is no then
+            vc_remove_quiet(wta_temporary)
+            give back {ok: no, error: "cannot write " + to_text(value) + ": temporary path is not a regular file"}
+        end
+        set wta_staged to ""
         try
-            files.write(wta_temporary, body)
+            set wta_staged to files.read(wta_temporary)
+        catch error of Error problem
+            vc_remove_quiet(wta_temporary)
+            give back {ok: no, error: "cannot write " + to_text(value) + ": cannot verify temporary file: " + to_text(problem.message)}
+        end
+        if wta_staged is not wta_body then
+            vc_remove_quiet(wta_temporary)
+            give back {ok: no, error: "cannot write " + to_text(value) + ": staged content verification failed"}
+        end
+        set wta_dest_recheck to vc_path_lstat_safe(value)
+        if wta_dest_recheck is not nothing then
+            if vc_stat_is_regular(wta_dest_recheck) is no then
+                vc_remove_quiet(wta_temporary)
+                give back {ok: no, error: "cannot write " + to_text(value) + ": destination became non-regular"}
+            end
+        end
+        if vc_path_has_unsafe_ancestor(value) is yes then
+            vc_remove_quiet(wta_temporary)
+            give back {ok: no, error: "cannot write " + to_text(value) + ": path became unsafe before rename"}
+        end
+        try
             files.rename(wta_temporary, value)
         catch error of Error problem
             vc_remove_quiet(wta_temporary)
             give back {ok: no, error: "cannot write " + to_text(value) + ": " + to_text(problem.message)}
+        end
+        set wta_final_stat to vc_path_lstat_safe(value)
+        if vc_stat_is_regular(wta_final_stat) is no then
+            give back {ok: no, error: "cannot write " + to_text(value) + ": destination is not a regular file after rename"}
+        end
+        set wta_final_text to ""
+        try
+            set wta_final_text to files.read(value)
+        catch error of Error problem
+            give back {ok: no, error: "cannot write " + to_text(value) + ": cannot verify written file: " + to_text(problem.message)}
+        end
+        if wta_final_text is not wta_body then
+            give back {ok: no, error: "cannot write " + to_text(value) + ": written file verification failed"}
         end
         give back {ok: yes, error: ""}
     end
@@ -3266,15 +3925,61 @@ module VectorCanvas
         catch lsn_list_error
             set lsn_names to []
         end
+        set lsn_entries to []
         for each lsn_name in lsn_names
             if starts_with(lsn_name, lsn_base) then
                 set lsn_rest to text.slice(lsn_name, length(lsn_base), length(lsn_name) - length(lsn_base))
-                if regex.is_match(lsn_rest, "^[0-9]+-[0-9]+(-[0-9]+)?$") then
-                    set lsn_out to push(lsn_out, vc_join_child(lsn_parent, lsn_name))
+                if regex.is_match(lsn_rest, "^[0-9]{1,15}-[0-9]{1,12}(-[0-9]{1,9})?$") then
+                    set lsn_parts to text.split(lsn_rest, "-")
+                    set lsn_seconds to to_int_or(lsn_parts[0], 0)
+                    set lsn_nanos to to_int_or(lsn_parts[1], 0)
+                    set lsn_attempt to 0
+                    if length(lsn_parts) > 2 then
+                        set lsn_attempt to to_int_or(lsn_parts[2], 0)
+                    end
+                    set lsn_entries to push(lsn_entries, {
+                        path: vc_join_child(lsn_parent, lsn_name),
+                        rest: lsn_rest,
+                        seconds: lsn_seconds,
+                        nanos: lsn_nanos,
+                        attempt: lsn_attempt
+                    })
                 end
             end
         end
-        give back sort(lsn_out)
+        // Insertion sort by numeric (seconds, nanoseconds, attempt) so
+        // variable-width timestamps never sort lexicographically.
+        set lsn_sorted to []
+        for each lsn_entry in lsn_entries
+            set lsn_inserted to no
+            set lsn_next to []
+            for each lsn_seen in lsn_sorted
+                if lsn_inserted is no then
+                    set lsn_before to no
+                    if lsn_entry.seconds < lsn_seen.seconds then
+                        set lsn_before to yes
+                    else if lsn_entry.seconds is lsn_seen.seconds and lsn_entry.nanos < lsn_seen.nanos then
+                        set lsn_before to yes
+                    else if lsn_entry.seconds is lsn_seen.seconds and lsn_entry.nanos is lsn_seen.nanos and lsn_entry.attempt < lsn_seen.attempt then
+                        set lsn_before to yes
+                    end
+                    if lsn_before is yes then
+                        set lsn_next to push(lsn_next, lsn_entry)
+                        set lsn_inserted to yes
+                    end
+                end
+                set lsn_next to push(lsn_next, lsn_seen)
+            end
+            if lsn_inserted is no then
+                set lsn_next to push(lsn_next, lsn_entry)
+            end
+            set lsn_sorted to lsn_next
+        end
+        set lsn_out to []
+        for each lsn_entry in lsn_sorted
+            set lsn_out to push(lsn_out, lsn_entry.path)
+        end
+        give back lsn_out
     end
 
     to unique_snapshot_path(value)
@@ -3625,54 +4330,131 @@ module VectorCanvas
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
         end
         set al_stale to no
-        if files.exists(path) is yes then
-            set al_current to read_lock(path)
-            if al_current.ok is yes then
-                set al_owner_pid to to_int_or(al_current.owner.pid, 0)
-                if al_owner_pid > 0 then
-                    if al_owner_pid is pid then
-                        if to_text(al_current.owner.session) is not to_text(session) then
-                            if lock_epoch_recent(al_current.owner.epoch, time.now().seconds) is yes then
-                                give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another vector_canvas command is already using " + to_text(path) + " (pid " + to_text(al_owner_pid) + ")"}
+        set al_done to no
+        set al_result to nothing
+        set al_attempt to 0
+        set al_payload to lock_payload(pid, session)
+        set al_payload_text to json.stringify(al_payload) + "\n"
+        while al_attempt < 4 and al_done is no
+            set al_attempt to al_attempt + 1
+            set al_should_create to yes
+            set al_existing_stat to vc_path_lstat_safe(path)
+            if al_existing_stat is not nothing then
+                if vc_stat_is_regular(al_existing_stat) is no then
+                    set al_result to {ok: no, acquired: no, stale: no, owner: nothing, message: "lock path is not a regular file: " + to_text(path)}
+                    set al_done to yes
+                    set al_should_create to no
+                else
+                    set al_current to read_lock(path)
+                    if al_current.ok is yes then
+                        set al_owner_pid to to_int_or(al_current.owner.pid, 0)
+                        if al_owner_pid > 0 then
+                            if al_owner_pid is pid then
+                                if to_text(al_current.owner.session) is to_text(session) then
+                                    set al_result to {ok: yes, acquired: yes, stale: no, owner: al_current.owner, message: ""}
+                                    set al_done to yes
+                                    set al_should_create to no
+                                else if lock_epoch_recent(al_current.owner.epoch, time.now().seconds) is yes then
+                                    set al_result to {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another vector_canvas command is already using " + to_text(path) + " (pid " + to_text(al_owner_pid) + ")"}
+                                    set al_done to yes
+                                    set al_should_create to no
+                                else
+                                    set al_stale to yes
+                                end
+                            else if pid_alive(al_owner_pid, root) is yes and lock_epoch_recent(al_current.owner.epoch, time.now().seconds) is yes then
+                                set al_result to {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another vector_canvas command is already using " + to_text(path) + " (pid " + to_text(al_owner_pid) + ")"}
+                                set al_done to yes
+                                set al_should_create to no
+                            else
+                                set al_stale to yes
                             end
-                            set al_stale to yes
+                        else
+                            if lock_stale(path, root) is no then
+                                set al_result to {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "diagram lock " + to_text(path) + " is held by an unknown process"}
+                                set al_done to yes
+                                set al_should_create to no
+                            else
+                                set al_stale to yes
+                            end
                         end
-                    else if pid_alive(al_owner_pid, root) is yes and lock_epoch_recent(al_current.owner.epoch, time.now().seconds) is yes then
-                        give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another vector_canvas command is already using " + to_text(path) + " (pid " + to_text(al_owner_pid) + ")"}
                     else
                         set al_stale to yes
                     end
-                else
-                    if lock_stale(path, root) is no then
-                        give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "diagram lock " + to_text(path) + " is held by an unknown process"}
-                    end
-                    set al_stale to yes
                 end
-            else
-                set al_stale to yes
+                if al_should_create is yes then
+                    if vc_path_has_unsafe_ancestor(path) is yes then
+                        set al_result to {ok: no, acquired: no, stale: al_stale, owner: nothing, message: "cannot use lock path through a symlinked ancestor: " + to_text(path)}
+                        set al_done to yes
+                        set al_should_create to no
+                    else
+                        vc_remove_quiet(path)
+                        if vc_path_lstat_safe(path) is not nothing then
+                            set al_result to {ok: no, acquired: no, stale: al_stale, owner: nothing, message: "cannot reclaim stale lock " + to_text(path)}
+                            set al_done to yes
+                            set al_should_create to no
+                        end
+                    end
+                end
+            end
+            if al_should_create is yes then
+                set al_created to no
+                set al_create_message to ""
+                try
+                    if files.create_exclusive(path, al_payload_text) is yes then
+                        set al_created to yes
+                    end
+                catch error of Error problem
+                    set al_create_message to to_text(problem.message)
+                end
+                if al_created is yes then
+                    set al_verify_stat to vc_path_lstat_safe(path)
+                    if vc_stat_is_regular(al_verify_stat) is no then
+                        set al_result to {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "lock " + to_text(path) + " is not a regular file after creation"}
+                        set al_done to yes
+                    else
+                        set al_verify to read_lock(path)
+                        if al_verify.ok is no then
+                            set al_result to {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "lock " + to_text(path) + " could not be verified after writing"}
+                            set al_done to yes
+                        else if to_text(al_verify.owner.session) is not to_text(session) or to_int_or(al_verify.owner.pid, 0) is not pid then
+                            set al_result to {ok: no, acquired: no, stale: al_stale, owner: al_verify.owner, message: "lock " + to_text(path) + " was taken by another process while acquiring it"}
+                            set al_done to yes
+                        else
+                            set al_result to {ok: yes, acquired: yes, stale: al_stale, owner: al_payload, message: ""}
+                            set al_done to yes
+                        end
+                    end
+                else
+                    if al_attempt >= 4 then
+                        set al_reason to "another vector_canvas command is already using " + to_text(path)
+                        if al_create_message is not "" then
+                            set al_reason to al_create_message
+                        end
+                        set al_result to {ok: no, acquired: no, stale: al_stale, owner: nothing, message: al_reason}
+                        set al_done to yes
+                    end
+                end
             end
         end
-        set al_payload to lock_payload(pid, session)
-        set al_written to write_text_atomic(path, json.stringify(al_payload) + "\n")
-        if al_written.ok is no then
-            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "cannot write lock " + to_text(path) + ": " + al_written.error}
+        if al_result is nothing then
+            give back {ok: no, acquired: no, stale: al_stale, owner: nothing, message: "cannot acquire lock " + to_text(path)}
         end
-        set al_verify to read_lock(path)
-        if al_verify.ok is no then
-            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "lock " + to_text(path) + " could not be verified after writing"}
-        end
-        if to_text(al_verify.owner.session) is not to_text(session) or to_int_or(al_verify.owner.pid, 0) is not pid then
-            give back {ok: no, acquired: no, stale: al_stale, owner: al_verify.owner, message: "lock " + to_text(path) + " was taken by another process while acquiring it"}
-        end
-        give back {ok: yes, acquired: yes, stale: al_stale, owner: al_payload, message: ""}
+        give back al_result
     end
 
-    to release_lock(path, pid)
+    to release_lock(path, pid, session)
         if vc_is_blank_text(path) then
             give back {ok: no, message: "no lock path given"}
         end
-        if files.exists(path) is no then
+        set rel_stat to vc_path_lstat_safe(path)
+        if rel_stat is nothing then
             give back {ok: yes, message: ""}
+        end
+        if vc_stat_is_regular(rel_stat) is no then
+            give back {ok: no, message: "refusing to remove non-regular lock " + to_text(path)}
+        end
+        if vc_path_has_unsafe_ancestor(path) is yes then
+            give back {ok: no, message: "refusing to remove lock through a symlinked ancestor: " + to_text(path)}
         end
         set rel_current to read_lock(path)
         if rel_current.ok is yes then
@@ -3680,6 +4462,13 @@ module VectorCanvas
             if rel_owner_pid > 0 and rel_owner_pid is not pid then
                 give back {ok: no, message: "lock is owned by pid " + to_text(rel_owner_pid)}
             end
+            if session is not nothing then
+                if to_text(rel_current.owner.session) is not to_text(session) then
+                    give back {ok: no, message: "lock is owned by another session (pid " + to_text(rel_owner_pid) + ")"}
+                end
+            end
+        else if session is not nothing then
+            give back {ok: no, message: "cannot verify lock owner before release: " + rel_current.message}
         end
         try
             files.delete(path)
@@ -3693,11 +4482,15 @@ module VectorCanvas
         if vc_is_blank_text(path) then
             give back {exists: no, ok: no, stale: no, owner: nothing, message: "no lock path given"}
         end
-        if files.exists(path) is no then
+        set lks_stat to vc_path_lstat_safe(path)
+        if lks_stat is nothing then
             give back {exists: no, ok: yes, stale: no, owner: nothing, message: ""}
         end
-        if vc_path_is_directory(path) is yes then
-            give back {exists: yes, ok: no, stale: no, owner: nothing, message: "lock path is a directory"}
+        if lks_stat.is_symlink is yes or lks_stat.kind is "symlink" then
+            give back {exists: yes, ok: no, stale: no, owner: nothing, message: "lock path is a symbolic link"}
+        end
+        if vc_stat_is_regular(lks_stat) is no then
+            give back {exists: yes, ok: no, stale: no, owner: nothing, message: "lock path is not a regular file"}
         end
         set lks_current to read_lock(path)
         if lks_current.ok is no then
@@ -4548,8 +5341,9 @@ module VectorCanvas
             set rv_lock_target to to_text(rv_args[2])
         end
         set rv_pid to current_pid()
+        set rv_session to new_session(rv_pid)
         set rv_lock_path to default_lock_path(rv_lock_target)
-        set rv_acquired to acquire_lock(rv_lock_path, rv_pid, new_session(rv_pid), "/proc")
+        set rv_acquired to acquire_lock(rv_lock_path, rv_pid, rv_session, "/proc")
         if rv_acquired.ok is no then
             give back error_result(rv_acquired.message)
         end
@@ -4563,7 +5357,7 @@ module VectorCanvas
             if rv_probe.ok is no and rv_probe.kind is "parse" then
                 set rv_recovery to load_or_recover_document(rv_path)
                 if rv_recovery.ok is no then
-                    release_lock(rv_lock_path, rv_pid)
+                    release_lock(rv_lock_path, rv_pid, rv_session)
                     give back error_result(rv_recovery.message)
                 end
                 set rv_advisory to "Recovered from a corrupt diagram."
@@ -4585,7 +5379,7 @@ module VectorCanvas
         catch error of Error rv_problem
             set rv_result to error_result("Unexpected failure: " + to_text(rv_problem.message))
         end
-        set rv_released to release_lock(rv_lock_path, rv_pid)
+        set rv_released to release_lock(rv_lock_path, rv_pid, rv_session)
         if rv_released.ok is no then
             set rv_warnings to push(rv_warnings, rv_released.message)
         end

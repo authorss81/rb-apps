@@ -12,7 +12,7 @@ test "document fingerprints are deterministic and sensitive to content"
     set second to VectorCanvas.add_node(second, "A", 0, 0)
     set digest to VectorCanvas.document_digest(first)
     expect starts_with(digest, "vc-") to be yes
-    expect length(digest) to be 19
+    expect length(digest) to be 67
     expect VectorCanvas.document_digest(second) to be digest
     set renamed to VectorCanvas.rename_node(second, "n1", "B")
     expect VectorCanvas.document_digest(renamed) is not digest to be yes

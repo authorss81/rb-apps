@@ -263,8 +263,9 @@ test "digests ignore formatting and detect edge label changes"
     expect VectorCanvas.edge_signature(left.edges[0]) to be "a -> a [loop]"
     set relabeled to VectorCanvas.relabel_edge(left, "e1", "other").doc
     expect VectorCanvas.document_digest(relabeled) is not VectorCanvas.document_digest(left) to be yes
-    expect starts_with(VectorCanvas.digest_text("abc"), "") to be yes
-    expect length(VectorCanvas.digest_text("abc")) to be 16
+    expect regex.is_match(VectorCanvas.digest_text("abc"), "^[0-9a-f]+$") to be yes
+    expect length(VectorCanvas.digest_text("abc")) to be 64
+    expect VectorCanvas.digest_text("abc") is not VectorCanvas.digest_text("abd") to be yes
 
 end
 

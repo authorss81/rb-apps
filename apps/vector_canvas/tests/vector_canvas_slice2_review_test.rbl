@@ -1,0 +1,63 @@
+// Vector Canvas Slice 2 review coverage.
+//
+// Direct edge-case tests for the remaining exported helpers that were only
+// exercised through their callers: safe_sequence, vc_as_document,
+// vc_text_arguments, and the main entry point.
+
+test "safe_sequence clamps hostile counters and rejects non-numbers"
+    import VectorCanvas
+    expect VectorCanvas.safe_sequence(nothing, 7) to be 7
+    expect VectorCanvas.safe_sequence(yes, 7) to be 7
+    expect VectorCanvas.safe_sequence("bad", 7) to be 7
+    expect VectorCanvas.safe_sequence(0, 7) to be 7
+    expect VectorCanvas.safe_sequence(-5, 7) to be 7
+    expect VectorCanvas.safe_sequence(1, 7) to be 1
+    expect VectorCanvas.safe_sequence(3.9, 7) to be 3
+    expect VectorCanvas.safe_sequence("42", 7) to be 42
+    expect VectorCanvas.safe_sequence(1000000000, 7) to be 1000000000
+    expect VectorCanvas.safe_sequence(1000000001, 7) to be 7
+    expect VectorCanvas.safe_sequence("1000000000000000000000000", 7) to be 7
+    expect VectorCanvas.safe_sequence(9007199254740992, 7) to be 7
+end
+
+test "vc_as_document normalizes malformed records without sharing invalid fields"
+    import VectorCanvas
+    set fallback to VectorCanvas.vc_as_document(nothing)
+    expect fallback.title to be "Untitled"
+    expect fallback.nodes to be []
+    expect fallback.edges to be []
+    expect fallback.next_node to be 1
+    expect fallback.next_edge to be 1
+    set bad_lists to VectorCanvas.vc_as_document({title: "T", nodes: "no", edges: 5})
+    expect bad_lists.title to be "Untitled"
+    expect bad_lists.nodes to be []
+    expect bad_lists.edges to be []
+    set bad_title to VectorCanvas.vc_as_document({title: 5, nodes: [], edges: [], next_node: "12", next_edge: "bad"})
+    expect bad_title.title to be "Untitled"
+    expect bad_title.next_node to be 12
+    expect bad_title.next_edge to be 1
+    set valid to {title: "Keep", nodes: [], edges: [], next_node: 4, next_edge: 9}
+    expect VectorCanvas.vc_as_document(valid).title to be "Keep"
+    expect VectorCanvas.vc_as_document(valid).next_node to be 4
+    expect VectorCanvas.vc_as_document(valid).next_edge to be 9
+end
+
+test "vc_text_arguments rejects non-lists and safely stringifies items"
+    import VectorCanvas
+    expect VectorCanvas.vc_text_arguments(nothing) to be []
+    expect VectorCanvas.vc_text_arguments("version") to be []
+    expect VectorCanvas.vc_text_arguments(42) to be []
+    set args to VectorCanvas.vc_text_arguments(["version", 12, "ok", nothing])
+    expect args[0] to be "version"
+    expect args[1] to be "12"
+    expect args[2] to be "ok"
+    expect args[3] to be "nothing"
+    expect VectorCanvas.vc_text_arguments([]) to be []
+end
+
+test "main reports style results without raising for version and bad input"
+    import VectorCanvas
+    expect VectorCanvas.main(["version"]) is nothing to be yes
+    expect VectorCanvas.main(nothing) is nothing to be yes
+    expect VectorCanvas.main(["definitely-not-a-command"]) is nothing to be yes
+end

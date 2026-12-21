@@ -1,0 +1,303 @@
+// Vector Canvas adversarial hardening tests.
+//
+// These exercise hostile file sizes, malformed records, path attacks, lock
+// ownership, numeric snapshot ordering, drawing bounds, and strict text
+// handling. Every temporary fixture is removed before the test finishes.
+
+test "parse caps oversized text and rejects hostile edge endpoints"
+    import VectorCanvas
+    set chunks to []
+    set i to 0
+    while i < 1100
+        set chunks to push(chunks, "xxxxxxxxxxxxxxxxxxxx")
+        set i to i + 1
+    end
+    set huge_line to "title " + text.join(chunks, "")
+    set report to VectorCanvas.parse_report(huge_line)
+    expect length(report.doc.title) to be 4096
+    expect contains(text.join(report.warnings, " | "), "line is too long") to be yes
+
+    set long_id_chunks to []
+    set j to 0
+    while j < 20
+        set long_id_chunks to push(long_id_chunks, "yyyyyyyyyy")
+        set j to j + 1
+    end
+    set long_id to text.join(long_id_chunks, "")
+    set endpoint_report to VectorCanvas.parse_report("title T\nnode a 0 0 A\nedge " + long_id + " a bad\nedge a " + long_id + " bad\nedge a _ bad\n")
+    expect length(endpoint_report.doc.nodes) to be 1
+    expect length(endpoint_report.doc.edges) to be 0
+    set endpoint_warnings to text.join(endpoint_report.warnings, " | ")
+    expect contains(endpoint_warnings, "edge source id is invalid") to be yes
+    expect contains(endpoint_warnings, "edge target id is invalid") to be yes
+    expect (length(endpoint_warnings) < 600) to be yes
+    set dot_edge to VectorCanvas.parse_report("node a 0 0 A\nedge a _ bad\n")
+    expect length(dot_edge.doc.edges) to be 0
+    expect contains(text.join(dot_edge.warnings, " | "), "edge target id is invalid") to be yes
+
+end
+
+test "oversized files are rejected from metadata without reading them"
+    import VectorCanvas
+    set path to "tests/.vc_adv_huge.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set chunk_source to []
+    set k to 0
+    while k < 10000
+        set chunk_source to push(chunk_source, "a")
+        set k to k + 1
+    end
+    set block to text.join(chunk_source, "")
+    set blocks to []
+    set b to 0
+    while b < 840
+        set blocks to push(blocks, block)
+        set b to b + 1
+    end
+    set payload to text.join(blocks, "")
+    expect (length(bytes.from_text(payload)) > 8388608) to be yes
+    files.write(path, payload)
+    set status to VectorCanvas.vc_read_text_status(path)
+    expect status.ok to be no
+    expect contains(status.message, "exceeds") to be yes
+    set loaded to VectorCanvas.load_document(path)
+    expect loaded.ok to be no
+    expect loaded.kind to be "io"
+    files.delete(path)
+
+end
+
+test "malformed node and edge records never crash document helpers"
+    import VectorCanvas
+    set weird to {
+        title: 5,
+        nodes: [
+            nothing,
+            {},
+            {id: "a", label: 7, x: "bad", y: 2, width: 7, height: 3},
+            {id: "b", label: "B", x: 0, y: 0, width: 7, height: 3}
+        ],
+        edges: [
+            nothing,
+            {},
+            {id: "e1", source: 5, target: "b", label: "go"},
+            {id: "e2", source: "a", target: "ghost", label: "missing"}
+        ],
+        next_node: "bad",
+        next_edge: 3
+    }
+    set text to VectorCanvas.serialize(weird)
+    expect starts_with(text, "title Untitled") to be yes
+    expect is_text(text) to be yes
+    set issues to VectorCanvas.validate_document(weird)
+    set joined to text.join(issues, " | ")
+    expect contains(joined, "invalid id") to be yes
+    expect contains(joined, "empty label") to be yes
+    expect contains(joined, "non-finite or invalid number") to be yes
+    set map to VectorCanvas.node_map(weird)
+    expect VectorCanvas.node_from_map(map, "b").label to be "B"
+    set order to VectorCanvas.topological_order(weird)
+    expect is_list(order.order) to be yes
+    set diff to VectorCanvas.diff_documents(weird, weird)
+    expect diff.ok to be yes
+    expect diff.changes to be 0
+    expect is_text(VectorCanvas.render_ascii(weird)) to be yes
+    expect is_text(VectorCanvas.to_svg(weird)) to be yes
+    expect VectorCanvas.edge_signature(nothing) to be ""
+
+    set huge to {
+        title: "Huge",
+        nodes: [{id: "n1", label: "Huge", x: 1e300, y: 1e300, width: 1e300, height: 1e300}],
+        edges: [],
+        next_node: 2,
+        next_edge: 1
+    }
+    expect VectorCanvas.canvas_bounds(huge).width > 1000000 to be yes
+    expect VectorCanvas.render_ascii(huge) to be ""
+    expect VectorCanvas.to_svg(huge) to be ""
+    set huge_issues to text.join(VectorCanvas.validate_document(huge), " | ")
+    expect contains(huge_issues, "outside the supported coordinate range") to be yes
+    expect contains(huge_issues, "larger than the maximum box size") to be yes
+    expect (length(VectorCanvas.serialize(huge)) < 1000) to be yes
+
+end
+
+test "drawing helpers bound huge extents without hanging"
+    import VectorCanvas
+    set rows to VectorCanvas.blank_grid(5, 3)
+    expect VectorCanvas.draw_segment(rows, {x: 0, y: 1}, {x: 1000000000, y: 1}) to be rows
+    expect VectorCanvas.draw_segment(rows, {x: 0, y: 999999}, {x: 0, y: 0}) to be rows
+    set clipped to VectorCanvas.draw_segment(rows, {x: 0, y: 0}, {x: 0, y: 999999})
+    expect clipped to be ["|    ", "|    ", "|    "]
+    expect VectorCanvas.draw_segment(rows, {x: "bad", y: 0}, {x: 0, y: 0}) to be rows
+    expect VectorCanvas.draw_path(rows, [{x: 0, y: 1}, {x: 999999999, y: 1}], ">") to be rows
+    expect VectorCanvas.draw_path(rows, nothing, ">") to be rows
+    expect VectorCanvas.draw_path(rows, [], ">") to be rows
+    expect VectorCanvas.segment_cells([], {x: 0, y: 0}, {x: 999999999, y: 0}, 1) to be []
+    expect VectorCanvas.path_cells([], [{x: 0, y: 0}, {x: 999999999, y: 0}], ">", 1) to be []
+    expect VectorCanvas.cell_add([], 999999999, 0, "x", 1, 1) to be []
+    expect VectorCanvas.cell_add([], 0, 0, "x", 1, 999) to be []
+    set huge_node to {id: "n1", label: "X", x: 0, y: 0, width: 999999, height: 999999}
+    expect VectorCanvas.draw_box(rows, huge_node, 0, 0) to be rows
+    expect VectorCanvas.draw_box(rows, huge_node, 999999999, 0) to be rows
+    expect VectorCanvas.box_cells([], huge_node, 0, 0) to be []
+    expect VectorCanvas.box_cells([], huge_node, 999999999, 0) to be []
+    expect VectorCanvas.blank_grid(1000000000, 2) to be []
+    expect VectorCanvas.spaces(1000000000) to be ""
+    expect VectorCanvas.rows_set(rows, 999999999, 0, "X") to be rows
+    expect VectorCanvas.text_slice_display("abc", 999999999, 999999999) to be ""
+    expect VectorCanvas.join_range(["a", "b"], "bad", 2) to be ""
+    expect VectorCanvas.point_is_finite({x: 1e300, y: 0}) to be no
+    expect VectorCanvas.is_finite_number(1e300) to be yes
+    expect VectorCanvas.is_finite_number("1e300") to be no
+
+end
+
+test "display helpers keep leading combining marks and strict characters"
+    import VectorCanvas
+    set combining to bytes.text([204, 129])
+    expect VectorCanvas.utf8_char_list("") to be []
+    expect VectorCanvas.utf8_char_list("a日") to be ["a", "日"]
+    set leading to VectorCanvas.display_chunks(combining)
+    expect length(leading) to be 1
+    expect leading[0].text to be combining
+    expect leading[0].width to be 0
+    set mixed to VectorCanvas.display_chunks(combining + "e")
+    expect length(mixed) to be 1
+    expect mixed[0].text to be combining + "e"
+    expect mixed[0].width to be 1
+    expect VectorCanvas.text_display_width(combining) to be 0
+
+end
+
+test "atomic writes and locks refuse symlinks and special files"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set target to fixture + "/target.txt"
+    set link to fixture + "/link.txt"
+    set dangling to fixture + "/dangling.txt"
+    set linkdir to fixture + "/linkdir"
+    expect files.read(target) to be "original\n"
+    set read_link to VectorCanvas.vc_read_text_status(link)
+    expect read_link.ok to be no
+    expect contains(read_link.message, "symbolic link") to be yes
+    set read_dangling to VectorCanvas.vc_read_text_status(dangling)
+    expect read_dangling.ok to be no
+    set write_link to VectorCanvas.write_text_atomic(link, "evil")
+    expect write_link.ok to be no
+    expect contains(write_link.error, "symbolic link") to be yes
+    expect files.read(target) to be "original\n"
+    set write_dangling to VectorCanvas.write_text_atomic(dangling, "evil")
+    expect write_dangling.ok to be no
+    expect VectorCanvas.write_text_atomic(linkdir + "/created.txt", "evil").ok to be no
+    expect files.exists(fixture + "/created.txt") to be no
+    set pid to VectorCanvas.current_pid()
+    set lock_link to VectorCanvas.acquire_lock(link, pid, "link-session", "/proc")
+    expect lock_link.ok to be no
+    expect contains(lock_link.message, "not a regular file") to be yes
+    expect VectorCanvas.lock_status(link, "/proc").ok to be no
+    expect VectorCanvas.release_lock(link, pid, "link-session").ok to be no
+    expect files.read(target) to be "original\n"
+
+    set temp_path to "tests/.vc_adv_atomic.txt"
+    if files.exists(temp_path) then
+        files.delete(temp_path)
+    end
+    expect VectorCanvas.write_text_atomic(temp_path, "first").ok to be yes
+    expect files.read(temp_path) to be "first"
+    expect VectorCanvas.write_text_atomic(temp_path, "second").ok to be yes
+    expect files.read(temp_path) to be "second"
+    files.delete(temp_path)
+    if files.exists("/dev/null") then
+        expect VectorCanvas.vc_read_text_status("/dev/null").ok to be no
+        expect VectorCanvas.write_text_atomic("/dev/null", "x").ok to be no
+    end
+
+end
+
+test "locks are exclusive and releases verify pid and session"
+    import VectorCanvas
+    set path to "tests/.vc_adv_lock.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to VectorCanvas.current_pid()
+    set first to VectorCanvas.acquire_lock(path, pid, "session-one", "/proc")
+    expect first.ok to be yes
+    expect contains(files.read(path), "session-one") to be yes
+    set same_session to VectorCanvas.acquire_lock(path, pid, "session-one", "/proc")
+    expect same_session.ok to be yes
+    expect same_session.acquired to be yes
+    set other_session to VectorCanvas.acquire_lock(path, pid, "session-two", "/proc")
+    expect other_session.ok to be no
+    if pid > 0 then
+        expect contains(other_session.message, "already using") to be yes
+    end
+    set wrong_release to VectorCanvas.release_lock(path, pid, "session-two")
+    expect wrong_release.ok to be no
+    expect contains(wrong_release.message, "session") to be yes
+    expect files.exists(path) to be yes
+    set foreign_release to VectorCanvas.release_lock(path, pid + 1, "session-one")
+    expect foreign_release.ok to be no
+    expect contains(foreign_release.message, "owned by pid") to be yes
+    set released to VectorCanvas.release_lock(path, pid, "session-one")
+    expect released.ok to be yes
+    expect files.exists(path) to be no
+    expect VectorCanvas.release_lock(path, pid, "session-one").ok to be yes
+    set stale_lock to {pid: 999999, session: "dead", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}
+    files.write(path, json.stringify(stale_lock))
+    set reclaimed to VectorCanvas.acquire_lock(path, pid, "fresh-session", "/proc")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect VectorCanvas.release_lock(path, pid, "fresh-session").ok to be yes
+    expect files.exists(path) to be no
+
+end
+
+test "snapshot discovery sorts timestamps numerically and prunes oldest"
+    import VectorCanvas
+    set path to "tests/.vc_adv_order.txt"
+    set prefix to ".vc_adv_order.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set n1 to "tests/" + prefix + "1-999999999"
+    set n2 to "tests/" + prefix + "2-000000001"
+    set n2b to "tests/" + prefix + "2-000000001-1"
+    set n10 to "tests/" + prefix + "10-000000000"
+    files.write(n10, "ten")
+    files.write(n2b, "two-b")
+    files.write(n2, "two")
+    files.write(n1, "one")
+    set names to VectorCanvas.list_snapshots(path)
+    expect names to be [n1, n2, n2b, n10]
+    expect VectorCanvas.resolve_snapshot(path, "oldest") to be n1
+    expect VectorCanvas.resolve_snapshot(path, "latest") to be n10
+    expect VectorCanvas.resolve_snapshot(path, "1") to be n2
+    set pruned to VectorCanvas.prune_snapshots(path, 2)
+    expect pruned.removed to be 2
+    expect files.exists(n1) to be no
+    expect files.exists(n2) to be no
+    expect files.exists(n2b) to be yes
+    expect files.exists(n10) to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+
+end
+
+test "digest_text uses the documented domain separated sha256 vector"
+    import VectorCanvas
+    expect VectorCanvas.digest_text("abc") to be "0bae680f8a7fc8763b9ee30676bc383c4011e61d5978f27aa17442d9f13a6cba"
+    set doc to VectorCanvas.new_document("D")
+    set digest to VectorCanvas.document_digest(doc)
+    expect starts_with(digest, "vc-") to be yes
+    expect length(digest) to be 67
+
+end
