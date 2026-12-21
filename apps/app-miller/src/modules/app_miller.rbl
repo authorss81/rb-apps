@@ -12,7 +12,9 @@ module app_miller
     constant APP_VERSION to "0.1.0"
     constant AM_MAX_PUT_BYTES to 16777216
     constant AM_MAX_PUT_VALUES to 100000
-    constant AM_MAX_SORT_ROWS to 10000
+    // Aligned with miller_io.MI_MAX_RECORDS / MI_MAX_CELLS so parser-accepted
+    // tables are not rejected by an arbitrary smaller sort-only cap.
+    constant AM_MAX_SORT_ROWS to 100000
     constant AM_MAX_SORT_CELLS to 100000
     constant AM_MAX_PUT_EVAL_STEPS to 200000
     constant AM_MAX_VERBS to 32
@@ -27,9 +29,13 @@ module app_miller
     constant AM_MAX_FIELD_RESOLVE_WORK to 1000000
     constant AM_MAX_VALIDATION_ERRORS to 32
     constant AM_MAX_VALIDATION_ERROR_BYTES to 4096
-    constant AM_MAX_SORT_COMPARISONS to 200000
+    constant AM_MAX_SORT_COMPARISONS to 2000000
     constant AM_MAX_SORT_COMPARE_BYTES to 262144
     constant AM_MAX_SORT_KEY_WORK to 1048576
+    // One aggregate sort work budget covering key validation/encoding plus
+    // comparison bytes, so callers cannot consume the per-phase limits
+    // independently in a single sort operation.
+    constant AM_MAX_SORT_WORK to 1048576
 
     to am_list_contains(lf_am_list_contains_values, lf_am_list_contains_wanted)
         for each lf_am_list_contains_value in lf_am_list_contains_values
@@ -53,7 +59,7 @@ module app_miller
 
     to am_sanitize_message(lf_am_sanitize_message_value)
         import miller_io
-        give back miller_io.mi_sanitize_text(to_text(lf_am_sanitize_message_value), 512)
+        give back miller_io.mi_sanitize_text(lf_am_sanitize_message_value, 512)
     end
 
     // Append a bounded, sanitized validation message. Both the error count and
@@ -237,6 +243,9 @@ module app_miller
     end
 
     to am_record_has_string(lf_am_record_has_string_record, lf_am_record_has_string_key)
+        if is_record(lf_am_record_has_string_record) is no or is_text(lf_am_record_has_string_key) is no then
+            give back no
+        end
         if app_miller.am_list_contains(keys(lf_am_record_has_string_record), lf_am_record_has_string_key) is no then
             give back no
         end
@@ -245,6 +254,9 @@ module app_miller
     end
 
     to am_record_has_bool(lf_am_record_has_bool_record, lf_am_record_has_bool_key)
+        if is_record(lf_am_record_has_bool_record) is no or is_text(lf_am_record_has_bool_key) is no then
+            give back no
+        end
         if app_miller.am_list_contains(keys(lf_am_record_has_bool_record), lf_am_record_has_bool_key) is no then
             give back no
         end
@@ -578,6 +590,7 @@ module app_miller
     to am_default_options()
         give back {
             input: "",
+            stdin_path: "",
             output: "",
             input_format: "auto",
             output_format: "auto",
@@ -2242,13 +2255,21 @@ module app_miller
         set lf_am_sort_rows_work to []
         set lf_am_sort_rows_index to 0
         for each lf_am_sort_rows_row in lf_am_sort_rows_rows
-            set lf_am_sort_rows_keys_result to app_miller.am_sort_row_keys_budgeted(lf_am_sort_rows_row, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_ignore_case, AM_MAX_SORT_KEY_WORK - lf_am_sort_rows_key_work)
+            set lf_am_sort_rows_key_remaining to AM_MAX_SORT_KEY_WORK - lf_am_sort_rows_key_work
+            set lf_am_sort_rows_total_remaining to AM_MAX_SORT_WORK - lf_am_sort_rows_key_work - lf_am_sort_rows_compared_bytes
+            if lf_am_sort_rows_total_remaining < lf_am_sort_rows_key_remaining then
+                set lf_am_sort_rows_key_remaining to lf_am_sort_rows_total_remaining
+            end
+            set lf_am_sort_rows_keys_result to app_miller.am_sort_row_keys_budgeted(lf_am_sort_rows_row, lf_am_sort_rows_indexes, lf_am_sort_rows_flags, lf_am_sort_rows_ignore_case, lf_am_sort_rows_key_remaining)
             if lf_am_sort_rows_keys_result.ok is no then
                 give back {ok: no, rows: [], message: "sort: record " + to_text(lf_am_sort_rows_index + 1) + ": key scan work budget exceeded (max " + to_text(AM_MAX_SORT_KEY_WORK) + " work units): " + lf_am_sort_rows_keys_result.message}
             end
             set lf_am_sort_rows_key_work to lf_am_sort_rows_key_work + lf_am_sort_rows_keys_result.work
             if lf_am_sort_rows_key_work > AM_MAX_SORT_KEY_WORK then
                 give back {ok: no, rows: [], message: "sort: key scan work budget exceeded (max " + to_text(AM_MAX_SORT_KEY_WORK) + " work units)"}
+            end
+            if lf_am_sort_rows_key_work + lf_am_sort_rows_compared_bytes > AM_MAX_SORT_WORK then
+                give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(AM_MAX_SORT_WORK) + " work units)"}
             end
             set lf_am_sort_rows_keys to lf_am_sort_rows_keys_result.keys
             append("lf_am_sort_rows_work", {row: lf_am_sort_rows_row, seq: lf_am_sort_rows_index, groups: lf_am_sort_rows_keys.groups, numbers: lf_am_sort_rows_keys.numbers, texts: lf_am_sort_rows_keys.texts, key_bytes: lf_am_sort_rows_keys.key_bytes})
@@ -2275,13 +2296,21 @@ module app_miller
                         give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(AM_MAX_SORT_COMPARISONS) + ")"}
                     end
                     set lf_am_sort_rows_comparisons to lf_am_sort_rows_comparisons + 1
-                    set lf_am_sort_rows_compared to app_miller.am_compare_decorated_rows_trusted(lf_am_sort_rows_work[lf_am_sort_rows_left], lf_am_sort_rows_work[lf_am_sort_rows_right], lf_am_sort_rows_flags, lf_am_sort_rows_reverse, AM_MAX_SORT_COMPARE_BYTES - lf_am_sort_rows_compared_bytes)
+                    set lf_am_sort_rows_compare_remaining to AM_MAX_SORT_COMPARE_BYTES - lf_am_sort_rows_compared_bytes
+                    set lf_am_sort_rows_total_remaining to AM_MAX_SORT_WORK - lf_am_sort_rows_key_work - lf_am_sort_rows_compared_bytes
+                    if lf_am_sort_rows_total_remaining < lf_am_sort_rows_compare_remaining then
+                        set lf_am_sort_rows_compare_remaining to lf_am_sort_rows_total_remaining
+                    end
+                    set lf_am_sort_rows_compared to app_miller.am_compare_decorated_rows_trusted(lf_am_sort_rows_work[lf_am_sort_rows_left], lf_am_sort_rows_work[lf_am_sort_rows_right], lf_am_sort_rows_flags, lf_am_sort_rows_reverse, lf_am_sort_rows_compare_remaining)
                     if lf_am_sort_rows_compared.ok is no then
                         give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(AM_MAX_SORT_COMPARE_BYTES) + " bytes): " + lf_am_sort_rows_compared.message}
                     end
                     set lf_am_sort_rows_compared_bytes to lf_am_sort_rows_compared_bytes + lf_am_sort_rows_compared.bytes
                     if lf_am_sort_rows_compared_bytes > AM_MAX_SORT_COMPARE_BYTES then
                         give back {ok: no, rows: [], message: "sort: comparison work budget exceeded (max " + to_text(AM_MAX_SORT_COMPARE_BYTES) + " bytes)"}
+                    end
+                    if lf_am_sort_rows_key_work + lf_am_sort_rows_compared_bytes > AM_MAX_SORT_WORK then
+                        give back {ok: no, rows: [], message: "sort: total work budget exceeded (max " + to_text(AM_MAX_SORT_WORK) + " work units)"}
                     end
                     set lf_am_sort_rows_comparison to lf_am_sort_rows_compared.cmp
                     if lf_am_sort_rows_comparison <= 0 then
@@ -2493,6 +2522,15 @@ module app_miller
     end
 
     // ---- input and output ------------------------------------------------
+    to am_read_text_with_stdin(lf_am_read_text_stdin_path, lf_am_read_text_stdin_target)
+        import miller_io
+        set lf_am_read_text_read to miller_io.mi_read_input_text_with_stdin(lf_am_read_text_stdin_path, lf_am_read_text_stdin_target)
+        if lf_am_read_text_read.ok is no then
+            give back {ok: no, text: "", message: am_sanitize_message(lf_am_read_text_read.message)}
+        end
+        give back {ok: yes, text: lf_am_read_text_read.text, message: ""}
+    end
+
     to am_read_text(lf_am_read_text_path)
         import miller_io
         set lf_am_read_text_read to miller_io.mi_read_input_text(lf_am_read_text_path)
@@ -2631,7 +2669,7 @@ module app_miller
         // Read the input exactly once. Sniffing and parsing both consume this
         // immutable snapshot, so a concurrently swapped path or symlink cannot
         // make the parser see bytes different from the validated content.
-        set lf_am_load_table_read to am_read_text(lf_am_load_table_options.input)
+        set lf_am_load_table_read to am_read_text_with_stdin(lf_am_load_table_options.input, lf_am_load_table_options.stdin_path)
         if lf_am_load_table_read.ok is no then
             give back {ok: no, table: nothing, format: "csv", message: am_sanitize_message(lf_am_load_table_read.message)}
         end
@@ -2718,16 +2756,16 @@ module app_miller
             end
             set lf_am_finish_written to miller_io.mi_write_file_atomic(lf_am_finish_options.output, lf_am_finish_payload)
             if lf_am_finish_written.ok is no then
-                give back {ok: no, output: "", message: lf_am_finish_written.message}
+                give back {ok: no, output: "", message: lf_am_finish_written.message, mode_verified: no, mode_message: lf_am_finish_written.message}
             end
-            give back {ok: yes, output: "", message: ""}
+            give back {ok: yes, output: "", message: "", mode_verified: lf_am_finish_written.mode_verified, mode_message: lf_am_finish_written.mode_message}
         end
-        give back {ok: yes, output: lf_am_finish_rendered, message: ""}
+        give back {ok: yes, output: lf_am_finish_rendered, message: "", mode_verified: yes, mode_message: ""}
     end
 
     // ---- entry points ----------------------------------------------------
-    to am_run_command_inner(lf_run_command_args)
-        set lf_run_command_options to am_parse_args(lf_run_command_args)
+    to am_execute_command(lf_run_command_options)
+        import miller_io
         if length(lf_run_command_options.errors) > 0 then
             give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_options.errors, "; "))}
         end
@@ -2766,7 +2804,14 @@ module app_miller
         if lf_run_command_finished.ok is no then
             give back {ok: no, output: "", message: lf_run_command_finished.message}
         end
-        give back {ok: yes, output: lf_run_command_finished.output, message: "", table: lf_run_command_table, format: lf_run_command_output_format}
+        set lf_run_command_mode_verified to miller_io.mi_record_field(lf_run_command_finished, "mode_verified", yes)
+        set lf_run_command_mode_message to miller_io.mi_record_field(lf_run_command_finished, "mode_message", "")
+        give back {ok: yes, output: lf_run_command_finished.output, message: "", table: lf_run_command_table, format: lf_run_command_output_format, mode_verified: lf_run_command_mode_verified, mode_message: lf_run_command_mode_message}
+    end
+
+    to am_run_command_inner(lf_run_command_args)
+        set lf_run_command_options to am_parse_args(lf_run_command_args)
+        give back am_execute_command(lf_run_command_options)
     end
 
     to run_command(lf_run_command_args)
@@ -2778,6 +2823,25 @@ module app_miller
             give back lf_run_command_result
         catch error of Error lf_run_command_problem
             give back {ok: no, output: "", message: am_error_text(lf_run_command_problem)}
+        end
+    end
+
+    // Test seam: run a command with standard input redirected to a controlled
+    // regular file (or /dev/null). Production callers use run_command.
+    to am_run_command_with_stdin(lf_run_command_stdin_args, lf_run_command_stdin_target)
+        try
+            set lf_run_command_stdin_options to am_parse_args(lf_run_command_stdin_args)
+            set lf_run_command_stdin_options.stdin_path to lf_run_command_stdin_target
+            if length(lf_run_command_stdin_options.errors) > 0 then
+                give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_stdin_options.errors, "; "))}
+            end
+            set lf_run_command_stdin_result to am_execute_command(lf_run_command_stdin_options)
+            if lf_run_command_stdin_result.ok is no then
+                set lf_run_command_stdin_result.message to am_sanitize_message(lf_run_command_stdin_result.message)
+            end
+            give back lf_run_command_stdin_result
+        catch error of Error lf_run_command_stdin_problem
+            give back {ok: no, output: "", message: am_error_text(lf_run_command_stdin_problem)}
         end
     end
 

@@ -184,6 +184,12 @@ module miller_expr
                         break
                     end
                 end
+                if lf_me_tokenize_i < length(lf_me_tokenize_text) then
+                    set lf_me_tokenize_next to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
+                    if lf_me_tokenize_next is "." or me_is_ident_start(lf_me_tokenize_next) is yes then
+                        give back {ok: no, tokens: [], message: "malformed numeric literal '" + miller_io.mi_sanitize_text(text.slice(lf_me_tokenize_text, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start), 64) + "'"}
+                    end
+                end
                 set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "num", text.slice(lf_me_tokenize_text, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
             else if me_is_ident_start(lf_me_tokenize_ch) then
                 set lf_me_tokenize_start to lf_me_tokenize_i
@@ -237,7 +243,10 @@ module miller_expr
                 end
             end
         end
-        if length(lf_me_tokenize_tokens) >= ME_MAX_TOKENS then
+        // The loop above permits exactly ME_MAX_TOKENS real tokens (it rejects
+        // only before pushing token number ME_MAX_TOKENS + 1). Do not use >=
+        // here or the documented maximum would silently become one less.
+        if length(lf_me_tokenize_tokens) > ME_MAX_TOKENS then
             give back {ok: no, tokens: [], message: "expression has too many tokens (max " + to_text(ME_MAX_TOKENS) + ")"}
         end
         set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "eof", "")
@@ -387,33 +396,15 @@ module miller_expr
                 if lf_me_parse_expression_tok.kind is "num" then
                     set lf_me_parse_expression_num to miller_io.mi_parse_number_text(lf_me_parse_expression_tok.value)
                     if lf_me_parse_expression_num.ok is no then
+                        // Every literal, including extreme magnitudes such as
+                        // 1e300 or 1e308, must be an exact safe integer (or an
+                        // exact bounded decimal). No magnitude carve-out is
+                        // permitted: a rounded double must never enter an
+                        // expression or comparison.
                         if contains(lf_me_parse_expression_num.message, "exceeds safe integer range") then
-                            // Reject integral literals outside the safe integer
-                            // range at parse time instead of rounding them to a
-                            // double; comparisons and transforms must not see
-                            // a silently corrupted precision-boundary value.
-                            // Extreme magnitudes (>= 1e300) are retained only so
-                            // arithmetic overflow can still report non-finite
-                            // results rather than a safe-range literal error.
-                            set lf_me_parse_expression_extreme to no
-                            set lf_me_parse_expression_extreme_value to nothing
-                            try
-                                set lf_me_parse_expression_extreme_value to to_number(lf_me_parse_expression_tok.value)
-                            catch error of Error lf_me_parse_expression_extreme_problem
-                                set lf_me_parse_expression_extreme_value to nothing
-                            end
-                            if is_number(lf_me_parse_expression_extreme_value) and miller_io.mi_is_finite_number(lf_me_parse_expression_extreme_value) then
-                                if lf_me_parse_expression_extreme_value >= 1e300 or lf_me_parse_expression_extreme_value <= 0 - 1e300 then
-                                    set lf_me_parse_expression_extreme to yes
-                                    set lf_me_parse_expression_num to {ok: yes, value: lf_me_parse_expression_extreme_value, message: ""}
-                                end
-                            end
-                            if lf_me_parse_expression_extreme is no then
-                                give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "invalid number '" + miller_io.mi_sanitize_text(lf_me_parse_expression_tok.value, 64) + "': cannot read as an exact integer: integer result exceeds safe integer range"}
-                            end
-                        else
-                            give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "invalid number '" + miller_io.mi_sanitize_text(lf_me_parse_expression_tok.value, 64) + "': " + miller_io.mi_sanitize_text(lf_me_parse_expression_num.message, 160)}
+                            give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "invalid number '" + miller_io.mi_sanitize_text(lf_me_parse_expression_tok.value, 64) + "': cannot read as an exact integer: integer result exceeds safe integer range (numeric result is not finite)"}
                         end
+                        give back {ok: no, node: nothing, next: lf_me_parse_expression_i, message: "invalid number '" + miller_io.mi_sanitize_text(lf_me_parse_expression_tok.value, 64) + "': " + miller_io.mi_sanitize_text(lf_me_parse_expression_num.message, 160)}
                     end
                     set lf_me_parse_expression_values to push(lf_me_parse_expression_values, {kind: "num", value: lf_me_parse_expression_num.value})
                     set lf_me_parse_expression_i to lf_me_parse_expression_i + 1
@@ -726,20 +717,41 @@ module miller_expr
         give back -1
     end
 
+    to me_truthy_checked(lf_me_truthy_checked_value)
+        import miller_io
+        if lf_me_truthy_checked_value is nothing then
+            give back {ok: yes, value: no, message: ""}
+        end
+        if is_text(lf_me_truthy_checked_value) then
+            if lf_me_truthy_checked_value is "" then
+                give back {ok: yes, value: no, message: ""}
+            end
+            set lf_me_truthy_checked_parsed to me_as_number(lf_me_truthy_checked_value)
+            if lf_me_truthy_checked_parsed.ok is no then
+                give back {ok: no, value: no, message: "cannot use text as a boolean condition; compare explicitly with true/false or number()"}
+            end
+            give back {ok: yes, value: lf_me_truthy_checked_parsed.value is not 0, message: ""}
+        end
+        if is_number(lf_me_truthy_checked_value) then
+            if miller_io.mi_is_finite_number(lf_me_truthy_checked_value) is no then
+                give back {ok: no, value: no, message: "cannot use a non-finite number as a boolean condition"}
+            end
+            give back {ok: yes, value: lf_me_truthy_checked_value is not 0, message: ""}
+        end
+        if lf_me_truthy_checked_value is yes or lf_me_truthy_checked_value is no then
+            give back {ok: yes, value: lf_me_truthy_checked_value, message: ""}
+        end
+        give back {ok: no, value: no, message: "cannot use this value as a boolean condition"}
+    end
+
+    // Legacy boolean wrapper retained for direct API callers. It fails closed
+    // through an assert instead of silently coercing text truthiness.
     to me_truthy(lf_me_truthy_value)
-        if lf_me_truthy_value is nothing then
-            give back no
+        set lf_me_truthy_result to me_truthy_checked(lf_me_truthy_value)
+        if lf_me_truthy_result.ok is no then
+            assert({truthiness_failed: yes}, "me_truthy failed: " + to_text(lf_me_truthy_result.message))
         end
-        if lf_me_truthy_value is no then
-            give back no
-        end
-        if is_text(lf_me_truthy_value) then
-            give back lf_me_truthy_value is not ""
-        end
-        if is_number(lf_me_truthy_value) then
-            give back lf_me_truthy_value is not 0
-        end
-        give back yes
+        give back lf_me_truthy_result.value
     end
 
     // Charge evaluation work for byte-sized string operations. A single AST
@@ -961,6 +973,11 @@ module miller_expr
         else
             set lf_me_decimal_from_value_digits to text.slice(lf_me_decimal_from_value_body, 0, lf_me_decimal_from_value_e)
             set lf_me_decimal_from_value_exp_text to text.slice(lf_me_decimal_from_value_body, lf_me_decimal_from_value_e + 1, length(lf_me_decimal_from_value_body) - lf_me_decimal_from_value_e - 1)
+            // Reject an out-of-range exponent from the text itself instead of
+            // converting arbitrary digits with to_number.
+            if miller_io.mi_exponent_digits_within_range(lf_me_decimal_from_value_exp_text) is no then
+                give back {ok: no, sign: 1, digits: "", exp: 0, message: "decimal exponent is out of range (max " + to_text(ME_MAX_DECIMAL_EXPONENT) + ")"}
+            end
             try
                 set lf_me_decimal_from_value_exp to to_number(lf_me_decimal_from_value_exp_text)
             catch error of Error lf_me_decimal_from_value_exp_problem
@@ -1205,7 +1222,20 @@ module miller_expr
         if starts_with(lf_me_decimal_result_magnitude, "-") then
             set lf_me_decimal_result_magnitude to text.slice(lf_me_decimal_result_magnitude, 1, length(lf_me_decimal_result_magnitude) - 1)
         end
-        if text.index_of(lf_me_decimal_result_magnitude, ".") is nothing then
+        // Normalize any integral decimal form (for example 9007199254740992.0
+        // or 0.0) to its integer magnitude before enforcing the safe-integer
+        // boundary, so dot/exponent spellings cannot skip the guard.
+        set lf_me_decimal_result_dot to text.index_of(lf_me_decimal_result_magnitude, ".")
+        if lf_me_decimal_result_dot is not nothing then
+            set lf_me_decimal_result_int_part to text.slice(lf_me_decimal_result_magnitude, 0, lf_me_decimal_result_dot)
+            set lf_me_decimal_result_frac_part to text.slice(lf_me_decimal_result_magnitude, lf_me_decimal_result_dot + 1, length(lf_me_decimal_result_magnitude) - lf_me_decimal_result_dot - 1)
+            if text.replace(lf_me_decimal_result_frac_part, "0", "") is "" then
+                set lf_me_decimal_result_magnitude to lf_me_decimal_result_int_part
+            else
+                set lf_me_decimal_result_magnitude to ""
+            end
+        end
+        if lf_me_decimal_result_magnitude is not "" then
             while length(lf_me_decimal_result_magnitude) > 1 and starts_with(lf_me_decimal_result_magnitude, "0")
                 set lf_me_decimal_result_magnitude to text.slice(lf_me_decimal_result_magnitude, 1, length(lf_me_decimal_result_magnitude) - 1)
             end
@@ -1766,7 +1796,11 @@ module miller_expr
     to me_numeric_unary(lf_me_numeric_unary_op, lf_me_numeric_unary_value)
         import miller_io
         if lf_me_numeric_unary_op is "!" then
-            give back {ok: yes, value: not me_truthy(lf_me_numeric_unary_value), message: ""}
+            set lf_me_numeric_unary_truthy to me_truthy_checked(lf_me_numeric_unary_value)
+            if lf_me_numeric_unary_truthy.ok is no then
+                give back {ok: no, value: 0, message: lf_me_numeric_unary_truthy.message}
+            end
+            give back {ok: yes, value: not lf_me_numeric_unary_truthy.value, message: ""}
         end
         set lf_me_numeric_unary_number to me_as_number(lf_me_numeric_unary_value)
         if lf_me_numeric_unary_number.ok is no then
@@ -1876,6 +1910,26 @@ module miller_expr
             give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
         end
         give back {ok: yes, value: lf_me_check_value_size_value, message: ""}
+    end
+
+    // Pre-allocation guard for text concatenation. It measures the operands
+    // and proves the projected size fits ME_MAX_VALUE_BYTES before the joined
+    // string is materialized, so a chain of near-limit intermediates cannot
+    // allocate an oversized value and only fail at the final check. Returns
+    // the projected byte count, or -1 when the result would be too large.
+    to me_concat_projected_bytes(lf_me_concat_projected_bytes_left, lf_me_concat_projected_bytes_right)
+        if is_text(lf_me_concat_projected_bytes_left) is no or is_text(lf_me_concat_projected_bytes_right) is no then
+            give back -1
+        end
+        set lf_me_concat_projected_bytes_left_bytes to length(bytes.from_text(lf_me_concat_projected_bytes_left))
+        if lf_me_concat_projected_bytes_left_bytes > ME_MAX_VALUE_BYTES then
+            give back -1
+        end
+        set lf_me_concat_projected_bytes_right_bytes to length(bytes.from_text(lf_me_concat_projected_bytes_right))
+        if lf_me_concat_projected_bytes_right_bytes > ME_MAX_VALUE_BYTES - lf_me_concat_projected_bytes_left_bytes then
+            give back -1
+        end
+        give back lf_me_concat_projected_bytes_left_bytes + lf_me_concat_projected_bytes_right_bytes
     end
 
     to me_value_work_steps(lf_me_value_work_steps_value)
@@ -2201,8 +2255,8 @@ module miller_expr
             end
             set lf_me_apply_binary_left_text to lf_me_apply_binary_left_result.value
             set lf_me_apply_binary_right_text to lf_me_apply_binary_right_result.value
-            set lf_me_apply_binary_bytes to length(bytes.from_text(lf_me_apply_binary_left_text)) + length(bytes.from_text(lf_me_apply_binary_right_text))
-            if lf_me_apply_binary_bytes > ME_MAX_VALUE_BYTES then
+            set lf_me_apply_binary_bytes to me_concat_projected_bytes(lf_me_apply_binary_left_text, lf_me_apply_binary_right_text)
+            if lf_me_apply_binary_bytes < 0 then
                 give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
             end
             set lf_me_apply_binary_joined to lf_me_apply_binary_left_text + lf_me_apply_binary_right_text
@@ -2264,8 +2318,8 @@ module miller_expr
             end
             set lf_me_apply_binary_left_text to lf_me_apply_binary_left_result.value
             set lf_me_apply_binary_right_text to lf_me_apply_binary_right_result.value
-            set lf_me_apply_binary_bytes to length(bytes.from_text(lf_me_apply_binary_left_text)) + length(bytes.from_text(lf_me_apply_binary_right_text))
-            if lf_me_apply_binary_bytes > ME_MAX_VALUE_BYTES then
+            set lf_me_apply_binary_bytes to me_concat_projected_bytes(lf_me_apply_binary_left_text, lf_me_apply_binary_right_text)
+            if lf_me_apply_binary_bytes < 0 then
                 give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
             end
             set lf_me_apply_binary_joined to lf_me_apply_binary_left_text + lf_me_apply_binary_right_text
@@ -2343,7 +2397,11 @@ module miller_expr
                     if lf_me_eval_index < 0 or lf_me_eval_index >= length(lf_me_eval_row) then
                         set lf_me_eval_results to push(lf_me_eval_results, nothing)
                     else
-                        set lf_me_eval_results to push(lf_me_eval_results, lf_me_eval_row[lf_me_eval_index])
+                        set lf_me_eval_field_value to lf_me_eval_row[lf_me_eval_index]
+                        if is_number(lf_me_eval_field_value) and miller_io.mi_is_finite_number(lf_me_eval_field_value) is no then
+                            give back {ok: no, value: 0, message: "expression input contains a non-finite number", steps: lf_me_eval_steps}
+                        end
+                        set lf_me_eval_results to push(lf_me_eval_results, lf_me_eval_field_value)
                     end
                 else if lf_me_eval_kind is "unary" then
                     set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "after_unary", op: lf_me_eval_node.op})
@@ -2429,7 +2487,11 @@ module miller_expr
                     give back {ok: no, value: 0, message: "missing expression operand"}
                 end
                 set lf_me_eval_results to lf_me_eval_popped.rest
-                if me_truthy(lf_me_eval_popped.item) is no then
+                set lf_me_eval_truthy to me_truthy_checked(lf_me_eval_popped.item)
+                if lf_me_eval_truthy.ok is no then
+                    give back {ok: no, value: 0, message: lf_me_eval_truthy.message, steps: lf_me_eval_steps}
+                end
+                if lf_me_eval_truthy.value is no then
                     set lf_me_eval_results to push(lf_me_eval_results, no)
                 else
                     set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "after_bool_result", negate: no})
@@ -2441,7 +2503,11 @@ module miller_expr
                     give back {ok: no, value: 0, message: "missing expression operand"}
                 end
                 set lf_me_eval_results to lf_me_eval_popped.rest
-                if me_truthy(lf_me_eval_popped.item) is yes then
+                set lf_me_eval_truthy to me_truthy_checked(lf_me_eval_popped.item)
+                if lf_me_eval_truthy.ok is no then
+                    give back {ok: no, value: 0, message: lf_me_eval_truthy.message, steps: lf_me_eval_steps}
+                end
+                if lf_me_eval_truthy.value is yes then
                     set lf_me_eval_results to push(lf_me_eval_results, yes)
                 else
                     set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "after_bool_result", negate: no})
@@ -2452,14 +2518,22 @@ module miller_expr
                 if lf_me_eval_popped.ok is no then
                     give back {ok: no, value: 0, message: "missing expression operand"}
                 end
-                set lf_me_eval_results to push(lf_me_eval_popped.rest, me_truthy(lf_me_eval_popped.item))
+                set lf_me_eval_truthy to me_truthy_checked(lf_me_eval_popped.item)
+                if lf_me_eval_truthy.ok is no then
+                    give back {ok: no, value: 0, message: lf_me_eval_truthy.message, steps: lf_me_eval_steps}
+                end
+                set lf_me_eval_results to push(lf_me_eval_popped.rest, lf_me_eval_truthy.value)
             else if lf_me_eval_task.kind is "after_if_cond" then
                 set lf_me_eval_popped to me_stack_pop(lf_me_eval_results)
                 if lf_me_eval_popped.ok is no then
                     give back {ok: no, value: 0, message: "missing expression operand"}
                 end
                 set lf_me_eval_results to lf_me_eval_popped.rest
-                if me_truthy(lf_me_eval_popped.item) is yes then
+                set lf_me_eval_truthy to me_truthy_checked(lf_me_eval_popped.item)
+                if lf_me_eval_truthy.ok is no then
+                    give back {ok: no, value: 0, message: lf_me_eval_truthy.message, steps: lf_me_eval_steps}
+                end
+                if lf_me_eval_truthy.value is yes then
                     set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "eval", node: lf_me_eval_task.node.call_args[1]})
                 else
                     set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "eval", node: lf_me_eval_task.node.call_args[2]})

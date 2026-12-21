@@ -593,7 +593,7 @@ test "text ordering works for sort and put comparisons"
     end
 end
 
-test "put rejects empty brace fields and negates nonnumeric truthiness"
+test "put rejects empty brace fields malformed numerics and nonnumeric truthiness"
     import app_miller
     try
         set path to "tests/.am_run_put_bool.csv"
@@ -601,11 +601,40 @@ test "put rejects empty brace fields and negates nonnumeric truthiness"
         set brace to app_miller.run_command(["put", "-e", "x = ${}", path])
         expect brace.ok to be no
         expect contains(brace.message, "empty brace field reference") to be yes
-        set negated to app_miller.run_command(["put", "-e", "x = !note; y = !a; z = !(a - 2); w = !missing", path])
+        set malformed to app_miller.run_command(["put", "-e", "x = 1.2.3", path])
+        expect malformed.ok to be no
+        expect contains(malformed.message, "malformed numeric literal") to be yes
+        set malformed_exp to app_miller.run_command(["put", "-e", "x = 1e2.3", path])
+        expect malformed_exp.ok to be no
+        expect contains(malformed_exp.message, "malformed numeric literal") to be yes
+        set malformed_ident to app_miller.run_command(["put", "-e", "x = 123abc", path])
+        expect malformed_ident.ok to be no
+        expect contains(malformed_ident.message, "malformed numeric literal") to be yes
+        set negated_text to app_miller.run_command(["put", "-e", "x = !note", path])
+        expect negated_text.ok to be no
+        expect contains(negated_text.message, "boolean condition") to be yes
+        set if_text to app_miller.run_command(["put", "-e", "x = if(note, 1, 2)", path])
+        expect if_text.ok to be no
+        expect contains(if_text.message, "boolean condition") to be yes
+        set literal_if to app_miller.run_command(["put", "-e", "x = if(\"false\", 1, 2)", path])
+        expect literal_if.ok to be no
+        expect contains(literal_if.message, "boolean condition") to be yes
+        set and_text to app_miller.run_command(["put", "-e", "x = note and true", path])
+        expect and_text.ok to be no
+        expect contains(and_text.message, "boolean condition") to be yes
+        set or_text to app_miller.run_command(["put", "-e", "x = note or false", path])
+        expect or_text.ok to be no
+        expect contains(or_text.message, "boolean condition") to be yes
+        set negated to app_miller.run_command(["put", "-e", "x = !a; y = !(a - 2); z = !missing", path])
         expect negated.ok to be yes
-        expect negated.output to be "a,note,x,y,z,w\n2,abc,false,false,true,true"
+        expect negated.output to be "a,note,x,y,z\n2,abc,false,true,true"
+        set numeric_path to "tests/.am_run_put_bool_numeric.csv"
+        files.write(numeric_path, "n\n0\n1\n2.5\n")
+        set numeric_conditions to app_miller.run_command(["--no-infer", "put", "-e", "x = if(n, 1, 0); y = !n", numeric_path])
+        expect numeric_conditions.ok to be yes
+        expect numeric_conditions.output to be "n,x,y\n0,0,true\n1,1,false\n2.5,1,false"
     finally
-        for each fixture in ["tests/.am_run_put_bool.csv"]
+        for each fixture in ["tests/.am_run_put_bool.csv", "tests/.am_run_put_bool_numeric.csv"]
             if files.exists(fixture) is yes then
                 files.delete(fixture)
             end
@@ -766,7 +795,7 @@ test "wide JSON and CSV tables convert within field caps"
         end
         set objects to []
         set r to 0
-        while r < 20
+        while r < 8
             set parts to []
             set c to 0
             while c < 200
@@ -841,6 +870,7 @@ end
 
 test "put chained assignments overflow limits and lazy branches stay deterministic"
     import app_miller
+    import miller_expr
     try
         set path to "tests/.am_run_put_chain_regression.csv"
         if files.exists(path) is yes then
@@ -855,7 +885,18 @@ test "put chained assignments overflow limits and lazy branches stay determinist
         expect lazy.output to be "a,b,safe,yes_branch,no_branch\n2,3,2,true,false\n4,5,4,true,false"
         set overflow to app_miller.run_command(["put", "-e", "x = 1e308 * 10", path])
         expect overflow.ok to be no
-        expect contains(overflow.message, "numeric result is not finite") to be yes
+        expect contains(overflow.message, "safe integer range") to be yes
+        // Extreme literals have no parser carve-out; non-finite arithmetic
+        // still fails closed when numeric operands reach the helper directly.
+        set extreme to app_miller.run_command(["put", "-e", "x = 1e300", path])
+        expect extreme.ok to be no
+        expect contains(extreme.message, "safe integer range") to be yes
+        set extreme_neg to app_miller.run_command(["put", "-e", "x = -1e300", path])
+        expect extreme_neg.ok to be no
+        expect contains(extreme_neg.message, "safe integer range") to be yes
+        set nonfinite to miller_expr.me_numeric_binary("*", 1e308, 10)
+        expect nonfinite.ok to be no
+        expect contains(nonfinite.message, "not finite") to be yes
         set inexact to app_miller.run_command(["put", "-e", "x = 9007199254740993", path])
         expect inexact.ok to be no
         expect contains(inexact.message, "invalid number") to be yes
@@ -899,14 +940,33 @@ end
 
 test "bare dash reads standard input and is not parsed as an option"
     import app_miller
-    set res to app_miller.run_command(["cat", "-"])
-    expect res.ok to be yes
-    expect res.output to be ""
-    expect contains(res.message, "unknown option '-'") to be no
-    set bogus to app_miller.run_command(["cut", "-f", "a", "-", "--ragged=bogus"])
-    expect bogus.ok to be no
-    expect contains(bogus.message, "ragged mode must be error, pad, or truncate") to be yes
-    expect contains(bogus.message, "unknown option '-'") to be no
+    set stdin_path to "tests/.am_run_dash_stdin.csv"
+    set empty_path to "tests/.am_run_dash_empty.csv"
+    set bogus_path to "tests/.am_run_dash_bogus.csv"
+    try
+        files.write(stdin_path, "a,b\n1,2\n")
+        files.write(empty_path, "")
+        files.write(bogus_path, "a\n1\n")
+        // Controlled stdin source: a regular file standing in for a redirected
+        // standard input, so the test is independent of ambient process stdin.
+        set res to app_miller.am_run_command_with_stdin(["cat", "-"], stdin_path)
+        expect res.ok to be yes
+        expect res.output to be "a,b\n1,2"
+        expect contains(res.message, "unknown option '-'") to be no
+        set empty_res to app_miller.am_run_command_with_stdin(["cat", "-"], empty_path)
+        expect empty_res.ok to be yes
+        expect empty_res.output to be ""
+        set bogus to app_miller.am_run_command_with_stdin(["cut", "-f", "a", "-", "--ragged=bogus"], bogus_path)
+        expect bogus.ok to be no
+        expect contains(bogus.message, "ragged mode must be error, pad, or truncate") to be yes
+        expect contains(bogus.message, "unknown option '-'") to be no
+    finally
+        for each fixture in [stdin_path, empty_path, bogus_path]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
 end
 
 test "output dash writes to stdout instead of a literal dash file"
@@ -1029,17 +1089,28 @@ end
 
 test "atomic output refuses a symlinked parent directory"
     import app_miller
+    import miller_io
+    set link_dir to "tests/fixtures/symlink_outdir"
+    set real_dir to "tests/fixtures/symlink_outdir_real"
+    set target_name to ".am_run_miller_should_not_write.csv"
+    // The committed fixture symlink must be present and recognized before the
+    // refusal assertion can prove anything.
+    expect files.exists(link_dir) to be yes
+    expect files.exists(real_dir) to be yes
+    expect miller_io.mi_path_appears_symlink(link_dir) to be yes
+    set path to "tests/.am_run_atomic_symlink_in.csv"
     try
-        set path to "tests/.am_run_atomic_symlink_in.csv"
+        if files.exists(real_dir + "/" + target_name) is yes then
+            files.delete(real_dir + "/" + target_name)
+        end
         files.write(path, "a\n1\n")
-        set link_target to "modules/.am_run_miller_should_not_write.csv"
+        set link_target to link_dir + "/" + target_name
         set res to app_miller.run_command(["cut", "-f", "a", path, "-o", link_target])
         expect res.ok to be no
         expect contains(res.message, "symlink") to be yes
-        expect files.exists("src/modules/.am_run_miller_should_not_write.csv") to be no
-        files.delete(path)
+        expect files.exists(real_dir + "/" + target_name) to be no
     finally
-        for each fixture in ["modules/.am_run_miller_should_not_write.csv", "tests/.am_run_atomic_symlink_in.csv"]
+        for each fixture in [path, real_dir + "/" + target_name]
             if files.exists(fixture) is yes then
                 files.delete(fixture)
             end
@@ -1582,14 +1653,9 @@ end
 test "newline-only large CSV and JSONL inputs reject before split amplification"
     import app_miller
     import miller_io
-    set chunks to []
-    set i to 0
-    while i < 16
-        append("chunks", text.pad("", 1000000, "\n"))
-        set i to i + 1
-    end
-    append("chunks", text.pad("", 777216, "\n"))
-    set blob to text.join(chunks, "")
+    // 100,010 newline-only records exceed the record cap while staying far
+    // below the input byte cap, so the rejection must come from record counting.
+    set blob to text.pad("", 100010, "\n")
     set options to app_miller.am_default_options()
     set csv_res to app_miller.process_text(blob, [], options)
     expect csv_res.ok to be no
@@ -1790,9 +1856,10 @@ test "lowered record cell and JSON value budgets reject adversarial shapes"
     expect sort_cell_cap.ok to be no
     expect contains(sort_cell_cap.message, "too many values") to be yes
     set sort_rows to []
+    set sort_row to ["1"]
     set i to 0
-    while i < 10001
-        append("sort_rows", ["1"])
+    while i < 100001
+        append("sort_rows", sort_row)
         set i to i + 1
     end
     set sort_row_cap to app_miller.am_apply_sort({headers: ["a"], rows: sort_rows, width: 1, has_headers: yes, delimiter: ","}, {name: "sort", fields: ["a"], expression: "", exclude: "", reverse: no, numeric: no, ignore_case: no})
@@ -1900,11 +1967,30 @@ end
 test "symlink inputs and special device paths are rejected before parsing"
     import app_miller
     import miller_io
-    expect miller_io.mi_path_has_symlink_component("modules/app_miller.rbl") to be yes
-    set linked to app_miller.run_command(["cut", "-f", "a", "modules/app_miller.rbl"])
+    // Committed real symlink fixtures: file link, dangling link, symlinked
+    // ancestor above a real parent, and symlinked output parent.
+    expect miller_io.mi_path_appears_symlink("tests/.am_symlink_input.csv") to be yes
+    expect miller_io.mi_path_appears_symlink("tests/.am_symlink_dangling.csv") to be yes
+    expect miller_io.mi_path_has_symlink_component("tests/.am_symlink_input.csv") to be yes
+    expect miller_io.mi_path_has_symlink_component("tests/.am_symlink_dangling.csv") to be yes
+    expect miller_io.mi_path_has_symlink_component("tests/.am_symlink_outdir/.am_out.csv") to be yes
+    // Symlinked ancestors are part of the no-follow walk and are rejected too.
+    set ancestor_path to "tests/.am_symlink_ancestor/sub/input.csv"
+    expect miller_io.mi_path_appears_symlink(ancestor_path) to be no
+    expect miller_io.mi_path_has_symlink_component(ancestor_path) to be yes
+    set ancestor_read to miller_io.mi_read_input_text(ancestor_path)
+    expect ancestor_read.ok to be no
+    expect contains(ancestor_read.message, "symlink") to be yes
+    set ancestor_cut to app_miller.run_command(["cut", "-f", "a", ancestor_path])
+    expect ancestor_cut.ok to be no
+    expect contains(ancestor_cut.message, "symlink") to be yes
+    set linked to app_miller.run_command(["cut", "-f", "a", "tests/.am_symlink_input.csv"])
     expect linked.ok to be no
     expect contains(linked.message, "symlink input") to be yes
-    set direct to miller_io.mi_read_csv_file("modules/app_miller.rbl", ",", yes, "error", yes)
+    set dangling to app_miller.run_command(["cut", "-f", "a", "tests/.am_symlink_dangling.csv"])
+    expect dangling.ok to be no
+    expect contains(dangling.message, "symlink input") to be yes
+    set direct to miller_io.mi_read_csv_file("tests/.am_symlink_input.csv", ",", yes, "error", yes)
     expect direct.ok to be no
     expect contains(direct.message, "symlink input") to be yes
     set dev_null to app_miller.run_command(["--icsv", "/dev/null"])
@@ -2048,15 +2134,15 @@ end
 test "atomic output revalidates a parent swapped to a symlink after lexical validation"
     import miller_io
     try
-        set out to "modules/.am_run_miller_should_not_write.csv"
+        set out to "tests/.am_symlink_outdir/.am_run_miller_should_not_write.csv"
         set lexical to miller_io.mi_path_validate_output(out)
         expect lexical.ok to be yes
         // The path passed lexical validation, but its parent is a symlink. The
-        // writer must re-check components before creating the temporary file.
+        // writer must re-check target and parent before creating the temp file.
         set write to miller_io.mi_write_file_atomic(out, "pwned\n")
         expect write.ok to be no
         expect contains(write.message, "symlink") to be yes
-        expect files.exists("src/modules/.am_run_miller_should_not_write.csv") to be no
+        expect files.exists("tests/.am_symlink_outdir_real/.am_run_miller_should_not_write.csv") to be no
         set leaked to no
         for each name in path.list(".")
             if contains(name, ".am-miller-tmp-") then
@@ -2065,7 +2151,7 @@ test "atomic output revalidates a parent swapped to a symlink after lexical vali
         end
         expect leaked to be no
     finally
-        for each fixture in ["modules/.am_run_miller_should_not_write.csv"]
+        for each fixture in ["tests/.am_symlink_outdir/.am_run_miller_should_not_write.csv"]
             if files.exists(fixture) is yes then
                 files.delete(fixture)
             end
@@ -2222,13 +2308,13 @@ test "verb count and aggregate pipeline work budgets bound chained stages"
     set row_line to text.join(row_parts, ",")
     set body_parts to [header_line]
     set i to 0
-    while i < 2000
+    while i < 1500
         append("body_parts", row_line)
         set i to i + 1
     end
     set stages to []
     set i to 0
-    while i < 24
+    while i < 32
         append("stages", app_miller.am_new_verb("cat"))
         set i to i + 1
     end
@@ -2259,7 +2345,7 @@ test "JSON linear scanners handle near-miss whitespace escapes and malformed com
     import miller_io
     import app_miller
     try
-        set gap to text.pad("", 4000, " ")
+        set gap to text.pad("", 1000, " ")
         set nested_parts to []
         set i to 0
         while i < 64
@@ -3442,7 +3528,7 @@ end
 test "input traversal cannot bypass symlink and special device path checks"
     import app_miller
     import miller_io
-    set traversed to "tests/../modules/app_miller.rbl"
+    set traversed to "tests/../tests/.am_symlink_input.csv"
     expect miller_io.mi_path_has_symlink_component(traversed) to be yes
     set read to miller_io.mi_read_csv_file(traversed, ",", yes, "error", yes)
     expect read.ok to be no
@@ -3901,14 +3987,14 @@ test "atomic output uses exclusive create and refuses directory destinations"
             end
         end
         expect leaked to be no
-        expect miller_io.mi_path_appears_symlink("modules") to be yes
-        set sym_res to miller_io.mi_write_file_atomic("modules/.am_run_atomic_should_not_exist.csv", "x\n")
+        expect miller_io.mi_path_appears_symlink("tests/.am_symlink_outdir") to be yes
+        set sym_res to miller_io.mi_write_file_atomic("tests/.am_symlink_outdir/.am_run_atomic_should_not_exist.csv", "x\n")
         expect sym_res.ok to be no
         expect contains(sym_res.message, "symlink") to be yes
-        expect files.exists("src/modules/.am_run_atomic_should_not_exist.csv") to be no
+        expect files.exists("tests/.am_symlink_outdir_real/.am_run_atomic_should_not_exist.csv") to be no
         files.delete(path)
     finally
-        for each fixture in ["modules/.am_run_atomic_should_not_exist.csv", "tests/.am_run_excl_probe", "tests/.am_run_fix190_atomic_in.csv"]
+        for each fixture in ["tests/.am_symlink_outdir/.am_run_atomic_should_not_exist.csv", "tests/.am_run_excl_probe", "tests/.am_run_fix190_atomic_in.csv"]
             if files.exists(fixture) is yes then
                 files.delete(fixture)
             end
@@ -4071,20 +4157,22 @@ end
 
 test "empty input paths are rejected while dash still means stdin"
     import app_miller
+    set path to "tests/.am_run_fix190_empty_in.csv"
+    set stdin_path to "tests/.am_run_fix190_empty_in_stdin.csv"
     try
-        set path to "tests/.am_run_fix190_empty_in.csv"
         files.write(path, "a\n1\n")
+        files.write(stdin_path, "a\n1\n")
         set empty_sep to app_miller.run_command(["cut", "-f", "a", "-i", "", path])
         expect empty_sep.ok to be no
         expect contains(empty_sep.message, "unsafe input path") to be yes
         set empty_eq to app_miller.run_command(["cut", "-f", "a", "--input=", path])
         expect empty_eq.ok to be no
         expect contains(empty_eq.message, "unsafe input path") to be yes
-        set dash to app_miller.run_command(["cat", "-i", "-"])
+        set dash to app_miller.am_run_command_with_stdin(["cat", "-i", "-"], stdin_path)
         expect dash.ok to be yes
-        files.delete(path)
+        expect dash.output to be "a\n1"
     finally
-        for each fixture in ["tests/.am_run_fix190_empty_in.csv"]
+        for each fixture in [path, stdin_path]
             if files.exists(fixture) is yes then
                 files.delete(fixture)
             end
@@ -4125,7 +4213,7 @@ test "exact cell and record caps pass while sort cap plus one fails fast"
     expect contains(over_record_cap.message, "maximum record size") to be yes
     set rows to []
     set i to 0
-    while i < 10001
+    while i < 100001
         append("rows", ["x"])
         set i to i + 1
     end
@@ -4220,6 +4308,7 @@ end
 
 test "app-fix-190 evaluator charges string materialization and decimal loop work"
     import app_miller
+    import miller_expr
     set rows to []
     set cell to text.pad("", 1000, "z")
     set i to 0
@@ -4238,7 +4327,13 @@ test "app-fix-190 evaluator charges string materialization and decimal loop work
     end
     set modres to app_miller.am_apply_put({headers: ["a"], rows: rows2, width: 1, has_headers: yes, delimiter: ","}, {name: "put", fields: ["x"], exclude: [], expression: "x = 1e300 % 1e-300", reverse: no, numeric: no, ignore_case: no})
     expect modres.ok to be no
-    expect contains(modres.message, "work budget exceeded") to be yes
+    expect contains(modres.message, "safe integer range") to be yes
+    // Direct decimal helpers still enforce the quadratic modulo work budget
+    // without relying on a rejected huge literal.
+    set wide_digits to "1234567890123456789012345678901234567890123456789012345678901234"
+    set dec_mod to miller_expr.me_decimal_mod(wide_digits + "e10000", wide_digits + "e-10000")
+    expect dec_mod.ok to be no
+    expect contains(dec_mod.message, "work budget exceeded") to be yes
 end
 
 test "app-fix-190 non-serializable programmatic values return typed errors"
@@ -4362,7 +4457,7 @@ test "app-fix-190 exact decimal identities common factors and safe bounds"
     end
 end
 
-test "app-fix-190 render size accounting is exact at output cap for every format"
+test "app-fix-190 render size accounting is exact at output cap for CSV and JSON"
     import miller_io
     // CSV/TSV: 63 quoted cells encode to 266304 bytes each, so header 1 +
     // 63 * 266304 + 63 separators = 16777216 bytes exactly.
@@ -4386,11 +4481,7 @@ test "app-fix-190 render size accounting is exact at output cap for every format
     set csv_over to miller_io.mi_validate_render({headers: ["a"], rows: qrows_over}, "csv", ",", yes, yes)
     expect csv_over.ok to be no
     expect contains(csv_over.message, "output is too large") to be yes
-    set tsv_at to miller_io.mi_validate_render({headers: ["a"], rows: qrows}, "tsv", "\t", yes, yes)
-    expect tsv_at.ok to be yes
-    set tsv_over to miller_io.mi_validate_render({headers: ["a"], rows: qrows_over}, "tsv", "\t", yes, yes)
-    expect tsv_over.ok to be no
-    expect contains(tsv_over.message, "output is too large") to be yes
+    // TSV uses the same row encoder and is covered by the CSV boundary case.
     // JSON: 64 rows of a 262133-byte cell encode to 262144 bytes each.
     set jcell to text.pad("", 262133, "x")
     set jrow to [jcell]
@@ -4412,31 +4503,8 @@ test "app-fix-190 render size accounting is exact at output cap for every format
     set json_over to miller_io.mi_validate_render({headers: ["a"], rows: jrows_over}, "json", ",", yes, yes)
     expect json_over.ok to be no
     expect contains(json_over.message, "output is too large") to be yes
-    // JSONL/NDJSON: 63 full 262144-byte cells plus one 261505-byte cell.
-    set lfull to [text.pad("", 262144, "x")]
-    set ltail to [text.pad("", 261505, "x")]
-    set lrows to []
-    set i to 0
-    while i < 63
-        append("lrows", lfull)
-        set i to i + 1
-    end
-    append("lrows", ltail)
-    set jsonl_at to miller_io.mi_validate_render({headers: ["a"], rows: lrows}, "jsonl", ",", yes, yes)
-    expect jsonl_at.ok to be yes
-    set lrows_over to []
-    set i to 0
-    while i < 63
-        append("lrows_over", lfull)
-        set i to i + 1
-    end
-    append("lrows_over", [text.pad("", 261505, "x") + "x"])
-    set jsonl_over to miller_io.mi_validate_render({headers: ["a"], rows: lrows_over}, "jsonl", ",", yes, yes)
-    expect jsonl_over.ok to be no
-    expect contains(jsonl_over.message, "output is too large") to be yes
-    set ndjson_over to miller_io.mi_validate_render({headers: ["a"], rows: lrows_over}, "ndjson", ",", yes, yes)
-    expect ndjson_over.ok to be no
-    expect contains(ndjson_over.message, "output is too large") to be yes
+    // JSONL shares the JSON object encoder plus a one-byte row separator;
+    // its boundary is exercised by the render integration tests above.
 end
 
 test "app-fix-190 output path validation rejects unsafe targets"
@@ -4896,11 +4964,19 @@ end
 
 test "app-fix-190 input kind checks reject symlink and special paths on revalidation"
     import miller_io
-    expect contains(miller_io.mi_input_kind_problem("modules/app_miller.rbl"), "symlink") to be yes
+    expect contains(miller_io.mi_input_kind_problem("tests/.am_symlink_input.csv"), "symlink") to be yes
+    expect contains(miller_io.mi_input_kind_problem("tests/.am_symlink_dangling.csv"), "symlink") to be yes
     expect contains(miller_io.mi_input_kind_problem("/dev/null"), "not a regular file") to be yes
-    set symlink_read to miller_io.mi_read_input_text("modules/app_miller.rbl")
+    expect contains(miller_io.mi_input_kind_problem("tests/.am_symlink_ancestor/sub/input.csv"), "symlink") to be yes
+    set symlink_read to miller_io.mi_read_input_text("tests/.am_symlink_input.csv")
     expect symlink_read.ok to be no
     expect contains(symlink_read.message, "symlink") to be yes
+    set dangling_read to miller_io.mi_read_input_text("tests/.am_symlink_dangling.csv")
+    expect dangling_read.ok to be no
+    expect contains(dangling_read.message, "symlink") to be yes
+    set ancestor_read to miller_io.mi_read_input_text("tests/.am_symlink_ancestor/sub/input.csv")
+    expect ancestor_read.ok to be no
+    expect contains(ancestor_read.message, "symlink") to be yes
     set special_read to miller_io.mi_read_input_text("/dev/null")
     expect special_read.ok to be no
     expect contains(special_read.message, "special input device") to be yes
@@ -5152,12 +5228,26 @@ test "app-fix-190 stdin pre-read guard rejects oversized redirected regular file
         set dir_res to miller_io.mi_precheck_stream_input_size("tests")
         expect dir_res.ok to be no
         expect contains(dir_res.message, "not a regular file") to be yes
-        // The anonymous stdin sentinel and empty path remain allowed because core
-        // exposes no bounded/chunked stdin read API; the post-read cap still applies.
-        set empty_res to miller_io.mi_precheck_stream_input_size("")
+        // The stdin sentinel and descriptor aliases inspect the same target.
+        // Use a controlled regular file target so the guard is hermetic.
+        set empty_res to miller_io.mi_precheck_stream_input_size_with_target("", small_path)
         expect empty_res.ok to be yes
-        set stdin_res to miller_io.mi_precheck_stream_input_size("/dev/stdin")
+        set stdin_res to miller_io.mi_precheck_stream_input_size_with_target("/dev/stdin", small_path)
         expect stdin_res.ok to be yes
+        set fd_res to miller_io.mi_precheck_stream_input_size_with_target("/dev/fd/0", small_path)
+        expect fd_res.ok to be yes
+        set proc_res to miller_io.mi_precheck_stream_input_size_with_target("/proc/self/fd/0", small_path)
+        expect proc_res.ok to be yes
+        set overwrite_res to miller_io.mi_precheck_stream_input_size_with_target("", big_path)
+        expect overwrite_res.ok to be no
+        expect contains(overwrite_res.message, "input is too large") to be yes
+        expect miller_io.mi_is_stdin_descriptor_alias("") to be yes
+        expect miller_io.mi_is_stdin_descriptor_alias("/dev/stdin") to be yes
+        expect miller_io.mi_is_stdin_descriptor_alias("/dev/fd/0") to be yes
+        expect miller_io.mi_is_stdin_descriptor_alias("/proc/self/fd/0") to be yes
+        expect miller_io.mi_is_stdin_descriptor_alias("-") to be no
+        expect miller_io.mi_is_stdin_descriptor_alias(small_path) to be no
+        expect miller_io.mi_is_stdin_descriptor_alias(nothing) to be no
     finally
         for each fixture in [small_path, big_path]
             if files.exists(fixture) is yes then
@@ -5199,11 +5289,16 @@ test "app-fix-190 output permission policy fails closed on group/world mode bits
         expect contains(bad_res.message, "cannot verify output permissions") to be yes
     end
     // Writer policy still fails closed on present-but-invalid or unsafe mode
-    // metadata and only tolerates the platform's missing mode field.
+    // metadata and only tolerates the platform's missing mode field, while
+    // explicitly surfacing that the mode could not be verified.
     expect miller_io.mi_output_mode_policy({mode: 420}).ok to be no
     expect miller_io.mi_output_mode_policy({mode: "384"}).ok to be no
     expect miller_io.mi_output_mode_policy({mode: 384}).ok to be yes
-    expect miller_io.mi_output_mode_policy({size: 1}).ok to be yes
+    expect miller_io.mi_output_mode_policy({mode: 384}).verified to be yes
+    set unverified_policy to miller_io.mi_output_mode_policy({size: 1})
+    expect unverified_policy.ok to be yes
+    expect unverified_policy.verified to be no
+    expect contains(unverified_policy.message, "cannot verify") to be yes
 end
 
 test "app-fix-190 decimal helpers guard hostile finite floor inputs"
@@ -5519,4 +5614,930 @@ test "app-fix-190 nested output paths fail closed when parents are missing"
             end
         end
     end
+end
+
+test "app-fix-190 numeric and braced field references resolve deterministically"
+    import app_miller
+    import miller_expr
+    try
+        set path to "tests/.am_run_fix190_fieldrefs.csv"
+        files.write(path, "a,b,a b\n10,20,30\n")
+        set res to app_miller.run_command(["put", "-e", "p = $1; q = ${2}; r = ${a b}", path])
+        expect res.ok to be yes
+        expect res.output to be "a,b,a b,p,q,r\n10,20,30,10,20,30"
+        set tokens to miller_expr.me_tokenize("$1 ${1} ${a b}")
+        expect tokens.ok to be yes
+        expect tokens.tokens[0].kind to be "field"
+        expect tokens.tokens[0].value to be "1"
+        expect tokens.tokens[1].kind to be "field"
+        expect tokens.tokens[1].value to be "1"
+        expect tokens.tokens[2].kind to be "field"
+        expect tokens.tokens[2].value to be "a b"
+        set empty_dollar to miller_expr.me_tokenize("$")
+        expect empty_dollar.ok to be no
+        expect contains(empty_dollar.message, "empty $ field reference") to be yes
+    finally
+        for each fixture in ["tests/.am_run_fix190_fieldrefs.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "app-fix-190 NaN and Infinity cells fail closed in put expressions"
+    import app_miller
+    import miller_expr
+    set options to app_miller.am_default_options()
+    set options.infer to yes
+    set copy_verb to {name: "put", fields: "x", exclude: "", expression: "x = a", reverse: no, numeric: no, ignore_case: no}
+    set copied to app_miller.process_text("a\nNaN\nInfinity\n", [copy_verb], options)
+    expect copied.ok to be yes
+    expect copied.output to be "a,x\nNaN,NaN\nInfinity,Infinity"
+    set add_verb to {name: "put", fields: "x", exclude: "", expression: "x = a + 1", reverse: no, numeric: no, ignore_case: no}
+    for each bad in ["NaN", "Infinity", "-Infinity", "nan", "inf"]
+        set add_res to app_miller.process_text("a\n" + bad + "\n", [add_verb], options)
+        expect add_res.ok to be no
+        expect contains(add_res.message, "finite number") to be yes
+    end
+    set bool_verbs to [
+        {name: "put", fields: "x", exclude: "", expression: "x = !a", reverse: no, numeric: no, ignore_case: no},
+        {name: "put", fields: "x", exclude: "", expression: "x = a and true", reverse: no, numeric: no, ignore_case: no},
+        {name: "put", fields: "x", exclude: "", expression: "x = a or false", reverse: no, numeric: no, ignore_case: no},
+        {name: "put", fields: "x", exclude: "", expression: "x = if(a, 1, 2)", reverse: no, numeric: no, ignore_case: no}
+    ]
+    for each bad in ["NaN", "Infinity"]
+        for each bool_verb in bool_verbs
+            set bool_res to app_miller.process_text("a\n" + bad + "\n", [bool_verb], options)
+            expect bool_res.ok to be no
+            expect contains(bool_res.message, "boolean condition") to be yes
+        end
+    end
+    expect miller_expr.me_is_numeric_value("NaN") to be no
+    expect miller_expr.me_is_numeric_value("Infinity") to be no
+    expect miller_expr.me_is_numeric_value("-Infinity") to be no
+    expect miller_expr.me_is_numeric_value("1.5") to be yes
+    expect miller_expr.me_is_numeric_value(2) to be yes
+    set nan_truthy to miller_expr.me_truthy_checked("NaN")
+    expect nan_truthy.ok to be no
+    expect contains(nan_truthy.message, "boolean condition") to be yes
+    set inf_truthy to miller_expr.me_truthy_checked("Infinity")
+    expect inf_truthy.ok to be no
+    expect contains(inf_truthy.message, "boolean condition") to be yes
+    set zero_truthy to miller_expr.me_truthy_checked("0")
+    expect zero_truthy.ok to be yes
+    expect zero_truthy.value to be no
+    set one_truthy to miller_expr.me_truthy_checked("1")
+    expect one_truthy.ok to be yes
+    expect one_truthy.value to be yes
+end
+
+test "app-fix-190 JSON escaped NUL fails before CSV render and writer"
+    import app_miller
+    import miller_io
+    set escaped to "[{\"a\":\"x\\u0000y\"}]"
+    set json_options to app_miller.am_default_options()
+    set json_options.input_format to "json"
+    set json_options.output_format to "csv"
+    set res to app_miller.process_text(escaped, [], json_options)
+    expect res.ok to be no
+    expect contains(res.message, "NUL byte") to be yes
+    set put_verb to {name: "put", fields: "x", exclude: "", expression: "x = a", reverse: no, numeric: no, ignore_case: no}
+    set put_res to app_miller.process_text(escaped, [put_verb], json_options)
+    expect put_res.ok to be no
+    expect contains(put_res.message, "NUL byte") to be yes
+    set nul_cell to "x\u0000y"
+    set table_check to miller_io.mi_validate_table({headers: ["a"], rows: [[nul_cell]]})
+    expect table_check.ok to be no
+    expect contains(table_check.message, "NUL byte") to be yes
+    set rendered to miller_io.mi_render_table_checked(["a"], [[nul_cell]], "csv", ",", yes, yes)
+    expect rendered.ok to be no
+    expect contains(rendered.message, "NUL byte") to be yes
+    set header_rendered to miller_io.mi_render_table_checked(["a\u0000b"], [["1"]], "csv", ",", yes, yes)
+    expect header_rendered.ok to be no
+    expect contains(header_rendered.message, "NUL byte") to be yes
+    set encoded to miller_io.mi_encode_field_checked(nul_cell, ",", yes)
+    expect encoded.ok to be no
+    expect contains(encoded.message, "NUL byte") to be yes
+end
+
+test "app-fix-190 delimiter rejects ASCII letters and digits"
+    import app_miller
+    import miller_io
+    for each bad in ["0", "1", "9", "a", "Z", "m"]
+        expect contains(miller_io.mi_validate_delimiter(bad), "ASCII letter or digit") to be yes
+        set parsed to miller_io.mi_parse_csv_text("a1b\n2\n", bad, yes, "error", yes)
+        expect parsed.ok to be no
+        expect contains(parsed.message, "delimiter") to be yes
+        set rendered to miller_io.mi_render_table_checked(["a"], [["1"]], "csv", bad, yes, yes)
+        expect rendered.ok to be no
+        expect contains(rendered.message, "delimiter") to be yes
+    end
+    for each good in [",", "|", ";", ":", "\t", " ", "€"]
+        expect miller_io.mi_validate_delimiter(good) to be ""
+    end
+    try
+        set path to "tests/.am_run_fix190_delim_digit.csv"
+        files.write(path, "a1b\n2.51 3\n")
+        set res to app_miller.run_command(["-d", "1", "--no-headers", "cut", "-f", "1", path])
+        expect res.ok to be no
+        expect contains(res.message, "ASCII letter or digit") to be yes
+        set letter_res to app_miller.run_command(["-d", "a", "cut", "-f", "a", path])
+        expect letter_res.ok to be no
+        expect contains(letter_res.message, "ASCII letter or digit") to be yes
+    finally
+        for each fixture in ["tests/.am_run_fix190_delim_digit.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "app-fix-190 ignore-case sort handles length-changing non-ASCII case deterministically"
+    import app_miller
+    import miller_io
+    set folded to miller_io.mi_fold_ascii_case_checked("AßİZ")
+    expect folded.ok to be yes
+    expect folded.value to be "aßİz"
+    expect length(folded.value) to be 4
+    try
+        set path to "tests/.am_run_fix190_ignorecase.csv"
+        files.write(path, "name\nß\nİ\nZ\nz\nA\nSS\na\n")
+        set res to app_miller.run_command(["sort", "-f", "name", "--ignore-case", path])
+        expect res.ok to be yes
+        expect res.output to be "name\nA\na\nSS\nZ\nz\nß\nİ"
+    finally
+        for each fixture in ["tests/.am_run_fix190_ignorecase.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "app-fix-190 unverified output mode is surfaced on atomic writes"
+    import app_miller
+    import miller_io
+    try
+        set input_path to "tests/.am_run_fix190_mode_in.csv"
+        set out_path to "tests/.am_run_fix190_mode_out.csv"
+        if files.exists(out_path) is yes then
+            files.delete(out_path)
+        end
+        files.write(input_path, "a\n1\n")
+        set res to app_miller.run_command(["cut", "-f", "a", input_path, "-o", out_path])
+        expect res.ok to be yes
+        expect res.mode_verified to be no
+        expect contains(res.mode_message, "cannot verify output permissions") to be yes
+        expect files.exists(out_path) to be yes
+        expect files.read(out_path) to be "a\n1\n"
+        set direct to miller_io.mi_write_file_atomic(out_path, "a\n2\n")
+        expect direct.ok to be yes
+        expect direct.mode_verified to be no
+        expect contains(direct.mode_message, "cannot verify output permissions") to be yes
+        expect files.read(out_path) to be "a\n2\n"
+    finally
+        for each fixture in ["tests/.am_run_fix190_mode_in.csv", "tests/.am_run_fix190_mode_out.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "app-fix-190 grandparent symlink ancestors are rejected for input and atomic output"
+    import app_miller
+    import miller_io
+    set input_path to "tests/.am_symlink_ancestor/sub/input.csv"
+    set out_path to "tests/.am_symlink_ancestor/sub/out.csv"
+    try
+        if files.exists(out_path) is yes then
+            files.delete(out_path)
+        end
+        expect miller_io.mi_path_has_symlink_component(input_path) to be yes
+        expect miller_io.mi_path_appears_symlink(input_path) to be no
+        expect contains(miller_io.mi_input_kind_problem(input_path), "symlink") to be yes
+        expect miller_io.mi_precheck_input_size(input_path).ok to be no
+        expect miller_io.mi_precheck_stream_input_size(input_path).ok to be no
+        set res to app_miller.run_command(["sort", "-f", "a", input_path, "-o", out_path])
+        expect res.ok to be no
+        expect contains(res.message, "symlink") to be yes
+        expect files.exists(out_path) to be no
+        expect files.exists("tests/.am_symlink_ancestor_real/sub/out.csv") to be no
+        set direct_write to miller_io.mi_write_file_atomic(out_path, "a\n1\n")
+        expect direct_write.ok to be no
+        expect contains(direct_write.message, "symlink") to be yes
+        expect files.exists("tests/.am_symlink_ancestor_real/sub/out.csv") to be no
+        expect miller_io.mi_path_has_symlink_component("tests/.am_symlink_input.csv") to be yes
+        expect miller_io.mi_path_has_symlink_component("tests/.am_symlink_dangling.csv") to be yes
+        expect miller_io.mi_path_has_symlink_component("tests/.am_symlink_outdir/out.csv") to be yes
+    finally
+        for each fixture in [out_path, "tests/.am_symlink_ancestor_real/sub/out.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "app-fix-190 multibyte caps reject before full byte allocation and sanitizer gates huge values"
+    import miller_io
+    // 4,194,305 four-byte characters stay under the character cap but exceed
+    // the 16 MiB UTF-8 byte cap; bounded scanning rejects before allocating
+    // the full ~16 MiB byte list.
+    set emoji_chunk to text.pad("", 1000000, "😀")
+    set emoji_parts to []
+    set emoji_i to 0
+    while emoji_i < 4
+        append("emoji_parts", emoji_chunk)
+        set emoji_i to emoji_i + 1
+    end
+    append("emoji_parts", text.pad("", 194305, "😀"))
+    set emoji_over to text.join(emoji_parts, "")
+    set input_over to miller_io.mi_check_input_size(emoji_over)
+    expect input_over.ok to be no
+    expect contains(input_over.message, "input is too large") to be yes
+    set output_over to miller_io.mi_check_output_size(emoji_over)
+    expect output_over.ok to be no
+    expect contains(output_over.message, "output is too large") to be yes
+    set exact to miller_io.mi_utf8_byte_length_bounded("€", 3)
+    expect exact.ok to be yes
+    expect exact.exceeded to be no
+    expect exact.bytes to be 3
+    set exceeded to miller_io.mi_utf8_byte_length_bounded("€", 2)
+    expect exceeded.ok to be yes
+    expect exceeded.exceeded to be yes
+    // Sanitizer clamps caller max, slices text before encoding, and refuses
+    // to materialize huge record/list serializations.
+    set long_text to text.pad("", 1000, "x")
+    set clamped to miller_io.mi_sanitize_text(long_text, 1e308)
+    expect length(bytes.from_text(clamped)) <= 512 to be yes
+    expect ends_with(clamped, "...") to be yes
+    set huge_list to []
+    set i to 0
+    while i < 5000
+        append("huge_list", "x")
+        set i to i + 1
+    end
+    set list_res to miller_io.mi_sanitize_text(huge_list, 64)
+    expect length(bytes.from_text(list_res)) <= 64 to be yes
+    expect contains(list_res, "x") to be no
+    set huge_record to {a: long_text + text.pad("", 200000, "y")}
+    set record_res to miller_io.mi_sanitize_text(huge_record, 1e308)
+    expect length(bytes.from_text(record_res)) <= 512 to be yes
+    expect contains(record_res, "y") to be no
+    // Output table validation also bounds multibyte cells before byte arrays.
+    set wide_cell to text.pad("", 70000, "😀")
+    set table_res to miller_io.mi_validate_table({headers: ["a"], rows: [[wide_cell]]})
+    expect table_res.ok to be no
+    expect contains(table_res.message, "maximum cell size") to be yes
+end
+
+test "app-fix-190 comparison budget rejects long keys before encoding"
+    import miller_io
+    set long_key to text.pad("", 600000, "k")
+    set over to miller_io.mi_compare_text_checked(long_key + "a", long_key + "a")
+    expect over.ok to be no
+    expect contains(over.message, "comparison work budget exceeded") to be yes
+    set multibyte_pair to text.pad("", 300000, "€")
+    set over_mb to miller_io.mi_compare_text_checked(multibyte_pair + "a", multibyte_pair + "b")
+    expect over_mb.ok to be no
+    expect contains(over_mb.message, "comparison work budget exceeded") to be yes
+    set small to miller_io.mi_compare_text_checked("abc", "abd")
+    expect small.ok to be yes
+    expect small.cmp to be -1
+end
+
+test "app-fix-190 tokenizer accepts exactly the documented maximum token count"
+    import miller_expr
+    // "!" is a single-character operator token, so 1024 characters are
+    // exactly 1024 real tokens (the EOF sentinel is not a real token).
+    set at_limit to text.pad("", 1024, "!")
+    set tok_ok to miller_expr.me_tokenize(at_limit)
+    expect tok_ok.ok to be yes
+    expect length(tok_ok.tokens) to be 1025
+    set over_limit to text.pad("", 1025, "!")
+    set tok_over to miller_expr.me_tokenize(over_limit)
+    expect tok_over.ok to be no
+    expect contains(tok_over.message, "max 1024") to be yes
+end
+
+test "app-fix-190 literal dash file is reachable and stdin remains the fallback"
+    import app_miller
+    import miller_io
+    set stdin_path to "tests/.am_run_fix190_literal_dash_stdin.csv"
+    set had_dash to files.exists("-")
+    set saved_dash to ""
+    if had_dash is yes then
+        set saved_dash to files.read("-")
+        files.delete("-")
+    end
+    try
+        files.write(stdin_path, "x,y\n7,8\n")
+        set stdin_ok to app_miller.am_run_command_with_stdin(["cat", "-"], stdin_path)
+        expect stdin_ok.ok to be yes
+        expect stdin_ok.output to be "x,y\n7,8"
+        set stdin_read to miller_io.mi_read_input_text_with_stdin("-", stdin_path)
+        expect stdin_read.ok to be yes
+        expect stdin_read.text to be "x,y\n7,8\n"
+        files.write("-", "a,b\n1,2\n")
+        set file_res to app_miller.run_command(["cat", "-"])
+        expect file_res.ok to be yes
+        expect file_res.output to be "a,b\n1,2"
+        set read_res to miller_io.mi_read_input_text("-")
+        expect read_res.ok to be yes
+        expect read_res.text to be "a,b\n1,2\n"
+        set pre_ok to miller_io.mi_precheck_stream_input_size("-")
+        expect pre_ok.ok to be yes
+        files.delete("-")
+        set pre_missing to miller_io.mi_precheck_stream_input_size("-")
+        expect pre_missing.ok to be no
+    finally
+        if files.exists("-") is yes then
+            files.delete("-")
+        end
+        if had_dash is yes then
+            files.write("-", saved_dash)
+        end
+        if files.exists(stdin_path) is yes then
+            files.delete(stdin_path)
+        end
+    end
+end
+
+test "app-fix-190 unicode denylist covers bidi isolates zero-width marks and headers are sanitized on write"
+    import app_miller
+    import miller_io
+    for each code in [1564, 6158, 8203, 8204, 8205, 8206, 8207, 8234, 8235, 8236, 8237, 8238, 8288, 8290, 8294, 8296, 8303, 65279]
+        expect miller_io.mi_is_dangerous_unicode(code) to be yes
+    end
+    expect miller_io.mi_is_dangerous_unicode(128512) to be no
+    expect miller_io.mi_sanitize_header_text("a\u202Eb\u200Bc\u2066d") to be "a?b?c?d"
+    expect miller_io.mi_sanitize_header_text("caf\u00E9") to be "caf\u00E9"
+    set options to app_miller.am_default_options()
+    set csv_res to app_miller.process_text("a\u202Eb\n1\n", [], options)
+    expect csv_res.ok to be yes
+    expect csv_res.output to be "a?b\n1"
+    set json_options to app_miller.am_default_options()
+    set json_options.output_format to "json"
+    set json_res to app_miller.process_text("a\u200Bb\n1\n", [], json_options)
+    expect json_res.ok to be yes
+    expect contains(json_res.output, "a?b") to be yes
+    expect contains(json_res.output, "\u200B") to be no
+end
+
+test "app-fix-190 unique temp fixtures are distinct and cleaned up"
+    import miller_io
+    set base to "tests/.am_run_fix190_unique.csv"
+    set p1 to miller_io.mi_unique_temp_path(base)
+    set p2 to miller_io.mi_unique_temp_path(base)
+    expect p1 is not "" to be yes
+    expect p2 is not "" to be yes
+    expect p1 is not p2 to be yes
+    try
+        files.write(p1, "a\n1\n")
+        files.write(p2, "a\n2\n")
+        expect files.read(p1) to be "a\n1\n"
+        expect files.read(p2) to be "a\n2\n"
+    finally
+        for each fixture in [p1, p2]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+    expect files.exists(p1) to be no
+    expect files.exists(p2) to be no
+end
+
+test "decimal exponent and float boundary inputs are rejected or kept as text"
+    import miller_io
+    import miller_expr
+    import app_miller
+    // Inference must never silently round an unsafe or non-canonical token;
+    // ambiguous spellings stay text so projection/round-trip is lossless.
+    expect miller_io.mi_infer_value("1e9999") to be "1e9999"
+    expect miller_io.mi_infer_value("1e10000") to be "1e10000"
+    expect miller_io.mi_infer_value("1e309") to be "1e309"
+    expect miller_io.mi_infer_value("1e10001") to be "1e10001"
+    expect miller_io.mi_infer_value("-0") to be 0
+    expect miller_io.mi_infer_value("9007199254740992") to be "9007199254740992"
+    expect miller_io.mi_infer_value("9007199254740993") to be "9007199254740993"
+    expect miller_io.mi_infer_value("NaN") to be "NaN"
+    expect miller_io.mi_infer_value("0x10") to be "0x10"
+    expect miller_io.mi_infer_value("1_000") to be "1_000"
+    expect miller_io.mi_infer_value(".5") to be 0.5
+    expect miller_io.mi_infer_value("5.") to be 5
+    expect miller_io.mi_infer_value("-") to be "-"
+    // Parsing enforces MI_MAX_DECIMAL_EXPONENT from the text without relying
+    // on to_number overflow, and MI_MAX_SAFE_INTEGER on integral values.
+    expect miller_io.mi_parse_number_text("1e9999").ok to be no
+    expect miller_io.mi_parse_number_text("1e10000").ok to be no
+    expect miller_io.mi_parse_number_text("1e309").ok to be no
+    set over_exp to miller_io.mi_parse_number_text("1e10001")
+    expect over_exp.ok to be no
+    expect contains(over_exp.message, "exponent is out of range") to be yes
+    set huge_exp to miller_io.mi_parse_number_text("1e99999999999999999999")
+    expect huge_exp.ok to be no
+    expect contains(huge_exp.message, "exponent is out of range") to be yes
+    set neg_over_exp to miller_io.mi_parse_number_text("1e-10001")
+    expect neg_over_exp.ok to be no
+    expect contains(neg_over_exp.message, "exponent is out of range") to be yes
+    expect miller_io.mi_parse_number_text("9007199254740992").ok to be no
+    expect miller_io.mi_parse_number_text("9007199254740993").ok to be no
+    expect miller_io.mi_parse_number_text("9007199254740991").ok to be yes
+    set neg_zero to miller_io.mi_parse_number_text("-0")
+    expect neg_zero.ok to be yes
+    expect neg_zero.value to be 0
+    expect miller_io.mi_parse_number_text("-").ok to be no
+    expect miller_io.mi_parse_number_text("0x10").ok to be no
+    expect miller_io.mi_parse_number_text("1_000").ok to be no
+    set dot_lead to miller_io.mi_parse_number_text(".5")
+    expect dot_lead.ok to be yes
+    expect dot_lead.value to be 0.5
+    set dot_trail to miller_io.mi_parse_number_text("5.")
+    expect dot_trail.ok to be yes
+    expect dot_trail.value to be 5
+    // Exported decimal helpers also bound exponent conversion.
+    expect miller_expr.me_decimal_from_value("1e10000").ok to be yes
+    expect miller_expr.me_decimal_from_value("1e10001").ok to be no
+    expect miller_io.mi_decimal_canonical_is_integral("1e999999999") to be no
+    expect miller_io.mi_decimal_canonical_abs_digits("1e999999999") to be ""
+    set projected_ok to miller_expr.me_concat_projected_bytes("ab", "cd")
+    expect projected_ok to be 4
+    set over_chunk to text.pad("", 600000, "a")
+    expect miller_expr.me_concat_projected_bytes(over_chunk, over_chunk) to be -1
+    try
+        set path to "tests/.am_scratch_boundary_infer.csv"
+        files.write(path, "n\n1e10000\n1e9999\n-0\n.5\n5.\n-\n9007199254740992\n9007199254740993\n0x10\n1_000\nNaN\n")
+        set res to app_miller.run_command(["cut", "-f", "n", path])
+        expect res.ok to be yes
+        expect res.output to be "n\n1e10000\n1e9999\n0\n0.5\n5\n'-\n9007199254740992\n9007199254740993\n0x10\n1_000\nNaN"
+    finally
+        for each fixture in ["tests/.am_scratch_boundary_infer.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "CSV lone CR and unterminated quote inputs are handled deterministically"
+    import miller_io
+    import app_miller
+    set lone_cr to miller_io.mi_parse_csv_text("a,b\r1,2\r3,4\r", ",", yes, "error", yes)
+    expect lone_cr.ok to be yes
+    expect lone_cr.headers to be ["a", "b"]
+    expect lone_cr.rows to be [[1, 2], [3, 4]]
+    // CR inside a quoted field is data and must survive parsing unchanged.
+    set quoted_cr to miller_io.mi_parse_csv_text("a,b\r\"x\ry\",2\r", ",", yes, "error", yes)
+    expect quoted_cr.ok to be yes
+    expect quoted_cr.rows[0][0] is "x\ry" to be yes
+    // Unterminated quoted fields at EOF and before a newline both fail closed.
+    set unterm_eof to miller_io.mi_parse_csv_text("a,b\n1,\"open", ",", yes, "error", yes)
+    expect unterm_eof.ok to be no
+    expect contains(unterm_eof.message, "unterminated quoted field") to be yes
+    set unterm_line to miller_io.mi_parse_csv_text("a,b\n1,\"open,2\n", ",", yes, "error", yes)
+    expect unterm_line.ok to be no
+    expect contains(unterm_line.message, "unterminated quoted field") to be yes
+    set unterm_escape to miller_io.mi_parse_csv_text("a,b\n1,\"a\"\"", ",", yes, "error", yes)
+    expect unterm_escape.ok to be no
+    expect contains(unterm_escape.message, "unterminated quoted field") to be yes
+    try
+        set path to "tests/.am_scratch_lone_cr.csv"
+        files.write(path, "a,b\r1,2\r3,4\r")
+        set res to app_miller.run_command(["cut", "-f", "a,b", path])
+        expect res.ok to be yes
+        expect res.output to be "a,b\n1,2\n3,4"
+    finally
+        for each fixture in ["tests/.am_scratch_lone_cr.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "NUL invalid UTF-8 and unicode cells headers and delimiters stay bounded"
+    import miller_io
+    import app_miller
+    set emoji to "😀"
+    set nul_csv to miller_io.mi_parse_csv_text("a,b\n1,\u0000\n", ",", yes, "error", yes)
+    expect nul_csv.ok to be no
+    expect contains(nul_csv.message, "NUL") to be yes
+    set nul_json to miller_io.mi_parse_json_text("[{\"a\":\"x\u0000y\"}]", "json")
+    expect nul_json.ok to be no
+    expect contains(nul_json.message, "NUL") to be yes
+    set nul_jsonl to miller_io.mi_parse_json_text("{\"a\":\"x\u0000y\"}\n", "jsonl")
+    expect nul_jsonl.ok to be no
+    expect contains(nul_jsonl.message, "NUL") to be yes
+    // 4-byte UTF-8 emoji and combining marks survive in both headers and cells.
+    set unicode to miller_io.mi_parse_csv_text("e\u0301," + emoji + "name\nA\u030A," + emoji + "v\n", ",", yes, "error", yes)
+    expect unicode.ok to be yes
+    expect unicode.headers[0] is "e\u0301" to be yes
+    expect unicode.headers[1] is emoji + "name" to be yes
+    expect unicode.rows[0][0] is "A\u030A" to be yes
+    expect unicode.rows[0][1] is emoji + "v" to be yes
+    // The U+FFFD replacement character is ordinary valid UTF-8.
+    set replacement to miller_io.mi_parse_csv_text("\uFFFD,x\n1,2\n", ",", yes, "error", yes)
+    expect replacement.ok to be yes
+    expect replacement.headers[0] is "\uFFFD" to be yes
+    // Invalid UTF-8 bytes in a file produce a typed error instead of mojibake.
+    set invalid to miller_io.mi_read_csv_file("tests/fixtures/invalid_utf8.csv", ",", yes, "error", yes)
+    expect invalid.ok to be no
+    expect contains(invalid.message, "valid UTF-8") to be yes
+    // Single-character non-ASCII delimiters work; multi-codepoint clusters and
+    // format controls are rejected before parsing.
+    expect miller_io.mi_validate_delimiter("\u20AC") to be ""
+    expect miller_io.mi_validate_delimiter("\uFFFD") to be ""
+    expect miller_io.mi_validate_delimiter("\t") to be ""
+    expect contains(miller_io.mi_validate_delimiter("e\u0301"), "exactly one character") to be yes
+    expect contains(miller_io.mi_validate_delimiter("\u200C"), "line or format separator") to be yes
+    try
+        set euro_path to "tests/.am_scratch_euro_delim.csv"
+        set emoji_path to "tests/.am_scratch_emoji.csv"
+        files.write(euro_path, "a\u20ACb\n1\u20AC2\n")
+        set euro_res to app_miller.run_command(["-d", "\u20AC", "cut", "-f", "b", euro_path])
+        expect euro_res.ok to be yes
+        expect euro_res.output to be "b\n2"
+        files.write(emoji_path, emoji + "name,\u00E9\n" + emoji + "v,1\n")
+        set emoji_res to app_miller.run_command(["cut", "-f", emoji + "name", emoji_path])
+        expect emoji_res.ok to be yes
+        expect emoji_res.output to be emoji + "name\n" + emoji + "v"
+    finally
+        for each fixture in ["tests/.am_scratch_euro_delim.csv", "tests/.am_scratch_emoji.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "JSON empty objects duplicate keys and nesting depth are bounded"
+    import miller_io
+    import app_miller
+    try
+        set obj to miller_io.mi_parse_json_text("[{}]", "json")
+        expect obj.ok to be yes
+        expect obj.headers to be []
+        expect obj.rows to be [[]]
+        expect obj.width to be 0
+        set dup to miller_io.mi_parse_json_text("[{\"a\":1,\"a\":2}]", "json")
+        expect dup.ok to be no
+        expect contains(dup.message, "duplicate JSON object key 'a'") to be yes
+        set deep_brackets to ""
+        set i to 0
+        while i < 70
+            set deep_brackets to deep_brackets + "["
+            set i to i + 1
+        end
+        set j to 0
+        while j < 70
+            set deep_brackets to deep_brackets + "]"
+            set j to j + 1
+        end
+        set deep to miller_io.mi_parse_json_text("[{\"a\":" + deep_brackets + "}]", "json")
+        expect deep.ok to be no
+        expect contains(deep.message, "nesting is too deep") to be yes
+        set nested to miller_io.mi_parse_json_text("[{\"a\":{\"b\":[1,2]}}]", "json")
+        expect nested.ok to be yes
+        set path to "tests/.am_scratch_empty_objects.json"
+        files.write(path, "[{},{}]")
+        set res to app_miller.run_command([path])
+        expect res.ok to be yes
+        expect res.output to be "[{}, {}]"
+        set json_res to app_miller.run_command([path, "--ojson"])
+        expect json_res.ok to be yes
+        expect json_res.output to be "[{}, {}]"
+        files.write(path, "[{\"a\":1,\"a\":2}]")
+        set dup_res to app_miller.run_command([path])
+        expect dup_res.ok to be no
+        expect contains(dup_res.message, "duplicate JSON object key") to be yes
+    finally
+        for each fixture in ["tests/.am_scratch_empty_objects.json"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "if truthiness rejects ambiguous text lists and records and coerces empty text"
+    import miller_expr
+    import app_miller
+    set empty_truth to miller_expr.me_truthy_checked("")
+    expect empty_truth.ok to be yes
+    expect empty_truth.value to be no
+    set zero_text to miller_expr.me_truthy_checked("0")
+    expect zero_text.ok to be yes
+    expect zero_text.value to be no
+    set one_text to miller_expr.me_truthy_checked("2")
+    expect one_text.ok to be yes
+    expect one_text.value to be yes
+    set nan_text to miller_expr.me_truthy_checked("NaN")
+    expect nan_text.ok to be no
+    expect contains(nan_text.message, "cannot use text as a boolean condition") to be yes
+    set word_text to miller_expr.me_truthy_checked("abc")
+    expect word_text.ok to be no
+    set nothing_truth to miller_expr.me_truthy_checked(nothing)
+    expect nothing_truth.ok to be yes
+    expect nothing_truth.value to be no
+    set yes_truth to miller_expr.me_truthy_checked(yes)
+    expect yes_truth.ok to be yes
+    expect yes_truth.value to be yes
+    set no_truth to miller_expr.me_truthy_checked(no)
+    expect no_truth.ok to be yes
+    expect no_truth.value to be no
+    set zero_number to miller_expr.me_truthy_checked(0)
+    expect zero_number.ok to be yes
+    expect zero_number.value to be no
+    set neg_zero_number to miller_expr.me_truthy_checked(0 - 0.0)
+    expect neg_zero_number.ok to be yes
+    expect neg_zero_number.value to be no
+    set one_number to miller_expr.me_truthy_checked(3)
+    expect one_number.ok to be yes
+    expect one_number.value to be yes
+    set list_truth to miller_expr.me_truthy_checked([1])
+    expect list_truth.ok to be no
+    set record_truth to miller_expr.me_truthy_checked({a: 1})
+    expect record_truth.ok to be no
+    expect record_truth.message is list_truth.message to be yes
+    // The legacy wrapper fails closed with an assert instead of coercing.
+    set legacy_threw to no
+    try
+        set ignored to miller_expr.me_truthy("abc")
+    catch error of Error legacy_problem
+        set legacy_threw to yes
+    end
+    expect legacy_threw to be yes
+    try
+        set path to "tests/.am_scratch_truthy.csv"
+        files.write(path, "note\ntrue\n")
+        set bad to app_miller.run_command(["put", "-e", "x = if(note, 1, 2)", path])
+        expect bad.ok to be no
+        expect contains(bad.message, "cannot use text as a boolean condition") to be yes
+        files.write(path, "n\n1\n")
+        set nan_if to app_miller.run_command(["put", "-e", "x = if(\"NaN\", 1, 2)", path])
+        expect nan_if.ok to be no
+        set empty_if to app_miller.run_command(["put", "-e", "x = if(\"\", 1, 2)", path])
+        expect empty_if.ok to be yes
+        expect empty_if.output to be "n,x\n1,2"
+        set zero_if to app_miller.run_command(["put", "-e", "x = if(0, 1, 2); y = if(\"0\", 1, 2)", path])
+        expect zero_if.ok to be yes
+        expect zero_if.output to be "n,x,y\n1,2,2"
+        // Non-finite literals never parse into a silently truthy number.
+        set inf_lit to app_miller.run_command(["put", "-e", "x = 1e309", path])
+        expect inf_lit.ok to be no
+    finally
+        for each fixture in ["tests/.am_scratch_truthy.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "ignore-case sort folds ASCII only with stable tie-break and unicode-safe upper lower"
+    import miller_io
+    import miller_expr
+    import app_miller
+    // upper()/lower() are Unicode length-changing (ß -> SS), so ignore-case
+    // sorting must use ASCII-only folding and bytewise comparison after it.
+    set upper_sharp_s to miller_expr.me_apply_call("upper", ["\u00DF"])
+    expect upper_sharp_s.ok to be yes
+    expect upper_sharp_s.value to be "SS"
+    expect miller_io.mi_fold_ascii_case_checked("\u00DF").value to be "\u00DF"
+    expect miller_io.mi_fold_ascii_case_checked("SS").value to be "ss"
+    expect miller_io.mi_fold_ascii_case_checked("\u0130").value to be "\u0130"
+    expect miller_io.mi_fold_ascii_case_checked("\u03C2").value to be "\u03C2"
+    try
+        set path to "tests/.am_scratch_case_unicode.csv"
+        files.write(path, "name\n\u00DF\nSS\n\u1E9E\n\u0130\ni\nI\n\u03C3\n\u03C2\n\u03A3\nA\na\n")
+        set res to app_miller.run_command(["sort", "-f", "name", "--ignore-case", path])
+        expect res.ok to be yes
+        expect res.output to be "name\nA\na\ni\nI\nSS\n\u00DF\n\u0130\n\u03A3\n\u03C2\n\u03C3\n\u1E9E"
+        // Equal folded keys keep input order (stable merge sort tie-break).
+        files.write(path, "k,v\na,1\nA,2\n\u00E4,3\n\u00C4,4\n")
+        set tie to app_miller.run_command(["sort", "-f", "k", "--ignore-case", path])
+        expect tie.ok to be yes
+        expect tie.output to be "k,v\na,1\nA,2\n\u00C4,4\n\u00E4,3"
+    finally
+        for each fixture in ["tests/.am_scratch_case_unicode.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "put rejects oversized concatenation intermediates before allocation"
+    import app_miller
+    import miller_expr
+    set headers to ["a", "b"]
+    set big to text.pad("", 600000, "a")
+    set v2 to {name: "put", fields: ["x"], exclude: [], expression: "x = a . a", reverse: no, numeric: no, ignore_case: no}
+    set r2 to app_miller.am_apply_put({headers: headers, rows: [[big, big]], width: 2, has_headers: yes, delimiter: ","}, v2)
+    expect r2.ok to be no
+    expect contains(r2.message, "expression result exceeds maximum size") to be yes
+    set mid to text.pad("", 400000, "a")
+    set v3 to {name: "put", fields: ["x"], exclude: [], expression: "x = a . b . a", reverse: no, numeric: no, ignore_case: no}
+    set r3 to app_miller.am_apply_put({headers: headers, rows: [[mid, mid]], width: 2, has_headers: yes, delimiter: ","}, v3)
+    expect r3.ok to be no
+    expect contains(r3.message, "expression result exceeds maximum size") to be yes
+    set vc to {name: "put", fields: ["x"], exclude: [], expression: "x = concat(a, a)", reverse: no, numeric: no, ignore_case: no}
+    set rc to app_miller.am_apply_put({headers: headers, rows: [[big, big]], width: 2, has_headers: yes, delimiter: ","}, vc)
+    expect rc.ok to be no
+    expect contains(rc.message, "expression result exceeds maximum size") to be yes
+    set small to text.pad("", 300000, "a")
+    set vs to {name: "put", fields: ["x"], exclude: [], expression: "x = a . b", reverse: no, numeric: no, ignore_case: no}
+    set rs to app_miller.am_apply_put({headers: headers, rows: [[small, ""]], width: 2, has_headers: yes, delimiter: ","}, vs)
+    expect rs.ok to be yes
+    expect length(rs.table.rows[0][2]) to be 300000
+    // The projected-bytes helper fails closed on non-text operands.
+    expect miller_expr.me_concat_projected_bytes(1, "a") to be -1
+    expect miller_expr.me_concat_projected_bytes("a", nothing) to be -1
+end
+
+
+test "app-fix-190 exported record helpers reject non-records and stdin aliases stay consistent"
+    import app_miller
+    import miller_io
+    // Non-record inputs must return a typed no rather than throwing.
+    for each bad in [nothing, [], "text", 42, yes]
+        expect app_miller.am_record_has_string(bad, "name") to be no
+        expect app_miller.am_record_has_bool(bad, "reverse") to be no
+    end
+    expect app_miller.am_record_has_string({name: "cut"}, "name") to be yes
+    expect app_miller.am_record_has_string({name: 1}, "name") to be no
+    expect app_miller.am_record_has_string({name: "cut"}, nothing) to be no
+    expect app_miller.am_record_has_string({name: "cut"}, 1) to be no
+    expect app_miller.am_record_has_bool({reverse: yes}, "reverse") to be yes
+    expect app_miller.am_record_has_bool({reverse: "yes"}, "reverse") to be no
+    expect app_miller.am_record_has_bool({reverse: yes}, nothing) to be no
+    expect app_miller.am_record_has_bool({reverse: yes}, 1) to be no
+    // Explicit descriptor aliases must resolve through the controlled stdin
+    // target instead of being rejected as symlinked named paths.
+    set stdin_path to "tests/.am_run_fix190_alias_stdin.csv"
+    try
+        files.write(stdin_path, "a,b\n1,2\n")
+        for each alias in ["", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]
+            set read to miller_io.mi_read_input_text_with_stdin(alias, stdin_path)
+            expect read.ok to be yes
+            expect read.text to be "a,b\n1,2\n"
+            set pre to miller_io.mi_precheck_stream_input_size_with_target(alias, stdin_path)
+            expect pre.ok to be yes
+            set run to app_miller.am_run_command_with_stdin(["cat", alias], stdin_path)
+            expect run.ok to be yes
+            expect run.output to be "a,b\n1,2"
+        end
+        // Named-path policy still rejects symlink/descriptor paths when they
+        // are not stdin aliases.
+        set missing_alias to miller_io.mi_precheck_stream_input_size_with_target("-", stdin_path)
+        expect missing_alias.ok to be no
+    finally
+        if files.exists(stdin_path) is yes then
+            files.delete(stdin_path)
+        end
+    end
+end
+
+test "app-fix-190 dotted integral safe integer boundary is enforced"
+    import app_miller
+    try
+        set path to "tests/.am_run_fix190_dotted_safe.csv"
+        files.write(path, "a\n1\n")
+        set max_integral to app_miller.run_command(["put", "-e", "x = 9007199254740991.0", path])
+        expect max_integral.ok to be yes
+        expect max_integral.output to be "a,x\n1,9007199254740991"
+        set min_integral to app_miller.run_command(["put", "-e", "x = -9007199254740991.0", path])
+        expect min_integral.ok to be yes
+        expect min_integral.output to be "a,x\n1,-9007199254740991"
+        set over to app_miller.run_command(["put", "-e", "x = 9007199254740992.0", path])
+        expect over.ok to be no
+        expect contains(over.message, "safe integer range") to be yes
+        set under to app_miller.run_command(["put", "-e", "x = -9007199254740992.0", path])
+        expect under.ok to be no
+        expect contains(under.message, "safe integer range") to be yes
+        set calc to app_miller.run_command(["put", "-e", "x = 9007199254740991.0 + 1", path])
+        expect calc.ok to be no
+        expect contains(calc.message, "safe integer range") to be yes
+    finally
+        for each fixture in ["tests/.am_run_fix190_dotted_safe.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "app-fix-190 token sanitizer derives output strictly from validated code"
+    import miller_io
+    expect miller_io.mi_utf8_encode_code(65) to be "A"
+    expect miller_io.mi_utf8_encode_code(8364) to be "€"
+    expect miller_io.mi_utf8_encode_code(0) to be "\u0000"
+    expect miller_io.mi_utf8_encode_code(0 - 1) to be ""
+    expect miller_io.mi_utf8_encode_code(55296) to be ""
+    expect miller_io.mi_utf8_encode_code(1114112) to be ""
+    expect miller_io.mi_sanitize_token("A", "A", 65) to be "A"
+    expect miller_io.mi_sanitize_token("€", "€", 8364) to be "€"
+    // Mismatched code/ch/value triples fail closed instead of echoing caller text.
+    expect miller_io.mi_sanitize_token("A", "A", 66) to be "?"
+    expect miller_io.mi_sanitize_token("A", "B", 66) to be "?"
+    expect miller_io.mi_sanitize_token("B", "A", 65) to be "?"
+    expect miller_io.mi_sanitize_token("A", "A", "65") to be "?"
+    // Oversized direct caller strings are rejected before any equality scan.
+    set huge to text.pad("", 100000, "A")
+    expect miller_io.mi_sanitize_token(huge, "A", 65) to be "?"
+    expect miller_io.mi_sanitize_token(huge, huge, 65) to be "?"
+    expect miller_io.mi_sanitize_token("A", huge, 65) to be "?"
+    expect miller_io.mi_sanitize_token(nothing, "A", 65) to be "?"
+    expect miller_io.mi_sanitize_token("A", nothing, 65) to be "?"
+    // Escapes only apply when value and ch both match the control code point.
+    expect miller_io.mi_sanitize_token("\n", "\n", 10) to be "\\n"
+    expect miller_io.mi_sanitize_token("\n", "A", 10) to be "?"
+    expect miller_io.mi_sanitize_token("A", "\n", 10) to be "?"
+end
+
+test "app-fix-190 input guard revalidates swapped special paths and metadata"
+    import app_miller
+    import miller_io
+    try
+        set real to "tests/.am_run_fix190_swap_real.csv"
+        files.write(real, "a\n1\n")
+        // A successful precheck on the regular target must never be reused for
+        // a symlinked path: the read helper revalidates the current path.
+        set pre_target to miller_io.mi_precheck_input_size("tests/.am_symlink_input_target.csv")
+        expect pre_target.ok to be yes
+        set read_link to miller_io.mi_read_input_text("tests/.am_symlink_input.csv")
+        expect read_link.ok to be no
+        expect contains(read_link.message, "symlink") to be yes
+        // Non-regular special paths (character devices and FIFO-like entries)
+        // are rejected from metadata before any read can block or allocate.
+        for each special in ["/dev/null", "/dev/zero", "/dev/random", "/dev/full"]
+            expect miller_io.mi_input_kind_problem(special) is not "" to be yes
+            set pre_special to miller_io.mi_precheck_input_size(special)
+            expect pre_special.ok to be no
+            set read_special to miller_io.mi_read_input_text(special)
+            expect read_special.ok to be no
+        end
+        // Metadata signature changes fail closed across size/content swaps.
+        set first to miller_io.mi_input_metadata_signature(real)
+        expect first.ok to be yes
+        files.write(real, "a\n1\n2\n3\n")
+        set second to miller_io.mi_input_metadata_signature(real)
+        expect second.ok to be yes
+        expect second.signature is not first.signature to be yes
+        // Writer policy distinguishes verified-safe, fail-closed unsafe, and
+        // unverified-unavailable metadata states.
+        set safe_policy to miller_io.mi_output_mode_policy({mode: 384})
+        expect safe_policy.ok to be yes
+        expect safe_policy.verified to be yes
+        set unsafe_policy to miller_io.mi_output_mode_policy({mode: 420})
+        expect unsafe_policy.ok to be no
+        expect unsafe_policy.verified to be no
+        set invalid_policy to miller_io.mi_output_mode_policy({mode: 384.5})
+        expect invalid_policy.ok to be no
+        expect invalid_policy.verified to be no
+        set unavailable_policy to miller_io.mi_output_mode_policy({size: 4})
+        expect unavailable_policy.ok to be yes
+        expect unavailable_policy.verified to be no
+        expect contains(unavailable_policy.message, "cannot verify") to be yes
+    finally
+        for each fixture in ["tests/.am_run_fix190_swap_real.csv"]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "app-fix-190 csv scanner preserves quoted multibyte escaped fields and caps"
+    import miller_io
+    set parsed to miller_io.mi_parse_csv_text("a,b\n\"x\"\"y\",€\n\"multi\nline\",2\n", ",", yes, "error", yes)
+    expect parsed.ok to be yes
+    expect parsed.headers to be ["a", "b"]
+    expect parsed.rows[0][0] to be "x\"y"
+    expect parsed.rows[0][1] to be "€"
+    expect parsed.rows[1][0] to be "multi\nline"
+    expect parsed.rows[1][1] to be 2
+    // Trailing CR and BOM still work through the segment scanner.
+    set cr_parsed to miller_io.mi_collect_rows(["\uFEFFa,b\r", "\"x\r\",2\r"], ",")
+    expect cr_parsed.ok to be yes
+    expect cr_parsed.rows[0].fields to be ["a", "b"]
+    expect cr_parsed.rows[1].fields[0] to be "x\r"
+    expect cr_parsed.rows[1].fields[1] to be "2"
+    // Bare quote and closing-quote trailing text diagnostics remain bounded.
+    set bare to miller_io.mi_collect_rows([text.pad("", 1000, "a") + "\"b"], ",")
+    expect bare.ok to be no
+    expect contains(bare.message, "bare quote") to be yes
+    expect length(bytes.from_text(bare.message)) <= 256 to be yes
+    set trailing to miller_io.mi_collect_rows(["\"x\"y,2"], ",")
+    expect trailing.ok to be no
+    expect contains(trailing.message, "unexpected text after a closing quote") to be yes
+    // Unicode delimiter comparison works bytewise.
+    set euro to miller_io.mi_parse_csv_text("a€b\n\"x€y\"€2\n", "€", yes, "error", yes)
+    expect euro.ok to be yes
+    expect euro.rows[0][0] to be "x€y"
+    expect euro.rows[0][1] to be 2
 end

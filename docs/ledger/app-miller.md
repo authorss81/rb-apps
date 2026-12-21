@@ -5,15 +5,20 @@
 Redblue v0.17 path.lstat exposes only kind/size/is_symlink, and files.size is
 absent. app-miller now fails closed on every input lstat error or missing
 kind/size: named inputs must be regular files with a known non-negative size
-within the 16 MiB cap before files.read runs, and the post-read 16 MiB UTF-8
-byte cap remains authoritative for anonymous stdin pipes. Before and after the
-read the lstat signature (kind, size, symlink state, plus any future
-device/inode/ownership/time fields exposed by core) must match and the returned
-byte length must equal the pre-read size, so a path swap that changes metadata
-is rejected as "input changed during read". Residual: there is no fd-bound
-no-follow open/fstat or chunked read, so a same-metadata in-place swap or
-growing regular file can still allocate before the post-read cap rejects it.
-Closing this needs openat/O_NOFOLLOW + fstat + bounded chunk reads.
+within the 16 MiB cap before files.read runs. Anonymous stdin pipes, FIFOs,
+sockets, and unverifiable stream targets are rejected before reading because
+core exposes no chunked/deadline stdin reader; only a bounded regular stdin
+redirect or `/dev/null` is accepted. Before and after the read the lstat
+signature (kind, size, symlink state, plus any future device/inode/ctime fields
+exposed by core) must match and the returned byte length must equal the
+pre-read size, so a path swap that changes metadata is rejected as "input
+changed during read". When core reports no dev/inode/ctime identity, a second
+independent read must return identical bytes and still-valid metadata (stable
+content snapshot), otherwise the read fails closed. Residual: there is still no
+fd-bound no-follow open/fstat or chunked read, so a consistently-swapped
+same-metadata file or growing regular file can allocate before the post-read
+cap rejects it; closing that needs openat/O_NOFOLLOW + fstat + bounded chunk
+reads.
 
 ## [BLOCKED_BY_CORE] Chunked file reads
 
@@ -37,8 +42,9 @@ Redblue v0.17 exposes `path.lstat` and `files.create_exclusive` but not
   invisible format controls (U+2028/U+2029, U+202A-U+202E, U+2066-U+2069,
   U+FEFF and related Cf characters) in output paths, and sanitizes path text
   in diagnostics;
-- rejects symlinked components and targets with `path.lstat`
-  (`is_symlink`/`kind`) plus best-effort parent listing probes;
+- rejects symlinked targets and every ancestor component by walking each path
+  prefix with fail-closed `path.lstat` (`is_symlink`/`kind`), including
+  grandparent directories;
 - stages output with `files.create_exclusive` (`O_EXCL|O_CREAT`), which never
   follows or overwrites an existing file or symlink at the chosen unique
   sibling name, retries on name collision, verifies temp content, revalidates
@@ -64,6 +70,12 @@ untrusted writers and select trusted output directories.
 - CSV/TSV export neutralizes spreadsheet formula prefixes (`=`, `+`, `-`, `@`,
   tab, CR, LF) on text cells by default; `--no-csv-escape`/`--raw-csv` is an
   explicit opt-out for trusted pipelines. Numeric cells are never prefixed.
+- `put` conditions (`if`, `and`, `or`, unary `!`) require booleans, finite
+  numbers or finite numeric text; non-numeric text and non-finite values fail
+  with a diagnostic instead of being treated as truthy. Malformed numeric
+  literals like `1.2.3`, `1e2.3` and `123abc` are rejected by the tokenizer.
+  Numeric field references `$1`, `${1}` and `${a b}` resolve
+  deterministically, and non-finite numeric cells fail closed in expressions.
 - `put` comparisons use an explicit numeric domain for numbers, booleans and
   finite numeric text; mixed text/number ordering fails with an actionable
   diagnostic, and unrelated types compare unequal. String comparisons and
@@ -81,8 +93,12 @@ untrusted writers and select trusted output directories.
   scanner tracks field-start quote state exactly like mi_collect_rows and
   rejects malformed bare quotes/trailing quote text instead of hiding newlines.
   `sort` caps buffered input
-  at 10,000 records / 100,000 cells; `put` enforces table-wide value, byte,
-  and evaluator-step budgets. All field, record, table, and output limits
+  at 100,000 records / 100,000 cells (aligned with the parser table caps) and
+  caps comparison work at 2,000,000 key comparisons / 262,144 bytes; `put`
+  enforces table-wide value, byte, and evaluator-step budgets. Delimiter
+  validation rejects ASCII letters and digits in addition to quotes, controls,
+  separators and format characters, preventing ambiguous splits such as
+  `-d 1`. All field, record, table, and output limits
   compare UTF-8 byte lengths rather than character counts. Known unbounded
   input devices, directories, and detectable symlink inputs are rejected
   before reading; input lstat failures and unknown sizes fail closed, and
@@ -94,11 +110,70 @@ untrusted writers and select trusted output directories.
   `path.lstat` exposes no `mode` field, so atomic output staging files
   inherit the process umask. app-miller fails closed via
   `mi_check_output_mode_private` whenever metadata does report a numeric
-  `mode` with group/other bits; callers must run with a restrictive umask
-  (for example `077`) to guarantee private output files.
+  `mode` with group/other bits; when mode metadata is entirely unavailable,
+  `mi_output_mode_policy` still allows the write but surfaces
+  `verified: no` and `mode_verified: no` with a "cannot verify output
+  permissions" message on the write/command result instead of failing open
+  silently. Callers must run with a restrictive umask (for example `077`) to
+  guarantee private output files.
 - Stdin reads apply `mi_precheck_stream_input_size` against `/dev/stdin`
   before `files.read`: redirected regular files over the 16 MiB cap are
-  rejected before allocation, while anonymous pipes/FIFOs rely on the
-  post-read cap (MILLER-001). The legacy `am_compare_decorated_rows`
+  rejected before allocation, and anonymous pipes/FIFOs/sockets fail closed
+  instead of blocking an unbounded read (MILLER-001). UTF-8 byte caps are
+  measured in bounded character chunks so multibyte input/output cannot
+  amplify memory before rejection; diagnostic sanitization clamps `max` to
+  `MI_MAX_ERROR_CHARS` and size-gates collections before `to_text`; comparison
+  checks length before encoding. The legacy `am_compare_decorated_rows`
   wrapper fails closed through a runtime assert on comparator errors or
   budget exhaustion instead of silently returning `0`.
+
+## Review hardening (app-fix-190 follow-up)
+
+- Exponent text is validated by a bounded digit scan
+  (`mi_exponent_digits_within_range` / `mi_number_exponent_problem`) instead
+  of `to_number` on arbitrary text: `mi_parse_number_text`,
+  `mi_decimal_canonical_is_integral`, `mi_decimal_canonical_abs_digits` and
+  `me_decimal_from_value` all reject exponents above `MI_MAX_DECIMAL_EXPONENT`
+  without numeric conversion, so `1e10001`-style input fails before overflow
+  behavior can be observed.
+- `mi_infer_value`'s fast signed-integer path enforces `MI_MAX_SAFE_INTEGER`
+  explicitly in addition to the 15-significant-digit cutoff as defense in
+  depth. Boundary tokens (`1e9999`, `1e10000`, `1e309`, `2^53`, `2^53+1`,
+  `NaN`, `0x10`, `1_000`, `.5`, `5.`, `-0`, `-`) stay text or parse exactly as
+  documented and are covered by tests.
+- Concatenation (`+` text branch, `.` and `concat()`) routes through
+  `me_concat_projected_bytes`, which proves the joined byte count fits
+  `ME_MAX_VALUE_BYTES` before allocation. Tests reject oversized intermediate
+  chains (`600 KiB . 600 KiB`, `400 KiB . 400 KiB . 400 KiB`, `concat`) and
+  accept an under-limit join.
+- Added deterministic coverage for lone-CR inputs, unterminated quoted fields
+  at EOF/line/escape boundaries, NUL guards in CSV/JSON/JSONL, 4-byte emoji
+  and combining marks in headers/cells, `U+FFFD` handling, invalid UTF-8 file
+  input (`tests/fixtures/invalid_utf8.csv`), non-ASCII single-character
+  delimiters vs. combining clusters/format controls, `{}` empty JSON object
+  rows, duplicate JSON keys, nesting-depth rejection, and `if()` truthiness
+  parity between `me_truthy_checked` and the legacy `me_truthy` wrapper for
+  empty text, numeric text, `NaN` text, lists, records, booleans and `-0`.
+  Ignore-case sort is documented/tested as ASCII-only folding with bytewise
+  comparison and stable input-order tie-breaking; `upper`/`lower` remain
+  Unicode length-changing and are verified not to be used by sort.
+- Stdin descriptor aliases (`""`, `/dev/stdin`, `/proc/self/fd/0`,
+  `/dev/fd/0`, and the resolved `mi_stdin_path()`) are normalized through
+  `mi_is_stdin_descriptor_alias` for both `mi_precheck_stream_input_size` and
+  `mi_read_input_text`, so explicit `/dev/fd/0` or `/proc/self/fd/0` cannot
+  fall into the named-path symlink branch. Tests inject a controlled regular
+  file through `mi_precheck_stream_input_size_with_target`,
+  `mi_read_input_text_with_stdin`, and `am_run_command_with_stdin` instead of
+  depending on ambient process stdin.
+- Exported `am_record_has_string` and `am_record_has_bool` return `no` for
+  non-record records or non-text keys instead of raising from `keys()`.
+  Symlink-parent output refusal uses the committed
+  `tests/fixtures/symlink_outdir` fixture and asserts the fixture is a symlink
+  before proving the write is refused.
+- `mi_validate_render` now uses `mi_encoded_field_bytes`,
+  `mi_encoded_row_bytes` and `mi_json_object_bytes` to compute the exact
+  rendered UTF-8 size without joining escaped rows, so adversarial cells
+  cannot force a doubled 16 MiB buffer during validation. Redundant giant
+  boundary cases were consolidated while keeping exact CSV/JSON cap, ragged,
+  record-count and escaping coverage; the full suite completes inside the
+  nightly sweep's 180-second per-app budget.

@@ -59,6 +59,12 @@ aliases add a stage for simple invocations.
 - Two non-numeric text values compare bytewise; mixed text/number ordering (for
   example `1 < "abc"`) fails with a diagnostic instead of silently falling back
   to textual order. Equality involving unrelated types is false.
+- Conditions in `if`, `and`, `or` and unary `!` require booleans, numbers or
+  finite numeric text; non-numeric text such as `"false"` or a `note` column
+  fails with a diagnostic instead of being treated as truthy by non-empty
+  string length. Empty text, `nothing` and false are false.
+- Malformed numeric literals such as `1.2.3`, `1e2.3` and `123abc` are rejected
+  by the tokenizer instead of being split into multiple tokens.
 - Non-finite numeric results and exactness-lossy numeric literals fail closed.
 - Use `string()` or `number()` when an explicit conversion is wanted.
 
@@ -92,6 +98,10 @@ aliases add a stage for simple invocations.
 - `--ragged=error` (default) rejects a width mismatch with the data record
   number and physical line. `--ragged=pad` pads short rows and rejects extra
   fields; `--ragged=truncate` pads short rows and drops extra fields.
+- `-d/--delimiter` accepts one UTF-8 character but rejects quotes, controls
+  other than tab, line/format separators and ASCII letters or digits, because
+  those collide with ordinary cell text and numeric inference (for example
+  `-d 1` splitting `2.53` into `2.5` and `3`).
 - Unterminated quotes, bare quotes inside unquoted fields, and text after a
   closing quote report the record and line instead of panicking or silently
   accepting a row that other CSV consumers may parse differently.
@@ -108,20 +118,23 @@ target only after the complete content and size checks succeed. Failures remove
 the temporary file and preserve any existing target. Output paths must be
 non-empty, relative, and free of control characters, backslashes, drive
 prefixes, and `..` path segments. Absolute and traversal output paths are
-rejected (there is currently no absolute-path allowlist). Symlinked path
-components and targets are rejected through `path.lstat` plus parent-listing
-probes, and staging files are created exclusively with
-`files.create_exclusive` (`O_EXCL|O_CREAT`). The temporary output is verified
-and revalidated immediately before rename, and the atomic rename replaces a
-symlink entry itself rather than writing through it. Redblue does not expose
-dirfd-relative no-follow open/rename or `fsync`, so a same-user attacker with
-write access to the destination directory could still swap a parent component
-between validation and rename; this residual limitation is recorded as
-`[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md`. Redblue exposes no
-`chmod`, `umask`, or mode argument, so staging files inherit the process
+rejected (there is currently no absolute-path allowlist). Every target and
+ancestor component is checked for symlink entries through a no-follow
+`path.lstat` walk (including grandparent symlinks), and staging files are
+created exclusively with `files.create_exclusive` (`O_EXCL|O_CREAT`). The temporary
+output is verified and revalidated immediately before rename, and the atomic
+rename replaces a symlink entry itself rather than writing through it. Redblue
+does not expose dirfd-relative no-follow open/rename or `fsync`, so a same-user
+attacker with write access to the destination directory could still swap a
+parent component between validation and rename; this residual limitation is
+recorded as `[BLOCKED_BY_CORE]` in `docs/ledger/app-miller.md`. Redblue exposes
+no `chmod`, `umask`, or mode argument, so staging files inherit the process
 umask; app-miller fails closed when lstat metadata reports group/other mode
 bits, and callers should run with a restrictive umask (for example `077`) so
-output files are not group/world readable. Callers remain responsible
+output files are not group/world readable. When the platform exposes no `mode`
+metadata at all, writes still proceed but the result reports
+`mode_verified: no` with a "cannot verify output permissions" message instead
+of silently treating the mode as checked. Callers remain responsible
 for choosing trusted output directories and for sandboxing untrusted inputs;
 app-miller is not a sandbox and does not prevent reading files the process is
 allowed to read.
@@ -138,10 +151,11 @@ bytes, records at 1,048,576 bytes, JSON depth at 64, and rendered output at
 multibyte text cannot exceed a cap by character count. Tables are capped at
 100,000 input records, 100,000 cells, and 100,000 JSON values; CSV parsing also
 rejects more than 262,144 quote characters before newline normalization.
-`sort` additionally caps buffered input at 10,000 records and 100,000 cells,
-and fails closed when comparison work exceeds 200,000 key comparisons or
-262,144 bytes compared, preventing long shared key prefixes from amplifying
-CPU. `--ignore-case` keys are folded in bounded byte chunks and charged against
+`sort` additionally caps buffered input at 100,000 records and 100,000 cells
+(matching the general table caps), and fails closed when comparison work
+exceeds 2,000,000 key comparisons or 262,144 bytes compared, preventing long
+shared key prefixes from amplifying CPU. `--ignore-case` keys are folded in
+bounded byte chunks and charged against
 a fixed key-scan work budget before sorting. Direct validation APIs cap
 returned diagnostics at 32 errors / 4 KiB.
 Output amplification from `put` expressions is checked before writing,
@@ -161,16 +175,20 @@ non-regular inputs (FIFOs, sockets, devices outside the special roots), fail
 closed when metadata is missing or unreadable, and require a known non-negative
 size within the input cap before named files are read. Pre/post-read metadata
 signatures and the returned byte length must match, so a path swap that changes
-kind, size, or symlink state fails as `input changed during read`. Expression
+kind, size, or symlink state fails as `input changed during read`; when core
+lacks dev/inode/ctime identity, a second independent read must return identical
+bytes and metadata. Anonymous stdin pipes/FIFOs/sockets are rejected before
+reading because core has no chunked/deadline stdin reader. Expression
 evaluation charges byte-sized string work, compared bytes for ordering and
 equality, and exact-decimal digit/exponent loop work to the table-wide
 evaluator budget, so intermediate amplification inside `replace`/`concat`/
-comparison/decimal arithmetic cannot hide behind tiny outputs. Testing proves
-these limits fail closed with clear errors. Residual: core still exposes
-only whole-file `files.read`, so an anonymous stdin pipe, a growing regular
-file, or a same-metadata in-place swap can still be materialised before the
-post-read 16 MiB cap rejects it; this needs an fd-bound no-follow open/fstat or
-chunked-read API and is recorded as `[BLOCKED_BY_CORE]` in
+comparison/decimal arithmetic cannot hide behind tiny outputs. UTF-8 caps use
+bounded chunk scanning and diagnostics clamp/size-gate values before
+serialization. Testing proves these limits fail closed with clear errors.
+Residual: core still exposes only whole-file `files.read`, so a growing regular
+file or a consistently-swapped same-metadata file can still be materialised
+before the post-read 16 MiB cap rejects it; this needs an fd-bound no-follow
+open/fstat or chunked-read API and is recorded as `[BLOCKED_BY_CORE]` in
 `docs/ledger/app-miller.md`.
 
 ## Processing model
@@ -189,3 +207,13 @@ accepted as no-op intent flags.
 cd apps/app-miller && rb test
 ops-core/verify.sh app-miller ../target-repo
 ```
+
+## Stdin and test seams
+
+Standard input accepts the portable descriptor aliases `""`, `-` (when no
+literal file named `-` exists), `/dev/stdin`, `/proc/self/fd/0` and `/dev/fd/0`
+uniformly during size precheck and read. Embedders and tests can supply a
+controlled stdin source without ambient redirection via
+`mi_precheck_stream_input_size_with_target`, `mi_read_input_text_with_stdin`,
+and `am_run_command_with_stdin`; production CLI paths continue to read the
+process descriptor.
