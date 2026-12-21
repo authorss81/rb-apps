@@ -1,0 +1,215 @@
+// Btop-rb Slice 73 review hardening: the release gate now fails closed instead
+// of normalizing a release-blocked capability matrix into a passing status,
+// malformed /proc uptime rows carry an explicit invalid sentinel, malformed
+// scientific-notation exponents are rejected instead of being clamped to
+// exponent 0, and missing aggregate /proc/stat rows are rejected rather than
+// synthesized as trustworthy totals. Behavioural lock/state-path checks keep
+// the capability matrix honest: BTOP-010 (descriptor-bound no-follow I/O and
+// race-free locking) remains an open release blocker.
+
+test "btop slice73: release gate fails closed instead of normalizing blocked status"
+    import BtopState
+    set s73_gate to BtopState.release_gate_status()
+    // A blocked capability matrix must fail the gate itself. Reporting
+    // ok: yes while release_blocked is yes was the tautology the review
+    // flagged; the gate now returns a nonzero exit code.
+    expect s73_gate.ok to be no
+    expect s73_gate.gate_passed to be no
+    expect s73_gate.release_permitted to be no
+    expect s73_gate.exit_code to be 1
+    expect s73_gate.releasable to be no
+    expect s73_gate.production_ready to be no
+    expect s73_gate.release_blocked to be yes
+    expect s73_gate.gate_enforced to be yes
+    expect s73_gate.gate_consistent to be yes
+    // BTOP-010 is still an open blocker; no slice may claim it is closed.
+    set s73_seen_btop_010 to no
+    for each s73_blocker in s73_gate.blockers
+        if s73_blocker is "BTOP-010" then
+            set s73_seen_btop_010 to yes
+        end
+    end
+    expect s73_seen_btop_010 to be yes
+    set s73_io to BtopState.io_hardening_status()
+    expect s73_io.release_blocked to be yes
+    expect s73_io.descriptor_io to be no
+    expect s73_io.no_follow_open to be no
+    expect s73_io.race_free to no
+    expect s73_io.race_free_under_contract to no
+    set s73_lock to BtopState.lock_enforcement_status()
+    expect s73_lock.release_blocked to be yes
+    expect s73_lock.race_free to no
+    expect s73_lock.stale_takeover_races_live_owner to be yes
+    // Every gate blocker must still be named by a component report, so a
+    // future status flip cannot silently diverge from the gate.
+    set s73_component_blockers to []
+    for each s73_component in [s73_io, s73_lock, BtopState.state_path_policy_status(), BtopState.file_mode_enforcement_status()]
+        for each s73_component_blocker in s73_component.blockers
+            set s73_component_blockers to push(s73_component_blockers, s73_component_blocker)
+        end
+    end
+    for each s73_gate_blocker in s73_gate.blockers
+        set s73_found to no
+        for each s73_component_blocker in s73_component_blockers
+            if s73_component_blocker is s73_gate_blocker then
+                set s73_found to yes
+            end
+        end
+        expect s73_found to be yes
+    end
+end
+
+test "btop slice73: cooperative lock still rejects a live owner behaviourally"
+    import BtopState
+    // Behavioural race/error-path coverage consistent with the matrix: the
+    // lock is cooperative (not a security boundary) but must reject a second
+    // live owner and release only for the recorded session.
+    set s73_nonce to text.replace(uuid.generate(), "-", "")
+    set s73_lock_path to "tests/fixtures/tmp-btop-rb-s73-" + s73_nonce + ".lock"
+    set s73_root to "tests/fixtures/fake-proc"
+    BtopState.remove_file_quiet(s73_lock_path)
+    expect BtopState.acquire_lock(s73_lock_path, 11111, "s73-owner-a", s73_root).ok to be yes
+    set s73_second to BtopState.acquire_lock(s73_lock_path, 22222, "s73-owner-b", s73_root)
+    expect s73_second.ok to be no
+    expect BtopState.read_lock(s73_lock_path).owner.session to be "s73-owner-a"
+    set s73_wrong_owner to BtopState.release_lock_session_for_root(s73_lock_path, 22222, "s73-owner-b", s73_root)
+    expect s73_wrong_owner.ok to be no
+    expect files.exists(s73_lock_path) to be yes
+    set s73_release to BtopState.release_lock_session_for_root(s73_lock_path, 11111, "s73-owner-a", s73_root)
+    expect s73_release.ok to be yes
+    expect s73_release.released to be yes
+    expect files.exists(s73_lock_path) to be no
+    BtopState.remove_file_quiet(s73_lock_path)
+end
+
+test "btop slice73: parse_uptime rejects malformed direct input with a sentinel"
+    import btop_core
+    set s73_malformed to ["abc 1", "1e5 2", "NaN 1", "Infinity 1", "-1 2", "12.3.4 5", "1 2 3", "", "   ", "+1 2", "1,5 2", "1e999 2", "0x10 2"]
+    for each s73_bad in s73_malformed
+        set s73_parsed to btop_core.parse_uptime(s73_bad)
+        expect s73_parsed.invalid to be yes
+        expect s73_parsed.seconds to be 0
+        expect s73_parsed.days to be 0
+        expect s73_parsed.hours to be 0
+        expect s73_parsed.minutes to be 0
+        expect s73_parsed.text to be "0s"
+    end
+    // A genuine zero sample stays distinguishable from malformed input.
+    set s73_zero to btop_core.parse_uptime("0 0")
+    expect s73_zero.invalid to be no
+    expect s73_zero.seconds to be 0
+    expect s73_zero.text to be "0s"
+    set s73_valid to btop_core.parse_uptime("12345.67 9999.00")
+    expect s73_valid.invalid to be no
+    expect s73_valid.seconds to be 12345.67
+    expect s73_valid.hours to be 3
+    expect s73_valid.minutes to be 25
+    set s73_single to btop_core.parse_uptime("42")
+    expect s73_single.invalid to be no
+    expect s73_single.seconds to be 42
+    // Oversized and multibyte inputs fail closed with the same sentinel.
+    set s73_huge to "1"
+    repeat 21 times
+        set s73_huge to s73_huge + s73_huge
+    end
+    expect btop_core.parse_uptime(s73_huge).invalid to be yes
+    set s73_wide to "é"
+    repeat 19 times
+        set s73_wide to s73_wide + s73_wide
+    end
+    expect btop_core.parse_uptime(s73_wide).invalid to be yes
+end
+
+test "btop slice73: malformed uptime rows degrade the snapshot with an error"
+    import btop_core
+    set s73_bad_snap to btop_core.collect_snapshot_from("tests/fixtures/proc-extra-uptime")
+    expect s73_bad_snap.degraded to be yes
+    expect s73_bad_snap.uptime.invalid to be yes
+    expect s73_bad_snap.uptime.seconds to be 0
+    set s73_seen_uptime_error to no
+    for each s73_error in s73_bad_snap.errors
+        if text.contains(s73_error, "uptime") then
+            set s73_seen_uptime_error to yes
+        end
+    end
+    expect s73_seen_uptime_error to be yes
+    set s73_good_snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect s73_good_snap.degraded to be no
+    expect s73_good_snap.uptime.invalid to be no
+    expect s73_good_snap.uptime.seconds to be 12345.67
+end
+
+test "btop slice73: malformed scientific exponents fail closed with an explicit signal"
+    import btop_core
+    set s73_good_exponents to [
+        ["1.23e+4", "12300"],
+        ["1e-3", "0.001"],
+        ["-5E2", "-500"],
+        ["0e10", "0"],
+        ["-0.0e0", "0"],
+        ["1e399", ""]
+    ]
+    for each s73_pair in s73_good_exponents
+        set s73_status to btop_core.expand_scientific_decimal_status(s73_pair[0])
+        expect s73_status.ok to be yes
+        expect s73_status.invalid to be no
+        if s73_pair[1] is "" then
+            expect length(s73_status.value) to be 400
+        else
+            expect s73_status.value to be s73_pair[1]
+        end
+        expect btop_core.expand_scientific_decimal(s73_pair[0]) to be s73_status.value
+    end
+    // Malformed exponents/mantissas used to normalize to exponent 0 and emit a
+    // plausible but wrong number; they now carry invalid: yes and value "0".
+    set s73_bad_exponents to ["1e", "1e+", "1e-", "1eabc", "1e2.5", "1e2e3", "1e++2", "1e 2", "abc", "1.2.3", "1e400", "1e-401", "1e99999999999999999999"]
+    for each s73_bad in s73_bad_exponents
+        set s73_bad_status to btop_core.expand_scientific_decimal_status(s73_bad)
+        expect s73_bad_status.ok to be no
+        expect s73_bad_status.invalid to be yes
+        expect s73_bad_status.value to be "0"
+        expect s73_bad_status.reason is not "" to be yes
+        expect btop_core.expand_scientific_decimal(s73_bad) to be "0"
+    end
+    set s73_not_text to btop_core.expand_scientific_decimal_status(nothing)
+    expect s73_not_text.invalid to be yes
+    expect s73_not_text.value to be "0"
+    set s73_huge_input to "1"
+    repeat 21 times
+        set s73_huge_input to s73_huge_input + s73_huge_input
+    end
+    set s73_huge_status to btop_core.expand_scientific_decimal_status(s73_huge_input)
+    expect s73_huge_status.invalid to be yes
+    expect s73_huge_status.reason to be "too_long"
+    // Valid formatting paths are unchanged.
+    expect btop_core.format_decimal(1.005, 2) to be "1.01"
+    expect btop_core.format_decimal(0, 2) to be "0"
+    expect btop_core.format_decimal(-5, 0) to be "-5"
+end
+
+test "btop slice73: missing aggregate /proc/stat rows are rejected"
+    import btop_core
+    set s73_no_agg to btop_core.parse_cpu_lines(["cpu0 1 2 3 4 5 6 7 8 9 0", "cpu1 1 2 3 4 5 6 7 8 9 0"])
+    expect s73_no_agg.missing_aggregate to be yes
+    expect s73_no_agg.aggregate.invalid to be yes
+    expect length(s73_no_agg.cores) to be 2
+    set s73_with_agg to btop_core.parse_cpu_lines(["cpu 4 4 4 8 0 0 0 0 0 0", "cpu0 1 2 3 4 5 6 7 8 9 0"])
+    expect s73_with_agg.missing_aggregate to be no
+    expect s73_with_agg.aggregate.invalid to be no
+    expect s73_with_agg.aggregate.total to be 20
+    set s73_snap to btop_core.collect_snapshot_from("tests/fixtures/proc-missing-aggregate")
+    expect s73_snap.degraded to be yes
+    expect s73_snap.cpu.invalid to be yes
+    set s73_seen_missing to no
+    for each s73_error in s73_snap.errors
+        if text.contains(s73_error, "missing aggregate cpu row") then
+            set s73_seen_missing to yes
+        end
+    end
+    expect s73_seen_missing to be yes
+    set s73_ok_snap to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect s73_ok_snap.degraded to be no
+    for each s73_error in s73_ok_snap.errors
+        expect text.contains(s73_error, "missing aggregate cpu row") to be no
+    end
+end

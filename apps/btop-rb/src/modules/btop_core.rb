@@ -113,6 +113,16 @@ to safe_option_scalar(sos_record, sos_name, sos_fallback)
         give back nothing
     end
     if is_text(sos_value) is yes then
+        // Bound text options by characters first (so multi-megabyte input
+        // never reaches byte materialization), then by real UTF-8 bytes so
+        // multibyte values cannot make json.stringify/json.parse in
+        // options_from_schema or add_option_error_fallback unbounded.
+        if BtopState.text_chars(sos_value) > MAX_PATH_TEXT_LENGTH then
+            give back sos_fallback
+        end
+        if BtopState.text_bytes(sos_value) > MAX_PATH_TEXT_LENGTH then
+            give back sos_fallback
+        end
         give back sos_value
     end
     if is_number(sos_value) is yes then
@@ -131,8 +141,9 @@ to safe_option_scalar(sos_record, sos_name, sos_fallback)
 end
 to option_json_scalar_text(ojst_value)
     // Serialize one scalar through a one-element JSON array so escaping
-    // matches json.parse exactly, then strip the brackets. End index is
-    // inclusive in text.slice.
+    // matches json.parse exactly, then strip the brackets. text.slice takes a
+    // start offset plus a character count (not an inclusive end index), so
+    // start at 1 and take length(ojst_text) - 2 characters.
     set ojst_text to json.stringify([ojst_value])
     give back text.slice(ojst_text, 1, length(ojst_text) - 2)
 end
@@ -282,7 +293,9 @@ to is_unicode_whitespace_at(uwa_bytes, uwa_index)
         give back yes
     end
     // U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029,
-    // U+202F, U+205F, U+3000.
+    // U+202F, U+205F, U+3000. Note U+00A0 NBSP is trimmed as leading CSV
+    // padding/formula-scan whitespace but still occupies one terminal cell in
+    // codepoint_cell_width/display_text_width; the two policies are distinct.
     if uwa_cp is 133 or uwa_cp is 160 or uwa_cp is 5760 then
         give back yes
     end
@@ -1141,6 +1154,19 @@ to display_text_width(dtw_value)
     end
     give back dtw_width
 end
+to is_csv_leading_blank_at(clb_bytes, clb_index)
+    import BtopState
+    // Single shared leading-padding predicate for CSV trimming and
+    // formula-trigger scanning: Unicode whitespace separators (including
+    // U+00A0 NBSP) and Unicode format controls are removable padding before a
+    // cell or formula trigger. This is intentionally broader than terminal
+    // cell width, where NBSP counts as one visible cell; both CSV scans below
+    // call this helper so trimming and trigger detection cannot diverge.
+    if BtopState.is_format_control_at(clb_bytes, clb_index) is yes then
+        give back yes
+    end
+    give back is_unicode_whitespace_at(clb_bytes, clb_index)
+end
 to sanitize_csv_text(sct_value)
     import BtopState
     if is_text(sct_value) is no then
@@ -1163,7 +1189,7 @@ to sanitize_csv_text(sct_value)
     set sct_trim_leading to yes
     while sct_trim_pos < length(sct_trim_bytes) and sct_trim_leading is yes
         set sct_trim_byte to sct_trim_bytes[sct_trim_pos]
-        if BtopState.is_format_control_at(sct_trim_bytes, sct_trim_pos) is yes or is_unicode_whitespace_at(sct_trim_bytes, sct_trim_pos) is yes then
+        if is_csv_leading_blank_at(sct_trim_bytes, sct_trim_pos) is yes then
             set sct_trim_len to BtopState.utf8_sequence_length(sct_trim_byte)
             if sct_trim_len < 1 then
                 set sct_trim_len to 1
@@ -1280,7 +1306,7 @@ to sanitize_csv_text(sct_value)
     set sct_trigger_index to nothing
     set sct_scan to 0
     while sct_scan < length(sct_text_bytes)
-        if is_unicode_whitespace_at(sct_text_bytes, sct_scan) is yes or BtopState.is_format_control_at(sct_text_bytes, sct_scan) is yes then
+        if is_csv_leading_blank_at(sct_text_bytes, sct_scan) is yes then
             set sct_len to BtopState.utf8_sequence_length(sct_text_bytes[sct_scan])
             if sct_len < 1 then
                 set sct_len to 1
@@ -2050,13 +2076,16 @@ to repeat_text(rpt_character, rpt_count)
     give back rpt_out
 end
 // ---- Formatting ----------------------------------------------------------
-to expand_scientific_decimal(esd_value)
+to expand_scientific_decimal_status(esd_value)
     // Convert a finite decimal/scientific text form into plain fixed-point
-    // text. Callers (format_decimal) must never leak "1e+21"-style output into
-    // CSV/JSON/rendered panels; this helper keeps the rounding contract even
-    // when a runtime's to_text chooses scientific notation.
+    // text and report whether the input was well formed. Callers
+    // (format_decimal) must never leak "1e+21"-style output into
+    // CSV/JSON/rendered panels, and malformed exported input (bad mantissa,
+    // non-numeric/overflowing exponent) must fail closed with an explicit
+    // invalid signal instead of being normalized to exponent 0.
+    set esd_bad to {ok: no, value: "0", invalid: yes, reason: "invalid_input"}
     if is_text(esd_value) is no then
-        give back "0"
+        give back esd_bad
     end
     // Exported helper: fail closed on oversized direct caller input before
     // trim/slice/index work or repeat amplification. Character length is
@@ -2065,14 +2094,17 @@ to expand_scientific_decimal(esd_value)
     // cap matches the fixed-point render width so to_text of 1e308 still
     // expands while hostile multi-megabyte input is rejected up front.
     if length(esd_value) > RENDER_MAX_WIDTH then
-        give back "0"
+        set esd_bad.reason to "too_long"
+        give back esd_bad
     end
     if length(bytes.from_text(esd_value)) > RENDER_MAX_WIDTH then
-        give back "0"
+        set esd_bad.reason to "too_long"
+        give back esd_bad
     end
     set esd_text to text.trim(esd_value)
     if esd_text is "" then
-        give back "0"
+        set esd_bad.reason to "empty"
+        give back esd_bad
     end
     set esd_negative to no
     if text.starts_with(esd_text, "-") then
@@ -2086,29 +2118,48 @@ to expand_scientific_decimal(esd_value)
         set esd_e to text.index_of(esd_text, "E")
     end
     if esd_e is nothing then
-        if esd_negative is yes then
-            give back "-" + esd_text
+        // Plain decimal only: a non-numeric token is malformed, not a
+        // pass-through string that could reach a numeric consumer.
+        if regex.is_match(esd_text, "\\A[0-9]+(\\.[0-9]+)?\\z") is no then
+            set esd_bad.reason to "malformed_mantissa"
+            give back esd_bad
         end
-        give back esd_text
+        if esd_negative is yes then
+            give back {ok: yes, value: "-" + esd_text, invalid: no, reason: ""}
+        end
+        give back {ok: yes, value: esd_text, invalid: no, reason: ""}
     end
     set esd_mantissa to text.slice(esd_text, 0, esd_e)
     set esd_exp_text to text.slice(esd_text, esd_e + 1, length(esd_text) - esd_e - 1)
-    set esd_exp to 0
+    if regex.is_match(esd_mantissa, "\\A[0-9]+(\\.[0-9]+)?\\z") is no then
+        set esd_bad.reason to "malformed_mantissa"
+        give back esd_bad
+    end
+    // A signed run of digits only; reject "1e", "1e+", "1e2.5", "1eabc",
+    // embedded signs, and overlong exponent tokens outright. Silent
+    // normalization to exponent 0 would turn malformed input into a
+    // plausible but wrong number.
+    if regex.is_match(esd_exp_text, "\\A[+-]?[0-9]+\\z") is no or length(esd_exp_text) > 5 then
+        set esd_bad.reason to "malformed_exponent"
+        give back esd_bad
+    end
+    set esd_exp to nothing
     try
         set esd_exp to to_number(esd_exp_text)
     catch esd_exp_error
-        set esd_exp to 0
+        set esd_exp to nothing
     end
-    if is_number(esd_exp) is no then
-        set esd_exp to 0
+    if esd_exp is nothing then
+        set esd_bad.reason to "malformed_exponent"
+        give back esd_bad
     end
-    if esd_exp is not esd_exp then
-        set esd_exp to 0
+    if is_number(esd_exp) is no or esd_exp is not esd_exp then
+        set esd_bad.reason to "malformed_exponent"
+        give back esd_bad
     end
-    if esd_exp > 400 then
-        set esd_exp to 400
-    else if esd_exp < -400 then
-        set esd_exp to -400
+    if esd_exp > 400 or esd_exp < -400 then
+        set esd_bad.reason to "exponent_out_of_range"
+        give back esd_bad
     end
     set esd_exp to math.floor(esd_exp)
     set esd_dot to text.index_of(esd_mantissa, ".")
@@ -2127,14 +2178,16 @@ to expand_scientific_decimal(esd_value)
         // Verify the full expansion fits the numeric width budget BEFORE
         // repeat_text, whose defensive cap would otherwise silently truncate
         // the zero run and return a corrupt number. Oversized direct inputs
-        // fail closed to "0" rather than emitting a partial value.
+        // fail closed to "0" with an explicit invalid signal rather than
+        // emitting a partial value.
         set esd_zero_count to -esd_point
         set esd_total_len to 2 + esd_zero_count + length(esd_digits)
         if esd_negative is yes then
             set esd_total_len to esd_total_len + 1
         end
         if esd_total_len > RENDER_MAX_WIDTH then
-            give back "0"
+            set esd_bad.reason to "too_wide"
+            give back esd_bad
         end
         set esd_out to "0." + repeat_text("0", esd_zero_count) + esd_digits
     else if esd_point >= length(esd_digits) then
@@ -2144,7 +2197,8 @@ to expand_scientific_decimal(esd_value)
             set esd_total_len to esd_total_len + 1
         end
         if esd_total_len > RENDER_MAX_WIDTH then
-            give back "0"
+            set esd_bad.reason to "too_wide"
+            give back esd_bad
         end
         set esd_out to esd_digits + repeat_text("0", esd_zero_count)
     else
@@ -2173,9 +2227,18 @@ to expand_scientific_decimal(esd_value)
         set esd_out to "0"
     end
     if esd_negative is yes and esd_out is not "0" then
-        give back "-" + esd_out
+        give back {ok: yes, value: "-" + esd_out, invalid: no, reason: ""}
     end
-    give back esd_out
+    give back {ok: yes, value: esd_out, invalid: no, reason: ""}
+end
+
+to expand_scientific_decimal(esd_value)
+    // Backwards-compatible text form: valid input expands exactly, malformed
+    // input returns the fail-closed sentinel "0". Callers that must
+    // distinguish malformed input from a genuine zero use
+    // expand_scientific_decimal_status and check `invalid`.
+    set esd_result to expand_scientific_decimal_status(esd_value)
+    give back esd_result.value
 end
 
 to format_decimal(fdc_value, fdc_places)
@@ -2187,7 +2250,11 @@ to format_decimal(fdc_value, fdc_places)
     // string directly with half-away-from-zero semantics. Expand any
     // scientific notation first so huge/small magnitudes still obey the fixed
     // decimal output contract instead of leaking "1e+21".
-    set fdc_text to expand_scientific_decimal(to_text(fdc_safe))
+    set fdc_expanded to expand_scientific_decimal_status(to_text(fdc_safe))
+    if fdc_expanded.ok is no then
+        give back "0"
+    end
+    set fdc_text to fdc_expanded.value
     set fdc_negative to no
     if text.starts_with(fdc_text, "-") then
         set fdc_negative to yes
@@ -2781,10 +2848,11 @@ to sorted_slot_insert(ssi_slots, ssi_slot)
 end
 to parse_cpu_lines(pcs_lines)
     if is_list(pcs_lines) is no then
-        give back {aggregate: zero_cpu("cpu"), cores: [], duplicate_aggregate: no, duplicate_cores: no, cores_truncated: no, sanitized_names: no, malformed_names: no}
+        give back {aggregate: zero_cpu("cpu"), cores: [], duplicate_aggregate: no, duplicate_cores: no, cores_truncated: no, sanitized_names: no, malformed_names: no, missing_aggregate: yes}
     end
     set pcs_aggregate to nothing
     set pcs_cores to []
+    set pcs_missing_aggregate to no
     set pcs_duplicate_aggregate to no
     set pcs_duplicate_cores to no
     set pcs_cores_truncated to no
@@ -2835,12 +2903,20 @@ to parse_cpu_lines(pcs_lines)
         end
     end
     if pcs_aggregate is nothing then
+        // /proc/stat always carries an aggregate "cpu" row. Reject a missing
+        // aggregate explicitly instead of synthesizing a trustworthy-looking
+        // total from per-core rows: the synthesized record is marked invalid
+        // (and reported) so callers fail closed/degrade.
+        set pcs_missing_aggregate to yes
         set pcs_aggregate to zero_cpu("cpu")
         for each pcs_core in pcs_cores
             set pcs_aggregate to add_cpu(pcs_aggregate, pcs_core)
         end
+        if length(pcs_cores) > 0 then
+            set pcs_aggregate.invalid to yes
+        end
     end
-    give back {aggregate: pcs_aggregate, cores: pcs_cores, duplicate_aggregate: pcs_duplicate_aggregate, duplicate_cores: pcs_duplicate_cores, cores_truncated: pcs_cores_truncated, sanitized_names: pcs_sanitized_names, malformed_names: pcs_malformed_names}
+    give back {aggregate: pcs_aggregate, cores: pcs_cores, duplicate_aggregate: pcs_duplicate_aggregate, duplicate_cores: pcs_duplicate_cores, cores_truncated: pcs_cores_truncated, sanitized_names: pcs_sanitized_names, malformed_names: pcs_malformed_names, missing_aggregate: pcs_missing_aggregate}
 end
 to core_usages(cusg_previous, cusg_current)
     import BtopState
@@ -3092,32 +3168,92 @@ to parse_loadavg(pla_value)
     end
     give back pla_load
 end
+to strict_decimal_token(sdt_value)
+    // Parse a single non-negative plain-decimal token for exported parsers.
+    // Returns `nothing` as the distinct failure sentinel so callers can mark
+    // invalid/degraded input instead of silently substituting 0.
+    import BtopState
+    if is_text(sdt_value) is no then
+        give back nothing
+    end
+    if length(sdt_value) > MAX_NUMBER_TEXT_LENGTH then
+        give back nothing
+    end
+    if BtopState.state_has_control_chars(sdt_value) is yes then
+        give back nothing
+    end
+    set sdt_text to text.trim(sdt_value)
+    if length(sdt_text) > MAX_NUMBER_TEXT_LENGTH then
+        give back nothing
+    end
+    // Reject scientific notation, hex, NaN/Infinity, embedded signs, and
+    // malformed decimals before conversion; only plain decimal text is a
+    // valid /proc numeric token.
+    if regex.is_match(sdt_text, "\\A[0-9]+(\\.[0-9]+)?\\z") is no then
+        give back nothing
+    end
+    if BtopState.decimal_token_exceeds_safe(sdt_text) is yes then
+        give back nothing
+    end
+    if BtopState.decimal_token_precision_exceeds(sdt_text) is yes then
+        give back nothing
+    end
+    set sdt_number to nothing
+    try
+        set sdt_number to to_number(sdt_text)
+    catch sdt_error
+        set sdt_number to nothing
+    end
+    if sdt_number is nothing then
+        give back nothing
+    end
+    if is_number(sdt_number) is no then
+        give back nothing
+    end
+    if sdt_number is not sdt_number then
+        give back nothing
+    end
+    if sdt_number < 0 or sdt_number > MAX_SANE_PROC_NUMBER then
+        give back nothing
+    end
+    give back sdt_number
+end
 to parse_uptime(pup_value)
+    // /proc/uptime contains "seconds.idle" fields. Malformed direct input must
+    // fail closed with an explicit `invalid: yes` marker and a zeroed record;
+    // it must never be reported as a plausible "0s" sample. The token parser
+    // returns a distinct `nothing` sentinel on failure, so the invalid path is
+    // observable and cannot be masked by a numeric fallback.
+    set pup_invalid to {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0), invalid: yes}
     if is_text(pup_value) is no then
-        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+        give back pup_invalid
     end
     if proc_text_within_byte_cap(pup_value) is no then
-        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+        give back pup_invalid
     end
     set pup_split to split_words_status(pup_value)
     if pup_split.truncated is yes then
-        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+        give back pup_invalid
     end
     set pup_words to pup_split.words
     // /proc/uptime has at most two numeric fields (uptime, idle); reject
     // extra-token rows rather than silently parsing only the leading token.
     if length(pup_words) < 1 or length(pup_words) > 2 then
-        give back {seconds: 0, days: 0, hours: 0, minutes: 0, text: format_duration(0)}
+        give back pup_invalid
     end
-    set pup_seconds to number_or(pup_words[0], 0)
+    set pup_seconds to strict_decimal_token(pup_words[0])
     if pup_seconds is nothing then
-        set pup_seconds to 0
+        give back pup_invalid
     end
-    if pup_seconds < 0 then
-        set pup_seconds to 0
+    // Validate the idle field too when present so a malformed second column
+    // cannot pass as a healthy sample.
+    if length(pup_words) > 1 then
+        if strict_decimal_token(pup_words[1]) is nothing then
+            give back pup_invalid
+        end
     end
     set pup_total to math.floor(pup_seconds)
-    give back {seconds: pup_seconds, days: math.floor(pup_total / 86400), hours: math.floor(pup_total % 86400 / 3600), minutes: math.floor(pup_total % 3600 / 60), text: format_duration(pup_seconds)}
+    give back {seconds: pup_seconds, days: math.floor(pup_total / 86400), hours: math.floor(pup_total % 86400 / 3600), minutes: math.floor(pup_total % 3600 / 60), text: format_duration(pup_seconds), invalid: no}
 end
 // ---- Rolling sparkline history ------------------------------------------
 to initial_history(ihs_capacity)
@@ -3559,6 +3695,9 @@ to collect_snapshot_from(csf_root)
             set csf_degraded to yes
         end
     end
+    if csf_stat_text is not "" and csf_parsed.missing_aggregate is yes then
+        set csf_degraded to yes
+    end
     if csf_stat_text is not "" and csf_parsed.duplicate_aggregate is yes then
         set csf_degraded to yes
     end
@@ -3650,6 +3789,9 @@ to collect_snapshot_from(csf_root)
     if math.floor(csf_load.running) is not csf_load.running or math.floor(csf_load.total_tasks) is not csf_load.total_tasks or math.floor(csf_load.last_pid) is not csf_load.last_pid then
         set csf_degraded to yes
     end
+    if csf_uptime.invalid is yes then
+        set csf_degraded to yes
+    end
     set csf_uptime_split to split_words_status(csf_uptime_file.text)
     set csf_uptime_words to csf_uptime_split.words
     if csf_uptime_split.truncated is yes then
@@ -3680,6 +3822,9 @@ to collect_snapshot_from(csf_root)
     if csf_uptime_file.ok is no then
         set csf_errors to push(csf_errors, "uptime unavailable: " + csf_uptime_file.message)
     end
+    if csf_uptime.invalid is yes then
+        set csf_errors to push(csf_errors, "uptime row is malformed or invalid")
+    end
     if csf_parsed.aggregate.invalid is yes then
         set csf_errors to push(csf_errors, "invalid aggregate cpu counters in stat")
     end
@@ -3689,6 +3834,9 @@ to collect_snapshot_from(csf_root)
             set csf_errors to push(csf_errors, "invalid per-core cpu counters in stat")
             set csf_invalid_core_reported to yes
         end
+    end
+    if csf_parsed.missing_aggregate is yes and csf_stat_text is not "" then
+        set csf_errors to push(csf_errors, "missing aggregate cpu row in stat")
     end
     if csf_parsed.duplicate_aggregate is yes then
         set csf_errors to push(csf_errors, "duplicate aggregate cpu rows in stat")

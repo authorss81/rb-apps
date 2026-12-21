@@ -3085,6 +3085,14 @@ module BtopState
                 set state_path_policy_parent_current to to_text(state_path_policy_parent_next)
             end
         end
+        // Fail closed when the walk stopped at the component guard with
+        // unresolved ancestors still remaining; never report ok for a prefix
+        // that was only partially inspected.
+        if state_path_policy_parent_current is not "" and state_path_policy_parent_current is not "/" and state_path_policy_parent_current is not "." then
+            set state_path_policy_result.reason to "unverifiable_parent"
+            set state_path_policy_result.message to "state parent ancestor walk exceeded component limit: " + state_path_policy_parent_current
+            give back state_path_policy_result
+        end
         set state_path_policy_result.ok to yes
         set state_path_policy_result.reason to "ok"
         set state_path_policy_result.message to ""
@@ -3987,7 +3995,10 @@ module BtopState
                 end
             end
         end
-        give back {ok: yes, releasable: no, production_ready: no, release_blocked: yes, blockers: ["BTOP-006", "BTOP-007", "BTOP-009", "BTOP-010", "BTOP-012"], gate_enforced: yes, gate_consistent: rgs_consistent, contract: "sandboxed-private-state-directory", required_contract: ["canonical-non-symlink-state-paths", "no-shared-temp-state-directory", "private-single-user-state-directory", "umask-077", "no-hostile-local-writer"], descriptor_io: rgs_io.descriptor_io, race_free: rgs_io.race_free, race_free_under_contract: rgs_io.race_free_under_contract, owner_only_mode_guaranteed: rgs_mode.owner_only_mode_guaranteed, owner_only_mode_required_by_contract: rgs_mode.owner_only_mode_required_by_contract, checkpoint_trusted: rgs_trust.trusted, checkpoint_authenticated: rgs_trust.authenticated, message: "RELEASE BLOCKED: state I/O is not production-ready outside an operator-provided SANDBOX private single-user state directory with umask 077, and that trust boundary is not runtime-enforced. Core lacks descriptor-bound no-follow I/O and race-free locking (BTOP-006/007/009/010) and lstat mode/UID metadata (BTOP-012); unkeyed checkpoint checksums remain corruption detection only and checkpoints stay untrusted input."}
+        // The gate itself fails closed: a release-blocked capability matrix
+        // makes this status `ok: no` with a nonzero exit code, so a caller
+        // cannot normalize "release blocked" into a passing check.
+        give back {ok: no, gate_passed: no, release_permitted: no, exit_code: 1, releasable: no, production_ready: no, release_blocked: yes, blockers: ["BTOP-006", "BTOP-007", "BTOP-009", "BTOP-010", "BTOP-012"], gate_enforced: yes, gate_consistent: rgs_consistent, contract: "sandboxed-private-state-directory", required_contract: ["canonical-non-symlink-state-paths", "no-shared-temp-state-directory", "private-single-user-state-directory", "umask-077", "no-hostile-local-writer"], descriptor_io: rgs_io.descriptor_io, race_free: rgs_io.race_free, race_free_under_contract: rgs_io.race_free_under_contract, owner_only_mode_guaranteed: rgs_mode.owner_only_mode_guaranteed, owner_only_mode_required_by_contract: rgs_mode.owner_only_mode_required_by_contract, checkpoint_trusted: rgs_trust.trusted, checkpoint_authenticated: rgs_trust.authenticated, message: "RELEASE BLOCKED: state I/O is not production-ready outside an operator-provided SANDBOX private single-user state directory with umask 077, and that trust boundary is not runtime-enforced. Core lacks descriptor-bound no-follow I/O and race-free locking (BTOP-006/007/009/010) and lstat mode/UID metadata (BTOP-012); unkeyed checkpoint checksums remain corruption detection only and checkpoints stay untrusted input."}
     end
 
     to bounded_read_size_ok(brso_size, brso_limit, brso_volatile)
@@ -6530,6 +6541,12 @@ module BtopState
             if length(quarantine_target_candidate) > MAX_STATE_PATH_LENGTH then
                 give back ""
             end
+        end
+        // Every branch must return a valid, bounded path before a caller can
+        // reserve it exclusively; the suffix branch can push an otherwise
+        // valid input over the byte/character path budget.
+        if path_valid(quarantine_target_candidate) is no then
+            give back ""
         end
         give back quarantine_target_candidate
     end

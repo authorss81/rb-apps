@@ -146,7 +146,9 @@ test "btop slice68: capability reports honestly block release on unenforced stat
     expect s68_mode.owner_only_mode_guaranteed to be no
     expect s68_mode.blocker to be "BTOP-012"
     set s68_gate to BtopState.release_gate_status()
-    expect s68_gate.ok to be yes
+    expect s68_gate.ok to be no
+    expect s68_gate.gate_passed to be no
+    expect s68_gate.exit_code to be 1
     expect s68_gate.releasable to be no
     expect s68_gate.production_ready to be no
     expect s68_gate.release_blocked to be yes

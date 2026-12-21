@@ -1,0 +1,280 @@
+// Btop-rb Slice 74 review hardening: CSV leading-blank trimming and
+// formula-trigger scanning share one explicit predicate while NBSP remains a
+// one-cell display glyph; option scalar text is bounded by characters then
+// UTF-8 bytes; option_json_scalar_text slice documentation matches the
+// start+count semantics; scientific expansion exhausts bounded inputs cleanly;
+// the state path policy fails closed when its ancestor walk hits the component
+// guard; and quarantine targets are validated/bounded in every branch.
+
+test "btop slice74: CSV leading blanks share one predicate and stay distinct from cell width"
+    import btop_core
+    import BtopState
+    set s74_nbsp to bytes.text([194, 160])
+    // Display width policy: NBSP is a visible one-cell glyph, not zero-width.
+    expect btop_core.codepoint_cell_width(160) to be 1
+    expect btop_core.display_text_width(s74_nbsp) to be 1
+    expect btop_core.display_text_width(s74_nbsp + "ab") to be 3
+    expect btop_core.display_text_width(s74_nbsp + s74_nbsp) to be 2
+    // CSV policy: NBSP and every Unicode whitespace separator / format control
+    // is removable leading padding before stripping and formula neutralization.
+    set s74_blanks to [
+        "\t",
+        " ",
+        bytes.text([194, 133]),
+        s74_nbsp,
+        bytes.text([225, 154, 128]),
+        bytes.text([226, 128, 128]),
+        bytes.text([226, 128, 138]),
+        bytes.text([226, 128, 168]),
+        bytes.text([226, 128, 175]),
+        bytes.text([226, 129, 159]),
+        bytes.text([227, 128, 128]),
+        bytes.text([239, 187, 191]),
+        bytes.text([226, 128, 139])
+    ]
+    for each s74_blank in s74_blanks
+        expect btop_core.sanitize_csv_text(s74_blank + "plain") to be "plain"
+        expect btop_core.sanitize_csv_text(s74_blank + "=1+1") to be "'=1+1"
+        expect btop_core.sanitize_csv_text(s74_blank + "@x") to be "'@x"
+        expect btop_core.csv_escape(s74_blank + "-2") to be "'-2"
+        set s74_blank_bytes to bytes.from_text(s74_blank + "x")
+        set s74_blank_len to length(bytes.from_text(s74_blank))
+        expect btop_core.is_csv_leading_blank_at(s74_blank_bytes, 0) to be yes
+        expect btop_core.is_csv_leading_blank_at(s74_blank_bytes, s74_blank_len) to be no
+    end
+    // Existing pinned NBSP CSV semantics are preserved by the shared helper.
+    expect btop_core.sanitize_csv_text(s74_nbsp + "plain") to be "plain"
+    expect btop_core.csv_escape(s74_nbsp + "=1+1") to be "'=1+1"
+    expect btop_core.sanitize_csv_text(s74_nbsp + "=a,b") to be "\"'=a,b\""
+    // Padding only applies before the first non-blank; a mid-cell trigger stays
+    // literal (and unquoted when there is no delimiter).
+    expect btop_core.sanitize_csv_text("x" + s74_nbsp + "=1+1") to be "x" + s74_nbsp + "=1+1"
+end
+
+test "btop slice74: option scalar text is bounded by chars then UTF-8 bytes"
+    import btop_core
+    import BtopState
+    // text.slice takes start + count; the corrected comment describes this.
+    expect text.slice("abcde", 1, 3) to be "bcd"
+    expect text.slice("abcde", 1, length("abcde") - 2) to be "bcd"
+    expect btop_core.option_json_scalar_text("abc") to be "\"abc\""
+    expect btop_core.option_json_scalar_text(7) to be "7"
+    expect btop_core.option_json_scalar_text(yes) to be "true"
+    expect btop_core.option_json_scalar_text(nothing) to be "null"
+    set s74_quoted to "a\"b\\c\n"
+    set s74_roundtrip to json.parse("[" + btop_core.option_json_scalar_text(s74_quoted) + "]")
+    expect s74_roundtrip[0] to be s74_quoted
+    // Non-text and non-finite scalars keep their previous fallback policy.
+    expect btop_core.safe_option_scalar({width: 70}, "width", 52) to be 70
+    expect btop_core.safe_option_scalar({use_lock: no}, "use_lock", yes) to be no
+    expect btop_core.safe_option_scalar({nested: {payload: [1]}}, "nested", "fb") to be "fb"
+    // Character cap boundary (4096 accepted, 4097 fails closed to fallback).
+    set s74_a4096 to "a"
+    repeat 12 times
+        set s74_a4096 to s74_a4096 + s74_a4096
+    end
+    expect length(s74_a4096) to be 4096
+    expect length(bytes.from_text(s74_a4096)) to be 4096
+    set s74_accepted to btop_core.add_option_error_fallback({history: s74_a4096}, "ok")
+    expect s74_accepted.history to be s74_a4096
+    expect s74_accepted.errors to be ["ok"]
+    set s74_over_chars to s74_a4096 + "a"
+    expect length(s74_over_chars) to be 4097
+    set s74_char_over to btop_core.add_option_error_fallback({history: s74_over_chars}, "over")
+    expect s74_char_over.history is nothing to be yes
+    expect s74_char_over.errors to be ["over"]
+    expect btop_core.safe_option_scalar({history: s74_over_chars}, "history", "fallback") to be "fallback"
+    // UTF-8 byte cap boundary: 2048 two-byte chars = 4096 bytes accepted,
+    // 2049 chars = 4098 bytes rejected even though characters stay under 4096.
+    set s74_eacute to "é"
+    set s74_e2048 to s74_eacute
+    repeat 11 times
+        set s74_e2048 to s74_e2048 + s74_e2048
+    end
+    expect length(s74_e2048) to be 2048
+    expect length(bytes.from_text(s74_e2048)) to be 4096
+    set s74_byte_accepted to btop_core.add_option_error_fallback({history: s74_e2048}, "ok-bytes")
+    expect s74_byte_accepted.history to be s74_e2048
+    set s74_e2049 to s74_e2048 + s74_eacute
+    expect length(s74_e2049) to be 2049
+    expect length(bytes.from_text(s74_e2049)) to be 4098
+    set s74_byte_over to btop_core.add_option_error_fallback({history: s74_e2049}, "over-bytes")
+    expect s74_byte_over.history is nothing to be yes
+    // Astral boundary: 1024 four-byte chars = 4096 bytes accepted, 1025
+    // chars = 4100 bytes rejected.
+    set s74_emoji to "😀"
+    set s74_e1024 to s74_emoji
+    repeat 10 times
+        set s74_e1024 to s74_e1024 + s74_e1024
+    end
+    expect length(s74_e1024) to be 1024
+    expect length(bytes.from_text(s74_e1024)) to be 4096
+    set s74_astral_accepted to btop_core.add_option_error_fallback({history: s74_e1024}, "ok-astral")
+    expect s74_astral_accepted.history to be s74_e1024
+    set s74_e1025 to s74_e1024 + s74_emoji
+    expect length(s74_e1025) to be 1025
+    expect length(bytes.from_text(s74_e1025)) to be 4100
+    set s74_astral_over to btop_core.add_option_error_fallback({history: s74_e1025}, "over-astral")
+    expect s74_astral_over.history is nothing to be yes
+end
+
+test "btop slice74: scientific expansion exhausts bounded inputs cleanly"
+    import btop_core
+    // Oversized character count (401 > RENDER_MAX_WIDTH 400).
+    set s74_zeros_400 to btop_core.repeat_text("0", 400)
+    expect length(s74_zeros_400) to be 400
+    set s74_long_chars to "1" + s74_zeros_400
+    expect length(s74_long_chars) to be 401
+    set s74_long_status to btop_core.expand_scientific_decimal_status(s74_long_chars)
+    expect s74_long_status.ok to be no
+    expect s74_long_status.invalid to be yes
+    expect s74_long_status.value to be "0"
+    expect s74_long_status.reason to be "too_long"
+    // Oversized UTF-8 byte count while characters stay under 400.
+    set s74_emoji to "😀"
+    set s74_wide to s74_emoji
+    repeat 8 times
+        set s74_wide to s74_wide + s74_wide
+    end
+    expect length(s74_wide) to be 256
+    expect length(bytes.from_text(s74_wide)) to be 1024
+    set s74_wide_status to btop_core.expand_scientific_decimal_status(s74_wide)
+    expect s74_wide_status.ok to be no
+    expect s74_wide_status.invalid to be yes
+    expect s74_wide_status.value to be "0"
+    expect s74_wide_status.reason to be "too_long"
+    // Extreme or malformed exponents fail closed with explicit reasons.
+    for each s74_bad_exp in ["1e401", "1e-401", "1e+401", "1e99999", "1e-9999"]
+        set s74_exp_status to btop_core.expand_scientific_decimal_status(s74_bad_exp)
+        expect s74_exp_status.ok to be no
+        expect s74_exp_status.invalid to be yes
+        expect s74_exp_status.value to be "0"
+        expect s74_exp_status.reason to be "exponent_out_of_range"
+    end
+    for each s74_malformed in ["", "   ", "-", "+", "e5", ".5", "1.", "1e", "1e+", "1e-", "1e2.5", "1e 2", "1E999999", "1e2e3", "abc"]
+        set s74_malformed_status to btop_core.expand_scientific_decimal_status(s74_malformed)
+        expect s74_malformed_status.ok to be no
+        expect s74_malformed_status.invalid to be yes
+        expect s74_malformed_status.value to be "0"
+        expect s74_malformed_status.reason is not "" to be yes
+    end
+    // Expansion that would exceed RENDER_MAX_WIDTH fails closed as too_wide,
+    // while exact-width boundary expansions remain valid.
+    set s74_pos_max to btop_core.expand_scientific_decimal_status("1e399")
+    expect s74_pos_max.ok to be yes
+    expect s74_pos_max.invalid to be no
+    expect length(s74_pos_max.value) to be 400
+    expect text.starts_with(s74_pos_max.value, "1") to be yes
+    expect text.ends_with(s74_pos_max.value, "0") to be yes
+    set s74_pos_over to btop_core.expand_scientific_decimal_status("1e400")
+    expect s74_pos_over.ok to be no
+    expect s74_pos_over.invalid to be yes
+    expect s74_pos_over.value to be "0"
+    expect s74_pos_over.reason to be "too_wide"
+    set s74_neg_max to btop_core.expand_scientific_decimal_status("1e-398")
+    expect s74_neg_max.ok to be yes
+    expect s74_neg_max.invalid to be no
+    expect length(s74_neg_max.value) to be 400
+    expect text.starts_with(s74_neg_max.value, "0.") to be yes
+    expect text.ends_with(s74_neg_max.value, "1") to be yes
+    set s74_neg_over to btop_core.expand_scientific_decimal_status("1e-399")
+    expect s74_neg_over.ok to be no
+    expect s74_neg_over.invalid to be yes
+    expect s74_neg_over.value to be "0"
+    expect s74_neg_over.reason to be "too_wide"
+    set s74_multi_max to btop_core.expand_scientific_decimal_status("1234567890e390")
+    expect s74_multi_max.ok to be yes
+    expect length(s74_multi_max.value) to be 400
+    set s74_multi_over to btop_core.expand_scientific_decimal_status("1234567890e391")
+    expect s74_multi_over.ok to be no
+    expect s74_multi_over.invalid to be yes
+    expect s74_multi_over.value to be "0"
+    expect s74_multi_over.reason to be "too_wide"
+    // All-zero/padding and signed forms: exponent forms normalize zero
+    // padding, while plain decimal tokens preserve their exact digits.
+    set s74_valid_cases to [
+        ["0", "0"],
+        ["000", "000"],
+        ["+000.000", "000.000"],
+        ["0e10", "0"],
+        ["000.000e5", "0"],
+        ["-0.0e0", "0"],
+        [" 1.2300e2 ", "123"],
+        ["-1.2e1", "-12"],
+        ["-0.001e0", "-0.001"],
+        ["1.00e0", "1"],
+        ["+1.5e2", "150"],
+        ["001e2", "100"]
+    ]
+    for each s74_case in s74_valid_cases
+        set s74_case_status to btop_core.expand_scientific_decimal_status(s74_case[0])
+        expect s74_case_status.ok to be yes
+        expect s74_case_status.invalid to be no
+        expect s74_case_status.value to be s74_case[1]
+        expect btop_core.expand_scientific_decimal(s74_case[0]) to be s74_case[1]
+    end
+end
+
+test "btop slice74: state path policy fails closed when ancestor walk hits its guard"
+    import BtopState
+    set s74_deep to "tests/fixtures/deep-state-path-74/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/leaf.ckpt"
+    expect BtopState.path_component_count(s74_deep) to be 32
+    expect BtopState.path_valid(s74_deep) to be yes
+    set s74_deep_policy to BtopState.state_path_policy_for_root(s74_deep, "tests/fixtures/proc")
+    expect s74_deep_policy.ok to be no
+    expect s74_deep_policy.reason to be "unverifiable_parent"
+    expect text.contains(s74_deep_policy.message, "component limit") to be yes
+    // Normal shallow paths stay accepted.
+    set s74_shallow_policy to BtopState.state_path_policy_for_root("tests/fixtures/proc/stat", "tests/fixtures/proc")
+    expect s74_shallow_policy.ok to be yes
+    expect s74_shallow_policy.reason to be "ok"
+    // Inputs over the declared component cap are still rejected earlier as
+    // invalid_path rather than reaching the walk.
+    set s74_many to "tests/fixtures/proc"
+    repeat 30 times
+        set s74_many to s74_many + "/x"
+    end
+    expect BtopState.path_component_count(s74_many) > 32 to be yes
+    set s74_many_policy to BtopState.state_path_policy_for_root(s74_many + "/leaf.ckpt", "tests/fixtures/proc")
+    expect s74_many_policy.ok to be no
+    expect s74_many_policy.reason to be "invalid_path"
+end
+
+test "btop slice74: quarantine targets and state/lock/checkpoint paths enforce budgets"
+    import BtopState
+    set s74_chunk to "a"
+    repeat 12 times
+        set s74_chunk to s74_chunk + s74_chunk
+    end
+    set s74_name to text.slice(s74_chunk, 0, 4080)
+    set s74_long_base to "tests/fixtures/" + s74_name
+    expect length(s74_long_base) to be 4095
+    expect BtopState.path_valid(s74_long_base) to be yes
+    // The base is valid, but the ".corrupt.<epoch>" suffix would exceed the
+    // 4096 byte path budget; quarantine_target must fail closed with "".
+    expect BtopState.quarantine_target(s74_long_base) to be ""
+    set s74_over to s74_long_base + "aaaa"
+    expect length(s74_over) to be 4099
+    expect BtopState.path_valid(s74_over) to be no
+    expect BtopState.quarantine_target(s74_over) to be ""
+    // Normal quarantine target stays valid and bounded, with no file created.
+    set s74_short to "tests/fixtures/tmp-btop-s74-quar-absent.ckpt"
+    BtopState.remove_file_quiet(s74_short)
+    set s74_target to BtopState.quarantine_target(s74_short)
+    expect s74_target is not "" to be yes
+    expect text.starts_with(s74_target, s74_short + ".corrupt.") to be yes
+    expect BtopState.path_valid(s74_target) to be yes
+    expect length(s74_target) <= 4096 to be yes
+    expect files.exists(s74_target) to be no
+    // Over-budget lock/checkpoint/temp paths fail closed in every entry point
+    // without creating anything.
+    expect BtopState.acquire_lock(s74_over, 11111, "s74", "tests/fixtures/fake-proc").ok to be no
+    expect BtopState.read_lock_records(s74_over).ok to be no
+    expect BtopState.read_lock_records_tolerant(s74_over).ok to be no
+    expect BtopState.heartbeat_lock(s74_over, 11111, "s74").ok to be no
+    expect BtopState.release_lock_session_for_root(s74_over, 11111, "s74", "tests/fixtures/fake-proc").ok to be no
+    expect BtopState.read_checkpoint_for_root(s74_over, "tests/fixtures/fake-proc").ok to be no
+    expect BtopState.write_exclusive_file(s74_over, "x").ok to be no
+    expect BtopState.quarantine_checkpoint_with_force_for_root(s74_over, yes, "tests/fixtures/fake-proc") to be ""
+    expect files.exists(s74_over) to be no
+end

@@ -9,7 +9,10 @@
 test "btop slice64: release gate fails closed while core state I/O gaps remain"
     import BtopState
     set s64_gate to BtopState.release_gate_status()
-    expect s64_gate.ok to be yes
+    expect s64_gate.ok to be no
+    expect s64_gate.gate_passed to be no
+    expect s64_gate.release_permitted to be no
+    expect s64_gate.exit_code to be 1
     expect s64_gate.releasable to be no
     expect s64_gate.production_ready to be no
     expect s64_gate.release_blocked to be yes

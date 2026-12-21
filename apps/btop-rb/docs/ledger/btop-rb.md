@@ -333,3 +333,46 @@ the same pre-materialization byte cap before encoding; both reject/truncate
 astral inputs that fit characters but exceed bytes. Descriptor-bound no-follow
 state I/O remains unavailable in core (BTOP-006/007/009/010/012), so release
 capability reports stay honestly blocked.
+
+Slice 73 review hardening: `release_gate_status()` now fails closed
+(`ok: no`, `gate_passed: no`, `release_permitted: no`, `exit_code: 1`) whenever
+the state-I/O capability matrix is release-blocked instead of normalizing the
+blocked state into a passing `ok: yes` status, and the stale
+"BTOP-010 closed under contract" test comments were corrected so every slice
+still names BTOP-010 as an open release blocker (the sandboxed state-directory
+contract is not runtime-enforced and path-level I/O remains not race-free).
+`parse_uptime` now parses the uptime/idle tokens through `strict_decimal_token`
+with a distinct `nothing` failure sentinel, returns an explicit `invalid: yes`
+zero record for malformed/non-finite/negative/extra-token/oversized input, and
+`collect_snapshot_from` degrades with an uptime error when the parsed record is
+invalid; `expand_scientific_decimal_status` validates the mantissa and signed
+decimal exponent strictly and returns `{ok: no, invalid: yes, value: "0",
+reason: ...}` for malformed or out-of-range exponents instead of clamping them
+to exponent 0, while `expand_scientific_decimal` keeps its text form (`"0"` on
+invalid) and `format_decimal` consumes the status explicitly. Missing aggregate
+`/proc/stat` `cpu` rows are rejected via `missing_aggregate: yes` with the
+synthesized aggregate marked invalid and reported in snapshot errors instead of
+masquerading as a trustworthy total. Slice 73 adds behavioural
+release-gate/lock/parser regressions covering the fail-closed gate, cooperative
+live-owner lock rejection, malformed uptime sentinels and degraded snapshots,
+malformed scientific exponents, and missing-aggregate rejection.
+
+Slice 74 review hardening: CSV leading-blank trimming and formula-trigger
+scanning now share one explicit `is_csv_leading_blank_at` predicate covering
+Unicode whitespace separators and format controls; NBSP remains trimmed as
+leading CSV padding while occupying one terminal cell in
+`codepoint_cell_width`/`display_text_width`. `safe_option_scalar` bounds text
+option values by characters then real UTF-8 bytes (`MAX_PATH_TEXT_LENGTH`),
+returning the schema fallback on overflow so `options_from_schema` and the
+clone-exhaustion path cannot stringify unbounded text; the
+`option_json_scalar_text` comment now matches start+count `text.slice`
+semantics. `state_path_policy_for_root` fails closed with
+`unverifiable_parent` when the ancestor walk hits `MAX_STATE_PATH_COMPONENTS`
+with unresolved ancestors remaining instead of returning `ok`, and
+`quarantine_target` validates every returned candidate (including the normal
+suffix branch) through `path_valid` so oversized `.corrupt.<epoch>` names are
+rejected before exclusive reservation. Lock and checkpoint read/write paths
+were re-reviewed for bounds/leaf-policy gaps; existing caps and fail-closed
+checks remain in place. Slice 74 adds behavioural regressions for all fixes
+plus boundary/exhaustion tests for NBSP/Unicode CSV blanks, option scalar
+char/byte caps, and scientific expansion width/exponent/zero-padding inputs.
