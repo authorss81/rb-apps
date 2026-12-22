@@ -181,7 +181,8 @@ test "duf: filesystem hooks degrade safely on non-records and failures"
     end
     set failed to duf_core.metadata_for("x", throwing)
     expect failed.readable to be no
-    expect failed.exists to be yes
+    expect failed.exists to be no
+    expect failed.kind to be "filesystem"
     expect is_text(failed.error) to be yes
     expect length(failed.error) > 0 to be yes
     expect text.contains(failed.error, "definitely/missing/duf-probe") to be yes
@@ -532,7 +533,7 @@ end
 test "duf: treemap aggregates rows beyond the viewport"
     import duf_core
     set options to duf_core.default_options()
-    set options.height to 5
+    set options.height to 8
     set state to duf_core.tui_open(["tests/fixtures/tree"], options)
     set rows to duf_core.treemap_rows(state)
     expect length(rows) to be 4
@@ -647,7 +648,7 @@ test "duf: low-level tree and formatting helpers handle malformed and empty reco
     set empty to duf_core.empty_node("n", "/p", 0)
     expect empty.name to be "n"
     expect empty.is_dir to be no
-    set frame to duf_core.new_frame("n", "/p", 1, [], [], nothing)
+    set frame to duf_core.new_frame("n", "/p", 1, [], nothing)
     expect frame.initialized to be no
     set frame.apparent_size to 10
     set frame.allocated_size to 4
@@ -766,7 +767,7 @@ test "duf: unsafe integers are rejected and treemap rest saturates safely"
     set unsafe_options to duf_core.parse_args(["--depth=9007199254740993", "--min-size=9007199254740993"])
     expect length(unsafe_options.errors) to be 2
     set options to duf_core.default_options()
-    set options.height to 5
+    set options.height to 8
     set state to duf_core.tui_open(["tests/fixtures/tree"], options)
     set huge_children to [
         {name: "a", path: "a", is_dir: no, size: 1.7976931348623157e308},
@@ -953,7 +954,7 @@ test "duf: injected virtual filesystems can be analyzed without host path existe
     set malformed to duf_core.analyze(["bad\u0000path"], duf_core.default_options())
     expect malformed.fatal to be yes
     expect length(malformed.errors) >= 1 to be yes
-    expect malformed.errors[0].kind is "filesystem" or malformed.errors[0].kind is "missing" to be yes
+    expect malformed.errors[0].kind to be "invalid_path"
 end
 test "duf: malformed metadata and mount-table paths become structured errors or are skipped"
     import duf_core
@@ -971,15 +972,19 @@ test "duf: malformed metadata and mount-table paths become structured errors or 
     expect malformed_table to be []
     set options to duf_core.default_options()
     set options.metadata to to (candidate)
-        if candidate is "virtual\u0000root" then
+        if candidate is "virtual/bad-root" then
             give back files.read("/definitely/missing/duf-metadata-probe")
         end
         give back nothing
     end
     set result to duf_core.analyze(["virtual\u0000root"], options)
-    expect result.fatal to be no
-    expect length(result.trees) to be 1
+    expect result.fatal to be yes
+    expect length(result.trees) to be 0
     expect length(result.errors) >= 1 to be yes
+    expect result.errors[0].kind to be "invalid_path"
+    set probe_error to duf_core.analyze(["virtual/bad-root"], options)
+    expect probe_error.fatal to be yes
+    expect probe_error.errors[0].kind to be "filesystem"
 end
 test "duf: traversal entry and node caps bound wide virtual directory trees"
     import duf_core
@@ -1157,7 +1162,15 @@ test "duf: target_exists_checked handles empty paths, probes and fallbacks"
         give back files.read("/definitely/missing/duf-target")
     end
     set fallback_check to duf_core.target_exists_checked("tests/fixtures/tree", throwing)
-    expect fallback_check.exists to be yes
+    expect fallback_check.exists to be no
+    expect fallback_check.kind to be "filesystem"
+    set unknown to duf_core.default_options()
+    set unknown.metadata to to (candidate)
+        give back {is_dir: yes}
+    end
+    set unknown_check to duf_core.target_exists_checked("tests/fixtures/tree", unknown)
+    expect unknown_check.exists to be no
+    expect unknown_check.kind to be "filesystem"
 end
 test "duf: emit_errors ignores non-list input and never throws on sparse records"
     import duf_core
@@ -1288,4 +1301,197 @@ test "duf: nested hard links are deduplicated once under the unique policy"
     set counted to duf_core.default_options()
     set counted.metadata to probe
     expect duf_core.build_tree("tests/fixtures/tree", counted).apparent_size to be 17 + 200
+end
+
+test "duf: bounded option parsing rejects huge exclude and target lists"
+    import duf_core
+    set huge to ""
+    set i to 0
+    while i < 1000
+        set huge to huge + "pat" + to_text(i) + ","
+        set i to i + 1
+    end
+    set parsed to duf_core.parse_args(["--exclude=" + huge])
+    expect length(parsed.excludes) to be 256
+    expect length(parsed.errors) to be 1
+    expect text.contains(parsed.errors[0], "too many") to be yes
+    set long_pattern to duf_core.parse_args(["--exclude=" + duf_core.repeat_text("x", 1025)])
+    expect long_pattern.excludes to be []
+    expect length(long_pattern.errors) to be 1
+    expect text.contains(long_pattern.errors[0], "too long") to be yes
+    set many_args to ["--"]
+    set i to 0
+    while i < 400
+        set many_args to push(many_args, "target-" + to_text(i))
+        set i to i + 1
+    end
+    set many_targets to duf_core.parse_args(many_args)
+    expect length(many_targets.targets) to be 256
+    expect length(many_targets.errors) to be 1
+    expect text.contains(many_targets.errors[0], "too many targets") to be yes
+    set long_target to duf_core.parse_args([duf_core.repeat_text("t", 2048) + duf_core.repeat_text("t", 2049)])
+    expect length(long_target.errors) to be 1
+    expect text.contains(long_target.errors[0], "too long") to be yes
+end
+test "duf: display width, wide and combining fixtures render within columns"
+    import duf_core
+    expect duf_core.char_display_width("\u754c") to be 2
+    expect duf_core.char_display_width("\u0301") to be 0
+    expect duf_core.char_display_width("A") to be 1
+    expect duf_core.display_width("e\u0301") to be 1
+    expect duf_core.display_width("caf\u00e9") to be 4
+    expect duf_core.display_width("\u754c\u754c") to be 4
+    expect duf_core.truncate_columns("\u754c\u754c\u754c", 4) to be "\u754c\u754c"
+    expect duf_core.truncate_columns("\u754c\u754c\u754c", 5) to be "\u754c\u754c"
+    expect duf_core.truncate_columns("e\u0301x", 1) to be "e\u0301"
+    expect duf_core.truncate_columns("e\u0301x", 2) to be "e\u0301x"
+    expect duf_core.display_width(duf_core.pad_left("\u754c", 3)) to be 3
+    expect duf_core.pad_left("\u754c", 3) to be " \u754c"
+    set options to duf_core.default_options()
+    set tree to duf_core.build_tree("tests/fixtures/unicode", options)
+    expect tree.files to be 2
+    expect length(tree.children) to be 2
+    expect length(tree.errors) to be 0
+    expect duf_core.find_node(tree, "tests/fixtures/unicode/\u754c\u754c\u754c\u540d.txt") is not nothing to be yes
+    expect duf_core.find_node(tree, "tests/fixtures/unicode/e\u0301combining.txt") is not nothing to be yes
+    set narrow to duf_core.default_options()
+    set narrow.width to 60
+    set narrow.height to 6
+    set state to duf_core.tui_open(["tests/fixtures/unicode"], narrow)
+    set frame to duf_core.tui_render(state)
+    set lines to text.split(frame, "\n")
+    expect length(lines) <= 6 to be yes
+    for each line in lines
+        expect duf_core.display_width(line) <= 60 to be yes
+    end
+    expect text.contains(frame, "\u754c") to be yes
+end
+test "duf: TUI minimum-height frames preserve the status message and agree on row budget"
+    import duf_core
+    set options to duf_core.default_options()
+    set options.width to 40
+    set options.height to 5
+    set state to duf_core.tui_open(["tests/fixtures/tree"], options)
+    set empty_rows to duf_core.treemap_rows(state)
+    expect length(empty_rows) to be 1
+    expect empty_rows[0].name to be "(other 4)"
+    expect duf_core.tui_frame_layout(state).budget to be 0
+    set state to duf_core.tui_apply_key(state, "nonsense")
+    set frame to duf_core.tui_render(state)
+    set lines to text.split(frame, "\n")
+    expect length(lines) <= 5 to be yes
+    expect text.contains(frame, "unknown key") to be yes
+    expect text.contains(frame, "app-duf") to be yes
+    for each line in lines
+        expect duf_core.display_width(line) <= 40 to be yes
+    end
+    set taller to duf_core.default_options()
+    set taller.width to 40
+    set taller.height to 8
+    set taller_state to duf_core.tui_open(["tests/fixtures/tree"], taller)
+    set taller_state to duf_core.tui_apply_key(taller_state, "nonsense")
+    expect duf_core.tui_frame_layout(taller_state).budget to be 2
+    set taller_lines to text.split(duf_core.tui_render(taller_state), "\n")
+    expect length(taller_lines) to be 8
+end
+test "duf: JSON takes deterministic precedence when combined with --tui"
+    import duf_core
+    set direct to duf_core.main(["--json", "--tui", "tests/fixtures/tree"])
+    expect direct.ok to be yes
+    expect direct.exit_code to be 0
+    set direct_report to json.parse(direct.output)
+    expect direct_report.schema to be "app-duf/v1"
+    expect direct_report.total to be 29
+    set run to duf_core.run_command(["--tui", "--json", "tests/fixtures/tree"])
+    expect run.ok to be yes
+    expect json.parse(run.output).schema to be "app-duf/v1"
+    expect run.tui_state is nothing to be yes
+end
+test "duf: unreadable roots are fatal while nested permission failures stay warnings"
+    import duf_core
+    set options to duf_core.default_options()
+    set options.metadata to to (candidate)
+        if candidate is "virtual/unreadable/root" then
+            give back {exists: yes, is_dir: yes, readable: no, error: "permission denied root"}
+        end
+        give back nothing
+    end
+    set result to duf_core.analyze(["virtual/unreadable/root"], options)
+    expect result.fatal to be yes
+    expect length(result.trees) to be 1
+    expect result.trees[0].permission_denied to be yes
+    expect result.trees[0].error_node to be yes
+    expect length(result.errors) >= 1 to be yes
+    expect result.errors[0].kind to be "permission_denied"
+end
+test "duf: copy_node handles more than 100000 nodes without truncation"
+    import duf_core
+    set item to "{\"name\":\"n\",\"path\":\"p\",\"depth\":1,\"is_dir\":false,\"size\":1,\"children\":[]},"
+    set chunk to item
+    set i to 0
+    while i < 17
+        set chunk to chunk + chunk
+        set i to i + 1
+    end
+    set body to text.slice(chunk, 0, length(chunk) - 1)
+    set root to json.parse("{\"name\":\"root\",\"path\":\"root\",\"depth\":0,\"is_dir\":true,\"size\":131072,\"files\":131072,\"dirs\":1,\"children\":[" + body + "]}")
+    expect length(root.children) to be 131072
+    set cloned to duf_core.copy_node(root)
+    expect length(cloned.children) to be 131072
+    expect cloned.children[131071].name to be "n"
+    expect cloned.children[0] is root.children[0] to be no
+    expect length(root.children) to be 131072
+end
+test "duf: mount tables are capped at MAX_DIR_ENTRIES entries"
+    import duf_core
+    set parts to []
+    set i to 0
+    while i < 5000
+        set parts to push(parts, "/dev/x" + to_text(i) + " /mnt/m" + to_text(i) + " ext4 rw 0 0\n")
+        set i to i + 1
+    end
+    set mounts to duf_core.mount_points_from_text(text.join(parts, ""))
+    expect length(mounts) to be 4096
+    set listed to []
+    set i to 0
+    while i < 4200
+        set listed to push(listed, "/mnt/l" + to_text(i))
+        set i to i + 1
+    end
+    set list_mounts to duf_core.mount_points_for({mount_table: listed, one_file_system: yes})
+    expect length(list_mounts) to be 4096
+end
+test "duf: unsafe directory entry names are reported instead of silently dropped"
+    import duf_core
+    expect duf_core.safe_child_name(duf_core.repeat_text("x", 1025)) to be no
+    set options to duf_core.default_options()
+    set options.metadata to to (candidate)
+        if candidate is "virtual/unsafe/root" then
+            give back {exists: yes, is_dir: yes, resolved: candidate, inode: 1, device: 1}
+        end
+        if text.ends_with(candidate, "/good.txt") then
+            give back {exists: yes, is_dir: no, size: 3, inode: 2, device: 1}
+        end
+        give back nothing
+    end
+    set options.list_directory to to (candidate)
+        if candidate is "virtual/unsafe/root" then
+            give back ["good.txt", "bad\u0001name", duf_core.repeat_text("x", 1025)]
+        end
+        give back []
+    end
+    set tree to duf_core.build_tree("virtual/unsafe/root", options)
+    expect tree.files to be 1
+    expect tree.apparent_size to be 3
+    expect tree.truncated to be yes
+    expect tree.omitted to be 2
+    expect length(tree.errors) to be 2
+    expect tree.errors[0].kind to be "unsafe_name"
+    expect tree.errors[1].kind to be "unsafe_name"
+    set raw_frame to duf_core.new_frame("bad", "bad\u0000path", 0, [], nothing)
+    set scanner to duf_core.scanner_new("x", duf_core.default_options())
+    set probed to duf_core.scan_init_frame(raw_frame, scanner)
+    expect probed.error_node to be yes
+    expect probed.errors[0].kind to be "filesystem"
+    expect probed.done to be yes
 end
