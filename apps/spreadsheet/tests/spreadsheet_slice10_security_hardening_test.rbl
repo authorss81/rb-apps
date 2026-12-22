@@ -94,18 +94,19 @@ test "csv: public parsers enforce byte, row, column and cell budgets"
     set parsed_huge to Spreadsheet.parse_csv_delimited_status(huge_csv, ",")
     expect parsed_huge.ok to be no
     expect contains(parsed_huge.error, "too large") to be yes
-    expect Spreadsheet.parse_csv_delimited(huge_csv, ",") to be []
+    expect Spreadsheet.parse_csv_delimited(huge_csv, ",") is nothing to be yes
     set loaded_huge to Spreadsheet.load_csv_with_mode_status(huge_csv, ",", yes)
     expect loaded_huge.ok to be no
     expect contains(loaded_huge.error, "too large") to be yes
-    expect Spreadsheet.load_csv(huge_csv).rows to be 100
+    expect Spreadsheet.load_csv(huge_csv) is nothing to be yes
+    expect Spreadsheet.load_csv_with_delimiter(huge_csv, ",") is nothing to be yes
 end
 
 test "csv: malformed public parse returns no partial rows"
     import Spreadsheet
-    expect Spreadsheet.parse_csv_delimited("\"abc", ",") to be []
-    expect Spreadsheet.parse_csv_delimited("a,\"b\"x", ",") to be []
-    expect Spreadsheet.parse_csv_delimited_status("\"abc", ",").rows to be [["abc"]]
+    expect Spreadsheet.parse_csv_delimited("\"abc", ",") is nothing to be yes
+    expect Spreadsheet.parse_csv_delimited("a,\"b\"x", ",") is nothing to be yes
+    expect Spreadsheet.parse_csv_delimited_status("\"abc", ",").rows to be []
     expect Spreadsheet.parse_csv_delimited("a,b\nc,d", ",") to be [["a", "b"], ["c", "d"]]
 end
 

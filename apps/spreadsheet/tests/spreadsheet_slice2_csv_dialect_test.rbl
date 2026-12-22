@@ -22,7 +22,7 @@ test "csv: the delimiter-aware parser honors quotes, escapes, CRLF, and blanks"
     expect Spreadsheet.parse_csv_delimited("a;b\r\nc;d\r\n", ";") to be [["a", "b"], ["c", "d"]]
     expect Spreadsheet.parse_csv_delimited("\"a\"\"b\";c", ";") to be [["a\"b", "c"]]
     expect Spreadsheet.parse_csv_delimited("\"line1\nline2\";x", ";") to be [["line1\nline2", "x"]]
-    expect Spreadsheet.parse_csv_delimited("\"abc", ";") to be []
+    expect Spreadsheet.parse_csv_delimited("\"abc", ";") is nothing to be yes
     expect Spreadsheet.parse_csv_delimited("", ";") to be []
     expect Spreadsheet.parse_csv_delimited("a,b", ",") to be [["a", "b"]]
 end

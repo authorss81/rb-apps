@@ -8,6 +8,10 @@ test "locking: aged live owners are protected and heartbeat renewal updates payl
     set now to time.now().seconds
     set old_heartbeat to now - 1000
     set aged_live to {app: "spreadsheet", version: "0.3.0", pid: pid, session: "live", epoch: now - 1000, heartbeat: old_heartbeat}
+    set own_start to Spreadsheet.workbook_pid_start(pid)
+    if own_start is not "" then
+        set aged_live.pid_start to own_start
+    end
     expect Spreadsheet.workbook_lock_owner_stale(aged_live, now) to be no
     files.write(lock, json.stringify(aged_live) + "\n")
     expect Spreadsheet.workbook_lock_stale(lock) to be no

@@ -1,0 +1,111 @@
+test "csv budgets: field and row helpers enforce exact boundaries and reject malformed counts"
+    import Spreadsheet
+    expect Spreadsheet.csv_field_budget_error(0, 0) to be ""
+    expect Spreadsheet.csv_field_budget_error(4095, 199999) to be ""
+    expect contains(Spreadsheet.csv_field_budget_error(4096, 0), "columns exceed limit") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(0, 200000), "cells exceed limit") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(-1, 0), "invalid") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(0, -1), "invalid") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(1.5, 0), "invalid") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(0, 1.5), "invalid") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(nothing, 0), "invalid") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error("1", 0), "invalid") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(0, "1"), "invalid") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(1e308, 1e308), "invalid") to be no
+
+    expect Spreadsheet.csv_row_budget_error(0) to be ""
+    expect Spreadsheet.csv_row_budget_error(99999) to be ""
+    expect contains(Spreadsheet.csv_row_budget_error(100000), "rows exceed limit") to be yes
+    expect contains(Spreadsheet.csv_row_budget_error(100001), "rows exceed limit") to be yes
+    expect contains(Spreadsheet.csv_row_budget_error(-1), "invalid") to be yes
+    expect contains(Spreadsheet.csv_row_budget_error(1.5), "invalid") to be yes
+    expect contains(Spreadsheet.csv_row_budget_error(nothing), "invalid") to be yes
+    expect contains(Spreadsheet.csv_row_budget_error("3"), "invalid") to be yes
+end
+
+test "csv preflight: validates delimiter, input type, byte cap and both scanner paths"
+    import Spreadsheet
+    expect Spreadsheet.csv_preflight_budget_error("", ",") to be ""
+    expect Spreadsheet.csv_preflight_budget_error("a,b\nc,d\n", ",") to be ""
+    expect Spreadsheet.csv_preflight_budget_error("\"a,b\",c", ",") to be ""
+    expect Spreadsheet.csv_preflight_budget_error(42, ",") to be "CSV input must be text"
+    expect Spreadsheet.csv_preflight_budget_error(nothing, ",") to be "CSV input must be text"
+    expect contains(Spreadsheet.csv_preflight_budget_error("a,b", ""), "one character") to be yes
+    expect contains(Spreadsheet.csv_preflight_budget_error("a,b", "," + ","), "one character") to be yes
+    expect contains(Spreadsheet.csv_preflight_budget_error("a,b", "\""), "quote") to be yes
+    expect contains(Spreadsheet.csv_preflight_budget_error("a,b", "\n"), "line break") to be yes
+    expect contains(Spreadsheet.csv_preflight_budget_error("a,b", "é"), "ASCII") to be yes
+
+    set row_bomb to Spreadsheet.repeat_text("x\n", 100001)
+    expect contains(Spreadsheet.csv_preflight_budget_error(row_bomb, ","), "rows exceed limit") to be yes
+    set quoted_row_bomb to Spreadsheet.repeat_text("\"x\"\n", 100001)
+    expect contains(Spreadsheet.csv_preflight_budget_error(quoted_row_bomb, ","), "rows exceed limit") to be yes
+
+    set col_bomb to Spreadsheet.repeat_text("x,", 4096) + "x"
+    expect contains(Spreadsheet.csv_preflight_budget_error(col_bomb, ","), "columns exceed limit") to be yes
+    set quoted_field_bomb to "\"" + Spreadsheet.repeat_text("x", 32769) + "\""
+    expect contains(Spreadsheet.csv_preflight_budget_error(quoted_field_bomb, ","), "too long") to be yes
+
+    set row_text to Spreadsheet.repeat_text("x,", 999) + "x"
+    set grid_rows to []
+    for each index from 1 to 201
+        set grid_rows to push(grid_rows, row_text)
+    end
+    set cell_bomb to text.join(grid_rows, "\n")
+    expect contains(Spreadsheet.csv_preflight_budget_error(cell_bomb, ","), "cells exceed limit") to be yes
+
+    expect contains(Spreadsheet.csv_preflight_budget_error(Spreadsheet.repeat_text("x", 32769), ","), "too long") to be yes
+    set chunk to Spreadsheet.repeat_text("x", 1000000)
+    set huge to chunk + chunk + chunk + chunk + Spreadsheet.repeat_text("x", 194305)
+    expect contains(Spreadsheet.csv_preflight_budget_error(huge, ","), "too large") to be yes
+end
+
+test "locking guards: acquire/release require ownership and stale guards are reclaimed safely"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_slice11_guard.lock"
+    set guard to lock + ".guard"
+    set foreign to "tests/.spreadsheet_slice11_foreign.guard"
+    for each path in [lock, guard, foreign]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    set pid to Spreadsheet.workbook_pid()
+    expect Spreadsheet.acquire_lock_mutation_guard("").ok to be no
+    expect Spreadsheet.acquire_lock_mutation_guard("   ").ok to be no
+    expect Spreadsheet.acquire_lock_mutation_guard(nothing).ok to be no
+    expect Spreadsheet.acquire_lock_mutation_guard(42).ok to be no
+
+    set acquired to Spreadsheet.acquire_lock_mutation_guard(lock)
+    expect acquired.ok to be yes
+    expect acquired.path to be guard
+    expect files.exists(guard) to be yes
+    set payload to Spreadsheet.read_workbook_lock(guard)
+    expect payload.ok to be yes
+    expect payload.owner.pid to be pid
+    expect payload.owner.session to be "guard-" + to_text(pid)
+    set blocked to Spreadsheet.acquire_lock_mutation_guard(lock)
+    expect blocked.ok to be no
+    expect blocked.path to be ""
+    expect contains(blocked.error, "lock mutation in progress") to be yes
+
+    Spreadsheet.release_lock_mutation_guard(guard)
+    expect files.exists(guard) to be no
+    Spreadsheet.release_lock_mutation_guard("")
+    Spreadsheet.release_lock_mutation_guard(nothing)
+    Spreadsheet.release_lock_mutation_guard(guard)
+
+    files.write(foreign, json.stringify({app: "spreadsheet", pid: pid, session: "not-our-guard", epoch: time.now().seconds, heartbeat: time.now().seconds}) + "\n")
+    Spreadsheet.release_lock_mutation_guard(foreign)
+    expect files.exists(foreign) to be yes
+    files.delete(foreign)
+
+    set stale_payload to Spreadsheet.workbook_lock_payload(99999999, "guard-dead")
+    files.write(guard, json.stringify(stale_payload) + "\n")
+    set reclaimed to Spreadsheet.acquire_lock_mutation_guard(lock)
+    expect reclaimed.ok to be yes
+    expect Spreadsheet.read_workbook_lock(guard).owner.pid to be pid
+    expect Spreadsheet.read_workbook_lock(guard).owner.session to be "guard-" + to_text(pid)
+    Spreadsheet.release_lock_mutation_guard(reclaimed.path)
+    expect files.exists(guard) to be no
+end

@@ -1,0 +1,121 @@
+test "render: adversarial width and max_width stay within the render byte budget"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(10, 4090)
+    set wide_cell to Spreadsheet.repeat_text("😀", 512)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", wide_cell)
+    set rendered to Spreadsheet.render_sheet(sheet, {width: 4090, height: 10, max_width: 512})
+    expect length(bytes.from_text(rendered)) <= 8388608 to be yes
+    set lines to text.split(rendered, "\n")
+    expect length(lines) > 1 to be yes
+    expect length(bytes.from_text(lines[0])) <= 8388608 to be yes
+    set empty_sheet to Spreadsheet.create_sheet(5, 4090)
+    set header_only to Spreadsheet.render_sheet(empty_sheet, {width: 4090, height: 10, max_width: 512})
+    expect length(bytes.from_text(header_only)) <= 8388608 to be yes
+end
+
+test "csv: fail-open wrappers return nothing and malformed status has no partial rows"
+    import Spreadsheet
+    expect Spreadsheet.parse_csv_delimited("", ",") to be []
+    expect Spreadsheet.parse_csv_delimited("\"abc", ",") is nothing to be yes
+    expect Spreadsheet.parse_csv_delimited("a,\"b\"x", ",") is nothing to be yes
+    expect Spreadsheet.parse_csv_delimited(42, ",") is nothing to be yes
+    set malformed to Spreadsheet.parse_csv_delimited_status("\"abc", ",")
+    expect malformed.ok to be no
+    expect malformed.rows to be []
+    set after_quote to Spreadsheet.parse_csv_delimited_status("a,\"b\"x", ",")
+    expect after_quote.ok to be no
+    expect after_quote.rows to be []
+    set budget_error to Spreadsheet.parse_csv_delimited_status(Spreadsheet.repeat_text("x,", 4096) + "x", ",")
+    expect budget_error.ok to be no
+    expect budget_error.rows to be []
+
+    expect Spreadsheet.load_csv(nothing) is nothing to be yes
+    expect Spreadsheet.load_csv_with_delimiter("a,b", "ab") is nothing to be yes
+    expect Spreadsheet.load_csv_status_options("a,b", {delimiter: "ab"}).ok to be no
+    expect Spreadsheet.load_csv_status_options("a,b", nothing).ok to be yes
+    expect Spreadsheet.csv_rows_to_sheet([["x"]]) is not nothing to be yes
+    expect Spreadsheet.csv_rows_to_sheet([[Spreadsheet.repeat_text("x", 32769)]]) is nothing to be yes
+    set huge to Spreadsheet.repeat_text("x", 1000000)
+    set huge to huge + huge + huge + huge + Spreadsheet.repeat_text("x", 194305)
+    expect Spreadsheet.load_csv(huge) is nothing to be yes
+    expect Spreadsheet.read_csv("tests/.spreadsheet_slice12_missing.csv") is nothing to be yes
+    set sheet to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1")
+    expect Spreadsheet.write_csv(sheet, "tests") is nothing to be yes
+    expect Spreadsheet.export_csv_options(sheet, {delimiter: "ab"}) is nothing to be yes
+    expect Spreadsheet.export_csv_options(sheet, {start_ref: "B2", end_ref: "A1"}) is nothing to be yes
+    expect Spreadsheet.export_csv(Spreadsheet.empty_sheet()) to be ""
+end
+
+test "grid: rejected oversized input leaves the original sheet and shared cells intact"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "keep")
+    set before_cells to length(sheet.cells)
+    set long_text to Spreadsheet.repeat_text("x", 32769)
+    set status to Spreadsheet.store_input_status(sheet, "A1", long_text)
+    expect status.ok to be no
+    expect status.truncated to be yes
+    expect Spreadsheet.get_input(status.sheet, "A1") to be "keep"
+    expect length(status.sheet.cells) to be before_cells
+    set literal_status to Spreadsheet.store_input_literal_status(sheet, "A1", long_text)
+    expect literal_status.ok to be no
+    expect Spreadsheet.get_input(literal_status.sheet, "A1") to be "keep"
+    set via_store to Spreadsheet.store_input(sheet, "A1", long_text)
+    expect Spreadsheet.get_input(via_store, "A1") to be "keep"
+    set via_set to Spreadsheet.set_cell(sheet, "A1", long_text)
+    expect Spreadsheet.get_input(via_set, "A1") to be "keep"
+    expect Spreadsheet.get_input(sheet, "A1") to be "keep"
+end
+
+test "locking: crafted live-pid locks without pid_start are stale and renewals are guarded"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_slice12_crafted.lock"
+    set guard to lock + ".guard"
+    for each path in [lock, guard]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    set pid to Spreadsheet.workbook_pid()
+    set crafted to {pid: pid, session: "crafted"}
+    files.write(lock, json.stringify(crafted) + "\n")
+    expect Spreadsheet.workbook_lock_owner_stale(crafted, time.now().seconds) to be yes
+    expect Spreadsheet.workbook_lock_stale(lock) to be yes
+    set acquired to Spreadsheet.acquire_workbook_lock(lock, pid, "fresh")
+    expect acquired.ok to be yes
+    expect acquired.stale to be yes
+    expect Spreadsheet.read_workbook_lock(lock).owner.session to be "fresh"
+
+    set blocker to Spreadsheet.workbook_lock_payload(pid, "renew-blocker")
+    files.write(guard, json.stringify(blocker) + "\n")
+    set blocked to Spreadsheet.renew_workbook_lock(lock, pid, "fresh")
+    expect blocked.ok to be no
+    expect contains(blocked.error, "lock mutation in progress") to be yes
+    expect Spreadsheet.read_workbook_lock(lock).owner.session to be "fresh"
+    files.delete(guard)
+    set renewed to Spreadsheet.renew_workbook_lock(lock, pid, "fresh")
+    expect renewed.ok to be yes
+    expect renewed.renewed to be yes
+    expect files.exists(guard) to be no
+    expect Spreadsheet.release_workbook_lock_token(lock, pid, "fresh").ok to be yes
+    for each path in [lock, guard]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
+
+test "tui: goto_state handles non-text references without crashing"
+    import Spreadsheet
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "B2", "1")
+    set state to Spreadsheet.initial_state(sheet)
+    for each bad_ref in [nothing, 42, ["A1"], {ref: "A1"}, yes]
+        set next to Spreadsheet.goto_state(state, bad_ref)
+        expect contains(next.message, "Invalid reference") to be yes
+        expect next.cursor_row to be 0
+        expect next.cursor_col to be 0
+    end
+    set control_state to Spreadsheet.goto_state(state, "A1" + bytes.text([27]) + "[2J")
+    expect contains(control_state.message, "Invalid reference") to be yes
+    expect contains(control_state.message, bytes.text([27])) to be no
+end

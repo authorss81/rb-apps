@@ -11,7 +11,7 @@ test "csv: status parser reports malformed quoting and delimiter failures"
     set unterminated to Spreadsheet.parse_csv_delimited_status("\"abc", ",")
     expect unterminated.ok to be no
     expect contains(unterminated.error, "unterminated") to be yes
-    expect unterminated.rows to be [["abc"]]
+    expect unterminated.rows to be []
     set after_quote to Spreadsheet.parse_csv_delimited_status("\"a\"x,b", ",")
     expect after_quote.ok to be no
     expect contains(after_quote.error, "unexpected character") to be yes

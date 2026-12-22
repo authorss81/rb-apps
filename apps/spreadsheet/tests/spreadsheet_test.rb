@@ -463,7 +463,7 @@ test "csv: export can emit formulas or a bounded range"
     expect Spreadsheet.export_csv_options(sheet, {formulas: yes}) to be "1,'=A1+1"
     set sheet to Spreadsheet.set_cell(sheet, "B2", "9")
     expect Spreadsheet.export_csv_options(sheet, {start_ref: "A1", end_ref: "B2"}) to be "1,2\n,9"
-    expect Spreadsheet.export_csv_options(sheet, {start_ref: "B2", end_ref: "A1"}) to be ""
+    expect Spreadsheet.export_csv_options(sheet, {start_ref: "B2", end_ref: "A1"}) is nothing to be yes
     expect Spreadsheet.export_csv(Spreadsheet.empty_sheet()) to be ""
 end
 

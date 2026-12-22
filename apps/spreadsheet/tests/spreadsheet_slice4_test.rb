@@ -94,7 +94,7 @@ test "export: an oversized used area is rejected before materializing"
     set sheet to Spreadsheet.set_cell(sheet, "A1", "1")
     set sheet to Spreadsheet.set_cell(sheet, "C100000", "2")
     expect Spreadsheet.export_area_too_large(sheet, {}) to be yes
-    expect Spreadsheet.export_csv(sheet) to be ""
+    expect Spreadsheet.export_csv(sheet) is nothing to be yes
     set result to Spreadsheet.write_csv_atomic(sheet, "tests/.spreadsheet_slice4_big.csv")
     expect result.ok to be no
     expect contains(result.error, "exceeds") to be yes

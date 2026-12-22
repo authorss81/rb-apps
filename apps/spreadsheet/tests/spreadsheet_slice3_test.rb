@@ -63,12 +63,24 @@ test "csv: oversized input files are rejected after bounded-byte check before pa
     files.delete(path)
 end
 
-test "grid: oversized cell input is truncated to the safety limit"
+test "grid: oversized cell input is rejected without truncating or mutating"
     import Spreadsheet
     set sheet to Spreadsheet.create_sheet(2, 2)
-    set sheet to Spreadsheet.set_cell(sheet, "A1", text.pad("", 40000, "x"))
-    expect length(Spreadsheet.get_input(sheet, "A1")) to be 32768
-    expect Spreadsheet.get_value(sheet, "A1") to be text.pad("", 32768, "x")
+    set before to Spreadsheet.set_cell(sheet, "A1", "keep")
+    set long_text to text.pad("", 40000, "x")
+    set status to Spreadsheet.store_input_status(before, "A1", long_text)
+    expect status.ok to be no
+    expect status.truncated to be yes
+    expect contains(status.error, "too long") to be yes
+    expect Spreadsheet.get_input(status.sheet, "A1") to be "keep"
+    set unchanged to Spreadsheet.store_input(before, "A1", long_text)
+    expect Spreadsheet.get_input(unchanged, "A1") to be "keep"
+    set after_set to Spreadsheet.set_cell(before, "A1", long_text)
+    expect Spreadsheet.get_input(after_set, "A1") to be "keep"
+    expect Spreadsheet.get_value(after_set, "A1") to be "keep"
+    set fresh to Spreadsheet.create_sheet(2, 2)
+    set fresh_after to Spreadsheet.set_cell(fresh, "A1", long_text)
+    expect Spreadsheet.has_cell(fresh_after, "A1") to be no
 end
 
 test "formula: an overly long formula becomes a parse error without crashing"

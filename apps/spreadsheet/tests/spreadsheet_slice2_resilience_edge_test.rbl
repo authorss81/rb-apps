@@ -20,9 +20,9 @@ test "csv: invalid delimiters and oversized inline payloads fail safely"
         files.delete(path)
     end
     set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "1")
-    expect Spreadsheet.export_csv_options(sheet, {delimiter: "ab"}) to be ""
-    expect Spreadsheet.export_csv_options(sheet, {delimiter: "\""}) to be ""
-    expect Spreadsheet.export_csv_options(sheet, {delimiter: "\n"}) to be ""
+    expect Spreadsheet.export_csv_options(sheet, {delimiter: "ab"}) is nothing to be yes
+    expect Spreadsheet.export_csv_options(sheet, {delimiter: "\""}) is nothing to be yes
+    expect Spreadsheet.export_csv_options(sheet, {delimiter: "\n"}) is nothing to be yes
     set written to Spreadsheet.write_csv_options_atomic(sheet, path, {delimiter: "ab"})
     expect written.ok to be no
     expect contains(written.error, "delimiter must be exactly one character") to be yes
@@ -104,7 +104,7 @@ test "csv: export bounds and invalid explicit references are handled"
     expect fallback.start_col to be 0
     expect fallback.end_row to be 1
     expect fallback.end_col to be 1
-    expect Spreadsheet.export_csv_options(sheet, {start_ref: "C3", end_ref: "B2"}) to be ""
+    expect Spreadsheet.export_csv_options(sheet, {start_ref: "C3", end_ref: "B2"}) is nothing to be yes
     expect Spreadsheet.export_area_too_large(sheet, {}) to be no
 end
 

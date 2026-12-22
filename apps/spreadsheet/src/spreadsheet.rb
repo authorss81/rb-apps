@@ -2713,23 +2713,7 @@ module Spreadsheet
             give back {ok: no, sheet: v61a_sheet, truncated: no, error: "cell column is out of range"}
         end
         set v61a_text to input_text(v61a_input)
-        set v61a_truncated to no
         if length(v61a_text) > MAX_CELL_INPUT then
-            set v61a_text to text.slice(v61a_text, 0, MAX_CELL_INPUT)
-            set v61a_truncated to yes
-        end
-        if v61a_truncated is yes then
-            set v61a_cell to find_cell(v61a_sheet, v61a_position.row, v61a_position.col)
-            if v61a_cell is nothing then
-                if length(v61a_sheet.cells) >= MAX_SHEET_CELLS then
-                    give back {ok: no, sheet: v61a_sheet, truncated: yes, error: "cell input is too long and sheet cell limit is reached"}
-                end
-                set v61a_new_cell to {row: v61a_position.row, col: v61a_position.col, input: v61a_text, value: nothing, rpn: [], deps: [], parse_ok: no, literal: v61a_literal}
-                set v61a_sheet.cells to insert_cell_sorted(v61a_sheet.cells, v61a_new_cell)
-            else
-                set v61a_replacement to {row: v61a_cell.row, col: v61a_cell.col, input: v61a_text, value: nothing, rpn: [], deps: [], parse_ok: no, literal: v61a_literal}
-                set v61a_sheet to replace_cell_record(v61a_sheet, v61a_position.row, v61a_position.col, v61a_replacement)
-            end
             give back {ok: no, sheet: v61a_sheet, truncated: yes, error: "cell input is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
         end
         set v61a_cell to find_cell(v61a_sheet, v61a_position.row, v61a_position.col)
@@ -2760,8 +2744,11 @@ module Spreadsheet
     end
 
     to set_cell(v62_sheet, v62_ref, v62_input)
-        set v62_sheet to store_input(v62_sheet, v62_ref, v62_input)
-        give back recalculate(v62_sheet)
+        set v62_result to store_input_status(v62_sheet, v62_ref, v62_input)
+        if v62_result.ok is no then
+            give back v62_sheet
+        end
+        give back recalculate(v62_result.sheet)
     end
 
     to set_cell_at(v63_sheet, v63_row, v63_col, v63_input)
@@ -3229,7 +3216,7 @@ module Spreadsheet
     to export_csv_options(v73_sheet, v73_options)
         set v73_result to export_csv_status(v73_sheet, v73_options)
         if v73_result.ok is no then
-            give back ""
+            give back nothing
         end
         give back v73_result.text
     end
@@ -3314,12 +3301,21 @@ module Spreadsheet
     to csv_rows_to_sheet(csr_rows)
         set csr_mode to csv_rows_to_sheet_mode_status(csr_rows, yes)
         if csr_mode.ok is no then
-            give back empty_sheet()
+            give back nothing
         end
         give back csr_mode.sheet
     end
 
     to csv_field_budget_error(cfb_row_len, cfb_total)
+        if is_finite_number(cfb_row_len) is no or is_finite_number(cfb_total) is no then
+            give back "CSV budget input is invalid"
+        end
+        if floor(cfb_row_len) is not cfb_row_len or floor(cfb_total) is not cfb_total then
+            give back "CSV budget input is invalid"
+        end
+        if cfb_row_len < 0 or cfb_total < 0 then
+            give back "CSV budget input is invalid"
+        end
         if cfb_row_len >= MAX_SHEET_COLS then
             give back "CSV columns exceed limit (" + to_text(MAX_SHEET_COLS) + ")"
         end
@@ -3330,6 +3326,15 @@ module Spreadsheet
     end
 
     to csv_row_budget_error(crb_row_count)
+        if is_finite_number(crb_row_count) is no then
+            give back "CSV budget input is invalid"
+        end
+        if floor(crb_row_count) is not crb_row_count then
+            give back "CSV budget input is invalid"
+        end
+        if crb_row_count < 0 then
+            give back "CSV budget input is invalid"
+        end
         if crb_row_count >= MAX_SHEET_ROWS then
             give back "CSV rows exceed limit (" + to_text(MAX_SHEET_ROWS) + ")"
         end
@@ -3337,6 +3342,16 @@ module Spreadsheet
     end
 
     to csv_preflight_budget_error(cpb_text, cpb_delimiter)
+        if is_text(cpb_text) is no then
+            give back "CSV input must be text"
+        end
+        set cpb_delimiter_error to csv_delimiter_error(cpb_delimiter)
+        if cpb_delimiter_error is not "" then
+            give back cpb_delimiter_error
+        end
+        if length(bytes.from_text(cpb_text)) > MAX_CSV_BYTES then
+            give back "CSV input is too large (limit " + to_text(MAX_CSV_BYTES) + " bytes)"
+        end
         if contains(cpb_text, "\"") is no then
             set cpf_norm to text.replace(cpb_text, "\r\n", "\n")
             set cpf_norm to text.replace(cpf_norm, "\r", "\n")
@@ -3591,7 +3606,7 @@ module Spreadsheet
                         set pcd_chunks to push(pcd_chunks, "\"")
                         set pcd_field_len to pcd_field_len + 1
                         if pcd_field_len > MAX_CELL_INPUT then
-                            give back {ok: no, rows: pcd_rows, error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
+                            give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
                         end
                         set pcd_i to pcd_i + 2
                     else
@@ -3603,7 +3618,7 @@ module Spreadsheet
                     set pcd_chunks to push(pcd_chunks, pcd_ch)
                     set pcd_field_len to pcd_field_len + 1
                     if pcd_field_len > MAX_CELL_INPUT then
-                        give back {ok: no, rows: pcd_rows, error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
+                        give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
                     end
                     set pcd_i to pcd_i + 1
                 end
@@ -3616,7 +3631,7 @@ module Spreadsheet
                     if pcd_ch is pcd_delimiter then
                         set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
                         if pcd_budget_error is not "" then
-                            give back {ok: no, rows: pcd_rows, error: pcd_budget_error}
+                            give back {ok: no, rows: [], error: pcd_budget_error}
                         end
                         set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
                         set pcd_total_fields to pcd_total_fields + 1
@@ -3628,11 +3643,11 @@ module Spreadsheet
                     else if pcd_ch is "\r" or pcd_ch is "\n" then
                         set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
                         if pcd_budget_error is not "" then
-                            give back {ok: no, rows: pcd_rows, error: pcd_budget_error}
+                            give back {ok: no, rows: [], error: pcd_budget_error}
                         end
                         set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
                         if pcd_row_budget is not "" then
-                            give back {ok: no, rows: pcd_rows, error: pcd_row_budget}
+                            give back {ok: no, rows: [], error: pcd_row_budget}
                         end
                         set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
                         set pcd_total_fields to pcd_total_fields + 1
@@ -3653,7 +3668,7 @@ module Spreadsheet
                         set pcd_chunks to push(pcd_chunks, pcd_ch)
                         set pcd_field_len to pcd_field_len + 1
                         if pcd_field_len > MAX_CELL_INPUT then
-                            give back {ok: no, rows: pcd_rows, error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
+                            give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
                         end
                         set pcd_just_closed to no
                         set pcd_record_started to yes
@@ -3662,7 +3677,7 @@ module Spreadsheet
                 else if pcd_ch is pcd_delimiter then
                     set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
                     if pcd_budget_error is not "" then
-                        give back {ok: no, rows: pcd_rows, error: pcd_budget_error}
+                        give back {ok: no, rows: [], error: pcd_budget_error}
                     end
                     set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
                     set pcd_total_fields to pcd_total_fields + 1
@@ -3673,11 +3688,11 @@ module Spreadsheet
                 else if pcd_ch is "\r" then
                     set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
                     if pcd_budget_error is not "" then
-                        give back {ok: no, rows: pcd_rows, error: pcd_budget_error}
+                        give back {ok: no, rows: [], error: pcd_budget_error}
                     end
                     set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
                     if pcd_row_budget is not "" then
-                        give back {ok: no, rows: pcd_rows, error: pcd_row_budget}
+                        give back {ok: no, rows: [], error: pcd_row_budget}
                     end
                     set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
                     set pcd_total_fields to pcd_total_fields + 1
@@ -3691,11 +3706,11 @@ module Spreadsheet
                 else if pcd_ch is "\n" then
                     set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
                     if pcd_budget_error is not "" then
-                        give back {ok: no, rows: pcd_rows, error: pcd_budget_error}
+                        give back {ok: no, rows: [], error: pcd_budget_error}
                     end
                     set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
                     if pcd_row_budget is not "" then
-                        give back {ok: no, rows: pcd_rows, error: pcd_row_budget}
+                        give back {ok: no, rows: [], error: pcd_row_budget}
                     end
                     set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
                     set pcd_total_fields to pcd_total_fields + 1
@@ -3716,7 +3731,7 @@ module Spreadsheet
                         set pcd_chunks to push(pcd_chunks, "\"")
                         set pcd_field_len to pcd_field_len + 1
                         if pcd_field_len > MAX_CELL_INPUT then
-                            give back {ok: no, rows: pcd_rows, error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
+                            give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
                         end
                     end
                     set pcd_i to pcd_i + 1
@@ -3725,7 +3740,7 @@ module Spreadsheet
                     set pcd_chunks to push(pcd_chunks, pcd_ch)
                     set pcd_field_len to pcd_field_len + 1
                     if pcd_field_len > MAX_CELL_INPUT then
-                        give back {ok: no, rows: pcd_rows, error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
+                        give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
                     end
                     set pcd_i to pcd_i + 1
                 end
@@ -3735,11 +3750,11 @@ module Spreadsheet
             if pcd_record_started is yes or pcd_field_len > 0 or length(pcd_row) > 0 then
                 set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
                 if pcd_budget_error is not "" then
-                    give back {ok: no, rows: pcd_rows, error: pcd_budget_error}
+                    give back {ok: no, rows: [], error: pcd_budget_error}
                 end
                 set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
                 if pcd_row_budget is not "" then
-                    give back {ok: no, rows: pcd_rows, error: pcd_row_budget}
+                    give back {ok: no, rows: [], error: pcd_row_budget}
                 end
                 set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
                 set pcd_total_fields to pcd_total_fields + 1
@@ -3751,11 +3766,11 @@ module Spreadsheet
         else if pcd_just_closed is yes then
             set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
             if pcd_budget_error is not "" then
-                give back {ok: no, rows: pcd_rows, error: pcd_budget_error}
+                give back {ok: no, rows: [], error: pcd_budget_error}
             end
             set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
             if pcd_row_budget is not "" then
-                give back {ok: no, rows: pcd_rows, error: pcd_row_budget}
+                give back {ok: no, rows: [], error: pcd_row_budget}
             end
             set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
             set pcd_total_fields to pcd_total_fields + 1
@@ -3763,23 +3778,26 @@ module Spreadsheet
         else if pcd_record_started is yes or pcd_field_len > 0 or length(pcd_row) > 0 then
             set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
             if pcd_budget_error is not "" then
-                give back {ok: no, rows: pcd_rows, error: pcd_budget_error}
+                give back {ok: no, rows: [], error: pcd_budget_error}
             end
             set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
             if pcd_row_budget is not "" then
-                give back {ok: no, rows: pcd_rows, error: pcd_row_budget}
+                give back {ok: no, rows: [], error: pcd_row_budget}
             end
             set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
             set pcd_total_fields to pcd_total_fields + 1
             set pcd_rows to push(pcd_rows, pcd_row)
         end
-        give back {ok: pcd_error is "", rows: pcd_rows, error: pcd_error}
+        if pcd_error is not "" then
+            give back {ok: no, rows: [], error: pcd_error}
+        end
+        give back {ok: yes, rows: pcd_rows, error: ""}
     end
 
     to parse_csv_delimited(pcd_text, pcd_delimiter)
         set pcd_result to parse_csv_delimited_status(pcd_text, pcd_delimiter)
         if pcd_result.ok is no then
-            give back []
+            give back nothing
         end
         give back pcd_result.rows
     end
@@ -3796,10 +3814,19 @@ module Spreadsheet
     end
 
     to load_csv_with_mode_status(lcm_text_value, lcm_delimiter, lcm_allow_formulas)
-        if is_text(lcm_text_value) is yes and length(bytes.from_text(lcm_text_value)) > MAX_CSV_BYTES then
-            give back {ok: no, sheet: nothing, error: "CSV input is too large (limit " + to_text(MAX_CSV_BYTES) + " bytes)"}
+        if is_text(lcm_text_value) is yes then
+            if length(bytes.from_text(lcm_text_value)) > MAX_CSV_BYTES then
+                give back {ok: no, sheet: nothing, error: "CSV input is too large (limit " + to_text(MAX_CSV_BYTES) + " bytes)"}
+            end
         end
-        set lcm_delim to csv_delimiter_or_default(lcm_delimiter)
+        set lcm_delim to CSV_DELIMITER
+        if lcm_delimiter is not nothing then
+            set lcm_delim_error to csv_delimiter_error(lcm_delimiter)
+            if lcm_delim_error is not "" then
+                give back {ok: no, sheet: nothing, error: lcm_delim_error}
+            end
+            set lcm_delim to lcm_delimiter
+        end
         set lcm_body to csv_parse_body(lcm_text_value)
         set lcm_parsed to parse_csv_delimited_status(lcm_body, lcm_delim)
         if lcm_parsed.ok is no then
@@ -3831,7 +3858,7 @@ module Spreadsheet
     to load_csv(v76_text_value)
         set v76_result to load_csv_with_mode_status(v76_text_value, CSV_DELIMITER, yes)
         if v76_result.ok is no then
-            give back empty_sheet()
+            give back nothing
         end
         give back v76_result.sheet
     end
@@ -3839,7 +3866,7 @@ module Spreadsheet
     to load_csv_with_delimiter(lcd_text_value, lcd_delimiter)
         set lcd_result to load_csv_with_mode_status(lcd_text_value, lcd_delimiter, yes)
         if lcd_result.ok is no then
-            give back empty_sheet()
+            give back nothing
         end
         give back lcd_result.sheet
     end
@@ -5024,30 +5051,34 @@ module Spreadsheet
                 give back yes
             end
         end
-        // Liveness is authoritative: a live owner with a matching process
-        // start marker must never be reclaimed because its heartbeat is old.
-        // Long recalculation/save operations renew the heartbeat explicitly,
-        // but liveness still prevents a slow command from being overwritten.
+        // Liveness is authoritative only when the process identity can be
+        // verified with a matching start marker. A crafted lock with a live
+        // pid but no pid_start must not block saves forever.
         set wls_owner_pid to number_or_nothing(wls_owner.pid)
         if wls_owner_pid is not nothing and wls_owner_pid > 0 then
             if workbook_pid_alive(wls_owner_pid) is no then
                 give back yes
             end
+            if workbook_procfs_available() is no then
+                give back no
+            end
+            set wls_recorded_start to ""
             if wls_owner.pid_start is not nothing then
                 set wls_recorded_start to to_text(wls_owner.pid_start)
-                if wls_recorded_start is not "" then
-                    set wls_current_start to workbook_pid_start(wls_owner_pid)
-                    if wls_current_start is not "" and constant_time_text_equal(wls_recorded_start, wls_current_start) is no then
-                        give back yes
-                    end
-                end
             end
-            give back no
+            set wls_current_start to workbook_pid_start(wls_owner_pid)
+            if wls_recorded_start is not "" and wls_current_start is not "" then
+                if constant_time_text_equal(wls_recorded_start, wls_current_start) is no then
+                    give back yes
+                end
+                give back no
+            end
         end
         if wls_latest is not nothing then
             if wls_now - wls_latest > LOCK_STALE_SECONDS then
                 give back yes
             end
+            give back no
         end
         give back yes
     end
@@ -5065,6 +5096,93 @@ module Spreadsheet
             give back ""
         end
         give back dlp_file_path + WORKBOOK_LOCK_SUFFIX
+    end
+
+    to acquire_lock_mutation_guard(almg_lock_path)
+        if workbook_blank(almg_lock_path) then
+            give back {ok: no, path: "", error: "no lock path given"}
+        end
+        set almg_guard_path to almg_lock_path + ".guard"
+        if workbook_path_is_special(almg_guard_path) is yes then
+            give back {ok: no, path: "", error: "lock guard " + almg_guard_path + " is not a regular file"}
+        end
+        set almg_pid to workbook_pid()
+        set almg_session to "guard-" + to_text(almg_pid)
+        set almg_raw to json.stringify(workbook_lock_payload(almg_pid, almg_session)) + "\n"
+        set almg_created to no
+        try
+            set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
+        catch error
+            set almg_created to no
+        end
+        if almg_created is yes then
+            give back {ok: yes, path: almg_guard_path, error: ""}
+        end
+        set almg_existing to read_workbook_lock(almg_guard_path)
+        if almg_existing.ok is yes then
+            if workbook_lock_owner_stale(almg_existing.owner, time.now().seconds) is yes then
+                set almg_recheck to read_workbook_lock(almg_guard_path)
+                if almg_recheck.ok is yes then
+                    if workbook_lock_owner_stale(almg_recheck.owner, time.now().seconds) is yes then
+                        if constant_time_text_equal(to_text(almg_recheck.owner.session), to_text(almg_existing.owner.session)) is yes then
+                            set almg_removed to yes
+                            try
+                                files.delete(almg_guard_path)
+                            catch error
+                                set almg_removed to no
+                            end
+                            if files.exists(almg_guard_path) is yes then
+                                set almg_removed to no
+                            end
+                            if almg_removed is no then
+                                give back {ok: no, path: "", error: "cannot clear stale lock guard " + almg_guard_path}
+                            end
+                            try
+                                set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
+                            catch error
+                                set almg_created to no
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if almg_created is yes then
+            give back {ok: yes, path: almg_guard_path, error: ""}
+        end
+        give back {ok: no, path: "", error: "another spreadsheet command is already using " + almg_lock_path + " (lock mutation in progress)"}
+    end
+
+    to release_lock_mutation_guard(rlmg_guard_path)
+        if is_text(rlmg_guard_path) is no then
+            give back nothing
+        end
+        if trim(rlmg_guard_path) is "" then
+            give back nothing
+        end
+        if text_ends_with(rlmg_guard_path, ".guard") is no then
+            give back nothing
+        end
+        set rlmg_current to read_workbook_lock(rlmg_guard_path)
+        if rlmg_current.ok is no then
+            give back nothing
+        end
+        set rlmg_owner_pid to number_or_nothing(rlmg_current.owner.pid)
+        if rlmg_owner_pid is nothing then
+            give back nothing
+        end
+        set rlmg_pid to workbook_pid()
+        if math.floor(rlmg_owner_pid) is not rlmg_pid then
+            give back nothing
+        end
+        if is_text(rlmg_current.owner.session) is no then
+            give back nothing
+        end
+        if constant_time_text_equal(to_text(rlmg_current.owner.session), "guard-" + to_text(rlmg_pid)) is no then
+            give back nothing
+        end
+        workbook_remove_quiet(rlmg_guard_path)
+        give back nothing
     end
 
     to renew_workbook_lock(rnl_file_path, rnl_pid, rnl_session)
@@ -5091,18 +5209,27 @@ module Spreadsheet
         if files.exists(rnl_file_path) is no then
             give back {ok: no, renewed: no, owner: nothing, heartbeat: 0, error: "workbook lock " + rnl_file_path + " does not exist"}
         end
+        set rnl_guard to acquire_lock_mutation_guard(rnl_file_path)
+        if rnl_guard.ok is no then
+            give back {ok: no, renewed: no, owner: nothing, heartbeat: 0, error: rnl_guard.error}
+        end
+        set rnl_guard_path to rnl_guard.path
         set rnl_current to read_workbook_lock(rnl_file_path)
         if rnl_current.ok is no then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: nothing, heartbeat: 0, error: "cannot verify lock " + rnl_file_path + ": " + rnl_current.error}
         end
         set rnl_owner_pid to number_or_nothing(rnl_current.owner.pid)
         if rnl_owner_pid is nothing then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_current.owner, heartbeat: 0, error: "lock is not owned by pid " + to_text(rnl_pid)}
         end
         if rnl_owner_pid <= 0 then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_current.owner, heartbeat: 0, error: "lock is not owned by pid " + to_text(rnl_pid)}
         end
         if math.floor(rnl_owner_pid) is not rnl_pid then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_current.owner, heartbeat: 0, error: "lock is not owned by pid " + to_text(rnl_pid)}
         end
         set rnl_owner_session to ""
@@ -5110,6 +5237,7 @@ module Spreadsheet
             set rnl_owner_session to to_text(rnl_current.owner.session)
         end
         if rnl_owner_session is "" or constant_time_text_equal(rnl_owner_session, to_text(rnl_session)) is no then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_current.owner, heartbeat: 0, error: "lock session does not match the current owner"}
         end
         set rnl_payload to workbook_lock_payload(rnl_pid, rnl_session)
@@ -5119,10 +5247,12 @@ module Spreadsheet
         end
         set rnl_written to write_text_atomic(rnl_file_path, json.stringify(rnl_payload) + "\n")
         if rnl_written.ok is no then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_current.owner, heartbeat: 0, error: "cannot write lock " + rnl_file_path + ": " + rnl_written.error}
         end
         set rnl_after to read_workbook_lock(rnl_file_path)
         if rnl_after.ok is no then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_current.owner, heartbeat: 0, error: "cannot verify lock " + rnl_file_path + ": " + rnl_after.error}
         end
         set rnl_after_session to ""
@@ -5130,67 +5260,28 @@ module Spreadsheet
             set rnl_after_session to to_text(rnl_after.owner.session)
         end
         if constant_time_text_equal(rnl_after_session, to_text(rnl_session)) is no then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_after.owner, heartbeat: 0, error: "workbook lock " + rnl_file_path + " changed while renewing it"}
         end
         set rnl_after_pid to number_or_nothing(rnl_after.owner.pid)
         if rnl_after_pid is nothing then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_after.owner, heartbeat: 0, error: "workbook lock " + rnl_file_path + " changed while renewing it"}
         end
         if math.floor(rnl_after_pid) is not rnl_pid then
+            release_lock_mutation_guard(rnl_guard_path)
             give back {ok: no, renewed: no, owner: rnl_after.owner, heartbeat: 0, error: "workbook lock " + rnl_file_path + " changed while renewing it"}
         end
         set rnl_heartbeat to number_or_nothing(rnl_after.owner.heartbeat)
         if rnl_heartbeat is nothing then
             set rnl_heartbeat to 0
         end
+        release_lock_mutation_guard(rnl_guard_path)
         give back {ok: yes, renewed: yes, owner: rnl_after.owner, heartbeat: rnl_heartbeat, error: ""}
     end
 
     to refresh_workbook_lock_heartbeat(rfl_file_path, rfl_pid, rfl_session)
         give back renew_workbook_lock(rfl_file_path, rfl_pid, rfl_session)
-    end
-
-    to acquire_lock_mutation_guard(almg_lock_path)
-        set almg_guard_path to almg_lock_path + ".guard"
-        set almg_pid to workbook_pid()
-        set almg_session to "guard-" + to_text(almg_pid)
-        set almg_raw to json.stringify(workbook_lock_payload(almg_pid, almg_session)) + "\n"
-        set almg_created to no
-        try
-            set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
-        catch error
-            set almg_created to no
-        end
-        if almg_created is yes then
-            give back {ok: yes, path: almg_guard_path, error: ""}
-        end
-        set almg_existing to read_workbook_lock(almg_guard_path)
-        if almg_existing.ok is yes then
-            if workbook_lock_owner_stale(almg_existing.owner, time.now().seconds) is yes then
-                try
-                    files.delete(almg_guard_path)
-                catch error
-                    give back {ok: no, path: "", error: "cannot clear stale lock guard " + almg_guard_path}
-                end
-                try
-                    set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
-                catch error
-                    set almg_created to no
-                end
-            end
-        end
-        if almg_created is yes then
-            give back {ok: yes, path: almg_guard_path, error: ""}
-        end
-        give back {ok: no, path: "", error: "another spreadsheet command is already using " + almg_lock_path + " (lock mutation in progress)"}
-    end
-
-    to release_lock_mutation_guard(rlmg_guard_path)
-        if rlmg_guard_path is "" then
-            give back nothing
-        end
-        workbook_remove_quiet(rlmg_guard_path)
-        give back nothing
     end
 
     to acquire_workbook_lock(awl_file_path, awl_pid, awl_session)
@@ -5653,7 +5744,7 @@ module Spreadsheet
     to write_csv(v75_sheet, v75_path)
         set v75_written to write_csv_atomic(v75_sheet, v75_path)
         if v75_written.ok is no then
-            give back ""
+            give back nothing
         end
         give back v75_written.path
     end
@@ -5661,7 +5752,7 @@ module Spreadsheet
     to read_csv(v77_path)
         set v77_status to read_csv_status(v77_path)
         if v77_status.ok is no then
-            give back empty_sheet()
+            give back nothing
         end
         give back v77_status.sheet
     end
@@ -5868,9 +5959,10 @@ module Spreadsheet
                 set v83_height to 1
             end
         end
+        set v83_max_row_budget to math.floor(MAX_RENDER_BYTES / 2)
         set v83_row_budget to (v83_max_width * 4 + 3) * v83_width_count + 16
-        if v83_row_budget > MAX_RENDER_BYTES then
-            set v83_width_count to math.floor((MAX_RENDER_BYTES - 16) / (v83_max_width * 4 + 3))
+        if v83_row_budget > v83_max_row_budget then
+            set v83_width_count to math.floor((v83_max_row_budget - 16) / (v83_max_width * 4 + 3))
             if v83_width_count < 1 then
                 set v83_width_count to 1
             end
@@ -5884,6 +5976,16 @@ module Spreadsheet
             if v83_height < 1 then
                 set v83_height to 1
             end
+        end
+        // The header line plus at least one data row must always fit within
+        // MAX_RENDER_BYTES even when max_width and width are both large.
+        if (v83_height + 1) * v83_row_budget > MAX_RENDER_BYTES then
+            set v83_height to 1
+            set v83_width_count to math.floor((v83_max_row_budget - 16) / (v83_max_width * 4 + 3))
+            if v83_width_count < 1 then
+                set v83_width_count to 1
+            end
+            set v83_row_budget to (v83_max_width * 4 + 3) * v83_width_count + 16
         end
         if v83_start_row < 0 then
             set v83_start_row to 0
@@ -5988,7 +6090,13 @@ module Spreadsheet
     to goto_state(v88_state, v88_ref)
         set v88_position to reference_position(v88_ref)
         if v88_position is nothing then
-            set v88_state.message to "Invalid reference: " + v88_ref
+            set v88_label to ""
+            if is_text(v88_ref) is yes then
+                set v88_label to sanitize_display_text(v88_ref)
+            else
+                set v88_label to to_text(v88_ref)
+            end
+            set v88_state.message to "Invalid reference: " + v88_label
             give back v88_state
         end
         set v88_state.cursor_row to v88_position.row
