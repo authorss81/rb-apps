@@ -24,6 +24,8 @@ module miller_io
     constant MI_MAX_JSON_VALUES to 100000
     constant MI_MAX_PATH_CHARS to 4096
     constant MI_MAX_COMPARE_BYTES to 1048576
+    constant MI_HEADER_EXT_A_BASE to ["A", "A", "A", "C", "C", "C", "C", "D", "", "E", "E", "E", "E", "E", "G", "G", "G", "G", "H", "", "I", "I", "I", "I", "I", "", "J", "K", "", "L", "L", "L", "", "", "N", "N", "N", "", "O", "O", "O", "", "R", "R", "R", "S", "S", "S", "S", "T", "T", "", "U", "U", "U", "U", "U", "U", "W", "Y", "Y", "Z", "Z", "Z"]
+    constant MI_HEADER_EXT_A_MARK to [772, 774, 808, 769, 770, 775, 780, 780, -1, 772, 774, 775, 808, 780, 770, 774, 775, 807, 770, -1, 771, 772, 774, 808, 775, -1, 770, 807, -1, 769, 807, 780, -1, -1, 769, 807, 780, -1, 772, 774, 779, -1, 769, 807, 780, 769, 770, 807, 780, 807, 780, -1, 771, 772, 774, 778, 779, 808, 770, 770, 776, 769, 775, 780]
 
     to mi_is_line_or_format_separator(lf_mi_is_line_or_format_separator_code)
         // Line/paragraph separators (Zl/Zp) and invisible format controls
@@ -200,7 +202,13 @@ module miller_io
         if is_text(lf_mi_utf8_byte_length_bounded_text) is no then
             give back {ok: no, bytes: 0, exceeded: no, message: "text is required"}
         end
-        if is_number(lf_mi_utf8_byte_length_bounded_max) is no or miller_io.mi_is_finite_number(lf_mi_utf8_byte_length_bounded_max) is no or lf_mi_utf8_byte_length_bounded_max < 0 then
+        if is_number(lf_mi_utf8_byte_length_bounded_max) is no then
+            give back {ok: no, bytes: 0, exceeded: no, message: "byte limit is invalid"}
+        end
+        if miller_io.mi_is_finite_integer(lf_mi_utf8_byte_length_bounded_max) is no then
+            give back {ok: no, bytes: 0, exceeded: no, message: "byte limit is invalid"}
+        end
+        if lf_mi_utf8_byte_length_bounded_max < 0 then
             give back {ok: no, bytes: 0, exceeded: no, message: "byte limit is invalid"}
         end
         // Every character encodes to at least one UTF-8 byte, so character
@@ -217,7 +225,12 @@ module miller_io
                 set lf_mi_utf8_byte_length_bounded_chunk_len to 4096
             end
             set lf_mi_utf8_byte_length_bounded_chunk to text.slice(lf_mi_utf8_byte_length_bounded_text, lf_mi_utf8_byte_length_bounded_i, lf_mi_utf8_byte_length_bounded_chunk_len)
-            set lf_mi_utf8_byte_length_bounded_chunk_bytes to bytes.from_text(lf_mi_utf8_byte_length_bounded_chunk)
+            set lf_mi_utf8_byte_length_bounded_chunk_bytes to nothing
+            try
+                set lf_mi_utf8_byte_length_bounded_chunk_bytes to bytes.from_text(lf_mi_utf8_byte_length_bounded_chunk)
+            catch error of Error lf_mi_utf8_byte_length_bounded_encoding_problem
+                give back {ok: no, bytes: lf_mi_utf8_byte_length_bounded_total, exceeded: no, message: "text is not valid UTF-8"}
+            end
             if is_list(lf_mi_utf8_byte_length_bounded_chunk_bytes) is no then
                 give back {ok: no, bytes: lf_mi_utf8_byte_length_bounded_total, exceeded: no, message: "text is not valid UTF-8"}
             end
@@ -257,6 +270,10 @@ module miller_io
     to mi_precheck_input_size(lf_mi_precheck_input_size_path)
         if is_text(lf_mi_precheck_input_size_path) is no or lf_mi_precheck_input_size_path is "" then
             give back {ok: no, message: "cannot inspect input metadata: invalid path"}
+        end
+        set lf_mi_precheck_input_size_path_check to miller_io.mi_path_validate_input(lf_mi_precheck_input_size_path)
+        if lf_mi_precheck_input_size_path_check.ok is no then
+            give back {ok: no, message: lf_mi_precheck_input_size_path_check.message}
         end
         if miller_io.mi_path_has_symlink_component(lf_mi_precheck_input_size_path) is yes then
             give back {ok: no, message: "symlink input is not allowed"}
@@ -334,14 +351,53 @@ module miller_io
     // cannot be bounded before reading (anonymous pipes, sockets, anon inodes,
     // or an unresolvable descriptor). Exported for direct unit coverage of the
     // production production rejection path.
+    to mi_stream_target_is_pipe(lf_mi_stream_target_is_pipe_resolved)
+        if is_text(lf_mi_stream_target_is_pipe_resolved) is no then
+            give back no
+        end
+        if starts_with(lf_mi_stream_target_is_pipe_resolved, "pipe:") is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    // Shell pipelines resolve to a pipe:[...] descriptor target. They are
+    // accepted and read incrementally with files.open_lines/next_line under the
+    // aggregate byte cap (MI_MAX_INPUT_BYTES) instead of files.read, which
+    // would materialise the entire stream before the cap could run. Sockets and
+    // anonymous non-pipe targets remain rejected fail-closed.
     to mi_stream_target_rejection(lf_mi_stream_target_rejection_resolved)
         if is_text(lf_mi_stream_target_rejection_resolved) is no then
-            give back "special input device is not allowed (standard input must be a bounded regular file)"
+            give back "special input device is not allowed (standard input must be a bounded regular file or pipe)"
         end
-        if lf_mi_stream_target_rejection_resolved is "" or starts_with(lf_mi_stream_target_rejection_resolved, "pipe:") is yes or starts_with(lf_mi_stream_target_rejection_resolved, "socket:") is yes or starts_with(lf_mi_stream_target_rejection_resolved, "anon_inode:") is yes then
-            give back "special input device is not allowed (standard input must be a bounded regular file)"
+        if lf_mi_stream_target_rejection_resolved is "" or starts_with(lf_mi_stream_target_rejection_resolved, "socket:") is yes or starts_with(lf_mi_stream_target_rejection_resolved, "anon_inode:") is yes then
+            give back "special input device is not allowed (standard input must be a bounded regular file or pipe)"
         end
         give back ""
+    end
+
+    // Resolve a descriptor alias to its kernel target. path.realpath fails on
+    // Linux procfs pipe descriptors, so fall back to readlink to classify
+    // pipes/sockets deterministically.
+    to mi_resolve_stream_target(lf_mi_resolve_stream_target_path)
+        if is_text(lf_mi_resolve_stream_target_path) is no or lf_mi_resolve_stream_target_path is "" then
+            give back ""
+        end
+        set lf_mi_resolve_stream_target_resolved to ""
+        try
+            set lf_mi_resolve_stream_target_resolved to to_text(path.realpath(lf_mi_resolve_stream_target_path))
+        catch error of Error lf_mi_resolve_stream_target_realpath_problem
+            set lf_mi_resolve_stream_target_resolved to ""
+        end
+        if lf_mi_resolve_stream_target_resolved is not "" then
+            give back lf_mi_resolve_stream_target_resolved
+        end
+        try
+            set lf_mi_resolve_stream_target_resolved to to_text(path.readlink(lf_mi_resolve_stream_target_path))
+        catch error of Error lf_mi_resolve_stream_target_readlink_problem
+            set lf_mi_resolve_stream_target_resolved to ""
+        end
+        give back lf_mi_resolve_stream_target_resolved
     end
 
     to mi_precheck_stream_input_size(lf_mi_precheck_stream_input_size_path)
@@ -354,6 +410,12 @@ module miller_io
     to mi_precheck_stream_input_size_with_target(lf_mi_precheck_stream_input_size_path, lf_mi_precheck_stream_input_size_stdin_target)
         if is_text(lf_mi_precheck_stream_input_size_path) is no then
             give back {ok: no, message: "cannot inspect stream metadata: invalid path"}
+        end
+        if lf_mi_precheck_stream_input_size_path is not "" then
+            set lf_mi_precheck_stream_input_size_path_check to miller_io.mi_path_validate_input(lf_mi_precheck_stream_input_size_path)
+            if lf_mi_precheck_stream_input_size_path_check.ok is no then
+                give back {ok: no, message: lf_mi_precheck_stream_input_size_path_check.message}
+            end
         end
         // "" and the platform stdin descriptor (resolved through
         // mi_stdin_path, not a hard-coded /dev/stdin assumption) name standard
@@ -373,18 +435,13 @@ module miller_io
             end
         end
         if lf_mi_precheck_stream_input_size_stdin is yes then
-            set lf_mi_precheck_stream_input_size_resolved to ""
-            try
-                set lf_mi_precheck_stream_input_size_resolved to to_text(path.realpath(lf_mi_precheck_stream_input_size_inspect))
-            catch error of Error lf_mi_precheck_stream_input_size_resolve_problem
-                set lf_mi_precheck_stream_input_size_resolved to ""
-            end
-            // Anonymous pipes/FIFOs/sockets cannot be bounded before reading
-            // and core has no chunked/deadline stdin read API, so fail closed
-            // instead of letting an attacker-controlled pipe block forever.
+            set lf_mi_precheck_stream_input_size_resolved to miller_io.mi_resolve_stream_target(lf_mi_precheck_stream_input_size_inspect)
             set lf_mi_precheck_stream_input_size_rejection to miller_io.mi_stream_target_rejection(lf_mi_precheck_stream_input_size_resolved)
             if lf_mi_precheck_stream_input_size_rejection is not "" then
                 give back {ok: no, message: lf_mi_precheck_stream_input_size_rejection}
+            end
+            if miller_io.mi_stream_target_is_pipe(lf_mi_precheck_stream_input_size_resolved) is yes then
+                give back {ok: yes, message: "", streaming: yes}
             end
             if lf_mi_precheck_stream_input_size_resolved is "/dev/null" then
                 give back {ok: yes, message: ""}
@@ -428,6 +485,10 @@ module miller_io
         end
         // Named paths: allow only regular, non-special, non-symlinked files
         // with a known bounded size.
+        set lf_mi_precheck_stream_input_size_name_check to miller_io.mi_path_validate_input(lf_mi_precheck_stream_input_size_path)
+        if lf_mi_precheck_stream_input_size_name_check.ok is no then
+            give back {ok: no, message: lf_mi_precheck_stream_input_size_name_check.message}
+        end
         if miller_io.mi_path_has_symlink_component(lf_mi_precheck_stream_input_size_path) is yes then
             give back {ok: no, message: "symlink stream input is not allowed"}
         end
@@ -486,21 +547,70 @@ module miller_io
         give back {ok: yes, known: yes, unavailable: no, message: ""}
     end
 
-    // Writer-facing policy: rejects unsafe or invalid mode metadata. When the
-    // platform exposes no mode field at all (MILLER-003, BLOCKED_BY_CORE) the
-    // write may proceed, but the unverified state is surfaced via
-    // `verified: no` and the warning message instead of pretending the mode
-    // was checked. Callers needing a hard guarantee must use
-    // mi_check_output_mode_private directly.
+    // Writer-facing policy: fail closed on every state except a verified
+    // private mode. Missing mode metadata cannot prove group/other bits are
+    // absent (MILLER-003, BLOCKED_BY_CORE), so the writer refuses unless a
+    // separate process-umask check proves group/other bits will be stripped.
     to mi_output_mode_policy(lf_mi_output_mode_policy_meta)
         set lf_mi_output_mode_policy_check to mi_check_output_mode_private(lf_mi_output_mode_policy_meta)
         if lf_mi_output_mode_policy_check.ok is yes then
-            give back {ok: yes, verified: yes, message: ""}
+            give back {ok: yes, verified: yes, known: yes, unavailable: no, message: ""}
         end
-        if lf_mi_output_mode_policy_check.unavailable is yes then
-            give back {ok: yes, verified: no, message: lf_mi_output_mode_policy_check.message}
+        give back {ok: no, verified: no, known: lf_mi_output_mode_policy_check.known, unavailable: lf_mi_output_mode_policy_check.unavailable, message: lf_mi_output_mode_policy_check.message}
+    end
+
+    // Safe mode fallback when core lstat omits mode (MILLER-003): Linux
+    // /proc/self/status exposes the process Umask. Requiring group and other
+    // mask digits >= 6 guarantees a 0666 request results in no group/other
+    // read or write bits (for example umask 077 or 027? 027 other digit 7,
+    // group digit 2 is insufficient and is rejected).
+    to mi_output_umask_private_from_status(lf_mi_output_umask_private_from_status_text)
+        if is_text(lf_mi_output_umask_private_from_status_text) is no then
+            give back {ok: no, verified: no, message: "cannot verify output permissions: process umask is unavailable (run with umask 077)"}
         end
-        give back {ok: no, verified: no, message: lf_mi_output_mode_policy_check.message}
+        set lf_mi_output_umask_private_from_status_value to ""
+        for each lf_mi_output_umask_private_from_status_line in text.split(lf_mi_output_umask_private_from_status_text, "\n")
+            if starts_with(text.trim(lf_mi_output_umask_private_from_status_line), "Umask:") is yes then
+                set lf_mi_output_umask_private_from_status_value to text.trim(lf_mi_output_umask_private_from_status_line)
+                break
+            end
+        end
+        if lf_mi_output_umask_private_from_status_value is "" then
+            give back {ok: no, verified: no, message: "cannot verify output permissions: process umask is unavailable (run with umask 077)"}
+        end
+        set lf_mi_output_umask_private_from_status_digits to text.trim(text.slice(lf_mi_output_umask_private_from_status_value, 6, length(lf_mi_output_umask_private_from_status_value) - 6))
+        set lf_mi_output_umask_private_from_status_len to length(lf_mi_output_umask_private_from_status_digits)
+        if lf_mi_output_umask_private_from_status_len < 3 or lf_mi_output_umask_private_from_status_len > 4 then
+            give back {ok: no, verified: no, message: "cannot verify output permissions: process umask metadata is invalid (run with umask 077)"}
+        end
+        set lf_mi_output_umask_private_from_status_i to 0
+        while lf_mi_output_umask_private_from_status_i < lf_mi_output_umask_private_from_status_len
+            set lf_mi_output_umask_private_from_status_code to miller_io.mi_char_code(text.slice(lf_mi_output_umask_private_from_status_digits, lf_mi_output_umask_private_from_status_i, 1))
+            if lf_mi_output_umask_private_from_status_code < 48 or lf_mi_output_umask_private_from_status_code > 55 then
+                give back {ok: no, verified: no, message: "cannot verify output permissions: process umask metadata is invalid (run with umask 077)"}
+            end
+            set lf_mi_output_umask_private_from_status_i to lf_mi_output_umask_private_from_status_i + 1
+        end
+        set lf_mi_output_umask_private_from_status_group to miller_io.mi_char_code(text.slice(lf_mi_output_umask_private_from_status_digits, lf_mi_output_umask_private_from_status_len - 2, 1)) - 48
+        set lf_mi_output_umask_private_from_status_other to miller_io.mi_char_code(text.slice(lf_mi_output_umask_private_from_status_digits, lf_mi_output_umask_private_from_status_len - 1, 1)) - 48
+        if lf_mi_output_umask_private_from_status_group < 6 or lf_mi_output_umask_private_from_status_other < 6 then
+            give back {ok: no, verified: no, message: "cannot verify output permissions: process umask permits group or other access (run with umask 077)"}
+        end
+        give back {ok: yes, verified: yes, message: "output permissions restricted by process umask " + lf_mi_output_umask_private_from_status_digits}
+    end
+
+    to mi_process_output_umask_private()
+        set lf_mi_process_output_umask_private_status to ""
+        try
+            set lf_mi_process_output_umask_private_status to files.read("/proc/self/status")
+        catch error of Error lf_mi_process_output_umask_private_problem
+            give back {ok: no, verified: no, message: "cannot verify output permissions: process umask is unavailable (run with umask 077)"}
+        end
+        give back miller_io.mi_output_umask_private_from_status(lf_mi_process_output_umask_private_status)
+    end
+
+    to mi_io_security_capabilities()
+        give back {descriptor_bound: no, no_follow_open: no, no_follow_rename: no, fd_identity: no, streaming_file_read: no, streaming_stdin_lines: yes, umask_fallback: yes, sandbox_contract: "named paths must be in directories untrusted writers cannot modify"}
     end
 
     to mi_number_field_or_zero(lf_mi_number_field_or_zero_record, lf_mi_number_field_or_zero_name)
@@ -544,6 +654,10 @@ module miller_io
     to mi_input_kind_problem(lf_mi_input_kind_problem_path)
         if is_text(lf_mi_input_kind_problem_path) is no or lf_mi_input_kind_problem_path is "" then
             give back "input path is invalid"
+        end
+        set lf_mi_input_kind_problem_path_check to miller_io.mi_path_validate_input(lf_mi_input_kind_problem_path)
+        if lf_mi_input_kind_problem_path_check.ok is no then
+            give back lf_mi_input_kind_problem_path_check.message
         end
         // Core lstat may follow links on some platforms, so combine metadata
         // with the path-component/listing probes used by the read helpers.
@@ -999,7 +1113,18 @@ module miller_io
             set lf_mi_sanitize_text_truncated_input to yes
             set lf_mi_sanitize_text_source to text.slice(lf_mi_sanitize_text_source, 0, lf_mi_sanitize_text_limit)
         end
-        set lf_mi_sanitize_text_source_bytes to bytes.from_text(lf_mi_sanitize_text_source)
+        set lf_mi_sanitize_text_source_bytes to nothing
+        try
+            set lf_mi_sanitize_text_source_bytes to bytes.from_text(lf_mi_sanitize_text_source)
+        catch error of Error lf_mi_sanitize_text_source_encoding_problem
+            set lf_mi_sanitize_text_source_bytes to nothing
+        end
+        if is_list(lf_mi_sanitize_text_source_bytes) is no then
+            if lf_mi_sanitize_text_limit >= 3 then
+                give back "..."
+            end
+            give back "?"
+        end
         set lf_mi_sanitize_text_parts to []
         set lf_mi_sanitize_text_i to 0
         set lf_mi_sanitize_text_used to 0
@@ -1019,7 +1144,11 @@ module miller_io
                 set lf_mi_sanitize_text_ch to bytes.text(lf_mi_sanitize_text_char_bytes)
                 set lf_mi_sanitize_text_token to miller_io.mi_sanitize_token(lf_mi_sanitize_text_ch, lf_mi_sanitize_text_ch, lf_mi_sanitize_text_decoded.code)
             end
-            set lf_mi_sanitize_text_token_bytes to length(bytes.from_text(lf_mi_sanitize_text_token))
+            set lf_mi_sanitize_text_token_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_sanitize_text_token, lf_mi_sanitize_text_limit)
+            if lf_mi_sanitize_text_token_measure.ok is no or lf_mi_sanitize_text_token_measure.exceeded is yes then
+                break
+            end
+            set lf_mi_sanitize_text_token_bytes to lf_mi_sanitize_text_token_measure.bytes
             if lf_mi_sanitize_text_used + lf_mi_sanitize_text_token_bytes > lf_mi_sanitize_text_limit then
                 break
             end
@@ -1030,7 +1159,12 @@ module miller_io
         if lf_mi_sanitize_text_truncated_input is yes or lf_mi_sanitize_text_i < lf_mi_sanitize_text_total then
             while length(lf_mi_sanitize_text_parts) > 0 and lf_mi_sanitize_text_used + 3 > lf_mi_sanitize_text_limit
                 set lf_mi_sanitize_text_last to lf_mi_sanitize_text_parts[length(lf_mi_sanitize_text_parts) - 1]
-                set lf_mi_sanitize_text_used to lf_mi_sanitize_text_used - length(bytes.from_text(lf_mi_sanitize_text_last))
+                set lf_mi_sanitize_text_last_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_sanitize_text_last, lf_mi_sanitize_text_limit)
+                if lf_mi_sanitize_text_last_measure.ok is no or lf_mi_sanitize_text_last_measure.exceeded is yes then
+                    set lf_mi_sanitize_text_used to 0
+                else
+                    set lf_mi_sanitize_text_used to lf_mi_sanitize_text_used - lf_mi_sanitize_text_last_measure.bytes
+                end
                 set lf_mi_sanitize_text_parts to take(lf_mi_sanitize_text_parts, length(lf_mi_sanitize_text_parts) - 1)
             end
             if lf_mi_sanitize_text_used + 3 <= lf_mi_sanitize_text_limit then
@@ -1062,7 +1196,12 @@ module miller_io
         set lf_mi_serialized_cell_bound_extra to 0
         try
             set lf_mi_serialized_cell_bound_quoted to json.stringify(lf_mi_serialized_cell_bound_text)
-            set lf_mi_serialized_cell_bound_quoted_bytes to length(bytes.from_text(lf_mi_serialized_cell_bound_quoted))
+            set lf_mi_serialized_cell_bound_quoted_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_serialized_cell_bound_quoted, MI_MAX_FIELD_CHARS * 6 + 8)
+            if lf_mi_serialized_cell_bound_quoted_measure.ok is no or lf_mi_serialized_cell_bound_quoted_measure.exceeded is yes then
+                set lf_mi_serialized_cell_bound_quoted_bytes to lf_mi_serialized_cell_bound_raw * 6 + 8
+            else
+                set lf_mi_serialized_cell_bound_quoted_bytes to lf_mi_serialized_cell_bound_quoted_measure.bytes
+            end
             set lf_mi_serialized_cell_bound_extra to lf_mi_serialized_cell_bound_quoted_bytes - lf_mi_serialized_cell_bound_raw - 2
         catch error of Error lf_mi_serialized_cell_bound_problem
             // Worst-case JSON control escaping is 6 bytes per input byte;
@@ -1097,6 +1236,14 @@ module miller_io
     end
 
     to mi_validate_table(lf_mi_validate_table_table)
+        give back miller_io.mi_validate_table_impl(lf_mi_validate_table_table, yes)
+    end
+
+    // charge_amplification=yes accounts for repeated per-record header keys
+    // and record framing/punctuation (JSON output amplification). Format-aware
+    // render paths that already measure exact encoded bytes pass no so their
+    // exact boundary checks remain authoritative.
+    to mi_validate_table_impl(lf_mi_validate_table_table, lf_mi_validate_table_charge_amplification)
         if is_record(lf_mi_validate_table_table) is no then
             give back {ok: no, message: "output table must be a record with headers and rows lists"}
         end
@@ -1129,6 +1276,10 @@ module miller_io
             give back {ok: no, message: "output has too many records (max " + to_text(MI_MAX_RECORDS) + ")"}
         end
         set lf_mi_validate_table_total_bytes to 0
+        // JSON/record output repeats every header key for each row. Accumulate
+        // the per-row key overhead once here so rows cannot amplify output
+        // size beyond the header-only charge.
+        set lf_mi_validate_table_row_header_bytes to 0
         set lf_mi_validate_table_total_cells to length(lf_mi_validate_table_table.headers)
         if lf_mi_validate_table_total_cells > MI_MAX_CELLS then
             give back {ok: no, message: "output table has too many values (max " + to_text(MI_MAX_CELLS) + ")"}
@@ -1160,7 +1311,12 @@ module miller_io
             if is_text(lf_mi_validate_table_header) is yes then
                 set lf_mi_validate_table_header_formula_eligible to yes
             end
-            set lf_mi_validate_table_total_bytes to lf_mi_validate_table_total_bytes + miller_io.mi_serialized_cell_bound_eligible(lf_mi_validate_table_header_text, lf_mi_validate_table_header_bytes, lf_mi_validate_table_header_formula_eligible)
+            set lf_mi_validate_table_header_serialized to miller_io.mi_serialized_cell_bound_eligible(lf_mi_validate_table_header_text, lf_mi_validate_table_header_bytes, lf_mi_validate_table_header_formula_eligible)
+            set lf_mi_validate_table_total_bytes to lf_mi_validate_table_total_bytes + lf_mi_validate_table_header_serialized
+            // Key = serialized string + ':' + ',' delimiter in each record.
+            if lf_mi_validate_table_charge_amplification is yes then
+                set lf_mi_validate_table_row_header_bytes to lf_mi_validate_table_row_header_bytes + lf_mi_validate_table_header_serialized + 2
+            end
             if lf_mi_validate_table_total_bytes > MI_MAX_OUTPUT_BYTES then
                 give back {ok: no, message: "output is too large: exceeds " + to_text(MI_MAX_OUTPUT_BYTES) + " bytes"}
             end
@@ -1181,7 +1337,16 @@ module miller_io
             if lf_mi_validate_table_total_cells > MI_MAX_CELLS then
                 give back {ok: no, message: "output table has too many values (max " + to_text(MI_MAX_CELLS) + ")"}
             end
+            // Charge the repeated header keys plus record framing ('{', '}',
+            // newline, commas) for every record before cell validation so a
+            // table of many tiny rows with long headers is rejected early.
             set lf_mi_validate_table_record_bytes to 0
+            if lf_mi_validate_table_charge_amplification is yes then
+                set lf_mi_validate_table_total_bytes to lf_mi_validate_table_total_bytes + lf_mi_validate_table_row_header_bytes + 4
+                if lf_mi_validate_table_total_bytes > MI_MAX_OUTPUT_BYTES then
+                    give back {ok: no, message: "output is too large: exceeds " + to_text(MI_MAX_OUTPUT_BYTES) + " bytes"}
+                end
+            end
             for each lf_mi_validate_table_cell in lf_mi_validate_table_row
                 set lf_mi_validate_table_cell_problem to ""
                 if is_number(lf_mi_validate_table_cell) then
@@ -1205,12 +1370,16 @@ module miller_io
                     give back {ok: no, message: "output record " + to_text(lf_mi_validate_table_record_no) + " exceeds maximum cell size (" + to_text(MI_MAX_FIELD_CHARS) + " bytes)"}
                 end
                 set lf_mi_validate_table_cell_bytes to lf_mi_validate_table_cell_measure.bytes
-                set lf_mi_validate_table_record_bytes to lf_mi_validate_table_record_bytes + lf_mi_validate_table_cell_bytes
                 set lf_mi_validate_table_cell_formula_eligible to no
                 if is_text(lf_mi_validate_table_cell) is yes then
                     set lf_mi_validate_table_cell_formula_eligible to yes
                 end
-                set lf_mi_validate_table_total_bytes to lf_mi_validate_table_total_bytes + miller_io.mi_serialized_cell_bound_eligible(lf_mi_validate_table_text, lf_mi_validate_table_cell_bytes, lf_mi_validate_table_cell_formula_eligible)
+                set lf_mi_validate_table_cell_serialized to miller_io.mi_serialized_cell_bound_eligible(lf_mi_validate_table_text, lf_mi_validate_table_cell_bytes, lf_mi_validate_table_cell_formula_eligible)
+                // Charge the serialized bound plus a delimiter byte for every
+                // field so quote/control/formula expansion cannot hide a row
+                // that renders past the record cap.
+                set lf_mi_validate_table_record_bytes to lf_mi_validate_table_record_bytes + lf_mi_validate_table_cell_serialized + 1
+                set lf_mi_validate_table_total_bytes to lf_mi_validate_table_total_bytes + lf_mi_validate_table_cell_serialized
                 if lf_mi_validate_table_total_bytes > MI_MAX_OUTPUT_BYTES then
                     give back {ok: no, message: "output is too large: exceeds " + to_text(MI_MAX_OUTPUT_BYTES) + " bytes"}
                 end
@@ -1254,8 +1423,15 @@ module miller_io
     end
 
     to mi_contains(lf_mi_contains_values, lf_mi_contains_wanted)
+        // Only scalar membership is supported: comparing nested collection
+        // values is an uncharged deep walk that can amplify CPU/allocation.
+        if is_list(lf_mi_contains_wanted) is yes or is_record(lf_mi_contains_wanted) is yes then
+            give back no
+        end
         for each lf_mi_contains_value in lf_mi_contains_values
-            if lf_mi_contains_value is lf_mi_contains_wanted then
+            if is_list(lf_mi_contains_value) is yes or is_record(lf_mi_contains_value) is yes then
+                // Skip nested collections; no deep equality outside the caps.
+            else if lf_mi_contains_value is lf_mi_contains_wanted then
                 give back yes
             end
         end
@@ -4262,6 +4438,13 @@ module miller_io
         if lf_mi_json_validate_syntax_text_control is not "" then
             give back {ok: no, message: lf_mi_json_validate_syntax_text_control}
         end
+        // Self-contained depth guard: direct callers of this helper must not
+        // reach the core parser with arbitrarily nested arrays/objects before
+        // mi_json_validate_text's outer depth check runs.
+        set lf_mi_json_validate_syntax_text_stripped to miller_io.mi_json_strip_strings(lf_mi_json_validate_syntax_text_text)
+        if miller_io.mi_json_depth_exceeded(lf_mi_json_validate_syntax_text_stripped) then
+            give back {ok: no, message: "JSON nesting is too deep (max " + to_text(MI_MAX_JSON_DEPTH) + ")"}
+        end
         // Use the core full JSON parser for structural grammar while the
         // lexical checks above cover the permissive cases (leading zeros,
         // plus signs, trailing commas, and malformed numbers are also checked
@@ -4863,7 +5046,10 @@ module miller_io
         if text.contains(lf_mi_encode_field_checked_out, lf_mi_encode_field_checked_delimiter) then
             set lf_mi_encode_field_checked_needs to yes
         end
-        if text.contains(lf_mi_encode_field_checked_out, "\"") or text.contains(lf_mi_encode_field_checked_out, "\n") or text.contains(lf_mi_encode_field_checked_out, "\r") then
+        // Spreadsheet/CSV consumers also treat NEL (U+0085), LINE SEPARATOR
+        // (U+2028), and PARAGRAPH SEPARATOR (U+2029) as record boundaries.
+        // Quote them so a cell can never break out of its CSV row.
+        if text.contains(lf_mi_encode_field_checked_out, "\"") or text.contains(lf_mi_encode_field_checked_out, "\n") or text.contains(lf_mi_encode_field_checked_out, "\r") or text.contains(lf_mi_encode_field_checked_out, "\u0085") or text.contains(lf_mi_encode_field_checked_out, "\u2028") or text.contains(lf_mi_encode_field_checked_out, "\u2029") then
             set lf_mi_encode_field_checked_needs to yes
         end
         if lf_mi_encode_field_checked_needs is yes then
@@ -4938,6 +5124,183 @@ module miller_io
         give back lf_mi_sanitize_headers_out
     end
 
+    to mi_header_compose(lf_mi_header_compose_base, lf_mi_header_compose_mark)
+        give back lf_mi_header_compose_base + miller_io.mi_utf8_encode_code(lf_mi_header_compose_mark)
+    end
+
+    // Decompose common precomposed Latin letters into base + combining mark.
+    // Core exposes no Unicode normalization API, so this covers the canonical
+    // equivalents spreadsheet clients commonly normalize (Latin-1 Supplement
+    // and Latin Extended-A) without collapsing distinct letters.
+    to mi_header_decompose_code(lf_mi_header_decompose_code_code)
+        if lf_mi_header_decompose_code_code >= 192 and lf_mi_header_decompose_code_code <= 197 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 771, 776, 778]
+            give back miller_io.mi_header_compose("A", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 192])
+        end
+        if lf_mi_header_decompose_code_code is 199 then
+            give back miller_io.mi_header_compose("C", 807)
+        end
+        if lf_mi_header_decompose_code_code >= 200 and lf_mi_header_decompose_code_code <= 203 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 776]
+            give back miller_io.mi_header_compose("E", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 200])
+        end
+        if lf_mi_header_decompose_code_code >= 204 and lf_mi_header_decompose_code_code <= 207 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 776]
+            give back miller_io.mi_header_compose("I", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 204])
+        end
+        if lf_mi_header_decompose_code_code is 209 then
+            give back miller_io.mi_header_compose("N", 771)
+        end
+        if lf_mi_header_decompose_code_code >= 210 and lf_mi_header_decompose_code_code <= 214 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 771, 776]
+            give back miller_io.mi_header_compose("O", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 210])
+        end
+        if lf_mi_header_decompose_code_code >= 217 and lf_mi_header_decompose_code_code <= 220 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 776]
+            give back miller_io.mi_header_compose("U", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 217])
+        end
+        if lf_mi_header_decompose_code_code is 221 then
+            give back miller_io.mi_header_compose("Y", 769)
+        end
+        if lf_mi_header_decompose_code_code >= 224 and lf_mi_header_decompose_code_code <= 229 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 771, 776, 778]
+            give back miller_io.mi_header_compose("a", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 224])
+        end
+        if lf_mi_header_decompose_code_code is 231 then
+            give back miller_io.mi_header_compose("c", 807)
+        end
+        if lf_mi_header_decompose_code_code >= 232 and lf_mi_header_decompose_code_code <= 235 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 776]
+            give back miller_io.mi_header_compose("e", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 232])
+        end
+        if lf_mi_header_decompose_code_code >= 236 and lf_mi_header_decompose_code_code <= 239 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 776]
+            give back miller_io.mi_header_compose("i", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 236])
+        end
+        if lf_mi_header_decompose_code_code is 241 then
+            give back miller_io.mi_header_compose("n", 771)
+        end
+        if lf_mi_header_decompose_code_code >= 242 and lf_mi_header_decompose_code_code <= 246 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 771, 776]
+            give back miller_io.mi_header_compose("o", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 242])
+        end
+        if lf_mi_header_decompose_code_code >= 249 and lf_mi_header_decompose_code_code <= 252 then
+            set lf_mi_header_decompose_code_marks to [768, 769, 770, 776]
+            give back miller_io.mi_header_compose("u", lf_mi_header_decompose_code_marks[lf_mi_header_decompose_code_code - 249])
+        end
+        if lf_mi_header_decompose_code_code is 253 then
+            give back miller_io.mi_header_compose("y", 769)
+        end
+        if lf_mi_header_decompose_code_code is 255 then
+            give back miller_io.mi_header_compose("y", 776)
+        end
+        if lf_mi_header_decompose_code_code >= 256 and lf_mi_header_decompose_code_code <= 382 then
+            if lf_mi_header_decompose_code_code is 305 then
+                give back ""
+            end
+            if lf_mi_header_decompose_code_code is 377 or lf_mi_header_decompose_code_code is 378 then
+                if lf_mi_header_decompose_code_code is 378 then
+                    give back miller_io.mi_header_compose("z", 769)
+                end
+                give back miller_io.mi_header_compose("Z", 769)
+            end
+            if lf_mi_header_decompose_code_code is 379 or lf_mi_header_decompose_code_code is 380 then
+                if lf_mi_header_decompose_code_code is 380 then
+                    give back miller_io.mi_header_compose("z", 775)
+                end
+                give back miller_io.mi_header_compose("Z", 775)
+            end
+            if lf_mi_header_decompose_code_code is 381 or lf_mi_header_decompose_code_code is 382 then
+                if lf_mi_header_decompose_code_code is 382 then
+                    give back miller_io.mi_header_compose("z", 780)
+                end
+                give back miller_io.mi_header_compose("Z", 780)
+            end
+            set lf_mi_header_decompose_code_upper to lf_mi_header_decompose_code_code
+            if lf_mi_header_decompose_code_code % 2 is 1 then
+                set lf_mi_header_decompose_code_upper to lf_mi_header_decompose_code_code - 1
+            end
+            set lf_mi_header_decompose_code_index to math.floor((lf_mi_header_decompose_code_upper - 256) / 2)
+            set lf_mi_header_decompose_code_base to MI_HEADER_EXT_A_BASE[lf_mi_header_decompose_code_index]
+            set lf_mi_header_decompose_code_mark to MI_HEADER_EXT_A_MARK[lf_mi_header_decompose_code_index]
+            if lf_mi_header_decompose_code_base is "" or lf_mi_header_decompose_code_mark < 0 then
+                give back ""
+            end
+            if lf_mi_header_decompose_code_code % 2 is 1 then
+                set lf_mi_header_decompose_code_base to lowercase(lf_mi_header_decompose_code_base)
+            end
+            give back miller_io.mi_header_compose(lf_mi_header_decompose_code_base, lf_mi_header_decompose_code_mark)
+        end
+        give back ""
+    end
+
+    to mi_header_canonical_key(lf_mi_header_canonical_key_text)
+        if is_text(lf_mi_header_canonical_key_text) is no then
+            give back to_text(lf_mi_header_canonical_key_text)
+        end
+        set lf_mi_header_canonical_key_out to []
+        set lf_mi_header_canonical_key_i to 0
+        set lf_mi_header_canonical_key_len to length(lf_mi_header_canonical_key_text)
+        while lf_mi_header_canonical_key_i < lf_mi_header_canonical_key_len
+            set lf_mi_header_canonical_key_ch to text.slice(lf_mi_header_canonical_key_text, lf_mi_header_canonical_key_i, 1)
+            set lf_mi_header_canonical_key_code to miller_io.mi_char_code(lf_mi_header_canonical_key_ch)
+            set lf_mi_header_canonical_key_decomposed to miller_io.mi_header_decompose_code(lf_mi_header_canonical_key_code)
+            if lf_mi_header_canonical_key_decomposed is "" then
+                append("lf_mi_header_canonical_key_out", lf_mi_header_canonical_key_ch)
+            else
+                append("lf_mi_header_canonical_key_out", lf_mi_header_canonical_key_decomposed)
+            end
+            set lf_mi_header_canonical_key_i to lf_mi_header_canonical_key_i + 1
+        end
+        give back text.join(lf_mi_header_canonical_key_out, "")
+    end
+
+    // Sanitize headers and disambiguate only collisions that sanitization or
+    // Unicode canonical equivalence itself introduced (distinct raw headers
+    // collapsing to the same "?" spelling or NFC/NFD spelling). Genuine
+    // duplicate headers keep their historical duplicate pass-through.
+    to mi_sanitize_headers_unique(lf_mi_sanitize_headers_unique_headers)
+        set lf_mi_sanitize_headers_unique_out to []
+        set lf_mi_sanitize_headers_unique_used to collections.defaultdict(no)
+        set lf_mi_sanitize_headers_unique_assigned to collections.defaultdict("")
+        set lf_mi_sanitize_headers_unique_next to collections.defaultdict(2)
+        for each lf_mi_sanitize_headers_unique_header in lf_mi_sanitize_headers_unique_headers
+            set lf_mi_sanitize_headers_unique_raw to ""
+            set lf_mi_sanitize_headers_unique_safe to ""
+            if is_text(lf_mi_sanitize_headers_unique_header) then
+                set lf_mi_sanitize_headers_unique_raw to lf_mi_sanitize_headers_unique_header
+                set lf_mi_sanitize_headers_unique_safe to miller_io.mi_sanitize_header_text(lf_mi_sanitize_headers_unique_header)
+            else if is_number(lf_mi_sanitize_headers_unique_header) or lf_mi_sanitize_headers_unique_header is nothing or lf_mi_sanitize_headers_unique_header is yes or lf_mi_sanitize_headers_unique_header is no then
+                set lf_mi_sanitize_headers_unique_raw to to_text(lf_mi_sanitize_headers_unique_header)
+                set lf_mi_sanitize_headers_unique_safe to lf_mi_sanitize_headers_unique_raw
+            else
+                set lf_mi_sanitize_headers_unique_raw to mi_sanitize_text(lf_mi_sanitize_headers_unique_header, MI_MAX_FIELD_CHARS)
+                set lf_mi_sanitize_headers_unique_safe to lf_mi_sanitize_headers_unique_raw
+            end
+            set lf_mi_sanitize_headers_unique_identity to to_text(length(lf_mi_sanitize_headers_unique_safe)) + "|" + lf_mi_sanitize_headers_unique_safe + "|" + to_text(length(lf_mi_sanitize_headers_unique_raw)) + "|" + lf_mi_sanitize_headers_unique_raw
+            set lf_mi_sanitize_headers_unique_candidate to collections.get(lf_mi_sanitize_headers_unique_assigned, lf_mi_sanitize_headers_unique_identity).value
+            if lf_mi_sanitize_headers_unique_candidate is "" then
+                set lf_mi_sanitize_headers_unique_candidate to lf_mi_sanitize_headers_unique_safe
+                if collections.get(lf_mi_sanitize_headers_unique_used, mi_header_canonical_key(lf_mi_sanitize_headers_unique_candidate)).value is yes then
+                    set lf_mi_sanitize_headers_unique_suffix to collections.get(lf_mi_sanitize_headers_unique_next, lf_mi_sanitize_headers_unique_safe).value
+                    if lf_mi_sanitize_headers_unique_suffix < 2 then
+                        set lf_mi_sanitize_headers_unique_suffix to 2
+                    end
+                    set lf_mi_sanitize_headers_unique_candidate to lf_mi_sanitize_headers_unique_safe + "_" + to_text(lf_mi_sanitize_headers_unique_suffix)
+                    while collections.get(lf_mi_sanitize_headers_unique_used, mi_header_canonical_key(lf_mi_sanitize_headers_unique_candidate)).value is yes
+                        set lf_mi_sanitize_headers_unique_suffix to lf_mi_sanitize_headers_unique_suffix + 1
+                        set lf_mi_sanitize_headers_unique_candidate to lf_mi_sanitize_headers_unique_safe + "_" + to_text(lf_mi_sanitize_headers_unique_suffix)
+                    end
+                    set lf_mi_sanitize_headers_unique_next to collections.put(lf_mi_sanitize_headers_unique_next, lf_mi_sanitize_headers_unique_safe, lf_mi_sanitize_headers_unique_suffix + 1)
+                end
+                set lf_mi_sanitize_headers_unique_assigned to collections.put(lf_mi_sanitize_headers_unique_assigned, lf_mi_sanitize_headers_unique_identity, lf_mi_sanitize_headers_unique_candidate)
+            end
+            set lf_mi_sanitize_headers_unique_used to collections.put(lf_mi_sanitize_headers_unique_used, mi_header_canonical_key(lf_mi_sanitize_headers_unique_candidate), yes)
+            append("lf_mi_sanitize_headers_unique_out", lf_mi_sanitize_headers_unique_candidate)
+        end
+        give back lf_mi_sanitize_headers_unique_out
+    end
+
     to mi_encode_table_checked(lf_mi_encode_table_checked_headers, lf_mi_encode_table_checked_rows, lf_mi_encode_table_checked_delimiter, lf_mi_encode_table_checked_write_headers, lf_mi_encode_table_checked_safe)
         set lf_mi_encode_table_checked_delimiter_error to miller_io.mi_validate_delimiter(lf_mi_encode_table_checked_delimiter)
         if lf_mi_encode_table_checked_delimiter_error is not "" then
@@ -4946,7 +5309,7 @@ module miller_io
         set lf_mi_encode_table_checked_out to []
         set lf_mi_encode_table_checked_total to 0
         if lf_mi_encode_table_checked_write_headers is yes then
-            set lf_mi_encode_table_checked_safe_headers to miller_io.mi_sanitize_headers(lf_mi_encode_table_checked_headers)
+            set lf_mi_encode_table_checked_safe_headers to miller_io.mi_sanitize_headers_unique(lf_mi_encode_table_checked_headers)
             set lf_mi_encode_table_checked_header_row to miller_io.mi_encode_row_checked(lf_mi_encode_table_checked_safe_headers, lf_mi_encode_table_checked_delimiter, lf_mi_encode_table_checked_safe)
             if lf_mi_encode_table_checked_header_row.ok is no then
                 give back {ok: no, value: "", message: lf_mi_encode_table_checked_header_row.message}
@@ -5138,7 +5501,7 @@ module miller_io
     end
 
     to mi_validate_render(lf_mi_validate_render_table, lf_mi_validate_render_format, lf_mi_validate_render_delimiter, lf_mi_validate_render_write_headers, lf_mi_validate_render_safe)
-        set lf_mi_validate_render_base to miller_io.mi_validate_table(lf_mi_validate_render_table)
+        set lf_mi_validate_render_base to miller_io.mi_validate_table_impl(lf_mi_validate_render_table, no)
         if lf_mi_validate_render_base.ok is no then
             give back lf_mi_validate_render_base
         end
@@ -5180,7 +5543,8 @@ module miller_io
             set lf_mi_validate_render_line_count to 0
             set lf_mi_validate_render_rows_to_write to lf_mi_validate_render_table.rows
             if lf_mi_validate_render_write_headers is yes then
-                set lf_mi_validate_render_headers_encoded to miller_io.mi_encoded_row_bytes(lf_mi_validate_render_table.headers, lf_mi_validate_render_delimiter, lf_mi_validate_render_safe)
+                set lf_mi_validate_render_safe_headers to miller_io.mi_sanitize_headers_unique(lf_mi_validate_render_table.headers)
+                set lf_mi_validate_render_headers_encoded to miller_io.mi_encoded_row_bytes(lf_mi_validate_render_safe_headers, lf_mi_validate_render_delimiter, lf_mi_validate_render_safe)
                 if lf_mi_validate_render_headers_encoded.ok is no then
                     give back {ok: no, message: lf_mi_validate_render_headers_encoded.message}
                 end
@@ -5217,7 +5581,7 @@ module miller_io
         if lf_mi_render_table_checked_delimiter_error is not "" then
             give back {ok: no, value: "", message: lf_mi_render_table_checked_delimiter_error}
         end
-        set lf_mi_render_table_checked_table_guard to miller_io.mi_validate_table({headers: lf_mi_render_table_checked_headers, rows: lf_mi_render_table_checked_rows})
+        set lf_mi_render_table_checked_table_guard to miller_io.mi_validate_table_impl({headers: lf_mi_render_table_checked_headers, rows: lf_mi_render_table_checked_rows}, no)
         if lf_mi_render_table_checked_table_guard.ok is no then
             give back {ok: no, value: "", message: lf_mi_render_table_checked_table_guard.message}
         end
@@ -5292,14 +5656,150 @@ module miller_io
         give back yes
     end
 
+    to mi_path_validate_input(lf_mi_path_validate_input_path)
+        if is_text(lf_mi_path_validate_input_path) is no then
+            give back {ok: no, message: "unsafe input path: path must be text"}
+        end
+        if text.trim(lf_mi_path_validate_input_path) is "" then
+            give back {ok: no, message: "unsafe input path: path must not be empty"}
+        end
+        if miller_io.mi_path_is_safe(lf_mi_path_validate_input_path) is no then
+            give back {ok: no, message: "unsafe input path: must be at most " + to_text(MI_MAX_PATH_CHARS) + " UTF-8 bytes and free of NUL, control, and format characters"}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to mi_read_input_text(lf_mi_read_input_text_path)
         give back miller_io.mi_read_input_text_with_stdin(lf_mi_read_input_text_path, "")
+    end
+
+    // Bounded line-stream reader for shell pipelines. files.open_lines reads
+    // one line at a time, so aggregate memory stays under MI_MAX_INPUT_BYTES
+    // instead of materialising an unbounded pipe with files.read.
+    to mi_read_stream_lines(lf_mi_read_stream_lines_path)
+        set lf_mi_read_stream_lines_parts to []
+        set lf_mi_read_stream_lines_total to 0
+        set lf_mi_read_stream_lines_handle to nothing
+        try
+            set lf_mi_read_stream_lines_handle to files.open_lines(lf_mi_read_stream_lines_path)
+            while yes
+                set lf_mi_read_stream_lines_line to files.next_line(lf_mi_read_stream_lines_handle)
+                if lf_mi_read_stream_lines_line is nothing then
+                    break
+                end
+                if is_text(lf_mi_read_stream_lines_line) is no then
+                    try
+                        files.close(lf_mi_read_stream_lines_handle)
+                    catch error of Error lf_mi_read_stream_lines_close_problem
+                        set lf_mi_read_stream_lines_close_problem to ""
+                    end
+                    give back {ok: no, text: "", message: "cannot read standard input: stream line must be text"}
+                end
+                // Account for the line bytes plus one newline separator before
+                // appending so the aggregate cap cannot be bypassed.
+                set lf_mi_read_stream_lines_remaining to MI_MAX_INPUT_BYTES - lf_mi_read_stream_lines_total
+                if lf_mi_read_stream_lines_remaining < 1 then
+                    try
+                        files.close(lf_mi_read_stream_lines_handle)
+                    catch error of Error lf_mi_read_stream_lines_close_problem2
+                        set lf_mi_read_stream_lines_close_problem2 to ""
+                    end
+                    give back {ok: no, text: "", message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+                end
+                set lf_mi_read_stream_lines_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_read_stream_lines_line, lf_mi_read_stream_lines_remaining - 1)
+                if lf_mi_read_stream_lines_measure.ok is no then
+                    try
+                        files.close(lf_mi_read_stream_lines_handle)
+                    catch error of Error lf_mi_read_stream_lines_close_problem3
+                        set lf_mi_read_stream_lines_close_problem3 to ""
+                    end
+                    give back {ok: no, text: "", message: "input must be valid UTF-8 text"}
+                end
+                if lf_mi_read_stream_lines_measure.exceeded is yes then
+                    try
+                        files.close(lf_mi_read_stream_lines_handle)
+                    catch error of Error lf_mi_read_stream_lines_close_problem4
+                        set lf_mi_read_stream_lines_close_problem4 to ""
+                    end
+                    give back {ok: no, text: "", message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+                end
+                append("lf_mi_read_stream_lines_parts", lf_mi_read_stream_lines_line)
+                set lf_mi_read_stream_lines_total to lf_mi_read_stream_lines_total + lf_mi_read_stream_lines_measure.bytes + 1
+            end
+            try
+                files.close(lf_mi_read_stream_lines_handle)
+            catch error of Error lf_mi_read_stream_lines_close_problem5
+                set lf_mi_read_stream_lines_close_problem5 to ""
+            end
+        catch error of Error lf_mi_read_stream_lines_problem
+            if lf_mi_read_stream_lines_handle is not nothing then
+                try
+                    files.close(lf_mi_read_stream_lines_handle)
+                catch error of Error lf_mi_read_stream_lines_close_problem6
+                    set lf_mi_read_stream_lines_close_problem6 to ""
+                end
+            end
+            give back {ok: no, text: "", message: "cannot read standard input: " + miller_io.mi_sanitize_text(to_text(lf_mi_read_stream_lines_problem), 256)}
+        end
+        if length(lf_mi_read_stream_lines_parts) is 0 then
+            give back {ok: yes, text: "", message: ""}
+        end
+        give back {ok: yes, text: text.join(lf_mi_read_stream_lines_parts, "\n") + "\n", message: ""}
+    end
+
+    to mi_read_stream_lines_from_list(lf_mi_read_stream_lines_from_list_lines)
+        // Deterministic test seam mirroring mi_read_stream_lines accounting.
+        if is_list(lf_mi_read_stream_lines_from_list_lines) is no then
+            give back {ok: no, text: "", message: "cannot read standard input: stream line must be text"}
+        end
+        set lf_mi_read_stream_lines_from_list_parts to []
+        set lf_mi_read_stream_lines_from_list_total to 0
+        for each lf_mi_read_stream_lines_from_list_line in lf_mi_read_stream_lines_from_list_lines
+            if is_text(lf_mi_read_stream_lines_from_list_line) is no then
+                give back {ok: no, text: "", message: "cannot read standard input: stream line must be text"}
+            end
+            set lf_mi_read_stream_lines_from_list_remaining to MI_MAX_INPUT_BYTES - lf_mi_read_stream_lines_from_list_total
+            if lf_mi_read_stream_lines_from_list_remaining < 1 then
+                give back {ok: no, text: "", message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+            end
+            set lf_mi_read_stream_lines_from_list_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_read_stream_lines_from_list_line, lf_mi_read_stream_lines_from_list_remaining - 1)
+            if lf_mi_read_stream_lines_from_list_measure.ok is no then
+                give back {ok: no, text: "", message: "input must be valid UTF-8 text"}
+            end
+            if lf_mi_read_stream_lines_from_list_measure.exceeded is yes then
+                give back {ok: no, text: "", message: "input is too large: exceeds " + to_text(MI_MAX_INPUT_BYTES) + " bytes"}
+            end
+            append("lf_mi_read_stream_lines_from_list_parts", lf_mi_read_stream_lines_from_list_line)
+            set lf_mi_read_stream_lines_from_list_total to lf_mi_read_stream_lines_from_list_total + lf_mi_read_stream_lines_from_list_measure.bytes + 1
+        end
+        if length(lf_mi_read_stream_lines_from_list_parts) is 0 then
+            give back {ok: yes, text: "", message: ""}
+        end
+        give back {ok: yes, text: text.join(lf_mi_read_stream_lines_from_list_parts, "\n") + "\n", message: ""}
+    end
+
+    // Reader seam for adversarial tests. Production callers use
+    // mi_read_input_text / mi_read_input_text_with_stdin, which pass nothing
+    // and read through files.read only after path validation.
+    to mi_read_input_text_with_reader(lf_mi_read_input_text_with_reader_path, lf_mi_read_input_text_with_reader_reader)
+        give back miller_io.mi_read_input_text_guarded(lf_mi_read_input_text_with_reader_path, "", lf_mi_read_input_text_with_reader_reader)
+    end
+
+    to mi_call_input_reader(lf_mi_call_input_reader_reader, lf_mi_call_input_reader_path)
+        if lf_mi_call_input_reader_reader is nothing then
+            give back files.read(lf_mi_call_input_reader_path)
+        end
+        give back lf_mi_call_input_reader_reader(lf_mi_call_input_reader_path)
     end
 
     // stdin_target optionally redirects standard-input reads to a controlled
     // regular file. Production callers leave it empty and read the process
     // standard input descriptor.
     to mi_read_input_text_with_stdin(lf_mi_read_input_text_path, lf_mi_read_input_text_stdin_target)
+        give back miller_io.mi_read_input_text_guarded(lf_mi_read_input_text_path, lf_mi_read_input_text_stdin_target, nothing)
+    end
+
+    to mi_read_input_text_guarded(lf_mi_read_input_text_path, lf_mi_read_input_text_stdin_target, lf_mi_read_input_text_reader)
         if is_text(lf_mi_read_input_text_path) is no then
             give back {ok: no, text: "", message: "cannot read input path: path must be text"}
         end
@@ -5356,7 +5856,7 @@ module miller_io
             end
             set lf_mi_read_input_text_raw to ""
             try
-                set lf_mi_read_input_text_raw to files.read(lf_mi_read_input_text_read_path)
+                set lf_mi_read_input_text_raw to miller_io.mi_call_input_reader(lf_mi_read_input_text_reader, lf_mi_read_input_text_read_path)
             catch error of Error lf_mi_read_input_text_problem
                 give back {ok: no, text: "", message: "cannot read " + lf_mi_read_input_text_display + ": " + miller_io.mi_sanitize_text(to_text(lf_mi_read_input_text_problem), 256)}
             end
@@ -5410,7 +5910,7 @@ module miller_io
         try
             // Read once after policy checks. This keeps parse/sniff on one
             // immutable snapshot; the core reader has no no-follow FD API.
-            set lf_mi_read_input_text_raw to files.read(lf_mi_read_input_text_path)
+            set lf_mi_read_input_text_raw to miller_io.mi_call_input_reader(lf_mi_read_input_text_reader, lf_mi_read_input_text_path)
         catch error of Error lf_mi_read_input_text_problem
             give back {ok: no, text: "", message: "cannot read " + lf_mi_read_input_text_display + ": " + miller_io.mi_sanitize_text(to_text(lf_mi_read_input_text_problem), 256)}
         end
@@ -5453,7 +5953,7 @@ module miller_io
         if lf_mi_read_input_text_premeta.identity_verified is no then
             set lf_mi_read_input_text_confirm_raw to ""
             try
-                set lf_mi_read_input_text_confirm_raw to files.read(lf_mi_read_input_text_path)
+                set lf_mi_read_input_text_confirm_raw to miller_io.mi_call_input_reader(lf_mi_read_input_text_reader, lf_mi_read_input_text_path)
             catch error of Error lf_mi_read_input_text_confirm_problem
                 give back {ok: no, text: "", message: "cannot read " + lf_mi_read_input_text_display + ": " + miller_io.mi_sanitize_text(to_text(lf_mi_read_input_text_confirm_problem), 256)}
             end
@@ -5723,6 +6223,15 @@ module miller_io
     end
 
     to mi_write_file_atomic(lf_mi_write_file_atomic_path, lf_mi_write_file_atomic_content)
+        give back miller_io.mi_write_file_atomic_with_mode_meta(lf_mi_write_file_atomic_path, lf_mi_write_file_atomic_content, nothing)
+    end
+
+    // Test seam for exercising the successful staged-write/rename path when
+    // the platform omits lstat mode metadata. Production callers go through
+    // mi_write_file_atomic, which always probes the real temporary file.
+    to mi_write_file_atomic_with_mode_meta(lf_mi_write_file_atomic_with_mode_meta_path, lf_mi_write_file_atomic_with_mode_meta_content, lf_mi_write_file_atomic_with_mode_meta_meta)
+        set lf_mi_write_file_atomic_path to lf_mi_write_file_atomic_with_mode_meta_path
+        set lf_mi_write_file_atomic_content to lf_mi_write_file_atomic_with_mode_meta_content
         set lf_mi_write_file_atomic_validated to mi_path_validate_output(lf_mi_write_file_atomic_path)
         if lf_mi_write_file_atomic_validated.ok is no then
             give back {ok: no, message: lf_mi_write_file_atomic_validated.message}
@@ -5797,15 +6306,20 @@ module miller_io
             if files.exists(lf_mi_write_file_atomic_temp) is no then
                 give back {ok: no, message: "cannot write " + mi_path_diagnostic(lf_mi_write_file_atomic_path) + ": temporary file disappeared"}
             end
-            // Fail closed when the platform exposes mode metadata showing
-            // group/other access on the staging file. Core has no chmod API,
-            // so restrictive permissions must come from the process umask
+            // Fail closed unless mode metadata proves group/other access is
+            // absent on the staging file. Core has no chmod API and this
+            // platform exposes no mode field, so writes are refused rather
+            // than risking a world-readable file under a permissive umask
             // (MILLER-003, BLOCKED_BY_CORE).
             set lf_mi_write_file_atomic_tempmode_meta to nothing
-            try
-                set lf_mi_write_file_atomic_tempmode_meta to path.lstat(lf_mi_write_file_atomic_temp)
-            catch error of Error lf_mi_write_file_atomic_tempmode_problem
-                set lf_mi_write_file_atomic_tempmode_meta to nothing
+            if lf_mi_write_file_atomic_with_mode_meta_meta is nothing then
+                try
+                    set lf_mi_write_file_atomic_tempmode_meta to path.lstat(lf_mi_write_file_atomic_temp)
+                catch error of Error lf_mi_write_file_atomic_tempmode_problem
+                    set lf_mi_write_file_atomic_tempmode_meta to nothing
+                end
+            else
+                set lf_mi_write_file_atomic_tempmode_meta to lf_mi_write_file_atomic_with_mode_meta_meta
             end
             // Failure paths still report unverified (nothing was verified on
             // a failed write); the success branch records the actual result.

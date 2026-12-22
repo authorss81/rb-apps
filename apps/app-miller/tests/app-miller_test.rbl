@@ -182,9 +182,34 @@ test "put adds computed fields updates existing fields and chains"
         set concat to app_miller.run_command(["put", "-e", "full = upper(\"ab\") . \"-\" . lower(\"CD\")", path])
         expect concat.ok to be yes
         expect concat.output to be "a,b,full\n2,3,AB-cd\n4,5,AB-cd"
+        // A field computed by one put must remain visible to the next put and
+        // to the final writer, not be dropped when the next table is built.
+        set chained_puts to app_miller.run_command(["put", "-e", "sum = a + b", "then", "put", "-e", "scaled = sum * 10", path])
+        expect chained_puts.ok to be yes
+        expect chained_puts.output to be "a,b,sum,scaled\n2,3,5,50\n4,5,9,90"
         set division to app_miller.run_command(["put", "-e", "x = a / 0", path])
         expect division.ok to be no
         expect contains(division.message, "division by zero") to be yes
+    finally
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    end
+end
+
+// Regression for the nightly sweep: a literal text prefix must survive dot
+// concatenation, including when a later put stage consumes the computed field.
+test "put dot concatenation keeps literal prefixes across chained stages"
+    import app_miller
+    try
+        set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
+        files.write(path, "a,b\n2,3\n4,5\n")
+        set res to app_miller.run_command(["put", "-e", "total = a + b; label = \"n\" . string(total)", path])
+        expect res.ok to be yes
+        expect res.output to be "a,b,total,label\n2,3,5,n5\n4,5,9,n9"
+        set chained to app_miller.run_command(["put", "-e", "total = a + b; label = \"n\" . string(total)", "then", "put", "-e", "tagged = upper(label) . \"-\" . string(total * 2)", "then", "cut", "-f", "label,tagged", path])
+        expect chained.ok to be yes
+        expect chained.output to be "label,tagged\nn5,N5-10\nn9,N9-18"
     finally
         if files.exists(path) is yes then
             files.delete(path)
@@ -213,6 +238,20 @@ test "app-fix-190 put chain exposes computed fields without mutating source rows
         set chained to app_miller.run_command(["put", "-e", "double = a * 2; quadruple = double * 2", "then", "cut", "-f", "quadruple", chain_path])
         expect chained.ok to be yes
         expect chained.output to be "quadruple\n8\n16"
+        // A field computed by the first put must be visible to a second put and
+        // to the final cut, without leaking intermediate fields downstream.
+        set chained_twice to app_miller.run_command(["put", "-e", "sum = a + b", "then", "put", "-e", "scaled = sum * 10", "then", "cut", "-f", "scaled", chain_path])
+        expect chained_twice.ok to be yes
+        expect chained_twice.output to be "scaled\n50\n90"
+        // Even the empty-input fast path must hand back an independent table.
+        set empty_table to {headers: [], rows: [], width: 0, has_headers: yes, delimiter: ","}
+        set empty_verb to {name: "put", fields: ["x"], exclude: [], expression: "x = 1", reverse: no, numeric: no, ignore_case: no}
+        set empty_applied to app_miller.am_apply_put(empty_table, empty_verb)
+        expect empty_applied.ok to be yes
+        set empty_headers to empty_applied.table.headers
+        append("empty_headers", "leaked")
+        expect empty_table.headers to be []
+        expect empty_table.rows to be []
     finally
         if files.exists(chain_path) is yes then
             files.delete(chain_path)
@@ -283,7 +322,7 @@ test "app-fix-190 nested number JSON size accounting rejects before stringify"
     expect contains(bool_checked.message, "maximum cell size") to be yes
 end
 
-test "output file receives a trailing newline and no stdout"
+test "output file fails closed when permissions are unverifiable and writes no stdout"
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -293,9 +332,10 @@ test "output file receives a trailing newline and no stdout"
         end
         files.write(path, "a,b\n1,2\n3,4\n")
         set res to app_miller.run_command(["cut", "-f", "a", "-o", out, path])
-        expect res.ok to be yes
+        expect res.ok to be no
         expect res.output to be ""
-        expect files.read(out) to be "a\n1\n3\n"
+        expect contains(res.message, "cannot verify output permissions") to be yes
+        expect files.exists(out) to be no
     finally
         for each fixture in [path, out]
             if files.exists(fixture) is yes then
@@ -1026,21 +1066,24 @@ test "CSV export neutralizes formula cells by default and opt-out is explicit"
     end
 end
 
-test "atomic output replaces the target and leaves no temporary files"
+test "atomic output fails closed when permissions are unverifiable and preserves target"
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
     set out to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_out"
-    set out_name to ".am_run_atomic_case_out.csv"
+    set out_name to to_text(path.filename(out))
+    set out_parent to to_text(path.parent(out))
     try
+        expect starts_with(out_name, "am_run_") to be yes
         files.write(path, "a\n2\n1\n")
         files.write(out, "stale\n")
         set res to app_miller.run_command(["sort", "-f", "a", path, "-o", out])
-        expect res.ok to be yes
+        expect res.ok to be no
         expect res.output to be ""
-        expect files.read(out) to be "a\n1\n2\n"
+        expect contains(res.message, "cannot verify output permissions") to be yes
+        expect files.read(out) to be "stale\n"
         set leaked to no
-        for each name in path.list("tests")
-            if contains(name, out_name + ".am-miller-tmp-") then
+        for each name in path.list(out_parent)
+            if starts_with(to_text(name), out_name + ".am-miller-tmp-") then
                 set leaked to yes
             end
         end
@@ -1223,6 +1266,32 @@ test "output amplification checks bound cell and total rendered size"
         set total to miller_io.mi_validate_table({headers: ["a"], rows: rows})
         expect total.ok to be no
         expect contains(total.message, "output is too large") to be yes
+        // Repeated long header keys must be charged for every record so many
+        // tiny rows with wide headers cannot amplify JSON output past the cap.
+        set wide_headers to []
+        set h to 0
+        while h < 200
+            append("wide_headers", "k" + text.pad("", 990, "h") + to_text(h))
+            set h to h + 1
+        end
+        set tiny_row to []
+        set c to 0
+        while c < 200
+            append("tiny_row", "x")
+            set c to c + 1
+        end
+        set repeated_rows to []
+        set r to 0
+        while r < 200
+            append("repeated_rows", tiny_row)
+            set r to r + 1
+        end
+        set amplified_table to miller_io.mi_validate_table({headers: wide_headers, rows: repeated_rows})
+        expect amplified_table.ok to be no
+        expect contains(amplified_table.message, "output is too large") to be yes
+        // A single row stays valid: only per-record repetition is the risk.
+        set single_row to miller_io.mi_validate_table({headers: wide_headers, rows: [tiny_row]})
+        expect single_row.ok to be yes
     finally
         if files.exists(path) is yes then
             files.delete(path)
@@ -1931,16 +2000,21 @@ test "double dash after incomplete verbs never binds literal paths as field spec
     if had_dash is yes then
         set saved_dash to files.read("-dash.csv")
     end
-    files.write("-dash.csv", "a\n7\n")
-    set incomplete to app_miller.run_command(["cut", "--", "-dash.csv"])
-    expect incomplete.ok to be no
-    expect contains(incomplete.message, "cut needs fields") to be yes
-    set literal_input to app_miller.run_command(["cut", "-f", "a", "--", "-dash.csv"])
-    expect literal_input.ok to be yes
-    expect literal_input.output to be "a\n7"
-    files.delete("-dash.csv")
-    if had_dash is yes then
-        files.write("-dash.csv", saved_dash)
+    try
+        files.write("-dash.csv", "a\n7\n")
+        set incomplete to app_miller.run_command(["cut", "--", "-dash.csv"])
+        expect incomplete.ok to be no
+        expect contains(incomplete.message, "cut needs fields") to be yes
+        set literal_input to app_miller.run_command(["cut", "-f", "a", "--", "-dash.csv"])
+        expect literal_input.ok to be yes
+        expect literal_input.output to be "a\n7"
+    finally
+        if files.exists("-dash.csv") is yes then
+            files.delete("-dash.csv")
+        end
+        if had_dash is yes then
+            files.write("-dash.csv", saved_dash)
+        end
     end
 end
 
@@ -1965,6 +2039,7 @@ test "json exponent exactness and safe integer arithmetic bounds fail closed"
         expect int_max.output to be "a,x,y\n1,-9007199254740991,9007199254740991"
         set abs_huge to app_miller.run_command(["put", "-e", "x = abs(0 - 9007199254740992)", path])
         expect abs_huge.ok to be no
+        expect contains(abs_huge.message, "as an exact integer") to be yes
         files.delete(path)
     finally
         if files.exists(path) is yes then
@@ -2116,8 +2191,13 @@ test "CSV export neutralizes Unicode whitespace and zero-width formula prefixes"
             set payload to prefix + trigger + "1+1"
             expect miller_io.mi_field_needs_formula_escape(payload) to be yes
             set encoded to miller_io.mi_encode_field(payload, ",", yes)
-            expect encoded to be "'" + payload
-            expect starts_with(encoded, "'") to be yes
+            if prefix is "\n" or prefix is "\r" or prefix is "\u0085" or prefix is "\u2028" or prefix is "\u2029" then
+                expect encoded to be "\"'" + payload + "\""
+                expect starts_with(encoded, "\"'") to be yes
+            else
+                expect encoded to be "'" + payload
+                expect starts_with(encoded, "'") to be yes
+            end
             expect starts_with(encoded, trigger) to be no
             expect starts_with(payload, trigger) to be no
             set bound to miller_io.mi_serialized_cell_bound(payload, length(bytes.from_text(payload)))
@@ -2146,7 +2226,7 @@ test "CSV formula escaping covers CR VT FF and all C0 control prefixes exactly"
             set payload to prefix + trigger + "1"
             expect miller_io.mi_field_needs_formula_escape(payload) to be yes
             set encoded to miller_io.mi_encode_field(payload, ",", yes)
-            if prefix is "\n" or prefix is "\r" then
+            if prefix is "\n" or prefix is "\r" or prefix is "\u0085" or prefix is "\u2028" or prefix is "\u2029" then
                 expect encoded to be "\"'" + payload + "\""
             else
                 expect encoded to be "'" + payload
@@ -3474,6 +3554,10 @@ test "app-fix-190 exported field helpers bound oversized tokens"
     expect one_bounded.ok to be no
     expect contains(one_bounded.message, "too long") to be yes
     expect app_miller.am_lookup_index(["a"], huge) to be -1
+    set multibyte to text.pad("", 140000, "é")
+    set fields_res to app_miller.am_resolve_fields(["a", "b"], multibyte)
+    expect fields_res.ok to be no
+    expect contains(fields_res.message, "too long") to be yes
 end
 
 test "app-fix-190 sanitizers reject fractional and oversized bounds"
@@ -3639,8 +3723,9 @@ test "atomic output outside tests cleans temp files in the output directory"
             files.delete(out_path)
         end
         set res to app_miller.run_command(["sort", "-f", "a", in_path, "-o", out_path])
-        expect res.ok to be yes
-        expect files.read(out_path) to be "a\n1\n2\n"
+        expect res.ok to be no
+        expect contains(res.message, "cannot verify output permissions") to be yes
+        expect files.exists(out_path) to be no
         set leaked to no
         for each name in path.list("src")
             if contains(to_text(name), ".am-miller-tmp-") then
@@ -3658,7 +3743,9 @@ test "atomic output outside tests cleans temp files in the output directory"
             end
         end
         expect leaked_after to be no
-        files.delete(out_path)
+        if files.exists(out_path) is yes then
+            files.delete(out_path)
+        end
         files.delete(in_path)
     finally
         for each fixture in ["src/.am_run_atomic_elsewhere_out.csv", "src/.am_run_missing_dir/out.csv", "tests/fixtures/tmp/am_run_atomic_elsewhere_in.csv"]
@@ -3690,10 +3777,13 @@ test "simulated concurrent writers use unique temp paths and keep final output w
         files.rename(t2, out_path)
         expect files.read(out_path) to be "writer-two\n"
         set w1 to miller_io.mi_write_file_atomic(out_path, "final-one\n")
-        expect w1.ok to be yes
+        expect w1.ok to be no
+        expect contains(w1.message, "cannot verify output permissions") to be yes
         set w2 to miller_io.mi_write_file_atomic(out_path, "final-two\n")
-        expect w2.ok to be yes
-        expect files.read(out_path) to be "final-two\n"
+        expect w2.ok to be no
+        expect contains(w2.message, "cannot verify output permissions") to be yes
+        // The refusal must leave the already-renamed complete output whole.
+        expect files.read(out_path) to be "writer-two\n"
         set leaked to no
         for each name in path.list("src")
             if contains(to_text(name), ".am-miller-tmp-") then
@@ -3851,6 +3941,10 @@ test "app-fix-190 CLI type parsing enforces count and aggregate byte caps increm
         expect single_oversize.ok to be no
         expect contains(single_oversize.message, "too long") to be yes
         expect length(single_oversize.options.type_specs) to be 0
+        set multibyte_oversize to app_miller.am_add_type_spec_option(app_miller.am_default_options(), text.pad("", 32769, "é"))
+        expect multibyte_oversize.ok to be no
+        expect contains(multibyte_oversize.message, "too long") to be yes
+        expect length(multibyte_oversize.options.type_specs) to be 0
         set nontext to app_miller.am_add_type_spec_option(app_miller.am_default_options(), 123)
         expect nontext.ok to be no
         expect contains(nontext.message, "entries must be text") to be yes
@@ -4223,11 +4317,17 @@ test "exact cell and record caps pass while sort cap plus one fails fast"
     set over_field_cap to miller_io.mi_validate_table({headers: ["a"], rows: [[cell + "a"]]})
     expect over_field_cap.ok to be no
     expect contains(over_field_cap.message, "maximum cell size") to be yes
-    set at_record_cap to miller_io.mi_validate_table({headers: ["a", "b", "c", "d"], rows: [[cell, cell, cell, cell]]})
+    // Each 262144-byte plain cell serializes to 262146 bytes plus one
+    // delimiter allowance, so four cells fit only when the last is shorter.
+    set exact_last_cell to text.pad("", 262132, "a")
+    set at_record_cap to miller_io.mi_validate_table({headers: ["a", "b", "c", "d"], rows: [[cell, cell, cell, exact_last_cell]]})
     expect at_record_cap.ok to be yes
-    set over_record_cap to miller_io.mi_validate_table({headers: ["a", "b", "c", "d", "e"], rows: [[cell, cell, cell, cell, cell]]})
+    set over_record_cap to miller_io.mi_validate_table({headers: ["a", "b", "c", "d"], rows: [[cell, cell, cell, exact_last_cell + "a"]]})
     expect over_record_cap.ok to be no
     expect contains(over_record_cap.message, "maximum record size") to be yes
+    set five_cell_cap to miller_io.mi_validate_table({headers: ["a", "b", "c", "d", "e"], rows: [[cell, cell, cell, cell, cell]]})
+    expect five_cell_cap.ok to be no
+    expect contains(five_cell_cap.message, "maximum record size") to be yes
     set rows to []
     set i to 0
     while i < 100001
@@ -4238,6 +4338,23 @@ test "exact cell and record caps pass while sort cap plus one fails fast"
     set over_cap to app_miller.am_apply_sort({headers: ["a"], rows: rows, width: 1, has_headers: yes, delimiter: ","}, sort_verb)
     expect over_cap.ok to be no
     expect contains(over_cap.message, "too many records") to be yes
+end
+
+test "app-fix-190 serialized record cap counts formula-heavy headers and cells"
+    import miller_io
+    set heavy to "=" + text.pad("", 200000, "\"")
+    expect length(heavy) to be 200001
+    set under to miller_io.mi_validate_table({headers: [heavy, heavy], rows: [[heavy, heavy]]})
+    expect under.ok to be yes
+    set over_cells to miller_io.mi_validate_table({headers: [heavy, heavy, heavy], rows: [[heavy, heavy, heavy]]})
+    expect over_cells.ok to be no
+    expect contains(over_cells.message, "maximum record size") to be yes
+    // The same expansion must be charged even when the raw row bytes are well
+    // under MI_MAX_RECORD_CHARS.
+    set control_heavy to "=" + text.pad("", 60000, "\u0001")
+    set control_over to miller_io.mi_validate_table({headers: ["a", "b", "c"], rows: [[control_heavy, control_heavy, control_heavy]]})
+    expect control_over.ok to be no
+    expect contains(control_over.message, "maximum record size") to be yes
 end
 
 test "malformed and cyclic programmatic verbs fail with typed errors"
@@ -5221,7 +5338,7 @@ test "app-fix-190 output cap accounts for CSV and JSON escaping amplification"
     set quote_render to miller_io.mi_render_table_checked(["a"], qrows, "csv", ",", yes, yes)
     expect quote_render.ok to be no
     expect contains(quote_render.message, "output is too large") to be yes
-    set ccell to text.pad("", 180000, "\u0001")
+    set ccell to text.pad("", 150000, "\u0001")
     set crows to []
     set i to 0
     while i < 64
@@ -5386,16 +5503,16 @@ test "app-fix-190 output permission policy fails closed on group/world mode bits
         expect bad_res.ok to be no
         expect contains(bad_res.message, "cannot verify output permissions") to be yes
     end
-    // Writer policy still fails closed on present-but-invalid or unsafe mode
-    // metadata and only tolerates the platform's missing mode field, while
-    // explicitly surfacing that the mode could not be verified.
+    // Writer policy fails closed on present-but-invalid, unsafe, or entirely
+    // unavailable mode metadata: only a verified private mode may pass.
     expect miller_io.mi_output_mode_policy({mode: 420}).ok to be no
     expect miller_io.mi_output_mode_policy({mode: "384"}).ok to be no
     expect miller_io.mi_output_mode_policy({mode: 384}).ok to be yes
     expect miller_io.mi_output_mode_policy({mode: 384}).verified to be yes
     set unverified_policy to miller_io.mi_output_mode_policy({size: 1})
-    expect unverified_policy.ok to be yes
+    expect unverified_policy.ok to be no
     expect unverified_policy.verified to be no
+    expect unverified_policy.unavailable to be yes
     expect contains(unverified_policy.message, "cannot verify") to be yes
 end
 
@@ -5865,7 +5982,7 @@ test "app-fix-190 ignore-case sort handles length-changing non-ASCII case determ
     end
 end
 
-test "app-fix-190 unverified output mode is surfaced on atomic writes"
+test "app-fix-190 unverified output mode fails closed on atomic writes"
     import app_miller
     import miller_io
     try
@@ -5875,17 +5992,17 @@ test "app-fix-190 unverified output mode is surfaced on atomic writes"
             files.delete(out_path)
         end
         files.write(input_path, "a\n1\n")
+        files.write(out_path, "old\n")
         set res to app_miller.run_command(["cut", "-f", "a", input_path, "-o", out_path])
-        expect res.ok to be yes
+        expect res.ok to be no
         expect res.mode_verified to be no
         expect contains(res.mode_message, "cannot verify output permissions") to be yes
-        expect files.exists(out_path) to be yes
-        expect files.read(out_path) to be "a\n1\n"
+        expect files.read(out_path) to be "old\n"
         set direct to miller_io.mi_write_file_atomic(out_path, "a\n2\n")
-        expect direct.ok to be yes
+        expect direct.ok to be no
         expect direct.mode_verified to be no
         expect contains(direct.mode_message, "cannot verify output permissions") to be yes
-        expect files.read(out_path) to be "a\n2\n"
+        expect files.read(out_path) to be "old\n"
     finally
         for each fixture in [input_path, out_path]
             if files.exists(fixture) is yes then
@@ -6097,6 +6214,64 @@ test "app-fix-190 unicode denylist covers bidi isolates zero-width marks and hea
     expect json_res.ok to be yes
     expect contains(json_res.output, "a?b") to be yes
     expect contains(json_res.output, "\u200B") to be no
+end
+
+test "app-fix-190 header sanitization collisions are disambiguated without changing genuine duplicates"
+    import app_miller
+    import miller_io
+    // Distinct dangerous controls collapse to the same "?" spelling.
+    set unique to miller_io.mi_sanitize_headers_unique(["a\u202Eb", "a\u2066b"])
+    expect text.join(unique, ",") to be "a?b,a?b_2"
+    // A sanitized suffix must not collide with an already-present literal name.
+    set guarded to miller_io.mi_sanitize_headers_unique(["a\u202Eb", "a?b", "a\u2066b"])
+    expect text.join(guarded, ",") to be "a?b,a?b_2,a?b_3"
+    // Repeated identical raw headers that needed disambiguation must keep the
+    // same assigned sanitized name rather than reverting to the base spelling.
+    set repeated to miller_io.mi_sanitize_headers_unique(["a\u202Eb", "a\u2066b", "a\u2066b"])
+    expect text.join(repeated, ",") to be "a?b,a?b_2,a?b_2"
+    // A literal candidate that occupies the first suffix forces further suffixing.
+    set suffix_gap to miller_io.mi_sanitize_headers_unique(["a\u202Eb", "a?b_2", "a\u2066b"])
+    expect text.join(suffix_gap, ",") to be "a?b,a?b_2,a?b_3"
+    // Genuine duplicate raw headers keep the historical duplicate pass-through.
+    set duplicates to miller_io.mi_sanitize_headers_unique(["x", "x", "x"])
+    expect text.join(duplicates, ",") to be "x,x,x"
+    set mixed to miller_io.mi_sanitize_headers_unique(["x", "x", "x_2"])
+    expect text.join(mixed, ",") to be "x,x,x_2"
+    set options to app_miller.am_default_options()
+    set csv_res to app_miller.process_text("a\u202Eb,a\u2066b\n1,2\n", [], options)
+    expect csv_res.ok to be yes
+    expect csv_res.output to be "a?b,a?b_2\n1,2"
+    set dup_res to app_miller.process_text("x,x\n1,2\n", [], options)
+    expect dup_res.ok to be yes
+    expect dup_res.output to be "x,x\n1,2"
+    set json_options to app_miller.am_default_options()
+    set json_options.output_format to "json"
+    set json_res to app_miller.process_text("a\u202Eb,a\u2066b\n1,2\n", [], json_options)
+    expect json_res.ok to be yes
+    expect json_res.output to be "[{\"a?b\": 1, \"a?b_2\": 2}]"
+    // Non-text headers use the same representation for identity and output.
+    set non_text to [123, nothing, yes, no, ["a", "b"]]
+    set non_text_unique to miller_io.mi_sanitize_headers_unique(non_text)
+    expect length(non_text_unique) to be 5
+    set non_text_i to 0
+    while non_text_i < 5
+        expect non_text_unique[non_text_i] to be miller_io.mi_sanitize_header_text(non_text[non_text_i])
+        set non_text_i to non_text_i + 1
+    end
+    // NFC/NFD-equivalent headers collapse to one logical column and are
+    // disambiguated instead of leaking duplicate spreadsheet columns.
+    set decomposed to miller_io.mi_sanitize_headers_unique(["caf\u00E9", "cafe\u0301"])
+    expect decomposed[0] to be "caf\u00E9"
+    expect decomposed[1] to be "cafe\u0301_2"
+    set decomposed_reverse to miller_io.mi_sanitize_headers_unique(["cafe\u0301", "caf\u00E9"])
+    expect decomposed_reverse[0] to be "cafe\u0301"
+    expect decomposed_reverse[1] to be "caf\u00E9_2"
+    set decomposed_ext_a to miller_io.mi_sanitize_headers_unique(["\u010D", "c\u030C"])
+    expect decomposed_ext_a[0] to be "\u010D"
+    expect decomposed_ext_a[1] to be "c\u030C_2"
+    set decomposed_csv to app_miller.process_text("caf\u00E9,cafe\u0301\n1,2\n", [], options)
+    expect decomposed_csv.ok to be yes
+    expect decomposed_csv.output to be "caf\u00E9,cafe\u0301_2\n1,2"
 end
 
 test "app-fix-190 unique temp fixtures are distinct and cleaned up"
@@ -6615,8 +6790,9 @@ test "app-fix-190 input guard revalidates swapped special paths and metadata"
         expect invalid_policy.ok to be no
         expect invalid_policy.verified to be no
         set unavailable_policy to miller_io.mi_output_mode_policy({size: 4})
-        expect unavailable_policy.ok to be yes
+        expect unavailable_policy.ok to be no
         expect unavailable_policy.verified to be no
+        expect unavailable_policy.unavailable to be yes
         expect contains(unavailable_policy.message, "cannot verify") to be yes
     finally
         if files.exists(real) is yes then
@@ -6892,15 +7068,16 @@ test "app-fix-190 NUL bytes in input files are rejected through the CLI"
     end
 end
 
-test "app-fix-190 output path equal to input path reads before atomic replacement"
+test "app-fix-190 output path equal to input path fails closed without corrupting input"
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_same_path"
     try
         files.write(path, "a,b\n2,3\n4,5\n")
         set res to app_miller.run_command(["cut", "-f", "a", path, "-o", path])
-        expect res.ok to be yes
+        expect res.ok to be no
         expect res.output to be ""
-        expect files.read(path) to be "a\n2\n4\n"
+        expect contains(res.message, "cannot verify output permissions") to be yes
+        expect files.read(path) to be "a,b\n2,3\n4,5\n"
         set leaked to no
         for each name in path.list("tests/fixtures/tmp")
             if contains(name, ".am-miller-tmp-") then
@@ -6915,7 +7092,7 @@ test "app-fix-190 output path equal to input path reads before atomic replacemen
     end
 end
 
-test "app-fix-190 final component symlink and hardlink outputs are handled safely"
+test "app-fix-190 final component symlink refused and hardlink fails closed safely"
     import app_miller
     import miller_io
     set input_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_link_path"
@@ -6934,8 +7111,9 @@ test "app-fix-190 final component symlink and hardlink outputs are handled safel
         expect contains(sym_res.message, "symlink") to be yes
         expect files.read(link_target) to be original_target
         set hard_res to app_miller.run_command(["cut", "-f", "a", input_path, "-o", hardlink_a])
-        expect hard_res.ok to be yes
-        expect files.read(hardlink_a) to be "a\n1\n"
+        expect hard_res.ok to be no
+        expect contains(hard_res.message, "cannot verify output permissions") to be yes
+        expect files.read(hardlink_a) to be original_a
         expect files.read(hardlink_b) to be original_b
     finally
         if files.exists(input_path) is yes then
@@ -7092,4 +7270,546 @@ test "app-fix-190 real stdin descriptor target is rejected when it is a pipe"
     // named FIFO created externally resolves to pipe:[...] and is rejected by
     // the same guard before any read.
     expect miller_io.mi_stream_target_rejection("pipe:[12345]") to be "special input device is not allowed (standard input must be a bounded regular file)"
+end
+
+test "app-fix-190 explicit empty CLI tokens are rejected through provenance"
+    import app_miller
+    set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_empty_tokens"
+    try
+        files.write(path, "a,b\n1,2\n")
+        set literal_empty to app_miller.run_command(["cut", "-f", "a", "--", ""])
+        expect literal_empty.ok to be no
+        expect contains(literal_empty.message, "unsafe input path") to be yes
+        set input_eq_empty to app_miller.run_command(["cut", "-f", "a", "--input=", path])
+        expect input_eq_empty.ok to be no
+        expect contains(input_eq_empty.message, "unsafe input path") to be yes
+        set positional_empty to app_miller.run_command(["cut", "-f", "a", ""])
+        expect positional_empty.ok to be no
+        expect contains(positional_empty.message, "unsafe input path") to be yes
+        set fields_empty to app_miller.run_command(["cut", "-f", "", path])
+        expect fields_empty.ok to be no
+        expect contains(fields_empty.message, "field list is empty") to be yes
+        set exclude_empty to app_miller.run_command(["cut", "-x", "   ", path])
+        expect exclude_empty.ok to be no
+        expect contains(exclude_empty.message, "field list is empty") to be yes
+        set inner_empty to app_miller.run_command(["cut", "-f", "a,,b", path])
+        expect inner_empty.ok to be no
+        expect contains(inner_empty.message, "empty field") to be yes
+        set expression_empty to app_miller.run_command(["put", "-e", "   ", path])
+        expect expression_empty.ok to be no
+        expect contains(expression_empty.message, "put needs an expression") to be yes
+        // An empty literal after a supplied input must not be silently skipped
+        // or interpreted as the next positional path.
+        set trailing_empty to app_miller.run_command(["cut", "-f", "a", "--", path, ""])
+        expect trailing_empty.ok to be no
+        expect contains(trailing_empty.message, "unexpected argument ''") to be yes
+        set type_empty to app_miller.run_command(["--type", "", path])
+        expect type_empty.ok to be no
+        expect contains(type_empty.message, "must not be empty") to be yes
+        set types_inner_empty to app_miller.run_command(["--types", "a:int,", path])
+        expect types_inner_empty.ok to be no
+        expect contains(types_inner_empty.message, "empty entry") to be yes
+        // Programmatic option/verb provenance distinguishes unset defaults from
+        // explicitly assigned empty tokens.
+        set empty_options to app_miller.am_default_options()
+        expect empty_options.input_set to be no
+        set empty_options.input_set to yes
+        set option_errors to app_miller.am_validate_options(empty_options)
+        expect contains(text.join(option_errors, "; "), "unsafe input path") to be yes
+        set unset_verb to app_miller.am_new_verb("cut")
+        expect unset_verb.fields_set to be no
+        expect contains(app_miller.am_validate_verb(unset_verb), "needs fields") to be yes
+        set empty_fields_verb to app_miller.am_new_verb("cut")
+        set empty_fields_verb.fields_set to yes
+        expect contains(app_miller.am_validate_verb(empty_fields_verb), "field list is empty") to be yes
+        set empty_exclude_verb to app_miller.am_new_verb("cut")
+        set empty_exclude_verb.exclude_set to yes
+        expect contains(app_miller.am_validate_verb(empty_exclude_verb), "field list is empty") to be yes
+        set empty_sort_verb to app_miller.am_new_verb("sort")
+        set empty_sort_verb.fields_set to yes
+        expect contains(app_miller.am_validate_verb(empty_sort_verb), "field list is empty") to be yes
+        set empty_put_verb to app_miller.am_new_verb("put")
+        set empty_put_verb.expression_set to yes
+        expect contains(app_miller.am_validate_verb(empty_put_verb), "put needs an expression") to be yes
+    finally
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    end
+end
+
+test "app-fix-190 metadata-unavailable output refusal leaves no file or temp"
+    import app_miller
+    import miller_io
+    set input_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_meta_in"
+    set out_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_meta_out"
+    set out_name to to_text(path.filename(out_path))
+    try
+        if files.exists(out_path) is yes then
+            files.delete(out_path)
+        end
+        files.write(input_path, "a\n1\n")
+        set res to app_miller.run_command(["cut", "-f", "a", input_path, "-o", out_path])
+        expect res.ok to be no
+        expect res.output to be ""
+        expect contains(res.message, "cannot verify output permissions") to be yes
+        expect files.exists(out_path) to be no
+        set direct to miller_io.mi_write_file_atomic(out_path, "a\n2\n")
+        expect direct.ok to be no
+        expect contains(direct.message, "cannot verify output permissions") to be yes
+        expect files.exists(out_path) to be no
+        set leaked to no
+        for each name in path.list("tests/fixtures/tmp")
+            if contains(to_text(name), out_name + ".am-miller-tmp-") then
+                set leaked to yes
+            end
+        end
+        expect leaked to be no
+        // Refusal leaves an existing target byte-for-byte untouched.
+        files.write(out_path, "existing\n")
+        set existing to miller_io.mi_write_file_atomic(out_path, "replacement\n")
+        expect existing.ok to be no
+        expect contains(existing.message, "cannot verify output permissions") to be yes
+        expect files.read(out_path) to be "existing\n"
+    finally
+        for each fixture in [input_path, out_path]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+test "app-fix-190 validation-to-open races fail closed on changed content or metadata"
+    import miller_io
+    set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_race"
+    set swap_source to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_swap"
+    try
+        files.write(path, "a\n1\n")
+        set same_size_reader to to (race_path)
+            set current to files.read(race_path)
+            if current is "a\n1\n" then
+                files.write(race_path, "b\n2\n")
+                give back "a\n1\n"
+            end
+            give back current
+        end
+        set same_size_res to miller_io.mi_read_input_text_with_reader(path, same_size_reader)
+        expect same_size_res.ok to be no
+        expect contains(same_size_res.message, "input changed during read") to be yes
+        files.write(path, "a\n1\n")
+        set growing_reader to to (race_path)
+            set current to files.read(race_path)
+            if current is "a\n1\n" then
+                files.write(race_path, "a\n1\n2\n")
+                give back current
+            end
+            give back files.read(race_path)
+        end
+        set growing_res to miller_io.mi_read_input_text_with_reader(path, growing_reader)
+        expect growing_res.ok to be no
+        expect contains(growing_res.message, "input changed during read") to be yes
+        files.write(path, "a\n1\n")
+        set removing_reader to to (race_path)
+            if files.exists(race_path) is yes then
+                files.delete(race_path)
+            end
+            give back "a\n1\n"
+        end
+        set removing_res to miller_io.mi_read_input_text_with_reader(path, removing_reader)
+        expect removing_res.ok to be no
+        expect contains(removing_res.message, "metadata") to be yes
+        // Path swap by rename to a different validated-regular file during the
+        // read must also fail closed from metadata/content disagreement.
+        files.write(path, "a\n1\n")
+        files.write(swap_source, "z\n9\n8\n7\n")
+        set swap_reader to to (race_path)
+            set current to files.read(race_path)
+            if files.exists(swap_source) is yes then
+                files.rename(swap_source, race_path)
+            end
+            give back current
+        end
+        set swap_res to miller_io.mi_read_input_text_with_reader(path, swap_reader)
+        expect swap_res.ok to be no
+        expect contains(swap_res.message, "input changed during read") to be yes
+        if files.exists(swap_source) is yes then
+            files.delete(swap_source)
+        end
+        // Mutation between the first read and the confirmation re-read (the
+        // unverified-identity path) must fail closed too.
+        files.write(path, "a\n1\n")
+        set confirm_calls to 0
+        set confirm_reader to to (race_path)
+            set confirm_calls to confirm_calls + 1
+            if confirm_calls >= 2 then
+                files.write(race_path, "b\n2\n")
+                give back files.read(race_path)
+            end
+            give back files.read(race_path)
+        end
+        set confirm_res to miller_io.mi_read_input_text_with_reader(path, confirm_reader)
+        expect confirm_res.ok to be no
+        expect contains(confirm_res.message, "input changed during read") to be yes
+    finally
+        if files.exists(swap_source) is yes then
+            files.delete(swap_source)
+        end
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    end
+end
+
+test "app-fix-190 exported spec parsers enforce byte part and empty-token caps"
+    import app_miller
+    set huge_spec to text.pad("", 262145, "a")
+    set split_long to app_miller.am_split_spec(huge_spec, ",")
+    expect split_long.ok to be no
+    expect contains(split_long.message, "too long") to be yes
+    set multibyte_spec to text.pad("", 131073, "é")
+    set split_multibyte to app_miller.am_split_spec(multibyte_spec, ",")
+    expect split_multibyte.ok to be no
+    expect contains(split_multibyte.message, "too long") to be yes
+    set empty_split to app_miller.am_split_spec("   ", ",")
+    expect empty_split.ok to be no
+    expect contains(empty_split.message, "must not be empty") to be yes
+    set parts_cap to []
+    set i to 0
+    while i < 16384
+        append("parts_cap", "a")
+        set i to i + 1
+    end
+    set split_at_cap to app_miller.am_split_spec(text.join(parts_cap, ","), ",")
+    expect split_at_cap.ok to be yes
+    expect length(split_at_cap.parts) to be 16384
+    append("parts_cap", "a")
+    set split_over_cap to app_miller.am_split_spec(text.join(parts_cap, ","), ",")
+    expect split_over_cap.ok to be no
+    expect contains(split_over_cap.message, "too many parts") to be yes
+    set huge_token to text.pad("", 262145, "a")
+    set token_long to app_miller.am_unescape_token(huge_token)
+    expect token_long.ok to be no
+    expect contains(token_long.message, "too long") to be yes
+    set multibyte_token to text.pad("", 140000, "é")
+    set token_multibyte to app_miller.am_unescape_token(multibyte_token)
+    expect token_multibyte.ok to be no
+    expect contains(token_multibyte.message, "too long") to be yes
+    set empty_pair to app_miller.am_type_pair("   ")
+    expect empty_pair.ok to be no
+    expect contains(empty_pair.message, "must not be empty") to be yes
+    set long_pair to app_miller.am_type_pair(text.pad("", 65537, "a"))
+    expect long_pair.ok to be no
+    expect contains(long_pair.message, "too long") to be yes
+    set multibyte_pair to app_miller.am_type_pair(text.pad("", 40000, "é"))
+    expect multibyte_pair.ok to be no
+    expect contains(multibyte_pair.message, "too long") to be yes
+    set good_pair to app_miller.am_type_pair("a:int")
+    expect good_pair.ok to be yes
+    expect good_pair.name to be "a"
+    expect good_pair.kind to be "int"
+end
+
+test "app-fix-190 CSV encoding quotes Unicode line separators and round-trips"
+    import miller_io
+    for each sep in ["\u0085", "\u2028", "\u2029"]
+        set cell to "left" + sep + "right"
+        set encoded to miller_io.mi_encode_field_checked(cell, ",", no)
+        expect encoded.ok to be yes
+        expect encoded.value to be "\"" + cell + "\""
+        set parsed to miller_io.mi_parse_csv_text("h\n" + encoded.value + "\n", ",", yes, "error", no)
+        expect parsed.ok to be yes
+        expect length(parsed.rows) to be 1
+        expect parsed.rows[0][0] to be cell
+        set rendered to miller_io.mi_render_table_checked(["h"], [[cell]], "csv", ",", yes, no)
+        expect rendered.ok to be yes
+        set reparsed to miller_io.mi_parse_csv_text(rendered.value, ",", yes, "error", no)
+        expect reparsed.ok to be yes
+        expect length(reparsed.rows) to be 1
+        expect reparsed.rows[0][0] to be cell
+    end
+end
+
+test "app-fix-190 JSON syntax validation enforces depth guard directly"
+    import miller_io
+    set deep to ""
+    set deep_i to 0
+    while deep_i < 100
+        set deep to deep + "["
+        set deep_i to deep_i + 1
+    end
+    set deep_i to 0
+    while deep_i < 100
+        set deep to deep + "]"
+        set deep_i to deep_i + 1
+    end
+    set res to miller_io.mi_json_validate_syntax_text(deep)
+    expect res.ok to be no
+    expect contains(res.message, "too deep") to be yes
+    set ok_res to miller_io.mi_json_validate_syntax_text("[[[1]]]")
+    expect ok_res.ok to be yes
+    set string_brackets to "[\"" + text.pad("", 100, "[") + "\"]"
+    set str_res to miller_io.mi_json_validate_syntax_text(string_brackets)
+    expect str_res.ok to be yes
+end
+
+test "app-fix-190 decimal result normalization is linear and enforces work budget"
+    import miller_expr
+    set zero_prefix to text.pad("", 65530, "0")
+    set large_digits to zero_prefix + "42"
+    expect length(large_digits) to be 65532
+    set res to miller_expr.me_decimal_result(1, large_digits, 0)
+    expect res.ok to be yes
+    expect res.value to be 42
+    expect res.work to be 65532
+    set neg_res to miller_expr.me_decimal_result(-1, zero_prefix + "7", 0)
+    expect neg_res.ok to be yes
+    expect neg_res.value to be -7
+    set over to miller_expr.me_decimal_result(1, text.pad("", 65537, "1"), 0)
+    expect over.ok to be no
+    expect contains(over.message, "exact decimal") to be yes
+    // A long leading-zero prefix still reaches the safe-integer guard after
+    // linear normalization instead of skipping it.
+    set dot_digits to text.pad("", 65500, "0") + "9007199254740992"
+    set dot_over to miller_expr.me_decimal_result(1, dot_digits, 0)
+    expect dot_over.ok to be no
+    expect contains(dot_over.message, "exceeds safe integer range") to be yes
+    // Direct helper boundary checks.
+    expect miller_expr.me_decimal_digit_text_limited("123", 3) to be "123"
+    expect miller_expr.me_decimal_digit_text_limited("123", 2) to be ""
+    expect miller_expr.me_decimal_digit_text_limited("123", 3.5) to be ""
+    expect miller_expr.me_decimal_digit_text_limited("123", 0) to be ""
+    expect miller_expr.me_decimal_digit_text_limited("123", -1) to be ""
+    expect miller_expr.me_decimal_digit_text_limited("123", "3") to be ""
+    expect miller_expr.me_decimal_digit_text_limited("12a", 3) to be ""
+    expect miller_expr.me_decimal_digit_text_limited("", 3) to be ""
+    expect miller_expr.me_decimal_digit_text_limited(123, 3) to be "123"
+    expect miller_expr.me_decimal_digit_text_limited(12.5, 3) to be ""
+end
+
+test "app-fix-190 bounded UTF-8 length rejects non-integer and zero limits deterministically"
+    import miller_io
+    set fractional to miller_io.mi_utf8_byte_length_bounded("abc", 2.5)
+    expect fractional.ok to be no
+    expect contains(fractional.message, "byte limit is invalid") to be yes
+    set string_limit to miller_io.mi_utf8_byte_length_bounded("abc", "3")
+    expect string_limit.ok to be no
+    set negative to miller_io.mi_utf8_byte_length_bounded("abc", -1)
+    expect negative.ok to be no
+    set zero_empty to miller_io.mi_utf8_byte_length_bounded("", 0)
+    expect zero_empty.ok to be yes
+    expect zero_empty.bytes to be 0
+    expect zero_empty.exceeded to be no
+    set zero_nonempty to miller_io.mi_utf8_byte_length_bounded("a", 0)
+    expect zero_nonempty.ok to be yes
+    expect zero_nonempty.bytes to be 1
+    expect zero_nonempty.exceeded to be yes
+    set exact_zero to miller_io.mi_utf8_byte_length_bounded("", 0)
+    expect exact_zero.exceeded to be no
+end
+
+test "app-fix-190 option diagnostics sanitize and bound raw names and values before concatenation"
+    import app_miller
+    set huge to text.pad("", 200000, "x")
+    set raw_name to "--bogus\n\u001b" + huge
+    set inline to {name: raw_name, value: "", has_value: no}
+    set handled to app_miller.am_handle_global_option(app_miller.am_default_options(), raw_name, [], 0, inline)
+    expect handled.ok to be no
+    expect length(bytes.from_text(handled.message)) <= 512 to be yes
+    expect contains(handled.message, "\n") to be no
+    expect contains(handled.message, "\u001b") to be no
+    expect contains(handled.message, "unknown option") to be yes
+    set strict_args to ["--out", "--" + huge + "\n\u001b"]
+    set strict_inline to {name: "--out", value: "", has_value: no}
+    set strict to app_miller.am_option_value_strict(strict_args, 0, strict_inline, "--out")
+    expect strict.ok to be no
+    expect length(bytes.from_text(strict.message)) <= 512 to be yes
+    expect contains(strict.message, "\n") to be no
+    expect contains(strict.message, "\u001b") to be no
+    expect contains(strict.message, "looks like an option") to be yes
+    set strict_named to app_miller.am_option_value_strict(strict_args, 0, strict_inline, "--out\n\u001b" + huge)
+    expect strict_named.ok to be no
+    expect length(bytes.from_text(strict_named.message)) <= 512 to be yes
+    expect contains(strict_named.message, "\n") to be no
+    expect contains(strict_named.message, "\u001b") to be no
+    set missing to app_miller.am_option_value([], 0, {name: "", value: "", has_value: no}, "--in\n\u001b" + huge)
+    expect missing.ok to be no
+    expect length(bytes.from_text(missing.message)) <= 512 to be yes
+    expect contains(missing.message, "\n") to be no
+    expect contains(missing.message, "\u001b") to be no
+end
+
+test "app-fix-190 atomic output success path creates stages renames and cleans up"
+    import app_miller
+    import miller_io
+    set in_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_in"
+    set out_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_out"
+    set new_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_new"
+    set out_name to to_text(path.filename(out_path))
+    set new_name to to_text(path.filename(new_path))
+    try
+        files.write(in_path, "a\n2\n1\n")
+        files.write(out_path, "stale\n")
+        set writer to to (target, payload)
+            give back miller_io.mi_write_file_atomic_with_mode_meta(target, payload, {mode: 384})
+        end
+        set res to app_miller.am_run_command_with_writer(["sort", "-f", "a", in_path, "-o", out_path], writer)
+        expect res.ok to be yes
+        expect res.output to be ""
+        expect res.mode_verified to be yes
+        expect files.read(out_path) to be "a\n1\n2\n"
+        set leaked to no
+        for each name in path.list("tests/fixtures/tmp")
+            if starts_with(to_text(name), out_name + ".am-miller-tmp-") then
+                set leaked to yes
+            end
+        end
+        expect leaked to be no
+        // The same seam proves a fresh target can be created atomically.
+        set direct to miller_io.mi_write_file_atomic_with_mode_meta(new_path, "fresh\n", {mode: 384})
+        expect direct.ok to be yes
+        expect direct.mode_verified to be yes
+        expect files.read(new_path) to be "fresh\n"
+        set leaked_new to no
+        for each name in path.list("tests/fixtures/tmp")
+            if starts_with(to_text(name), new_name + ".am-miller-tmp-") then
+                set leaked_new to yes
+            end
+        end
+        expect leaked_new to be no
+        // Controlled unsafe metadata still fails closed and preserves targets.
+        set unsafe to miller_io.mi_write_file_atomic_with_mode_meta(out_path, "bad\n", {mode: 420})
+        expect unsafe.ok to be no
+        expect contains(unsafe.message, "unsafe output permissions") to be yes
+        expect files.read(out_path) to be "a\n1\n2\n"
+        set unavailable to miller_io.mi_write_file_atomic_with_mode_meta(out_path, "bad\n", {size: 12})
+        expect unavailable.ok to be no
+        expect contains(unavailable.message, "cannot verify output permissions") to be yes
+        expect files.read(out_path) to be "a\n1\n2\n"
+    finally
+        for each fixture in [in_path, out_path, new_path]
+            if files.exists(fixture) is yes then
+                files.delete(fixture)
+            end
+        end
+    end
+end
+
+
+test "app-fix-190 nested JSON collection equality fails closed with bounded work"
+    import miller_expr
+    import app_miller
+    set nested to [1, [2, {k: [3, 4]}]]
+    set eq to miller_expr.me_equals_pair_checked(nested, nested)
+    expect eq.ok to be no
+    expect contains(eq.message, "collection") to be yes
+    set rec to {a: [1, 2]}
+    set neq to miller_expr.me_equals_pair_checked(rec, rec)
+    expect neq.ok to be no
+    expect contains(neq.message, "collection") to be yes
+    set parsed_eq to miller_expr.me_parse_program("x = a == b")
+    expect parsed_eq.ok to be yes
+    set eval_eq to miller_expr.me_eval_budgeted(parsed_eq.assignments[0].ast, ["a", "b"], [nested, nested], 100)
+    expect eval_eq.ok to be no
+    expect contains(eval_eq.message, "collection") to be yes
+    set parsed_neq to miller_expr.me_parse_program("x = a != b")
+    expect parsed_neq.ok to be yes
+    set eval_neq to miller_expr.me_eval_budgeted(parsed_neq.assignments[0].ast, ["a", "b"], [rec, rec], 100)
+    expect eval_neq.ok to be no
+    expect contains(eval_neq.message, "collection") to be yes
+    try
+        set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_json_eq.json"
+        files.write(path, "[{\"a\": [1, [2]], \"b\": [1, [2]]}]")
+        set res to app_miller.run_command(["--ijson", "--ojson", "put", "-e", "x = a == b", path])
+        expect res.ok to be no
+        expect contains(res.message, "collection") to be yes
+    finally
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    end
+end
+
+test "app-fix-190 decimal raw helpers propagate budget errors instead of zero"
+    import miller_expr
+    set add_ok to miller_expr.me_decimal_add_unsigned_digits_raw("12", "30")
+    expect add_ok.ok to be yes
+    expect add_ok.value to be "42"
+    set add_bad to miller_expr.me_decimal_add_unsigned_digits_raw("bad", "1")
+    expect add_bad.ok to be no
+    expect add_bad.value to be "0"
+    set mul_ok to miller_expr.me_decimal_mul_unsigned_digits_raw("12", "30")
+    expect mul_ok.ok to be yes
+    expect mul_ok.value to be "360"
+    set wide_a to text.pad("", 1001, "9")
+    set wide_b to text.pad("", 1000, "9")
+    set mul_over to miller_expr.me_decimal_mul_unsigned_digits_raw(wide_a, wide_b)
+    expect mul_over.ok to be no
+    expect contains(mul_over.message, "decimal work budget exceeded") to be yes
+    set mod_wide to miller_expr.me_decimal_mod_digits_raw(text.pad("", 3000, "9"), text.pad("", 1024, "1"))
+    expect mod_wide.ok to be no
+    expect contains(mod_wide.message, "decimal work budget exceeded") to be yes
+    set mod_preflight to miller_expr.me_decimal_mod("1e-10000", "1234567890123456789012345678901234567890123456789012345678901234e10000")
+    expect mod_preflight.ok to be no
+    expect contains(mod_preflight.message, "decimal work budget exceeded") to be yes
+    set mod_ok to miller_expr.me_decimal_mod(7, 3)
+    expect mod_ok.ok to be yes
+    expect mod_ok.value to be 1
+end
+
+test "app-fix-190 field resolution skips collection headers without unbounded coercion"
+    import miller_expr
+    import app_miller
+    set huge_list to []
+    set i to 0
+    while i < 2000
+        append("huge_list", {k: [i, i + 1]})
+        set i to i + 1
+    end
+    set cyclic to []
+    append("cyclic", cyclic)
+    set headers to [huge_list, cyclic, text.pad("", 300000, "h"), 123, "b"]
+    expect miller_expr.me_field_index(headers, "b") to be 4
+    expect miller_expr.me_field_index(headers, "h") to be -1
+    expect miller_expr.me_field_index(headers, "123") to be 3
+    expect miller_expr.me_field_index([huge_list], "x") to be -1
+    expect miller_expr.me_field_index(headers, huge_list) to be -1
+    expect app_miller.am_field_index(headers, "b") to be 4
+    expect app_miller.am_field_index(headers, "h") to be -1
+    expect app_miller.am_field_index(headers, "123") to be 3
+    expect app_miller.am_field_index([huge_list], "x") to be -1
+    expect app_miller.am_field_index(headers, text.pad("", 300000, "h")) to be -1
+    set resolved to app_miller.am_resolve_fields(headers, "b,5")
+    expect resolved.ok to be yes
+    expect resolved.indexes to be [4, 4]
+    set unknown to app_miller.am_resolve_fields(headers, "missing")
+    expect unknown.ok to be no
+    expect contains(unknown.message, "unknown column") to be yes
+end
+
+test "app-fix-190 unary and abs overflow guards reject computed out-of-range operands"
+    import miller_expr
+    set out_of_range to 0 - 9007199254740992
+    set unary to miller_expr.me_numeric_unary("-", out_of_range)
+    expect unary.ok to be no
+    expect unary.message to be "integer result exceeds safe integer range"
+    set parsed_unary to miller_expr.me_parse_program("x = -a")
+    expect parsed_unary.ok to be yes
+    set eval_unary to miller_expr.me_eval_budgeted(parsed_unary.assignments[0].ast, ["a"], [out_of_range], 1000)
+    expect eval_unary.ok to be no
+    expect eval_unary.message to be "integer result exceeds safe integer range"
+    set abs_res to miller_expr.me_math_call("abs", [out_of_range])
+    expect abs_res.ok to be no
+    expect abs_res.message to be "abs() result exceeds safe integer range"
+    set parsed_abs to miller_expr.me_parse_program("x = abs(a)")
+    expect parsed_abs.ok to be yes
+    set eval_abs to miller_expr.me_eval_budgeted(parsed_abs.assignments[0].ast, ["a"], [out_of_range], 1000)
+    expect eval_abs.ok to be no
+    expect eval_abs.message to be "abs() result exceeds safe integer range"
+    set abs_max to miller_expr.me_math_call("abs", [0 - 9007199254740991])
+    expect abs_max.ok to be yes
+    expect abs_max.value to be 9007199254740991
+    set neg_max to miller_expr.me_numeric_unary("-", 0 - 9007199254740991)
+    expect neg_max.ok to be yes
+    expect neg_max.value to be 9007199254740991
 end

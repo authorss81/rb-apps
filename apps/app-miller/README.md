@@ -142,16 +142,18 @@ descriptor APIs. Treat named input and output paths as trusted: place them in
 directories that untrusted same-user writers cannot modify, or sandbox those
 writers. Do not relax the guards on the assumption that they close the race.
 
-Redblue exposes no `chmod`, `umask`, or mode argument, so staging files inherit the process
-umask; app-miller fails closed when lstat metadata reports group/other mode
-bits, and callers should run with a restrictive umask (for example `077`) so
-output files are not group/world readable. When the platform exposes no `mode`
-metadata at all, writes still proceed but the result reports
-`mode_verified: no` with a "cannot verify output permissions" message instead
-of silently treating the mode as checked. Callers remain responsible
-for choosing trusted output directories and for sandboxing untrusted inputs;
-app-miller is not a sandbox and does not prevent reading files the process is
-allowed to read.
+Redblue exposes no `chmod`, `umask`, or mode argument, so staging files inherit
+the process umask. app-miller fails closed whenever lstat metadata reports
+group/world mode bits, is invalid, or omits `mode` entirely: only a verified
+private mode (no group/other access bits) may pass, and any refusal removes
+its temporary file without replacing the target. Because this platform's
+`path.lstat` exposes no `mode` field, normal atomic named-output writes (`-o`)
+are refused with a "cannot verify output permissions" diagnostic and the
+result reports `mode_verified: no`; callers must wait for core mode metadata or
+a chmod/umask/mode API to enable named atomic output. Callers remain
+responsible for choosing trusted output directories and for sandboxing
+untrusted inputs; app-miller is not a sandbox and does not prevent reading
+files the process is allowed to read.
 
 Diagnostics are single-line, control-character-escaped and truncated to a
 bounded length, so untrusted field or path bytes cannot forge log lines or

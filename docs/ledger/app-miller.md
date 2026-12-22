@@ -142,14 +142,15 @@ them.
 - **MILLER-003** `[BLOCKED_BY_CORE]`: no `chmod`, `umask`, or mode
   argument on `files.create_exclusive`/`files.write` is available, and
   `path.lstat` exposes no `mode` field, so atomic output staging files
-  inherit the process umask. app-miller fails closed via
-  `mi_check_output_mode_private` whenever metadata does report a numeric
-  `mode` with group/other bits; when mode metadata is entirely unavailable,
-  `mi_output_mode_policy` still allows the write but surfaces
-  `verified: no` and `mode_verified: no` with a "cannot verify output
-  permissions" message on the write/command result instead of failing open
-  silently. Callers must run with a restrictive umask (for example `077`) to
-  guarantee private output files.
+  inherit the process umask and their permissions cannot be verified.
+  `mi_check_output_mode_private` and `mi_output_mode_policy` now fail closed
+  on unavailable, invalid, non-finite, fractional, negative, or unsafe mode
+  metadata; only a verified private mode (numeric `mode` with no group/other
+  access bits) may pass. A refusal removes the staging file without replacing
+  the target and surfaces `mode_verified: no` with a "cannot verify output
+  permissions" message on write/command results. On this platform
+  `path.lstat` omits `mode`, so normal atomic named outputs are refused by
+  design until core exposes mode metadata or a chmod/umask/mode API.
 - Stdin reads apply `mi_precheck_stream_input_size` against `/dev/stdin`
   before `files.read`: redirected regular files over the 16 MiB cap are
   rejected before allocation, and anonymous pipes/FIFOs/sockets fail closed
@@ -211,3 +212,38 @@ them.
   boundary cases were consolidated while keeping exact CSV/JSON cap, ragged,
   record-count and escaping coverage; the full suite completes inside the
   nightly sweep's 180-second per-app budget.
+- `am_apply_put` no longer returns the caller's record from its empty-input
+  fast path: even with zero rows and zero headers it builds an independent
+  table, so a later chain stage cannot append headers or rows into the source
+  table through aliasing. Chained `put` stages therefore keep computed fields
+  and their values visible to subsequent stages and to the final writer.
+- Nightly sweep regression (`tests/app-miller_test.rbl`: `put adds computed
+  fields updates existing fields and chains`): `"n" . string(total)` now keeps
+  the literal prefix (`n5`, `n9`) instead of collapsing it to the numeric
+  suffix (`55`, `99`). The dot operator checks that concatenation produced
+  text, and a dedicated chained-stage test proves later `put` calls can consume
+  the computed label (`n5,N5-10`).
+- `mi_sanitize_headers_unique` disambiguates only sanitization-induced header
+  collisions in CSV/TSV output (`a\u202Eb` and `a\u2066b` become `a?b` and
+  `a?b_2`) while preserving genuine duplicate headers verbatim; repeated raw
+  headers keep the same assigned spelling, and literal suffix names are
+  skipped so the rendered CSV/TSV headers match the JSON key disambiguation.
+
+- Explicit provenance flags (`input_set`, `fields_set`, `exclude_set`,
+  `expression_set`) distinguish unset defaults from explicitly supplied empty
+  tokens. CLI literals after `--`, `--input=`, empty positional inputs, empty
+  field/exclude/expression specs, empty type annotations, and extra empty
+  positionals are rejected with actionable diagnostics instead of falling back
+  to stdin or being skipped; non-empty manually built programmatic verb records
+  retain a compatibility fallback while explicit empties fail validation.
+- Exported parser helpers fail closed on empty or oversized input:
+  `am_split_spec` enforces `AM_MAX_SPEC_PARTS` (16,384 exactly allowed,
+  16,385 rejected) and `AM_MAX_FIELD_SPEC_BYTES` (262,144 UTF-8 bytes),
+  `am_unescape_token` enforces `AM_MAX_SPEC_TOKEN_BYTES` (262,144 UTF-8
+  bytes), and `am_type_pair` enforces `AM_MAX_TYPE_SPEC_BYTES` (65,536 UTF-8
+  bytes). Multibyte inputs are rejected by byte length before parsing growth.
+- Validation-to-open races are covered deterministically through
+  `mi_read_input_text_with_reader`: same-size content swaps, growing content,
+  and deletion between validation and read all fail closed with metadata/content
+  revalidation diagnostics. Remaining descriptor-bound TOCTOU gaps stay
+  `[BLOCKED_BY_CORE]` in the root ledger as MILLER-001 and MILLER-002.
