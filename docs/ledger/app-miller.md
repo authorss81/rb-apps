@@ -5,10 +5,12 @@
 Redblue v0.17 path.lstat exposes only kind/size/is_symlink, and files.size is
 absent. app-miller now fails closed on every input lstat error or missing
 kind/size: named inputs must be regular files with a known non-negative size
-within the 16 MiB cap before files.read runs. Anonymous stdin pipes, FIFOs,
-sockets, and unverifiable stream targets are rejected before reading because
-core exposes no chunked/deadline stdin reader; only a bounded regular stdin
-redirect or `/dev/null` is accepted. Before and after the read the lstat
+within the 16 MiB cap before files.read runs. Anonymous stdin pipes are read
+incrementally with `files.open_lines`/`files.next_line` under the aggregate
+16 MiB cap; sockets, named FIFOs, and unverifiable stream targets are rejected
+before reading. Core exposes no read deadline, so a stalled pipe can still
+block (MILLER-001). Redirected regular stdin files or `/dev/null` are
+prechecked by size. Before and after the read the lstat
 signature (kind, size, symlink state, plus any future device/inode/ctime fields
 exposed by core) must match and the returned byte length must equal the
 pre-read size, so a path swap that changes metadata is rejected as "input
@@ -152,9 +154,10 @@ them.
   `path.lstat` omits `mode`, so normal atomic named outputs are refused by
   design until core exposes mode metadata or a chmod/umask/mode API.
 - Stdin reads apply `mi_precheck_stream_input_size` against `/dev/stdin`
-  before `files.read`: redirected regular files over the 16 MiB cap are
-  rejected before allocation, and anonymous pipes/FIFOs/sockets fail closed
-  instead of blocking an unbounded read (MILLER-001). UTF-8 byte caps are
+  before reading: redirected regular files over the 16 MiB cap are rejected
+  before allocation, anonymous pipes stream incrementally through bounded
+  `files.open_lines`/`next_line` under the same cap (no deadline; MILLER-001),
+  and sockets, named FIFOs, and other non-regular targets fail closed. UTF-8 byte caps are
   measured in bounded character chunks so multibyte input/output cannot
   amplify memory before rejection; diagnostic sanitization clamps `max` to
   `MI_MAX_ERROR_CHARS` and size-gates collections before `to_text`; comparison

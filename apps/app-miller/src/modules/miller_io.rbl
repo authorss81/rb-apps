@@ -383,21 +383,45 @@ module miller_io
         if is_text(lf_mi_resolve_stream_target_path) is no or lf_mi_resolve_stream_target_path is "" then
             give back ""
         end
-        set lf_mi_resolve_stream_target_resolved to ""
-        try
-            set lf_mi_resolve_stream_target_resolved to to_text(path.realpath(lf_mi_resolve_stream_target_path))
-        catch error of Error lf_mi_resolve_stream_target_realpath_problem
-            set lf_mi_resolve_stream_target_resolved to ""
+        // Resolve descriptor aliases step by step. On Linux realpath can fail
+        // on /dev/stdin for a pipe, and readlink("/dev/stdin") yields the
+        // procfs alias "/proc/self/fd/0" which needs one more hop before the
+        // kernel target "pipe:[...]" is visible. Bounded chain resolution also
+        // handles relative symlink hops without unbounded loops.
+        set lf_mi_resolve_stream_target_cur to lf_mi_resolve_stream_target_path
+        set lf_mi_resolve_stream_target_step to 0
+        while lf_mi_resolve_stream_target_step < 8
+            set lf_mi_resolve_stream_target_real to ""
+            try
+                set lf_mi_resolve_stream_target_real to to_text(path.realpath(lf_mi_resolve_stream_target_cur))
+            catch error of Error lf_mi_resolve_stream_target_realpath_problem
+                set lf_mi_resolve_stream_target_real to ""
+            end
+            if lf_mi_resolve_stream_target_real is not "" then
+                set lf_mi_resolve_stream_target_cur to lf_mi_resolve_stream_target_real
+            end
+            set lf_mi_resolve_stream_target_link to ""
+            try
+                set lf_mi_resolve_stream_target_link to to_text(path.readlink(lf_mi_resolve_stream_target_cur))
+            catch error of Error lf_mi_resolve_stream_target_readlink_problem
+                set lf_mi_resolve_stream_target_link to ""
+            end
+            if lf_mi_resolve_stream_target_link is "" then
+                if lf_mi_resolve_stream_target_real is not "" then
+                    give back lf_mi_resolve_stream_target_real
+                end
+                give back lf_mi_resolve_stream_target_cur
+            end
+            if starts_with(lf_mi_resolve_stream_target_link, "/") is no then
+                give back lf_mi_resolve_stream_target_link
+            end
+            if lf_mi_resolve_stream_target_link is lf_mi_resolve_stream_target_cur then
+                give back lf_mi_resolve_stream_target_link
+            end
+            set lf_mi_resolve_stream_target_cur to lf_mi_resolve_stream_target_link
+            set lf_mi_resolve_stream_target_step to lf_mi_resolve_stream_target_step + 1
         end
-        if lf_mi_resolve_stream_target_resolved is not "" then
-            give back lf_mi_resolve_stream_target_resolved
-        end
-        try
-            set lf_mi_resolve_stream_target_resolved to to_text(path.readlink(lf_mi_resolve_stream_target_path))
-        catch error of Error lf_mi_resolve_stream_target_readlink_problem
-            set lf_mi_resolve_stream_target_resolved to ""
-        end
-        give back lf_mi_resolve_stream_target_resolved
+        give back lf_mi_resolve_stream_target_cur
     end
 
     to mi_precheck_stream_input_size(lf_mi_precheck_stream_input_size_path)
@@ -5837,6 +5861,24 @@ module miller_io
             set lf_mi_read_input_text_stream_precheck to miller_io.mi_precheck_stream_input_size_with_target(lf_mi_read_input_text_read_path, lf_mi_read_input_text_read_path)
             if lf_mi_read_input_text_stream_precheck.ok is no then
                 give back {ok: no, text: "", message: lf_mi_read_input_text_stream_precheck.message}
+            end
+            // Shell pipelines resolve to pipe:[...] and cannot be stat'ed.
+            // Read them incrementally through files.open_lines/next_line so
+            // the aggregate 16 MiB cap is enforced without buffering an
+            // unbounded stream in core. Sockets and other anonymous targets
+            // were already rejected by the precheck.
+            set lf_mi_read_input_text_streaming to no
+            if miller_io.mi_record_has_field(lf_mi_read_input_text_stream_precheck, "streaming") is yes then
+                if lf_mi_read_input_text_stream_precheck.streaming is yes then
+                    set lf_mi_read_input_text_streaming to yes
+                end
+            end
+            if lf_mi_read_input_text_streaming is yes and lf_mi_read_input_text_reader is nothing then
+                set lf_mi_read_input_text_stream_read to miller_io.mi_read_stream_lines(lf_mi_read_input_text_read_path)
+                if lf_mi_read_input_text_stream_read.ok is no then
+                    give back {ok: no, text: "", message: lf_mi_read_input_text_stream_read.message}
+                end
+                give back {ok: yes, text: lf_mi_read_input_text_stream_read.text, message: ""}
             end
             set lf_mi_read_input_text_stream_resolved to ""
             try

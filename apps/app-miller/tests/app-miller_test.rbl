@@ -7126,10 +7126,15 @@ end
 
 test "app-fix-190 production stdin resolution and stream rejection predicate"
     import miller_io
-    for each bad_target in ["", "pipe:[1234]", "socket:[5678]", "anon_inode:[eventfd]"]
+    for each bad_target in ["", "socket:[5678]", "anon_inode:[eventfd]"]
         set rejection to miller_io.mi_stream_target_rejection(bad_target)
-        expect contains(rejection, "standard input must be a bounded regular file") to be yes
+        expect contains(rejection, "standard input must be a bounded regular file or pipe") to be yes
     end
+    // Anonymous pipes are accepted for incremental line streaming and are
+    // classified separately from rejectable stream kinds.
+    expect miller_io.mi_stream_target_rejection("pipe:[1234]") to be ""
+    expect miller_io.mi_stream_target_is_pipe("pipe:[1234]") to be yes
+    expect miller_io.mi_stream_target_is_pipe("/dev/null") to be no
     expect miller_io.mi_stream_target_rejection("/dev/null") to be ""
     expect miller_io.mi_stream_target_rejection("/tmp/regular.csv") to be ""
     set real_stdin to miller_io.mi_stdin_path()
@@ -7243,7 +7248,7 @@ test "app-fix-190 exported parsers and writer reject non-text before coercion"
     end
 end
 
-test "app-fix-190 real stdin descriptor target is rejected when it is a pipe"
+test "app-fix-190 real stdin descriptor target classifies pipes sockets and anon inodes"
     import miller_io
     set stdin_path to miller_io.mi_stdin_path()
     set resolved to ""
@@ -7252,24 +7257,54 @@ test "app-fix-190 real stdin descriptor target is rejected when it is a pipe"
     catch error of Error stdin_resolve_problem
         set resolved to ""
     end
-    if starts_with(resolved, "pipe:") or starts_with(resolved, "socket:") or starts_with(resolved, "anon_inode:") then
+    if starts_with(resolved, "pipe:") then
+        set pre to miller_io.mi_precheck_stream_input_size(stdin_path)
+        expect pre.ok to be yes
+        expect miller_io.mi_record_has_field(pre, "streaming") to be yes
+        expect pre.streaming to be yes
+    else if starts_with(resolved, "socket:") or starts_with(resolved, "anon_inode:") then
         set pre to miller_io.mi_precheck_stream_input_size(stdin_path)
         expect pre.ok to be no
         expect contains(pre.message, "special input device is not allowed") to be yes
-        set read_res to miller_io.mi_read_input_text(stdin_path)
-        expect read_res.ok to be no
-        expect contains(read_res.message, "special input device is not allowed") to be yes
     else
-        // Harness stdin is not a pipe here; still assert pipe/socket/anon
-        // descriptors fail closed with the shared predicate.
-        for each target in ["pipe:[42]", "socket:[7]", "anon_inode:[eventpoll]"]
+        // Harness stdin is a regular file or /dev/null here; still assert
+        // anonymous non-pipe targets fail closed with the shared predicate.
+        for each target in ["socket:[7]", "anon_inode:[eventpoll]", ""]
             expect contains(miller_io.mi_stream_target_rejection(target), "special input device is not allowed") to be yes
         end
     end
-    // A real FIFO path is documented as BLOCKED_BY_CORE (MILLER-001); a
-    // named FIFO created externally resolves to pipe:[...] and is rejected by
-    // the same guard before any read.
-    expect miller_io.mi_stream_target_rejection("pipe:[12345]") to be "special input device is not allowed (standard input must be a bounded regular file)"
+    // Pipes are accepted for bounded incremental line streaming, while
+    // sockets/anon inodes remain rejected fail closed.
+    expect miller_io.mi_stream_target_is_pipe("pipe:[12345]") to be yes
+    expect miller_io.mi_stream_target_rejection("pipe:[12345]") to be ""
+    expect miller_io.mi_stream_target_rejection("socket:[12345]") to be "special input device is not allowed (standard input must be a bounded regular file or pipe)"
+    expect miller_io.mi_stream_target_rejection("anon_inode:[eventpoll]") to be "special input device is not allowed (standard input must be a bounded regular file or pipe)"
+    // Deterministic stream reader seam mirrors line accounting and rejects
+    // non-text lines or lines beyond the aggregate byte cap.
+    set empty_stream to miller_io.mi_read_stream_lines_from_list([])
+    expect empty_stream.ok to be yes
+    expect empty_stream.text to be ""
+    set lines_stream to miller_io.mi_read_stream_lines_from_list(["a,b", "1,2"])
+    expect lines_stream.ok to be yes
+    expect lines_stream.text to be "a,b\n1,2\n"
+    set bad_stream to miller_io.mi_read_stream_lines_from_list(["a", 2])
+    expect bad_stream.ok to be no
+    expect contains(bad_stream.message, "stream line must be text") to be yes
+    set bad_list to miller_io.mi_read_stream_lines_from_list("notalist")
+    expect bad_list.ok to be no
+    expect contains(bad_list.message, "stream line must be text") to be yes
+    // Real file-backed line reader produces the same normalized text.
+    set stream_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_stream_lines"
+    try
+        files.write(stream_path, "h1,h2\nx,y\n")
+        set file_stream to miller_io.mi_read_stream_lines(stream_path)
+        expect file_stream.ok to be yes
+        expect file_stream.text to be "h1,h2\nx,y\n"
+    finally
+        if files.exists(stream_path) is yes then
+            files.delete(stream_path)
+        end
+    end
 end
 
 test "app-fix-190 explicit empty CLI tokens are rejected through provenance"

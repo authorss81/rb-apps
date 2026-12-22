@@ -198,8 +198,10 @@ size within the input cap before named files are read. Pre/post-read metadata
 signatures and the returned byte length must match, so a path swap that changes
 kind, size, or symlink state fails as `input changed during read`; when core
 lacks dev/inode/ctime identity, a second independent read must return identical
-bytes and metadata. Anonymous stdin pipes/FIFOs/sockets are rejected before
-reading because core has no chunked/deadline stdin reader. Expression
+bytes and metadata. Anonymous stdin pipes are read incrementally in bounded
+lines via `files.open_lines`/`next_line` under the aggregate 16 MiB cap, while
+sockets and other anonymous targets are rejected before reading; core exposes
+no read deadline, so a stalled pipe can still block. Expression
 evaluation charges byte-sized string work, compared bytes for ordering and
 equality, and exact-decimal digit/exponent loop work to the table-wide
 evaluator budget, so intermediate amplification inside `replace`/`concat`/
