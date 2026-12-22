@@ -25,7 +25,8 @@ module Duf
     constant MAX_SANITIZE_CHARS to 1024
     constant MAX_GLOB_PATTERN to 1024
     constant MAX_GLOB_TEXT to 16384
-    constant MAX_GLOB_STEPS to 200000
+    constant MAX_GLOB_STEPS to 50000
+    constant MAX_GLOB_BUDGET to 200000
     constant MAX_PAD_WIDTH to 4096
     constant MAX_WALK_NODES to 65536
     constant MAX_DIR_ENTRIES to 4096
@@ -39,9 +40,18 @@ module Duf
     // ---- generic helpers -------------------------------------------------
     to repeat_text(rpt_text, rpt_count)
         set rpt_result to ""
+        if not is_text(rpt_text) then
+            if rpt_text is nothing then
+                set rpt_text to ""
+            else
+                set rpt_text to to_text(rpt_text)
+            end
+        end
         set rpt_index to 0
         set rpt_limit to rpt_count
         if not is_number(rpt_limit) then
+            set rpt_limit to 0
+        else if rpt_limit is not rpt_limit then
             set rpt_limit to 0
         else if rpt_limit < 0 then
             set rpt_limit to 0
@@ -111,6 +121,26 @@ module Duf
             give back no
         end
         give back yes
+    end
+
+    to is_safe_integer(sfi_value)
+        if not is_finite_number(sfi_value) then
+            give back no
+        end
+        if sfi_value < 0 or sfi_value > MAX_SAFE_INTEGER then
+            give back no
+        end
+        if sfi_value is not math.floor(sfi_value) then
+            give back no
+        end
+        give back yes
+    end
+
+    to safe_integer_key(sik_value)
+        if is_safe_integer(sik_value) is no then
+            give back ""
+        end
+        give back to_text(math.floor(sik_value))
     end
 
     to bounded_walk_limit(bwl_value, bwl_default)
@@ -670,6 +700,12 @@ module Duf
     // Round a scaled byte count to the mantissa actually rendered: whole
     // numbers from 10 upwards, one decimal below that.
     to format_size_mantissa(fsm_value)
+        if not is_finite_number(fsm_value) then
+            give back 0
+        end
+        if fsm_value < 0 then
+            give back 0
+        end
         if fsm_value >= 10 then
             give back round(fsm_value)
         end
@@ -1369,12 +1405,12 @@ module Duf
             give back nothing
         end
         try
-            set smp_resolved to path.resolve(smp_raw)
+            set smp_resolved to safe_resolve(smp_raw)
             if smp_resolved is nothing then
                 give back nothing
             end
             set smp_text to to_text(smp_resolved)
-            if smp_text is "" then
+            if smp_text is "" or has_unsafe_text_code(smp_text) is yes then
                 give back nothing
             end
             give back smp_text
@@ -1478,18 +1514,15 @@ module Duf
             if hlid_direct is not "" and length(hlid_direct) <= 1024 and hlid_direct_lower is not "nan" and hlid_direct_lower is not "inf" and hlid_direct_lower is not "infinity" and hlid_direct_lower is not "-inf" and hlid_direct_lower is not "-infinity" then
                 give back hlid_direct
             end
-        else if is_finite_number(hlid_direct) then
-            give back to_text(hlid_direct)
+        else if is_safe_integer(hlid_direct) then
+            give back safe_integer_key(hlid_direct)
         end
         set hlid_inode to record_get(hlid_meta, "inode", nothing)
         set hlid_device to record_get(hlid_meta, "device", nothing)
-        if not is_finite_number(hlid_inode) or not is_finite_number(hlid_device) then
+        if is_safe_integer(hlid_inode) is no or is_safe_integer(hlid_device) is no then
             give back ""
         end
-        if hlid_inode < 0 or hlid_device < 0 then
-            give back ""
-        end
-        give back to_text(hlid_device) + ":" + to_text(hlid_inode)
+        give back safe_integer_key(hlid_device) + ":" + safe_integer_key(hlid_inode)
     end
 
     to allocated_for(alf_meta, alf_apparent, alf_options)
@@ -1546,6 +1579,17 @@ module Duf
     end
 
     to measure_file(msf_path, msf_options, msf_meta)
+        if record_get(msf_meta, "exists", nothing) is no then
+            set msf_deny_message to to_text(record_get(msf_meta, "error", ""))
+            if msf_deny_message is "" then
+                set msf_deny_message to "no such file or directory"
+            end
+            set msf_deny_kind to record_get(msf_meta, "kind", "missing")
+            if not is_text(msf_deny_kind) or msf_deny_kind is "" then
+                set msf_deny_kind to "missing"
+            end
+            give back {ok: no, apparent: 0, allocated: 0, sparse: no, link_id: "", message: msf_deny_message, kind: msf_deny_kind, symlink: record_get(msf_meta, "is_symlink", no)}
+        end
         set msf_size to record_get(msf_meta, "size", nothing)
         set msf_ok to yes
         set msf_message to ""
@@ -1589,7 +1633,7 @@ module Duf
     end
 
     to new_frame(nwf_name, nwf_path, nwf_depth, nwf_ancestors, nwf_meta)
-        give back {name: nwf_name, path: nwf_path, depth: nwf_depth, ancestors: nwf_ancestors, identity: "", identities: [], initialized: no, listing: [], index: 0, children: [], errors: [], apparent_size: 0, allocated_size: 0, size: 0, files: 0, dirs: 0, is_dir: no, truncated: no, omitted: 0, error_node: no, duplicate: no, sparse: no, symlink: no, cycle: no, permission_denied: no, mount_boundary: no, link_id: "", resolved: "", meta: nwf_meta, done: no}
+        give back {name: nwf_name, path: nwf_path, depth: nwf_depth, ancestors: nwf_ancestors, identity: "", identities: [], initialized: no, listing: [], index: 0, children: [], errors: [], apparent_size: 0, allocated_size: 0, size: 0, files: 0, dirs: 0, is_dir: no, truncated: no, omitted: 0, error_node: no, duplicate: no, sparse: no, symlink: no, cycle: no, permission_denied: no, mount_boundary: no, link_id: "", resolved: "", actual_resolved: "", meta: nwf_meta, done: no}
     end
 
     to frame_node(fnd_frame, fnd_options)
@@ -1635,7 +1679,7 @@ module Duf
             set scn_name to to_text(scn_target)
         end
         set scn_root to new_frame(to_text(scn_name), to_text(scn_target), 0, [], scn_root_meta)
-        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, root_device: scn_root_device, seen_links: collections.defaultdict(no), workers: worker_count(scn_options), max_nodes: bounded_walk_limit(record_get(scn_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), max_entries: bounded_walk_limit(record_get(scn_options, "max_entries", MAX_DIR_ENTRIES), MAX_DIR_ENTRIES), max_depth: bounded_walk_limit(record_get(scn_options, "max_depth", MAX_WALK_DEPTH), MAX_WALK_DEPTH), visited: 0, done: no}
+        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, root_device: scn_root_device, seen_links: collections.defaultdict(no), glob_budget: {remaining: MAX_GLOB_BUDGET}, workers: worker_count(scn_options), max_nodes: bounded_walk_limit(record_get(scn_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), max_entries: bounded_walk_limit(record_get(scn_options, "max_entries", MAX_DIR_ENTRIES), MAX_DIR_ENTRIES), max_depth: bounded_walk_limit(record_get(scn_options, "max_depth", MAX_WALK_DEPTH), MAX_WALK_DEPTH), visited: 0, done: no}
     end
 
     to scan_init_frame(scf_frame, scf_scanner)
@@ -2017,37 +2061,130 @@ module Duf
     end
 
     to clone_errors(cpe_errors)
-        set cpe_result to []
+        set clr_result to []
         if not is_list(cpe_errors) then
-            give back cpe_result
+            give back clr_result
         end
-        for each cpe_error in cpe_errors
-            if is_record(cpe_error) then
-                set cpe_result to push(cpe_result, {path: to_text(record_get(cpe_error, "path", "")), message: to_text(record_get(cpe_error, "message", "")), kind: to_text(record_get(cpe_error, "kind", ""))})
+        for each clr_error in cpe_errors
+            if is_record(clr_error) then
+                set clr_path to clr_error.path
+                if clr_path is nothing then
+                    set clr_path to ""
+                else
+                    set clr_path to to_text(clr_path)
+                end
+                set clr_message to clr_error.message
+                if clr_message is nothing then
+                    set clr_message to ""
+                else
+                    set clr_message to to_text(clr_message)
+                end
+                set clr_kind to clr_error.kind
+                if clr_kind is nothing then
+                    set clr_kind to ""
+                else
+                    set clr_kind to to_text(clr_kind)
+                end
+                set clr_result to push(clr_result, {path: clr_path, message: clr_message, kind: clr_kind})
             else
-                set cpe_result to push(cpe_result, cpe_error)
+                set clr_result to push(clr_result, clr_error)
             end
         end
-        give back cpe_result
+        give back clr_result
+    end
+
+    to clone_node_with(cnw_node, cnw_kids)
+        if not is_record(cnw_node) then
+            give back {name: "", path: "", depth: 0, is_dir: no, apparent_size: 0, allocated_size: 0, size: 0, files: 0, dirs: 0, children: cnw_kids, errors: [], truncated: no, omitted: 0, error_node: no, duplicate: no, sparse: no, symlink: no, cycle: no, permission_denied: no, mount_boundary: no, link_id: ""}
+        end
+        // Direct field access with nothing-fallbacks keeps cloning fast for
+        // very wide trees while still normalising malformed nodes.
+        set cnw_name to cnw_node.name
+        if cnw_name is nothing then
+            set cnw_name to ""
+        else
+            set cnw_name to to_text(cnw_name)
+        end
+        set cnw_path to cnw_node.path
+        if cnw_path is nothing then
+            set cnw_path to ""
+        else
+            set cnw_path to to_text(cnw_path)
+        end
+        set cnw_depth to cnw_node.depth
+        if cnw_depth is nothing then
+            set cnw_depth to 0
+        end
+        set cnw_isdir to cnw_node.is_dir
+        if cnw_isdir is nothing then
+            set cnw_isdir to no
+        end
+        set cnw_truncated to cnw_node.truncated
+        if cnw_truncated is nothing then
+            set cnw_truncated to no
+        end
+        set cnw_error_node to cnw_node.error_node
+        if cnw_error_node is nothing then
+            set cnw_error_node to no
+        end
+        set cnw_duplicate to cnw_node.duplicate
+        if cnw_duplicate is nothing then
+            set cnw_duplicate to no
+        end
+        set cnw_sparse to cnw_node.sparse
+        if cnw_sparse is nothing then
+            set cnw_sparse to no
+        end
+        set cnw_symlink to cnw_node.symlink
+        if cnw_symlink is nothing then
+            set cnw_symlink to no
+        end
+        set cnw_cycle to cnw_node.cycle
+        if cnw_cycle is nothing then
+            set cnw_cycle to no
+        end
+        set cnw_permission_denied to cnw_node.permission_denied
+        if cnw_permission_denied is nothing then
+            set cnw_permission_denied to no
+        end
+        set cnw_mount_boundary to cnw_node.mount_boundary
+        if cnw_mount_boundary is nothing then
+            set cnw_mount_boundary to no
+        end
+        set cnw_link_id to cnw_node.link_id
+        if cnw_link_id is nothing then
+            set cnw_link_id to ""
+        else
+            set cnw_link_id to to_text(cnw_link_id)
+        end
+        give back {name: cnw_name, path: cnw_path, depth: cnw_depth, is_dir: cnw_isdir, apparent_size: nonnegative(cnw_node.apparent_size), allocated_size: nonnegative(cnw_node.allocated_size), size: nonnegative(cnw_node.size), files: nonnegative(cnw_node.files), dirs: nonnegative(cnw_node.dirs), children: cnw_kids, errors: clone_errors(cnw_node.errors), truncated: cnw_truncated, omitted: nonnegative(cnw_node.omitted), error_node: cnw_error_node, duplicate: cnw_duplicate, sparse: cnw_sparse, symlink: cnw_symlink, cycle: cnw_cycle, permission_denied: cnw_permission_denied, mount_boundary: cnw_mount_boundary, link_id: cnw_link_id}
     end
 
     to clone_node_shell(cns_node)
-        if not is_record(cns_node) then
-            give back empty_node("", "", 0)
-        end
-        give back {name: to_text(record_get(cns_node, "name", "")), path: to_text(record_get(cns_node, "path", "")), depth: record_get(cns_node, "depth", 0), is_dir: record_get(cns_node, "is_dir", no), apparent_size: nonnegative(record_get(cns_node, "apparent_size", 0)), allocated_size: nonnegative(record_get(cns_node, "allocated_size", 0)), size: nonnegative(record_get(cns_node, "size", 0)), files: nonnegative(record_get(cns_node, "files", 0)), dirs: nonnegative(record_get(cns_node, "dirs", 0)), children: [], errors: clone_errors(record_get(cns_node, "errors", [])), truncated: record_get(cns_node, "truncated", no), omitted: nonnegative(record_get(cns_node, "omitted", 0)), error_node: record_get(cns_node, "error_node", no), duplicate: record_get(cns_node, "duplicate", no), sparse: record_get(cns_node, "sparse", no), symlink: record_get(cns_node, "symlink", no), cycle: record_get(cns_node, "cycle", no), permission_denied: record_get(cns_node, "permission_denied", no), mount_boundary: record_get(cns_node, "mount_boundary", no), link_id: to_text(record_get(cns_node, "link_id", ""))}
+        give back clone_node_with(cns_node, [])
     end
 
     to copy_node(cpy_node)
         if not is_record(cpy_node) then
             give back clone_node_shell(cpy_node)
         end
-        set cpy_copy to clone_node_shell(cpy_node)
-        set cpy_kids to record_get(cpy_node, "children", [])
-        if is_list(cpy_kids) and length(cpy_kids) > 0 then
-            set cpy_copy.children to map(cpy_kids, to (cpy_child) give back copy_node(cpy_child) end)
+        if is_list(cpy_node.children) and length(cpy_node.children) > 0 then
+            give back clone_node_with(cpy_node, map(cpy_node.children, COPY_ONE))
         end
-        give back cpy_copy
+        give back clone_node_with(cpy_node, [])
+    end
+
+    // Module-level closure avoids capturing per-call function state for
+    // every child in wide directories, while map() builds children in O(n).
+    constant COPY_ONE to to (cpy_leaf)
+        if is_record(cpy_leaf) then
+            if is_list(cpy_leaf.children) then
+                if length(cpy_leaf.children) > 0 then
+                    give back duf_core.copy_node(cpy_leaf)
+                end
+            end
+        end
+        give back clone_node_with(cpy_leaf, [])
     end
 
     to sort_tree(str_node, str_field, str_asc)

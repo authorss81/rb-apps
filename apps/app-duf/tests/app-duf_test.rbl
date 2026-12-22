@@ -1495,3 +1495,44 @@ test "duf: unsafe directory entry names are reported instead of silently dropped
     expect probed.errors[0].kind to be "filesystem"
     expect probed.done to be yes
 end
+test "duf: formatting, list and clone helpers reject malformed edge inputs"
+    import duf_core
+    expect duf_core.format_size_mantissa(9.94) to be 9.9
+    expect duf_core.format_size_mantissa(10.4) to be 10
+    expect duf_core.format_size_mantissa(nothing) to be 0
+    expect duf_core.format_size_mantissa("999") to be 0
+    expect duf_core.format_size_mantissa(0 - 5) to be 0
+    expect duf_core.split_list_limited(nothing, 3) to be {items: [], truncated: no}
+    expect duf_core.split_list_limited("a,b", 0) to be {items: [], truncated: no}
+    expect duf_core.split_list_limited(" a,,b,a,c ", 2) to be {items: ["a", "b"], truncated: yes}
+    expect duf_core.split_list_limited(" , , ", 5) to be {items: [], truncated: no}
+    set weird to duf_core.clone_node_with("not-a-record", [1, 2])
+    expect weird.name to be ""
+    expect weird.path to be ""
+    expect weird.is_dir to be no
+    expect weird.children to be [1, 2]
+    set raw to {name: "n", path: nothing, depth: nothing, is_dir: nothing, apparent_size: "10", allocated_size: 0 - 3, size: 4, files: 1, dirs: 2, omitted: "9", errors: [{path: nothing, message: 7, kind: nothing}, "raw"], children: "not-a-list", link_id: 42}
+    set normalized to duf_core.clone_node_with(raw, [])
+    expect normalized.name to be "n"
+    expect normalized.path to be ""
+    expect normalized.depth to be 0
+    expect normalized.is_dir to be no
+    expect normalized.apparent_size to be 0
+    expect normalized.allocated_size to be 0
+    expect normalized.omitted to be 0
+    expect normalized.link_id to be "42"
+    expect normalized.errors[0] to be {path: "", message: "7", kind: ""}
+    expect normalized.errors[1] to be "raw"
+    set malformed to {name: "root", children: [{name: "kid", children: "bad"}, "loose", nothing]}
+    set copied to duf_core.copy_node(malformed)
+    expect length(copied.children) to be 3
+    expect copied.children[0].name to be "kid"
+    expect copied.children[0].children to be []
+    expect copied.children[1].name to be ""
+    expect copied.children[2].name to be ""
+    expect copied.children[0] is malformed.children[0] to be no
+    set alias_kid to copied.children[0]
+    set alias_kid.name to "changed"
+    expect copied.children[0].name to be "kid"
+    expect malformed.children[0].name to be "kid"
+end
