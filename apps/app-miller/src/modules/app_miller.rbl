@@ -711,10 +711,13 @@ module app_miller
     end
 
     to am_verb_field_provided(lf_am_verb_field_provided_verb, lf_am_verb_field_provided_field, lf_am_verb_field_provided_flag)
+        if is_record(lf_am_verb_field_provided_verb) is no then
+            give back no
+        end
+        if is_text(lf_am_verb_field_provided_field) is no or is_text(lf_am_verb_field_provided_flag) is no then
+            give back no
+        end
         if am_record_has_bool(lf_am_verb_field_provided_verb, lf_am_verb_field_provided_flag) is yes then
-            if lf_am_verb_field_provided_verb is nothing then
-                give back no
-            end
             if lf_am_verb_field_provided_flag is "fields_set" and lf_am_verb_field_provided_verb.fields_set is yes then
                 give back yes
             end
@@ -738,6 +741,9 @@ module app_miller
     end
 
     to am_verb_field_explicit_empty(lf_am_verb_field_explicit_empty_verb, lf_am_verb_field_explicit_empty_flag)
+        if is_record(lf_am_verb_field_explicit_empty_verb) is no or is_text(lf_am_verb_field_explicit_empty_flag) is no then
+            give back no
+        end
         if am_record_has_bool(lf_am_verb_field_explicit_empty_verb, lf_am_verb_field_explicit_empty_flag) is no then
             give back no
         end
@@ -760,7 +766,10 @@ module app_miller
     end
 
     to am_verb_complete(lf_am_verb_complete_verb)
-        if lf_am_verb_complete_verb is nothing then
+        if lf_am_verb_complete_verb is nothing or is_record(lf_am_verb_complete_verb) is no then
+            give back no
+        end
+        if am_record_has_string(lf_am_verb_complete_verb, "name") is no then
             give back no
         end
         if lf_am_verb_complete_verb.name is "cut" or lf_am_verb_complete_verb.name is "select" then
@@ -844,7 +853,18 @@ module app_miller
         give back APP_NAME + " " + APP_VERSION
     end
 
+    to am_option_index_next(lf_am_option_index_next_index)
+        import miller_io
+        if is_number(lf_am_option_index_next_index) is yes and miller_io.mi_number_value_problem(lf_am_option_index_next_index) is "" and math.floor(lf_am_option_index_next_index) is lf_am_option_index_next_index and lf_am_option_index_next_index >= 0 then
+            give back lf_am_option_index_next_index + 1
+        end
+        give back 0
+    end
+
     to am_split_option(lf_am_split_option_token)
+        if is_text(lf_am_split_option_token) is no then
+            give back {name: "", value: "", has_value: no}
+        end
         if starts_with(lf_am_split_option_token, "-") and text.contains(lf_am_split_option_token, "=") then
             set lf_am_split_option_at to text.index_of(lf_am_split_option_token, "=")
             give back {
@@ -857,12 +877,28 @@ module app_miller
     end
 
     to am_option_value(lf_am_option_value_args, lf_am_option_value_index, lf_am_option_value_inline, lf_am_option_value_name)
+        import miller_io
+        set lf_am_option_value_name_text to am_sanitize_message(lf_am_option_value_name)
+        if is_list(lf_am_option_value_args) is no then
+            give back {ok: no, value: "", next: am_option_index_next(lf_am_option_value_index), message: "arguments must be text"}
+        end
+        if is_number(lf_am_option_value_index) is no or miller_io.mi_number_value_problem(lf_am_option_value_index) is not "" or math.floor(lf_am_option_value_index) is not lf_am_option_value_index or lf_am_option_value_index < 0 or lf_am_option_value_index >= length(lf_am_option_value_args) then
+            give back {ok: no, value: "", next: am_option_index_next(lf_am_option_value_index), message: "option index is invalid"}
+        end
+        if is_record(lf_am_option_value_inline) is no or am_record_has_bool(lf_am_option_value_inline, "has_value") is no or am_record_has_string(lf_am_option_value_inline, "value") is no then
+            give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: "option metadata is invalid"}
+        end
         if lf_am_option_value_inline.has_value is yes then
+            if is_text(lf_am_option_value_inline.value) is no then
+                give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: "arguments must be text"}
+            end
             give back {ok: yes, value: lf_am_option_value_inline.value, next: lf_am_option_value_index + 1, message: ""}
         end
         if lf_am_option_value_index + 1 >= length(lf_am_option_value_args) then
-            set lf_am_option_value_name_text to am_sanitize_message(lf_am_option_value_name)
             give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: am_sanitize_message("missing value for " + lf_am_option_value_name_text)}
+        end
+        if is_text(lf_am_option_value_args[lf_am_option_value_index + 1]) is no then
+            give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: "arguments must be text"}
         end
         give back {ok: yes, value: lf_am_option_value_args[lf_am_option_value_index + 1], next: lf_am_option_value_index + 2, message: ""}
     end
@@ -895,6 +931,12 @@ module app_miller
     end
 
     to am_format_from_path(lf_am_format_from_path_path, lf_am_format_from_path_fallback)
+        if is_text(lf_am_format_from_path_fallback) is no then
+            set lf_am_format_from_path_fallback to ""
+        end
+        if is_text(lf_am_format_from_path_path) is no then
+            give back lf_am_format_from_path_fallback
+        end
         if lf_am_format_from_path_path is "" then
             give back lf_am_format_from_path_fallback
         end
@@ -919,6 +961,14 @@ module app_miller
     // they are queued on that verb and flushed together instead of being
     // appended ahead of a still-pending explicit verb.
     to am_handle_synth_option(lf_am_synth_options, lf_am_synth_current, lf_am_synth_name, lf_am_synth_args, lf_am_synth_index, lf_am_synth_inline)
+        import miller_io
+        if is_record(lf_am_synth_options) is no or is_list(lf_am_synth_options.verbs) is no or is_text(lf_am_synth_name) is no or is_list(lf_am_synth_args) is no or is_number(lf_am_synth_index) is no or miller_io.mi_number_value_problem(lf_am_synth_index) is not "" or math.floor(lf_am_synth_index) is not lf_am_synth_index or lf_am_synth_index < 0 or is_record(lf_am_synth_inline) is no or (lf_am_synth_current is not nothing and is_record(lf_am_synth_current) is no) then
+            set lf_am_synth_safe_options to lf_am_synth_options
+            if is_record(lf_am_synth_safe_options) is no then
+                set lf_am_synth_safe_options to am_default_options()
+            end
+            give back {handled: yes, ok: no, options: lf_am_synth_safe_options, current: lf_am_synth_current, next: am_option_index_next(lf_am_synth_index), message: "arguments must be text"}
+        end
         if lf_am_synth_name is not "--sort-by" and lf_am_synth_name is not "--sort" and lf_am_synth_name is not "--cut" and lf_am_synth_name is not "--select" and lf_am_synth_name is not "--put" then
             give back {handled: no, ok: yes, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_index + 1, message: ""}
         end
@@ -983,12 +1033,19 @@ module app_miller
 
     to am_parse_args(lf_am_parse_args_args)
         set lf_am_parse_args_options to am_default_options()
+        if is_list(lf_am_parse_args_args) is no then
+            set lf_am_parse_args_options.errors to am_validation_add_error(lf_am_parse_args_options.errors, "arguments must be a list")
+            give back lf_am_parse_args_options
+        end
         set lf_am_parse_args_current to nothing
         set lf_am_parse_args_i to 0
         set lf_am_parse_args_literal to no
         while lf_am_parse_args_i < length(lf_am_parse_args_args) and length(lf_am_parse_args_options.errors) < AM_MAX_VALIDATION_ERRORS
             set lf_am_parse_args_token to lf_am_parse_args_args[lf_am_parse_args_i]
-            if lf_am_parse_args_literal is yes then
+            if is_text(lf_am_parse_args_token) is no then
+                set lf_am_parse_args_options.errors to am_validation_add_error(lf_am_parse_args_options.errors, "arguments must be text")
+                set lf_am_parse_args_i to lf_am_parse_args_i + 1
+            else if lf_am_parse_args_literal is yes then
                 // After "--" every remaining token is a literal input path,
                 // even if a verb still lacks its field or expression option.
                 if lf_am_parse_args_options.input_set is no then
@@ -1095,6 +1152,26 @@ module app_miller
     end
 
     to am_positional(lf_am_positional_options, lf_am_positional_current, lf_am_positional_token)
+        if is_record(lf_am_positional_options) is no then
+            give back {options: am_default_options(), current: lf_am_positional_current}
+        end
+        if is_text(lf_am_positional_token) is no then
+            set lf_am_positional_options.errors to am_validation_add_error(lf_am_positional_options.errors, "arguments must be text")
+            give back {options: lf_am_positional_options, current: lf_am_positional_current}
+        end
+        if lf_am_positional_current is nothing then
+            if lf_am_positional_options.input_set is no then
+                set lf_am_positional_options.input to lf_am_positional_token
+                set lf_am_positional_options.input_set to yes
+            else
+                set lf_am_positional_options.errors to am_validation_add_error(lf_am_positional_options.errors, "unexpected argument '" + am_sanitize_message(lf_am_positional_token) + "'")
+            end
+            give back {options: lf_am_positional_options, current: lf_am_positional_current}
+        end
+        if is_record(lf_am_positional_current) is no or am_record_has_string(lf_am_positional_current, "name") is no then
+            set lf_am_positional_options.errors to am_validation_add_error(lf_am_positional_options.errors, "verb must be a verb record")
+            give back {options: lf_am_positional_options, current: lf_am_positional_current}
+        end
         if lf_am_positional_current.name is "cut" or lf_am_positional_current.name is "select" then
             if lf_am_positional_current.fields_set is no and lf_am_positional_current.exclude_set is no then
                 set lf_am_positional_current.fields to lf_am_positional_token
@@ -1137,8 +1214,20 @@ module app_miller
     end
 
     to am_handle_verb_option(lf_am_handle_verb_option_options, lf_am_handle_verb_option_current, lf_am_handle_verb_option_name, lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline)
+        import miller_io
+        if is_record(lf_am_handle_verb_option_options) is no then
+            give back nothing
+        end
         if lf_am_handle_verb_option_current is nothing then
             give back nothing
+        end
+        if is_record(lf_am_handle_verb_option_current) is no then
+            set lf_am_handle_verb_option_options.errors to am_validation_add_error(lf_am_handle_verb_option_options.errors, "verb must be a verb record")
+            give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: am_option_index_next(lf_am_handle_verb_option_index)}
+        end
+        if is_text(lf_am_handle_verb_option_name) is no or is_list(lf_am_handle_verb_option_args) is no or is_number(lf_am_handle_verb_option_index) is no or miller_io.mi_number_value_problem(lf_am_handle_verb_option_index) is not "" or math.floor(lf_am_handle_verb_option_index) is not lf_am_handle_verb_option_index or lf_am_handle_verb_option_index < 0 or is_record(lf_am_handle_verb_option_inline) is no then
+            set lf_am_handle_verb_option_options.errors to am_validation_add_error(lf_am_handle_verb_option_options.errors, "arguments must be text")
+            give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: am_option_index_next(lf_am_handle_verb_option_index)}
         end
         if lf_am_handle_verb_option_current.name is "cut" or lf_am_handle_verb_option_current.name is "select" then
             if lf_am_handle_verb_option_name is "-f" or lf_am_handle_verb_option_name is "--fields" or lf_am_handle_verb_option_name is "--field" or lf_am_handle_verb_option_name is "--columns" or lf_am_handle_verb_option_name is "--column" or lf_am_handle_verb_option_name is "-c" then
@@ -1216,6 +1305,9 @@ module app_miller
     // runs.
     to am_add_type_spec_option(lf_am_add_type_spec_options, lf_am_add_type_spec_value)
         import miller_io
+        if is_record(lf_am_add_type_spec_options) is no or is_list(lf_am_add_type_spec_options.type_specs) is no then
+            give back {ok: no, options: am_default_options(), message: "options must be a record"}
+        end
         if length(lf_am_add_type_spec_options.type_specs) >= AM_MAX_TYPE_RAW_SPECS then
             give back {ok: no, options: lf_am_add_type_spec_options, message: "too many type specifications (max " + to_text(AM_MAX_TYPE_RAW_SPECS) + ")"}
         end
@@ -1248,6 +1340,14 @@ module app_miller
     end
 
     to am_handle_global_option(lf_am_handle_global_option_options, lf_am_handle_global_option_name, lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline)
+        import miller_io
+        if is_record(lf_am_handle_global_option_options) is no then
+            set lf_am_handle_global_option_options to am_default_options()
+            give back {ok: no, options: lf_am_handle_global_option_options, next: am_option_index_next(lf_am_handle_global_option_index), message: "options must be a record"}
+        end
+        if is_text(lf_am_handle_global_option_name) is no or is_list(lf_am_handle_global_option_args) is no or is_number(lf_am_handle_global_option_index) is no or miller_io.mi_number_value_problem(lf_am_handle_global_option_index) is not "" or math.floor(lf_am_handle_global_option_index) is not lf_am_handle_global_option_index or lf_am_handle_global_option_index < 0 or is_record(lf_am_handle_global_option_inline) is no then
+            give back {ok: no, options: lf_am_handle_global_option_options, next: am_option_index_next(lf_am_handle_global_option_index), message: "arguments must be text"}
+        end
         if lf_am_handle_global_option_name is "-i" or lf_am_handle_global_option_name is "--input" or lf_am_handle_global_option_name is "--from" or lf_am_handle_global_option_name is "--file" then
             set lf_am_handle_global_option_got to am_option_value_strict(lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline, lf_am_handle_global_option_name)
             if lf_am_handle_global_option_got.ok is no then
@@ -1462,20 +1562,22 @@ module app_miller
         if lf_am_range_indexes_bounded_size.ok is no or lf_am_range_indexes_bounded_size.exceeded is yes then
             give back {ok: no, indexes: [], message: "field selection is too long (max " + to_text(AM_MAX_FIELD_SPEC_BYTES) + " bytes)"}
         end
+        // Both exported bounds must be finite non-negative safe integers at
+        // or below the hard expansion cap. Never clamp invalid values into a
+        // range that can still drive an unbounded expansion loop.
+        if miller_io.mi_is_finite_integer(lf_am_range_indexes_bounded_width) is no then
+            give back {ok: no, indexes: [], message: "field selection width is invalid (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+        end
+        if lf_am_range_indexes_bounded_width < 0 or lf_am_range_indexes_bounded_width > AM_MAX_FIELD_EXPANSION then
+            give back {ok: no, indexes: [], message: "field selection width is invalid (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+        end
+        if miller_io.mi_is_finite_integer(lf_am_range_indexes_bounded_max) is no then
+            give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+        end
+        if lf_am_range_indexes_bounded_max < 0 or lf_am_range_indexes_bounded_max > AM_MAX_FIELD_EXPANSION then
+            give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+        end
         set lf_am_range_indexes_bounded_limit to lf_am_range_indexes_bounded_max
-        if is_number(lf_am_range_indexes_bounded_limit) is no then
-            set lf_am_range_indexes_bounded_limit to 0
-        end
-        try
-            if math.floor(lf_am_range_indexes_bounded_limit) is not lf_am_range_indexes_bounded_limit then
-                set lf_am_range_indexes_bounded_limit to 0
-            end
-        catch error of Error lf_am_range_indexes_bounded_limit_problem
-            set lf_am_range_indexes_bounded_limit to 0
-        end
-        if lf_am_range_indexes_bounded_limit < 0 then
-            set lf_am_range_indexes_bounded_limit to 0
-        end
         if lf_am_range_indexes_bounded_token is "*" then
             if lf_am_range_indexes_bounded_width > lf_am_range_indexes_bounded_limit then
                 give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
@@ -1577,12 +1679,14 @@ module app_miller
         if lf_am_resolve_one_bounded_size.ok is no or lf_am_resolve_one_bounded_size.exceeded is yes then
             give back {ok: no, indexes: [], message: "field selection is too long (max " + to_text(AM_MAX_FIELD_SPEC_BYTES) + " bytes)"}
         end
+        if miller_io.mi_is_finite_integer(lf_am_resolve_one_bounded_max) is no then
+            give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+        end
+        if lf_am_resolve_one_bounded_max < 1 or lf_am_resolve_one_bounded_max > AM_MAX_FIELD_EXPANSION then
+            give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+        end
         set lf_am_resolve_one_bounded_direct to am_field_index(lf_am_resolve_one_bounded_headers, lf_am_resolve_one_bounded_token)
         if lf_am_resolve_one_bounded_direct >= 0 then
-            set lf_am_resolve_one_bounded_limit to lf_am_resolve_one_bounded_max
-            if is_number(lf_am_resolve_one_bounded_limit) is no or lf_am_resolve_one_bounded_limit < 1 then
-                give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
-            end
             give back {ok: yes, indexes: [lf_am_resolve_one_bounded_direct], message: ""}
         end
         give back am_range_indexes_bounded(lf_am_resolve_one_bounded_token, length(lf_am_resolve_one_bounded_headers), lf_am_resolve_one_bounded_max)
@@ -1605,20 +1709,13 @@ module app_miller
         if text.trim(lf_am_resolve_fields_bounded_spec) is "" then
             give back {ok: no, indexes: [], message: "field list is empty"}
         end
+        if miller_io.mi_is_finite_integer(lf_am_resolve_fields_bounded_max) is no then
+            give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+        end
+        if lf_am_resolve_fields_bounded_max < 0 or lf_am_resolve_fields_bounded_max > AM_MAX_FIELD_EXPANSION then
+            give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
+        end
         set lf_am_resolve_fields_bounded_limit to lf_am_resolve_fields_bounded_max
-        if is_number(lf_am_resolve_fields_bounded_limit) is no then
-            set lf_am_resolve_fields_bounded_limit to 0
-        end
-        try
-            if math.floor(lf_am_resolve_fields_bounded_limit) is not lf_am_resolve_fields_bounded_limit then
-                set lf_am_resolve_fields_bounded_limit to 0
-            end
-        catch error of Error lf_am_resolve_fields_bounded_limit_problem
-            set lf_am_resolve_fields_bounded_limit to 0
-        end
-        if lf_am_resolve_fields_bounded_limit < 0 then
-            set lf_am_resolve_fields_bounded_limit to 0
-        end
         // Build a first-occurrence header map once so resolving each token is
         // O(1) instead of scanning every header per token. This removes the
         // token-count x header-width amplification.

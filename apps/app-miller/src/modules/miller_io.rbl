@@ -568,7 +568,10 @@ module miller_io
         // known bounded size (or the safe EOF device /dev/null) may pass.
         set lf_mi_precheck_stream_input_size_stdin to no
         set lf_mi_precheck_stream_input_size_inspect to lf_mi_precheck_stream_input_size_path
-        if mi_is_stdin_descriptor_alias(lf_mi_precheck_stream_input_size_path) is yes then
+        // The empty string is the stdin sentinel alongside every descriptor
+        // alias; it must never fall through to named-path validation, which
+        // rejects empty paths.
+        if lf_mi_precheck_stream_input_size_path is "" or mi_is_stdin_descriptor_alias(lf_mi_precheck_stream_input_size_path) is yes then
             set lf_mi_precheck_stream_input_size_stdin to yes
             set lf_mi_precheck_stream_input_size_inspect to mi_stdin_path()
         end
@@ -675,7 +678,13 @@ module miller_io
         if mi_is_finite_integer(lf_mi_check_output_mode_private_mode) is no then
             give back {ok: no, known: yes, unavailable: no, message: "cannot verify output permissions: invalid mode metadata"}
         end
-        if lf_mi_check_output_mode_private_mode < 0 then
+        // Reject negative, fractional, unsafe, or out-of-range mode metadata
+        // before bit masking: huge doubles have zero low bits and would
+        // otherwise be misreported as private modes.
+        if lf_mi_check_output_mode_private_mode < 0 or lf_mi_check_output_mode_private_mode > 4294967295 then
+            give back {ok: no, known: yes, unavailable: no, message: "cannot verify output permissions: invalid mode metadata"}
+        end
+        if math.floor(lf_mi_check_output_mode_private_mode) is not lf_mi_check_output_mode_private_mode then
             give back {ok: no, known: yes, unavailable: no, message: "cannot verify output permissions: invalid mode metadata"}
         end
         set lf_mi_check_output_mode_private_perms to lf_mi_check_output_mode_private_mode % 512
@@ -2793,7 +2802,11 @@ module miller_io
         if lf_mi_number_value_problem_integral is yes then
             give back ""
         end
-        set lf_mi_number_value_problem_parsed to mi_parse_number_text(to_text(lf_mi_number_value_problem_value))
+        set lf_mi_number_value_problem_text to to_text(lf_mi_number_value_problem_value)
+        if is_text(lf_mi_number_value_problem_text) is no or length(lf_mi_number_value_problem_text) > MI_MAX_DECIMAL_PLAIN_CHARS then
+            give back "a number that is not an exact finite number"
+        end
+        set lf_mi_number_value_problem_parsed to mi_parse_number_result_text(lf_mi_number_value_problem_text)
         if lf_mi_number_value_problem_parsed.ok is no then
             give back "a number that is not an exact finite number"
         end

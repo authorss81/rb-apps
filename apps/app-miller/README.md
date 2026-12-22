@@ -66,6 +66,11 @@ aliases add a stage for simple invocations.
 - Malformed numeric literals such as `1.2.3`, `1e2.3` and `123abc` are rejected
   by the tokenizer instead of being split into multiple tokens.
 - Non-finite numeric results and exactness-lossy numeric literals fail closed.
+- `int()`/`integer()` truncate toward zero (`int(-3.9)` is `-3`) while `floor()`,
+  `ceil()` and `round()` round in their named direction (`round` half away
+  from zero). `substr(s, start, n)` indexes characters from 0 and treats a
+  negative `start` as an offset from the end of the text, so multibyte text is
+  never split mid-codepoint.
 - Use `string()` or `number()` when an explicit conversion is wanted.
 
 ## Formats and types

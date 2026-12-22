@@ -1126,6 +1126,25 @@ test "CSV export neutralizes formula cells by default and opt-out is explicit"
             set safe_payload to miller_io.mi_encode_field(raw_payload, ",", yes)
             expect safe_payload to be "'" + raw_payload
             expect starts_with(safe_payload, trigger) to be no
+            for each prefix in ["\t", "\r", "\n", " ", "  ", "\u00a0"]
+                set variant to prefix + raw_payload
+                expect miller_io.mi_field_needs_formula_escape(variant) to be yes
+                set encoded_variant to miller_io.mi_encode_field(variant, ",", yes)
+                set parsed_variant to miller_io.mi_parse_csv_text(encoded_variant + "\n", ",", no, "error", yes)
+                expect parsed_variant.ok to be yes
+                expect starts_with(parsed_variant.rows[0][0], "'") to be yes
+            end
+        end
+        // Quoted CSV payloads carrying formula prefixes must neutralize after
+        // CSV unquoting, not only when the raw byte stream starts with one.
+        files.write(control_path, "a,b\n\"=1+1\",\"+cmd\"\n\"@SUM(A1)\",\"-2+3\"\n")
+        set quoted_safe to app_miller.run_command([control_path])
+        expect quoted_safe.ok to be yes
+        expect quoted_safe.output to be "a,b\n'=1+1,'+cmd\n'@SUM(A1),'-2+3"
+        set quoted_cells to miller_io.mi_parse_csv_text("a,b\n\"=1+1\",\"+cmd\"\n", ",", yes, "error", yes)
+        expect quoted_cells.ok to be yes
+        for each cell in quoted_cells.rows[0]
+            expect miller_io.mi_field_needs_formula_escape(cell) to be yes
         end
         files.write(control_path, "a,b\n\"\t=1\",\"\n@cmd\"\n")
         set control to app_miller.run_command([control_path])
@@ -3842,6 +3861,26 @@ test "range and sort resolution reject non-text non-finite and oversized specs b
     expect contains(non_finite_text.message, "unknown column") to be yes
     set bad_limit to app_miller.am_range_indexes_bounded("1", 3, 0 - 1)
     expect bad_limit.ok to be no
+    for each bad_max in [0 - 1, 1.5, 10001, to_number("1e300"), "10000", nothing, yes]
+        set max_res to app_miller.am_range_indexes_bounded("*", 3, bad_max)
+        expect max_res.ok to be no
+        expect length(max_res.indexes) to be 0
+    end
+    for each bad_width in [0 - 1, 1.5, 10001, to_number("1e300"), "3", nothing, yes]
+        set width_res to app_miller.am_range_indexes_bounded("*", bad_width, 10000)
+        expect width_res.ok to be no
+        expect length(width_res.indexes) to be 0
+    end
+    expect app_miller.am_range_indexes_bounded("*", 3, 2).ok to be no
+    set star_at_cap to app_miller.am_range_indexes_bounded("*", 3, 10000)
+    expect star_at_cap.ok to be yes
+    expect star_at_cap.indexes to be [0, 1, 2]
+    for each bad_one_max in [0 - 1, 0, 1.5, 10001, to_number("1e300"), "1", nothing]
+        expect app_miller.am_resolve_one_bounded(["a", "b"], "a", bad_one_max).ok to be no
+    end
+    for each bad_fields_max in [0 - 1, 1.5, 10001, to_number("1e300"), "1", nothing, yes]
+        expect app_miller.am_resolve_fields_bounded(["a", "b"], "a", bad_fields_max).ok to be no
+    end
     set bad_fields to app_miller.am_resolve_fields(["a"], 42)
     expect bad_fields.ok to be no
     set headers to []
@@ -5706,7 +5745,10 @@ test "app-fix-190 stdin pre-read guard rejects oversized redirected regular file
         expect overwrite_res.ok to be no
         expect contains(overwrite_res.message, "input is too large") to be yes
         expect miller_io.mi_is_stdin_descriptor_alias("") to be no
-        expect miller_io.mi_precheck_stream_input_size("").ok to be no
+        set empty_sentinel_pre to miller_io.mi_precheck_stream_input_size("")
+        set descriptor_pre to miller_io.mi_precheck_stream_input_size(miller_io.mi_stdin_path())
+        expect empty_sentinel_pre.ok to be descriptor_pre.ok
+        expect miller_io.mi_record_has_field(empty_sentinel_pre, "streaming") to be miller_io.mi_record_has_field(descriptor_pre, "streaming")
         set real_alias to miller_io.mi_stdin_path()
         expect real_alias to be "/dev/stdin"
         expect miller_io.mi_is_stdin_descriptor_alias(real_alias) to be yes
@@ -5751,11 +5793,16 @@ test "app-fix-190 output permission policy fails closed on group/world mode bits
     set no_record to miller_io.mi_check_output_mode_private(nothing)
     expect no_record.ok to be no
     expect no_record.unavailable to be yes
-    for each bad_mode in ["384", 0 - 1, 384.5, yes, nothing]
+    for each bad_mode in ["384", 0 - 1, 384.5, yes, nothing, 4294967296, 4503599627370496, 9007199254740992, to_number("1e300")]
         set bad_res to miller_io.mi_check_output_mode_private({mode: bad_mode})
         expect bad_res.ok to be no
+        expect bad_res.known to be yes
         expect contains(bad_res.message, "cannot verify output permissions") to be yes
     end
+    // Huge finite modes whose low permission bits are zero must not be
+    // mistaken for private 0600/0700 metadata by bit masking.
+    expect miller_io.mi_output_mode_policy({mode: 4503599627370496}).ok to be no
+    expect miller_io.mi_output_mode_policy({mode: to_number("1e300")}).ok to be no
     // Writer policy fails closed on present-but-invalid, unsafe, or entirely
     // unavailable mode metadata: only a verified private mode may pass.
     expect miller_io.mi_output_mode_policy({mode: 420}).ok to be no
@@ -6962,7 +7009,9 @@ test "app-fix-190 exported record helpers reject non-records and stdin aliases s
         expect empty_read.ok to be no
         expect contains(empty_read.message, "must not be empty") to be yes
         set empty_pre to miller_io.mi_precheck_stream_input_size("")
-        expect empty_pre.ok to be no
+        set descriptor_pre to miller_io.mi_precheck_stream_input_size(miller_io.mi_stdin_path())
+        expect empty_pre.ok to be descriptor_pre.ok
+        expect empty_pre.message is descriptor_pre.message to be yes
         // Named-path policy still rejects symlink/descriptor paths when they
         // are not stdin aliases.
         set missing_alias to miller_io.mi_precheck_stream_input_size("-")
@@ -7119,22 +7168,47 @@ test "decimal digit primitives cap operands and stay linear"
     import miller_io
     import miller_expr
     set wide to text.pad("", 65, "9")
-    expect miller_expr.me_decimal_strip_zeros(wide) to be "0"
-    expect miller_expr.me_decimal_compare_digits(wide, "1") to be 0
-    expect miller_expr.me_decimal_sub_digits(wide, "1") to be "0"
-    expect miller_expr.me_decimal_add_unsigned_digits(wide, "1") to be "0"
-    expect miller_expr.me_decimal_mul_unsigned_digits(wide, "1") to be "0"
+    set wide_strip to miller_expr.me_decimal_strip_zeros(wide)
+    expect wide_strip.ok to be no
+    expect contains(wide_strip.message, "exceeds maximum precision") to be yes
+    set wide_cmp to miller_expr.me_decimal_compare_digits(wide, "1")
+    expect wide_cmp.ok to be no
+    set wide_sub to miller_expr.me_decimal_sub_digits(wide, "1")
+    expect wide_sub.ok to be no
+    set wide_add to miller_expr.me_decimal_add_unsigned_digits(wide, "1")
+    expect wide_add.ok to be no
+    set wide_mul to miller_expr.me_decimal_mul_unsigned_digits(wide, "1")
+    expect wide_mul.ok to be no
     set dm_wide to miller_expr.me_decimal_divmod_unsigned_digits(wide, "1")
     expect dm_wide.ok to be no
     set ds_wide to miller_expr.me_decimal_div_small_digits(wide, 2)
     expect ds_wide.ok to be no
-    expect miller_expr.me_decimal_gcd_digits(wide, "1") to be "0"
-    expect miller_expr.me_decimal_mod_digits(wide, "1") to be "0"
+    set wide_gcd to miller_expr.me_decimal_gcd_digits(wide, "1")
+    expect wide_gcd.ok to be no
+    set wide_mod to miller_expr.me_decimal_mod_digits(wide, "1")
+    expect wide_mod.ok to be no
     set fifty to text.pad("", 50, "0") + "123"
-    expect miller_expr.me_decimal_strip_zeros(fifty) to be "123"
-    expect miller_expr.me_decimal_sub_digits("100000", "1") to be "99999"
-    expect miller_expr.me_decimal_add_unsigned_digits("99999", "1") to be "100000"
-    expect miller_expr.me_decimal_mul_unsigned_digits("123456789", "987654321") to be "121932631112635269"
+    set fifty_strip to miller_expr.me_decimal_strip_zeros(fifty)
+    expect fifty_strip.ok to be yes
+    expect fifty_strip.value to be "123"
+    set sub_ok to miller_expr.me_decimal_sub_digits("100000", "1")
+    expect sub_ok.ok to be yes
+    expect sub_ok.value to be "99999"
+    set add_ok to miller_expr.me_decimal_add_unsigned_digits("99999", "1")
+    expect add_ok.ok to be yes
+    expect add_ok.value to be "100000"
+    set mul_ok to miller_expr.me_decimal_mul_unsigned_digits("123456789", "987654321")
+    expect mul_ok.ok to be yes
+    expect mul_ok.value to be "121932631112635269"
+    set cmp_ok to miller_expr.me_decimal_compare_digits("100", "99")
+    expect cmp_ok.ok to be yes
+    expect cmp_ok.cmp to be 1
+    set gcd_ok to miller_expr.me_decimal_gcd_digits("24", "18")
+    expect gcd_ok.ok to be yes
+    expect gcd_ok.value to be "6"
+    set mod_ok to miller_expr.me_decimal_mod_digits("1000", "7")
+    expect mod_ok.ok to be yes
+    expect mod_ok.value to be "6"
     set dm to miller_expr.me_decimal_divmod_unsigned_digits("1000", "7")
     expect dm.ok to be yes
     expect dm.quotient to be "142"
@@ -7143,7 +7217,9 @@ test "decimal digit primitives cap operands and stay linear"
     expect zdiv.ok to be yes
     expect length(zdiv.text) to be 10001
     set huge to text.pad("", 100000, "1")
-    expect miller_expr.me_decimal_mul_unsigned_digits(huge, huge) to be "0"
+    set huge_mul to miller_expr.me_decimal_mul_unsigned_digits(huge, huge)
+    expect huge_mul.ok to be no
+    expect contains(huge_mul.message, "exceeds maximum precision") to be yes
 end
 
 test "app-fix-190 diagnostics bound giant and cyclic validation values before coercion"
@@ -8326,4 +8402,30 @@ test "app-fix-190 path predicates fail closed and temp naming avoids listing"
     expect miller_io.mi_text_utf8_bytes_checked(nothing).ok to be no
     expect miller_io.mi_text_utf8_bytes_checked(nothing).message to be "text is not valid UTF-8"
     expect miller_io.mi_text_utf8_bytes_or_empty(nothing) to be []
+end
+
+// Regression: int() truncates toward zero (distinct from floor()), and
+// substr() treats negative starts as offsets from the end of the text, using
+// character indexes so multibyte input is not split mid-codepoint.
+test "app-fix-190 int truncation and substr negative starts follow documented coercion"
+    import miller_io
+    import miller_expr
+    import app_miller
+    try
+        set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_coercion.csv"
+        files.write(path, "a,b\n1,2\n")
+        set expression to "trunc_neg = int(-3.9); trunc_small = int(-0.9); floor_neg = floor(-3.9); neg_tail = substr(\"abcdef\", -2, 2); neg_oob = substr(\"abcdef\", -10, 2); neg_rest = substr(\"abcdef\", -2); utf8_tail = substr(\"αβγδ\", -2, 1)"
+        set res to app_miller.run_command(["put", "-e", expression, path])
+        expect res.ok to be yes
+        expect res.output to be "a,b,trunc_neg,trunc_small,floor_neg,neg_tail,neg_oob,neg_rest,utf8_tail\n1,2,-3,0,-4,ef,ab,ef,γ"
+        set table to {headers: ["a"], rows: [[-2.7]], width: 1, has_headers: yes, delimiter: ","}
+        set verb to {name: "put", fields: [], exclude: [], expression: "t = integer(a); f = floor(a); c = ceil(a); r = round(a)", reverse: no, numeric: no, ignore_case: no}
+        set math to app_miller.am_apply_put(table, verb)
+        expect math.ok to be yes
+        expect math.table.rows[0] to be [-2.7, -2, -3, -2, -3]
+    finally
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    end
 end
