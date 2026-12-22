@@ -95,10 +95,11 @@ Redblue does not expose SHA-1 or zlib compression.
 
 ## Layout
 
-- `src/app-git.rbl` - canonical Redblue entry point; invokes the CLI and turns
-  a failed result into a nonzero process status via a deliberate assertion.
-- `src/app-git.rb` - compatibility entry point that imports `AppGit` and runs
-  the same CLI entry.
+- `src/app-git.rb` - single canonical Redblue entry point; invokes the CLI and
+  turns a failed result into a nonzero process status via a non-spoofable
+  boolean assertion.
+- `src/app-git.rbl` - compatibility symlink to `src/app-git.rb` for existing
+  `.rbl` runner invocations; there is only one entry-point implementation.
 - `src/modules/AppGit.rb` - single canonical source for the full object store,
   trees, commits, refs, HEAD, checkout, status, history, repair, locking, and
   CLI module. `modules/AppGit.rb` is a symlink to it so `import AppGit` resolves

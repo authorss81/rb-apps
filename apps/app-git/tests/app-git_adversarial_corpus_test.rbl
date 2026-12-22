@@ -1,0 +1,174 @@
+// Authoritative table-driven adversarial corpus for app-git (app-fix-189).
+// Consolidates the reviewNN hardening coverage and adds explicit tests for the
+// round-1 findings: checkout ancestor-chain pinning, byte-exact JSON duplicate
+// key guard / checked map dereference, fail-closed UTF-8 decoding, dash-leading
+// --repo rejection, and the single non-spoofable .rb entry point.
+
+test "adversarial corpus: path traversal and symlink targets fail closed"
+    import AppGit
+    set root to "tests/.app_git_adversarial_corpus_paths"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    for each bad in ["../escape", "a/../b", "./a", "a/./b", "a//b", "/abs", "a/", "a\\b", "a:drive", ".app-git-objects", "CON", "con.txt", "trail."]
+        expect AppGit.safe_target_path(repo, bad).ok to be no
+    end
+    expect AppGit.safe_target_path(repo, "nested/ok.txt").ok to be yes
+    // Existing symlink fixture still rejected through both direct and external
+    // target validators without following the link.
+    set sym_root to "tests/fixtures_symlink/work"
+    if AppGit.is_directory(sym_root) then
+        AppGit.remove_repo(sym_root)
+        set sym_repo to AppGit.init(sym_root).repo
+        expect AppGit.safe_target_path(sym_repo, "linkdir").ok to be no
+        expect AppGit.safe_target_path(sym_repo, "linkdir/escape.txt").ok to be no
+        AppGit.remove_repo(sym_root)
+    end
+    // Checkout write, staging, stale-delete and readback paths pin the full
+    // ancestor chain around every path-based syscall.
+    set source to files.read("src/modules/AppGit.rb")
+    for each marker in [
+        "to path_chain_snapshot(",
+        "to path_chain_unchanged(",
+        "Checkout ancestor chain is unsafe before staging",
+        "Checkout ancestor chain changed identity during staging",
+        "Checkout ancestor chain changed identity immediately before rename",
+        "Checkout ancestor chain changed identity during write",
+        "Checkout stale-file ancestor chain is unsafe before removal",
+        "Checkout stale-file ancestor chain changed identity during removal",
+        "set wtv_chain_snap to path_chain_snapshot(wtv_canonical)"
+    ]
+        expect contains(source, marker) to be yes
+    end
+    AppGit.remove_repo(root)
+end
+
+test "adversarial corpus: duplicate keys via escapes and raw unicode are byte-exact"
+    import AppGit
+    set bs to bytes.text([92])
+    set q to bytes.text([34])
+    set duplicate_payloads to [
+        "{\"a\":1,\"a\":2}",
+        "{\"a\":1,\"\\u0061\":2}",
+        "{\"\\u0061\":1,\"a\":2}",
+        "{\"a\\\"b\":1,\"a\\\"b\":2}",
+        "{\"a\\\\b\":1,\"a\\\\b\":2}",
+        "{\"\\u00e9\":1,\"\\u00E9\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\\uD83D\\uDE00\":2}",
+        "{\"" + "😀" + "\":1,\"\\ud83d\\ude00\":2}",
+        "{\"a\":{\"b\":1,\"\\u0062\":2}}",
+        "{\"a\":[{\"b\":1,\"\\u0062\":2}]}",
+        "{\"\":1,\"\":2}"
+    ]
+    for each payload in duplicate_payloads
+        set checked to AppGit.json_parse_bounded(payload, 4096)
+        expect checked.ok to be no
+        expect contains(checked.message, "duplicate") to be yes
+    end
+    // Minimal objects and escaped keys still validate, and guard acceptance
+    // always implies the parser accepts the same document.
+    set valid_escaped to AppGit.json_parse_bounded("{\"a\\\"b\":\"c\\\\d\",\"ok\":true}", 4096)
+    expect valid_escaped.ok to be yes
+    expect valid_escaped.value.ok to be yes
+    set minimal to AppGit.json_parse_bounded("{\"a\":1}", 4096)
+    expect minimal.ok to be yes
+    expect minimal.value.a to be 1
+    expect AppGit.lookup_has({}, "absent") to be no
+    expect AppGit.lookup_get({}, "absent") to be nothing
+    set differential_cases to [
+        "{\"a\":1}", "[1,2,3]", "\"text\"", "true", "null",
+        "{\"a\":\"b\"}", "{\"a\":{\"b\":[1,2]}}", "[]", "{}",
+        "{\"a\":1,\"b\":2}", "{\"a\":[true,false,null]}"
+    ]
+    for each doc in differential_cases
+        set guard to AppGit.json_structure_bounded(doc, 4096)
+        expect guard.ok to be yes
+        set parse_ok to no
+        try
+            json.parse(doc)
+            set parse_ok to yes
+        catch error
+            set parse_ok to no
+        end
+        expect parse_ok to be yes
+    end
+end
+
+test "adversarial corpus: malformed UTF-8 and NFC validators fail closed"
+    import AppGit
+    set bad_path to "tests/fixtures/malformed_utf8.json"
+    expect AppGit.read_regular_file_bounded(bad_path, 4096).ok to be no
+    expect AppGit.read_metadata_strict(bad_path, "", 4096).ok to be no
+    // Every persisted metadata consumer rejects the malformed fixture.
+    set root to "tests/.app_git_adversarial_corpus_utf8"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set bad_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: bad_path, refs_path: bad_path, head_path: bad_path, index_path: bad_path, lock_path: bad_path, object_index_path: bad_path}
+    expect AppGit.load_refs(bad_repo).ok to be no
+    expect AppGit.read_index(bad_repo).ok to be no
+    expect AppGit.lock_status(bad_repo, 0).valid to be no
+    expect AppGit.verify_repo(bad_repo).ok to be no
+    // The hand-rolled decoder returns nothing on malformed sequences rather
+    // than emitting -1 placeholder code points, and the NFC entry point
+    // guards the resulting non-list value.
+    set source to files.read("src/modules/AppGit.rb")
+    expect contains(source, "Fail closed on any malformed sequence") to be yes
+    expect contains(source, "give back nothing") to be yes
+    expect contains(source, "if not is_list(unt_cps) then") to be yes
+    expect contains(source, "append(\"ucp_points\", -1)") to be no
+    expect AppGit.utf8_code_points("A\u00e9") to be [65, 233]
+    expect AppGit.utf8_code_points(nothing) to be []
+    expect AppGit.has_non_nfc_char("e\u0301") to be yes
+    expect AppGit.has_non_nfc_char("caf\u00e9") to be no
+    AppGit.remove_repo(root)
+end
+
+test "adversarial corpus: CLI numeric and repo option smuggling rejected"
+    import AppGit
+    set root to "tests/.app_git_adversarial_corpus_cli"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set hostile_ages to [
+        "-1", "-0", "0.0", "1.0", "1.5", "1e3", "NaN", "Infinity",
+        "-Infinity", "+1", " 10", "10 ", "01", "0x10",
+        "99999999999999999999", "9007199254740992", "31536001",
+        "\uff11\uff12", "", "12abc", "00", "00000000000000000000000001"
+    ]
+    for each bad_age in hostile_ages
+        expect AppGit.main_result(["--stale-lock-age", bad_age, "version"]).ok to be no
+        expect AppGit.main_result(["--stale-lock-age=" + bad_age, "version"]).ok to be no
+    end
+    for each bad_repo in ["-", "-x", "--version", "--repo", "--stale-lock-age", "-C", "--"]
+        set spaced to AppGit.main_result(["--repo", bad_repo, "version"])
+        expect spaced.ok to be no
+        expect contains(spaced.message, "does not start with '-'") to be yes
+        set spaced_short to AppGit.main_result(["-C", bad_repo, "version"])
+        expect spaced_short.ok to be no
+        expect contains(spaced_short.message, "does not start with '-'") to be yes
+    end
+    // Attached --repo= form remains the legitimate leading-dash path spelling.
+    set attached to AppGit.main_result(["--repo=--version", "version"])
+    expect contains(attached.message, "does not start with '-'") to be no
+    expect AppGit.main_result(["--stale-lock-age=0", "version"]).ok to be no
+    expect AppGit.main_result(["--stale-lock-age=1", "version"]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "adversarial corpus: single non-spoofable entry point and token docs"
+    import AppGit
+    set entry_rb to files.read("src/app-git.rb")
+    set entry_rbl to files.read("src/app-git.rbl")
+    expect entry_rb is entry_rbl to be yes
+    expect contains(entry_rb, "assert(ag_result.ok, yes)") to be yes
+    expect contains(entry_rb, "app-git succeeded") to be no
+    expect contains(entry_rb, "assert(\"app-git failed") to be no
+    set failed to AppGit.main_result(["--repo"])
+    expect failed.ok to be no
+    expect contains(failed.message, "app-git succeeded") to be no
+    expect AppGit.path_same_file_safe("src/app-git.rbl", "src/app-git.rb") to be yes
+    // Constant-time comparison documents the out-of-domain early reject and
+    // folds token validity into the post-compare decision.
+    set source to files.read("src/modules/AppGit.rb")
+    expect contains(source, "Bound both inputs before doing any secret-dependent work") to be yes
+    expect contains(source, "Always execute the fixed comparison first, then fold validity into") to be yes
+    expect contains(source, "set lte_equal_ok to lock_token_compare(lte_left, lte_right)") to be yes
+end

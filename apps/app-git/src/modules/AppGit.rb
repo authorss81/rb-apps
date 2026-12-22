@@ -5906,12 +5906,14 @@ module AppGit
                 end
             end
             if ucp_valid is no then
-                append("ucp_points", -1)
-                set ucp_index to ucp_index + 1
-            else
-                append("ucp_points", ucp_cp)
-                set ucp_index to ucp_index + 1 + ucp_need
+                // Fail closed on any malformed sequence (truncated, overlong,
+                // surrogate, continuation-as-lead, or >U+10FFFF): return
+                // nothing so callers reject instead of decoding -1 placeholders
+                // that could alias a replacement character on collision keys.
+                give back nothing
             end
+            append("ucp_points", ucp_cp)
+            set ucp_index to ucp_index + 1 + ucp_need
             end
         end
         give back ucp_points
@@ -6643,6 +6645,11 @@ module AppGit
             give back ""
         end
         set unt_cps to utf8_code_points(unt_text)
+        if not is_list(unt_cps) then
+            // utf8_code_points fails closed on malformed UTF-8; callers must
+            // reject invalid text before normalizing. Never crash on nothing.
+            give back ""
+        end
         give back unicode_text_from_cps(unicode_nfc_normalize_cps(unt_cps))
     end
 
@@ -6661,11 +6668,30 @@ module AppGit
         give back collections.put(lkp_map, lkp_key, yes)
     end
 
+    to map_value_checked(mvc_map, mvc_key)
+        // collections.get returns a wrapper record for defaultdict maps, but
+        // plain maps and future core versions may return nothing or a record
+        // without a value field. Never dereference .value without a guard.
+        if not is_record(mvc_map) then
+            give back nothing
+        end
+        try
+            set mvc_entry to collections.get(mvc_map, mvc_key)
+            if is_record(mvc_entry) then
+                set mvc_value to mvc_entry.value
+                give back mvc_value
+            end
+        catch error
+            give back nothing
+        end
+        give back nothing
+    end
+
     to lookup_has(lkh_map, lkh_key)
         if not is_record(lkh_map) then
             give back no
         end
-        if collections.get(lkh_map, lkh_key).value is yes then
+        if map_value_checked(lkh_map, lkh_key) is yes then
             give back yes
         end
         give back no
@@ -6679,7 +6705,7 @@ module AppGit
         if not is_record(lkg_map) then
             give back nothing
         end
-        set lkg_value to collections.get(lkg_map, lkg_key).value
+        set lkg_value to map_value_checked(lkg_map, lkg_key)
         if lkg_value is no or lkg_value is nothing then
             give back nothing
         end
@@ -7756,6 +7782,93 @@ module AppGit
         give back yes
     end
 
+    to path_chain_snapshot(pcs_target)
+        // Pin the realpath identity of every ancestor directory between the
+        // target's parent and the filesystem root (or "." for relative paths).
+        // Checkout and temp staging re-verify this chain around every create,
+        // rename and delete so an observable ancestor swap/directory swap is
+        // rejected even when the immediate parent lstat is unchanged.
+        if not is_text(pcs_target) or pcs_target is "" then
+            give back {ok: no, entries: [], message: "Target path is invalid."}
+        end
+        set pcs_entries to []
+        set pcs_current to pcs_target
+        set pcs_steps to 0
+        while pcs_steps < 4096
+            set pcs_steps to pcs_steps + 1
+            set pcs_parent_result to nothing
+            try
+                set pcs_parent_result to path.parent(pcs_current)
+            catch error
+                give back {ok: no, entries: [], message: "Cannot inspect ancestor of: " + pcs_target}
+            end
+            if pcs_parent_result is nothing then
+                break
+            end
+            set pcs_parent to to_text(pcs_parent_result)
+            if pcs_parent is "" or pcs_parent is "." or pcs_parent is pcs_current then
+                break
+            end
+            set pcs_stat to path_lstat_safe(pcs_parent)
+            if pcs_stat is nothing then
+                give back {ok: no, entries: [], message: "Missing ancestor directory: " + pcs_parent}
+            end
+            if pcs_stat.is_symlink is yes or pcs_stat.kind is "symlink" then
+                give back {ok: no, entries: [], message: "Refusing symlinked ancestor directory: " + pcs_parent}
+            end
+            if not is_text(pcs_stat.kind) or pcs_stat.kind is not "directory" then
+                give back {ok: no, entries: [], message: "Ancestor is not a directory: " + pcs_parent}
+            end
+            set pcs_real to path_realpath_safe(pcs_parent)
+            if pcs_real is nothing then
+                give back {ok: no, entries: [], message: "Cannot resolve ancestor directory: " + pcs_parent}
+            end
+            if path_same_file_safe(pcs_parent, pcs_real) is no then
+                give back {ok: no, entries: [], message: "Ancestor identity changed while resolving: " + pcs_parent}
+            end
+            set pcs_entries to push(pcs_entries, {path: pcs_parent, real: pcs_real})
+            set pcs_current to pcs_parent
+            if pcs_parent is "/" then
+                break
+            end
+        end
+        if pcs_steps >= 4096 then
+            give back {ok: no, entries: [], message: "Ancestor chain exceeds the maximum depth."}
+        end
+        give back {ok: yes, entries: pcs_entries, message: ""}
+    end
+
+    to path_chain_unchanged(pcu_snap)
+        if not is_record(pcu_snap) then
+            give back no
+        end
+        if pcu_snap.ok is not yes then
+            give back no
+        end
+        if not is_list(pcu_snap.entries) then
+            give back no
+        end
+        for each pcu_entry in pcu_snap.entries
+            set pcu_stat to path_lstat_safe(pcu_entry.path)
+            if pcu_stat is nothing then
+                give back no
+            end
+            if pcu_stat.is_symlink is yes or pcu_stat.kind is "symlink" then
+                give back no
+            end
+            if not is_text(pcu_stat.kind) or pcu_stat.kind is not "directory" then
+                give back no
+            end
+            if path_realpath_safe(pcu_entry.path) is not pcu_entry.real then
+                give back no
+            end
+            if path_same_file_safe(pcu_entry.path, pcu_entry.real) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to path_snapshot_pinned(psp_path)
         set psp_real to path_realpath_safe(psp_path)
         if psp_real is nothing then
@@ -7952,6 +8065,10 @@ module AppGit
         if path_parent_unchanged(wtv_parent_snap, wtv_path) is no then
             give back no
         end
+        set wtv_chain_snap to path_chain_snapshot(wtv_canonical)
+        if wtv_chain_snap.ok is no or path_chain_unchanged(wtv_chain_snap) is no then
+            give back no
+        end
         set wtv_created to no
         try
             // create_exclusive uses exclusive creation (O_CREAT|O_EXCL), so a
@@ -7968,6 +8085,10 @@ module AppGit
             give back no
         end
         if path_parent_unchanged(wtv_parent_snap, wtv_path) is no then
+            temp_cleanup(wtv_canonical)
+            give back no
+        end
+        if path_chain_unchanged(wtv_chain_snap) is no then
             temp_cleanup(wtv_canonical)
             give back no
         end
@@ -8830,7 +8951,15 @@ module AppGit
     end
 
     to json_key_literal_text(jkl_literal)
-        if not is_text(jkl_literal) or length(jkl_literal) < 2 then
+        // Decode every object key with the same json.parse routine the
+        // document parser uses so escape sequences, surrogate pairs and raw
+        // text produce byte-identical dedupe keys. For literals without a
+        // backslash the interior bytes are already the parsed key; validate
+        // them for UTF-8 before returning and fail closed on any doubt.
+        if not is_text(jkl_literal) then
+            give back nothing
+        end
+        if length(jkl_literal) < 2 or not starts_with(jkl_literal, "\"") or not ends_with(jkl_literal, "\"") then
             give back nothing
         end
         if contains(jkl_literal, "\\") then
@@ -8843,9 +8972,16 @@ module AppGit
             if not is_text(jkl_value) then
                 give back nothing
             end
+            if has_invalid_utf8(jkl_value) then
+                give back nothing
+            end
             give back jkl_value
         end
-        give back text.slice(jkl_literal, 1, length(jkl_literal) - 2)
+        set jkl_raw to text.slice(jkl_literal, 1, length(jkl_literal) - 2)
+        if has_invalid_utf8(jkl_raw) then
+            give back nothing
+        end
+        give back jkl_raw
     end
 
     to json_bare_number_problem(jbn_bare)
@@ -8946,7 +9082,13 @@ module AppGit
                                     give back {ok: no, message: "JSON input has an invalid object key."}
                                 end
                                 set jsb_scope to jsb_scope_stack[length(jsb_scope_stack) - 1]
-                                if collections.get(jsb_scope, jsb_key).value is yes then
+                                if jsb_key is nothing then
+                                    give back {ok: no, message: "JSON input has an invalid object key."}
+                                end
+                                if has_invalid_utf8(jsb_key) then
+                                    give back {ok: no, message: "JSON input has an invalid object key."}
+                                end
+                                if map_value_checked(jsb_scope, jsb_key) is yes then
                                     give back {ok: no, message: "JSON input contains a duplicate object key."}
                                 end
                                 set jsb_scope to collections.put(jsb_scope, jsb_key, yes)
@@ -13584,7 +13726,13 @@ module AppGit
             set bce_end to bce_i
             set bce_has_type to no
             set bce_actual to ""
-            while bce_end < length(bce_sorted) and bce_sorted[bce_end].key is bce_key
+            // Redblue evaluates both operands of 'and' eagerly, so indexing
+            // bce_sorted[bce_end] must be guarded by a parent loop rather than
+            // combined with the bounds check in one condition.
+            while bce_end < length(bce_sorted)
+                if bce_sorted[bce_end].key is not bce_key then
+                    break
+                end
                 if bce_sorted[bce_end].kind is "type" then
                     set bce_has_type to yes
                     set bce_actual to bce_sorted[bce_end].type
@@ -14339,6 +14487,11 @@ module AppGit
                 set cko_rb to rollback_checkout_state([], cko_removed, "", no, "")
                 give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout stale-file parent changed identity before removal: " + cko_stale_item.full + rollback_suffix(cko_rb)}
             end
+            set cko_stale_chain_snap to path_chain_snapshot(cko_stale_item.full)
+            if cko_stale_chain_snap.ok is no or path_chain_unchanged(cko_stale_chain_snap) is no then
+                set cko_rb to rollback_checkout_state([], cko_removed, "", no, "")
+                give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout stale-file ancestor chain is unsafe before removal: " + cko_stale_item.full + rollback_suffix(cko_rb)}
+            end
             if remove_if_exists(cko_stale_item.full) is no then
                 set cko_rb to rollback_checkout_state([], cko_removed, "", no, "")
                 give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot remove stale file " + cko_stale_item.full + rollback_suffix(cko_rb)}
@@ -14346,6 +14499,10 @@ module AppGit
             if path_parent_unchanged(cko_stale_parent_snap, cko_stale_item.full) is no or path_has_symlink_ancestor(cko_stale_item.full) then
                 set cko_rb to rollback_checkout_state([], cko_removed, "", no, "")
                 give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout stale-file parent changed identity during removal: " + cko_stale_item.full + rollback_suffix(cko_rb)}
+            end
+            if path_chain_unchanged(cko_stale_chain_snap) is no then
+                set cko_rb to rollback_checkout_state([], cko_removed, "", no, "")
+                give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout stale-file ancestor chain changed identity during removal: " + cko_stale_item.full + rollback_suffix(cko_rb)}
             end
             set cko_removed to push(cko_removed, cko_stale_item)
         end
@@ -14385,6 +14542,11 @@ module AppGit
                 set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
                 give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout parent changed identity before staging: " + cko_item.full + rollback_suffix(cko_rb)}
             end
+            set cko_chain_snap to path_chain_snapshot(cko_item.full)
+            if cko_chain_snap.ok is no or path_chain_unchanged(cko_chain_snap) is no then
+                set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
+                give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout ancestor chain is unsafe before staging: " + cko_item.full + rollback_suffix(cko_rb)}
+            end
             set cko_tmp to unique_temp_path(cko_canonical, "checkout")
             if cko_tmp is "" then
                 set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
@@ -14393,6 +14555,11 @@ module AppGit
             if write_temp_verified(cko_tmp, cko_item.content) is no then
                 set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
                 give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot stage temporary file for " + cko_item.full + rollback_suffix(cko_rb)}
+            end
+            if path_chain_unchanged(cko_chain_snap) is no then
+                temp_cleanup(cko_tmp)
+                set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
+                give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout ancestor chain changed identity during staging: " + cko_item.full + rollback_suffix(cko_rb)}
             end
             set cko_tmp_snap to path_snapshot_pinned(cko_tmp)
             if cko_tmp_snap.ok is no then
@@ -14464,6 +14631,11 @@ module AppGit
                     set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
                     give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout parent changed identity immediately before rename: " + cko_item.full + rollback_suffix(cko_rb)}
                 end
+                if path_chain_unchanged(cko_chain_snap) is no then
+                    temp_cleanup(cko_tmp)
+                    set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
+                    give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout ancestor chain changed identity immediately before rename: " + cko_item.full + rollback_suffix(cko_rb)}
+                end
                 if path_snapshot_unchanged(cko_tmp_snap, cko_tmp) is no then
                     temp_cleanup(cko_tmp)
                     set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
@@ -14482,6 +14654,10 @@ module AppGit
             if path_parent_unchanged(cko_parent_snap, cko_item.full) is no or path_realpath_safe(cko_item.full) is not cko_canonical then
                 set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
                 give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout destination identity changed during write: " + cko_item.full + rollback_suffix(cko_rb)}
+            end
+            if path_chain_unchanged(cko_chain_snap) is no then
+                set cko_rb to rollback_checkout_state(cko_done, cko_removed, "", no, "")
+                give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout ancestor chain changed identity during write: " + cko_item.full + rollback_suffix(cko_rb)}
             end
             set cko_installed_read to read_regular_file_bounded(cko_item.full, MAX_OBJECT_RECORD_BYTES)
             if cko_installed_read.ok is no then
@@ -15385,6 +15561,40 @@ module AppGit
             set vbt_empty.message to vbt_ref_errors[0]
             give back vbt_empty
         end
+        set vbt_index_result to json_parse_bounded(vbt_parsed.index, MAX_INDEX_BYTES)
+        if vbt_index_result.ok is no then
+            set vbt_empty.message to "Bundle index is not valid JSON: " + vbt_index_result.message
+            give back vbt_empty
+        end
+        set vbt_index to vbt_index_result.value
+        if not is_list(vbt_index) then
+            set vbt_empty.message to "Bundle index must be a list."
+            give back vbt_empty
+        end
+        if length(vbt_index) > MAX_TREE_ENTRIES then
+            set vbt_empty.message to "Bundle index has too many entries."
+            give back vbt_empty
+        end
+        set vbt_index_checks to []
+        for each vbt_entry in vbt_index
+            set vbt_checked to index_entry_valid(vbt_entry)
+            if vbt_checked.ok is no then
+                set vbt_empty.message to "Bundle index has an invalid entry: " + vbt_checked.message
+                give back vbt_empty
+            end
+            set vbt_entry_kind to tree_kind(vbt_entry.mode)
+            append("vbt_index_checks", {key: vbt_entry.id, kind: "check", expected: vbt_entry_kind, missing_message: "Bundle index points to a missing object: " + vbt_entry.path, wrong_message: "", wrong_type_prefix: "Bundle index entry '" + vbt_entry.path + "' expects " + vbt_entry_kind + " but points to ", wrong_type_suffix: ": " + vbt_entry.id})
+        end
+        set vbt_set_checked to index_entry_set_validate(vbt_index)
+        if vbt_set_checked.ok is no then
+            set vbt_empty.message to "Bundle index has a " + vbt_set_checked.message
+            give back vbt_empty
+        end
+        set vbt_index_errors to bundle_checks_errors(vbt_index_checks, vbt_types)
+        if length(vbt_index_errors) > 0 then
+            set vbt_empty.message to vbt_index_errors[0]
+            give back vbt_empty
+        end
         set vbt_head_raw to vbt_parsed.head
         set vbt_head_checked to validate_head_target_strict(vbt_head_raw)
         if vbt_head_checked.ok is no then
@@ -15443,40 +15653,6 @@ module AppGit
                 set vbt_empty.message to "Bundle detached HEAD does not point to a commit: " + vbt_head
                 give back vbt_empty
             end
-        end
-        set vbt_index_result to json_parse_bounded(vbt_parsed.index, MAX_INDEX_BYTES)
-        if vbt_index_result.ok is no then
-            set vbt_empty.message to "Bundle index is not valid JSON: " + vbt_index_result.message
-            give back vbt_empty
-        end
-        set vbt_index to vbt_index_result.value
-        if not is_list(vbt_index) then
-            set vbt_empty.message to "Bundle index must be a list."
-            give back vbt_empty
-        end
-        if length(vbt_index) > MAX_TREE_ENTRIES then
-            set vbt_empty.message to "Bundle index has too many entries."
-            give back vbt_empty
-        end
-        set vbt_index_checks to []
-        for each vbt_entry in vbt_index
-            set vbt_checked to index_entry_valid(vbt_entry)
-            if vbt_checked.ok is no then
-                set vbt_empty.message to "Bundle index has an invalid entry: " + vbt_checked.message
-                give back vbt_empty
-            end
-            set vbt_entry_kind to tree_kind(vbt_entry.mode)
-            append("vbt_index_checks", {key: vbt_entry.id, kind: "check", expected: vbt_entry_kind, missing_message: "Bundle index points to a missing object: " + vbt_entry.path, wrong_message: "", wrong_type_prefix: "Bundle index entry '" + vbt_entry.path + "' expects " + vbt_entry_kind + " but points to ", wrong_type_suffix: ": " + vbt_entry.id})
-        end
-        set vbt_set_checked to index_entry_set_validate(vbt_index)
-        if vbt_set_checked.ok is no then
-            set vbt_empty.message to "Bundle index has a " + vbt_set_checked.message
-            give back vbt_empty
-        end
-        set vbt_index_errors to bundle_checks_errors(vbt_index_checks, vbt_types)
-        if length(vbt_index_errors) > 0 then
-            set vbt_empty.message to vbt_index_errors[0]
-            give back vbt_empty
         end
         give back {ok: yes, bundle: vbt_parsed, ids: vbt_ids, refs: vbt_refs, index: vbt_index, head: vbt_head, count: length(vbt_ids), message: ""}
     end
@@ -17353,8 +17529,12 @@ module AppGit
                     set vfr_errors to push(vfr_errors, "Ref points to missing object: " + vfr_ref.name + " -> " + vfr_ref.id)
                 else if starts_with(vfr_ref.name, "refs/heads/") then
                     set vfr_ref_read to read_object_lenient(vfr_repo, vfr_ref.id)
-                    if vfr_ref_read.ok is yes and vfr_ref_read.obj.type is not OBJECT_COMMIT then
-                        set vfr_errors to push(vfr_errors, "Branch ref " + vfr_ref.name + " points to a " + vfr_ref_read.obj.type + " instead of a commit: " + vfr_ref.id)
+                    if vfr_ref_read.ok is yes then
+                        // 'and' is eager in Redblue; never dereference obj in
+                        // the same condition that checks ok.
+                        if vfr_ref_read.obj.type is not OBJECT_COMMIT then
+                            set vfr_errors to push(vfr_errors, "Branch ref " + vfr_ref.name + " points to a " + vfr_ref_read.obj.type + " instead of a commit: " + vfr_ref.id)
+                        end
                     end
                 end
             end
@@ -17393,8 +17573,10 @@ module AppGit
                     set vfr_errors to push(vfr_errors, "HEAD ref points to missing object: " + vfr_head_raw + " -> " + vfr_head_ref.id)
                 else
                     set vfr_head_read to read_object_lenient(vfr_repo, vfr_head_ref.id)
-                    if vfr_head_read.ok is yes and vfr_head_read.obj.type is not OBJECT_COMMIT then
-                        set vfr_errors to push(vfr_errors, "HEAD ref " + vfr_head_raw + " points to a " + vfr_head_read.obj.type + " instead of a commit: " + vfr_head_ref.id)
+                    if vfr_head_read.ok is yes then
+                        if vfr_head_read.obj.type is not OBJECT_COMMIT then
+                            set vfr_errors to push(vfr_errors, "HEAD ref " + vfr_head_raw + " points to a " + vfr_head_read.obj.type + " instead of a commit: " + vfr_head_ref.id)
+                        end
                     end
                 end
             end
@@ -17405,8 +17587,10 @@ module AppGit
                 set vfr_errors to push(vfr_errors, "Detached HEAD points to missing object: " + vfr_head_raw)
             else
                 set vfr_head_read to read_object_lenient(vfr_repo, vfr_head_raw)
-                if vfr_head_read.ok is yes and vfr_head_read.obj.type is not OBJECT_COMMIT then
-                    set vfr_errors to push(vfr_errors, "Detached HEAD points to a " + vfr_head_read.obj.type + " instead of a commit: " + vfr_head_raw)
+                if vfr_head_read.ok is yes then
+                    if vfr_head_read.obj.type is not OBJECT_COMMIT then
+                        set vfr_errors to push(vfr_errors, "Detached HEAD points to a " + vfr_head_read.obj.type + " instead of a commit: " + vfr_head_raw)
+                    end
                 end
             end
         end
@@ -18413,6 +18597,14 @@ module AppGit
                 end
                 if not is_text(mna_arguments[mna_index + 1]) or trim(mna_arguments[mna_index + 1]) is "" then
                     set mna_problem to "Error: " + sanitize_cli_text(mna_token, 64) + " needs a non-empty directory."
+                    console.error(mna_problem)
+                    give back command_error(mna_problem)
+                end
+                if starts_with(mna_arguments[mna_index + 1], "-") then
+                    // Reject option-looking values in the space-separated form
+                    // so wrapper scripts cannot smuggle a flag into --repo/-C.
+                    // Use --repo=PATH (attached form) for a legitimate leading-dash path.
+                    set mna_problem to "Error: " + sanitize_cli_text(mna_token, 64) + " needs a directory that does not start with '-'."
                     console.error(mna_problem)
                     give back command_error(mna_problem)
                 end

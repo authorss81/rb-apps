@@ -17,6 +17,7 @@ edited by the app-git slice.
 | GIT-009 | [BLOCKED_BY_CORE] | app-git / stdlib files | No symlink-creation or chmod API exists. Checkout rejects `120000` symlink and `100755` executable entries during whole-tree preflight so neither a link target nor an executable bit is silently lost, and keeps executable `100755` mode representable in trees/indexes. |
 | GIT-010 | [BLOCKED_BY_CORE] | app-git / stdlib files | Core exposes path-based `path.lstat`, `path.realpath`, `path.same_file`, `files.create_exclusive`, `files.read`, `files.delete`, and `files.rename` but no no-follow open handle, `openat`/`renameat`/`unlinkat`, directory-relative descriptors, or handle-based `fstat`/read API. app-git performs pre/post lstat, canonical-path, parent-identity, and size/content checks for regular reads, proc pseudo-file reads, exclusive temp staging verification, lock/quarantine reads, and post-rename write readback, but a local attacker can still swap a path, parent directory, or symlink in the remaining check-to-syscall race window. |
 | GIT-011 | [BLOCKED_BY_CORE] | app-git / core concurrency | Core exposes no process-spawn, thread, signal, or shared-memory coordination primitives, so tests can exercise static symlink/non-regular fixtures and document the check-to-syscall TOCTOU window, but cannot deterministically run a concurrent attacker-loop race against path-based operations. The residual runtime race remains documented under GIT-010 and the capability report states `race_free: no`. |
+| GIT-012 | [BLOCKED_BY_CORE] | app-git / core boolean operators | `and` and `or` evaluate both operands eagerly (no short-circuiting), so `while i < length(xs) and xs[i] ...` raises an out-of-bounds error at the final iteration and `ok is yes and result.obj.type ...` dereferences `nothing` on failure. app-git restructures bounds-guarded indexing and nullable record dereferences into nested control flow; callers cannot rely on short-circuit semantics as in other languages. |
 
 Slice 2 hardening added no new core-language blockers beyond these existing
 file, crypto, concurrency, and exit-status gaps. Repair, durable rewrite
@@ -405,3 +406,13 @@ parent, canonical destination, and staged temp identity immediately before
 be eliminated with path-based `files.delete`/`files.rename`; core exposes no
 dirfd-relative `openat`/`unlinkat`/`renameat` or `O_NOFOLLOW` primitives, so
 full closure remains `[BLOCKED_BY_CORE]` under GIT-010.
+
+The app-fix-189 requeue regression pass fixes a core-semantics flaw in
+`bundle_checks_errors()`: `while bce_end < length(bce_sorted) and
+bce_sorted[bce_end].key is bce_key` relied on short-circuit `and`, which
+Redblue does not provide, and threw an out-of-bounds error on the final group
+of every bundle reference check. The loop now guards indexing with an outer
+bounds loop and explicit `break`, and `verify_repo()` nested checks avoid
+eager `obj` dereferences after `read_object_lenient` failures. This is recorded
+as GIT-012 `[BLOCKED_BY_CORE]`; regression tests cover empty, leading,
+trailing, and mixed reference groups plus end-to-end bundle validation.
