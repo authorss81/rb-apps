@@ -1,0 +1,112 @@
+// Review 15 hardening: transactional lock-aware repository removal,
+// advertised metadata limits reconciled with the JSON preflight budget, and
+// exact Unicode Script_Extensions boundary-mark validation.
+
+test "remove_repo refuses an active lock and keeps all metadata intact"
+    import AppGit
+    set root to "tests/.app_git_fix189_r15_remove_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "locked\n")
+    expect blob.ok to be yes
+    set before_objects to files.read(repo.objects_path)
+    set before_refs to files.read(repo.refs_path)
+    set before_head to files.read(repo.head_path)
+    set before_index to files.read(repo.index_path)
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    set lock_text to files.read(repo.lock_path)
+    set refused to AppGit.remove_repo(root)
+    expect refused.ok to be no
+    expect contains(refused.message, "locked") to be yes
+    expect files.read(repo.objects_path) to be before_objects
+    expect files.read(repo.refs_path) to be before_refs
+    expect files.read(repo.head_path) to be before_head
+    expect files.read(repo.index_path) to be before_index
+    expect files.read(repo.lock_path) to be lock_text
+    expect AppGit.verify_repo(repo).ok to be yes
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    expect AppGit.remove_repo(root).ok to be yes
+    expect files.exists(repo.objects_path) to be no
+    expect files.exists(repo.lock_path) to be no
+end
+
+test "remove_repo refuses symlinked metadata and leaves repository untouched"
+    import AppGit
+    set root to "tests/.app_git_fix189_r15_remove_symlink"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n")
+    expect blob.ok to be yes
+    set before_secret to files.read("tests/fixtures_symlink/secret.txt")
+    // The symlink fixture repository has a symlinked metadata leaf; removal
+    // must fail closed before deleting any valid metadata or following links.
+    set linked_root to "tests/fixtures_symlink/meta-root"
+    set linked_paths to AppGit.store_paths(linked_root)
+    set refused to AppGit.remove_repo(linked_root)
+    expect refused.ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be before_secret
+    expect files.exists(linked_paths.refs_path) to be yes
+    expect files.exists(linked_paths.head_path) to be yes
+    // A normal repository still removes transactionally with no quarantine
+    // leftovers and no lock file.
+    expect AppGit.remove_repo(root).ok to be yes
+    expect files.exists(repo.objects_path) to be no
+    expect files.exists(repo.lock_path) to be no
+    set leftovers to []
+    for each entry in path.list("tests")
+        if starts_with(entry, ".app_git_fix189_r15_remove_symlink.app-git-") and contains(entry, ".remove.") then
+            set leftovers to push(leftovers, entry)
+        end
+    end
+    expect length(leftovers) to be 0
+end
+
+test "boundary mark validation uses exact Unicode scripts across 128 blocks"
+    import AppGit
+    // Same-script pairs split by a 128-code-point block boundary are allowed.
+    expect AppGit.has_disallowed_boundary_mark("\u03b1\u0342") to be no
+    expect AppGit.has_disallowed_boundary_mark("\u0410\u0483") to be no
+    // Script-neutral Inherited marks may follow non-ASCII script bases.
+    expect AppGit.has_disallowed_boundary_mark("\u00e9\u0301") to be no
+    // Same-script pairs within one block and Indic NFC clusters stay valid.
+    expect AppGit.has_disallowed_boundary_mark("\u05d0\u05b4") to be no
+    expect AppGit.has_disallowed_boundary_mark("\u0627\u0651") to be no
+    expect AppGit.has_disallowed_boundary_mark("\u0915\u093f") to be no
+    expect AppGit.has_disallowed_boundary_mark("\u0e01\u0e31") to be no
+    expect AppGit.has_disallowed_boundary_mark("\u00e9\u0301") to be no
+    // Cross-script marks in the same 128-code-point block are rejected.
+    expect AppGit.has_disallowed_boundary_mark("\u0780\u07eb") to be yes
+    // Cross-script and cross-block mismatches are rejected.
+    expect AppGit.has_disallowed_boundary_mark("\u0915\u064b") to be yes
+    expect AppGit.has_disallowed_boundary_mark("\u03b1\u05b4") to be yes
+    expect AppGit.has_disallowed_boundary_mark("\u0627\u05b4") to be yes
+    expect AppGit.has_disallowed_boundary_mark("\u03e2\u0342") to be yes
+    expect AppGit.has_disallowed_boundary_mark("\u05d0\u064b") to be yes
+    expect AppGit.has_disallowed_boundary_mark("\u0915\u0e31") to be yes
+    // Standalone or punctuation-hosted marks remain rejected.
+    expect AppGit.has_disallowed_boundary_mark("\u093f") to be yes
+    expect AppGit.has_disallowed_boundary_mark("!\u093f") to be yes
+end
+
+test "advertised metadata limits never exceed the JSON preflight budget"
+    import AppGit
+    set advertised_limit to 4194304
+    set target to advertised_limit
+    set prefix to "{\"pad\":\""
+    set suffix to "\"}"
+    set pad_len to target - AppGit.text_byte_length(prefix) - AppGit.text_byte_length(suffix)
+    set pad to "0123456789abcdef"
+    while AppGit.text_byte_length(pad) < pad_len
+        set pad to pad + pad
+    end
+    set pad to text.slice(pad, 0, pad_len)
+    set doc to prefix + pad + suffix
+    expect AppGit.text_byte_length(doc) is target to be yes
+    set at_limit to AppGit.json_parse_bounded(doc, advertised_limit)
+    expect at_limit.ok to be yes
+    expect AppGit.text_byte_length(at_limit.value.pad) is pad_len to be yes
+    set over_limit to AppGit.json_parse_bounded(doc + " ", advertised_limit)
+    expect over_limit.ok to be no
+    expect contains(over_limit.message, "maximum size") to be yes
+end

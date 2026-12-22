@@ -1,0 +1,210 @@
+// Review 36 hardening: strict bundle format, cumulative work-tree memory
+// budgets, SHA-256 index ids, flat-index file/directory prefix collisions,
+// linear large-index/bundle validation, export size preflight, and lock token
+// redaction in CLI output.
+
+test "bundle restore requires exact format and preserves repository on rejection"
+    import AppGit
+    set root to "tests/.app_git_r36_bundle_format"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "keep\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <ada@example.test>", "keep", 1)
+    expect commit.ok to be yes
+    expect AppGit.update_head(repo, commit.id).ok to be yes
+    set before_objects to files.read(repo.objects_path)
+    set before_refs to files.read(repo.refs_path)
+    set before_index to files.read(repo.index_path)
+    set before_head to AppGit.head_commit(repo).id
+
+    set bad_format to AppGit.restore_bundle_text(repo, json.stringify({format: "other", version: 1, objects: before_objects, refs: "[]", head: commit.id, index: "[]"}), yes)
+    expect bad_format.ok to be no
+    expect contains(bad_format.message, "format") to be yes
+
+    set missing_format to AppGit.restore_bundle_text(repo, json.stringify({version: 1, objects: before_objects, refs: "[]", head: commit.id, index: "[]"}), yes)
+    expect missing_format.ok to be no
+    expect contains(missing_format.message, "format") to be yes
+
+    expect files.read(repo.objects_path) to be before_objects
+    expect files.read(repo.refs_path) to be before_refs
+    expect files.read(repo.index_path) to be before_index
+    expect AppGit.head_commit(repo).id to be before_head
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "index ids require lowercase SHA-256 and flat prefixes cannot collide"
+    import AppGit
+    set root to "tests/.app_git_r36_index_bounds"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "bounds\n")
+    set id to blob.id
+    set upper to "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    set short to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+    set long to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    for each bad_id in ["abc", short, long, upper]
+        expect AppGit.index_entry_valid({path: "ok.txt", id: bad_id, mode: "100644"}).ok to be no
+    end
+    expect AppGit.index_entry_valid({path: "ok.txt", id: id, mode: "100644"}).ok to be yes
+    expect AppGit.write_index(repo, [{path: "ok.txt", id: "abc", mode: "100644"}]).ok to be no
+    files.write(repo.index_path, json.stringify([{path: "ok.txt", id: "abc", mode: "100644"}]))
+    expect AppGit.read_index(repo).ok to be no
+
+    set prefix_order to AppGit.write_index(repo, [{path: "a", id: id, mode: "100644"}, {path: "a.txt", id: id, mode: "100644"}, {path: "a/b", id: id, mode: "100644"}])
+    expect prefix_order.ok to be no
+    expect contains(prefix_order.message, "file/directory path collision") to be yes
+    set prefix_case to AppGit.write_index(repo, [{path: "Dir", id: id, mode: "100644"}, {path: "dir/file.txt", id: id, mode: "100644"}])
+    expect prefix_case.ok to be no
+    expect contains(prefix_case.message, "file/directory path collision") to be yes
+    expect AppGit.write_index(repo, [{path: "a", id: id, mode: "100644"}, {path: "ab", id: id, mode: "100644"}, {path: "a.txt", id: id, mode: "100644"}]).ok to be yes
+
+    files.write(repo.index_path, json.stringify([{path: "dir", id: id, mode: "100644"}, {path: "dir/file.txt", id: id, mode: "100644"}]))
+    set bad_read to AppGit.read_index(repo)
+    expect bad_read.ok to be no
+    expect contains(bad_read.message, "file/directory path collision") to be yes
+
+    set built to AppGit.write_tree_from_files(repo, [{path: "x.txt", content: "x\n"}])
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <ada@example.test>", "bundle", 1)
+    expect commit.ok to be yes
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be yes
+    set parsed to json.parse(exported.text)
+    set bundle_prefix to json.stringify({format: parsed.format, version: parsed.version, objects: parsed.objects, refs: parsed.refs, head: parsed.head, index: json.stringify([{path: "dir", id: id, mode: "100644"}, {path: "dir/file.txt", id: id, mode: "100644"}])})
+    set checked_prefix to AppGit.validate_bundle_text(bundle_prefix)
+    expect checked_prefix.ok to be no
+    expect contains(checked_prefix.message, "file/directory path collision") to be yes
+    set bundle_short to json.stringify({format: parsed.format, version: parsed.version, objects: parsed.objects, refs: parsed.refs, head: parsed.head, index: json.stringify([{path: "ok.txt", id: "abc", mode: "100644"}])})
+    set checked_short to AppGit.validate_bundle_text(bundle_short)
+    expect checked_short.ok to be no
+    expect contains(checked_short.message, "SHA-256") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "work tree scan and rm enforce cumulative content budget"
+    import AppGit
+    set root to "tests/.app_git_r36_content_budget"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set big_unit to "b"
+    while AppGit.text_byte_length(big_unit) < 4194304
+        set big_unit to big_unit + big_unit
+    end
+    expect AppGit.text_byte_length(big_unit) to be 4194304
+    files.write(root + "/a.bin", big_unit)
+    files.write(root + "/b.bin", big_unit)
+    files.write(root + "/c.txt", "c")
+    set scan to AppGit.scan_work_tree(root)
+    expect scan.ok to be no
+    expect contains(scan.message, "cumulative size") to be yes
+
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set saved to AppGit.write_index(repo, [{path: "a.bin", id: id, mode: "100644"}, {path: "b.bin", id: id, mode: "100644"}, {path: "c.txt", id: id, mode: "100644"}])
+    expect saved.ok to be yes
+    set before_index to files.read(repo.index_path)
+    set removed to AppGit.run_command(root, ["rm", "a.bin", "b.bin", "c.txt"])
+    expect removed.ok to be no
+    expect contains(removed.message, "cumulative size") to be yes
+    expect files.exists(root + "/a.bin") to be yes
+    expect files.exists(root + "/b.bin") to be yes
+    expect files.exists(root + "/c.txt") to be yes
+    expect files.read(repo.index_path) to be before_index
+    AppGit.remove_repo(root)
+end
+
+test "large unique index and bundle reference validation is linear"
+    import AppGit
+    set root to "tests/.app_git_r36_large_unique"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set entries to []
+    set i to 0
+    while i < 3000
+        append("entries", {path: "dir/file-" + to_text(i) + ".txt", id: id, mode: "100644"})
+        set i to i + 1
+    end
+    set started to time_now().seconds
+    set written to AppGit.write_index(repo, entries)
+    expect written.ok to be yes
+    set read_back to AppGit.read_index(repo)
+    expect read_back.ok to be yes
+    expect length(read_back.entries) to be 3000
+    expect time_now().seconds - started < 10 to be yes
+    append("entries", {path: "dir/file-0.txt", id: id, mode: "100644"})
+    expect AppGit.write_index(repo, entries).ok to be no
+
+    set identity to {name: "Ada", email: "ada@example.test", time: 1}
+    set tree_entries to []
+    set object_lines to []
+    set tree_i to 0
+    while tree_i < 1000
+        set content to "v" + to_text(tree_i)
+        set blob_obj to {type: "blob", content: content}
+        set blob_id to AppGit.object_id(blob_obj)
+        set name to "file-" + to_text(tree_i) + ".txt"
+        append("tree_entries", {mode: "100644", name: name, id: blob_id})
+        append("object_lines", blob_id + " " + json.stringify(blob_obj))
+        set tree_i to tree_i + 1
+    end
+    set tree_entries to sort(tree_entries, "name")
+    set tree_obj to {type: "tree", entries: tree_entries}
+    set tree_id to AppGit.object_id(tree_obj)
+    append("object_lines", tree_id + " " + json.stringify(tree_obj))
+    set commit_obj to {type: "commit", tree: tree_id, parents: [], author: identity, committer: identity, message: "bundle"}
+    set commit_id to AppGit.object_id(commit_obj)
+    append("object_lines", commit_id + " " + json.stringify(commit_obj))
+    set bundle_text to json.stringify({format: "app-git-bundle", version: 1, objects: join(object_lines, "\n"), refs: json.stringify([{name: "refs/heads/main", id: commit_id}]), head: "refs/heads/main", index: "[]"})
+    set bundle_started to time_now().seconds
+    set checked to AppGit.validate_bundle_text(bundle_text)
+    expect checked.ok to be yes
+    expect checked.count to be 1002
+    expect time_now().seconds - bundle_started < 10 to be yes
+    AppGit.remove_repo(root)
+end
+
+test "bundle export preflight rejects escaped payload over size cap before writing"
+    import AppGit
+    set root to "tests/.app_git_r36_export_size"
+    AppGit.remove_repo(root)
+    set out to "tests/.app_git_r36_export_size.bundle"
+    if files.exists(out) then
+        files.delete(out)
+    end
+    set repo to AppGit.init(root).repo
+    set unit to "\""
+    while AppGit.text_byte_length(unit) < 2200000
+        set unit to unit + unit
+    end
+    set raw to text.slice(unit, 0, 2200000)
+    files.write(repo.objects_path, raw)
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be no
+    expect contains(exported.message, "maximum size") to be yes
+    set command to AppGit.run_command(root, ["bundle", out])
+    expect command.ok to be no
+    expect contains(command.message, "maximum size") to be yes
+    expect files.exists(out) to be no
+    AppGit.remove_repo(root)
+    if files.exists(out) then
+        files.delete(out)
+    end
+end
+
+test "CLI lock output does not disclose capability token"
+    import AppGit
+    set root to "tests/.app_git_r36_lock_token"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    set shown to AppGit.run_command(root, ["lock"])
+    expect shown.ok to be yes
+    expect contains(shown.output, "locked: yes") to be yes
+    expect contains(shown.output, "token:") to be no
+    expect contains(shown.output, acquired.token) to be no
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    AppGit.remove_repo(root)
+end

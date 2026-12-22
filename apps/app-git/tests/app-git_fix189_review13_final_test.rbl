@@ -1,0 +1,110 @@
+// Final review 13 hardening: lower the JSON scan budget, cover explicit
+// unterminated-string edge cases, fail closed on synthetic fallback-pid locks,
+// and validate object ids natively without interpreted byte loops.
+
+test "JSON preflight rejects unterminated strings including escape edges"
+    import AppGit
+    set cases to [
+        "\"",
+        "{\"a\":\"",
+        "{\"a\":\"unterminated\\\"",
+        "{\"a\":\"ends with slash\\",
+        "[\"unterminated\", \"still open",
+        "{\"a\":\"ok\",\"b\":\"unterminated"
+    ]
+    for each bad_json in cases
+        set checked to AppGit.json_parse_bounded(bad_json, 4096)
+        expect checked.ok to be no
+        expect contains(checked.message, "unterminated") to be yes
+    end
+    // A properly escaped closing quote is complete and still parses.
+    set valid to "{\"a\":\"escaped \\\" quote and slash \\\\\"}"
+    set valid_checked to AppGit.json_parse_bounded(valid, 4096)
+    expect valid_checked.ok to be yes
+    expect valid_checked.value.a to be "escaped \" quote and slash \\"
+end
+
+test "JSON preflight enforces the lowered scan budget before parsing"
+    import AppGit
+    set pad to "0123456789abcdef"
+    while AppGit.text_byte_length(pad) < 2097152
+        set pad to pad + pad
+    end
+    // Build an input just above the 4 MiB scan budget while passing the
+    // caller's much larger 64 MiB cap; it must fail on the fixed budget.
+    set oversized_body to pad + pad
+    set oversized_doc to "{\"pad\":\"" + oversized_body + "\"}"
+    expect AppGit.text_byte_length(oversized_doc) > 4194304 to be yes
+    set rejected to AppGit.json_parse_bounded(oversized_doc, 67108864)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "maximum size") to be yes
+
+    // A valid 2 MiB document remains within the lowered budget.
+    set valid_doc to "{\"pad\":\"" + pad + "\"}"
+    set accepted to AppGit.json_parse_bounded(valid_doc, 67108864)
+    expect accepted.ok to be yes
+    expect AppGit.text_byte_length(accepted.value.pad) to be AppGit.text_byte_length(pad)
+end
+
+test "fallback pid locks stay protected when proc identity is unreadable"
+    import AppGit
+    set root to "tests/.app_git_r13_fallback_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set trusted_proc to "tests/fixtures/review9_proc/trusted"
+    set hidden_proc to "tests/fixtures/review9_proc/hidden"
+    set missing_proc to "tests/fixtures/review9_proc/does_not_exist"
+    set now to floor(time_now().seconds)
+    set synthetic to AppGit.lock_payload(2147483647, "synthetic-token")
+    expect synthetic.pid is 2147483647 to be yes
+    expect synthetic.start to be ""
+    set forged to json.stringify({pid: 2147483647, time: now - 3600, app: "app-git", version: "0.3.0", token: "forged-fallback", start: "1"}) + "\n"
+    files.write(repo.lock_path, forged)
+
+    // Untrusted hidepid fixture and a missing proc root both fail closed.
+    set hidden_checked to AppGit.lock_status_with_proc(repo, 0, hidden_proc)
+    expect hidden_checked.exists to be yes
+    expect hidden_checked.valid to be yes
+    expect hidden_checked.probe_trusted to be no
+    expect hidden_checked.probe_complete to be no
+    expect hidden_checked.alive to be yes
+    expect hidden_checked.stale to be no
+
+    set missing_checked to AppGit.lock_status_with_proc(repo, 0, missing_proc)
+    expect missing_checked.exists to be yes
+    expect missing_checked.probe_available to be no
+    expect missing_checked.alive to be yes
+    expect missing_checked.stale to be no
+
+    // A normal synthetic lease carries no start marker, so even a trusted
+    // proc view cannot classify it as dead and forced unlock must refuse.
+    set no_marker to json.stringify({pid: 2147483647, time: now - 3600, app: "app-git", version: "0.3.0", token: "synthetic-token"}) + "\n"
+    files.write(repo.lock_path, no_marker)
+    set trusted_checked to AppGit.lock_status_with_proc(repo, 0, trusted_proc)
+    expect trusted_checked.alive to be yes
+    expect trusted_checked.stale to be no
+    set real_checked to AppGit.lock_status(repo, 0)
+    expect real_checked.alive to be yes
+    expect real_checked.stale to be no
+    set blocked to AppGit.acquire_lock_aged(repo, 60)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    set forced_unlock to AppGit.run_command(root, ["unlock", "--force"])
+    expect forced_unlock.ok to be no
+    expect contains(forced_unlock.message, "active lock") to be yes
+    expect files.read(repo.lock_path) to be no_marker
+    AppGit.remove_repo(root)
+end
+
+test "object id validation stays native and rejects whitespace and controls"
+    import AppGit
+    expect AppGit.object_id_hex_valid("abcdef0") to be yes
+    expect AppGit.object_id_hex_valid("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") to be yes
+    expect AppGit.object_id_sha256_valid("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") to be yes
+    for each bad in ["ABCDEF0", "abcdefg", "abcdef", "abcdef0\n", " abcdef0", "abcdef0 ", "abcdef0\u0000", "éabcdef0"]
+        expect AppGit.object_id_hex_valid(bad) to be no
+    end
+    for each bad in ["ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n", "é123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+        expect AppGit.object_id_sha256_valid(bad) to be no
+    end
+end

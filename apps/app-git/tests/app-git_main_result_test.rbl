@@ -32,7 +32,11 @@ test "main_result returns structured results for success and option errors"
     expect unknown_command.ok to be no
     expect contains(unknown_command.message, "Unknown command") to be yes
 
-    expect AppGit.main(["--repo", root, "version"]) to be nothing
-    expect AppGit.main(["--repo"]) to be nothing
+    set main_ok to AppGit.main(["--repo", root, "version"])
+    expect main_ok.ok to be yes
+    expect main_ok.output to be "app-git 0.3.0"
+    set main_fail to AppGit.main(["--repo"])
+    expect main_fail.ok to be no
+    expect contains(main_fail.message, "needs a directory") to be yes
     AppGit.remove_repo(root)
 end

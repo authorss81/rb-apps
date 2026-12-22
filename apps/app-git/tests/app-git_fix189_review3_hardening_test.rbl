@@ -1,0 +1,214 @@
+// Review 189 round 3 adversarial coverage: public path byte caps, linear
+// boundary-mark scanning, serialized tree/parent/object byte budgets, and
+// SHA-256-or-abbreviated-hex refs and detached HEAD ids.
+
+test "refs and detached HEAD reject arbitrary text and path-like ids"
+    import AppGit
+    set root to "tests/.app_git_fix189_r3_ref_ids"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada", "base", 1)
+
+    set bad_ids to ["../../etc/passwd", "foo bar", "refs/heads/main", "not-a-hash", "DEADBEEF", "ABCDEF0123456789", "deadbe", "0123456789abc\u0301de"]
+    for each bad in bad_ids
+        set checked to AppGit.validate_ref_id_strict(bad)
+        expect checked.ok to be no
+        expect contains(checked.message, "SHA-256") to be yes
+    end
+    // Persisted ref/HEAD metadata requires a canonical full SHA-256 id;
+    // transient abbreviation resolution is tested through the mutation APIs.
+    set short_ok to AppGit.validate_ref_id_strict("deadbeef")
+    expect short_ok.ok to be no
+    expect AppGit.validate_ref_id_strict(blob.id).ok to be yes
+
+    for each bad in bad_ids
+        if bad is not "refs/heads/main" then
+            set head_checked to AppGit.validate_head_target_strict(bad)
+            expect head_checked.ok to be no
+        end
+    end
+    expect AppGit.validate_head_target_strict("refs/heads/main").ok to be yes
+    expect AppGit.validate_head_target_strict("deadbeef").ok to be no
+    expect AppGit.validate_head_target_strict(commit.id).ok to be yes
+
+    // Writer paths must fail closed and leave existing metadata intact.
+    set before_refs to files.read(repo.refs_path)
+    expect AppGit.ref_set(repo, "refs/tags/bad", "../../etc/passwd").ok to be no
+    expect AppGit.ref_set(repo, "refs/tags/bad", "foo bar").ok to be no
+    expect AppGit.ref_set(repo, "refs/tags/bad", "ABCDEF0123456789").ok to be no
+    expect files.read(repo.refs_path) to be before_refs
+    set before_head to files.read(repo.head_path)
+    expect AppGit.set_head(repo, "../../etc/passwd").ok to be no
+    expect AppGit.set_head(repo, "foo bar").ok to be no
+    expect AppGit.set_head(repo, "ABCDEF0123456789").ok to be no
+    expect files.read(repo.head_path) to be before_head
+    AppGit.remove_repo(root)
+end
+
+test "oversized public targets fail byte caps before Unicode scans"
+    import AppGit
+    set marks to "\u0301"
+    while AppGit.text_byte_length(marks) <= 65600
+        set marks to marks + marks
+    end
+    expect AppGit.text_byte_length(marks) > 65536 to be yes
+    expect AppGit.has_disallowed_boundary_mark(marks) to be yes
+    set target to AppGit.safe_target_path({work_tree: "tests"}, marks)
+    expect target.ok to be no
+    expect contains(target.message, "maximum path length") to be yes
+
+    // Linear boundary scan: a long valid same-script mark run must return
+    // promptly instead of rescanning backwards over the whole run per mark.
+    set pad to "\u093f"
+    while AppGit.text_byte_length(pad) < 40000
+        set pad to pad + pad
+    end
+    set long_valid to "\u0915" + pad
+    expect AppGit.text_byte_length(long_valid) >= 39999 to be yes
+    expect AppGit.has_disallowed_boundary_mark(long_valid) to be no
+
+    set long_branch to "topic"
+    while AppGit.text_byte_length(long_branch) <= 1024
+        set long_branch to long_branch + "x"
+    end
+    expect AppGit.valid_branch_name(long_branch) to be no
+end
+
+test "tree serialization enforces entry and cumulative byte budgets"
+    import AppGit
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set one_entry to {mode: "100644", name: "a.txt", id: id}
+
+    // Build large repeated lists natively (via split/map) instead of
+    // quadratic one-at-a-time pushes.
+    set token_text to "x"
+    while length(token_text) < 200000
+        set token_text to token_text + "," + token_text
+    end
+    set tokens to text.split(token_text, ",")
+    expect length(tokens) > 100000 to be yes
+
+    set too_many to map(tokens, to(t) give back one_entry end)
+    set many_tree to {type: "tree", entries: too_many}
+    set many_valid to AppGit.object_valid(many_tree)
+    expect many_valid.ok to be no
+    expect contains(many_valid.message, "too many entries") to be yes
+    expect AppGit.tree_body(too_many) is nothing to be yes
+    expect AppGit.object_id(many_tree) to be ""
+
+    // A multi-thousand-entry tree whose serialized body crosses the 16 MB
+    // budget must be rejected during validation and never concatenated.
+    set long_name to "n"
+    while AppGit.text_byte_length(long_name) < 200
+        set long_name to long_name + long_name
+    end
+    set long_entry to {mode: "100644", name: long_name, id: id}
+    set long_entries to map(tokens, to(t) give back long_entry end)
+    expect AppGit.tree_body(long_entries) is nothing to be yes
+
+    set pad_raw to "p"
+    while AppGit.text_byte_length(pad_raw) < 4090
+        set pad_raw to pad_raw + pad_raw
+    end
+    set pad_name to text.slice(pad_raw, 0, 4090)
+    set huge_tokens to take(tokens, 4100)
+    set huge_entries to map(enumerate(huge_tokens), to(p) give back {mode: "100644", name: pad_name + to_text(p[0]), id: id} end)
+    set huge_tree to {type: "tree", entries: huge_entries}
+    set huge_valid to AppGit.object_valid(huge_tree)
+    expect huge_valid.ok to be no
+    expect contains(huge_valid.message, "maximum size") to be yes
+    expect AppGit.object_id(huge_tree) to be ""
+end
+
+test "commit parents and oversized blobs are bounded before payload building"
+    import AppGit
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set identity to {name: "Ada", email: "ada@example.test", time: 1}
+    set token_text to "x"
+    while length(token_text) < 200000
+        set token_text to token_text + "," + token_text
+    end
+    set tokens to text.split(token_text, ",")
+    set parent_list to map(tokens, to(t) give back id end)
+    expect length(parent_list) > 100000 to be yes
+    set huge_commit to {type: "commit", tree: id, parents: parent_list, author: identity, committer: identity, message: "msg"}
+    set huge_checked to AppGit.object_valid(huge_commit)
+    expect huge_checked.ok to be no
+    expect contains(huge_checked.message, "too many parents") to be yes
+    expect AppGit.commit_body(huge_commit) is nothing to be yes
+    expect AppGit.object_id(huge_commit) to be ""
+
+    set root to "tests/.app_git_fix189_r3_bounds"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n")
+    set real_tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    expect real_tree.ok to be yes
+    expect AppGit.write_commit(repo, real_tree.id, parent_list, "Ada", "msg", 1).ok to be no
+    expect files.exists(repo.objects_path) to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+
+    set big to "0123456789abcdef"
+    while AppGit.text_byte_length(big) <= 16777216
+        set big to big + big
+    end
+    set big_checked to AppGit.object_valid({type: "blob", content: big})
+    expect big_checked.ok to be no
+    expect contains(big_checked.message, "maximum size") to be yes
+    expect AppGit.object_id({type: "blob", content: big}) to be ""
+    expect AppGit.object_body({type: "blob", content: big}) is nothing to be yes
+    expect AppGit.object_payload({type: "blob", content: big}) to be ""
+    AppGit.remove_repo(root)
+end
+
+test "review3 json preflight linear on adversarial quotes and backslashes"
+    import AppGit
+    set backslashes to "["
+    while AppGit.text_byte_length(backslashes) < 50000
+        set backslashes to backslashes + "\\\\\\\""
+    end
+    set guard to AppGit.json_parse_bounded(backslashes, 131072)
+    expect guard.ok to be no
+    expect contains(guard.message, "unterminated") to be yes
+
+    // Escaped quotes and braces inside strings do not affect depth.
+    set nested_guard to AppGit.json_parse_bounded("{\"k\":\"a\\\"b\\\\c [ { ] }\", \"ok\": true}", 1024)
+    expect nested_guard.ok to be yes
+    expect nested_guard.value.ok to be yes
+end
+
+test "review3 large non-ascii bundle preflight is linear and bounded"
+    import AppGit
+    set chunk to "\u65e5\u672c\u8a9e\u00e9\u00e9\u00e9"
+    while AppGit.text_byte_length(chunk) < 40000
+        set chunk to chunk + chunk
+    end
+    set payload to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: "[]", pad: chunk})
+    set checked to AppGit.validate_bundle_text(payload)
+    // Unknown fields are tolerated or rejected by structure only after a
+    // bounded linear UTF-8 scan; either way non-ASCII does not materialize
+    // immutable code-point lists during preflight.
+    expect is_record(checked) to be yes
+    expect AppGit.has_invalid_utf8(chunk) to be no
+end
+
+test "review3 metadata reads reject symlinked lock and object index paths"
+    import AppGit
+    set root to "tests/.app_git_fix189_r3_readlinks"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set link_lock to "tests/fixtures_symlink/work/leak.txt"
+    set linked_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, object_index_path: repo.object_index_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: link_lock}
+    set lock_checked to AppGit.lock_status_with_proc(linked_repo, 0, "/proc")
+    expect lock_checked.exists to be yes
+    expect lock_checked.valid to be no
+    expect contains(lock_checked.message, "symlink") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+    set linked_index_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, object_index_path: link_lock, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path}
+    set index_checked to AppGit.read_object_index(linked_index_repo)
+    expect index_checked.ok to be no
+    expect contains(index_checked.message, "symlink") to be yes
+    expect AppGit.remove_repo(root).ok to be yes
+end

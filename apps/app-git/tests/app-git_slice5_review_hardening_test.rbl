@@ -47,8 +47,9 @@ test "save_refs rejects malformed duplicate and unloadable refs atomically"
     expect AppGit.save_refs(repo, [nothing]).ok to be no
     expect files.read(repo.refs_path) to be before
     // Dangling ids remain a low-level primitive that fsck can report.
-    expect AppGit.save_refs(repo, [{name: "refs/heads/dangling", id: "deadbeef"}]).ok to be yes
+    expect AppGit.save_refs(repo, [{name: "refs/heads/dangling", id: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}]).ok to be yes
     expect AppGit.load_refs(repo).ok to be yes
+    expect AppGit.save_refs(repo, [{name: "refs/heads/short", id: "deadbeef"}]).ok to be no
     expect AppGit.verify_repo(repo).ok to be no
     AppGit.remove_repo(root)
 end

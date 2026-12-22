@@ -1,0 +1,140 @@
+// Review 34 closure: absolute work-tree targets, metadata isolation for
+// subdirectory exports, duplicate commit parents and rev-list queue dedupe,
+// bounded constant-time comparison, and fail-closed executable checkout.
+
+test "absolute work-tree target is accepted and subdirectory exports are metadata isolated"
+    import AppGit
+    set root to "tests/fixtures/work"
+    set sub to root + "/nested"
+    for each path in [root + "/r34-a.txt", root + "/r34-b.txt", sub + "/r34-a.txt", sub + "/r34-b.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/r34-a.txt", "one\n")
+    expect AppGit.run_command(root, ["add", "r34-a.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "one", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set first_id to AppGit.head_commit(repo).id
+
+    // Passing the canonical work-tree path explicitly is accepted even though
+    // it is absolute, and anchors to the work-tree root.
+    set abs_safe to AppGit.safe_target_path(repo, root)
+    expect abs_safe.ok to be yes
+    expect abs_safe.path to be root
+    expect AppGit.safe_target_path(repo, root + "/").ok to be yes
+
+    files.write(root + "/r34-b.txt", "two\n")
+    expect AppGit.run_command(root, ["add", "r34-b.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "two", "--time", "2"]).ok to be yes
+    set second_id to AppGit.head_commit(repo).id
+    set head_before to files.read(repo.head_path)
+    set refs_before to files.read(repo.refs_path)
+    set index_before to files.read(repo.index_path)
+
+    // Exporting an older commit into a subdirectory must not prune root files,
+    // rewrite the root-relative index, or move HEAD.
+    set exported to AppGit.checkout(repo, first_id, "nested")
+    expect exported.ok to be yes
+    expect files.read(sub + "/r34-a.txt") to be "one\n"
+    expect files.exists(root + "/r34-b.txt") to be yes
+    expect files.read(repo.head_path) to be head_before
+    expect files.read(repo.refs_path) to be refs_before
+    expect files.read(repo.index_path) to be index_before
+    expect AppGit.head_commit(repo).id to be second_id
+
+    // The CLI follows the same isolated-export rule for --target subdirectories.
+    set cli_export to AppGit.run_command(root, ["checkout", first_id, "--target", "nested"])
+    expect cli_export.ok to be yes
+    expect AppGit.head_commit(repo).id to be second_id
+    expect files.read(repo.index_path) to be index_before
+    expect files.exists(root + "/r34-b.txt") to be yes
+    expect AppGit.run_command(root, ["checkout", "-b", "r34-export-branch", first_id, "--target", "nested"]).ok to be no
+    expect AppGit.ref_get(repo, "refs/heads/r34-export-branch").id to be nothing
+
+    // Explicit absolute work-tree root checkout succeeds and updates metadata.
+    set cli_abs to AppGit.run_command(root, ["checkout", first_id, "--target", root])
+    expect cli_abs.ok to be yes
+    expect files.read(root + "/r34-a.txt") to be "one\n"
+    expect files.exists(sub + "/r34-a.txt") to be yes
+
+    for each path in [root + "/r34-a.txt", root + "/r34-b.txt", sub + "/r34-a.txt", sub + "/r34-b.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "duplicate commit parents are rejected and rev-list deduplicates pending parents"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set ident to {name: "Ada", email: "ada@example.test", time: 1}
+    set blob to AppGit.write_blob(repo, "r34\n").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "r34.txt", id: blob}]).id
+    set base to AppGit.write_commit(repo, tree, [], "Ada <ada@example.test>", "base", 1)
+    expect base.ok to be yes
+
+    set dup_valid to AppGit.object_valid({type: "commit", tree: tree, parents: [base.id, base.id], author: ident, committer: ident, message: "dup"})
+    expect dup_valid.ok to be no
+    expect contains(dup_valid.message, "duplicate parent") to be yes
+    set dup_write to AppGit.write_commit(repo, tree, [base.id, base.id], "Ada <ada@example.test>", "dup", 2)
+    expect dup_write.ok to be no
+
+    set p1 to AppGit.write_commit(repo, tree, [base.id], "Ada <ada@example.test>", "p1", 2)
+    set p2 to AppGit.write_commit(repo, tree, [base.id], "Ada <ada@example.test>", "p2", 3)
+    set merge to AppGit.write_commit(repo, tree, [p1.id, p2.id], "Ada <ada@example.test>", "merge", 4)
+    expect merge.ok to be yes
+    set walked to AppGit.rev_list(repo, merge.id, nothing)
+    expect walked.ok to be yes
+    expect length(walked.ids) to be 4
+    expect walked.ids[0] to be merge.id
+    set source to files.read("src/modules/AppGit.rb")
+    expect contains(source, "lookup_has(rvl_queued, rvl_parent_candidate)") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "out-of-domain secret comparisons and executable checkout fail closed"
+    import AppGit
+    set long to "a"
+    while AppGit.text_byte_length(long) <= 256
+        set long to long + "a"
+    end
+    expect AppGit.constant_time_text_equal(long, long) to be no
+    expect AppGit.lock_token_valid(long) to be no
+    set source to files.read("src/modules/AppGit.rb")
+    expect contains(source, "hash_sha256(ctte_left)") to be no
+    expect contains(source, "ctte_left_digest") to be no
+
+    set root to "tests/fixtures/repo"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    for each name in ["r34-ok.txt", "r34-run.sh"]
+        for each base in [root, target]
+            if files.exists(base + "/" + name) then
+                files.delete(base + "/" + name)
+            end
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "r34\n").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "r34-ok.txt", id: blob}, {mode: "100755", name: "r34-run.sh", id: blob}])
+    expect tree.ok to be yes
+    set refused to AppGit.checkout_external(repo, tree.id, target)
+    expect refused.ok to be no
+    expect contains(refused.message, "executable") to be yes
+    expect files.exists(target + "/r34-ok.txt") to be no
+    expect files.exists(target + "/r34-run.sh") to be no
+    for each name in ["r34-ok.txt", "r34-run.sh"]
+        for each base in [root, target]
+            if files.exists(base + "/" + name) then
+                files.delete(base + "/" + name)
+            end
+        end
+    end
+    AppGit.remove_repo(root)
+end

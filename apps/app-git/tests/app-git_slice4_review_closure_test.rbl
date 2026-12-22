@@ -83,19 +83,19 @@ test "malformed JSON index values and duplicate aliases are rejected"
     set repo to AppGit.init(root).repo
     files.write(repo.index_path, json.stringify({value: "a-list"}))
     expect AppGit.read_index(repo).ok to be no
-    files.write(repo.index_path, json.stringify([{path: 7, id: "abc", mode: "100644"}]))
+    files.write(repo.index_path, json.stringify([{path: 7, id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: "100644"}]))
     expect AppGit.read_index(repo).ok to be no
     files.write(repo.index_path, json.stringify([{path: "a.txt", id: 7, mode: "100644"}]))
     expect AppGit.read_index(repo).ok to be no
-    files.write(repo.index_path, json.stringify([{path: "a.txt", id: "abc", mode: 7}]))
+    files.write(repo.index_path, json.stringify([{path: "a.txt", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: 7}]))
     expect AppGit.read_index(repo).ok to be no
-    files.write(repo.index_path, json.stringify([{path: "../escape.txt", id: "abc", mode: "100644"}]))
+    files.write(repo.index_path, json.stringify([{path: "../escape.txt", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: "100644"}]))
     expect AppGit.read_index(repo).ok to be no
     files.write(repo.index_path, json.stringify([{path: "ok.txt", id: "bad\u0007id", mode: "100644"}]))
     expect AppGit.read_index(repo).ok to be no
-    files.write(repo.index_path, json.stringify([{path: "\u0130.txt", id: "abc", mode: "100644"}, {path: "i.txt", id: "def", mode: "100644"}]))
+    files.write(repo.index_path, json.stringify([{path: "\u0130.txt", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: "100644"}, {path: "i.txt", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: "100644"}]))
     expect AppGit.read_index(repo).ok to be no
-    files.write(repo.index_path, json.stringify([{path: "ok.txt", id: "abc", mode: "100644"}]))
+    files.write(repo.index_path, json.stringify([{path: "ok.txt", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: "100644"}]))
     set parsed to AppGit.read_index(repo)
     expect parsed.ok to be yes
     expect length(parsed.entries) to be 1
@@ -138,7 +138,7 @@ test "checkout refuses symlinked targets and keeps work tree intact"
     expect built.ok to be yes
     set commit_id to AppGit.write_commit(repo, built.id, [], "Ada", "sym", 1).id
     set target to "tests/fixtures_symlink/work/linkdir"
-    set attempted to AppGit.checkout(repo, commit_id, target)
+    set attempted to AppGit.checkout_external(repo, commit_id, target)
     expect attempted.ok to be no
     expect contains(attempted.message, "symlink") to be yes
     expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"

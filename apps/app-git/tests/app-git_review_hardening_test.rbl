@@ -101,7 +101,7 @@ test "checkout preserves untracked files and does not prune external targets"
     // An external checkout target does not have a repository index, so files
     // outside the checked-out tree are never pruned.
     files.write(target + "/review-untracked.txt", "external keep\n")
-    set external to AppGit.checkout(repo, base, target)
+    set external to AppGit.checkout_external(repo, base, target)
     expect external.ok to be yes
     expect files.exists(target + "/review-keep.txt") to be yes
     expect files.read(target + "/review-untracked.txt") to be "external keep\n"

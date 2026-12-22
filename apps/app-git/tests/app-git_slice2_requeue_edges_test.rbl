@@ -92,10 +92,10 @@ test "main dispatches version and rejects malformed option values"
     set root to "tests/.app_git_requeue_main"
     AppGit.remove_repo(root)
     expect AppGit.run_command(root, ["init"]).ok to be yes
-    expect AppGit.main(["--repo", root, "version"]) to be nothing
-    expect AppGit.main(["--stale-lock-age=abc", "version"]) to be nothing
-    expect AppGit.main(["--stale-lock-age", "-3", "version"]) to be nothing
-    expect AppGit.main(["--repo"]) to be nothing
+    expect AppGit.main(["--repo", root, "version"]).ok to be yes
+    expect AppGit.main(["--stale-lock-age=abc", "version"]).ok to be no
+    expect AppGit.main(["--stale-lock-age", "-3", "version"]).ok to be no
+    expect AppGit.main(["--repo"]).ok to be no
     AppGit.remove_repo(root)
 end
 

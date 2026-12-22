@@ -1,0 +1,112 @@
+// Review 27 hardening: fail-closed byte limits for non-finite/invalid limits,
+// explicit option-presence tracking for empty --tree/IDs, strict write-tree
+// option tokens, duplicate --text rejection, and adversarial sanitizer caps.
+
+test "text_exceeds_bytes fails closed for invalid limits and non-text values"
+    import AppGit
+    set text to "abcdef"
+    expect AppGit.text_exceeds_bytes(text, 6) to be no
+    expect AppGit.text_exceeds_bytes(text, 5) to be yes
+    expect AppGit.text_exceeds_bytes(text, 0) to be yes
+    expect AppGit.text_exceeds_bytes(text, 8388608) to be no
+    for each bad_limit in [-1, 1.5, nothing, "6", yes]
+        expect AppGit.text_exceeds_bytes(text, bad_limit) to be yes
+    end
+    set nan to nothing
+    set inf to nothing
+    set neg_inf to nothing
+    try
+        set nan to 0.0 / 0.0
+        set inf to 1.0 / 0.0
+        set neg_inf to -1.0 / 0.0
+    catch non_finite_error
+        set nan to nothing
+    end
+    if nan is not nothing then
+        expect AppGit.text_exceeds_bytes(text, nan) to be yes
+        expect AppGit.text_exceeds_bytes(text, inf) to be yes
+        expect AppGit.text_exceeds_bytes(text, neg_inf) to be yes
+    end
+    for each bad_value in [nothing, 12, yes, ["a"]]
+        expect AppGit.text_exceeds_bytes(bad_value, 100) to be yes
+    end
+end
+
+test "sanitizer rejects or safely clamps non-finite negative fractional and non-number caps"
+    import AppGit
+    set nan to nothing
+    set inf to nothing
+    set neg_inf to nothing
+    try
+        set nan to 0.0 / 0.0
+        set inf to 1.0 / 0.0
+        set neg_inf to -1.0 / 0.0
+    catch non_finite_error
+        set nan to nothing
+    end
+    set caps to [-1, -100, 1.5, 0.5, nothing, "4", yes, ["4"]]
+    if nan is not nothing then
+        set caps to push(caps, nan)
+        set caps to push(caps, inf)
+        set caps to push(caps, neg_inf)
+    end
+    for each cap in caps
+        // Invalid caps fall back to bounded defaults, never unbounded slicing
+        // or looping, for both ASCII and multi-byte inputs.
+        expect AppGit.sanitize_cli_text("abcdef", cap) to be "abcdef"
+        expect AppGit.sanitize_cli_output("line1\nline2\tok", cap) to be "line1\nline2\tok"
+        expect AppGit.sanitize_cli_text("\u65e5\u672c\u8a9e", cap) to be "\u65e5\u672c\u8a9e"
+        set bounded to AppGit.sanitize_cli_text("abcdef", cap)
+        expect AppGit.text_byte_length(bounded) <= 65536 to be yes
+    end
+    expect AppGit.sanitize_cli_text("abcdef", 0) to be ""
+    expect AppGit.sanitize_cli_output("abcdef", 0) to be ""
+    expect AppGit.sanitize_cli_text(nothing, 100) to be "?"
+    expect AppGit.sanitize_cli_text(12, 100) to be "?"
+    // Extreme positive caps clamp to the documented maximum instead of
+    // driving unbounded allocation/iteration.
+    set huge to "ab"
+    while AppGit.text_byte_length(huge) < 200000
+        set huge to huge + huge
+    end
+    set huge_len to AppGit.text_byte_length(huge)
+    expect AppGit.text_byte_length(AppGit.sanitize_cli_text(huge, 9007199254740991)) to be huge_len
+    expect huge_len <= 8388608 to be yes
+    if nan is not nothing then
+        expect AppGit.text_byte_length(AppGit.sanitize_cli_text(huge, inf)) to be 256
+        expect AppGit.text_byte_length(AppGit.sanitize_cli_output(huge, nan)) to be 65536
+    end
+end
+
+test "CLI option sentinels reject explicit empty tree ids and malformed write-tree tokens"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/r27.txt", "hello\n")
+    set blob to AppGit.run_command(root, ["hash-object", "-w", "r27.txt"])
+    expect blob.ok to be yes
+    set tree to AppGit.run_command(root, ["write-tree", "--entry", "100644", "r27.txt", blob.output])
+    expect tree.ok to be yes
+    // Empty --tree must not be treated as absent or bypass the --staged conflict.
+    expect AppGit.run_command(root, ["commit", "--tree", "", "--staged", "-m", "bad"]).ok to be no
+    expect AppGit.run_command(root, ["commit", "--tree", "", "-m", "bad"]).ok to be no
+    expect AppGit.run_command(root, ["commit", "--tree", "--staged", "-m", "bad"]).ok to be no
+    expect AppGit.run_command(root, ["commit-tree", "", "-m", "bad"]).ok to be no
+    expect AppGit.run_command(root, ["ls-tree", ""]).ok to be no
+    expect AppGit.run_command(root, ["ls-tree", tree.output, ""]).ok to be no
+    // Unknown tokens and bare triplets are rejected rather than parsed as modes.
+    expect AppGit.run_command(root, ["write-tree", "--bogus", "100644", "r27.txt", blob.output]).ok to be no
+    expect AppGit.run_command(root, ["write-tree", "100644", "r27.txt", blob.output]).ok to be no
+    expect AppGit.run_command(root, ["write-tree", "--entry", "100644", "r27.txt", blob.output, "--bad"]).ok to be no
+    // Duplicate mutually exclusive --text options are rejected deterministically.
+    expect AppGit.run_command(root, ["hash-object", "--text", "one", "--text", "two"]).ok to be no
+    expect AppGit.run_command(root, ["hash-object", "--text", "one", "--text", "two", "-w"]).ok to be no
+    // Existing valid paths still work.
+    expect AppGit.run_command(root, ["hash-object", "--text", "one"]).ok to be yes
+    expect AppGit.run_command(root, ["commit-tree", tree.output, "-m", "ok"]).ok to be yes
+    AppGit.remove_repo(root)
+    if files.exists(root + "/r27.txt") then
+        files.delete(root + "/r27.txt")
+    end
+end

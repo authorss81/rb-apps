@@ -1,0 +1,165 @@
+// Review fix 189 adversarial coverage: bounded JSON structural guards,
+// serialization round-trips, oversized lock restoration, true NFC checking,
+// and full Unicode case folding collisions.
+
+test "record JSON guards enforce byte caps and nesting depth before parsing"
+    import AppGit
+    set deep to ""
+    set i to 0
+    while i < 70
+        set deep to deep + "["
+        set i to i + 1
+    end
+    set deep to deep + "0"
+    set i to 0
+    while i < 70
+        set deep to deep + "]"
+        set i to i + 1
+    end
+
+    // A string value containing braces and escaped quotes must not count
+    // toward nesting depth.
+    set quoted to "{\"content\":\"}} ]] [[ {{ \\\" }}}\", \"x\":1}"
+    set quoted_guard to AppGit.json_parse_bounded(quoted, 1024)
+    expect quoted_guard.ok to be yes
+    expect quoted_guard.value.x to be 1
+
+    set deep_record to "abcdef " + deep
+    set deep_parsed to AppGit.parse_object_line(deep_record)
+    expect deep_parsed.ok to be no
+    expect contains(deep_parsed.message, "nesting") to be yes
+
+    set layout to AppGit.object_db_layout("012345 " + deep + "\n")
+    expect length(layout.ids) to be 0
+
+    // Direct byte cap is checked before json.parse is attempted.
+    set long_text to "x"
+    while AppGit.text_byte_length(long_text) <= 256
+        set long_text to long_text + long_text
+    end
+    set capped to AppGit.json_parse_bounded("\"" + long_text + "\"", 64)
+    expect capped.ok to be no
+    expect contains(capped.message, "maximum size") to be yes
+
+    set root to "tests/.app_git_fix189_adv_json"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    files.write(repo.refs_path, deep)
+    set bad_refs to AppGit.load_refs(repo)
+    expect bad_refs.ok to be no
+    expect contains(bad_refs.message, "nesting") to be yes
+    files.write(repo.index_path, deep)
+    set bad_index to AppGit.read_index(repo)
+    expect bad_index.ok to be no
+    expect contains(bad_index.message, "nesting") to be yes
+    files.write(repo.object_index_path, deep)
+    set bad_obj_index to AppGit.read_object_index(repo)
+    expect bad_obj_index.ok to be no
+    expect contains(bad_obj_index.message, "nesting") to be yes
+    files.write(repo.lock_path, deep)
+    set bad_lock to AppGit.lock_status_with_proc(repo, 0, "/proc")
+    expect bad_lock.exists to be yes
+    expect bad_lock.valid to be no
+    files.delete(repo.lock_path)
+
+    set bad_bundle to AppGit.validate_bundle_text(deep)
+    expect bad_bundle.ok to be no
+    expect contains(bad_bundle.message, "nesting") to be yes
+    set bad_refs_bundle to AppGit.validate_bundle_text(json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: deep, head: "refs/heads/main", index: "[]"}))
+    expect bad_refs_bundle.ok to be no
+    expect contains(bad_refs_bundle.message, "nesting") to be yes
+    set bad_index_bundle to AppGit.validate_bundle_text(json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: deep}))
+    expect bad_index_bundle.ok to be no
+    expect contains(bad_index_bundle.message, "nesting") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "blob records with escaped unicode and control text round-trip exactly"
+    import AppGit
+    set root to "tests/.app_git_fix189_adv_blob"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set content to "line1 \"quoted\" \\ slash\n\ttab \u0001 control\ncaf\u00e9 😀\n"
+    expect AppGit.has_invalid_utf8(content) to be no
+    expect AppGit.object_valid({type: "blob", content: content}).ok to be yes
+    set written to AppGit.write_blob(repo, content)
+    expect written.ok to be yes
+    expect written.created to be yes
+    set readback to AppGit.read_blob(repo, written.id)
+    expect readback.ok to be yes
+    expect readback.content to be content
+    set layout to AppGit.object_db_layout(files.read(repo.objects_path))
+    expect length(layout.ids) to be 1
+    expect layout.ids[0] to be written.id
+    set index to AppGit.read_object_index(repo)
+    expect index.ok to be yes
+    expect index.present to be yes
+    expect index.ids[0] to be written.id
+    set again to AppGit.write_blob(repo, content)
+    expect again.ok to be yes
+    expect again.created to be no
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "quarantined oversized lock payload restores without clobbering"
+    import AppGit
+    set root to "tests/.app_git_fix189_adv_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set oversized to "0123456789abcdef"
+    while AppGit.text_byte_length(oversized) <= 65536
+        set oversized to oversized + oversized
+    end
+    set hold to root + "-lock.oversize-hold"
+    files.write(hold, oversized)
+    set bounded_restore to AppGit.restore_quarantined_path(repo.lock_path, hold)
+    expect bounded_restore.ok to be no
+    expect files.exists(hold) to be yes
+    expect files.exists(repo.lock_path) to be no
+    set restored to AppGit.restore_quarantined_path_any(repo.lock_path, hold)
+    expect restored.ok to be yes
+    expect files.exists(hold) to be no
+    expect files.read(repo.lock_path) to be oversized
+    files.delete(repo.lock_path)
+
+    files.write(hold, oversized)
+    files.write(repo.lock_path, "new-owner\n")
+    set blocked to AppGit.restore_quarantined_path_any(repo.lock_path, hold)
+    expect blocked.ok to be no
+    expect files.read(repo.lock_path) to be "new-owner\n"
+    expect files.exists(hold) to be yes
+    files.delete(hold)
+    files.delete(repo.lock_path)
+    AppGit.remove_repo(root)
+end
+
+test "true NFC accepts normalized Indic marks and full case folding catches collisions"
+    import AppGit
+    set indic to "\u0928\u092e\u0938\u094d\u0924\u0947"
+    expect AppGit.has_non_nfc_char("\u0915\u093f") to be no
+    expect AppGit.has_non_nfc_char(indic) to be no
+    expect AppGit.has_non_nfc_char("e\u0301") to be yes
+    expect AppGit.has_non_nfc_char("a\u0316\u0301") to be yes
+    expect AppGit.has_non_nfc_char("caf\u00e9") to be no
+
+    expect AppGit.path_collision_key("Stra\u00dfe") to be "strasse"
+    expect AppGit.path_collision_key("STRA\u1e9eE") to be "strasse"
+    expect AppGit.path_collision_key("\ufb01le") to be "file"
+    expect AppGit.path_collision_key("\ufb03") to be "ffi"
+    expect AppGit.path_collision_key("\u0130") to be "i"
+    expect AppGit.path_collision_key("\u03c2") to be AppGit.path_collision_key("\u03c3")
+
+    set root to "tests/.app_git_fix189_adv_unicode"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    expect AppGit.valid_branch_name(indic) to be yes
+    expect AppGit.valid_relative_path(indic + ".txt").ok to be yes
+    expect AppGit.write_tree(repo, [{mode: "100644", name: indic + ".txt", id: blob}]).ok to be yes
+    expect AppGit.write_index(repo, [{path: "dir/" + indic + ".txt", id: blob, mode: "100644"}]).ok to be yes
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "stra\u00dfe.txt", id: blob}, {mode: "100644", name: "STRASSE.txt", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "\ufb01le.txt", id: blob}, {mode: "100644", name: "file.txt", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "\u1e9e.txt", id: blob}, {mode: "100644", name: "ss.txt", id: blob}]).ok to be no
+    AppGit.remove_repo(root)
+end

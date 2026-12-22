@@ -1,0 +1,184 @@
+// Review 25 hardening: complete Unicode Cf sanitization/validation, strict
+// numeric parsers for index/proc data, sanitizer cap validation, set-level
+// tree collision/order checks, and adversarial filesystem-boundary coverage.
+
+test "format controls U+061C and U+13430 are rejected and sanitized end to end"
+    import AppGit
+    set egypt_cf to AppGit.unicode_text_from_cps([78896])
+    expect AppGit.has_control_char("a\u061cb") to be yes
+    expect AppGit.has_control_char("a" + egypt_cf + "b") to be yes
+    expect AppGit.has_control_char("a\u0600b") to be yes
+    expect AppGit.sanitize_cli_text("a\u061cb" + egypt_cf + "c", 100) to be "a?b?c"
+    expect AppGit.sanitize_cli_output("a\u061cb" + egypt_cf + "c\nok", 100) to be "a?b?c\nok"
+
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set identity to {name: "Ada", email: "ada@example.test", time: 1}
+    expect AppGit.object_valid({type: "commit", tree: id, parents: [], author: identity, committer: identity, message: "bad\u061c"}).ok to be no
+    expect AppGit.object_valid({type: "commit", tree: id, parents: [], author: identity, committer: identity, message: "bad" + egypt_cf}).ok to be no
+    expect AppGit.object_valid({type: "tree", entries: [{mode: "100644", name: "bad\u061c.txt", id: id}]}).ok to be no
+    expect AppGit.object_valid({type: "tree", entries: [{mode: "100644", name: "bad" + egypt_cf + ".txt", id: id}]}).ok to be no
+
+    set root to "tests/.app_git_fix189_r25_cf"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "bad\u061c.txt", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "bad" + egypt_cf + ".txt", id: blob}]).ok to be no
+    set cli_bad to AppGit.main_result(["--repo", root, "no-such\u061c-command"])
+    expect contains(cli_bad.message, "\u061c") to be no
+    expect contains(cli_bad.message, "?") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "strict uint parsing rejects non-canonical huge and non-finite text"
+    import AppGit
+    set bad to ["NaN", "Infinity", "-Infinity", "-0", "+1", " 1", "1 ", "1.0", "1.5", "1e3", "01", "0x10", "\uff11\uff12", "99999999999999999999", "9007199254740992", "", "12abc"]
+    for each value in bad
+        expect AppGit.parse_uint_text(value) to be nothing
+    end
+    expect AppGit.parse_uint_text(nothing) to be nothing
+    expect AppGit.parse_uint_text(12) to be nothing
+    expect AppGit.parse_uint_text("0") to be 0
+    expect AppGit.parse_uint_text("42") to be 42
+    expect AppGit.parse_uint_text("9007199254740991") to be 9007199254740991
+
+    set bad_pids to ["0 x", "NaN x", "Infinity x", "-1 x", "1.5 x", "99999999999999999999 x", "4294967296 x", "\uff11 x"]
+    for each stat in bad_pids
+        expect AppGit.proc_stat_pid(stat) to be nothing
+    end
+    expect AppGit.proc_stat_pid("123 4") to be 123
+
+    set good_stat to "1 (comm)"
+    set k to 0
+    while k < 19
+        set good_stat to good_stat + " 0"
+        set k to k + 1
+    end
+    expect AppGit.proc_stat_start_time(good_stat + " 12345") to be "12345"
+    set bad_times to ["NaN", "Infinity", "-1", "+1", "1.5", "01", "99999999999999999999"]
+    for each token in bad_times
+        expect AppGit.proc_stat_start_time(good_stat + " " + token) to be ""
+    end
+end
+
+test "malformed object index offsets lengths and JSON values fail closed"
+    import AppGit
+    set root to "tests/.app_git_fix189_r25_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "payload\n")
+    set bad_lines to [
+        blob.id + " NaN 10\n",
+        blob.id + " Infinity 10\n",
+        blob.id + " 1.5 10\n",
+        blob.id + " -1 10\n",
+        blob.id + " 99999999999999999999 10\n",
+        blob.id + " 4194305 10\n",
+        blob.id + " 0 4194305\n",
+        blob.id + " 0 99999999999999999999\n"
+    ]
+    for each line in bad_lines
+        files.write(repo.object_index_path, line)
+        set parsed to AppGit.read_object_index(repo)
+        expect parsed.ok to be no
+    end
+    files.write(repo.object_index_path, "{\"ids\":[\"" + blob.id + "\"],\"length\":1,\"offsets\":[1.5]}")
+    expect AppGit.read_object_index(repo).ok to be no
+    files.write(repo.object_index_path, "{\"ids\":[\"" + blob.id + "\"],\"length\":1,\"offsets\":[99999999999999999999]}")
+    expect AppGit.read_object_index(repo).ok to be no
+    files.write(repo.object_index_path, "{\"ids\":[\"" + blob.id + "\"],\"length\":99999999999999999999,\"offsets\":[0]}")
+    expect AppGit.read_object_index(repo).ok to be no
+    expect AppGit.write_object_index_state(repo, [blob.id], 4194305, [0]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "tree validation rejects unsorted duplicates aliases and path collisions"
+    import AppGit
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set unsorted to [{mode: "100644", name: "b.txt", id: id}, {mode: "100644", name: "a.txt", id: id}]
+    expect AppGit.object_valid({type: "tree", entries: unsorted}).ok to be no
+    expect contains(AppGit.object_valid({type: "tree", entries: unsorted}).message, "canonical") to be yes
+    expect AppGit.tree_body(unsorted) is nothing to be yes
+    expect AppGit.object_id({type: "tree", entries: unsorted}) to be ""
+
+    set colliding_trees to [
+        [{mode: "100644", name: "a", id: id}, {mode: "100644", name: "a", id: id}],
+        [{mode: "100644", name: "A.txt", id: id}, {mode: "100644", name: "a.TXT", id: id}],
+        [{mode: "100644", name: "a", id: id}, {mode: "100644", name: "a/b", id: id}],
+        [{mode: "120000", name: "link", id: id}, {mode: "40000", name: "link/b", id: id}]
+    ]
+    for each entries in colliding_trees
+        expect AppGit.object_valid({type: "tree", entries: entries}).ok to be no
+        expect AppGit.tree_body(entries) is nothing to be yes
+    end
+
+    set root to "tests/.app_git_fix189_r25_tree"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    set written to AppGit.write_tree(repo, [{mode: "100644", name: "b.txt", id: blob}, {mode: "100644", name: "a.txt", id: blob}])
+    expect written.ok to be yes
+    set read to AppGit.read_tree(repo, written.id)
+    expect read.ok to be yes
+    expect read.entries[0].name to be "a.txt"
+    expect read.entries[1].name to be "b.txt"
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a", id: blob}, {mode: "100644", name: "a", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a/b", id: blob}]).ok to be no
+    set inner to AppGit.write_tree(repo, [{mode: "100644", name: "file", id: blob}]).id
+    set outer to AppGit.write_tree(repo, [{mode: "100644", name: "a", id: blob}, {mode: "40000", name: "a", id: inner}])
+    expect outer.ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "sanitizer caps reject invalid values and handle zero and oversized caps"
+    import AppGit
+    expect AppGit.sanitize_cli_text("abcdef", 0) to be ""
+    expect AppGit.sanitize_cli_output("abcdef", 0.0) to be ""
+    // Invalid caps fall back to the default instead of corrupting slicing.
+    expect AppGit.sanitize_cli_text("abcdef", 1.5) to be "abcdef"
+    expect AppGit.sanitize_cli_text("abcdef", -5) to be "abcdef"
+    expect AppGit.sanitize_cli_text("abcdef", "3") to be "abcdef"
+    expect AppGit.sanitize_cli_text("abcdef", nothing) to be "abcdef"
+    expect AppGit.sanitize_cli_text(nothing, 10) to be "?"
+    expect AppGit.sanitize_cli_output("abcdef", 999999999999) to be "abcdef"
+    expect AppGit.sanitize_cli_text("\u65e5\u672c\u8a9e", 2) to be "\u65e5\u672c"
+end
+
+test "hostile symlink fixtures and capability report stay fail-closed"
+    import AppGit
+    set secret_before to files.read("tests/fixtures_symlink/secret.txt")
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/leak.txt", 1024).ok to be no
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/broken.txt", 1024).ok to be no
+    expect AppGit.temp_cleanup("tests/fixtures_symlink/work/leak.txt").ok to be no
+    expect AppGit.atomic_write_text("tests/fixtures_symlink/out/targetlink.txt", "pwned").ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be secret_before
+    expect files.read("tests/fixtures_symlink/out/targetlink.txt") to be "secret\n"
+
+    set meta_repo to AppGit.store_paths("tests/fixtures_symlink/meta-root")
+    expect AppGit.metadata_path_safe(meta_repo).ok to be no
+    expect AppGit.open_repo("tests/fixtures_symlink/meta-root").ok to be no
+    expect AppGit.write_blob(meta_repo, "pwned\n").ok to be no
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/meta-root/.app-git-objects", 1024).ok to be no
+
+    set repo_root to "tests/fixtures_symlink/work/linkdir"
+    set linked_repo to {root: repo_root, work_tree: repo_root, base: repo_root + "/.app-git", objects_path: repo_root + "/.app-git-objects", refs_path: repo_root + "/.app-git-refs", head_path: repo_root + "/.app-git-head", index_path: repo_root + "/.app-git-index", lock_path: repo_root + "/.app-git-lock", object_index_path: repo_root + "/.app-git-objects.idx"}
+    expect AppGit.metadata_path_safe(linked_repo).ok to be no
+    expect AppGit.atomic_write_text(linked_repo.objects_path, "x").ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be secret_before
+
+    set caps to AppGit.path_write_capabilities()
+    expect caps.ok to be yes
+    expect caps.race_free to be no
+    expect caps.descriptor_io to be no
+    expect caps.no_follow_open to be no
+    expect caps.dirfd_read to be no
+    expect caps.dirfd_delete to be no
+    expect caps.dirfd_rename to be no
+    expect caps.trusted_root_required to be yes
+    expect caps.owner_check to be no
+    expect caps.permission_check to be no
+    expect caps.blocker to be "GIT-010"
+    set lock_caps to AppGit.lock_protocol_capabilities()
+    expect lock_caps.non_cooperating_writer_protected to be no
+    expect lock_caps.blocker to be "GIT-004"
+end

@@ -1,0 +1,182 @@
+// Review 21 closure: miss-path object lookup scaling, anchored relative
+// checkout targets, cumulative checkout byte budgets, and repeated-subtree DAG
+// bounds.
+
+test "object misses short-circuit and abbreviated hits use one database parse"
+    import AppGit
+    set root to "tests/.app_git_fix189_r21_objects"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set first to AppGit.write_blob(repo, "first\n")
+    expect first.ok to be yes
+    // Populate a larger database so full-scan fallbacks are measurable.
+    set i to 0
+    while i < 80
+        set written to AppGit.write_blob(repo, "blob-" + to_text(i) + "\n")
+        expect written.ok to be yes
+        set i to i + 1
+    end
+    set missing to "0000000000000000000000000000000000000000000000000000000000000000"
+    set miss_read to AppGit.read_object(repo, missing)
+    expect miss_read.ok to be no
+    expect contains(miss_read.message, "Object not found") to be yes
+    set miss_blob to AppGit.read_blob(repo, missing)
+    expect miss_blob.ok to be no
+    expect contains(miss_blob.message, "Object not found") to be yes
+    // Unique abbreviation resolves to the stored object content.
+    set prefix to text.slice(first.id, 0, 12)
+    set hit to AppGit.read_object(repo, prefix)
+    expect hit.ok to be yes
+    expect hit.id to be first.id
+    expect hit.obj.content to be "first\n"
+    set hit_blob to AppGit.read_blob(repo, prefix)
+    expect hit_blob.ok to be yes
+    expect hit_blob.content to be "first\n"
+    // Prove the lookup shape with a parse probe: a full-id miss performs one
+    // database scan and an abbreviated hit performs one database parse.
+    set probe to root + "-parse.log"
+    files.write(probe, "")
+    set probe_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: repo.object_index_path, parse_probe: probe}
+    set probed_miss to AppGit.read_object(probe_repo, missing)
+    expect probed_miss.ok to be no
+    expect AppGit.bundle_count_objects(files.read(probe)) to be 1
+    files.write(probe, "")
+    set probed_hit to AppGit.read_object(probe_repo, prefix)
+    expect probed_hit.ok to be yes
+    expect probed_hit.id to be first.id
+    expect AppGit.bundle_count_objects(files.read(probe)) to be 1
+    // A forged index cannot make a missing id resolve, hide an existing id,
+    // or point an existing id at the wrong record.
+    files.write(repo.object_index_path, missing + " 0 10\n")
+    set forged_miss to AppGit.read_object(repo, missing)
+    expect forged_miss.ok to be no
+    expect contains(forged_miss.message, "Object not found") to be yes
+    expect AppGit.object_exists(repo, missing) to be no
+    set forged_hit to AppGit.read_object(repo, prefix)
+    expect forged_hit.ok to be yes
+    expect forged_hit.id to be first.id
+    files.write(repo.object_index_path, first.id + " 999999 10\n")
+    set stale_hit to AppGit.read_object(repo, first.id)
+    expect stale_hit.ok to be yes
+    expect stale_hit.obj.content to be "first\n"
+    // Non-hex and too-short misses fail closed without resolving.
+    expect AppGit.read_object(repo, "zzzzzzzz").ok to be no
+    expect AppGit.remove_repo(root).ok to be yes
+    if files.exists(probe) then
+        files.delete(probe)
+    end
+end
+
+test "relative checkout targets anchor to the repository work tree"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/nested/anchored.txt") then
+        files.delete(root + "/nested/anchored.txt")
+    end
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "anchored.txt", content: "anchored\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <a@b.c>", "anchor", 1)
+    expect commit.ok to be yes
+    set safe to AppGit.safe_target_path(repo, "nested")
+    expect safe.ok to be yes
+    expect safe.path to be root + "/nested"
+    set checked to AppGit.run_command(root, ["checkout", commit.id, "--target", "nested"])
+    expect checked.ok to be yes
+    expect files.read(root + "/nested/anchored.txt") to be "anchored\n"
+    // A single-segment path must never resolve relative to the process CWD.
+    expect files.exists("nested/anchored.txt") to be no
+    // Missing direct child stays anchored to the work tree, not the CWD.
+    set missing_safe to AppGit.safe_target_path(repo, "missing-child")
+    expect missing_safe.ok to be yes
+    expect missing_safe.path to be root + "/missing-child"
+    set missing_checkout to AppGit.run_command(root, ["checkout", commit.id, "--target", "missing-child"])
+    expect missing_checkout.ok to be no
+    expect contains(missing_checkout.message, root + "/missing-child") to be yes
+    // Symlinked child and parent directories inside the work tree are rejected
+    // by safe_target_path itself, not only by checkout's later revalidation.
+    set work_repo to AppGit.store_paths("tests/fixtures_symlink/work")
+    set linked_child to AppGit.safe_target_path(work_repo, "linkdir")
+    expect linked_child.ok to be no
+    expect contains(linked_child.message, "symlink") to be yes
+    set linked_parent to AppGit.safe_target_path(work_repo, "linkdir/sub")
+    expect linked_parent.ok to be no
+    expect contains(linked_parent.message, "symlink") to be yes
+    set linked_leaf to AppGit.safe_target_path(work_repo, "leak.txt")
+    expect linked_leaf.ok to be no
+    expect contains(linked_leaf.message, "symlink") to be yes
+    set real_child to AppGit.safe_target_path(work_repo, "sub")
+    expect real_child.ok to be yes
+    if files.exists(root + "/nested/anchored.txt") then
+        files.delete(root + "/nested/anchored.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "checkout enforces a cumulative content byte budget"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/big-a.txt") then
+        files.delete(root + "/big-a.txt")
+    end
+    set repo to AppGit.init(root).repo
+    set chunk to "a"
+    while AppGit.text_byte_length(chunk) < 1048576
+        set chunk to chunk + chunk
+    end
+    set blob to AppGit.write_blob(repo, chunk)
+    expect blob.ok to be yes
+    set entries to []
+    set i to 0
+    while i < 9
+        set entries to push(entries, {mode: "100644", name: "big-" + to_text(i) + ".txt", id: blob.id})
+        set i to i + 1
+    end
+    set tree to AppGit.write_tree(repo, entries)
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <a@b.c>", "big", 1)
+    expect commit.ok to be yes
+    set checked to AppGit.checkout(repo, commit.id, root)
+    expect checked.ok to be no
+    expect contains(checked.message, "cumulative content") to be yes
+    // Preflight budget failure writes nothing.
+    expect files.exists(root + "/big-0.txt") to be no
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "repeated subtree DAGs are bounded by the tree entry budget"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "leaf\n")
+    expect blob.ok to be yes
+    set cur to AppGit.write_tree(repo, [{mode: "100644", name: "leaf.txt", id: blob.id}]).id
+    set depth to 8
+    set i to 0
+    while i < depth
+        set next to AppGit.write_tree(repo, [{mode: "40000", name: "left", id: cur}, {mode: "40000", name: "right", id: cur}])
+        expect next.ok to be yes
+        set cur to next.id
+        set i to i + 1
+    end
+    set flat to AppGit.flatten_tree(repo, cur)
+    expect flat.ok to be yes
+    expect length(flat.entries) to be 256
+    // Deeper sharing would expand past MAX_TREE_ENTRIES and must fail closed
+    // rather than materialize an unbounded checkout plan.
+    set i to 0
+    while i < 10
+        set next to AppGit.write_tree(repo, [{mode: "40000", name: "left", id: cur}, {mode: "40000", name: "right", id: cur}])
+        expect next.ok to be yes
+        set cur to next.id
+        set i to i + 1
+    end
+    set huge to AppGit.flatten_tree(repo, cur)
+    expect huge.ok to be no
+    expect contains(huge.message, "too many") to be yes
+    AppGit.remove_repo(root)
+end

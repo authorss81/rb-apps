@@ -1,0 +1,119 @@
+// Review 24 final hardening: strict exported serializers, complete UTF-8
+// terminal sanitization, fractional identity rejection, and pinned work-tree
+// scanning with bounded ignored/warning accumulation.
+
+test "CLI sanitizers encode C1 controls bidi marks and invalid UTF-8"
+    import AppGit
+    expect AppGit.sanitize_cli_output("safe\u009b31mred\u009d", 100) to be "safe?31mred?"
+    expect AppGit.sanitize_cli_output("a\u202eb\u2066c\u2069d", 100) to be "a?b?c?d"
+    expect AppGit.sanitize_cli_text("a\u202eb\u009bc", 100) to be "a?b?c"
+    expect AppGit.sanitize_cli_text("x\u007fy", 10) to be "x?y"
+    expect AppGit.sanitize_cli_output("line\n\tnext\u0085", 100) to be "line\n\tnext?"
+    expect contains(AppGit.sanitize_cli_output("ok\u001b]0;title\u0007", 100), "\u001b") to be no
+    expect contains(AppGit.sanitize_cli_output("ok\u009b", 100), "\u009b") to be no
+    // The cap counts decoded characters, not raw UTF-8 bytes.
+    expect AppGit.sanitize_cli_output("\u65e5\u672c\u8a9e", 2) to be "\u65e5\u672c"
+end
+
+test "exported tree serializer rejects malformed modes ids and names"
+    import AppGit
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set good to {mode: "100644", name: "safe.txt", id: id}
+    expect AppGit.tree_body([good]) to be "100644 blob " + id + "\tsafe.txt\n"
+    set good_tree to {type: "tree", entries: [good]}
+    expect AppGit.object_id(good_tree) is not "" to be yes
+    expect AppGit.object_body(good_tree) to be AppGit.tree_body([good])
+
+    set bad_entries to [
+        {mode: "100644", name: "a\nb", id: id},
+        {mode: "100644", name: "a\tb", id: id},
+        {mode: "100644", name: "a\u0001b", id: id},
+        {mode: "100644", name: ".env", id: id},
+        {mode: "100644", name: "a/b", id: id},
+        {mode: "100644\n", name: "a", id: id},
+        {mode: "100644", name: "a", id: id + "\n"},
+        {mode: "100644", name: "a", id: "x\nparent " + id},
+        {mode: "100644", name: "a", id: "ABCDEF0123456789"}
+    ]
+    for each bad in bad_entries
+        expect AppGit.tree_body([bad]) is nothing to be yes
+        expect AppGit.object_id({type: "tree", entries: [bad]}) to be ""
+        expect AppGit.object_payload({type: "tree", entries: [bad]}) to be ""
+    end
+end
+
+test "exported commit serializer rejects header injection bad identities and oversized messages"
+    import AppGit
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set identity to {name: "Ada", email: "ada@example.test", time: 1}
+    set good to {type: "commit", tree: id, parents: [], author: identity, committer: identity, message: "message\n"}
+    set body to AppGit.commit_body(good)
+    expect contains(body, "tree " + id + "\n") to be yes
+    expect contains(body, "author Ada <ada@example.test> 1 +0000") to be yes
+    expect AppGit.object_id(good) is not "" to be yes
+    expect AppGit.object_body(good) to be body
+
+    set fractional to {name: "Ada", email: "ada@example.test", time: 1.5}
+    set bad_commits to [
+        {type: "commit", tree: "x\nparent " + id, parents: [], author: identity, committer: identity, message: "m"},
+        {type: "commit", tree: id, parents: ["x\nparent " + id], author: identity, committer: identity, message: "m"},
+        {type: "commit", tree: id, parents: [], author: fractional, committer: identity, message: "m"},
+        {type: "commit", tree: id, parents: [], author: identity, committer: fractional, message: "m"},
+        {type: "commit", tree: id, parents: [], author: identity, committer: identity, message: "bad\u001b[31m"},
+        {type: "commit", tree: id, parents: [], author: identity, committer: identity, message: "bad\u202e"}
+    ]
+    for each bad in bad_commits
+        expect AppGit.commit_body(bad) is nothing to be yes
+        expect AppGit.object_id(bad) to be ""
+        expect AppGit.object_payload(bad) to be ""
+    end
+
+    set huge_message to "m"
+    while AppGit.text_byte_length(huge_message) <= 1048576
+        set huge_message to huge_message + huge_message
+    end
+    set huge_commit to {type: "commit", tree: id, parents: [], author: identity, committer: identity, message: huge_message}
+    expect AppGit.commit_body(huge_commit) is nothing to be yes
+    expect AppGit.object_id(huge_commit) to be ""
+end
+
+test "format identity rejects fractional timestamps consistently"
+    import AppGit
+    expect AppGit.format_identity({name: "Ada", email: "ada@example.test", time: 5}) to be "Ada <ada@example.test> 5 +0000"
+    expect AppGit.format_identity({name: "Ada", email: "ada@example.test", time: 5.0}) to be "Ada <ada@example.test> 5 +0000"
+    expect AppGit.format_identity({name: "Ada", email: "ada@example.test", time: 5.5}) to be "invalid identity"
+    expect AppGit.format_identity({name: "Ada", email: "ada@example.test", time: -0.5}) to be "invalid identity"
+    set fractional_commit to {type: "commit", tree: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", parents: [], author: {name: "Ada", email: "ada@example.test", time: 1.25}, committer: {name: "Ada", email: "ada@example.test", time: 1}, message: "m"}
+    expect AppGit.object_valid(fractional_commit).ok to be no
+    expect AppGit.object_id(fractional_commit) to be ""
+end
+
+test "pinned work tree scan rejects symlinked roots and still reports hidden paths"
+    import AppGit
+    set linked_root to AppGit.scan_directory("tests/fixtures_symlink/work/linkdir", "", [])
+    expect linked_root.ok to be no
+    expect contains(linked_root.message, "symlink") to be yes
+    set missing to AppGit.scan_directory("tests/fixtures/no-such-review24-dir", "", [])
+    expect missing.ok to be no
+    expect contains(missing.message, "Cannot list directory") to be yes
+
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/.env") then
+        files.delete(root + "/.env")
+    end
+    if files.exists(root + "/visible.txt") then
+        files.delete(root + "/visible.txt")
+    end
+    files.write(root + "/.env", "SECRET=1\n")
+    files.write(root + "/visible.txt", "visible\n")
+    set scanned to AppGit.scan_work_tree(root)
+    expect scanned.ok to be yes
+    expect contains(scanned.ignored, ".env") to be yes
+    expect contains(scanned.warnings, "Ignored hidden path: .env") to be yes
+    expect AppGit.find_file_by_path(scanned.files, ".env") to be nothing
+    expect AppGit.find_file_by_path(scanned.files, "visible.txt").content to be "visible\n"
+    files.delete(root + "/.env")
+    files.delete(root + "/visible.txt")
+    AppGit.remove_repo(root)
+end

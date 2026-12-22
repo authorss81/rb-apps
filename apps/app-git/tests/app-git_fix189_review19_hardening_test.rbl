@@ -1,0 +1,145 @@
+// Review 19 hardening: exclusive lock publication and owner-checked release,
+// fail-closed ambiguous branch/tag resolution, value-aware post-command global
+// option validation, and write installation through swapped/symlinked parents.
+
+test "lock publication is kernel exclusive and owner checked"
+    import AppGit
+    set root to "tests/.app_git_fix189_r19_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set caps to AppGit.lock_protocol_capabilities()
+    expect caps.ok to be yes
+    expect caps.exclusive_create to be yes
+    expect caps.token_readback to be yes
+    expect caps.owner_checked_release to be yes
+    expect caps.advisory_flock to be no
+    expect caps.blocker to be "GIT-004"
+    // create_exclusive is the O_CREAT|O_EXCL primitive used by acquisition:
+    // the second create of the same path must fail instead of clobbering.
+    expect files.create_exclusive(repo.lock_path, "first\n") to be yes
+    expect files.create_exclusive(repo.lock_path, "second\n") to be no
+    expect files.read(repo.lock_path) to be "first\n"
+    files.delete(repo.lock_path)
+    // A competing owner that wins the create keeps the lock; acquisition must
+    // fail closed rather than overwrite it and report success.
+    set winner to AppGit.new_lock_token("r19-winner")
+    set payload to AppGit.lock_payload(AppGit.current_pid("/proc"), winner)
+    expect files.create_exclusive(repo.lock_path, json.stringify(payload) + "\n") to be yes
+    set loser to AppGit.acquire_lock(repo)
+    expect loser.ok to be no
+    expect contains(loser.message, "locked") to be yes
+    expect AppGit.lock_status(repo, 0).token to be winner
+    // A foreign token cannot release the winner's lock.
+    set foreign to AppGit.release_lock_owned(repo, "r19-not-the-owner")
+    expect foreign.ok to be no
+    expect contains(foreign.message, "another process") to be yes
+    expect files.exists(repo.lock_path) to be yes
+    expect AppGit.lock_status(repo, 0).token to be winner
+    expect AppGit.release_lock_owned(repo, winner).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    // Sequential reacquisition installs a fresh token and still works.
+    set second to AppGit.acquire_lock(repo)
+    expect second.ok to be yes
+    expect AppGit.constant_time_text_equal(second.token, winner) to be no
+    expect AppGit.release_lock_owned(repo, second.token).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "ambiguous branch and tag names fail closed"
+    import AppGit
+    set root to "tests/.app_git_fix189_r19_ambiguous"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "a\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <a@b.c>", "first", 1)
+    expect commit.ok to be yes
+    expect AppGit.ref_set(repo, "refs/heads/dup", commit.id).ok to be yes
+    expect AppGit.ref_set(repo, "refs/tags/dup", commit.id).ok to be yes
+    set ambiguous to AppGit.resolve_ref(repo, "dup")
+    expect ambiguous.ok to be no
+    expect contains(ambiguous.message, "Ambiguous") to be yes
+    expect contains(ambiguous.message, "refs/heads/dup") to be yes
+    expect contains(ambiguous.message, "refs/tags/dup") to be yes
+    // Fully qualified names stay unambiguous and resolve normally.
+    set branch to AppGit.resolve_ref(repo, "refs/heads/dup")
+    expect branch.ok to be yes
+    expect branch.id to be commit.id
+    set tag to AppGit.resolve_ref(repo, "refs/tags/dup")
+    expect tag.ok to be yes
+    expect tag.id to be commit.id
+    // A name that exists only as a tag still resolves through the fallback.
+    expect AppGit.ref_set(repo, "refs/tags/only-tag", commit.id).ok to be yes
+    set only_tag to AppGit.resolve_ref(repo, "only-tag")
+    expect only_tag.ok to be yes
+    expect only_tag.name to be "refs/tags/only-tag"
+    // The CLI reports the ambiguity instead of silently picking the branch.
+    set cli to AppGit.run_command(root, ["rev-parse", "dup"])
+    expect cli.ok to be no
+    expect contains(cli.message, "Ambiguous") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "global option spellings inside command values are accepted"
+    import AppGit
+    set root to "tests/.app_git_fix189_r19_values"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    // --text consumes the next token, so a global-looking value is data.
+    set text_c to AppGit.main_result(["--repo", root, "hash-object", "--text", "-C"])
+    expect text_c.ok to be yes
+    expect text_c.output is not "" to be yes
+    set text_repo to AppGit.main_result(["--repo", root, "hash-object", "--text", "--repo"])
+    expect text_repo.ok to be yes
+    expect text_repo.output is not "" to be yes
+    set text_age to AppGit.main_result(["--repo", root, "hash-object", "--text", "--stale-lock-age=10"])
+    expect text_age.ok to be yes
+    expect text_age.output is not "" to be yes
+    // commit -m consumes its message; the message may look like a global flag.
+    set message to AppGit.main_result(["--repo", root, "commit", "-m", "--repo"])
+    expect contains(message.message, "must appear before the command") to be no
+    // checkout -C/--target consumes its directory value.
+    set checkout to AppGit.main_result(["--repo", root, "checkout", "-C", "--repo"])
+    expect contains(checkout.message, "must appear before the command") to be no
+    // A real misplaced global option is still rejected.
+    set misplaced to AppGit.main_result(["--repo", root, "version", "--repo", root])
+    expect misplaced.ok to be no
+    expect contains(misplaced.message, "must appear before the command") to be yes
+    set misplaced_age to AppGit.main_result(["--repo", root, "version", "--stale-lock-age=10"])
+    expect misplaced_age.ok to be no
+    expect contains(misplaced_age.message, "must appear before the command") to be yes
+    // Skipping a value must not swallow a later genuine global option.
+    set trailing to AppGit.main_result(["--repo", root, "hash-object", "--text", "-C", "--repo", root])
+    expect trailing.ok to be no
+    expect contains(trailing.message, "must appear before the command") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "writes fail closed through a symlinked parent swap"
+    import AppGit
+    set caps to AppGit.path_write_capabilities()
+    expect caps.ok to be yes
+    expect caps.exclusive_create to be yes
+    expect caps.atomic_rename to be yes
+    expect caps.dirfd_rename to be no
+    expect caps.race_free to be no
+    expect caps.blocker to be "GIT-010"
+    // linkdir is a symlink to sub; writing through it would escape the
+    // verified parent, so installation must refuse before staging.
+    set through_link to "tests/fixtures_symlink/work/linkdir/review19.txt"
+    set escaped to "tests/fixtures_symlink/work/sub/review19.txt"
+    if files.exists(escaped) then
+        files.delete(escaped)
+    end
+    set refused to AppGit.atomic_write_text(through_link, "pwned\n")
+    expect refused.ok to be no
+    expect contains(refused.message, "symlink") to be yes
+    expect files.exists(escaped) to be no
+    // The same path without the symlink ancestor still writes.
+    set direct to "tests/fixtures_symlink/work/sub/review19.txt"
+    set written to AppGit.atomic_write_text(direct, "ok\n")
+    expect written.ok to be yes
+    expect written.verified to be yes
+    expect files.read(direct) to be "ok\n"
+    files.delete(direct)
+end

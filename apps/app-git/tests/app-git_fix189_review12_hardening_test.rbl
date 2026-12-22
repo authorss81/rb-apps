@@ -1,0 +1,92 @@
+// Review 12 hardening: fail-closed lstat status, canonical-equivalence
+// aliases, long NFC segments, bounded proc-read admission, and metadata
+// output-path validation.
+
+test "long NFC segments accept ordered marks and reject decompositions"
+    import AppGit
+    set marks to "\u0301"
+    while length(marks) < 200
+        set marks to marks + "\u0301"
+    end
+    // q + acute has no primary composite, so the ordered sequence is NFC.
+    expect AppGit.has_non_nfc_char("q" + marks) to be no
+    // The same marks after a composing starter are non-NFC.
+    expect AppGit.has_non_nfc_char("a" + marks) to be yes
+    // A decreasing combining class is non-NFC and is rejected early.
+    expect AppGit.has_non_nfc_char("q\u0301\u0316") to be yes
+    // A long decomposed sequence is still detected.
+    set decomposed to "q"
+    set index to 0
+    while index < 200
+        set decomposed to decomposed + "\u0301"
+        set index to index + 1
+    end
+    expect AppGit.has_non_nfc_char(decomposed + "\u0316") to be yes
+end
+
+test "path collision keys treat NFC and NFD aliases as equal"
+    import AppGit
+    expect AppGit.path_collision_key("caf\u00e9") to be AppGit.path_collision_key("cafe\u0301")
+    expect AppGit.path_collision_key("\u00c5") to be AppGit.path_collision_key("A\u030a")
+    expect AppGit.path_collision_key("\uac00") to be AppGit.path_collision_key("\u1100\u1161")
+    expect AppGit.path_collision_key("q" + "\u0301\u0301") to be AppGit.path_collision_key("q\u0301\u0301")
+    // Existing case-fold behavior must remain intact.
+    expect AppGit.path_collision_key("Stra\u00dfe") to be "strasse"
+    expect AppGit.path_collision_key("\u0130") to be "i"
+end
+
+test "metadata output guard rejects control bytes and overlong paths"
+    import AppGit
+    set root to "tests/.app_git_fix189_r12_meta"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect AppGit.metadata_output_path_safe(repo, root + ".bundle.json").ok to be yes
+    expect AppGit.metadata_output_path_safe(repo, "tests/bad\u0000name").ok to be no
+    expect AppGit.metadata_output_path_safe(repo, "tests/bad\u0007name").ok to be no
+    set long_path to "tests/"
+    while AppGit.text_byte_length(long_path) <= 70000
+        set long_path to long_path + "abcdefghij"
+    end
+    expect AppGit.metadata_output_path_safe(repo, long_path).ok to be no
+    // An NFD spelling of a metadata name is rejected as the same file.
+    set meta_name to ".app_git_fix189_r12_meta.app-git-objects"
+    set nfd_meta to "tests/.app_git_fix189_r12_meta.app-git-objects"
+    expect AppGit.metadata_output_path_safe(repo, nfd_meta).ok to be no
+    set before_objects to files.read(repo.objects_path)
+    set attempted to AppGit.cli_bundle(repo, ["tests/bad\u0000name"])
+    expect attempted.ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    AppGit.remove_repo(root)
+end
+
+test "path entry status distinguishes missing from failed or special entries"
+    import AppGit
+    set missing to AppGit.path_entry_status("tests/fixtures/does_not_exist_r12")
+    expect missing.ok to be no
+    expect missing.missing to be yes
+    set present to AppGit.path_entry_status("tests/fixtures_symlink/work/sub/ok.txt")
+    expect present.ok to be yes
+    expect present.exists to be yes
+    expect AppGit.path_stat_is_regular_file(present.stat) to be yes
+    set linked to AppGit.path_entry_status("tests/fixtures_symlink/work/leak.txt")
+    expect linked.ok to be yes
+    expect AppGit.path_stat_is_regular_file(linked.stat) to be no
+    // A regular file cannot be an ancestor directory.
+    expect AppGit.path_has_symlink_ancestor("tests/fixtures_symlink/secret.txt/child") to be yes
+    expect AppGit.path_has_symlink_ancestor("tests/fixtures_symlink/work/sub/ok.txt") to be no
+end
+
+test "proc reads reject zero-sized non-proc files before allocating"
+    import AppGit
+    set empty_path to "tests/.app_git_fix189_r12_empty"
+    files.write(empty_path, "")
+    set empty_read to AppGit.read_proc_file_bounded(empty_path, 1048576)
+    expect empty_read.ok to be no
+    expect contains(empty_read.message, "zero-sized") to be yes
+    files.delete(empty_path)
+    // Real proc pseudo-files still work despite their lstat size of zero.
+    set live to AppGit.read_proc_file_bounded("/proc/self/stat", 1048576)
+    expect live.ok to be yes
+    expect length(live.text) > 0 to be yes
+    expect AppGit.valid_positive_integer(AppGit.current_pid("/proc")) to be yes
+end

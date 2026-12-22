@@ -1,0 +1,220 @@
+// Final fix189 review closure: identity Unicode policy on author/committer,
+// strict boolean restore --force validation, consistent hidden-path handling,
+// and canonical path identity hardening for file I/O and checkout.
+
+test "identity fields enforce persisted unicode policy for authors and committers"
+    import AppGit
+    set root to "tests/.app_git_fix189_r10_identity"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "identity\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "id.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set before_objects to files.read(repo.objects_path)
+    set bad_authors to [
+        "Ada\u202e <ada@example.test>",
+        "Ada\u200b <ada@example.test>",
+        "e\u0301 <ada@example.test>",
+        "a\u0483 <ada@example.test>",
+        "Ada\u0007 <ada@example.test>"
+    ]
+    for each bad_author in bad_authors
+        set rejected to AppGit.write_commit(repo, tree.id, [], bad_author, "bad identity", 1)
+        expect rejected.ok to be no
+    end
+    expect files.read(repo.objects_path) to be before_objects
+
+    set good_identity to {name: "Ada", email: "ada@example.test", time: 1}
+    set spoof_identity to {name: "Ada\u202e", email: "ada@example.test", time: 1}
+    set decomposed_identity to {name: "e\u0301", email: "ada@example.test", time: 1}
+    set bad_author_commit to {type: "commit", tree: tree.id, parents: [], author: spoof_identity, committer: good_identity, message: "m"}
+    expect AppGit.object_valid(bad_author_commit).ok to be no
+    set bad_committer_commit to {type: "commit", tree: tree.id, parents: [], author: good_identity, committer: spoof_identity, message: "m"}
+    expect AppGit.object_valid(bad_committer_commit).ok to be no
+    set decomposed_commit to {type: "commit", tree: tree.id, parents: [], author: decomposed_identity, committer: good_identity, message: "m"}
+    expect AppGit.object_valid(decomposed_commit).ok to be no
+    expect AppGit.format_identity(spoof_identity) to be "invalid identity"
+
+    // Legitimate NFC text including Indic combining clusters stays valid.
+    set indic_name to "\u0928\u092e\u0938\u094d\u0924\u0947"
+    set accepted to AppGit.write_commit(repo, tree.id, [], indic_name + " <namaste@example.test>", "name", 1)
+    expect accepted.ok to be yes
+    expect accepted.commit.author.name to be indic_name
+    expect accepted.commit.committer.name to be indic_name
+    AppGit.remove_repo(root)
+end
+
+test "bundle restore force must be boolean and fails closed"
+    import AppGit
+    set root to "tests/.app_git_fix189_r10_force"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n")
+    expect blob.ok to be yes
+    set empty_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    set before_objects to files.read(repo.objects_path)
+    set before_refs to files.read(repo.refs_path)
+    set before_head to files.read(repo.head_path)
+    set before_index to files.read(repo.index_path)
+    set invalid_forces to [nothing, "no", "yes", 0, 1, [], {}]
+    for each bad_force in invalid_forces
+        set rejected to AppGit.restore_bundle_text(repo, empty_bundle, bad_force)
+        expect rejected.ok to be no
+        expect contains(rejected.message, "force flag") to be yes
+        expect files.read(repo.objects_path) to be before_objects
+        expect files.read(repo.refs_path) to be before_refs
+        expect files.read(repo.head_path) to be before_head
+        expect files.read(repo.index_path) to be before_index
+        expect files.exists(repo.lock_path) to be no
+    end
+    set string_force_bad to AppGit.restore_bundle_text(repo, empty_bundle, "yes")
+    expect string_force_bad.ok to be no
+    expect contains(string_force_bad.message, "force flag") to be yes
+    expect files.read(repo.objects_path) to be before_objects
+    expect files.exists(repo.lock_path) to be no
+
+    set refused to AppGit.restore_bundle_text(repo, empty_bundle, no)
+    expect refused.ok to be no
+    expect contains(refused.message, "--force") to be yes
+    expect files.read(repo.objects_path) to be before_objects
+    set forced to AppGit.restore_bundle_text(repo, empty_bundle, yes)
+    expect forced.ok to be yes
+    expect forced.forced to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+    set forced_empty to AppGit.restore_bundle_text(repo, empty_bundle, yes)
+    expect forced_empty.ok to be yes
+    expect forced_empty.forced to be no
+    AppGit.remove_repo(root)
+end
+
+test "hidden path policy matches trees indexes bundles and scanning"
+    import AppGit
+    set root to "tests/.app_git_fix189_r10_hidden"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "hidden\n")
+    expect AppGit.write_tree(repo, [{mode: "100644", name: ".gitignore", id: blob.id}]).ok to be yes
+    for each hidden_name in [".env", ".secret", ".review-hidden", ".keep", ".gitkeep"]
+        set tree_res to AppGit.write_tree(repo, [{mode: "100644", name: hidden_name, id: blob.id}])
+        expect tree_res.ok to be no
+        expect contains(tree_res.message, "hidden") to be yes
+    end
+    expect AppGit.write_index(repo, [{path: "sub/.gitignore", id: blob.id, mode: "100644"}]).ok to be yes
+    for each hidden_path in [".env", "sub/.env"]
+        set index_res to AppGit.write_index(repo, [{path: hidden_path, id: blob.id, mode: "100644"}])
+        expect index_res.ok to be no
+        expect contains(index_res.message, "hidden") to be yes
+        expect AppGit.write_tree_from_paths(repo, [{path: hidden_path, id: blob.id, mode: "100644"}]).ok to be no
+    end
+    files.write(repo.index_path, json.stringify([{path: ".env", id: blob.id, mode: "100644"}]))
+    set hidden_index to AppGit.read_index(repo)
+    expect hidden_index.ok to be no
+    expect contains(hidden_index.message, "hidden") to be yes
+
+    set zero_id to "0000000000000000000000000000000000000000000000000000000000000000"
+    set hidden_tree_obj to {type: "tree", entries: [{mode: "100644", name: ".env", id: blob.id}]}
+    set bad_objects_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: zero_id + " " + json.stringify(hidden_tree_obj), refs: "[]", head: "refs/heads/main", index: "[]"})
+    set checked_objects to AppGit.validate_bundle_text(bad_objects_bundle)
+    expect checked_objects.ok to be no
+    expect contains(checked_objects.message, "hidden") to be yes
+    set bad_index_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: json.stringify([{path: ".secret", id: zero_id, mode: "100644"}])})
+    set checked_index to AppGit.validate_bundle_text(bad_index_bundle)
+    expect checked_index.ok to be no
+    expect contains(checked_index.message, "hidden") to be yes
+    AppGit.remove_repo(root)
+
+    set scan_root to "tests/fixtures/hardening"
+    AppGit.remove_repo(scan_root)
+    for each name in [".env", ".gitignore", ".keep", "hidden-policy.txt"]
+        if files.exists(scan_root + "/" + name) then
+            files.delete(scan_root + "/" + name)
+        end
+    end
+    files.write(scan_root + "/.env", "SECRET=1\n")
+    files.write(scan_root + "/.gitignore", "*.tmp\n")
+    files.write(scan_root + "/.keep", "")
+    files.write(scan_root + "/hidden-policy.txt", "visible\n")
+    set scanned to AppGit.scan_work_tree(scan_root)
+    expect scanned.ok to be yes
+    expect AppGit.should_ignore(".env") to be yes
+    expect AppGit.should_ignore(".keep") to be yes
+    expect AppGit.should_ignore(".gitignore") to be no
+    expect contains(scanned.ignored, ".env") to be yes
+    expect contains(scanned.ignored, ".keep") to be yes
+    expect contains(scanned.warnings, "Ignored hidden path: .env") to be yes
+    expect contains(scanned.warnings, "Ignored hidden path: .keep") to be yes
+    expect AppGit.find_file_by_path(scanned.files, ".env") to be nothing
+    expect AppGit.find_file_by_path(scanned.files, ".keep") to be nothing
+    expect AppGit.find_file_by_path(scanned.files, ".gitignore").content to be "*.tmp\n"
+    expect AppGit.find_file_by_path(scanned.files, "hidden-policy.txt").content to be "visible\n"
+    for each name in [".env", ".gitignore", ".keep", "hidden-policy.txt"]
+        if files.exists(scan_root + "/" + name) then
+            files.delete(scan_root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(scan_root)
+end
+
+test "checkout cleans stale trackable hidden files and rejects hidden legacy index"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    for each name in [".gitignore", ".env", "keep.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "ignored\n")
+    expect AppGit.write_index(repo, [{path: ".gitignore", id: blob.id, mode: "100644"}]).ok to be yes
+    files.write(root + "/.gitignore", "ignored\n")
+    set built to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "keep\n"}])
+    expect built.ok to be yes
+    set checked to AppGit.checkout(repo, built.id, root)
+    expect checked.ok to be yes
+    expect files.exists(root + "/.gitignore") to be no
+    expect files.read(root + "/keep.txt") to be "keep\n"
+
+    // A legacy index that names an untrackable hidden path fails checkout
+    // closed instead of silently leaving the hidden path behind.
+    files.write(root + "/.env", "SECRET=1\n")
+    files.write(repo.index_path, json.stringify([{path: ".env", id: blob.id, mode: "100644"}]))
+    set blocked to AppGit.checkout(repo, built.id, root)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "existing index") to be yes
+    expect files.exists(root + "/.env") to be yes
+    for each name in [".gitignore", ".env", "keep.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "path io and checkout reject symlinks while canonical temp writes succeed"
+    import AppGit
+    set work to "tests/fixtures_symlink/work"
+    set secret_path to "tests/fixtures_symlink/secret.txt"
+    expect files.read(secret_path) to be "secret\n"
+    set leaf to work + "/leak.txt"
+    expect AppGit.read_regular_file_bounded(leaf, 1024).ok to be no
+    expect AppGit.temp_cleanup(leaf).ok to be no
+    expect AppGit.atomic_write_text(leaf, "pwned\n").ok to be no
+    expect files.read(secret_path) to be "secret\n"
+    set nested to work + "/linkdir/escape.txt"
+    expect AppGit.remove_if_exists(nested) to be no
+    expect AppGit.temp_cleanup(nested).ok to be no
+    expect AppGit.atomic_write_text(nested, "pwned\n").ok to be no
+    expect files.read(work + "/sub/ok.txt") to be "ok\n"
+
+    set staged to AppGit.unique_temp_path(work + "/sub", "r10")
+    expect staged is not "" to be yes
+    expect AppGit.write_temp_verified(staged, "staged\n") to be yes
+    expect files.read(staged) to be "staged\n"
+    set cleaned to AppGit.temp_cleanup(staged)
+    expect cleaned.ok to be yes
+    expect cleaned.removed to be yes
+    expect files.exists(staged) to be no
+    expect files.read(work + "/sub/ok.txt") to be "ok\n"
+    expect files.read(secret_path) to be "secret\n"
+end

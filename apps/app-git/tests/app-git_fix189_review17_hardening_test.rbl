@@ -1,0 +1,288 @@
+// Review 17 hardening: fully table-driven linear NFC preflight with adversarial
+// mark floods, explicit fail-closed ancestor depth caps, multibyte coverage for
+// every direct text.slice site, and bounded read/temp/write residual checks.
+
+test "linear table-driven NFC scan handles adversarial mark and Unicode floods"
+    import AppGit
+    set acute to "\u0301"
+    set flood to acute
+    while AppGit.text_byte_length(flood) < 131072
+        set flood to flood + flood
+    end
+    // A composing starter + mark flood is non-NFC and rejected without regex
+    // backtracking or quadratic segment normalization.
+    expect AppGit.has_non_nfc_char("a" + flood) to be yes
+    // A non-composing starter with the same ordered marks is valid NFC even
+    // far beyond MAX_NFC_SEGMENT_CP.
+    expect AppGit.has_non_nfc_char("q" + flood) to be no
+    // Canonical combining-class ordering: ccc 220 followed by ccc 230 is valid.
+    expect AppGit.has_non_nfc_char("q\u0316" + flood) to be no
+    // A descending combining class pair remains non-NFC and rejects early.
+    expect AppGit.has_non_nfc_char("q\u0301\u0316") to be yes
+    // Multiple distinct ccc-230 marks exercise the combining-class cache
+    // without falling back to regex or binary search for every mark.
+    set cycle to "\u0300\u0301\u0302\u0303\u0304\u0306\u0307\u0308"
+    set mixed to cycle
+    while AppGit.text_byte_length(mixed) < 65536
+        set mixed to mixed + mixed
+    end
+    expect AppGit.has_non_nfc_char("q" + mixed) to be no
+    expect AppGit.has_non_nfc_char("a" + mixed) to be yes
+    // Long NFC CJK text stays accepted; decomposed Hangul and Latin appended
+    // after a long valid prefix are still rejected.
+    set cjk to "\u65e5\u672c\u8a9e"
+    while AppGit.text_byte_length(cjk) < 65536
+        set cjk to cjk + cjk
+    end
+    expect AppGit.has_non_nfc_char(cjk) to be no
+    expect AppGit.has_non_nfc_char(cjk + "\u1100\u1161") to be yes
+    expect AppGit.has_non_nfc_char("\u1100\u1161\u11a8") to be yes
+    expect AppGit.has_non_nfc_char(cjk + "e\u0301") to be yes
+    // Short-segment fast paths still accept precomposed NFC text.
+    expect AppGit.has_non_nfc_char("caf\u00e9") to be no
+    expect AppGit.has_non_nfc_char("\u1100\u1161") to be yes
+    expect AppGit.has_non_nfc_char("\u0915\u093f") to be no
+end
+
+test "ancestor depth caps fail closed instead of trusting unverified tails"
+    import AppGit
+    set deep to "a"
+    set depth_i to 0
+    while depth_i < 4200
+        set deep to deep + "/a"
+        set depth_i to depth_i + 1
+    end
+    set dirs to AppGit.parent_directories(deep + "/leaf")
+    expect length(dirs) > 4096 to be yes
+    expect dirs[length(dirs) - 1] is "" to be yes
+    // All deep-path validators must reject at the cap, never approve a path
+    // whose ancestors could not be fully checked.
+    expect AppGit.proc_path_ancestors_safe(deep + "/leaf") to be no
+    expect AppGit.path_has_symlink_ancestor(deep + "/leaf") to be yes
+    expect AppGit.atomic_write_text(deep + "/leaf", "x").ok to be no
+    // Normal-depth existing paths remain accepted.
+    expect AppGit.path_has_symlink_ancestor("tests/fixtures/checkout/nested/.keep") to be no
+    expect AppGit.proc_path_ancestors_safe("tests/fixtures/checkout/nested/.keep") to be yes
+end
+
+test "direct character slices are multibyte-safe across parsers and helpers"
+    import AppGit
+    expect AppGit.sanitize_cli_text("caf\u00e9\t\u0001ok", 8) to be "caf\u00e9 ?ok"
+    expect AppGit.sanitize_cli_text("\u00e9\u00e9\u00e9", 2) to be "\u00e9\u00e9"
+    expect AppGit.sanitize_cli_text("\u65e5\u672c", 1) to be "\u65e5"
+    expect AppGit.sanitize_cli_text(nothing, 4) to be "?"
+    expect AppGit.has_reserved_platform_name("COM\u00b9") to be yes
+    expect AppGit.has_reserved_platform_name("LPT\u00b3.txt") to be yes
+    expect AppGit.has_reserved_platform_name("COM\u00e9") to be no
+    expect AppGit.has_reserved_platform_name("caf\u00e9.") to be yes
+    expect AppGit.has_short_name_alias("app-git~1") to be yes
+    expect AppGit.has_short_name_alias("caf\u00e9~1") to be no
+    expect AppGit.has_short_name_alias("\u00e9.git~1") to be no
+    expect AppGit.has_platform_separator("\u00e9:name") to be no
+    expect AppGit.has_platform_separator("A:name") to be yes
+    expect AppGit.has_platform_separator("\u00e9\\name") to be yes
+    expect AppGit.number_or_nothing("\uff11\uff12\uff13") to be nothing
+    expect AppGit.number_or_nothing("1\u00e9") to be nothing
+    expect AppGit.number_or_nothing("1.\u00e9") to be nothing
+    expect AppGit.number_or_nothing("-1.\u00e9") to be nothing
+    expect AppGit.number_or_nothing("1.5") to be 1.5
+    expect AppGit.short_id("\u65e5\u672c\u8a9eabcdefgh") to be "\u65e5\u672c\u8a9eabcd"
+    expect AppGit.first_line("\u65e5\u672c\u8a9e\nsecond") to be "\u65e5\u672c\u8a9e"
+    set hexid to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    expect AppGit.is_object_id_text(hexid) to be yes
+    expect AppGit.is_object_id_text("\u00e9" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde") to be no
+    expect AppGit.is_object_id_text("\u65e5" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde") to be no
+    set author to AppGit.normalize_author("Jos\u00e9 <jos\u00e9@example.test>", 100)
+    expect author.ok to be yes
+    expect author.name to be "Jos\u00e9"
+    expect author.email to be "jos\u00e9@example.test"
+    set malformed to AppGit.normalize_author("Jos\u00e9 <jos\u00e9@example.test> tail", 100)
+    expect malformed.ok to be no
+    set blob_obj to {type: "blob", content: "\u65e5\u672c\u8a9e caf\u00e9"}
+    set blob_id to AppGit.object_id(blob_obj)
+    set line to blob_id + " " + json.stringify(blob_obj)
+    set parsed to AppGit.parse_object_line(line)
+    expect parsed.ok to be yes
+    expect parsed.id to be blob_id
+    expect parsed.obj.content to be "\u65e5\u672c\u8a9e caf\u00e9"
+    expect AppGit.parse_object_line("\u00e9 " + json.stringify(blob_obj)).ok to be no
+    set layout to AppGit.object_db_layout(line + "\n")
+    expect layout.ids[0] to be blob_id
+    expect layout.offsets[0] to be 0
+    expect layout.lengths[0] to be AppGit.text_byte_length(line) + 1
+    // /proc stat parsing uses character offsets after the final ')' and before
+    // the first space; multibyte comm text must not shift the field index.
+    set stat_tail to "R"
+    set field_i to 0
+    while field_i < 18
+        set stat_tail to stat_tail + " 1"
+        set field_i to field_i + 1
+    end
+    set stat_tail to stat_tail + " 4242"
+    set stat_line to "123 (caf\u00e9) ) " + stat_tail
+    expect AppGit.proc_stat_start_time(stat_line) to be "4242"
+    expect AppGit.proc_stat_pid("123 4") to be 123
+    expect AppGit.proc_stat_pid("\uff11 2") to be nothing
+    expect AppGit.proc_stat_pid("\u00e9 2") to be nothing
+    expect AppGit.valid_positive_integer(AppGit.current_pid("/proc")) to be yes
+    expect AppGit.process_start_time(AppGit.current_pid("/proc")) is not "" to be yes
+end
+
+test "CLI prefix and path normalization slices handle multibyte names"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    expect AppGit.remove_repo(root).ok to be yes
+    set staged_file to root + "/caf\u00e9.txt"
+    if files.exists(staged_file) then
+        files.delete(staged_file)
+    end
+    set repo to AppGit.init(root).repo
+    files.write(staged_file, "caf\u00e9\n")
+    set staged to AppGit.run_command(root, ["add", "./caf\u00e9.txt"])
+    expect staged.ok to be yes
+    set index to AppGit.read_index(repo)
+    expect index.ok to be yes
+    expect index.entries[0].path to be "caf\u00e9.txt"
+    set blob to AppGit.write_blob(repo, "caf\u00e9\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "caf\u00e9.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "Jos\u00e9 <jos\u00e9@example.test>", "\u65e5\u672c\u8a9e message", 100)
+    expect commit.ok to be yes
+    expect AppGit.ref_set(repo, "refs/heads/caf\u00e9", commit.id).ok to be yes
+    expect AppGit.set_head(repo, "refs/heads/caf\u00e9").ok to be yes
+    set branches to AppGit.cli_branch(repo, [])
+    expect branches.ok to be yes
+    expect contains(branches.output, "caf\u00e9") to be yes
+    set current to AppGit.cli_branch(repo, ["--show-current"])
+    expect current.ok to be yes
+    expect current.output to be "caf\u00e9"
+    set rev to AppGit.cli_rev_parse(repo, ["--abbrev-ref", "HEAD"])
+    expect rev.ok to be yes
+    expect rev.output to be "caf\u00e9"
+    expect AppGit.cli_tag(repo, ["v1-caf\u00e9"]).ok to be yes
+    set tags to AppGit.cli_tag(repo, [])
+    expect tags.ok to be yes
+    expect contains(tags.output, "v1-caf\u00e9") to be yes
+    expect AppGit.cli_log(repo, ["--oneline", "--max-count=1"]).ok to be yes
+    expect AppGit.cli_log(repo, ["--oneline", "-n=\u00e9"]).ok to be no
+    expect AppGit.cli_log(repo, ["--oneline", "--max-count=\u00e9"]).ok to be no
+    expect AppGit.cli_rev_list(repo, ["--max-count=1"]).ok to be yes
+    expect AppGit.cli_rev_list(repo, ["--max-count=\u00e9"]).ok to be no
+
+    // Checkout normalizes trailing slashes on a multibyte work tree and
+    // checks out multibyte names only into an existing directory.
+    set target to "tests/fixtures/checkout"
+    set checked_file to target + "/caf\u00e9.txt"
+    if files.exists(checked_file) then
+        files.delete(checked_file)
+    end
+    set checkout_repo to {root: repo.root, work_tree: target + "/", base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+    set checked to AppGit.checkout(checkout_repo, commit.id, target)
+    expect checked.ok to be yes
+    expect files.read(checked_file) to be "caf\u00e9\n"
+    files.delete(checked_file)
+    if files.exists(staged_file) then
+        files.delete(staged_file)
+    end
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "bounded reads and temp writes fail closed on unsafe or mismatched paths"
+    import AppGit
+    set probe to "tests/.app_git_fix189_r17_probe"
+    files.write(probe, "safe\n")
+    set good to AppGit.read_regular_file_bounded(probe, 5)
+    expect good.ok to be yes
+    expect good.text to be "safe\n"
+    set too_small to AppGit.read_regular_file_bounded(probe, 4)
+    expect too_small.ok to be no
+    expect contains(too_small.message, "maximum size") to be yes
+    expect AppGit.read_regular_file_bounded("tests/fixtures/does_not_exist_r17", 100).ok to be no
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/leak.txt", 100).ok to be no
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/linkdir/ok.txt", 100).ok to be no
+    files.delete(probe)
+    // Proc reads enforce bounds and reject swapped/symlinked/non-regular paths.
+    expect AppGit.read_proc_file_bounded("/proc/self/stat", 1).ok to be no
+    expect AppGit.read_proc_file_bounded("/proc/self/stat/child", 1048576).ok to be no
+    expect AppGit.read_proc_file_bounded("/dev/null", 1048576).ok to be no
+    expect AppGit.read_proc_file_bounded("tests/fixtures_symlink/work/linkdir/ok.txt", 1048576).ok to be no
+    // Temp verification refuses existing files, missing parents and symlinks
+    // and cleans up only regular temp payloads.
+    set hold to "tests/.app_git_fix189_r17_hold"
+    files.write(hold, "keep\n")
+    expect AppGit.write_temp_verified(hold, "replace\n") to be no
+    expect files.read(hold) to be "keep\n"
+    files.delete(hold)
+    expect AppGit.write_temp_verified("tests/fixtures/does_not_exist_r17/out.tmp", "x") to be no
+    set temp_path to "tests/.app_git_fix189_r17_temp"
+    if files.exists(temp_path) then
+        files.delete(temp_path)
+    end
+    expect AppGit.write_temp_verified(temp_path, "verified\n") to be yes
+    expect files.read(temp_path) to be "verified\n"
+    expect AppGit.temp_cleanup(temp_path).ok to be yes
+    expect files.exists(temp_path) to be no
+    // Atomic writes verify the committed content and report verified:yes.
+    set awt_path to "tests/.app_git_fix189_r17_awt"
+    expect AppGit.atomic_write_text(awt_path, "old\n").ok to be yes
+    set written to AppGit.atomic_write_text(awt_path, "new\n")
+    expect written.ok to be yes
+    expect written.committed to be yes
+    expect written.verified to be yes
+    expect files.read(awt_path) to be "new\n"
+    files.delete(awt_path)
+    // Writes through a symlinked ancestor remain refused without touching the
+    // symlink target.
+    set before_secret to files.read("tests/fixtures_symlink/secret.txt")
+    expect AppGit.atomic_write_text("tests/fixtures_symlink/work/linkdir/ok.txt", "pwned\n").ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be before_secret
+end
+
+test "core mutation and store guards fail closed on corrupt or symlinked metadata"
+    import AppGit
+    set root to "tests/.app_git_fix189_r17_store"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "caf\u00e9\n")
+    expect blob.ok to be yes
+    expect AppGit.read_blob(repo, blob.id).content to be "caf\u00e9\n"
+    // Missing/stale object index is healed on the next write without hiding ids.
+    if files.exists(repo.object_index_path) then
+        files.delete(repo.object_index_path)
+    end
+    set second to AppGit.write_blob(repo, "second\n")
+    expect second.ok to be yes
+    set healed to AppGit.read_object_index(repo)
+    expect healed.ok to be yes
+    expect contains(healed.ids, blob.id) to be yes
+    expect contains(healed.ids, second.id) to be yes
+    // Invalid object records never append or report creation.
+    set before_objects to files.read(repo.objects_path)
+    set bad_type to AppGit.write_object(repo, {type: "bogus", content: "x"})
+    expect bad_type.ok to be no
+    set bad_content to AppGit.write_object(repo, {type: "blob", content: 42})
+    expect bad_content.ok to be no
+    expect files.read(repo.objects_path) to be before_objects
+    // Store/ref/index/tree mutation validators reject colliding or corrupt
+    // input and leave existing metadata byte-for-byte intact.
+    set before_refs to files.read(repo.refs_path)
+    set before_index to files.read(repo.index_path)
+    expect AppGit.ref_set(repo, "refs/heads/missing", "0000000000000000000000000000000000000001").ok to be no
+    expect AppGit.ref_set(repo, "bad ref", blob.id).ok to be no
+    expect files.read(repo.refs_path) to be before_refs
+    expect AppGit.write_index(repo, [{path: "a.txt", id: blob.id, mode: "100644"}, {path: "A.TXT", id: blob.id, mode: "100644"}]).ok to be no
+    expect AppGit.write_index(repo, [{path: "a.txt", id: blob.id, mode: "100644"}, {path: "a.txt", id: second.id, mode: "100644"}]).ok to be no
+    expect files.read(repo.index_path) to be before_index
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}, {mode: "100644", name: "A.TXT", id: second.id}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}, {mode: "100644", name: "a.txt", id: second.id}]).ok to be no
+    // Symlinked metadata is refused for reads and mutations without touching
+    // the link target.
+    set sym_repo to AppGit.store_paths("tests/fixtures_symlink/meta-root")
+    set sym_before to files.read("tests/fixtures_symlink/secret.txt")
+    expect AppGit.read_object(sym_repo, blob.id).ok to be no
+    expect AppGit.write_blob(sym_repo, "pwned\n").ok to be no
+    set sym_index_repo to {root: sym_repo.root, work_tree: sym_repo.work_tree, base: sym_repo.base, objects_path: sym_repo.objects_path, refs_path: sym_repo.refs_path, head_path: sym_repo.head_path, index_path: "tests/fixtures_symlink/work/leak.txt", lock_path: sym_repo.lock_path, object_index_path: sym_repo.object_index_path}
+    expect AppGit.write_index(sym_index_repo, []).ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be sym_before
+    expect AppGit.remove_repo(root).ok to be yes
+end

@@ -92,7 +92,7 @@ test "staged commit rejects dangling and wrongly typed index objects"
     set base to AppGit.head_commit(repo).id
     set blob to AppGit.object_id({type: "blob", content: "safe\n"})
 
-    expect AppGit.write_index(repo, [{path: "ref-s.txt", id: "deadbeef", mode: "100644"}]).ok to be yes
+    expect AppGit.write_index(repo, [{path: "ref-s.txt", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: "100644"}]).ok to be yes
     set dangling to AppGit.run_command(root, ["commit", "--staged", "-m", "dangling", "--time", "2"])
     expect dangling.ok to be no
     expect contains(dangling.message, "missing object") to be yes

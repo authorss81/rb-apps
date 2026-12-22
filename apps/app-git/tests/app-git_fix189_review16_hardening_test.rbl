@@ -1,0 +1,64 @@
+// Review 16 hardening: canonical signed-decimal parsing stays symmetric while
+// every consumer that requires a whole non-negative number keeps rejecting
+// fractional leases and timestamps.
+
+test "number_or_nothing accepts canonical signed decimals and rejects non-canonical forms"
+    import AppGit
+    expect AppGit.number_or_nothing("1.5") to be 1.5
+    expect AppGit.number_or_nothing("-1") to be -1
+    expect AppGit.number_or_nothing("-1.5") to be -1.5
+    expect AppGit.number_or_nothing("-0.5") to be -0.5
+    expect AppGit.number_or_nothing("0.5") to be 0.5
+    // A decimal point immediately after the sign is not canonical notation.
+    expect AppGit.number_or_nothing("-.5") to be nothing
+    expect AppGit.number_or_nothing("-0") to be nothing
+    expect AppGit.number_or_nothing("+0.5") to be nothing
+    expect AppGit.number_or_nothing("1e3") to be nothing
+    expect AppGit.number_or_nothing("NaN") to be nothing
+    expect AppGit.number_or_nothing("Infinity") to be nothing
+end
+
+test "signed decimals never satisfy whole-number timestamp or lease guards"
+    import AppGit
+    set age to AppGit.validate_stale_lock_age(AppGit.number_or_nothing("-0.5"))
+    expect age.ok to be no
+    expect contains(age.message, "non-negative whole") to be yes
+    expect AppGit.validate_stale_lock_age(AppGit.number_or_nothing("0.5")).ok to be no
+    set author to AppGit.normalize_author("Ada <ada@example.test>", AppGit.number_or_nothing("-0.5"))
+    expect author.ok to be no
+    expect AppGit.normalize_author("Ada <ada@example.test>", AppGit.number_or_nothing("1.5")).ok to be no
+end
+
+test "abbreviated object ids resolve uniquely for refs HEAD and reads"
+    import AppGit
+    set root to "tests/.app_git_fix189_r16_abbrev"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "abbrev\n")
+    expect blob.ok to be yes
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "abbrev", 1)
+    expect commit.ok to be yes
+    set short to text.slice(commit.id, 0, 12)
+
+    set resolved to AppGit.resolve_object_id(repo, short)
+    expect resolved.ok to be yes
+    expect resolved.id to be commit.id
+    expect AppGit.read_object(repo, short).id to be commit.id
+    expect AppGit.resolve_ref(repo, short).id to be commit.id
+
+    expect AppGit.set_head(repo, short).ok to be yes
+    set head_commit_result to AppGit.head_commit(repo)
+    expect head_commit_result.ok to be yes
+    expect head_commit_result.id to be commit.id
+
+    expect AppGit.ref_set(repo, "refs/heads/abbrev", short).ok to be yes
+    expect AppGit.set_head(repo, "refs/heads/abbrev").ok to be yes
+    expect AppGit.head_commit(repo).id to be commit.id
+    expect AppGit.resolve_ref(repo, "abbrev").id to be commit.id
+
+    expect AppGit.resolve_object_id(repo, "deadbeef").ok to be no
+    expect AppGit.read_object(repo, "deadbeef").ok to be no
+    AppGit.remove_repo(root)
+end

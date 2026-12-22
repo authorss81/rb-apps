@@ -1,0 +1,260 @@
+// Differential lock-classification tests: command_requires_lock must agree
+// with the option parsers used by handlers and must fail closed for malformed
+// argv, unknown commands, and case variants.
+
+test "lock classification matches handler option parsing across aliases and malformed argv"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    expect AppGit.init(root).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set blob to AppGit.write_blob(repo, "base\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "base", 1)
+    expect AppGit.ref_set(repo, "refs/heads/main", commit.id).ok to be yes
+    expect AppGit.set_head(repo, "refs/heads/main").ok to be yes
+    files.write(root + "/-w", "dash-file\n")
+
+    // hash-object: valid read-only forms classify unlocked and parse; valid
+    // mutating forms classify locked and parse; malformed forms fail closed
+    // and are rejected by the handler.
+    expect AppGit.command_requires_lock("hash-object", ["--text", "x"]) to be no
+    expect AppGit.run_command(root, ["hash-object", "--text", "x"]).ok to be yes
+    expect AppGit.command_requires_lock("hash-object", ["--text", "-w"]) to be no
+    expect AppGit.run_command(root, ["hash-object", "--text", "-w"]).ok to be yes
+    expect AppGit.command_requires_lock("hash-object", ["--", "-w"]) to be no
+    expect AppGit.run_command(root, ["hash-object", "--", "-w"]).ok to be yes
+    expect AppGit.command_requires_lock("hash-object", ["-w", "--text", "x"]) to be yes
+    expect AppGit.run_command(root, ["hash-object", "-w", "--text", "x"]).ok to be yes
+    expect AppGit.command_requires_lock("hash-object", ["--write", "--", "-w"]) to be yes
+    expect AppGit.run_command(root, ["hash-object", "--write", "--", "-w"]).ok to be yes
+    set bad_hash to [
+        ["hash-object"],
+        ["hash-object", "--bad"],
+        ["hash-object", "--text"],
+        ["hash-object", "--text", "x", "-w", "extra"],
+        ["hash-object", "--", "-w", "extra"],
+        ["hash-object", "--text", "x", "file"],
+    ]
+    for each args in bad_hash
+        expect AppGit.command_requires_lock(args[0], skip(args, 1)) to be yes
+        expect AppGit.run_command(root, args).ok to be no
+    end
+
+    // gc: only a successful dry-run parse is read-only; every malformed form
+    // or post-terminator argument locks fail-closed.
+    expect AppGit.command_requires_lock("gc", ["--dry-run"]) to be no
+    expect AppGit.run_command(root, ["gc", "--dry-run"]).ok to be yes
+    expect AppGit.command_requires_lock("gc", ["-n"]) to be no
+    expect AppGit.run_command(root, ["gc", "-n"]).ok to be yes
+    expect AppGit.command_requires_lock("gc", ["--dry-run", "--"]) to be no
+    expect AppGit.run_command(root, ["gc", "--dry-run", "--"]).ok to be yes
+    expect AppGit.command_requires_lock("gc", []) to be yes
+    expect AppGit.run_command(root, ["gc"]).ok to be yes
+    set bad_gc to [
+        ["gc", "--bad"],
+        ["gc", "--dry-run", "--", "path"],
+        ["gc", "--", "--dry-run"],
+        ["gc", "--dry-run", "--dry-run", "--", "x"],
+    ]
+    for each args in bad_gc
+        expect AppGit.command_requires_lock(args[0], skip(args, 1)) to be yes
+        expect AppGit.run_command(root, args).ok to be no
+    end
+
+    // fsck/verify: only a clean parse without --repair is read-only.
+    expect AppGit.command_requires_lock("fsck", []) to be no
+    expect AppGit.run_command(root, ["fsck"]).ok to be yes
+    expect AppGit.command_requires_lock("verify", []) to be no
+    expect AppGit.run_command(root, ["verify"]).ok to be yes
+    expect AppGit.command_requires_lock("fsck", ["--repair"]) to be yes
+    expect AppGit.run_command(root, ["fsck", "--repair"]).ok to be yes
+    expect AppGit.command_requires_lock("verify", ["--repair"]) to be yes
+    expect AppGit.run_command(root, ["verify", "--repair"]).ok to be yes
+    set bad_verify to [
+        ["fsck", "--bad"],
+        ["fsck", "--repair", "extra"],
+        ["fsck", "extra"],
+        ["fsck", "--repair", "--bad"],
+    ]
+    for each args in bad_verify
+        expect AppGit.command_requires_lock(args[0], skip(args, 1)) to be yes
+        expect AppGit.run_command(root, args).ok to be no
+    end
+
+    // branch: list/current modes are read-only; create/delete/move and any
+    // malformed list/current form require the lock.
+    expect AppGit.command_requires_lock("branch", []) to be no
+    expect AppGit.run_command(root, ["branch"]).ok to be yes
+    expect AppGit.command_requires_lock("branch", ["--list"]) to be no
+    expect AppGit.run_command(root, ["branch", "--list"]).ok to be yes
+    expect AppGit.command_requires_lock("branch", ["-l"]) to be no
+    expect AppGit.run_command(root, ["branch", "-l"]).ok to be yes
+    expect AppGit.command_requires_lock("branch", ["--show-current"]) to be no
+    expect AppGit.run_command(root, ["branch", "--show-current"]).ok to be yes
+    expect AppGit.command_requires_lock("branch", ["--current"]) to be no
+    expect AppGit.run_command(root, ["branch", "--current"]).ok to be yes
+    expect AppGit.command_requires_lock("branch", ["feature"]) to be yes
+    expect AppGit.run_command(root, ["branch", "feature"]).ok to be yes
+    expect AppGit.command_requires_lock("branch", ["-D", "feature"]) to be yes
+    expect AppGit.run_command(root, ["branch", "-D", "feature"]).ok to be yes
+    set bad_branch to [
+        ["branch", "--list", "extra"],
+        ["branch", "-l", "extra"],
+        ["branch", "--show-current", "extra"],
+        ["branch", "-d"],
+        ["branch", "-m", "only-one"],
+        ["branch", "--", "--list"],
+    ]
+    for each args in bad_branch
+        expect AppGit.command_requires_lock(args[0], skip(args, 1)) to be yes
+        expect AppGit.run_command(root, args).ok to be no
+    end
+
+    // tag: empty/list are read-only; create/delete and malformed forms lock.
+    expect AppGit.command_requires_lock("tag", []) to be no
+    expect AppGit.run_command(root, ["tag"]).ok to be yes
+    expect AppGit.command_requires_lock("tag", ["--list"]) to be no
+    expect AppGit.run_command(root, ["tag", "--list"]).ok to be yes
+    expect AppGit.command_requires_lock("tag", ["-l"]) to be no
+    expect AppGit.run_command(root, ["tag", "-l"]).ok to be yes
+    expect AppGit.command_requires_lock("tag", ["v1"]) to be yes
+    expect AppGit.run_command(root, ["tag", "v1"]).ok to be yes
+    expect AppGit.command_requires_lock("tag", ["-d", "v1"]) to be yes
+    expect AppGit.run_command(root, ["tag", "-d", "v1"]).ok to be yes
+    set bad_tag to [
+        ["tag", "--list", "extra"],
+        ["tag", "-l", "extra"],
+        ["tag", "-d"],
+        ["tag", "-d", "a", "b"],
+        ["tag", "--", "--list"],
+    ]
+    for each args in bad_tag
+        expect AppGit.command_requires_lock(args[0], skip(args, 1)) to be yes
+        expect AppGit.run_command(root, args).ok to be no
+    end
+
+    // Unknown commands, wrong case, and malformed argv fail closed.
+    expect AppGit.command_requires_lock("no-such-command", []) to be yes
+    expect AppGit.run_command(root, ["no-such-command"]).ok to be no
+    expect AppGit.command_requires_lock("COMMIT", ["-m", "x"]) to be yes
+    expect AppGit.command_requires_lock("Commit", []) to be yes
+    expect AppGit.command_requires_lock("hash-object", ["--text", 1]) to be yes
+    expect AppGit.command_requires_lock("gc", [1]) to be yes
+    expect AppGit.command_requires_lock("fsck", [nothing]) to be yes
+    expect AppGit.command_requires_lock("branch", [1]) to be yes
+    expect AppGit.command_requires_lock("tag", [1]) to be yes
+    expect AppGit.command_requires_lock(nothing, []) to be yes
+    expect AppGit.command_requires_lock("hash-object", nothing) to be yes
+    expect AppGit.command_requires_lock("status", []) to be no
+    expect AppGit.command_requires_lock("cat-file", ["-p", "HEAD"]) to be no
+    expect AppGit.command_requires_lock("bundle", ["out.json"]) to be no
+    if files.exists(root + "/-w") then
+        files.delete(root + "/-w")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "end-to-end CLI lock is enforced for aliases and malformed mutating forms"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    expect AppGit.init(root).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set blob to AppGit.write_blob(repo, "base\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "base", 1)
+    expect AppGit.ref_set(repo, "refs/heads/main", commit.id).ok to be yes
+    expect AppGit.set_head(repo, "refs/heads/main").ok to be yes
+    files.write(root + "/-w", "dash-file\n")
+    set held to AppGit.acquire_lock(repo)
+    expect held.ok to be yes
+
+    // Read-only invocations must not require the lock and still succeed.
+    set read_only_commands to [
+        ["hash-object", "--text", "x"],
+        ["hash-object", "--text", "-w"],
+        ["hash-object", "--", "-w"],
+        ["gc", "--dry-run"],
+        ["gc", "-n"],
+        ["fsck"],
+        ["verify"],
+        ["branch"],
+        ["branch", "--list"],
+        ["branch", "-l"],
+        ["branch", "--show-current"],
+        ["tag"],
+        ["tag", "--list"],
+        ["tag", "-l"],
+        ["status"],
+        ["ls-files"],
+    ]
+    for each args in read_only_commands
+        expect AppGit.command_requires_lock(args[0], skip(args, 1)) to be no
+        set result to AppGit.run_command(root, args)
+        expect result.ok to be yes
+    end
+
+    // Mutating aliases and malformed forms must attempt the lock and refuse
+    // while another owner holds it, never reaching the handler.
+    set locked_commands to [
+        ["hash-object", "-w", "--text", "x"],
+        ["hash-object", "--write", "--text", "x"],
+        ["hash-object", "--bad"],
+        ["hash-object"],
+        ["gc"],
+        ["gc", "--bad"],
+        ["gc", "--", "--dry-run"],
+        ["fsck", "--repair"],
+        ["verify", "--repair"],
+        ["fsck", "--bad"],
+        ["branch", "feature"],
+        ["branch", "--list", "extra"],
+        ["branch", "-d", "missing"],
+        ["tag", "v1"],
+        ["tag", "--list", "extra"],
+        ["add", "missing.txt"],
+        ["commit", "-m", "x"],
+        ["COMMIT", "-m", "x"],
+    ]
+    for each args in locked_commands
+        expect AppGit.command_requires_lock(args[0], skip(args, 1)) to be yes
+        set result to AppGit.run_command(root, args)
+        expect result.ok to be no
+        expect contains(lowercase(result.message), "locked") to be yes
+    end
+    // Unknown commands and wrong-case variants are rejected before lock
+    // acquisition, so they never report lock contention or mutate state.
+    set unknown_commands to [["no-such-command"], ["status-extra"]]
+    for each args in unknown_commands
+        expect AppGit.command_requires_lock(args[0], skip(args, 1)) to be yes
+        set result to AppGit.run_command(root, args)
+        expect result.ok to be no
+        expect contains(result.message, "Unknown command") to be yes
+    end
+    expect files.exists(repo.lock_path) to be yes
+
+    expect AppGit.release_lock_owned(repo, held.token).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    // After release the same commands reach handlers: malformed ones report
+    // parser errors while valid mutating forms succeed.
+    expect AppGit.run_command(root, ["hash-object", "--bad"]).ok to be no
+    expect contains(AppGit.run_command(root, ["hash-object", "--bad"]).message, "Unknown hash-object option") to be yes
+    expect AppGit.run_command(root, ["gc", "--bad"]).ok to be no
+    expect contains(AppGit.run_command(root, ["gc", "--bad"]).message, "Unknown gc option") to be yes
+    expect AppGit.run_command(root, ["fsck", "--bad"]).ok to be no
+    expect contains(AppGit.run_command(root, ["fsck", "--bad"]).message, "Unknown fsck option") to be yes
+    expect AppGit.run_command(root, ["branch", "--list", "extra"]).ok to be no
+    expect AppGit.run_command(root, ["tag", "--list", "extra"]).ok to be no
+    expect AppGit.run_command(root, ["no-such-command"]).ok to be no
+    expect contains(AppGit.run_command(root, ["no-such-command"]).message, "Unknown command") to be yes
+    expect AppGit.run_command(root, ["hash-object", "--write", "--text", "stored"]).ok to be yes
+    expect AppGit.run_command(root, ["gc", "--dry-run"]).ok to be yes
+    expect AppGit.run_command(root, ["branch", "feature"]).ok to be yes
+    expect AppGit.run_command(root, ["tag", "v1"]).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    if files.exists(root + "/-w") then
+        files.delete(root + "/-w")
+    end
+    AppGit.remove_repo(root)
+end

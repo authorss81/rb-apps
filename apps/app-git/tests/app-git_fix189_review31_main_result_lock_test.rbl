@@ -1,0 +1,78 @@
+// Review 31: top-level help/version flags reach dispatch and unknown commands
+// are rejected before repository opening or lock acquisition.
+
+test "main_result dispatches bare and repo-qualified help and version flags"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+
+    set help_bare to AppGit.main_result(["--help"])
+    expect help_bare.ok to be yes
+    expect contains(help_bare.output, "Usage:") to be yes
+    set help_short to AppGit.main_result(["-h"])
+    expect help_short.ok to be yes
+    expect contains(help_short.output, "Usage:") to be yes
+    set version_bare to AppGit.main_result(["--version"])
+    expect version_bare.ok to be yes
+    expect version_bare.output to be "app-git 0.3.0"
+    set version_short to AppGit.main_result(["-v"])
+    expect version_short.ok to be yes
+    expect version_short.output to be "app-git 0.3.0"
+
+    set help_repo to AppGit.main_result(["--repo", root, "--help"])
+    expect help_repo.ok to be yes
+    expect contains(help_repo.output, "Usage:") to be yes
+    set help_repo_short to AppGit.main_result(["--repo", root, "-h"])
+    expect help_repo_short.ok to be yes
+    expect contains(help_repo_short.output, "Usage:") to be yes
+    set version_repo to AppGit.main_result(["--repo", root, "--version"])
+    expect version_repo.ok to be yes
+    expect version_repo.output to be "app-git 0.3.0"
+    set version_repo_short to AppGit.main_result(["--repo=" + root, "-v"])
+    expect version_repo_short.ok to be yes
+    expect version_repo_short.output to be "app-git 0.3.0"
+
+    // Unknown leading flags are still rejected as global options.
+    set bad_flag to AppGit.main_result(["--no-such-global", "version"])
+    expect bad_flag.ok to be no
+    expect contains(bad_flag.message, "unknown global option") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "unknown and malformed commands leave lock metadata untouched"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set held to AppGit.acquire_lock(repo)
+    expect held.ok to be yes
+    expect files.exists(repo.lock_path) to be yes
+    set lock_before to files.read(repo.lock_path)
+
+    set unknown to AppGit.main_result(["--repo", root, "no-such-command"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown command") to be yes
+    expect files.exists(repo.lock_path) to be yes
+    expect files.read(repo.lock_path) to be lock_before
+
+    set malformed to AppGit.run_command(root, ["status-extra"])
+    expect malformed.ok to be no
+    expect contains(malformed.message, "Unknown command") to be yes
+    expect files.read(repo.lock_path) to be lock_before
+
+    // Stale lock must not be reclaimed or removed by an invalid command.
+    files.write(repo.lock_path, "malformed-lock")
+    set unknown_stale to AppGit.run_command_ex(root, ["no-such-command"], 1)
+    expect unknown_stale.ok to be no
+    expect files.exists(repo.lock_path) to be yes
+    expect files.read(repo.lock_path) to be "malformed-lock"
+
+    // Nonexistent repository still yields the unknown-command error first.
+    AppGit.remove_repo(root)
+    set missing_root to AppGit.run_command("tests/fixtures/does_not_exist_ag31", ["no-such-command"])
+    expect missing_root.ok to be no
+    expect contains(missing_root.message, "Unknown command") to be yes
+    expect files.exists("tests/fixtures/does_not_exist_ag31") to be no
+end

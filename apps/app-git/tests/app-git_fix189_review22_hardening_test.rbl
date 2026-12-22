@@ -1,0 +1,86 @@
+// Review 22 hardening: object-store pre-append symlink guards, cumulative
+// tree-name validation budget, and Unicode separator/confusable rejection.
+
+test "object store append refuses symlinked database and ancestors"
+    import AppGit
+    set meta_repo to AppGit.store_paths("tests/fixtures_symlink/meta-root")
+    set linked_write to AppGit.write_blob(meta_repo, "pwned\n")
+    expect linked_write.ok to be no
+    expect contains(lowercase(linked_write.message), "symlink") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+
+    set base to AppGit.store_paths("tests/fixtures_symlink/work")
+    set ancestor_repo to {root: base.root, work_tree: base.work_tree, base: base.base, objects_path: "tests/fixtures_symlink/work/linkdir/r22-objects", refs_path: base.refs_path, head_path: base.head_path, index_path: base.index_path, lock_path: "tests/.app_git_r22_lock", object_index_path: "tests/fixtures_symlink/work/linkdir/r22-objects.idx"}
+    set ancestor_write to AppGit.write_blob(ancestor_repo, "pwned\n")
+    expect ancestor_write.ok to be no
+    expect contains(lowercase(ancestor_write.message), "symlink") to be yes
+    expect files.exists("tests/fixtures_symlink/work/linkdir/r22-objects") to be no
+    expect files.exists("tests/fixtures_symlink/work/sub/r22-objects") to be no
+    if files.exists(ancestor_repo.lock_path) then
+        files.delete(ancestor_repo.lock_path)
+    end
+end
+
+test "tree validation enforces a cumulative name-byte work budget"
+    import AppGit
+    set root to "tests/.app_git_fix189_r22_budget"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "leaf\n")
+    expect blob.ok to be yes
+    set segment to "a"
+    while AppGit.text_byte_length(segment) < 4000
+        set segment to segment + segment
+    end
+    set segment to text.slice(segment, 0, 4000)
+    set entries to []
+    set i to 0
+    while i < 300
+        set entries to push(entries, {mode: "100644", name: segment + "-" + to_text(i), id: blob.id})
+        set i to i + 1
+    end
+    set checked to AppGit.object_valid({type: "tree", entries: entries})
+    expect checked.ok to be no
+    expect contains(checked.message, "validation budget") to be yes
+    set written to AppGit.write_tree(repo, entries)
+    expect written.ok to be no
+    expect contains(written.message, "validation budget") to be yes
+    // Ordinary trees remain accepted after the budget guard.
+    set small to AppGit.write_tree(repo, [{mode: "100644", name: "ok.txt", id: blob.id}])
+    expect small.ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "unicode slash lookalikes are rejected across names paths refs and targets"
+    import AppGit
+    expect AppGit.has_platform_separator("a\uff0fb") to be yes
+    expect AppGit.has_platform_separator("a\u2215b") to be yes
+    expect AppGit.has_platform_separator("a\u2044b") to be yes
+    expect AppGit.has_platform_separator("a\u29f8b") to be yes
+    expect AppGit.has_platform_separator("a\uff3cb") to be yes
+    expect AppGit.has_platform_separator("a\ufe68b") to be yes
+    expect AppGit.has_platform_separator("a\u2216b") to be yes
+    expect AppGit.has_platform_separator("a\u2571b") to be yes
+    expect AppGit.has_platform_separator("a/b") to be no
+    expect AppGit.has_platform_separator("caf\u00e9.txt") to be no
+
+    set root to "tests/.app_git_fix189_r22_confusable"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data\n").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "dir\uff0ffile", id: blob}])
+    expect tree.ok to be no
+    expect contains(tree.message, "platform separator") to be yes
+    set tree2 to AppGit.write_tree(repo, [{mode: "100644", name: "dir\u2215file", id: blob}])
+    expect tree2.ok to be no
+    set path_check to AppGit.valid_relative_path("dir\uff0ffile")
+    expect path_check.ok to be no
+    expect contains(path_check.message, "platform separator") to be yes
+    expect AppGit.valid_relative_path("dir/caf\u00e9.txt").ok to be yes
+    expect AppGit.valid_branch_name("feat\u2215ure") to be no
+    expect AppGit.valid_branch_name("feature-caf\u00e9") to be yes
+    expect AppGit.safe_target_path(repo, "dir\uff0ffile").ok to be no
+    set index_write to AppGit.write_index(repo, [{path: "dir\uff0ffile", id: blob, mode: "100644"}])
+    expect index_write.ok to be no
+    AppGit.remove_repo(root)
+end

@@ -46,7 +46,7 @@ test "fsck verifies index entries reference existing blobs"
     set root to "tests/.app_git_deep_index"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
-    files.write(repo.index_path, "[{\"path\":\"x.txt\",\"id\":\"deadbeef\",\"mode\":\"100644\"}]")
+    files.write(repo.index_path, "[{\"path\":\"x.txt\",\"id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"mode\":\"100644\"}]")
     set missing to AppGit.verify_repo(repo)
     expect missing.ok to be no
     expect contains(missing.message, "Index entry 'x.txt' references missing object") to be yes
@@ -108,7 +108,7 @@ test "gc refuses unsafe runs against broken refs or corrupt databases"
     set root to "tests/.app_git_gc_guards"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
-    expect AppGit.save_refs(repo, [{name: "refs/heads/broken", id: "deadbeef"}]).ok to be yes
+    expect AppGit.save_refs(repo, [{name: "refs/heads/broken", id: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}]).ok to be yes
     set broken to AppGit.gc_repo(repo, no)
     expect broken.ok to be no
     expect contains(broken.message, "Cannot reach object") to be yes
@@ -167,7 +167,10 @@ test "locks held by dead processes are reclaimed while live locks are respected"
     set blocked to AppGit.acquire_lock(repo)
     expect blocked.ok to be no
     expect contains(blocked.message, "locked") to be yes
-    expect AppGit.run_command(root, ["unlock"]).ok to be yes
+    set refused_unlock to AppGit.run_command(root, ["unlock"])
+    expect refused_unlock.ok to be no
+    expect contains(refused_unlock.message, "--force") to be yes
+    expect AppGit.run_command(root, ["unlock", "--force"]).ok to be yes
     set final_acquired to AppGit.acquire_lock(repo)
     expect final_acquired.ok to be yes
     expect AppGit.release_lock_owned(repo, final_acquired.token).ok to be yes

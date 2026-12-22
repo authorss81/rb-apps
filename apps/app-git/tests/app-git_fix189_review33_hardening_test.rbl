@@ -1,0 +1,137 @@
+// Review 33 hardening: fail-closed lock reclaim never evicts a provably live
+// owner based on age alone, malformed/reused/clock-skewed probe states stay
+// protected, and checkout targets are always anchored to --repo work tree
+// unless callers use the explicit external target mechanism.
+
+test "live aged locks are never stolen and malformed probe states fail closed"
+    import AppGit
+    set root to "tests/.app_git_fix189_r33_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set now to floor(time_now().seconds)
+    set old to now - 10000
+    set live_pid to AppGit.current_pid("/proc")
+    set live_start to AppGit.process_start_time(live_pid)
+    expect live_pid > 0 to be yes
+    expect live_start is not "" to be yes
+
+    // A real live owner older than both default and explicit thresholds must
+    // remain alive, non-stale, and untouched by acquisition.
+    set live_payload to json.stringify({pid: live_pid, time: old, app: "app-git", version: "0.3.0", token: "r33-live-owner", start: live_start}) + "\n"
+    files.write(repo.lock_path, live_payload)
+    set live_status to AppGit.lock_status(repo, 1)
+    expect live_status.exists to be yes
+    expect live_status.valid to be yes
+    expect live_status.alive to be yes
+    expect live_status.probe_complete to be yes
+    expect live_status.stale to be no
+    set blocked to AppGit.acquire_lock_aged(repo, 1)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    expect files.read(repo.lock_path) to be live_payload
+
+    // Clock skew (future timestamp) produces zero age and never stale.
+    files.write(repo.lock_path, json.stringify({pid: live_pid, time: now + 3600, app: "app-git", version: "0.3.0", token: "r33-future", start: live_start}) + "\n")
+    set future_status to AppGit.lock_status(repo, 1)
+    expect future_status.age to be 0
+    expect future_status.alive to be yes
+    expect future_status.stale to be no
+
+    // Pid reuse (start marker mismatch) is proven dead and reclaimable.
+    files.write(repo.lock_path, json.stringify({pid: live_pid, time: old, app: "app-git", version: "0.3.0", token: "r33-reused", start: "not-the-live-start"}) + "\n")
+    set reused_status to AppGit.lock_status(repo, 1)
+    expect reused_status.alive to be no
+    expect reused_status.probe_complete to be yes
+    expect reused_status.stale to be yes
+    set reused_acquired to AppGit.acquire_lock_aged(repo, 1)
+    expect reused_acquired.ok to be yes
+    expect reused_acquired.stale to be yes
+    expect AppGit.release_lock_owned(repo, reused_acquired.token).ok to be yes
+
+    // Dead pid (missing /proc entry) with a start marker is stale; missing a
+    // start marker or an unreadable stat record fails closed as alive.
+    set trusted_proc to "tests/fixtures/review9_proc/trusted"
+    set hidden_proc to "tests/fixtures/review9_proc/hidden"
+    files.write(repo.lock_path, json.stringify({pid: 4244, time: old, app: "app-git", version: "0.3.0", token: "r33-dead", start: "555"}) + "\n")
+    set dead_status to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect dead_status.alive to be no
+    expect dead_status.probe_complete to be yes
+    expect dead_status.stale to be yes
+
+    files.write(repo.lock_path, json.stringify({pid: 4244, time: old, app: "app-git", version: "0.3.0", token: "r33-dead-no-start"}) + "\n")
+    set dead_no_start to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect dead_no_start.alive to be yes
+    expect dead_no_start.stale to be no
+
+    files.write(repo.lock_path, json.stringify({pid: 4243, time: old, app: "app-git", version: "0.3.0", token: "r33-unreadable", start: "1"}) + "\n")
+    set unreadable to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect unreadable.alive to be yes
+    expect unreadable.probe_complete to be no
+    expect unreadable.stale to be no
+
+    files.write(repo.lock_path, json.stringify({pid: 4245, time: old, app: "app-git", version: "0.3.0", token: "r33-aged-live", start: "999"}) + "\n")
+    set aged_live to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect aged_live.alive to be yes
+    expect aged_live.probe_complete to be yes
+    expect aged_live.stale to be no
+
+    files.write(repo.lock_path, json.stringify({pid: 4245, time: old, app: "app-git", version: "0.3.0", token: "r33-hidden", start: "999"}) + "\n")
+    set hidden_status to AppGit.lock_status_with_proc(repo, 1, hidden_proc)
+    expect hidden_status.probe_trusted to be no
+    expect hidden_status.alive to be yes
+    expect hidden_status.stale to be no
+
+    files.delete(repo.lock_path)
+    AppGit.remove_repo(root)
+end
+
+test "checkout --target is confined to --repo even when CWD has colliding dir"
+    import AppGit
+    set root to "tests/fixtures/work"
+    set target to "tests/fixtures/checkout"
+    set cwd_collision_file to target + "/r33-cwd-collision.txt"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/nested/r33-cwd-collision.txt") then
+        files.delete(root + "/nested/r33-cwd-collision.txt")
+    end
+    if files.exists(cwd_collision_file) then
+        files.delete(cwd_collision_file)
+    end
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "r33-cwd-collision.txt", content: "confined\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <a@b.c>", "cwd", 1)
+    expect commit.ok to be yes
+
+    // The CWD fixture directory exists, but --target must anchor under the
+    // repository's work tree and never select the CWD collision.
+    expect AppGit.is_directory(target) to be yes
+    set safe to AppGit.safe_target_path(repo, target)
+    expect safe.ok to be yes
+    expect safe.path to be root + "/" + target
+    set attempted to AppGit.run_command(root, ["checkout", commit.id, "--target", target])
+    expect attempted.ok to be no
+    expect files.exists(cwd_collision_file) to be no
+    expect contains(attempted.message, root) to be yes
+
+    // A relative external target is rejected as an ordinary target but works
+    // only through the separate explicit external-target mechanism.
+    expect AppGit.run_command(root, ["checkout", commit.id, "--target", "tests/fixtures/checkout"]).ok to be no
+    set external to AppGit.run_command(root, ["checkout", commit.id, "--external-target", target])
+    expect external.ok to be yes
+    expect files.read(cwd_collision_file) to be "confined\n"
+    set direct_external to AppGit.checkout_external(repo, commit.id, target)
+    expect direct_external.ok to be yes
+    expect files.read(cwd_collision_file) to be "confined\n"
+    // Explicit external targets still reject traversal and metadata names.
+    expect AppGit.safe_external_target_path(repo, "../escape").ok to be no
+    expect AppGit.safe_external_target_path(repo, "tests/../tests/fixtures/checkout").ok to be no
+    expect AppGit.safe_external_target_path(repo, "/tmp").ok to be no
+    expect AppGit.safe_external_target_path(repo, "tests/does-not-exist-r33").ok to be no
+    expect AppGit.main_result(["checkout", commit.id, "--external-target"]).ok to be no
+
+    if files.exists(cwd_collision_file) then
+        files.delete(cwd_collision_file)
+    end
+    AppGit.remove_repo(root)
+end

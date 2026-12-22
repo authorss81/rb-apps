@@ -110,13 +110,13 @@ test "lock status detects stale leases and acquire reclaims them"
     expect stale.ok to be yes
     expect stale.exists to be yes
     expect stale.valid to be yes
-    expect stale.stale to be yes
+    expect stale.alive to be yes
+    expect stale.stale to be no
     expect stale.age >= 1000 to be yes
-    set reclaimed to AppGit.acquire_lock_aged(repo, 60)
-    expect reclaimed.ok to be yes
-    expect reclaimed.stale to be yes
-    expect AppGit.lock_info(repo).stale to be no
-    expect AppGit.release_lock_owned(repo, reclaimed.token).ok to be yes
+    set blocked_live to AppGit.acquire_lock_aged(repo, 60)
+    expect blocked_live.ok to be no
+    expect contains(blocked_live.message, "locked") to be yes
+    files.delete(repo.lock_path)
     files.write(repo.lock_path, "plain text lock")
     set invalid to AppGit.lock_status(repo, 3600)
     expect invalid.exists to be yes
@@ -124,7 +124,10 @@ test "lock status detects stale leases and acquire reclaims them"
     set blocked to AppGit.acquire_lock_aged(repo, 3600)
     expect blocked.ok to be no
     expect contains(blocked.message, "unreadable lock") to be yes
-    expect AppGit.run_command(root, ["unlock"]).ok to be yes
+    set refused to AppGit.run_command(root, ["unlock"])
+    expect refused.ok to be no
+    expect contains(refused.message, "--force") to be yes
+    expect AppGit.run_command(root, ["unlock", "--force"]).ok to be yes
     set unblocked to AppGit.acquire_lock(repo)
     expect unblocked.ok to be yes
     expect AppGit.release_lock_owned(repo, unblocked.token).ok to be yes
@@ -138,7 +141,13 @@ test "stale leases are reclaimed by the aged CLI runner"
     expect AppGit.run_command(root, ["init"]).ok to be yes
     set repo to AppGit.open_repo(root).repo
     set old_time to floor(time_now().seconds) - 500
-    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: old_time, app: "app-git", version: "test", start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n")
+    set live_payload to json.stringify({pid: AppGit.current_pid("/proc"), time: old_time, app: "app-git", version: "test", start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n"
+    files.write(repo.lock_path, live_payload)
+    set blocked_result to AppGit.run_command_ex(root, ["hash-object", "-w", "--text", "aged"], 60)
+    expect blocked_result.ok to be no
+    expect contains(blocked_result.message, "locked") to be yes
+    expect files.read(repo.lock_path) to be live_payload
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: old_time, app: "app-git", version: "test", start: "1"}) + "\n")
     set result to AppGit.run_command_ex(root, ["hash-object", "-w", "--text", "aged"], 60)
     expect result.ok to be yes
     expect files.exists(repo.lock_path) to be no
@@ -313,7 +322,7 @@ test "index validation rejects traversal and malformed records"
     set bad_read to AppGit.read_index(repo)
     expect bad_read.ok to be no
     expect contains(bad_read.message, "invalid entry") to be yes
-    files.write(repo.index_path, "[{\"path\":\"ok.txt\",\"id\":\"abc\",\"mode\":\"100644\"}]")
+    files.write(repo.index_path, "[{\"path\":\"ok.txt\",\"id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"mode\":\"100644\"}]")
     set good_read to AppGit.read_index(repo)
     expect good_read.ok to be yes
     expect length(good_read.entries) to be 1
@@ -321,7 +330,7 @@ test "index validation rejects traversal and malformed records"
     expect bad_write.ok to be no
     set string_write to AppGit.write_index(repo, "not a list")
     expect string_write.ok to be no
-    set bad_mode to AppGit.write_index(repo, [{path: "ok.txt", id: "abc", mode: "wat"}])
+    set bad_mode to AppGit.write_index(repo, [{path: "ok.txt", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: "wat"}])
     expect bad_mode.ok to be no
     AppGit.remove_repo(root)
 end

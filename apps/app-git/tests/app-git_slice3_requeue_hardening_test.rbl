@@ -12,15 +12,26 @@ test "path and filesystem helpers handle empty missing and malformed inputs"
     expect AppGit.join_path("", "b") to be "b"
     expect AppGit.join_path("a", "b") to be "a/b"
     expect AppGit.join_path("a/", "b") to be "a/b"
+    expect AppGit.join_path(nothing, "b") to be "b"
+    expect AppGit.join_path("a", nothing) to be "a"
+    expect AppGit.join_path("a", "") to be "a"
+    expect AppGit.join_path(nothing, nothing) to be ""
     expect AppGit.value_or(nothing, "fallback") to be "fallback"
     expect AppGit.value_or("value", "fallback") to be "value"
     expect AppGit.is_directory(nothing) to be no
+    expect AppGit.is_directory("") to be no
     expect AppGit.is_directory(root) to be no
     expect AppGit.is_directory("tests") to be yes
+    expect AppGit.is_directory("tests/fixtures_symlink/work/linkdir") to be no
+    expect AppGit.is_directory("tests/fixtures/hardening/.gitkeep") to be no
     set prefix_paths to AppGit.store_paths(root)
     expect contains(prefix_paths.objects_path, ".app-git-objects") to be yes
     set directory_paths to AppGit.store_paths("tests")
     expect directory_paths.objects_path to be "tests/.app-git-objects"
+    set malformed_paths to AppGit.store_paths(nothing)
+    expect malformed_paths.objects_path to be ""
+    expect malformed_paths.lock_path to be ""
+    expect AppGit.store_paths("   ").refs_path to be ""
     expect AppGit.remove_if_exists(root + "-missing") to be yes
     set repo to AppGit.init(root).repo
     expect AppGit.remove_if_exists(repo.objects_path) to be yes
@@ -97,7 +108,7 @@ test "object serialization and validation helpers reject malformed records"
     expect AppGit.valid_mode("999999") to be no
     expect AppGit.valid_mode(nothing) to be no
     expect contains(AppGit.format_identity(nothing), "Redblue") to be yes
-    expect AppGit.format_identity({name: "Ada", email: "ada@example.test", time: 5.9}) to be "Ada <ada@example.test> 5 +0000"
+    expect AppGit.format_identity({name: "Ada", email: "ada@example.test", time: 5.9}) to be "invalid identity"
     set blob to AppGit.write_blob(repo, "hi")
     set blob_obj to AppGit.read_object(repo, blob.id).obj
     expect AppGit.object_body(blob_obj) to be "hi"
@@ -451,18 +462,18 @@ test "command runner and main reject malformed options and never leak locks"
     expect files.exists(repo.lock_path) to be no
     expect AppGit.run_command(root, ["lock", "extra"]).ok to be no
     expect AppGit.run_command(root, ["unlock", "extra"]).ok to be no
-    expect AppGit.main(["--repo", root, "version"]) to be nothing
-    expect AppGit.main(["--repo"]) to be nothing
-    expect AppGit.main(["--stale-lock-age"]) to be nothing
-    expect AppGit.main(["--stale-lock-age", "-1", "--repo", root, "version"]) to be nothing
-    expect AppGit.main(["--repo", root, "no-such-command"]) to be nothing
+    expect AppGit.main(["--repo", root, "version"]).ok to be yes
+    expect AppGit.main(["--repo"]).ok to be no
+    expect AppGit.main(["--stale-lock-age"]).ok to be no
+    expect AppGit.main(["--stale-lock-age", "-1", "--repo", root, "version"]).ok to be no
+    expect AppGit.main(["--repo", root, "no-such-command"]).ok to be no
     AppGit.remove_repo(root)
 end
 
 test "restore_tree aliases checkout and repository lifecycle helpers stay safe"
     import AppGit
-    set root to "tests/.app_git_requeue_lifecycle"
-    set target to "tests/fixtures/checkout"
+    set root to "tests/fixtures/work"
+    set target to root
     set restored_path to target + "/requeue-restore.txt"
     AppGit.remove_repo(root)
     if files.exists(restored_path) then
@@ -549,11 +560,72 @@ test "unique temp paths stay within the total target path byte cap"
         set base to base + base
     end
     set base to text.slice(base, 0, 65000)
-    set tag to text.slice(base, 0, 256)
+    set tag_seed to "a"
+    while AppGit.text_byte_length(tag_seed) < 256
+        set tag_seed to tag_seed + tag_seed
+    end
+    set tag to text.slice(tag_seed, 0, 256)
     set within_cap to AppGit.unique_temp_path(base, tag)
     expect within_cap is not "" to be yes
     expect AppGit.text_byte_length(within_cap) <= 65536 to be yes
     set at_base_cap to text.slice(base + base, 0, 65280)
     expect AppGit.unique_temp_path(at_base_cap, tag) to be ""
+    AppGit.remove_repo(root)
+end
+
+test "slice3 requeue regression closes path byte lock and numeric edge cases"
+    import AppGit
+    set root to "tests/.app_git_requeue_regression"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+
+    // Canonical relative joins never introduce empty segments or "//" aliases.
+    expect AppGit.join_path("a", "/b") to be "a/b"
+    expect AppGit.join_path("a/", "/b") to be "a/b"
+    expect AppGit.join_path("a", "///b") to be "a/b"
+    expect AppGit.join_path("", "/b") to be "/b"
+    expect AppGit.join_path(42, "b") to be "b"
+    expect AppGit.join_path("a", 42) to be "a"
+    expect AppGit.join_path("a", "/") to be "a/"
+
+    // UTF-8 byte offsets are distinct from character offsets.
+    expect AppGit.text_byte_length("😀") to be 4
+    expect length("😀") to be 1
+    expect AppGit.text_byte_range("a😀b", 1, 4) to be "😀"
+    expect AppGit.text_byte_range("a😀b", 2, 2) to be ""
+    expect AppGit.text_byte_range("a😀b", 0, 6) to be "a😀b"
+
+    // Canonical integer caps reject overflow, signs and non-ASCII digits.
+    expect AppGit.parse_uint_text("9007199254740991") to be 9007199254740991
+    expect AppGit.parse_uint_text("9007199254740992") to be nothing
+    expect AppGit.parse_uint_text("007") to be nothing
+    expect AppGit.parse_uint_text("１２") to be nothing
+    expect AppGit.parse_uint_text("NaN") to be nothing
+    expect AppGit.text_exceeds_bytes("a", "NaN") to be yes
+    expect AppGit.text_exceeds_bytes("a", nothing) to be yes
+    expect AppGit.text_exceeds_bytes("a", -1) to be yes
+    expect AppGit.text_exceeds_bytes("aa", 1) to be yes
+    expect AppGit.text_exceeds_bytes("a", 1) to be no
+
+    // Lock classification shares the -- grammar and fails closed on bad argv.
+    expect AppGit.command_requires_lock("hash-object", ["--", "-w"]) to be no
+    expect AppGit.command_requires_lock("hash-object", ["-w", "--", "file"]) to be yes
+    expect AppGit.command_requires_lock("gc", ["--dry-run"]) to be no
+    expect AppGit.command_requires_lock("gc", ["--dry-run", "--"]) to be no
+    expect AppGit.command_requires_lock("gc", ["--", "--dry-run"]) to be yes
+    expect AppGit.command_requires_lock("COMMIT", ["-m", "x"]) to be yes
+    expect AppGit.command_requires_lock("add", [1]) to be yes
+    expect AppGit.command_requires_lock("status", []) to be no
+
+    // main_result reports structured failures and never leaks a lease.
+    set missing_repo to AppGit.main_result(["--repo"])
+    expect missing_repo.ok to be no
+    expect contains(missing_repo.message, "needs a directory") to be yes
+    set bad_age to AppGit.main_result(["--stale-lock-age", "-1", "--repo", root, "version"])
+    expect bad_age.ok to be no
+    set ok_version to AppGit.main_result(["--repo", root, "version"])
+    expect ok_version.ok to be yes
+    expect ok_version.output to be "app-git 0.3.0"
+    expect files.exists(AppGit.store_paths(root).lock_path) to be no
     AppGit.remove_repo(root)
 end

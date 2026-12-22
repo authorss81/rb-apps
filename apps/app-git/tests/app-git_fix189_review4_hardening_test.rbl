@@ -1,0 +1,101 @@
+// Review 189 round 4 hardening: bounded linear JSON preflight, strict
+// temporary-tag validation, and committed post-rename semantics.
+
+test "json preflight is linear on adversarial quote and backslash runs"
+    import AppGit
+    set quotes to "["
+    while AppGit.text_byte_length(quotes) < 50000
+        set quotes to quotes + "\""
+    end
+    set started to time_now().seconds
+    set guard to AppGit.json_parse_bounded(quotes, 131072)
+    expect guard.ok to be no
+    expect contains(guard.message, "unterminated") to be yes
+    expect time_now().seconds - started < 5 to be yes
+
+    set escapes to "["
+    while AppGit.text_byte_length(escapes) < 50000
+        set escapes to escapes + "\\\""
+    end
+    set started to time_now().seconds
+    set escaped_guard to AppGit.json_parse_bounded(escapes, 131072)
+    expect escaped_guard.ok to be no
+    expect contains(escaped_guard.message, "unterminated") to be yes
+    expect time_now().seconds - started < 5 to be yes
+
+    set valid to "{\"text\":\"a\\\"b\\\\c [ { ] }\",\"ok\":true}"
+    set parsed to AppGit.json_parse_bounded(valid, 1024)
+    expect parsed.ok to be yes
+    expect parsed.value.ok to be yes
+    expect parsed.value.text to be "a\"b\\c [ { ] }"
+end
+
+test "json preflight rejects mismatched nesting controls and deep documents"
+    import AppGit
+    expect AppGit.json_parse_bounded("{]", 64).ok to be no
+    expect AppGit.json_parse_bounded("[{]}", 64).ok to be no
+    expect AppGit.json_parse_bounded("{\"unterminated", 64).ok to be no
+    expect AppGit.json_parse_bounded("\"raw\u000acontrol\"", 64).ok to be no
+
+    set nested to ""
+    set level to 0
+    while level < 70
+        set nested to "[" + nested + "]"
+        set level to level + 1
+    end
+    set deep_guard to AppGit.json_parse_bounded(nested, 1024)
+    expect deep_guard.ok to be no
+    expect contains(deep_guard.message, "nesting") to be yes
+end
+
+test "large non-ascii preflight never materializes code point lists"
+    import AppGit
+    set large to "é日😀"
+    while AppGit.text_byte_length(large) < 32768
+        set large to large + large
+    end
+    expect AppGit.text_byte_length(large) > 32768 to be yes
+    set started to time_now().seconds
+    expect AppGit.has_invalid_utf8(large) to be no
+    expect time_now().seconds - started < 5 to be yes
+    expect AppGit.has_invalid_utf8(7) to be yes
+    expect AppGit.has_invalid_utf8(["x"]) to be yes
+end
+
+test "temporary path tags reject traversal control non-nfc and non-text"
+    import AppGit
+    set root to "tests/.app_git_fix189_r4_tags"
+    expect AppGit.remove_repo(root).ok to be yes
+    set bad_tags to ["a/b", "a\\b", "..", ".", "../x", "a..b", "bad\u0000tag", "bad\rtag", "bad\u0007tag", "e\u0301", ".app-git-lock", "CON", "a:b", ""]
+    for each bad in bad_tags
+        expect AppGit.unique_temp_path(root, bad) to be ""
+    end
+    expect AppGit.unique_temp_path(root, 7) to be ""
+    expect AppGit.unique_temp_path(root, ["tmp"]) to be ""
+    expect AppGit.unique_temp_path(root, nothing) to be ""
+    expect contains(AppGit.unique_temp_path(root, "café"), "café") to be yes
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "atomic write reports committed content after verification"
+    import AppGit
+    set path to "tests/.app_git_fix189_r4_atomic.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set first to AppGit.atomic_write_text(path, "old\n")
+    expect first.ok to be yes
+    expect first.committed to be yes
+    expect first.verified to be yes
+    set second to AppGit.atomic_write_text(path, "new\n")
+    expect second.ok to be yes
+    expect second.committed to be yes
+    expect second.verified to be yes
+    expect files.read(path) to be "new\n"
+    set final_write to AppGit.atomic_write_text(path, "final\n")
+    expect final_write.ok to be yes
+    expect final_write.committed to be yes
+    expect final_write.verified to be yes
+    expect files.read(path) to be "final\n"
+    files.delete(path)
+end

@@ -1,0 +1,179 @@
+// Review 29 hardening: finite-only byte/size caps, real UTF-8 byte validation,
+// total long-text NFC normalization with Hangul L/V/T chain composition and
+// linear canonical mark ordering, and branchless padded token comparison.
+
+test "non-finite and unsafe byte caps fail closed across bounded readers"
+    import AppGit
+    set nan to nothing
+    set inf to nothing
+    set neg_inf to nothing
+    try
+        set nan to 0.0 / 0.0
+        set inf to 1.0 / 0.0
+        set neg_inf to -1.0 / 0.0
+    catch non_finite_error
+        set nan to nothing
+    end
+    set bad_limits to [nan, inf, neg_inf, -1, 1.5, -0.5, 9007199254740992, nothing, "10", yes]
+    set sample to "tests/fixtures/malformed_utf8.json"
+    expect files.exists(sample) to be yes
+    for each limit in bad_limits
+        expect AppGit.read_regular_file_bounded(sample, limit).ok to be no
+        expect AppGit.read_proc_file_bounded("/proc/self/stat", limit).ok to be no
+        expect AppGit.json_parse_bounded("[]", limit).ok to be no
+        expect AppGit.read_metadata_strict(sample, "", limit).ok to be no
+        expect AppGit.path_text_size_bounded(sample, limit) to be no
+        expect AppGit.bounded_read_post_problem(4, limit, 4, 4, yes) is not "" to be yes
+        expect AppGit.bounded_read_post_problem(4, 100, limit, limit, yes) is not "" to be yes
+    end
+    if inf is not nothing then
+        // Infinity must never make payload > cap false or size checks pass.
+        expect AppGit.bounded_read_post_problem(1000000, inf, 1000000, 1000000, yes) is not "" to be yes
+        expect AppGit.bounded_read_post_problem(4, inf, 4, 4, yes) is not "" to be yes
+        expect AppGit.read_regular_file_bounded(sample, inf).ok to be no
+        expect AppGit.path_text_size_bounded(sample, inf) to be no
+    end
+    // Valid finite caps and post-read guards continue to work.
+    expect AppGit.bounded_read_post_problem(4, 100, 4, 4, yes) to be ""
+    expect AppGit.bounded_read_post_problem(4, 100, 4, 5, yes) is not "" to be yes
+    expect AppGit.bounded_read_post_problem(4, 3, 3, 3, yes) is not "" to be yes
+    expect AppGit.bounded_read_post_problem(4, 100, -1, -1, yes) is not "" to be yes
+    expect AppGit.bounded_read_post_problem(4, 100, 4, 4, no) to be ""
+    expect AppGit.path_text_size_bounded(sample, 64) to be yes
+    expect AppGit.read_regular_file_bounded(sample, 64).ok to be no
+    expect AppGit.read_regular_file_bounded("tests/fixtures/checkout/nested/.keep", 64).ok to be yes
+    expect AppGit.path_text_size_bounded("tests/fixtures/checkout/nested/.keep", 0) to be no
+    expect AppGit.json_parse_bounded("[]", 2).ok to be yes
+    expect AppGit.json_parse_bounded("[]", 1).ok to be no
+end
+
+test "UTF-8 validation scans real bytes and malformed ingress fails closed"
+    import AppGit
+    expect AppGit.has_invalid_utf8("plain ascii") to be no
+    expect AppGit.has_invalid_utf8("caf\u00e9 \u65e5\u672c\u8a9e") to be no
+    expect AppGit.has_invalid_utf8("") to be no
+    for each bad in [nothing, 12, yes, ["a"], {a: 1}]
+        expect AppGit.has_invalid_utf8(bad) to be yes
+    end
+    // Lone surrogate escapes must not decode into accepted text.
+    expect AppGit.json_parse_bounded("\"\\uD800\"", 64).ok to be no
+    expect AppGit.json_parse_bounded("\"\\uDC00\"", 64).ok to be no
+    expect AppGit.json_parse_bounded("\"\\uD83D\\uDE00\"", 64).ok to be yes
+    // Raw malformed/overlong/truncated UTF-8 fixture fails every byte ingress.
+    set bad_path to "tests/fixtures/malformed_utf8.json"
+    expect AppGit.read_regular_file_bounded(bad_path, 4096).ok to be no
+    expect AppGit.read_metadata_strict(bad_path, "", 4096).ok to be no
+    set root to "tests/.app_git_fix189_r29_bytes"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set bad_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: bad_path, refs_path: bad_path, head_path: bad_path, index_path: bad_path, lock_path: bad_path, object_index_path: bad_path}
+    expect AppGit.load_refs(bad_repo).ok to be no
+    expect AppGit.read_index(bad_repo).ok to be no
+    expect AppGit.lock_status(bad_repo, 0).valid to be no
+    expect AppGit.verify_repo(bad_repo).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "long Hangul and mark floods normalize totally and collide canonically"
+    import AppGit
+    // Every modern Hangul L/V/T chain (including the last L/V/T jamo)
+    // composes algorithmically rather than splitting at class-zero jamo.
+    set bad to 0
+    set lidx to 0
+    while lidx < 19
+        set lcp to 4352 + lidx
+        set vidx to 0
+        while vidx < 21
+            set vcp to 4449 + vidx
+            set decomposed to AppGit.unicode_text_from_cps([lcp, vcp])
+            set composed_cp to 44032 + (lidx * 21 + vidx) * 28
+            if AppGit.unicode_nfc_normalize_text(decomposed) is not AppGit.unicode_text_from_cps([composed_cp]) then
+                set bad to bad + 1
+            end
+            set tidx to 0
+            while tidx < 27
+                set tcp to 4520 + tidx
+                set lvt to AppGit.unicode_text_from_cps([lcp, vcp, tcp])
+                if AppGit.unicode_nfc_normalize_text(lvt) is not AppGit.unicode_text_from_cps([composed_cp + tidx + 1]) then
+                    set bad to bad + 1
+                end
+                set tidx to tidx + 1
+            end
+            set vidx to vidx + 1
+        end
+        set lidx to lidx + 1
+    end
+    expect bad to be 0
+    expect AppGit.unicode_nfc_normalize_text("\u1112\u1175\u11c2") to be AppGit.unicode_text_from_cps([55203])
+
+    // Long decomposed Hangul beyond MAX_NFC_SEGMENT_CP still normalizes and
+    // collides canonically with its precomposed form.
+    set pair to "\u1100\u1161\u11a8"
+    set long_dec to ""
+    set long_comp to ""
+    set i to 0
+    while i < 80
+        set long_dec to long_dec + pair
+        set long_comp to long_comp + "\uac01"
+        set i to i + 1
+    end
+    expect AppGit.has_non_nfc_char(long_dec) to be yes
+    expect AppGit.has_non_nfc_char(long_comp) to be no
+    expect AppGit.unicode_nfc_normalize_text(long_dec) to be long_comp
+    expect AppGit.path_collision_key(long_dec) to be AppGit.path_collision_key(long_comp)
+
+    // Reversed combining classes in a long mark flood are canonically
+    // reordered rather than preserved, and the normalized result is NFC.
+    set ccc230 to ""
+    set ccc220 to ""
+    set k to 0
+    while k < 70
+        set ccc230 to ccc230 + "\u0301"
+        set ccc220 to ccc220 + "\u0316"
+        set k to k + 1
+    end
+    set unordered to "q" + ccc230 + ccc220
+    set ordered to "q" + ccc220 + ccc230
+    expect AppGit.unicode_nfc_normalize_text(unordered) to be ordered
+    expect AppGit.unicode_nfc_normalize_text(ordered) to be ordered
+    expect AppGit.has_non_nfc_char(unordered) to be yes
+    expect AppGit.has_non_nfc_char(ordered) to be no
+    expect AppGit.path_collision_key(unordered) to be AppGit.path_collision_key(ordered)
+
+    // Long precomposed NFC and long NFD Latin remain equal after normalization.
+    set nfc_long to ""
+    set nfd_long to ""
+    set n to 0
+    while n < 80
+        set nfc_long to nfc_long + "caf\u00e9"
+        set nfd_long to nfd_long + "cafe\u0301"
+        set n to n + 1
+    end
+    expect AppGit.unicode_nfc_normalize_text(nfd_long) to be nfc_long
+    expect AppGit.path_collision_key(nfd_long) to be AppGit.path_collision_key(nfc_long)
+end
+
+test "constant-time token comparison pads before its fixed loop"
+    import AppGit
+    set source to files.read("src/modules/AppGit.rb")
+    expect contains(source, "while ctte_index < CONSTANT_TIME_COMPARE_MAX") to be yes
+    expect contains(source, "if ctte_index < ctte_left_len") to be no
+    expect contains(source, "if ctte_index < ctte_right_len") to be no
+    expect contains(source, "set ctte_left_padded to constant_time_pad_bytes(ctte_left_bytes)") to be yes
+
+    set t256 to "a"
+    while AppGit.text_byte_length(t256) < 256
+        set t256 to t256 + "a"
+    end
+    expect AppGit.constant_time_text_equal(t256, t256) to be yes
+    expect AppGit.constant_time_text_equal("", t256) to be no
+    expect AppGit.constant_time_text_equal(t256, "") to be no
+    expect AppGit.constant_time_text_equal(t256, t256 + "a") to be no
+    expect AppGit.constant_time_text_equal(t256 + "a", t256) to be no
+    expect AppGit.constant_time_text_equal(t256 + "a", t256 + "a") to be no
+    expect AppGit.constant_time_text_equal(t256 + "a", t256 + "b") to be no
+    expect AppGit.constant_time_text_equal("\u65e5\u672c\u8a9e", "\u65e5\u672c\u8a9e") to be yes
+    expect AppGit.constant_time_text_equal("\u65e5\u672c\u8a9e", "\u65e5\u672c\u8a9f") to be no
+    expect AppGit.lock_token_valid(t256) to be yes
+    expect AppGit.lock_token_valid(t256 + "a") to be no
+end

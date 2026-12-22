@@ -136,13 +136,13 @@ test "corrupt bundles are rejected without changing repository metadata"
     set bad_object to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: "torn record\n", refs: "[]", head: commit, index: "[]"}), yes)
     expect bad_object.ok to be no
     expect contains(bad_object.message, "invalid object") to be yes
-    set missing_ref to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: json.stringify([{name: "refs/heads/main", id: "deadbeef"}]), head: "refs/heads/main", index: "[]"}), yes)
+    set missing_ref to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: json.stringify([{name: "refs/heads/main", id: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}]), head: "refs/heads/main", index: "[]"}), yes)
     expect missing_ref.ok to be no
     expect contains(missing_ref.message, "missing object") to be yes
     set missing_head to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: "[]", head: "refs/heads/missing", index: "[]"}), yes)
     expect missing_head.ok to be no
     expect contains(missing_head.message, "HEAD") to be yes
-    set missing_index to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: "[]", head: commit, index: json.stringify([{path: "x.txt", id: "deadbeef", mode: "100644"}])}), yes)
+    set missing_index to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: "[]", head: commit, index: json.stringify([{path: "x.txt", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mode: "100644"}])}), yes)
     expect missing_index.ok to be no
     expect contains(missing_index.message, "missing object") to be yes
     expect files.read(target.objects_path) to be before_objects
@@ -270,7 +270,7 @@ test "checkout refuses directory collisions before writing any file"
     set collision to AppGit.write_blob(repo, "collision").id
     set tree to AppGit.write_tree(repo, [{mode: "100644", name: "guard.txt", id: first}, {mode: "100644", name: "nested", id: collision}])
     expect tree.ok to be yes
-    set result to AppGit.checkout(repo, tree.id, target)
+    set result to AppGit.checkout_external(repo, tree.id, target)
     expect result.ok to be no
     expect contains(result.message, "directory already exists") to be yes
     expect files.exists(target + "/guard.txt") to be no

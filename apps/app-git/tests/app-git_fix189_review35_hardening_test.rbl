@@ -1,0 +1,150 @@
+// Review 35 closure: default target=nothing accepts absolute repository roots,
+// external-target authorization is scoped to checkout_external() instead of
+// mutating the repo record, safe_external_target_path returns and callers use
+// the canonical validated path, and checkout stale-delete/rename paths re-pin
+// parent and temp identity immediately around the path-based syscall.
+
+test "default checkout target accepts an absolute repository root"
+    import AppGit
+    set abs_root to to_text(path.realpath("tests/fixtures/work"))
+    AppGit.remove_repo(abs_root)
+    for each name in ["r35-abs-a.txt", "r35-abs-b.txt"]
+        if files.exists(abs_root + "/" + name) then
+            files.delete(abs_root + "/" + name)
+        end
+    end
+    expect AppGit.init(abs_root).ok to be yes
+    files.write(abs_root + "/r35-abs-a.txt", "absolute one\n")
+    files.write(abs_root + "/r35-abs-b.txt", "absolute two\n")
+    expect AppGit.run_command(abs_root, ["add", "r35-abs-a.txt", "r35-abs-b.txt"]).ok to be yes
+    expect AppGit.run_command(abs_root, ["commit", "-m", "abs root", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(abs_root).repo
+    set commit_id to AppGit.head_commit(repo).id
+    expect commit_id is not nothing to be yes
+
+    // safe_target_path with target=nothing must mark the work-tree root
+    // before absolute-path segment validation rejects it.
+    set root_safe to AppGit.safe_target_path(repo, nothing)
+    expect root_safe.ok to be yes
+    expect root_safe.path to be abs_root
+
+    files.write(abs_root + "/r35-abs-a.txt", "dirty\n")
+    set restored to AppGit.checkout(repo, commit_id, nothing)
+    expect restored.ok to be yes
+    expect restored.target to be abs_root
+    expect files.read(abs_root + "/r35-abs-a.txt") to be "absolute one\n"
+
+    files.write(abs_root + "/r35-abs-b.txt", "dirty again\n")
+    set restored_tree to AppGit.restore_tree(repo, commit_id, nothing)
+    expect restored_tree.ok to be yes
+    expect files.read(abs_root + "/r35-abs-b.txt") to be "absolute two\n"
+
+    for each name in ["r35-abs-a.txt", "r35-abs-b.txt"]
+        if files.exists(abs_root + "/" + name) then
+            files.delete(abs_root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(abs_root)
+end
+
+test "external target authorization is scoped and validation returns canonical path"
+    import AppGit
+    set root to "tests/fixtures/work"
+    set target to "tests/fixtures/checkout"
+    set canonical_target to to_text(path.realpath(target))
+    AppGit.remove_repo(root)
+    for each name in ["r35-ext.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+        if files.exists(target + "/" + name) then
+            files.delete(target + "/" + name)
+        end
+    end
+    expect AppGit.init(root).ok to be yes
+    files.write(root + "/r35-ext.txt", "external payload\n")
+    expect AppGit.run_command(root, ["add", "r35-ext.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "ext", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set commit_id to AppGit.head_commit(repo).id
+
+    // Validation returns the canonical directory, not the raw relative path.
+    set safe to AppGit.safe_external_target_path(repo, target)
+    expect safe.ok to be yes
+    expect safe.path to be canonical_target
+    expect safe.requested to be target
+
+    // Explicit external checkout writes through the canonical path and reports
+    // the requested spelling for compatibility.
+    set external to AppGit.checkout_external(repo, commit_id, target)
+    expect external.ok to be yes
+    expect external.target to be target
+    expect files.read(target + "/r35-ext.txt") to be "external payload\n"
+
+    // The caller-owned repo record must not retain external authorization:
+    // a later plain checkout with the same relative spelling stays confined
+    // to work_tree and cannot write into the CWD-relative external directory.
+    if files.exists(target + "/r35-ext.txt") then
+        files.delete(target + "/r35-ext.txt")
+    end
+    set confined to AppGit.checkout(repo, commit_id, target)
+    expect confined.ok to be no
+    expect files.exists(target + "/r35-ext.txt") to be no
+    // restore_tree is likewise confined after checkout_external.
+    set confined_restore to AppGit.restore_tree(repo, commit_id, target)
+    expect confined_restore.ok to be no
+    expect files.exists(target + "/r35-ext.txt") to be no
+
+    set source to files.read("src/modules/AppGit.rb")
+    expect contains(source, "set cko_repo.allow_external_target to yes") to be no
+    expect contains(source, "safe_external_target_path(cko_repo, cko_target)") to be yes
+    expect contains(source, "set cko_destination to cko_safe_target.path") to be yes
+    expect contains(source, "return stp_real") to be no
+    expect contains(source, "path: stp_real") to be yes
+
+    if files.exists(root + "/r35-ext.txt") then
+        files.delete(root + "/r35-ext.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "checkout stale removal and rename pin parent identity around syscalls"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/r35-stale.txt") then
+        files.delete(root + "/r35-stale.txt")
+    end
+    if files.exists(root + "/r35-keep.txt") then
+        files.delete(root + "/r35-keep.txt")
+    end
+    expect AppGit.init(root).ok to be yes
+    files.write(root + "/r35-keep.txt", "keep one\n")
+    set repo to AppGit.open_repo(root).repo
+    set first_commit to AppGit.commit(repo, "first", "Ada <ada@example.test>", 1).id
+    files.write(root + "/r35-stale.txt", "stale\n")
+    files.write(root + "/r35-keep.txt", "keep two\n")
+    expect AppGit.run_command(root, ["add", "r35-stale.txt", "r35-keep.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "--staged", "-m", "second", "--time", "2"]).ok to be yes
+
+    // Checkout prunes the tracked stale file and rewrites keep; both paths use
+    // pinned parent snapshots and post-syscall identity checks.
+    set checked to AppGit.checkout(repo, first_commit, nothing)
+    expect checked.ok to be yes
+    expect files.exists(root + "/r35-stale.txt") to be no
+    expect files.read(root + "/r35-keep.txt") to be "keep one\n"
+
+    set source to files.read("src/modules/AppGit.rb")
+    expect contains(source, "Checkout stale-file parent changed identity before removal") to be yes
+    expect contains(source, "Checkout stale-file parent changed identity during removal") to be yes
+    expect contains(source, "Checkout parent changed identity immediately before rename") to be yes
+    expect contains(source, "Temporary checkout path changed identity immediately before rename") to be yes
+
+    if files.exists(root + "/r35-stale.txt") then
+        files.delete(root + "/r35-stale.txt")
+    end
+    if files.exists(root + "/r35-keep.txt") then
+        files.delete(root + "/r35-keep.txt")
+    end
+    AppGit.remove_repo(root)
+end

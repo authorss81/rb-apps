@@ -56,7 +56,7 @@ test "bundle validation rejects unsupported versions and malformed HEAD refs"
     set checked_head to AppGit.restore_bundle_text(repo, bad_head, yes)
     expect checked_head.ok to be no
     expect contains(checked_head.message, "HEAD") to be yes
-    set detached_missing to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "deadbeef", index: "[]"})
+    set detached_missing to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", index: "[]"})
     set checked_detached to AppGit.restore_bundle_text(repo, detached_missing, yes)
     expect checked_detached.ok to be no
     expect contains(checked_detached.message, "missing object") to be yes
@@ -106,15 +106,15 @@ test "checkout -b and branch creation require commits"
     set blob_id to built.blobs[0].id
     set commit_id to AppGit.write_commit(repo, built.id, [], "Ada", "base", 1).id
     expect AppGit.update_head(repo, commit_id).ok to be yes
-    set tree_branch to AppGit.run_command(root, ["checkout", "-b", "tree-branch", built.id, "--target", target])
+    set tree_branch to AppGit.run_command(root, ["checkout", "-b", "tree-branch", built.id, "--external-target", target])
     expect tree_branch.ok to be no
     expect contains(tree_branch.message, "Cannot create a branch") to be yes
     expect AppGit.ref_get(repo, "refs/heads/tree-branch").id to be nothing
     expect AppGit.head_ref(repo) to be "refs/heads/main"
-    set blob_branch to AppGit.run_command(root, ["checkout", "-b", "blob-branch", blob_id, "--target", target])
+    set blob_branch to AppGit.run_command(root, ["checkout", "-b", "blob-branch", blob_id, "--external-target", target])
     expect blob_branch.ok to be no
     expect AppGit.ref_get(repo, "refs/heads/blob-branch").id to be nothing
-    expect AppGit.run_command(root, ["checkout", built.id, "--target", target]).ok to be yes
+    expect AppGit.run_command(root, ["checkout", built.id, "--external-target", target]).ok to be yes
     expect AppGit.head_ref(repo) to be "refs/heads/main"
     expect files.read(target + "/nb.txt") to be "nb\n"
     expect AppGit.set_head(repo, blob_id).ok to be yes

@@ -1,0 +1,69 @@
+// Review 26 hardening: linear oversized-bundle preflight, exact streaming
+// CLI sanitizer caps with mutable accumulation, and rollback that preserves
+// missing metadata files when a forced restore fails mid-write.
+
+test "oversized escaped bundle is rejected linearly without backtracking"
+    import AppGit
+    set escaped to "\\\""
+    while AppGit.text_byte_length(escaped) <= 4194304
+        set escaped to escaped + escaped
+    end
+    expect AppGit.text_byte_length(escaped) > 4194304 to be yes
+    set bundle to json.stringify({format: "app-git-bundle", version: 1, objects: escaped, refs: "[]", head: "refs/heads/main", index: "[]"})
+    set checked to AppGit.validate_bundle_text(bundle)
+    expect checked.ok to be no
+    expect contains(checked.message, "oversized object record") to be yes
+end
+
+test "sanitizer enforces exact code-point caps including truncation markers"
+    import AppGit
+    expect AppGit.sanitize_cli_text("abcdef", 1) to be "a"
+    expect AppGit.sanitize_cli_text("abcdef", 2) to be "ab"
+    expect AppGit.sanitize_cli_text("abcdef", 3) to be "..."
+    expect AppGit.sanitize_cli_text("abcdef", 4) to be "a..."
+    expect AppGit.sanitize_cli_text("abcdef", 5) to be "ab..."
+    expect AppGit.sanitize_cli_text("abcde", 5) to be "abcde"
+    expect AppGit.sanitize_cli_output("line1\nline2\tok", 3) to be "..."
+    expect AppGit.sanitize_cli_output("line1\nline2\tok", 8) to be "line1..."
+    // Maximal and over-maximum caps clamp or stay exact without overflow.
+    expect AppGit.sanitize_cli_text("abcdef", 8388608) to be "abcdef"
+    expect AppGit.sanitize_cli_output("abcdef", 8388609) to be "abcdef"
+    expect AppGit.sanitize_cli_text("abcdef", 999999999999) to be "abcdef"
+    // Multi-byte and control replacement still count as one decoded code point.
+    expect AppGit.sanitize_cli_text("\u65e5\u672c\u8a9e", 3) to be "\u65e5\u672c\u8a9e"
+    expect AppGit.sanitize_cli_text("\u65e5\u672c\u8a9e!", 3) to be "..."
+    expect AppGit.sanitize_cli_text("a\u001bb\u202ec", 5) to be "a?b?c"
+    set large to "ab"
+    while AppGit.text_byte_length(large) < 200000
+        set large to large + large
+    end
+    set large_capped to AppGit.sanitize_cli_text(large, 100000)
+    expect AppGit.text_byte_length(large_capped) to be 100000
+    expect AppGit.sanitize_cli_output(large, 100) to be text.slice(large, 0, 97) + "..."
+end
+
+test "failed forced restore rollback does not create phantom metadata files"
+    import AppGit
+    set root to "tests/.app_git_fix189_r26_rollback"
+    AppGit.remove_repo(root)
+    set created to AppGit.init(root)
+    expect created.ok to be yes
+    set repo to created.repo
+    for each meta_path in [repo.objects_path, repo.refs_path, repo.head_path, repo.index_path, repo.object_index_path]
+        if files.exists(meta_path) then
+            files.delete(meta_path)
+        end
+    end
+    set target to AppGit.store_paths(root)
+    set target.head_path to root + "/missing-rollback-parent/.app-git-head"
+    set bundle to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    set failed to AppGit.restore_bundle_text(target, bundle, yes)
+    expect failed.ok to be no
+    expect files.exists(repo.objects_path) to be no
+    expect files.exists(repo.refs_path) to be no
+    expect files.exists(repo.head_path) to be no
+    expect files.exists(repo.index_path) to be no
+    expect files.exists(target.head_path) to be no
+    expect files.exists(target.lock_path) to be no
+    AppGit.remove_repo(root)
+end

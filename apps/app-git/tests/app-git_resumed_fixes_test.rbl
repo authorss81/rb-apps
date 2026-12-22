@@ -69,8 +69,8 @@ test "index paths and ids enforce the same boundaries as tree entries"
     expect AppGit.index_entry_valid({path: "ok.txt", id: 7, mode: "100644"}).ok to be no
     expect AppGit.index_entry_valid({path: "ok.txt", id: blob, mode: "100644"}).ok to be yes
     expect AppGit.write_index(repo, [{path: "ok.txt", id: "abc\ndef", mode: "100644"}]).ok to be no
-    expect AppGit.write_index(repo, [{path: "ok.txt", id: "abc", mode: "100644"}]).ok to be yes
-    expect AppGit.read_index(repo).entries[0].id to be "abc"
+    expect AppGit.write_index(repo, [{path: "ok.txt", id: blob, mode: "100644"}]).ok to be yes
+    expect AppGit.read_index(repo).entries[0].id to be blob
 
     files.write(repo.index_path, json.stringify([{path: "ok.txt", id: "bad\u0007id", mode: "100644"}]))
     expect AppGit.read_index(repo).ok to be no

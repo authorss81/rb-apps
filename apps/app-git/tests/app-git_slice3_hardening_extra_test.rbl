@@ -28,7 +28,8 @@ test "lock refresh rejects missing or foreign tokens and updates timestamp"
     // Force an old timestamp then refresh.
     files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds) - 120, app: "app-git", version: "0.3.0", token: acquired.token, start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n")
     set stale to AppGit.lock_status(repo, 30)
-    expect stale.stale to be yes
+    expect stale.alive to be yes
+    expect stale.stale to be no
     set refreshed to AppGit.refresh_lock(repo, acquired.token)
     expect refreshed.ok to be yes
     set after to AppGit.lock_status(repo, 30)
@@ -119,7 +120,7 @@ test "CLI add/reset/rm handle edge cases and keep status coherent"
     AppGit.remove_repo(root)
 end
 
-test "CLI lock shows token and locked operations recover cleanly"
+test "CLI lock hides token and locked operations recover cleanly"
     import AppGit
     set root to "tests/.app_git_s3_cli_lock"
     AppGit.remove_repo(root)
@@ -130,7 +131,8 @@ test "CLI lock shows token and locked operations recover cleanly"
     set shown to AppGit.run_command(root, ["lock"])
     expect shown.ok to be yes
     expect contains(shown.output, "locked: yes") to be yes
-    expect contains(shown.output, "token: " + acquired.token) to be yes
+    expect contains(shown.output, "token:") to be no
+    expect contains(shown.output, acquired.token) to be no
     set blocked to AppGit.run_command(root, ["add", "--all"])
     expect blocked.ok to be no
     expect contains(blocked.message, "locked") to be yes

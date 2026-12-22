@@ -1,0 +1,140 @@
+// Extra hardening for fix189 review findings: deep/huge JSON guards,
+// UTF-8/round-trip blob safety, lock restore on release failures,
+// true NFC acceptance, and full Unicode case-fold collisions.
+
+test "object_db_layout skips oversized records and deep-json records without parsing"
+    import AppGit
+    set deep to ""
+    set i to 0
+    while i < 80
+        set deep to deep + "["
+        set i to i + 1
+    end
+    set deep to deep + "0"
+    set i to 0
+    while i < 80
+        set deep to deep + "]"
+        set i to i + 1
+    end
+    set layout to AppGit.object_db_layout("badid " + deep + "\n")
+    expect length(layout.ids) to be 0
+    expect length(layout.offsets) to be 0
+
+    set huge to "x"
+    while AppGit.text_byte_length(huge) <= 200
+        set huge to huge + huge
+    end
+    // oversized line should be ignored by layout scanner (cap-guarded)
+    set layout2 to AppGit.object_db_layout("badid " + huge + "\n")
+    expect length(layout2.ids) to be 0
+end
+
+test "load_refs and read_object_index reject deep nested JSON"
+    import AppGit
+    set root to "tests/.app_git_fix189_extra_deep"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set deep to ""
+    set i to 0
+    while i < 80
+        set deep to deep + "["
+        set i to i + 1
+    end
+    set deep to deep + "0"
+    set i to 0
+    while i < 80
+        set deep to deep + "]"
+        set i to i + 1
+    end
+    files.write(repo.refs_path, deep)
+    set refs to AppGit.load_refs(repo)
+    expect refs.ok to be no
+    expect contains(refs.message, "nesting") to be yes
+
+    files.write(repo.object_index_path, deep)
+    set idx to AppGit.read_object_index(repo)
+    expect idx.ok to be no
+    expect contains(idx.message, "nesting") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "write_blob rejects invalid UTF-8 surrogate payload and preserves valid unicode"
+    import AppGit
+    set root to "tests/.app_git_fix189_extra_blob"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+
+    // Unpaired surrogate via JSON escape should be treated as invalid UTF-8 by our guard.
+    set invalid to ""
+    try
+        set invalid to json.parse("\"\\uD800\"")
+    catch error
+        set invalid to ""
+    end
+    if invalid is not "" then
+        set bad to AppGit.write_blob(repo, invalid)
+        expect bad.ok to be no
+        expect contains(bad.message, "UTF-8") to be yes
+    end
+
+    set nfc to "नमस्ते"
+    expect AppGit.has_non_nfc_char(nfc) to be no
+    set written to AppGit.write_blob(repo, nfc)
+    expect written.ok to be yes
+    set readback to AppGit.read_blob(repo, written.id)
+    expect readback.ok to be yes
+    expect readback.content to be nfc
+    AppGit.remove_repo(root)
+end
+
+test "release_lock_owned restores quarantined payload on oversize"
+    import AppGit
+    set root to "tests/.app_git_fix189_extra_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set token to "tok-123"
+    files.write(repo.lock_path, "{\"pid\":1,\"time\":1,\"token\":\"" + token + "\"}")
+
+    // Oversize payload should not be removed while leaving repo unlocked.
+    set big to "0123456789abcdef"
+    while AppGit.text_byte_length(big) <= 70000
+        set big to big + big
+    end
+    files.write(repo.lock_path, big)
+    set released to AppGit.release_lock_owned(repo, token)
+    expect released.ok to be no
+    expect files.exists(repo.lock_path) to be yes
+    set restored_text to files.read(repo.lock_path)
+    expect restored_text to be big
+
+    files.write(repo.lock_path, "{\"pid\":1,\"time\":1,\"token\":\"" + token + "\"}")
+    set released2 to AppGit.release_lock_owned(repo, token)
+    expect released2.ok to be yes
+    expect released2.removed to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "NFC Indic paths are accepted and decomposed marks are rejected"
+    import AppGit
+    set nfc to "नमस्ते.txt"
+    expect AppGit.has_non_nfc_char(nfc) to be no
+    expect AppGit.has_disallowed_boundary_mark(nfc) to be no
+    set path_ok to AppGit.valid_relative_path(nfc)
+    expect path_ok.ok to be yes
+
+    set decomposed to "é.txt"
+    expect AppGit.has_non_nfc_char(decomposed) to be yes
+    set bad to AppGit.valid_relative_path(decomposed)
+    expect bad.ok to be no
+
+    set target to AppGit.safe_target_path({work_tree: "repo"}, "docs/" + nfc)
+    expect target.ok to be yes
+end
+
+test "case-fold collisions catch sharp-s and compatibility folds"
+    import AppGit
+    expect AppGit.path_collision_key("Straße") to be AppGit.path_collision_key("STRASSE")
+    expect AppGit.path_collision_key("ﬁle") to be AppGit.path_collision_key("file")
+    expect AppGit.path_collision_key("Å") to be AppGit.path_collision_key("å")
+end

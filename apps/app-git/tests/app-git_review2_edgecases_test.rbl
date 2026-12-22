@@ -31,14 +31,17 @@ test "tree and index reject reserved names trailing dots spaces and byte-limit b
     AppGit.remove_repo(root)
 end
 
-test "checkout refuses symlink entries transactionally and preserves executable mode in index"
+test "checkout refuses symlink and executable entries transactionally while preserving modes in index"
     import AppGit
-    set root to "tests/.app_git_review2_checkout"
+    set root to "tests/fixtures/work"
     set target to "tests/fixtures/checkout"
     AppGit.remove_repo(root)
     for each name in ["modes-ok.txt", "modes-link.txt", "modes-run.sh"]
         if files.exists(target + "/" + name) then
             files.delete(target + "/" + name)
+        end
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
         end
     end
     set repo to AppGit.init(root).repo
@@ -46,19 +49,29 @@ test "checkout refuses symlink entries transactionally and preserves executable 
     set link_blob to AppGit.write_blob(repo, "modes-ok.txt").id
     set linked to AppGit.write_tree(repo, [{mode: "100644", name: "modes-ok.txt", id: blob}, {mode: "120000", name: "modes-link.txt", id: link_blob}])
     expect linked.ok to be yes
-    set linked_checkout to AppGit.checkout(repo, linked.id, target)
+    set linked_checkout to AppGit.checkout_external(repo, linked.id, target)
     expect linked_checkout.ok to be no
     expect contains(linked_checkout.message, "symlink") to be yes
     expect files.exists(target + "/modes-ok.txt") to be no
     expect files.exists(target + "/modes-link.txt") to be no
     set executable to AppGit.write_tree(repo, [{mode: "100755", name: "modes-run.sh", id: blob}])
     expect executable.ok to be yes
-    expect AppGit.checkout(repo, executable.id, target).ok to be yes
-    expect files.read(target + "/modes-run.sh") to be "content\n"
+    // Core exposes no chmod API, so checkout fails closed instead of silently
+    // dropping the executable bit. The mode remains representable in index/tree.
+    set executable_checkout to AppGit.checkout_external(repo, executable.id, target)
+    expect executable_checkout.ok to be no
+    expect contains(executable_checkout.message, "executable") to be yes
+    expect files.exists(target + "/modes-run.sh") to be no
+    expect AppGit.write_index(repo, [{path: "modes-run.sh", id: blob, mode: "100755"}]).ok to be yes
     set saved_index to AppGit.read_index(repo)
     expect saved_index.ok to be yes
     expect saved_index.entries[0].mode to be "100755"
-    files.delete(target + "/modes-run.sh")
+    if files.exists(target + "/modes-run.sh") then
+        files.delete(target + "/modes-run.sh")
+    end
+    if files.exists(root + "/modes-run.sh") then
+        files.delete(root + "/modes-run.sh")
+    end
     AppGit.remove_repo(root)
 end
 

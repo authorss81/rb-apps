@@ -68,7 +68,7 @@ test "checkout refuses to overwrite symlinked target file"
         expect built.ok to be yes
         set commit_id to AppGit.write_commit(repo, built.id, [], "Ada <a@b.c>", "c", 1).id
         // checkout to target dir should refuse because targetlink.txt is a symlink
-        set checked to AppGit.checkout(repo, commit_id, target)
+        set checked to AppGit.checkout_external(repo, commit_id, target)
         expect checked.ok to be no
         expect contains(checked.message, "symlink") to be yes
         // ensure original symlink target not overwritten

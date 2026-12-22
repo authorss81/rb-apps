@@ -76,13 +76,10 @@ test "central schema validation rejects terminal and control injection"
     AppGit.remove_repo(root)
 end
 
-test "failed bundle restore rolls back the failed write after side effects in reverse order"
+test "failed bundle restore rolls back after a real symlinked metadata write failure"
     import AppGit
     set source_root to "tests/.app_git_189_source"
-    set target_root to "tests/.app_git_189_target"
     AppGit.remove_repo(source_root)
-    AppGit.remove_repo(target_root)
-
     set source to AppGit.init(source_root).repo
     set new_blob to AppGit.write_blob(source, "new content\n")
     set new_tree to AppGit.write_tree(source, [{mode: "100644", name: "new.txt", id: new_blob.id}])
@@ -93,35 +90,20 @@ test "failed bundle restore rolls back the failed write after side effects in re
     set bundle to AppGit.export_bundle(source)
     expect bundle.ok to be yes
 
-    set target to AppGit.init(target_root).repo
-    set old_blob to AppGit.write_blob(target, "old content\n")
-    set old_tree to AppGit.write_tree(target, [{mode: "100644", name: "old.txt", id: old_blob.id}])
-    set old_commit to AppGit.write_commit(target, old_tree.id, [], "Ada <ada@example.test>", "old", 1)
-    expect AppGit.ref_set(target, "refs/heads/main", old_commit.id).ok to be yes
-    expect AppGit.set_head(target, "refs/heads/main").ok to be yes
-    expect AppGit.write_index(target, [{path: "old.txt", id: old_blob.id, mode: "100644"}]).ok to be yes
-
+    // The rollback fixture has a symlinked refs metadata leaf, so the objects
+    // write succeeds and the refs write fails closed through the symlink.
+    set target to AppGit.store_paths("tests/fixtures_symlink/bundle-rollback")
     set before_objects to files.read(target.objects_path)
-    set before_refs to files.read(target.refs_path)
     set before_head to files.read(target.head_path)
     set before_index to files.read(target.index_path)
-
-    for each fail_path in [target.objects_path, target.refs_path, target.head_path, target.index_path]
-        for each after_effect in [no, yes]
-            set failed to AppGit.restore_bundle_text_injected(target, bundle.text, yes, fail_path, after_effect)
-            expect failed.ok to be no
-            expect contains(failed.message, "Injected restore failure") to be yes
-            expect files.read(target.objects_path) to be before_objects
-            expect files.read(target.refs_path) to be before_refs
-            expect files.read(target.head_path) to be before_head
-            expect files.read(target.index_path) to be before_index
-            expect files.exists(target.lock_path) to be no
-        end
-    end
-
-    expect AppGit.restore_bundle_text(target, bundle.text, yes).ok to be yes
-    expect files.read(target.index_path) is not before_index to be yes
-    expect AppGit.verify_repo(target).ok to be yes
+    set before_secret to files.read("tests/fixtures_symlink/secret.txt")
+    set failed to AppGit.restore_bundle_text(target, bundle.text, yes)
+    expect failed.ok to be no
+    expect contains(lowercase(failed.message), "symlink") to be yes
+    expect files.read(target.objects_path) to be before_objects
+    expect files.read(target.head_path) to be before_head
+    expect files.read(target.index_path) to be before_index
+    expect files.read("tests/fixtures_symlink/secret.txt") to be before_secret
+    expect files.exists(target.lock_path) to be no
     AppGit.remove_repo(source_root)
-    AppGit.remove_repo(target_root)
 end

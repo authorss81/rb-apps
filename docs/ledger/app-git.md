@@ -14,7 +14,9 @@ edited by the app-git slice.
 | GIT-006 | [BLOCKED_BY_CORE] | app-git / CLI exit status | No process-exit or status-code API exists. `run_command` returns `{ok: no, message: ...}` and `main` prints a descriptive `Error: ...`, but the process still exits 0, so automation must inspect stderr or the result record. |
 | GIT-007 | [BLOCKED_BY_CORE] | app-git / stdlib files | Core exposes `path.lstat`, `path.readlink`, `path.realpath`, and `path.same_file`, but no `openat`/directory-descriptor `O_NOFOLLOW` API. Symlink checks are now non-mutating `path.lstat` checks and detect dangling and absolute symlinks, but a check-then-open/rename race remains against concurrent filesystem changes and hardlink aliases still need `path.same_file` normalization. |
 | GIT-008 | [BLOCKED_BY_CORE] | app-git / stdlib files | `path.lstat` exposes size and type, so repository metadata, object database/index, lock, bundle, checkout and work-tree reads now reject oversized or symlinked files before `files.read`; there is still no streaming/chunked read or fd-based open, so a file growing after the preflight check can still be fully read into memory before the post-read byte cap rejects it. |
-| GIT-009 | [BLOCKED_BY_CORE] | app-git / stdlib files | No symlink-creation or chmod API exists. Checkout rejects `120000` symlink entries during whole-tree preflight so a link target is never silently written as a regular file, and keeps executable `100755` mode in the tree/index while writing ordinary work-tree text without changing filesystem permission bits. |
+| GIT-009 | [BLOCKED_BY_CORE] | app-git / stdlib files | No symlink-creation or chmod API exists. Checkout rejects `120000` symlink and `100755` executable entries during whole-tree preflight so neither a link target nor an executable bit is silently lost, and keeps executable `100755` mode representable in trees/indexes. |
+| GIT-010 | [BLOCKED_BY_CORE] | app-git / stdlib files | Core exposes path-based `path.lstat`, `path.realpath`, `path.same_file`, `files.create_exclusive`, `files.read`, `files.delete`, and `files.rename` but no no-follow open handle, `openat`/`renameat`/`unlinkat`, directory-relative descriptors, or handle-based `fstat`/read API. app-git performs pre/post lstat, canonical-path, parent-identity, and size/content checks for regular reads, proc pseudo-file reads, exclusive temp staging verification, lock/quarantine reads, and post-rename write readback, but a local attacker can still swap a path, parent directory, or symlink in the remaining check-to-syscall race window. |
+| GIT-011 | [BLOCKED_BY_CORE] | app-git / core concurrency | Core exposes no process-spawn, thread, signal, or shared-memory coordination primitives, so tests can exercise static symlink/non-regular fixtures and document the check-to-syscall TOCTOU window, but cannot deterministically run a concurrent attacker-loop race against path-based operations. The residual runtime race remains documented under GIT-010 and the capability report states `race_free: no`. |
 
 Slice 2 hardening added no new core-language blockers beyond these existing
 file, crypto, concurrency, and exit-status gaps. Repair, durable rewrite
@@ -168,8 +170,10 @@ schema validators; commit messages allow newline/tab text but reject terminal
 escape, C0/C1, bidi and invisible control characters and are byte-bounded.
 Bundle restore records each target in its rollback list before writing, restores
 in reverse order, and includes the target whose write failed after a rename or
-read-back verification error. A deterministic fault-injection seam exercises
-rollback at every metadata stage without changing normal restore behavior.
+read-back verification error. A deterministic fault-injection seam exercised rollback at every metadata
+stage during that review pass; the seam was later removed from production
+exports by the review-23 hardening pass and rollback is now exercised through
+real symlink fixtures.
 These checks use existing UUID, text, byte, JSON, record, list, file, hashing,
 and time APIs and add no new `[BLOCKED_BY_CORE]` entries; cooperative lock races,
 symlink primitives, no fsync and true multi-file transactions remain GIT-003,
@@ -210,3 +214,194 @@ before pushing a child, and counts directories toward the scan entry cap.
 Pre-read `path.lstat` size caps guard untrusted reads, and history, rev-list,
 status, diff, bundle, object and repair lookups use set-based indexes instead
 of quadratic list membership scans.
+
+The app-git path-safety hardening pass records one additional core blocker:
+GIT-010 `[BLOCKED_BY_CORE]` — Core exposes `path.lstat`, `path.realpath`,
+`path.same_file`, `files.create_exclusive`, `files.read`, `files.delete`, and
+`files.rename` but no no-follow open handle, `openat`/`renameat`/`unlinkat`,
+directory-relative descriptors, or handle-based `fstat`/read API. app-git
+rejects symlinks and non-regular files before and after metadata reads, pins
+each path's canonical `realpath` and parent-directory same-file identity before
+reads, exclusive staging, canonical-path renames and deletes, verifies
+regular-file size/content and parent identity before and after, and re-checks
+lstat/same-file/ancestor state immediately before each syscall. Read paths
+(lock/index/object/indexed reads) also fail closed on observable pre/post
+lstat, canonical identity, or size/content changes. A local attacker who swaps
+a path, parent directory, or leaf symlink in the remaining check-to-syscall
+window can still redirect a path-based read, rename, or unlink before the
+post-check runs because Redblue has no descriptor-anchored no-follow
+operations. Full closure requires a no-follow open plus handle `fstat`/read API
+and anchored `renameat`/`unlinkat`.
+
+The review-13 hardening pass removes the duplicated module source: the single
+canonical implementation lives at `src/modules/AppGit.rb` and `modules/AppGit.rb`
+is a symlink to it, the legacy `.rb` test suite is ported to
+`tests/app-git_test.rbl`, and the lower JSON preflight budget (4 MiB) rejects
+oversized ref/index/bundle payloads before interpreted scans. Object-id checks
+now validate the hex alphabet natively, and leases carrying the synthetic
+fallback pid are treated as live/unknown with no start marker so stale or
+forced reclaim can never evict them. These checks reuse existing text, regex,
+JSON, file, list, hashing, and time APIs and add no new `[BLOCKED_BY_CORE]`
+entries; the synthetic pid remains a placeholder under GIT-004.
+
+The review-17 hardening pass removes the remaining generated Unicode NFC regex
+preflights (`\pM+` alternations) and validates NFC with a linear UTF-8 scanner
+over the canonical decomposition/composition and combining-class tables,
+caching combining classes and decompositions per call; long starter segments
+are still bounded by `MAX_NFC_SEGMENT_CP` and validated incrementally so
+adversarial combining-mark floods cannot trigger regex backtracking or
+quadratic list copies. Ancestor walks retain explicit fail-closed exits at
+their depth caps (`proc_path_ancestors_safe` returns unsafe, `path_ancestor_unsafe`
+returns unsafe, and `parent_directories` appends an empty failure marker), and
+review17 tests a >4096-component path. Temp staging verification and atomic
+write post-commit readback now use the bounded regular-file reader instead of
+raw `files.read`, so pre/post symlink, canonical identity, ancestor, size and
+content checks apply there too; the residual check-to-syscall race remains
+documented under GIT-010. Direct character-indexed `text.slice` sites across
+host/path/identity/object-index/proc-stat/CLI prefix parsing are covered with
+multibyte boundary tests without changing working behavior.
+
+The same pass audits the remaining raw metadata/lock/quarantine reads used by
+lock release, forced lock removal, repository removal rollback, and bundle text
+helpers, routing them through bounded regular-file reads so symlink,
+non-regular-file, ancestor, and size limits apply there as well; review17 also
+exercises object-store index healing, invalid object rejection, ref/index/tree
+mutation validation, and symlinked-store refusal to confirm existing tests are
+not masking failure paths.
+
+Review 19 closed the remaining lock and ref-resolution review findings without
+removing existing behavior. Lock acquisition already used
+`files.create_exclusive`; the stale "cooperative lock (no O_EXCL)" comment was
+corrected and `lock_protocol_capabilities()` now reports the real protocol
+(`exclusive_create: yes`, `token_readback: yes`, `owner_checked_release: yes`,
+`advisory_flock: no`, `blocker: GIT-004`). The advisory-lock gap is core-level:
+`flock`/`fcntl` is unavailable, so a non-cooperating writer that ignores the
+lock file cannot be excluded, but cooperating processes can no longer both
+publish a lock. `resolve_ref` now detects a short name that matches both
+`refs/heads/<name>` and `refs/tags/<name>` and fails closed with an explicit
+ambiguity error instead of silently preferring the branch. Post-command global
+option validation is now command-option-aware: values consumed by `-m`,
+`--text`, `--target`/`-C`, `--entry`, `-n`/`--max-count`, `-p`, `--author`,
+`--time`, `--tree`, `-d`/`-D`, `-m`/`--move`, and `--branch` may spell a global
+option (for example `commit -m --repo`) while a genuine misplaced global option
+is still rejected. Atomic writes additionally require the staged temp file to
+live in the pinned destination parent. The residual check-to-rename window is
+unchanged and remains GIT-010; `path_write_capabilities()` reports
+`dirfd_rename: no` and `race_free: no` instead of claiming otherwise.
+
+The review-20 hardening pass records the remaining filesystem boundary gap
+under the existing GIT-010 `[BLOCKED_BY_CORE]` entry: core still has no
+fd/dir-relative no-follow primitives (`openat`/`openat2`, `renameat`,
+`unlinkat`, handle `fstat`), so path-based read/delete/create/rename cannot
+close a swap-and-restore TOCTOU race by themselves. The bounded read, proc
+read, temp cleanup, verified temp staging, and atomic write helpers revalidate
+lstat/realpath/parent identity, size, and staged content around each
+path-based effect; temporary injected boundary-swap test seams were removed
+from production exports by the review-23 pass, and tests use real
+symlink/non-regular fixtures while the capability record reports
+`race_free: no` with explicit `dirfd_read`/`dirfd_delete`/`dirfd_rename`/
+`no_follow_open` negatives.
+CLI option parsing now honors `--` uniformly in post-command global-option
+validation, `hash-object`, `gc`, `bundle`, and `restore` (and lock
+classification agrees for `hash-object`/`gc`/`branch`/`tag`), so filenames
+such as `--repo=file`, `--stale-lock-age=10`, and `-C` after `--` are command
+data. Public `main_result`, `run_command_ex`, `run_command`, and
+`command_requires_lock` validate malformed argv (nil, scalar, mixed-type
+tokens) and return structured errors or fail-safe mutating classification
+instead of throwing; `normalize_command_result` and lock-release failure paths
+return fresh records instead of mutating caller-owned inputs.
+
+The review-23 hardening pass removes all destructive fault-injection hooks and
+`*_injected` exports from the production module: bounded reads, proc reads,
+temp cleanup, verified temp staging, atomic write, repository removal, and
+bundle restore now expose only production paths with no selector-driven
+writes/deletes. Existing tests were rewritten to exercise the real production
+paths using symlink/non-regular fixtures (including rollback through the
+symlinked `bundle-rollback` refs fixture). Lock classification now shares the
+`parse_hash_object_args` option model with `cli_hash_object` and fails closed
+(`yes`) for malformed argv, unknown commands, and unknown options on
+mutating-capable commands, so option aliases or parser drift cannot bypass the
+repository lock. The path-based swap-and-restore TOCTOU residual remains
+`[BLOCKED_BY_CORE]` under GIT-010, and the absence of concurrency primitives
+for a real attacker-loop race test is recorded under GIT-011; the capability
+report continues to state `race_free: no`.
+
+The review-25 hardening pass closes the remaining review findings without
+removing behavior. `parse_uint_text()` now accepts only canonical ASCII
+decimal text (no signs, whitespace, leading zeros, exponents, fractional or
+full-width digits) with a 16-digit bound before any numeric conversion, and
+`proc_stat_pid()`/`proc_stat_start_time()`/`current_pid()` validate canonical
+bounded values before use. Object-index offsets/lengths are range-checked
+before arithmetic or byte slicing in both JSON and text forms. Tree validation
+now enforces canonical sorted entry order and set-level duplicate/casefold/
+path-prefix collisions in `object_valid()`, `tree_body()`, `write_tree()`,
+`read_tree()` and `flatten_tree()`. CLI sanitizers validate text and cap types
+with finite non-negative whole-number caps, defined zero output, and clamping
+above `MAX_SANITIZE_CAP`. Repository metadata paths fail closed when a supplied
+root exists but is not a non-symlink directory; ownership/permission checks
+remain blocked by core lstat exposing only kind/size/is_symlink, and the
+descriptor-level swap-and-restore TOCTOU and non-cooperating writer lock gaps
+remain documented under GIT-010 and GIT-004 with `race_free: no`,
+`owner_check: no` and `permission_check: no` in the capability report.
+Adversarial end-to-end tests cover U+061C/U+13430 format controls, malformed
+numeric index/proc records, duplicate/colliding/unsorted trees and symlink
+swapping fixtures.
+
+The review-24 hardening pass routes every exported serialization entry point
+through the strict validators: `tree_body()` validates each mode/id/name with
+`tree_entry_valid()` before emitting canonical bytes, and `commit_body()`
+validates tree/parent SHA ids, identities and messages through `object_valid()`
+before hashing or payload construction. Commit messages now use
+`MAX_COMMIT_MESSAGE_BYTES` at the serializer boundary, and `format_identity()`
+rejects fractional timestamps instead of silently flooring them. CLI
+sanitization decodes complete UTF-8 code points and replaces C0/C1/DEL,
+invalid sequences, Unicode format controls and bidi marks, closing the
+first-byte-only escape that let U+009B/U+009D and bidi text reach a terminal.
+Work-tree scanning now pins the root and each child directory/file with
+canonical realpath plus parent snapshots, classifies each entry from one
+`lstat`, requires canonical children to remain exact siblings under the pinned
+parent, and revalidates snapshots after listing and reading. Ignored entries
+share the `MAX_SCAN_FILES` budget and have an independent `MAX_SCAN_IGNORED`
+cap, while warnings are bounded by `MAX_SCAN_WARNINGS`. The path-based
+check-to-syscall residual remains `[BLOCKED_BY_CORE]` under GIT-010 because
+core still exposes no no-follow descriptor or anchored directory operations.
+
+Further review passes (25-29) close the remaining parser, Unicode and boundary
+gaps without removing existing behavior. `parse_uint_text()` and all CLI
+numeric options accept only canonical ASCII decimal text with safe-integer
+bounds before conversion; JSON preflight rejects BOM prefixes, raw controls,
+duplicate or escaped-equivalent keys, non-finite/huge numbers, truncated
+documents and oversized bundle records linearly; bounded readers and
+`text_exceeds_bytes()` fail closed for NaN, Infinity, negative, fractional or
+non-number caps and validate the real UTF-8 byte stream. Unicode handling uses
+a total table-driven NFC implementation with canonical combining-class
+ordering, Hangul L/V/T composition and cached decomposition classes, so long
+mark/jamo floods normalize linearly while the full invisible/variation-selector
+set is rejected in names, refs, identities, locks and CLI output. Constant-time
+token comparison pads both operands to a fixed 256-byte buffer before a fixed
+iteration loop, and CLI sanitizer output is bounded by exact code-point caps.
+These changes use existing text, JSON, file, hashing, list and time APIs and add
+no new `[BLOCKED_BY_CORE]` entries beyond GIT-001 through GIT-011.
+
+The final slice3 requeue regression pass canonicalizes `join_path()` so a
+relative join strips redundant leading separators from its right operand and
+never emits an embedded `//` segment that could defeat exact canonical path
+comparisons, and adds direct regression coverage for nil/non-text path helpers,
+UTF-8 byte-offset slicing, canonical safe-integer caps, `--` lock classification,
+and structured `main_result` errors. These use existing text, file, list and
+number APIs and add no new `[BLOCKED_BY_CORE]` entries.
+
+The review-35 hardening pass fixes default `checkout(repo, id, nothing)` and
+`restore_tree()` for absolute repository roots by recognizing the work-tree
+root before absolute-target rejection; scopes `checkout_external()`
+authorization to an explicit call parameter instead of mutating the
+caller-owned repo record, so later plain checkout/restore calls stay confined;
+and makes `safe_external_target_path()` return and checkout consume the
+validated canonical `realpath` (with raw-to-canonical same-file verification)
+rather than the raw CWD-relative spelling. Checkout stale-file deletion now
+pins parent identity before/after removal, and the write path re-verifies
+parent, canonical destination, and staged temp identity immediately before
+`files.rename`. The residual pre-syscall check-to-use swap window still cannot
+be eliminated with path-based `files.delete`/`files.rename`; core exposes no
+dirfd-relative `openat`/`unlinkat`/`renameat` or `O_NOFOLLOW` primitives, so
+full closure remains `[BLOCKED_BY_CORE]` under GIT-010.

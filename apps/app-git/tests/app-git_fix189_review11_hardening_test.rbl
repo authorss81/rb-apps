@@ -1,0 +1,149 @@
+// Review 11 hardening regressions: canonical output-path identity, bounded
+// /proc reads, linear NFC/JSON adversarial inputs, and no-clobber lock restore.
+
+test "metadata output path rejects dotdot symlink and case aliases"
+    import AppGit
+    set root to "tests/.app_git_fix189_r11_meta"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set meta_name to ".app_git_fix189_r11_meta.app-git-objects"
+    expect AppGit.metadata_output_path_safe(repo, root + ".bundle.json").ok to be yes
+    expect AppGit.metadata_output_path_safe(repo, "tests/other/../" + meta_name).ok to be no
+    expect AppGit.metadata_output_path_safe(repo, "./tests/./other/../" + meta_name).ok to be no
+    expect AppGit.metadata_output_path_safe(repo, "tests/.APP_GIT_FIX189_R11_META.APP-GIT-OBJECTS").ok to be no
+    set dotdot_out to "tests/other/../" + meta_name
+    set before_objects to files.read(repo.objects_path)
+    set attempted to AppGit.cli_bundle(repo, [dotdot_out])
+    expect attempted.ok to be no
+    expect contains(attempted.message, "metadata") to be yes
+    expect files.read(repo.objects_path) to be before_objects
+
+    // A symlink alias to the metadata target is rejected by same-file and
+    // canonical path identity even when lexical names differ completely.
+    set link_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: "tests/fixtures_symlink/work/sub/ok.txt", refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+    expect AppGit.metadata_output_path_safe(link_repo, "tests/fixtures_symlink/work/linkdir/ok.txt").ok to be no
+    set secret_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: "tests/fixtures_symlink/secret.txt", refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+    expect AppGit.metadata_output_path_safe(secret_repo, "tests/fixtures_symlink/work/leak.txt").ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "proc stat reads reject symlinks devices and oversized or missing paths"
+    import AppGit
+    set live to AppGit.read_proc_file_bounded("/proc/self/stat", 1048576)
+    expect live.ok to be yes
+    expect length(live.text) > 0 to be yes
+    set live_pid to AppGit.current_pid("/proc")
+    expect AppGit.valid_positive_integer(live_pid) to be yes
+    expect AppGit.read_proc_file_bounded("/dev/null", 1048576).ok to be no
+    expect AppGit.read_proc_file_bounded("tests/fixtures_symlink/work/leak.txt", 1048576).ok to be no
+    expect AppGit.read_proc_file_bounded("tests", 1048576).ok to be no
+    expect AppGit.read_proc_file_bounded("tests/fixtures_symlink/work/broken.txt", 1048576).ok to be no
+    expect AppGit.current_pid("tests/fixtures/does_not_exist_proc") to be 2147483647
+    set missing to AppGit.proc_read_stat("tests/fixtures/does_not_exist_proc", "1")
+    expect missing.ok to be no
+    expect AppGit.read_proc_file_bounded("tests/fixtures_symlink/work/linkdir/ok.txt", 1048576).ok to be no
+
+    // Regular bounded reads reject symlinks and non-regular leaves without
+    // exposing destructive fault-injection selectors.
+    set regular_path to "tests/.app_git_r11_proc_swap"
+    files.write(regular_path, "clean\n")
+    expect AppGit.read_regular_file_bounded(regular_path, 1048576).ok to be yes
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/leak.txt", 1048576).ok to be no
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/linkdir/ok.txt", 1048576).ok to be no
+    expect AppGit.read_regular_file_bounded("tests", 1048576).ok to be no
+    if files.exists(regular_path) then
+        files.delete(regular_path)
+    end
+end
+
+test "NFC validation handles maximum combining-mark and valid nonascii floods"
+    import AppGit
+    set marks to "\u0301"
+    while AppGit.text_byte_length(marks) <= 200000
+        set marks to marks + marks
+    end
+    // "a" + acute marks is non-NFC because the first mark composes to "á".
+    expect AppGit.has_non_nfc_char("a" + marks) to be yes
+    // A non-composing starter with the same ordered marks is valid NFC even
+    // far beyond the short-segment cap.
+    expect AppGit.has_non_nfc_char("q" + marks) to be no
+    // Reversed combining classes remain non-NFC without quadratic work.
+    expect AppGit.has_non_nfc_char("q\u0301\u0316") to be yes
+
+    set valid to "\u65e5\u672c\u8a9e"
+    while AppGit.text_byte_length(valid) < 100000
+        set valid to valid + valid
+    end
+    expect AppGit.has_non_nfc_char(valid) to be no
+
+    // Decomposed text after a very long ASCII prefix is still rejected.
+    set ascii to "a"
+    while AppGit.text_byte_length(ascii) < 100000
+        set ascii to ascii + ascii
+    end
+    expect AppGit.has_non_nfc_char(ascii + "e\u0301") to be yes
+end
+
+test "JSON structure preflight rejects delimiter floods within bounded work"
+    import AppGit
+    set flood to "[]"
+    while AppGit.text_byte_length(flood) <= 262144
+        set flood to flood + flood
+    end
+    set flood_guard to AppGit.json_parse_bounded(flood, 67108864)
+    expect flood_guard.ok to be no
+    expect contains(flood_guard.message, "too many structural delimiters") to be yes
+
+    set nested to ""
+    set level to 0
+    while level < 64
+        set nested to "[" + nested + "]"
+        set level to level + 1
+    end
+    expect AppGit.json_parse_bounded(nested, 4096).ok to be yes
+    expect AppGit.json_parse_bounded("[" + nested + "]", 4096).ok to be no
+end
+
+test "quarantine restore never clobbers or follows a swapped destination"
+    import AppGit
+    set root to "tests/.app_git_fix189_r11_restore"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set hold to root + "-lock.hold"
+    set payload to "{\"pid\":1,\"time\":1,\"token\":\"old-owner\"}\n"
+    files.write(hold, payload)
+    // Existing destination must be preserved and the isolated payload kept.
+    files.write(repo.lock_path, "new-owner\n")
+    set blocked to AppGit.restore_quarantined_path_any(repo.lock_path, hold)
+    expect blocked.ok to be no
+    expect files.read(repo.lock_path) to be "new-owner\n"
+    expect files.exists(hold) to be yes
+    files.delete(repo.lock_path)
+
+    // A symlink destination is rejected before any write follows it.
+    set before_secret to files.read("tests/fixtures_symlink/secret.txt")
+    set sym_blocked to AppGit.restore_quarantined_path_any("tests/fixtures_symlink/work/leak.txt", hold)
+    expect sym_blocked.ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be before_secret
+    expect files.exists(hold) to be yes
+
+    // A symlink hold payload is rejected and never installed.
+    set sym_hold to AppGit.restore_quarantined_path_any(repo.lock_path, "tests/fixtures_symlink/work/leak.txt")
+    expect sym_hold.ok to be no
+    expect files.exists(repo.lock_path) to be no
+
+    // The normal no-clobber install still succeeds exactly once.
+    set restored to AppGit.restore_quarantined_path_any(repo.lock_path, hold)
+    expect restored.ok to be yes
+    expect files.exists(hold) to be no
+    expect files.read(repo.lock_path) to be payload
+    set second_hold to root + "-lock.hold2"
+    files.write(second_hold, payload)
+    set second_blocked to AppGit.restore_quarantined_path_any(repo.lock_path, second_hold)
+    expect second_blocked.ok to be no
+    expect files.read(repo.lock_path) to be payload
+    expect files.exists(second_hold) to be yes
+    files.delete(second_hold)
+    files.delete(repo.lock_path)
+    AppGit.remove_repo(root)
+end

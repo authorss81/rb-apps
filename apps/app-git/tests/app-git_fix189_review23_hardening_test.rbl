@@ -1,0 +1,95 @@
+// Review 23 hardening: UTF-8 encoder validation, main() result propagation,
+// and deterministic bounded-read cap/growth/replacement guards.
+
+test "unicode_text_from_cps replaces malformed code points safely"
+    import AppGit
+    expect AppGit.unicode_text_from_cps([]) to be ""
+    expect AppGit.unicode_text_from_cps(nothing) to be ""
+    expect AppGit.unicode_text_from_cps("abc") to be ""
+    expect AppGit.unicode_text_from_cps([65]) to be "A"
+    expect AppGit.unicode_text_from_cps([233]) to be "\u00e9"
+    expect AppGit.utf8_code_points(AppGit.unicode_text_from_cps([128512])) to be [128512]
+    expect AppGit.unicode_text_from_cps([-1]) to be "\ufffd"
+    expect AppGit.unicode_text_from_cps([1114112]) to be "\ufffd"
+    expect AppGit.unicode_text_from_cps([55296]) to be "\ufffd"
+    expect AppGit.unicode_text_from_cps([57343]) to be "\ufffd"
+    expect AppGit.unicode_text_from_cps([1.5]) to be "\ufffd"
+    expect AppGit.unicode_text_from_cps(["x"]) to be "\ufffd"
+    expect AppGit.unicode_text_from_cps([-1, 65, 55296, 1114112]) to be "\ufffdA\ufffd\ufffd"
+    expect AppGit.utf8_code_points(AppGit.unicode_text_from_cps([-1, 65, 55296, 1114112])) to be [65533, 65, 65533, 65533]
+    expect AppGit.has_invalid_utf8(AppGit.unicode_text_from_cps([-1, 55296, 1114112])) to be no
+end
+
+test "main returns structured results instead of discarding failures"
+    import AppGit
+    set root to "tests/.app_git_fix189_r23_main"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set ok_result to AppGit.main(["--repo", root, "version"])
+    expect ok_result.ok to be yes
+    expect ok_result.output to be "app-git 0.3.0"
+    set bad_result to AppGit.main(["--repo", root, "no-such-command"])
+    expect bad_result.ok to be no
+    expect contains(bad_result.message, "Unknown command") to be yes
+    set malformed to AppGit.main(nothing)
+    expect malformed.ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "bounded read postconditions reject growth replacement and byte-cap overflow"
+    import AppGit
+    // Identical pre/post sizes and payload within cap passes.
+    expect AppGit.bounded_read_post_problem(4, 8, 4, 4, yes) to be ""
+    // Payload larger than the cap is rejected even when lstat size was small.
+    set cap_problem to AppGit.bounded_read_post_problem(9, 8, 4, 4, yes)
+    expect contains(cap_problem, "maximum size") to be yes
+    // Concurrent growth changes lstat size between pre-check and post-check.
+    set growth_problem to AppGit.bounded_read_post_problem(4, 1024, 4, 8, yes)
+    expect contains(growth_problem, "changed size") to be yes
+    // Payload length disagreeing with post lstat size indicates replacement.
+    set replace_problem to AppGit.bounded_read_post_problem(8, 1024, 7, 7, yes)
+    expect contains(replace_problem, "changed size") to be yes
+    // Invalid caps and sizes fail closed rather than throwing.
+    expect contains(AppGit.bounded_read_post_problem(1, -1, 1, 1, yes), "invalid") to be yes
+    expect contains(AppGit.bounded_read_post_problem(1, 1.5, 1, 1, yes), "invalid") to be yes
+    expect contains(AppGit.bounded_read_post_problem(1, 4, nothing, 1, yes), "Cannot determine") to be yes
+end
+
+test "bounded regular and proc readers enforce caps and reject symlinks"
+    import AppGit
+    set root to "tests/fixtures"
+    set sample to root + "/app_git_r23_small.txt"
+    files.write(sample, "hello")
+    set small to AppGit.read_regular_file_bounded(sample, 16)
+    expect small.ok to be yes
+    expect small.text to be "hello"
+    set too_small to AppGit.read_regular_file_bounded(sample, 4)
+    expect too_small.ok to be no
+    expect contains(too_small.message, "maximum size") to be yes
+    set bad_cap to AppGit.read_regular_file_bounded(sample, -1)
+    expect bad_cap.ok to be no
+    expect contains(bad_cap.message, "invalid") to be yes
+    set frac_cap to AppGit.read_regular_file_bounded(sample, 1.5)
+    expect frac_cap.ok to be no
+    expect contains(frac_cap.message, "invalid") to be yes
+    // Proc pseudo-file has lstat size 0 but non-empty payload: the byte cap
+    // must reject the actual payload rather than trusting the zero stat size.
+    set proc_cap to AppGit.read_proc_file_bounded("/proc/self/stat", 1)
+    expect proc_cap.ok to be no
+    expect contains(lowercase(proc_cap.message), "maximum size") to be yes
+    set proc_bad_cap to AppGit.read_proc_file_bounded("/proc/self/stat", -1)
+    expect proc_bad_cap.ok to be no
+    expect contains(proc_bad_cap.message, "invalid") to be yes
+    set proc_frac to AppGit.read_proc_file_bounded("/proc/self/stat", 1.5)
+    expect proc_frac.ok to be no
+    expect contains(proc_frac.message, "invalid") to be yes
+    if files.exists("/proc/self/stat") then
+        set proc_ok to AppGit.read_proc_file_bounded("/proc/self/stat", 1048576)
+        if proc_ok.ok is yes then
+            expect AppGit.text_byte_length(proc_ok.text) > 0 to be yes
+        end
+    end
+    if files.exists(sample) then
+        files.delete(sample)
+    end
+end

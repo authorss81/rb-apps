@@ -30,7 +30,7 @@ test "lock acquisition persists a unique ownership token"
     AppGit.remove_repo(root)
 end
 
-test "CLI mutating command reclaims an aged lock when allowed"
+test "CLI mutating command reclaims only proven dead aged locks"
     import AppGit
     set root to "tests/fixtures/hardening"
     AppGit.remove_repo(root)
@@ -39,7 +39,15 @@ test "CLI mutating command reclaims an aged lock when allowed"
     files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds) - 600, app: "app-git", version: "0.3.0", token: "aged-owner", start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n")
     set aged to AppGit.lock_status(repo, 60)
     expect aged.valid to be yes
-    expect aged.stale to be yes
+    expect aged.alive to be yes
+    expect aged.stale to be no
+    set blocked to AppGit.run_command_ex(root, ["add", "--all"], 60)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds) - 600, app: "app-git", version: "0.3.0", token: "dead-owner", start: "1"}) + "\n")
+    set dead_status to AppGit.lock_status(repo, 60)
+    expect dead_status.alive to be no
+    expect dead_status.stale to be yes
     set reclaimed to AppGit.run_command_ex(root, ["add", "--all"], 60)
     expect reclaimed.ok to be yes
     expect files.exists(repo.lock_path) to be no

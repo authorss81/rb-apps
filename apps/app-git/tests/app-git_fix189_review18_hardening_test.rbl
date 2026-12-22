@@ -1,0 +1,163 @@
+// Review 18 hardening: CLI output encoding, strict global options, capability
+// locking, default stale-age semantics, bundle output containment, verified
+// write failure propagation, and normalized command results.
+
+test "CLI success output sanitizer preserves layout and encodes controls"
+    import AppGit
+    expect AppGit.sanitize_cli_output("line1\nline2\tok", 100) to be "line1\nline2\tok"
+    set injected to "safe\u001b[31mred\u0007\u007f\nnext"
+    set clean to AppGit.sanitize_cli_output(injected, 100)
+    expect clean to be "safe?[31mred??\nnext"
+    expect contains(clean, "\u001b") to be no
+    expect contains(clean, "\u0007") to be no
+    expect contains(clean, "\u007f") to be no
+    expect AppGit.sanitize_cli_output("\u00e9\u00e9\u00e9", 2) to be "\u00e9\u00e9"
+    expect AppGit.sanitize_cli_output(nothing, 5) to be "?"
+end
+
+test "global options reject duplicates empty values and explicit zero age"
+    import AppGit
+    set root to "tests/.app_git_fix189_r18_options"
+    AppGit.remove_repo(root)
+    set duplicate_repo to AppGit.main_result(["--repo", root, "--repo", root, "version"])
+    expect duplicate_repo.ok to be no
+    expect contains(duplicate_repo.message, "duplicate") to be yes
+    set duplicate_eq to AppGit.main_result(["--repo=" + root, "-C", root, "version"])
+    expect duplicate_eq.ok to be no
+    expect contains(duplicate_eq.message, "duplicate") to be yes
+    set empty_eq to AppGit.main_result(["--repo=", "version"])
+    expect empty_eq.ok to be no
+    expect contains(empty_eq.message, "non-empty") to be yes
+    set empty_arg to AppGit.main_result(["--repo", "", "version"])
+    expect empty_arg.ok to be no
+    expect contains(empty_arg.message, "non-empty") to be yes
+    set duplicate_age to AppGit.main_result(["--stale-lock-age", "10", "--stale-lock-age=20", "version"])
+    expect duplicate_age.ok to be no
+    expect contains(duplicate_age.message, "duplicate") to be yes
+    set zero_age to AppGit.main_result(["--stale-lock-age", "0", "version"])
+    expect zero_age.ok to be no
+    expect contains(zero_age.message, "greater than 0") to be yes
+    set zero_age_eq to AppGit.main_result(["--stale-lock-age=0", "version"])
+    expect zero_age_eq.ok to be no
+    expect contains(zero_age_eq.message, "greater than 0") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "mutation capability classification covers aliases and flag forms"
+    import AppGit
+    expect AppGit.command_requires_lock("hash-object", ["-w", "file"]) to be yes
+    expect AppGit.command_requires_lock("hash-object", ["--write", "--text", "x"]) to be yes
+    expect AppGit.command_requires_lock("hash-object", ["--text", "-w"]) to be no
+    expect AppGit.command_requires_lock("hash-object", ["file"]) to be no
+    expect AppGit.command_requires_lock("commit", ["-m", "x"]) to be yes
+    expect AppGit.command_requires_lock("index", []) to be no
+    expect AppGit.command_requires_lock("ls-files", []) to be no
+    expect AppGit.command_requires_lock("fsck", ["--repair"]) to be yes
+    expect AppGit.command_requires_lock("verify", []) to be no
+    expect AppGit.command_requires_lock("gc", ["--dry-run"]) to be no
+    expect AppGit.command_requires_lock("gc", []) to be yes
+    expect AppGit.command_requires_lock("branch", ["--list"]) to be no
+    expect AppGit.command_requires_lock("branch", ["feature"]) to be yes
+    expect AppGit.command_requires_lock("tag", []) to be no
+    expect AppGit.command_requires_lock("tag", ["--list"]) to be no
+    expect AppGit.command_requires_lock("tag", ["v1"]) to be yes
+    expect AppGit.command_requires_lock("unlock", []) to be no
+end
+
+test "mutating aliases take the lock and release it on failure"
+    import AppGit
+    set root to "tests/.app_git_fix189_r18_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set held to AppGit.acquire_lock(repo)
+    expect held.ok to be yes
+    set blocked to AppGit.run_command(root, ["hash-object", "--write", "--text", "blocked"])
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    set read_only to AppGit.run_command(root, ["hash-object", "--text", "-w"])
+    expect read_only.ok to be yes
+    expect AppGit.release_lock_owned(repo, held.token).ok to be yes
+    set failed_mutation to AppGit.run_command(root, ["add", "does-not-exist-r18.txt"])
+    expect failed_mutation.ok to be no
+    expect files.exists(repo.lock_path) to be no
+    set created to AppGit.run_command(root, ["hash-object", "--write", "--text", "stored"])
+    expect created.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+    expect AppGit.repo_exists(root) to be no
+end
+
+test "stale age default protects old live locks and forces explicit external checkout"
+    import AppGit
+    set root to "tests/.app_git_fix189_r18_age"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect AppGit.effective_stale_lock_age(0).age to be 300
+    expect AppGit.effective_stale_lock_age(60).age to be 60
+    set live_pid to AppGit.current_pid("/proc")
+    set live_start to AppGit.process_start_time(live_pid)
+    files.write(repo.lock_path, json.stringify({pid: live_pid, time: floor(time_now().seconds) - 600, app: "app-git", version: "0.3.0", token: "aged-live-owner", start: live_start}) + "\n")
+    set live_payload to json.stringify({pid: live_pid, time: floor(time_now().seconds) - 600, app: "app-git", version: "0.3.0", token: "aged-live-owner", start: live_start}) + "\n"
+    files.write(repo.lock_path, live_payload)
+    set status_zero to AppGit.lock_status(repo, 0)
+    expect status_zero.alive to be yes
+    expect status_zero.stale to be no
+    set aged_status to AppGit.lock_status(repo, 60)
+    expect aged_status.alive to be yes
+    expect aged_status.stale to be no
+    set blocked_reclaim to AppGit.acquire_lock_aged(repo, 60)
+    expect blocked_reclaim.ok to be no
+    expect contains(blocked_reclaim.message, "locked") to be yes
+    expect files.read(repo.lock_path) to be live_payload
+    files.delete(repo.lock_path)
+    AppGit.remove_repo(root)
+end
+
+test "bundle output refuses any path inside the repository root"
+    import AppGit
+    set root to "tests/.app_git_fix189_r18_contain"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set inner to root + "/bundle.json"
+    set attempted to AppGit.cli_bundle(repo, [inner])
+    expect attempted.ok to be no
+    expect contains(attempted.message, "inside the repository root") to be yes
+    expect files.exists(inner) to be no
+    set nested to root + "/sub/bundle.json"
+    set attempted_nested to AppGit.cli_bundle(repo, [nested])
+    expect attempted_nested.ok to be no
+    expect contains(attempted_nested.message, "inside the repository root") to be yes
+    set sibling to root + ".bundle.json"
+    if files.exists(sibling) then
+        files.delete(sibling)
+    end
+    set allowed to AppGit.cli_bundle(repo, [sibling])
+    expect allowed.ok to be yes
+    expect files.exists(sibling) to be yes
+    files.delete(sibling)
+    AppGit.remove_repo(root)
+end
+
+test "verified write remains visible and result normalization rejects nil"
+    import AppGit
+    set path to "tests/.app_git_fix189_r18_awt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect AppGit.atomic_write_text(path, "old\n").ok to be yes
+    set written to AppGit.atomic_write_text(path, "new\n")
+    expect written.ok to be yes
+    expect written.committed to be yes
+    expect written.verified to be yes
+    expect files.read(path) to be "new\n"
+    files.delete(path)
+    set nil_result to AppGit.normalize_command_result(nothing)
+    expect nil_result.ok to be no
+    expect contains(nil_result.message, "no result") to be yes
+    set bad_result to AppGit.normalize_command_result({ok: "maybe"})
+    expect bad_result.ok to be no
+    expect contains(bad_result.message, "invalid") to be yes
+    set good_result to AppGit.normalize_command_result({ok: yes, output: "ok", message: ""})
+    expect good_result.ok to be yes
+    expect good_result.output to be "ok"
+end

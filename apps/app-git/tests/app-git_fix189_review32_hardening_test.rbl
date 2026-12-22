@@ -1,0 +1,118 @@
+// Review 32 hardening: linear quote-split JSON preflight on 4 MiB quote and
+// escape floods, unified Windows reserved-name aliases, non-short-circuiting
+// token comparison, and explicit trusted-root rejection of shared temp roots.
+
+test "four megabyte quote and escape floods are rejected linearly"
+    import AppGit
+    set qunit to "\""
+    while AppGit.text_byte_length(qunit) < 2100000
+        set qunit to qunit + qunit
+    end
+    set quotes to "[" + text.slice(qunit, 0, 4190000)
+    set started to time_now().seconds
+    set quote_guard to AppGit.json_parse_bounded(quotes, 67108864)
+    expect quote_guard.ok to be no
+    expect contains(quote_guard.message, "unterminated") to be yes
+    expect time_now().seconds - started < 5 to be yes
+
+    set esc_unit to "\\\""
+    while AppGit.text_byte_length(esc_unit) < 2100000
+        set esc_unit to esc_unit + esc_unit
+    end
+    set escaped to "{\"p\":\"" + text.slice(esc_unit, 0, 2097152)
+    set started to time_now().seconds
+    set escaped_guard to AppGit.json_parse_bounded(escaped, 67108864)
+    expect escaped_guard.ok to be no
+    expect contains(escaped_guard.message, "unterminated") to be yes
+    expect time_now().seconds - started < 5 to be yes
+
+    set backslash_unit to "\\"
+    while AppGit.text_byte_length(backslash_unit) < 2100000
+        set backslash_unit to backslash_unit + backslash_unit
+    end
+    set long_string to "[\"" + text.slice(backslash_unit, 0, 4190000) + "\"]"
+    set started to time_now().seconds
+    set valid_guard to AppGit.json_parse_bounded(long_string, 67108864)
+    expect valid_guard.ok to be yes
+    expect time_now().seconds - started < 5 to be yes
+    set unterminated_long to "[\"" + text.slice(backslash_unit, 0, 4190000)
+    set started to time_now().seconds
+    expect AppGit.json_parse_bounded(unterminated_long, 67108864).ok to be no
+    expect time_now().seconds - started < 5 to be yes
+
+    // Escaped-equivalent duplicate keys still fail after the scanner rewrite.
+    expect AppGit.json_parse_bounded("{\"a\":1,\"\\u0061\":2}", 4096).ok to be no
+    expect AppGit.json_parse_bounded("{\"a\\\"b\":1,\"a\\\"b\":2}", 4096).ok to be no
+    set escaped_valid to AppGit.json_parse_bounded("{\"a\\\"b\":\"c\\\\d\",\"ok\":true}", 4096)
+    expect escaped_valid.ok to be yes
+    expect escaped_valid.value.ok to be yes
+end
+
+test "reserved device names cover ASCII and superscript aliases consistently"
+    import AppGit
+    for each reserved in ["COM0", "com0", "LPT0", "lpt0.txt", "COM9", "LPT9.log", "COM\u2070", "LPT\u00b9", "cOm\u00b2.txt", "CON", "con.txt", "CLOCK$", "CONOUT$"]
+        expect AppGit.has_reserved_platform_name(reserved) to be yes
+    end
+    for each allowed in ["COM", "COM10", "LPT10", "COM\u00e9", "LPTx", "CONX", "CO\u2070", "caf\u00e9"]
+        expect AppGit.has_reserved_platform_name(allowed) to be no
+    end
+    expect AppGit.has_short_name_alias("APP-GI~1") to be yes
+    expect AppGit.has_short_name_alias("app-git~1") to be yes
+    expect AppGit.has_short_name_alias("caf\u00e9~1") to be no
+
+    set root to "tests/.app_git_review32_reserved"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "reserved\n").id
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "COM0.txt", id: blob}]).ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "LPT0", id: blob}]).ok to be no
+    expect AppGit.write_index(repo, [{path: "sub/COM\u2070.txt", id: blob, mode: "100644"}]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "token equality executes constant-time compare before validation decision"
+    import AppGit
+    set source to files.read("src/modules/AppGit.rb")
+    expect contains(source, "set lte_equal_ok to lock_token_compare(lte_left, lte_right)") to be yes
+    expect contains(source, "if not lock_token_valid(lte_left) or not lock_token_valid(lte_right) then") to be no
+    expect contains(source, "while ctte_index < CONSTANT_TIME_COMPARE_MAX") to be yes
+    expect contains(source, "set ctte_left_padded to constant_time_pad_bytes(ctte_left_bytes)") to be yes
+
+    set token to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    expect AppGit.lock_token_equal(token, token) to be yes
+    expect AppGit.lock_token_equal(token, token + "x") to be no
+    expect AppGit.lock_token_equal("bad token", token) to be no
+    expect AppGit.lock_token_equal(token, "") to be no
+    expect AppGit.lock_token_equal(nothing, token) to be no
+    expect AppGit.lock_token_equal(token, 7) to be no
+    set wide to "a"
+    while AppGit.text_byte_length(wide) <= 256
+        set wide to wide + wide
+    end
+    expect AppGit.lock_token_valid(wide) to be no
+    expect AppGit.lock_token_equal(wide, wide) to be no
+end
+
+test "trusted repository root policy rejects shared writable and traversing roots"
+    import AppGit
+    for each bad_root in ["/", "/tmp", "/tmp/app-git-repo", "/var/tmp/repo", "/dev/shm/repo", "/run/lock/repo", "/private/tmp/repo", "tests/../repo", "..", "."]
+        expect AppGit.trusted_repository_root_problem(bad_root) is not "" to be yes
+        expect AppGit.metadata_path_safe(AppGit.store_paths(bad_root)).ok to be no
+    end
+    expect AppGit.untrusted_shared_root_path("/tmp/anything") to be yes
+    expect AppGit.untrusted_shared_root_path("/var/tmp") to be yes
+    expect AppGit.untrusted_shared_root_path("tests/fixtures/work") to be no
+    expect AppGit.trusted_repository_root_problem("tests/fixtures/work") to be ""
+    expect AppGit.open_repo("/tmp/not-a-trusted-repo").ok to be no
+    set sym_repo to AppGit.store_paths("tests/fixtures_symlink/work/linkdir")
+    expect AppGit.metadata_path_safe(sym_repo).ok to be no
+
+    set caps to AppGit.path_write_capabilities()
+    expect caps.ok to be yes
+    expect caps.shared_root_rejected to be yes
+    expect caps.parent_traversal_rejected to be yes
+    expect caps.trusted_root_policy to be "reject-shared-writable-temp-and-symlink-ancestors"
+    expect caps.owner_check to be no
+    expect caps.race_free to be no
+    expect caps.blocker to be "GIT-010"
+end

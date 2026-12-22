@@ -1,0 +1,255 @@
+// Review 14 hardening: object reads always re-verify the SHA-256 id, every
+// JSON-derived persisted field rejects decoded controls/surrogates, default
+// checkout targets are validated with the same policy, and token equality is
+// length-independent.
+
+test "object reads re-verify SHA-256 and reject tampered records"
+    import AppGit
+    set root to "tests/.app_git_fix189_review14_tamper"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "safe")
+    expect blob.ok to be yes
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "commit-one", 1)
+    expect commit.ok to be yes
+    set raw to files.read(repo.objects_path)
+
+    // Changed blob content under the old id must fail every read path.
+    set tampered_blob to replace(raw, "\"safe\"", "\"evil\"")
+    expect tampered_blob is not raw to be yes
+    files.write(repo.objects_path, tampered_blob)
+    set blob_read to AppGit.read_object(repo, blob.id)
+    expect blob_read.ok to be no
+    expect contains(blob_read.message, "id does not match") to be yes
+    set lenient_read to AppGit.read_object_lenient(repo, blob.id)
+    expect lenient_read.ok to be no
+    expect contains(lenient_read.message, "id does not match") to be yes
+    expect AppGit.read_blob(repo, blob.id).ok to be no
+    set db_read to AppGit.read_object_db(repo)
+    expect db_read.ok to be no
+    expect contains(db_read.message, "id does not match") to be yes
+    set lenient_db to AppGit.read_object_db_lenient(repo)
+    expect lenient_db.ok to be yes
+    expect length(lenient_db.errors) > 0 to be yes
+    expect length(lenient_db.ids) to be 2
+    expect AppGit.object_exists(repo, blob.id) to be no
+    expect length(AppGit.object_db_layout(tampered_blob).ids) to be 2
+    expect AppGit.list_objects(repo).ok to be no
+    expect AppGit.verify_repo(repo).ok to be no
+
+    // Tampered tree entry and commit message records also fail id checks.
+    files.write(repo.objects_path, replace(raw, "\"a.txt\"", "\"b.txt\""))
+    set tree_read to AppGit.read_tree(repo, tree.id)
+    expect tree_read.ok to be no
+    expect contains(tree_read.message, "id does not match") to be yes
+    expect AppGit.read_object(repo, tree.id).ok to be no
+    files.write(repo.objects_path, replace(raw, "\"commit-one\"", "\"commit-two\""))
+    set commit_read to AppGit.read_commit(repo, commit.id)
+    expect commit_read.ok to be no
+    expect contains(commit_read.message, "id does not match") to be yes
+    expect AppGit.read_object(repo, commit.id).ok to be no
+
+    // A forged id naming a record whose content hashes elsewhere is rejected.
+    set id_root to "tests/.app_git_fix189_review14_tamper_id"
+    AppGit.remove_repo(id_root)
+    set id_repo to AppGit.init(id_root).repo
+    set only_blob to AppGit.write_blob(id_repo, "only")
+    set only_raw to files.read(id_repo.objects_path)
+    set forged_id to "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    files.write(id_repo.objects_path, replace(only_raw, only_blob.id, forged_id))
+    set forged_read to AppGit.read_object(id_repo, forged_id)
+    expect forged_read.ok to be no
+    expect contains(forged_read.message, "id does not match") to be yes
+    expect AppGit.read_object(id_repo, only_blob.id).ok to be no
+
+    // Bundles and restores reject the same tampered records before writing.
+    set bad_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: tampered_blob, refs: "[]", head: "refs/heads/main", index: "[]"})
+    set bad_checked to AppGit.validate_bundle_text(bad_bundle)
+    expect bad_checked.ok to be no
+    expect contains(bad_checked.message, "invalid object record") to be yes
+    set target_root to "tests/.app_git_fix189_review14_tamper_target"
+    AppGit.remove_repo(target_root)
+    set target to AppGit.init(target_root).repo
+    set target_before to files.read(target.objects_path)
+    set restored to AppGit.restore_bundle_text(target, bad_bundle, yes)
+    expect restored.ok to be no
+    expect files.read(target.objects_path) to be target_before
+    AppGit.remove_repo(target_root)
+    AppGit.remove_repo(id_root)
+    AppGit.remove_repo(root)
+end
+
+test "JSON-derived persisted fields reject decoded controls and lone surrogates"
+    import AppGit
+    set root to "tests/.app_git_fix189_review14_json"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data")
+    expect blob.ok to be yes
+
+    // Refs names and ids reject decoded NUL, bell, bidi and lone surrogates.
+    for each bad_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800", "\\udc00"]
+        set refs_json to "[{\"name\":\"refs/heads/main" + bad_esc + "\",\"id\":\"" + blob.id + "\"}]"
+        files.write(repo.refs_path, refs_json)
+        set refs_loaded to AppGit.load_refs(repo)
+        expect refs_loaded.ok to be no
+    end
+    for each bad_id_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800"]
+        set refs_json to "[{\"name\":\"refs/heads/main\",\"id\":\"abcdef0" + bad_id_esc + "\"}]"
+        files.write(repo.refs_path, refs_json)
+        expect AppGit.load_refs(repo).ok to be no
+    end
+    files.write(repo.refs_path, "[{\"name\":\"refs/heads/ok\\ud83d\\ude00\",\"id\":\"" + blob.id + "\"}]")
+    set paired_refs to AppGit.load_refs(repo)
+    expect paired_refs.ok to be yes
+    expect paired_refs.refs[0].name to be "refs/heads/ok😀"
+
+    // Index paths and ids reject decoded controls/surrogates in JSON strings.
+    for each bad_path_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800", "\\udc00"]
+        set index_json to "[{\"path\":\"a" + bad_path_esc + ".txt\",\"id\":\"" + blob.id + "\",\"mode\":\"100644\"}]"
+        files.write(repo.index_path, index_json)
+        set index_read to AppGit.read_index(repo)
+        expect index_read.ok to be no
+    end
+    for each bad_index_id_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800"]
+        set index_json to "[{\"path\":\"ok.txt\",\"id\":\"" + blob.id + bad_index_id_esc + "\",\"mode\":\"100644\"}]"
+        files.write(repo.index_path, index_json)
+        expect AppGit.read_index(repo).ok to be no
+    end
+    files.write(repo.index_path, "[{\"path\":\"emoji\\ud83d\\ude00.txt\",\"id\":\"" + blob.id + "\",\"mode\":\"100644\"}]")
+    set paired_index to AppGit.read_index(repo)
+    expect paired_index.ok to be yes
+    expect paired_index.entries[0].path to be "emoji😀.txt"
+
+    // Lock payload fields decode JSON escapes and still reject controls/bidi.
+    for each bad_lock_token_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800"]
+        set lock_json to "{\"pid\":1,\"time\":1,\"app\":\"app-git\",\"version\":\"0.3.0\",\"token\":\"tok" + bad_lock_token_esc + "en\",\"start\":\"1\"}"
+        files.write(repo.lock_path, lock_json)
+        set lock_nul to AppGit.lock_status(repo, 0)
+        expect lock_nul.exists to be yes
+        expect lock_nul.valid to be no
+    end
+    set bad_locks to [
+        "{\"pid\":1,\"time\":1,\"app\":\"app\\u0000git\",\"version\":\"0.3.0\",\"token\":\"t\",\"start\":\"1\"}",
+        "{\"pid\":1,\"time\":1,\"app\":\"app-git\",\"version\":\"0.3\\u202e0\",\"token\":\"t\",\"start\":\"1\"}",
+        "{\"pid\":1,\"time\":1,\"app\":\"app-git\",\"version\":\"0.3.0\",\"token\":\"t\",\"start\":\"1\\u0007\"}",
+        "{\"pid\":1,\"time\":1,\"app\":\"app-git\",\"version\":\"0.3.0\",\"token\":\"tok\\u202een\",\"start\":\"1\"}"
+    ]
+    for each bad_lock in bad_locks
+        files.write(repo.lock_path, bad_lock)
+        expect AppGit.lock_status(repo, 0).valid to be no
+    end
+    files.write(repo.lock_path, "{\"pid\":1,\"time\":1,\"app\":\"app-git\",\"version\":\"0.3.0\",\"token\":\"tok\\ud83d\\ude00\",\"start\":\"1\"}")
+    set paired_lock to AppGit.lock_status(repo, 0)
+    expect paired_lock.exists to be yes
+    expect paired_lock.valid to be yes
+    expect paired_lock.token to be "tok😀"
+    files.delete(repo.lock_path)
+
+    // HEAD raw metadata rejects controls; persisted object records reject
+    // decoded controls in commit messages, identities and tree names.
+    files.write(repo.head_path, "refs/heads/main\u0000")
+    expect AppGit.head_ref_status(repo).ok to be no
+    files.write(repo.head_path, "refs/heads/main\u202e")
+    expect AppGit.head_ref_status(repo).ok to be no
+    files.delete(repo.head_path)
+
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    expect tree.ok to be yes
+    for each bad_msg_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800", "\\udc00"]
+        set commit_json to "{\"type\":\"commit\",\"tree\":\"" + tree.id + "\",\"parents\":[],\"author\":{\"name\":\"Ada\",\"email\":\"ada@example.test\",\"time\":1},\"committer\":{\"name\":\"Ada\",\"email\":\"ada@example.test\",\"time\":1},\"message\":\"bad" + bad_msg_esc + "message\"}"
+        set parsed_commit to AppGit.parse_object_line(blob.id + " " + commit_json)
+        expect parsed_commit.ok to be no
+    end
+    for each bad_name_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800", "\\udc00"]
+        set tree_json to "{\"type\":\"tree\",\"entries\":[{\"mode\":\"100644\",\"name\":\"bad" + bad_name_esc + ".txt\",\"id\":\"" + blob.id + "\"}]}"
+        set parsed_tree to AppGit.parse_object_line(blob.id + " " + tree_json)
+        expect parsed_tree.ok to be no
+    end
+    for each bad_person_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800"]
+        set identity_json to "{\"type\":\"commit\",\"tree\":\"" + tree.id + "\",\"parents\":[],\"author\":{\"name\":\"Ada" + bad_person_esc + "\",\"email\":\"ada@example.test\",\"time\":1},\"committer\":{\"name\":\"Ada\",\"email\":\"ada@example.test\",\"time\":1},\"message\":\"ok\"}"
+        expect AppGit.parse_object_line(blob.id + " " + identity_json).ok to be no
+    end
+    set emoji_blob_obj to {type: "blob", content: "ok 😀"}
+    set emoji_blob_id to AppGit.object_id(emoji_blob_obj)
+    set emoji_blob_line to emoji_blob_id + " {\"type\":\"blob\",\"content\":\"ok \\ud83d\\ude00\"}"
+    set emoji_parsed to AppGit.parse_object_line(emoji_blob_line)
+    expect emoji_parsed.ok to be yes
+    expect emoji_parsed.obj.content to be "ok 😀"
+
+    // Bundle metadata and objects go through the same validators.
+    set valid_empty_bundle to "{\"format\":\"app-git-bundle\",\"version\":1,\"objects\":\"\",\"refs\":\"[]\",\"head\":\"refs/heads/main\",\"index\":\"[]\"}"
+    expect AppGit.validate_bundle_text(valid_empty_bundle).ok to be yes
+    for each bad_head_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800"]
+        set bad_head_bundle to "{\"format\":\"app-git-bundle\",\"version\":1,\"objects\":\"\",\"refs\":\"[]\",\"head\":\"refs/heads/main" + bad_head_esc + "\",\"index\":\"[]\"}"
+        expect AppGit.validate_bundle_text(bad_head_bundle).ok to be no
+    end
+    set bad_bundle_refs to "[{\"name\":\"refs/heads/main\\u0000\",\"id\":\"abcdef0\"}]"
+    set bad_refs_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: bad_bundle_refs, head: "refs/heads/main", index: "[]"})
+    expect AppGit.validate_bundle_text(bad_refs_bundle).ok to be no
+    set bad_bundle_index to "[{\"path\":\"a\\u202e.txt\",\"id\":\"" + blob.id + "\",\"mode\":\"100644\"}]"
+    set bad_index_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: bad_bundle_index})
+    expect AppGit.validate_bundle_text(bad_index_bundle).ok to be no
+    set bad_object_records to "abcdef0 {\"type\":\"blob\",\"content\":\"bad\\ud800\"}\n"
+    set bad_objects_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: bad_object_records, refs: "[]", head: "refs/heads/main", index: "[]"})
+    expect AppGit.validate_bundle_text(bad_objects_bundle).ok to be no
+
+    // Object index ids are validated on both JSON and line-oriented formats.
+    for each bad_oi_esc in ["\\u0000", "\\u0007", "\\u202e", "\\ud800"]
+        files.write(repo.object_index_path, "[{\"ids\":[\"abcdef0" + bad_oi_esc + "\"]}]")
+        expect AppGit.read_object_index(repo).ok to be no
+    end
+    for each bad_oi_char in ["\u0000", "\u0007", "\u202e"]
+        files.write(repo.object_index_path, "abcdef0" + bad_oi_char + " 0 1\n")
+        expect AppGit.read_object_index(repo).ok to be no
+    end
+    AppGit.remove_repo(root)
+end
+
+test "default checkout target applies the same path policy and writes nothing"
+    import AppGit
+    set root to "tests/.app_git_fix189_review14_target"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "target\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "target", 1)
+    expect AppGit.safe_target_path(repo, nothing).ok to be yes
+    for each bad_work_tree in [root + "\u202e", root + "\u0000", root + "\u0007", root + "/e\u0301", root + " "]
+        set bad_repo to {root: repo.root, work_tree: bad_work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+        set checked to AppGit.safe_target_path(bad_repo, nothing)
+        expect checked.ok to be no
+    end
+    set bidi_repo to {root: repo.root, work_tree: root + "\u202e", base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+    set index_before to files.read(repo.index_path)
+    set checked_out to AppGit.checkout(bidi_repo, commit.id, nothing)
+    expect checked_out.ok to be no
+    expect contains(checked_out.message, "control") to be yes
+    expect files.exists(root + "/a.txt") to be no
+    expect files.exists(root + "\u202e/a.txt") to be no
+    expect files.read(repo.index_path) to be index_before
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "constant-time equality is correct for unequal lengths and lock tokens reject controls"
+    import AppGit
+    expect AppGit.constant_time_text_equal("", "") to be yes
+    expect AppGit.constant_time_text_equal("", "a") to be no
+    expect AppGit.constant_time_text_equal("a", "") to be no
+    expect AppGit.constant_time_text_equal("prefix", "prefix-and-more") to be no
+    expect AppGit.constant_time_text_equal("prefix-and-more", "prefix") to be no
+    expect AppGit.constant_time_text_equal("same-length-diff", "same-length-difX") to be no
+    expect AppGit.constant_time_text_equal("token\u0000", "token") to be no
+    expect AppGit.lock_token_valid("synthetic-token") to be yes
+    for each bad_token in ["", " ", "bad token", "bad\ntoken", "bad\u0000token", "bad\u0007token", "bad\u202etoken", "tok\u0301en"]
+        expect AppGit.lock_token_valid(bad_token) to be no
+    end
+    set wide to "tok"
+    while AppGit.text_byte_length(wide) <= 256
+        set wide to wide + wide
+    end
+    expect AppGit.lock_token_valid(wide) to be no
+end

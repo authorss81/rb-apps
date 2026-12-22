@@ -1,0 +1,173 @@
+// Final fix189 review hardening: transactional rm precheck, hardened CLI
+// reads, fail-closed integrity reads, GC object-index refresh, and metadata
+// output-path clobber guards.
+
+test "rm rejects a later non-regular or directory path before deleting earlier files"
+    import AppGit
+    set root to "tests/fixtures/work"
+    expect AppGit.remove_repo(root).ok to be yes
+    if files.exists(root + "/a.txt") then
+        files.delete(root + "/a.txt")
+    end
+    set repo to AppGit.init(root).repo
+    files.write(root + "/a.txt", "keep me\n")
+    set blob to AppGit.write_blob(repo, "keep me\n")
+    set entries to [
+        {path: "a.txt", id: blob.id, mode: "100644"},
+        {path: "nested", id: blob.id, mode: "100644"}
+    ]
+    expect AppGit.write_index(repo, entries).ok to be yes
+    set refused to AppGit.run_command(root, ["rm", "a.txt", "nested"])
+    expect refused.ok to be no
+    expect contains(refused.message, "directory") to be yes
+    expect files.exists(root + "/a.txt") to be yes
+    expect files.read(root + "/a.txt") to be "keep me\n"
+    set index_after to AppGit.read_index(repo)
+    expect index_after.ok to be yes
+    expect length(index_after.entries) to be 2
+    // --cached still updates only the index.
+    expect AppGit.run_command(root, ["rm", "--cached", "a.txt"]).ok to be yes
+    expect files.exists(root + "/a.txt") to be yes
+    files.delete(root + "/a.txt")
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "CLI add restore and hash-object reads are bounded and symlink safe"
+    import AppGit
+    set root to "tests/fixtures_symlink/work"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set secret_link to "tests/fixtures_symlink/work/leak.txt"
+    expect AppGit.read_regular_file_bounded(secret_link, 1024).ok to be no
+    expect contains(AppGit.read_regular_file_bounded(secret_link, 1024).message, "symlink") to be yes
+    expect AppGit.read_regular_file_bounded("tests", 1024).ok to be no
+    expect AppGit.read_regular_file_bounded("/dev/null", 1024).ok to be no
+    set added_link to AppGit.run_command(root, ["add", "leak.txt"])
+    expect added_link.ok to be no
+    expect contains(added_link.message, "symlink") to be yes
+    set hashed_link to AppGit.run_command(root, ["hash-object", secret_link])
+    expect hashed_link.ok to be no
+    expect contains(hashed_link.message, "symlink") to be yes
+    set restored_link to AppGit.run_command(root, ["restore", secret_link, "--force"])
+    expect restored_link.ok to be no
+    expect contains(restored_link.message, "symlink") to be yes
+    set restored_dir to AppGit.run_command(root, ["restore", "tests", "--force"])
+    expect restored_dir.ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+
+    // Normal reads and adds still work through the hardened helper.
+    files.write(root + "/ok.txt", "bounded\n")
+    set added to AppGit.run_command(root, ["add", "ok.txt"])
+    expect added.ok to be yes
+    set hashed to AppGit.run_command(root, ["hash-object", "ok.txt"])
+    expect hashed.ok to be yes
+    files.delete(root + "/ok.txt")
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "duplicate_object_errors and verify_repo fail closed on unreadable object DB"
+    import AppGit
+    set root to "tests/.app_git_fix189_final_integrity"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "integrity\n")
+    expect AppGit.duplicate_object_errors(repo) to be []
+    expect AppGit.verify_repo(repo).ok to be yes
+
+    set linked_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: "tests/fixtures_symlink/work/leak.txt", refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+    set dup_errors to AppGit.duplicate_object_errors(linked_repo)
+    expect length(dup_errors) to be 1
+    expect contains(dup_errors[0], "symlink") to be yes
+    set verified to AppGit.verify_repo(linked_repo)
+    expect verified.ok to be no
+    expect length(verified.errors) > 0 to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+
+    set special_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: "/dev/null", refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: repo.object_index_path}
+    set special_errors to AppGit.duplicate_object_errors(special_repo)
+    expect length(special_errors) to be 1
+    expect AppGit.verify_repo(special_repo).ok to be no
+    expect AppGit.verify_repo(repo).ok to be yes
+    expect AppGit.read_blob(repo, blob.id).content to be "integrity\n"
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "gc refreshes the object index and removes stale entries atomically"
+    import AppGit
+    set root to "tests/.app_git_fix189_final_gc_index"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "keep\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada", "keep", 100)
+    expect AppGit.update_head(repo, commit.id).ok to be yes
+    set orphan to AppGit.write_blob(repo, "orphan\n")
+    set orphan_tree to AppGit.write_tree(repo, [{mode: "100644", name: "orphan.txt", id: orphan.id}])
+    expect orphan_tree.ok to be yes
+    // Poison the index to simulate a stale pre-GC cache.
+    files.write(repo.object_index_path, "0000000000000000000000000000000000000000000000000000000000000000 0 1\n")
+    set dry to AppGit.gc_repo(repo, yes)
+    expect dry.ok to be yes
+    expect dry.removed to be 2
+    expect AppGit.read_object_index(repo).ok to be yes
+    set pruned to AppGit.gc_repo(repo, no)
+    expect pruned.ok to be yes
+    expect pruned.removed to be 2
+    expect AppGit.object_exists(repo, orphan.id) to be no
+    expect AppGit.object_exists(repo, orphan_tree.id) to be no
+    set index_after to AppGit.read_object_index(repo)
+    expect index_after.ok to be yes
+    expect index_after.present to be yes
+    expect index_after.has_offsets to be yes
+    expect index_after.has_length to be yes
+    expect index_after.length to be AppGit.text_byte_length(files.read(repo.objects_path))
+    expect contains(index_after.ids, built.blobs[0].id) to be yes
+    expect contains(index_after.ids, commit.id) to be yes
+    expect contains(index_after.ids, orphan.id) to be no
+    expect AppGit.read_blob(repo, built.blobs[0].id).content to be "keep\n"
+    expect AppGit.verify_repo(repo).ok to be yes
+
+    // An unsafe object-index path fails GC before the object database changes.
+    set objects_before to files.read(repo.objects_path)
+    set bad_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: repo.lock_path, object_index_path: "tests/fixtures_symlink/work/leak.txt"}
+    set blocked to AppGit.gc_repo(bad_repo, no)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "symlink") to be yes
+    expect files.read(repo.objects_path) to be objects_before
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+    expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "bundle output cannot clobber repository metadata paths"
+    import AppGit
+    set root to "tests/.app_git_fix189_final_bundle_meta"
+    expect AppGit.remove_repo(root).ok to be yes
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "bundle\n")
+    set metadata_paths to [repo.objects_path, repo.object_index_path, repo.refs_path, repo.head_path, repo.index_path, repo.lock_path]
+    set before_objects to files.read(repo.objects_path)
+    set before_refs to files.read(repo.refs_path)
+    set before_head to files.read(repo.head_path)
+    set before_index to files.read(repo.index_path)
+    for each meta_path in metadata_paths
+        set attempted to AppGit.cli_bundle(repo, [meta_path])
+        expect attempted.ok to be no
+        expect contains(attempted.message, "metadata") to be yes
+    end
+    expect files.read(repo.objects_path) to be before_objects
+    expect files.read(repo.refs_path) to be before_refs
+    expect files.read(repo.head_path) to be before_head
+    expect files.read(repo.index_path) to be before_index
+    expect files.exists(repo.lock_path) to be no
+    // A regular non-metadata output path still works.
+    set out_path to root + ".bundle.json"
+    if files.exists(out_path) then
+        files.delete(out_path)
+    end
+    set exported to AppGit.cli_bundle(repo, [out_path])
+    expect exported.ok to be yes
+    expect files.exists(out_path) to be yes
+    files.delete(out_path)
+    expect AppGit.read_blob(repo, blob.id).content to be "bundle\n"
+    expect AppGit.remove_repo(root).ok to be yes
+end

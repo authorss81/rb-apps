@@ -89,7 +89,10 @@ test "oversized lock metadata is rejected before reading payload"
     expect status.valid to be no
     expect contains(status.message, "maximum size") to be yes
     expect AppGit.acquire_lock(repo).ok to be no
-    expect AppGit.run_command(root, ["unlock"]).ok to be yes
+    set refused to AppGit.run_command(root, ["unlock"])
+    expect refused.ok to be no
+    expect contains(refused.message, "--force") to be yes
+    expect AppGit.run_command(root, ["unlock", "--force"]).ok to be yes
     AppGit.remove_repo(root)
 end
 

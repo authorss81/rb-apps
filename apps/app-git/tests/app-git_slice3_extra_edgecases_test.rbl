@@ -159,9 +159,12 @@ test "checkout detached object and commit-tree parents are validated"
     expect bad_tree.ok to be no
     set commit_id to AppGit.run_command(root, ["commit-tree", built.id, "-m", "ok", "--time", "1"])
     expect commit_id.ok to be yes
-    expect AppGit.run_command(root, ["checkout", blob_id, "--target", target]).ok to be no
-    expect AppGit.run_command(root, ["checkout", commit_id.output, "--target", target]).ok to be yes
+    expect AppGit.run_command(root, ["checkout", blob_id, "--external-target", target]).ok to be no
+    expect AppGit.run_command(root, ["checkout", commit_id.output, "--external-target", target]).ok to be yes
     expect files.read(target + "/v.txt") to be "v1\n"
+    // External checkout targets do not move repository HEAD metadata.
+    expect AppGit.head_commit(repo).id to be nothing
+    expect AppGit.run_command(root, ["checkout", commit_id.output]).ok to be yes
     expect AppGit.head_commit(repo).id to be commit_id.output
     for each path in [root + "/v.txt", target + "/v.txt"]
         if files.exists(path) then

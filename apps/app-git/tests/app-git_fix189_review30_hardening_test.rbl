@@ -1,0 +1,112 @@
+// Review 30 hardening: confusable separators are rejected uniformly in refs
+// and HEAD, checkout external targets never mutate repository metadata, and
+// persisted refs/HEAD require canonical 64-character SHA-256 object ids.
+
+test "ref and HEAD validators reject confusable separator aliases"
+    import AppGit
+    set separators to ["\u2044", "\u2215", "\u2216", "\u29f8", "\u2571", "\ufe68", "\uff0f", "\uff3c"]
+    for each sep in separators
+        expect AppGit.ref_name_safe("refs/heads/a" + sep + "b") to be no
+        expect AppGit.valid_ref_name("refs/heads/a" + sep + "b") to be no
+        expect AppGit.validate_ref_name_strict("refs/heads/a" + sep + "b").ok to be no
+        expect AppGit.validate_head_target_strict("refs/heads/a" + sep + "b").ok to be no
+        expect AppGit.validate_head_target_strict("a" + sep + "b").ok to be no
+        set bundle to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: json.stringify([{name: "refs/heads/a" + sep + "b", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]), head: "refs/heads/main", index: "[]"})
+        expect AppGit.validate_bundle_text(bundle).ok to be no
+        set head_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/a" + sep + "b", index: "[]"})
+        expect AppGit.validate_bundle_text(head_bundle).ok to be no
+    end
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect AppGit.ref_set(repo, "refs/heads/a\uff0fb", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").ok to be no
+    expect AppGit.set_head(repo, "refs/heads/a\uff0fb").ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "persisted refs and detached HEAD require canonical full ids while transient abbreviations resolve"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "review30\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "r30.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "review30", 1)
+    set short to text.slice(commit.id, 0, 12)
+
+    expect AppGit.validate_ref_id_strict(short).ok to be no
+    expect contains(AppGit.validate_ref_id_strict(short).message, "64-character") to be yes
+    expect AppGit.validate_head_target_strict(short).ok to be no
+    expect contains(AppGit.validate_head_target_strict(short).message, "64-character") to be yes
+
+    // A legacy persisted abbreviated ref id is rejected at load/save time.
+    files.write(repo.refs_path, json.stringify([{name: "refs/heads/legacy", id: short}]))
+    expect AppGit.load_refs(repo).ok to be no
+    expect AppGit.verify_repo(repo).ok to be no
+    files.write(repo.refs_path, "[]")
+
+    // Transient abbreviations still resolve uniquely and persist canonically.
+    expect AppGit.ref_set(repo, "refs/heads/canonical", short).ok to be yes
+    set saved_refs to AppGit.load_refs(repo)
+    expect saved_refs.ok to be yes
+    expect saved_refs.refs[0].id to be commit.id
+    expect AppGit.set_head(repo, short).ok to be yes
+    expect files.read(repo.head_path) to be commit.id
+    expect AppGit.head_commit(repo).id to be commit.id
+    expect AppGit.ref_set(repo, "refs/tags/missing", "0000000000000000000000000000000000000001").ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "external checkout target leaves repository index refs and HEAD untouched"
+    import AppGit
+    set root to "tests/fixtures/work"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/r30-a.txt") then
+        files.delete(root + "/r30-a.txt")
+    end
+    if files.exists(root + "/r30-b.txt") then
+        files.delete(root + "/r30-b.txt")
+    end
+    if files.exists(target + "/r30-a.txt") then
+        files.delete(target + "/r30-a.txt")
+    end
+    expect AppGit.init(root).ok to be yes
+    files.write(root + "/r30-a.txt", "first\n")
+    expect AppGit.run_command(root, ["add", "r30-a.txt"]).ok to be yes
+    set first to AppGit.run_command(root, ["commit", "-m", "first", "--time", "1"])
+    expect first.ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set first_id to AppGit.head_commit(repo).id
+    files.write(root + "/r30-b.txt", "second\n")
+    expect AppGit.run_command(root, ["add", "r30-b.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "second", "--time", "2"]).ok to be yes
+    set second_id to AppGit.head_commit(repo).id
+    expect second_id is not first_id to be yes
+    set refs_before to files.read(repo.refs_path)
+    set head_before to files.read(repo.head_path)
+    set index_before to files.read(repo.index_path)
+
+    set external to AppGit.checkout_external(repo, first_id, target)
+    expect external.ok to be yes
+    expect files.read(target + "/r30-a.txt") to be "first\n"
+    // Index, refs and HEAD must still describe the repository work tree.
+    expect files.read(repo.refs_path) to be refs_before
+    expect files.read(repo.head_path) to be head_before
+    expect files.read(repo.index_path) to be index_before
+    expect AppGit.head_commit(repo).id to be second_id
+    expect files.exists(root + "/r30-b.txt") to be yes
+    // Repository work tree still contains both tracked files at HEAD.
+    expect AppGit.status(repo).clean to be yes
+
+    if files.exists(root + "/r30-a.txt") then
+        files.delete(root + "/r30-a.txt")
+    end
+    if files.exists(root + "/r30-b.txt") then
+        files.delete(root + "/r30-b.txt")
+    end
+    if files.exists(target + "/r30-a.txt") then
+        files.delete(target + "/r30-a.txt")
+    end
+    AppGit.remove_repo(root)
+end

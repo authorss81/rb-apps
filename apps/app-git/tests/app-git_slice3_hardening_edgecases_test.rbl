@@ -181,16 +181,16 @@ test "checkout branch creation switches and rolls back on failure"
     expect AppGit.run_command(root, ["commit", "-m", "main", "--time", "1"]).ok to be yes
     set repo to AppGit.open_repo(root).repo
     set head to AppGit.head_commit(repo).id
-    set created to AppGit.run_command(root, ["checkout", "-b", "edge-branch", "--target", target])
+    set created to AppGit.run_command(root, ["checkout", "-b", "edge-branch", "--external-target", target])
     expect created.ok to be yes
     expect AppGit.run_command(root, ["branch", "--show-current"]).output to be "edge-branch"
     expect AppGit.resolve_ref(repo, "edge-branch").id to be head
     expect files.read(target + "/edge-c.txt") to be "main\n"
-    expect AppGit.run_command(root, ["checkout", "main", "--target", target]).ok to be yes
+    expect AppGit.run_command(root, ["checkout", "main", "--external-target", target]).ok to be yes
     expect AppGit.run_command(root, ["branch", "--show-current"]).output to be "main"
-    expect AppGit.run_command(root, ["checkout", "-b", "edge-branch", "--target", target]).ok to be no
-    expect AppGit.run_command(root, ["checkout", "-b", "bad name", "--target", target]).ok to be no
-    expect AppGit.run_command(root, ["checkout", "-b", "edge-other", "deadbeef", "--target", target]).ok to be no
+    expect AppGit.run_command(root, ["checkout", "-b", "edge-branch", "--external-target", target]).ok to be no
+    expect AppGit.run_command(root, ["checkout", "-b", "bad name", "--external-target", target]).ok to be no
+    expect AppGit.run_command(root, ["checkout", "-b", "edge-other", "deadbeef", "--external-target", target]).ok to be no
     set doomed to AppGit.run_command(root, ["checkout", "-b", "edge-doomed", "--target", "tests/.app_git_s3_missing_target"])
     expect doomed.ok to be no
     expect AppGit.run_command(root, ["branch", "--show-current"]).output to be "main"
@@ -280,7 +280,10 @@ test "malformed dead and live locks are reported and recoverable"
     set blocked to AppGit.acquire_lock(repo)
     expect blocked.ok to be no
     expect contains(blocked.message, "unreadable lock") to be yes
-    set unlocked to AppGit.run_command(root, ["unlock"])
+    set refused_unlock to AppGit.run_command(root, ["unlock"])
+    expect refused_unlock.ok to be no
+    expect contains(refused_unlock.message, "--force") to be yes
+    set unlocked to AppGit.run_command(root, ["unlock", "--force"])
     expect unlocked.ok to be yes
     expect contains(unlocked.output, "Removed lock") to be yes
     expect files.exists(repo.lock_path) to be no

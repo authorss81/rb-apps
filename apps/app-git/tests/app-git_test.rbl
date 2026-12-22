@@ -282,7 +282,7 @@ test "checkout writes a commit to an existing directory and restores it"
     files.write(root + "/nested/b.txt", "nested one\n")
     set committed to AppGit.commit(repo, "checkout source", "Ada <ada@example.test>", 1000)
     expect committed.ok to be yes
-    set checked to AppGit.checkout(repo, committed.id, target)
+    set checked to AppGit.checkout_external(repo, committed.id, target)
     expect checked.ok to be yes
     expect checked.files to be 2
     expect checked.target to be target
@@ -382,7 +382,7 @@ test "CLI work tree commands commit log branch checkout and status"
     set history to AppGit.run_command(root, ["log"])
     expect history.ok to be yes
     expect contains(history.output, "cli first") to be yes
-    set checked to AppGit.run_command(root, ["checkout", commit_id, "--target", target])
+    set checked to AppGit.run_command(root, ["checkout", commit_id, "--external-target", target])
     expect checked.ok to be yes
     expect files.read(target + "/cli.txt") to be "cli one\n"
     set refs to AppGit.run_command(root, ["refs"])
@@ -456,7 +456,7 @@ test "CLI fsck detects missing ref targets and malformed metadata"
     set root to "tests/.app_git_fsck_refs"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
-    files.write(repo.refs_path, "[{\"name\":\"refs/heads/main\",\"id\":\"deadbeef\"}]")
+    files.write(repo.refs_path, "[{\"name\":\"refs/heads/main\",\"id\":\"deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\"}]")
     set result to AppGit.run_command(root, ["fsck"])
     expect result.ok to be no
     expect contains(result.message, "missing object") to be yes
@@ -509,11 +509,38 @@ test "checkout and commit handle missing targets and empty repos safely"
     expect bad_checkout.ok to be no
 
     set detached to AppGit.set_head(repo, "deadbeefdeadbeefdeadbeefdeadbeef")
-    expect detached.ok to be yes
+    expect detached.ok to be no
     set bad_head to AppGit.head_commit(repo)
     expect bad_head.ok to be yes
     expect bad_head.id to be nothing
     expect AppGit.remove_repo(root).ok to be yes
+end
+
+test "unreadable and tokenless locks require an explicit forced unlock"
+    import AppGit
+    set root to "tests/.app_git_unlock_force_hint"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(repo.lock_path, "not json")
+    set blocked to AppGit.run_command(root, ["hash-object", "-w", "--text", "x"])
+    expect blocked.ok to be no
+    expect contains(blocked.message, "unlock --force") to be yes
+    set refused to AppGit.run_command(root, ["unlock"])
+    expect refused.ok to be no
+    expect files.exists(repo.lock_path) to be yes
+    set forced to AppGit.run_command(root, ["unlock", "--force"])
+    expect forced.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds), app: "app-git"}) + "\n")
+    set tokenless to AppGit.run_command(root, ["hash-object", "-w", "--text", "x"])
+    expect tokenless.ok to be no
+    expect contains(tokenless.message, "unlock --force") to be yes
+    expect AppGit.run_command(root, ["unlock"]).ok to be no
+    expect AppGit.run_command(root, ["unlock", "--force"]).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    expect AppGit.run_command(root, ["hash-object", "-w", "--text", "x"]).ok to be yes
+    AppGit.remove_repo(root)
 end
 
 test "mutating CLI commands refuse when repository lock exists"

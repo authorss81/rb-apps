@@ -45,17 +45,20 @@ Redblue does not expose SHA-1 or zlib compression.
   `repair` and `fsck --repair`, honour the lock; read-only commands such as
   `branch --list`, `tag --list`, and plain `fsck` stay lock-free. A process can
   only release or refresh the exact lease it acquired, so a reclaiming writer is
-  never unlocked by the previous owner. Acquisition reads the installed lease
-  back and fails clearly if another writer won the check-then-rename race, so a
-  mutating command never reports success while running without its own lock.
+  never unlocked by the previous owner. Acquisition installs the lease with
+  `files.create_exclusive` (O_CREAT|O_EXCL), reads the installed lease back, and
+  fails clearly unless its own token is present, so two cooperating writers
+  cannot both acquire and a mutating command never reports success while running
+  without its own lock. Core exposes no `flock`/`fcntl` advisory lock, so a
+  process that ignores the lock file is out of scope (GIT-004).
 - Portable JSON bundles (`bundle`/`restore`) that capture objects, refs, HEAD,
   and the index. Restore validates every object, ref, HEAD, and index entry
   before writing, including deep tree/commit reference checks, type matching for
   branch refs, detached HEAD, and index modes, refuses non-empty repositories
-  unless `--force` is used, and rolls back already-written metadata if a later
-  write fails. Empty repositories round-trip through an unborn `refs/heads/*`
-  HEAD, bundle versions must match exactly, and malformed HEAD ref names are
-  rejected instead of being installed.
+  unless `--force` is strictly the boolean `yes`, and rolls back already-written
+  metadata if a later write fails. Empty repositories round-trip through an
+  unborn `refs/heads/*` HEAD, bundle versions must match exactly, and malformed
+  HEAD ref names are rejected instead of being installed.
 - Index staging with `add`, `rm`, and `reset`, including `add --all` work-tree
   reconciliation and `rm --cached` index-only removal. `add` also accepts
   directories recursively, `./name` forms, trailing slashes, and `.`/`./` as
@@ -66,7 +69,9 @@ Redblue does not expose SHA-1 or zlib compression.
   before deleting anything, so a bad path cannot leave the work tree half-removed.
 - Object and ref names reject every control byte, not only newline and tab, and
   duplicate ref records are surfaced by `fsck` instead of being silently
-  resolved to the first entry.
+  resolved to the first entry. Author and committer identity fields enforce the
+  same NFC, invisible/bidi-control and boundary-combining-mark policy as paths
+  and refs so persisted commit headers cannot spoof display.
 - Transactional checkout: every target is validated before writing, directory
   collisions are rejected up front, and a write failure restores overwritten
   files and removes newly created ones. `checkout -b BRANCH` creates and
@@ -94,11 +99,11 @@ Redblue does not expose SHA-1 or zlib compression.
   a failed result into a nonzero process status via a deliberate assertion.
 - `src/app-git.rb` - compatibility entry point that imports `AppGit` and runs
   the same CLI entry.
-- `modules/AppGit.rb` and `src/modules/AppGit.rb` - import copies of the full
-  object store, trees, commits, refs, HEAD, checkout, status, history, repair,
-  locking, and CLI module so `import AppGit` resolves from the project root and
-  from `src/`.
-- `tests/app-git_test.rb` - deterministic unit and integration tests.
+- `src/modules/AppGit.rb` - single canonical source for the full object store,
+  trees, commits, refs, HEAD, checkout, status, history, repair, locking, and
+  CLI module. `modules/AppGit.rb` is a symlink to it so `import AppGit` resolves
+  from both the project root and `src/` without a duplicate implementation.
+- `tests/app-git_test.rbl` - deterministic unit and integration tests.
 - `tests/app-git_hardening_test.rbl` - persistence, repair, locking, CLI
   completeness, and edge-case tests.
 - `tests/app-git_slice2_test.rbl` - deep integrity, duplicate detection,
@@ -151,6 +156,10 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_review5_hardening_test.rbl` - strict UTF-8 text validation,
   bounded ref names, Unicode fold-collision rejection, fail-closed object
   serialization, symlink-safe temp staging, and lock liveness reporting.
+- `tests/app-git_fix189_review_findings_test.rbl` - adversarial bounded/depth
+  JSON parsing, escaped blob round-trips, oversized lock quarantine restoration,
+  true NFC acceptance of normalized Indic names, and full Unicode case-folding
+  collision rejection.
 - `tests/app-git_review6_fix_test.rbl` - CSPRNG lock tokens and constant-time
   comparisons, strict ref/HEAD/tree/commit-message schema validation that
   rejects terminal control injection, and reverse-order bundle restore
@@ -164,6 +173,15 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_fix189_review2_hardening_test.rbl` - lowercase SHA-256 commit tree/parent ids, complete Unicode format-control rejection, non-regular file rejection for metadata and work-tree reads, and quarantined stale-lock takeover.
 - `tests/app-git_fix189_final_test.rbl` - byte-accurate object-index offsets for multibyte records, bounded unique temporary names, and Unicode tree round-trips.
 - `tests/app-git_slice5_review_hardening_test.rbl` - Git-compatible `.lock`/dot ref-name rules, atomic `save_refs` validation, duplicate-ref rejection in `load_refs`/fsck, and bundle ref-name validation.
+- `tests/app-git_fix189_review13_final_test.rbl` - lowered JSON scan budget rejection, explicit unterminated-string edge cases, synthetic fallback-pid lock non-reclamation, and native object-id validation.
+- `tests/app-git_fix189_review17_hardening_test.rbl` - linear table-driven NFC flood hardening, fail-closed ancestor depth caps, multibyte coverage for direct character slices, and bounded read/temp/write residual checks.
+- `tests/app-git_fix189_review19_hardening_test.rbl` - exclusive lock publication and owner-checked release, ambiguous branch/tag fail-closed resolution, global-option-looking command values, and symlinked-parent write refusal with capability reporting.
+- `tests/app-git_fix189_review24_final_hardening_test.rbl` - complete UTF-8 C1/bidi CLI sanitization, strict exported tree/commit serializers, fractional-identity rejection, and pinned work-tree scans with bounded ignored/warning accumulation.
+- `tests/app-git_fix189_review25_hardening_test.rbl` - complete Unicode Cf sanitization/validation, strict numeric parsers for index/proc data, sanitizer cap validation, set-level tree collision/order checks, and adversarial filesystem-boundary coverage.
+- `tests/app-git_fix189_review26_hardening_test.rbl` - linear oversized-bundle preflight, exact streaming CLI sanitizer caps, and rollback that preserves missing metadata files.
+- `tests/app-git_fix189_review27_hardening_test.rbl` - fail-closed byte limits for invalid/NaN/Infinity caps, explicit option-presence sentinels for empty CLI operands, and strict write-tree token parsing.
+- `tests/app-git_fix189_review28_hardening_test.rbl` - strict bounded integer syntax for every CLI numeric option, BOM/control/duplicate-key/non-finite JSON rejection, fixed-iteration token comparison, complete invisible/variation-selector coverage, and object-id syntax.
+- `tests/app-git_fix189_review29_hardening_test.rbl` - finite-only byte/size caps, real UTF-8 byte validation, total long-text NFC normalization with Hangul L/V/T composition and linear canonical mark ordering, and padded constant-time token comparison.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -193,6 +211,8 @@ When the root is an existing directory, metadata is stored inside it as
 `.app-git-objects`, `.app-git-refs`, `.app-git-head`, and `.app-git-index`. When
 the root does not exist yet, the same names are appended to it (for example
 `<root>.app-git-objects`).
+
+Relative `--target` paths are anchored inside the repository work tree by default; an explicit external checkout directory must be named relative to the caller's working directory with a path containing `/` or (for legacy callers) as an existing directory outside the work tree. Single-segment relative targets such as `sub` always resolve under the work tree and never against the process CWD. Checkout also enforces a cumulative content byte budget before writing.
 
 The repository root and any checkout target must already exist because Redblue
 has no directory-creation API.
@@ -224,7 +244,7 @@ has no directory-creation API.
 | `bundle PATH` | Write objects, refs, HEAD, and index to a portable JSON bundle. |
 | `restore PATH [--force]` | Validate and restore a portable bundle into the repository. |
 | `lock` | Show the lock path, owner pid, token, age, validity, and staleness. |
-| `unlock` | Remove a stale repository lock file. |
+| `unlock [--force]` | Remove a stale or dead-owner repository lock file; malformed, oversized or tokenless locks require `--force`. |
 | `refs` | List refs and HEAD. |
 | `branch [NAME]` | List branches or create one at HEAD. |
 | `branch -d NAME` | Delete a branch (the current branch is protected). |
@@ -324,19 +344,34 @@ the object if the stored id does not match its content.
 - The lock uses `files.create_exclusive` for installation and token read-back
   verification, and reclaims stale or dead-owner leases; stale takeover and
   refresh still have a narrow check-then-replace window because no atomic
-  compare-and-unlink primitive is available.
+  compare-and-unlink primitive is available. `lock_protocol_capabilities()`
+  reports the protocol honestly (`exclusive_create: yes`, `advisory_flock: no`,
+  `blocker: "GIT-004"`).
+- Redblue exposes path-based file APIs but no no-follow open handle,
+  `openat`/`renameat`/`unlinkat` anchors, directory descriptors, or handle-based
+  `fstat`/read API (GIT-010). App-git therefore fails closed on every observable
+  symlink, ancestor, canonical-identity, non-regular-file, size, or content
+  change around metadata/proc/temp reads, exclusive staging checks, renames,
+  deletes, and post-rename readback. A local attacker able to swap and restore a
+  path, parent directory, or leaf symlink inside the remaining check-to-syscall
+  window can still redirect a single path-based operation before the
+  post-check runs; closing that residual completely requires core no-follow
+  handles and anchored directory operations.
 - Object appends and atomic metadata rewrites cannot call `fsync`, so recovery
   handles torn records after a process crash but power-loss durability depends on
   the operating system writeback policy.
 - Work-tree scanning reads UTF-8 text; binary or invalid-UTF-8 files are reported
   as errors rather than stored byte-for-byte. Hidden paths are ignored and
-  reported in the scan result's `warnings` and `ignored` lists.
+  reported in the scan result's `warnings` and `ignored` lists, while common
+  repository configuration files (`.gitignore`, `.gitattributes`) are
+  explicitly trackable. Tree, index, bundle, scan and checkout cleanup agree
+  on that policy, so other hidden paths cannot be tracked invisibly.
 - Tree and index names reject platform-reserved device names and trailing dots or
-  spaces. Checkout rejects symlink (`120000`) entries because Redblue has no
-  symlink-creation API, and records executable (`100755`) modes in trees/indexes
-  without being able to chmod work-tree files.
+  spaces. Checkout rejects symlink (`120000`) and executable (`100755`) entries
+  during preflight because Redblue has no symlink-creation or chmod API, while
+  keeping both modes representable in trees and indexes.
 - Redblue exposes no process-exit API, so CLI failures are reported through the
   result record and stderr instead of a non-zero process status.
 
 These core limitations are recorded in `docs/ledger/app-git.md`; the shared
-ledger retains the original `GIT-001` through `GIT-006` entries.
+ledger records `GIT-001` through `GIT-011`.

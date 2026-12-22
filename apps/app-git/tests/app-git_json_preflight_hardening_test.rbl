@@ -1,0 +1,137 @@
+// JSON preflight hardening: the bounded parser guard must stay linear and
+// native on multi-megabyte payloads, reject control characters both inside
+// and outside strings, and bound nesting and delimiter floods without
+// relying on interpreted per-byte loops.
+
+test "large valid JSON preflight accepts multi-megabyte payloads"
+    import AppGit
+    set chunk to "0123456789abcdef"
+    while AppGit.text_byte_length(chunk) < 2097152
+        set chunk to chunk + chunk
+    end
+    expect AppGit.text_byte_length(chunk) >= 2097152 to be yes
+
+    set doc to "{\"format\":\"app-git-bundle\",\"version\":1,\"objects\":\"" + chunk + "\",\"refs\":\"[]\",\"head\":\"refs/heads/main\",\"index\":\"[]\"}"
+    set checked to AppGit.json_parse_bounded(doc, 67108864)
+    expect checked.ok to be yes
+    expect AppGit.text_byte_length(checked.value.objects) to be AppGit.text_byte_length(chunk)
+
+    // Structure inside a string literal, including escaped quotes and
+    // bracket-looking characters, never counts toward nesting depth.
+    set tricky to "{\"pad\":\"" + chunk + "\",\"s\":\"a\\\"b\\\\c [ { ] } ] [ }\",\"ok\":true}"
+    set tricky_checked to AppGit.json_parse_bounded(tricky, 67108864)
+    expect tricky_checked.ok to be yes
+    expect tricky_checked.value.ok to be yes
+    expect tricky_checked.value.s to be "a\"b\\c [ { ] } ] [ }"
+end
+
+test "large JSON preflight rejects raw control characters inside strings"
+    import AppGit
+    set chunk to "x"
+    while AppGit.text_byte_length(chunk) < 1048576
+        set chunk to chunk + chunk
+    end
+
+    set with_newline to "{\"payload\":\"" + chunk + "\n" + chunk + "\"}"
+    set nl_checked to AppGit.json_parse_bounded(with_newline, 67108864)
+    expect nl_checked.ok to be no
+    expect contains(nl_checked.message, "control character") to be yes
+
+    set with_tab to "{\"payload\":\"" + chunk + "\t" + chunk + "\"}"
+    set tab_checked to AppGit.json_parse_bounded(with_tab, 67108864)
+    expect tab_checked.ok to be no
+    expect contains(tab_checked.message, "control character") to be yes
+
+    set with_cr to "{\"payload\":\"" + chunk + "\r" + chunk + "\"}"
+    expect AppGit.json_parse_bounded(with_cr, 67108864).ok to be no
+
+    set with_low to "{\"payload\":\"" + chunk + "\u0001" + chunk + "\"}"
+    set low_checked to AppGit.json_parse_bounded(with_low, 67108864)
+    expect low_checked.ok to be no
+    expect contains(low_checked.message, "control character") to be yes
+
+    // Whitespace control characters between tokens remain legal.
+    set spaced to "{\n\t\"payload\" : \"" + chunk + "\" ,\r\n \"ok\" : true\n}"
+    set spaced_checked to AppGit.json_parse_bounded(spaced, 67108864)
+    expect spaced_checked.ok to be yes
+    expect spaced_checked.value.ok to be yes
+end
+
+test "large unterminated strings are rejected as unterminated"
+    import AppGit
+    set body to "a"
+    while AppGit.text_byte_length(body) < 1048576
+        set body to body + body
+    end
+    set open_doc to "{\"payload\":\"" + body
+    set open_checked to AppGit.json_parse_bounded(open_doc, 67108864)
+    expect open_checked.ok to be no
+    expect contains(open_checked.message, "unterminated") to be yes
+
+    set trailing_escape to "{\"payload\":\"" + body + "\\"
+    set escape_checked to AppGit.json_parse_bounded(trailing_escape, 67108864)
+    expect escape_checked.ok to be no
+    expect contains(escape_checked.message, "unterminated") to be yes
+end
+
+test "nesting depth boundary and mismatched delimiters are enforced"
+    import AppGit
+    set depth_64 to ""
+    set level to 0
+    while level < 64
+        set depth_64 to "[" + depth_64 + "]"
+        set level to level + 1
+    end
+    expect AppGit.json_parse_bounded(depth_64, 4096).ok to be yes
+
+    set depth_65 to "[" + depth_64 + "]"
+    set too_deep to AppGit.json_parse_bounded(depth_65, 4096)
+    expect too_deep.ok to be no
+    expect contains(too_deep.message, "nesting") to be yes
+
+    set closed_early to "]"
+    set opened_late to "["
+    set i to 0
+    while i < 64
+        set closed_early to closed_early + "]"
+        set opened_late to opened_late + "["
+        set i to i + 1
+    end
+    expect AppGit.json_parse_bounded(closed_early, 4096).ok to be no
+    expect AppGit.json_parse_bounded(opened_late, 4096).ok to be no
+
+    for each bad in ["{]", "[}", "[{]}", "{[}]", "{}}", "[[]", "{{}"]
+        set bad_checked to AppGit.json_parse_bounded(bad, 4096)
+        expect bad_checked.ok to be no
+        expect contains(bad_checked.message, "unbalanced") to be yes
+    end
+end
+
+test "delimiter floods are rejected before decoding"
+    import AppGit
+    set flood to "[]"
+    while AppGit.text_byte_length(flood) <= 1000000
+        set flood to flood + flood
+    end
+    expect AppGit.text_byte_length(flood) > 1000000 to be yes
+    set flood_checked to AppGit.json_parse_bounded(flood, 67108864)
+    expect flood_checked.ok to be no
+    expect contains(flood_checked.message, "too many structural delimiters") to be yes
+end
+
+test "non-text and oversized JSON inputs are rejected"
+    import AppGit
+    expect AppGit.json_parse_bounded(7, 4096).ok to be no
+    expect AppGit.json_parse_bounded(nothing, 4096).ok to be no
+    expect AppGit.json_parse_bounded(["[]"], 4096).ok to be no
+    set long_doc to "[" + "1," + "1]"
+    set pad to "1,"
+    while AppGit.text_byte_length(pad) < 4096
+        set pad to pad + pad
+    end
+    set oversized to "[" + pad + "1]"
+    set oversized_checked to AppGit.json_parse_bounded(oversized, 1024)
+    expect oversized_checked.ok to be no
+    expect contains(oversized_checked.message, "maximum size") to be yes
+    expect AppGit.json_parse_bounded(long_doc, 1024).ok to be yes
+end

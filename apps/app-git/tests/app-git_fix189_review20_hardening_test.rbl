@@ -1,0 +1,209 @@
+// Review 20 hardening: option termination for global-looking filenames,
+// malformed public argv validation, non-aliasing result normalization, and
+// deterministic injected boundary swaps for read/delete/stage/rename helpers.
+
+test "option terminator protects global-looking filenames and lock classification"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo_file to root + "/--repo=file"
+    set age_file to root + "/--stale-lock-age=10"
+    set dash_c_file to root + "/-C"
+    files.write(repo_file, "repo-looking\n")
+    files.write(age_file, "age-looking\n")
+    files.write(dash_c_file, "dash-c\n")
+
+    // Global-looking names after -- are command data, not misplaced options.
+    set hashed_repo to AppGit.main_result(["--repo", root, "hash-object", "--", "--repo=file"])
+    expect hashed_repo.ok to be yes
+    expect hashed_repo.output is not "" to be yes
+    set hashed_age to AppGit.main_result(["--repo", root, "hash-object", "--", "--stale-lock-age=10"])
+    expect hashed_age.ok to be yes
+    set hashed_c to AppGit.main_result(["--repo", root, "hash-object", "--", "-C"])
+    expect hashed_c.ok to be yes
+    set added_repo to AppGit.main_result(["--repo", root, "add", "--", "--repo=file"])
+    expect added_repo.ok to be yes
+    set added_age to AppGit.main_result(["--repo", root, "add", "--", "--stale-lock-age=10"])
+    expect added_age.ok to be yes
+    set added_c to AppGit.main_result(["--repo", root, "add", "--", "-C"])
+    expect added_c.ok to be yes
+    set removed_c to AppGit.main_result(["--repo", root, "rm", "--cached", "--", "-C"])
+    expect removed_c.ok to be yes
+    set removed_repo to AppGit.main_result(["--repo", root, "rm", "--cached", "--", "--repo=file"])
+    expect removed_repo.ok to be yes
+    set reset_repo to AppGit.main_result(["--repo", root, "reset", "--", "--repo=file"])
+    expect reset_repo.ok to be yes
+    set bundle_path to root + "-bundle.json"
+    if files.exists(bundle_path) then
+        files.delete(bundle_path)
+    end
+    set bundled to AppGit.main_result(["--repo", root, "bundle", "--", bundle_path])
+    expect bundled.ok to be yes
+    if files.exists(bundle_path) then
+        files.delete(bundle_path)
+    end
+    set restored to AppGit.main_result(["--repo", root, "restore", "--force", "--", bundle_path])
+    expect restored.ok to be no
+    expect contains(restored.message, "must appear before the command") to be no
+
+    // Without -- a misplaced global option is still rejected before dispatch.
+    set misplaced to AppGit.main_result(["--repo", root, "add", "--repo=file"])
+    expect misplaced.ok to be no
+    expect contains(misplaced.message, "must appear before the command") to be yes
+    set gc_dry to AppGit.main_result(["--repo", root, "gc", "--", "--dry-run"])
+    expect gc_dry.ok to be no
+    expect contains(gc_dry.message, "must appear before the command") to be no
+
+    // Lock classification follows the same -- grammar as the handlers.
+    expect AppGit.command_requires_lock("hash-object", ["--", "-w"]) to be no
+    expect AppGit.command_requires_lock("hash-object", ["--", "--write"]) to be no
+    expect AppGit.command_requires_lock("hash-object", ["-w", "--", "file"]) to be yes
+    expect AppGit.command_requires_lock("hash-object", ["--text", "-w"]) to be no
+    expect AppGit.command_requires_lock("gc", ["--dry-run"]) to be no
+    expect AppGit.command_requires_lock("gc", ["--dry-run", "--"]) to be no
+    expect AppGit.command_requires_lock("gc", ["--"]) to be yes
+    expect AppGit.command_requires_lock("gc", ["--", "--dry-run"]) to be yes
+    expect AppGit.command_requires_lock("gc", ["--dry-run", "--", "path"]) to be yes
+    expect AppGit.command_requires_lock("branch", ["--", "--list"]) to be yes
+    expect AppGit.command_requires_lock("tag", ["--", "--list"]) to be yes
+    if files.exists(repo_file) then
+        files.delete(repo_file)
+    end
+    if files.exists(age_file) then
+        files.delete(age_file)
+    end
+    if files.exists(dash_c_file) then
+        files.delete(dash_c_file)
+    end
+    AppGit.remove_repo(root)
+end
+
+test "public command APIs reject malformed argv without runtime errors"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set nil_main to AppGit.main_result(nothing)
+    expect nil_main.ok to be no
+    expect contains(nil_main.message, "list of text") to be yes
+    set scalar_main to AppGit.main_result("version")
+    expect scalar_main.ok to be no
+    expect contains(scalar_main.message, "list of text") to be yes
+    set mixed_main to AppGit.main_result(["version", 42])
+    expect mixed_main.ok to be no
+    expect contains(mixed_main.message, "list of text") to be yes
+    set nil_token_main to AppGit.main_result(["version", nothing])
+    expect nil_token_main.ok to be no
+    expect contains(nil_token_main.message, "list of text") to be yes
+    set record_token_main to AppGit.main_result(["version", {a: 1}])
+    expect record_token_main.ok to be no
+    set nil_ex to AppGit.run_command_ex(root, nothing, 0)
+    expect nil_ex.ok to be no
+    expect contains(nil_ex.message, "list of text") to be yes
+    set scalar_ex to AppGit.run_command_ex(root, "version", 0)
+    expect scalar_ex.ok to be no
+    set mixed_ex to AppGit.run_command_ex(root, ["version", 42], 0)
+    expect mixed_ex.ok to be no
+    set nil_token_ex to AppGit.run_command_ex(root, ["version", nothing], 0)
+    expect nil_token_ex.ok to be no
+    set nil_root to AppGit.run_command_ex(nothing, ["version"], 0)
+    expect nil_root.ok to be no
+    set empty_root to AppGit.run_command_ex("", ["version"], 0)
+    expect empty_root.ok to be no
+    set nil_run to AppGit.run_command(root, nothing)
+    expect nil_run.ok to be no
+    set mixed_run to AppGit.run_command(root, ["version", 1])
+    expect mixed_run.ok to be no
+    expect AppGit.command_requires_lock("add", nothing) to be yes
+    expect AppGit.command_requires_lock(nothing, []) to be yes
+    expect AppGit.command_requires_lock("add", ["x", 1]) to be yes
+    expect AppGit.command_requires_lock("hash-object", ["--text", 1]) to be yes
+    expect AppGit.run_command(root, ["version"]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "result normalization returns fresh records without mutating caller inputs"
+    import AppGit
+    set failed_input to {ok: no, output: 42, message: 99, changed: yes, applied: yes, lock_released: yes}
+    set failed_norm to AppGit.normalize_command_result(failed_input)
+    expect failed_norm.ok to be no
+    expect failed_norm.output to be ""
+    expect failed_norm.message to be "Command failed."
+    expect failed_norm.changed to be yes
+    expect failed_norm.lock_released to be yes
+    expect failed_input.output is 42 to be yes
+    expect failed_input.message is 99 to be yes
+    set success_input to {ok: yes, output: 42, message: 99, changed: yes, applied: yes, lock_released: yes}
+    set success_norm to AppGit.normalize_command_result(success_input)
+    expect success_norm.ok to be yes
+    expect success_norm.output to be ""
+    expect success_norm.message to be ""
+    expect success_input.output is 42 to be yes
+    expect success_input.message is 99 to be yes
+    set minimal_input to {ok: yes, output: "ok", message: ""}
+    set minimal_norm to AppGit.normalize_command_result(minimal_input)
+    expect minimal_norm.ok to be yes
+    expect minimal_norm.output to be "ok"
+    expect minimal_input.ok to be yes
+end
+
+test "public read delete stage and rename helpers reject symlink and non-regular boundaries"
+    import AppGit
+    set probe to "tests/.app_git_fix189_r20_read"
+    files.write(probe, "safe\n")
+    expect AppGit.read_regular_file_bounded(probe, 100).ok to be yes
+    expect AppGit.read_regular_file_bounded(probe, 2).ok to be no
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/leak.txt", 100).ok to be no
+    expect AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/linkdir/ok.txt", 100).ok to be no
+    expect AppGit.read_regular_file_bounded("tests", 100).ok to be no
+    if files.exists(probe) then
+        files.delete(probe)
+    end
+
+    set temp_path to "tests/.app_git_fix189_r20_temp"
+    if files.exists(temp_path) then
+        files.delete(temp_path)
+    end
+    files.write(temp_path, "temp-payload\n")
+    expect AppGit.temp_cleanup("tests/fixtures_symlink/work/leak.txt").ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") is not "" to be yes
+    expect AppGit.temp_cleanup(temp_path).ok to be yes
+    expect files.exists(temp_path) to be no
+
+    set stage_path to "tests/.app_git_fix189_r20_stage"
+    if files.exists(stage_path) then
+        files.delete(stage_path)
+    end
+    expect AppGit.write_temp_verified(stage_path, "stage-payload\n") to be yes
+    expect files.read(stage_path) to be "stage-payload\n"
+    expect AppGit.write_temp_verified(stage_path, "overwrite\n") to be no
+    expect files.read(stage_path) to be "stage-payload\n"
+    files.delete(stage_path)
+    expect AppGit.write_temp_verified("tests/fixtures_symlink/work/leak.txt", "pwned\n") to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+
+    set dest to "tests/.app_git_fix189_r20_atomic"
+    if files.exists(dest) then
+        files.delete(dest)
+    end
+    expect AppGit.atomic_write_text(dest, "original\n").ok to be yes
+    expect AppGit.atomic_write_text("tests/fixtures_symlink/out/targetlink.txt", "pwned\n").ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be "secret\n"
+    set normal_write to AppGit.atomic_write_text(dest, "final\n")
+    expect normal_write.ok to be yes
+    expect normal_write.committed to be yes
+    expect normal_write.verified to be yes
+    expect files.read(dest) to be "final\n"
+    files.delete(dest)
+
+    set caps to AppGit.path_write_capabilities()
+    expect caps.ok to be yes
+    expect caps.descriptor_io to be no
+    expect caps.no_follow_open to be no
+    expect caps.dirfd_read to be no
+    expect caps.dirfd_delete to be no
+    expect caps.dirfd_rename to be no
+    expect caps.race_free to be no
+    expect caps.blocker to be "GIT-010"
+end
