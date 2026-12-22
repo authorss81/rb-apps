@@ -10,7 +10,7 @@ test "lock: programmatic timeout is clamped to the maximum wait"
     if files.exists(path) then
         files.delete(path)
     end
-    set stale to {app: "spreadsheet", pid: Spreadsheet.workbook_pid(), session: "old", epoch: time.now().seconds - 1000, heartbeat: time.now().seconds - 1000}
+    set stale to {app: "spreadsheet", pid: 99999999, session: "old", epoch: time.now().seconds - 1000, heartbeat: time.now().seconds - 1000}
     files.write(path, json.stringify(stale))
     set acquired to Spreadsheet.acquire_workbook_lock_wait(path, Spreadsheet.workbook_pid(), "new", "1e300")
     expect acquired.ok to be yes

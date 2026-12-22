@@ -100,7 +100,7 @@ test "concurrency: lock waits reclaim stale owners and never steal live locks"
         files.delete(lock_path)
     end
     set pid to Spreadsheet.workbook_pid()
-    set stale_owner to {app: "spreadsheet", version: "0.3.0", pid: pid, session: "dead", epoch: time.now().seconds - 1000, heartbeat: time.now().seconds - 1000}
+    set stale_owner to {app: "spreadsheet", version: "0.3.0", pid: 99999999, session: "dead", epoch: time.now().seconds - 1000, heartbeat: time.now().seconds - 1000}
     files.write(lock_path, json.stringify(stale_owner))
     set reclaimed to Spreadsheet.acquire_workbook_lock_wait(lock_path, pid, "mine", 0.05)
     expect reclaimed.ok to be yes

@@ -84,7 +84,7 @@ test "lock: session token and pid start markers prevent same-pid hijacks"
     set old_epoch_live_heartbeat to {pid: pid, epoch: now - 1000, heartbeat: now}
     expect Spreadsheet.workbook_lock_owner_stale(old_epoch_live_heartbeat, now) to be no
     set live_epoch_old_heartbeat to {pid: pid, epoch: now, heartbeat: now - 1000}
-    expect Spreadsheet.workbook_lock_owner_stale(live_epoch_old_heartbeat, now) to be yes
+    expect Spreadsheet.workbook_lock_owner_stale(live_epoch_old_heartbeat, now) to be no
     set future to {pid: pid, epoch: now + 10000, heartbeat: now + 10000}
     expect Spreadsheet.workbook_lock_owner_stale(future, now) to be yes
     expect Spreadsheet.release_workbook_lock_token(path, pid, "alpha").ok to be yes

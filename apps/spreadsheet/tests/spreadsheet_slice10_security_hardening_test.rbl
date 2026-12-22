@@ -1,0 +1,155 @@
+test "refs: non-finite, fractional and out-of-range positions fail closed"
+    import Spreadsheet
+    expect Spreadsheet.column_label(1.5) to be ""
+    expect Spreadsheet.column_label(-1.5) to be ""
+    expect Spreadsheet.column_label("1") to be ""
+    expect Spreadsheet.column_label(nothing) to be ""
+    expect Spreadsheet.column_label(4096) to be ""
+    expect Spreadsheet.column_label(9007199254740992) to be ""
+    expect Spreadsheet.position_to_ref(1.5, 0) to be ""
+    expect Spreadsheet.position_to_ref(0, 1.5) to be ""
+    expect Spreadsheet.position_to_ref("0", 0) to be ""
+    expect Spreadsheet.position_to_ref(0, "0") to be ""
+    expect Spreadsheet.position_to_ref(nothing, 0) to be ""
+    expect Spreadsheet.position_to_ref(100000, 0) to be ""
+    expect Spreadsheet.position_to_ref(0, 4096) to be ""
+    expect Spreadsheet.position_to_ref(9007199254740992, 0) to be ""
+    expect Spreadsheet.position_to_ref(99999, 0) to be "A100000"
+    expect Spreadsheet.position_to_ref(0, 4095) to be "FAN1"
+end
+
+test "text: repeat_text and padding reject invalid or unbounded sizes"
+    import Spreadsheet
+    expect Spreadsheet.repeat_text("x", 0) to be ""
+    expect Spreadsheet.repeat_text("x", -1) to be ""
+    expect Spreadsheet.repeat_text("x", 1.5) to be ""
+    expect Spreadsheet.repeat_text("x", "3") to be ""
+    expect Spreadsheet.repeat_text("x", nothing) to be ""
+    expect Spreadsheet.repeat_text("x", 1e9) to be ""
+    expect Spreadsheet.repeat_text("x", 999999) to be "x" + Spreadsheet.repeat_text("x", 999998)
+    expect length(Spreadsheet.repeat_text("x", 999999)) to be 999999
+    expect Spreadsheet.repeat_text(12, 3) to be ""
+    expect Spreadsheet.pad_display("x", -1) to be ""
+    expect Spreadsheet.pad_display("x", 1.5) to be ""
+    expect Spreadsheet.pad_display("x", "3") to be ""
+    expect Spreadsheet.truncate_display("abcdef", -1) to be ""
+    expect Spreadsheet.truncate_display("abcdef", 1.5) to be ""
+end
+
+test "utf8: strict decoding handles scalar boundaries and sanitizes controls"
+    import Spreadsheet
+    expect Spreadsheet.csv_codepoint_first("\u0080") to be 128
+    expect Spreadsheet.csv_codepoint_first("\u07ff") to be 2047
+    expect Spreadsheet.csv_codepoint_first("\u0800") to be 2048
+    expect Spreadsheet.csv_codepoint_first("\ud7ff") to be 55295
+    expect Spreadsheet.csv_codepoint_first("\ue000") to be 57344
+    expect Spreadsheet.csv_codepoint_first("\uffff") to be 65535
+    expect Spreadsheet.csv_codepoint_first(bytes.text([240, 144, 128, 128])) to be 65536
+    expect Spreadsheet.csv_codepoint_first(bytes.text([244, 143, 191, 191])) to be 1114111
+    expect Spreadsheet.csv_codepoint_first("\ufffd") to be 65533
+    expect Spreadsheet.csv_codepoint_first("é") to be 233
+    expect Spreadsheet.csv_codepoint_first("😀") to be 128512
+    expect Spreadsheet.csv_codepoint_first("A") to be 65
+    expect Spreadsheet.csv_codepoint_first("") to be -1
+    expect Spreadsheet.csv_codepoint_first(nothing) to be -1
+    expect Spreadsheet.csv_codepoint_first(65) to be -1
+    set esc to bytes.text([27])
+    set cleaned to Spreadsheet.sanitize_display_text("a" + esc + "b")
+    expect contains(cleaned, esc) to be no
+    expect cleaned to be "a b"
+    set term to Spreadsheet.sanitize_terminal_output("one" + esc + "\ntwo")
+    expect contains(term, esc) to be no
+    expect term to be "one \ntwo"
+end
+
+test "csv: public parsers enforce byte, row, column and cell budgets"
+    import Spreadsheet
+    set row_bomb to Spreadsheet.repeat_text("x\n", 100001)
+    set row_result to Spreadsheet.parse_csv_delimited_status(row_bomb, ",")
+    expect row_result.ok to be no
+    expect contains(row_result.error, "rows exceed limit") to be yes
+    expect length(row_result.rows) <= 100000 to be yes
+    set row_bomb_nt to Spreadsheet.repeat_text("x\n", 100000) + "x"
+    set row_result_nt to Spreadsheet.parse_csv_delimited_status(row_bomb_nt, ",")
+    expect row_result_nt.ok to be no
+    expect contains(row_result_nt.error, "rows exceed limit") to be yes
+
+    set col_bomb to Spreadsheet.repeat_text("x,", 4096) + "x"
+    set col_result to Spreadsheet.parse_csv_delimited_status(col_bomb, ",")
+    expect col_result.ok to be no
+    expect contains(col_result.error, "columns exceed limit") to be yes
+
+    set row_text to Spreadsheet.repeat_text("x,", 999) + "x"
+    set grid_rows to []
+    for each index from 1 to 201
+        set grid_rows to push(grid_rows, row_text)
+    end
+    set cell_bomb to text.join(grid_rows, "\n")
+    set cell_result to Spreadsheet.parse_csv_delimited_status(cell_bomb, ",")
+    expect cell_result.ok to be no
+    expect contains(cell_result.error, "cells exceed limit") to be yes
+
+    set chunk to Spreadsheet.repeat_text("x", 1000000)
+    set huge_csv to chunk + chunk + chunk + chunk + Spreadsheet.repeat_text("x", 194305)
+    set parsed_huge to Spreadsheet.parse_csv_delimited_status(huge_csv, ",")
+    expect parsed_huge.ok to be no
+    expect contains(parsed_huge.error, "too large") to be yes
+    expect Spreadsheet.parse_csv_delimited(huge_csv, ",") to be []
+    set loaded_huge to Spreadsheet.load_csv_with_mode_status(huge_csv, ",", yes)
+    expect loaded_huge.ok to be no
+    expect contains(loaded_huge.error, "too large") to be yes
+    expect Spreadsheet.load_csv(huge_csv).rows to be 100
+end
+
+test "csv: malformed public parse returns no partial rows"
+    import Spreadsheet
+    expect Spreadsheet.parse_csv_delimited("\"abc", ",") to be []
+    expect Spreadsheet.parse_csv_delimited("a,\"b\"x", ",") to be []
+    expect Spreadsheet.parse_csv_delimited_status("\"abc", ",").rows to be [["abc"]]
+    expect Spreadsheet.parse_csv_delimited("a,b\nc,d", ",") to be [["a", "b"], ["c", "d"]]
+end
+
+test "locking: guard serializes stale reclaim and release mutations"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_slice10_guard.lock"
+    set guard to lock + ".guard"
+    for each path in [lock, guard]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    set pid to Spreadsheet.workbook_pid()
+    set acquired to Spreadsheet.acquire_workbook_lock(lock, pid, "owner-a")
+    expect acquired.ok to be yes
+    set blocker to Spreadsheet.workbook_lock_payload(pid, "guard-blocker")
+    files.write(guard, json.stringify(blocker) + "\n")
+    set blocked_release to Spreadsheet.release_workbook_lock_token(lock, pid, "owner-a")
+    expect blocked_release.ok to be no
+    expect contains(blocked_release.error, "lock mutation in progress") to be yes
+    expect files.exists(lock) to be yes
+    expect Spreadsheet.read_workbook_lock(lock).owner.session to be "owner-a"
+    files.delete(guard)
+    set released to Spreadsheet.release_workbook_lock_token(lock, pid, "owner-a")
+    expect released.ok to be yes
+    expect files.exists(lock) to be no
+    expect files.exists(guard) to be no
+
+    set stale_owner to {app: "spreadsheet", pid: 99999999, session: "dead", epoch: time.now().seconds - 1000, heartbeat: time.now().seconds - 1000}
+    files.write(lock, json.stringify(stale_owner) + "\n")
+    files.write(guard, json.stringify(blocker) + "\n")
+    set blocked_reclaim to Spreadsheet.acquire_workbook_lock(lock, pid, "fresh")
+    expect blocked_reclaim.ok to be no
+    expect contains(blocked_reclaim.error, "lock mutation in progress") to be yes
+    expect Spreadsheet.read_workbook_lock(lock).owner.session to be "dead"
+    files.delete(guard)
+    set reclaimed to Spreadsheet.acquire_workbook_lock(lock, pid, "fresh")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect Spreadsheet.read_workbook_lock(lock).owner.session to be "fresh"
+    expect Spreadsheet.release_workbook_lock_token(lock, pid, "fresh").ok to be yes
+    for each path in [lock, guard]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end

@@ -1,0 +1,139 @@
+test "numeric helpers: plain integer parsing and safe-limit boundaries fail closed"
+    import Spreadsheet
+    expect Spreadsheet.is_plain_integer_text("0") to be yes
+    expect Spreadsheet.is_plain_integer_text("+12") to be yes
+    expect Spreadsheet.is_plain_integer_text("-12") to be yes
+    expect Spreadsheet.is_plain_integer_text("0007") to be yes
+    expect Spreadsheet.is_plain_integer_text("") to be no
+    expect Spreadsheet.is_plain_integer_text("+") to be no
+    expect Spreadsheet.is_plain_integer_text("-") to be no
+    expect Spreadsheet.is_plain_integer_text("1.0") to be no
+    expect Spreadsheet.is_plain_integer_text("1e3") to be no
+    expect Spreadsheet.is_plain_integer_text(" 1") to be no
+    expect Spreadsheet.is_plain_integer_text("1 ") to be no
+    expect Spreadsheet.is_plain_integer_text("١") to be no
+    expect Spreadsheet.is_plain_integer_text(12) to be no
+    expect Spreadsheet.is_plain_integer_text(nothing) to be no
+
+    expect Spreadsheet.integer_text_over_safe_limit("0") to be no
+    expect Spreadsheet.integer_text_over_safe_limit("00000000000000000042") to be no
+    expect Spreadsheet.integer_text_over_safe_limit("9007199254740992") to be no
+    expect Spreadsheet.integer_text_over_safe_limit("-9007199254740992") to be no
+    expect Spreadsheet.integer_text_over_safe_limit("9007199254740993") to be yes
+    expect Spreadsheet.integer_text_over_safe_limit("-9007199254740993") to be yes
+    expect Spreadsheet.integer_text_over_safe_limit("999999999999999999999") to be yes
+    expect Spreadsheet.integer_text_over_safe_limit("+9007199254740993") to be yes
+    expect Spreadsheet.integer_text_over_safe_limit("00009007199254740993") to be yes
+    expect Spreadsheet.integer_text_over_safe_limit("not-an-int") to be no
+    expect Spreadsheet.integer_text_over_safe_limit("") to be no
+    expect Spreadsheet.integer_text_over_safe_limit(9007199254740993) to be no
+end
+
+test "filesystem helpers: lstat and regular-file checks reject unsafe inputs"
+    import Spreadsheet
+    set regular to "tests/fixtures/regular.csv"
+    expect Spreadsheet.workbook_lstat_safe("") is nothing to be yes
+    expect Spreadsheet.workbook_lstat_safe("   ") is nothing to be yes
+    expect Spreadsheet.workbook_lstat_safe(123) is nothing to be yes
+    expect Spreadsheet.workbook_lstat_safe("tests/.spreadsheet_slice9_absent") is nothing to be yes
+    set regular_stat to Spreadsheet.workbook_lstat_safe(regular)
+    expect regular_stat is nothing to be no
+    expect regular_stat.kind to be "file"
+    expect regular_stat.size to be 15
+    expect Spreadsheet.workbook_stat_is_regular(regular_stat) to be yes
+    set link_stat to Spreadsheet.workbook_lstat_safe("tests/fixtures/link.csv")
+    expect link_stat is nothing to be no
+    expect Spreadsheet.workbook_stat_is_regular(link_stat) to be no
+    set dir_stat to Spreadsheet.workbook_lstat_safe("tests")
+    expect dir_stat is nothing to be no
+    expect Spreadsheet.workbook_stat_is_regular(dir_stat) to be no
+    set dev_stat to Spreadsheet.workbook_lstat_safe("/dev/null")
+    expect dev_stat is nothing to be no
+    expect Spreadsheet.workbook_stat_is_regular(dev_stat) to be no
+    expect Spreadsheet.workbook_stat_is_regular(nothing) to be no
+    expect Spreadsheet.workbook_stat_is_regular("file") to be no
+    expect Spreadsheet.workbook_stat_is_regular({kind: "file", is_symlink: yes, size: 1}) to be no
+    expect Spreadsheet.workbook_stat_is_regular({kind: "symlink", is_symlink: no, size: 1}) to be no
+    expect Spreadsheet.workbook_stat_is_regular({kind: "directory", is_symlink: no, size: 1}) to be no
+    expect Spreadsheet.workbook_stat_is_regular({kind: "file", is_symlink: no, size: 1}) to be yes
+end
+
+test "filesystem helpers: unsafe ancestors are detected without false positives"
+    import Spreadsheet
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor("") to be no
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor("   ") to be no
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor(123) to be no
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor("tests/fixtures/regular.csv") to be no
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor("tests/fixtures/linkdir/regular.csv") to be yes
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor("/tmp") to be no
+end
+
+test "filesystem helpers: validate_regular_for_read enforces type and exact size cap"
+    import Spreadsheet
+    set regular to "tests/fixtures/regular.csv"
+    set ok to Spreadsheet.workbook_validate_regular_for_read(regular, 15)
+    expect ok.ok to be yes
+    expect ok.error to be ""
+    set too_small to Spreadsheet.workbook_validate_regular_for_read(regular, 14)
+    expect too_small.ok to be no
+    expect contains(too_small.error, "too large") to be yes
+    set negative_limit to Spreadsheet.workbook_validate_regular_for_read(regular, -1)
+    expect negative_limit.ok to be no
+    expect contains(negative_limit.error, "too large") to be yes
+    set directory to Spreadsheet.workbook_validate_regular_for_read("tests", 100)
+    expect directory.ok to be no
+    expect contains(directory.error, "not a regular file") to be yes
+    set link to Spreadsheet.workbook_validate_regular_for_read("tests/fixtures/link.csv", 100)
+    expect link.ok to be no
+    expect contains(link.error, "not a regular file") to be yes
+    set missing to Spreadsheet.workbook_validate_regular_for_read("tests/.spreadsheet_slice9_absent", 100)
+    expect missing.ok to be no
+    expect missing.error to be ""
+end
+
+test "locking: renew_workbook_lock validates owner identity and preserves epoch"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_slice9_renew.lock"
+    if files.exists(lock) then
+        files.delete(lock)
+    end
+    set pid to Spreadsheet.workbook_pid()
+    expect Spreadsheet.renew_workbook_lock("", pid, "session").ok to be no
+    expect Spreadsheet.renew_workbook_lock("  ", pid, "session").ok to be no
+    expect Spreadsheet.renew_workbook_lock(lock, 0, "session").ok to be no
+    expect Spreadsheet.renew_workbook_lock(lock, -5, "session").ok to be no
+    expect Spreadsheet.renew_workbook_lock(lock, nothing, "session").ok to be no
+    expect Spreadsheet.renew_workbook_lock(lock, "not-a-pid", "session").ok to be no
+    expect Spreadsheet.renew_workbook_lock(lock, pid, "").ok to be no
+    expect Spreadsheet.renew_workbook_lock(lock, pid, "   ").ok to be no
+    expect Spreadsheet.renew_workbook_lock(lock, pid, 42).ok to be no
+    expect Spreadsheet.renew_workbook_lock("tests/.spreadsheet_slice9_absent.lock", pid, "session").ok to be no
+    set acquired to Spreadsheet.acquire_workbook_lock(lock, pid, "owner")
+    expect acquired.ok to be yes
+    set original_epoch to Spreadsheet.read_workbook_lock(lock).owner.epoch
+    set renewed to Spreadsheet.renew_workbook_lock(lock, pid, "owner")
+    expect renewed.ok to be yes
+    expect renewed.renewed to be yes
+    expect renewed.owner.session to be "owner"
+    expect renewed.owner.pid to be pid
+    expect renewed.owner.epoch to be original_epoch
+    expect renewed.heartbeat to be original_epoch
+    expect Spreadsheet.renew_workbook_lock(lock, pid + 1, "owner").ok to be no
+    set wrong_session to Spreadsheet.renew_workbook_lock(lock, pid, "intruder")
+    expect wrong_session.ok to be no
+    expect contains(wrong_session.error, "session does not match") to be yes
+    set link_lock to "tests/fixtures/link.csv"
+    expect Spreadsheet.renew_workbook_lock(link_lock, pid, "owner").ok to be no
+    expect contains(Spreadsheet.renew_workbook_lock(link_lock, pid, "owner").error, "not a regular file") to be yes
+    files.write(lock, "{broken")
+    set corrupt to Spreadsheet.renew_workbook_lock(lock, pid, "owner")
+    expect corrupt.ok to be no
+    expect contains(corrupt.error, "cannot verify lock") to be yes
+    files.delete(lock)
+end
+
+test "tui: run_tui exits cleanly on end-of-input instead of looping forever"
+    import Spreadsheet
+    set sheet to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1")
+    expect Spreadsheet.run_tui(sheet) is nothing to be yes
+end

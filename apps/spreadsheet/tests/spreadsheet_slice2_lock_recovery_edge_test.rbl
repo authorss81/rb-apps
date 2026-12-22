@@ -1,0 +1,328 @@
+test "locking: invalid pids and blank sessions are rejected before writing"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_lr_invalid.lock"
+    if files.exists(lock) then
+        files.delete(lock)
+    end
+    set pid to Spreadsheet.workbook_pid()
+    set no_pid to Spreadsheet.acquire_workbook_lock(lock, 0, "session")
+    expect no_pid.ok to be no
+    expect no_pid.acquired to be no
+    expect contains(no_pid.error, "owner pid") to be yes
+    expect Spreadsheet.acquire_workbook_lock(lock, -7, "session").ok to be no
+    expect Spreadsheet.acquire_workbook_lock(lock, nothing, "session").ok to be no
+    set blank to Spreadsheet.acquire_workbook_lock(lock, pid, "")
+    expect blank.ok to be no
+    expect contains(blank.error, "session token") to be yes
+    expect Spreadsheet.acquire_workbook_lock(lock, pid, "   ").ok to be no
+    expect files.exists(lock) to be no
+end
+
+test "locking: bounded waits fail fast for unusable paths and invalid tokens"
+    import Spreadsheet
+    set pid to Spreadsheet.workbook_pid()
+    set blank to Spreadsheet.acquire_workbook_lock_wait("", pid, "session", 5)
+    expect blank.ok to be no
+    expect contains(blank.error, "no lock path given") to be yes
+    set directory to Spreadsheet.acquire_workbook_lock_wait("tests", pid, "session", 5)
+    expect directory.ok to be no
+    expect contains(directory.error, "cannot be read safely") to be yes
+    set lock to "tests/.spreadsheet_lr_wait_invalid.lock"
+    if files.exists(lock) then
+        files.delete(lock)
+    end
+    set bad_session to Spreadsheet.acquire_workbook_lock_wait(lock, pid, " ", 5)
+    expect bad_session.ok to be no
+    expect contains(bad_session.error, "session token") to be yes
+    expect files.exists(lock) to be no
+end
+
+test "locking: release requires matching non-blank session and preserves foreign locks"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_lr_release.lock"
+    if files.exists(lock) then
+        files.delete(lock)
+    end
+    expect Spreadsheet.release_workbook_lock_token(lock, 1234, "s").ok to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock, 1234, "   ").ok to be no
+    set pid to Spreadsheet.workbook_pid()
+    expect Spreadsheet.acquire_workbook_lock(lock, pid, "owner").ok to be yes
+    set legacy to Spreadsheet.release_workbook_lock(lock, pid)
+    expect legacy.ok to be no
+    expect contains(legacy.error, "session token") to be yes
+    expect files.exists(lock) to be yes
+    set foreign to Spreadsheet.release_workbook_lock_token(lock, pid + 1, "owner")
+    expect foreign.ok to be no
+    expect contains(foreign.error, "owned by pid") to be yes
+    expect files.exists(lock) to be yes
+    set blank_token to Spreadsheet.release_workbook_lock_token(lock, pid, " ")
+    expect blank_token.ok to be no
+    expect files.exists(lock) to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock, pid, "owner").ok to be yes
+    expect files.exists(lock) to be no
+end
+
+test "locking: malformed lock payloads fail closed and stale ones are reclaimed"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_lr_malformed.lock"
+    if files.exists(lock) then
+        files.delete(lock)
+    end
+    expect Spreadsheet.read_workbook_lock(lock).ok to be no
+    files.write(lock, "not json")
+    set broken to Spreadsheet.read_workbook_lock(lock)
+    expect broken.ok to be no
+    expect contains(broken.error, "not valid JSON") to be yes
+    files.write(lock, "[1,2]")
+    set array to Spreadsheet.read_workbook_lock(lock)
+    expect array.ok to be no
+    expect contains(array.error, "not an object") to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock, Spreadsheet.workbook_pid(), "token").ok to be no
+    expect files.exists(lock) to be yes
+    set reclaimed to Spreadsheet.acquire_workbook_lock(lock, Spreadsheet.workbook_pid(), "token")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect Spreadsheet.read_workbook_lock(lock).owner.session to be "token"
+    expect Spreadsheet.release_workbook_lock_token(lock, Spreadsheet.workbook_pid(), "token").ok to be yes
+    files.write(lock, json.stringify({pid: 123, session: "multi"}) + "\n" + "tail")
+    set multi to Spreadsheet.read_workbook_lock(lock)
+    expect multi.ok to be yes
+    expect multi.owner.session to be "multi"
+    files.delete(lock)
+end
+
+test "persistence: atomic writes can replace an existing large file within the cap"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_lr_large.tmp"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set chunk to text.pad("", 1000000, "x")
+    set big to chunk + chunk + chunk
+    expect length(bytes.from_text(big)) > 2000000 to be yes
+    set first to Spreadsheet.write_text_atomic(path, big)
+    expect first.ok to be yes
+    set second to Spreadsheet.write_text_atomic(path, "small")
+    expect second.ok to be yes
+    expect files.read(path) to be "small"
+    files.delete(path)
+end
+
+test "persistence: atomic writer rejects blank, directory, special and missing-parent paths"
+    import Spreadsheet
+    expect Spreadsheet.write_text_atomic("", "x").ok to be no
+    expect contains(Spreadsheet.write_text_atomic("   ", "x").error, "no output path") to be yes
+    set directory to Spreadsheet.write_text_atomic("tests", "x")
+    expect directory.ok to be no
+    expect contains(directory.error, "is a directory") to be yes
+    set special to Spreadsheet.write_text_atomic("/dev/null", "x")
+    expect special.ok to be no
+    expect contains(special.error, "not a regular file") to be yes
+    set missing_parent to Spreadsheet.write_text_atomic("tests/.spreadsheet_lr_absent_dir/out.txt", "x")
+    expect missing_parent.ok to be no
+    expect files.exists("tests/.spreadsheet_lr_absent_dir/out.txt") to be no
+end
+
+test "persistence: bounded reads enforce exact limits and reject special paths"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_lr_bounded.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "abcde")
+    expect Spreadsheet.read_text_limited_quiet(path, 5).ok to be yes
+    set over to Spreadsheet.read_text_limited_quiet(path, 4)
+    expect over.ok to be no
+    expect contains(over.error, "too large") to be yes
+    set special to Spreadsheet.read_text_limited_quiet("/dev/null", 16)
+    expect special.ok to be no
+    expect contains(special.error, "not a regular file") to be yes
+    expect Spreadsheet.read_text_limited_quiet("tests/.spreadsheet_lr_absent.txt", 16).ok to be no
+    files.delete(path)
+end
+
+test "recovery: backup, restore, copy and quarantine reject invalid inputs safely"
+    import Spreadsheet
+    set invalid to "tests/.spreadsheet_lr_invalid.json"
+    set backup to "tests/.spreadsheet_lr_invalid.json.bak"
+    set copy_dest to "tests/.spreadsheet_lr_copy.json"
+    set keep to "tests/.spreadsheet_lr_keep.json"
+    for each candidate in [invalid, backup, copy_dest, keep]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(invalid, "{broken")
+    files.write(keep, "original")
+
+    set missing_backup to Spreadsheet.backup_workbook_file("tests/.spreadsheet_lr_absent.json")
+    expect missing_backup.ok to be yes
+    expect missing_backup.path to be ""
+    set directory_backup to Spreadsheet.backup_workbook_file("tests")
+    expect directory_backup.ok to be no
+    expect contains(directory_backup.error, "directory") to be yes
+    expect Spreadsheet.backup_workbook_file(invalid).ok to be no
+
+    set absent_restore to Spreadsheet.restore_workbook_file("tests/.spreadsheet_lr_absent.bak", keep)
+    expect absent_restore.ok to be no
+    expect contains(absent_restore.error, "backup not found") to be yes
+    expect Spreadsheet.restore_workbook_file("", keep).ok to be no
+    expect Spreadsheet.restore_workbook_file(keep, "").ok to be no
+    set bad_restore to Spreadsheet.restore_workbook_file(invalid, keep)
+    expect bad_restore.ok to be no
+    expect contains(bad_restore.error, "cannot restore") to be yes
+    expect files.read(keep) to be "original"
+
+    set bad_copy to Spreadsheet.copy_workbook_file(invalid, keep)
+    expect bad_copy.ok to be no
+    expect contains(bad_copy.error, "cannot copy workbook") to be yes
+    expect files.read(keep) to be "original"
+    expect Spreadsheet.copy_workbook_file(invalid, copy_dest).ok to be no
+    expect files.exists(copy_dest) to be no
+    expect Spreadsheet.copy_workbook_file("", keep).ok to be no
+    expect Spreadsheet.copy_workbook_file(keep, "").ok to be no
+
+    expect Spreadsheet.quarantine_workbook("") to be ""
+    expect Spreadsheet.quarantine_workbook("tests/.spreadsheet_lr_absent.json") to be ""
+    expect Spreadsheet.quarantine_workbook("tests") to be ""
+
+    set directory_recovery to Spreadsheet.load_workbook_with_recovery("tests")
+    expect directory_recovery.ok to be no
+    expect directory_recovery.quarantine to be ""
+    expect directory_recovery.source to be ""
+    files.delete(invalid)
+    files.delete(keep)
+end
+
+test "cli: persistence option bounds and combinations are validated"
+    import Spreadsheet
+    set wide to Spreadsheet.parse_arguments(["--width=4097"])
+    expect contains(wide.error, "exceeds the maximum sheet width") to be yes
+    set tall to Spreadsheet.parse_arguments(["--height", "100001"])
+    expect contains(tall.error, "exceeds the maximum sheet height") to be yes
+    set zero to Spreadsheet.parse_arguments(["--width", "0"])
+    expect zero.error to be "--width must be a positive integer."
+    set long_wait to Spreadsheet.parse_arguments(["--save", "out.json", "--lock-timeout=61"])
+    expect contains(long_wait.error, "exceeds the maximum wait") to be yes
+    set negative_wait to Spreadsheet.parse_arguments(["--save", "out.json", "--lock-timeout", "-1"])
+    expect contains(negative_wait.error, "non-negative integer") to be yes
+    set recover_no_load to Spreadsheet.parse_arguments(["--save", "out.json", "--recover"])
+    expect recover_no_load.error to be "--recover requires --load."
+    set formulas_no_export to Spreadsheet.parse_arguments(["--export-formulas"])
+    expect formulas_no_export.error to be "--export-formulas requires --export."
+    set delimiter_no_target to Spreadsheet.parse_arguments(["--load", "book.json", "--delimiter", ";"])
+    expect delimiter_no_target.error to be "--delimiter requires a CSV path or --export."
+    set blank_path to Spreadsheet.parse_arguments(["   "])
+    expect blank_path.error to be "CSV path must not be blank."
+    set bad_set to Spreadsheet.parse_arguments(["--set", "A1"])
+    expect bad_set.error to be "Assignment needs REF=VALUE."
+    set bad_ref to Spreadsheet.parse_arguments(["--set=1A=2"])
+    expect bad_ref.error to be "Invalid cell reference: 1A"
+    set duplicate to Spreadsheet.parse_arguments(["a.csv", "b.csv"])
+    expect duplicate.error to be "Unexpected argument: b.csv"
+    set unknown to Spreadsheet.parse_arguments(["--nope"])
+    expect unknown.error to be "Unknown option: --nope"
+    set same to Spreadsheet.parse_arguments(["--load", "book.json", "--save=book.json"])
+    expect same.error to be "Save path must differ from input path."
+    set valid to Spreadsheet.parse_arguments(["--load", "book.json", "--save", "out.json", "--backup", "--expect-integrity", "sha256:" + text.pad("", 64, "a")])
+    expect valid.error is nothing to be yes
+end
+
+test "cli: main returns results for help, version, bad options and missing verify inputs"
+    import Spreadsheet
+    expect Spreadsheet.main(["--version"]).ok to be yes
+    expect Spreadsheet.main(["--help"]).ok to be yes
+    expect Spreadsheet.main([]).ok to be yes
+    set unknown to Spreadsheet.main(["--bogus"])
+    expect unknown.ok to be no
+    expect unknown.error to be "Unknown option: --bogus"
+    set missing to Spreadsheet.main(["--verify", "tests/.spreadsheet_lr_absent.csv"])
+    expect missing.ok to be no
+    expect contains(missing.error, "not found") to be yes
+    set invalid_load to Spreadsheet.main(["--load", "tests/.spreadsheet_lr_absent.json"])
+    expect invalid_load.ok to be no
+    expect contains(invalid_load.error, "workbook not found") to be yes
+end
+
+test "tui: save errors and option validation leave state and files untouched"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_lr_tui.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to Spreadsheet.initial_state(Spreadsheet.empty_sheet())
+    set state to Spreadsheet.apply_command(state, "set 42")
+    set bad_hash to Spreadsheet.apply_command(state, "save " + path + " expect sha256:short")
+    expect contains(bad_hash.message, "Save failed") to be yes
+    expect contains(bad_hash.message, "malformed") to be yes
+    expect files.exists(path) to be no
+    set long_wait to Spreadsheet.apply_command(state, "save " + path + " timeout 61")
+    expect contains(long_wait.message, "exceeds the maximum wait") to be yes
+    set neg_wait to Spreadsheet.apply_command(state, "save " + path + " timeout -1")
+    expect contains(neg_wait.message, "non-negative integer") to be yes
+    set unknown_opt to Spreadsheet.apply_command(state, "save " + path + " bogus")
+    expect unknown_opt.message to be "save option is unknown: bogus"
+    set bad_move to Spreadsheet.apply_command(state, "move up -2")
+    expect bad_move.message to be "move amount must not be negative."
+    set named to Spreadsheet.apply_command(state, "name   ")
+    expect named.message to be "name needs text."
+    set renamed to Spreadsheet.apply_command(named, "name status")
+    expect contains(renamed.message, "renamed") to be yes
+    expect renamed.sheet.name to be "status"
+    expect files.exists(path) to be no
+end
+
+test "helpers: references, ranges and labels enforce bounds and normalization"
+    import Spreadsheet
+    expect Spreadsheet.column_label(-1) to be ""
+    expect Spreadsheet.column_label(0) to be "A"
+    expect Spreadsheet.column_label(25) to be "Z"
+    expect Spreadsheet.column_label(26) to be "AA"
+    expect Spreadsheet.column_label(701) to be "ZZ"
+    expect Spreadsheet.column_label(702) to be "AAA"
+    expect Spreadsheet.position_to_ref(-1, 0) to be ""
+    expect Spreadsheet.position_to_ref(0, -1) to be ""
+    expect Spreadsheet.position_to_ref(9, 0) to be "A10"
+    expect Spreadsheet.normalize_reference(" $a$1 ") to be "A1"
+    expect Spreadsheet.normalize_reference("A1:A2") to be ""
+    expect Spreadsheet.normalize_reference("A$") to be ""
+    expect Spreadsheet.normalize_reference("$$A1") to be ""
+    expect Spreadsheet.normalize_reference("é1") to be ""
+    expect Spreadsheet.cell_key_for_ref("not-a-ref") to be -1
+    set reversed to Spreadsheet.range_bounds({start: "B2", finish: "A1"})
+    expect reversed.min_row to be 0
+    expect reversed.max_row to be 1
+    expect reversed.min_col to be 0
+    expect reversed.max_col to be 1
+    expect Spreadsheet.range_bounds({start: "bad", finish: "A1"}) is nothing to be yes
+end
+
+test "csv: malformed quoting and delimiters fail closed while CRLF round-trips"
+    import Spreadsheet
+    set unterminated to Spreadsheet.parse_csv_delimited_status("a,\"unterminated", ",")
+    expect unterminated.ok to be no
+    expect contains(unterminated.error, "unterminated quoted field") to be yes
+    set trailing to Spreadsheet.parse_csv_delimited_status("a,\"b\"c,d", ",")
+    expect trailing.ok to be no
+    expect contains(trailing.error, "closing quote") to be yes
+    set unquoted to Spreadsheet.parse_csv_delimited_status("a,b\"c", ",")
+    expect unquoted.ok to be no
+    expect contains(unquoted.error, "unexpected quote") to be yes
+    set nontext to Spreadsheet.parse_csv_delimited_status(123, ",")
+    expect nontext.ok to be no
+    expect nontext.error to be "CSV input must be text"
+    set nul to Spreadsheet.parse_csv_delimited_status("a,b", bytes.text([0]))
+    expect nul.ok to be no
+    expect contains(nul.error, "control character") to be yes
+    set quote to Spreadsheet.parse_csv_delimited_status("a,b", "\"")
+    expect quote.ok to be no
+    expect quote.error to be "delimiter must not be a quote"
+    set crlf to Spreadsheet.parse_csv_delimited_status("a,b\r\nc,d\r\n", ",")
+    expect crlf.ok to be yes
+    expect length(crlf.rows) to be 2
+    expect crlf.rows[0][1] to be "b"
+    expect crlf.rows[1][0] to be "c"
+    set escaped to Spreadsheet.parse_csv_delimited_status("\"a\"\"b\",c", ",")
+    expect escaped.ok to be yes
+    expect escaped.rows[0][0] to be "a\"b"
+end

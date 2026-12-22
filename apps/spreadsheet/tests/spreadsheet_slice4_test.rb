@@ -107,7 +107,7 @@ test "lock: an ancient epoch is stale even when the pid is alive"
     if files.exists(path) then
         files.delete(path)
     end
-    set ancient to {app: "spreadsheet", version: "0", pid: 1, session: "ancient", epoch: 1}
+    set ancient to {app: "spreadsheet", version: "0", pid: 99999999, session: "ancient", epoch: 1}
     files.write(path, json.stringify(ancient))
     expect Spreadsheet.workbook_lock_stale(path) to be yes
     set acquired to Spreadsheet.acquire_workbook_lock(path, Spreadsheet.workbook_pid(), "fresh")

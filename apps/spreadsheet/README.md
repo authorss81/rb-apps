@@ -293,7 +293,8 @@ The Redblue core exposes line-oriented `input()`, so each TUI command is
 followed by `Enter`. Save, import, and export option words are validated
 strictly; an unrecognized option reports an error instead of being ignored. `goto` clamps references outside the sheet to the nearest
 valid cell, and negative move counts are rejected instead of reversing
-direction.
+direction. An empty line or end-of-input exits the loop cleanly instead of
+spinning on a non-interactive stdin.
 
 ## Test
 

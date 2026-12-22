@@ -1,0 +1,165 @@
+test "locking: aged live owners are protected and heartbeat renewal updates payload"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_slice8_live.lock"
+    if files.exists(lock) then
+        files.delete(lock)
+    end
+    set pid to Spreadsheet.workbook_pid()
+    set now to time.now().seconds
+    set old_heartbeat to now - 1000
+    set aged_live to {app: "spreadsheet", version: "0.3.0", pid: pid, session: "live", epoch: now - 1000, heartbeat: old_heartbeat}
+    expect Spreadsheet.workbook_lock_owner_stale(aged_live, now) to be no
+    files.write(lock, json.stringify(aged_live) + "\n")
+    expect Spreadsheet.workbook_lock_stale(lock) to be no
+    set blocked_session to Spreadsheet.acquire_workbook_lock(lock, pid, "intruder")
+    expect blocked_session.ok to be no
+    expect contains(blocked_session.error, "already using") to be yes
+    set wrong_pid to Spreadsheet.acquire_workbook_lock(lock, pid + 1, "intruder")
+    expect wrong_pid.ok to be no
+    set wrong_renew to Spreadsheet.refresh_workbook_lock_heartbeat(lock, pid, "intruder")
+    expect wrong_renew.ok to be no
+    expect contains(wrong_renew.error, "does not match") to be yes
+    set renewed to Spreadsheet.refresh_workbook_lock_heartbeat(lock, pid, "live")
+    expect renewed.ok to be yes
+    expect renewed.renewed to be yes
+    expect renewed.heartbeat > old_heartbeat to be yes
+    expect renewed.owner.session to be "live"
+    expect Spreadsheet.read_workbook_lock(lock).owner.heartbeat > old_heartbeat to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock, pid, "live").ok to be yes
+    expect files.exists(lock) to be no
+
+    set dead_owner to {app: "spreadsheet", pid: 99999999, session: "dead", epoch: now - 1000, heartbeat: now - 1000}
+    expect Spreadsheet.workbook_lock_owner_stale(dead_owner, now) to be yes
+    set future_owner to {app: "spreadsheet", pid: pid, session: "future", epoch: now + 10000, heartbeat: now + 10000}
+    expect Spreadsheet.workbook_lock_owner_stale(future_owner, now) to be yes
+    files.write(lock, "{\"app\":\"spreadsheet\",\"pid\":")
+    expect Spreadsheet.read_workbook_lock(lock).ok to be no
+    set reclaimed to Spreadsheet.acquire_workbook_lock(lock, pid, "fresh")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock, pid, "fresh").ok to be yes
+    expect files.exists(lock) to be no
+
+    set link_lock to "tests/fixtures/link.csv"
+    set link_acquire to Spreadsheet.acquire_workbook_lock(link_lock, pid, "s")
+    expect link_acquire.ok to be no
+    expect contains(link_acquire.error, "not a regular file") to be yes
+    set link_release to Spreadsheet.release_workbook_lock_token(link_lock, pid, "s")
+    expect link_release.ok to be no
+    expect contains(link_release.error, "not a regular file") to be yes
+end
+
+test "files: symlink FIFO and oversized inputs fail closed before reading"
+    import Spreadsheet
+    set regular to "tests/fixtures/regular.csv"
+    set link to "tests/fixtures/link.csv"
+    // A committed FIFO is not portable across checkouts, so exercise the
+    // special-file guard with the platform character device instead.
+    set pipe to "/dev/null"
+    set ancestor_link to "tests/fixtures/linkdir/regular.csv"
+    expect files.exists(regular) to be yes
+    expect Spreadsheet.workbook_path_is_special(regular) to be no
+    expect Spreadsheet.workbook_path_is_special(link) to be yes
+    expect Spreadsheet.workbook_path_is_special(pipe) to be yes
+    expect Spreadsheet.workbook_path_is_special(ancestor_link) to be yes
+
+    set link_workbook to Spreadsheet.load_workbook(link)
+    expect link_workbook.ok to be no
+    expect contains(link_workbook.error, "not a regular file") to be yes
+    set pipe_csv to Spreadsheet.read_csv_status(pipe)
+    expect pipe_csv.ok to be no
+    expect contains(pipe_csv.error, "not a regular file") to be yes
+    set link_read to Spreadsheet.read_text_limited_quiet(link, 1024)
+    expect link_read.ok to be no
+    expect contains(link_read.error, "not a regular file") to be yes
+    set ancestor_read to Spreadsheet.read_text_limited_quiet(ancestor_link, 1024)
+    expect ancestor_read.ok to be no
+    expect contains(ancestor_read.error, "not a regular file") to be yes
+
+    set original to files.read(regular)
+    set link_write to Spreadsheet.write_text_atomic(link, "overwrite")
+    expect link_write.ok to be no
+    expect contains(link_write.error, "not a regular file") to be yes
+    expect files.read(regular) to be original
+    set pipe_write to Spreadsheet.write_text_atomic(pipe, "overwrite")
+    expect pipe_write.ok to be no
+    expect contains(pipe_write.error, "not a regular file") to be yes
+    set ancestor_write to Spreadsheet.write_text_atomic(ancestor_link, "overwrite")
+    expect ancestor_write.ok to be no
+    expect contains(ancestor_write.error, "not a regular file") to be yes
+    expect files.read(regular) to be original
+
+    set huge_path to "tests/.spreadsheet_slice8_huge.txt"
+    if files.exists(huge_path) then
+        files.delete(huge_path)
+    end
+    set chunk to Spreadsheet.repeat_text("x", 999999)
+    set tail to Spreadsheet.repeat_text("x", 194305)
+    set huge_text to chunk + chunk + chunk + chunk + tail + "xxxx"
+    files.write(huge_path, huge_text)
+    set huge_read to Spreadsheet.read_text_limited_quiet(huge_path, 4194304)
+    expect huge_read.ok to be no
+    expect contains(huge_read.error, "too large") to be yes
+    set huge_load to Spreadsheet.load_workbook(huge_path)
+    expect huge_load.ok to be no
+    expect huge_load.kind to be "io"
+    expect contains(huge_load.error, "too large") to be yes
+    set huge_write to Spreadsheet.write_text_atomic(huge_path, "small")
+    expect huge_write.ok to be no
+    expect contains(huge_write.error, "too large") to be yes
+    expect length(bytes.from_text(files.read(huge_path))) to be 4194305
+    files.delete(huge_path)
+end
+
+test "graph: many formulas sharing one dependency build linearly and dedupe deps"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(4010, 1)
+    set cells to [{row: 0, col: 0, input: "1", value: 1, rpn: [], deps: [], parse_ok: no, literal: no}]
+    set row to 1
+    while row < 4001
+        set cells to push(cells, {row: row, col: 0, input: "=A1", value: nothing, rpn: [], deps: ["A1", "A1"], parse_ok: yes, literal: no})
+        set row to row + 1
+    end
+    set sheet.cells to cells
+    set graph to Spreadsheet.build_graph(sheet)
+    expect graph.limited to be no
+    expect length(graph.order) to be 4000
+    expect graph.cycles to be []
+    expect Spreadsheet.collect_dependencies([{type: "ref", value: "A1"}, {type: "ref", value: "A1"}]).refs to be ["A1"]
+end
+
+test "numeric: unsafe integer literals stay text instead of silently rounding"
+    import Spreadsheet
+    expect Spreadsheet.number_or_nothing("9007199254740993") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("-9007199254740993") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("9007199254740992") to be 9007199254740992
+    expect Spreadsheet.number_or_nothing(" 42 ") to be 42
+    expect Spreadsheet.literal_value("9007199254740993") to be "9007199254740993"
+    expect Spreadsheet.literal_value("-9007199254740993") to be "-9007199254740993"
+    expect Spreadsheet.read_number("9007199254740993", 0).token.value to be "#NUM!"
+
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "9007199254740993")
+    expect Spreadsheet.get_value(sheet, "A1") to be "9007199254740993"
+    expect Spreadsheet.coerce_number("9007199254740993").ok to be no
+    set path to "tests/.spreadsheet_slice8_precision.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    set loaded to Spreadsheet.load_workbook(path)
+    expect loaded.ok to be yes
+    expect Spreadsheet.get_input(loaded.sheet, "A1") to be "9007199254740993"
+    expect Spreadsheet.get_value(loaded.sheet, "A1") to be "9007199254740993"
+    files.delete(path)
+end
+
+test "security: constant-time text comparison handles long payloads and length mismatches"
+    import Spreadsheet
+    set long_a to text.pad("", 5000, "a")
+    set long_b to text.pad("", 4999, "a") + "b"
+    expect Spreadsheet.constant_time_text_equal(long_a, long_a) to be yes
+    expect Spreadsheet.constant_time_text_equal(long_a, long_b) to be no
+    expect Spreadsheet.constant_time_text_equal(long_a, long_a + "x") to be no
+    expect Spreadsheet.constant_time_text_equal("abc", "abcd") to be no
+    expect Spreadsheet.constant_time_text_equal("abc", "abc") to be yes
+end
