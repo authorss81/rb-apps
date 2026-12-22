@@ -197,6 +197,48 @@ module BtopState
         give back truncate_text_bytes_bounded
     end
 
+    to state_text_within_byte_cap(stwbc_value, stwbc_limit)
+        // Character-first, chunked UTF-8 byte-cap check. Exported helpers and
+        // raced reads can hand us arbitrarily large text; reject on character
+        // count first, then materialize at most 4096-char windows so a hostile
+        // or multibyte input never forces a full-length byte-list allocation.
+        if is_text(stwbc_value) is no then
+            give back no
+        end
+        if is_number(stwbc_limit) is no then
+            give back no
+        end
+        if stwbc_limit is not stwbc_limit or stwbc_limit < 0 then
+            give back no
+        end
+        // Finite-number validation + hard clamp. Without this an Infinity
+        // limit makes every `used > limit` comparison false and a hostile
+        // direct call scans/materializes the whole input. Clamp exactly like
+        // text_within_limit so the exported helper can never fail open.
+        if stwbc_limit > MAX_STATE_BYTES then
+            set stwbc_limit to MAX_STATE_BYTES
+        end
+        set stwbc_total to text_chars(stwbc_value)
+        if stwbc_total > stwbc_limit then
+            give back no
+        end
+        set stwbc_offset to 0
+        set stwbc_used to 0
+        while stwbc_offset < stwbc_total
+            set stwbc_take to 4096
+            if stwbc_offset + stwbc_take > stwbc_total then
+                set stwbc_take to stwbc_total - stwbc_offset
+            end
+            set stwbc_chunk to text.slice(stwbc_value, stwbc_offset, stwbc_take)
+            set stwbc_used to stwbc_used + length(bytes.from_text(stwbc_chunk))
+            if stwbc_used > stwbc_limit then
+                give back no
+            end
+            set stwbc_offset to stwbc_offset + stwbc_take
+        end
+        give back yes
+    end
+
     to trim_trailing_slashes(trim_trailing_slashes_value)
         if is_text(trim_trailing_slashes_value) is no then
             give back to_text(trim_trailing_slashes_value)
@@ -436,16 +478,47 @@ module BtopState
         give back {ok: yes, purpose: "accidental_corruption_detection_only", security_boundary: no, authenticated: no, keyed: no, timing_safe: no, secret_safe: no, comparison_strategy: "fixed-width-full-scan-no-early-exit", comparison_max_bytes: CORRUPTION_COMPARE_MAX_BYTES, message: "unkeyed SHA-256 checksums only detect accidental corruption; comparison scans the full fixed-width buffer with no early exit on content mismatch, but interpreter arithmetic is not guaranteed constant-time and this must never be used as authentication or to protect secrets"}
     end
 
+    to is_sha256_digest_text(isdt_value)
+        // Fail-closed shape check: a SHA-256 hex digest is exactly 64 ASCII
+        // hex characters. Empty, truncated, non-hex or non-ASCII values must
+        // never compare equal merely because they share the same garbage.
+        if is_text(isdt_value) is no then
+            give back no
+        end
+        if length(isdt_value) is not 64 then
+            give back no
+        end
+        set isdt_bytes to bytes.from_text(isdt_value)
+        if length(isdt_bytes) is not 64 then
+            give back no
+        end
+        set isdt_index to 0
+        while isdt_index < 64
+            set isdt_byte to isdt_bytes[isdt_index]
+            if (isdt_byte >= 48 and isdt_byte <= 57) or (isdt_byte >= 65 and isdt_byte <= 70) or (isdt_byte >= 97 and isdt_byte <= 102) then
+                set isdt_index to isdt_index + 1
+            else
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to corruption_digest_equal(cde_left, cde_right)
         // NON-SECURITY CORRUPTION-CHECK HELPER. Unkeyed SHA-256 digests only
         // detect accidental corruption; they are not authentication or secret
-        // comparisons. The comparison pads both inputs to a fixed width and
-        // scans every byte accumulating the arithmetic difference so content
-        // mismatch never short-circuits (no input-dependent early return).
-        // Interpreter arithmetic/allocations are still not guaranteed
-        // constant-time at machine level, so no side-channel resistance is
-        // claimed. Callers must treat checkpoints as untrusted input.
+        // comparisons. Both inputs must be well-formed 64-character ASCII hex
+        // SHA-256 digests (fail closed otherwise). The comparison pads both
+        // inputs to a fixed width and scans every byte accumulating the
+        // arithmetic difference so content mismatch never short-circuits (no
+        // input-dependent early return). Interpreter arithmetic/allocations
+        // are still not guaranteed constant-time at machine level, so no
+        // side-channel resistance is claimed. Callers must treat checkpoints
+        // as untrusted input.
         if is_text(cde_left) is no or is_text(cde_right) is no then
+            give back no
+        end
+        if is_sha256_digest_text(cde_left) is no or is_sha256_digest_text(cde_right) is no then
             give back no
         end
         // Pre-check character length before byte materialization so hostile
@@ -579,22 +652,19 @@ module BtopState
         give back no
     end
 
-    // ---- Race-injection seam / canonical I/O boundary --------------------
+    // ---- Canonical I/O boundary ------------------------------------------
     //
     // SECURITY SCOPE: Redblue has no O_NOFOLLOW/dirfd I/O, so path checks
-    // remain mitigation, not a race proof (BTOP-006/007/009/010). This seam
-    // makes the remaining TOCTOU windows deterministically testable: a test
-    // arms a one-shot plan naming a stage (and optionally a path); the
-    // canonical boundary executes the planned replacement at exactly that
-    // point, then must detect and reject the changed path/owner. Production
-    // code never arms a plan, so the hook is inert.
+    // remain mitigation, not a race proof (BTOP-006/007/009/010). There is no
+    // test-only injection hook in production source: race behavior is
+    // exercised from real filesystem state at the public boundary.
     to state_io_boundary_status()
         // Single canonical state/lock I/O boundary inventory. Every managed
         // read (read_text_status_limited_with_root), exclusive create
         // (write_exclusive_file), lock retirement (retire_lock_file_mode) and
-        // release detach (release_lock_session_for_root) routes through
-        // these checks plus the one-shot race-injection seam above.
-        give back {ok: yes, production_ready: no, release_blocked: yes, canonical_boundary: yes, read_entry: "read_text_status_limited_with_root", create_entry: "write_exclusive_file", retire_entry: "retire_lock_file_mode", release_entry: "release_lock_session_for_root", verified_parent: yes, exclusive_create: yes, post_open_identity_recheck: yes, post_create_content_binding: yes, post_create_failure_cleanup: yes, symlink_traversal_refused: yes, race_injection_seam: yes, race_seam_test_gated: yes, descriptor_io: no, race_free: no, blockers: ["BTOP-006", "BTOP-007", "BTOP-009", "BTOP-010", "BTOP-012"], message: "canonical path-level I/O boundary with deterministic race-injection tests; post-create shape/content mismatches delete the rejected leaf; O_NOFOLLOW/dirfd I/O is still unavailable so residual races remain release-blocking"}
+        // release detach (release_lock_session_for_root) routes through these
+        // path-level checks.
+        give back {ok: yes, production_ready: no, release_blocked: yes, canonical_boundary: yes, read_entry: "read_text_status_limited_with_root", create_entry: "write_exclusive_file", retire_entry: "retire_lock_file_mode", release_entry: "release_lock_session_for_root", verified_parent: yes, exclusive_create: yes, post_open_identity_recheck: yes, post_create_content_binding: yes, post_create_failure_cleanup: yes, symlink_traversal_refused: yes, race_injection_seam: no, race_seam_test_gated: no, descriptor_io: no, race_free: no, blockers: ["BTOP-006", "BTOP-007", "BTOP-009", "BTOP-010", "BTOP-012"], message: "canonical path-level I/O boundary with no test-only injection hook in production source; post-create shape/content mismatches delete the rejected leaf; O_NOFOLLOW/dirfd I/O is still unavailable so residual races remain release-blocking"}
     end
 
     to decimal_token_exceeds_safe(dtes_value)
@@ -612,6 +682,12 @@ module BtopState
         end
         set dtes_body to text.trim(dtes_value)
         if length(dtes_body) < 1 then
+            give back yes
+        end
+        // Standalone fail-closed token validation: exponent notation, hex,
+        // Infinity/NaN and any other non-decimal form must never be treated
+        // as a safe magnitude by a direct caller.
+        if not regex.is_match(dtes_body, "\\A[+-]?[0-9]+(\\.[0-9]+)?\\z") then
             give back yes
         end
         if text.starts_with(dtes_body, "+") or text.starts_with(dtes_body, "-") then
@@ -689,6 +765,15 @@ module BtopState
             give back yes
         end
         set dtpe_body to text.trim(dtpe_value)
+        if length(dtpe_body) < 1 then
+            give back yes
+        end
+        // Standalone fail-closed token validation. Exponent notation without
+        // a dot must not be reported as "precision safe"; only plain decimal
+        // tokens are in scope for this helper.
+        if not regex.is_match(dtpe_body, "\\A[+-]?[0-9]+(\\.[0-9]+)?\\z") then
+            give back yes
+        end
         if text.starts_with(dtpe_body, "+") or text.starts_with(dtpe_body, "-") then
             set dtpe_body to text.slice(dtpe_body, 1, length(dtpe_body) - 1)
         end
@@ -779,10 +864,23 @@ module BtopState
         if is_text(ntc_value) is no then
             give back no
         end
-        for each ntc_byte in bytes.from_text(ntc_value)
-            if ntc_byte < 32 or ntc_byte is 127 then
-                give back yes
+        // Scan in bounded character windows so a direct exported call on
+        // oversized text never materializes an unbounded full-length byte
+        // list while preserving exact control-detection semantics.
+        set ntc_total to text_chars(ntc_value)
+        set ntc_offset to 0
+        while ntc_offset < ntc_total
+            set ntc_take to 4096
+            if ntc_offset + ntc_take > ntc_total then
+                set ntc_take to ntc_total - ntc_offset
             end
+            set ntc_chunk to text.slice(ntc_value, ntc_offset, ntc_take)
+            for each ntc_byte in bytes.from_text(ntc_chunk)
+                if ntc_byte < 32 or ntc_byte is 127 then
+                    give back yes
+                end
+            end
+            set ntc_offset to ntc_offset + ntc_take
         end
         give back no
     end
@@ -1932,172 +2030,6 @@ module BtopState
         give back pphs_result
     end
 
-    set state_io_race_plan to nothing
-    set state_io_race_enabled to no
-    set state_io_race_gate_token to "btop-rb-race-seam-test-only"
-
-    to enable_state_io_race_for_tests(eirt_token)
-        // Test-only gate: the race seam stays completely inert unless a test
-        // explicitly presents the exact gate token. Production callers never
-        // enable it, and no production code path calls this function.
-        if is_text(eirt_token) is no then
-            give back no
-        end
-        if eirt_token is not state_io_race_gate_token then
-            give back no
-        end
-        set state_io_race_enabled to yes
-        give back yes
-    end
-
-    to disable_state_io_race_for_tests()
-        set state_io_race_enabled to no
-        set state_io_race_plan to nothing
-        give back yes
-    end
-
-    to state_io_race_path_allowed(sirpa_candidate)
-        // Seam paths must be bounded relative paths; absolute system paths
-        // (including /etc, /boot, /dev, /sys, /) can never be targeted even
-        // while the test gate is armed.
-        if is_text(sirpa_candidate) is no then
-            give back no
-        end
-        if sirpa_candidate is "" then
-            give back no
-        end
-        if length(sirpa_candidate) > MAX_STATE_PATH_LENGTH then
-            give back no
-        end
-        if state_has_control_chars(sirpa_candidate) is yes then
-            give back no
-        end
-        if text.starts_with(sirpa_candidate, "/") is yes then
-            give back no
-        end
-        if path_has_traversal(sirpa_candidate) is yes then
-            give back no
-        end
-        if path_is_canonical_lexical(sirpa_candidate) is no then
-            give back no
-        end
-        give back yes
-    end
-
-    to state_io_race_stage_allowed(sirsa_stage)
-        for each sirsa_allowed in ["before_read", "after_read", "before_create", "after_create", "before_retire_check", "before_retire_rename", "before_acquire_create", "before_release_detach"]
-            if sirsa_stage is sirsa_allowed then
-                give back yes
-            end
-        end
-        give back no
-    end
-
-    to state_io_race_action_allowed(siraa_action)
-        for each siraa_allowed in ["replace_regular", "replace_live_owner", "move_symlink_onto"]
-            if siraa_action is siraa_allowed then
-                give back yes
-            end
-        end
-        give back no
-    end
-
-    to set_state_io_race_plan(sirp_plan)
-        set state_io_race_plan to nothing
-        if state_io_race_enabled is no then
-            give back no
-        end
-        if is_record(sirp_plan) is no then
-            give back no
-        end
-        set sirp_stage to to_text(field(sirp_plan, "stage", ""))
-        if state_io_race_stage_allowed(sirp_stage) is no then
-            give back no
-        end
-        set sirp_action to to_text(field(sirp_plan, "action", ""))
-        if state_io_race_action_allowed(sirp_action) is no then
-            give back no
-        end
-        set sirp_path to field(sirp_plan, "path", nothing)
-        if state_io_race_path_allowed(sirp_path) is no then
-            give back no
-        end
-        if sirp_action is "move_symlink_onto" then
-            if state_io_race_path_allowed(field(sirp_plan, "symlink", nothing)) is no then
-                give back no
-            end
-        end
-        set state_io_race_plan to sirp_plan
-        give back yes
-    end
-
-    to clear_state_io_race_plan()
-        set state_io_race_plan to nothing
-    end
-
-    to state_io_race_plan_status()
-        if is_record(state_io_race_plan) is no then
-            give back {armed: no, fired: no}
-        end
-        give back {armed: yes, fired: field(state_io_race_plan, "fired", no), stage: to_text(field(state_io_race_plan, "stage", ""))}
-    end
-
-    to state_io_race_apply(sira_stage, sira_path)
-        if state_io_race_enabled is no then
-            give back no
-        end
-        if is_record(state_io_race_plan) is no then
-            give back no
-        end
-        if field(state_io_race_plan, "fired", no) is yes then
-            give back no
-        end
-        if to_text(field(state_io_race_plan, "stage", "")) is not sira_stage then
-            give back no
-        end
-        set sira_plan_path to to_text(field(state_io_race_plan, "path", ""))
-        if sira_plan_path is not "" and sira_plan_path is not sira_path then
-            give back no
-        end
-        if state_io_race_path_allowed(sira_plan_path) is no then
-            give back no
-        end
-        set sira_action to to_text(field(state_io_race_plan, "action", ""))
-        if state_io_race_action_allowed(sira_action) is no then
-            give back no
-        end
-        set sira_fired to no
-        if sira_action is "replace_regular" or sira_action is "replace_live_owner" then
-            set sira_content to to_text(field(state_io_race_plan, "content", ""))
-            try
-                if files.exists(sira_path) is yes then
-                    files.delete(sira_path)
-                end
-                files.write(sira_path, sira_content)
-                set sira_fired to yes
-            catch error of Error sira_replace_problem
-                set sira_fired to no
-            end
-        else if sira_action is "move_symlink_onto" then
-            set sira_link to to_text(field(state_io_race_plan, "symlink", ""))
-            if sira_link is not "" and state_io_race_path_allowed(sira_link) is yes then
-                try
-                    if files.exists(sira_path) is yes then
-                        files.rename(sira_path, sira_path + ".displaced")
-                    end
-                    files.rename(sira_link, sira_path)
-                    set sira_fired to yes
-                catch error of Error sira_symlink_problem
-                    set sira_fired to no
-                end
-            end
-        end
-        if sira_fired is yes then
-            set state_io_race_plan.fired to yes
-        end
-        give back sira_fired
-    end
-
     to path_is_safe(pis_value)
         // Exported safety predicate shares the full canonical lexical check
         // with path_valid so callers cannot bypass '.'/trailing-slash/empty
@@ -2726,7 +2658,7 @@ module BtopState
                 set rpsb_result.message to "invalid proc status text"
                 give back rpsb_result
             end
-            if length(bytes.from_text(rpsb_probe_text)) > rpsb_limit then
+            if state_text_within_byte_cap(rpsb_probe_text, rpsb_limit) is no then
                 set rpsb_result.message to "proc status file is too large"
                 give back rpsb_result
             end
@@ -2743,7 +2675,7 @@ module BtopState
             set rpsb_result.message to "invalid proc status text"
             give back rpsb_result
         end
-        if length(bytes.from_text(rpsb_text)) > rpsb_limit then
+        if state_text_within_byte_cap(rpsb_text, rpsb_limit) is no then
             set rpsb_result.message to "proc status file is too large"
             give back rpsb_result
         end
@@ -2909,23 +2841,20 @@ module BtopState
             set state_path_policy_result.message to "invalid state path"
             give back state_path_policy_result
         end
-        // Pre-cap the component count before path.resolve and the ancestor
-        // walk so a deep direct-call path cannot amplify syscalls. The lexical
-        // check already enforces this; restating it keeps the bound local to
-        // the resolver/walk it protects.
+        // Pre-cap the component count before lexical anchoring and the
+        // ancestor walk so a deep direct-call path cannot amplify syscalls.
+        // The lexical check already enforces this; restating it keeps the
+        // bound local to the anchoring/walk it protects.
         if path_component_count(state_path_policy_path) > MAX_STATE_PATH_COMPONENTS then
             set state_path_policy_result.reason to "invalid_path"
             set state_path_policy_result.message to "state path has too many components"
             give back state_path_policy_result
         end
+        // Anchor relative paths lexically (never path.resolve) so symlink
+        // resolution cannot hide components from the ancestor lstat walk and
+        // the exact lexical path checked is the path later used by state I/O.
         set state_path_policy_resolved to state_path_policy_path
-        try
-            set state_path_policy_resolved to to_text(path.resolve(state_path_policy_path))
-        catch error of Error state_path_policy_resolve_problem
-            set state_path_policy_result.reason to "resolve_failed"
-            set state_path_policy_result.message to "cannot resolve state path"
-            give back state_path_policy_result
-        end
+        set state_path_policy_resolved to path_anchor_lexical(state_path_policy_path)
         if state_path_policy_resolved is "" then
             set state_path_policy_result.reason to "resolve_failed"
             set state_path_policy_result.message to "cannot resolve state path"
@@ -3143,13 +3072,10 @@ module BtopState
         if is_text(sanitize_state_text_value) is no then
             give back ""
         end
-        // Pre-cap the character prefix before materializing the byte list.
-        // That bounds the initial allocation to at most 4x this constant for
-        // astral input; the output is then hard-capped in UTF-8 bytes below.
-        set sanitize_state_text_raw to sanitize_state_text_value
-        if text_chars(sanitize_state_text_raw) > MAX_SANITIZE_TEXT_CHARS then
-            set sanitize_state_text_raw to text.slice(sanitize_state_text_raw, 0, MAX_SANITIZE_TEXT_CHARS)
-        end
+        // Byte-bound the source prefix using chunked byte accounting before
+        // any full-string byte materialization, so astral input cannot
+        // transiently amplify to 4x the documented UTF-8 byte budget.
+        set sanitize_state_text_raw to truncate_text_bytes(sanitize_state_text_value, MAX_SANITIZE_TEXT_BYTES)
         if text_is_state_printable_ascii(sanitize_state_text_raw) is yes then
             // Printable ASCII fast path: one char is exactly one byte, so the
             // byte cap and character slice coincide here by construction.
@@ -4254,7 +4180,6 @@ module BtopState
             set read_text_status_result.message to "file size is outside bounded read policy"
             give back read_text_status_result
         end
-        state_io_race_apply("before_read", read_text_status_path)
         try
             set read_text_status_result.text to files.read(read_text_status_path)
             set read_text_status_result.ok to yes
@@ -4290,7 +4215,6 @@ module BtopState
             end
         end
         if read_text_status_result.ok is yes then
-            state_io_race_apply("after_read", read_text_status_path)
             // Post-read re-lstat narrows the check/read race: if the path was
             // swapped to a symlink, directory, special file, or different
             // size in between it is rejected rather than trusted. Redblue has
@@ -4907,14 +4831,11 @@ module BtopState
             set wef_result.message to "refusing unsafe state path: " + wef_policy.message
             give back wef_result
         end
-        state_io_race_apply("before_create", wef_path)
         try
             set wef_created to files.create_exclusive(wef_path, wef_content)
             if wef_created is yes then
-                // The one-shot seam can swap the leaf between the exclusive
-                // create and the post-create probe; both the shape and the
-                // content must still be exactly what this process wrote.
-                state_io_race_apply("after_create", wef_path)
+                // Both the shape and the content must still be exactly what
+                // this process wrote, even if a writer swapped the leaf.
                 set wef_created_stat to path_stat_status(wef_path)
                 if wef_created_stat.ok is no or wef_created_stat.is_symlink is yes or wef_created_stat.kind is not "file" then
                     // A rejected create path must not accumulate orphan
@@ -7843,7 +7764,6 @@ module BtopState
             set rmf_result.message to "refusing to retire non-regular lock path " + rmfm_path
             give back rmf_result
         end
-        state_io_race_apply("before_retire_check", rmfm_path)
         if lock_retire_target_matches(rmfm_path, rmfm_expected, rmfm_expected_records, rmfm_root, rmfm_max_age) is no then
             set rmf_result.message to "lock changed before retirement: " + rmfm_path
             give back rmf_result
@@ -7867,7 +7787,6 @@ module BtopState
             give back rmf_result
         end
         set rmf_moved to no
-        state_io_race_apply("before_retire_rename", rmfm_path)
         try
             files.rename(rmfm_path, rmf_rotate)
             set rmf_moved to yes
@@ -8115,7 +8034,6 @@ module BtopState
             end
             give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock create contended", retry: yes}
         end
-        state_io_race_apply("before_acquire_create", acquire_lock_internal_path)
         set ali_created to write_exclusive_file(acquire_lock_internal_path, json.stringify(ali_payload) + "\n")
         if ali_created.ok is no then
             if field(ali_created, "exists", no) is yes then
@@ -8307,7 +8225,6 @@ module BtopState
             remove_file_quiet(release_lock_session_hold)
             give back {ok: no, released: no, message: "refusing to release non-regular lock path"}
         end
-        state_io_race_apply("before_release_detach", release_lock_session_path)
         try
             files.rename(release_lock_session_path, release_lock_session_hold)
         catch error of Error release_lock_session_move_problem

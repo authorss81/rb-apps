@@ -63,48 +63,33 @@ test "btop slice72: root must use a private state parent directory"
     expect s72_user_shared_read.ok to be yes
 end
 
-test "btop slice72: race injection seam is gated and path-validated"
+test "btop slice72: no production race-injection hook and real symlink swaps fail closed"
     import BtopState
-    set s72_nonce to text.replace(uuid.generate(), "-", "")
-    set s72_path to "tests/fixtures/tmp-btop-s72-race-" + s72_nonce + ".txt"
-    files.write(s72_path, "safe-state\n")
-    BtopState.disable_state_io_race_for_tests()
-    // Inert without the test gate: no plan is armed and apply never fires.
-    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: s72_path, content: "raced\n", fired: no}) to be no
-    expect BtopState.state_io_race_plan_status().armed to be no
-    expect BtopState.state_io_race_apply("before_read", s72_path) to be no
-    expect files.read(s72_path) to be "safe-state\n"
-    // A wrong token cannot enable the seam.
-    expect BtopState.enable_state_io_race_for_tests("not-the-token") to be no
-    expect BtopState.enable_state_io_race_for_tests(nothing) to be no
-    expect BtopState.enable_state_io_race_for_tests("btop-rb-race-seam-test-only") to be yes
-    // Absolute system paths, traversal, empty paths, bad stages and bad
-    // actions are all rejected even while the test gate is armed.
-    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: "/etc/passwd", content: "x", fired: no}) to be no
-    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: "/", content: "x", fired: no}) to be no
-    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: "tests/fixtures/../fixtures/x", content: "x", fired: no}) to be no
-    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: "", content: "x", fired: no}) to be no
-    expect BtopState.set_state_io_race_plan({stage: "not_a_stage", action: "replace_regular", path: s72_path, content: "x", fired: no}) to be no
-    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "delete_everything", path: s72_path, content: "x", fired: no}) to be no
-    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "move_symlink_onto", path: s72_path, symlink: "/etc/passwd", fired: no}) to be no
-    expect BtopState.state_io_race_plan_status().armed to be no
-    // A valid relative fixture path still works exactly once and only at the
-    // requested stage.
-    expect BtopState.set_state_io_race_plan({stage: "before_read", action: "replace_regular", path: s72_path, content: "raced\n", fired: no}) to be yes
-    expect BtopState.state_io_race_plan_status().armed to be yes
-    expect BtopState.state_io_race_apply("after_read", s72_path) to be no
-    expect files.read(s72_path) to be "safe-state\n"
-    expect BtopState.state_io_race_apply("before_read", s72_path) to be yes
-    expect files.read(s72_path) to be "raced\n"
-    expect BtopState.state_io_race_apply("before_read", s72_path) to be no
-    BtopState.clear_state_io_race_plan()
-    BtopState.disable_state_io_race_for_tests()
-    expect BtopState.state_io_race_plan_status().armed to be no
-    expect BtopState.state_io_race_apply("before_read", s72_path) to be no
-    if files.exists(s72_path) is yes then
-        files.delete(s72_path)
-    end
+    // The previous test-only race-injection seam was a production backdoor
+    // (a hardcoded token enabled arbitrary leaf replacement). It has been
+    // removed; the boundary must now prove its defenses against real
+    // filesystem state rather than a self-reported seam flag.
     set s72_boundary to BtopState.state_io_boundary_status()
-    expect s72_boundary.race_injection_seam to be yes
-    expect s72_boundary.race_seam_test_gated to be yes
+    expect s72_boundary.race_injection_seam to be no
+    expect s72_boundary.race_seam_test_gated to be no
+    // A planted symlink leaf is refused without following or mutating the
+    // target, and a plain relative state file still reads normally.
+    set s72_nonce to text.replace(uuid.generate(), "-", "")
+    set s72_link to "tests/fixtures/symlink-state.ckpt"
+    set s72_target_before to files.read("tests/fixtures/proc/stat")
+    expect path.lstat(s72_link).is_symlink to be yes
+    set s72_read to BtopState.read_text_status(s72_link)
+    expect s72_read.ok to be no
+    expect s72_read.text to be ""
+    set s72_write to BtopState.write_exclusive_file(s72_link, "attacker\n")
+    expect s72_write.ok to be no
+    // The symlink and its target are untouched by both attempts.
+    expect path.lstat(s72_link).is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s72_target_before
+    set s72_plain_path to "tests/fixtures/tmp-btop-s72-plain-" + s72_nonce + ".txt"
+    files.write(s72_plain_path, "plain-safe\n")
+    set s72_plain to BtopState.read_text_status(s72_plain_path)
+    expect s72_plain.ok to be yes
+    expect s72_plain.text to be "plain-safe\n"
+    files.delete(s72_plain_path)
 end

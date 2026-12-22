@@ -58,14 +58,22 @@ test "btop slice58: checksum helpers fail closed and disclaim authentication"
     expect ccs.authenticated to be no
     expect ccs.keyed to be no
     expect ccs.timing_safe to be no
-    expect BtopState.corruption_digest_equal("abc", "abc") to be yes
+    set v58_a to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set v58_b to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
+    expect BtopState.corruption_digest_equal(v58_a, v58_a) to be yes
+    expect BtopState.corruption_digest_equal(v58_a, v58_b) to be no
+    expect BtopState.corruption_digest_equal(v58_a, v58_a + "0") to be no
+    // Malformed/empty/short/non-hex digests must fail closed, never compare equal.
+    expect BtopState.corruption_digest_equal("abc", "abc") to be no
     expect BtopState.corruption_digest_equal("abc", "abd") to be no
-    expect BtopState.corruption_digest_equal("abc", "abcd") to be no
-    expect BtopState.corruption_digest_equal("", "") to be yes
-    expect BtopState.corruption_digest_equal(nothing, "abc") to be no
-    expect BtopState.corruption_digest_equal("abc", nothing) to be no
-    expect BtopState.checksum_corruption_equal("abc", "abc") to be yes
-    expect BtopState.checksum_corruption_equal("abc", "abd") to be no
+    expect BtopState.corruption_digest_equal("", "") to be no
+    expect BtopState.corruption_digest_equal(nothing, v58_a) to be no
+    expect BtopState.corruption_digest_equal(v58_a, nothing) to be no
+    expect BtopState.checksum_corruption_equal(v58_a, v58_a) to be yes
+    expect BtopState.checksum_corruption_equal(v58_a, v58_b) to be no
+    expect BtopState.checksum_corruption_equal("garbage", "garbage") to be no
+    expect BtopState.corruption_digest_equal("g" + text.slice(v58_a, 1, 63), "g" + text.slice(v58_a, 1, 63)) to be no
+    expect BtopState.corruption_digest_equal(text.slice(v58_a, 0, 63), text.slice(v58_a, 0, 63)) to be no
     // Over-budget inputs are refused instead of materializing comparisons.
     set big to "a"
     repeat 12 times
@@ -73,7 +81,7 @@ test "btop slice58: checksum helpers fail closed and disclaim authentication"
     end
     expect length(big) > 1024 to be yes
     expect BtopState.corruption_digest_equal(big, big) to be no
-    expect BtopState.checksum_corruption_equal(big, "a") to be no
+    expect BtopState.checksum_corruption_equal(big, v58_a) to be no
 end
 
 test "btop slice58: lock lifecycle rejects foreign takeover and symlink leaves"

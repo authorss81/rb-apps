@@ -107,21 +107,21 @@ end
 
 test "btop slice19: stat consistency requires digest and enforces optional metadata when present"
     import BtopState
-    set s19_id_a to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
-    set s19_id_b to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    set s19_id_a to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "53d77b9108dc254c36cd148ebd16d18b0a7e3bbd0ca9ed3671bb9a7522ed40dd"}
+    set s19_id_b to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "53d77b9108dc254c36cd148ebd16d18b0a7e3bbd0ca9ed3671bb9a7522ed40dd"}
     expect BtopState.stat_identity_consistent(s19_id_a, s19_id_b) to be yes
-    set s19_id_c to {kind: "file", size: 12, is_symlink: no, inode: 202, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    set s19_id_c to {kind: "file", size: 12, is_symlink: no, inode: 202, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "53d77b9108dc254c36cd148ebd16d18b0a7e3bbd0ca9ed3671bb9a7522ed40dd"}
     expect BtopState.stat_identity_consistent(s19_id_a, s19_id_c) to be no
-    set s19_id_mode to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 384, mtime: 111, digest: "digest-s19"}
+    set s19_id_mode to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 384, mtime: 111, digest: "53d77b9108dc254c36cd148ebd16d18b0a7e3bbd0ca9ed3671bb9a7522ed40dd"}
     expect BtopState.stat_identity_consistent(s19_id_a, s19_id_mode) to be no
-    set s19_id_owner to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 0, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    set s19_id_owner to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 0, gid: 1000, mode: 420, mtime: 111, digest: "53d77b9108dc254c36cd148ebd16d18b0a7e3bbd0ca9ed3671bb9a7522ed40dd"}
     expect BtopState.stat_identity_consistent(s19_id_a, s19_id_owner) to be no
-    set s19_id_size to {kind: "file", size: 13, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "digest-s19"}
+    set s19_id_size to {kind: "file", size: 13, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "53d77b9108dc254c36cd148ebd16d18b0a7e3bbd0ca9ed3671bb9a7522ed40dd"}
     expect BtopState.stat_identity_consistent(s19_id_a, s19_id_size) to be no
-    set s19_id_digest to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "other-s19"}
+    set s19_id_digest to {kind: "file", size: 12, is_symlink: no, inode: 101, dev: 7, uid: 1000, gid: 1000, mode: 420, mtime: 111, digest: "265fed44adb7100014bbd137620f61a9f7bcd4cd815593cbefbe38fabd7549db"}
     expect BtopState.stat_identity_consistent(s19_id_a, s19_id_digest) to be no
-    set s19_id_legacy_a to {kind: "file", size: 12, is_symlink: no, digest: "digest-s19"}
-    set s19_id_legacy_b to {kind: "file", size: 12, is_symlink: no, digest: "digest-s19"}
+    set s19_id_legacy_a to {kind: "file", size: 12, is_symlink: no, digest: "53d77b9108dc254c36cd148ebd16d18b0a7e3bbd0ca9ed3671bb9a7522ed40dd"}
+    set s19_id_legacy_b to {kind: "file", size: 12, is_symlink: no, digest: "53d77b9108dc254c36cd148ebd16d18b0a7e3bbd0ca9ed3671bb9a7522ed40dd"}
     // Digest-only binding is accepted when optional metadata is absent; a
     // missing or non-text digest fails closed.
     expect BtopState.stat_identity_consistent(s19_id_legacy_a, s19_id_legacy_b) to be yes

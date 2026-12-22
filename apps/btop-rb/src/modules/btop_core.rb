@@ -1165,21 +1165,38 @@ to is_csv_leading_blank_at(clb_bytes, clb_index)
     if BtopState.is_format_control_at(clb_bytes, clb_index) is yes then
         give back yes
     end
+    // Zero-width non-Cf characters (combining marks, variation selectors,
+    // Hangul fillers) can also hide a leading formula trigger, so treat them
+    // as removable leading padding alongside Cf controls and whitespace.
+    if BtopState.utf8_valid_at(clb_bytes, clb_index) is yes then
+        set clb_cp to BtopState.utf8_codepoint_at(clb_bytes, clb_index)
+        if clb_cp >= 768 and codepoint_cell_width(clb_cp) is 0 then
+            give back yes
+        end
+    end
     give back is_unicode_whitespace_at(clb_bytes, clb_index)
 end
-to sanitize_csv_text(sct_value)
+to sanitize_csv_text_status(sct_value)
     import BtopState
     if is_text(sct_value) is no then
-        give back ""
+        give back {text: "", truncated: no}
     end
     // Bound characters before byte materialization, then bound real UTF-8
     // bytes so hostile input never scans an unbounded string. Output bytes
-    // are never larger than sanitized input bytes by construction.
+    // are never larger than sanitized input bytes by construction. Truncation
+    // is surfaced through the returned status record so callers are never
+    // silently handed a shortened cell.
+    set sct_truncated to no
     set sct_raw to sct_value
     if length(sct_raw) > CORE_MAX_DISPLAY_SANITIZE_BYTES then
         set sct_raw to text.slice(sct_raw, 0, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+        set sct_truncated to yes
     end
-    set sct_raw to BtopState.truncate_text_bytes(sct_raw, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    set sct_bounded to BtopState.truncate_text_bytes(sct_raw, CORE_MAX_DISPLAY_SANITIZE_BYTES)
+    if sct_bounded is not sct_raw then
+        set sct_truncated to yes
+    end
+    set sct_raw to sct_bounded
     // Single CSV sanitizer: trim leading Unicode whitespace and format
     // controls (BOM, bidi, zero-width) before control sanitization and
     // formula neutralization so callers cannot bypass the guard with padding.
@@ -1332,9 +1349,12 @@ to sanitize_csv_text(sct_value)
     // trigger (for example ";=cmd"). Quoting keeps the delimiter inside one
     // field, so delimiter and formula neutralization compose.
     if text.contains(sct_text, ",") or text.contains(sct_text, ";") or text.contains(sct_text, "\"") or text.contains(sct_text, "\n") or text.contains(sct_text, "\r") then
-        give back "\"" + sct_text + "\""
+        give back {text: "\"" + sct_text + "\"", truncated: sct_truncated}
     end
-    give back sct_text
+    give back {text: sct_text, truncated: sct_truncated}
+end
+to sanitize_csv_text(sct_value)
+    give back sanitize_csv_text_status(sct_value).text
 end
 to number_or(nor_value, nor_fallback)
     import BtopState
@@ -1755,7 +1775,21 @@ to split_words_status(sws_value)
         set sws_result.truncated to yes
     end
     if length(sws_out) >= CORE_MAX_WORD_TOKENS and sws_index < length(sws_bytes) then
-        set sws_result.truncated to yes
+        // Token budget reached: only trailing whitespace is harmless. Probe
+        // the bounded unread suffix and flag truncation only for a real token.
+        set sws_probe to sws_index
+        while sws_probe < sws_scan_len
+            set sws_probe_byte to sws_bytes[sws_probe]
+            if sws_probe_byte is 32 or sws_probe_byte is 9 or sws_probe_byte is 13 or sws_probe_byte is 10 then
+                set sws_probe to sws_probe + 1
+            else
+                set sws_result.truncated to yes
+                set sws_probe to sws_scan_len
+            end
+        end
+        if sws_scan_len < length(sws_bytes) then
+            set sws_result.truncated to yes
+        end
     end
     set sws_result.words to sws_out
     give back sws_result
@@ -1997,36 +2031,45 @@ to list_tail(lta_values, lta_capacity)
     if lta_cap <= 0 then
         give back []
     end
+    set lta_length to length(lta_values)
+    if lta_length <= 0 then
+        give back []
+    end
     set lta_start to 0
-    if length(lta_values) > lta_cap then
-        set lta_start to length(lta_values) - lta_cap
+    if lta_length > lta_cap then
+        set lta_start to lta_length - lta_cap
     end
     // Always return a detached copy: sharing the caller's list allows later
-    // mutations to corrupt history invariants through an alias. The retained
-    // tail is bounded by lta_cap (<= CORE_MAX_HISTORY_CAPACITY), so an
-    // oversized direct-call list cannot amplify the returned copy.
+    // mutations to corrupt history invariants through an alias. Index only the
+    // bounded retained tail (at most lta_cap <= CORE_MAX_HISTORY_CAPACITY
+    // elements) so a hostile huge direct-call list never forces an O(n) scan
+    // or trips the interpreter per-loop iteration ceiling.
     set lta_out to []
-    set lta_index to 0
-    for each lta_item in lta_values
-        if lta_index >= lta_start then
-            set lta_out to push(lta_out, lta_item)
-        end
+    set lta_index to lta_start
+    while lta_index < lta_length
+        set lta_out to push(lta_out, lta_values[lta_index])
         set lta_index to lta_index + 1
     end
     give back lta_out
 end
 to drop_first(dfr_values)
-    // Detached copy of all but the first element. Non-list input fails closed
-    // to an empty list instead of raising.
+    // Detached copy of all but the first element. Non-list or over-cap list
+    // input fails closed to an empty list instead of raising or scanning an
+    // unbounded caller-supplied list.
     if is_list(dfr_values) is no then
         give back []
     end
+    set dfr_length to length(dfr_values)
+    if dfr_length > CORE_MAX_HISTORY_CAPACITY then
+        give back []
+    end
+    if dfr_length <= 1 then
+        give back []
+    end
     set dfr_out to []
-    set dfr_index to 0
-    for each dfr_value in dfr_values
-        if dfr_index >= 1 then
-            set dfr_out to push(dfr_out, dfr_value)
-        end
+    set dfr_index to 1
+    while dfr_index < dfr_length
+        set dfr_out to push(dfr_out, dfr_values[dfr_index])
         set dfr_index to dfr_index + 1
     end
     give back dfr_out
@@ -2125,7 +2168,12 @@ to expand_scientific_decimal_status(esd_value)
             give back esd_bad
         end
         if esd_negative is yes then
-            give back {ok: yes, value: "-" + esd_text, invalid: no, reason: ""}
+            // Normalize negative zero in the plain-decimal branch too, so this
+            // exported helper never leaks "-0"/"-0.00" to direct consumers.
+            if regex.is_match(esd_text, "[1-9]") is yes then
+                give back {ok: yes, value: "-" + esd_text, invalid: no, reason: ""}
+            end
+            give back {ok: yes, value: "0", invalid: no, reason: ""}
         end
         give back {ok: yes, value: esd_text, invalid: no, reason: ""}
     end
@@ -2848,7 +2896,9 @@ to sorted_slot_insert(ssi_slots, ssi_slot)
 end
 to parse_cpu_lines(pcs_lines)
     if is_list(pcs_lines) is no then
-        give back {aggregate: zero_cpu("cpu"), cores: [], duplicate_aggregate: no, duplicate_cores: no, cores_truncated: no, sanitized_names: no, malformed_names: no, missing_aggregate: yes}
+        set pcs_zero to zero_cpu("cpu")
+        set pcs_zero.invalid to yes
+        give back {aggregate: pcs_zero, cores: [], duplicate_aggregate: no, duplicate_cores: no, cores_truncated: no, sanitized_names: no, malformed_names: no, missing_aggregate: yes}
     end
     set pcs_aggregate to nothing
     set pcs_cores to []
@@ -2912,9 +2962,9 @@ to parse_cpu_lines(pcs_lines)
         for each pcs_core in pcs_cores
             set pcs_aggregate to add_cpu(pcs_aggregate, pcs_core)
         end
-        if length(pcs_cores) > 0 then
-            set pcs_aggregate.invalid to yes
-        end
+        // A missing aggregate is always invalid, including empty /proc/stat
+        // where there are no per-core rows to synthesize from.
+        set pcs_aggregate.invalid to yes
     end
     give back {aggregate: pcs_aggregate, cores: pcs_cores, duplicate_aggregate: pcs_duplicate_aggregate, duplicate_cores: pcs_duplicate_cores, cores_truncated: pcs_cores_truncated, sanitized_names: pcs_sanitized_names, malformed_names: pcs_malformed_names, missing_aggregate: pcs_missing_aggregate}
 end
@@ -2982,6 +3032,7 @@ to parse_meminfo(pmi_value)
     set pmi_memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0, cache: 0, swap_used: 0, swap_percent: 0, has_mem_total: no, has_mem_free: no, has_mem_available: no, invalid: no}
     set pmi_invalid to no
     if is_text(pmi_value) is no then
+        set pmi_memory.invalid to yes
         give back pmi_memory
     end
     if proc_text_within_byte_cap(pmi_value) is no then
@@ -3079,6 +3130,11 @@ to parse_meminfo(pmi_value)
             end
         end
     end
+    // MemTotal is mandatory for /proc/meminfo; an empty or missing-MemTotal
+    // file must not masquerade as a healthy all-zero sample.
+    if pmi_memory.has_mem_total is no then
+        set pmi_invalid to yes
+    end
     if pmi_memory.has_mem_available is no then
         // Fall back to MemFree only when MemAvailable was absent/invalid; an
         // explicit MemAvailable: 0 means genuinely zero available memory.
@@ -3113,61 +3169,6 @@ to parse_meminfo(pmi_value)
     give back pmi_memory
 end
 // ---- /proc/loadavg and /proc/uptime -------------------------------------
-to parse_loadavg(pla_value)
-    set pla_empty to {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}
-    if is_text(pla_value) is no then
-        give back pla_empty
-    end
-    // Enforce the proc byte ceiling before the tokenizer runs via the
-    // bounded character-first, chunked byte-cap helper.
-    if proc_text_within_byte_cap(pla_value) is no then
-        give back pla_empty
-    end
-    set pla_split to split_words_status(pla_value)
-    // A truncated token stream can silently drop or shorten fields (for
-    // example a huge last-pid token); reject it instead of returning a
-    // partially parsed load record.
-    if pla_split.truncated is yes then
-        give back pla_empty
-    end
-    set pla_words to pla_split.words
-    // /proc/loadavg has at most five fields. Reject rows with extra tokens
-    // consistently with collect_snapshot_from instead of silently ignoring
-    // trailing garbage; short rows still degrade while exposing prefix fields.
-    if length(pla_words) > 5 then
-        give back pla_empty
-    end
-    set pla_last_pid to 0
-    if length(pla_words) > 4 then
-        set pla_last_text to pla_words[4]
-        set pla_last_number to digits_to_number(pla_last_text, MAX_SANE_PROC_NUMBER)
-        if pla_last_number is not nothing then
-            set pla_last_pid to pla_last_number
-        end
-    end
-    // Clamp non-finite/negative load averages at parse time so degraded
-    // snapshots never render negative or non-finite load values.
-    set pla_load to {one: finite_or(nonnegative(number_at(pla_words, 0)), 0), five: finite_or(nonnegative(number_at(pla_words, 1)), 0), fifteen: finite_or(nonnegative(number_at(pla_words, 2)), 0), running: 0, total_tasks: 0, last_pid: pla_last_pid}
-    // Task counts must be exactly <digits>/<digits> (is_task_counts), so
-    // malformed rows such as 1/2/3 cannot silently parse as running=1,
-    // total=2. Oversized fields fail closed to zero individually.
-    if length(pla_words) > 3 then
-        if is_task_counts(pla_words[3]) is yes then
-            set pla_counts to text.split(pla_words[3], "/")
-            if length(pla_counts) is 2 then
-                set pla_running to digits_to_number(pla_counts[0], MAX_SANE_PROC_NUMBER)
-                if pla_running is not nothing then
-                    set pla_load.running to pla_running
-                end
-                set pla_total to digits_to_number(pla_counts[1], MAX_SANE_PROC_NUMBER)
-                if pla_total is not nothing then
-                    set pla_load.total_tasks to pla_total
-                end
-            end
-        end
-    end
-    give back pla_load
-end
 to strict_decimal_token(sdt_value)
     // Parse a single non-negative plain-decimal token for exported parsers.
     // Returns `nothing` as the distinct failure sentinel so callers can mark
@@ -3217,6 +3218,85 @@ to strict_decimal_token(sdt_value)
         give back nothing
     end
     give back sdt_number
+end
+to parse_loadavg(pla_value)
+    set pla_invalid to {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0, invalid: yes}
+    if is_text(pla_value) is no then
+        give back pla_invalid
+    end
+    // Enforce the proc byte ceiling before the tokenizer runs via the
+    // bounded character-first, chunked byte-cap helper.
+    if proc_text_within_byte_cap(pla_value) is no then
+        give back pla_invalid
+    end
+    set pla_split to split_words_status(pla_value)
+    // A truncated token stream can silently drop or shorten fields (for
+    // example a huge last-pid token); reject it instead of returning a
+    // partially parsed load record.
+    if pla_split.truncated is yes then
+        give back pla_invalid
+    end
+    set pla_words to pla_split.words
+    // /proc/loadavg has at most five fields. Reject rows with extra tokens
+    // consistently with collect_snapshot_from instead of silently ignoring
+    // trailing garbage; require the three mandatory load fields.
+    if length(pla_words) < 3 or length(pla_words) > 5 then
+        give back pla_invalid
+    end
+    set pla_invalid_flag to no
+    if length(pla_words) < 5 then
+        // Short rows may still expose parsed prefix fields for diagnostics but
+        // must carry an explicit invalid marker (missing task/pid fields).
+        set pla_invalid_flag to yes
+    end
+    set pla_last_pid to 0
+    if length(pla_words) > 4 then
+        set pla_last_text to pla_words[4]
+        set pla_last_number to digits_to_number(pla_last_text, MAX_SANE_PROC_NUMBER)
+        if pla_last_number is not nothing then
+            set pla_last_pid to pla_last_number
+        else
+            set pla_invalid_flag to yes
+        end
+    end
+    // Mark malformed/negative/non-finite load tokens invalid before clamping
+    // them to zero, so direct callers can distinguish corrupt rows.
+    if strict_decimal_token(pla_words[0]) is nothing or strict_decimal_token(pla_words[1]) is nothing or strict_decimal_token(pla_words[2]) is nothing then
+        set pla_invalid_flag to yes
+    end
+    // Clamp non-finite/negative load averages at parse time so degraded
+    // snapshots never render negative or non-finite load values.
+    set pla_load to {one: finite_or(nonnegative(number_at(pla_words, 0)), 0), five: finite_or(nonnegative(number_at(pla_words, 1)), 0), fifteen: finite_or(nonnegative(number_at(pla_words, 2)), 0), running: 0, total_tasks: 0, last_pid: pla_last_pid, invalid: no}
+    // Task counts must be exactly <digits>/<digits> (is_task_counts), so
+    // malformed rows such as 1/2/3 cannot silently parse as running=1,
+    // total=2. Oversized fields fail closed to zero individually.
+    if length(pla_words) > 3 then
+        if is_task_counts(pla_words[3]) is yes then
+            set pla_counts to text.split(pla_words[3], "/")
+            if length(pla_counts) is 2 then
+                set pla_running to digits_to_number(pla_counts[0], MAX_SANE_PROC_NUMBER)
+                if pla_running is not nothing then
+                    set pla_load.running to pla_running
+                else
+                    set pla_invalid_flag to yes
+                end
+                set pla_total to digits_to_number(pla_counts[1], MAX_SANE_PROC_NUMBER)
+                if pla_total is not nothing then
+                    set pla_load.total_tasks to pla_total
+                else
+                    set pla_invalid_flag to yes
+                end
+            else
+                set pla_invalid_flag to yes
+            end
+        else
+            set pla_invalid_flag to yes
+        end
+    end
+    if pla_invalid_flag is yes then
+        set pla_load.invalid to yes
+    end
+    give back pla_load
 end
 to parse_uptime(pup_value)
     // /proc/uptime contains "seconds.idle" fields. Malformed direct input must
@@ -3273,7 +3353,9 @@ to sanitize_history_value(shv_value)
     if shv_value < 0 then
         give back 0
     end
-    if shv_value >= MAX_FINITE_NUMBER then
+    if shv_value > MAX_FINITE_NUMBER then
+        // Non-finite positive values (Infinity) map to 0; the exact finite
+        // MAX_FINITE_NUMBER stays finite and clamps to 100 below.
         give back 0
     end
     if shv_value > 100 then
@@ -3789,6 +3871,9 @@ to collect_snapshot_from(csf_root)
     if math.floor(csf_load.running) is not csf_load.running or math.floor(csf_load.total_tasks) is not csf_load.total_tasks or math.floor(csf_load.last_pid) is not csf_load.last_pid then
         set csf_degraded to yes
     end
+    if csf_load.invalid is yes then
+        set csf_degraded to yes
+    end
     if csf_uptime.invalid is yes then
         set csf_degraded to yes
     end
@@ -4190,17 +4275,28 @@ to bar(bar_percent, bar_width)
     end
     give back bar_out
 end
+to display_padding_width(dpw_value, dpw_width)
+    // Padding computed from display_text_width must be clamped: oversized or
+    // non-UTF-8-safe inputs return the overflow sentinel
+    // CORE_MAX_DISPLAY_SANITIZE_BYTES + 1 from display_text_width, which is
+    // larger than any renderable width. Subtracting it without a floor would
+    // go negative and produce a mis-sized/overlong line. Clamp to the bounded
+    // render width and never return a negative pad count.
+    set dpw_width_safe to clamp(math.floor(finite_or(dpw_width, 0)), 0, RENDER_MAX_WIDTH)
+    set dpw_used to display_text_width(dpw_value)
+    give back larger(0, dpw_width_safe - dpw_used)
+end
 to fit(fit_value, fit_width)
     set fit_width_safe to clamp(math.floor(finite_or(fit_width, 0)), 0, RENDER_MAX_WIDTH)
     if fit_width_safe <= 0 then
         give back ""
     end
     set fit_text to truncate_display_text(fit_value, fit_width_safe)
-    set fit_used to display_text_width(fit_text)
-    if fit_used >= fit_width_safe then
+    set fit_pad to display_padding_width(fit_text, fit_width_safe)
+    if fit_pad <= 0 then
         give back fit_text
     end
-    give back fit_text + repeat_text(" ", fit_width_safe - fit_used)
+    give back fit_text + repeat_text(" ", fit_pad)
 end
 to fit_right(frt_value, frt_width)
     set frt_width_safe to clamp(math.floor(finite_or(frt_width, 0)), 0, RENDER_MAX_WIDTH)
@@ -4208,11 +4304,11 @@ to fit_right(frt_value, frt_width)
         give back ""
     end
     set frt_text to truncate_display_text(frt_value, frt_width_safe)
-    set frt_used to display_text_width(frt_text)
-    if frt_used >= frt_width_safe then
+    set frt_pad to display_padding_width(frt_text, frt_width_safe)
+    if frt_pad <= 0 then
         give back frt_text
     end
-    give back repeat_text(" ", frt_width_safe - frt_used) + frt_text
+    give back repeat_text(" ", frt_pad) + frt_text
 end
 // ---- Navigation state ----------------------------------------------------
 to initial_state(ist_width, ist_page_size)
@@ -4586,8 +4682,8 @@ to panel_rule(prl_title, prl_width)
     end
     set prl_inner to prl_width_safe - 2
     set prl_label to truncate_display_text(" " + prl_title_safe + " ", prl_inner)
-    set prl_used to display_text_width(prl_label)
-    give back "+" + prl_label + repeat_text("-", larger(0, prl_inner - prl_used)) + "+"
+    set prl_pad to display_padding_width(prl_label, prl_inner)
+    give back "+" + prl_label + repeat_text("-", prl_pad) + "+"
 end
 to panel_line(pln_content, pln_width)
     set pln_width_safe to clamp(math.floor(finite_or(pln_width, 0)), 0, RENDER_MAX_WIDTH)
@@ -4620,6 +4716,10 @@ to render_cpu_panel(rcp_view, rcp_state)
             set rcp_values to core_values(rcp_view.history.cores, rcp_core.name)
             set rcp_prefix to fit(truncate_display_text(rcp_core.name, 8), 8) + " " + fit_right(format_decimal(rcp_core.usage, 1) + "%", 6) + " "
             set rcp_row_width to larger(1, rcp_spark_width - display_text_width(rcp_prefix))
+            // Clamp the sparkline width after subtracting the measured
+            // prefix so an overflow sentinel can never produce a negative or
+            // oversized row width.
+            set rcp_row_width to clamp(rcp_row_width, 1, RENDER_MAX_WIDTH)
             set rcp_lines to push(rcp_lines, panel_line(rcp_prefix + sparkline_for(rcp_values, rcp_row_width, rcp_state.style), rcp_width))
         end
         if length(rcp_cores) > rcp_state.page_size then

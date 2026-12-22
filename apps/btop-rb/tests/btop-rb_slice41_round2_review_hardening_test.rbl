@@ -103,9 +103,9 @@ end
 
 test "btop slice41: stat consistency is digest-bound with explicit TOCTOU residual"
     import BtopState
-    set s41_a to {kind: "file", size: 4, is_symlink: no, digest: "same"}
-    set s41_b to {kind: "file", size: 4, is_symlink: no, digest: "same"}
-    set s41_other to {kind: "file", size: 4, is_symlink: no, digest: "other"}
+    set s41_a to {kind: "file", size: 4, is_symlink: no, digest: "0967115f2813a3541eaef77de9d9d5773f1c0c04314b0bbfe4ff3b3b1c55b5d5"}
+    set s41_b to {kind: "file", size: 4, is_symlink: no, digest: "0967115f2813a3541eaef77de9d9d5773f1c0c04314b0bbfe4ff3b3b1c55b5d5"}
+    set s41_other to {kind: "file", size: 4, is_symlink: no, digest: "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa"}
     set s41_no_digest to {kind: "file", size: 4, is_symlink: no}
     expect BtopState.stat_identity_consistent(s41_a, s41_b) to be yes
     expect BtopState.stat_identity_consistent(s41_a, s41_other) to be no

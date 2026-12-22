@@ -73,12 +73,16 @@ test "btop slice62: checksum comparison is byte-accurate for non-ASCII input"
     expect length(bytes.from_text(s62_left)) > 1024 to be yes
     expect BtopState.corruption_digest_equal(s62_left, s62_right) to be no
     expect BtopState.corruption_digest_equal(s62_left, s62_left) to be no
-    // Small non-ASCII inputs inside the byte width still compare correctly.
+    // Malformed non-ASCII/short digests fail closed instead of comparing equal.
     set s62_small to "éé"
-    expect BtopState.corruption_digest_equal(s62_small, s62_small) to be yes
+    expect BtopState.corruption_digest_equal(s62_small, s62_small) to be no
     expect BtopState.corruption_digest_equal(s62_small, "éè") to be no
-    expect BtopState.corruption_digest_equal("abc", "abc") to be yes
-    expect BtopState.corruption_digest_equal("abc", "abd") to be no
+    expect BtopState.corruption_digest_equal("abc", "abc") to be no
+    // Well-formed 64-hex SHA-256 digests compare correctly.
+    set s62_valid to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set s62_valid2 to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
+    expect BtopState.corruption_digest_equal(s62_valid, s62_valid) to be yes
+    expect BtopState.corruption_digest_equal(s62_valid, s62_valid2) to be no
 end
 
 test "btop slice62: relative paths with separators validate real ancestors"

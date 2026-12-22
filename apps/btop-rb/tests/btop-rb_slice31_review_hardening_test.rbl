@@ -130,9 +130,10 @@ end
 test "btop slice31: bounded checksum comparison pads to fixed width and caps input"
     set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
     import BtopState
-    expect BtopState.checksum_corruption_equal("", "") to be yes
+    // Malformed/empty/truncated digest shapes fail closed.
+    expect BtopState.checksum_corruption_equal("", "") to be no
     expect BtopState.checksum_corruption_equal("", "a") to be no
-    expect BtopState.checksum_corruption_equal("abc", "abc") to be yes
+    expect BtopState.checksum_corruption_equal("abc", "abc") to be no
     expect BtopState.checksum_corruption_equal("abc", "abd") to be no
     expect BtopState.checksum_corruption_equal("abc", "abcd") to be no
     expect BtopState.checksum_corruption_equal("", nothing) to be no
@@ -155,7 +156,8 @@ test "btop slice31: bounded checksum comparison pads to fixed width and caps inp
     expect BtopState.checksum_corruption_equal(s31_long_a, s31_long_a) to be no
     set s31_pad_len to 1024
     set s31_at_cap to text.slice(s31_long_a, 0, s31_pad_len)
-    expect BtopState.checksum_corruption_equal(s31_at_cap, s31_at_cap) to be yes
+    // Non-SHA-256-shaped 1024-byte values still fail closed.
+    expect BtopState.checksum_corruption_equal(s31_at_cap, s31_at_cap) to be no
 end
 
 test "btop slice31: managed detection requires strict full-file checkpoint validity"
@@ -261,7 +263,7 @@ test "btop slice31: descriptor-less I/O reports fail-closed mitigations"
     expect s31_honest_read.ok to be yes
     expect text.contains(s31_honest_read.text, "cpu") to be yes
     // Digest binding is mandatory and rejects missing/empty digests.
-    set s31_bound to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: "abc", volatile_proc: no}
+    set s31_bound to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", volatile_proc: no}
     set s31_nodigest to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: nothing, uid: nothing, gid: nothing, mode: nothing, mtime: nothing, digest: nothing, volatile_proc: no}
     expect BtopState.stat_identity_consistent(s31_bound, s31_bound) to be yes
     expect BtopState.stat_identity_consistent(s31_bound, s31_nodigest) to be no

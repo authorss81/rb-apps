@@ -376,3 +376,33 @@ were re-reviewed for bounds/leaf-policy gaps; existing caps and fail-closed
 checks remain in place. Slice 74 adds behavioural regressions for all fixes
 plus boundary/exhaustion tests for NBSP/Unicode CSV blanks, option scalar
 char/byte caps, and scientific expansion width/exponent/zero-padding inputs.
+
+Slice 76 review hardening: the production race-injection seam (hardcoded
+enable token plus one-shot path replacement hooks inside state/lock I/O) was
+removed entirely; boundary behavior is now exercised only through real
+filesystem state at the public API. `state_text_within_byte_cap` now clamps
+`+Infinity` limits to `MAX_STATE_BYTES` after NaN/negative rejection so a
+direct exported call cannot bypass the byte cap. `decimal_token_exceeds_safe`
+and `decimal_token_precision_exceeds` now validate the complete decimal token
+shape and fail closed on exponent notation, hex, Infinity/NaN and malformed
+forms before any split/scan. Slice 76 adds exploit-binding regressions for
+symlink/dangling/directory read, exclusive create and lock acquisition,
+exclusive-create no-overwrite semantics, owner-checked retire/release, and
+finite/clamped byte-cap plus non-decimal magnitude/precision guards. Residual
+descriptor-bound no-follow I/O remains [BLOCKED_BY_CORE] (BTOP-006/007/009/010)
+and owner-only mode metadata remains BTOP-012.
+
+Slice 77 review hardening: padding derived from `display_text_width` is now
+explicitly clamped through `display_padding_width`. The width helper returns
+`CORE_MAX_DISPLAY_SANITIZE_BYTES + 1` as an overflow sentinel for
+oversized/non-UTF-8-safe input while the sanitizer truncates the same input to
+65536 bytes, so an unclamped `width - display_text_width(x)` could go negative
+and emit a mis-sized or overlong terminal line. `fit`, `fit_right`,
+`panel_rule`, and per-core sparkline row widths all consume the clamped pad
+count; the core row width is also bounded to `RENDER_MAX_WIDTH`. Slice 77 adds
+behavioural regressions using oversized ASCII/multibyte input that prove the
+sentinel yields zero padding, ordinary text still fills the exact requested
+width, hostile panel titles cannot widen a rule/line past the requested width,
+and control characters never reach rendered output. Descriptor-bound no-follow
+I/O and keyed checkpoint authentication remain [BLOCKED_BY_CORE]
+(BTOP-006/007/009/010) and owner-only mode metadata remains BTOP-012.

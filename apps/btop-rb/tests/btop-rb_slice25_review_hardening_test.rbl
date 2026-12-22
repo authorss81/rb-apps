@@ -196,25 +196,25 @@ end
 
 test "btop slice25: stat consistency is digest-bound and rejects missing/mismatched digests"
     import BtopState
-    set s25_base to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    set s25_base to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "9de5a032a6a3fb2d6d455af3e269c605ed80a247e0e68784dda32ec9dd211296"}
     expect BtopState.stat_identity_consistent(s25_base, s25_base) to be yes
-    set s25_no_inode to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
-    set s25_no_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    set s25_no_inode to {kind: "file", size: 10, is_symlink: no, inode: nothing, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "9de5a032a6a3fb2d6d455af3e269c605ed80a247e0e68784dda32ec9dd211296"}
+    set s25_no_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "9de5a032a6a3fb2d6d455af3e269c605ed80a247e0e68784dda32ec9dd211296"}
     // Optional inode/dev are compared only when both sides provide them;
     // digest and shape remain mandatory.
     expect BtopState.stat_identity_consistent(s25_no_inode, s25_no_inode) to be yes
     expect BtopState.stat_identity_consistent(s25_no_dev, s25_no_dev) to be yes
     expect BtopState.stat_identity_consistent(s25_base, s25_no_inode) to be yes
     expect BtopState.stat_identity_consistent(s25_no_dev, s25_base) to be yes
-    set s25_changed_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 3, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    set s25_changed_dev to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 3, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "9de5a032a6a3fb2d6d455af3e269c605ed80a247e0e68784dda32ec9dd211296"}
     expect BtopState.stat_identity_consistent(s25_base, s25_changed_dev) to be no
-    set s25_changed_inode to {kind: "file", size: 10, is_symlink: no, inode: 5, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    set s25_changed_inode to {kind: "file", size: 10, is_symlink: no, inode: 5, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "9de5a032a6a3fb2d6d455af3e269c605ed80a247e0e68784dda32ec9dd211296"}
     expect BtopState.stat_identity_consistent(s25_base, s25_changed_inode) to be no
-    set s25_changed_digest to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "other-s25"}
+    set s25_changed_digest to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "9fe17daf09665b837387c892303a8218184c6bfda0590ec221601c6e9f72104b"}
     expect BtopState.stat_identity_consistent(s25_base, s25_changed_digest) to be no
     set s25_no_digest to {kind: "file", size: 10, is_symlink: no, inode: 4, dev: 2, uid: 0, gid: 0, mode: 420, mtime: 1}
     expect BtopState.stat_identity_consistent(s25_base, s25_no_digest) to be no
     expect BtopState.stat_identity_consistent(s25_no_digest, s25_no_digest) to be no
-    set s25_shape_size to {kind: "file", size: 11, is_symlink: no, inode: nothing, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "digest-s25"}
+    set s25_shape_size to {kind: "file", size: 11, is_symlink: no, inode: nothing, dev: nothing, uid: 0, gid: 0, mode: 420, mtime: 1, digest: "9de5a032a6a3fb2d6d455af3e269c605ed80a247e0e68784dda32ec9dd211296"}
     expect BtopState.stat_identity_consistent(s25_no_inode, s25_shape_size) to be no
 end

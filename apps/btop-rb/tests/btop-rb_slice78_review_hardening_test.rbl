@@ -1,0 +1,78 @@
+// Btop-rb Slice 78 review hardening: SHA-256 digest shape validation,
+// bounded list_tail/drop_first scans, trailing-whitespace token truncation,
+// zero-width CSV trigger prefixes, and CSV truncation status surfacing.
+
+test "btop slice78: digest comparator rejects malformed shapes fail-closed"
+    import BtopState
+    set s78_valid to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set s78_upper to "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    set s78_other to "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    expect BtopState.corruption_digest_equal("", "") to be no
+    expect BtopState.corruption_digest_equal("garbage", "garbage") to be no
+    expect BtopState.corruption_digest_equal("g" + text.slice(s78_valid, 1, 63), "g" + text.slice(s78_valid, 1, 63)) to be no
+    expect BtopState.corruption_digest_equal(text.slice(s78_valid, 0, 63), text.slice(s78_valid, 0, 63)) to be no
+    expect BtopState.corruption_digest_equal(s78_valid + "0", s78_valid + "0") to be no
+    expect BtopState.corruption_digest_equal(s78_valid, s78_valid) to be yes
+    expect BtopState.corruption_digest_equal(s78_upper, s78_upper) to be yes
+    expect BtopState.corruption_digest_equal(s78_valid, s78_other) to be no
+    expect BtopState.corruption_digest_equal(s78_valid, s78_upper) to be no
+    expect BtopState.checksum_corruption_equal("", "") to be no
+    expect BtopState.checksum_corruption_equal(nothing, nothing) to be no
+    expect BtopState.checksum_corruption_equal(s78_valid, s78_valid) to be yes
+end
+
+test "btop slice78: list_tail and drop_first bound hostile oversized lists"
+    import btop_core
+    set s78_list to []
+    set s78_i to 0
+    while s78_i < 10005
+        set s78_list to push(s78_list, s78_i)
+        set s78_i to s78_i + 1
+    end
+    set s78_tail to btop_core.list_tail(s78_list, 3)
+    expect s78_tail to be [10002, 10003, 10004]
+    expect btop_core.list_tail(s78_list, 10000)[0] to be 5
+    expect btop_core.drop_first(s78_list) to be []
+    expect btop_core.drop_first([1, 2, 3]) to be [2, 3]
+    expect btop_core.drop_first([1]) to be []
+end
+
+test "btop slice78: split_words_status ignores trailing whitespace at token cap"
+    import btop_core
+    set s78_many to ""
+    set s78_tok_i to 0
+    while s78_tok_i < 1024
+        set s78_many to s78_many + "a "
+        set s78_tok_i to s78_tok_i + 1
+    end
+    set s78_ok to btop_core.split_words_status(s78_many + "\n\n  ")
+    expect length(s78_ok.words) to be 1024
+    expect s78_ok.truncated to be no
+    set s78_over to btop_core.split_words_status(s78_many + "b")
+    expect length(s78_over.words) to be 1024
+    expect s78_over.truncated to be yes
+    set s78_over_nl to btop_core.split_words_status(s78_many + "\n b")
+    expect s78_over_nl.truncated to be yes
+end
+
+test "btop slice78: CSV neutralizes zero-width prefixes and reports truncation"
+    import btop_core
+    // Combining acute U+0301 and variation selector U+FE0F are zero-width but
+    // not General_Category Cf; they still cannot hide a formula trigger.
+    set s78_combining to bytes.text([204, 129])
+    set s78_vs to bytes.text([239, 184, 143])
+    expect btop_core.sanitize_csv_text(s78_combining + "=1+1") to be "'=1+1"
+    expect btop_core.sanitize_csv_text(s78_vs + "+cmd") to be "'+cmd"
+    expect btop_core.sanitize_csv_text(s78_combining + s78_vs + "=1") to be "'=1"
+    set s78_small to btop_core.sanitize_csv_text_status("plain")
+    expect s78_small.text to be "plain"
+    expect s78_small.truncated to be no
+    set s78_huge to "A"
+    repeat 17 times
+        set s78_huge to s78_huge + s78_huge
+    end
+    set s78_status to btop_core.sanitize_csv_text_status(s78_huge)
+    expect s78_status.truncated to be yes
+    expect length(bytes.from_text(s78_status.text)) <= 65536 to be yes
+    expect btop_core.sanitize_csv_text_status(nothing).truncated to be no
+end

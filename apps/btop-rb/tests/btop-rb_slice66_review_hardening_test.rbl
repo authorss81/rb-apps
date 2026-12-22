@@ -150,3 +150,19 @@ test "btop slice66: core and state shared numeric/splitter implementations agree
     expect btop_core.sane_proc_sum(9007199254740991, 1).overflow to be BtopState.sane_proc_sum(9007199254740991, 1).overflow
     expect btop_core.saturated_multiply(-1.0e308, 10) to be BtopState.saturated_multiply(-1.0e308, 10)
 end
+
+test "btop slice66: sandbox contract is exercised by real traversal and symlink exploits"
+    import BtopState
+    // Path traversal and symlink leaves are refused at the public boundary,
+    // independent of the capability record's prose.
+    expect BtopState.state_path_policy_for_root("tests/fixtures/../fixtures/proc/stat", "tests/fixtures/proc").ok to be no
+    set s66_link to "tests/fixtures/symlink-state.ckpt"
+    set s66_proc_before to files.read("tests/fixtures/proc/stat")
+    expect BtopState.read_text_status(s66_link).ok to be no
+    expect BtopState.write_exclusive_file(s66_link, "attacker\n").ok to be no
+    expect path.lstat(s66_link).is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s66_proc_before
+    // Exported magnitude/precision guards fail closed on exponent notation.
+    expect BtopState.decimal_token_exceeds_safe("9e999") to be yes
+    expect BtopState.decimal_token_precision_exceeds("9e999") to be yes
+end

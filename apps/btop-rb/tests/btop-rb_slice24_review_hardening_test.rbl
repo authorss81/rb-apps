@@ -143,22 +143,22 @@ end
 
 test "btop slice24: swap-window digest binding and symlink paths fail closed"
     import BtopState
-    set s24_before to {kind: "file", size: 100, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "digest-s24"}
+    set s24_before to {kind: "file", size: 100, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "d15a4a9fb93542a24379cce53602ce562fa6fa2f8b590238265937f93fa39a1b"}
     expect BtopState.stat_identity_consistent(s24_before, s24_before) to be yes
-    set s24_changed_inode to {kind: "file", size: 100, is_symlink: no, inode: 8, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "digest-s24"}
+    set s24_changed_inode to {kind: "file", size: 100, is_symlink: no, inode: 8, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "d15a4a9fb93542a24379cce53602ce562fa6fa2f8b590238265937f93fa39a1b"}
     expect BtopState.stat_identity_consistent(s24_before, s24_changed_inode) to be no
-    set s24_changed_size to {kind: "file", size: 101, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "digest-s24"}
+    set s24_changed_size to {kind: "file", size: 101, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "d15a4a9fb93542a24379cce53602ce562fa6fa2f8b590238265937f93fa39a1b"}
     expect BtopState.stat_identity_consistent(s24_before, s24_changed_size) to be no
-    set s24_changed_kind to {kind: "directory", size: 100, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "digest-s24"}
+    set s24_changed_kind to {kind: "directory", size: 100, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "d15a4a9fb93542a24379cce53602ce562fa6fa2f8b590238265937f93fa39a1b"}
     expect BtopState.stat_identity_consistent(s24_before, s24_changed_kind) to be no
-    set s24_changed_link to {kind: "file", size: 100, is_symlink: yes, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "digest-s24"}
+    set s24_changed_link to {kind: "file", size: 100, is_symlink: yes, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "d15a4a9fb93542a24379cce53602ce562fa6fa2f8b590238265937f93fa39a1b"}
     expect BtopState.stat_identity_consistent(s24_before, s24_changed_link) to be no
-    set s24_changed_digest to {kind: "file", size: 100, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "different-s24"}
+    set s24_changed_digest to {kind: "file", size: 100, is_symlink: no, inode: 7, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "c919fb1928524d38a27427640a23c83c882d8c9dd7a9b8753504031c35ff49fe"}
     expect BtopState.stat_identity_consistent(s24_before, s24_changed_digest) to be no
     // Missing optional inode/dev metadata does not disable digest+shape
     // binding; missing or empty digests fail closed for non-volatile files.
-    set s24_missing_inode to {kind: "file", size: 100, is_symlink: no, inode: nothing, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "digest-s24"}
-    set s24_missing_dev to {kind: "file", size: 100, is_symlink: no, inode: 7, dev: nothing, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "digest-s24"}
+    set s24_missing_inode to {kind: "file", size: 100, is_symlink: no, inode: nothing, dev: 1, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "d15a4a9fb93542a24379cce53602ce562fa6fa2f8b590238265937f93fa39a1b"}
+    set s24_missing_dev to {kind: "file", size: 100, is_symlink: no, inode: 7, dev: nothing, uid: 1000, gid: 1000, mode: 420, mtime: 10, digest: "d15a4a9fb93542a24379cce53602ce562fa6fa2f8b590238265937f93fa39a1b"}
     expect BtopState.stat_identity_consistent(s24_missing_inode, s24_missing_inode) to be yes
     expect BtopState.stat_identity_consistent(s24_missing_dev, s24_missing_dev) to be yes
     expect BtopState.stat_identity_consistent(s24_before, s24_missing_inode) to be yes

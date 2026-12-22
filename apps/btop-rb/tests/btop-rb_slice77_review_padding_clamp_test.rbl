@@ -1,0 +1,80 @@
+// Btop-rb Slice 77 review hardening: padding computed from display_text_width
+// is explicitly clamped. display_text_width returns the overflow sentinel
+// CORE_MAX_DISPLAY_SANITIZE_BYTES + 1 for oversized/non-UTF-8-safe inputs,
+// while sanitize_display_text_preserving_zwj truncates the same input to
+// 65536 bytes. Any width - display_text_width(x) subtraction without a floor
+// would go negative and could emit a mis-sized or overlong terminal line, so
+// display_padding_width, fit, fit_right, panel_rule and core rows all clamp.
+
+test "btop slice77: display_text_width overflow sentinel is clamped in padding"
+    import btop_core
+    // Build inputs beyond the display sanitizer byte budget: an oversized
+    // printable string, an oversized multibyte string, and invalid UTF-8.
+    set s77_big to "A"
+    repeat 17 times
+        set s77_big to s77_big + s77_big
+    end
+    set s77_wide to "é"
+    repeat 16 times
+        set s77_wide to s77_wide + s77_wide
+    end
+    set s77_zwj to "😀\u200D"
+    repeat 17 times
+        set s77_zwj to s77_zwj + s77_zwj
+    end
+    for each s77_input in [s77_big, s77_wide, s77_zwj]
+        set s77_width to btop_core.display_text_width(s77_input)
+        // Every oversized input must hit the explicit overflow sentinel; the
+        // clamp assertions below must never be silently skipped.
+        expect s77_width > 400 to be yes
+        // Sentinel must yield a non-negative, bounded pad count.
+        set s77_pad to btop_core.display_padding_width(s77_input, 40)
+        expect s77_pad to be 0
+        set s77_pad_neg to btop_core.display_padding_width(s77_input, -10)
+        expect s77_pad_neg to be 0
+        set s77_fit to btop_core.fit(s77_input, 40)
+        expect btop_core.display_text_width(s77_fit) <= 40 to be yes
+        set s77_fit_right to btop_core.fit_right(s77_input, 40)
+        expect btop_core.display_text_width(s77_fit_right) <= 40 to be yes
+    end
+    // Ordinary padding still fills exactly to the requested width.
+    expect btop_core.display_padding_width("abc", 10) to be 7
+    expect btop_core.display_padding_width("0123456789", 10) to be 0
+    expect btop_core.display_padding_width("0123456789abcdef", 10) to be 0
+    expect btop_core.display_padding_width(nothing, 4) to be 4
+    expect btop_core.display_text_width(btop_core.fit("abc", 10)) to be 10
+    expect btop_core.display_text_width(btop_core.fit_right("abc", 10)) to be 10
+end
+
+test "btop slice77: panel rules and rows stay bounded under hostile titles"
+    import btop_core
+    set s77_big to "T"
+    repeat 17 times
+        set s77_big to s77_big + s77_big
+    end
+    for each s77_width in [0, 1, 6, 40, 80, 400, 999999]
+        set s77_rule to btop_core.panel_rule(s77_big, s77_width)
+        if s77_width >= 6 then
+            set s77_bounded to s77_width
+            if s77_bounded > 400 then
+                set s77_bounded to 400
+            end
+            expect btop_core.display_text_width(s77_rule) to be s77_bounded
+        end
+        set s77_line to btop_core.panel_line(s77_big, s77_width)
+        if s77_width >= 6 then
+            set s77_bounded to s77_width
+            if s77_bounded > 400 then
+                set s77_bounded to 400
+            end
+            expect btop_core.display_text_width(s77_line) to be s77_bounded
+        end
+    end
+    // Control-character titles are sanitized, never emitted raw.
+    set s77_ctrl to btop_core.panel_rule("A\u001b[31mB", 24)
+    expect text.contains(s77_ctrl, "\u001b") to be no
+    expect btop_core.display_text_width(s77_ctrl) to be 24
+    set s77_ctrl_line to btop_core.panel_line("A\u001b[31mB", 24)
+    expect text.contains(s77_ctrl_line, "\u001b") to be no
+    expect btop_core.display_text_width(s77_ctrl_line) to be 24
+end

@@ -213,7 +213,12 @@ test "btop slice13: decimal magnitude and strict checksum validation"
     set bad_hex to BtopState.load_payload(nonhex_checksum + " {}")
     expect bad_hex.ok to be no
     expect text.contains(bad_hex.message, "checksum mismatch") to be yes
-    expect BtopState.checksum_corruption_equal("abc", "abc") to be yes
+    set valid_checksum to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    expect BtopState.checksum_corruption_equal(valid_checksum, valid_checksum) to be yes
+    expect BtopState.checksum_corruption_equal(valid_checksum, valid_checksum + "0") to be no
+    expect BtopState.checksum_corruption_equal(valid_checksum, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee") to be no
+    // Malformed non-SHA-256 strings fail closed instead of comparing equal.
+    expect BtopState.checksum_corruption_equal("abc", "abc") to be no
     expect BtopState.checksum_corruption_equal("abc", "abd") to be no
     expect BtopState.checksum_corruption_equal("abc", "abcd") to be no
 end

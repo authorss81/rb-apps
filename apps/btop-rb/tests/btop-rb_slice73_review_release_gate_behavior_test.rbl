@@ -213,3 +213,24 @@ test "btop slice73: missing aggregate /proc/stat rows are rejected"
         expect text.contains(s73_error, "missing aggregate cpu row") to be no
     end
 end
+
+test "btop slice73: release gate block is bound to real refused exploit attempts"
+    import BtopState
+    // Not merely self-reported metadata: the same boundary must actually
+    // refuse a symlink-leaf read/write and preserve the target.
+    set s73_link to "tests/fixtures/symlink-state.ckpt"
+    set s73_proc_before to files.read("tests/fixtures/proc/stat")
+    expect path.lstat(s73_link).is_symlink to be yes
+    expect BtopState.read_text_status(s73_link).ok to be no
+    expect BtopState.write_exclusive_file(s73_link, "attacker\n").ok to be no
+    expect path.lstat(s73_link).is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s73_proc_before
+    // A plain regular state file still works; the refusal is specific.
+    set s73_nonce to text.replace(uuid.generate(), "-", "")
+    set s73_plain to "tests/fixtures/tmp-btop-s73-plain-" + s73_nonce + ".txt"
+    files.write(s73_plain, "ok-" + s73_nonce + "\n")
+    set s73_read to BtopState.read_text_status(s73_plain)
+    expect s73_read.ok to be yes
+    expect s73_read.text to be "ok-" + s73_nonce + "\n"
+    BtopState.remove_file_quiet(s73_plain)
+end

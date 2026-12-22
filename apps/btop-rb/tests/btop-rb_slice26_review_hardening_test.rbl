@@ -54,18 +54,18 @@ end
 test "btop slice26: stat consistency fails closed on missing digest or shape swaps"
     set tmp_run_nonce_3 to text.replace(uuid.generate(), "-", "")
     import BtopState
-    set s26_base to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 12, digest: "digest-s26"}
+    set s26_base to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 12, digest: "6b0497cba5c14168729d5f535bcb1889b919cf358871772d67ad56b6790dd1ee"}
     expect BtopState.stat_identity_consistent(s26_base, s26_base) to be yes
-    set s26_no_mtime to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, digest: "digest-s26"}
-    set s26_no_mode to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mtime: 12, digest: "digest-s26"}
+    set s26_no_mtime to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, digest: "6b0497cba5c14168729d5f535bcb1889b919cf358871772d67ad56b6790dd1ee"}
+    set s26_no_mode to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mtime: 12, digest: "6b0497cba5c14168729d5f535bcb1889b919cf358871772d67ad56b6790dd1ee"}
     // Optional metadata is enforced whenever present on both sides; absent
     // metadata does not by itself invalidate an otherwise bound identity.
     expect BtopState.stat_identity_consistent(s26_no_mtime, s26_no_mtime) to be yes
     expect BtopState.stat_identity_consistent(s26_no_mode, s26_no_mode) to be yes
     expect BtopState.stat_identity_consistent(s26_base, s26_no_mtime) to be yes
     expect BtopState.stat_identity_consistent(s26_no_mode, s26_base) to be yes
-    set s26_changed_mtime to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 13, digest: "digest-s26"}
-    set s26_changed_mode to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 384, mtime: 12, digest: "digest-s26"}
+    set s26_changed_mtime to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 420, mtime: 13, digest: "6b0497cba5c14168729d5f535bcb1889b919cf358871772d67ad56b6790dd1ee"}
+    set s26_changed_mode to {kind: "file", size: 16, is_symlink: no, inode: 9, dev: 3, uid: 1000, gid: 1000, mode: 384, mtime: 12, digest: "6b0497cba5c14168729d5f535bcb1889b919cf358871772d67ad56b6790dd1ee"}
     expect BtopState.stat_identity_consistent(s26_base, s26_changed_mtime) to be no
     expect BtopState.stat_identity_consistent(s26_base, s26_changed_mode) to be no
     // Missing digest fails closed even when all metadata matches; a forged
@@ -84,8 +84,8 @@ test "btop slice26: stat consistency fails closed on missing digest or shape swa
     expect BtopState.stat_identity_consistent(s26_shape_only, s26_shape_only) to be no
     set s26_volatile_shape to {kind: "file", size: 16, is_symlink: no, volatile_proc: yes}
     expect BtopState.stat_identity_consistent(s26_volatile_shape, s26_volatile_shape) to be yes
-    set s26_digest_a to {kind: "file", size: 16, is_symlink: no, digest: "digest-a"}
-    set s26_digest_b to {kind: "file", size: 16, is_symlink: no, digest: "digest-b"}
+    set s26_digest_a to {kind: "file", size: 16, is_symlink: no, digest: "0649f282d35bcb0d7688e39055d04af4c9ee54ea8ec0c7758ec63f04844a39a8"}
+    set s26_digest_b to {kind: "file", size: 16, is_symlink: no, digest: "d921855e42ae1f28d6a612394ac4cf6902fde039bb6714ff3ea34e09a5ee84ce"}
     expect BtopState.stat_identity_consistent(s26_digest_a, s26_digest_a) to be yes
     expect BtopState.stat_identity_consistent(s26_digest_a, s26_digest_b) to be no
     // Real pre/post stat of a same-size content swap must fail closed.

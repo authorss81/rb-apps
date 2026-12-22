@@ -167,3 +167,29 @@ test "btop slice68: capability reports honestly block release on unenforced stat
     expect s68_num.contract_enforced to be yes
     expect s68_num.blockers to be []
 end
+
+test "btop slice68: I/O hardening claims match refused symlink exploit behavior"
+    import BtopState
+    set s68_link to "tests/fixtures/symlink-state.ckpt"
+    set s68_proc_before to files.read("tests/fixtures/proc/stat")
+    expect path.lstat(s68_link).is_symlink to be yes
+    expect BtopState.read_text_status(s68_link).ok to be no
+    expect BtopState.write_exclusive_file(s68_link, "x\n").ok to be no
+    expect BtopState.acquire_lock(s68_link, 11111, "s68-attacker", "tests/fixtures/proc").ok to be no
+    expect path.lstat(s68_link).is_symlink to be yes
+    expect files.read("tests/fixtures/proc/stat") to be s68_proc_before
+    // Exported numeric byte cap is fail-closed for Infinity as well.
+    set s68_inf to nothing
+    try
+        set s68_inf to 1.0 / 0.0
+    catch s68_inf_error
+        set s68_inf to nothing
+    end
+    if s68_inf is not nothing then
+        set s68_big to "A"
+        repeat 23 times
+            set s68_big to s68_big + s68_big
+        end
+        expect BtopState.state_text_within_byte_cap(s68_big, s68_inf) to be no
+    end
+end
