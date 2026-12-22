@@ -146,14 +146,16 @@ Redblue exposes no `chmod`, `umask`, or mode argument, so staging files inherit
 the process umask. app-miller fails closed whenever lstat metadata reports
 group/world mode bits, is invalid, or omits `mode` entirely: only a verified
 private mode (no group/other access bits) may pass, and any refusal removes
-its temporary file without replacing the target. Because this platform's
-`path.lstat` exposes no `mode` field, normal atomic named-output writes (`-o`)
-are refused with a "cannot verify output permissions" diagnostic and the
-result reports `mode_verified: no`; callers must wait for core mode metadata or
-a chmod/umask/mode API to enable named atomic output. Callers remain
-responsible for choosing trusted output directories and for sandboxing
-untrusted inputs; app-miller is not a sandbox and does not prevent reading
-files the process is allowed to read.
+its temporary file without replacing the target. When lstat omits `mode`,
+app-miller verifies the process umask from `/proc/self/status` and accepts only
+a mask that strips all group and other access bits (for example `077`).
+Because this platform's `path.lstat` exposes no `mode` field, under the default
+`022` umask normal atomic named-output writes (`-o`) are refused with a
+"cannot verify output permissions" diagnostic and the result reports
+`mode_verified: no`; running with a restrictive umask such as `077` enables
+named atomic output. Callers remain responsible for choosing trusted output
+directories and for sandboxing untrusted inputs; app-miller is not a sandbox
+and does not prevent reading files the process is allowed to read.
 
 Diagnostics are single-line, control-character-escaped and truncated to a
 bounded length, so untrusted field or path bytes cannot forge log lines or

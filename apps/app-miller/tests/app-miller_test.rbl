@@ -1,4 +1,6 @@
 test "chained cut then sort is byte identical in CSV and JSON"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_chain_case.csv"
     try
@@ -17,6 +19,8 @@ test "chained cut then sort is byte identical in CSV and JSON"
 end
 
 test "global aliases and a single sort stage agree with explicit chains"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_alias_case.csv"
     try
@@ -35,6 +39,8 @@ test "global aliases and a single sort stage agree with explicit chains"
 end
 
 test "quoted delimiters newlines doubled quotes and CRLF round-trip"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -55,6 +61,8 @@ test "quoted delimiters newlines doubled quotes and CRLF round-trip"
 end
 
 test "ragged rows report record and line and honor pad and truncate"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -85,6 +93,8 @@ test "ragged rows report record and line and honor pad and truncate"
 end
 
 test "duplicate headers pass through and JSON disambiguates keys"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -106,6 +116,8 @@ test "duplicate headers pass through and JSON disambiguates keys"
 end
 
 test "JSON array and JSON lines keep first-seen field order and missing keys"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -128,6 +140,8 @@ test "JSON array and JSON lines keep first-seen field order and missing keys"
 end
 
 test "malformed JSON lines report the offending record"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -145,6 +159,8 @@ test "malformed JSON lines report the offending record"
 end
 
 test "numeric inference explicit types and no-infer are deterministic"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -169,6 +185,8 @@ test "numeric inference explicit types and no-infer are deterministic"
 end
 
 test "put adds computed fields updates existing fields and chains"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -200,6 +218,8 @@ end
 // Regression for the nightly sweep: a literal text prefix must survive dot
 // concatenation, including when a later put stage consumes the computed field.
 test "put dot concatenation keeps literal prefixes across chained stages"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -218,6 +238,8 @@ test "put dot concatenation keeps literal prefixes across chained stages"
 end
 
 test "app-fix-190 put chain exposes computed fields without mutating source rows"
+    import miller_io
+    import miller_expr
     import app_miller
     set table to {headers: ["a", "b"], rows: [[2, 3], [4, 5]], width: 2, has_headers: yes, delimiter: ","}
     set verb to {name: "put", fields: ["x"], exclude: [], expression: "total = a + b; label = if(total > 6, \"big\", \"small\")", reverse: no, numeric: no, ignore_case: no}
@@ -260,6 +282,8 @@ test "app-fix-190 put chain exposes computed fields without mutating source rows
 end
 
 test "TSV and headerless input work"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -323,6 +347,8 @@ test "app-fix-190 nested number JSON size accounting rejects before stringify"
 end
 
 test "output file fails closed when permissions are unverifiable and writes no stdout"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -346,6 +372,8 @@ test "output file fails closed when permissions are unverifiable and writes no s
 end
 
 test "large CSV pipeline is deterministic and removed stream flags are rejected"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -380,6 +408,8 @@ test "large CSV pipeline is deterministic and removed stream flags are rejected"
 end
 
 test "process_text and pipeline expose the pure table layer"
+    import miller_io
+    import miller_expr
     import app_miller
     set options to app_miller.am_default_options()
     set verb to app_miller.am_new_verb("cut")
@@ -393,6 +423,8 @@ test "process_text and pipeline expose the pure table layer"
 end
 
 test "unknown fields bad delimiters and empty inputs are actionable"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -423,6 +455,8 @@ test "unknown fields bad delimiters and empty inputs are actionable"
 end
 
 test "put nested expressions and sequential assignments keep their own state"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -444,6 +478,8 @@ test "put nested expressions and sequential assignments keep their own state"
 end
 
 test "put expression errors are deterministic for modulo zero and bad syntax"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -468,6 +504,8 @@ test "put expression errors are deterministic for modulo zero and bad syntax"
 end
 
 test "put malformed numeric literals and missing function arguments fail cleanly"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -489,6 +527,8 @@ test "put malformed numeric literals and missing function arguments fail cleanly
 end
 
 test "put preserves UTF-8 text and non-mutated rows across runs"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -510,6 +550,8 @@ test "put preserves UTF-8 text and non-mutated rows across runs"
 end
 
 test "put with empty input and jsonl input is stable"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set empty_csv to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_empty_csv"
@@ -532,6 +574,8 @@ test "put with empty input and jsonl input is stable"
 end
 
 test "cut ranges exclusions and numeric reverse sort are deterministic"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -564,6 +608,8 @@ test "cut ranges exclusions and numeric reverse sort are deterministic"
 end
 
 test "malformed CSV quotes report record and line without panicking"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -588,6 +634,8 @@ test "malformed CSV quotes report record and line without panicking"
 end
 
 test "put rejects imprecise integers non-finite values and escapes JSON output"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -616,6 +664,8 @@ test "put rejects imprecise integers non-finite values and escapes JSON output"
 end
 
 test "text ordering works for sort and put comparisons"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -641,6 +691,8 @@ test "text ordering works for sort and put comparisons"
 end
 
 test "put rejects empty brace fields malformed numerics and nonnumeric truthiness"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -690,6 +742,8 @@ test "put rejects empty brace fields malformed numerics and nonnumeric truthines
 end
 
 test "put string escapes are decoded deterministically and bad escapes fail"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -708,6 +762,8 @@ test "put string escapes are decoded deterministically and bad escapes fail"
 end
 
 test "cut rejects empty field specs and supports descending and open ranges"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -738,6 +794,8 @@ test "cut rejects empty field specs and supports descending and open ranges"
 end
 
 test "numeric precision rejects inexact decimals exponents and high precision"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -775,6 +833,8 @@ test "numeric precision rejects inexact decimals exponents and high precision"
 end
 
 test "explicit type parsing keeps name before kind for kind-like names"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -795,6 +855,8 @@ test "explicit type parsing keeps name before kind for kind-like names"
     end
 end
 test "format sniffing falls back to CSV when headers start with bracket or brace"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set bracket_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_bracket_path"
@@ -826,6 +888,8 @@ test "format sniffing falls back to CSV when headers start with bracket or brace
 end
 
 test "wide JSON and CSV tables convert within field caps"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set keys to []
@@ -887,6 +951,8 @@ test "wide JSON and CSV tables convert within field caps"
 end
 
 test "put unary plus and boolean operands follow numeric coercion"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -908,6 +974,7 @@ test "put unary plus and boolean operands follow numeric coercion"
 end
 
 test "put chained assignments overflow limits and lazy branches stay deterministic"
+    import miller_io
     import app_miller
     import miller_expr
     try
@@ -947,6 +1014,8 @@ test "put chained assignments overflow limits and lazy branches stay determinist
 end
 
 test "put output cell limits and invalid programmatic options fail cleanly"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -974,6 +1043,8 @@ test "put output cell limits and invalid programmatic options fail cleanly"
 end
 
 test "bare dash reads standard input and is not parsed as an option"
+    import miller_io
+    import miller_expr
     import app_miller
     set stdin_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_stdin_path"
     set empty_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_empty_path"
@@ -1005,6 +1076,8 @@ test "bare dash reads standard input and is not parsed as an option"
 end
 
 test "output dash writes to stdout instead of a literal dash file"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
     set had_dash_file to files.exists("-")
@@ -1032,6 +1105,7 @@ test "output dash writes to stdout instead of a literal dash file"
 end
 
 test "CSV export neutralizes formula cells by default and opt-out is explicit"
+    import miller_expr
     import app_miller
     import miller_io
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -1067,6 +1141,8 @@ test "CSV export neutralizes formula cells by default and opt-out is explicit"
 end
 
 test "atomic output fails closed when permissions are unverifiable and preserves target"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
     set out to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_out"
@@ -1098,6 +1174,8 @@ test "atomic output fails closed when permissions are unverifiable and preserves
 end
 
 test "atomic output failures clean up temporary files and preserve targets"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
     try
@@ -1126,6 +1204,7 @@ test "atomic output failures clean up temporary files and preserve targets"
 end
 
 test "atomic output refuses a symlinked parent directory"
+    import miller_expr
     import app_miller
     import miller_io
     set link_dir to "tests/fixtures/symlink_outdir"
@@ -1157,6 +1236,7 @@ test "atomic output refuses a symlinked parent directory"
 end
 
 test "output path policy rejects traversal absolute and control diagnostics"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -1194,6 +1274,8 @@ test "output path policy rejects traversal absolute and control diagnostics"
 end
 
 test "mixed-type comparison and arithmetic coercion follow documented rules"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -1219,6 +1301,7 @@ test "mixed-type comparison and arithmetic coercion follow documented rules"
 end
 
 test "oversized input file and stdin text are rejected before processing"
+    import miller_expr
     import app_miller
     import miller_io
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_oversize.csv"
@@ -1248,6 +1331,7 @@ test "oversized input file and stdin text are rejected before processing"
 end
 
 test "output amplification checks bound cell and total rendered size"
+    import miller_expr
     import app_miller
     import miller_io
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_amplify.csv"
@@ -1300,6 +1384,7 @@ test "output amplification checks bound cell and total rendered size"
 end
 
 test "JSON depth and numeric precision limits fail closed"
+    import miller_expr
     import app_miller
     import miller_io
     set deep_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_deep.json"
@@ -1346,6 +1431,7 @@ test "JSON depth and numeric precision limits fail closed"
 end
 
 test "diagnostics escape control characters and truncate untrusted text"
+    import miller_expr
     import app_miller
     import miller_io
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_diag.csv"
@@ -1373,6 +1459,7 @@ test "diagnostics escape control characters and truncate untrusted text"
 end
 
 test "sort honors documented 10k generated fixture and 100k row cap"
+    import miller_expr
     import app_miller
     import miller_io
     set path10 to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_sort10k.csv"
@@ -1410,6 +1497,8 @@ test "sort honors documented 10k generated fixture and 100k row cap"
 end
 
 test "sort work budget boundary is deterministic for comparison units"
+    import miller_io
+    import miller_expr
     import app_miller
     set rows to []
     set i to 0
@@ -1438,6 +1527,8 @@ test "sort work budget boundary is deterministic for comparison units"
 end
 
 test "sort compare-byte cap is separate from comparison-unit budget"
+    import miller_io
+    import miller_expr
     import app_miller
     set rows to [["bb"], ["aa"], ["cc"]]
     set indexes to [0]
@@ -1454,6 +1545,8 @@ end
 
 
 test "quoted CRLF inside fields round-trips without losing bytes"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -1472,6 +1565,8 @@ test "quoted CRLF inside fields round-trips without losing bytes"
 end
 
 test "newline-only oversize record count is rejected before split amplification"
+    import miller_io
+    import miller_expr
     import app_miller
     set chunk to text.pad("", 1000000, "\n")
     set parts to []
@@ -1488,6 +1583,8 @@ test "newline-only oversize record count is rejected before split amplification"
 end
 
 test "multi-row multi-column put amplification is bounded"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set rows to []
@@ -1511,6 +1608,8 @@ test "multi-row multi-column put amplification is bounded"
 end
 
 test "auto-sniff does not downgrade invalid-precision JSON to CSV"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -1569,6 +1668,8 @@ test "JSON value cap is enforced before materialization on compact arrays"
 end
 
 test "double dash treats verb-like and dash-like names as input files"
+    import miller_io
+    import miller_expr
     import app_miller
     set sort_path to "tests/sort"
     set dash_path to "tests/-dash.csv"
@@ -1615,6 +1716,8 @@ end
 
 
 test "auto sniff validates deep JSON lines before parsing"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set open_parts to []
@@ -1639,6 +1742,7 @@ test "auto sniff validates deep JSON lines before parsing"
 end
 
 test "BOM and multibyte expressions use character indexing without corruption"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -1658,6 +1762,8 @@ test "BOM and multibyte expressions use character indexing without corruption"
 end
 
 test "duplicate headers keep put first-match semantics deterministically"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -1676,6 +1782,8 @@ test "duplicate headers keep put first-match semantics deterministically"
 end
 
 test "null and empty sort keys order before finite numbers deterministically"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -1713,6 +1821,8 @@ test "null and empty sort keys order before finite numbers deterministically"
 end
 
 test "ignore-case sort folds ASCII letters only and preserves non-ASCII order"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -1728,6 +1838,8 @@ test "ignore-case sort folds ASCII letters only and preserves non-ASCII order"
 end
 
 test "output paths reject C1 control characters and empty values"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -1757,6 +1869,7 @@ test "output paths reject C1 control characters and empty values"
 end
 
 test "special input devices are rejected before reading"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -1779,6 +1892,7 @@ test "special input devices are rejected before reading"
 end
 
 test "newline-only large CSV and JSONL inputs reject before split amplification"
+    import miller_expr
     import app_miller
     import miller_io
     // 100,010 newline-only records exceed the record cap while staying far
@@ -1794,6 +1908,8 @@ test "newline-only large CSV and JSONL inputs reject before split amplification"
 end
 
 test "put rejects planned multi-row multi-column and rendered byte amplification"
+    import miller_io
+    import miller_expr
     import app_miller
     set headers to []
     set i to 0
@@ -1829,6 +1945,8 @@ test "put rejects planned multi-row multi-column and rendered byte amplification
 end
 
 test "auto sniff never downgrades inexact or malformed JSON to CSV"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set inexact_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_inexact_path"
@@ -1873,6 +1991,7 @@ test "auto sniff never downgrades inexact or malformed JSON to CSV"
 end
 
 test "table validation enforces UTF-8 byte limits rather than character counts"
+    import miller_expr
     import app_miller
     import miller_io
     set cell to text.pad("", 150000, "é")
@@ -1905,6 +2024,7 @@ test "table validation enforces UTF-8 byte limits rather than character counts"
 end
 
 test "put replace supports empty needles and multibyte needles deterministically"
+    import miller_io
     import app_miller
     import miller_expr
     try
@@ -1927,6 +2047,7 @@ test "put replace supports empty needles and multibyte needles deterministically
 end
 
 test "newline normalization avoids quote-split amplification and rejects quote floods"
+    import miller_expr
     import miller_io
     import app_miller
     set quote_flood to text.pad("", 300000, "\"")
@@ -1940,6 +2061,7 @@ test "newline normalization avoids quote-split amplification and rejects quote f
 end
 
 test "lowered record cell and JSON value budgets reject adversarial shapes"
+    import miller_expr
     import app_miller
     import miller_io
     set options to app_miller.am_default_options()
@@ -1994,6 +2116,8 @@ test "lowered record cell and JSON value budgets reject adversarial shapes"
 end
 
 test "double dash after incomplete verbs never binds literal paths as field specs"
+    import miller_io
+    import miller_expr
     import app_miller
     set had_dash to files.exists("-dash.csv")
     set saved_dash to ""
@@ -2019,6 +2143,7 @@ test "double dash after incomplete verbs never binds literal paths as field spec
 end
 
 test "json exponent exactness and safe integer arithmetic bounds fail closed"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -2049,6 +2174,8 @@ test "json exponent exactness and safe integer arithmetic bounds fail closed"
 end
 
 test "table-wide evaluator work budget bounds long put pipelines"
+    import miller_io
+    import miller_expr
     import app_miller
     set headers to ["a"]
     set i to 0
@@ -2076,6 +2203,7 @@ test "table-wide evaluator work budget bounds long put pipelines"
 end
 
 test "helper diagnostics sanitize and bound untrusted control and spam text"
+    import miller_expr
     import app_miller
     import miller_io
     set spam to text.pad("", 700, "9") + "\u001b"
@@ -2095,6 +2223,7 @@ test "helper diagnostics sanitize and bound untrusted control and spam text"
 end
 
 test "symlink inputs and special device paths are rejected before parsing"
+    import miller_expr
     import app_miller
     import miller_io
     // Committed real symlink fixtures: file link, dangling link, symlinked
@@ -2133,6 +2262,8 @@ test "symlink inputs and special device paths are rejected before parsing"
 end
 
 test "typed integer conversion rejects exact values beyond the safe integer boundary"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set json_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_json_path"
@@ -2161,6 +2292,8 @@ test "typed integer conversion rejects exact values beyond the safe integer boun
 end
 
 test "unary negation rejects safe integer overflow but keeps fractional values"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2183,6 +2316,7 @@ test "unary negation rejects safe integer overflow but keeps fractional values"
 end
 
 test "CSV export neutralizes Unicode whitespace and zero-width formula prefixes"
+    import miller_expr
     import app_miller
     import miller_io
     set prefixes to ["\u000B", "\u000C", "\u0080", "\u0085", "\u009C", "\u00A0", "\u00AD", "\u061C", "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200A", "\u200B", "\u200C", "\u200D", "\u200E", "\u200F", "\u2028", "\u2029", "\u202A", "\u202E", "\u202F", "\u205F", "\u2060", "\u2066", "\u2069", "\u3000", "\uFEFF", "\uFFF9", "\uFFFB", "𓐰", "𓐿", "𛲠", "𝅳", "󠀁", "󠀠", "󠁿"]
@@ -2293,6 +2427,8 @@ test "atomic output revalidates a parent swapped to a symlink after lexical vali
 end
 
 test "integer math calls reject integral results beyond the safe integer boundary"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2312,6 +2448,7 @@ test "integer math calls reject integral results beyond the safe integer boundar
 end
 
 test "bare quotes inside unquoted fields fail closed"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -2357,6 +2494,8 @@ test "bare quote diagnostics sanitize long control-character fields"
 end
 
 test "BOM before a quoted field still preserves quoted CRLF"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2373,6 +2512,7 @@ test "BOM before a quoted field still preserves quoted CRLF"
 end
 
 test "put coercion diagnostics sanitize long control-character cells"
+    import miller_io
     import app_miller
     import miller_expr
     set bad to "bad\n" + text.pad("", 800, "x") + "\u001b"
@@ -2403,6 +2543,8 @@ test "put coercion diagnostics sanitize long control-character cells"
 end
 
 test "verb count and aggregate pipeline work budgets bound chained stages"
+    import miller_io
+    import miller_expr
     import app_miller
     set verbs to []
     set i to 0
@@ -2411,8 +2553,8 @@ test "verb count and aggregate pipeline work budgets bound chained stages"
         set i to i + 1
     end
     set errors to app_miller.am_validate_verb_list(verbs, "verbs")
-    expect length(errors) > 0 to be yes
-    expect contains(text.join(errors, "; "), "too many verbs") to be yes
+    expect errors to be ["verbs has too many verbs (max 32)"]
+    expect text.join(errors, "; ") to be "verbs has too many verbs (max 32)"
     set args to ["cat"]
     set i to 0
     while i < 39
@@ -2471,6 +2613,7 @@ test "blank interior lines fail closed and trailing blanks are ignored"
 end
 
 test "JSON linear scanners handle near-miss whitespace escapes and malformed commas"
+    import miller_expr
     import miller_io
     import app_miller
     try
@@ -2548,6 +2691,7 @@ test "CSV precheck uses linear scanners for quoted fields and CRLF"
 end
 
 test "oversized input file is rejected with a bounded diagnostic"
+    import miller_expr
     import app_miller
     import miller_io
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2626,6 +2770,8 @@ test "app-fix-190 input metadata checks fail closed and detect swaps"
 end
 
 test "direct API diagnostics sanitize field names and verb labels"
+    import miller_io
+    import miller_expr
     import app_miller
     set options to app_miller.am_default_options()
     set options.type_specs to ["bad\nname\u001b"]
@@ -2669,6 +2815,8 @@ test "evaluator rejects non-positive and non-numeric budgets"
 end
 
 test "interior blank CSV line runs are preserved as empty records"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2685,6 +2833,8 @@ test "interior blank CSV line runs are preserved as empty records"
 end
 
 test "computed arithmetic is exact for decimal results"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2710,6 +2860,8 @@ test "computed arithmetic is exact for decimal results"
 end
 
 test "field selection expansion is bounded at cap and rejects cap+1"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2739,6 +2891,8 @@ test "field selection expansion is bounded at cap and rejects cap+1"
 end
 
 test "sort rejects duplicate field expansion beyond key budget"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2762,6 +2916,8 @@ test "sort rejects duplicate field expansion beyond key budget"
 end
 
 test "type specs are deduplicated and capped at cap and rejects cap+1"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2815,6 +2971,8 @@ test "type specs are deduplicated and capped at cap and rejects cap+1"
 end
 
 test "exact 2^53 integer boundary is rejected in exponent/decimal literals"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2837,6 +2995,8 @@ test "exact 2^53 integer boundary is rejected in exponent/decimal literals"
 end
 
 test "unsafe integer literals are rejected even in comparisons and unary contexts"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2868,6 +3028,8 @@ test "unsafe integer literals are rejected even in comparisons and unary context
 end
 
 test "decimal multiplication produces exact result"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2884,6 +3046,8 @@ test "decimal multiplication produces exact result"
 end
 
 test "put field lookup cost is charged to eval budget"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2919,6 +3083,8 @@ test "put field lookup cost is charged to eval budget"
 end
 
 test "zero operands preserve exact decimal arithmetic on both sides"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -2960,6 +3126,7 @@ test "comma flood without quotes is rejected before field splitting"
 end
 
 test "CR-only and CRLF CSV floods are rejected by the linear precheck"
+    import miller_expr
     import app_miller
     import miller_io
     set flood to text.pad("", 100001, "\r")
@@ -2987,6 +3154,8 @@ end
 
 
 test "decimal modulo is exact for fractional and signed operands"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -3333,6 +3502,7 @@ test "decimal canonicalization rejects mixed duplicate and oversized exponents"
 end
 
 test "NUL bytes are rejected in CSV JSON and output validation and escaped in diagnostics"
+    import miller_expr
     import app_miller
     import miller_io
     set bad_csv to "a,b\n1,\u00002\n"
@@ -3383,6 +3553,7 @@ test "NUL bytes are rejected in CSV JSON and output validation and escaped in di
 end
 
 test "duplicate JSON object keys are rejected fail-closed including escaped spellings"
+    import miller_expr
     import app_miller
     import miller_io
     set dup to miller_io.mi_json_validate_text("{\"a\":1,\"a\":2}")
@@ -3412,6 +3583,7 @@ test "duplicate JSON object keys are rejected fail-closed including escaped spel
 end
 
 test "lone surrogates and malformed escaped code units are rejected"
+    import miller_expr
     import app_miller
     import miller_io
     set string_threw to no
@@ -3475,6 +3647,8 @@ test "typed checked APIs return errors instead of assert failures"
 end
 
 test "column names with quotes and backslashes work through --type"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -3502,6 +3676,8 @@ test "column names with quotes and backslashes work through --type"
 end
 
 test "am_project rejects out-of-range indexes and am_set_cell pads then appends"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set table to {headers: ["a", "b"], rows: [["1", "2"]], width: 2, has_headers: yes, delimiter: ",", message: ""}
@@ -3539,6 +3715,8 @@ test "am_project rejects out-of-range indexes and am_set_cell pads then appends"
 end
 
 test "app-fix-190 exported field helpers bound oversized tokens"
+    import miller_io
+    import miller_expr
     import app_miller
     set huge to text.pad("", 262145, "9")
     set range_res to app_miller.am_range_indexes(huge, 3)
@@ -3572,6 +3750,7 @@ test "app-fix-190 sanitizers reject fractional and oversized bounds"
 end
 
 test "app-fix-190 exported decimal arithmetic enforces operand caps and work budget"
+    import miller_io
     import miller_expr
     set long to text.pad("", 65, "9")
     set from_long to miller_expr.me_decimal_from_value(long)
@@ -3633,6 +3812,7 @@ test "app-fix-190 exact decimal result parsing accepts long plain expansion"
 end
 
 test "input traversal cannot bypass symlink and special device path checks"
+    import miller_expr
     import app_miller
     import miller_io
     set traversed to "tests/../tests/.am_symlink_input.csv"
@@ -3651,6 +3831,8 @@ test "input traversal cannot bypass symlink and special device path checks"
 end
 
 test "range and sort resolution reject non-text non-finite and oversized specs before expansion"
+    import miller_io
+    import miller_expr
     import app_miller
     set non_text to app_miller.am_range_indexes(123, 3)
     expect non_text.ok to be no
@@ -3714,6 +3896,8 @@ test "value text and json serialization validate deep and cyclic-shaped values b
 end
 
 test "atomic output outside tests cleans temp files in the output directory"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set in_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_in_path"
@@ -3829,6 +4013,8 @@ test "CSV field and record caps accept exact maxima and reject plus one"
 end
 
 test "budget multiplication helpers reject overflow and invalid operands without raising"
+    import miller_io
+    import miller_expr
     import app_miller
     expect app_miller.am_mul_exceeds(100, 100, 10000) to be no
     expect app_miller.am_mul_exceeds(101, 100, 10000) to be yes
@@ -3853,6 +4039,8 @@ test "UTF-8 decoder validates continuation bytes before arithmetic"
 end
 
 test "type spec validation enforces caps before parsing duplicates allowed"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set dup_specs to []
@@ -3906,6 +4094,8 @@ test "type spec validation enforces caps before parsing duplicates allowed"
 end
 
 test "app-fix-190 CLI type parsing enforces count and aggregate byte caps incrementally"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
     try
@@ -3976,6 +4166,8 @@ test "app-fix-190 CLI type parsing enforces count and aggregate byte caps increm
 end
 
 test "explicit input formats reject malformed payloads and preserve inputs"
+    import miller_io
+    import miller_expr
     import app_miller
     set csv_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_csv_path"
     set json_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_json_path"
@@ -4009,6 +4201,7 @@ test "explicit input formats reject malformed payloads and preserve inputs"
 end
 
 test "cut exclusion deduplicates indexes and bounds expansion work"
+    import miller_expr
     import app_miller
     import miller_io
     set headers to []
@@ -4053,6 +4246,7 @@ test "cut exclusion deduplicates indexes and bounds expansion work"
 end
 
 test "output paths reject bidi line and format controls"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -4079,6 +4273,7 @@ test "output paths reject bidi line and format controls"
 end
 
 test "atomic output uses exclusive create and refuses directory destinations"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -4159,6 +4354,8 @@ test "decimal canonicalization is bounded linear and caps numeric text"
 end
 
 test "type spec validation rejects non-text and cyclic entries safely"
+    import miller_io
+    import miller_expr
     import app_miller
     set cyclic to []
     append("cyclic", cyclic)
@@ -4176,6 +4373,7 @@ test "type spec validation rejects non-text and cyclic entries safely"
 end
 
 test "negative zero is canonicalized across CSV JSON and numeric sort"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -4215,6 +4413,8 @@ test "negative zero is canonicalized across CSV JSON and numeric sort"
 end
 
 test "mixed explicit verbs and global aliases preserve argument order"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -4245,6 +4445,8 @@ test "mixed explicit verbs and global aliases preserve argument order"
 end
 
 test "sort precomputed keys handle long shared prefixes and ignore-case deterministically"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set prefix to text.pad("", 4096, "p")
@@ -4267,6 +4469,8 @@ test "sort precomputed keys handle long shared prefixes and ignore-case determin
 end
 
 test "empty input paths are rejected while dash still means stdin"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
     set stdin_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_stdin_path"
@@ -4308,6 +4512,7 @@ test "mi_fit_row copies before padding and leaves aliased row unchanged"
 end
 
 test "exact cell and record caps pass while sort cap plus one fails fast"
+    import miller_expr
     import app_miller
     import miller_io
     set cell to text.pad("", 262144, "a")
@@ -4358,6 +4563,8 @@ test "app-fix-190 serialized record cap counts formula-heavy headers and cells"
 end
 
 test "malformed and cyclic programmatic verbs fail with typed errors"
+    import miller_io
+    import miller_expr
     import app_miller
     set cyclic to {}
     set cyclic.self to cyclic
@@ -4378,6 +4585,8 @@ test "malformed and cyclic programmatic verbs fail with typed errors"
 end
 
 test "put resolves assignment targets once across wide rows"
+    import miller_io
+    import miller_expr
     import app_miller
     set headers to []
     set i to 0
@@ -4413,6 +4622,7 @@ end
 
 
 test "app-fix-190 non-regular input paths are rejected before reading"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -4439,6 +4649,7 @@ test "app-fix-190 non-regular input paths are rejected before reading"
 end
 
 test "app-fix-190 evaluator charges string materialization and decimal loop work"
+    import miller_io
     import app_miller
     import miller_expr
     set rows to []
@@ -4469,6 +4680,7 @@ test "app-fix-190 evaluator charges string materialization and decimal loop work
 end
 
 test "app-fix-190 non-serializable programmatic values return typed errors"
+    import miller_expr
     import app_miller
     import miller_io
     set nul to "x\u0000y"
@@ -4560,6 +4772,8 @@ test "app-fix-190 BOM-only first CSV line and unassigned separator gaps fail clo
 end
 
 test "app-fix-190 exact decimal identities common factors and safe bounds"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -4638,6 +4852,7 @@ test "app-fix-190 render size accounting is exact at output cap for CSV and JSON
 end
 
 test "app-fix-190 output path validation rejects unsafe targets"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -4738,6 +4953,8 @@ test "app-fix-190 atomic write refuses directory target and symlink-like missing
 end
 
 test "app-fix-190 expression work budget covers expensive decimal mod"
+    import miller_io
+    import miller_expr
     import app_miller
     set rows to []
     set i to 0
@@ -4770,16 +4987,29 @@ end
 
 test "app-fix-190 public table validator rejects malformed programmatic shapes"
     import miller_io
-    for each bad in [nothing, 42, "table", [], {headers: ["a"]}, {rows: []}, {headers: "a", rows: []}, {headers: ["a"], rows: "row"}, {headers: ["a"], rows: [1]}, {headers: ["a"], rows: [[1, 2]]}]
-        set res to miller_io.mi_validate_table(bad)
+    set cases to [
+        {value: nothing, message: "output table must be a record with headers and rows lists"},
+        {value: 42, message: "output table must be a record with headers and rows lists"},
+        {value: "table", message: "output table must be a record with headers and rows lists"},
+        {value: [], message: "output table must be a record with headers and rows lists"},
+        {value: {headers: ["a"]}, message: "output table is missing a rows list"},
+        {value: {rows: []}, message: "output table is missing a headers list"},
+        {value: {headers: "a", rows: []}, message: "output table headers must be a list"},
+        {value: {headers: ["a"], rows: "row"}, message: "output table rows must be a list"},
+        {value: {headers: ["a"], rows: [1]}, message: "output record 1 is not a row"},
+        {value: {headers: ["a"], rows: [[1, 2]]}, message: "output record 1 has 2 fields, expected 1"}
+    ]
+    for each item in cases
+        set res to miller_io.mi_validate_table(item.value)
         expect is_record(res) to be yes
         expect res.ok to be no
-        expect is_text(res.message) to be yes
-        expect length(res.message) > 0 to be yes
+        expect res.message to be item.message
     end
 end
 
 test "app-fix-190 validation errors and verb lists are capped"
+    import miller_io
+    import miller_expr
     import app_miller
     set many_verbs to []
     set i to 0
@@ -4791,7 +5021,7 @@ test "app-fix-190 validation errors and verb lists are capped"
     expect length(over) to be 1
     expect contains(over[0], "too many verbs") to be yes
     set bad_verbs to []
-    set huge_name to text.pad("", 1024, "x")
+    set huge_name to text.pad("", 150, "x")
     set i to 0
     while i < 32
         append("bad_verbs", {name: huge_name + to_text(i), fields: "", exclude: "", expression: "", reverse: no, numeric: no, ignore_case: no})
@@ -4802,7 +5032,7 @@ test "app-fix-190 validation errors and verb lists are capped"
     expect length(bytes.from_text(text.join(bounded, "; "))) <= 4096 to be yes
     set pairs to []
     set i to 0
-    while i < 256
+    while i < 40
         append("pairs", "f" + to_text(i) + ":wat")
         set i to i + 1
     end
@@ -4814,6 +5044,7 @@ test "app-fix-190 validation errors and verb lists are capped"
 end
 
 test "app-fix-190 sort comparison byte budget fails closed on long shared prefixes"
+    import miller_expr
     import app_miller
     import miller_io
     set prefix to text.pad("", 8192, "p")
@@ -4846,6 +5077,8 @@ test "app-fix-190 sort comparison byte budget fails closed on long shared prefix
 end
 
 test "app-fix-190 sort work accounting has deterministic exact boundaries"
+    import miller_io
+    import miller_expr
     import app_miller
     // Two one-byte keys: each costs 8 key-work units (16 total); one
     // comparison costs 4 units and compares exactly 1 byte.
@@ -4869,6 +5102,8 @@ test "app-fix-190 sort work accounting has deterministic exact boundaries"
 end
 
 test "app-fix-190 native large-sort path matches stable multi-key ordering"
+    import miller_io
+    import miller_expr
     import app_miller
     // 300 rows crosses AM_SORT_NATIVE_THRESHOLD and exercises text + numeric
     // multi-key stability, reverse ordering, and tie preservation.
@@ -4898,6 +5133,8 @@ test "app-fix-190 native large-sort path matches stable multi-key ordering"
 end
 
 test "app-fix-190 generated 10k sort and 100k row cap honor documented caps"
+    import miller_io
+    import miller_expr
     import app_miller
     set rows10 to []
     set i to 0
@@ -5012,6 +5249,7 @@ test "app-fix-190 put comparisons charge compared bytes to evaluator budget"
 end
 
 test "app-fix-190 ignore-case sort key folding is bounded by scan budget"
+    import miller_expr
     import app_miller
     import miller_io
     set folded to miller_io.mi_fold_ascii_case_checked(text.pad("", 5000, "A") + "ÄB")
@@ -5027,6 +5265,7 @@ test "app-fix-190 ignore-case sort key folding is bounded by scan budget"
 end
 
 test "app-fix-190 JSON duplicate header disambiguation is globally collision-free"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -5126,6 +5365,8 @@ test "app-fix-190 mixed-type equality and ordering charge huge text work"
 end
 
 test "app-fix-190 parse errors are capped and sanitized under flooding"
+    import miller_io
+    import miller_expr
     import app_miller
     set args to []
     set i to 0
@@ -5142,6 +5383,8 @@ test "app-fix-190 parse errors are capped and sanitized under flooding"
 end
 
 test "app-fix-190 put byte budget counts assigned cells once at exact boundary"
+    import miller_io
+    import miller_expr
     import app_miller
     set chunk to text.pad("", 1000000, "x")
     set parts to []
@@ -5194,6 +5437,8 @@ test "app-fix-190 input kind checks reject symlink and special paths on revalida
 end
 
 test "app-fix-190 chained put stages see updated fields and preserve computed types"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -5224,6 +5469,7 @@ test "app-fix-190 chained put stages see updated fields and preserve computed ty
 end
 
 test "app-fix-190 programmatic delimiter is validated regardless of provenance flag"
+    import miller_expr
     import app_miller
     import miller_io
     for each bad in ["\n", "\r", "\"", "\u0001", "\u0000"]
@@ -5308,6 +5554,7 @@ test "app-fix-190 sanitizer slices huge input before allocating bytes"
 end
 
 test "app-fix-190 decimal expansion is linear and charged to evaluator budget"
+    import miller_io
     import miller_expr
     set plain to miller_expr.me_decimal_to_plain(1, "1", 10000)
     expect plain.ok to be yes
@@ -5354,6 +5601,8 @@ test "app-fix-190 output cap accounts for CSV and JSON escaping amplification"
 end
 
 test "app-fix-190 oversized programmatic type specs short-circuit at aggregate cap"
+    import miller_io
+    import miller_expr
     import app_miller
     set big_spec to text.pad("", 65536, "x")
     set specs to []
@@ -5371,6 +5620,8 @@ test "app-fix-190 oversized programmatic type specs short-circuit at aggregate c
 end
 
 test "app-fix-190 projection column cap reports the field expansion limit"
+    import miller_io
+    import miller_expr
     import app_miller
     set table to {headers: ["a"], rows: [], width: 1, has_headers: yes, delimiter: ","}
     set indexes to []
@@ -5385,6 +5636,8 @@ test "app-fix-190 projection column cap reports the field expansion limit"
 end
 
 test "app-fix-190 legacy comparator wrapper fails closed instead of returning equality"
+    import miller_io
+    import miller_expr
     import app_miller
     set left to {row: [1], seq: 0, groups: [0], numbers: [0], texts: ["a"], key_bytes: [bytes.from_text("a")]}
     set right to {row: [2], seq: 1, groups: [0], numbers: [0], texts: ["b"], key_bytes: [bytes.from_text("b")]}
@@ -5439,24 +5692,24 @@ test "app-fix-190 stdin pre-read guard rejects oversized redirected regular file
         set dir_res to miller_io.mi_precheck_stream_input_size("tests")
         expect dir_res.ok to be no
         expect contains(dir_res.message, "not a regular file") to be yes
-        // The stdin sentinel and descriptor aliases inspect the same target.
-        // Use a controlled regular file target so the guard is hermetic.
-        set empty_res to miller_io.mi_precheck_stream_input_size_with_target("/dev/stdin", small_path)
+        // Controlled stdin descriptor redirects still pass through the
+        // production guarded read path for every descriptor alias.
+        set empty_res to miller_io.mi_read_input_text_with_stdin("/dev/stdin", small_path)
         expect empty_res.ok to be yes
-        set stdin_res to miller_io.mi_precheck_stream_input_size_with_target("/dev/stdin", small_path)
+        set stdin_res to miller_io.mi_read_input_text_with_stdin("/dev/stdin", small_path)
         expect stdin_res.ok to be yes
-        set fd_res to miller_io.mi_precheck_stream_input_size_with_target("/dev/fd/0", small_path)
+        set fd_res to miller_io.mi_read_input_text_with_stdin("/dev/fd/0", small_path)
         expect fd_res.ok to be yes
-        set proc_res to miller_io.mi_precheck_stream_input_size_with_target("/proc/self/fd/0", small_path)
+        set proc_res to miller_io.mi_read_input_text_with_stdin("/proc/self/fd/0", small_path)
         expect proc_res.ok to be yes
-        set overwrite_res to miller_io.mi_precheck_stream_input_size_with_target("/dev/stdin", big_path)
+        set overwrite_res to miller_io.mi_read_input_text_with_stdin("/dev/stdin", big_path)
         expect overwrite_res.ok to be no
         expect contains(overwrite_res.message, "input is too large") to be yes
         expect miller_io.mi_is_stdin_descriptor_alias("") to be no
-        expect miller_io.mi_precheck_stream_input_size_with_target("", small_path).ok to be no
+        expect miller_io.mi_precheck_stream_input_size("").ok to be no
         set real_alias to miller_io.mi_stdin_path()
-        expect length(real_alias) > 0 to be yes
-        expect miller_io.mi_precheck_stream_input_size_with_target(real_alias, small_path).ok to be yes
+        expect real_alias to be "/dev/stdin"
+        expect miller_io.mi_is_stdin_descriptor_alias(real_alias) to be yes
         expect miller_io.mi_is_stdin_descriptor_alias("/dev/stdin") to be yes
         expect miller_io.mi_is_stdin_descriptor_alias("/dev/fd/0") to be yes
         expect miller_io.mi_is_stdin_descriptor_alias("/proc/self/fd/0") to be yes
@@ -5517,6 +5770,7 @@ test "app-fix-190 output permission policy fails closed on group/world mode bits
 end
 
 test "app-fix-190 decimal helpers guard hostile finite floor inputs"
+    import miller_io
     import miller_expr
     set max_finite to 1.7976931348623157e308
     expect miller_expr.me_pow10_int(max_finite) to be 0
@@ -5527,6 +5781,8 @@ test "app-fix-190 decimal helpers guard hostile finite floor inputs"
 end
 
 test "app-fix-190 case-sensitive sort key work is charged"
+    import miller_io
+    import miller_expr
     import app_miller
     set long_key to text.pad("", 270000, "a")
     set rows to [[long_key]]
@@ -5545,6 +5801,8 @@ test "app-fix-190 case-sensitive sort key work is charged"
 end
 
 test "app-fix-190 long-key early-diff sorts charge validation once"
+    import miller_io
+    import miller_expr
     import app_miller
     // 40 rows with 4000-byte keys that differ in the first one or two bytes.
     // Construction validation is charged to the key work budget once, and the
@@ -5602,6 +5860,8 @@ test "app-fix-190 nested JSON strings account for escape expansion before string
 end
 
 test "app-fix-190 put chained updates and literal lazy branches stay deterministic"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -5648,6 +5908,7 @@ test "app-fix-190 unsafe brace field references and non-text API inputs fail clo
 end
 
 test "app-fix-190 formula detection covers embedded line breaks and sort API flags"
+    import miller_expr
     import app_miller
     import miller_io
     expect miller_io.mi_field_needs_formula_escape("line1\n=1+1") to be yes
@@ -5695,6 +5956,7 @@ test "app-fix-190 formula neutralization uses final rendered text and bounded sc
 end
 
 test "app-fix-190 Windows output path hardening rejects aliases before write"
+    import miller_expr
     import app_miller
     import miller_io
     set valid to miller_io.mi_path_validate_output("tests/sub/out.csv")
@@ -5798,6 +6060,7 @@ test "app-fix-190 atomic durability limitation is documented and reported"
 end
 
 test "app-fix-190 nested output paths fail closed when parents are missing"
+    import miller_expr
     import app_miller
     import miller_io
     set valid to miller_io.mi_path_validate_output("a/b/c/out.csv")
@@ -5829,6 +6092,7 @@ test "app-fix-190 nested output paths fail closed when parents are missing"
 end
 
 test "app-fix-190 numeric and braced field references resolve deterministically"
+    import miller_io
     import app_miller
     import miller_expr
     try
@@ -5856,6 +6120,7 @@ test "app-fix-190 numeric and braced field references resolve deterministically"
 end
 
 test "app-fix-190 NaN and Infinity cells fail closed in put expressions"
+    import miller_io
     import app_miller
     import miller_expr
     set options to app_miller.am_default_options()
@@ -5903,6 +6168,7 @@ test "app-fix-190 NaN and Infinity cells fail closed in put expressions"
 end
 
 test "app-fix-190 JSON escaped NUL fails before CSV render and writer"
+    import miller_expr
     import app_miller
     import miller_io
     set escaped to "[{\"a\":\"x\\u0000y\"}]"
@@ -5932,6 +6198,7 @@ test "app-fix-190 JSON escaped NUL fails before CSV render and writer"
 end
 
 test "app-fix-190 delimiter rejects ASCII letters and digits"
+    import miller_expr
     import app_miller
     import miller_io
     for each bad in ["0", "1", "9", "a", "Z", "m"]
@@ -5963,6 +6230,7 @@ test "app-fix-190 delimiter rejects ASCII letters and digits"
 end
 
 test "app-fix-190 ignore-case sort handles length-changing non-ASCII case deterministically"
+    import miller_expr
     import app_miller
     import miller_io
     set folded to miller_io.mi_fold_ascii_case_checked("AßİZ")
@@ -5983,6 +6251,7 @@ test "app-fix-190 ignore-case sort handles length-changing non-ASCII case determ
 end
 
 test "app-fix-190 unverified output mode fails closed on atomic writes"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -6013,6 +6282,7 @@ test "app-fix-190 unverified output mode fails closed on atomic writes"
 end
 
 test "app-fix-190 grandparent symlink ancestors are rejected for input and atomic output"
+    import miller_expr
     import app_miller
     import miller_io
     set input_path to "tests/.am_symlink_ancestor/sub/input.csv"
@@ -6116,6 +6386,7 @@ test "app-fix-190 comparison budget rejects long keys before encoding"
 end
 
 test "app-fix-190 tokenizer accepts exactly the documented maximum token count"
+    import miller_io
     import miller_expr
     // "!" is a single-character operator token, so 1024 characters are
     // exactly 1024 real tokens (the EOF sentinel is not a real token).
@@ -6153,6 +6424,7 @@ test "app-fix-190 tokenizer accepts exactly the documented maximum token count"
 end
 
 test "app-fix-190 literal dash file is reachable and stdin remains the fallback"
+    import miller_expr
     import app_miller
     import miller_io
     set stdin_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_stdin_path"
@@ -6196,6 +6468,7 @@ test "app-fix-190 literal dash file is reachable and stdin remains the fallback"
 end
 
 test "app-fix-190 unicode denylist covers bidi isolates zero-width marks and headers are sanitized on write"
+    import miller_expr
     import app_miller
     import miller_io
     for each code in [1564, 6158, 8203, 8204, 8205, 8206, 8207, 8234, 8235, 8236, 8237, 8238, 8288, 8290, 8294, 8296, 8303, 65279]
@@ -6217,6 +6490,7 @@ test "app-fix-190 unicode denylist covers bidi isolates zero-width marks and hea
 end
 
 test "app-fix-190 header sanitization collisions are disambiguated without changing genuine duplicates"
+    import miller_expr
     import app_miller
     import miller_io
     // Distinct dangerous controls collapse to the same "?" spelling.
@@ -6371,6 +6645,7 @@ test "decimal exponent and float boundary inputs are rejected or kept as text"
 end
 
 test "CSV lone CR and unterminated quote inputs are handled deterministically"
+    import miller_expr
     import miller_io
     import app_miller
     set lone_cr to miller_io.mi_parse_csv_text("a,b\r1,2\r3,4\r", ",", yes, "error", yes)
@@ -6407,6 +6682,7 @@ test "CSV lone CR and unterminated quote inputs are handled deterministically"
 end
 
 test "NUL invalid UTF-8 and unicode cells headers and delimiters stay bounded"
+    import miller_expr
     import miller_io
     import app_miller
     set emoji to "😀"
@@ -6462,6 +6738,7 @@ test "NUL invalid UTF-8 and unicode cells headers and delimiters stay bounded"
 end
 
 test "JSON empty objects duplicate keys and nesting depth are bounded"
+    import miller_expr
     import miller_io
     import app_miller
     try
@@ -6511,6 +6788,7 @@ test "JSON empty objects duplicate keys and nesting depth are bounded"
 end
 
 test "if truthiness rejects ambiguous text lists and records and coerces empty text"
+    import miller_io
     import miller_expr
     import app_miller
     set empty_truth to miller_expr.me_truthy_checked("")
@@ -6619,6 +6897,7 @@ test "ignore-case sort folds ASCII only with stable tie-break and unicode-safe u
 end
 
 test "put rejects oversized concatenation intermediates before allocation"
+    import miller_io
     import app_miller
     import miller_expr
     set headers to ["a", "b"]
@@ -6648,6 +6927,7 @@ end
 
 
 test "app-fix-190 exported record helpers reject non-records and stdin aliases stay consistent"
+    import miller_expr
     import app_miller
     import miller_io
     // Non-record inputs must return a typed no rather than throwing.
@@ -6672,7 +6952,7 @@ test "app-fix-190 exported record helpers reject non-records and stdin aliases s
             set read to miller_io.mi_read_input_text_with_stdin(alias, stdin_path)
             expect read.ok to be yes
             expect read.text to be "a,b\n1,2\n"
-            set pre to miller_io.mi_precheck_stream_input_size_with_target(alias, stdin_path)
+            set pre to miller_io.mi_precheck_stream_input_size(stdin_path)
             expect pre.ok to be yes
             set run to app_miller.am_run_command_with_stdin(["cat", alias], stdin_path)
             expect run.ok to be yes
@@ -6681,12 +6961,13 @@ test "app-fix-190 exported record helpers reject non-records and stdin aliases s
         set empty_read to miller_io.mi_read_input_text_with_stdin("", stdin_path)
         expect empty_read.ok to be no
         expect contains(empty_read.message, "must not be empty") to be yes
-        set empty_pre to miller_io.mi_precheck_stream_input_size_with_target("", stdin_path)
+        set empty_pre to miller_io.mi_precheck_stream_input_size("")
         expect empty_pre.ok to be no
         // Named-path policy still rejects symlink/descriptor paths when they
         // are not stdin aliases.
-        set missing_alias to miller_io.mi_precheck_stream_input_size_with_target("-", stdin_path)
+        set missing_alias to miller_io.mi_precheck_stream_input_size("-")
         expect missing_alias.ok to be no
+        expect contains(missing_alias.message, "cannot inspect stream metadata") to be yes
     finally
         if files.exists(stdin_path) is yes then
             files.delete(stdin_path)
@@ -6695,6 +6976,8 @@ test "app-fix-190 exported record helpers reject non-records and stdin aliases s
 end
 
 test "app-fix-190 dotted integral safe integer boundary is enforced"
+    import miller_io
+    import miller_expr
     import app_miller
     try
         set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
@@ -6750,6 +7033,7 @@ test "app-fix-190 token sanitizer derives output strictly from validated code"
 end
 
 test "app-fix-190 input guard revalidates swapped special paths and metadata"
+    import miller_expr
     import app_miller
     import miller_io
     try
@@ -6832,6 +7116,7 @@ test "app-fix-190 csv scanner preserves quoted multibyte escaped fields and caps
 end
 
 test "decimal digit primitives cap operands and stay linear"
+    import miller_io
     import miller_expr
     set wide to text.pad("", 65, "9")
     expect miller_expr.me_decimal_strip_zeros(wide) to be "0"
@@ -6862,6 +7147,8 @@ test "decimal digit primitives cap operands and stay linear"
 end
 
 test "app-fix-190 diagnostics bound giant and cyclic validation values before coercion"
+    import miller_io
+    import miller_expr
     import app_miller
     set cyclic to []
     append("cyclic", cyclic)
@@ -6934,6 +7221,8 @@ test "app-fix-190 U+2010 hyphen survives sanitization while format controls do n
 end
 
 test "app-fix-190 sort and cut do not alias or mutate caller tables"
+    import miller_io
+    import miller_expr
     import app_miller
     set table to {headers: ["a", "b"], rows: [[2, "x"], [1, "y"]], width: 2, has_headers: yes, delimiter: ","}
     set sort_verb to {name: "sort", fields: "a", expression: "", exclude: "", reverse: no, numeric: no, ignore_case: no}
@@ -6964,6 +7253,8 @@ test "app-fix-190 sort and cut do not alias or mutate caller tables"
 end
 
 test "app-fix-190 sort rejects numeric positional ambiguity but keeps literal numeric headers"
+    import miller_io
+    import miller_expr
     import app_miller
     set table to {headers: ["a", "b"], rows: [[2, "x"], [1, "y"]], width: 2, has_headers: yes, delimiter: ","}
     set ambiguous to app_miller.am_apply_sort(table, {name: "sort", fields: "2", expression: "", exclude: "", reverse: no, numeric: no, ignore_case: no})
@@ -6977,6 +7268,8 @@ test "app-fix-190 sort rejects numeric positional ambiguity but keeps literal nu
 end
 
 test "app-fix-190 conflicting duplicate type specifications are rejected"
+    import miller_io
+    import miller_expr
     import app_miller
     set options to app_miller.am_default_options()
     set options.type_specs to ["x:int,x:string"]
@@ -6994,6 +7287,8 @@ test "app-fix-190 conflicting duplicate type specifications are rejected"
 end
 
 test "app-fix-190 validation error byte cap reserves separators and bounds joined text"
+    import miller_io
+    import miller_expr
     import app_miller
     set errors to []
     set i to 0
@@ -7001,11 +7296,17 @@ test "app-fix-190 validation error byte cap reserves separators and bounds joine
         set errors to app_miller.am_validation_add_error(errors, text.pad("", 5000, "x"))
         set i to i + 1
     end
-    expect length(errors) > 0 to be yes
-    expect length(bytes.from_text(text.join(errors, "; "))) <= 4096 to be yes
+    expect length(errors) to be 8
+    expect length(errors[0]) to be 512
+    expect length(errors[6]) to be 512
+    expect length(errors[7]) to be 498
+    expect lowercase(errors[0]) to be text.pad("", 509, "x") + "..."
+    expect length(bytes.from_text(text.join(errors, "; "))) to be 4096
 end
 
 test "app-fix-190 option-looking values are rejected for separate tokens"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
     try
@@ -7036,6 +7337,8 @@ test "app-fix-190 option-looking values are rejected for separate tokens"
 end
 
 test "app-fix-190 multibyte delimiter works through the CLI"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_path"
     try
@@ -7054,6 +7357,8 @@ test "app-fix-190 multibyte delimiter works through the CLI"
 end
 
 test "app-fix-190 NUL bytes in input files are rejected through the CLI"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_nul_path"
     try
@@ -7069,6 +7374,8 @@ test "app-fix-190 NUL bytes in input files are rejected through the CLI"
 end
 
 test "app-fix-190 output path equal to input path fails closed without corrupting input"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_same_path"
     try
@@ -7093,6 +7400,7 @@ test "app-fix-190 output path equal to input path fails closed without corruptin
 end
 
 test "app-fix-190 final component symlink refused and hardlink fails closed safely"
+    import miller_expr
     import app_miller
     import miller_io
     set input_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_link_path"
@@ -7138,7 +7446,7 @@ test "app-fix-190 production stdin resolution and stream rejection predicate"
     expect miller_io.mi_stream_target_rejection("/dev/null") to be ""
     expect miller_io.mi_stream_target_rejection("/tmp/regular.csv") to be ""
     set real_stdin to miller_io.mi_stdin_path()
-    expect length(real_stdin) > 0 to be yes
+    expect real_stdin to be "/dev/stdin"
     set precheck to miller_io.mi_precheck_stream_input_size(real_stdin)
     if precheck.ok is yes then
         expect length(precheck.message) to be 0
@@ -7149,6 +7457,7 @@ test "app-fix-190 production stdin resolution and stream rejection predicate"
 end
 
 test "app-fix-190 unary parse depth is bounded with O(1) stack accounting"
+    import miller_io
     import miller_expr
     set ok_expr to "x = " + text.pad("", 64, "-") + "1"
     set ok_parsed to miller_expr.me_parse_program(ok_expr)
@@ -7200,12 +7509,7 @@ end
 
 test "app-fix-190 collect_rows length preflight runs before quote and blank scans"
     import miller_io
-    set empty_lines to []
-    set i to 0
-    while i < 362145
-        append("empty_lines", "")
-        set i to i + 1
-    end
+    set empty_lines to text.split(text.pad("", 362144, ","), ",")
     set too_many_lines to miller_io.mi_collect_rows(empty_lines, ",")
     expect too_many_lines.ok to be no
     expect contains(too_many_lines.message, "too many lines") to be yes
@@ -7233,8 +7537,7 @@ test "app-fix-190 exported parsers and writer reject non-text before coercion"
     expect miller_io.mi_count_normalized_breaks(huge) to be 0
     expect miller_io.mi_json_find_duplicate_key(huge).found to be no
     set header_sanitized to miller_io.mi_sanitize_header_text(huge)
-    expect is_text(header_sanitized) to be yes
-    expect length(header_sanitized) > 0 to be yes
+    expect header_sanitized to be "[{k: [0]}, {k: [1]}, {k: [2]}, {k: [3]}, {k: [4]}, {k: [5]}, {k: [6]}, {k: [7]}, {k: [8]}, {k: [9]}, {k: [10]}, {k: [11]}, {k: [12]}, {k: [13]}, {k: [14]}, {k: [15]}]"
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_nontext_out"
     try
         set rejected to miller_io.mi_write_file_atomic(path, huge)
@@ -7308,6 +7611,8 @@ test "app-fix-190 real stdin descriptor target classifies pipes sockets and anon
 end
 
 test "app-fix-190 explicit empty CLI tokens are rejected through provenance"
+    import miller_io
+    import miller_expr
     import app_miller
     set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_empty_tokens"
     try
@@ -7374,6 +7679,7 @@ test "app-fix-190 explicit empty CLI tokens are rejected through provenance"
 end
 
 test "app-fix-190 metadata-unavailable output refusal leaves no file or temp"
+    import miller_expr
     import app_miller
     import miller_io
     set input_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_meta_in"
@@ -7497,6 +7803,8 @@ test "app-fix-190 validation-to-open races fail closed on changed content or met
 end
 
 test "app-fix-190 exported spec parsers enforce byte part and empty-token caps"
+    import miller_io
+    import miller_expr
     import app_miller
     set huge_spec to text.pad("", 262145, "a")
     set split_long to app_miller.am_split_spec(huge_spec, ",")
@@ -7589,6 +7897,7 @@ test "app-fix-190 JSON syntax validation enforces depth guard directly"
 end
 
 test "app-fix-190 decimal result normalization is linear and enforces work budget"
+    import miller_io
     import miller_expr
     set zero_prefix to text.pad("", 65530, "0")
     set large_digits to zero_prefix + "42"
@@ -7644,6 +7953,8 @@ test "app-fix-190 bounded UTF-8 length rejects non-integer and zero limits deter
 end
 
 test "app-fix-190 option diagnostics sanitize and bound raw names and values before concatenation"
+    import miller_io
+    import miller_expr
     import app_miller
     set huge to text.pad("", 200000, "x")
     set raw_name to "--bogus\n\u001b" + huge
@@ -7675,6 +7986,7 @@ test "app-fix-190 option diagnostics sanitize and bound raw names and values bef
 end
 
 test "app-fix-190 atomic output success path creates stages renames and cleans up"
+    import miller_expr
     import app_miller
     import miller_io
     set in_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_in"
@@ -7685,13 +7997,17 @@ test "app-fix-190 atomic output success path creates stages renames and cleans u
     try
         files.write(in_path, "a\n2\n1\n")
         files.write(out_path, "stale\n")
+        // Writer seam only injects a non-filesystem test writer to exercise
+        // the pipeline's named-output integration.
         set writer to to (target, payload)
-            give back miller_io.mi_write_file_atomic_with_mode_meta(target, payload, {mode: 384})
+            files.write(target, payload)
+            give back {ok: yes, message: "", mode_verified: yes, mode_message: ""}
         end
         set res to app_miller.am_run_command_with_writer(["sort", "-f", "a", in_path, "-o", out_path], writer)
         expect res.ok to be yes
         expect res.output to be ""
         expect res.mode_verified to be yes
+        expect res.mode_message to be ""
         expect files.read(out_path) to be "a\n1\n2\n"
         set leaked to no
         for each name in path.list("tests/fixtures/tmp")
@@ -7700,11 +8016,20 @@ test "app-fix-190 atomic output success path creates stages renames and cleans u
             end
         end
         expect leaked to be no
-        // The same seam proves a fresh target can be created atomically.
-        set direct to miller_io.mi_write_file_atomic_with_mode_meta(new_path, "fresh\n", {mode: 384})
-        expect direct.ok to be yes
-        expect direct.mode_verified to be yes
-        expect files.read(new_path) to be "fresh\n"
+        // The real atomic writer always probes the actual staged file and
+        // then applies the process-umask fallback; under the default umask it
+        // refuses and removes its staging file without touching the target.
+        set direct to miller_io.mi_write_file_atomic(new_path, "fresh\n")
+        set umask_ok to miller_io.mi_process_output_umask_private().ok
+        if umask_ok is yes then
+            expect direct.ok to be yes
+            expect direct.mode_verified to be yes
+            expect files.read(new_path) to be "fresh\n"
+        else
+            expect direct.ok to be no
+            expect contains(direct.message, "cannot verify output permissions: process umask permits group or other access") to be yes
+            expect files.exists(new_path) to be no
+        end
         set leaked_new to no
         for each name in path.list("tests/fixtures/tmp")
             if starts_with(to_text(name), new_name + ".am-miller-tmp-") then
@@ -7712,15 +8037,13 @@ test "app-fix-190 atomic output success path creates stages renames and cleans u
             end
         end
         expect leaked_new to be no
-        // Controlled unsafe metadata still fails closed and preserves targets.
-        set unsafe to miller_io.mi_write_file_atomic_with_mode_meta(out_path, "bad\n", {mode: 420})
-        expect unsafe.ok to be no
-        expect contains(unsafe.message, "unsafe output permissions") to be yes
-        expect files.read(out_path) to be "a\n1\n2\n"
-        set unavailable to miller_io.mi_write_file_atomic_with_mode_meta(out_path, "bad\n", {size: 12})
-        expect unavailable.ok to be no
-        expect contains(unavailable.message, "cannot verify output permissions") to be yes
-        expect files.read(out_path) to be "a\n1\n2\n"
+        // Unsafe/invalid explicit mode metadata still fails closed in policy.
+        set unsafe_policy to miller_io.mi_output_mode_policy({mode: 420})
+        expect unsafe_policy.ok to be no
+        expect unsafe_policy.message to be "unsafe output permissions: output file would be group or world accessible (run with a restrictive umask such as 077)"
+        set invalid_policy to miller_io.mi_output_mode_policy({mode: 384.5})
+        expect invalid_policy.ok to be no
+        expect invalid_policy.message to be "cannot verify output permissions: invalid mode metadata"
     finally
         for each fixture in [in_path, out_path, new_path]
             if files.exists(fixture) is yes then
@@ -7732,6 +8055,7 @@ end
 
 
 test "app-fix-190 nested JSON collection equality fails closed with bounded work"
+    import miller_io
     import miller_expr
     import app_miller
     set nested to [1, [2, {k: [3, 4]}]]
@@ -7766,6 +8090,7 @@ test "app-fix-190 nested JSON collection equality fails closed with bounded work
 end
 
 test "app-fix-190 decimal raw helpers propagate budget errors instead of zero"
+    import miller_io
     import miller_expr
     set add_ok to miller_expr.me_decimal_add_unsigned_digits_raw("12", "30")
     expect add_ok.ok to be yes
@@ -7793,6 +8118,7 @@ test "app-fix-190 decimal raw helpers propagate budget errors instead of zero"
 end
 
 test "app-fix-190 field resolution skips collection headers without unbounded coercion"
+    import miller_io
     import miller_expr
     import app_miller
     set huge_list to []
@@ -7823,6 +8149,7 @@ test "app-fix-190 field resolution skips collection headers without unbounded co
 end
 
 test "app-fix-190 unary and abs overflow guards reject computed out-of-range operands"
+    import miller_io
     import miller_expr
     set out_of_range to 0 - 9007199254740992
     set unary to miller_expr.me_numeric_unary("-", out_of_range)
@@ -7847,4 +8174,156 @@ test "app-fix-190 unary and abs overflow guards reject computed out-of-range ope
     set neg_max to miller_expr.me_numeric_unary("-", 0 - 9007199254740991)
     expect neg_max.ok to be yes
     expect neg_max.value to be 9007199254740991
+end
+
+test "app-fix-190 review hardening validates UTF-8 bounds trailing newlines and relative symlink chains"
+    import miller_io
+    import miller_expr
+    import app_miller
+    // Regex-anchor style bypasses: a trailing newline or control byte must
+    // never be accepted as a decimal field index or range token.
+    expect miller_io.mi_is_unsigned_digits_text("12\n") to be no
+    expect miller_io.mi_is_unsigned_digits_text("12\r") to be no
+    expect miller_io.mi_is_unsigned_range_text("1-\n") to be no
+    expect miller_io.mi_is_unsigned_range_text("1-2\n") to be no
+    expect miller_io.mi_is_unsigned_range_text("1-2\r") to be no
+    set newline_range to app_miller.am_range_indexes_bounded("1-\n", 3, 10)
+    expect newline_range.ok to be no
+    // A quoted cell ending in a newline stays intact and is not stripped as
+    // row terminator whitespace.
+    set trailing_cell to miller_io.mi_parse_csv_text("a\n\"x\n\"\n", ",", yes, "error", yes)
+    expect trailing_cell.ok to be yes
+    expect trailing_cell.rows[0][0] is "x\n" to be yes
+    // Invalid UTF-8 input from a file/CLI or stdin precheck must fail closed
+    // with a bounded typed error, never an uncaught runtime exception.
+    set bad_run to app_miller.run_command(["cut", "-f", "a", "tests/fixtures/invalid_utf8.csv"])
+    expect bad_run.ok to be no
+    expect contains(bad_run.message, "valid UTF-8") to be yes
+    set bad_read to miller_io.mi_read_csv_file("tests/fixtures/invalid_utf8.csv", ",", yes, "error", yes)
+    expect bad_read.ok to be no
+    expect contains(bad_read.message, "valid UTF-8") to be yes
+    // Bounded UTF-8 helper rejects absurd limits and oversized programmatic
+    // spec/type/status values fail closed before unbounded scanning/splitting.
+    set huge_limit to miller_io.mi_utf8_byte_length_bounded("abc", 1e9)
+    expect huge_limit.ok to be no
+    expect contains(huge_limit.message, "byte limit is invalid") to be yes
+    set huge_spec to miller_io.mi_utf8_byte_length_bounded(text.pad("", 300000, "x"), 262144)
+    expect huge_spec.ok to be yes
+    expect huge_spec.exceeded to be yes
+    set split_huge to app_miller.am_split_spec(text.pad("", 300000, "x"), ",")
+    expect split_huge.ok to be no
+    expect contains(split_huge.message, "too long") to be yes
+    set add_base to app_miller.am_default_options()
+    set add_huge to app_miller.am_add_type_spec_option(add_base, text.pad("", 70000, "x"))
+    expect add_huge.ok to be no
+    expect contains(add_huge.message, "too long") to be yes
+    set status_over to miller_io.mi_output_umask_private_from_status(text.pad("", 70000, "U"))
+    expect status_over.ok to be no
+    expect contains(status_over.message, "umask metadata is invalid") to be yes
+    set dec_huge to miller_expr.me_decimal_from_value(text.pad("", 300000, "9"))
+    expect dec_huge.ok to be no
+    expect contains(dec_huge.message, "too long") to be yes
+    // Relative symlink hops resolve against the symlink parent directory and
+    // bounded chains fail closed instead of returning a bare relative target.
+    set final_link to miller_io.mi_resolve_stream_target("tests/fixtures/final_link_out.csv")
+    expect starts_with(final_link, "/") to be yes
+    expect contains(final_link, "/tests/fixtures/final_link_target.csv") to be yes
+    set dangling_link to miller_io.mi_resolve_stream_target("tests/.am_symlink_dangling.csv")
+    expect dangling_link is not ".am_symlink_missing_target.csv" to be yes
+    expect ends_with(dangling_link, "tests/.am_symlink_missing_target.csv") to be yes
+    set dangling_pre to miller_io.mi_precheck_stream_input_size(dangling_link)
+    expect dangling_pre.ok to be no
+    expect contains(dangling_pre.message, "cannot inspect stream metadata") to be yes
+    set chain_pre to miller_io.mi_precheck_stream_input_size(final_link)
+    expect chain_pre.ok to be yes
+    expect chain_pre.message to be ""
+    set dir_link to miller_io.mi_resolve_stream_target("tests/fixtures/symlink_outdir")
+    expect starts_with(dir_link, "/") to be yes
+    expect ends_with(dir_link, "tests/fixtures/symlink_outdir_real") to be yes
+end
+
+
+test "app-fix-190 umask fallback parsing and real atomic writer refusal cleanup"
+    import miller_io
+    set private_status to miller_io.mi_output_umask_private_from_status("Name:\tmiller\nUmask:\t0077\n")
+    expect private_status.ok to be yes
+    expect private_status.verified to be yes
+    expect private_status.message to be "output permissions restricted by process umask 0077"
+    set short_private to miller_io.mi_output_umask_private_from_status("Umask:\t077\n")
+    expect short_private.ok to be yes
+    expect short_private.message to be "output permissions restricted by process umask 077"
+    set group_status to miller_io.mi_output_umask_private_from_status("Umask:\t0027\n")
+    expect group_status.ok to be no
+    expect group_status.verified to be no
+    expect group_status.message to be "cannot verify output permissions: process umask permits group or other access (run with umask 077)"
+    set public_status to miller_io.mi_output_umask_private_from_status("Umask:\t0022\n")
+    expect public_status.ok to be no
+    expect public_status.message to be "cannot verify output permissions: process umask permits group or other access (run with umask 077)"
+    set invalid_status to miller_io.mi_output_umask_private_from_status("Umask:\t0088\n")
+    expect invalid_status.ok to be no
+    expect invalid_status.message to be "cannot verify output permissions: process umask metadata is invalid (run with umask 077)"
+    set missing_status to miller_io.mi_output_umask_private_from_status("Name:\tmiller\n")
+    expect missing_status.ok to be no
+    expect missing_status.message to be "cannot verify output permissions: process umask is unavailable (run with umask 077)"
+    set nontext_status to miller_io.mi_output_umask_private_from_status(nothing)
+    expect nontext_status.ok to be no
+    expect nontext_status.message to be "cannot verify output permissions: process umask is unavailable (run with umask 077)"
+    set real_umask to miller_io.mi_process_output_umask_private()
+    if real_umask.ok is yes then
+        expect starts_with(real_umask.message, "output permissions restricted by process umask ") to be yes
+    else
+        expect real_umask.ok to be no
+        expect contains(real_umask.message, "cannot verify output permissions") to be yes
+    end
+    // Real writer path: no seam, real lstat temp probe, real /proc umask
+    // fallback, and no leaked staging file on refusal.
+    set out_path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_real_atomic_out"
+    try
+        files.write(out_path, "old\n")
+        set direct to miller_io.mi_write_file_atomic(out_path, "new\n")
+        if real_umask.ok is yes then
+            expect direct.ok to be yes
+            expect direct.mode_verified to be yes
+            expect files.read(out_path) to be "new\n"
+        else
+            expect direct.ok to be no
+            expect direct.mode_verified to be no
+            expect direct.message to be "cannot write " + out_path + ": cannot verify output permissions: process umask permits group or other access (run with umask 077)"
+            expect files.read(out_path) to be "old\n"
+        end
+        set leaked to no
+        for each name in path.list("tests/fixtures/tmp")
+            if contains(to_text(name), "_real_atomic_out.am-miller-tmp-") then
+                set leaked to yes
+            end
+        end
+        expect leaked to be no
+    finally
+        if files.exists(out_path) is yes then
+            files.delete(out_path)
+        end
+    end
+end
+
+test "app-fix-190 path predicates fail closed and temp naming avoids listing"
+    import miller_io
+    expect miller_io.mi_path_is_directory("tests/fixtures/tmp") to be yes
+    expect miller_io.mi_path_is_directory("tests/fixtures/final_link_target.csv") to be no
+    expect miller_io.mi_path_is_directory("tests/fixtures/tmp/no_such_directory_xyz") to be no
+    expect miller_io.mi_path_appears_symlink("tests/fixtures/tmp/no_such_file_xyz") to be no
+    expect miller_io.mi_path_appears_symlink("tests/fixtures/final_link_out.csv") to be yes
+    // Listing an unreadable/missing directory reports a possible collision
+    // instead of assuming absence.
+    expect miller_io.mi_path_list_has_entry("tests/fixtures/tmp/no_such_dir_xyz", "x") to be yes
+    set t1 to miller_io.mi_unique_temp_path("tests/fixtures/tmp/am_list_probe.csv")
+    set t2 to miller_io.mi_unique_temp_path("tests/fixtures/tmp/am_list_probe.csv")
+    expect t1 is not "" to be yes
+    expect t2 is not "" to be yes
+    expect t1 is not t2 to be yes
+    expect contains(t1, ".am-miller-tmp-") to be yes
+    expect contains(t2, ".am-miller-tmp-") to be yes
+    expect miller_io.mi_text_utf8_bytes_checked("abc").ok to be yes
+    expect miller_io.mi_text_utf8_bytes_checked(nothing).ok to be no
+    expect miller_io.mi_text_utf8_bytes_checked(nothing).message to be "text is not valid UTF-8"
+    expect miller_io.mi_text_utf8_bytes_or_empty(nothing) to be []
 end

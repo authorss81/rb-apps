@@ -802,20 +802,40 @@ module miller_expr
             give back 0
         end
         // Measure UTF-8 bytes in bounded chunks so direct API callers cannot
-        // force an unbounded byte-list allocation before accounting.
+        // force an unbounded byte-list allocation before accounting. Large
+        // ASCII text is measured by its character length without allocating.
+        set lf_me_text_work_steps_text_len to length(lf_me_text_work_steps_value)
+        if lf_me_text_work_steps_text_len > 65536 then
+            set lf_me_text_work_steps_ascii to no
+            try
+                if regex.is_match(lf_me_text_work_steps_value, "[^\\u0000-\\u007F]") is no then
+                    set lf_me_text_work_steps_ascii to yes
+                end
+            catch error of Error lf_me_text_work_steps_ascii_problem
+                set lf_me_text_work_steps_ascii to no
+            end
+            if lf_me_text_work_steps_ascii is yes then
+                if lf_me_text_work_steps_text_len <= ME_WORK_CHARS_PER_STEP then
+                    give back 0
+                end
+                give back math.floor(lf_me_text_work_steps_text_len / ME_WORK_CHARS_PER_STEP)
+            end
+        end
         set lf_me_text_work_steps_total to 0
         set lf_me_text_work_steps_i to 0
-        set lf_me_text_work_steps_text_len to length(lf_me_text_work_steps_value)
         while lf_me_text_work_steps_i < lf_me_text_work_steps_text_len
             set lf_me_text_work_steps_chunk_len to lf_me_text_work_steps_text_len - lf_me_text_work_steps_i
-            if lf_me_text_work_steps_chunk_len > 4096 then
-                set lf_me_text_work_steps_chunk_len to 4096
+            if lf_me_text_work_steps_chunk_len > 65536 then
+                set lf_me_text_work_steps_chunk_len to 65536
             end
-            set lf_me_text_work_steps_chunk_bytes to bytes.from_text(text.slice(lf_me_text_work_steps_value, lf_me_text_work_steps_i, lf_me_text_work_steps_chunk_len))
-            if is_list(lf_me_text_work_steps_chunk_bytes) is no then
-                give back 0
+            set lf_me_text_work_steps_chunk_checked to miller_io.mi_text_utf8_bytes_checked(text.slice(lf_me_text_work_steps_value, lf_me_text_work_steps_i, lf_me_text_work_steps_chunk_len))
+            if lf_me_text_work_steps_chunk_checked.ok is no then
+                // Fail closed: malformed UTF-8 is charged at the maximum
+                // 4-byte UTF-8 width per character instead of zero work.
+                set lf_me_text_work_steps_total to lf_me_text_work_steps_total + lf_me_text_work_steps_chunk_len * 4
+            else
+                set lf_me_text_work_steps_total to lf_me_text_work_steps_total + length(lf_me_text_work_steps_chunk_checked.bytes)
             end
-            set lf_me_text_work_steps_total to lf_me_text_work_steps_total + length(lf_me_text_work_steps_chunk_bytes)
             set lf_me_text_work_steps_i to lf_me_text_work_steps_i + lf_me_text_work_steps_chunk_len
         end
         if lf_me_text_work_steps_total <= ME_WORK_CHARS_PER_STEP then
@@ -945,10 +965,11 @@ module miller_expr
         if length(lf_me_decimal_digit_text_text) is 0 or length(lf_me_decimal_digit_text_text) > lf_me_decimal_digit_text_limited_max then
             give back ""
         end
-        set lf_me_decimal_digit_text_bytes to bytes.from_text(lf_me_decimal_digit_text_text)
-        if is_list(lf_me_decimal_digit_text_bytes) is no then
+        set lf_me_decimal_digit_text_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_digit_text_text)
+        if lf_me_decimal_digit_text_checked.ok is no then
             give back ""
         end
+        set lf_me_decimal_digit_text_bytes to lf_me_decimal_digit_text_checked.bytes
         set lf_me_decimal_digit_text_i to 0
         while lf_me_decimal_digit_text_i < length(lf_me_decimal_digit_text_bytes)
             if lf_me_decimal_digit_text_bytes[lf_me_decimal_digit_text_i] < 48 or lf_me_decimal_digit_text_bytes[lf_me_decimal_digit_text_i] > 57 then
@@ -1020,7 +1041,11 @@ module miller_expr
             if length(lf_me_decimal_from_value_value) > ME_MAX_DECIMAL_TEXT_CHARS then
                 give back {ok: no, sign: 1, digits: "", exp: 0, message: "decimal operand is too long (max " + to_text(ME_MAX_DECIMAL_TEXT_CHARS) + " characters)"}
             end
-            if length(bytes.from_text(lf_me_decimal_from_value_value)) > ME_MAX_DECIMAL_TEXT_CHARS then
+            set lf_me_decimal_from_value_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_decimal_from_value_value, ME_MAX_DECIMAL_TEXT_CHARS)
+            if lf_me_decimal_from_value_measure.ok is no then
+                give back {ok: no, sign: 1, digits: "", exp: 0, message: "cannot read decimal value"}
+            end
+            if lf_me_decimal_from_value_measure.exceeded is yes then
                 give back {ok: no, sign: 1, digits: "", exp: 0, message: "decimal operand is too long (max " + to_text(ME_MAX_DECIMAL_TEXT_CHARS) + " characters)"}
             end
             set lf_me_decimal_from_value_text to lf_me_decimal_from_value_value
@@ -1167,10 +1192,11 @@ module miller_expr
         if length(lf_me_decimal_digits_to_int_digits) is 0 or length(lf_me_decimal_digits_to_int_digits) > ME_MAX_DECIMAL_DIGITS then
             give back {ok: no, value: 0, message: "decimal integer exceeds safe integer range"}
         end
-        set lf_me_decimal_digits_to_int_raw to bytes.from_text(lf_me_decimal_digits_to_int_digits)
-        if is_list(lf_me_decimal_digits_to_int_raw) is no then
+        set lf_me_decimal_digits_to_int_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_digits_to_int_digits)
+        if lf_me_decimal_digits_to_int_checked.ok is no then
             give back {ok: no, value: 0, message: "decimal integer is out of range"}
         end
+        set lf_me_decimal_digits_to_int_raw to lf_me_decimal_digits_to_int_checked.bytes
         set lf_me_decimal_digits_to_int_i to 0
         while lf_me_decimal_digits_to_int_i < length(lf_me_decimal_digits_to_int_raw)
             if lf_me_decimal_digits_to_int_raw[lf_me_decimal_digits_to_int_i] < 48 or lf_me_decimal_digits_to_int_raw[lf_me_decimal_digits_to_int_i] > 57 then
@@ -1218,10 +1244,11 @@ module miller_expr
         if length(lf_me_decimal_to_plain_digits) > ME_MAX_DECIMAL_PLAIN_CHARS then
             give back {ok: no, text: "", work: 0, message: "decimal expansion exceeds maximum size (max " + to_text(ME_MAX_DECIMAL_PLAIN_CHARS) + " characters)"}
         end
-        set lf_me_decimal_to_plain_digit_bytes to bytes.from_text(lf_me_decimal_to_plain_digits)
-        if is_list(lf_me_decimal_to_plain_digit_bytes) is no then
+        set lf_me_decimal_to_plain_digit_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_to_plain_digits)
+        if lf_me_decimal_to_plain_digit_checked.ok is no then
             give back {ok: no, text: "", work: 0, message: "decimal digits are invalid"}
         end
+        set lf_me_decimal_to_plain_digit_bytes to lf_me_decimal_to_plain_digit_checked.bytes
         set lf_me_decimal_to_plain_digit_i to 0
         while lf_me_decimal_to_plain_digit_i < length(lf_me_decimal_to_plain_digit_bytes)
             if lf_me_decimal_to_plain_digit_bytes[lf_me_decimal_to_plain_digit_i] < 48 or lf_me_decimal_to_plain_digit_bytes[lf_me_decimal_to_plain_digit_i] > 57 then
@@ -1338,10 +1365,11 @@ module miller_expr
         if lf_me_decimal_result_magnitude is not "" then
             // Index-based trimming mirrors me_decimal_strip_zeros_validated so
             // a long zero prefix cannot make normalization quadratic.
-            set lf_me_decimal_result_magnitude_bytes to bytes.from_text(lf_me_decimal_result_magnitude)
-            if is_list(lf_me_decimal_result_magnitude_bytes) is no then
+            set lf_me_decimal_result_magnitude_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_result_magnitude)
+            if lf_me_decimal_result_magnitude_checked.ok is no then
                 give back {ok: no, value: 0, work: lf_me_decimal_result_work, message: "numeric result is not an exact decimal value"}
             end
+            set lf_me_decimal_result_magnitude_bytes to lf_me_decimal_result_magnitude_checked.bytes
             set lf_me_decimal_result_magnitude_len to length(lf_me_decimal_result_magnitude_bytes)
             set lf_me_decimal_result_magnitude_start to 0
             while lf_me_decimal_result_magnitude_start < lf_me_decimal_result_magnitude_len - 1 and lf_me_decimal_result_magnitude_bytes[lf_me_decimal_result_magnitude_start] is 48
@@ -1370,10 +1398,11 @@ module miller_expr
     // Index-based trimming: linear in the digit count regardless of how many
     // leading zeros are present.
     to me_decimal_strip_zeros_validated(lf_me_decimal_strip_zeros_validated_value)
-        set lf_me_decimal_strip_zeros_validated_bytes to bytes.from_text(lf_me_decimal_strip_zeros_validated_value)
-        if is_list(lf_me_decimal_strip_zeros_validated_bytes) is no then
+        set lf_me_decimal_strip_zeros_validated_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_strip_zeros_validated_value)
+        if lf_me_decimal_strip_zeros_validated_checked.ok is no then
             give back "0"
         end
+        set lf_me_decimal_strip_zeros_validated_bytes to lf_me_decimal_strip_zeros_validated_checked.bytes
         set lf_me_decimal_strip_zeros_validated_len to length(lf_me_decimal_strip_zeros_validated_bytes)
         if lf_me_decimal_strip_zeros_validated_len is 0 then
             give back "0"
@@ -1413,11 +1442,13 @@ module miller_expr
         if length(lf_me_decimal_compare_digits_raw_l) < length(lf_me_decimal_compare_digits_raw_r) then
             give back -1
         end
-        set lf_me_decimal_compare_digits_raw_lb to bytes.from_text(lf_me_decimal_compare_digits_raw_l)
-        set lf_me_decimal_compare_digits_raw_rb to bytes.from_text(lf_me_decimal_compare_digits_raw_r)
-        if is_list(lf_me_decimal_compare_digits_raw_lb) is no or is_list(lf_me_decimal_compare_digits_raw_rb) is no then
+        set lf_me_decimal_compare_digits_raw_l_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_compare_digits_raw_l)
+        set lf_me_decimal_compare_digits_raw_r_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_compare_digits_raw_r)
+        if lf_me_decimal_compare_digits_raw_l_checked.ok is no or lf_me_decimal_compare_digits_raw_r_checked.ok is no then
             give back 0
         end
+        set lf_me_decimal_compare_digits_raw_lb to lf_me_decimal_compare_digits_raw_l_checked.bytes
+        set lf_me_decimal_compare_digits_raw_rb to lf_me_decimal_compare_digits_raw_r_checked.bytes
         set lf_me_decimal_compare_digits_raw_i to 0
         while lf_me_decimal_compare_digits_raw_i < length(lf_me_decimal_compare_digits_raw_lb) and lf_me_decimal_compare_digits_raw_i < length(lf_me_decimal_compare_digits_raw_rb)
             if lf_me_decimal_compare_digits_raw_lb[lf_me_decimal_compare_digits_raw_i] > lf_me_decimal_compare_digits_raw_rb[lf_me_decimal_compare_digits_raw_i] then
@@ -1451,11 +1482,13 @@ module miller_expr
         if me_decimal_compare_digits_raw(lf_me_decimal_sub_digits_raw_l, lf_me_decimal_sub_digits_raw_r) < 0 then
             give back "0"
         end
-        set lf_me_decimal_sub_digits_raw_lb to bytes.from_text(lf_me_decimal_sub_digits_raw_l)
-        set lf_me_decimal_sub_digits_raw_rb to bytes.from_text(lf_me_decimal_sub_digits_raw_r)
-        if is_list(lf_me_decimal_sub_digits_raw_lb) is no or is_list(lf_me_decimal_sub_digits_raw_rb) is no then
+        set lf_me_decimal_sub_digits_raw_l_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_sub_digits_raw_l)
+        set lf_me_decimal_sub_digits_raw_r_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_sub_digits_raw_r)
+        if lf_me_decimal_sub_digits_raw_l_checked.ok is no or lf_me_decimal_sub_digits_raw_r_checked.ok is no then
             give back "0"
         end
+        set lf_me_decimal_sub_digits_raw_lb to lf_me_decimal_sub_digits_raw_l_checked.bytes
+        set lf_me_decimal_sub_digits_raw_rb to lf_me_decimal_sub_digits_raw_r_checked.bytes
         set lf_me_decimal_sub_digits_raw_parts to []
         set lf_me_decimal_sub_digits_raw_borrow to 0
         set lf_me_decimal_sub_digits_raw_i to 0
@@ -1499,11 +1532,13 @@ module miller_expr
         end
         set lf_me_decimal_add_unsigned_digits_raw_l to me_decimal_strip_zeros_validated(lf_me_decimal_add_unsigned_digits_raw_l)
         set lf_me_decimal_add_unsigned_digits_raw_r to me_decimal_strip_zeros_validated(lf_me_decimal_add_unsigned_digits_raw_r)
-        set lf_me_decimal_add_unsigned_digits_raw_lb to bytes.from_text(lf_me_decimal_add_unsigned_digits_raw_l)
-        set lf_me_decimal_add_unsigned_digits_raw_rb to bytes.from_text(lf_me_decimal_add_unsigned_digits_raw_r)
-        if is_list(lf_me_decimal_add_unsigned_digits_raw_lb) is no or is_list(lf_me_decimal_add_unsigned_digits_raw_rb) is no then
+        set lf_me_decimal_add_unsigned_digits_raw_l_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_add_unsigned_digits_raw_l)
+        set lf_me_decimal_add_unsigned_digits_raw_r_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_add_unsigned_digits_raw_r)
+        if lf_me_decimal_add_unsigned_digits_raw_l_checked.ok is no or lf_me_decimal_add_unsigned_digits_raw_r_checked.ok is no then
             give back {ok: no, value: "0", message: "invalid decimal operand"}
         end
+        set lf_me_decimal_add_unsigned_digits_raw_lb to lf_me_decimal_add_unsigned_digits_raw_l_checked.bytes
+        set lf_me_decimal_add_unsigned_digits_raw_rb to lf_me_decimal_add_unsigned_digits_raw_r_checked.bytes
         // Charge each addition column up front so the loop cannot exceed the
         // decimal work budget before the check below sees it.
         set lf_me_decimal_add_unsigned_digits_raw_maxlen to length(lf_me_decimal_add_unsigned_digits_raw_lb)
@@ -1574,11 +1609,13 @@ module miller_expr
         if lf_me_decimal_mul_unsigned_digits_raw_llen * lf_me_decimal_mul_unsigned_digits_raw_rlen > ME_MAX_DECIMAL_WORK then
             give back {ok: no, value: "0", message: me_decimal_work_error()}
         end
-        set lf_me_decimal_mul_unsigned_digits_raw_lb to bytes.from_text(lf_me_decimal_mul_unsigned_digits_raw_l)
-        set lf_me_decimal_mul_unsigned_digits_raw_rb to bytes.from_text(lf_me_decimal_mul_unsigned_digits_raw_r)
-        if is_list(lf_me_decimal_mul_unsigned_digits_raw_lb) is no or is_list(lf_me_decimal_mul_unsigned_digits_raw_rb) is no then
+        set lf_me_decimal_mul_unsigned_digits_raw_l_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_mul_unsigned_digits_raw_l)
+        set lf_me_decimal_mul_unsigned_digits_raw_r_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_mul_unsigned_digits_raw_r)
+        if lf_me_decimal_mul_unsigned_digits_raw_l_checked.ok is no or lf_me_decimal_mul_unsigned_digits_raw_r_checked.ok is no then
             give back {ok: no, value: "0", message: "invalid decimal operand"}
         end
+        set lf_me_decimal_mul_unsigned_digits_raw_lb to lf_me_decimal_mul_unsigned_digits_raw_l_checked.bytes
+        set lf_me_decimal_mul_unsigned_digits_raw_rb to lf_me_decimal_mul_unsigned_digits_raw_r_checked.bytes
         set lf_me_decimal_mul_unsigned_digits_raw_lsd to []
         set lf_me_decimal_mul_unsigned_digits_raw_work to 0
         set lf_me_decimal_mul_unsigned_digits_raw_carry to 0
@@ -1664,10 +1701,11 @@ module miller_expr
         set lf_me_decimal_divmod_unsigned_digits_budgeted_work to 0
         set lf_me_decimal_divmod_unsigned_digits_budgeted_qparts to []
         set lf_me_decimal_divmod_unsigned_digits_budgeted_rem to "0"
-        set lf_me_decimal_divmod_unsigned_digits_budgeted_db to bytes.from_text(lf_me_decimal_divmod_unsigned_digits_budgeted_d)
-        if is_list(lf_me_decimal_divmod_unsigned_digits_budgeted_db) is no then
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_d_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_divmod_unsigned_digits_budgeted_d)
+        if lf_me_decimal_divmod_unsigned_digits_budgeted_d_checked.ok is no then
             give back {ok: no, quotient: "0", remainder: "0", message: "invalid decimal operand", work: 0}
         end
+        set lf_me_decimal_divmod_unsigned_digits_budgeted_db to lf_me_decimal_divmod_unsigned_digits_budgeted_d_checked.bytes
         set lf_me_decimal_divmod_unsigned_digits_budgeted_vlen to length(lf_me_decimal_divmod_unsigned_digits_budgeted_v)
         set lf_me_decimal_divmod_unsigned_digits_budgeted_i to 0
         while lf_me_decimal_divmod_unsigned_digits_budgeted_i < length(lf_me_decimal_divmod_unsigned_digits_budgeted_db)
@@ -1725,10 +1763,11 @@ module miller_expr
         if is_number(lf_me_decimal_div_small_digits_raw_small) is no or miller_io.mi_is_finite_integer(lf_me_decimal_div_small_digits_raw_small) is no or lf_me_decimal_div_small_digits_raw_small < 1 or lf_me_decimal_div_small_digits_raw_small > 9 then
             give back {ok: no, quotient: "0", remainder: 0, message: "decimal divisor must be a single digit"}
         end
-        set lf_me_decimal_div_small_digits_raw_db to bytes.from_text(lf_me_decimal_div_small_digits_raw_d)
-        if is_list(lf_me_decimal_div_small_digits_raw_db) is no then
+        set lf_me_decimal_div_small_digits_raw_d_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_div_small_digits_raw_d)
+        if lf_me_decimal_div_small_digits_raw_d_checked.ok is no then
             give back {ok: no, quotient: "0", remainder: 0, message: "invalid decimal operand"}
         end
+        set lf_me_decimal_div_small_digits_raw_db to lf_me_decimal_div_small_digits_raw_d_checked.bytes
         set lf_me_decimal_div_small_digits_raw_parts to []
         set lf_me_decimal_div_small_digits_raw_rem to 0
         set lf_me_decimal_div_small_digits_raw_i to 0
@@ -1949,10 +1988,11 @@ module miller_expr
         if lf_me_decimal_mod_digits_raw_v is "0" then
             give back {ok: no, value: "0", message: "division by zero"}
         end
-        set lf_me_decimal_mod_digits_raw_db to bytes.from_text(lf_me_decimal_mod_digits_raw_d)
-        if is_list(lf_me_decimal_mod_digits_raw_db) is no then
+        set lf_me_decimal_mod_digits_raw_d_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_mod_digits_raw_d)
+        if lf_me_decimal_mod_digits_raw_d_checked.ok is no then
             give back {ok: no, value: "0", message: "invalid decimal operand"}
         end
+        set lf_me_decimal_mod_digits_raw_db to lf_me_decimal_mod_digits_raw_d_checked.bytes
         set lf_me_decimal_mod_digits_raw_vlen to length(lf_me_decimal_mod_digits_raw_v)
         set lf_me_decimal_mod_digits_raw_work to 0
         set lf_me_decimal_mod_digits_raw_rem to "0"
@@ -2286,7 +2326,7 @@ module miller_expr
         if is_record(lf_me_result_work_result) is no then
             give back 0
         end
-        set lf_me_result_work_value to miller_expr.me_record_field(lf_me_result_work_result, "work", 0)
+        set lf_me_result_work_value to me_record_field(lf_me_result_work_result, "work", 0)
         if is_number(lf_me_result_work_value) is no then
             give back 0
         end
@@ -2425,7 +2465,7 @@ module miller_expr
                     give back {ok: no, value: "", message: lf_me_apply_call_text_result.message}
                 end
                 set lf_me_apply_call_text to lf_me_apply_call_text_result.value
-                set lf_me_apply_call_bytes to lf_me_apply_call_bytes + length(bytes.from_text(lf_me_apply_call_text))
+                set lf_me_apply_call_bytes to lf_me_apply_call_bytes + miller_io.mi_text_utf8_byte_length_or_over(lf_me_apply_call_text, 16777216)
                 if lf_me_apply_call_bytes > ME_MAX_VALUE_BYTES then
                     give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
                 end
@@ -2498,9 +2538,9 @@ module miller_expr
             set lf_me_apply_call_source to lf_me_apply_call_source_result.value
             set lf_me_apply_call_needle to lf_me_apply_call_needle_result.value
             set lf_me_apply_call_repl to lf_me_apply_call_repl_result.value
-            set lf_me_apply_call_source_bytes to length(bytes.from_text(lf_me_apply_call_source))
-            set lf_me_apply_call_needle_bytes to length(bytes.from_text(lf_me_apply_call_needle))
-            set lf_me_apply_call_repl_bytes to length(bytes.from_text(lf_me_apply_call_repl))
+            set lf_me_apply_call_source_bytes to miller_io.mi_text_utf8_byte_length_or_over(lf_me_apply_call_source, 16777216)
+            set lf_me_apply_call_needle_bytes to miller_io.mi_text_utf8_byte_length_or_over(lf_me_apply_call_needle, 16777216)
+            set lf_me_apply_call_repl_bytes to miller_io.mi_text_utf8_byte_length_or_over(lf_me_apply_call_repl, 16777216)
             set lf_me_apply_call_projected to lf_me_apply_call_source_bytes
             if lf_me_apply_call_needle_bytes is 0 then
                 set lf_me_apply_call_projected to lf_me_apply_call_source_bytes + (length(lf_me_apply_call_source) + 1) * lf_me_apply_call_repl_bytes
