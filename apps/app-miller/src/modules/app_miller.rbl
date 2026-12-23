@@ -18,6 +18,25 @@ module app_miller
     constant AM_MAX_SORT_CELLS to 100000
     constant AM_MAX_PUT_EVAL_STEPS to 200000
     constant AM_MAX_VERBS to 32
+    // Bound programmatic option/verb key lists and CLI argument lists before
+    // any per-element validation loop so oversized records cannot force
+    // unbounded iteration despite the validation-error cap.
+    constant AM_MAX_OPTION_KEYS to 32
+    constant AM_MAX_VERB_KEYS to 32
+    constant AM_MAX_ARGS to 16384
+    // Per-argument byte cap applied during parsing before any option or verb
+    // scan/copy. Aligned with the largest field specification accepted by the
+    // CLI; individual consumers enforce their tighter limits afterwards.
+    constant AM_MAX_ARG_BYTES to 262144
+    constant AM_MAX_PATH_BYTES to 4096
+    // Bound total `after` graph node visits independently of depth/list caps:
+    // a shared branching DAG can otherwise cause exponential recursive work
+    // even with a 32-level depth cap and 32 children per node.
+    constant AM_MAX_VERB_GRAPH_NODES to 1024
+    // Direct field-index calls are exported and must enforce the same
+    // header-count and aggregate header-byte work caps as miller_expr.
+    constant AM_MAX_FIELDS to 4096
+    constant AM_MAX_FIELD_INDEX_WORK_BYTES to 16777216
     constant AM_MAX_FIELD_EXPANSION to 10000
     constant AM_MAX_PIPELINE_WORK to 1000000
     constant AM_MAX_SORT_KEYS to 256
@@ -26,10 +45,17 @@ module app_miller
     constant AM_MAX_TYPE_RAW_PARTS to 8192
     constant AM_MAX_TYPE_SPEC_BYTES to 65536
     constant AM_MAX_FIELD_SPEC_BYTES to 262144
+    // Aligned with miller_expr.ME_MAX_EXPR_LENGTH so verb validation rejects
+    // oversized put expressions before any trim/scan work.
+    constant AM_MAX_EXPR_SPEC_BYTES to 4096
     // Exported spec parsers bound input bytes, work, and split part counts so
     // direct programmatic callers cannot force unbounded allocation.
     constant AM_MAX_SPEC_PARTS to 16384
     constant AM_MAX_SPEC_TOKEN_BYTES to 262144
+    // Explicit scan-work ceiling for exported per-character spec parsers.
+    // Byte caps above already imply at most one iteration per input byte for
+    // Latin-1/ASCII; this counter keeps the bound explicit and fail-closed.
+    constant AM_MAX_SPEC_SCAN_STEPS to 262144
     constant AM_MAX_FIELD_RESOLVE_WORK to 1000000
     constant AM_MAX_VALIDATION_ERRORS to 32
     constant AM_MAX_VALIDATION_ERROR_BYTES to 4096
@@ -90,36 +116,86 @@ module app_miller
     // the aggregate byte size are capped so a programmatic caller cannot force
     // unbounded diagnostics through error flooding.
     to am_validation_add_error(lf_am_validation_add_error_errors, lf_am_validation_add_error_message)
-        if length(lf_am_validation_add_error_errors) >= AM_MAX_VALIDATION_ERRORS then
-            give back lf_am_validation_add_error_errors
-        end
+        import miller_io
         set lf_am_validation_add_error_text to am_sanitize_message(lf_am_validation_add_error_message)
+        // Hostile programmatic callers may pass a non-list or records/collections
+        // inside the list. Never throw, never serialize unbounded values, and
+        // always return a fresh list of bounded text entries.
+        if is_list(lf_am_validation_add_error_errors) is no then
+            if lf_am_validation_add_error_text is "" then
+                give back []
+            end
+            give back [lf_am_validation_add_error_text]
+        end
+        set lf_am_validation_add_error_result to []
         set lf_am_validation_add_error_bytes to 0
-        for each lf_am_validation_add_error_existing in lf_am_validation_add_error_errors
-            if is_text(lf_am_validation_add_error_existing) is yes then
-                set lf_am_validation_add_error_existing_size to 0
-                try
-                    set lf_am_validation_add_error_existing_size to miller_io.mi_text_utf8_byte_length_or_over(lf_am_validation_add_error_existing, 16777216)
-                catch error of Error lf_am_validation_add_error_existing_problem
-                    set lf_am_validation_add_error_existing_size to AM_MAX_VALIDATION_ERROR_BYTES
+        set lf_am_validation_add_error_existing_count to length(lf_am_validation_add_error_errors)
+        set lf_am_validation_add_error_i to 0
+        set lf_am_validation_add_error_over to no
+        while lf_am_validation_add_error_i < lf_am_validation_add_error_existing_count and lf_am_validation_add_error_i < AM_MAX_VALIDATION_ERRORS
+            if lf_am_validation_add_error_over is yes then
+                break
+            end
+            set lf_am_validation_add_error_existing to lf_am_validation_add_error_errors[lf_am_validation_add_error_i]
+            set lf_am_validation_add_error_i to lf_am_validation_add_error_i + 1
+            set lf_am_validation_add_error_existing_text to ""
+            if is_text(lf_am_validation_add_error_existing) is no then
+                // Sanitize non-text entries into bounded, safe text before
+                // they can reach a later join/serialization.
+                set lf_am_validation_add_error_existing_text to am_sanitize_message(lf_am_validation_add_error_existing)
+            else
+                set lf_am_validation_add_error_existing_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_validation_add_error_existing, AM_MAX_VALIDATION_ERROR_BYTES)
+                if lf_am_validation_add_error_existing_measure.ok is no or lf_am_validation_add_error_existing_measure.exceeded is yes then
+                    set lf_am_validation_add_error_over to yes
+                    set lf_am_validation_add_error_existing_text to am_sanitize_message(lf_am_validation_add_error_existing)
+                else
+                    set lf_am_validation_add_error_existing_text to lf_am_validation_add_error_existing
                 end
-                set lf_am_validation_add_error_bytes to lf_am_validation_add_error_bytes + lf_am_validation_add_error_existing_size
+            end
+            if lf_am_validation_add_error_existing_text is "" then
+                // Drop empty/sanitized-to-empty entries from the returned copy.
+            else
+                set lf_am_validation_add_error_sep to 0
+                if length(lf_am_validation_add_error_result) > 0 then
+                    set lf_am_validation_add_error_sep to 2
+                end
+                set lf_am_validation_add_error_remaining to AM_MAX_VALIDATION_ERROR_BYTES - lf_am_validation_add_error_bytes - lf_am_validation_add_error_sep
+                if lf_am_validation_add_error_remaining <= 0 then
+                    set lf_am_validation_add_error_over to yes
+                else
+                    set lf_am_validation_add_error_existing_measure2 to miller_io.mi_utf8_byte_length_bounded(lf_am_validation_add_error_existing_text, lf_am_validation_add_error_remaining)
+                    if lf_am_validation_add_error_existing_measure2.ok is no then
+                        set lf_am_validation_add_error_existing_text to miller_io.mi_sanitize_text(lf_am_validation_add_error_existing_text, lf_am_validation_add_error_remaining)
+                        set lf_am_validation_add_error_existing_measure2 to miller_io.mi_utf8_byte_length_bounded(lf_am_validation_add_error_existing_text, lf_am_validation_add_error_remaining)
+                    else if lf_am_validation_add_error_existing_measure2.exceeded is yes then
+                        set lf_am_validation_add_error_existing_text to miller_io.mi_sanitize_text(lf_am_validation_add_error_existing_text, lf_am_validation_add_error_remaining)
+                        set lf_am_validation_add_error_existing_measure2 to miller_io.mi_utf8_byte_length_bounded(lf_am_validation_add_error_existing_text, lf_am_validation_add_error_remaining)
+                    end
+                    if lf_am_validation_add_error_existing_text is "" or lf_am_validation_add_error_existing_measure2.ok is no then
+                        set lf_am_validation_add_error_over to yes
+                    else
+                        append("lf_am_validation_add_error_result", lf_am_validation_add_error_existing_text)
+                        set lf_am_validation_add_error_bytes to lf_am_validation_add_error_bytes + lf_am_validation_add_error_sep + lf_am_validation_add_error_existing_measure2.bytes
+                    end
+                end
             end
         end
-        // Account for the two-byte "; " separators that join the list, plus
-        // the separator before a newly appended error, so the joined text can
-        // never exceed AM_MAX_VALIDATION_ERROR_BYTES.
-        set lf_am_validation_add_error_existing_count to length(lf_am_validation_add_error_errors)
-        if lf_am_validation_add_error_existing_count > 1 then
-            set lf_am_validation_add_error_bytes to lf_am_validation_add_error_bytes + (lf_am_validation_add_error_existing_count - 1) * 2
+        if lf_am_validation_add_error_existing_count > AM_MAX_VALIDATION_ERRORS then
+            set lf_am_validation_add_error_over to yes
+        end
+        if lf_am_validation_add_error_over is yes or length(lf_am_validation_add_error_result) >= AM_MAX_VALIDATION_ERRORS then
+            give back lf_am_validation_add_error_result
+        end
+        if lf_am_validation_add_error_text is "" then
+            give back lf_am_validation_add_error_result
         end
         set lf_am_validation_add_error_separator_bytes to 0
-        if lf_am_validation_add_error_existing_count > 0 then
+        if length(lf_am_validation_add_error_result) > 0 then
             set lf_am_validation_add_error_separator_bytes to 2
         end
         set lf_am_validation_add_error_remaining to AM_MAX_VALIDATION_ERROR_BYTES - lf_am_validation_add_error_bytes - lf_am_validation_add_error_separator_bytes
         if lf_am_validation_add_error_remaining <= 0 then
-            give back lf_am_validation_add_error_errors
+            give back lf_am_validation_add_error_result
         end
         set lf_am_validation_add_error_text_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_validation_add_error_text, AM_MAX_VALIDATION_ERROR_BYTES)
         if lf_am_validation_add_error_text_measure.ok is no then
@@ -127,10 +203,12 @@ module app_miller
         else if lf_am_validation_add_error_text_measure.exceeded is yes or lf_am_validation_add_error_text_measure.bytes > lf_am_validation_add_error_remaining then
             set lf_am_validation_add_error_text to miller_io.mi_sanitize_text(lf_am_validation_add_error_text, lf_am_validation_add_error_remaining)
         end
-        if lf_am_validation_add_error_text is not "" then
-            append("lf_am_validation_add_error_errors", lf_am_validation_add_error_text)
+        if lf_am_validation_add_error_text is "" then
+            give back lf_am_validation_add_error_result
         end
-        give back lf_am_validation_add_error_errors
+        // Explicit copy-on-write: push returns a fresh list and never mutates
+        // the caller-provided list (records/lists are reference-shared).
+        give back push(lf_am_validation_add_error_result, lf_am_validation_add_error_text)
     end
 
     to am_error_text(lf_am_error_text_problem)
@@ -177,8 +255,38 @@ module app_miller
         if is_text(lf_am_split_spec_value) is no then
             give back {ok: no, parts: [], message: "specification must be text"}
         end
-        if is_text(lf_am_split_spec_delimiter) is no or length(lf_am_split_spec_delimiter) is not 1 then
+        if is_text(lf_am_split_spec_delimiter) is no then
             give back {ok: no, parts: [], message: "specification delimiter must be one character"}
+        end
+        // Guard delimiter validation against malformed/huge programmatic text
+        // before any raw length call or split scan. Quote and backslash are
+        // rejected because parser branches treat them as escapes instead of
+        // ordinary delimiter characters.
+        set lf_am_split_spec_delimiter_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_split_spec_delimiter, 4)
+        if lf_am_split_spec_delimiter_measure.ok is no then
+            give back {ok: no, parts: [], message: "specification delimiter must be valid UTF-8"}
+        end
+        if lf_am_split_spec_delimiter_measure.exceeded is yes then
+            give back {ok: no, parts: [], message: "specification delimiter must be one character"}
+        end
+        set lf_am_split_spec_delimiter_len to 0
+        try
+            set lf_am_split_spec_delimiter_len to length(lf_am_split_spec_delimiter)
+        catch error of Error lf_am_split_spec_delimiter_length_problem
+            give back {ok: no, parts: [], message: "specification delimiter must be valid UTF-8"}
+        end
+        if lf_am_split_spec_delimiter_len is not 1 then
+            give back {ok: no, parts: [], message: "specification delimiter must be one character"}
+        end
+        if lf_am_split_spec_delimiter is "\"" then
+            give back {ok: no, parts: [], message: "specification delimiter cannot be a quote"}
+        end
+        if lf_am_split_spec_delimiter is "\\" then
+            give back {ok: no, parts: [], message: "specification delimiter cannot be a backslash"}
+        end
+        set lf_am_split_spec_delimiter_problem to miller_io.mi_validate_delimiter(lf_am_split_spec_delimiter)
+        if lf_am_split_spec_delimiter_problem is not "" then
+            give back {ok: no, parts: [], message: "specification delimiter is invalid: " + lf_am_split_spec_delimiter_problem}
         end
         // Enforce the bounded UTF-8 byte cap before any trim/scan so a
         // multi-megabyte programmatic value is rejected without a full pass.
@@ -196,15 +304,27 @@ module app_miller
         set lf_am_split_spec_current to []
         set lf_am_split_spec_in_quote to no
         set lf_am_split_spec_i to 0
+        set lf_am_split_spec_steps to 0
         set lf_am_split_spec_len to length(lf_am_split_spec_value)
         while lf_am_split_spec_i < lf_am_split_spec_len
+            set lf_am_split_spec_steps to lf_am_split_spec_steps + 1
+            if lf_am_split_spec_steps > AM_MAX_SPEC_SCAN_STEPS then
+                give back {ok: no, parts: [], message: "specification scan work exceeds limit (max " + to_text(AM_MAX_SPEC_SCAN_STEPS) + " steps)"}
+            end
             set lf_am_split_spec_ch to text.slice(lf_am_split_spec_value, lf_am_split_spec_i, 1)
+            if miller_io.mi_is_safe_field_char(lf_am_split_spec_ch) is no then
+                give back {ok: no, parts: [], message: "specification contains a control or unsafe character in '" + am_sanitize_message(lf_am_split_spec_value) + "'"}
+            end
             if lf_am_split_spec_ch is "\\" then
                 if lf_am_split_spec_i + 1 >= lf_am_split_spec_len then
                     give back {ok: no, parts: [], message: "dangling backslash escape in specification"}
                 end
+                set lf_am_split_spec_escaped to text.slice(lf_am_split_spec_value, lf_am_split_spec_i + 1, 1)
+                if miller_io.mi_is_safe_field_char(lf_am_split_spec_escaped) is no then
+                    give back {ok: no, parts: [], message: "specification contains a control or unsafe character in '" + am_sanitize_message(lf_am_split_spec_value) + "'"}
+                end
                 append("lf_am_split_spec_current", lf_am_split_spec_ch)
-                append("lf_am_split_spec_current", text.slice(lf_am_split_spec_value, lf_am_split_spec_i + 1, 1))
+                append("lf_am_split_spec_current", lf_am_split_spec_escaped)
                 set lf_am_split_spec_i to lf_am_split_spec_i + 2
             else if lf_am_split_spec_ch is "\"" then
                 append("lf_am_split_spec_current", lf_am_split_spec_ch)
@@ -247,15 +367,27 @@ module app_miller
         end
         set lf_am_unescape_token_parts to []
         set lf_am_unescape_token_i to 0
+        set lf_am_unescape_token_steps to 0
         set lf_am_unescape_token_in_quote to no
         set lf_am_unescape_token_len to length(lf_am_unescape_token_value)
         while lf_am_unescape_token_i < lf_am_unescape_token_len
+            set lf_am_unescape_token_steps to lf_am_unescape_token_steps + 1
+            if lf_am_unescape_token_steps > AM_MAX_SPEC_SCAN_STEPS then
+                give back {ok: no, value: "", message: "specification token scan work exceeds limit (max " + to_text(AM_MAX_SPEC_SCAN_STEPS) + " steps)"}
+            end
             set lf_am_unescape_token_ch to text.slice(lf_am_unescape_token_value, lf_am_unescape_token_i, 1)
+            if miller_io.mi_is_safe_field_char(lf_am_unescape_token_ch) is no then
+                give back {ok: no, value: "", message: "specification token contains a control or unsafe character in '" + am_sanitize_message(lf_am_unescape_token_value) + "'"}
+            end
             if lf_am_unescape_token_ch is "\\" then
                 if lf_am_unescape_token_i + 1 >= lf_am_unescape_token_len then
                     give back {ok: no, value: "", message: "dangling backslash escape in specification token"}
                 end
-                append("lf_am_unescape_token_parts", text.slice(lf_am_unescape_token_value, lf_am_unescape_token_i + 1, 1))
+                set lf_am_unescape_token_escaped to text.slice(lf_am_unescape_token_value, lf_am_unescape_token_i + 1, 1)
+                if miller_io.mi_is_safe_field_char(lf_am_unescape_token_escaped) is no then
+                    give back {ok: no, value: "", message: "specification token contains a control or unsafe character in '" + am_sanitize_message(lf_am_unescape_token_value) + "'"}
+                end
+                append("lf_am_unescape_token_parts", lf_am_unescape_token_escaped)
                 set lf_am_unescape_token_i to lf_am_unescape_token_i + 2
             else if lf_am_unescape_token_ch is "\"" then
                 if lf_am_unescape_token_in_quote is yes then
@@ -275,6 +407,38 @@ module app_miller
         give back {ok: yes, value: text.join(lf_am_unescape_token_parts, ""), message: ""}
     end
 
+    // Shared bounded code-point check for decoded field/type tokens that bypass
+    // the spec parsers (direct resolver/apply-types callers). Preserves
+    // printable Unicode while rejecting controls, NUL/C1, BOM and bidi marks.
+    to am_token_safety_problem(lf_am_token_safety_problem_value, lf_am_token_safety_problem_max)
+        import miller_io
+        if is_text(lf_am_token_safety_problem_value) is no then
+            give back "field or type token must be text"
+        end
+        set lf_am_token_safety_problem_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_token_safety_problem_value, lf_am_token_safety_problem_max)
+        if lf_am_token_safety_problem_measure.ok is no then
+            give back "field or type token is not valid UTF-8"
+        end
+        if lf_am_token_safety_problem_measure.exceeded is yes then
+            give back "field or type token is too long (max " + to_text(lf_am_token_safety_problem_max) + " bytes)"
+        end
+        set lf_am_token_safety_problem_len to 0
+        try
+            set lf_am_token_safety_problem_len to length(lf_am_token_safety_problem_value)
+        catch error of Error lf_am_token_safety_problem_length_problem
+            give back "field or type token is not valid UTF-8"
+        end
+        set lf_am_token_safety_problem_i to 0
+        while lf_am_token_safety_problem_i < lf_am_token_safety_problem_len
+            set lf_am_token_safety_problem_ch to text.slice(lf_am_token_safety_problem_value, lf_am_token_safety_problem_i, 1)
+            if miller_io.mi_is_safe_field_char(lf_am_token_safety_problem_ch) is no then
+                give back "field or type token contains a control or unsafe character in '" + am_sanitize_message(lf_am_token_safety_problem_value) + "'"
+            end
+            set lf_am_token_safety_problem_i to lf_am_token_safety_problem_i + 1
+        end
+        give back ""
+    end
+
     to am_type_pair(lf_am_type_pair_spec)
         import miller_io
         if is_text(lf_am_type_pair_spec) is no then
@@ -291,12 +455,25 @@ module app_miller
         set lf_am_type_pair_raw_len to length(lf_am_type_pair_raw)
         set lf_am_type_pair_in_quote to no
         set lf_am_type_pair_sep to -1
+        set lf_am_type_pair_extra_sep to no
         set lf_am_type_pair_i to 0
+        set lf_am_type_pair_steps to 0
         while lf_am_type_pair_i < lf_am_type_pair_raw_len
+            set lf_am_type_pair_steps to lf_am_type_pair_steps + 1
+            if lf_am_type_pair_steps > AM_MAX_SPEC_SCAN_STEPS then
+                give back {ok: no, name: "", kind: "", message: "type specification scan work exceeds limit (max " + to_text(AM_MAX_SPEC_SCAN_STEPS) + " steps)"}
+            end
             set lf_am_type_pair_ch to text.slice(lf_am_type_pair_raw, lf_am_type_pair_i, 1)
+            if miller_io.mi_is_safe_field_char(lf_am_type_pair_ch) is no then
+                give back {ok: no, name: "", kind: "", message: "type specification contains a control or unsafe character in '" + am_sanitize_message(lf_am_type_pair_raw) + "'"}
+            end
             if lf_am_type_pair_ch is "\\" then
                 if lf_am_type_pair_i + 1 >= lf_am_type_pair_raw_len then
                     give back {ok: no, name: "", kind: "", message: "dangling backslash escape in type specification"}
+                end
+                set lf_am_type_pair_escaped to text.slice(lf_am_type_pair_raw, lf_am_type_pair_i + 1, 1)
+                if miller_io.mi_is_safe_field_char(lf_am_type_pair_escaped) is no then
+                    give back {ok: no, name: "", kind: "", message: "type specification contains a control or unsafe character in '" + am_sanitize_message(lf_am_type_pair_raw) + "'"}
                 end
                 set lf_am_type_pair_i to lf_am_type_pair_i + 2
             else if lf_am_type_pair_ch is "\"" then
@@ -307,9 +484,13 @@ module app_miller
                 end
                 set lf_am_type_pair_i to lf_am_type_pair_i + 1
             else
-                if lf_am_type_pair_in_quote is no and lf_am_type_pair_sep < 0 then
+                if lf_am_type_pair_in_quote is no then
                     if lf_am_type_pair_ch is "=" or lf_am_type_pair_ch is ":" then
-                        set lf_am_type_pair_sep to lf_am_type_pair_i
+                        if lf_am_type_pair_sep < 0 then
+                            set lf_am_type_pair_sep to lf_am_type_pair_i
+                        else
+                            set lf_am_type_pair_extra_sep to yes
+                        end
                     end
                 end
                 set lf_am_type_pair_i to lf_am_type_pair_i + 1
@@ -318,33 +499,43 @@ module app_miller
         if lf_am_type_pair_in_quote is yes then
             give back {ok: no, name: "", kind: "", message: "unterminated quoted string in type specification"}
         end
-        if lf_am_type_pair_sep >= 0 then
-            set lf_am_type_pair_left_res to am_unescape_token(text.trim(text.slice(lf_am_type_pair_raw, 0, lf_am_type_pair_sep)))
-            if lf_am_type_pair_left_res.ok is no then
-                give back {ok: no, name: "", kind: "", message: lf_am_type_pair_left_res.message}
-            end
-            set lf_am_type_pair_right_raw to text.trim(text.slice(lf_am_type_pair_raw, lf_am_type_pair_sep + 1, lf_am_type_pair_raw_len - lf_am_type_pair_sep - 1))
-            set lf_am_type_pair_right_res to am_unescape_token(lf_am_type_pair_right_raw)
-            if lf_am_type_pair_right_res.ok is no then
-                give back {ok: no, name: "", kind: "", message: lf_am_type_pair_right_res.message}
-            end
-            give back {ok: yes, name: lf_am_type_pair_left_res.value, kind: lf_am_type_pair_right_res.value, message: ""}
+        if lf_am_type_pair_extra_sep is yes then
+            give back {ok: no, name: "", kind: "", message: "type specification has multiple separators in '" + am_sanitize_message(lf_am_type_pair_raw) + "'"}
         end
-        set lf_am_type_pair_whole_res to am_unescape_token(lf_am_type_pair_raw)
-        if lf_am_type_pair_whole_res.ok is no then
-            give back {ok: no, name: "", kind: "", message: lf_am_type_pair_whole_res.message}
+        if lf_am_type_pair_sep < 0 then
+            give back {ok: no, name: "", kind: "", message: "type specification must be 'name:kind' or 'name=kind'"}
         end
-        give back {ok: yes, name: lf_am_type_pair_whole_res.value, kind: "", message: ""}
+        set lf_am_type_pair_left_res to am_unescape_token(text.trim(text.slice(lf_am_type_pair_raw, 0, lf_am_type_pair_sep)))
+        if lf_am_type_pair_left_res.ok is no then
+            give back {ok: no, name: "", kind: "", message: lf_am_type_pair_left_res.message}
+        end
+        set lf_am_type_pair_right_raw to text.trim(text.slice(lf_am_type_pair_raw, lf_am_type_pair_sep + 1, lf_am_type_pair_raw_len - lf_am_type_pair_sep - 1))
+        set lf_am_type_pair_right_res to am_unescape_token(lf_am_type_pair_right_raw)
+        if lf_am_type_pair_right_res.ok is no then
+            give back {ok: no, name: "", kind: "", message: lf_am_type_pair_right_res.message}
+        end
+        if lf_am_type_pair_left_res.value is "" then
+            give back {ok: no, name: "", kind: "", message: "type annotation needs a field name"}
+        end
+        if lf_am_type_pair_right_res.value is "" then
+            give back {ok: no, name: "", kind: "", message: "type annotation '" + am_sanitize_message(lf_am_type_pair_left_res.value) + "' needs a kind"}
+        end
+        if am_is_type_kind(lf_am_type_pair_right_res.value) is no then
+            give back {ok: no, name: "", kind: "", message: "unknown type '" + am_sanitize_message(lf_am_type_pair_right_res.value) + "' for field '" + am_sanitize_message(lf_am_type_pair_left_res.value) + "'"}
+        end
+        give back {ok: yes, name: lf_am_type_pair_left_res.value, kind: lf_am_type_pair_right_res.value, message: ""}
     end
 
     to am_record_has_string(lf_am_record_has_string_record, lf_am_record_has_string_key)
         if is_record(lf_am_record_has_string_record) is no or is_text(lf_am_record_has_string_key) is no then
             give back no
         end
-        if am_list_contains(keys(lf_am_record_has_string_record), lf_am_record_has_string_key) is no then
+        set lf_am_record_has_string_value to nothing
+        try
+            set lf_am_record_has_string_value to collections.field(lf_am_record_has_string_record, lf_am_record_has_string_key)
+        catch error of Error lf_am_record_has_string_problem
             give back no
         end
-        set lf_am_record_has_string_value to collections.field(lf_am_record_has_string_record, lf_am_record_has_string_key)
         give back is_text(lf_am_record_has_string_value)
     end
 
@@ -352,14 +543,92 @@ module app_miller
         if is_record(lf_am_record_has_bool_record) is no or is_text(lf_am_record_has_bool_key) is no then
             give back no
         end
-        if am_list_contains(keys(lf_am_record_has_bool_record), lf_am_record_has_bool_key) is no then
+        set lf_am_record_has_bool_value to nothing
+        try
+            set lf_am_record_has_bool_value to collections.field(lf_am_record_has_bool_record, lf_am_record_has_bool_key)
+        catch error of Error lf_am_record_has_bool_problem
             give back no
         end
-        set lf_am_record_has_bool_value to collections.field(lf_am_record_has_bool_record, lf_am_record_has_bool_key)
         give back lf_am_record_has_bool_value is yes or lf_am_record_has_bool_value is no
     end
 
+    // Direct field existence without materializing a record's full key list.
+    to am_record_has_field(lf_am_record_has_field_record, lf_am_record_has_field_key)
+        if is_record(lf_am_record_has_field_record) is no or is_text(lf_am_record_has_field_key) is no then
+            give back no
+        end
+        try
+            set lf_am_record_has_field_value to collections.field(lf_am_record_has_field_record, lf_am_record_has_field_key)
+            set lf_am_record_has_field_ignored to lf_am_record_has_field_value
+        catch error of Error lf_am_record_has_field_problem
+            give back no
+        end
+        give back yes
+    end
+
+    // Iteratively bound the total number of queued `after` nodes reachable
+    // from a verb before recursive validation starts. Shared references are
+    // counted on every visit, so a 32-ary DAG stops at the node budget instead
+    // of expanding exponentially through a depth-only cap.
+    to am_validate_verb_graph_budget_problem(lf_am_validate_verb_graph_budget_problem_verb)
+        if is_record(lf_am_validate_verb_graph_budget_problem_verb) is no then
+            give back ""
+        end
+        set lf_am_validate_verb_graph_budget_problem_stack to [lf_am_validate_verb_graph_budget_problem_verb]
+        set lf_am_validate_verb_graph_budget_problem_nodes to 0
+        while length(lf_am_validate_verb_graph_budget_problem_stack) > 0
+            set lf_am_validate_verb_graph_budget_problem_len to length(lf_am_validate_verb_graph_budget_problem_stack)
+            set lf_am_validate_verb_graph_budget_problem_node to lf_am_validate_verb_graph_budget_problem_stack[lf_am_validate_verb_graph_budget_problem_len - 1]
+            set lf_am_validate_verb_graph_budget_problem_stack to take(lf_am_validate_verb_graph_budget_problem_stack, lf_am_validate_verb_graph_budget_problem_len - 1)
+            set lf_am_validate_verb_graph_budget_problem_nodes to lf_am_validate_verb_graph_budget_problem_nodes + 1
+            if lf_am_validate_verb_graph_budget_problem_nodes > AM_MAX_VERB_GRAPH_NODES then
+                give back "'after' verb graph is too large (max " + to_text(AM_MAX_VERB_GRAPH_NODES) + " nodes)"
+            end
+            if is_record(lf_am_validate_verb_graph_budget_problem_node) is yes then
+                if app_miller.am_record_has_field(lf_am_validate_verb_graph_budget_problem_node, "after") is yes then
+                    set lf_am_validate_verb_graph_budget_problem_after to collections.field(lf_am_validate_verb_graph_budget_problem_node, "after")
+                    if is_list(lf_am_validate_verb_graph_budget_problem_after) is no then
+                        give back "verb has an invalid or missing 'after' field"
+                    end
+                    // Measure the attacker-controlled `after` list before any
+                    // stack expansion: reject oversized child lists and any
+                    // expansion that would exceed the total node budget
+                    // before pushing even one child onto the stack.
+                    set lf_am_validate_verb_graph_budget_problem_after_len to length(lf_am_validate_verb_graph_budget_problem_after)
+                    if lf_am_validate_verb_graph_budget_problem_after_len > AM_MAX_VERBS then
+                        give back "verb has too many queued 'after' stages (max " + to_text(AM_MAX_VERBS) + ")"
+                    end
+                    set lf_am_validate_verb_graph_budget_problem_pending to lf_am_validate_verb_graph_budget_problem_nodes + length(lf_am_validate_verb_graph_budget_problem_stack)
+                    if lf_am_validate_verb_graph_budget_problem_after_len > AM_MAX_VERB_GRAPH_NODES - lf_am_validate_verb_graph_budget_problem_pending then
+                        give back "'after' verb graph is too large (max " + to_text(AM_MAX_VERB_GRAPH_NODES) + " nodes)"
+                    end
+                    for each lf_am_validate_verb_graph_budget_problem_child in lf_am_validate_verb_graph_budget_problem_after
+                        set lf_am_validate_verb_graph_budget_problem_stack to push(lf_am_validate_verb_graph_budget_problem_stack, lf_am_validate_verb_graph_budget_problem_child)
+                    end
+                end
+            end
+        end
+        give back ""
+    end
+
     to am_validate_verb(lf_am_validate_verb_verb)
+        give back app_miller.am_validate_verb_depth(lf_am_validate_verb_verb, 0)
+    end
+
+    to am_validate_verb_depth(lf_am_validate_verb_verb, lf_am_validate_verb_depth)
+        set lf_am_validate_verb_depth_budget_problem to app_miller.am_validate_verb_graph_budget_problem(lf_am_validate_verb_verb)
+        if lf_am_validate_verb_depth_budget_problem is not "" then
+            give back am_sanitize_message(lf_am_validate_verb_depth_budget_problem)
+        end
+        give back app_miller.am_validate_verb_depth_inner(lf_am_validate_verb_verb, lf_am_validate_verb_depth)
+    end
+
+    // Validate the core verb fields plus any synthetic `after` stages queued
+    // on it. Depth and list size are bounded so cyclic or adversarial
+    // programmatic verb graphs fail closed instead of recursing forever.
+    to am_validate_verb_depth_inner(lf_am_validate_verb_depth_inner_verb, lf_am_validate_verb_depth_inner_depth)
+        set lf_am_validate_verb_verb to lf_am_validate_verb_depth_inner_verb
+        set lf_am_validate_verb_depth to lf_am_validate_verb_depth_inner_depth
         if lf_am_validate_verb_verb is nothing or is_record(lf_am_validate_verb_verb) is no then
             give back "verb must be a verb record"
         end
@@ -370,14 +639,72 @@ module app_miller
         // diagnostic: a programmatic caller can pass a giant or collection
         // value and must not force full serialization ahead of sanitization.
         set lf_am_validate_verb_name_text to am_sanitize_message(lf_am_validate_verb_verb.name)
+        // Core exposes no bounded record key-count or lazy key iterator
+        // (BLOCKED_BY_CORE MILLER-006), so keys() is the only way to detect
+        // unknown fields; enforce the key cap immediately after materializing.
+        set lf_am_validate_verb_keys to keys(lf_am_validate_verb_verb)
+        if length(lf_am_validate_verb_keys) > AM_MAX_VERB_KEYS then
+            give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has too many fields (max " + to_text(AM_MAX_VERB_KEYS) + "): unknown field list exceeds cap")
+        end
+        set lf_am_validate_verb_allowed_keys to ["name", "fields", "exclude", "expression", "fields_set", "exclude_set", "expression_set", "reverse", "numeric", "ignore_case", "after"]
+        for each lf_am_validate_verb_key in lf_am_validate_verb_keys
+            if is_text(lf_am_validate_verb_key) is no or am_list_contains(lf_am_validate_verb_allowed_keys, lf_am_validate_verb_key) is no then
+                give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an unknown field '" + am_sanitize_message(lf_am_validate_verb_key) + "'")
+            end
+        end
         for each lf_am_validate_verb_key in ["fields", "exclude", "expression"]
             if am_record_has_string(lf_am_validate_verb_verb, lf_am_validate_verb_key) is no then
                 give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid or missing '" + lf_am_validate_verb_key + "' field")
             end
         end
+        // Bound and validate UTF-8 on every programmatic field/expression
+        // before any trim/provided check can linearly scan attacker input.
+        for each lf_am_validate_verb_key in ["fields", "exclude", "expression"]
+            set lf_am_validate_verb_field_value to collections.field(lf_am_validate_verb_verb, lf_am_validate_verb_key)
+            set lf_am_validate_verb_field_cap to AM_MAX_FIELD_SPEC_BYTES
+            if lf_am_validate_verb_key is "expression" then
+                set lf_am_validate_verb_field_cap to AM_MAX_EXPR_SPEC_BYTES
+            end
+            set lf_am_validate_verb_field_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_validate_verb_field_value, lf_am_validate_verb_field_cap)
+            if lf_am_validate_verb_field_measure.ok is no then
+                give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid or missing '" + lf_am_validate_verb_key + "' field")
+            end
+            if lf_am_validate_verb_field_measure.exceeded is yes then
+                give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' '" + lf_am_validate_verb_key + "' is too long (max " + to_text(lf_am_validate_verb_field_cap) + " bytes)")
+            end
+        end
+        // Field include/exclude tokens must reject controls, NUL/C1, bidi and
+        // other unsafe display characters both raw and after escape decoding.
+        for each lf_am_validate_verb_spec_key in ["fields", "exclude"]
+            set lf_am_validate_verb_spec_value to collections.field(lf_am_validate_verb_verb, lf_am_validate_verb_spec_key)
+            if text.trim(lf_am_validate_verb_spec_value) is not "" then
+                set lf_am_validate_verb_spec_split to am_split_spec(lf_am_validate_verb_spec_value, ",")
+                if lf_am_validate_verb_spec_split.ok is no then
+                    give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid '" + lf_am_validate_verb_spec_key + "' field: " + lf_am_validate_verb_spec_split.message)
+                end
+                for each lf_am_validate_verb_spec_part in lf_am_validate_verb_spec_split.parts
+                    set lf_am_validate_verb_spec_token to am_unescape_token(text.trim(lf_am_validate_verb_spec_part))
+                    if lf_am_validate_verb_spec_token.ok is no then
+                        give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid '" + lf_am_validate_verb_spec_key + "' field: " + lf_am_validate_verb_spec_token.message)
+                    end
+                end
+            end
+        end
         for each lf_am_validate_verb_key in ["reverse", "numeric", "ignore_case"]
             if am_record_has_bool(lf_am_validate_verb_verb, lf_am_validate_verb_key) is no then
                 give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid or missing '" + lf_am_validate_verb_key + "' field")
+            end
+        end
+        // Provenance flags are optional for manually built verb records but
+        // must be real booleans whenever present, and every verb field type is
+        // validated up front so malformed programmatic records fail closed.
+        for each lf_am_validate_verb_key in ["fields_set", "exclude_set", "expression_set"]
+            if am_list_contains(lf_am_validate_verb_keys, lf_am_validate_verb_key) is yes then
+                set lf_am_validate_verb_flag to collections.field(lf_am_validate_verb_verb, lf_am_validate_verb_key)
+                if lf_am_validate_verb_flag is yes or lf_am_validate_verb_flag is no then
+                else
+                    give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid or missing '" + lf_am_validate_verb_key + "' field")
+                end
             end
         end
         if am_is_verb(lf_am_validate_verb_verb.name) is no then
@@ -409,6 +736,23 @@ module app_miller
             end
             if app_miller.am_verb_field_provided(lf_am_validate_verb_verb, "expression", "expression_set") is no then
                 give back "put needs an expression: use -e 'field = value'"
+            end
+        end
+        if am_list_contains(lf_am_validate_verb_keys, "after") is yes then
+            if is_list(lf_am_validate_verb_verb.after) is no then
+                give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid or missing 'after' field")
+            end
+            if length(lf_am_validate_verb_verb.after) > AM_MAX_VERBS then
+                give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has too many queued 'after' stages (max " + to_text(AM_MAX_VERBS) + ")")
+            end
+            if lf_am_validate_verb_depth >= AM_MAX_VERBS then
+                give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an 'after' chain that is too deep (max " + to_text(AM_MAX_VERBS) + ")")
+            end
+            for each lf_am_validate_verb_after in lf_am_validate_verb_verb.after
+                set lf_am_validate_verb_after_error to app_miller.am_validate_verb_depth_inner(lf_am_validate_verb_after, lf_am_validate_verb_depth + 1)
+                if lf_am_validate_verb_after_error is not "" then
+                    give back am_sanitize_message("verb '" + lf_am_validate_verb_name_text + "' has an invalid queued 'after' stage: " + lf_am_validate_verb_after_error)
+                end
             end
         end
         give back ""
@@ -543,6 +887,22 @@ module app_miller
         give back miller_io.mi_validate_delimiter(lf_am_validate_delimiter_value)
     end
 
+    // Shared lexical contract for named input paths (options.input,
+    // options.stdin_path, and --stdin): require text, reject empty/NUL/control
+    // or unsafe-UTF-8 values, and delegate separator/traversal/encoding checks
+    // to miller_io.mi_path_validate_input as the single validation boundary.
+    to am_validate_named_input_path(lf_am_validate_named_input_path_value, lf_am_validate_named_input_path_label)
+        import miller_io
+        if is_text(lf_am_validate_named_input_path_value) is no then
+            give back lf_am_validate_named_input_path_label + ": path must be text"
+        end
+        set lf_am_validate_named_input_path_check to miller_io.mi_path_validate_input(lf_am_validate_named_input_path_value)
+        if lf_am_validate_named_input_path_check.ok is no then
+            give back lf_am_validate_named_input_path_check.message
+        end
+        give back ""
+    end
+
     to am_validate_options(lf_am_validate_options_options)
         import miller_io
         set lf_am_validate_options_errors to []
@@ -550,39 +910,165 @@ module app_miller
             set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options must be a record")
             give back lf_am_validate_options_errors
         end
-        if is_number(lf_am_validate_options_options.type_spec_bytes) is no or miller_io.mi_is_finite_integer(lf_am_validate_options_options.type_spec_bytes) is no or lf_am_validate_options_options.type_spec_bytes < 0 or lf_am_validate_options_options.type_spec_bytes > AM_MAX_TYPE_SPEC_BYTES then
+        // Core exposes no bounded record key-count or lazy key iterator
+        // (BLOCKED_BY_CORE MILLER-006); cap immediately after keys().
+        set lf_am_validate_options_keys to keys(lf_am_validate_options_options)
+        if length(lf_am_validate_options_keys) > AM_MAX_OPTION_KEYS then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options has too many fields (max " + to_text(AM_MAX_OPTION_KEYS) + "): unknown field list exceeds cap")
+            give back lf_am_validate_options_errors
+        end
+        set lf_am_validate_options_allowed_keys to ["input", "input_set", "stdin_path", "output", "input_format", "output_format", "delimiter", "delimiter_set", "has_headers", "infer", "ragged", "verbs", "type_specs", "type_spec_bytes", "help", "version", "csv_escape", "errors"]
+        for each lf_am_validate_options_key in lf_am_validate_options_keys
+            if length(lf_am_validate_options_errors) >= AM_MAX_VALIDATION_ERRORS then
+                break
+            end
+            if is_text(lf_am_validate_options_key) is no or am_list_contains(lf_am_validate_options_allowed_keys, lf_am_validate_options_key) is no then
+                set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options has an unknown field '" + am_sanitize_message(lf_am_validate_options_key) + "'")
+            end
+        end
+        for each lf_am_validate_options_bool_key in ["input_set", "delimiter_set", "has_headers", "infer", "help", "version", "csv_escape"]
+            if am_list_contains(lf_am_validate_options_keys, lf_am_validate_options_bool_key) is no then
+                set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options." + lf_am_validate_options_bool_key + " must be a boolean")
+            else
+                set lf_am_validate_options_bool_value to collections.field(lf_am_validate_options_options, lf_am_validate_options_bool_key)
+                if lf_am_validate_options_bool_value is yes or lf_am_validate_options_bool_value is no then
+                else
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options." + lf_am_validate_options_bool_key + " must be a boolean")
+                end
+            end
+        end
+        if am_list_contains(lf_am_validate_options_keys, "errors") is no then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors must be a list of text")
+        else if is_list(lf_am_validate_options_options.errors) is no then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors must be a list of text")
+        else if length(lf_am_validate_options_options.errors) > AM_MAX_VALIDATION_ERRORS then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors has too many entries")
+        else
+            set lf_am_validate_options_errors_bytes to 0
+            for each lf_am_validate_options_error_entry in lf_am_validate_options_options.errors
+                if is_text(lf_am_validate_options_error_entry) is no then
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors entries must be text")
+                    break
+                end
+                if lf_am_validate_options_errors_bytes > AM_MAX_VALIDATION_ERROR_BYTES then
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors is too large (max " + to_text(AM_MAX_VALIDATION_ERROR_BYTES) + " bytes)")
+                    break
+                end
+                set lf_am_validate_options_error_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_validate_options_error_entry, AM_MAX_VALIDATION_ERROR_BYTES)
+                if lf_am_validate_options_error_measure.ok is no then
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors entries must be valid UTF-8")
+                    break
+                end
+                if lf_am_validate_options_error_measure.exceeded is yes then
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors is too large (max " + to_text(AM_MAX_VALIDATION_ERROR_BYTES) + " bytes)")
+                    break
+                end
+                if lf_am_validate_options_errors_bytes > 0 then
+                    set lf_am_validate_options_errors_bytes to lf_am_validate_options_errors_bytes + 2
+                end
+                set lf_am_validate_options_errors_bytes to lf_am_validate_options_errors_bytes + lf_am_validate_options_error_measure.bytes
+                if lf_am_validate_options_errors_bytes > AM_MAX_VALIDATION_ERROR_BYTES then
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors is too large (max " + to_text(AM_MAX_VALIDATION_ERROR_BYTES) + " bytes)")
+                    break
+                end
+            end
+        end
+        set lf_am_validate_options_type_spec_bytes to nothing
+        if am_list_contains(lf_am_validate_options_keys, "type_spec_bytes") is yes then
+            set lf_am_validate_options_type_spec_bytes to lf_am_validate_options_options.type_spec_bytes
+        end
+        set lf_am_validate_options_type_spec_bytes_ok to no
+        if is_number(lf_am_validate_options_type_spec_bytes) is yes then
+            if miller_io.mi_is_finite_integer(lf_am_validate_options_type_spec_bytes) is yes then
+                if lf_am_validate_options_type_spec_bytes >= 0 then
+                    if lf_am_validate_options_type_spec_bytes <= AM_MAX_TYPE_SPEC_BYTES then
+                        set lf_am_validate_options_type_spec_bytes_ok to yes
+                    end
+                end
+            end
+        end
+        if lf_am_validate_options_type_spec_bytes_ok is no then
             set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "type specifications are too long (max " + to_text(AM_MAX_TYPE_SPEC_BYTES) + " bytes): options.type_spec_bytes is invalid")
         end
-        if am_record_has_bool(lf_am_validate_options_options, "input_set") is yes and lf_am_validate_options_options.input_set is yes then
-            if is_text(lf_am_validate_options_options.input) is no or text.trim(lf_am_validate_options_options.input) is "" then
-                set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "unsafe input path: path must not be empty")
+        // Validate options.input whenever it is explicitly set or carries a
+        // non-default value; provenance flags alone must never bypass path
+        // validation. The empty default is the stdin sentinel only while
+        // input_set is not yes.
+        set lf_am_validate_options_input_value to nothing
+        if am_list_contains(lf_am_validate_options_keys, "input") is yes then
+            set lf_am_validate_options_input_value to lf_am_validate_options_options.input
+        end
+        if is_text(lf_am_validate_options_input_value) is no then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "unsafe input path: path must be text")
+        else if (am_record_has_bool(lf_am_validate_options_options, "input_set") is yes and lf_am_validate_options_options.input_set is yes) or lf_am_validate_options_input_value is not "" then
+            set lf_am_validate_options_input_error to app_miller.am_validate_named_input_path(lf_am_validate_options_input_value, "unsafe input path")
+            if lf_am_validate_options_input_error is not "" then
+                set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, lf_am_validate_options_input_error)
             end
+        end
+        if am_list_contains(lf_am_validate_options_keys, "output") is yes then
+            set lf_am_validate_options_output_value to lf_am_validate_options_options.output
+            // nothing is the unset/default stdout sentinel. Any explicit text
+            // value (including "") must pass the output path contract.
+            if lf_am_validate_options_output_value is not nothing then
+                if is_text(lf_am_validate_options_output_value) is no then
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "unsafe output path: path must be text")
+                else if lf_am_validate_options_output_value is not "-" then
+                    set lf_am_validate_options_output_check to miller_io.mi_path_validate_output(lf_am_validate_options_output_value)
+                    if lf_am_validate_options_output_check.ok is no then
+                        set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, lf_am_validate_options_output_check.message)
+                    end
+                end
+            end
+        else
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "unsafe output path: path must be text")
+        end
+        if am_list_contains(lf_am_validate_options_keys, "stdin_path") is yes then
+            set lf_am_validate_options_stdin_value to lf_am_validate_options_options.stdin_path
+            // nothing is the unset/default sentinel; explicit empty text is
+            // rejected by mi_path_validate_input instead of bypassing checks.
+            if lf_am_validate_options_stdin_value is not nothing then
+                set lf_am_validate_options_stdin_error to app_miller.am_validate_named_input_path(lf_am_validate_options_stdin_value, "unsafe stdin path")
+                if lf_am_validate_options_stdin_error is not "" then
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, lf_am_validate_options_stdin_error)
+                end
+            end
+        else
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "unsafe stdin path: path must be text")
         end
         // Validate the effective delimiter regardless of delimiter_set: a
         // programmatic caller can assign options.delimiter without setting
         // the CLI provenance flag and must still be rejected if unsafe.
-        set lf_am_validate_options_delimiter_error to am_validate_delimiter(lf_am_validate_options_options.delimiter)
+        if am_list_contains(lf_am_validate_options_keys, "delimiter") is yes then
+            set lf_am_validate_options_delimiter_error to am_validate_delimiter(lf_am_validate_options_options.delimiter)
+        else
+            set lf_am_validate_options_delimiter_error to "delimiter must be exactly one character"
+        end
         if lf_am_validate_options_delimiter_error is not "" then
             set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, lf_am_validate_options_delimiter_error)
         end
-        if am_is_format_value(lf_am_validate_options_options.input_format) is no then
+        if am_list_contains(lf_am_validate_options_keys, "input_format") is no then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "unknown input format 'nothing' (use csv, tsv, json, or jsonl)")
+        else if am_is_format_value(lf_am_validate_options_options.input_format) is no then
             // Sanitize/bound the value first; never to_text a collection or a
             // giant value merely to build an error message.
             set lf_am_validate_options_input_format_text to am_sanitize_message(lf_am_validate_options_options.input_format)
             set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("unknown input format '" + lf_am_validate_options_input_format_text + "' (use csv, tsv, json, or jsonl)"))
         end
-        if am_is_format_value(lf_am_validate_options_options.output_format) is no then
+        if am_list_contains(lf_am_validate_options_keys, "output_format") is no then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "unknown output format 'nothing' (use csv, tsv, json, or jsonl)")
+        else if am_is_format_value(lf_am_validate_options_options.output_format) is no then
             set lf_am_validate_options_output_format_text to am_sanitize_message(lf_am_validate_options_options.output_format)
             set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, am_sanitize_message("unknown output format '" + lf_am_validate_options_output_format_text + "' (use csv, tsv, json, or jsonl)"))
         end
-        if lf_am_validate_options_options.ragged is not "error" then
-            if lf_am_validate_options_options.ragged is not "pad" then
-                if lf_am_validate_options_options.ragged is not "truncate" then
-                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "ragged mode must be error, pad, or truncate")
-                end
-            end
+        if am_list_contains(lf_am_validate_options_keys, "ragged") is no then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "ragged mode must be error, pad, or truncate")
+        else if lf_am_validate_options_options.ragged is not "error" and lf_am_validate_options_options.ragged is not "pad" and lf_am_validate_options_options.ragged is not "truncate" then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "ragged mode must be error, pad, or truncate")
         end
-        if is_list(lf_am_validate_options_options.type_specs) is no then
+        if am_list_contains(lf_am_validate_options_keys, "type_specs") is no then
+            set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "type specifications must be a list")
+        else if is_list(lf_am_validate_options_options.type_specs) is no then
             set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "type specifications must be a list")
         else if length(lf_am_validate_options_options.type_specs) > AM_MAX_TYPE_RAW_SPECS then
             set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "too many type specifications (max " + to_text(AM_MAX_TYPE_RAW_SPECS) + ")")
@@ -696,7 +1182,11 @@ module app_miller
             end
         end
         if length(lf_am_validate_options_errors) < AM_MAX_VALIDATION_ERRORS then
-            for each lf_am_validate_options_verb_error in am_validate_verb_list(lf_am_validate_options_options.verbs, "options.verbs")
+            set lf_am_validate_options_verbs_value to nothing
+            if am_list_contains(lf_am_validate_options_keys, "verbs") is yes then
+                set lf_am_validate_options_verbs_value to lf_am_validate_options_options.verbs
+            end
+            for each lf_am_validate_options_verb_error in am_validate_verb_list(lf_am_validate_options_verbs_value, "options.verbs")
                 if length(lf_am_validate_options_errors) >= AM_MAX_VALIDATION_ERRORS then
                     break
                 end
@@ -731,13 +1221,48 @@ module app_miller
         // Compatibility for programmatic callers that build a verb record
         // manually (or mutate a freshly-created one) without setting the CLI
         // provenance flag: a non-empty textual value still counts as provided.
+        // Validate UTF-8 and enforce the documented byte cap before trimming so
+        // direct callers cannot force unbounded scans or runtime errors.
         if lf_am_verb_field_provided_field is "fields" then
-            give back is_text(lf_am_verb_field_provided_verb.fields) and text.trim(lf_am_verb_field_provided_verb.fields) is not ""
+            if is_text(lf_am_verb_field_provided_verb.fields) is no then
+                give back no
+            end
+            set lf_am_verb_field_provided_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_verb_field_provided_verb.fields, AM_MAX_FIELD_SPEC_BYTES)
+            if lf_am_verb_field_provided_measure.ok is no or lf_am_verb_field_provided_measure.exceeded is yes then
+                give back no
+            end
+            try
+                give back text.trim(lf_am_verb_field_provided_verb.fields) is not ""
+            catch error of Error lf_am_verb_field_provided_fields_problem
+                give back no
+            end
         end
         if lf_am_verb_field_provided_field is "exclude" then
-            give back is_text(lf_am_verb_field_provided_verb.exclude) and text.trim(lf_am_verb_field_provided_verb.exclude) is not ""
+            if is_text(lf_am_verb_field_provided_verb.exclude) is no then
+                give back no
+            end
+            set lf_am_verb_field_provided_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_verb_field_provided_verb.exclude, AM_MAX_FIELD_SPEC_BYTES)
+            if lf_am_verb_field_provided_measure.ok is no or lf_am_verb_field_provided_measure.exceeded is yes then
+                give back no
+            end
+            try
+                give back text.trim(lf_am_verb_field_provided_verb.exclude) is not ""
+            catch error of Error lf_am_verb_field_provided_exclude_problem
+                give back no
+            end
         end
-        give back is_text(lf_am_verb_field_provided_verb.expression) and lf_am_verb_field_provided_verb.expression is not ""
+        if is_text(lf_am_verb_field_provided_verb.expression) is no then
+            give back no
+        end
+        set lf_am_verb_field_provided_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_verb_field_provided_verb.expression, AM_MAX_EXPR_SPEC_BYTES)
+        if lf_am_verb_field_provided_measure.ok is no or lf_am_verb_field_provided_measure.exceeded is yes then
+            give back no
+        end
+        try
+            give back text.trim(lf_am_verb_field_provided_verb.expression) is not ""
+        catch error of Error lf_am_verb_field_provided_expression_problem
+            give back no
+        end
     end
 
     to am_verb_field_explicit_empty(lf_am_verb_field_explicit_empty_verb, lf_am_verb_field_explicit_empty_flag)
@@ -751,18 +1276,51 @@ module app_miller
             if lf_am_verb_field_explicit_empty_verb.fields_set is no then
                 give back no
             end
-            give back is_text(lf_am_verb_field_explicit_empty_verb.fields) and text.trim(lf_am_verb_field_explicit_empty_verb.fields) is ""
+            if is_text(lf_am_verb_field_explicit_empty_verb.fields) is no then
+                give back no
+            end
+            set lf_am_verb_field_explicit_empty_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_verb_field_explicit_empty_verb.fields, AM_MAX_FIELD_SPEC_BYTES)
+            if lf_am_verb_field_explicit_empty_measure.ok is no or lf_am_verb_field_explicit_empty_measure.exceeded is yes then
+                give back no
+            end
+            try
+                give back text.trim(lf_am_verb_field_explicit_empty_verb.fields) is ""
+            catch error of Error lf_am_verb_field_explicit_empty_fields_problem
+                give back no
+            end
         end
         if lf_am_verb_field_explicit_empty_flag is "exclude_set" then
             if lf_am_verb_field_explicit_empty_verb.exclude_set is no then
                 give back no
             end
-            give back is_text(lf_am_verb_field_explicit_empty_verb.exclude) and text.trim(lf_am_verb_field_explicit_empty_verb.exclude) is ""
+            if is_text(lf_am_verb_field_explicit_empty_verb.exclude) is no then
+                give back no
+            end
+            set lf_am_verb_field_explicit_empty_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_verb_field_explicit_empty_verb.exclude, AM_MAX_FIELD_SPEC_BYTES)
+            if lf_am_verb_field_explicit_empty_measure.ok is no or lf_am_verb_field_explicit_empty_measure.exceeded is yes then
+                give back no
+            end
+            try
+                give back text.trim(lf_am_verb_field_explicit_empty_verb.exclude) is ""
+            catch error of Error lf_am_verb_field_explicit_empty_exclude_problem
+                give back no
+            end
         end
         if lf_am_verb_field_explicit_empty_verb.expression_set is no then
             give back no
         end
-        give back is_text(lf_am_verb_field_explicit_empty_verb.expression) and text.trim(lf_am_verb_field_explicit_empty_verb.expression) is ""
+        if is_text(lf_am_verb_field_explicit_empty_verb.expression) is no then
+            give back no
+        end
+        set lf_am_verb_field_explicit_empty_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_verb_field_explicit_empty_verb.expression, AM_MAX_EXPR_SPEC_BYTES)
+        if lf_am_verb_field_explicit_empty_measure.ok is no or lf_am_verb_field_explicit_empty_measure.exceeded is yes then
+            give back no
+        end
+        try
+            give back text.trim(lf_am_verb_field_explicit_empty_verb.expression) is ""
+        catch error of Error lf_am_verb_field_explicit_empty_expression_problem
+            give back no
+        end
     end
 
     to am_verb_complete(lf_am_verb_complete_verb)
@@ -788,8 +1346,8 @@ module app_miller
         give back {
             input: "",
             input_set: no,
-            stdin_path: "",
-            output: "",
+            stdin_path: nothing,
+            output: nothing,
             input_format: "auto",
             output_format: "auto",
             delimiter: ",",
@@ -805,6 +1363,15 @@ module app_miller
             csv_escape: yes,
             errors: []
         }
+    end
+
+    // Fail-closed fresh options record for exported mutators whose bounded
+    // clone cannot be produced. Callers never receive a partially mutated or
+    // silently unchanged caller-owned record.
+    to am_fail_closed_options(lf_am_fail_closed_options_message)
+        set lf_am_fail_closed_options_out to am_default_options()
+        set lf_am_fail_closed_options_out.errors to am_validation_add_error(lf_am_fail_closed_options_out.errors, lf_am_fail_closed_options_message)
+        give back lf_am_fail_closed_options_out
     end
 
     to am_usage()
@@ -861,8 +1428,28 @@ module app_miller
         give back 0
     end
 
+    // Bounded UTF-8 validation shared by CLI parsing and exported option
+    // helpers so malformed or oversized text never reaches raw scan/copy ops.
+    to am_argument_text_problem(lf_am_argument_text_problem_value)
+        import miller_io
+        if is_text(lf_am_argument_text_problem_value) is no then
+            give back "arguments must be text"
+        end
+        set lf_am_argument_text_problem_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_argument_text_problem_value, AM_MAX_ARG_BYTES)
+        if lf_am_argument_text_problem_measure.ok is no then
+            give back "arguments must be valid UTF-8"
+        end
+        if lf_am_argument_text_problem_measure.exceeded is yes then
+            give back am_sanitize_message("argument is too long (max " + to_text(AM_MAX_ARG_BYTES) + " bytes)")
+        end
+        give back ""
+    end
+
     to am_split_option(lf_am_split_option_token)
         if is_text(lf_am_split_option_token) is no then
+            give back {name: "", value: "", has_value: no}
+        end
+        if am_argument_text_problem(lf_am_split_option_token) is not "" then
             give back {name: "", value: "", has_value: no}
         end
         if starts_with(lf_am_split_option_token, "-") and text.contains(lf_am_split_option_token, "=") then
@@ -892,6 +1479,10 @@ module app_miller
             if is_text(lf_am_option_value_inline.value) is no then
                 give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: "arguments must be text"}
             end
+            set lf_am_option_value_inline_problem to am_argument_text_problem(lf_am_option_value_inline.value)
+            if lf_am_option_value_inline_problem is not "" then
+                give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: lf_am_option_value_inline_problem}
+            end
             give back {ok: yes, value: lf_am_option_value_inline.value, next: lf_am_option_value_index + 1, message: ""}
         end
         if lf_am_option_value_index + 1 >= length(lf_am_option_value_args) then
@@ -900,11 +1491,20 @@ module app_miller
         if is_text(lf_am_option_value_args[lf_am_option_value_index + 1]) is no then
             give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: "arguments must be text"}
         end
+        set lf_am_option_value_next_problem to am_argument_text_problem(lf_am_option_value_args[lf_am_option_value_index + 1])
+        if lf_am_option_value_next_problem is not "" then
+            give back {ok: no, value: "", next: lf_am_option_value_index + 1, message: lf_am_option_value_next_problem}
+        end
         give back {ok: yes, value: lf_am_option_value_args[lf_am_option_value_index + 1], next: lf_am_option_value_index + 2, message: ""}
     end
 
     to am_option_value_is_option_like(lf_am_option_value_is_option_like_value)
+        import miller_io
         if is_text(lf_am_option_value_is_option_like_value) is no then
+            give back no
+        end
+        set lf_am_option_value_is_option_like_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_option_value_is_option_like_value, AM_MAX_ARG_BYTES)
+        if lf_am_option_value_is_option_like_measure.ok is no or lf_am_option_value_is_option_like_measure.exceeded is yes then
             give back no
         end
         if length(lf_am_option_value_is_option_like_value) < 2 then
@@ -931,6 +1531,7 @@ module app_miller
     end
 
     to am_format_from_path(lf_am_format_from_path_path, lf_am_format_from_path_fallback)
+        import miller_io
         if is_text(lf_am_format_from_path_fallback) is no then
             set lf_am_format_from_path_fallback to ""
         end
@@ -938,6 +1539,10 @@ module app_miller
             give back lf_am_format_from_path_fallback
         end
         if lf_am_format_from_path_path is "" then
+            give back lf_am_format_from_path_fallback
+        end
+        set lf_am_format_from_path_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_format_from_path_path, AM_MAX_PATH_BYTES)
+        if lf_am_format_from_path_measure.ok is no or lf_am_format_from_path_measure.exceeded is yes then
             give back lf_am_format_from_path_fallback
         end
         set lf_am_format_from_path_lowered to lowercase(lf_am_format_from_path_path)
@@ -976,15 +1581,32 @@ module app_miller
         if lf_am_synth_got.ok is no then
             give back {handled: yes, ok: no, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: lf_am_synth_got.message}
         end
+        if lf_am_synth_current is not nothing then
+            if app_miller.am_record_has_field(lf_am_synth_current, "after") is no or is_list(lf_am_synth_current.after) is no then
+                give back {handled: yes, ok: no, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: "verb has an invalid or missing 'after' field"}
+            end
+            if length(lf_am_synth_current.after) > AM_MAX_VERBS then
+                give back {handled: yes, ok: no, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: "too many verbs (max " + to_text(AM_MAX_VERBS) + "): verb has too many queued 'after' stages (max " + to_text(AM_MAX_VERBS) + ")"}
+            end
+        end
         set lf_am_synth_total_stages to length(lf_am_synth_options.verbs)
         if lf_am_synth_current is not nothing then
             set lf_am_synth_total_stages to lf_am_synth_total_stages + 1
-            if is_list(lf_am_synth_current.after) then
-                set lf_am_synth_total_stages to lf_am_synth_total_stages + length(lf_am_synth_current.after)
-            end
+            set lf_am_synth_total_stages to lf_am_synth_total_stages + length(lf_am_synth_current.after)
         end
-        if lf_am_synth_total_stages >= AM_MAX_VERBS then
+        // Count the synthetic stage being added: 32 stages are allowed and
+        // only a 33rd stage is rejected.
+        set lf_am_synth_total_stages to lf_am_synth_total_stages + 1
+        if lf_am_synth_total_stages > AM_MAX_VERBS then
             give back {handled: yes, ok: no, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: "too many verbs (max " + to_text(AM_MAX_VERBS) + "): too many pipeline stages (max " + to_text(AM_MAX_VERBS) + ")"}
+        end
+        if lf_am_synth_current is not nothing then
+            for each lf_am_synth_queued in lf_am_synth_current.after
+                set lf_am_synth_queued_error to am_validate_verb(lf_am_synth_queued)
+                if lf_am_synth_queued_error is not "" then
+                    give back {handled: yes, ok: no, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: am_sanitize_message("verb has an invalid queued 'after' stage: " + lf_am_synth_queued_error)}
+                end
+            end
         end
         set lf_am_synth_verb_name to "sort"
         if lf_am_synth_name is "--cut" or lf_am_synth_name is "--select" then
@@ -1000,12 +1622,23 @@ module app_miller
             set lf_am_synth_verb.fields to lf_am_synth_got.value
             set lf_am_synth_verb.fields_set to yes
         end
-        if lf_am_synth_current is nothing then
-            set lf_am_synth_options.verbs to push(lf_am_synth_options.verbs, lf_am_synth_verb)
-        else
-            set lf_am_synth_current.after to push(lf_am_synth_current.after, lf_am_synth_verb)
+        // Copy-on-write: clone the caller-facing option/current records and
+        // push a fresh list, so shared records/lists never mutate in place.
+        set lf_am_synth_updated_options to app_miller.am_clone_record_bounded(lf_am_synth_options, 64)
+        if lf_am_synth_updated_options is nothing then
+            give back {handled: yes, ok: no, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: "options has too many fields"}
         end
-        give back {handled: yes, ok: yes, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: ""}
+        set lf_am_synth_updated_current to lf_am_synth_current
+        if lf_am_synth_current is nothing then
+            set lf_am_synth_updated_options.verbs to push(lf_am_synth_options.verbs, lf_am_synth_verb)
+        else
+            set lf_am_synth_updated_current to app_miller.am_clone_record_bounded(lf_am_synth_current, 64)
+            if lf_am_synth_updated_current is nothing then
+                give back {handled: yes, ok: no, options: lf_am_synth_options, current: lf_am_synth_current, next: lf_am_synth_got.next, message: "verb has too many fields"}
+            end
+            set lf_am_synth_updated_current.after to push(lf_am_synth_current.after, lf_am_synth_verb)
+        end
+        give back {handled: yes, ok: yes, options: lf_am_synth_updated_options, current: lf_am_synth_updated_current, next: lf_am_synth_got.next, message: ""}
     end
 
     // Append the pending explicit verb followed by any synthetic aliases that
@@ -1014,21 +1647,44 @@ module app_miller
         if lf_am_flush_current is nothing then
             give back lf_am_flush_options
         end
+        // Copy-on-write state before appending errors or verbs so the caller's
+        // options record and lists remain untouched (record clone + push).
+        set lf_am_flush_updated to app_miller.am_clone_record_bounded(lf_am_flush_options, 64)
+        if lf_am_flush_updated is nothing then
+            set lf_am_flush_failed to am_default_options()
+            set lf_am_flush_failed.errors to am_validation_add_error(lf_am_flush_failed.errors, "options has too many fields")
+            give back lf_am_flush_failed
+        end
+        set lf_am_flush_updated_verbs to lf_am_flush_options.verbs
+        if is_record(lf_am_flush_current) is no then
+            set lf_am_flush_updated.errors to am_validation_add_error(lf_am_flush_updated.errors, "verb must be a verb record")
+            give back lf_am_flush_updated
+        end
+        if app_miller.am_record_has_field(lf_am_flush_current, "after") is yes and is_list(lf_am_flush_current.after) is no then
+            set lf_am_flush_updated.errors to am_validation_add_error(lf_am_flush_updated.errors, "verb has an invalid or missing 'after' field")
+            give back lf_am_flush_updated
+        end
         set lf_am_flush_pending to 1
         if is_list(lf_am_flush_current.after) then
             set lf_am_flush_pending to lf_am_flush_pending + length(lf_am_flush_current.after)
         end
         if length(lf_am_flush_options.verbs) + lf_am_flush_pending > AM_MAX_VERBS then
-            set lf_am_flush_options.errors to am_validation_add_error(lf_am_flush_options.errors, "too many verbs (max " + to_text(AM_MAX_VERBS) + "): too many pipeline stages (max " + to_text(AM_MAX_VERBS) + ")")
-            give back lf_am_flush_options
+            set lf_am_flush_updated.errors to am_validation_add_error(lf_am_flush_updated.errors, "too many verbs (max " + to_text(AM_MAX_VERBS) + "): too many pipeline stages (max " + to_text(AM_MAX_VERBS) + ")")
+            give back lf_am_flush_updated
         end
-        set lf_am_flush_options.verbs to push(lf_am_flush_options.verbs, lf_am_flush_current)
+        set lf_am_flush_updated_verbs to push(lf_am_flush_updated_verbs, lf_am_flush_current)
         if is_list(lf_am_flush_current.after) then
             for each lf_am_flush_after in lf_am_flush_current.after
-                set lf_am_flush_options.verbs to push(lf_am_flush_options.verbs, lf_am_flush_after)
+                set lf_am_flush_after_error to am_validate_verb(lf_am_flush_after)
+                if lf_am_flush_after_error is not "" then
+                    set lf_am_flush_updated.errors to am_validation_add_error(lf_am_flush_updated.errors, "invalid queued 'after' stage: " + lf_am_flush_after_error)
+                else
+                    set lf_am_flush_updated_verbs to push(lf_am_flush_updated_verbs, lf_am_flush_after)
+                end
             end
         end
-        give back lf_am_flush_options
+        set lf_am_flush_updated.verbs to lf_am_flush_updated_verbs
+        give back lf_am_flush_updated
     end
 
     to am_parse_args(lf_am_parse_args_args)
@@ -1037,13 +1693,21 @@ module app_miller
             set lf_am_parse_args_options.errors to am_validation_add_error(lf_am_parse_args_options.errors, "arguments must be a list")
             give back lf_am_parse_args_options
         end
+        if length(lf_am_parse_args_args) > AM_MAX_ARGS then
+            set lf_am_parse_args_options.errors to am_validation_add_error(lf_am_parse_args_options.errors, "too many arguments (max " + to_text(AM_MAX_ARGS) + ")")
+            give back lf_am_parse_args_options
+        end
         set lf_am_parse_args_current to nothing
         set lf_am_parse_args_i to 0
         set lf_am_parse_args_literal to no
         while lf_am_parse_args_i < length(lf_am_parse_args_args) and length(lf_am_parse_args_options.errors) < AM_MAX_VALIDATION_ERRORS
             set lf_am_parse_args_token to lf_am_parse_args_args[lf_am_parse_args_i]
+            set lf_am_parse_args_token_problem to am_argument_text_problem(lf_am_parse_args_token)
             if is_text(lf_am_parse_args_token) is no then
                 set lf_am_parse_args_options.errors to am_validation_add_error(lf_am_parse_args_options.errors, "arguments must be text")
+                set lf_am_parse_args_i to lf_am_parse_args_i + 1
+            else if lf_am_parse_args_token_problem is not "" then
+                set lf_am_parse_args_options.errors to am_validation_add_error(lf_am_parse_args_options.errors, lf_am_parse_args_token_problem)
                 set lf_am_parse_args_i to lf_am_parse_args_i + 1
             else if lf_am_parse_args_literal is yes then
                 // After "--" every remaining token is a literal input path,
@@ -1155,6 +1819,22 @@ module app_miller
         if is_record(lf_am_positional_options) is no then
             give back {options: am_default_options(), current: lf_am_positional_current}
         end
+        // Copy-on-write: clone both bounded records before any field write so
+        // aliased option/verb records are never mutated in place.
+        set lf_am_positional_options_clone to app_miller.am_clone_record_bounded(lf_am_positional_options, 64)
+        if lf_am_positional_options_clone is nothing then
+            give back {options: am_fail_closed_options("options has too many fields"), current: lf_am_positional_current}
+        end
+        set lf_am_positional_options to lf_am_positional_options_clone
+        set lf_am_positional_current_clone to lf_am_positional_current
+        if is_record(lf_am_positional_current) is yes then
+            set lf_am_positional_current_clone to app_miller.am_clone_record_bounded(lf_am_positional_current, 64)
+            if lf_am_positional_current_clone is nothing then
+                set lf_am_positional_options.errors to am_validation_add_error(lf_am_positional_options.errors, "verb has too many fields")
+                give back {options: lf_am_positional_options, current: lf_am_positional_current}
+            end
+        end
+        set lf_am_positional_current to lf_am_positional_current_clone
         if is_text(lf_am_positional_token) is no then
             set lf_am_positional_options.errors to am_validation_add_error(lf_am_positional_options.errors, "arguments must be text")
             give back {options: lf_am_positional_options, current: lf_am_positional_current}
@@ -1221,10 +1901,23 @@ module app_miller
         if lf_am_handle_verb_option_current is nothing then
             give back nothing
         end
+        // Copy-on-write: clone bounded option and verb records before every
+        // error or field write so aliased caller values stay untouched.
+        set lf_am_handle_verb_option_options_clone to app_miller.am_clone_record_bounded(lf_am_handle_verb_option_options, 64)
+        if lf_am_handle_verb_option_options_clone is nothing then
+            give back {options: am_fail_closed_options("options has too many fields"), current: lf_am_handle_verb_option_current, next: am_option_index_next(lf_am_handle_verb_option_index)}
+        end
+        set lf_am_handle_verb_option_options to lf_am_handle_verb_option_options_clone
         if is_record(lf_am_handle_verb_option_current) is no then
             set lf_am_handle_verb_option_options.errors to am_validation_add_error(lf_am_handle_verb_option_options.errors, "verb must be a verb record")
             give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: am_option_index_next(lf_am_handle_verb_option_index)}
         end
+        set lf_am_handle_verb_option_current_clone to app_miller.am_clone_record_bounded(lf_am_handle_verb_option_current, 64)
+        if lf_am_handle_verb_option_current_clone is nothing then
+            set lf_am_handle_verb_option_options.errors to am_validation_add_error(lf_am_handle_verb_option_options.errors, "verb has too many fields")
+            give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: am_option_index_next(lf_am_handle_verb_option_index)}
+        end
+        set lf_am_handle_verb_option_current to lf_am_handle_verb_option_current_clone
         if is_text(lf_am_handle_verb_option_name) is no or is_list(lf_am_handle_verb_option_args) is no or is_number(lf_am_handle_verb_option_index) is no or miller_io.mi_number_value_problem(lf_am_handle_verb_option_index) is not "" or math.floor(lf_am_handle_verb_option_index) is not lf_am_handle_verb_option_index or lf_am_handle_verb_option_index < 0 or is_record(lf_am_handle_verb_option_inline) is no then
             set lf_am_handle_verb_option_options.errors to am_validation_add_error(lf_am_handle_verb_option_options.errors, "arguments must be text")
             give back {options: lf_am_handle_verb_option_options, current: lf_am_handle_verb_option_current, next: am_option_index_next(lf_am_handle_verb_option_index)}
@@ -1284,7 +1977,7 @@ module app_miller
         end
         if lf_am_handle_verb_option_current.name is "put" then
             if lf_am_handle_verb_option_name is "-e" or lf_am_handle_verb_option_name is "--expression" or lf_am_handle_verb_option_name is "--expr" then
-                set lf_am_handle_verb_option_got to am_option_value(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
+                set lf_am_handle_verb_option_got to am_option_value_strict(lf_am_handle_verb_option_args, lf_am_handle_verb_option_index, lf_am_handle_verb_option_inline, lf_am_handle_verb_option_name)
                 if lf_am_handle_verb_option_got.ok is no then
                     set lf_am_handle_verb_option_options.errors to am_validation_add_error(lf_am_handle_verb_option_options.errors, lf_am_handle_verb_option_got.message)
                 else
@@ -1334,9 +2027,17 @@ module app_miller
         if lf_am_add_type_spec_used + lf_am_add_type_spec_value_bytes > AM_MAX_TYPE_SPEC_BYTES then
             give back {ok: no, options: lf_am_add_type_spec_options, message: "type specifications are too long (max " + to_text(AM_MAX_TYPE_SPEC_BYTES) + " bytes)"}
         end
-        set lf_am_add_type_spec_options.type_specs to push(lf_am_add_type_spec_options.type_specs, lf_am_add_type_spec_value)
-        set lf_am_add_type_spec_options.type_spec_bytes to lf_am_add_type_spec_used + lf_am_add_type_spec_value_bytes
-        give back {ok: yes, options: lf_am_add_type_spec_options, message: ""}
+        // Explicit copy-on-write: clone the options record and push onto a
+        // fresh type_specs list so callers never observe mutation. Keep this
+        // O(keys + log n) per call; list-copying loops made large CLI --type
+        // batches quadratic.
+        set lf_am_add_type_spec_updated to app_miller.am_clone_record_bounded(lf_am_add_type_spec_options, 64)
+        if lf_am_add_type_spec_updated is nothing then
+            give back {ok: no, options: am_default_options(), message: "options has too many fields"}
+        end
+        set lf_am_add_type_spec_updated.type_specs to push(lf_am_add_type_spec_options.type_specs, lf_am_add_type_spec_value)
+        set lf_am_add_type_spec_updated.type_spec_bytes to lf_am_add_type_spec_used + lf_am_add_type_spec_value_bytes
+        give back {ok: yes, options: lf_am_add_type_spec_updated, message: ""}
     end
 
     to am_handle_global_option(lf_am_handle_global_option_options, lf_am_handle_global_option_name, lf_am_handle_global_option_args, lf_am_handle_global_option_index, lf_am_handle_global_option_inline)
@@ -1345,6 +2046,13 @@ module app_miller
             set lf_am_handle_global_option_options to am_default_options()
             give back {ok: no, options: lf_am_handle_global_option_options, next: am_option_index_next(lf_am_handle_global_option_index), message: "options must be a record"}
         end
+        // Copy-on-write: every write below targets this bounded clone, never
+        // the caller-owned options record.
+        set lf_am_handle_global_option_options_clone to app_miller.am_clone_record_bounded(lf_am_handle_global_option_options, 64)
+        if lf_am_handle_global_option_options_clone is nothing then
+            give back {ok: no, options: am_fail_closed_options("options has too many fields"), next: am_option_index_next(lf_am_handle_global_option_index), message: "options has too many fields"}
+        end
+        set lf_am_handle_global_option_options to lf_am_handle_global_option_options_clone
         if is_text(lf_am_handle_global_option_name) is no or is_list(lf_am_handle_global_option_args) is no or is_number(lf_am_handle_global_option_index) is no or miller_io.mi_number_value_problem(lf_am_handle_global_option_index) is not "" or math.floor(lf_am_handle_global_option_index) is not lf_am_handle_global_option_index or lf_am_handle_global_option_index < 0 or is_record(lf_am_handle_global_option_inline) is no then
             give back {ok: no, options: lf_am_handle_global_option_options, next: am_option_index_next(lf_am_handle_global_option_index), message: "arguments must be text"}
         end
@@ -1518,8 +2226,20 @@ module app_miller
 
     // ---- field resolution -----------------------------------------------
     to am_header_matches_name(lf_am_header_matches_name_header, lf_am_header_matches_name_name)
+        import miller_io
+        if is_text(lf_am_header_matches_name_name) is no then
+            give back no
+        end
+        set lf_am_header_matches_name_name_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_header_matches_name_name, AM_MAX_FIELD_SPEC_BYTES)
+        if lf_am_header_matches_name_name_measure.ok is no or lf_am_header_matches_name_name_measure.exceeded is yes then
+            give back no
+        end
         if is_text(lf_am_header_matches_name_header) then
-            if length(lf_am_header_matches_name_header) is not length(lf_am_header_matches_name_name) then
+            set lf_am_header_matches_name_header_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_header_matches_name_header, AM_MAX_FIELD_SPEC_BYTES)
+            if lf_am_header_matches_name_header_measure.ok is no or lf_am_header_matches_name_header_measure.exceeded is yes then
+                give back no
+            end
+            if lf_am_header_matches_name_header_measure.bytes is not lf_am_header_matches_name_name_measure.bytes then
                 give back no
             end
             give back lf_am_header_matches_name_header is lf_am_header_matches_name_name
@@ -1539,9 +2259,27 @@ module app_miller
         if lf_am_field_index_size.ok is no or lf_am_field_index_size.exceeded is yes then
             give back -1
         end
+        // Bound direct exported calls by header count and aggregate header
+        // bytes so adversarial programmatic header lists cannot force
+        // unbounded repeated UTF-8 measurement and comparison work.
+        set lf_am_field_index_count to length(lf_am_field_index_headers)
+        if lf_am_field_index_count > AM_MAX_FIELDS then
+            give back -1
+        end
         set lf_am_field_index_i to 0
-        while lf_am_field_index_i < length(lf_am_field_index_headers)
-            if am_header_matches_name(lf_am_field_index_headers[lf_am_field_index_i], lf_am_field_index_name) is yes then
+        set lf_am_field_index_bytes_remaining to AM_MAX_FIELD_INDEX_WORK_BYTES
+        while lf_am_field_index_i < lf_am_field_index_count
+            set lf_am_field_index_header to lf_am_field_index_headers[lf_am_field_index_i]
+            if is_text(lf_am_field_index_header) then
+                set lf_am_field_index_header_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_field_index_header, lf_am_field_index_bytes_remaining)
+                if lf_am_field_index_header_measure.ok is no or lf_am_field_index_header_measure.exceeded is yes then
+                    give back -1
+                end
+                set lf_am_field_index_bytes_remaining to lf_am_field_index_bytes_remaining - lf_am_field_index_header_measure.bytes
+                if lf_am_field_index_header_measure.bytes is lf_am_field_index_size.bytes and lf_am_field_index_header is lf_am_field_index_name then
+                    give back lf_am_field_index_i
+                end
+            else if am_header_matches_name(lf_am_field_index_header, lf_am_field_index_name) is yes then
                 give back lf_am_field_index_i
             end
             set lf_am_field_index_i to lf_am_field_index_i + 1
@@ -1685,6 +2423,10 @@ module app_miller
         if lf_am_resolve_one_bounded_max < 1 or lf_am_resolve_one_bounded_max > AM_MAX_FIELD_EXPANSION then
             give back {ok: no, indexes: [], message: "field selection expands to too many columns (max " + to_text(AM_MAX_FIELD_EXPANSION) + ")"}
         end
+        set lf_am_resolve_one_bounded_safety to app_miller.am_token_safety_problem(lf_am_resolve_one_bounded_token, AM_MAX_FIELD_SPEC_BYTES)
+        if lf_am_resolve_one_bounded_safety is not "" then
+            give back {ok: no, indexes: [], message: am_sanitize_message(lf_am_resolve_one_bounded_safety)}
+        end
         set lf_am_resolve_one_bounded_direct to am_field_index(lf_am_resolve_one_bounded_headers, lf_am_resolve_one_bounded_token)
         if lf_am_resolve_one_bounded_direct >= 0 then
             give back {ok: yes, indexes: [lf_am_resolve_one_bounded_direct], message: ""}
@@ -1726,7 +2468,8 @@ module app_miller
             set lf_am_resolve_fields_bounded_key to ""
             set lf_am_resolve_fields_bounded_key_ok to no
             if is_text(lf_am_resolve_fields_bounded_header) then
-                if length(lf_am_resolve_fields_bounded_header) <= AM_MAX_FIELD_SPEC_BYTES then
+                set lf_am_resolve_fields_bounded_header_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_resolve_fields_bounded_header, AM_MAX_FIELD_SPEC_BYTES)
+                if lf_am_resolve_fields_bounded_header_measure.ok is yes and lf_am_resolve_fields_bounded_header_measure.exceeded is no then
                     set lf_am_resolve_fields_bounded_key to lf_am_resolve_fields_bounded_header
                     set lf_am_resolve_fields_bounded_key_ok to yes
                 end
@@ -1971,6 +2714,10 @@ module app_miller
     to am_apply_put(lf_am_apply_put_table, lf_am_apply_put_verb)
         import miller_expr
         import miller_io
+        set lf_am_apply_put_verb_error to am_validate_verb(lf_am_apply_put_verb)
+        if lf_am_apply_put_verb_error is not "" then
+            give back {ok: no, table: lf_am_apply_put_table, message: lf_am_apply_put_verb_error}
+        end
         set lf_am_apply_put_parsed to miller_expr.me_parse_program(lf_am_apply_put_verb.expression)
         if lf_am_apply_put_parsed.ok is no then
             give back {ok: no, table: lf_am_apply_put_table, message: am_sanitize_message("put: " + lf_am_apply_put_parsed.message)}
@@ -2415,7 +3162,7 @@ module app_miller
             give back "decorated row must be a record"
         end
         for each lf_am_decorated_row_structure_problem_field in ["groups", "numbers", "texts", "key_bytes"]
-            if am_list_contains(keys(lf_am_decorated_row_structure_problem_row), lf_am_decorated_row_structure_problem_field) is no then
+            if app_miller.am_record_has_field(lf_am_decorated_row_structure_problem_row, lf_am_decorated_row_structure_problem_field) is no then
                 give back "decorated row is missing '" + lf_am_decorated_row_structure_problem_field + "'"
             end
             set lf_am_decorated_row_structure_problem_value to collections.field(lf_am_decorated_row_structure_problem_row, lf_am_decorated_row_structure_problem_field)
@@ -2466,7 +3213,7 @@ module app_miller
             give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row must be a record"}
         end
         for each lf_am_decorated_row_problem_budgeted_field in ["groups", "numbers", "texts", "key_bytes"]
-            if am_list_contains(keys(lf_am_decorated_row_problem_budgeted_row), lf_am_decorated_row_problem_budgeted_field) is no then
+            if app_miller.am_record_has_field(lf_am_decorated_row_problem_budgeted_row, lf_am_decorated_row_problem_budgeted_field) is no then
                 give back {ok: no, bytes: lf_am_decorated_row_problem_budgeted_bytes, message: "decorated row is missing '" + lf_am_decorated_row_problem_budgeted_field + "'"}
             end
             set lf_am_decorated_row_problem_budgeted_value to collections.field(lf_am_decorated_row_problem_budgeted_row, lf_am_decorated_row_problem_budgeted_field)
@@ -2621,7 +3368,11 @@ module app_miller
     end
 
     to am_sort_native_byte_len(lf_am_sort_native_byte_len_text)
-        if regex.is_match(lf_am_sort_native_byte_len_text, "[^\\x00-\\x7F]") is yes then
+        set lf_am_sort_native_byte_len_non_ascii to miller_io.mi_regex_is_match_checked(lf_am_sort_native_byte_len_text, "[^\\x00-\\x7F]")
+        if lf_am_sort_native_byte_len_non_ascii.ok is no then
+            give back 16777217
+        end
+        if lf_am_sort_native_byte_len_non_ascii.matched is yes then
             give back miller_io.mi_text_utf8_byte_length_or_over(lf_am_sort_native_byte_len_text, 16777216)
         end
         give back length(lf_am_sort_native_byte_len_text)
@@ -3237,6 +3988,10 @@ module app_miller
     end
 
     to am_apply_sort(lf_am_apply_sort_table, lf_am_apply_sort_verb)
+        set lf_am_apply_sort_verb_error to am_validate_verb(lf_am_apply_sort_verb)
+        if lf_am_apply_sort_verb_error is not "" then
+            give back {ok: no, table: lf_am_apply_sort_table, message: lf_am_apply_sort_verb_error}
+        end
         if length(lf_am_apply_sort_table.rows) > AM_MAX_SORT_ROWS then
             give back {ok: no, table: lf_am_apply_sort_table, message: "sort: input has too many records (max " + to_text(AM_MAX_SORT_ROWS) + ")"}
         end
@@ -3344,19 +4099,66 @@ module app_miller
         }
     end
 
+    // Shallow bounded record clone for exported state updates. Redblue
+    // records are reference-shared when assigned, so mutating a field on a
+    // caller record would otherwise corrupt shared state. The key cap keeps
+    // cloning bounded; callers handle nothing as a fail-closed error.
+    to am_clone_record_bounded(lf_am_clone_record_bounded_record, lf_am_clone_record_bounded_max_keys)
+        if is_record(lf_am_clone_record_bounded_record) is no then
+            give back nothing
+        end
+        // Core exposes no bounded record key count or lazy key iterator
+        // (BLOCKED_BY_CORE MILLER-006); keys() must materialize the list once,
+        // so the key cap is enforced immediately afterward.
+        set lf_am_clone_record_bounded_keys to keys(lf_am_clone_record_bounded_record)
+        if length(lf_am_clone_record_bounded_keys) > lf_am_clone_record_bounded_max_keys then
+            give back nothing
+        end
+        set lf_am_clone_record_bounded_values to []
+        for each lf_am_clone_record_bounded_key in lf_am_clone_record_bounded_keys
+            append("lf_am_clone_record_bounded_values", collections.field(lf_am_clone_record_bounded_record, lf_am_clone_record_bounded_key))
+        end
+        give back collections.namedtuple(lf_am_clone_record_bounded_keys, lf_am_clone_record_bounded_values)
+    end
+
+    // Return an independent copy of a table so exported verbs never hand back
+    // aliased header/row lists that callers could mutate into shared state.
+    to am_clone_table(lf_am_clone_table_table)
+        set lf_am_clone_table_headers to []
+        for each lf_am_clone_table_header in lf_am_clone_table_table.headers
+            append("lf_am_clone_table_headers", lf_am_clone_table_header)
+        end
+        set lf_am_clone_table_rows to []
+        for each lf_am_clone_table_row in lf_am_clone_table_table.rows
+            set lf_am_clone_table_row_copy to []
+            for each lf_am_clone_table_cell in lf_am_clone_table_row
+                append("lf_am_clone_table_row_copy", lf_am_clone_table_cell)
+            end
+            append("lf_am_clone_table_rows", lf_am_clone_table_row_copy)
+        end
+        give back {
+            headers: lf_am_clone_table_headers,
+            rows: lf_am_clone_table_rows,
+            width: lf_am_clone_table_table.width,
+            has_headers: lf_am_clone_table_table.has_headers,
+            delimiter: lf_am_clone_table_table.delimiter,
+            message: ""
+        }
+    end
+
     to am_apply_verb(lf_am_apply_verb_table, lf_am_apply_verb_verb)
         set lf_am_apply_verb_error to am_validate_verb(lf_am_apply_verb_verb)
         if lf_am_apply_verb_error is not "" then
-            give back {ok: no, table: lf_am_apply_verb_table, message: lf_am_apply_verb_error}
+            give back {ok: no, table: am_clone_table(lf_am_apply_verb_table), message: lf_am_apply_verb_error}
         end
         if lf_am_apply_verb_verb.name is "cut" or lf_am_apply_verb_verb.name is "select" then
             set lf_am_apply_verb_resolved to am_resolve_verb_fields(lf_am_apply_verb_table.headers, lf_am_apply_verb_verb)
             if lf_am_apply_verb_resolved.ok is no then
-                give back {ok: no, table: lf_am_apply_verb_table, message: am_sanitize_message(lf_am_apply_verb_verb.name + ": " + lf_am_apply_verb_resolved.message)}
+                give back {ok: no, table: am_clone_table(lf_am_apply_verb_table), message: am_sanitize_message(lf_am_apply_verb_verb.name + ": " + lf_am_apply_verb_resolved.message)}
             end
             set lf_am_apply_verb_projected to am_project(lf_am_apply_verb_table, lf_am_apply_verb_resolved.indexes)
             if lf_am_apply_verb_projected.message is not "" then
-                give back {ok: no, table: lf_am_apply_verb_table, message: am_sanitize_message(lf_am_apply_verb_verb.name + ": " + lf_am_apply_verb_projected.message)}
+                give back {ok: no, table: am_clone_table(lf_am_apply_verb_table), message: am_sanitize_message(lf_am_apply_verb_verb.name + ": " + lf_am_apply_verb_projected.message)}
             end
             give back {ok: yes, table: lf_am_apply_verb_projected, message: ""}
         end
@@ -3367,9 +4169,9 @@ module app_miller
             give back am_apply_put(lf_am_apply_verb_table, lf_am_apply_verb_verb)
         end
         if lf_am_apply_verb_verb.name is "cat" then
-            give back {ok: yes, table: lf_am_apply_verb_table, message: ""}
+            give back {ok: yes, table: am_clone_table(lf_am_apply_verb_table), message: ""}
         end
-        give back {ok: no, table: lf_am_apply_verb_table, message: am_sanitize_message("unknown verb '" + am_sanitize_message(lf_am_apply_verb_verb.name) + "'")}
+        give back {ok: no, table: am_clone_table(lf_am_apply_verb_table), message: am_sanitize_message("unknown verb '" + am_sanitize_message(lf_am_apply_verb_verb.name) + "'")}
     end
 
     // ---- explicit types --------------------------------------------------
@@ -3377,15 +4179,18 @@ module app_miller
         import miller_io
         set lf_am_apply_types_specs to []
         for each lf_am_apply_types_raw in lf_am_apply_types_options.type_specs
-            set lf_am_apply_types_split to am_split_spec(to_text(lf_am_apply_types_raw), ",")
+            if is_text(lf_am_apply_types_raw) is no then
+                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: "type specification entries must be text"}
+            end
+            set lf_am_apply_types_split to am_split_spec(lf_am_apply_types_raw, ",")
             if lf_am_apply_types_split.ok is no then
-                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message(lf_am_apply_types_split.message)}
+                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message(lf_am_apply_types_split.message)}
             end
             for each lf_am_apply_types_part in lf_am_apply_types_split.parts
                 if text.trim(lf_am_apply_types_part) is not "" then
                     set lf_am_apply_types_pair_res to am_type_pair(lf_am_apply_types_part)
                     if lf_am_apply_types_pair_res.ok is no then
-                        give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message(lf_am_apply_types_pair_res.message)}
+                        give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message(lf_am_apply_types_pair_res.message)}
                     end
                     set lf_am_apply_types_pair to lf_am_apply_types_pair_res
                     set lf_am_apply_types_seen to no
@@ -3394,13 +4199,13 @@ module app_miller
                             if to_text(lf_am_apply_types_existing.kind) is to_text(lf_am_apply_types_pair.kind) then
                                 set lf_am_apply_types_seen to yes
                             else if am_is_type_kind(lf_am_apply_types_existing.kind) is yes and am_is_type_kind(lf_am_apply_types_pair.kind) is yes and am_type_kind_canonical(to_text(lf_am_apply_types_existing.kind)) is not am_type_kind_canonical(to_text(lf_am_apply_types_pair.kind)) then
-                                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("conflicting type specifications for field '" + to_text(lf_am_apply_types_pair.name) + "': '" + to_text(lf_am_apply_types_existing.kind) + "' and '" + to_text(lf_am_apply_types_pair.kind) + "'")}
+                                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message("conflicting type specifications for field '" + to_text(lf_am_apply_types_pair.name) + "': '" + to_text(lf_am_apply_types_existing.kind) + "' and '" + to_text(lf_am_apply_types_pair.kind) + "'")}
                             end
                         end
                     end
                     if lf_am_apply_types_seen is no then
                         if length(lf_am_apply_types_specs) >= AM_MAX_TYPE_SPECS then
-                            give back {ok: no, table: lf_am_apply_types_table, message: "too many type annotations (max " + to_text(AM_MAX_TYPE_SPECS) + ")"}
+                            give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: "too many type annotations (max " + to_text(AM_MAX_TYPE_SPECS) + ")"}
                         end
                         append("lf_am_apply_types_specs", lf_am_apply_types_pair)
                     end
@@ -3408,17 +4213,25 @@ module app_miller
             end
         end
         if length(lf_am_apply_types_specs) is 0 then
-            give back {ok: yes, table: lf_am_apply_types_table, message: ""}
+            give back {ok: yes, table: am_clone_table(lf_am_apply_types_table), message: ""}
         end
         for each lf_am_apply_types_spec in lf_am_apply_types_specs
             if lf_am_apply_types_spec.name is "" then
-                give back {ok: no, table: lf_am_apply_types_table, message: "type annotation needs a field name"}
+                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: "type annotation needs a field name"}
             end
             if lf_am_apply_types_spec.kind is "" then
-                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("type annotation '" + am_sanitize_message(lf_am_apply_types_spec.name) + "' needs a kind")}
+                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message("type annotation '" + am_sanitize_message(lf_am_apply_types_spec.name) + "' needs a kind")}
+            end
+            set lf_am_apply_types_name_safety to app_miller.am_token_safety_problem(lf_am_apply_types_spec.name, AM_MAX_TYPE_SPEC_BYTES)
+            if lf_am_apply_types_name_safety is not "" then
+                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message(lf_am_apply_types_name_safety)}
+            end
+            set lf_am_apply_types_kind_safety to app_miller.am_token_safety_problem(lf_am_apply_types_spec.kind, AM_MAX_TYPE_SPEC_BYTES)
+            if lf_am_apply_types_kind_safety is not "" then
+                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message(lf_am_apply_types_kind_safety)}
             end
             if am_is_type_kind(lf_am_apply_types_spec.kind) is no then
-                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("unknown type '" + am_sanitize_message(lf_am_apply_types_spec.kind) + "' for field '" + am_sanitize_message(lf_am_apply_types_spec.name) + "'")}
+                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message("unknown type '" + am_sanitize_message(lf_am_apply_types_spec.kind) + "' for field '" + am_sanitize_message(lf_am_apply_types_spec.name) + "'")}
             end
         end
         set lf_am_apply_types_rows to lf_am_apply_types_table.rows
@@ -3433,7 +4246,7 @@ module app_miller
                 set lf_am_apply_types_col to lf_am_apply_types_col + 1
             end
             if length(lf_am_apply_types_matches) is 0 then
-                give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("type annotation names unknown field '" + lf_am_apply_types_spec.name + "'")}
+                give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message("type annotation names unknown field '" + lf_am_apply_types_spec.name + "'")}
             end
             for each lf_am_apply_types_col in lf_am_apply_types_matches
                 set lf_am_apply_types_record_no to 0
@@ -3442,21 +4255,25 @@ module app_miller
                     set lf_am_apply_types_record_no to lf_am_apply_types_record_no + 1
                     set lf_am_apply_types_work to lf_am_apply_types_work + 1
                     if lf_am_apply_types_work > AM_MAX_PIPELINE_WORK then
-                        give back {ok: no, table: lf_am_apply_types_table, message: "type conversion work exceeds limit (max " + to_text(AM_MAX_PIPELINE_WORK) + " cells)"}
+                        give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: "type conversion work exceeds limit (max " + to_text(AM_MAX_PIPELINE_WORK) + " cells)"}
                     end
                     set lf_am_apply_types_converted_result to miller_io.mi_convert_explicit_checked(miller_io.mi_cell(lf_am_apply_types_row, lf_am_apply_types_col), lf_am_apply_types_spec.kind)
                     if lf_am_apply_types_converted_result.ok is no then
-                        give back {ok: no, table: lf_am_apply_types_table, message: am_sanitize_message("record " + to_text(lf_am_apply_types_record_no) + " field " + am_sanitize_message(lf_am_apply_types_spec.name) + ": " + am_sanitize_message(lf_am_apply_types_converted_result.message))}
+                        give back {ok: no, table: am_clone_table(lf_am_apply_types_table), message: am_sanitize_message("record " + to_text(lf_am_apply_types_record_no) + " field " + am_sanitize_message(lf_am_apply_types_spec.name) + ": " + am_sanitize_message(lf_am_apply_types_converted_result.message))}
                     end
                     append("lf_am_apply_types_converted", am_set_cell(lf_am_apply_types_row, lf_am_apply_types_col, lf_am_apply_types_converted_result.value))
                 end
                 set lf_am_apply_types_rows to lf_am_apply_types_converted
             end
         end
+        set lf_am_apply_types_headers_out to []
+        for each lf_am_apply_types_header in lf_am_apply_types_table.headers
+            append("lf_am_apply_types_headers_out", lf_am_apply_types_header)
+        end
         give back {
             ok: yes,
             table: {
-                headers: lf_am_apply_types_table.headers,
+                headers: lf_am_apply_types_headers_out,
                 rows: lf_am_apply_types_rows,
                 width: lf_am_apply_types_table.width,
                 has_headers: lf_am_apply_types_table.has_headers,
@@ -3469,8 +4286,12 @@ module app_miller
 
     // ---- input and output ------------------------------------------------
     to am_read_text_with_stdin(lf_am_read_text_stdin_path, lf_am_read_text_stdin_target)
+        give back app_miller.am_read_text_with_stdin_and_trust(lf_am_read_text_stdin_path, lf_am_read_text_stdin_target, nothing)
+    end
+
+    to am_read_text_with_stdin_and_trust(lf_am_read_text_stdin_path, lf_am_read_text_stdin_target, lf_am_read_text_stdin_trust_meta_op)
         import miller_io
-        set lf_am_read_text_read to miller_io.mi_read_input_text_with_stdin(lf_am_read_text_stdin_path, lf_am_read_text_stdin_target)
+        set lf_am_read_text_read to miller_io.mi_read_input_text_with_stdin_and_trust(lf_am_read_text_stdin_path, lf_am_read_text_stdin_target, lf_am_read_text_stdin_trust_meta_op)
         if lf_am_read_text_read.ok is no then
             give back {ok: no, text: "", message: am_sanitize_message(lf_am_read_text_read.message)}
         end
@@ -3478,12 +4299,7 @@ module app_miller
     end
 
     to am_read_text(lf_am_read_text_path)
-        import miller_io
-        set lf_am_read_text_read to miller_io.mi_read_input_text(lf_am_read_text_path)
-        if lf_am_read_text_read.ok is no then
-            give back {ok: no, text: "", message: am_sanitize_message(lf_am_read_text_read.message)}
-        end
-        give back {ok: yes, text: lf_am_read_text_read.text, message: ""}
+        return app_miller.am_read_text_with_stdin(lf_am_read_text_path, "")
     end
 
     to am_sniff_json_literal_boundary(lf_am_sniff_json_literal_boundary_value, lf_am_sniff_json_literal_boundary_index, lf_am_sniff_json_literal_boundary_literal)
@@ -3508,11 +4324,22 @@ module app_miller
         if length(lf_am_sniff_plausible_json_value) is 0 then
             give back no
         end
+        // Validate UTF-8 and the input budget before raw slicing/regex so
+        // malformed programmatic text fails closed as not-plausible JSON.
+        set lf_am_sniff_plausible_json_measure to miller_io.mi_utf8_byte_length_bounded(lf_am_sniff_plausible_json_value, 16777216)
+        if lf_am_sniff_plausible_json_measure.ok is no or lf_am_sniff_plausible_json_measure.exceeded is yes then
+            give back no
+        end
         set lf_am_sniff_plausible_json_first to text.slice(lf_am_sniff_plausible_json_value, 0, 1)
         if lf_am_sniff_plausible_json_first is not "{" and lf_am_sniff_plausible_json_first is not "[" then
             give back no
         end
-        set lf_am_sniff_plausible_json_head to regex.match(lf_am_sniff_plausible_json_value, "^[\\[\u007b][ \\t\\r\\n]*")
+        set lf_am_sniff_plausible_json_head to nothing
+        try
+            set lf_am_sniff_plausible_json_head to regex.match(lf_am_sniff_plausible_json_value, "^[\\[\u007b][ \\t\\r\\n]*")
+        catch error of Error lf_am_sniff_plausible_json_problem
+            give back no
+        end
         if lf_am_sniff_plausible_json_head is nothing then
             give back no
         end
@@ -3575,7 +4402,15 @@ module app_miller
                 set lf_am_sniff_format_first_line to text.trim(miller_io.mi_strip_cr(text.slice(lf_am_sniff_format_trimmed, 0, lf_am_sniff_format_nl)))
                 if lf_am_sniff_format_first_line is not "" and ends_with(lf_am_sniff_format_first_line, "}") is yes and am_sniff_plausible_json(lf_am_sniff_format_first_line) is yes then
                     set lf_am_sniff_format_rest to text.slice(lf_am_sniff_format_trimmed, lf_am_sniff_format_nl + 1, length(lf_am_sniff_format_trimmed) - lf_am_sniff_format_nl - 1)
-                    if regex.match(lf_am_sniff_format_rest, "[^ \t\r\n]") is not nothing then
+                    set lf_am_sniff_format_rest_nonws to no
+                    try
+                        if regex.match(lf_am_sniff_format_rest, "[^ \t\r\n]") is not nothing then
+                            set lf_am_sniff_format_rest_nonws to yes
+                        end
+                    catch error of Error lf_am_sniff_format_rest_problem
+                        set lf_am_sniff_format_rest_nonws to no
+                    end
+                    if lf_am_sniff_format_rest_nonws is yes then
                         give back "jsonl"
                     end
                 end
@@ -3606,6 +4441,10 @@ module app_miller
     end
 
     to am_load_table(lf_am_load_table_options)
+        give back app_miller.am_load_table_with_trust(lf_am_load_table_options, nothing)
+    end
+
+    to am_load_table_with_trust(lf_am_load_table_options, lf_am_load_table_trust_meta_op)
         import miller_io
         set lf_am_load_table_format to lf_am_load_table_options.input_format
         if lf_am_load_table_format is "auto" then
@@ -3624,7 +4463,7 @@ module app_miller
         if lf_am_load_table_options.input_set is no and lf_am_load_table_input is "" then
             set lf_am_load_table_input to miller_io.mi_stdin_path()
         end
-        set lf_am_load_table_read to am_read_text_with_stdin(lf_am_load_table_input, lf_am_load_table_options.stdin_path)
+        set lf_am_load_table_read to am_read_text_with_stdin_and_trust(lf_am_load_table_input, lf_am_load_table_options.stdin_path, lf_am_load_table_trust_meta_op)
         if lf_am_load_table_read.ok is no then
             give back {ok: no, table: nothing, format: "csv", message: am_sanitize_message(lf_am_load_table_read.message)}
         end
@@ -3699,7 +4538,7 @@ module app_miller
         if lf_am_finish_size.ok is no then
             give back {ok: no, output: "", message: lf_am_finish_size.message}
         end
-        if lf_am_finish_options.output is not "" and lf_am_finish_options.output is not "-" then
+        if is_text(lf_am_finish_options.output) is yes and lf_am_finish_options.output is not "" and lf_am_finish_options.output is not "-" then
             set lf_am_finish_payload to am_with_newline(lf_am_finish_rendered)
             set lf_am_finish_payload_size to miller_io.mi_check_output_size(lf_am_finish_payload)
             if lf_am_finish_payload_size.ok is no then
@@ -3711,8 +4550,10 @@ module app_miller
             if lf_am_finish_render_bound.ok is no then
                 give back {ok: no, output: "", message: lf_am_finish_render_bound.message}
             end
-            // Re-check output path shape before atomic write to avoid stale validation.
-            set lf_am_finish_output_path_checked to miller_io.mi_path_validate_output(lf_am_finish_options.output)
+            // Re-check output path shape and destination policy before the
+            // write (including the injected writer seam) to avoid stale or
+            // bypassed validation.
+            set lf_am_finish_output_path_checked to miller_io.mi_validate_output_destination(lf_am_finish_options.output)
             if lf_am_finish_output_path_checked.ok is no then
                 give back {ok: no, output: "", message: lf_am_finish_output_path_checked.message}
             end
@@ -3731,11 +4572,39 @@ module app_miller
 
     // ---- entry points ----------------------------------------------------
     to am_execute_command(lf_run_command_options)
-        give back app_miller.am_execute_command_with_writer(lf_run_command_options, nothing)
+        give back app_miller.am_execute_command_with_writer_and_trust(lf_run_command_options, nothing, nothing)
     end
 
     to am_execute_command_with_writer(lf_run_command_options, lf_run_command_writer)
+        give back app_miller.am_execute_command_with_writer_and_trust(lf_run_command_options, lf_run_command_writer, nothing)
+    end
+
+    to am_execute_command_with_writer_and_trust(lf_run_command_options, lf_run_command_writer, lf_run_command_trust_meta_op)
         import miller_io
+        // Validate the caller-supplied programmatic options/verbs fail-closed
+        // before touching any field of the options record. Direct callers can
+        // pass malformed records, missing keys, or non-list verbs.
+        if is_record(lf_run_command_options) is yes then
+            set lf_run_command_existing_errors to lf_run_command_options.errors
+            if is_list(lf_run_command_existing_errors) is yes then
+                if length(lf_run_command_existing_errors) > 0 then
+                    set lf_run_command_existing_text_errors to yes
+                    for each lf_run_command_existing_error in lf_run_command_existing_errors
+                        if is_text(lf_run_command_existing_error) is no then
+                            set lf_run_command_existing_text_errors to no
+                            break
+                        end
+                    end
+                    if lf_run_command_existing_text_errors is yes then
+                        give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_existing_errors, "; "))}
+                    end
+                end
+            end
+        end
+        set lf_run_command_validation_errors to am_validate_options(lf_run_command_options)
+        if length(lf_run_command_validation_errors) > 0 then
+            give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_validation_errors, "; "))}
+        end
         if length(lf_run_command_options.errors) > 0 then
             give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_options.errors, "; "))}
         end
@@ -3748,7 +4617,7 @@ module app_miller
         if length(lf_run_command_options.verbs) is 0 and lf_run_command_options.input_set is no then
             give back {ok: no, output: "", message: am_usage()}
         end
-        set lf_run_command_loaded to am_load_table(lf_run_command_options)
+        set lf_run_command_loaded to am_load_table_with_trust(lf_run_command_options, lf_run_command_trust_meta_op)
         if lf_run_command_loaded.ok is no then
             give back {ok: no, output: "", message: lf_run_command_loaded.message}
         end
@@ -3796,13 +4665,56 @@ module app_miller
         end
     end
 
+    // Test entry points exercise the production execution path with no trust
+    // metadata seam so descriptor-pinned fallback and fail-closed refusal are
+    // both covered instead of a permanently trusted synthetic filesystem.
+    to am_test_run_command(lf_run_command_test_args)
+        // Delegate directly to the production command entry so tests exercise
+        // the real parse -> trust gate -> pipeline path end to end.
+        give back app_miller.run_command(lf_run_command_test_args)
+    end
+
+    to am_test_run_command_with_writer(lf_run_command_test_writer_args, lf_run_command_test_writer_writer)
+        try
+            set lf_run_command_test_writer_options to am_parse_args(lf_run_command_test_writer_args)
+            set lf_run_command_test_writer_result to am_execute_command_with_writer_and_trust(lf_run_command_test_writer_options, lf_run_command_test_writer_writer, nothing)
+            if lf_run_command_test_writer_result.ok is no then
+                set lf_run_command_test_writer_result.message to am_sanitize_message(lf_run_command_test_writer_result.message)
+            end
+            give back lf_run_command_test_writer_result
+        catch error of Error lf_run_command_test_writer_problem
+            give back {ok: no, output: "", message: am_error_text(lf_run_command_test_writer_problem)}
+        end
+    end
+
+    to am_test_run_command_with_stdin(lf_run_command_test_stdin_args, lf_run_command_test_stdin_target)
+        try
+            set lf_run_command_test_stdin_options to am_parse_args(lf_run_command_test_stdin_args)
+            set lf_run_command_test_stdin_options.stdin_path to lf_run_command_test_stdin_target
+            if length(lf_run_command_test_stdin_options.errors) > 0 then
+                give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_test_stdin_options.errors, "; "))}
+            end
+            set lf_run_command_test_stdin_errors to am_validate_options(lf_run_command_test_stdin_options)
+            if length(lf_run_command_test_stdin_errors) > 0 then
+                give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_test_stdin_errors, "; "))}
+            end
+            set lf_run_command_test_stdin_result to am_execute_command_with_writer_and_trust(lf_run_command_test_stdin_options, nothing, nothing)
+            if lf_run_command_test_stdin_result.ok is no then
+                set lf_run_command_test_stdin_result.message to am_sanitize_message(lf_run_command_test_stdin_result.message)
+            end
+            give back lf_run_command_test_stdin_result
+        catch error of Error lf_run_command_test_stdin_problem
+            give back {ok: no, output: "", message: am_error_text(lf_run_command_test_stdin_problem)}
+        end
+    end
+
     // Test seam: run a command with an injected named-output writer while
     // still exercising argument parsing, pipeline execution, rendering and
-    // output path validation. Production callers use run_command.
+    // output path validation. Input handling uses the production trust path.
     to am_run_command_with_writer(lf_run_command_writer_args, lf_run_command_writer_writer)
         try
             set lf_run_command_writer_options to am_parse_args(lf_run_command_writer_args)
-            set lf_run_command_writer_result to am_execute_command_with_writer(lf_run_command_writer_options, lf_run_command_writer_writer)
+            set lf_run_command_writer_result to am_execute_command_with_writer_and_trust(lf_run_command_writer_options, lf_run_command_writer_writer, nothing)
             if lf_run_command_writer_result.ok is no then
                 set lf_run_command_writer_result.message to am_sanitize_message(lf_run_command_writer_result.message)
             end
@@ -3813,7 +4725,7 @@ module app_miller
     end
 
     // Test seam: run a command with standard input redirected to a controlled
-    // regular file (or /dev/null). Production callers use run_command.
+    // regular file (or /dev/null) through the production trust path.
     to am_run_command_with_stdin(lf_run_command_stdin_args, lf_run_command_stdin_target)
         try
             set lf_run_command_stdin_options to am_parse_args(lf_run_command_stdin_args)
@@ -3821,7 +4733,11 @@ module app_miller
             if length(lf_run_command_stdin_options.errors) > 0 then
                 give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_stdin_options.errors, "; "))}
             end
-            set lf_run_command_stdin_result to am_execute_command(lf_run_command_stdin_options)
+            set lf_run_command_stdin_errors to am_validate_options(lf_run_command_stdin_options)
+            if length(lf_run_command_stdin_errors) > 0 then
+                give back {ok: no, output: "", message: am_sanitize_message(text.join(lf_run_command_stdin_errors, "; "))}
+            end
+            set lf_run_command_stdin_result to am_execute_command_with_writer_and_trust(lf_run_command_stdin_options, nothing, nothing)
             if lf_run_command_stdin_result.ok is no then
                 set lf_run_command_stdin_result.message to am_sanitize_message(lf_run_command_stdin_result.message)
             end

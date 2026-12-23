@@ -7,6 +7,8 @@ module miller_expr
     import miller_io
 
     constant ME_MAX_EXPR_LENGTH to 4096
+    // Aligned with miller_io.MI_MAX_FIELDS; exported helpers cap direct lists.
+    constant ME_MAX_FIELDS to 4096
     constant ME_MAX_TOKENS to 1024
     constant ME_MAX_PARSE_DEPTH to 64
     constant ME_MAX_EVAL_DEPTH to 2048
@@ -23,26 +25,86 @@ module miller_expr
     constant ME_MAX_DECIMAL_DIGITS to 64
     constant ME_MAX_DECIMAL_TEXT_CHARS to 1024
     constant ME_MAX_DECIMAL_WORK to 1000000
+    constant ME_MAX_TEXT_WORK_BYTES to 16777216
+    // Programmatic call entrypoints receive caller-supplied argument lists;
+    // cap count before iterating and charge work per argument.
+    constant ME_MAX_CALL_ARGS to 256
+    // Core has no bounded record key-count API, so record work accounting
+    // uses a constant estimate instead of materializing keys() on hostile
+    // programmatic records. Expression operators reject record truthiness/
+    // equality/order comparisons, so no record-sized inner loop is bounded by
+    // this estimate.
+    constant ME_RECORD_VALUE_WORK_STEPS to 8
 
     to me_char_at(lf_me_char_at_text_value, lf_me_char_at_index)
-        if lf_me_char_at_index < 0 or lf_me_char_at_index >= length(lf_me_char_at_text_value) then
+        import miller_io
+        if is_text(lf_me_char_at_text_value) is no then
             give back ""
         end
-        give back text.slice(lf_me_char_at_text_value, lf_me_char_at_index, 1)
+        if is_number(lf_me_char_at_index) is no or miller_io.mi_is_finite_integer(lf_me_char_at_index) is no then
+            give back ""
+        end
+        if lf_me_char_at_index < 0 then
+            give back ""
+        end
+        set lf_me_char_at_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_char_at_text_value, ME_MAX_VALUE_BYTES)
+        if lf_me_char_at_measure.ok is no or lf_me_char_at_measure.exceeded is yes then
+            give back ""
+        end
+        set lf_me_char_at_len to 0
+        try
+            set lf_me_char_at_len to length(lf_me_char_at_text_value)
+        catch error of Error lf_me_char_at_length_problem
+            give back ""
+        end
+        if lf_me_char_at_index >= lf_me_char_at_len then
+            give back ""
+        end
+        try
+            give back text.slice(lf_me_char_at_text_value, lf_me_char_at_index, 1)
+        catch error of Error lf_me_char_at_slice_problem
+            give back ""
+        end
     end
 
     to me_is_digit(lf_me_is_digit_ch)
-        if is_text(lf_me_is_digit_ch) is no or length(lf_me_is_digit_ch) is not 1 then
+        if is_text(lf_me_is_digit_ch) is no then
             give back no
         end
-        give back text.contains("0123456789", lf_me_is_digit_ch)
+        set lf_me_is_digit_len to 0
+        try
+            set lf_me_is_digit_len to length(lf_me_is_digit_ch)
+        catch error of Error lf_me_is_digit_length_problem
+            give back no
+        end
+        if lf_me_is_digit_len is not 1 then
+            give back no
+        end
+        try
+            give back text.contains("0123456789", lf_me_is_digit_ch)
+        catch error of Error lf_me_is_digit_problem
+            give back no
+        end
     end
 
     to me_is_ident_start(lf_me_is_ident_start_ch)
-        if is_text(lf_me_is_ident_start_ch) is no or length(lf_me_is_ident_start_ch) is not 1 then
+        if is_text(lf_me_is_ident_start_ch) is no then
             give back no
         end
-        give back text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", lf_me_is_ident_start_ch)
+        set lf_me_is_ident_start_len to 0
+        try
+            set lf_me_is_ident_start_len to length(lf_me_is_ident_start_ch)
+        catch error of Error lf_me_is_ident_start_length_problem
+            give back no
+        end
+        if lf_me_is_ident_start_len is not 1 then
+            give back no
+        end
+        try
+            give back text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", lf_me_is_ident_start_ch)
+        catch error of Error lf_me_is_ident_start_problem
+            give back no
+        end
     end
 
     to me_is_ident_char(lf_me_is_ident_char_ch)
@@ -56,76 +118,152 @@ module miller_expr
         give back push(lf_me_push_token_tokens, {kind: lf_me_push_token_kind, value: lf_me_push_token_value})
     end
 
-    to me_decode_string(lf_me_decode_string_text_value, lf_me_decode_string_start)
-        set lf_me_decode_string_parts to []
-        set lf_me_decode_string_i to lf_me_decode_string_start + 1
-        set lf_me_decode_string_quote to text.slice(lf_me_decode_string_text_value, lf_me_decode_string_start, 1)
-        while lf_me_decode_string_i < length(lf_me_decode_string_text_value)
-            set lf_me_decode_string_ch to text.slice(lf_me_decode_string_text_value, lf_me_decode_string_i, 1)
-            if lf_me_decode_string_ch is lf_me_decode_string_quote then
-                give back {ok: yes, value: text.join(lf_me_decode_string_parts, ""), next: lf_me_decode_string_i + 1, message: ""}
+    to me_decode_string_bounded(lf_me_decode_string_bounded_text, lf_me_decode_string_bounded_start, lf_me_decode_string_bounded_len)
+        import miller_io
+        if is_text(lf_me_decode_string_bounded_text) is no then
+            give back {ok: no, value: "", next: 0, message: "expression must be text"}
+        end
+        if is_number(lf_me_decode_string_bounded_start) is no or miller_io.mi_is_finite_integer(lf_me_decode_string_bounded_start) is no then
+            give back {ok: no, value: "", next: 0, message: "string start index is invalid"}
+        end
+        if is_number(lf_me_decode_string_bounded_len) is no or miller_io.mi_is_finite_integer(lf_me_decode_string_bounded_len) is no then
+            give back {ok: no, value: "", next: 0, message: "string length is invalid"}
+        end
+        if lf_me_decode_string_bounded_len < 0 then
+            give back {ok: no, value: "", next: 0, message: "string length is invalid"}
+        end
+        if lf_me_decode_string_bounded_len > ME_MAX_EXPR_LENGTH then
+            give back {ok: no, value: "", next: 0, message: "string is too long (max " + to_text(ME_MAX_EXPR_LENGTH) + " bytes)"}
+        end
+        // Exported helper contract: enforce the byte cap before any length or
+        // per-character work so direct callers cannot scan huge text.
+        set lf_me_decode_string_bounded_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_decode_string_bounded_text, ME_MAX_EXPR_LENGTH)
+        if lf_me_decode_string_bounded_measure.ok is no then
+            give back {ok: no, value: "", next: 0, message: "expression must be valid UTF-8 text"}
+        end
+        if lf_me_decode_string_bounded_measure.exceeded is yes then
+            give back {ok: no, value: "", next: 0, message: "expression is too long (max " + to_text(ME_MAX_EXPR_LENGTH) + " bytes)"}
+        end
+        set lf_me_decode_string_bounded_actual_len to 0
+        try
+            set lf_me_decode_string_bounded_actual_len to length(lf_me_decode_string_bounded_text)
+        catch error of Error lf_me_decode_string_bounded_length_problem
+            give back {ok: no, value: "", next: 0, message: "expression must be valid UTF-8 text"}
+        end
+        if lf_me_decode_string_bounded_len > lf_me_decode_string_bounded_actual_len then
+            give back {ok: no, value: "", next: 0, message: "string length is out of range"}
+        end
+        if lf_me_decode_string_bounded_start < 0 or lf_me_decode_string_bounded_start >= lf_me_decode_string_bounded_len then
+            give back {ok: no, value: "", next: 0, message: "string start index is out of range"}
+        end
+        set lf_me_decode_string_bounded_parts to []
+        set lf_me_decode_string_bounded_i to lf_me_decode_string_bounded_start + 1
+        set lf_me_decode_string_bounded_work to 0
+        set lf_me_decode_string_bounded_quote to ""
+        try
+            set lf_me_decode_string_bounded_quote to text.slice(lf_me_decode_string_bounded_text, lf_me_decode_string_bounded_start, 1)
+        catch error of Error lf_me_decode_string_bounded_quote_problem
+            give back {ok: no, value: "", next: 0, message: "expression must be valid UTF-8 text"}
+        end
+        while lf_me_decode_string_bounded_i < lf_me_decode_string_bounded_len
+            set lf_me_decode_string_bounded_work to lf_me_decode_string_bounded_work + 1
+            if lf_me_decode_string_bounded_work > ME_MAX_EXPR_LENGTH then
+                give back {ok: no, value: "", next: lf_me_decode_string_bounded_i, message: "string decode work limit exceeded"}
             end
-            if lf_me_decode_string_ch is "\\" then
-                if lf_me_decode_string_i + 1 >= length(lf_me_decode_string_text_value) then
-                    give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unterminated string escape"}
+            if length(lf_me_decode_string_bounded_parts) > ME_MAX_EXPR_LENGTH then
+                give back {ok: no, value: "", next: lf_me_decode_string_bounded_i, message: "string decode work limit exceeded"}
+            end
+            set lf_me_decode_string_bounded_ch to ""
+            try
+                set lf_me_decode_string_bounded_ch to text.slice(lf_me_decode_string_bounded_text, lf_me_decode_string_bounded_i, 1)
+            catch error of Error lf_me_decode_string_bounded_slice_problem
+                give back {ok: no, value: "", next: lf_me_decode_string_bounded_i, message: "expression must be valid UTF-8 text"}
+            end
+            if lf_me_decode_string_bounded_ch is lf_me_decode_string_bounded_quote then
+                give back {ok: yes, value: text.join(lf_me_decode_string_bounded_parts, ""), next: lf_me_decode_string_bounded_i + 1, message: ""}
+            end
+            if lf_me_decode_string_bounded_ch is "\\" then
+                if lf_me_decode_string_bounded_i + 1 >= lf_me_decode_string_bounded_len then
+                    give back {ok: no, value: "", next: lf_me_decode_string_bounded_i, message: "unterminated string escape"}
                 end
-                set lf_me_decode_string_esc to text.slice(lf_me_decode_string_text_value, lf_me_decode_string_i + 1, 1)
-                if lf_me_decode_string_esc is "n" then
-                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "\n")
-                else if lf_me_decode_string_esc is "t" then
-                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "\t")
-                else if lf_me_decode_string_esc is "r" then
-                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "\r")
-                else if lf_me_decode_string_esc is "\\" then
-                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "\\")
-                else if lf_me_decode_string_esc is "\"" then
-                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "\"")
-                else if lf_me_decode_string_esc is "'" then
-                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "'")
-                else if lf_me_decode_string_esc is "/" then
-                    set lf_me_decode_string_parts to push(lf_me_decode_string_parts, "/")
+                set lf_me_decode_string_bounded_esc to text.slice(lf_me_decode_string_bounded_text, lf_me_decode_string_bounded_i + 1, 1)
+                if lf_me_decode_string_bounded_esc is "n" then
+                    set lf_me_decode_string_bounded_parts to push(lf_me_decode_string_bounded_parts, "\n")
+                else if lf_me_decode_string_bounded_esc is "t" then
+                    set lf_me_decode_string_bounded_parts to push(lf_me_decode_string_bounded_parts, "\t")
+                else if lf_me_decode_string_bounded_esc is "r" then
+                    set lf_me_decode_string_bounded_parts to push(lf_me_decode_string_bounded_parts, "\r")
+                else if lf_me_decode_string_bounded_esc is "\\" then
+                    set lf_me_decode_string_bounded_parts to push(lf_me_decode_string_bounded_parts, "\\")
+                else if lf_me_decode_string_bounded_esc is "\"" then
+                    set lf_me_decode_string_bounded_parts to push(lf_me_decode_string_bounded_parts, "\"")
+                else if lf_me_decode_string_bounded_esc is "'" then
+                    set lf_me_decode_string_bounded_parts to push(lf_me_decode_string_bounded_parts, "'")
+                else if lf_me_decode_string_bounded_esc is "/" then
+                    set lf_me_decode_string_bounded_parts to push(lf_me_decode_string_bounded_parts, "/")
                 else
-                    give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unknown escape sequence '\\" + miller_io.mi_sanitize_text(lf_me_decode_string_esc, 8) + "'"}
+                    give back {ok: no, value: "", next: lf_me_decode_string_bounded_i, message: "unknown escape sequence '\\" + miller_io.mi_sanitize_text(lf_me_decode_string_bounded_esc, 8) + "'"}
                 end
-                set lf_me_decode_string_i to lf_me_decode_string_i + 2
+                set lf_me_decode_string_bounded_i to lf_me_decode_string_bounded_i + 2
             else
-                set lf_me_decode_string_parts to push(lf_me_decode_string_parts, lf_me_decode_string_ch)
-                set lf_me_decode_string_i to lf_me_decode_string_i + 1
+                set lf_me_decode_string_bounded_parts to push(lf_me_decode_string_bounded_parts, lf_me_decode_string_bounded_ch)
+                set lf_me_decode_string_bounded_i to lf_me_decode_string_bounded_i + 1
             end
         end
-        give back {ok: no, value: "", next: lf_me_decode_string_i, message: "unterminated string"}
+        give back {ok: no, value: "", next: lf_me_decode_string_bounded_i, message: "unterminated string"}
+    end
+
+    to me_decode_string(lf_me_decode_string_text_value, lf_me_decode_string_start)
+        import miller_io
+        if is_text(lf_me_decode_string_text_value) is no then
+            give back {ok: no, value: "", next: 0, message: "expression must be text"}
+        end
+        set lf_me_decode_string_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_decode_string_text_value, ME_MAX_EXPR_LENGTH)
+        if lf_me_decode_string_measure.ok is no then
+            give back {ok: no, value: "", next: 0, message: "expression must be valid UTF-8 text"}
+        end
+        if lf_me_decode_string_measure.exceeded is yes then
+            give back {ok: no, value: "", next: 0, message: "expression is too long (max " + to_text(ME_MAX_EXPR_LENGTH) + " bytes)"}
+        end
+        set lf_me_decode_string_len to 0
+        try
+            set lf_me_decode_string_len to length(lf_me_decode_string_text_value)
+        catch error of Error lf_me_decode_string_length_problem
+            give back {ok: no, value: "", next: 0, message: "expression must be valid UTF-8 text"}
+        end
+        give back me_decode_string_bounded(lf_me_decode_string_text_value, lf_me_decode_string_start, lf_me_decode_string_len)
     end
 
     to me_is_safe_field_char(lf_me_is_safe_field_char_ch)
         import miller_io
-        if is_text(lf_me_is_safe_field_char_ch) is no or length(lf_me_is_safe_field_char_ch) is not 1 then
-            give back no
-        end
-        set lf_me_is_safe_field_char_code to miller_io.mi_char_code(lf_me_is_safe_field_char_ch)
-        if lf_me_is_safe_field_char_code < 0 then
-            give back no
-        end
-        if lf_me_is_safe_field_char_code < 32 or lf_me_is_safe_field_char_code == 127 then
-            give back no
-        end
-        if lf_me_is_safe_field_char_code >= 128 and lf_me_is_safe_field_char_code <= 159 then
-            give back no
-        end
-        if lf_me_is_safe_field_char_code is 65279 then
-            give back no
-        end
-        if miller_io.mi_is_dangerous_unicode(lf_me_is_safe_field_char_code) is yes then
-            give back no
-        end
-        give back yes
+        give back miller_io.mi_is_safe_field_char(lf_me_is_safe_field_char_ch)
     end
 
     to me_field_reference_is_safe(lf_me_field_reference_is_safe_name)
+        import miller_io
         if is_text(lf_me_field_reference_is_safe_name) is no then
             give back no
         end
+        set lf_me_field_reference_is_safe_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_field_reference_is_safe_name, ME_MAX_EXPR_LENGTH)
+        if lf_me_field_reference_is_safe_measure.ok is no or lf_me_field_reference_is_safe_measure.exceeded is yes then
+            give back no
+        end
+        set lf_me_field_reference_is_safe_len to 0
+        try
+            set lf_me_field_reference_is_safe_len to length(lf_me_field_reference_is_safe_name)
+        catch error of Error lf_me_field_reference_is_safe_length_problem
+            give back no
+        end
+        if lf_me_field_reference_is_safe_len > ME_MAX_EXPR_LENGTH then
+            give back no
+        end
         set lf_me_field_reference_is_safe_i to 0
-        while lf_me_field_reference_is_safe_i < length(lf_me_field_reference_is_safe_name)
+        set lf_me_field_reference_is_safe_work to 0
+        while lf_me_field_reference_is_safe_i < lf_me_field_reference_is_safe_len
+            set lf_me_field_reference_is_safe_work to lf_me_field_reference_is_safe_work + 1
+            if lf_me_field_reference_is_safe_work > ME_MAX_EXPR_LENGTH then
+                give back no
+            end
             set lf_me_field_reference_is_safe_ch to text.slice(lf_me_field_reference_is_safe_name, lf_me_field_reference_is_safe_i, 1)
             if me_is_safe_field_char(lf_me_field_reference_is_safe_ch) is no then
                 give back no
@@ -151,21 +289,28 @@ module miller_expr
         if lf_me_tokenize_measure.exceeded is yes then
             give back {ok: no, tokens: [], message: "expression is too long (max " + to_text(ME_MAX_EXPR_LENGTH) + " bytes)"}
         end
+        set lf_me_tokenize_len to 0
+        try
+            set lf_me_tokenize_len to length(lf_me_tokenize_text)
+        catch error of Error lf_me_tokenize_length_problem
+            give back {ok: no, tokens: [], message: "expression must be valid UTF-8 text"}
+        end
         set lf_me_tokenize_tokens to []
         set lf_me_tokenize_i to 0
-        while lf_me_tokenize_i < length(lf_me_tokenize_text)
+        while lf_me_tokenize_i < lf_me_tokenize_len
             set lf_me_tokenize_ch to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
-            // Permit exactly ME_MAX_TOKENS real tokens. The guard runs only
-            // when the next character starts a non-whitespace token, so
-            // trailing whitespace after a legal maximum-size expression is
-            // still accepted.
-            if length(lf_me_tokenize_tokens) >= ME_MAX_TOKENS and lf_me_tokenize_ch is not " " and lf_me_tokenize_ch is not "\t" and lf_me_tokenize_ch is not "\r" and lf_me_tokenize_ch is not "\n" then
-                give back {ok: no, tokens: [], message: "expression has too many tokens (max " + to_text(ME_MAX_TOKENS) + ")"}
+            // Reserve one slot for the trailing EOF sentinel so the returned
+            // token list always has length <= ME_MAX_TOKENS (including EOF).
+            // The guard runs only when the next character starts a
+            // non-whitespace token, so trailing whitespace after a legal
+            // maximum-size expression is still accepted.
+            if length(lf_me_tokenize_tokens) >= ME_MAX_TOKENS - 1 and lf_me_tokenize_ch is not " " and lf_me_tokenize_ch is not "\t" and lf_me_tokenize_ch is not "\r" and lf_me_tokenize_ch is not "\n" then
+                give back {ok: no, tokens: [], message: "expression has too many tokens (max " + to_text(ME_MAX_TOKENS - 1) + " real tokens plus EOF)"}
             end
             if lf_me_tokenize_ch is " " or lf_me_tokenize_ch is "\t" or lf_me_tokenize_ch is "\r" or lf_me_tokenize_ch is "\n" then
                 set lf_me_tokenize_i to lf_me_tokenize_i + 1
             else if lf_me_tokenize_ch is "\"" or lf_me_tokenize_ch is "'" then
-                set lf_me_tokenize_decoded to me_decode_string(lf_me_tokenize_text, lf_me_tokenize_i)
+                set lf_me_tokenize_decoded to me_decode_string_bounded(lf_me_tokenize_text, lf_me_tokenize_i, lf_me_tokenize_len)
                 if lf_me_tokenize_decoded.ok is no then
                     give back {ok: no, tokens: [], message: lf_me_tokenize_decoded.message}
                 end
@@ -175,7 +320,7 @@ module miller_expr
                 set lf_me_tokenize_start to lf_me_tokenize_i
                 set lf_me_tokenize_seen_dot to no
                 set lf_me_tokenize_seen_exp to no
-                while lf_me_tokenize_i < length(lf_me_tokenize_text)
+                while lf_me_tokenize_i < lf_me_tokenize_len
                     set lf_me_tokenize_cur to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
                     if me_is_digit(lf_me_tokenize_cur) then
                         set lf_me_tokenize_i to lf_me_tokenize_i + 1
@@ -185,7 +330,7 @@ module miller_expr
                     else if (lf_me_tokenize_cur is "e" or lf_me_tokenize_cur is "E") and lf_me_tokenize_seen_exp is no then
                         set lf_me_tokenize_seen_exp to yes
                         set lf_me_tokenize_i to lf_me_tokenize_i + 1
-                        if lf_me_tokenize_i < length(lf_me_tokenize_text) then
+                        if lf_me_tokenize_i < lf_me_tokenize_len then
                             set lf_me_tokenize_sign to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
                             if lf_me_tokenize_sign is "+" or lf_me_tokenize_sign is "-" then
                                 set lf_me_tokenize_i to lf_me_tokenize_i + 1
@@ -195,7 +340,7 @@ module miller_expr
                         break
                     end
                 end
-                if lf_me_tokenize_i < length(lf_me_tokenize_text) then
+                if lf_me_tokenize_i < lf_me_tokenize_len then
                     set lf_me_tokenize_next to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
                     if lf_me_tokenize_next is "." or me_is_ident_start(lf_me_tokenize_next) is yes then
                         give back {ok: no, tokens: [], message: "malformed numeric literal '" + miller_io.mi_sanitize_text(text.slice(lf_me_tokenize_text, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start), 64) + "'"}
@@ -204,24 +349,32 @@ module miller_expr
                 set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "num", text.slice(lf_me_tokenize_text, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
             else if me_is_ident_start(lf_me_tokenize_ch) then
                 set lf_me_tokenize_start to lf_me_tokenize_i
-                while me_is_ident_char(me_char_at(lf_me_tokenize_text, lf_me_tokenize_i)) is yes
+                while lf_me_tokenize_i < lf_me_tokenize_len
+                    set lf_me_tokenize_scan_ch to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
+                    if me_is_ident_char(lf_me_tokenize_scan_ch) is no then
+                        break
+                    end
                     set lf_me_tokenize_i to lf_me_tokenize_i + 1
                 end
                 set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "ident", text.slice(lf_me_tokenize_text, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
             else if lf_me_tokenize_ch is "$" then
                 set lf_me_tokenize_start to lf_me_tokenize_i + 1
                 set lf_me_tokenize_i to lf_me_tokenize_i + 1
-                if me_char_at(lf_me_tokenize_text, lf_me_tokenize_i) is "{" then
+                set lf_me_tokenize_dollar_ch to ""
+                if lf_me_tokenize_i < lf_me_tokenize_len then
+                    set lf_me_tokenize_dollar_ch to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
+                end
+                if lf_me_tokenize_dollar_ch is "{" then
                     set lf_me_tokenize_i to lf_me_tokenize_i + 1
                     set lf_me_tokenize_start to lf_me_tokenize_i
-                    while lf_me_tokenize_i < length(lf_me_tokenize_text)
+                    while lf_me_tokenize_i < lf_me_tokenize_len
                         set lf_me_tokenize_brace_ch to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
                         if lf_me_tokenize_brace_ch is "}" then
                             break
                         end
                         set lf_me_tokenize_i to lf_me_tokenize_i + 1
                     end
-                    if lf_me_tokenize_i >= length(lf_me_tokenize_text) then
+                    if lf_me_tokenize_i >= lf_me_tokenize_len then
                         give back {ok: no, tokens: [], message: "unterminated brace field reference"}
                     end
                     if lf_me_tokenize_i <= lf_me_tokenize_start then
@@ -230,7 +383,11 @@ module miller_expr
                     set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "field", text.slice(lf_me_tokenize_text, lf_me_tokenize_start, lf_me_tokenize_i - lf_me_tokenize_start))
                     set lf_me_tokenize_i to lf_me_tokenize_i + 1
                 else
-                    while me_is_ident_char(me_char_at(lf_me_tokenize_text, lf_me_tokenize_i)) is yes
+                    while lf_me_tokenize_i < lf_me_tokenize_len
+                        set lf_me_tokenize_scan_ch to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 1)
+                        if me_is_ident_char(lf_me_tokenize_scan_ch) is no then
+                            break
+                        end
                         set lf_me_tokenize_i to lf_me_tokenize_i + 1
                     end
                     if lf_me_tokenize_i is lf_me_tokenize_start then
@@ -240,7 +397,7 @@ module miller_expr
                 end
             else
                 set lf_me_tokenize_two to ""
-                if lf_me_tokenize_i + 1 < length(lf_me_tokenize_text) then
+                if lf_me_tokenize_i + 1 < lf_me_tokenize_len then
                     set lf_me_tokenize_two to text.slice(lf_me_tokenize_text, lf_me_tokenize_i, 2)
                 end
                 if lf_me_tokenize_two is "==" or lf_me_tokenize_two is "!=" or lf_me_tokenize_two is "<=" or lf_me_tokenize_two is ">=" or lf_me_tokenize_two is ":=" or lf_me_tokenize_two is "&&" or lf_me_tokenize_two is "||" then
@@ -255,7 +412,8 @@ module miller_expr
             end
         end
         // The guard inside the loop rejects before pushing token number
-        // ME_MAX_TOKENS + 1, so length is always <= ME_MAX_TOKENS here.
+        // ME_MAX_TOKENS, reserving the final slot for EOF; length is always
+        // <= ME_MAX_TOKENS here.
         set lf_me_tokenize_tokens to me_push_token(lf_me_tokenize_tokens, "eof", "")
         give back {ok: yes, tokens: lf_me_tokenize_tokens, message: ""}
     end
@@ -705,8 +863,20 @@ module miller_expr
     // are compared only after a length precheck against the bounded name, so
     // a huge programmatic header cannot force unbounded serialization.
     to me_header_matches_name(lf_me_header_matches_name_header, lf_me_header_matches_name_name)
+        import miller_io
+        if is_text(lf_me_header_matches_name_name) is no then
+            give back no
+        end
+        set lf_me_header_matches_name_name_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_header_matches_name_name, ME_MAX_VALUE_BYTES)
+        if lf_me_header_matches_name_name_measure.ok is no or lf_me_header_matches_name_name_measure.exceeded is yes then
+            give back no
+        end
         if is_text(lf_me_header_matches_name_header) then
-            if length(lf_me_header_matches_name_header) is not length(lf_me_header_matches_name_name) then
+            set lf_me_header_matches_name_header_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_header_matches_name_header, ME_MAX_VALUE_BYTES)
+            if lf_me_header_matches_name_header_measure.ok is no or lf_me_header_matches_name_header_measure.exceeded is yes then
+                give back no
+            end
+            if lf_me_header_matches_name_header_measure.bytes is not lf_me_header_matches_name_name_measure.bytes then
                 give back no
             end
             give back lf_me_header_matches_name_header is lf_me_header_matches_name_name
@@ -729,9 +899,27 @@ module miller_expr
         if is_list(lf_me_field_index_headers) is no then
             give back -1
         end
+        // Bound direct API header scans by both component count and aggregate
+        // header bytes so an adversarial programmatic list cannot force
+        // unbounded comparison work outside table validation.
+        set lf_me_field_index_count to length(lf_me_field_index_headers)
+        if lf_me_field_index_count > ME_MAX_FIELDS then
+            give back -1
+        end
         set lf_me_field_index_i to 0
-        while lf_me_field_index_i < length(lf_me_field_index_headers)
-            if me_header_matches_name(lf_me_field_index_headers[lf_me_field_index_i], lf_me_field_index_name) is yes then
+        set lf_me_field_index_bytes_remaining to ME_MAX_TEXT_WORK_BYTES
+        while lf_me_field_index_i < lf_me_field_index_count
+            set lf_me_field_index_header to lf_me_field_index_headers[lf_me_field_index_i]
+            if is_text(lf_me_field_index_header) then
+                set lf_me_field_index_header_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_field_index_header, lf_me_field_index_bytes_remaining)
+                if lf_me_field_index_header_measure.ok is no or lf_me_field_index_header_measure.exceeded is yes then
+                    give back -1
+                end
+                set lf_me_field_index_bytes_remaining to lf_me_field_index_bytes_remaining - lf_me_field_index_header_measure.bytes
+                if lf_me_field_index_header_measure.bytes is lf_me_field_index_size.bytes and lf_me_field_index_header is lf_me_field_index_name then
+                    give back lf_me_field_index_i
+                end
+            else if me_header_matches_name(lf_me_field_index_header, lf_me_field_index_name) is yes then
                 give back lf_me_field_index_i
             end
             set lf_me_field_index_i to lf_me_field_index_i + 1
@@ -799,45 +987,20 @@ module miller_expr
     // measured in UTF-8 bytes, not characters, so multibyte text is not
     // undercharged by up to 4x.
     to me_text_work_steps(lf_me_text_work_steps_value)
+        import miller_io
         if is_text(lf_me_text_work_steps_value) is no then
             give back 0
         end
-        // Measure UTF-8 bytes in bounded chunks so direct API callers cannot
-        // force an unbounded byte-list allocation before accounting. Large
-        // ASCII text is measured by its character length without allocating.
-        set lf_me_text_work_steps_text_len to length(lf_me_text_work_steps_value)
-        if lf_me_text_work_steps_text_len > 65536 then
-            set lf_me_text_work_steps_ascii to no
-            try
-                if regex.is_match(lf_me_text_work_steps_value, "[^\\u0000-\\u007F]") is no then
-                    set lf_me_text_work_steps_ascii to yes
-                end
-            catch error of Error lf_me_text_work_steps_ascii_problem
-                set lf_me_text_work_steps_ascii to no
-            end
-            if lf_me_text_work_steps_ascii is yes then
-                if lf_me_text_work_steps_text_len <= ME_WORK_CHARS_PER_STEP then
-                    give back 0
-                end
-                give back math.floor(lf_me_text_work_steps_text_len / ME_WORK_CHARS_PER_STEP)
-            end
-        end
+        // Measure UTF-8 bytes through the checked bounded walker so malformed
+        // text fails closed and large values never allocate a full byte list.
+        set lf_me_text_work_steps_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_text_work_steps_value, ME_MAX_TEXT_WORK_BYTES)
         set lf_me_text_work_steps_total to 0
-        set lf_me_text_work_steps_i to 0
-        while lf_me_text_work_steps_i < lf_me_text_work_steps_text_len
-            set lf_me_text_work_steps_chunk_len to lf_me_text_work_steps_text_len - lf_me_text_work_steps_i
-            if lf_me_text_work_steps_chunk_len > 65536 then
-                set lf_me_text_work_steps_chunk_len to 65536
-            end
-            set lf_me_text_work_steps_chunk_checked to miller_io.mi_text_utf8_bytes_checked(text.slice(lf_me_text_work_steps_value, lf_me_text_work_steps_i, lf_me_text_work_steps_chunk_len))
-            if lf_me_text_work_steps_chunk_checked.ok is no then
-                // Fail closed: malformed UTF-8 is charged at the maximum
-                // 4-byte UTF-8 width per character instead of zero work.
-                set lf_me_text_work_steps_total to lf_me_text_work_steps_total + lf_me_text_work_steps_chunk_len * 4
-            else
-                set lf_me_text_work_steps_total to lf_me_text_work_steps_total + length(lf_me_text_work_steps_chunk_checked.bytes)
-            end
-            set lf_me_text_work_steps_i to lf_me_text_work_steps_i + lf_me_text_work_steps_chunk_len
+        if lf_me_text_work_steps_measure.ok is no then
+            set lf_me_text_work_steps_total to ME_MAX_TEXT_WORK_BYTES + 1
+        else if lf_me_text_work_steps_measure.exceeded is yes then
+            set lf_me_text_work_steps_total to ME_MAX_TEXT_WORK_BYTES + 1
+        else
+            set lf_me_text_work_steps_total to lf_me_text_work_steps_measure.bytes
         end
         if lf_me_text_work_steps_total <= ME_WORK_CHARS_PER_STEP then
             give back 0
@@ -975,7 +1138,11 @@ module miller_expr
                 give back ""
             end
         end
-        if length(lf_me_decimal_digit_text_text) is 0 or length(lf_me_decimal_digit_text_text) > lf_me_decimal_digit_text_limited_max then
+        set lf_me_decimal_digit_text_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_decimal_digit_text_text, lf_me_decimal_digit_text_limited_max)
+        if lf_me_decimal_digit_text_measure.ok is no or lf_me_decimal_digit_text_measure.exceeded is yes then
+            give back ""
+        end
+        if lf_me_decimal_digit_text_measure.bytes is 0 then
             give back ""
         end
         set lf_me_decimal_digit_text_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_digit_text_text)
@@ -1007,16 +1174,9 @@ module miller_expr
         if is_record(lf_me_decimal_operand_problem_operand) is no then
             give back "decimal operand is invalid"
         end
-        set lf_me_decimal_operand_problem_has_digits to no
-        set lf_me_decimal_operand_problem_has_exp to no
-        for each lf_me_decimal_operand_problem_key in keys(lf_me_decimal_operand_problem_operand)
-            if lf_me_decimal_operand_problem_key is "digits" then
-                set lf_me_decimal_operand_problem_has_digits to yes
-            else if lf_me_decimal_operand_problem_key is "exp" then
-                set lf_me_decimal_operand_problem_has_exp to yes
-            end
-        end
-        if lf_me_decimal_operand_problem_has_digits is no or lf_me_decimal_operand_problem_has_exp is no then
+        // Direct lookups avoid keys() materializing an unbounded programmatic
+        // record just to verify the two required fields exist.
+        if miller_io.mi_record_has_field(lf_me_decimal_operand_problem_operand, "digits") is no or miller_io.mi_record_has_field(lf_me_decimal_operand_problem_operand, "exp") is no then
             give back "decimal operand is invalid"
         end
         set lf_me_decimal_operand_problem_digits to collections.field(lf_me_decimal_operand_problem_operand, "digits")
@@ -1024,11 +1184,15 @@ module miller_expr
         if is_text(lf_me_decimal_operand_problem_digits) is no then
             give back "decimal operand is invalid"
         end
-        if length(lf_me_decimal_operand_problem_digits) is 0 then
+        set lf_me_decimal_operand_problem_digits_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_decimal_operand_problem_digits, ME_MAX_DECIMAL_DIGITS)
+        if lf_me_decimal_operand_problem_digits_measure.ok is no then
             give back "decimal operand is invalid"
         end
-        if length(lf_me_decimal_operand_problem_digits) > ME_MAX_DECIMAL_DIGITS then
+        if lf_me_decimal_operand_problem_digits_measure.exceeded is yes then
             give back "decimal operand exceeds maximum precision (max " + to_text(ME_MAX_DECIMAL_DIGITS) + " digits)"
+        end
+        if lf_me_decimal_operand_problem_digits_measure.bytes is 0 then
+            give back "decimal operand is invalid"
         end
         if me_decimal_digit_text(lf_me_decimal_operand_problem_digits) is "" then
             give back "decimal operand is invalid"
@@ -1051,9 +1215,6 @@ module miller_expr
             end
             set lf_me_decimal_from_value_text to to_text(lf_me_decimal_from_value_value)
         else if is_text(lf_me_decimal_from_value_value) then
-            if length(lf_me_decimal_from_value_value) > ME_MAX_DECIMAL_TEXT_CHARS then
-                give back {ok: no, sign: 1, digits: "", exp: 0, message: "decimal operand is too long (max " + to_text(ME_MAX_DECIMAL_TEXT_CHARS) + " characters)"}
-            end
             set lf_me_decimal_from_value_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_decimal_from_value_value, ME_MAX_DECIMAL_TEXT_CHARS)
             if lf_me_decimal_from_value_measure.ok is no then
                 give back {ok: no, sign: 1, digits: "", exp: 0, message: "cannot read decimal value"}
@@ -1202,7 +1363,14 @@ module miller_expr
         if is_text(lf_me_decimal_digits_to_int_digits) is no then
             give back {ok: no, value: 0, message: "decimal integer must be text"}
         end
-        if length(lf_me_decimal_digits_to_int_digits) is 0 or length(lf_me_decimal_digits_to_int_digits) > ME_MAX_DECIMAL_DIGITS then
+        set lf_me_decimal_digits_to_int_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_decimal_digits_to_int_digits, ME_MAX_DECIMAL_DIGITS)
+        if lf_me_decimal_digits_to_int_measure.ok is no then
+            give back {ok: no, value: 0, message: "decimal integer is out of range"}
+        end
+        if lf_me_decimal_digits_to_int_measure.exceeded is yes then
+            give back {ok: no, value: 0, message: "decimal integer exceeds safe integer range"}
+        end
+        if lf_me_decimal_digits_to_int_measure.bytes is 0 then
             give back {ok: no, value: 0, message: "decimal integer exceeds safe integer range"}
         end
         set lf_me_decimal_digits_to_int_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_digits_to_int_digits)
@@ -1251,11 +1419,15 @@ module miller_expr
         if is_text(lf_me_decimal_to_plain_digits) is no then
             give back {ok: no, text: "", work: 0, message: "decimal digits are invalid"}
         end
-        if length(lf_me_decimal_to_plain_digits) is 0 then
+        set lf_me_decimal_to_plain_digits_measure to miller_io.mi_utf8_byte_length_bounded(lf_me_decimal_to_plain_digits, ME_MAX_DECIMAL_PLAIN_CHARS)
+        if lf_me_decimal_to_plain_digits_measure.ok is no then
             give back {ok: no, text: "", work: 0, message: "decimal digits are invalid"}
         end
-        if length(lf_me_decimal_to_plain_digits) > ME_MAX_DECIMAL_PLAIN_CHARS then
+        if lf_me_decimal_to_plain_digits_measure.exceeded is yes then
             give back {ok: no, text: "", work: 0, message: "decimal expansion exceeds maximum size (max " + to_text(ME_MAX_DECIMAL_PLAIN_CHARS) + " characters)"}
+        end
+        if lf_me_decimal_to_plain_digits_measure.bytes is 0 then
+            give back {ok: no, text: "", work: 0, message: "decimal digits are invalid"}
         end
         set lf_me_decimal_to_plain_digit_checked to miller_io.mi_text_utf8_bytes_checked(lf_me_decimal_to_plain_digits)
         if lf_me_decimal_to_plain_digit_checked.ok is no then
@@ -1300,13 +1472,22 @@ module miller_expr
             give back {ok: no, text: "", work: 0, message: "decimal exponent is out of range (max " + to_text(ME_MAX_DECIMAL_EXPONENT) + ")"}
         end
         set lf_me_decimal_to_plain_dlen to length(lf_me_decimal_to_plain_d)
-        set lf_me_decimal_to_plain_projected to lf_me_decimal_to_plain_dlen + 2
+        // Exact rendered length including the leading minus sign when the
+        // value is negative: either digits + zeros, or "0." + pad + digits,
+        // or split digits with a decimal point.
+        set lf_me_decimal_to_plain_sign_len to 0
+        if lf_me_decimal_to_plain_sign < 0 then
+            set lf_me_decimal_to_plain_sign_len to 1
+        end
+        set lf_me_decimal_to_plain_projected to lf_me_decimal_to_plain_dlen + lf_me_decimal_to_plain_sign_len
         if lf_me_decimal_to_plain_exp >= 0 then
-            set lf_me_decimal_to_plain_projected to lf_me_decimal_to_plain_dlen + lf_me_decimal_to_plain_exp + 2
+            set lf_me_decimal_to_plain_projected to lf_me_decimal_to_plain_dlen + lf_me_decimal_to_plain_exp + lf_me_decimal_to_plain_sign_len
         else
             set lf_me_decimal_to_plain_scale to 0 - lf_me_decimal_to_plain_exp
             if lf_me_decimal_to_plain_scale >= lf_me_decimal_to_plain_dlen then
-                set lf_me_decimal_to_plain_projected to lf_me_decimal_to_plain_scale + 3
+                set lf_me_decimal_to_plain_projected to 2 + lf_me_decimal_to_plain_scale + lf_me_decimal_to_plain_sign_len
+            else
+                set lf_me_decimal_to_plain_projected to lf_me_decimal_to_plain_dlen + 1 + lf_me_decimal_to_plain_sign_len
             end
         end
         if lf_me_decimal_to_plain_projected > ME_MAX_DECIMAL_PLAIN_CHARS then
@@ -1415,8 +1596,12 @@ module miller_expr
     end
 
     to me_decimal_operand_error(value, max_digits, message)
-        if is_text(value) is yes and length(value) > max_digits then
-            give back {ok: no, value: "0", cmp: 0, message: "decimal operand exceeds maximum precision (max " + to_text(max_digits) + " digits)"}
+        import miller_io
+        if is_text(value) is yes then
+            set lf_me_decimal_operand_error_measure to miller_io.mi_utf8_byte_length_bounded(value, max_digits)
+            if lf_me_decimal_operand_error_measure.ok is no or lf_me_decimal_operand_error_measure.exceeded is yes then
+                give back {ok: no, value: "0", cmp: 0, message: "decimal operand exceeds maximum precision (max " + to_text(max_digits) + " digits)"}
+            end
         end
         give back {ok: no, value: "0", cmp: 0, message: message}
     end
@@ -2238,11 +2423,12 @@ module miller_expr
     to me_numeric_unary(lf_me_numeric_unary_op, lf_me_numeric_unary_value)
         import miller_io
         if lf_me_numeric_unary_op is "!" then
+            set lf_me_numeric_unary_work to me_value_work_steps(lf_me_numeric_unary_value)
             set lf_me_numeric_unary_truthy to me_truthy_checked(lf_me_numeric_unary_value)
             if lf_me_numeric_unary_truthy.ok is no then
-                give back {ok: no, value: 0, message: lf_me_numeric_unary_truthy.message}
+                give back {ok: no, value: 0, message: lf_me_numeric_unary_truthy.message, work: lf_me_numeric_unary_work}
             end
-            give back {ok: yes, value: not lf_me_numeric_unary_truthy.value, message: ""}
+            give back {ok: yes, value: not lf_me_numeric_unary_truthy.value, message: "", work: lf_me_numeric_unary_work}
         end
         set lf_me_numeric_unary_number to me_as_number(lf_me_numeric_unary_value)
         if lf_me_numeric_unary_number.ok is no then
@@ -2371,6 +2557,19 @@ module miller_expr
         import miller_io
         set lf_me_check_value_size_text to lf_me_check_value_size_value
         if is_text(lf_me_check_value_size_text) is no then
+            // Never serialize collections or arbitrary values just to size
+            // them: only finite scalar numbers, booleans and null have a
+            // small, deterministic textual representation.
+            if is_list(lf_me_check_value_size_value) is yes or is_record(lf_me_check_value_size_value) is yes then
+                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+            end
+            if is_number(lf_me_check_value_size_value) is yes then
+                if miller_io.mi_is_finite_number(lf_me_check_value_size_value) is no then
+                    give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+                end
+            else if lf_me_check_value_size_value is not nothing and lf_me_check_value_size_value is not yes and lf_me_check_value_size_value is not no then
+                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+            end
             set lf_me_check_value_size_text to to_text(lf_me_check_value_size_value)
         end
         if is_text(lf_me_check_value_size_text) is no then
@@ -2410,8 +2609,11 @@ module miller_expr
         if is_text(lf_me_value_work_steps_value) then
             give back me_text_work_steps(lf_me_value_work_steps_value)
         end
-        if is_list(lf_me_value_work_steps_value) or is_record(lf_me_value_work_steps_value) then
+        if is_list(lf_me_value_work_steps_value) then
             give back length(lf_me_value_work_steps_value)
+        end
+        if is_record(lf_me_value_work_steps_value) then
+            give back ME_RECORD_VALUE_WORK_STEPS
         end
         give back 0
     end
@@ -2420,15 +2622,19 @@ module miller_expr
         if is_record(lf_me_record_field_record) is no then
             give back lf_me_record_field_fallback
         end
-        set lf_me_record_field_keys to keys(lf_me_record_field_record)
-        for each lf_me_record_field_key in lf_me_record_field_keys
-            if lf_me_record_field_key is lf_me_record_field_name then
-                set lf_me_record_field_value to collections.field(lf_me_record_field_record, lf_me_record_field_key)
-                if lf_me_record_field_value is not nothing then
-                    give back lf_me_record_field_value
-                end
-                give back lf_me_record_field_fallback
-            end
+        if is_text(lf_me_record_field_name) is no then
+            give back lf_me_record_field_fallback
+        end
+        // Direct bounded field lookup avoids keys() materializing an
+        // unbounded programmatic record's full key list for one field.
+        set lf_me_record_field_value to nothing
+        try
+            set lf_me_record_field_value to collections.field(lf_me_record_field_record, lf_me_record_field_name)
+        catch error of Error lf_me_record_field_lookup_problem
+            give back lf_me_record_field_fallback
+        end
+        if lf_me_record_field_value is not nothing then
+            give back lf_me_record_field_value
         end
         give back lf_me_record_field_fallback
     end
@@ -2493,8 +2699,29 @@ module miller_expr
         give back lf_me_decimal_work_steps_work
     end
 
+    // Charge occurrence counting/splitting work without allocating a split
+    // list; direct callers and bounded expression evaluation share this cost.
+    to mo_text_count_work(lf_mo_text_count_work_count)
+        if is_number(lf_mo_text_count_work_count) is no or miller_io.mi_is_finite_integer(lf_mo_text_count_work_count) is no or lf_mo_text_count_work_count < 0 then
+            give back ME_MAX_EVAL_STEPS + 1
+        end
+        if lf_mo_text_count_work_count > ME_MAX_EVAL_STEPS then
+            give back ME_MAX_EVAL_STEPS + 1
+        end
+        give back lf_mo_text_count_work_count
+    end
+
     to me_apply_call(lf_me_apply_call_name, lf_me_apply_call_args)
         import miller_io
+        if is_text(lf_me_apply_call_name) is no then
+            give back {ok: no, value: 0, message: "function name must be text"}
+        end
+        if is_list(lf_me_apply_call_args) is no then
+            give back {ok: no, value: 0, message: "function arguments must be a list"}
+        end
+        if length(lf_me_apply_call_args) > ME_MAX_CALL_ARGS then
+            give back {ok: no, value: 0, message: "too many function arguments (max " + to_text(ME_MAX_CALL_ARGS) + ")"}
+        end
         if lf_me_apply_call_name is "int" or lf_me_apply_call_name is "integer" or lf_me_apply_call_name is "float" or lf_me_apply_call_name is "number" or lf_me_apply_call_name is "floor" or lf_me_apply_call_name is "ceil" or lf_me_apply_call_name is "round" or lf_me_apply_call_name is "abs" then
             give back me_math_call(lf_me_apply_call_name, lf_me_apply_call_args)
         end
@@ -2509,7 +2736,7 @@ module miller_expr
             set lf_me_apply_call_text to lf_me_apply_call_text_result.value
             set lf_me_apply_call_checked to me_check_value_size(lf_me_apply_call_text)
             if lf_me_apply_call_checked.ok is no then
-                give back lf_me_apply_call_checked
+                give back {ok: no, value: "", message: lf_me_apply_call_checked.message, work: me_text_work_steps(lf_me_apply_call_text)}
             end
             give back {ok: yes, value: lf_me_apply_call_text, message: "", work: me_text_work_steps(lf_me_apply_call_text)}
         end
@@ -2523,7 +2750,7 @@ module miller_expr
             end
             set lf_me_apply_call_checked to me_check_value_size(uppercase(lf_me_apply_call_text_result.value))
             if lf_me_apply_call_checked.ok is no then
-                give back lf_me_apply_call_checked
+                give back {ok: no, value: "", message: lf_me_apply_call_checked.message, work: me_text_work_steps(lf_me_apply_call_text_result.value)}
             end
             give back {ok: yes, value: lf_me_apply_call_checked.value, message: "", work: me_text_work_steps(lf_me_apply_call_checked.value) + me_text_work_steps(lf_me_apply_call_text_result.value)}
         end
@@ -2537,7 +2764,7 @@ module miller_expr
             end
             set lf_me_apply_call_checked to me_check_value_size(lowercase(lf_me_apply_call_text_result.value))
             if lf_me_apply_call_checked.ok is no then
-                give back lf_me_apply_call_checked
+                give back {ok: no, value: "", message: lf_me_apply_call_checked.message, work: me_text_work_steps(lf_me_apply_call_text_result.value)}
             end
             give back {ok: yes, value: lf_me_apply_call_checked.value, message: "", work: me_text_work_steps(lf_me_apply_call_checked.value) + me_text_work_steps(lf_me_apply_call_text_result.value)}
         end
@@ -2551,7 +2778,7 @@ module miller_expr
             end
             set lf_me_apply_call_checked to me_check_value_size(text.trim(lf_me_apply_call_text_result.value))
             if lf_me_apply_call_checked.ok is no then
-                give back lf_me_apply_call_checked
+                give back {ok: no, value: "", message: lf_me_apply_call_checked.message, work: me_text_work_steps(lf_me_apply_call_text_result.value)}
             end
             give back {ok: yes, value: lf_me_apply_call_checked.value, message: "", work: me_text_work_steps(lf_me_apply_call_checked.value) + me_text_work_steps(lf_me_apply_call_text_result.value)}
         end
@@ -2571,51 +2798,44 @@ module miller_expr
         if lf_me_apply_call_name is "concat" then
             set lf_me_apply_call_parts to []
             set lf_me_apply_call_bytes to 0
+            set lf_me_apply_call_concat_work to 0
             for each lf_me_apply_call_part in lf_me_apply_call_args
                 set lf_me_apply_call_text_result to miller_io.mi_value_text_checked(lf_me_apply_call_part)
                 if lf_me_apply_call_text_result.ok is no then
-                    give back {ok: no, value: "", message: lf_me_apply_call_text_result.message}
+                    give back {ok: no, value: "", message: lf_me_apply_call_text_result.message, work: lf_me_apply_call_concat_work}
                 end
                 set lf_me_apply_call_text to lf_me_apply_call_text_result.value
+                // Charge at least one step per argument so empty-string
+                // arguments cannot consume zero budget in a bounded loop.
+                set lf_me_apply_call_concat_work to lf_me_apply_call_concat_work + 1 + me_text_work_steps(lf_me_apply_call_text)
                 set lf_me_apply_call_bytes to lf_me_apply_call_bytes + miller_io.mi_text_utf8_byte_length_or_over(lf_me_apply_call_text, 16777216)
                 if lf_me_apply_call_bytes > ME_MAX_VALUE_BYTES then
-                    give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+                    give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)", work: lf_me_apply_call_concat_work}
                 end
                 append("lf_me_apply_call_parts", lf_me_apply_call_text)
             end
             set lf_me_apply_call_joined to text.join(lf_me_apply_call_parts, "")
-            give back {ok: yes, value: lf_me_apply_call_joined, message: "", work: me_text_work_steps(lf_me_apply_call_joined)}
+            give back {ok: yes, value: lf_me_apply_call_joined, message: "", work: me_text_work_steps(lf_me_apply_call_joined) + lf_me_apply_call_concat_work}
         end
         if lf_me_apply_call_name is "substr" or lf_me_apply_call_name is "substring" then
-            if length(lf_me_apply_call_args) < 2 then
-                give back {ok: no, value: "", message: "substr() needs text and a start"}
+            if length(lf_me_apply_call_args) is not 2 and length(lf_me_apply_call_args) is not 3 then
+                give back {ok: no, value: "", message: "substr() needs text and a start (2 or 3 arguments)"}
             end
             set lf_me_apply_call_text_result to miller_io.mi_value_text_checked(lf_me_apply_call_args[0])
             if lf_me_apply_call_text_result.ok is no then
                 give back {ok: no, value: "", message: lf_me_apply_call_text_result.message}
             end
             set lf_me_apply_call_source to lf_me_apply_call_text_result.value
-            set lf_me_apply_call_start_num to me_as_number(lf_me_apply_call_args[1])
-            if lf_me_apply_call_start_num.ok is no then
-                give back lf_me_apply_call_start_num
+            if is_number(lf_me_apply_call_args[1]) is no or miller_io.mi_is_finite_integer(lf_me_apply_call_args[1]) is no then
+                give back {ok: no, value: "", message: "substr() start must be a finite integer"}
             end
-            set lf_me_apply_call_start to 0
-            try
-                set lf_me_apply_call_start to math.floor(lf_me_apply_call_start_num.value)
-            catch error of Error lf_me_apply_call_start_problem
-                give back {ok: no, value: "", message: "substr() start is not finite"}
-            end
+            set lf_me_apply_call_start to lf_me_apply_call_args[1]
             set lf_me_apply_call_take to length(lf_me_apply_call_source)
-            if length(lf_me_apply_call_args) >= 3 then
-                set lf_me_apply_call_len_num to me_as_number(lf_me_apply_call_args[2])
-                if lf_me_apply_call_len_num.ok is no then
-                    give back lf_me_apply_call_len_num
+            if length(lf_me_apply_call_args) is 3 then
+                if is_number(lf_me_apply_call_args[2]) is no or miller_io.mi_is_finite_integer(lf_me_apply_call_args[2]) is no then
+                    give back {ok: no, value: "", message: "substr() length must be a finite integer"}
                 end
-                try
-                    set lf_me_apply_call_take to math.floor(lf_me_apply_call_len_num.value)
-                catch error of Error lf_me_apply_call_len_problem
-                    give back {ok: no, value: "", message: "substr() length is not finite"}
-                end
+                set lf_me_apply_call_take to lf_me_apply_call_args[2]
             end
             // Negative starts index from the end of the text (Miller substr
             // semantics); a start still before the beginning clamps to 0.
@@ -2658,23 +2878,59 @@ module miller_expr
             set lf_me_apply_call_source_bytes to miller_io.mi_text_utf8_byte_length_or_over(lf_me_apply_call_source, 16777216)
             set lf_me_apply_call_needle_bytes to miller_io.mi_text_utf8_byte_length_or_over(lf_me_apply_call_needle, 16777216)
             set lf_me_apply_call_repl_bytes to miller_io.mi_text_utf8_byte_length_or_over(lf_me_apply_call_repl, 16777216)
+            set lf_me_apply_call_replace_work to me_text_work_steps(lf_me_apply_call_source) + me_text_work_steps(lf_me_apply_call_needle) + me_text_work_steps(lf_me_apply_call_repl)
+            if lf_me_apply_call_replace_work > ME_MAX_EVAL_STEPS then
+                give back {ok: no, value: "", message: "expression evaluation work budget exceeded", work: lf_me_apply_call_replace_work}
+            end
+            // Empty needle with an empty replacement is an identity operation;
+            // do not enter the per-character insertion loop at all, but still
+            // validate UTF-8/size and charge the already-measured work.
+            if lf_me_apply_call_needle is "" and lf_me_apply_call_repl is "" then
+                set lf_me_apply_call_checked to me_check_value_size(lf_me_apply_call_source)
+                if lf_me_apply_call_checked.ok is no then
+                    give back {ok: no, value: "", message: lf_me_apply_call_checked.message, work: lf_me_apply_call_replace_work}
+                end
+                give back {ok: yes, value: lf_me_apply_call_source, message: "", work: lf_me_apply_call_replace_work}
+            end
             set lf_me_apply_call_projected to lf_me_apply_call_source_bytes
+            set lf_me_apply_call_occurrences to 0
             if lf_me_apply_call_needle_bytes is 0 then
                 set lf_me_apply_call_projected to lf_me_apply_call_source_bytes + (length(lf_me_apply_call_source) + 1) * lf_me_apply_call_repl_bytes
             else if lf_me_apply_call_repl_bytes > lf_me_apply_call_needle_bytes then
-                set lf_me_apply_call_occurrences to length(text.split(lf_me_apply_call_source, lf_me_apply_call_needle)) - 1
+                // Count occurrences without materializing a split list, and
+                // charge every scanned occurrence before any output allocation.
+                set lf_me_apply_call_occurrences to text.count(lf_me_apply_call_source, lf_me_apply_call_needle)
+                set lf_me_apply_call_replace_work to lf_me_apply_call_replace_work + mo_text_count_work(lf_me_apply_call_occurrences)
+                if lf_me_apply_call_replace_work > ME_MAX_EVAL_STEPS then
+                    give back {ok: no, value: "", message: "expression evaluation work budget exceeded", work: lf_me_apply_call_replace_work}
+                end
                 set lf_me_apply_call_projected to lf_me_apply_call_source_bytes + lf_me_apply_call_occurrences * (lf_me_apply_call_repl_bytes - lf_me_apply_call_needle_bytes)
             end
             if lf_me_apply_call_projected > ME_MAX_VALUE_BYTES then
-                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)", work: lf_me_apply_call_replace_work}
             end
             // Core text.replace rejects an empty needle, so insert the
-            // replacement around every character explicitly. The projected
-            // byte count above already bounds this loop's output.
+            // replacement around every character explicitly. Charge each
+            // iteration before appending and stop at the work budget.
             if lf_me_apply_call_needle is "" then
+                // Charge the entire insertion loop (two appended parts per
+                // source character plus the final replacement) before
+                // allocating any parts, so large empty-needle replacements
+                // fail on the work budget instead of building 2*chars+1 list
+                // entries first.
+                set lf_me_apply_call_empty_needle_chars to 0
+                try
+                    set lf_me_apply_call_empty_needle_chars to length(lf_me_apply_call_source)
+                catch error of Error lf_me_apply_call_empty_needle_length_problem
+                    give back {ok: no, value: "", message: "replace() text operands are invalid", work: lf_me_apply_call_replace_work}
+                end
+                set lf_me_apply_call_replace_work to lf_me_apply_call_replace_work + lf_me_apply_call_empty_needle_chars * 2 + 1
+                if lf_me_apply_call_replace_work > ME_MAX_EVAL_STEPS then
+                    give back {ok: no, value: "", message: "expression evaluation work budget exceeded", work: lf_me_apply_call_replace_work}
+                end
                 set lf_me_apply_call_parts to []
                 set lf_me_apply_call_i to 0
-                while lf_me_apply_call_i < length(lf_me_apply_call_source)
+                while lf_me_apply_call_i < lf_me_apply_call_empty_needle_chars
                     append("lf_me_apply_call_parts", lf_me_apply_call_repl)
                     append("lf_me_apply_call_parts", text.slice(lf_me_apply_call_source, lf_me_apply_call_i, 1))
                     set lf_me_apply_call_i to lf_me_apply_call_i + 1
@@ -2683,16 +2939,16 @@ module miller_expr
                 set lf_me_apply_call_replaced to text.join(lf_me_apply_call_parts, "")
                 set lf_me_apply_call_checked to me_check_value_size(lf_me_apply_call_replaced)
                 if lf_me_apply_call_checked.ok is no then
-                    give back lf_me_apply_call_checked
+                    give back {ok: no, value: "", message: lf_me_apply_call_checked.message, work: lf_me_apply_call_replace_work}
                 end
-                give back {ok: yes, value: lf_me_apply_call_replaced, message: "", work: me_text_work_steps(lf_me_apply_call_replaced) + me_text_work_steps(lf_me_apply_call_source)}
+                give back {ok: yes, value: lf_me_apply_call_replaced, message: "", work: me_text_work_steps(lf_me_apply_call_replaced) + lf_me_apply_call_replace_work}
             end
             set lf_me_apply_call_replaced to text.replace(lf_me_apply_call_source, lf_me_apply_call_needle, lf_me_apply_call_repl)
             set lf_me_apply_call_checked to me_check_value_size(lf_me_apply_call_replaced)
             if lf_me_apply_call_checked.ok is no then
-                give back lf_me_apply_call_checked
+                give back {ok: no, value: "", message: lf_me_apply_call_checked.message, work: lf_me_apply_call_replace_work}
             end
-            give back {ok: yes, value: lf_me_apply_call_replaced, message: "", work: me_text_work_steps(lf_me_apply_call_replaced) + me_text_work_steps(lf_me_apply_call_source)}
+            give back {ok: yes, value: lf_me_apply_call_replaced, message: "", work: me_text_work_steps(lf_me_apply_call_replaced) + lf_me_apply_call_replace_work}
         end
         give back {ok: no, value: 0, message: "unknown function '" + lf_me_apply_call_name + "'"}
     end
@@ -2739,19 +2995,21 @@ module miller_expr
             end
             set lf_me_apply_binary_left_text to lf_me_apply_binary_left_result.value
             set lf_me_apply_binary_right_text to lf_me_apply_binary_right_result.value
+            set lf_me_apply_binary_dot_work to me_text_work_steps(lf_me_apply_binary_left_text) + me_text_work_steps(lf_me_apply_binary_right_text)
             set lf_me_apply_binary_bytes to me_concat_projected_bytes(lf_me_apply_binary_left_text, lf_me_apply_binary_right_text)
             if lf_me_apply_binary_bytes < 0 then
-                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)", work: lf_me_apply_binary_dot_work}
             end
             set lf_me_apply_binary_joined to lf_me_apply_binary_left_text + lf_me_apply_binary_right_text
             // Preserve the operands verbatim: a literal prefix such as "n" must
             // not be replaced by a numeric operand during later serialization.
             if is_text(lf_me_apply_binary_joined) is no then
-                give back {ok: no, value: "", message: "string concatenation produced a non-text value"}
+                give back {ok: no, value: "", message: "string concatenation produced a non-text value", work: lf_me_apply_binary_dot_work}
             end
             give back {ok: yes, value: lf_me_apply_binary_joined, message: "", work: me_text_work_steps(lf_me_apply_binary_joined)}
         end
         if lf_me_apply_binary_op is "+" then
+            set lf_me_apply_binary_text_work to me_text_work_steps(lf_me_apply_binary_left) + me_text_work_steps(lf_me_apply_binary_right)
             set lf_me_apply_binary_left_num to me_as_number(lf_me_apply_binary_left)
             set lf_me_apply_binary_right_num to me_as_number(lf_me_apply_binary_right)
             set lf_me_apply_binary_strict_numeric to no
@@ -2763,14 +3021,14 @@ module miller_expr
             end
             if lf_me_apply_binary_strict_numeric is yes then
                 if lf_me_apply_binary_left_num.ok is no then
-                    give back lf_me_apply_binary_left_num
+                    give back {ok: no, value: 0, message: lf_me_apply_binary_left_num.message, work: lf_me_apply_binary_text_work}
                 end
                 if lf_me_apply_binary_right_num.ok is no then
-                    give back lf_me_apply_binary_right_num
+                    give back {ok: no, value: 0, message: lf_me_apply_binary_right_num.message, work: lf_me_apply_binary_text_work}
                 end
-                set lf_me_apply_binary_work to me_decimal_work_steps("+", lf_me_apply_binary_left_num.value, lf_me_apply_binary_right_num.value)
+                set lf_me_apply_binary_work to me_decimal_work_steps("+", lf_me_apply_binary_left_num.value, lf_me_apply_binary_right_num.value) + lf_me_apply_binary_text_work
                 if lf_me_apply_binary_work > ME_MAX_EVAL_STEPS then
-                    give back {ok: no, value: 0, message: "expression evaluation work budget exceeded"}
+                    give back {ok: no, value: 0, work: lf_me_apply_binary_work, message: "expression evaluation work budget exceeded"}
                 end
                 set lf_me_apply_binary_numeric to me_numeric_binary("+", lf_me_apply_binary_left_num.value, lf_me_apply_binary_right_num.value)
                 set lf_me_apply_binary_total_work to lf_me_apply_binary_work + me_result_work(lf_me_apply_binary_numeric)
@@ -2779,13 +3037,15 @@ module miller_expr
                 end
                 if lf_me_apply_binary_numeric.ok is yes then
                     set lf_me_apply_binary_numeric.work to lf_me_apply_binary_total_work
+                else
+                    set lf_me_apply_binary_numeric to {ok: no, value: 0, message: lf_me_apply_binary_numeric.message, work: lf_me_apply_binary_total_work}
                 end
                 give back lf_me_apply_binary_numeric
             end
             if is_text(lf_me_apply_binary_left) and is_text(lf_me_apply_binary_right) and lf_me_apply_binary_left_num.ok is yes and lf_me_apply_binary_right_num.ok is yes then
-                set lf_me_apply_binary_work to me_decimal_work_steps("+", lf_me_apply_binary_left_num.value, lf_me_apply_binary_right_num.value)
+                set lf_me_apply_binary_work to me_decimal_work_steps("+", lf_me_apply_binary_left_num.value, lf_me_apply_binary_right_num.value) + lf_me_apply_binary_text_work
                 if lf_me_apply_binary_work > ME_MAX_EVAL_STEPS then
-                    give back {ok: no, value: 0, message: "expression evaluation work budget exceeded"}
+                    give back {ok: no, value: 0, work: lf_me_apply_binary_work, message: "expression evaluation work budget exceeded"}
                 end
                 set lf_me_apply_binary_numeric to me_numeric_binary("+", lf_me_apply_binary_left_num.value, lf_me_apply_binary_right_num.value)
                 set lf_me_apply_binary_total_work to lf_me_apply_binary_work + me_result_work(lf_me_apply_binary_numeric)
@@ -2794,6 +3054,8 @@ module miller_expr
                 end
                 if lf_me_apply_binary_numeric.ok is yes then
                     set lf_me_apply_binary_numeric.work to lf_me_apply_binary_total_work
+                else
+                    set lf_me_apply_binary_numeric to {ok: no, value: 0, message: lf_me_apply_binary_numeric.message, work: lf_me_apply_binary_total_work}
                 end
                 give back lf_me_apply_binary_numeric
             end
@@ -2809,15 +3071,15 @@ module miller_expr
             set lf_me_apply_binary_right_text to lf_me_apply_binary_right_result.value
             set lf_me_apply_binary_bytes to me_concat_projected_bytes(lf_me_apply_binary_left_text, lf_me_apply_binary_right_text)
             if lf_me_apply_binary_bytes < 0 then
-                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)"}
+                give back {ok: no, value: "", message: "expression result exceeds maximum size (max " + to_text(ME_MAX_VALUE_BYTES) + " bytes)", work: lf_me_apply_binary_text_work}
             end
             set lf_me_apply_binary_joined to lf_me_apply_binary_left_text + lf_me_apply_binary_right_text
             give back {ok: yes, value: lf_me_apply_binary_joined, message: "", work: me_text_work_steps(lf_me_apply_binary_joined)}
         end
         if lf_me_apply_binary_op is "-" or lf_me_apply_binary_op is "*" or lf_me_apply_binary_op is "/" or lf_me_apply_binary_op is "%" then
-            set lf_me_apply_binary_work to me_decimal_work_steps(lf_me_apply_binary_op, lf_me_apply_binary_left, lf_me_apply_binary_right)
+            set lf_me_apply_binary_work to me_decimal_work_steps(lf_me_apply_binary_op, lf_me_apply_binary_left, lf_me_apply_binary_right) + me_text_work_steps(lf_me_apply_binary_left) + me_text_work_steps(lf_me_apply_binary_right)
             if lf_me_apply_binary_work > ME_MAX_EVAL_STEPS then
-                give back {ok: no, value: 0, message: "expression evaluation work budget exceeded"}
+                give back {ok: no, value: 0, work: lf_me_apply_binary_work, message: "expression evaluation work budget exceeded"}
             end
             set lf_me_apply_binary_numeric to me_numeric_binary(lf_me_apply_binary_op, lf_me_apply_binary_left, lf_me_apply_binary_right)
             set lf_me_apply_binary_total_work to lf_me_apply_binary_work + me_result_work(lf_me_apply_binary_numeric)
@@ -2826,6 +3088,8 @@ module miller_expr
             end
             if lf_me_apply_binary_numeric.ok is yes then
                 set lf_me_apply_binary_numeric.work to lf_me_apply_binary_total_work
+            else
+                set lf_me_apply_binary_numeric to {ok: no, value: 0, message: lf_me_apply_binary_numeric.message, work: lf_me_apply_binary_total_work}
             end
             give back lf_me_apply_binary_numeric
         end
@@ -2837,7 +3101,21 @@ module miller_expr
     end
 
     to me_eval_budgeted(lf_me_eval_root, lf_me_eval_headers, lf_me_eval_row, lf_me_eval_max_steps)
+        try
+            give back miller_expr.me_eval_budgeted_inner(lf_me_eval_root, lf_me_eval_headers, lf_me_eval_row, lf_me_eval_max_steps)
+        catch error of Error lf_me_eval_budgeted_problem
+            give back {ok: no, value: 0, message: "invalid expression AST or evaluation failure", steps: 0}
+        end
+    end
+
+    to me_eval_budgeted_inner(lf_me_eval_root, lf_me_eval_headers, lf_me_eval_row, lf_me_eval_max_steps)
         import miller_io
+        if is_record(lf_me_eval_root) is no then
+            give back {ok: no, value: 0, message: "invalid expression AST node", steps: 0}
+        end
+        if is_text(lf_me_eval_root.kind) is no then
+            give back {ok: no, value: 0, message: "invalid expression AST node", steps: 0}
+        end
         set lf_me_eval_tasks to [{kind: "eval", node: lf_me_eval_root}]
         set lf_me_eval_results to []
         set lf_me_eval_steps to 0
@@ -2845,7 +3123,7 @@ module miller_expr
         if is_number(lf_me_eval_budget_limit) is no then
             give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: 0}
         end
-        if miller_io.mi_is_finite_number(lf_me_eval_budget_limit) is no then
+        if miller_io.mi_is_finite_integer(lf_me_eval_budget_limit) is no then
             give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: 0}
         end
         if lf_me_eval_budget_limit < 1 then
@@ -2864,20 +3142,41 @@ module miller_expr
             end
             set lf_me_eval_task to lf_me_eval_tasks[length(lf_me_eval_tasks) - 1]
             set lf_me_eval_tasks to take(lf_me_eval_tasks, length(lf_me_eval_tasks) - 1)
+            if is_record(lf_me_eval_task) is no or is_text(lf_me_eval_task.kind) is no then
+                give back {ok: no, value: 0, message: "invalid expression evaluation task", steps: lf_me_eval_steps}
+            end
             if lf_me_eval_task.kind is "eval" then
                 set lf_me_eval_node to lf_me_eval_task.node
+                if is_record(lf_me_eval_node) is no then
+                    give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                end
+                if is_text(lf_me_eval_node.kind) is no then
+                    give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                end
                 set lf_me_eval_kind to lf_me_eval_node.kind
                 if lf_me_eval_kind is "num" or lf_me_eval_kind is "str" or lf_me_eval_kind is "bool" then
-                    if lf_me_eval_kind is "str" then
+                    if lf_me_eval_kind is "num" then
+                        if is_number(lf_me_eval_node.value) is no or miller_io.mi_is_finite_number(lf_me_eval_node.value) is no then
+                            give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                        end
+                    else if lf_me_eval_kind is "str" then
+                        if is_text(lf_me_eval_node.value) is no then
+                            give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                        end
                         set lf_me_eval_steps to lf_me_eval_steps + me_text_work_steps(lf_me_eval_node.value)
                         if lf_me_eval_steps > lf_me_eval_budget_limit then
                             give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: lf_me_eval_steps}
                         end
+                    else if lf_me_eval_node.value is not yes and lf_me_eval_node.value is not no then
+                        give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
                     end
                     set lf_me_eval_results to push(lf_me_eval_results, lf_me_eval_node.value)
                 else if lf_me_eval_kind is "null" then
                     set lf_me_eval_results to push(lf_me_eval_results, nothing)
                 else if lf_me_eval_kind is "field" then
+                    if is_text(lf_me_eval_node.ident) is no then
+                        give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                    end
                     set lf_me_eval_steps to lf_me_eval_steps + length(lf_me_eval_headers)
                     if lf_me_eval_steps > lf_me_eval_budget_limit then
                         give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: lf_me_eval_steps}
@@ -2890,12 +3189,34 @@ module miller_expr
                         if is_number(lf_me_eval_field_value) and miller_io.mi_is_finite_number(lf_me_eval_field_value) is no then
                             give back {ok: no, value: 0, message: "expression input contains a non-finite number", steps: lf_me_eval_steps}
                         end
+                        set lf_me_eval_steps to lf_me_eval_steps + me_value_work_steps(lf_me_eval_field_value)
+                        if lf_me_eval_steps > lf_me_eval_budget_limit then
+                            give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: lf_me_eval_steps}
+                        end
+                        if is_text(lf_me_eval_field_value) then
+                            set lf_me_eval_field_size to me_check_value_size(lf_me_eval_field_value)
+                            if lf_me_eval_field_size.ok is no then
+                                give back {ok: no, value: 0, message: lf_me_eval_field_size.message, steps: lf_me_eval_steps}
+                            end
+                        end
                         set lf_me_eval_results to push(lf_me_eval_results, lf_me_eval_field_value)
                     end
                 else if lf_me_eval_kind is "unary" then
+                    if is_text(lf_me_eval_node.op) is no then
+                        give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                    end
+                    if is_record(lf_me_eval_node.operand) is no then
+                        give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                    end
                     set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "after_unary", op: lf_me_eval_node.op})
                     set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "eval", node: lf_me_eval_node.operand})
                 else if lf_me_eval_kind is "binary" then
+                    if is_text(lf_me_eval_node.op) is no then
+                        give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                    end
+                    if is_record(lf_me_eval_node.left) is no or is_record(lf_me_eval_node.right) is no then
+                        give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                    end
                     if lf_me_eval_node.op is "and" then
                         set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "after_and_left", node: lf_me_eval_node})
                         set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "eval", node: lf_me_eval_node.left})
@@ -2908,6 +3229,20 @@ module miller_expr
                         set lf_me_eval_tasks to push(lf_me_eval_tasks, {kind: "eval", node: lf_me_eval_node.left})
                     end
                 else if lf_me_eval_kind is "call" then
+                    if is_text(lf_me_eval_node.callee) is no then
+                        give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                    end
+                    if is_list(lf_me_eval_node.call_args) is no then
+                        give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                    end
+                    for each lf_me_eval_call_arg_node in lf_me_eval_node.call_args
+                        if is_record(lf_me_eval_call_arg_node) is no then
+                            give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                        end
+                        if is_text(lf_me_eval_call_arg_node.kind) is no then
+                            give back {ok: no, value: 0, message: "invalid expression AST node", steps: lf_me_eval_steps}
+                        end
+                    end
                     if lf_me_eval_node.callee is "if" then
                         if length(lf_me_eval_node.call_args) is not 3 then
                             give back {ok: no, value: 0, message: "if() needs three arguments"}
@@ -2976,6 +3311,10 @@ module miller_expr
                     give back {ok: no, value: 0, message: "missing expression operand"}
                 end
                 set lf_me_eval_results to lf_me_eval_popped.rest
+                set lf_me_eval_steps to lf_me_eval_steps + me_value_work_steps(lf_me_eval_popped.item)
+                if lf_me_eval_steps > lf_me_eval_budget_limit then
+                    give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: lf_me_eval_steps}
+                end
                 set lf_me_eval_truthy to me_truthy_checked(lf_me_eval_popped.item)
                 if lf_me_eval_truthy.ok is no then
                     give back {ok: no, value: 0, message: lf_me_eval_truthy.message, steps: lf_me_eval_steps}
@@ -2992,6 +3331,10 @@ module miller_expr
                     give back {ok: no, value: 0, message: "missing expression operand"}
                 end
                 set lf_me_eval_results to lf_me_eval_popped.rest
+                set lf_me_eval_steps to lf_me_eval_steps + me_value_work_steps(lf_me_eval_popped.item)
+                if lf_me_eval_steps > lf_me_eval_budget_limit then
+                    give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: lf_me_eval_steps}
+                end
                 set lf_me_eval_truthy to me_truthy_checked(lf_me_eval_popped.item)
                 if lf_me_eval_truthy.ok is no then
                     give back {ok: no, value: 0, message: lf_me_eval_truthy.message, steps: lf_me_eval_steps}
@@ -3007,6 +3350,10 @@ module miller_expr
                 if lf_me_eval_popped.ok is no then
                     give back {ok: no, value: 0, message: "missing expression operand"}
                 end
+                set lf_me_eval_steps to lf_me_eval_steps + me_value_work_steps(lf_me_eval_popped.item)
+                if lf_me_eval_steps > lf_me_eval_budget_limit then
+                    give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: lf_me_eval_steps}
+                end
                 set lf_me_eval_truthy to me_truthy_checked(lf_me_eval_popped.item)
                 if lf_me_eval_truthy.ok is no then
                     give back {ok: no, value: 0, message: lf_me_eval_truthy.message, steps: lf_me_eval_steps}
@@ -3018,6 +3365,10 @@ module miller_expr
                     give back {ok: no, value: 0, message: "missing expression operand"}
                 end
                 set lf_me_eval_results to lf_me_eval_popped.rest
+                set lf_me_eval_steps to lf_me_eval_steps + me_value_work_steps(lf_me_eval_popped.item)
+                if lf_me_eval_steps > lf_me_eval_budget_limit then
+                    give back {ok: no, value: 0, message: "expression evaluation work budget exceeded", steps: lf_me_eval_steps}
+                end
                 set lf_me_eval_truthy to me_truthy_checked(lf_me_eval_popped.item)
                 if lf_me_eval_truthy.ok is no then
                     give back {ok: no, value: 0, message: lf_me_eval_truthy.message, steps: lf_me_eval_steps}
@@ -3098,6 +3449,12 @@ module miller_expr
             give back {ok: no, value: 0, message: "cannot evaluate expression", steps: lf_me_eval_steps}
         end
         set lf_me_eval_final_value to lf_me_eval_results[0]
+        if is_text(lf_me_eval_final_value) then
+            set lf_me_eval_final_size to me_check_value_size(lf_me_eval_final_value)
+            if lf_me_eval_final_size.ok is no then
+                give back {ok: no, value: 0, message: lf_me_eval_final_size.message, steps: lf_me_eval_steps}
+            end
+        end
         if is_number(lf_me_eval_final_value) then
             if miller_io.mi_is_finite_number(lf_me_eval_final_value) is no then
                 give back {ok: no, value: 0, message: "numeric result is not finite", steps: lf_me_eval_steps}
