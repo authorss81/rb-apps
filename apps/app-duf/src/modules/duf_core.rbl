@@ -41,6 +41,10 @@ module Duf
     constant MAX_OPTION_ERRORS to 64
     constant MAX_LIST_INPUT_CHARS to 16384
     constant MAX_INT_TEXT_CHARS to 32
+    constant MAX_ERROR_CHARS to 512
+    constant MAX_NODE_ERRORS to 64
+    constant MAX_TOTAL_ERRORS to 256
+    constant MAX_PROBE_TEXT_CHARS to 1048576
 
     // ---- generic helpers -------------------------------------------------
     to repeat_text(rpt_text, rpt_count)
@@ -185,23 +189,74 @@ module Duf
         give back bwl_limit
     end
 
-    to text_char_code(tcc_char)
-        set tcc_bytes to bytes.from_text(tcc_char)
-        set tcc_len to length(tcc_bytes)
-        if tcc_len <= 0 then
+    to utf8_scalar_from_bytes(usf_bytes)
+        // Strict scalar UTF-8 decoder: reject continuation/overlong/surrogate
+        // and out-of-range byte sequences, and require the exact byte length
+        // for a single scalar value (never ignore trailing bytes).
+        if usf_bytes is nothing then
             give back 0
         end
-        set tcc_b0 to tcc_bytes[0]
-        if tcc_len is 1 then
-            give back tcc_b0
+        set usf_len to length(usf_bytes)
+        if usf_len <= 0 or usf_len > 4 then
+            give back 0
         end
-        if tcc_len is 2 then
-            give back (tcc_b0 % 32) * 64 + tcc_bytes[1] % 64
+        set usf_b0 to usf_bytes[0]
+        if usf_b0 < 0 or usf_b0 > 255 then
+            give back 0
         end
-        if tcc_len is 3 then
-            give back (tcc_b0 % 16) * 4096 + (tcc_bytes[1] % 64) * 64 + tcc_bytes[2] % 64
+        if usf_len is 1 then
+            if usf_b0 <= 127 then
+                give back usf_b0
+            end
+            give back 0
         end
-        give back (tcc_b0 % 8) * 262144 + (tcc_bytes[1] % 64) * 4096 + (tcc_bytes[2] % 64) * 64 + tcc_bytes[3] % 64
+        set usf_b1 to usf_bytes[1]
+        if usf_b1 < 128 or usf_b1 > 191 then
+            give back 0
+        end
+        if usf_len is 2 then
+            if usf_b0 < 194 or usf_b0 > 223 then
+                give back 0
+            end
+            give back (usf_b0 % 32) * 64 + (usf_b1 % 64)
+        end
+        set usf_b2 to usf_bytes[2]
+        if usf_b2 < 128 or usf_b2 > 191 then
+            give back 0
+        end
+        if usf_len is 3 then
+            if usf_b0 < 224 or usf_b0 > 239 then
+                give back 0
+            end
+            if usf_b0 is 224 and usf_b1 < 160 then
+                give back 0
+            end
+            if usf_b0 is 237 and usf_b1 > 159 then
+                give back 0
+            end
+            give back (usf_b0 % 16) * 4096 + (usf_b1 % 64) * 64 + (usf_b2 % 64)
+        end
+        set usf_b3 to usf_bytes[3]
+        if usf_b3 < 128 or usf_b3 > 191 then
+            give back 0
+        end
+        if usf_b0 < 240 or usf_b0 > 244 then
+            give back 0
+        end
+        if usf_b0 is 240 and usf_b1 < 144 then
+            give back 0
+        end
+        if usf_b0 is 244 and usf_b1 > 143 then
+            give back 0
+        end
+        give back (usf_b0 % 8) * 262144 + (usf_b1 % 64) * 4096 + (usf_b2 % 64) * 64 + (usf_b3 % 64)
+    end
+
+    to text_char_code(tcc_char)
+        if not is_text(tcc_char) then
+            give back 0
+        end
+        give back utf8_scalar_from_bytes(bytes.from_text(tcc_char))
     end
 
     to char_display_width(cdw_char)
@@ -238,7 +293,10 @@ module Duf
         if (cdw_code >= 917760 and cdw_code <= 917983) or (cdw_code >= 4448 and cdw_code <= 4607) then
             give back 0
         end
-        // East Asian wide/fullwidth ranges and emoji.
+        // East Asian wide/fullwidth ranges, emoji, flags and historic scripts.
+        // Prefer over-counting over under-counting: a width estimate that is
+        // too large only truncates earlier, while one that is too small breaks
+        // the terminal frame-width guarantee.
         if cdw_code >= 4352 and cdw_code <= 4447 then
             give back 2
         end
@@ -251,7 +309,19 @@ module Duf
         if (cdw_code >= 65072 and cdw_code <= 65135) or (cdw_code >= 65280 and cdw_code <= 65510) then
             give back 2
         end
-        if (cdw_code >= 127744 and cdw_code <= 129791) or (cdw_code >= 131072 and cdw_code <= 262141) then
+        if cdw_code >= 8986 and cdw_code <= 8987 then
+            give back 2
+        end
+        if cdw_code >= 94176 and cdw_code <= 100343 then
+            give back 2
+        end
+        if cdw_code >= 9728 and cdw_code <= 11263 then
+            give back 2
+        end
+        if cdw_code >= 110592 and cdw_code <= 111356 then
+            give back 2
+        end
+        if (cdw_code >= 126976 and cdw_code <= 129791) or (cdw_code >= 131072 and cdw_code <= 262141) then
             give back 2
         end
         give back 1
@@ -376,13 +446,64 @@ module Duf
         give back text.join(snt_parts, "")
     end
 
+    to record_get(rec_value, rec_name, rec_fallback)
+        if not is_record(rec_value) then
+            give back rec_fallback
+        end
+        for each rec_key in keys(rec_value)
+            if rec_key is rec_name then
+                set rec_found to collections.field(rec_value, rec_key)
+                if rec_found is nothing then
+                    give back rec_fallback
+                end
+                give back rec_found
+            end
+        end
+        give back rec_fallback
+    end
+
+    to bounded_error_text(bet_value)
+        set bet_text to sanitize_text(bet_value)
+        if length(bet_text) > MAX_ERROR_CHARS then
+            set bet_text to text.slice(bet_text, 0, MAX_ERROR_CHARS)
+        end
+        give back bet_text
+    end
+
+    to make_error(mer_path, mer_message, mer_kind)
+        give back {path: bounded_error_text(mer_path), message: bounded_error_text(mer_message), kind: bounded_error_text(mer_kind)}
+    end
+
+    to append_error_limit(ael_errors, ael_error, ael_limit)
+        set ael_result to []
+        if is_list(ael_errors) then
+            set ael_result to ael_errors
+        end
+        if length(ael_result) >= ael_limit then
+            give back ael_result
+        end
+        if is_record(ael_error) then
+            set ael_result to push(ael_result, make_error(record_get(ael_error, "path", ""), record_get(ael_error, "message", ""), record_get(ael_error, "kind", "")))
+        else
+            set ael_result to push(ael_result, make_error("", to_text(ael_error), ""))
+        end
+        give back ael_result
+    end
+
+    to append_error(aer_errors, aer_error)
+        give back append_error_limit(aer_errors, aer_error, MAX_NODE_ERRORS)
+    end
+
     to split_list_limited(sll_value, sll_limit)
         set sll_items to []
         set sll_truncated to no
-        if not is_text(sll_value) or not is_finite_number(sll_limit) or sll_limit < 1 then
+        if not is_text(sll_value) or not is_finite_number(sll_limit) then
             give back {items: sll_items, truncated: sll_truncated}
         end
         set sll_max to math.floor(sll_limit)
+        if sll_max <= 0 then
+            give back {items: sll_items, truncated: sll_truncated}
+        end
         set sll_length to length(sll_value)
         if sll_length > MAX_LIST_INPUT_CHARS then
             set sll_length to MAX_LIST_INPUT_CHARS
@@ -520,22 +641,6 @@ module Duf
         give back pni_acc
     end
 
-    to record_get(rec_value, rec_name, rec_fallback)
-        if not is_record(rec_value) then
-            give back rec_fallback
-        end
-        for each rec_key in keys(rec_value)
-            if rec_key is rec_name then
-                set rec_found to collections.field(rec_value, rec_key)
-                if rec_found is nothing then
-                    give back rec_fallback
-                end
-                give back rec_found
-            end
-        end
-        give back rec_fallback
-    end
-
     to nonnegative(nng_value)
         if not is_number(nng_value) then
             give back 0
@@ -609,15 +714,32 @@ module Duf
 
     // ---- glob matching (linear, no regular expressions) ------------------
     to charge_glob_steps(cgs_budget, cgs_steps)
-        if not is_record(cgs_budget) then
-            give back {ok: yes, budget: {remaining: MAX_GLOB_STEPS, exhausted: no, noted: no}}
+        set cgs_noted to no
+        set cgs_remaining to MAX_GLOB_STEPS
+        set cgs_exhausted to no
+        if is_record(cgs_budget) then
+            set cgs_noted to record_get(cgs_budget, "noted", no)
+            set cgs_remaining to record_get(cgs_budget, "remaining", 0)
+            set cgs_exhausted to record_get(cgs_budget, "exhausted", no)
         end
-        set cgs_noted to record_get(cgs_budget, "noted", no)
-        set cgs_remaining to record_get(cgs_budget, "remaining", 0)
-        if not is_finite_number(cgs_remaining) or cgs_remaining <= 0 or cgs_remaining <= cgs_steps then
+        // Invalid step counts must never refund or inflate the remaining
+        // budget (a negative charge is a classic budget bypass).
+        if not is_finite_number(cgs_steps) then
             give back {ok: no, budget: {remaining: 0, exhausted: yes, noted: cgs_noted}}
         end
-        give back {ok: yes, budget: {remaining: math.floor(cgs_remaining) - cgs_steps, exhausted: record_get(cgs_budget, "exhausted", no), noted: cgs_noted}}
+        if cgs_steps < 0 then
+            give back {ok: no, budget: {remaining: 0, exhausted: yes, noted: cgs_noted}}
+        end
+        if cgs_steps is not math.floor(cgs_steps) then
+            give back {ok: no, budget: {remaining: 0, exhausted: yes, noted: cgs_noted}}
+        end
+        if not is_finite_number(cgs_remaining) then
+            give back {ok: no, budget: {remaining: 0, exhausted: yes, noted: cgs_noted}}
+        end
+        if cgs_remaining <= 0 or cgs_remaining <= cgs_steps then
+            give back {ok: no, budget: {remaining: 0, exhausted: yes, noted: cgs_noted}}
+        end
+        give back {ok: yes, budget: {remaining: math.floor(cgs_remaining) - cgs_steps, exhausted: cgs_exhausted, noted: cgs_noted}}
     end
 
     to glob_match_tracked(gmt_pattern, gmt_text, gmt_budget)
@@ -765,16 +887,37 @@ module Duf
         if scn_clean is "" or scn_clean is "." or scn_clean is ".." then
             give back no
         end
+        if length(scn_clean) > MAX_NAME_CHARS then
+            give back no
+        end
         if text.contains(scn_clean, "/") is yes or text.contains(scn_clean, "\\") is yes then
             give back no
         end
         if has_unsafe_text_code(scn_clean) is yes then
             give back no
         end
-        if length(scn_clean) > MAX_NAME_CHARS then
-            give back no
-        end
         give back yes
+    end
+
+    to safe_child_path(scp_base, scp_name)
+        if safe_child_name(scp_name) is no then
+            give back nothing
+        end
+        if not is_text(scp_base) then
+            give back nothing
+        end
+        if scp_base is "" or length(scp_base) > MAX_PATH_CHARS or has_unsafe_text_code(scp_base) is yes then
+            give back nothing
+        end
+        try
+            set scp_joined to path.join(scp_base, to_text(scp_name))
+            if scp_joined is nothing then
+                give back nothing
+            end
+            return to_text(scp_joined)
+        catch error of Error scp_problem
+            give back nothing
+        end
     end
 
     to keep_name_tracked(kpt_name, kpt_path, kpt_options, kpt_budget)
@@ -1004,10 +1147,36 @@ module Duf
             set oea_errors to []
         end
         if length(oea_errors) < MAX_OPTION_ERRORS then
-            set oea_errors to push(oea_errors, to_text(oea_message))
+            set oea_errors to push(oea_errors, bounded_error_text(oea_message))
             set oea_options.errors to oea_errors
         end
         give back oea_options
+    end
+
+    to parse_excludes_add(pea_options, pea_raw)
+        set pea_text to to_text(pea_raw)
+        if length(pea_text) > MAX_LIST_INPUT_CHARS then
+            set pea_text to text.slice(pea_text, 0, MAX_LIST_INPUT_CHARS)
+        end
+        set pea_split to split_list_limited(pea_text, MAX_LIST_INPUT_CHARS)
+        for each pea_pattern in pea_split.items
+            if length(pea_pattern) > MAX_GLOB_PATTERN then
+                set pea_long_message to "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")"
+                if contains(pea_options.errors, pea_long_message) is no then
+                    set pea_options to option_error_add(pea_options, pea_long_message)
+                end
+            else if contains(pea_options.excludes, pea_pattern) is no then
+                if length(pea_options.excludes) >= MAX_EXCLUDES then
+                    set pea_full_message to "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")"
+                    if contains(pea_options.errors, pea_full_message) is no then
+                        set pea_options to option_error_add(pea_options, pea_full_message)
+                    end
+                else
+                    set pea_options.excludes to push(pea_options.excludes, pea_pattern)
+                end
+            end
+        end
+        give back pea_options
     end
 
     to parse_args(par_arguments)
@@ -1015,7 +1184,6 @@ module Duf
         set par_targets to []
         set par_index to 0
         set par_stop to no
-        set par_excludes_full to no
         set par_targets_full to no
         while par_index < length(par_arguments)
             set par_argument to to_text(par_arguments[par_index])
@@ -1132,46 +1300,10 @@ module Duf
                     set par_options to option_error_add(par_options, par_argument + " needs a value")
                 else
                     set par_index to par_index + 1
-                    set par_remaining to MAX_EXCLUDES - length(par_options.excludes)
-                    if par_remaining < 0 then
-                        set par_remaining to 0
-                    end
-                    set par_split to split_list_limited(to_text(par_raw), par_remaining)
-                    for each par_pattern in par_split.items
-                        if length(par_pattern) > MAX_GLOB_PATTERN then
-                            if par_excludes_full is no then
-                                set par_options to option_error_add(par_options, "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")")
-                                set par_excludes_full to yes
-                            end
-                        else if contains(par_options.excludes, par_pattern) is no then
-                            set par_options.excludes to push(par_options.excludes, par_pattern)
-                        end
-                    end
-                    if par_split.truncated is yes and par_excludes_full is no then
-                        set par_options to option_error_add(par_options, "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")")
-                        set par_excludes_full to yes
-                    end
+                    set par_options to parse_excludes_add(par_options, par_raw)
                 end
             else if text.starts_with(par_argument, "--exclude=") then
-                set par_remaining to MAX_EXCLUDES - length(par_options.excludes)
-                if par_remaining < 0 then
-                    set par_remaining to 0
-                end
-                set par_split to split_list_limited(text.slice(par_argument, 10, length(par_argument) - 10), par_remaining)
-                for each par_pattern in par_split.items
-                    if length(par_pattern) > MAX_GLOB_PATTERN then
-                        if par_excludes_full is no then
-                            set par_options to option_error_add(par_options, "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")")
-                            set par_excludes_full to yes
-                        end
-                    else if contains(par_options.excludes, par_pattern) is no then
-                        set par_options.excludes to push(par_options.excludes, par_pattern)
-                    end
-                end
-                if par_split.truncated is yes and par_excludes_full is no then
-                    set par_options to option_error_add(par_options, "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")")
-                    set par_excludes_full to yes
-                end
+                set par_options to parse_excludes_add(par_options, text.slice(par_argument, 10, length(par_argument) - 10))
             else if par_argument is "--depth" or par_argument is "-d" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
@@ -1529,7 +1661,11 @@ module Duf
         if smp_value is nothing then
             give back nothing
         end
-        set smp_raw to text.trim(unescape_mount_path(to_text(smp_value)))
+        set smp_input to to_text(smp_value)
+        if length(smp_input) > MAX_PATH_CHARS * 4 then
+            give back nothing
+        end
+        set smp_raw to text.trim(unescape_mount_path(smp_input))
         if smp_raw is "" or length(smp_raw) > MAX_PATH_CHARS or has_unsafe_text_code(smp_raw) is yes then
             give back nothing
         end
@@ -1548,6 +1684,29 @@ module Duf
         end
     end
 
+    to mount_line_add(mla_result, mla_line)
+        if length(mla_result) >= MAX_DIR_ENTRIES then
+            give back mla_result
+        end
+        if not is_text(mla_line) then
+            set mla_line to to_text(mla_line)
+        end
+        set mla_trimmed to text.trim(mla_line)
+        if mla_trimmed is not "" and text.starts_with(mla_trimmed, "#") is no then
+            set mla_fields to split_words(text.replace(mla_trimmed, "\t", " "))
+            // A mount record needs at least device, mount point and type.
+            // Two-field fragments such as "/dev/x /bad" are malformed and
+            // must never be treated as a live mount boundary.
+            if length(mla_fields) >= 3 then
+                set mla_point to safe_mount_point(mla_fields[1])
+                if mla_point is not nothing and contains(mla_result, mla_point) is no then
+                    set mla_result to push(mla_result, mla_point)
+                end
+            end
+        end
+        give back mla_result
+    end
+
     to mount_points_from_text(mpt_text)
         set mpt_result to []
         if not is_text(mpt_text) then
@@ -1556,25 +1715,144 @@ module Duf
         if length(mpt_text) > MAX_MOUNT_TABLE_BYTES then
             set mpt_text to text.slice(mpt_text, 0, MAX_MOUNT_TABLE_BYTES)
         end
-        for each mpt_line in text.split(mpt_text, "\n")
-            if length(mpt_result) >= MAX_DIR_ENTRIES then
-                break
+        // Stream lines without text.split so hostile empty-line tables cannot
+        // allocate a million intermediate strings before the entry cap applies.
+        set mpt_length to length(mpt_text)
+        set mpt_index to 0
+        set mpt_start to 0
+        set mpt_lines to 0
+        while mpt_index <= mpt_length and length(mpt_result) < MAX_DIR_ENTRIES and mpt_lines < MAX_DIR_ENTRIES
+            set mpt_at_end to mpt_index is mpt_length
+            set mpt_is_break to no
+            if mpt_at_end is no then
+                if text.slice(mpt_text, mpt_index, 1) is "\n" then
+                    set mpt_is_break to yes
+                end
             end
-            set mpt_trimmed to text.trim(mpt_line)
-            if mpt_trimmed is not "" and text.starts_with(mpt_trimmed, "#") is no then
-                set mpt_fields to split_words(text.replace(mpt_trimmed, "\t", " "))
-                // A mount record needs at least device, mount point and type.
-                // Two-field fragments such as "/dev/x /bad" are malformed and
-                // must never be treated as a live mount boundary.
-                if length(mpt_fields) >= 3 then
-                    set mpt_point to safe_mount_point(mpt_fields[1])
-                    if mpt_point is not nothing and contains(mpt_result, mpt_point) is no then
-                        set mpt_result to push(mpt_result, mpt_point)
+            if mpt_at_end is yes or mpt_is_break is yes then
+                set mpt_result to mount_line_add(mpt_result, text.slice(mpt_text, mpt_start, mpt_index - mpt_start))
+                set mpt_lines to mpt_lines + 1
+                set mpt_start to mpt_index + 1
+            end
+            set mpt_index to mpt_index + 1
+        end
+        give back mpt_result
+    end
+
+    to mount_close_quietly(mcq_handle)
+        if mcq_handle is nothing then
+            give back nothing
+        end
+        try
+            files.close(mcq_handle)
+        catch error of Error mcq_problem
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to mount_meta_valid(mmv_meta, mmv_expected_size)
+        if not is_record(mmv_meta) then
+            give back no
+        end
+        if record_get(mmv_meta, "is_symlink", no) is yes then
+            give back no
+        end
+        set mmv_kind to record_get(mmv_meta, "kind", nothing)
+        if mmv_kind is not nothing and mmv_kind is not "file" then
+            give back no
+        end
+        set mmv_size to record_get(mmv_meta, "size", nothing)
+        if is_finite_number(mmv_size) is no then
+            give back no
+        end
+        if mmv_size < 0 then
+            give back no
+        end
+        if mmv_size > MAX_MOUNT_TABLE_BYTES then
+            give back no
+        end
+        if mmv_expected_size is not nothing and mmv_size is not mmv_expected_size then
+            give back no
+        end
+        give back yes
+    end
+
+    to mount_points_from_file(mpf_path)
+        set mpf_pre to nothing
+        try
+            set mpf_pre to path.lstat(mpf_path)
+        catch error of Error mpf_pre_problem
+            give back []
+        end
+        if mount_meta_valid(mpf_pre, nothing) is no then
+            give back []
+        end
+        set mpf_expected_size to record_get(mpf_pre, "size", 0)
+        set mpf_handle to nothing
+        try
+            set mpf_handle to files.open_lines(mpf_path)
+        catch error of Error mpf_open_problem
+            give back []
+        end
+        if mpf_handle is nothing then
+            give back []
+        end
+        set mpf_mid to nothing
+        try
+            set mpf_mid to path.lstat(mpf_path)
+        catch error of Error mpf_mid_problem
+            mount_close_quietly(mpf_handle)
+            give back []
+        end
+        if mount_meta_valid(mpf_mid, mpf_expected_size) is no then
+            mount_close_quietly(mpf_handle)
+            give back []
+        end
+        set mpf_result to []
+        set mpf_done to no
+        set mpf_failed to no
+        set mpf_bytes to 0
+        set mpf_lines to 0
+        while mpf_done is no and mpf_failed is no and length(mpf_result) < MAX_DIR_ENTRIES and mpf_lines < MAX_DIR_ENTRIES
+            set mpf_line to nothing
+            try
+                set mpf_line to files.next_line(mpf_handle)
+            catch error of Error mpf_read_problem
+                set mpf_failed to yes
+            end
+            if mpf_failed is no then
+                if mpf_line is nothing then
+                    set mpf_done to yes
+                else if not is_text(mpf_line) then
+                    set mpf_failed to yes
+                else if length(mpf_line) > MAX_MOUNT_TABLE_BYTES - mpf_bytes then
+                    set mpf_failed to yes
+                else
+                    set mpf_bytes to mpf_bytes + length(mpf_line) + 1
+                    if mpf_bytes > MAX_MOUNT_TABLE_BYTES then
+                        set mpf_failed to yes
+                    else
+                        set mpf_result to mount_line_add(mpf_result, mpf_line)
+                        set mpf_lines to mpf_lines + 1
                     end
                 end
             end
         end
-        give back mpt_result
+        mount_close_quietly(mpf_handle)
+        if mpf_failed is yes then
+            give back []
+        end
+        set mpf_post to nothing
+        try
+            set mpf_post to path.lstat(mpf_path)
+        catch error of Error mpf_post_problem
+            give back []
+        end
+        if mount_meta_valid(mpf_post, mpf_expected_size) is no then
+            give back []
+        end
+        give back mpf_result
     end
 
     to mount_points_for(mpf_options)
@@ -1583,11 +1861,7 @@ module Duf
             if record_get(mpf_options, "one_file_system", no) is no then
                 give back []
             end
-            try
-                set mpf_table to files.read("/proc/self/mounts")
-            catch error of Error mpf_problem
-                give back []
-            end
+            set mpf_table to "/proc/self/mounts"
         end
         if is_list(mpf_table) then
             set mpf_result to []
@@ -1611,36 +1885,7 @@ module Duf
                     set mpf_exists to no
                 end
                 if mpf_exists is yes then
-                    set mpf_lstat to nothing
-                    try
-                        set mpf_lstat to path.lstat(mpf_table)
-                    catch error of Error mpf_lstat_problem
-                        give back []
-                    end
-                    if not is_record(mpf_lstat) then
-                        give back []
-                    end
-                    if record_get(mpf_lstat, "is_symlink", no) is yes then
-                        give back []
-                    end
-                    set mpf_kind to record_get(mpf_lstat, "kind", nothing)
-                    if mpf_kind is not nothing and mpf_kind is not "file" then
-                        give back []
-                    end
-                    set mpf_size to record_get(mpf_lstat, "size", nothing)
-                    if not is_finite_number(mpf_size) or mpf_size < 0 or mpf_size > MAX_MOUNT_TABLE_BYTES then
-                        give back []
-                    end
-                    set mpf_content to nothing
-                    try
-                        set mpf_content to files.read(mpf_table)
-                    catch error of Error mpf_read_problem
-                        give back []
-                    end
-                    if not is_text(mpf_content) then
-                        give back []
-                    end
-                    give back mount_points_from_text(mpf_content)
+                    give back mount_points_from_file(mpf_table)
                 end
             end
         end
@@ -1669,23 +1914,45 @@ module Duf
     end
 
     to allocated_for(alf_meta, alf_apparent, alf_options)
+        // Metadata fallbacks are explicit: negative counts clamp to zero,
+        // non-integral counts are ignored and fall back to the next source,
+        // and invalid block sizes use DEFAULT_BLOCK_SIZE.
         set alf_direct to record_get(alf_meta, "allocated", nothing)
         if is_finite_number(alf_direct) then
-            give back nonnegative(alf_direct)
+            if alf_direct < 0 then
+                give back 0
+            end
+            if alf_direct is math.floor(alf_direct) then
+                give back nonnegative(alf_direct)
+            end
         end
         set alf_blocks to record_get(alf_meta, "blocks", nothing)
         if is_finite_number(alf_blocks) then
-            set alf_block_size to record_get(alf_meta, "block_size", record_get(alf_options, "block_size", DEFAULT_BLOCK_SIZE))
-            if not is_finite_number(alf_block_size) then
-                set alf_block_size to DEFAULT_BLOCK_SIZE
-            else if alf_block_size < 1 then
-                set alf_block_size to DEFAULT_BLOCK_SIZE
+            if alf_blocks < 0 then
+                give back 0
             end
-            set alf_count to nonnegative(alf_blocks)
-            if alf_count > MAX_FINITE / alf_block_size then
-                give back MAX_FINITE
+            if alf_blocks is math.floor(alf_blocks) then
+                set alf_block_size to record_get(alf_meta, "block_size", record_get(alf_options, "block_size", DEFAULT_BLOCK_SIZE))
+                set alf_block_ok to is_finite_number(alf_block_size)
+                if alf_block_ok is yes then
+                    if alf_block_size < 1 then
+                        set alf_block_ok to no
+                    end
+                end
+                if alf_block_ok is yes then
+                    if alf_block_size is not math.floor(alf_block_size) then
+                        set alf_block_ok to no
+                    end
+                end
+                if alf_block_ok is no then
+                    set alf_block_size to DEFAULT_BLOCK_SIZE
+                end
+                set alf_count to nonnegative(alf_blocks)
+                if alf_count > MAX_FINITE / alf_block_size then
+                    give back MAX_FINITE
+                end
+                give back alf_count * alf_block_size
             end
-            give back alf_count * alf_block_size
         end
         give back nonnegative(alf_apparent)
     end
@@ -1702,6 +1969,9 @@ module Duf
                     give back {ok: yes, size: nonnegative(rfs_value), message: ""}
                 end
                 if is_text(rfs_value) then
+                    if length(rfs_value) > MAX_PROBE_TEXT_CHARS then
+                        give back {ok: no, size: 0, message: "read hook text exceeds bounded size"}
+                    end
                     give back {ok: yes, size: length(bytes.from_text(rfs_value)), message: ""}
                 end
             catch error of Error rfs_hook_problem
@@ -1785,7 +2055,7 @@ module Duf
 
     to frame_error(fre_frame, fre_message, fre_kind)
         set fre_frame.error_node to yes
-        set fre_frame.errors to push(fre_frame.errors, {path: fre_frame.path, message: fre_message, kind: fre_kind})
+        set fre_frame.errors to append_error(fre_frame.errors, {path: fre_frame.path, message: fre_message, kind: fre_kind})
         if fre_kind is "cycle" or fre_kind is "symlink_cycle" then
             set fre_frame.cycle to yes
         end
@@ -1982,8 +2252,8 @@ module Duf
             if is_list(scf_raw_listing) then
               if length(scf_raw_listing) > scf_scanner.max_entries then
                 set scf_frame.truncated to yes
-                set scf_frame.omitted to scf_frame.omitted + (length(scf_raw_listing) - scf_scanner.max_entries)
-                set scf_frame.errors to push(scf_frame.errors, {path: scf_frame.path, message: "directory entry limit reached", kind: "limit"})
+                set scf_frame.omitted to safe_add(scf_frame.omitted, length(scf_raw_listing) - scf_scanner.max_entries)
+                set scf_frame.errors to append_error(scf_frame.errors, {path: scf_frame.path, message: "directory entry limit reached", kind: "limit"})
                 set scf_raw_listing to list_slice(scf_raw_listing, 0, scf_scanner.max_entries)
               end
               for each scf_entry in scf_raw_listing
@@ -1993,7 +2263,7 @@ module Duf
                 else
                   set scf_frame.truncated to yes
                   set scf_frame.omitted to safe_add(scf_frame.omitted, 1)
-                  set scf_frame.errors to push(scf_frame.errors, {path: scf_frame.path, message: "unsafe directory entry name skipped", kind: "unsafe_name"})
+                  set scf_frame.errors to append_error(scf_frame.errors, {path: scf_frame.path, message: "unsafe directory entry name skipped", kind: "unsafe_name"})
                 end
               end
             end
@@ -2056,8 +2326,13 @@ module Duf
                         set bt_parent.allocated_size to safe_add(bt_parent.allocated_size, bt_node.allocated_size)
                         set bt_parent.files to safe_add(bt_parent.files, bt_node.files)
                         set bt_parent.dirs to safe_add(bt_parent.dirs, bt_node.dirs)
-                        for each bt_error in bt_node.errors
-                            set bt_parent.errors to push(bt_parent.errors, bt_error)
+                        if length(bt_parent.errors) < MAX_NODE_ERRORS then
+                            for each bt_error in bt_node.errors
+                                if length(bt_parent.errors) >= MAX_NODE_ERRORS then
+                                    break
+                                end
+                                set bt_parent.errors to append_error(bt_parent.errors, bt_error)
+                            end
                         end
                         // Propagate the aggregate glob budget across every frame
                         // of the scan so hostile exclusion sets stay bounded.
@@ -2069,35 +2344,42 @@ module Duf
                 else if bt_frame.index < length(bt_frame.listing) then
                     set bt_child_name to bt_frame.listing[bt_frame.index]
                     set bt_frame.index to bt_frame.index + 1
-                    set bt_child_path to to_text(path.join(bt_frame.path, to_text(bt_child_name)))
-                    set bt_next_child to nothing
-                    set bt_glob_budget to bt_scanner.glob_budget
-                    set bt_keep_result to keep_name_tracked(bt_child_name, bt_child_path, bt_options, bt_glob_budget)
-                    set bt_glob_budget to bt_keep_result.budget
-                    set bt_scanner.glob_budget to bt_glob_budget
-                    set bt_keep_child to bt_keep_result.keep
-                    if bt_glob_budget.exhausted is yes and record_get(bt_glob_budget, "noted", no) is no then
-                        set bt_glob_budget.noted to yes
+                    set bt_child_path to safe_child_path(bt_frame.path, bt_child_name)
+                    if bt_child_path is nothing then
                         set bt_frame.truncated to yes
-                        set bt_frame.errors to push(bt_frame.errors, {path: bt_frame.path, message: "glob match budget exhausted", kind: "glob_budget"})
-                    end
-                    if bt_keep_child is yes then
-                        if bt_created >= bt_scanner.max_nodes then
+                        set bt_frame.omitted to safe_add(bt_frame.omitted, 1)
+                        set bt_frame.errors to append_error(bt_frame.errors, {path: bt_frame.path, message: "unsafe directory entry name skipped", kind: "unsafe_name"})
+                        set bt_stack to push(bt_stack, bt_frame)
+                    else
+                        set bt_next_child to nothing
+                        set bt_glob_budget to bt_scanner.glob_budget
+                        set bt_keep_result to keep_name_tracked(bt_child_name, bt_child_path, bt_options, bt_glob_budget)
+                        set bt_glob_budget to bt_keep_result.budget
+                        set bt_scanner.glob_budget to bt_glob_budget
+                        set bt_keep_child to bt_keep_result.keep
+                        if bt_glob_budget.exhausted is yes and record_get(bt_glob_budget, "noted", no) is no then
+                            set bt_glob_budget.noted to yes
                             set bt_frame.truncated to yes
-                            set bt_frame.omitted to bt_frame.omitted + (length(bt_frame.listing) - bt_frame.index + 1)
-                            set bt_frame.errors to push(bt_frame.errors, {path: bt_frame.path, message: "traversal node limit reached", kind: "limit"})
-                            set bt_frame.index to length(bt_frame.listing)
-                        else
-                            set bt_created to bt_created + 1
-                            set bt_child_ancestors to push(bt_frame.ancestors, bt_frame.resolved)
-                            set bt_child to new_frame(to_text(bt_child_name), bt_child_path, bt_frame.depth + 1, bt_child_ancestors, nothing)
-                            set bt_child.identities to push(bt_frame.identities, bt_frame.identity)
-                            set bt_next_child to bt_child
+                            set bt_frame.errors to append_error(bt_frame.errors, {path: bt_frame.path, message: "glob match budget exhausted", kind: "glob_budget"})
                         end
-                    end
-                    set bt_stack to push(bt_stack, bt_frame)
-                    if bt_next_child is not nothing then
-                        set bt_stack to push(bt_stack, bt_next_child)
+                        if bt_keep_child is yes then
+                            if bt_created >= bt_scanner.max_nodes then
+                                set bt_frame.truncated to yes
+                                set bt_frame.omitted to safe_add(bt_frame.omitted, length(bt_frame.listing) - bt_frame.index + 1)
+                                set bt_frame.errors to append_error(bt_frame.errors, {path: bt_frame.path, message: "traversal node limit reached", kind: "limit"})
+                                set bt_frame.index to length(bt_frame.listing)
+                            else
+                                set bt_created to bt_created + 1
+                                set bt_child_ancestors to push(bt_frame.ancestors, bt_frame.resolved)
+                                set bt_child to new_frame(to_text(bt_child_name), bt_child_path, bt_frame.depth + 1, bt_child_ancestors, nothing)
+                                set bt_child.identities to push(bt_frame.identities, bt_frame.identity)
+                                set bt_next_child to bt_child
+                            end
+                        end
+                        set bt_stack to push(bt_stack, bt_frame)
+                        if bt_next_child is not nothing then
+                            set bt_stack to push(bt_stack, bt_next_child)
+                        end
                     end
                 else
                     set bt_frame.done to yes
@@ -2258,9 +2540,13 @@ module Duf
                 else
                     set clr_kind to to_text(clr_kind)
                 end
-                set clr_result to push(clr_result, {path: clr_path, message: clr_message, kind: clr_kind})
+                if length(clr_result) < MAX_NODE_ERRORS then
+                    set clr_result to push(clr_result, {path: clr_path, message: clr_message, kind: clr_kind})
+                end
             else
-                set clr_result to push(clr_result, clr_error)
+                if length(clr_result) < MAX_NODE_ERRORS then
+                    set clr_result to push(clr_result, clr_error)
+                end
             end
         end
         give back clr_result
@@ -2505,7 +2791,7 @@ module Duf
                     if not is_text(tec_kind) or tec_kind is "" then
                         set tec_kind to "missing"
                     end
-                    give back {exists: no, message: tec_message, kind: tec_kind}
+                    give back {exists: no, message: bounded_error_text(tec_message), kind: bounded_error_text(tec_kind)}
                 end
                 if tec_exists is yes then
                     give back {exists: yes, message: "", kind: ""}
@@ -2514,7 +2800,7 @@ module Duf
                 if tec_message is "" then
                     set tec_message to "metadata probe returned unknown existence"
                 end
-                give back {exists: no, message: tec_message, kind: "filesystem"}
+                give back {exists: no, message: bounded_error_text(tec_message), kind: "filesystem"}
             end
             try
                 if files.exists(tec_path) is yes then
@@ -2522,7 +2808,7 @@ module Duf
                 end
                 give back {exists: no, message: "no such file or directory", kind: "missing"}
             catch error of Error tec_probe_problem
-                give back {exists: no, message: to_text(tec_probe_problem), kind: "filesystem"}
+                give back {exists: no, message: bounded_error_text(tec_probe_problem), kind: "filesystem"}
             end
         end
         try
@@ -2531,7 +2817,7 @@ module Duf
             end
             give back {exists: no, message: "no such file or directory", kind: "missing"}
         catch error of Error tec_problem
-            give back {exists: no, message: to_text(tec_problem), kind: "filesystem"}
+            give back {exists: no, message: bounded_error_text(tec_problem), kind: "filesystem"}
         end
     end
 
@@ -2557,7 +2843,7 @@ module Duf
             set ans_clean to to_text(ans_target)
             set ans_check to target_exists_checked(ans_clean, ans_options)
             if ans_check.exists is no then
-                set ans_errors to push(ans_errors, {path: ans_clean, message: ans_check.message, kind: ans_check.kind})
+                set ans_errors to append_error_limit(ans_errors, {path: ans_clean, message: ans_check.message, kind: ans_check.kind}, MAX_TOTAL_ERRORS)
                 set ans_fatal to yes
             else
                 set ans_scan to scan_tree_collect(ans_clean, ans_options, ans_seen_links)
@@ -2572,8 +2858,13 @@ module Duf
                 set ans_allocated to safe_add(ans_allocated, ans_tree.allocated_size)
                 set ans_files to safe_add(ans_files, ans_tree.files)
                 set ans_dirs to safe_add(ans_dirs, ans_tree.dirs)
-                for each ans_tree_error in ans_tree.errors
-                    set ans_errors to push(ans_errors, ans_tree_error)
+                if length(ans_errors) < MAX_TOTAL_ERRORS then
+                    for each ans_tree_error in ans_tree.errors
+                        if length(ans_errors) >= MAX_TOTAL_ERRORS then
+                            break
+                        end
+                        set ans_errors to append_error_limit(ans_errors, ans_tree_error, MAX_TOTAL_ERRORS)
+                    end
                 end
             end
         end
@@ -2615,7 +2906,7 @@ module Duf
             set rln_detail to rln_detail + "  ..."
         end
         if rln_node.error_node is yes and length(rln_node.errors) > 0 then
-            set rln_detail to rln_detail + "  [" + sanitize_text(rln_node.errors[0].message) + "]"
+            set rln_detail to rln_detail + "  [" + bounded_error_text(rln_node.errors[0].message) + "]"
         end
         give back rln_prefix + rln_connector + pad_left(format_size(rln_node.size), SIZE_WIDTH) + rln_bar + "  " + rln_name + rln_detail
     end
@@ -2687,7 +2978,10 @@ module Duf
             give back ple_result
         end
         for each ple_error in ple_errors
-            set ple_result to push(ple_result, {path: sanitize_text(record_get(ple_error, "path", "")), message: sanitize_text(record_get(ple_error, "message", "")), kind: sanitize_text(record_get(ple_error, "kind", ""))})
+            if length(ple_result) >= MAX_TOTAL_ERRORS then
+                break
+            end
+            set ple_result to push(ple_result, {path: bounded_error_text(record_get(ple_error, "path", "")), message: bounded_error_text(record_get(ple_error, "message", "")), kind: bounded_error_text(record_get(ple_error, "kind", ""))})
         end
         give back ple_result
     end
@@ -3101,8 +3395,14 @@ module Duf
 
     to option_error_records(oer_messages)
         set oer_result to []
+        if not is_list(oer_messages) then
+            give back oer_result
+        end
         for each oer_message in oer_messages
-            set oer_result to push(oer_result, {path: "options", message: to_text(oer_message), kind: "option"})
+            if length(oer_result) >= MAX_OPTION_ERRORS then
+                break
+            end
+            set oer_result to push(oer_result, make_error("options", oer_message, "option"))
         end
         give back oer_result
     end
@@ -3140,8 +3440,13 @@ module Duf
         if not is_list(eme_errors) then
             give back nothing
         end
+        set eme_emitted to 0
         for each eme_error in eme_errors
-            console.error(APP_NAME + ": " + sanitize_text(record_get(eme_error, "path", "")) + ": " + sanitize_text(record_get(eme_error, "message", "problem")))
+            if eme_emitted >= MAX_TOTAL_ERRORS then
+                break
+            end
+            console.error(APP_NAME + ": " + bounded_error_text(record_get(eme_error, "path", "")) + ": " + bounded_error_text(record_get(eme_error, "message", "problem")))
+            set eme_emitted to eme_emitted + 1
         end
     end
 

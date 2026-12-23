@@ -1863,3 +1863,166 @@ test "duf: fractional TUI selection, hard-link namespaces and malformed input bo
     expect split_huge.items to be []
     expect split_huge.truncated to be yes
 end
+test "duf: safe integer, UTF-8 scalar and bounded error helpers reject hostile input"
+    import duf_core
+    expect duf_core.is_safe_integer(0) to be yes
+    expect duf_core.is_safe_integer(9007199254740991) to be yes
+    expect duf_core.is_safe_integer(9007199254740992) to be no
+    expect duf_core.is_safe_integer(1.5) to be no
+    expect duf_core.is_safe_integer(0 - 1) to be no
+    expect duf_core.is_safe_integer(nothing) to be no
+    expect duf_core.safe_integer_key(42) to be "42"
+    expect duf_core.safe_integer_key(1.5) to be ""
+    expect duf_core.safe_integer_key(0 - 1) to be ""
+    expect duf_core.is_positive_safe_integer(1) to be yes
+    expect duf_core.is_positive_safe_integer(0) to be no
+    expect duf_core.is_positive_safe_integer(0 - 2) to be no
+    expect duf_core.is_positive_safe_integer(2.5) to be no
+    expect duf_core.utf8_scalar_from_bytes([65]) to be 65
+    expect duf_core.utf8_scalar_from_bytes([195, 169]) to be 233
+    expect duf_core.utf8_scalar_from_bytes([224, 164, 176]) to be 2352
+    expect duf_core.utf8_scalar_from_bytes([240, 159, 152, 128]) to be 128512
+    expect duf_core.utf8_scalar_from_bytes([]) to be 0
+    expect duf_core.utf8_scalar_from_bytes(nothing) to be 0
+    expect duf_core.utf8_scalar_from_bytes([128]) to be 0
+    expect duf_core.utf8_scalar_from_bytes([192, 128]) to be 0
+    expect duf_core.utf8_scalar_from_bytes([237, 160, 128]) to be 0
+    expect duf_core.utf8_scalar_from_bytes([244, 144, 128, 128]) to be 0
+    expect duf_core.utf8_scalar_from_bytes([226, 130, 172, 65]) to be 0
+    set long_text to duf_core.repeat_text("x", 700)
+    expect length(duf_core.bounded_error_text(long_text)) to be 512
+    expect duf_core.bounded_error_text(nothing) to be ""
+    set err to duf_core.make_error("p\u001b[31m", "m\n", "k\u0000")
+    expect text.contains(err.path, "\u001b") to be no
+    expect text.contains(err.message, "\n") to be no
+    expect text.contains(err.kind, "\u0000") to be no
+    set capped to duf_core.append_error_limit([], "first", 1)
+    set capped to duf_core.append_error_limit(capped, "second", 1)
+    expect length(capped) to be 1
+    expect capped[0].message to be "first"
+    set many to []
+    set i to 0
+    while i < 80
+        set many to duf_core.append_error(many, {path: "p", message: "m" + to_text(i), kind: "x"})
+        set i to i + 1
+    end
+    expect length(many) to be 64
+end
+
+test "duf: path, exclusion, option error and mount helpers handle malformed edges"
+    import duf_core
+    expect duf_core.safe_child_path("/base", "ok") to be path.join("/base", "ok")
+    expect duf_core.safe_child_path("/base", "..") is nothing to be yes
+    expect duf_core.safe_child_path("/base", "../escape") is nothing to be yes
+    expect duf_core.safe_child_path("/base", "bad\u0000name") is nothing to be yes
+    expect duf_core.safe_child_path("", "ok") is nothing to be yes
+    expect duf_core.safe_child_path(nothing, "ok") is nothing to be yes
+    set options to duf_core.default_options()
+    set options.excludes to ["*.tmp"]
+    set kept to duf_core.keep_name_tracked("x.tmp", "/r/x.tmp", options, {remaining: 100, exhausted: no})
+    expect kept.keep to be no
+    expect kept.budget.remaining < 100 to be yes
+    set kept to duf_core.keep_name_tracked("ok.txt", "/r/ok.txt", options, {remaining: 100, exhausted: no})
+    expect kept.keep to be yes
+    expect kept.budget.remaining <= 100 to be yes
+    set hidden to duf_core.default_options()
+    expect duf_core.keep_name_tracked(".secret", "/r/.secret", hidden, {remaining: 100, exhausted: no}).keep to be no
+    set hidden.hidden to yes
+    expect duf_core.keep_name_budgeted(".secret", "/r/.secret", hidden, {remaining: 100, exhausted: no}) to be yes
+    expect duf_core.option_error_add(nothing, "bad") is nothing to be yes
+    set opt to duf_core.default_options()
+    set opt to duf_core.option_error_add(opt, duf_core.repeat_text("e", 900))
+    expect length(opt.errors) to be 1
+    expect length(opt.errors[0]) to be 512
+    set i to 0
+    while i < 80
+        set opt to duf_core.option_error_add(opt, "err" + to_text(i))
+        set i to i + 1
+    end
+    expect length(opt.errors) to be 64
+    set excludes_opt to duf_core.default_options()
+    set long_pattern to duf_core.repeat_text("a", 1025)
+    set excludes_opt to duf_core.parse_excludes_add(excludes_opt, long_pattern + ",*.tmp,*.tmp")
+    expect length(excludes_opt.excludes) to be 1
+    expect text.contains(excludes_opt.errors[0], "too long") to be yes
+    set cap_opt to duf_core.default_options()
+    set i to 0
+    while i < 280
+        set cap_opt to duf_core.parse_excludes_add(cap_opt, "p" + to_text(i))
+        set i to i + 1
+    end
+    expect length(cap_opt.excludes) to be 256
+    expect text.contains(cap_opt.errors[0], "too many") to be yes
+    set mounts to []
+    set mounts to duf_core.mount_line_add(mounts, "# ignore me")
+    expect mounts to be []
+    set mounts to duf_core.mount_line_add(mounts, "/dev/x /bad")
+    expect mounts to be []
+    set mounts to duf_core.mount_line_add(mounts, "/dev/x /mnt/a\\040b ext4 rw 0 0")
+    expect mounts to be [path.resolve("/mnt/a b")]
+    set mounts to duf_core.mount_line_add(mounts, "/dev/x /mnt/a\\040b ext4 rw 0 0")
+    expect length(mounts) to be 1
+    expect duf_core.mount_points_from_file("tests/fixtures/does-not-exist.mounts") to be []
+    expect duf_core.mount_points_from_file("tests/fixtures") to be []
+    set parsed_mounts to duf_core.mount_points_from_file("tests/fixtures/mounts.txt")
+    expect contains(parsed_mounts, path.resolve("/mnt/data disk")) to be yes
+    expect duf_core.mount_close_quietly(nothing) is nothing to be yes
+    expect duf_core.mount_close_quietly("not-a-handle") is nothing to be yes
+    expect duf_core.mount_meta_valid(nothing, nothing) to be no
+    expect duf_core.mount_meta_valid({is_symlink: yes, size: 1}, nothing) to be no
+    expect duf_core.mount_meta_valid({kind: "dir", size: 1}, nothing) to be no
+    expect duf_core.mount_meta_valid({size: 0 - 1}, nothing) to be no
+    expect duf_core.mount_meta_valid({size: 2000000}, nothing) to be no
+    expect duf_core.mount_meta_valid({size: 10}, 11) to be no
+    expect duf_core.mount_meta_valid({kind: "file", size: 10}, 10) to be yes
+end
+
+test "duf: charge_glob_steps rejects negative, fractional and missing charges"
+    import duf_core
+    set charged to duf_core.charge_glob_steps({remaining: 5, exhausted: no, noted: yes}, 0 - 100)
+    expect charged.ok to be no
+    expect charged.budget.remaining to be 0
+    expect charged.budget.exhausted to be yes
+    expect charged.budget.noted to be yes
+    expect duf_core.charge_glob_steps({remaining: 5}, 1.5).ok to be no
+    expect duf_core.charge_glob_steps({remaining: 5}, nothing).ok to be no
+    expect duf_core.charge_glob_steps({remaining: 5}, 5).ok to be no
+    set ok_charge to duf_core.charge_glob_steps({remaining: 5, exhausted: no, noted: no}, 4)
+    expect ok_charge.ok to be yes
+    expect ok_charge.budget.remaining to be 1
+    expect ok_charge.budget.exhausted to be no
+    set fallback to duf_core.charge_glob_steps(nothing, 10)
+    expect fallback.ok to be yes
+    expect fallback.budget.remaining to be 49990
+    expect duf_core.charge_glob_steps(nothing, 60000).ok to be no
+end
+
+test "duf: scan_tree_collect shares hard-link state across independent roots"
+    import duf_core
+    set options to duf_core.default_options()
+    set options.hard_links to "unique"
+    set options.metadata to to (candidate)
+        if candidate is "/virtual/shared/a" or candidate is "/virtual/shared/b" then
+            give back {exists: yes, is_dir: yes, resolved: candidate, inode: 1, device: 1}
+        end
+        if candidate is "/virtual/shared/a/file.txt" or candidate is "/virtual/shared/b/file.txt" then
+            give back {exists: yes, is_file: yes, is_dir: no, size: 11, inode: 42, device: 1}
+        end
+        give back nothing
+    end
+    set options.list_directory to to (candidate)
+        if candidate is "/virtual/shared/a" or candidate is "/virtual/shared/b" then
+            give back ["file.txt"]
+        end
+        give back []
+    end
+    set first to duf_core.scan_tree_collect("/virtual/shared/a", options, nothing)
+    expect first.root.apparent_size to be 11
+    expect first.root.files to be 1
+    set second to duf_core.scan_tree_collect("/virtual/shared/b", options, first.seen_links)
+    expect second.root.apparent_size to be 0
+    expect second.root.files to be 0
+    expect second.root.children[0].duplicate to be yes
+    set direct to duf_core.scan_tree_with("/virtual/shared/b", options, first.seen_links)
+    expect direct.apparent_size to be 0
+end
