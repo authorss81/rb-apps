@@ -47,6 +47,11 @@
   `treemap_rows`, `tui_render`, `emit_errors`, `truncate_columns`,
   `safe_mount_point`) tolerate `nothing`, non-records and non-lists.
 
+- Multi-target `--hard-links=unique` shares immutable link state through
+  `scan_tree_collect` (records are value-semantic in Redblue), and the scanner
+  now propagates the aggregate glob budget across directory frames. `copy_node`
+  tolerates records with missing or non-list `children` fields.
+
 ## Verification
-- `rb test` (in `apps/app-duf`): 58 tests pass.
+- `rb test` (in `apps/app-duf`): 79 tests pass.
 - `ops-core/verify.sh app-duf target-repo`: pass.

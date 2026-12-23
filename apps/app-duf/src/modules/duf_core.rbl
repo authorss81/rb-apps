@@ -36,6 +36,11 @@ module Duf
     constant MAX_TARGETS to 256
     constant MAX_MOUNT_TABLE_BYTES to 1048576
     constant MAX_SPLIT_WORDS to 64
+    constant MAX_REPEAT_OUTPUT to 8192
+    constant MAX_DISPLAY_WIDTH_CHARS to 4096
+    constant MAX_OPTION_ERRORS to 64
+    constant MAX_LIST_INPUT_CHARS to 16384
+    constant MAX_INT_TEXT_CHARS to 32
 
     // ---- generic helpers -------------------------------------------------
     to repeat_text(rpt_text, rpt_count)
@@ -47,6 +52,9 @@ module Duf
                 set rpt_text to to_text(rpt_text)
             end
         end
+        if length(rpt_text) > MAX_PAD_WIDTH then
+            set rpt_text to text.slice(rpt_text, 0, MAX_PAD_WIDTH)
+        end
         set rpt_index to 0
         set rpt_limit to rpt_count
         if not is_number(rpt_limit) then
@@ -55,12 +63,19 @@ module Duf
             set rpt_limit to 0
         else if rpt_limit < 0 then
             set rpt_limit to 0
+        else
+            set rpt_limit to math.floor(rpt_limit)
         end
         if rpt_limit > 4096 then
             set rpt_limit to 4096
         end
-        while rpt_index < rpt_limit
-            set rpt_result to rpt_result + rpt_text
+        while rpt_index < rpt_limit and length(rpt_result) < MAX_REPEAT_OUTPUT
+            set rpt_room to MAX_REPEAT_OUTPUT - length(rpt_result)
+            if length(rpt_text) <= rpt_room then
+                set rpt_result to rpt_result + rpt_text
+            else
+                set rpt_result to rpt_result + text.slice(rpt_text, 0, rpt_room)
+            end
             set rpt_index to rpt_index + 1
         end
         give back rpt_result
@@ -141,6 +156,16 @@ module Duf
             give back ""
         end
         give back to_text(math.floor(sik_value))
+    end
+
+    to is_positive_safe_integer(psi_value)
+        if is_safe_integer(psi_value) is no then
+            give back no
+        end
+        if psi_value < 1 then
+            give back no
+        end
+        give back yes
     end
 
     to bounded_walk_limit(bwl_value, bwl_default)
@@ -239,7 +264,7 @@ module Duf
         set dsw_text to to_text(dsw_value)
         set dsw_total to 0
         set dsw_index to 0
-        while dsw_index < length(dsw_text)
+        while dsw_index < length(dsw_text) and dsw_index < MAX_DISPLAY_WIDTH_CHARS
             set dsw_total to dsw_total + char_display_width(text.slice(dsw_text, dsw_index, 1))
             set dsw_index to dsw_index + 1
         end
@@ -359,6 +384,10 @@ module Duf
         end
         set sll_max to math.floor(sll_limit)
         set sll_length to length(sll_value)
+        if sll_length > MAX_LIST_INPUT_CHARS then
+            set sll_length to MAX_LIST_INPUT_CHARS
+            set sll_truncated to yes
+        end
         set sll_index to 0
         set sll_start to 0
         while sll_index <= sll_length
@@ -466,6 +495,9 @@ module Duf
             give back math.floor(pni_value)
         end
         set pni_clean to text.trim(to_text(pni_value))
+        if length(pni_clean) == 0 or length(pni_clean) > MAX_INT_TEXT_CHARS then
+            give back nothing
+        end
         if is_digit_text(pni_clean) is no then
             give back nothing
         end
@@ -576,25 +608,46 @@ module Duf
     end
 
     // ---- glob matching (linear, no regular expressions) ------------------
-    to glob_match(gm_pattern, gm_text)
-        set gm_pat to to_text(gm_pattern)
-        set gm_str to to_text(gm_text)
+    to charge_glob_steps(cgs_budget, cgs_steps)
+        if not is_record(cgs_budget) then
+            give back {ok: yes, budget: {remaining: MAX_GLOB_STEPS, exhausted: no, noted: no}}
+        end
+        set cgs_noted to record_get(cgs_budget, "noted", no)
+        set cgs_remaining to record_get(cgs_budget, "remaining", 0)
+        if not is_finite_number(cgs_remaining) or cgs_remaining <= 0 or cgs_remaining <= cgs_steps then
+            give back {ok: no, budget: {remaining: 0, exhausted: yes, noted: cgs_noted}}
+        end
+        give back {ok: yes, budget: {remaining: math.floor(cgs_remaining) - cgs_steps, exhausted: record_get(cgs_budget, "exhausted", no), noted: cgs_noted}}
+    end
+
+    to glob_match_tracked(gmt_pattern, gmt_text, gmt_budget)
+        set gm_budget to gmt_budget
+        if not is_record(gm_budget) then
+            set gm_budget to {remaining: MAX_GLOB_STEPS, exhausted: no, noted: no}
+        end
+        set gm_pat to to_text(gmt_pattern)
+        set gm_str to to_text(gmt_text)
         if length(gm_pat) > MAX_GLOB_PATTERN or length(gm_str) > MAX_GLOB_TEXT then
-            give back no
+            give back {matched: no, budget: gm_budget}
         end
         if text.contains(gm_pat, "*") is no then
             if length(gm_pat) is not length(gm_str) then
-                give back no
+                give back {matched: no, budget: gm_budget}
+            end
+            set gm_charge to charge_glob_steps(gm_budget, length(gm_pat) + 1)
+            set gm_budget to gm_charge.budget
+            if gm_charge.ok is no then
+                give back {matched: no, budget: gm_budget}
             end
             set gm_literal to 0
             while gm_literal < length(gm_pat)
                 set gm_want to text.slice(gm_pat, gm_literal, 1)
                 if gm_want is not "?" and gm_want is not text.slice(gm_str, gm_literal, 1) then
-                    give back no
+                    give back {matched: no, budget: gm_budget}
                 end
                 set gm_literal to gm_literal + 1
             end
-            give back yes
+            give back {matched: yes, budget: gm_budget}
         end
         set gm_pi to 0
         set gm_ti to 0
@@ -604,7 +657,12 @@ module Duf
         while gm_ti < length(gm_str)
             set gm_steps to gm_steps + 1
             if gm_steps > MAX_GLOB_STEPS then
-                give back no
+                give back {matched: no, budget: gm_budget}
+            end
+            set gm_charge to charge_glob_steps(gm_budget, 1)
+            set gm_budget to gm_charge.budget
+            if gm_charge.ok is no then
+                give back {matched: no, budget: gm_budget}
             end
             set gm_char to text.slice(gm_str, gm_ti, 1)
             set gm_one to ""
@@ -623,40 +681,76 @@ module Duf
                 set gm_mark to gm_mark + 1
                 set gm_ti to gm_mark
             else
-                give back no
+                give back {matched: no, budget: gm_budget}
             end
         end
         while gm_pi < length(gm_pat)
             set gm_steps to gm_steps + 1
             if gm_steps > MAX_GLOB_STEPS then
-                give back no
+                give back {matched: no, budget: gm_budget}
+            end
+            set gm_charge to charge_glob_steps(gm_budget, 1)
+            set gm_budget to gm_charge.budget
+            if gm_charge.ok is no then
+                give back {matched: no, budget: gm_budget}
             end
             if text.slice(gm_pat, gm_pi, 1) is not "*" then
-                give back no
+                give back {matched: no, budget: gm_budget}
             end
             set gm_pi to gm_pi + 1
         end
-        give back yes
+        give back {matched: yes, budget: gm_budget}
     end
 
-    to matches_exclusion(mxe_patterns, mxe_path, mxe_name)
-        if not is_list(mxe_patterns) then
-            give back no
+    to glob_match_budgeted(gmb_pattern, gmb_text, gmb_budget)
+        set gmb_result to glob_match_tracked(gmb_pattern, gmb_text, gmb_budget)
+        give back gmb_result.matched
+    end
+
+    to glob_match(gm_pattern, gm_text)
+        set gm_result to glob_match_tracked(gm_pattern, gm_text, {remaining: MAX_GLOB_STEPS, exhausted: no, noted: no})
+        give back gm_result.matched
+    end
+
+    to matches_exclusion_tracked(mxt_patterns, mxt_path, mxt_name, mxt_budget)
+        set mx_budget to mxt_budget
+        if not is_record(mx_budget) then
+            set mx_budget to {remaining: MAX_GLOB_BUDGET, exhausted: no, noted: no}
         end
-        for each mxe_pattern in mxe_patterns
-            set mxe_clean to to_text(mxe_pattern)
-            if mxe_clean is "" then
-                set mxe_clean to ""
+        if not is_list(mxt_patterns) then
+            give back {matched: no, budget: mx_budget}
+        end
+        for each mx_pattern in mxt_patterns
+            if record_get(mx_budget, "exhausted", no) is yes then
+                give back {matched: no, budget: mx_budget}
+            end
+            set mx_clean to to_text(mx_pattern)
+            if mx_clean is "" then
+                set mx_clean to ""
             else
-                if glob_match(mxe_clean, to_text(mxe_name)) is yes then
-                    give back yes
+                set mx_name_result to glob_match_tracked(mx_clean, to_text(mxt_name), mx_budget)
+                set mx_budget to mx_name_result.budget
+                if mx_name_result.matched is yes then
+                    give back {matched: yes, budget: mx_budget}
                 end
-                if glob_match(mxe_clean, to_text(mxe_path)) is yes then
-                    give back yes
+                set mx_path_result to glob_match_tracked(mx_clean, to_text(mxt_path), mx_budget)
+                set mx_budget to mx_path_result.budget
+                if mx_path_result.matched is yes then
+                    give back {matched: yes, budget: mx_budget}
                 end
             end
         end
-        give back no
+        give back {matched: no, budget: mx_budget}
+    end
+
+    to matches_exclusion_budgeted(mxb_patterns, mxb_path, mxb_name, mxb_budget)
+        set mxb_result to matches_exclusion_tracked(mxb_patterns, mxb_path, mxb_name, mxb_budget)
+        give back mxb_result.matched
+    end
+
+    to matches_exclusion(mxe_patterns, mxe_path, mxe_name)
+        set mxe_result to matches_exclusion_tracked(mxe_patterns, mxe_path, mxe_name, {remaining: MAX_GLOB_BUDGET, exhausted: no, noted: no})
+        give back mxe_result.matched
     end
 
     to is_hidden_name(ihn_name)
@@ -683,17 +777,27 @@ module Duf
         give back yes
     end
 
+    to keep_name_tracked(kpt_name, kpt_path, kpt_options, kpt_budget)
+        set kpt_budget_now to kpt_budget
+        if safe_child_name(kpt_name) is no then
+            give back {keep: no, budget: kpt_budget_now}
+        end
+        if is_hidden_name(kpt_name) is yes and record_get(kpt_options, "hidden", no) is no then
+            give back {keep: no, budget: kpt_budget_now}
+        end
+        set kpt_match to matches_exclusion_tracked(record_get(kpt_options, "excludes", []), kpt_path, kpt_name, kpt_budget_now)
+        if kpt_match.matched is yes then
+            give back {keep: no, budget: kpt_match.budget}
+        end
+        give back {keep: yes, budget: kpt_match.budget}
+    end
+
+    to keep_name_budgeted(kpb_name, kpb_path, kpb_options, kpb_budget)
+        give back keep_name_tracked(kpb_name, kpb_path, kpb_options, kpb_budget).keep
+    end
+
     to keep_name(kpn_name, kpn_path, kpn_options)
-        if safe_child_name(kpn_name) is no then
-            give back no
-        end
-        if is_hidden_name(kpn_name) is yes and kpn_options.hidden is no then
-            give back no
-        end
-        if matches_exclusion(kpn_options.excludes, kpn_path, kpn_name) is yes then
-            give back no
-        end
-        give back yes
+        give back keep_name_budgeted(kpn_name, kpn_path, kpn_options, {remaining: MAX_GLOB_BUDGET, exhausted: no})
     end
 
     // ---- formatting ------------------------------------------------------
@@ -761,14 +865,24 @@ module Duf
         set trc_parts to []
         set trc_used to 0
         set trc_index to 0
-        while trc_index < length(trc_text)
+        set trc_char_cap to trc_limit * 2 + 32
+        set trc_prev_zero to no
+        while trc_index < length(trc_text) and trc_index < trc_char_cap
             set trc_char to text.slice(trc_text, trc_index, 1)
             set trc_cols to char_display_width(trc_char)
             if trc_cols > 0 and trc_used + trc_cols > trc_limit then
                 break
             end
+            if trc_cols is 0 and trc_used >= trc_limit and trc_prev_zero is yes then
+                break
+            end
             set trc_parts to push(trc_parts, trc_char)
             set trc_used to trc_used + trc_cols
+            if trc_cols is 0 then
+                set trc_prev_zero to yes
+            else
+                set trc_prev_zero to no
+            end
             set trc_index to trc_index + 1
         end
         give back text.join(trc_parts, "")
@@ -881,6 +995,21 @@ module Duf
         give back ovp_arguments[ovp_index + 1]
     end
 
+    to option_error_add(oea_options, oea_message)
+        if not is_record(oea_options) then
+            give back oea_options
+        end
+        set oea_errors to record_get(oea_options, "errors", [])
+        if not is_list(oea_errors) then
+            set oea_errors to []
+        end
+        if length(oea_errors) < MAX_OPTION_ERRORS then
+            set oea_errors to push(oea_errors, to_text(oea_message))
+            set oea_options.errors to oea_errors
+        end
+        give back oea_options
+    end
+
     to parse_args(par_arguments)
         set par_options to default_options()
         set par_targets to []
@@ -893,12 +1022,12 @@ module Duf
             if par_stop is yes then
                 if length(par_argument) > MAX_PATH_CHARS then
                     if par_targets_full is no then
-                        set par_options.errors to push(par_options.errors, "target path too long (max " + to_text(MAX_PATH_CHARS) + ")")
+                        set par_options to option_error_add(par_options, "target path too long (max " + to_text(MAX_PATH_CHARS) + ")")
                         set par_targets_full to yes
                     end
                 else if length(par_targets) >= MAX_TARGETS then
                     if par_targets_full is no then
-                        set par_options.errors to push(par_options.errors, "too many targets (max " + to_text(MAX_TARGETS) + ")")
+                        set par_options to option_error_add(par_options, "too many targets (max " + to_text(MAX_TARGETS) + ")")
                         set par_targets_full to yes
                     end
                 else
@@ -937,12 +1066,12 @@ module Duf
             else if par_argument is "--size-mode" or par_argument is "--mode" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, par_argument + " needs a value")
+                    set par_options to option_error_add(par_options, par_argument + " needs a value")
                 else
                     set par_index to par_index + 1
                     set par_mode to normalize_size_mode(par_raw)
                     if par_mode is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for " + par_argument + ": " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for " + par_argument + ": " + to_text(par_raw))
                     else
                         set par_options.size_mode to par_mode
                     end
@@ -951,19 +1080,19 @@ module Duf
                 set par_raw to text.slice(par_argument, 12, length(par_argument) - 12)
                 set par_mode to normalize_size_mode(par_raw)
                 if par_mode is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --size-mode: " + par_raw)
+                    set par_options to option_error_add(par_options, "invalid value for --size-mode: " + par_raw)
                 else
                     set par_options.size_mode to par_mode
                 end
             else if par_argument is "--hard-links" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--hard-links needs a value")
+                    set par_options to option_error_add(par_options, "--hard-links needs a value")
                 else
                     set par_index to par_index + 1
                     set par_mode to normalize_hard_links(par_raw)
                     if par_mode is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for --hard-links: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --hard-links: " + to_text(par_raw))
                     else
                         set par_options.hard_links to par_mode
                     end
@@ -972,19 +1101,19 @@ module Duf
                 set par_raw to text.slice(par_argument, 13, length(par_argument) - 13)
                 set par_mode to normalize_hard_links(par_raw)
                 if par_mode is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --hard-links: " + par_raw)
+                    set par_options to option_error_add(par_options, "invalid value for --hard-links: " + par_raw)
                 else
                     set par_options.hard_links to par_mode
                 end
             else if par_argument is "--sort" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--sort needs a value")
+                    set par_options to option_error_add(par_options, "--sort needs a value")
                 else
                     set par_index to par_index + 1
                     set par_sort to normalize_sort(par_raw)
                     if par_sort is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for --sort: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --sort: " + to_text(par_raw))
                     else
                         set par_options.sort to par_sort
                     end
@@ -993,14 +1122,14 @@ module Duf
                 set par_raw to text.slice(par_argument, 7, length(par_argument) - 7)
                 set par_sort to normalize_sort(par_raw)
                 if par_sort is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --sort: " + par_raw)
+                    set par_options to option_error_add(par_options, "invalid value for --sort: " + par_raw)
                 else
                     set par_options.sort to par_sort
                 end
             else if par_argument is "--exclude" or par_argument is "-e" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, par_argument + " needs a value")
+                    set par_options to option_error_add(par_options, par_argument + " needs a value")
                 else
                     set par_index to par_index + 1
                     set par_remaining to MAX_EXCLUDES - length(par_options.excludes)
@@ -1011,7 +1140,7 @@ module Duf
                     for each par_pattern in par_split.items
                         if length(par_pattern) > MAX_GLOB_PATTERN then
                             if par_excludes_full is no then
-                                set par_options.errors to push(par_options.errors, "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")")
+                                set par_options to option_error_add(par_options, "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")")
                                 set par_excludes_full to yes
                             end
                         else if contains(par_options.excludes, par_pattern) is no then
@@ -1019,7 +1148,7 @@ module Duf
                         end
                     end
                     if par_split.truncated is yes and par_excludes_full is no then
-                        set par_options.errors to push(par_options.errors, "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")")
+                        set par_options to option_error_add(par_options, "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")")
                         set par_excludes_full to yes
                     end
                 end
@@ -1032,7 +1161,7 @@ module Duf
                 for each par_pattern in par_split.items
                     if length(par_pattern) > MAX_GLOB_PATTERN then
                         if par_excludes_full is no then
-                            set par_options.errors to push(par_options.errors, "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")")
+                            set par_options to option_error_add(par_options, "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")")
                             set par_excludes_full to yes
                         end
                     else if contains(par_options.excludes, par_pattern) is no then
@@ -1040,18 +1169,18 @@ module Duf
                     end
                 end
                 if par_split.truncated is yes and par_excludes_full is no then
-                    set par_options.errors to push(par_options.errors, "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")")
+                    set par_options to option_error_add(par_options, "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")")
                     set par_excludes_full to yes
                 end
             else if par_argument is "--depth" or par_argument is "-d" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, par_argument + " needs a value")
+                    set par_options to option_error_add(par_options, par_argument + " needs a value")
                 else
                     set par_index to par_index + 1
                     set par_depth to parse_nonnegative_int(par_raw)
                     if par_depth is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for " + par_argument + ": " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for " + par_argument + ": " + to_text(par_raw))
                     else
                         set par_options.depth to par_depth
                     end
@@ -1059,21 +1188,21 @@ module Duf
             else if text.starts_with(par_argument, "--depth=") then
                 set par_depth to parse_nonnegative_int(text.slice(par_argument, 8, length(par_argument) - 8))
                 if par_depth is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --depth: " + text.slice(par_argument, 8, length(par_argument) - 8))
+                    set par_options to option_error_add(par_options, "invalid value for --depth: " + text.slice(par_argument, 8, length(par_argument) - 8))
                 else
                     set par_options.depth to par_depth
                 end
             else if par_argument is "--max-depth" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--max-depth needs a value")
+                    set par_options to option_error_add(par_options, "--max-depth needs a value")
                 else
                     set par_index to par_index + 1
                     set par_depth to parse_nonnegative_int(par_raw)
                     if par_depth is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for --max-depth: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --max-depth: " + to_text(par_raw))
                     else if par_depth < 1 then
-                        set par_options.errors to push(par_options.errors, "invalid value for --max-depth: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --max-depth: " + to_text(par_raw))
                     else
                         set par_options.max_depth to par_depth
                     end
@@ -1081,23 +1210,23 @@ module Duf
             else if text.starts_with(par_argument, "--max-depth=") then
                 set par_depth to parse_nonnegative_int(text.slice(par_argument, 12, length(par_argument) - 12))
                 if par_depth is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --max-depth: " + text.slice(par_argument, 12, length(par_argument) - 12))
+                    set par_options to option_error_add(par_options, "invalid value for --max-depth: " + text.slice(par_argument, 12, length(par_argument) - 12))
                 else if par_depth < 1 then
-                    set par_options.errors to push(par_options.errors, "invalid value for --max-depth: " + text.slice(par_argument, 12, length(par_argument) - 12))
+                    set par_options to option_error_add(par_options, "invalid value for --max-depth: " + text.slice(par_argument, 12, length(par_argument) - 12))
                 else
                     set par_options.max_depth to par_depth
                 end
             else if par_argument is "--concurrency" or par_argument is "--threads" or par_argument is "-j" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, par_argument + " needs a value")
+                    set par_options to option_error_add(par_options, par_argument + " needs a value")
                 else
                     set par_index to par_index + 1
                     set par_value to parse_nonnegative_int(par_raw)
                     if par_value is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for " + par_argument + ": " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for " + par_argument + ": " + to_text(par_raw))
                     else if par_value < 1 then
-                        set par_options.errors to push(par_options.errors, "invalid value for " + par_argument + ": " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for " + par_argument + ": " + to_text(par_raw))
                     else
                         set par_options.concurrency to par_value
                     end
@@ -1105,30 +1234,30 @@ module Duf
             else if text.starts_with(par_argument, "--concurrency=") then
                 set par_value to parse_nonnegative_int(text.slice(par_argument, 14, length(par_argument) - 14))
                 if par_value is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --concurrency: " + text.slice(par_argument, 14, length(par_argument) - 14))
+                    set par_options to option_error_add(par_options, "invalid value for --concurrency: " + text.slice(par_argument, 14, length(par_argument) - 14))
                 else if par_value < 1 then
-                    set par_options.errors to push(par_options.errors, "invalid value for --concurrency: " + text.slice(par_argument, 14, length(par_argument) - 14))
+                    set par_options to option_error_add(par_options, "invalid value for --concurrency: " + text.slice(par_argument, 14, length(par_argument) - 14))
                 else
                     set par_options.concurrency to par_value
                 end
             else if text.starts_with(par_argument, "--threads=") then
                 set par_value to parse_nonnegative_int(text.slice(par_argument, 10, length(par_argument) - 10))
                 if par_value is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --threads: " + text.slice(par_argument, 10, length(par_argument) - 10))
+                    set par_options to option_error_add(par_options, "invalid value for --threads: " + text.slice(par_argument, 10, length(par_argument) - 10))
                 else if par_value < 1 then
-                    set par_options.errors to push(par_options.errors, "invalid value for --threads: " + text.slice(par_argument, 10, length(par_argument) - 10))
+                    set par_options to option_error_add(par_options, "invalid value for --threads: " + text.slice(par_argument, 10, length(par_argument) - 10))
                 else
                     set par_options.concurrency to par_value
                 end
             else if par_argument is "--bar-width" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--bar-width needs a value")
+                    set par_options to option_error_add(par_options, "--bar-width needs a value")
                 else
                     set par_index to par_index + 1
                     set par_value to parse_nonnegative_int(par_raw)
                     if par_value is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for --bar-width: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --bar-width: " + to_text(par_raw))
                     else
                         set par_options.bar_width to clamp_value(par_value, 0, 4096)
                     end
@@ -1136,19 +1265,19 @@ module Duf
             else if text.starts_with(par_argument, "--bar-width=") then
                 set par_value to parse_nonnegative_int(text.slice(par_argument, 12, length(par_argument) - 12))
                 if par_value is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --bar-width: " + text.slice(par_argument, 12, length(par_argument) - 12))
+                    set par_options to option_error_add(par_options, "invalid value for --bar-width: " + text.slice(par_argument, 12, length(par_argument) - 12))
                 else
                     set par_options.bar_width to clamp_value(par_value, 0, 4096)
                 end
             else if par_argument is "--width" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--width needs a value")
+                    set par_options to option_error_add(par_options, "--width needs a value")
                 else
                     set par_index to par_index + 1
                     set par_value to parse_nonnegative_int(par_raw)
                     if par_value is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for --width: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --width: " + to_text(par_raw))
                     else
                         set par_options.width to clamp_value(par_value, MIN_WIDTH, MAX_WIDTH)
                     end
@@ -1156,19 +1285,19 @@ module Duf
             else if text.starts_with(par_argument, "--width=") then
                 set par_value to parse_nonnegative_int(text.slice(par_argument, 8, length(par_argument) - 8))
                 if par_value is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --width: " + text.slice(par_argument, 8, length(par_argument) - 8))
+                    set par_options to option_error_add(par_options, "invalid value for --width: " + text.slice(par_argument, 8, length(par_argument) - 8))
                 else
                     set par_options.width to clamp_value(par_value, MIN_WIDTH, MAX_WIDTH)
                 end
             else if par_argument is "--height" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--height needs a value")
+                    set par_options to option_error_add(par_options, "--height needs a value")
                 else
                     set par_index to par_index + 1
                     set par_value to parse_nonnegative_int(par_raw)
                     if par_value is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for --height: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --height: " + to_text(par_raw))
                     else
                         set par_options.height to clamp_value(par_value, MIN_HEIGHT, MAX_HEIGHT)
                     end
@@ -1176,19 +1305,19 @@ module Duf
             else if text.starts_with(par_argument, "--height=") then
                 set par_value to parse_nonnegative_int(text.slice(par_argument, 9, length(par_argument) - 9))
                 if par_value is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --height: " + text.slice(par_argument, 9, length(par_argument) - 9))
+                    set par_options to option_error_add(par_options, "invalid value for --height: " + text.slice(par_argument, 9, length(par_argument) - 9))
                 else
                     set par_options.height to clamp_value(par_value, MIN_HEIGHT, MAX_HEIGHT)
                 end
             else if par_argument is "--min-size" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--min-size needs a value")
+                    set par_options to option_error_add(par_options, "--min-size needs a value")
                 else
                     set par_index to par_index + 1
                     set par_value to parse_nonnegative_int(par_raw)
                     if par_value is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for --min-size: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --min-size: " + to_text(par_raw))
                     else
                         set par_options.min_size to par_value
                     end
@@ -1196,21 +1325,21 @@ module Duf
             else if text.starts_with(par_argument, "--min-size=") then
                 set par_value to parse_nonnegative_int(text.slice(par_argument, 11, length(par_argument) - 11))
                 if par_value is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --min-size: " + text.slice(par_argument, 11, length(par_argument) - 11))
+                    set par_options to option_error_add(par_options, "invalid value for --min-size: " + text.slice(par_argument, 11, length(par_argument) - 11))
                 else
                     set par_options.min_size to par_value
                 end
             else if par_argument is "--block-size" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--block-size needs a value")
+                    set par_options to option_error_add(par_options, "--block-size needs a value")
                 else
                     set par_index to par_index + 1
                     set par_value to parse_nonnegative_int(par_raw)
                     if par_value is nothing then
-                        set par_options.errors to push(par_options.errors, "invalid value for --block-size: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --block-size: " + to_text(par_raw))
                     else if par_value < 1 then
-                        set par_options.errors to push(par_options.errors, "invalid value for --block-size: " + to_text(par_raw))
+                        set par_options to option_error_add(par_options, "invalid value for --block-size: " + to_text(par_raw))
                     else
                         set par_options.block_size to par_value
                     end
@@ -1218,16 +1347,16 @@ module Duf
             else if text.starts_with(par_argument, "--block-size=") then
                 set par_value to parse_nonnegative_int(text.slice(par_argument, 13, length(par_argument) - 13))
                 if par_value is nothing then
-                    set par_options.errors to push(par_options.errors, "invalid value for --block-size: " + text.slice(par_argument, 13, length(par_argument) - 13))
+                    set par_options to option_error_add(par_options, "invalid value for --block-size: " + text.slice(par_argument, 13, length(par_argument) - 13))
                 else if par_value < 1 then
-                    set par_options.errors to push(par_options.errors, "invalid value for --block-size: " + text.slice(par_argument, 13, length(par_argument) - 13))
+                    set par_options to option_error_add(par_options, "invalid value for --block-size: " + text.slice(par_argument, 13, length(par_argument) - 13))
                 else
                     set par_options.block_size to par_value
                 end
             else if par_argument is "--mount-table" then
                 set par_raw to option_value(par_arguments, par_index)
                 if par_raw is nothing then
-                    set par_options.errors to push(par_options.errors, "--mount-table needs a value")
+                    set par_options to option_error_add(par_options, "--mount-table needs a value")
                 else
                     set par_index to par_index + 1
                     set par_options.mount_table to par_raw
@@ -1237,16 +1366,16 @@ module Duf
             else if par_argument is "--no-bars" then
                 set par_options.bar_width to 0
             else if text.starts_with(par_argument, "-") and par_argument is not "-" then
-                set par_options.errors to push(par_options.errors, "unknown option: " + par_argument)
+                set par_options to option_error_add(par_options, "unknown option: " + par_argument)
             else
                 if length(par_argument) > MAX_PATH_CHARS then
                     if par_targets_full is no then
-                        set par_options.errors to push(par_options.errors, "target path too long (max " + to_text(MAX_PATH_CHARS) + ")")
+                        set par_options to option_error_add(par_options, "target path too long (max " + to_text(MAX_PATH_CHARS) + ")")
                         set par_targets_full to yes
                     end
                 else if length(par_targets) >= MAX_TARGETS then
                     if par_targets_full is no then
-                        set par_options.errors to push(par_options.errors, "too many targets (max " + to_text(MAX_TARGETS) + ")")
+                        set par_options to option_error_add(par_options, "too many targets (max " + to_text(MAX_TARGETS) + ")")
                         set par_targets_full to yes
                     end
                 else
@@ -1482,22 +1611,36 @@ module Duf
                     set mpf_exists to no
                 end
                 if mpf_exists is yes then
-                    set mpf_size to nothing
+                    set mpf_lstat to nothing
                     try
                         set mpf_lstat to path.lstat(mpf_table)
-                        set mpf_size to record_get(mpf_lstat, "size", nothing)
                     catch error of Error mpf_lstat_problem
-                        set mpf_size to nothing
-                    end
-                    if is_finite_number(mpf_size) and mpf_size > MAX_MOUNT_TABLE_BYTES then
                         give back []
                     end
+                    if not is_record(mpf_lstat) then
+                        give back []
+                    end
+                    if record_get(mpf_lstat, "is_symlink", no) is yes then
+                        give back []
+                    end
+                    set mpf_kind to record_get(mpf_lstat, "kind", nothing)
+                    if mpf_kind is not nothing and mpf_kind is not "file" then
+                        give back []
+                    end
+                    set mpf_size to record_get(mpf_lstat, "size", nothing)
+                    if not is_finite_number(mpf_size) or mpf_size < 0 or mpf_size > MAX_MOUNT_TABLE_BYTES then
+                        give back []
+                    end
+                    set mpf_content to nothing
                     try
                         set mpf_content to files.read(mpf_table)
-                        give back mount_points_from_text(mpf_content)
                     catch error of Error mpf_read_problem
                         give back []
                     end
+                    if not is_text(mpf_content) then
+                        give back []
+                    end
+                    give back mount_points_from_text(mpf_content)
                 end
             end
         end
@@ -1511,15 +1654,15 @@ module Duf
         set hlid_direct to record_get(hlid_meta, "link_id", nothing)
         if is_text(hlid_direct) then
             set hlid_direct_lower to text.lowercase(hlid_direct)
-            if hlid_direct is not "" and length(hlid_direct) <= 1024 and hlid_direct_lower is not "nan" and hlid_direct_lower is not "inf" and hlid_direct_lower is not "infinity" and hlid_direct_lower is not "-inf" and hlid_direct_lower is not "-infinity" then
+            if hlid_direct is not "" and length(hlid_direct) <= 1024 and text.contains(hlid_direct, ":") is no and hlid_direct_lower is not "nan" and hlid_direct_lower is not "inf" and hlid_direct_lower is not "infinity" and hlid_direct_lower is not "-inf" and hlid_direct_lower is not "-infinity" then
                 give back hlid_direct
             end
-        else if is_safe_integer(hlid_direct) then
+        else if is_positive_safe_integer(hlid_direct) then
             give back safe_integer_key(hlid_direct)
         end
         set hlid_inode to record_get(hlid_meta, "inode", nothing)
         set hlid_device to record_get(hlid_meta, "device", nothing)
-        if is_safe_integer(hlid_inode) is no or is_safe_integer(hlid_device) is no then
+        if is_positive_safe_integer(hlid_inode) is no or is_positive_safe_integer(hlid_device) is no then
             give back ""
         end
         give back safe_integer_key(hlid_device) + ":" + safe_integer_key(hlid_inode)
@@ -1544,7 +1687,7 @@ module Duf
             end
             give back alf_count * alf_block_size
         end
-        give back alf_apparent
+        give back nonnegative(alf_apparent)
     end
 
     to read_file_size_with(rfs_path, rfs_options)
@@ -1679,7 +1822,7 @@ module Duf
             set scn_name to to_text(scn_target)
         end
         set scn_root to new_frame(to_text(scn_name), to_text(scn_target), 0, [], scn_root_meta)
-        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, root_device: scn_root_device, seen_links: collections.defaultdict(no), glob_budget: {remaining: MAX_GLOB_BUDGET}, workers: worker_count(scn_options), max_nodes: bounded_walk_limit(record_get(scn_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), max_entries: bounded_walk_limit(record_get(scn_options, "max_entries", MAX_DIR_ENTRIES), MAX_DIR_ENTRIES), max_depth: bounded_walk_limit(record_get(scn_options, "max_depth", MAX_WALK_DEPTH), MAX_WALK_DEPTH), visited: 0, done: no}
+        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, root_device: scn_root_device, seen_links: collections.defaultdict(no), glob_budget: {remaining: MAX_GLOB_BUDGET, exhausted: no, noted: no}, workers: worker_count(scn_options), max_nodes: bounded_walk_limit(record_get(scn_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), max_entries: bounded_walk_limit(record_get(scn_options, "max_entries", MAX_DIR_ENTRIES), MAX_DIR_ENTRIES), max_depth: bounded_walk_limit(record_get(scn_options, "max_depth", MAX_WALK_DEPTH), MAX_WALK_DEPTH), visited: 0, done: no}
     end
 
     to scan_init_frame(scf_frame, scf_scanner)
@@ -1746,8 +1889,8 @@ module Duf
         set scf_identity to "path:" + scf_frame.resolved
         set scf_inode to record_get(scf_meta, "inode", nothing)
         set scf_device to record_get(scf_meta, "device", nothing)
-        if is_finite_number(scf_inode) and is_finite_number(scf_device) then
-            set scf_identity to "id:" + to_text(scf_device) + ":" + to_text(scf_inode)
+        if is_positive_safe_integer(scf_inode) is yes and is_positive_safe_integer(scf_device) is yes then
+            set scf_identity to "id:" + safe_integer_key(scf_device) + ":" + safe_integer_key(scf_inode)
         end
         set scf_frame.identity to scf_identity
         set scf_ancestors to record_get(scf_frame, "ancestors", [])
@@ -1766,8 +1909,11 @@ module Duf
             set scf_frame.done to yes
             give back scf_frame
         end
-        set scf_is_dir to record_get(scf_meta, "is_dir", no)
-        if scf_meta is nothing then
+        set scf_is_dir_known to record_get(scf_meta, "is_dir", nothing)
+        set scf_is_dir to no
+        if scf_is_dir_known is yes then
+            set scf_is_dir to yes
+        else if scf_is_dir_known is nothing then
             try
                 if files.exists(scf_frame.path + "/") is yes then
                     set scf_is_dir to yes
@@ -1867,10 +2013,14 @@ module Duf
         give back scf_frame
     end
 
-    to scan_tree(bt_target, bt_options)
+    to scan_tree_collect(bt_target, bt_options, bt_shared_links)
         set bt_scanner to scanner_new(bt_target, bt_options)
         set bt_stack to bt_scanner.stack
-        set bt_seen_links to collections.defaultdict(no)
+        set bt_seen_links to bt_shared_links
+        if bt_seen_links is nothing then
+            set bt_seen_links to collections.defaultdict(no)
+        end
+        set bt_scanner.seen_links to bt_seen_links
         set bt_created to 1
         set bt_root to nothing
         set bt_batch to worker_count(bt_options)
@@ -1909,6 +2059,11 @@ module Duf
                         for each bt_error in bt_node.errors
                             set bt_parent.errors to push(bt_parent.errors, bt_error)
                         end
+                        // Propagate the aggregate glob budget across every frame
+                        // of the scan so hostile exclusion sets stay bounded.
+                        if bt_scanner.glob_budget.exhausted is yes and record_get(bt_scanner.glob_budget, "noted", no) is yes then
+                            set bt_parent.truncated to yes
+                        end
                         set bt_stack to push(bt_stack, bt_parent)
                     end
                 else if bt_frame.index < length(bt_frame.listing) then
@@ -1916,7 +2071,17 @@ module Duf
                     set bt_frame.index to bt_frame.index + 1
                     set bt_child_path to to_text(path.join(bt_frame.path, to_text(bt_child_name)))
                     set bt_next_child to nothing
-                    if keep_name(bt_child_name, bt_child_path, bt_options) is yes then
+                    set bt_glob_budget to bt_scanner.glob_budget
+                    set bt_keep_result to keep_name_tracked(bt_child_name, bt_child_path, bt_options, bt_glob_budget)
+                    set bt_glob_budget to bt_keep_result.budget
+                    set bt_scanner.glob_budget to bt_glob_budget
+                    set bt_keep_child to bt_keep_result.keep
+                    if bt_glob_budget.exhausted is yes and record_get(bt_glob_budget, "noted", no) is no then
+                        set bt_glob_budget.noted to yes
+                        set bt_frame.truncated to yes
+                        set bt_frame.errors to push(bt_frame.errors, {path: bt_frame.path, message: "glob match budget exhausted", kind: "glob_budget"})
+                    end
+                    if bt_keep_child is yes then
                         if bt_created >= bt_scanner.max_nodes then
                             set bt_frame.truncated to yes
                             set bt_frame.omitted to bt_frame.omitted + (length(bt_frame.listing) - bt_frame.index + 1)
@@ -1948,7 +2113,15 @@ module Duf
             end
             set bt_root to empty_node(to_text(bt_name), bt_target, 0)
         end
-        give back bt_root
+        give back {root: bt_root, seen_links: bt_seen_links, glob_budget: bt_scanner.glob_budget}
+    end
+
+    to scan_tree_with(bt_target, bt_options, bt_shared_links)
+        give back scan_tree_collect(bt_target, bt_options, bt_shared_links).root
+    end
+
+    to scan_tree(bt_target, bt_options)
+        give back scan_tree_with(bt_target, bt_options, nothing)
     end
 
     // ---- sorting, filtering and summaries --------------------------------
@@ -2168,8 +2341,11 @@ module Duf
         if not is_record(cpy_node) then
             give back clone_node_shell(cpy_node)
         end
-        if is_list(cpy_node.children) and length(cpy_node.children) > 0 then
-            give back clone_node_with(cpy_node, map(cpy_node.children, COPY_ONE))
+        set cpy_children to record_get(cpy_node, "children", nothing)
+        if is_list(cpy_children) then
+            if length(cpy_children) > 0 then
+                give back clone_node_with(cpy_node, map(cpy_children, COPY_ONE))
+            end
         end
         give back clone_node_with(cpy_node, [])
     end
@@ -2312,7 +2488,7 @@ module Duf
         if tec_path is "" then
             give back {exists: no, message: "no such file or directory", kind: "missing"}
         end
-        if length(tec_path) > MAX_PATH_CHARS or text.contains(tec_path, "\u0000") is yes then
+        if length(tec_path) > MAX_PATH_CHARS or text.contains(tec_path, "\u0000") is yes or has_unsafe_text_code(tec_path) is yes then
             give back {exists: no, message: "invalid path", kind: "invalid_path"}
         end
         set tec_probe to record_get(tec_options, "metadata", nothing)
@@ -2368,6 +2544,9 @@ module Duf
         set ans_files to 0
         set ans_dirs to 0
         set ans_fatal to no
+        set ans_seen_links to collections.defaultdict(no)
+        set ans_sort to record_get(ans_options, "sort", "size")
+        set ans_asc to record_get(ans_options, "asc", no)
         set ans_list to ans_targets
         if not is_list(ans_list) then
             set ans_list to ["."]
@@ -2381,7 +2560,9 @@ module Duf
                 set ans_errors to push(ans_errors, {path: ans_clean, message: ans_check.message, kind: ans_check.kind})
                 set ans_fatal to yes
             else
-                set ans_tree to sort_tree(scan_tree(ans_clean, ans_options), ans_options.sort, ans_options.asc)
+                set ans_scan to scan_tree_collect(ans_clean, ans_options, ans_seen_links)
+                set ans_seen_links to ans_scan.seen_links
+                set ans_tree to sort_tree(ans_scan.root, ans_sort, ans_asc)
                 if ans_tree.error_node is yes then
                     set ans_fatal to yes
                 end
@@ -2400,14 +2581,15 @@ module Duf
     end
 
     to build_tree(bt_target, bt_options)
-        give back sort_tree(scan_tree(bt_target, bt_options), bt_options.sort, bt_options.asc)
+        give back sort_tree(scan_tree(bt_target, bt_options), record_get(bt_options, "sort", "size"), record_get(bt_options, "asc", no))
     end
 
     // ---- rendering -------------------------------------------------------
     to render_line(rln_node, rln_total, rln_options, rln_prefix, rln_connector)
         set rln_bar to ""
-        if record_get(rln_options, "bar_width", 0) > 0 then
-            set rln_bar to "  " + size_bar(rln_node.size, rln_total, rln_options.bar_width)
+        set rln_bar_width to record_get(rln_options, "bar_width", 0)
+        if is_finite_number(rln_bar_width) and rln_bar_width > 0 then
+            set rln_bar to "  " + size_bar(rln_node.size, rln_total, rln_bar_width)
         end
         set rln_name to sanitize_text(rln_node.name)
         if rln_node.is_dir is yes then
@@ -2505,7 +2687,7 @@ module Duf
             give back ple_result
         end
         for each ple_error in ple_errors
-            set ple_result to push(ple_result, {path: to_text(record_get(ple_error, "path", "")), message: to_text(record_get(ple_error, "message", "")), kind: to_text(record_get(ple_error, "kind", ""))})
+            set ple_result to push(ple_result, {path: sanitize_text(record_get(ple_error, "path", "")), message: sanitize_text(record_get(ple_error, "message", "")), kind: sanitize_text(record_get(ple_error, "kind", ""))})
         end
         give back ple_result
     end
@@ -2523,7 +2705,7 @@ module Duf
                 set jnr_stack to push(jnr_stack, jnr_current)
                 set jnr_stack to push(jnr_stack, {node: jnr_child, kids: [], index: 0})
             else
-                set jnr_rec to {name: jnr_current.node.name, path: jnr_current.node.path, depth: jnr_current.node.depth, is_dir: jnr_current.node.is_dir, apparent_size: jnr_current.node.apparent_size, allocated_size: jnr_current.node.allocated_size, size: jnr_current.node.size, files: jnr_current.node.files, dirs: jnr_current.node.dirs, duplicate: jnr_current.node.duplicate, sparse: jnr_current.node.sparse, symlink: jnr_current.node.symlink, cycle: jnr_current.node.cycle, permission_denied: jnr_current.node.permission_denied, mount_boundary: jnr_current.node.mount_boundary, error_node: jnr_current.node.error_node, truncated: jnr_current.node.truncated, omitted: jnr_current.node.omitted, errors: plain_errors(jnr_current.node.errors), children: jnr_current.kids}
+                set jnr_rec to {name: sanitize_text(jnr_current.node.name), path: sanitize_text(jnr_current.node.path), depth: jnr_current.node.depth, is_dir: jnr_current.node.is_dir, apparent_size: jnr_current.node.apparent_size, allocated_size: jnr_current.node.allocated_size, size: jnr_current.node.size, files: jnr_current.node.files, dirs: jnr_current.node.dirs, duplicate: jnr_current.node.duplicate, sparse: jnr_current.node.sparse, symlink: jnr_current.node.symlink, cycle: jnr_current.node.cycle, permission_denied: jnr_current.node.permission_denied, mount_boundary: jnr_current.node.mount_boundary, error_node: jnr_current.node.error_node, truncated: jnr_current.node.truncated, omitted: jnr_current.node.omitted, errors: plain_errors(jnr_current.node.errors), children: jnr_current.kids}
                 if length(jnr_stack) is 0 then
                     set jnr_result to jnr_rec
                 else
@@ -2535,7 +2717,7 @@ module Duf
             end
         end
         if jnr_result is nothing then
-            set jnr_result to {name: jnr_node.name, path: jnr_node.path, depth: jnr_node.depth, is_dir: jnr_node.is_dir, apparent_size: jnr_node.apparent_size, allocated_size: jnr_node.allocated_size, size: jnr_node.size, files: jnr_node.files, dirs: jnr_node.dirs, duplicate: jnr_node.duplicate, sparse: jnr_node.sparse, symlink: jnr_node.symlink, cycle: jnr_node.cycle, permission_denied: jnr_node.permission_denied, mount_boundary: jnr_node.mount_boundary, error_node: jnr_node.error_node, truncated: jnr_node.truncated, omitted: jnr_node.omitted, errors: plain_errors(jnr_node.errors), children: []}
+            set jnr_result to {name: sanitize_text(jnr_node.name), path: sanitize_text(jnr_node.path), depth: jnr_node.depth, is_dir: jnr_node.is_dir, apparent_size: jnr_node.apparent_size, allocated_size: jnr_node.allocated_size, size: jnr_node.size, files: jnr_node.files, dirs: jnr_node.dirs, duplicate: jnr_node.duplicate, sparse: jnr_node.sparse, symlink: jnr_node.symlink, cycle: jnr_node.cycle, permission_denied: jnr_node.permission_denied, mount_boundary: jnr_node.mount_boundary, error_node: jnr_node.error_node, truncated: jnr_node.truncated, omitted: jnr_node.omitted, errors: plain_errors(jnr_node.errors), children: []}
         end
         give back jnr_result
     end
@@ -2545,7 +2727,7 @@ module Duf
         for each rj_tree in rj_result.trees
             set rj_targets to push(rj_targets, json_node_record(limit_tree(rj_tree, rj_options)))
         end
-        give back {schema: SCHEMA, tool: APP_NAME, version: APP_VERSION, size_mode: rj_options.size_mode, hard_links: rj_options.hard_links, depth: rj_options.depth, follow_symlinks: rj_options.follow_symlinks, apparent_total: rj_result.apparent_total, allocated_total: rj_result.allocated_total, total: rj_result.total, files: rj_result.files, dirs: rj_result.dirs, fatal: rj_result.fatal, targets: rj_targets, errors: plain_errors(rj_result.errors)}
+        give back {schema: SCHEMA, tool: APP_NAME, version: APP_VERSION, size_mode: record_get(rj_options, "size_mode", "apparent"), hard_links: record_get(rj_options, "hard_links", "count"), depth: record_get(rj_options, "depth", 0), follow_symlinks: record_get(rj_options, "follow_symlinks", no), apparent_total: rj_result.apparent_total, allocated_total: rj_result.allocated_total, total: rj_result.total, files: rj_result.files, dirs: rj_result.dirs, fatal: rj_result.fatal, targets: rj_targets, errors: plain_errors(rj_result.errors)}
     end
 
     // ---- treemap TUI -----------------------------------------------------
@@ -2580,7 +2762,7 @@ module Duf
         if tuo_current is not nothing then
             set tuo_path to tuo_current.path
         end
-        give back {result: tuo_result, options: tuo_options, targets: tuo_targets, stack: tuo_stack, current: tuo_current, path: tuo_path, sort: tuo_options.sort, asc: tuo_options.asc, selected: 0, quit: no, message: "", width: tuo_options.width, height: tuo_options.height}
+        give back {result: tuo_result, options: tuo_options, targets: tuo_targets, stack: tuo_stack, current: tuo_current, path: tuo_path, sort: record_get(tuo_options, "sort", "size"), asc: record_get(tuo_options, "asc", no), selected: 0, quit: no, message: "", width: record_get(tuo_options, "width", DEFAULT_WIDTH), height: record_get(tuo_options, "height", DEFAULT_HEIGHT)}
     end
 
     to tui_rows(twr_state)
@@ -2613,6 +2795,8 @@ module Duf
         set tcs_selected to record_get(tcs_state, "selected", 0)
         if not is_finite_number(tcs_selected) then
             set tcs_selected to 0
+        else
+            set tcs_selected to math.floor(tcs_selected)
         end
         if tcs_count is 0 then
             set tcs_selected to 0
@@ -2859,12 +3043,20 @@ module Duf
         set trd_budget to trd_layout.budget
         if length(trd_body) > trd_budget then
             set trd_trimmed to []
-            set trd_index to 0
-            while trd_index < trd_budget and trd_index < length(trd_body)
-                set trd_trimmed to push(trd_trimmed, trd_body[trd_index])
-                set trd_index to trd_index + 1
+            if trd_budget <= 0 then
+                set trd_body to trd_trimmed
+            else if trd_budget is 1 then
+                set trd_body to push(trd_trimmed, trd_body[0])
+            else
+                set trd_index to 0
+                set trd_last_index to length(trd_body) - 1
+                while trd_index < trd_budget - 1 and trd_index < trd_last_index
+                    set trd_trimmed to push(trd_trimmed, trd_body[trd_index])
+                    set trd_index to trd_index + 1
+                end
+                set trd_trimmed to push(trd_trimmed, trd_body[trd_last_index])
+                set trd_body to trd_trimmed
             end
-            set trd_body to trd_trimmed
         end
         set trd_lines to []
         for each trd_line in trd_layout.head
