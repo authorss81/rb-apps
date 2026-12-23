@@ -825,10 +825,10 @@ module miller_expr
     // Boolean operands are numeric in arithmetic context (1 / 0), matching the
     // coercion already used by me_as_number for the other arithmetic operators.
     to me_is_boolean_value(lf_me_is_boolean_value_value)
-        if is_text(lf_me_is_boolean_value_value) then
+        if is_text(lf_me_is_boolean_value_value) is yes then
             give back no
         end
-        if is_number(lf_me_is_boolean_value_value) then
+        if is_number(lf_me_is_boolean_value_value) is yes then
             give back no
         end
         give back lf_me_is_boolean_value_value is yes or lf_me_is_boolean_value_value is no

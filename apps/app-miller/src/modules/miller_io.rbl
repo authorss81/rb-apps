@@ -36,6 +36,13 @@ module miller_io
     // legitimate table use while keeping worst-case backtracking work far
     // below the old 16 MiB exposure.
     constant MI_MAX_REGEX_TEXT_CHARS to 1048576
+    // Deterministic preflight work budget charged as
+    // (text_bytes + 1) * (pattern_chars + 1) before any native regex engine
+    // call. Combined with the single-quantifier anchored subset and a 256-byte
+    // pattern cap (which keeps an at-cap 1 MiB "^a+$" evaluation at ~5.2M
+    // projected steps), this fails closed before adversarial combinations can
+    // consume unbounded engine time even if a platform regex engine regresses.
+    constant MI_MAX_REGEX_WORK_STEPS to 8388608
     constant MI_HEADER_EXT_A_BASE to ["A", "A", "A", "C", "C", "C", "C", "D", "", "E", "E", "E", "E", "E", "G", "G", "G", "G", "H", "", "I", "I", "I", "I", "I", "", "J", "K", "", "L", "L", "L", "", "", "N", "N", "N", "", "O", "O", "O", "", "R", "R", "R", "S", "S", "S", "S", "T", "T", "", "U", "U", "U", "U", "U", "U", "W", "Y", "Y", "Z", "Z", "Z"]
     constant MI_HEADER_EXT_A_MARK to [772, 774, 808, 769, 770, 775, 780, 780, -1, 772, 774, 775, 808, 780, 770, 774, 775, 807, 770, -1, 771, 772, 774, 808, 775, -1, 770, 807, -1, 769, 807, 780, -1, -1, 769, 807, 780, -1, 772, 774, 779, -1, 769, 807, 780, 769, 770, 807, 780, 807, 780, -1, 771, 772, 774, 778, 779, 808, 770, 770, 776, 769, 775, 780]
 
@@ -43,20 +50,40 @@ module miller_io
     // Every call site goes through this typed helper so a conversion failure
     // can never escape as an uncaught runtime error. Callers that must reject
     // malformed input use mi_text_utf8_bytes_checked directly.
+    // Internal checked conversion with no length gate. Only the bounded
+    // measurement walker below (which already enforced a byte cap) and the
+    // public wrapper after it enforce the cap may call this directly.
+    to mi_text_utf8_bytes_guard_raw(lf_mi_text_utf8_bytes_guard_raw_value)
+        if is_text(lf_mi_text_utf8_bytes_guard_raw_value) is no then
+            give back {ok: no, bytes: [], message: "text is not valid UTF-8"}
+        end
+        set lf_mi_text_utf8_bytes_guard_raw_out to nothing
+        try
+            set lf_mi_text_utf8_bytes_guard_raw_out to bytes.from_text(lf_mi_text_utf8_bytes_guard_raw_value)
+        catch error of Error lf_mi_text_utf8_bytes_guard_raw_problem
+            give back {ok: no, bytes: [], message: "text is not valid UTF-8"}
+        end
+        if is_list(lf_mi_text_utf8_bytes_guard_raw_out) is no then
+            give back {ok: no, bytes: [], message: "text is not valid UTF-8"}
+        end
+        give back {ok: yes, bytes: lf_mi_text_utf8_bytes_guard_raw_out, message: ""}
+    end
+
     to mi_text_utf8_bytes_checked(lf_mi_text_utf8_bytes_checked_value)
         if is_text(lf_mi_text_utf8_bytes_checked_value) is no then
             give back {ok: no, bytes: [], message: "text is not valid UTF-8"}
         end
-        set lf_mi_text_utf8_bytes_checked_out to nothing
-        try
-            set lf_mi_text_utf8_bytes_checked_out to bytes.from_text(lf_mi_text_utf8_bytes_checked_value)
-        catch error of Error lf_mi_text_utf8_bytes_checked_problem
+        // Exported conversion helper: enforce the documented UTF-8 byte cap
+        // before native allocation so programmatic callers cannot force an
+        // unbounded byte-list materialization.
+        set lf_mi_text_utf8_bytes_checked_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_text_utf8_bytes_checked_value, MI_MAX_UTF8_BYTE_LIMIT)
+        if lf_mi_text_utf8_bytes_checked_measure.ok is no then
             give back {ok: no, bytes: [], message: "text is not valid UTF-8"}
         end
-        if is_list(lf_mi_text_utf8_bytes_checked_out) is no then
-            give back {ok: no, bytes: [], message: "text is not valid UTF-8"}
+        if lf_mi_text_utf8_bytes_checked_measure.exceeded is yes then
+            give back {ok: no, bytes: [], message: "text is too large (max " + to_text(MI_MAX_UTF8_BYTE_LIMIT) + " bytes)"}
         end
-        give back {ok: yes, bytes: lf_mi_text_utf8_bytes_checked_out, message: ""}
+        give back miller_io.mi_text_utf8_bytes_guard_raw(lf_mi_text_utf8_bytes_checked_value)
     end
 
     to mi_text_utf8_bytes_or_empty(lf_mi_text_utf8_bytes_or_empty_value)
@@ -130,10 +157,12 @@ module miller_io
 
     // Restrict caller-supplied patterns to a bounded linear-time subset:
     // no groups/alternation/backreferences/brace repetition and at most one
-    // quantifier. A quantified pattern must also be anchored at both the
-    // start (^ or \A) and end ($ or \z), because even one quantifier in an
-    // unanchored pattern (for example a+b or .*z) can force O(n^2) scans in a
-    // backtracking engine. Internal callers already use only this subset.
+    // quantifier. Adjacent/stacked quantifiers and quantifiers without a
+    // preceding atom/anchor targets are rejected explicitly, and a quantified
+    // pattern must be anchored at both the start (^ or \A) and end ($ or \z),
+    // because even one quantifier in an unanchored pattern (for example a+b
+    // or .*z) can force O(n^2) scans in a backtracking engine. Internal
+    // callers already use only this subset.
     to mi_regex_pattern_problem(lf_mi_regex_pattern_problem_pattern)
         if is_text(lf_mi_regex_pattern_problem_pattern) is no then
             give back "regex pattern must be text"
@@ -159,6 +188,8 @@ module miller_io
         set lf_mi_regex_pattern_problem_quantifiers to 0
         set lf_mi_regex_pattern_problem_start_anchored to no
         set lf_mi_regex_pattern_problem_end_anchored to no
+        set lf_mi_regex_pattern_problem_prev_quantifiable to no
+        set lf_mi_regex_pattern_problem_prev_was_quantifier to no
         while lf_mi_regex_pattern_problem_i < lf_mi_regex_pattern_problem_len
             set lf_mi_regex_pattern_problem_ch to text.slice(lf_mi_regex_pattern_problem_pattern, lf_mi_regex_pattern_problem_i, 1)
             if lf_mi_regex_pattern_problem_ch is "\\" then
@@ -175,14 +206,24 @@ module miller_io
                 if lf_mi_regex_pattern_problem_i + 1 is lf_mi_regex_pattern_problem_len - 1 and lf_mi_regex_pattern_problem_esc is "z" then
                     set lf_mi_regex_pattern_problem_end_anchored to yes
                 end
+                set lf_mi_regex_pattern_problem_prev_was_quantifier to no
+                if lf_mi_regex_pattern_problem_esc is "A" or lf_mi_regex_pattern_problem_esc is "z" or lf_mi_regex_pattern_problem_esc is "Z" or lf_mi_regex_pattern_problem_esc is "b" or lf_mi_regex_pattern_problem_esc is "B" or lf_mi_regex_pattern_problem_esc is "G" then
+                    set lf_mi_regex_pattern_problem_prev_quantifiable to no
+                else
+                    set lf_mi_regex_pattern_problem_prev_quantifiable to yes
+                end
                 set lf_mi_regex_pattern_problem_i to lf_mi_regex_pattern_problem_i + 2
             else if lf_mi_regex_pattern_problem_in_class is yes then
+                set lf_mi_regex_pattern_problem_prev_was_quantifier to no
                 if lf_mi_regex_pattern_problem_ch is "]" then
                     set lf_mi_regex_pattern_problem_in_class to no
+                    set lf_mi_regex_pattern_problem_prev_quantifiable to yes
                 end
                 set lf_mi_regex_pattern_problem_i to lf_mi_regex_pattern_problem_i + 1
             else if lf_mi_regex_pattern_problem_ch is "[" then
                 set lf_mi_regex_pattern_problem_in_class to yes
+                set lf_mi_regex_pattern_problem_prev_was_quantifier to no
+                set lf_mi_regex_pattern_problem_prev_quantifiable to no
                 set lf_mi_regex_pattern_problem_i to lf_mi_regex_pattern_problem_i + 1
             else
                 if lf_mi_regex_pattern_problem_ch is "(" or lf_mi_regex_pattern_problem_ch is ")" then
@@ -204,10 +245,24 @@ module miller_io
                     set lf_mi_regex_pattern_problem_end_anchored to yes
                 end
                 if lf_mi_regex_pattern_problem_ch is "*" or lf_mi_regex_pattern_problem_ch is "+" or lf_mi_regex_pattern_problem_ch is "?" then
+                    if lf_mi_regex_pattern_problem_prev_was_quantifier is yes then
+                        give back "regex pattern has adjacent or stacked quantifiers"
+                    end
+                    if lf_mi_regex_pattern_problem_prev_quantifiable is no then
+                        give back "regex pattern has a quantifier without a preceding atom"
+                    end
                     set lf_mi_regex_pattern_problem_quantifiers to lf_mi_regex_pattern_problem_quantifiers + 1
                     if lf_mi_regex_pattern_problem_quantifiers > MI_MAX_REGEX_PATTERN_QUANTIFIERS then
                         give back "regex pattern has too many quantifiers (max " + to_text(MI_MAX_REGEX_PATTERN_QUANTIFIERS) + ")"
                     end
+                    set lf_mi_regex_pattern_problem_prev_was_quantifier to yes
+                    set lf_mi_regex_pattern_problem_prev_quantifiable to no
+                else if lf_mi_regex_pattern_problem_ch is "^" or lf_mi_regex_pattern_problem_ch is "$" then
+                    set lf_mi_regex_pattern_problem_prev_was_quantifier to no
+                    set lf_mi_regex_pattern_problem_prev_quantifiable to no
+                else
+                    set lf_mi_regex_pattern_problem_prev_was_quantifier to no
+                    set lf_mi_regex_pattern_problem_prev_quantifiable to yes
                 end
                 set lf_mi_regex_pattern_problem_i to lf_mi_regex_pattern_problem_i + 1
             end
@@ -219,79 +274,6 @@ module miller_io
             give back "regex pattern uses an unanchored quantifier (require ^ or \\A start and $ or \\z end anchors)"
         end
         give back ""
-    end
-
-    to mi_regex_is_match_checked(lf_mi_regex_is_match_checked_value, lf_mi_regex_is_match_checked_pattern)
-        if is_text(lf_mi_regex_is_match_checked_value) is no or is_text(lf_mi_regex_is_match_checked_pattern) is no then
-            give back {ok: no, matched: no, message: "text is not valid UTF-8"}
-        end
-        set lf_mi_regex_is_match_checked_pattern_problem to miller_io.mi_regex_pattern_problem(lf_mi_regex_is_match_checked_pattern)
-        if lf_mi_regex_is_match_checked_pattern_problem is not "" then
-            give back {ok: no, matched: no, message: lf_mi_regex_is_match_checked_pattern_problem}
-        end
-        set lf_mi_regex_is_match_checked_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_regex_is_match_checked_value, MI_MAX_REGEX_TEXT_CHARS)
-        if lf_mi_regex_is_match_checked_measure.ok is no then
-            give back {ok: no, matched: no, message: "text is not valid UTF-8"}
-        end
-        if lf_mi_regex_is_match_checked_measure.exceeded is yes then
-            give back {ok: no, matched: no, message: "regex input is too large (max " + to_text(MI_MAX_REGEX_TEXT_CHARS) + " bytes)"}
-        end
-        try
-            if regex.is_match(lf_mi_regex_is_match_checked_value, lf_mi_regex_is_match_checked_pattern) is yes then
-                give back {ok: yes, matched: yes, message: ""}
-            end
-            give back {ok: yes, matched: no, message: ""}
-        catch error of Error lf_mi_regex_is_match_checked_problem
-            give back {ok: no, matched: no, message: "text is not valid UTF-8"}
-        end
-    end
-
-    to mi_regex_match_checked(lf_mi_regex_match_checked_value, lf_mi_regex_match_checked_pattern)
-        if is_text(lf_mi_regex_match_checked_value) is no or is_text(lf_mi_regex_match_checked_pattern) is no then
-            give back {ok: no, match: nothing, message: "text is not valid UTF-8"}
-        end
-        set lf_mi_regex_match_checked_pattern_problem to miller_io.mi_regex_pattern_problem(lf_mi_regex_match_checked_pattern)
-        if lf_mi_regex_match_checked_pattern_problem is not "" then
-            give back {ok: no, match: nothing, message: lf_mi_regex_match_checked_pattern_problem}
-        end
-        set lf_mi_regex_match_checked_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_regex_match_checked_value, MI_MAX_REGEX_TEXT_CHARS)
-        if lf_mi_regex_match_checked_measure.ok is no then
-            give back {ok: no, match: nothing, message: "text is not valid UTF-8"}
-        end
-        if lf_mi_regex_match_checked_measure.exceeded is yes then
-            give back {ok: no, match: nothing, message: "regex input is too large (max " + to_text(MI_MAX_REGEX_TEXT_CHARS) + " bytes)"}
-        end
-        try
-            set lf_mi_regex_match_checked_result to regex.match(lf_mi_regex_match_checked_value, lf_mi_regex_match_checked_pattern)
-            give back {ok: yes, match: lf_mi_regex_match_checked_result, message: ""}
-        catch error of Error lf_mi_regex_match_checked_problem
-            give back {ok: no, match: nothing, message: "text is not valid UTF-8"}
-        end
-    end
-
-    // Printable ASCII classification plus JSON escape counts in one checked
-    // helper. Printable ASCII is advisory: malformed UTF-8 returns ok=no so
-    // callers fail closed instead of running raw counts on invalid text.
-    to mi_printable_ascii_counts_checked(lf_mi_printable_ascii_counts_checked_value)
-        if is_text(lf_mi_printable_ascii_counts_checked_value) is no then
-            give back {ok: no, printable: no, quotes: 0, backslashes: 0, message: "text is not valid UTF-8"}
-        end
-        set lf_mi_printable_ascii_counts_checked_probe to miller_io.mi_regex_is_match_checked(lf_mi_printable_ascii_counts_checked_value, "[^ -~]")
-        if lf_mi_printable_ascii_counts_checked_probe.ok is no then
-            give back {ok: no, printable: no, quotes: 0, backslashes: 0, message: lf_mi_printable_ascii_counts_checked_probe.message}
-        end
-        if lf_mi_printable_ascii_counts_checked_probe.matched is yes then
-            give back {ok: yes, printable: no, quotes: 0, backslashes: 0, message: ""}
-        end
-        set lf_mi_printable_ascii_counts_checked_quotes to miller_io.mi_text_count_checked(lf_mi_printable_ascii_counts_checked_value, "\"")
-        if lf_mi_printable_ascii_counts_checked_quotes.ok is no then
-            give back {ok: no, printable: no, quotes: 0, backslashes: 0, message: lf_mi_printable_ascii_counts_checked_quotes.message}
-        end
-        set lf_mi_printable_ascii_counts_checked_backslashes to miller_io.mi_text_count_checked(lf_mi_printable_ascii_counts_checked_value, "\\")
-        if lf_mi_printable_ascii_counts_checked_backslashes.ok is no then
-            give back {ok: no, printable: no, quotes: 0, backslashes: 0, message: lf_mi_printable_ascii_counts_checked_backslashes.message}
-        end
-        give back {ok: yes, printable: yes, quotes: lf_mi_printable_ascii_counts_checked_quotes.count, backslashes: lf_mi_printable_ascii_counts_checked_backslashes.count, message: ""}
     end
 
     to mi_is_finite_number(lf_mi_is_finite_number_value)
@@ -328,6 +310,108 @@ module miller_io
             give back no
         end
         give back no
+    end
+
+    // Deterministic preflight work budget: reject text/pattern combinations
+    // whose projected scan product exceeds MI_MAX_REGEX_WORK_STEPS before the
+    // native regex engine is invoked. This is an additional fail-closed guard
+    // on top of the bounded linear-time pattern subset, not a replacement for
+    // quantifier/anchor validation.
+    to mi_regex_work_budget_problem(lf_mi_regex_work_budget_problem_text_bytes, lf_mi_regex_work_budget_problem_pattern_chars)
+        if mi_is_finite_integer(lf_mi_regex_work_budget_problem_text_bytes) is no or mi_is_finite_integer(lf_mi_regex_work_budget_problem_pattern_chars) is no then
+            give back "regex work budget exceeded (max " + to_text(MI_MAX_REGEX_WORK_STEPS) + " steps)"
+        end
+        if lf_mi_regex_work_budget_problem_text_bytes < 0 or lf_mi_regex_work_budget_problem_pattern_chars < 0 then
+            give back "regex work budget exceeded (max " + to_text(MI_MAX_REGEX_WORK_STEPS) + " steps)"
+        end
+        set lf_mi_regex_work_budget_problem_steps to (lf_mi_regex_work_budget_problem_text_bytes + 1) * (lf_mi_regex_work_budget_problem_pattern_chars + 1)
+        if lf_mi_regex_work_budget_problem_steps > MI_MAX_REGEX_WORK_STEPS then
+            give back "regex work budget exceeded (max " + to_text(MI_MAX_REGEX_WORK_STEPS) + " steps)"
+        end
+        give back ""
+    end
+
+    to mi_regex_is_match_checked(lf_mi_regex_is_match_checked_value, lf_mi_regex_is_match_checked_pattern)
+        if is_text(lf_mi_regex_is_match_checked_value) is no or is_text(lf_mi_regex_is_match_checked_pattern) is no then
+            give back {ok: no, matched: no, message: "text is not valid UTF-8"}
+        end
+        set lf_mi_regex_is_match_checked_pattern_problem to miller_io.mi_regex_pattern_problem(lf_mi_regex_is_match_checked_pattern)
+        if lf_mi_regex_is_match_checked_pattern_problem is not "" then
+            give back {ok: no, matched: no, message: lf_mi_regex_is_match_checked_pattern_problem}
+        end
+        set lf_mi_regex_is_match_checked_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_regex_is_match_checked_value, MI_MAX_REGEX_TEXT_CHARS)
+        if lf_mi_regex_is_match_checked_measure.ok is no then
+            give back {ok: no, matched: no, message: "text is not valid UTF-8"}
+        end
+        if lf_mi_regex_is_match_checked_measure.exceeded is yes then
+            give back {ok: no, matched: no, message: "regex input is too large (max " + to_text(MI_MAX_REGEX_TEXT_CHARS) + " bytes)"}
+        end
+        set lf_mi_regex_is_match_checked_pattern_chars to length(lf_mi_regex_is_match_checked_pattern)
+        set lf_mi_regex_is_match_checked_budget_problem to miller_io.mi_regex_work_budget_problem(lf_mi_regex_is_match_checked_measure.bytes, lf_mi_regex_is_match_checked_pattern_chars)
+        if lf_mi_regex_is_match_checked_budget_problem is not "" then
+            give back {ok: no, matched: no, message: lf_mi_regex_is_match_checked_budget_problem}
+        end
+        try
+            if regex.is_match(lf_mi_regex_is_match_checked_value, lf_mi_regex_is_match_checked_pattern) is yes then
+                give back {ok: yes, matched: yes, message: ""}
+            end
+            give back {ok: yes, matched: no, message: ""}
+        catch error of Error lf_mi_regex_is_match_checked_problem
+            give back {ok: no, matched: no, message: "text is not valid UTF-8"}
+        end
+    end
+
+    to mi_regex_match_checked(lf_mi_regex_match_checked_value, lf_mi_regex_match_checked_pattern)
+        if is_text(lf_mi_regex_match_checked_value) is no or is_text(lf_mi_regex_match_checked_pattern) is no then
+            give back {ok: no, match: nothing, message: "text is not valid UTF-8"}
+        end
+        set lf_mi_regex_match_checked_pattern_problem to miller_io.mi_regex_pattern_problem(lf_mi_regex_match_checked_pattern)
+        if lf_mi_regex_match_checked_pattern_problem is not "" then
+            give back {ok: no, match: nothing, message: lf_mi_regex_match_checked_pattern_problem}
+        end
+        set lf_mi_regex_match_checked_measure to miller_io.mi_utf8_byte_length_bounded(lf_mi_regex_match_checked_value, MI_MAX_REGEX_TEXT_CHARS)
+        if lf_mi_regex_match_checked_measure.ok is no then
+            give back {ok: no, match: nothing, message: "text is not valid UTF-8"}
+        end
+        if lf_mi_regex_match_checked_measure.exceeded is yes then
+            give back {ok: no, match: nothing, message: "regex input is too large (max " + to_text(MI_MAX_REGEX_TEXT_CHARS) + " bytes)"}
+        end
+        set lf_mi_regex_match_checked_pattern_chars to length(lf_mi_regex_match_checked_pattern)
+        set lf_mi_regex_match_checked_budget_problem to miller_io.mi_regex_work_budget_problem(lf_mi_regex_match_checked_measure.bytes, lf_mi_regex_match_checked_pattern_chars)
+        if lf_mi_regex_match_checked_budget_problem is not "" then
+            give back {ok: no, match: nothing, message: lf_mi_regex_match_checked_budget_problem}
+        end
+        try
+            set lf_mi_regex_match_checked_result to regex.match(lf_mi_regex_match_checked_value, lf_mi_regex_match_checked_pattern)
+            give back {ok: yes, match: lf_mi_regex_match_checked_result, message: ""}
+        catch error of Error lf_mi_regex_match_checked_problem
+            give back {ok: no, match: nothing, message: "text is not valid UTF-8"}
+        end
+    end
+
+    // Printable ASCII classification plus JSON escape counts in one checked
+    // helper. Printable ASCII is advisory: malformed UTF-8 returns ok=no so
+    // callers fail closed instead of running raw counts on invalid text.
+    to mi_printable_ascii_counts_checked(lf_mi_printable_ascii_counts_checked_value)
+        if is_text(lf_mi_printable_ascii_counts_checked_value) is no then
+            give back {ok: no, printable: no, quotes: 0, backslashes: 0, message: "text is not valid UTF-8"}
+        end
+        set lf_mi_printable_ascii_counts_checked_probe to miller_io.mi_regex_is_match_checked(lf_mi_printable_ascii_counts_checked_value, "[^ -~]")
+        if lf_mi_printable_ascii_counts_checked_probe.ok is no then
+            give back {ok: no, printable: no, quotes: 0, backslashes: 0, message: lf_mi_printable_ascii_counts_checked_probe.message}
+        end
+        if lf_mi_printable_ascii_counts_checked_probe.matched is yes then
+            give back {ok: yes, printable: no, quotes: 0, backslashes: 0, message: ""}
+        end
+        set lf_mi_printable_ascii_counts_checked_quotes to miller_io.mi_text_count_checked(lf_mi_printable_ascii_counts_checked_value, "\"")
+        if lf_mi_printable_ascii_counts_checked_quotes.ok is no then
+            give back {ok: no, printable: no, quotes: 0, backslashes: 0, message: lf_mi_printable_ascii_counts_checked_quotes.message}
+        end
+        set lf_mi_printable_ascii_counts_checked_backslashes to miller_io.mi_text_count_checked(lf_mi_printable_ascii_counts_checked_value, "\\")
+        if lf_mi_printable_ascii_counts_checked_backslashes.ok is no then
+            give back {ok: no, printable: no, quotes: 0, backslashes: 0, message: lf_mi_printable_ascii_counts_checked_backslashes.message}
+        end
+        give back {ok: yes, printable: yes, quotes: lf_mi_printable_ascii_counts_checked_quotes.count, backslashes: lf_mi_printable_ascii_counts_checked_backslashes.count, message: ""}
     end
 
     to mi_is_line_or_format_separator(lf_mi_is_line_or_format_separator_code)
@@ -620,7 +704,7 @@ module miller_io
         // Full-conversion fast path only for small values: a 16 MiB multibyte
         // value would otherwise allocate a multi-million element byte list.
         if lf_mi_utf8_byte_length_bounded_chars <= 4096 and lf_mi_utf8_byte_length_bounded_chars * 4 <= lf_mi_utf8_byte_length_bounded_max then
-            set lf_mi_utf8_byte_length_bounded_full_checked to miller_io.mi_text_utf8_bytes_checked(lf_mi_utf8_byte_length_bounded_text)
+            set lf_mi_utf8_byte_length_bounded_full_checked to miller_io.mi_text_utf8_bytes_guard_raw(lf_mi_utf8_byte_length_bounded_text)
             if lf_mi_utf8_byte_length_bounded_full_checked.ok is no then
                 give back {ok: no, bytes: 0, exceeded: no, message: lf_mi_utf8_byte_length_bounded_full_checked.message}
             end
@@ -655,7 +739,7 @@ module miller_io
             catch error of Error lf_mi_utf8_byte_length_bounded_slice_problem
                 give back {ok: no, bytes: lf_mi_utf8_byte_length_bounded_total, exceeded: no, message: "text is not valid UTF-8"}
             end
-            set lf_mi_utf8_byte_length_bounded_chunk_checked to miller_io.mi_text_utf8_bytes_checked(lf_mi_utf8_byte_length_bounded_chunk)
+            set lf_mi_utf8_byte_length_bounded_chunk_checked to miller_io.mi_text_utf8_bytes_guard_raw(lf_mi_utf8_byte_length_bounded_chunk)
             if lf_mi_utf8_byte_length_bounded_chunk_checked.ok is no then
                 give back {ok: no, bytes: lf_mi_utf8_byte_length_bounded_total, exceeded: no, message: lf_mi_utf8_byte_length_bounded_chunk_checked.message}
             end

@@ -963,6 +963,27 @@ module app_miller
                     set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors is too large (max " + to_text(AM_MAX_VALIDATION_ERROR_BYTES) + " bytes)")
                     break
                 end
+                set lf_am_validate_options_error_len to 0
+                try
+                    set lf_am_validate_options_error_len to length(lf_am_validate_options_error_entry)
+                catch error of Error lf_am_validate_options_error_length_problem
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors entries must be valid UTF-8")
+                    break
+                end
+                set lf_am_validate_options_error_i to 0
+                set lf_am_validate_options_error_unsafe to no
+                while lf_am_validate_options_error_i < lf_am_validate_options_error_len
+                    set lf_am_validate_options_error_ch to text.slice(lf_am_validate_options_error_entry, lf_am_validate_options_error_i, 1)
+                    if miller_io.mi_is_safe_field_char(lf_am_validate_options_error_ch) is no then
+                        set lf_am_validate_options_error_unsafe to yes
+                        break
+                    end
+                    set lf_am_validate_options_error_i to lf_am_validate_options_error_i + 1
+                end
+                if lf_am_validate_options_error_unsafe is yes then
+                    set lf_am_validate_options_errors to am_validation_add_error(lf_am_validate_options_errors, "options.errors entries must not contain control or unsafe characters")
+                    break
+                end
                 if lf_am_validate_options_errors_bytes > 0 then
                     set lf_am_validate_options_errors_bytes to lf_am_validate_options_errors_bytes + 2
                 end
@@ -2689,26 +2710,54 @@ module app_miller
         give back -1
     end
 
-    to am_register_put_headers(lf_am_register_put_headers_headers, lf_am_register_put_headers_assignments)
+    // Checked variant used by put: validate every existing header with the
+    // bounded serializer before building the duplicate-detection map, so a
+    // deeply nested or oversized programmatic header cannot force an unbounded
+    // to_text allocation before the normal header-size checks run.
+    to am_register_put_headers_checked(lf_am_register_put_headers_checked_headers, lf_am_register_put_headers_checked_assignments)
+        import miller_io
+        if is_list(lf_am_register_put_headers_checked_headers) is no or is_list(lf_am_register_put_headers_checked_assignments) is no then
+            give back {ok: no, headers: [], message: "put: header and assignment lists must be lists"}
+        end
         // Copy the header list so registering put assignments never mutates
         // the input table's headers through aliasing. Put targets are literal
         // field names; positional lookups must never suppress registration.
-        set lf_am_register_put_headers_out to []
-        set lf_am_register_put_headers_seen to collections.defaultdict(no)
-        for each lf_am_register_put_headers_existing in lf_am_register_put_headers_headers
-            append("lf_am_register_put_headers_out", lf_am_register_put_headers_existing)
-            set lf_am_register_put_headers_seen to collections.put(lf_am_register_put_headers_seen, to_text(lf_am_register_put_headers_existing), yes)
+        set lf_am_register_put_headers_checked_out to []
+        set lf_am_register_put_headers_checked_seen to collections.defaultdict(no)
+        for each lf_am_register_put_headers_checked_existing in lf_am_register_put_headers_checked_headers
+            if is_text(lf_am_register_put_headers_checked_existing) or is_number(lf_am_register_put_headers_checked_existing) or lf_am_register_put_headers_checked_existing is nothing or lf_am_register_put_headers_checked_existing is yes or lf_am_register_put_headers_checked_existing is no then
+                set lf_am_register_put_headers_checked_key to to_text(lf_am_register_put_headers_checked_existing)
+            else
+                set lf_am_register_put_headers_checked_serialized to miller_io.mi_value_text_checked(lf_am_register_put_headers_checked_existing)
+                if lf_am_register_put_headers_checked_serialized.ok is no then
+                    give back {ok: no, headers: [], message: am_sanitize_message("put: output header: " + lf_am_register_put_headers_checked_serialized.message)}
+                end
+                set lf_am_register_put_headers_checked_key to lf_am_register_put_headers_checked_serialized.value
+            end
+            append("lf_am_register_put_headers_checked_out", lf_am_register_put_headers_checked_existing)
+            set lf_am_register_put_headers_checked_seen to collections.put(lf_am_register_put_headers_checked_seen, lf_am_register_put_headers_checked_key, yes)
         end
-        for each lf_am_register_put_headers_assignment in lf_am_register_put_headers_assignments
-            set lf_am_register_put_headers_name to lf_am_register_put_headers_assignment.name
-            if is_text(lf_am_register_put_headers_name) is yes then
-                if collections.get(lf_am_register_put_headers_seen, lf_am_register_put_headers_name).value is no then
-                    set lf_am_register_put_headers_out to push(lf_am_register_put_headers_out, lf_am_register_put_headers_name)
-                    set lf_am_register_put_headers_seen to collections.put(lf_am_register_put_headers_seen, lf_am_register_put_headers_name, yes)
+        for each lf_am_register_put_headers_checked_assignment in lf_am_register_put_headers_checked_assignments
+            if is_record(lf_am_register_put_headers_checked_assignment) is no then
+                give back {ok: no, headers: [], message: "put: assignment must be a record"}
+            end
+            set lf_am_register_put_headers_checked_name to lf_am_register_put_headers_checked_assignment.name
+            if is_text(lf_am_register_put_headers_checked_name) is yes then
+                if collections.get(lf_am_register_put_headers_checked_seen, lf_am_register_put_headers_checked_name).value is no then
+                    set lf_am_register_put_headers_checked_out to push(lf_am_register_put_headers_checked_out, lf_am_register_put_headers_checked_name)
+                    set lf_am_register_put_headers_checked_seen to collections.put(lf_am_register_put_headers_checked_seen, lf_am_register_put_headers_checked_name, yes)
                 end
             end
         end
-        give back lf_am_register_put_headers_out
+        give back {ok: yes, headers: lf_am_register_put_headers_checked_out, message: ""}
+    end
+
+    to am_register_put_headers(lf_am_register_put_headers_headers, lf_am_register_put_headers_assignments)
+        set lf_am_register_put_headers_result to app_miller.am_register_put_headers_checked(lf_am_register_put_headers_headers, lf_am_register_put_headers_assignments)
+        if lf_am_register_put_headers_result.ok is no then
+            give back []
+        end
+        give back lf_am_register_put_headers_result.headers
     end
 
     to am_apply_put(lf_am_apply_put_table, lf_am_apply_put_verb)
@@ -2750,7 +2799,11 @@ module app_miller
                 end
             end
         end
-        set lf_am_apply_put_headers to am_register_put_headers(lf_am_apply_put_table.headers, lf_am_apply_put_parsed.assignments)
+        set lf_am_apply_put_headers_result to am_register_put_headers_checked(lf_am_apply_put_table.headers, lf_am_apply_put_parsed.assignments)
+        if lf_am_apply_put_headers_result.ok is no then
+            give back {ok: no, table: lf_am_apply_put_table, message: lf_am_apply_put_headers_result.message}
+        end
+        set lf_am_apply_put_headers to lf_am_apply_put_headers_result.headers
         if length(lf_am_apply_put_headers) > 4096 then
             give back {ok: no, table: lf_am_apply_put_table, message: "put: output table has too many fields (max 4096)"}
         end

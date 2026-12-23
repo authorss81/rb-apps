@@ -230,8 +230,11 @@ unescaping for both CLI and programmatic APIs, while printable Unicode,
 combining marks, and escaped quotes/backslashes remain valid. `put`
 expressions supplied programmatically with only whitespace are rejected as
 missing rather than treated as complete. Exported checked regex/substring
-helpers accept only a bounded subset (at most one quantifier and, when
-quantified, both start and end anchors) and cap text at 1 MiB, because core
+helpers accept only a bounded subset (at most one quantifier, no adjacent or
+stacked quantifiers, no quantifier without a preceding atom, and, when
+quantified, both start and end anchors), cap text at 1 MiB, and reject any
+`(text_bytes + 1) * (pattern_chars + 1)` product above the 8,388,608-step
+preflight work budget before invoking native regex operations, because core
 still lacks a guaranteed linear-time regex engine. Exported state-update
 helpers (`am_validation_add_error`, `am_handle_synth_option`,
 `am_flush_verb`, `am_add_type_spec_option`) return fresh records/lists without

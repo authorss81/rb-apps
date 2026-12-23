@@ -677,3 +677,39 @@ them.
   `am_validate_options`, `am_validate_verb`, and `am_clone_record_bounded`
   materialize `keys()` once before enforcing key caps). MILLER-004 (no fsync)
   also remains blocked by core.
+
+## Round 7 review fixes (app-fix-190 completion)
+
+- `put` header registration now goes through
+  `am_register_put_headers_checked`, which validates every existing header
+  with `miller_io.mi_value_text_checked` before inserting it into the
+  duplicate-detection map. Programmatically constructed nested/oversized
+  headers are rejected with a bounded, sanitized error before `to_text` can
+  allocate an unbounded header string. `am_register_put_headers` delegates to
+  the checked variant and fails closed with `[]`; `am_apply_put` propagates
+  the checked error without mutating the input table.
+- New tests cover a 100,000-entry nested header (fail-closed registration and
+  `put` refusal without aliasing), non-text scalar headers still registering
+  and updating without mutation, and a chained `put -> sort -> put -> cut`
+  pipeline preserving computed fields via literal concat prefixes.
+- MILLER-001/002/003/004/005/006 remain `[BLOCKED_BY_CORE]` as documented
+  above; no new core gap was introduced.
+
+## Round 8 review fixes (app-fix-190 completion)
+
+- Exported checked regex helpers now reject adjacent/stacked quantifiers,
+  quantifiers without a preceding atom (including after `^`/`$` and assertion
+  escapes), and multi-quantifier anchored overlap patterns such as
+  `^a*a*a*a*a*a*a*a*b$` and `^a*a*b$` before any native regex call. The
+  single-quantifier badge remains anchored at both ends.
+- Added `mi_regex_work_budget_problem` and `MI_MAX_REGEX_WORK_STEPS` (8,388,608):
+  both `mi_regex_is_match_checked` and `mi_regex_match_checked` reject any
+  `(text_bytes + 1) * (pattern_chars + 1)` product over budget with a typed
+  `ok: no` and "regex work budget exceeded" message before invoking `regex.*`;
+  an at-cap 1 MiB `^a+$` evaluation stays below budget (~5.2M projected steps).
+- New direct-API regression tests cover anchored multi-quantifier patterns,
+  stacked/lazy quantifiers, quantifier-without-atom, positive anchored class
+  patterns, work-budget rejection through both entry points, and a below-budget
+  success path.
+- MILLER-001/002/003/004/005/006 remain `[BLOCKED_BY_CORE]` as documented
+  above; no new core gap was introduced.

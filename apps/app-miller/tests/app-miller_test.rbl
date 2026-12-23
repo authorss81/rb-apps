@@ -446,6 +446,28 @@ test "output file fails closed when permissions are unverifiable and writes no s
         expect prod_res.output to be ""
         expect files.read(out) to be "a\n1\n3\n"
         files.delete(out)
+        // Missing mode metadata with an explicit private process-umask status
+        // must accept through the real production trust fallback.
+        set umask_private_writer to to (target, payload)
+            give back miller_io.mi_write_file_atomic_with_seams(target, payload, nothing, "Umask:\t0077\n", nothing)
+        end
+        set umask_private_res to app_miller.am_run_command_with_writer(["cut", "-f", "a", "-o", out, path], umask_private_writer)
+        expect umask_private_res.ok to be yes
+        expect umask_private_res.output to be ""
+        expect files.read(out) to be "a\n1\n3\n"
+        files.delete(out)
+        // Missing mode metadata with a permissive umask status must refuse and
+        // preserve any pre-existing target file.
+        files.write(out, "stale\n")
+        set umask_open_writer to to (target, payload)
+            give back miller_io.mi_write_file_atomic_with_seams(target, payload, nothing, "Umask:\t0022\n", nothing)
+        end
+        set umask_open_res to app_miller.am_run_command_with_writer(["cut", "-f", "a", "-o", out, path], umask_open_writer)
+        expect umask_open_res.ok to be no
+        expect umask_open_res.output to be ""
+        expect contains(umask_open_res.message, "cannot verify output permissions") to be yes
+        expect files.read(out) to be "stale\n"
+        files.delete(out)
     finally
         for each fixture in [path, out]
             if files.exists(fixture) is yes and miller_io.mi_path_appears_symlink(fixture) is no then
@@ -1280,7 +1302,26 @@ test "atomic output fails closed when permissions are unverifiable and preserves
         expect cmd_res.ok to be yes
         expect cmd_res.output to be ""
         expect files.read(out) to be "a\n1\n2\n"
+        files.delete(out)
+        // True missing-mode production writer path: explicit private umask
+        // status accepts; permissive umask status refuses and preserves target.
+        set umask_ok_writer to to (target, payload)
+            give back miller_io.mi_write_file_atomic_with_seams(target, payload, nothing, "Umask:\t0077\n", nothing)
+        end
+        set umask_ok_res to app_miller.am_run_command_with_writer(["sort", "-f", "a", path, "-o", out], umask_ok_writer)
+        expect umask_ok_res.ok to be yes
+        expect umask_ok_res.output to be ""
+        expect files.read(out) to be "a\n1\n2\n"
         files.write(out, "stale\n")
+        set umask_bad_writer to to (target, payload)
+            give back miller_io.mi_write_file_atomic_with_seams(target, payload, nothing, "Umask:\t0022\n", nothing)
+        end
+        set umask_bad_res to app_miller.am_run_command_with_writer(["sort", "-f", "a", path, "-o", out], umask_bad_writer)
+        expect umask_bad_res.ok to be no
+        expect umask_bad_res.output to be ""
+        expect contains(umask_bad_res.message, "cannot verify output permissions") to be yes
+        expect contains(umask_bad_res.message, "process umask permits group or other access") to be yes
+        expect files.read(out) to be "stale\n"
         set leaked to no
         for each name in path.list(out_parent)
             if starts_with(to_text(name), out_name + ".am-miller-tmp-") then
@@ -6521,6 +6562,11 @@ test "app-fix-190 multibyte caps reject before full byte allocation and sanitize
     end
     append("emoji_parts", text.pad("", 194305, "😀"))
     set emoji_over to text.join(emoji_parts, "")
+    set utf8_over to miller_io.mi_text_utf8_bytes_checked(emoji_over)
+    expect utf8_over.ok to be no
+    expect utf8_over.bytes to be []
+    expect contains(utf8_over.message, "too large") to be yes
+    expect miller_io.mi_text_utf8_bytes_or_empty(emoji_over) to be []
     set input_over to miller_io.mi_check_input_size(emoji_over)
     expect input_over.ok to be no
     expect contains(input_over.message, "input is too large") to be yes
@@ -9678,7 +9724,28 @@ test "app-fix-190 regex checked helpers reject oversized and backtracking patter
     set unclosed to miller_io.mi_regex_is_match_checked("a", "[a")
     expect unclosed.ok to be no
     expect contains(unclosed.message, "unterminated") to be yes
+    // Anchored multi-quantifier overlap patterns must be rejected before
+    // native evaluation, including longer alternating sequences.
+    set anchored_multi to miller_io.mi_regex_is_match_checked("aaaaaaaaab", "^a*a*a*a*a*a*a*a*b$")
+    expect anchored_multi.ok to be no
+    expect contains(anchored_multi.message, "too many quantifiers") to be yes
+    set anchored_two to miller_io.mi_regex_match_checked("aaab", "^a*a*b$")
+    expect anchored_two.ok to be no
+    expect contains(anchored_two.message, "too many quantifiers") to be yes
+    set stacked to miller_io.mi_regex_is_match_checked("aa", "^a**$")
+    expect stacked.ok to be no
+    expect contains(stacked.message, "adjacent or stacked") to be yes
+    set lazy_stack to miller_io.mi_regex_match_checked("aa", "^a+?$")
+    expect lazy_stack.ok to be no
+    expect contains(lazy_stack.message, "adjacent or stacked") to be yes
+    set no_atom to miller_io.mi_regex_is_match_checked("a", "^*a$")
+    expect no_atom.ok to be no
+    expect contains(no_atom.message, "without a preceding atom") to be yes
+    set after_escape_anchor to miller_io.mi_regex_is_match_checked("a", "\\A*a$")
+    expect after_escape_anchor.ok to be no
+    expect contains(after_escape_anchor.message, "without a preceding atom") to be yes
     // Fixed internal and simple safe patterns keep working.
+    expect miller_io.mi_regex_is_match_checked("abc", "^[a-z]*$").matched to be yes
     expect miller_io.mi_regex_is_match_checked("abc", "b").ok to be yes
     expect miller_io.mi_regex_match_checked("[1]", "^\\[").ok to be yes
     expect miller_io.mi_regex_is_match_checked("abc123", "\\A[A-Za-z0-9_. :/,()]*\\z").matched to be yes
@@ -9823,6 +9890,17 @@ test "app-fix-190 malformed UTF-8 hardening and bounded helper inputs"
     set single_error_options to app_miller.am_default_options()
     set single_error_options.errors to [text.pad("", 4097, "e")]
     expect contains(text.join(app_miller.am_validate_options(single_error_options), "; "), "options.errors is too large") to be yes
+    // Programmatic options.errors entries reject control, C1, escape, newline
+    // and bidi characters at validation ingestion.
+    for each unsafe_error in ["bad\nentry", "bad\u001bentry", "bad\u0000entry", "bad\u0085entry", "bad\u202Eentry"]
+        set unsafe_error_options to app_miller.am_default_options()
+        set unsafe_error_options.errors to [unsafe_error]
+        set unsafe_error_joined to text.join(app_miller.am_validate_options(unsafe_error_options), "; ")
+        expect contains(unsafe_error_joined, "must not contain control or unsafe characters") to be yes
+    end
+    set safe_error_options to app_miller.am_default_options()
+    set safe_error_options.errors to ["plain diagnostic: café"]
+    expect length(app_miller.am_validate_options(safe_error_options)) to be 0
     // add_error stops accounting once a pre-populated list already exceeds cap.
     set prepopulated to [text.pad("", 5000, "e")]
     set after_add to app_miller.am_validation_add_error(prepopulated, "new message")
@@ -10938,6 +11016,22 @@ test "app-fix-190 regex rejects unanchored quantifiers and caps input at 1 MiB"
     set anchored_backslash to miller_io.mi_regex_is_match_checked("aaaa", "\\Aa+\\z")
     expect anchored_backslash.ok to be yes
     expect anchored_backslash.matched to be yes
+    // Deterministic preflight work budget rejects long text + long pattern
+    // combinations through both directly callable checked regex entry points.
+    set budget_text to text.pad("", 100000, "a")
+    set budget_pattern to "^" + text.pad("", 250, "a") + "$"
+    set budget_is_match to miller_io.mi_regex_is_match_checked(budget_text, budget_pattern)
+    expect budget_is_match.ok to be no
+    expect contains(budget_is_match.message, "work budget") to be yes
+    set budget_match to miller_io.mi_regex_match_checked(budget_text, budget_pattern)
+    expect budget_match.ok to be no
+    expect contains(budget_match.message, "work budget") to be yes
+    // A below-budget combination still evaluates successfully.
+    set under_budget_text to text.pad("", 1000, "a")
+    set under_budget_pattern to "^" + text.pad("", 50, "a") + "*$"
+    set under_budget_res to miller_io.mi_regex_is_match_checked(under_budget_text, under_budget_pattern)
+    expect under_budget_res.ok to be yes
+    expect under_budget_res.matched to be yes
     // Checked helpers now reject text over 1 MiB (far below the old 16 MiB
     // exposure) for both regex and substring helpers.
     set cap_parts to [text.pad("", 600000, "a"), text.pad("", 448577, "a")]
@@ -11853,4 +11947,80 @@ test "app-fix-190 direct put and sort reject malformed verb shapes"
     set good_sort.fields to "a"
     set good_sort.fields_set to yes
     expect app_miller.am_apply_sort(table, good_sort).ok to be yes
+end
+
+test "app-fix-190 put header registration validates nested headers before serializing"
+    import app_miller
+    set nested_header to []
+    set header_i to 0
+    while header_i < 100000
+        append("nested_header", 12345)
+        set header_i to header_i + 1
+    end
+    set assignments to [{name: "x"}]
+    // Direct callers get a fail-closed empty result instead of unbounded
+    // to_text coercion of a hostile programmatic header.
+    expect app_miller.am_register_put_headers([nested_header], assignments) to be []
+    set checked to app_miller.am_register_put_headers_checked([nested_header], assignments)
+    expect checked.ok to be no
+    expect checked.headers to be []
+    expect contains(checked.message, "too many nested entries") to be yes
+    set hostile_table to {headers: [nested_header], rows: [[1]], width: 1, has_headers: yes, delimiter: ","}
+    set put_verb to {name: "put", fields: "x", exclude: "", expression: "x = 1", reverse: no, numeric: no, ignore_case: no}
+    set failed to app_miller.am_apply_put(hostile_table, put_verb)
+    expect failed.ok to be no
+    expect contains(failed.message, "output header") to be yes
+    expect contains(failed.message, "too many nested entries") to be yes
+    expect hostile_table.headers[0] is nested_header to be yes
+    // Non-text scalar headers still register and update without mutation.
+    set scalar_table to {headers: ["a", 1, yes, nothing], rows: [[2, 3, no, nothing]], width: 4, has_headers: yes, delimiter: ","}
+    set ok_res to app_miller.am_apply_put(scalar_table, put_verb)
+    expect ok_res.ok to be yes
+    expect ok_res.table.headers to be ["a", 1, yes, nothing, "x"]
+    expect ok_res.table.rows[0][4] to be 1
+    expect scalar_table.headers to be ["a", 1, yes, nothing]
+    expect scalar_table.rows[0] to be [2, 3, no, nothing]
+end
+
+test "app-fix-190 direct helper contracts reject bad regex budgets and classify booleans"
+    import miller_io
+    import miller_expr
+    expect miller_expr.me_is_boolean_value(yes) to be yes
+    expect miller_expr.me_is_boolean_value(no) to be yes
+    expect miller_expr.me_is_boolean_value("yes") to be no
+    expect miller_expr.me_is_boolean_value("true") to be no
+    expect miller_expr.me_is_boolean_value(1) to be no
+    expect miller_expr.me_is_boolean_value(0) to be no
+    expect miller_expr.me_is_boolean_value(1.5) to be no
+    expect miller_expr.me_is_boolean_value(nothing) to be no
+    expect miller_expr.me_is_boolean_value([]) to be no
+    expect miller_expr.me_is_boolean_value({a: 1}) to be no
+    expect miller_io.mi_regex_work_budget_problem(10, 20) to be ""
+    expect miller_io.mi_regex_work_budget_problem(0, 0) to be ""
+    for each bad_budget in ["NaN", "Infinity", "-Infinity", 1.5, -1, nothing, "10", [], {a: 1}]
+        set bad_text to miller_io.mi_regex_work_budget_problem(bad_budget, 5)
+        expect contains(bad_text, "regex work budget exceeded") to be yes
+        set bad_pattern to miller_io.mi_regex_work_budget_problem(5, bad_budget)
+        expect contains(bad_pattern, "regex work budget exceeded") to be yes
+    end
+end
+
+test "app-fix-190 chained put survives sort and cut without dropping computed fields"
+    import app_miller
+    set path to "tests/fixtures/tmp/am_run_" + text.replace(uuid.generate(), "-", "") + "_chain_survival.csv"
+    try
+        files.write(path, "a,b\n2,3\n4,5\n")
+        set res to app_miller.am_test_run_command([
+            "put", "-e", "total = a + b; label = \"n\" . string(total)",
+            "then", "sort", "-f", "total", "-r",
+            "then", "put", "-e", "tag = upper(label) . \"-\" . string(total * 2); label = lower(tag)",
+            "then", "cut", "-f", "label,tag", path
+        ])
+        expect res.ok to be yes
+        expect res.output to be "label,tag\nn9-18,N9-18\nn5-10,N5-10"
+    finally
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    end
 end
