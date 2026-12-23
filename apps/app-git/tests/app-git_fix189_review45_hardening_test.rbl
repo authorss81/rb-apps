@@ -1,0 +1,118 @@
+// Review 45 closure: metadata and checkout mutations resolve relative to a
+// pinned directory descriptor, reject symlinked leaves/ancestors and shared
+// targets, and exported validators reject oversized multibyte input before
+// byte materialization.
+
+test "checkout path mutation gate and anchored writes reject symlink and shared-root escapes"
+    import AppGit
+    set repo to {work_tree: "tests/fixtures/work"}
+    set caps to AppGit.checkout_path_mutation_capabilities()
+    expect caps.ok to be yes
+    expect caps.descriptor_relative_create to be yes
+    expect caps.descriptor_relative_rename to be yes
+    expect caps.descriptor_relative_unlink to be yes
+    expect caps.pinned_directory_descriptor to be yes
+    expect caps.path_based_install_rename to be no
+    expect caps.path_based_stale_unlink to be no
+    expect caps.race_free to be yes
+    set writes to AppGit.path_write_capabilities()
+    expect writes.metadata_dirfd_write to be yes
+    expect writes.checkout_dirfd_write to be yes
+    expect writes.checkout_stale_deletion_supported to be yes
+    expect writes.checkout_stale_deletion_fail_closed to be no
+    expect writes.dirfd_rename to be yes
+    expect writes.dirfd_delete to be yes
+
+    set trusted to AppGit.checkout_path_mutation_gate(repo, "tests/fixtures/work")
+    expect trusted.ok to be yes
+    for each bad in ["/tmp/app-git-checkout", "/var/tmp/app-git-checkout", "/dev/shm/app-git-checkout", "tests/fixtures_symlink/work/linkdir", "tests/fixtures/work/does-not-exist"]
+        set blocked to AppGit.checkout_path_mutation_gate(repo, bad)
+        expect blocked.ok to be no
+        expect contains(blocked.message, "trusted non-shared root") to be yes
+    end
+
+    // Security property: symlinked leaf and ancestor write attempts leave the
+    // link targets and canonical directories untouched.
+    set secret_path to "tests/fixtures_symlink/secret.txt"
+    set symlink_out to "tests/fixtures_symlink/out/targetlink.txt"
+    set before_secret to files.read(secret_path)
+    set before_link to files.read(symlink_out)
+    set leaf_changed to AppGit.atomic_write_text(symlink_out, "pwned\n")
+    expect leaf_changed.ok to be no
+    expect files.read(secret_path) to be before_secret
+    expect files.read(symlink_out) to be before_link
+    set escaped to "tests/fixtures_symlink/work/sub/r45-escape.txt"
+    if files.exists(escaped) then
+        files.delete(escaped)
+    end
+    set ancestor_changed to AppGit.atomic_write_text("tests/fixtures_symlink/work/linkdir/r45-escape.txt", "pwned\n")
+    expect ancestor_changed.ok to be no
+    expect files.exists(escaped) to be no
+
+    // Security property: a checkout spelling outside the work tree is
+    // rejected before any mutation, leaving the outside path untouched.
+    set root to "tests/fixtures/work"
+    set outside to "/tmp/r45_descriptor_escape.txt"
+    if files.exists(outside) then
+        files.delete(outside)
+    end
+    AppGit.remove_repo(root)
+    expect AppGit.init(root).ok to be yes
+    set repo2 to AppGit.open_repo(root).repo
+    set blob to AppGit.write_blob(repo2, "escaped\n")
+    expect blob.ok to be yes
+    set tree to AppGit.write_tree(repo2, [{mode: "100644", name: "r45_descriptor_escape.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set outside_checkout to AppGit.checkout(repo2, tree.id, "/tmp")
+    expect outside_checkout.ok to be no
+    expect files.exists(outside) to be no
+    AppGit.remove_repo(root)
+end
+
+test "validators reject oversized multibyte input before byte materialization"
+    import AppGit
+    set valid_id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    // Build a genuinely multibyte non-ASCII input: each character encodes to
+    // two UTF-8 bytes. Any pre-limit bytes_from_text() would materialize a
+    // million-element integer list per validator call.
+    set huge to "\u00e9"
+    while length(huge) < 2200000
+        set huge to huge + huge
+    end
+    expect length(huge) >= 2200000 to be yes
+    expect AppGit.text_exceeds_bytes(huge, 4096) to be yes
+    set started to time_now().seconds
+
+    set name_result to AppGit.validate_tree_entry_strict({mode: "100644", name: huge, id: valid_id})
+    expect name_result.ok to be no
+    set id_result to AppGit.validate_tree_entry_strict({mode: "100644", name: "ok.txt", id: huge})
+    expect id_result.ok to be no
+    set mode_result to AppGit.validate_tree_entry_strict({mode: huge, name: "ok.txt", id: valid_id})
+    expect mode_result.ok to be no
+    expect AppGit.identity_field_valid(huge) to be no
+    expect AppGit.identity_name_valid(huge) to be no
+    expect AppGit.identity_email_valid(huge) to be no
+    expect AppGit.validate_commit_message_strict(huge).ok to be no
+    expect AppGit.object_valid({type: "blob", content: huge}).ok to be no
+    expect AppGit.object_valid({type: "tree", entries: [{mode: "100644", name: huge, id: valid_id}]}).ok to be no
+    expect AppGit.object_valid({type: "tree", entries: [{mode: "100644", name: "ok.txt", id: huge}]}).ok to be no
+    expect AppGit.object_valid({type: "commit", tree: valid_id, parents: [huge], author: {name: "Ada", email: "ada@example.test", time: 1}, committer: {name: "Ada", email: "ada@example.test", time: 1}, message: "m"}).ok to be no
+    expect AppGit.object_valid({type: "commit", tree: huge, parents: [], author: {name: "Ada", email: "ada@example.test", time: 1}, committer: {name: "Ada", email: "ada@example.test", time: 1}, message: "m"}).ok to be no
+    expect AppGit.ref_name_safe(huge) to be no
+    expect AppGit.validate_ref_name_strict(huge).ok to be no
+    expect AppGit.validate_ref_id_strict(huge).ok to be no
+    expect AppGit.validate_head_target_strict(huge).ok to be no
+    expect AppGit.valid_relative_path(huge).ok to be no
+    expect AppGit.valid_relative_path("dir/" + huge).ok to be no
+    expect AppGit.tree_body_serialize([{mode: "100644", name: huge, id: valid_id}]) is nothing to be yes
+    expect AppGit.tree_body([{mode: "100644", name: huge, id: valid_id}]) is nothing to be yes
+    expect AppGit.commit_body({tree: valid_id, parents: [], author: {name: "Ada", email: "ada@example.test", time: 1}, committer: {name: "Ada", email: "ada@example.test", time: 1}, message: huge}) is nothing to be yes
+    expect AppGit.commit_body_serialize({tree: valid_id, parents: [], author: {name: "Ada", email: "ada@example.test", time: 1}, committer: {name: "Ada", email: "ada@example.test", time: 1}, message: huge}) is nothing to be yes
+    expect AppGit.object_payload({type: "blob", content: huge}) to be ""
+    expect AppGit.object_id({type: "blob", content: huge}) to be ""
+    expect AppGit.valid_branch_name(huge) to be no
+    expect AppGit.identity_field_valid("Jos\u00e9") to be yes
+    expect AppGit.validate_tree_entry_strict({mode: "100644", name: "caf\u00e9.txt", id: valid_id}).ok to be yes
+    expect AppGit.validate_tree_entry_strict({mode: "100644", name: "ok.txt", id: valid_id}).ok to be yes
+    expect time_now().seconds - started < 5 to be yes
+end

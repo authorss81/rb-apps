@@ -1,0 +1,75 @@
+// Review 46 hardening: constant-time comparison rejects oversized text before
+// byte materialization, oversized-bundle preflight scans top-level keys only,
+// and descriptor-anchored unlink refuses symlink leaves.
+
+test "constant-time comparison rejects oversized text before byte conversion"
+    import AppGit
+    set huge to "\u00e9"
+    while length(huge) < 2200000
+        set huge to huge + huge
+    end
+    expect length(huge) >= 2200000 to be yes
+    set started to time_now().seconds
+    expect AppGit.constant_time_text_equal(huge, huge) to be no
+    expect AppGit.constant_time_text_equal(huge, "token") to be no
+    expect AppGit.constant_time_text_equal("token", huge) to be no
+    expect AppGit.lock_token_equal(huge, huge) to be no
+    expect AppGit.constant_time_text_equal("\u65e5\u672c\u8a9e", "\u65e5\u672c\u8a9e") to be yes
+    expect time_now().seconds - started < 5 to be yes
+end
+
+test "oversized bundle key scan ignores string values and nested keys"
+    import AppGit
+    set filler to "x"
+    while AppGit.text_byte_length(filler) < 4300000
+        set filler to filler + filler
+    end
+    expect AppGit.text_byte_length(filler) > 4194304 to be yes
+
+    // A textual "objects" inside another JSON string value must not trigger
+    // the oversized-object diagnostic.
+    set note to "prefix \"objects\" " + filler
+    set bundle_note to json.stringify({format: "app-git-bundle", version: 1, note: note, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    expect AppGit.text_byte_length(bundle_note) > 4194304 to be yes
+    set checked_note to AppGit.validate_bundle_text(bundle_note)
+    expect checked_note.ok to be no
+    expect checked_note.message to be "Bundle exceeds the maximum size."
+
+    // A nested "objects" key is not the top-level bundle objects string.
+    set bundle_nested to json.stringify({format: "app-git-bundle", version: 1, meta: {objects: filler}, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    expect AppGit.text_byte_length(bundle_nested) > 4194304 to be yes
+    set checked_nested to AppGit.validate_bundle_text(bundle_nested)
+    expect checked_nested.ok to be no
+    expect checked_nested.message to be "Bundle exceeds the maximum size."
+
+    // A real top-level oversized objects string still reports the specific
+    // oversized-record diagnostic.
+    set bundle_objects to json.stringify({format: "app-git-bundle", version: 1, objects: filler, refs: "[]", head: "refs/heads/main", index: "[]"})
+    expect AppGit.text_byte_length(bundle_objects) > 4194304 to be yes
+    set checked_objects to AppGit.validate_bundle_text(bundle_objects)
+    expect checked_objects.ok to be no
+    expect contains(checked_objects.message, "oversized object record") to be yes
+end
+
+test "descriptor anchored unlink refuses symlink leaves and removes regular files"
+    import AppGit
+    set secret_path to "tests/fixtures_symlink/secret.txt"
+    set symlink_leaf to "tests/fixtures_symlink/work/leak.txt"
+    set before_secret to files.read(secret_path)
+    expect AppGit.path_entry_exists(symlink_leaf) to be yes
+    expect AppGit.remove_if_exists(symlink_leaf) to be no
+    expect AppGit.path_entry_exists(symlink_leaf) to be yes
+    expect files.read(secret_path) to be before_secret
+
+    set root to "tests/fixtures/work"
+    set victim to root + "/r46-remove.txt"
+    AppGit.remove_repo(root)
+    if files.exists(victim) then
+        files.delete(victim)
+    end
+    expect AppGit.init(root).ok to be yes
+    files.write(victim, "remove me\n")
+    expect AppGit.remove_if_exists(victim) to be yes
+    expect files.exists(victim) to be no
+    AppGit.remove_repo(root)
+end

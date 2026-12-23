@@ -1,0 +1,72 @@
+// Review 43 closure: subdirectory and external checkout targets protect
+// conflicting untracked files, stale deletion is descriptor-anchored, and
+// exported tree-entry validators bound allocations before any bytes_from_text
+// conversion.
+
+test "non-root checkout targets protect untracked files"
+    import AppGit
+    set root to "tests/fixtures/work"
+    set nested to root + "/nested"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    for each path in [nested + "/r43-conflict.txt", target + "/r43-external.txt", root + "/r43-conflict.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    expect AppGit.init(root).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set blob to AppGit.write_blob(repo, "new content\n")
+    expect blob.ok to be yes
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "r43-conflict.txt", id: blob.id}])
+    expect tree.ok to be yes
+
+    // A --target subdirectory must map tree paths to their work-tree-relative
+    // index prefix and refuse to overwrite a differing untracked file.
+    files.write(nested + "/r43-conflict.txt", "untracked content\n")
+    set blocked to AppGit.checkout(repo, tree.id, "nested")
+    expect blocked.ok to be no
+    expect contains(blocked.message, "untracked file") to be yes
+    expect files.read(nested + "/r43-conflict.txt") to be "untracked content\n"
+
+    // The same destination is overwritable only when the prefixed index path
+    // actually tracks it.
+    expect AppGit.write_index(repo, [{path: "nested/r43-conflict.txt", id: blob.id, mode: "100644"}]).ok to be yes
+    files.write(nested + "/r43-conflict.txt", "tracked old content\n")
+    set allowed to AppGit.checkout(repo, tree.id, "nested")
+    expect allowed.ok to be yes
+    expect files.read(nested + "/r43-conflict.txt") to be "new content\n"
+
+    // External targets outside the work tree have no owning index, so a
+    // conflicting existing regular file is protected as untracked.
+    files.write(target + "/r43-external.txt", "external untracked\n")
+    set tree_ext to AppGit.write_tree(repo, [{mode: "100644", name: "r43-external.txt", id: blob.id}])
+    expect tree_ext.ok to be yes
+    set ext_blocked to AppGit.checkout_external(repo, tree_ext.id, target)
+    expect ext_blocked.ok to be no
+    expect contains(ext_blocked.message, "untracked file") to be yes
+    expect files.read(target + "/r43-external.txt") to be "external untracked\n"
+
+    for each path in [nested + "/r43-conflict.txt", target + "/r43-external.txt", root + "/r43-conflict.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "tree entry validators reject oversized fields before byte conversion"
+    import AppGit
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set huge to "\u00e9"
+    while length(huge) <= 4096
+        set huge to huge + huge
+    end
+    expect AppGit.text_exceeds_bytes(huge, 255) to be yes
+    set huge_name_result to AppGit.validate_tree_entry_strict({mode: "100644", name: huge, id: id})
+    expect huge_name_result.ok to be no
+    set huge_id_result to AppGit.validate_tree_entry_strict({mode: "100644", name: "ok.txt", id: huge})
+    expect huge_id_result.ok to be no
+    expect AppGit.validate_tree_entry_strict({mode: "100644", name: "ok.txt", id: id}).ok to be yes
+
+end

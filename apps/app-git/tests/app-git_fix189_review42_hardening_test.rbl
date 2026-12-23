@@ -1,0 +1,175 @@
+// Review 42 hardening: malformed nested bundle/journal records fail closed
+// without property-access exceptions, integer parsing rejects over-length and
+// overflow input before accumulation, interrupted restores recover completed
+// targets even when their staged copy is gone, and lock-release failure keeps
+// the command's real changed/applied values.
+
+test "malformed nested bundle fields and journal entries fail closed without throwing"
+    import AppGit
+    set root to "tests/.app_git_r42_bundle"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "alpha\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <ada@example.test>", "r42", 1)
+    expect commit.ok to be yes
+    expect AppGit.update_head(repo, commit.id).ok to be yes
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be yes
+    set parsed to json.parse(exported.text)
+    set blob_id to built.blobs[0].id
+
+    // Malformed nested object payloads must be rejected by validation rather
+    // than escaping as runtime property-access errors.
+    set bad_objects to [
+        AppGit.object_id({type: "blob", content: "x"}) + " " + json.stringify({type: "tree", entries: [5]}),
+        AppGit.object_id({type: "blob", content: "x"}) + " " + json.stringify({type: "tree", entries: [{mode: "100644", name: "x.txt", id: 123}]}),
+        AppGit.object_id({type: "blob", content: "x"}) + " " + json.stringify({type: "commit", tree: blob_id, parents: [5], author: {name: "Ada", email: "ada@example.test", time: 1}, committer: {name: "Ada", email: "ada@example.test", time: 1}, message: "x"}),
+        AppGit.object_id({type: "blob", content: "x"}) + " " + json.stringify({type: "commit", tree: blob_id, parents: [], author: [], committer: {name: "Ada", email: "ada@example.test", time: 1}, message: "x"}),
+        AppGit.object_id({type: "blob", content: "x"}) + " " + json.stringify({type: "blob", content: 5})
+    ]
+    for each bad_obj in bad_objects
+        set bad_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: bad_obj, refs: parsed.refs, head: parsed.head, index: parsed.index})
+        set checked to AppGit.validate_bundle_text(bad_bundle)
+        expect checked.ok to be no
+    end
+
+    // Malformed refs/index records and duplicate/escaped JSON spellings fail
+    // closed instead of being persisted or triggering type confusion.
+    set bad_refs_list to json.stringify([5])
+    set bad_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: bad_refs_list, head: parsed.head, index: parsed.index})
+    expect AppGit.validate_bundle_text(bad_bundle).ok to be no
+    set duplicate_refs to "[{\"name\":\"" + parsed.head + "\",\"id\":\"" + commit.id + "\",\"name\":\"" + parsed.head + "\"}]"
+    set bad_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: duplicate_refs, head: parsed.head, index: parsed.index})
+    set dup_checked to AppGit.validate_bundle_text(bad_bundle)
+    expect dup_checked.ok to be no
+    expect contains(dup_checked.message, "duplicate") to be yes
+    set bad_index_list to json.stringify([5])
+    set bad_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: parsed.refs, head: parsed.head, index: bad_index_list})
+    expect AppGit.validate_bundle_text(bad_bundle).ok to be no
+    set escaped_index to "[{\"path\":\"a\\u002etxt\",\"id\":\"" + blob_id + "\",\"mode\":\"100644\",\"type\":\"blob\"}]"
+    set bad_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: parsed.refs, head: parsed.head, index: escaped_index})
+    set esc_checked to AppGit.validate_bundle_text(bad_bundle)
+    expect esc_checked.ok to be no
+    expect contains(esc_checked.message, "canonical") to be yes
+
+    // Malformed journal entries (including non-record elements) must return a
+    // clean open failure and leave repository metadata untouched.
+    set before_head to files.read(repo.head_path)
+    set malformed_journals to [
+        json.stringify({format: "app-git-restore-journal", version: 1, entries: [5, 5, 5, 5]}),
+        json.stringify({format: "app-git-restore-journal", version: 1, entries: [{key: "objects", hash: 5}, {key: "refs", hash: "x"}, {key: "head", hash: "x"}, {key: "index", hash: "x"}]}),
+        json.stringify({format: "app-git-restore-journal", version: "1", entries: []}),
+        json.stringify({format: "app-git-restore-journal", version: 1, entries: {}})
+    ]
+    for each bad_journal in malformed_journals
+        files.write(repo.journal_path, bad_journal)
+        set opened to AppGit.open_repo(root)
+        expect opened.ok to be no
+        expect files.read(repo.head_path) to be before_head
+    end
+    if files.exists(repo.journal_path) then
+        files.delete(repo.journal_path)
+    end
+    expect AppGit.open_repo(root).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "bounded decimal parsing caps length and rejects overflow before accumulation"
+    import AppGit
+    expect AppGit.parse_uint_text("9007199254740991") to be 9007199254740991
+    expect AppGit.parse_uint_text("9007199254740992") is nothing to be yes
+    expect AppGit.parse_uint_text("9999999999999999") is nothing to be yes
+    expect AppGit.parse_uint_text_bounded("31536000", 31536000) to be 31536000
+    expect AppGit.parse_uint_text_bounded("31536001", 31536000) is nothing to be yes
+    set huge_zero to "0"
+    while AppGit.text_byte_length(huge_zero) < 200000
+        set huge_zero to huge_zero + huge_zero
+    end
+    expect AppGit.parse_uint_text(huge_zero) is nothing to be yes
+    expect AppGit.parse_uint_text("0" + huge_zero) is nothing to be yes
+    expect AppGit.parse_uint_text_bounded(huge_zero, 31536000) is nothing to be yes
+    // Non-text inputs still fail closed through both entry points.
+    for each bad in [nothing, 42, yes, [], {}]
+        expect AppGit.parse_uint_text(bad) is nothing to be yes
+        expect AppGit.parse_uint_text_bounded(bad, 100) is nothing to be yes
+    end
+end
+
+test "interrupted restore recovers completed target without staged copy and rejects missing stages"
+    import AppGit
+    set root to "tests/.app_git_r42_journal_partial"
+    set source_root to "tests/.app_git_r42_journal_partial_source"
+    AppGit.remove_repo(root)
+    AppGit.remove_repo(source_root)
+    set repo to AppGit.init(root).repo
+    set old_built to AppGit.write_tree_from_files(repo, [{path: "old.txt", content: "old\n"}])
+    set old_commit to AppGit.write_commit(repo, old_built.id, [], "Ada <ada@example.test>", "old", 1)
+    expect AppGit.update_head(repo, old_commit.id).ok to be yes
+    set old_head to files.read(repo.head_path)
+
+    set source to AppGit.init(source_root).repo
+    set new_built to AppGit.write_tree_from_files(source, [{path: "new.txt", content: "new\n"}])
+    set new_commit to AppGit.write_commit(source, new_built.id, [], "Ada <ada@example.test>", "new", 2)
+    expect AppGit.update_head(source, new_commit.id).ok to be yes
+    set exported to AppGit.export_bundle(source)
+    expect exported.ok to be yes
+    set checked to AppGit.validate_bundle_text(exported.text)
+    expect checked.ok to be yes
+    set entries to [
+        {key: "objects", hash: AppGit.content_hash(checked.bundle.objects)},
+        {key: "refs", hash: AppGit.content_hash(checked.bundle.refs)},
+        {key: "head", hash: AppGit.content_hash(checked.bundle.head)},
+        {key: "index", hash: AppGit.content_hash(checked.bundle.index)}
+    ]
+
+    // Simulate a crash after the objects target was already published and its
+    // staged copy removed. Recovery must recognize the matching target and
+    // roll the remaining metadata forward from stages.
+    files.write(repo.objects_path, checked.bundle.objects)
+    files.write(repo.journal_path + ".refs", checked.bundle.refs)
+    files.write(repo.journal_path + ".head", checked.bundle.head)
+    files.write(repo.journal_path + ".index", checked.bundle.index)
+    files.write(repo.journal_path, json.stringify({format: "app-git-restore-journal", version: 1, entries: entries}))
+    set opened to AppGit.open_repo(root)
+    expect opened.ok to be yes
+    expect files.read(repo.head_path) to be checked.bundle.head
+    expect AppGit.head_commit(repo).id to be new_commit.id
+    expect files.exists(repo.journal_path) to be no
+
+    // Missing staged copy for a target that is still old must fail closed and
+    // leave that target untouched.
+    files.write(repo.objects_path, "")
+    files.write(repo.journal_path + ".refs", checked.bundle.refs)
+    files.write(repo.journal_path + ".head", checked.bundle.head)
+    files.write(repo.journal_path + ".index", checked.bundle.index)
+    files.write(repo.journal_path, json.stringify({format: "app-git-restore-journal", version: 1, entries: entries}))
+    set bad_open to AppGit.open_repo(root)
+    expect bad_open.ok to be no
+    expect contains(bad_open.message, "missing") to be yes
+    expect files.read(repo.objects_path) to be ""
+    expect files.exists(repo.journal_path) to be yes
+    files.delete(repo.journal_path)
+    if files.exists(repo.journal_path + ".refs") then
+        files.delete(repo.journal_path + ".refs")
+    end
+    if files.exists(repo.journal_path + ".head") then
+        files.delete(repo.journal_path + ".head")
+    end
+    if files.exists(repo.journal_path + ".index") then
+        files.delete(repo.journal_path + ".index")
+    end
+    AppGit.remove_repo(root)
+    AppGit.remove_repo(source_root)
+end
+
+test "lock release failure branch preserves command changed and applied flags"
+    import AppGit
+    // Normalization must also preserve an explicit changed/applied pair.
+    set kept to AppGit.normalize_command_result({ok: yes, output: "ok", message: "", changed: no, applied: no, lock_released: yes})
+    expect kept.changed to be no
+    expect kept.applied to be no
+    set changed to AppGit.normalize_command_result({ok: yes, output: "ok", message: "", changed: yes, applied: yes, lock_released: yes})
+    expect changed.changed to be yes
+    expect changed.applied to be yes
+end

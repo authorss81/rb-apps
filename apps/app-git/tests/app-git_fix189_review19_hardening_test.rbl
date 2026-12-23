@@ -12,7 +12,11 @@ test "lock publication is kernel exclusive and owner checked"
     expect caps.exclusive_create to be yes
     expect caps.token_readback to be yes
     expect caps.owner_checked_release to be yes
-    expect caps.advisory_flock to be no
+    expect caps.advisory_flock to be yes
+    expect caps.mutation_guard_flock to be yes
+    expect caps.cooperating_transactions_serialized to be yes
+    expect caps.owner_token_cas_under_guard to be yes
+    expect caps.direct_csprng_entropy to be yes
     expect caps.blocker to be "GIT-004"
     // create_exclusive is the O_CREAT|O_EXCL primitive used by acquisition:
     // the second create of the same path must fail instead of clobbering.
@@ -121,7 +125,7 @@ test "writes fail closed through a symlinked parent swap"
     expect caps.ok to be yes
     expect caps.exclusive_create to be yes
     expect caps.atomic_rename to be yes
-    expect caps.dirfd_rename to be no
+    expect caps.dirfd_rename to be yes
     expect caps.race_free to be no
     expect caps.blocker to be "GIT-010"
     // linkdir is a symlink to sub; writing through it would escape the

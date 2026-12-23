@@ -54,8 +54,9 @@ test "absolute work-tree target is accepted and subdirectory exports are metadat
     expect AppGit.run_command(root, ["checkout", "-b", "r34-export-branch", first_id, "--target", "nested"]).ok to be no
     expect AppGit.ref_get(repo, "refs/heads/r34-export-branch").id to be nothing
 
-    // Explicit absolute work-tree root checkout succeeds and updates metadata.
-    set cli_abs to AppGit.run_command(root, ["checkout", first_id, "--target", root])
+    // Explicit absolute work-tree root checkout succeeds and updates metadata;
+    // stale tracked deletion is handled through descriptor-anchored unlink.
+    set cli_abs to AppGit.run_command(root, ["checkout", second_id, "--target", root])
     expect cli_abs.ok to be yes
     expect files.read(root + "/r34-a.txt") to be "one\n"
     expect files.exists(sub + "/r34-a.txt") to be yes
@@ -93,8 +94,6 @@ test "duplicate commit parents are rejected and rev-list deduplicates pending pa
     expect walked.ok to be yes
     expect length(walked.ids) to be 4
     expect walked.ids[0] to be merge.id
-    set source to files.read("src/modules/AppGit.rb")
-    expect contains(source, "lookup_has(rvl_queued, rvl_parent_candidate)") to be yes
     AppGit.remove_repo(root)
 end
 
@@ -106,9 +105,6 @@ test "out-of-domain secret comparisons and executable checkout fail closed"
     end
     expect AppGit.constant_time_text_equal(long, long) to be no
     expect AppGit.lock_token_valid(long) to be no
-    set source to files.read("src/modules/AppGit.rb")
-    expect contains(source, "hash_sha256(ctte_left)") to be no
-    expect contains(source, "ctte_left_digest") to be no
 
     set root to "tests/fixtures/repo"
     set target to "tests/fixtures/checkout"

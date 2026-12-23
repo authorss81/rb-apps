@@ -1,0 +1,191 @@
+// Review 40 hardening: stale takeover record binding compares every owner
+// field including the nested owner token with canonical validation and fixed
+// comparisons; JSON bare-token validation is exhaustive; Unicode combining
+// predicates fail closed for non-finite code points and malformed input; and
+// path-based lock mutations pass an explicit trusted-namespace gate.
+
+test "stale owner binding rejects nested token drift and missing start markers"
+    import AppGit
+    set old to floor(time_now().seconds) - 5000
+    set owner to {pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r40-stale", start: "12345"}
+    set base to {valid: yes, token: "r40-stale", pid: 999999, time: old, start: "12345", owner: owner}
+    expect AppGit.lock_status_same_owner(base, base) to be yes
+
+    // Same top-level token/start/pid/time, but nested owner token differs.
+    set owner_token to {pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r40-other", start: "12345"}
+    set status_token to {valid: yes, token: "r40-stale", pid: 999999, time: old, start: "12345", owner: owner_token}
+    expect AppGit.lock_status_same_owner(base, status_token) to be no
+
+    // Top-level token drift is rejected even when nested owner matches.
+    set status_top_token to {valid: yes, token: "r40-other", pid: 999999, time: old, start: "12345", owner: owner}
+    expect AppGit.lock_status_same_owner(base, status_top_token) to be no
+
+    // Missing or malformed nested tokens and nested field drift fail closed.
+    set owner_missing_token to {pid: 999999, time: old, app: "app-git", version: "0.3.0", start: "12345"}
+    set status_missing_token to {valid: yes, token: "r40-stale", pid: 999999, time: old, start: "12345", owner: owner_missing_token}
+    expect AppGit.lock_status_same_owner(base, status_missing_token) to be no
+    set owner_bad_token to {pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r40 stale", start: "12345"}
+    set status_bad_token to {valid: yes, token: "r40-stale", pid: 999999, time: old, start: "12345", owner: owner_bad_token}
+    expect AppGit.lock_status_same_owner(base, status_bad_token) to be no
+    set owner_app to {pid: 999999, time: old, app: "other-app", version: "0.3.0", token: "r40-stale", start: "12345"}
+    set status_app to {valid: yes, token: "r40-stale", pid: 999999, time: old, start: "12345", owner: owner_app}
+    expect AppGit.lock_status_same_owner(base, status_app) to be no
+
+    // Missing or empty start markers can never match for stale reclaim.
+    set status_empty_start to {valid: yes, token: "r40-stale", pid: 999999, time: old, start: "", owner: owner}
+    expect AppGit.lock_status_same_owner(status_empty_start, status_empty_start) to be no
+    set status_no_start to {valid: yes, token: "r40-stale", pid: 999999, time: old, owner: owner}
+    expect AppGit.lock_status_same_owner(status_no_start, status_no_start) to be no
+    set status_non_text_start to {valid: yes, token: "r40-stale", pid: 999999, time: old, start: 12345, owner: owner}
+    expect AppGit.lock_status_same_owner(status_non_text_start, status_non_text_start) to be no
+end
+
+test "lock token comparison boundaries stay fixed and reject out-of-domain lengths"
+    import AppGit
+    set t255 to "a"
+    while AppGit.text_byte_length(t255) < 255
+        set t255 to t255 + "a"
+    end
+    set t256 to t255 + "a"
+    set t257 to t256 + "a"
+    expect AppGit.lock_token_valid(t256) to be yes
+    expect AppGit.lock_token_equal(t256, t256) to be yes
+    expect AppGit.lock_token_equal(t255, t256) to be no
+    expect AppGit.lock_token_equal(t256, t257) to be no
+    expect AppGit.lock_token_equal(t257, t257) to be no
+    expect AppGit.constant_time_text_equal(t257, t257) to be no
+    expect AppGit.constant_time_text_equal(t257, t256) to be no
+    // Non-canonical tokens are invalid even when byte length is in domain.
+    for each bad in [" token", "token ", "to ken", "tok\ten", "tok\nen"]
+        expect AppGit.lock_token_valid(bad) to be no
+        expect AppGit.lock_token_equal(bad, bad) to be no
+    end
+end
+
+test "JSON preflight rejects every malformed bare token and non-finite spelling"
+    import AppGit
+    for each bad in ["NaN", "nan", "nAn", "Infinity", "infinity", "iNfInItY", "-Infinity", "+1", "01", "1.", ".1", "1e", "0x10", "tru", "falze", "nul", "1abc", "NaNfoo", "\uff11"]
+        expect AppGit.json_parse_bounded("{\"a\":" + bad + "}", 4096).ok to be no
+        expect AppGit.json_parse_bounded("[" + bad + "]", 4096).ok to be no
+    end
+    set valid to AppGit.json_parse_bounded("{\"a\":true,\"b\":false,\"c\":null,\"d\":-1.5e+2,\"e\":0}", 4096)
+    expect valid.ok to be yes
+    expect valid.value.a to be yes
+    expect valid.value.b to be no
+    expect valid.value.c is nothing to be yes
+    expect valid.value.d to be -150
+    expect valid.value.e to be 0
+end
+
+test "combining mark and combining class validation fail closed on non-finite and malformed input"
+    import AppGit
+    expect AppGit.unicode_combining_class(769) to be 230
+    expect AppGit.unicode_combining_class(770) to be 230
+    expect AppGit.unicode_combining_class(65) to be 0
+    expect AppGit.unicode_combining_class(-1) to be 0
+    expect AppGit.unicode_combining_class(769.5) to be 0
+    expect AppGit.unicode_combining_class("769") to be 0
+    expect AppGit.unicode_combining_class(nothing) to be 0
+    set nan to nothing
+    set inf to nothing
+    set neg_inf to nothing
+    try
+        set nan to 0.0 / 0.0
+        set inf to 1.0 / 0.0
+        set neg_inf to -1.0 / 0.0
+    catch non_finite_error
+        set nan to nothing
+    end
+    if nan is not nothing then
+        expect AppGit.unicode_combining_class(nan) to be 0
+        expect AppGit.unicode_combining_class(inf) to be 0
+        expect AppGit.unicode_combining_class(neg_inf) to be 0
+    end
+    expect AppGit.has_combining_mark("a\u0301") to be yes
+    expect AppGit.has_combining_mark("caf\u00e9") to be no
+    // Fail closed for malformed/non-text UTF-8 inputs and mark-free ordering.
+    for each bad in [nothing, 123, yes, ["a"], {a: 1}]
+        expect AppGit.has_combining_mark(bad) to be yes
+    end
+    expect AppGit.read_regular_file_bounded("tests/fixtures/malformed_utf8.json", 4096).ok to be no
+end
+
+test "lock path mutation gate rejects swaps outside namespace and restore never clobbers"
+    import AppGit
+    set root to "tests/.app_git_r40_lock_gate"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set gate to AppGit.lock_path_mutation_gate(repo, repo.lock_path)
+    expect gate.ok to be yes
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    set held_gate to AppGit.lock_path_mutation_gate(repo, repo.lock_path)
+    expect held_gate.ok to be yes
+    expect AppGit.lock_path_mutation_gate(repo, "tests/fixtures_symlink/work/leak.txt").ok to be no
+    expect AppGit.lock_path_mutation_gate(repo, repo.lock_path + ".hold/../../escape").ok to be no
+    set untrusted to {root: "/tmp/untrusted-r40", work_tree: "/tmp/untrusted-r40", base: "/tmp/untrusted-r40.app-git", objects_path: "/tmp/untrusted-r40.app-git-objects", refs_path: "/tmp/untrusted-r40.app-git-refs", head_path: "/tmp/untrusted-r40.app-git-head", index_path: "/tmp/untrusted-r40.app-git-index", lock_path: "/tmp/untrusted-r40.app-git-lock", object_index_path: "/tmp/untrusted-r40.app-git-objects.idx"}
+    expect AppGit.lock_path_mutation_gate(untrusted, untrusted.lock_path).ok to be no
+
+    // A hostile repo record pointing at a symlinked fixture cannot release or
+    // delete the fixture target.
+    set secret_before to files.read("tests/fixtures_symlink/secret.txt")
+    set sym_repo to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: "tests/fixtures_symlink/work/leak.txt", object_index_path: repo.object_index_path}
+    set sym_release to AppGit.release_lock_owned(sym_repo, acquired.token)
+    expect sym_release.ok to be no
+    expect files.exists("tests/fixtures_symlink/work/leak.txt") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be secret_before
+
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+
+    // Restore refuses to clobber a concurrently installed lock and keeps the
+    // quarantined payload isolated; after the destination clears it restores.
+    set hold to "tests/.app_git_r40_restore_hold"
+    if files.exists(hold) then
+        files.delete(hold)
+    end
+    files.write(hold, "quarantined-lock\n")
+    files.write(repo.lock_path, "foreign-lock\n")
+    set blocked_restore to AppGit.restore_quarantined_path(repo.lock_path, hold)
+    expect blocked_restore.ok to be no
+    expect files.read(repo.lock_path) to be "foreign-lock\n"
+    expect files.read(hold) to be "quarantined-lock\n"
+    files.delete(repo.lock_path)
+    set restored to AppGit.restore_quarantined_path(repo.lock_path, hold)
+    expect restored.ok to be yes
+    expect files.read(repo.lock_path) to be "quarantined-lock\n"
+    expect files.exists(hold) to be no
+    files.delete(repo.lock_path)
+
+    set caps to AppGit.lock_path_mutation_capabilities()
+    expect caps.ok to be yes
+    expect caps.path_based_gated to be yes
+    expect caps.requires_trusted_root to be yes
+    expect caps.requires_lock_namespace to be yes
+    expect caps.race_free to be no
+    expect caps.blocker to be "GIT-010"
+    expect AppGit.path_write_capabilities().lock_path_mutation_gate to be yes
+    expect AppGit.lock_protocol_capabilities().lock_path_mutation_gate to be yes
+    AppGit.remove_repo(root)
+end
+
+test "custom proc root is reported consistently on invalid-age and missing-lock paths"
+    import AppGit
+    set root to "tests/.app_git_r40_proc_root"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set missing_proc to "tests/fixtures/review9_proc/does_not_exist"
+    set trusted_proc to "tests/fixtures/review9_proc/trusted"
+    set invalid_missing to AppGit.lock_status_with_proc(repo, -1, missing_proc)
+    expect invalid_missing.ok to be no
+    expect invalid_missing.probe_available to be no
+    set invalid_trusted to AppGit.lock_status_with_proc(repo, -1, trusted_proc)
+    expect invalid_trusted.ok to be no
+    expect invalid_trusted.probe_available to be yes
+    set missing_lock to AppGit.lock_status_with_proc(repo, 0, missing_proc)
+    expect missing_lock.exists to be no
+    expect missing_lock.probe_available to be no
+    set missing_lock_bad_root to AppGit.lock_status_with_proc(repo, 0, 123)
+    expect missing_lock_bad_root.exists to be no
+    expect missing_lock_bad_root.probe_available to be no
+    AppGit.remove_repo(root)
+end

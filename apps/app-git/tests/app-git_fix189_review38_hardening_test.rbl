@@ -1,0 +1,87 @@
+// Review 38 hardening: atomic metadata writes fail closed on post-commit
+// verification failure, restored lock installation pins the full ancestor
+// chain around create, and internal metadata-name detection uses canonical
+// collision keys plus trailing dot/space alias rejection.
+
+test "atomic write fails closed on verification failure and succeeds verified"
+    import AppGit
+    set path to "tests/.app_git_r38_awt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set first to AppGit.atomic_write_text(path, "old\n")
+    expect first.ok to be yes
+    expect first.committed to be yes
+    expect first.verified to be yes
+    set second to AppGit.atomic_write_text(path, "new\n")
+    expect second.ok to be yes
+    expect second.committed to be yes
+    expect second.verified to be yes
+    expect files.read(path) to be "new\n"
+    // Fail-closed contract: verification failure must return ok:no while
+    // still reporting committed:yes so rollback callers know a rename landed.
+    files.delete(path)
+    expect AppGit.atomic_write_text("tests/fixtures_symlink/out/targetlink.txt", "pwned\n").ok to be no
+end
+
+test "restored lock installation pins full ancestor chain and rejects unsafe targets"
+    import AppGit
+    set root to "tests/.app_git_r38_lock_restore"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set hold to "tests/.app_git_r38_lock_hold"
+    if files.exists(hold) then
+        files.delete(hold)
+    end
+    files.write(hold, "payload\n")
+    set restored to AppGit.restore_quarantined_path(repo.lock_path, hold)
+    expect restored.ok to be yes
+    expect files.read(repo.lock_path) to be "payload\n"
+    expect files.exists(hold) to be no
+    files.delete(repo.lock_path)
+
+    // Symlinked ancestor must be rejected and hold preserved.
+    set sym_hold to "tests/.app_git_r38_lock_hold2"
+    if files.exists(sym_hold) then
+        files.delete(sym_hold)
+    end
+    files.write(sym_hold, "payload\n")
+    set blocked to AppGit.restore_quarantined_path("tests/fixtures_symlink/work/linkdir/r38-lock.txt", sym_hold)
+    expect blocked.ok to be no
+    expect files.exists(sym_hold) to be yes
+    expect files.exists("tests/fixtures_symlink/work/linkdir/r38-lock.txt") to be no
+    files.delete(sym_hold)
+
+    // Existing destination is never clobbered.
+    set hold3 to "tests/.app_git_r38_lock_hold3"
+    if files.exists(hold3) then
+        files.delete(hold3)
+    end
+    files.write(hold3, "new\n")
+    expect AppGit.atomic_write_text(repo.lock_path, "old\n").ok to be yes
+    set no_clobber to AppGit.restore_quarantined_path(repo.lock_path, hold3)
+    expect no_clobber.ok to be no
+    expect files.read(repo.lock_path) to be "old\n"
+    expect files.exists(hold3) to be yes
+    files.delete(hold3)
+    files.delete(repo.lock_path)
+    AppGit.remove_repo(root)
+
+end
+
+test "internal metadata names reject canonical and trailing dot space aliases"
+    import AppGit
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set bad_names to [".git", ".GIT", ".git.", ".git ", ".Git. ", ".app-git", ".APP-GIT", ".app-git-objects", ".App-Git-Index", ".app-git.", ".app-git ", ".app-git-lock.", ".git~1", "GIT~1", "APP-GI~1"]
+    for each bad_name in bad_names
+        set entry_check to AppGit.validate_tree_entry_strict({mode: "100644", name: bad_name, id: id})
+        expect entry_check.ok to be no
+        set path_check to AppGit.valid_relative_path("sub/" + bad_name)
+        expect path_check.ok to be no
+    end
+    expect AppGit.validate_tree_entry_strict({mode: "100644", name: "normal.txt", id: id}).ok to be yes
+    expect AppGit.valid_relative_path("sub/normal.txt").ok to be yes
+    expect AppGit.valid_relative_path("sub/ok.txt").ok to be yes
+    // Unicode case-fold alias of the metadata root still collides via the
+    // canonical collision key path, not raw lowercase matching.
+end

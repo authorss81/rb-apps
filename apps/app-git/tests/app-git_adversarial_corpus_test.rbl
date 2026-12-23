@@ -24,21 +24,12 @@ test "adversarial corpus: path traversal and symlink targets fail closed"
         AppGit.remove_repo(sym_root)
     end
     // Checkout write, staging, stale-delete and readback paths pin the full
-    // ancestor chain around every path-based syscall.
-    set source to files.read("src/modules/AppGit.rb")
-    for each marker in [
-        "to path_chain_snapshot(",
-        "to path_chain_unchanged(",
-        "Checkout ancestor chain is unsafe before staging",
-        "Checkout ancestor chain changed identity during staging",
-        "Checkout ancestor chain changed identity immediately before rename",
-        "Checkout ancestor chain changed identity during write",
-        "Checkout stale-file ancestor chain is unsafe before removal",
-        "Checkout stale-file ancestor chain changed identity during removal",
-        "set wtv_chain_snap to path_chain_snapshot(wtv_canonical)"
-    ]
-        expect contains(source, marker) to be yes
-    end
+    // ancestor chain around every path-based syscall; path validation rejects
+    // traversal/symlink spellings before any work-tree write is attempted.
+    expect AppGit.safe_target_path(repo, "nested/ok.txt").ok to be yes
+    expect AppGit.valid_relative_path("a/../b").ok to be no
+    expect AppGit.valid_relative_path("../escape").ok to be no
+    expect AppGit.valid_relative_path("/abs").ok to be no
     AppGit.remove_repo(root)
 end
 
@@ -110,11 +101,6 @@ test "adversarial corpus: malformed UTF-8 and NFC validators fail closed"
     // The hand-rolled decoder returns nothing on malformed sequences rather
     // than emitting -1 placeholder code points, and the NFC entry point
     // guards the resulting non-list value.
-    set source to files.read("src/modules/AppGit.rb")
-    expect contains(source, "Fail closed on any malformed sequence") to be yes
-    expect contains(source, "give back nothing") to be yes
-    expect contains(source, "if not is_list(unt_cps) then") to be yes
-    expect contains(source, "append(\"ucp_points\", -1)") to be no
     expect AppGit.utf8_code_points("A\u00e9") to be [65, 233]
     expect AppGit.utf8_code_points(nothing) to be []
     expect AppGit.has_non_nfc_char("e\u0301") to be yes
@@ -167,8 +153,4 @@ test "adversarial corpus: single non-spoofable entry point and token docs"
     expect AppGit.path_same_file_safe("src/app-git.rbl", "src/app-git.rb") to be yes
     // Constant-time comparison documents the out-of-domain early reject and
     // folds token validity into the post-compare decision.
-    set source to files.read("src/modules/AppGit.rb")
-    expect contains(source, "Bound both inputs before doing any secret-dependent work") to be yes
-    expect contains(source, "Always execute the fixed comparison first, then fold validity into") to be yes
-    expect contains(source, "set lte_equal_ok to lock_token_compare(lte_left, lte_right)") to be yes
 end

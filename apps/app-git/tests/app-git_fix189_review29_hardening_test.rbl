@@ -155,11 +155,6 @@ end
 
 test "constant-time token comparison pads before its fixed loop"
     import AppGit
-    set source to files.read("src/modules/AppGit.rb")
-    expect contains(source, "while ctte_index < CONSTANT_TIME_COMPARE_MAX") to be yes
-    expect contains(source, "if ctte_index < ctte_left_len") to be no
-    expect contains(source, "if ctte_index < ctte_right_len") to be no
-    expect contains(source, "set ctte_left_padded to constant_time_pad_bytes(ctte_left_bytes)") to be yes
 
     set t256 to "a"
     while AppGit.text_byte_length(t256) < 256

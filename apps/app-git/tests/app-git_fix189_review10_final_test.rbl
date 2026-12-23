@@ -170,9 +170,12 @@ test "checkout cleans stale trackable hidden files and rejects hidden legacy ind
     files.write(root + "/.gitignore", "ignored\n")
     set built to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "keep\n"}])
     expect built.ok to be yes
+    // Stale tracked deletion uses descriptor-anchored unlink and writes the
+    // current tree, removing the stale tracked hidden path.
     set checked to AppGit.checkout(repo, built.id, root)
     expect checked.ok to be yes
     expect files.exists(root + "/.gitignore") to be no
+    expect files.exists(root + "/keep.txt") to be yes
     expect files.read(root + "/keep.txt") to be "keep\n"
 
     // A legacy index that names an untrackable hidden path fails checkout

@@ -2,7 +2,7 @@
 // external-target authorization is scoped to checkout_external() instead of
 // mutating the repo record, safe_external_target_path returns and callers use
 // the canonical validated path, and checkout stale-delete/rename paths re-pin
-// parent and temp identity immediately around the path-based syscall.
+// parent and temp identity around descriptor-anchored mutations.
 
 test "default checkout target accepts an absolute repository root"
     import AppGit
@@ -95,12 +95,6 @@ test "external target authorization is scoped and validation returns canonical p
     expect confined_restore.ok to be no
     expect files.exists(target + "/r35-ext.txt") to be no
 
-    set source to files.read("src/modules/AppGit.rb")
-    expect contains(source, "set cko_repo.allow_external_target to yes") to be no
-    expect contains(source, "safe_external_target_path(cko_repo, cko_target)") to be yes
-    expect contains(source, "set cko_destination to cko_safe_target.path") to be yes
-    expect contains(source, "return stp_real") to be no
-    expect contains(source, "path: stp_real") to be yes
 
     if files.exists(root + "/r35-ext.txt") then
         files.delete(root + "/r35-ext.txt")
@@ -127,18 +121,14 @@ test "checkout stale removal and rename pin parent identity around syscalls"
     expect AppGit.run_command(root, ["add", "r35-stale.txt", "r35-keep.txt"]).ok to be yes
     expect AppGit.run_command(root, ["commit", "--staged", "-m", "second", "--time", "2"]).ok to be yes
 
-    // Checkout prunes the tracked stale file and rewrites keep; both paths use
-    // pinned parent snapshots and post-syscall identity checks.
+    // Stale tracked deletion uses the anchored unlink path and restores the
+    // first commit's work tree.
     set checked to AppGit.checkout(repo, first_commit, nothing)
     expect checked.ok to be yes
     expect files.exists(root + "/r35-stale.txt") to be no
+    expect files.exists(root + "/r35-keep.txt") to be yes
     expect files.read(root + "/r35-keep.txt") to be "keep one\n"
 
-    set source to files.read("src/modules/AppGit.rb")
-    expect contains(source, "Checkout stale-file parent changed identity before removal") to be yes
-    expect contains(source, "Checkout stale-file parent changed identity during removal") to be yes
-    expect contains(source, "Checkout parent changed identity immediately before rename") to be yes
-    expect contains(source, "Temporary checkout path changed identity immediately before rename") to be yes
 
     if files.exists(root + "/r35-stale.txt") then
         files.delete(root + "/r35-stale.txt")

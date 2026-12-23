@@ -1,0 +1,169 @@
+// Review 39 hardening: malformed-number range predicates fail closed, token
+// comparison keeps a fixed loop for all inputs, lock start markers are
+// canonical, stale takeover binds the full owner record, and custom proc
+// probe roots are honored on every lock_status_with_proc return path.
+
+test "codepoint range membership rejects NaN Infinity and fractional values"
+    import AppGit
+    set nan to nothing
+    set inf to nothing
+    set neg_inf to nothing
+    try
+        set nan to 0.0 / 0.0
+        set inf to 1.0 / 0.0
+        set neg_inf to -1.0 / 0.0
+    catch non_finite_error
+        set nan to nothing
+    end
+    set ranges to AppGit.invisible_control_ranges()
+    expect AppGit.codepoint_in_ranges(1541, ranges) to be yes
+    expect AppGit.codepoint_in_ranges(1542, ranges) to be no
+    expect AppGit.codepoint_in_ranges(1.5, ranges) to be no
+    expect AppGit.codepoint_in_ranges(8206.5, ranges) to be no
+    expect AppGit.codepoint_in_ranges(-1541, ranges) to be no
+    expect AppGit.codepoint_in_ranges(nothing, ranges) to be no
+    expect AppGit.codepoint_in_ranges("1541", ranges) to be no
+    expect AppGit.codepoint_in_ranges(1541, nothing) to be no
+    if nan is not nothing then
+        expect AppGit.codepoint_in_ranges(nan, ranges) to be no
+        expect AppGit.codepoint_in_ranges(inf, ranges) to be no
+        expect AppGit.codepoint_in_ranges(neg_inf, ranges) to be no
+    end
+end
+
+test "constant-time comparison runs fixed loop for malformed and oversized inputs"
+    import AppGit
+
+    set t256 to "a"
+    while AppGit.text_byte_length(t256) < 256
+        set t256 to t256 + "a"
+    end
+    expect AppGit.constant_time_text_equal(t256, t256) to be yes
+    set t257 to t256 + "a"
+    expect AppGit.constant_time_text_equal(t257, t257) to be no
+    expect AppGit.constant_time_text_equal(t257, t256) to be no
+    expect AppGit.constant_time_text_equal(t256, t257) to be no
+    for each bad in [nothing, 123, yes, ["token"], {a: 1}]
+        expect AppGit.constant_time_text_equal(bad, "token") to be no
+        expect AppGit.constant_time_text_equal("token", bad) to be no
+        expect AppGit.constant_time_text_equal(bad, bad) to be no
+        expect AppGit.lock_token_equal(bad, bad) to be no
+    end
+    expect AppGit.lock_token_equal(t256, t256) to be yes
+    expect AppGit.lock_token_equal(t257, t257) to be no
+    set wide to t256
+    while AppGit.text_byte_length(wide) <= 4096
+        set wide to wide + wide
+    end
+    expect AppGit.constant_time_text_equal(wide, wide) to be no
+    expect AppGit.lock_token_equal(wide, wide) to be no
+end
+
+test "lock owner start markers are canonical and proc probe honors custom roots"
+    import AppGit
+    set root to "tests/.app_git_r39_lock_fields"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set now to floor(time_now().seconds)
+    set pid to AppGit.current_pid("/proc")
+    set start to AppGit.process_start_time(pid)
+    expect start is not "" to be yes
+    set base to {pid: pid, time: now, app: "app-git", version: "0.3.0", token: "r39-token", start: start}
+    files.write(repo.lock_path, json.stringify(base) + "\n")
+    set good to AppGit.lock_status_with_proc(repo, 0, "/proc")
+    expect good.exists to be yes
+    expect good.valid to be yes
+    expect good.start to be start
+
+    for each padded in [" " + start, start + " ", " " + start + " "]
+        set bad_payload to {pid: pid, time: now, app: "app-git", version: "0.3.0", token: "r39-token", start: padded}
+        files.write(repo.lock_path, json.stringify(bad_payload) + "\n")
+        set bad_status to AppGit.lock_status_with_proc(repo, 0, "/proc")
+        expect bad_status.exists to be yes
+        expect bad_status.valid to be no
+        expect contains(bad_status.message, "invalid process start marker") to be yes
+    end
+
+    // Missing start stays readable but can never be classified stale.
+    set no_start to {pid: 999999, time: now - 5000, app: "app-git", version: "0.3.0", token: "r39-no-start"}
+    files.write(repo.lock_path, json.stringify(no_start) + "\n")
+    set trusted_proc to "tests/fixtures/review9_proc/trusted"
+    set missing_start_status to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect missing_start_status.valid to be yes
+    expect missing_start_status.start to be ""
+    expect missing_start_status.stale to be no
+    expect AppGit.acquire_lock_aged(repo, 1).ok to be no
+    expect files.exists(repo.lock_path) to be yes
+
+    // Custom proc roots are honored even when no lock exists or age is invalid.
+    files.delete(repo.lock_path)
+    set missing_proc to "tests/fixtures/review9_proc/does_not_exist"
+    set no_lock_missing to AppGit.lock_status_with_proc(repo, 0, missing_proc)
+    expect no_lock_missing.exists to be no
+    expect no_lock_missing.probe_available to be no
+    set invalid_age_missing to AppGit.lock_status_with_proc(repo, -1, missing_proc)
+    expect invalid_age_missing.ok to be no
+    expect invalid_age_missing.probe_available to be no
+    set no_lock_trusted to AppGit.lock_status_with_proc(repo, 0, trusted_proc)
+    expect no_lock_trusted.exists to be no
+    expect no_lock_trusted.probe_available to be yes
+    set invalid_age_trusted to AppGit.lock_status_with_proc(repo, -1, trusted_proc)
+    expect invalid_age_trusted.ok to be no
+    expect invalid_age_trusted.probe_available to be yes
+    set no_lock_bad_root to AppGit.lock_status_with_proc(repo, 0, nothing)
+    expect no_lock_bad_root.exists to be no
+    expect no_lock_bad_root.probe_available to be no
+    AppGit.remove_repo(root)
+end
+
+test "stale takeover binding covers full owner record and requires start marker"
+    import AppGit
+    set root to "tests/.app_git_r39_stale_owner"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set old to floor(time_now().seconds) - 5000
+    set owner to {pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r39-stale", start: "12345"}
+    set status_a to {valid: yes, token: "r39-stale", pid: 999999, time: old, start: "12345", owner: owner}
+    expect AppGit.lock_status_same_owner(status_a, status_a) to be yes
+    set owner_start to {pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r39-stale", start: "54321"}
+    set status_start to {valid: yes, token: "r39-stale", pid: 999999, time: old, start: "54321", owner: owner_start}
+    expect AppGit.lock_status_same_owner(status_a, status_start) to be no
+    set owner_time to {pid: 999999, time: old + 1, app: "app-git", version: "0.3.0", token: "r39-stale", start: "12345"}
+    set status_time to {valid: yes, token: "r39-stale", pid: 999999, time: old + 1, start: "12345", owner: owner_time}
+    expect AppGit.lock_status_same_owner(status_a, status_time) to be no
+    set owner_token to {pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r39-other", start: "12345"}
+    set status_token to {valid: yes, token: "r39-other", pid: 999999, time: old, start: "12345", owner: owner_token}
+    expect AppGit.lock_status_same_owner(status_a, status_token) to be no
+    set owner_app to {pid: 999999, time: old, app: "other-app", version: "0.3.0", token: "r39-stale", start: "12345"}
+    set status_app to {valid: yes, token: "r39-stale", pid: 999999, time: old, start: "12345", owner: owner_app}
+    expect AppGit.lock_status_same_owner(status_a, status_app) to be no
+    set owner_version to {pid: 999999, time: old, app: "app-git", version: "9.9.9", token: "r39-stale", start: "12345"}
+    set status_version to {valid: yes, token: "r39-stale", pid: 999999, time: old, start: "12345", owner: owner_version}
+    expect AppGit.lock_status_same_owner(status_a, status_version) to be no
+    set owner_pid to {pid: 888888, time: old, app: "app-git", version: "0.3.0", token: "r39-stale", start: "12345"}
+    set status_pid to {valid: yes, token: "r39-stale", pid: 888888, time: old, start: "12345", owner: owner_pid}
+    expect AppGit.lock_status_same_owner(status_a, status_pid) to be no
+    set status_invalid to {valid: no, token: "r39-stale", pid: 999999, time: old, start: "12345", owner: owner}
+    expect AppGit.lock_status_same_owner(status_a, status_invalid) to be no
+    expect AppGit.lock_status_same_owner(status_a, nothing) to be no
+
+    files.write(repo.lock_path, json.stringify(owner) + "\n")
+    set stale_status to AppGit.lock_status(repo, 1)
+    expect stale_status.valid to be yes
+    expect stale_status.stale to be yes
+    set acquired to AppGit.acquire_lock_aged(repo, 1)
+    expect acquired.ok to be yes
+    expect acquired.stale to be yes
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+
+    // A lock whose owner start marker disappeared must never be reclaimed.
+    set owner_no_start to {pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r39-no-start-reclaim"}
+    files.write(repo.lock_path, json.stringify(owner_no_start) + "\n")
+    set no_start_status to AppGit.lock_status(repo, 1)
+    expect no_start_status.stale to be no
+    set blocked to AppGit.acquire_lock_aged(repo, 1)
+    expect blocked.ok to be no
+    expect files.exists(repo.lock_path) to be yes
+    files.delete(repo.lock_path)
+    AppGit.remove_repo(root)
+end

@@ -1,0 +1,158 @@
+// Review 37 closure: lock refresh uses quarantine-and-exclusive-install so a
+// concurrent owner cannot be clobbered, checkout rollback re-pins ancestors,
+// untracked work-tree files are never overwritten, whitespace path spellings
+// stay distinct, and caller-controlled ref text is sanitized in messages.
+
+test "lock refresh cannot clobber a concurrent owner and preserves exclusivity"
+    import AppGit
+    set root to "tests/.app_git_r37_lock_refresh"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set first to AppGit.acquire_lock(repo)
+    expect first.ok to be yes
+    set refreshed to AppGit.refresh_lock(repo, first.token)
+    expect refreshed.ok to be yes
+    expect refreshed.token to be first.token
+    expect AppGit.lock_status(repo, 0).token to be first.token
+    expect AppGit.acquire_lock(repo).ok to be no
+
+    // Simulate a concurrent owner taking over before refresh installs.
+    set other_payload to json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds), app: "app-git", version: "0.3.0", token: "r37-new-owner", start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n"
+    files.write(repo.lock_path, other_payload)
+    set stale_refresh to AppGit.refresh_lock(repo, first.token)
+    expect stale_refresh.ok to be no
+    expect files.read(repo.lock_path) to be other_payload
+    expect AppGit.lock_status(repo, 0).token to be "r37-new-owner"
+    set release_new to AppGit.release_lock_owned(repo, "r37-new-owner")
+    expect release_new.ok to be yes
+    expect release_new.removed to be yes
+    expect files.exists(repo.lock_path) to be no
+
+    // A wrong token never isolates or replaces the current owner's lease.
+    set current to AppGit.acquire_lock(repo)
+    set wrong_refresh to AppGit.refresh_lock(repo, "wrong-token")
+    expect wrong_refresh.ok to be no
+    expect contains(wrong_refresh.message, "another process") to be yes
+    expect AppGit.lock_status(repo, 0).token to be current.token
+    expect AppGit.release_lock_owned(repo, current.token).ok to be yes
+    set refresh_caps to AppGit.lock_protocol_capabilities()
+    expect refresh_caps.exclusive_create to be yes
+    expect refresh_caps.lock_path_mutation_gate to be yes
+    expect refresh_caps.path_mutation_race_free to be no
+    AppGit.remove_repo(root)
+end
+
+test "rollback paths refuse symlink leaves and swapped ancestors"
+    import AppGit
+    set work to "tests/fixtures_symlink/work"
+    set secret_path to "tests/fixtures_symlink/secret.txt"
+    set ok_path to work + "/sub/ok.txt"
+    set before_secret to files.read(secret_path)
+    set before_ok to files.read(ok_path)
+
+    set leaf_errors to AppGit.restore_removed_worktree_files([{path: "leak.txt", full: work + "/leak.txt", content: "pwned\n"}])
+    expect length(leaf_errors) > 0 to be yes
+    expect files.read(secret_path) to be before_secret
+
+    set parent_errors to AppGit.restore_removed_worktree_files([{path: "linkdir/ok.txt", full: work + "/linkdir/ok.txt", content: "pwned\n"}])
+    expect length(parent_errors) > 0 to be yes
+    expect files.read(ok_path) to be before_ok
+    expect files.read(secret_path) to be before_secret
+
+    set leaf_restore to AppGit.restore_checkout_path(work + "/leak.txt", yes, "pwned\n")
+    expect leaf_restore.ok to be no
+    expect files.read(secret_path) to be before_secret
+    set parent_restore to AppGit.restore_checkout_path(work + "/linkdir/ok.txt", yes, "pwned\n")
+    expect parent_restore.ok to be no
+    expect files.read(ok_path) to be before_ok
+    set leaf_unlink to AppGit.restore_checkout_path(work + "/leak.txt", no, "")
+    expect leaf_unlink.ok to be no
+    expect files.read(secret_path) to be before_secret
+    expect AppGit.path_appears_symlink(work + "/leak.txt", nothing) to be yes
+
+    // Normal rollback still restores and removes regular files safely.
+    set safe_file to work + "/r37-rollback.txt"
+    if files.exists(safe_file) then
+        files.delete(safe_file)
+    end
+    expect AppGit.restore_checkout_path(safe_file, yes, "restored\n").ok to be yes
+    expect files.read(safe_file) to be "restored\n"
+    expect AppGit.restore_checkout_path(safe_file, no, "").ok to be yes
+    expect files.exists(safe_file) to be no
+end
+
+test "checkout refuses to overwrite untracked regular files at work-tree root"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/victim.txt") then
+        files.delete(root + "/victim.txt")
+    end
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "committed\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "victim.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "c", 1)
+    expect commit.ok to be yes
+    files.write(root + "/victim.txt", "untracked precious\n")
+    set before_index to files.read(repo.index_path)
+    set blocked to AppGit.checkout(repo, commit.id, root)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "untracked") to be yes
+    expect files.read(root + "/victim.txt") to be "untracked precious\n"
+    expect files.read(repo.index_path) to be before_index
+
+    // A path that is tracked in the index may still be restored normally.
+    expect AppGit.write_index(repo, [{path: "victim.txt", id: blob.id, mode: "100644"}]).ok to be yes
+    set allowed to AppGit.checkout(repo, commit.id, root)
+    expect allowed.ok to be yes
+    expect files.read(root + "/victim.txt") to be "committed\n"
+    if files.exists(root + "/victim.txt") then
+        files.delete(root + "/victim.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "checkout path identity never trims whitespace from directory names"
+    import AppGit
+    set root to "tests/.app_git_r37_whitespace"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "ws\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "ws.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "ws", 1)
+    expect commit.ok to be yes
+    expect AppGit.safe_target_path(repo, root + " ").ok to be no
+    expect AppGit.safe_target_path(repo, " " + root).ok to be no
+    expect AppGit.safe_target_path(repo, root + "/").ok to be yes
+    set blocked to AppGit.checkout(repo, commit.id, root + " ")
+    expect blocked.ok to be no
+    set cli_blocked to AppGit.run_command(root, ["checkout", commit.id, "--target", root + " "])
+    expect cli_blocked.ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "ref error messages sanitize control bidi and C1 input"
+    import AppGit
+    set root to "tests/.app_git_r37_sanitize"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set bad_names to ["bad\u001b[31m", "bad\u202e", "bad\u0085", "bad\u0007"]
+    for each bad_name in bad_names
+        set resolved to AppGit.resolve_ref(repo, bad_name)
+        expect resolved.ok to be no
+        expect contains(resolved.message, "Ref not found") to be yes
+        expect contains(resolved.message, "\u001b") to be no
+        expect contains(resolved.message, "\u202e") to be no
+        expect contains(resolved.message, "\u0085") to be no
+        expect contains(resolved.message, "\u0007") to be no
+    end
+
+    files.write(repo.refs_path, json.stringify([{name: "refs/heads/dup", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, {name: "refs/heads/dup", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]))
+    set loaded to AppGit.load_refs(repo)
+    expect loaded.ok to be no
+    expect contains(loaded.message, "Duplicate ref") to be yes
+    set saved to AppGit.save_refs(repo, [{name: "refs/heads/dup", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, {name: "refs/heads/dup", id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}])
+    expect saved.ok to be no
+    AppGit.remove_repo(root)
+end

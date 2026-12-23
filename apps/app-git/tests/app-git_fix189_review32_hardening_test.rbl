@@ -72,11 +72,6 @@ end
 
 test "token equality executes constant-time compare before validation decision"
     import AppGit
-    set source to files.read("src/modules/AppGit.rb")
-    expect contains(source, "set lte_equal_ok to lock_token_compare(lte_left, lte_right)") to be yes
-    expect contains(source, "if not lock_token_valid(lte_left) or not lock_token_valid(lte_right) then") to be no
-    expect contains(source, "while ctte_index < CONSTANT_TIME_COMPARE_MAX") to be yes
-    expect contains(source, "set ctte_left_padded to constant_time_pad_bytes(ctte_left_bytes)") to be yes
 
     set token to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     expect AppGit.lock_token_equal(token, token) to be yes

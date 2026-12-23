@@ -1,0 +1,186 @@
+// Review 41 closure: bundle restore re-serializes validated metadata
+// canonically and rejects malformed/non-canonical records, commit_body rejects
+// every explicit non-commit type, integer parsing rejects oversized inputs
+// before accumulation, and interrupted multi-file restores recover from a
+// durable journal on the next repository open.
+
+test "bundle restore canonicalizes metadata and rejects malformed records"
+    import AppGit
+    set root to "tests/.app_git_r41_bundle"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "alpha\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <ada@example.test>", "r41", 1)
+    expect commit.ok to be yes
+    expect AppGit.update_head(repo, commit.id).ok to be yes
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be yes
+    set parsed to json.parse(exported.text)
+
+    // Objects without a terminating newline are valid input but must be
+    // persisted with one canonical record per line and a final newline.
+    set objects_no_newline to parsed.objects
+    if ends_with(objects_no_newline, "\n") then
+        set objects_no_newline to text.slice(objects_no_newline, 0, length(objects_no_newline) - 1)
+    end
+    set no_newline_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: objects_no_newline, refs: parsed.refs, head: parsed.head, index: parsed.index})
+    expect AppGit.validate_bundle_text(no_newline_bundle).ok to be yes
+
+    set target_root to "tests/.app_git_r41_bundle_target"
+    AppGit.remove_repo(target_root)
+    set target to AppGit.init(target_root).repo
+    set restored to AppGit.restore_bundle_text(target, no_newline_bundle, no)
+    expect restored.ok to be yes
+    expect files.read(target.objects_path) to be parsed.objects
+    expect files.read(target.refs_path) to be parsed.refs
+    expect files.read(target.head_path) to be parsed.head
+    expect files.read(target.index_path) to be parsed.index
+    expect ends_with(files.read(target.objects_path), "\n") to be yes
+    expect files.exists(target.journal_path) to be no
+    expect files.exists(target.journal_path + ".objects") to be no
+    expect files.exists(target.journal_path + ".refs") to be no
+    expect files.exists(target.journal_path + ".head") to be no
+    expect files.exists(target.journal_path + ".index") to be no
+    expect AppGit.verify_repo(target).ok to be yes
+
+    // Whitespace-padded object lines and blank lines are rejected.
+    set padded_line to " " + parsed.objects
+    set padded_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: padded_line, refs: parsed.refs, head: parsed.head, index: parsed.index})
+    set padded_checked to AppGit.validate_bundle_text(padded_bundle)
+    expect padded_checked.ok to be no
+    expect contains(padded_checked.message, "whitespace-padded") to be yes
+    set object_lines to text.split(objects_no_newline, "\n")
+    set blank_mid to object_lines[0] + "\n\n" + join(skip(object_lines, 1), "\n")
+    set blank_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: blank_mid, refs: parsed.refs, head: parsed.head, index: parsed.index})
+    expect AppGit.validate_bundle_text(blank_bundle).ok to be no
+    set extra_id to AppGit.object_id({type: "blob", content: "weird\n"})
+    set noncanonical_line to extra_id + " " + "{\"content\": \"weird\\n\", \"type\": \"blob\"}"
+    set noncanonical_objects to parsed.objects + noncanonical_line + "\n"
+    set noncanonical_bundle to json.stringify({format: "app-git-bundle", version: 1, objects: noncanonical_objects, refs: parsed.refs, head: parsed.head, index: parsed.index})
+    set noncanonical_checked to AppGit.validate_bundle_text(noncanonical_bundle)
+    expect noncanonical_checked.ok to be no
+    expect contains(noncanonical_checked.message, "not canonical") to be yes
+
+    // Malformed bundle field types fail closed without throwing.
+    set blob_id to built.blobs[0].id
+    set bad_ref_bundles to [
+        json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: json.stringify([{name: 123, id: commit.id}]), head: commit.id, index: "[]"}),
+        json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: json.stringify([{name: "refs/heads/main", id: {}}]), head: commit.id, index: "[]"}),
+        json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: json.stringify([{name: ["refs/heads/main"], id: commit.id}]), head: commit.id, index: "[]"}),
+        json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: parsed.refs, head: commit.id, index: json.stringify([{path: 9, id: blob_id, mode: "100644", type: "blob"}])}),
+        json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: parsed.refs, head: commit.id, index: json.stringify([{path: "a.txt", id: {}, mode: "100644", type: "blob"}])}),
+        json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: parsed.refs, head: commit.id, index: json.stringify([{path: "a.txt", id: blob_id, mode: "100644", type: 7}])}),
+        json.stringify({format: "app-git-bundle", version: 1, objects: parsed.objects, refs: parsed.refs, head: commit.id, index: json.stringify([{path: "a.txt", id: blob_id, mode: "100644", type: "commit"}])})
+    ]
+    for each bad_bundle in bad_ref_bundles
+        expect AppGit.validate_bundle_text(bad_bundle).ok to be no
+    end
+    // A rejected restore leaves the repository metadata untouched.
+    set before_objects to files.read(target.objects_path)
+    expect AppGit.restore_bundle_text(target, bad_ref_bundles[0], yes).ok to be no
+    expect files.read(target.objects_path) to be before_objects
+    expect AppGit.verify_repo(target).ok to be yes
+    AppGit.remove_repo(target_root)
+    AppGit.remove_repo(root)
+end
+
+test "commit_body rejects explicit non-text types"
+    import AppGit
+    set id to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set identity to {name: "Ada", email: "ada@example.test", time: 1}
+    set base to {tree: id, parents: [], author: identity, committer: identity, message: "message\n"}
+    expect AppGit.commit_body(base) is not nothing to be yes
+    expect AppGit.commit_body({type: "commit", tree: id, parents: [], author: identity, committer: identity, message: "message\n"}) is not nothing to be yes
+    for each bad_type in [5, 0, [], {}, yes, no]
+        set bad_commit to {type: bad_type, tree: id, parents: [], author: identity, committer: identity, message: "message\n"}
+        expect AppGit.commit_body(bad_commit) is nothing to be yes
+        expect AppGit.object_id(bad_commit) to be ""
+    end
+    expect AppGit.commit_body({type: "blob", tree: id, parents: [], author: identity, committer: identity, message: "message\n"}) is nothing to be yes
+end
+
+test "bounded decimal parsing rejects oversized and non-canonical input early"
+    import AppGit
+    expect AppGit.parse_uint_text_bounded("0", 9007199254740991) to be 0
+    expect AppGit.parse_uint_text_bounded("42", 9007199254740991) to be 42
+    expect AppGit.parse_uint_text_bounded("43", 42) is nothing to be yes
+    for each bad in ["", "00", "01", "-1", "+1", "1.0", "1e3", " 1", "1 ", "9007199254740992", "9999999999999999", "999999999999999999999999999999999999"]
+        expect AppGit.parse_uint_text_bounded(bad, 9007199254740991) is nothing to be yes
+    end
+    set huge to "1"
+    while AppGit.text_byte_length(huge) < 100000
+        set huge to huge + huge
+    end
+    expect AppGit.parse_uint_text_bounded(huge, 9007199254740991) is nothing to be yes
+    expect AppGit.parse_uint_text_bounded(huge, 9007199254740991) is nothing to be yes
+end
+
+test "interrupted restore journal rolls forward on the next open"
+    import AppGit
+    set root to "tests/.app_git_r41_journal"
+    set source_root to "tests/.app_git_r41_journal_source"
+    AppGit.remove_repo(root)
+    AppGit.remove_repo(source_root)
+    set repo to AppGit.init(root).repo
+    set old_built to AppGit.write_tree_from_files(repo, [{path: "old.txt", content: "old\n"}])
+    set old_commit to AppGit.write_commit(repo, old_built.id, [], "Ada <ada@example.test>", "old", 1)
+    expect AppGit.update_head(repo, old_commit.id).ok to be yes
+    set old_objects to files.read(repo.objects_path)
+
+    set source to AppGit.init(source_root).repo
+    set new_built to AppGit.write_tree_from_files(source, [{path: "new.txt", content: "new\n"}])
+    set new_commit to AppGit.write_commit(source, new_built.id, [], "Ada <ada@example.test>", "new", 2)
+    expect AppGit.update_head(source, new_commit.id).ok to be yes
+    set exported to AppGit.export_bundle(source)
+    expect exported.ok to be yes
+    set checked to AppGit.validate_bundle_text(exported.text)
+    expect checked.ok to be yes
+
+    // Simulate a process crash after staging every payload and publishing the
+    // journal but before publishing any target metadata.
+    files.write(repo.journal_path + ".objects", checked.bundle.objects)
+    files.write(repo.journal_path + ".refs", checked.bundle.refs)
+    files.write(repo.journal_path + ".head", checked.bundle.head)
+    files.write(repo.journal_path + ".index", checked.bundle.index)
+    set entries to [
+        {key: "objects", hash: AppGit.content_hash(checked.bundle.objects)},
+        {key: "refs", hash: AppGit.content_hash(checked.bundle.refs)},
+        {key: "head", hash: AppGit.content_hash(checked.bundle.head)},
+        {key: "index", hash: AppGit.content_hash(checked.bundle.index)}
+    ]
+    files.write(repo.journal_path, json.stringify({format: "app-git-restore-journal", version: 1, entries: entries}))
+
+    set opened to AppGit.open_repo(root)
+    expect opened.ok to be yes
+    expect files.read(repo.objects_path) to be checked.bundle.objects
+    expect files.read(repo.refs_path) to be checked.bundle.refs
+    expect files.read(repo.head_path) to be checked.bundle.head
+    expect files.read(repo.index_path) to be checked.bundle.index
+    expect files.exists(repo.journal_path) to be no
+    expect files.exists(repo.journal_path + ".objects") to be no
+    expect files.exists(repo.journal_path + ".refs") to be no
+    expect files.exists(repo.journal_path + ".head") to be no
+    expect files.exists(repo.journal_path + ".index") to be no
+    expect AppGit.head_commit(repo).id to be new_commit.id
+    expect AppGit.verify_repo(repo).ok to be yes
+
+    // A tampered staged payload is detected and fails closed on open when
+    // the target still needs to be rolled forward.
+    files.write(repo.objects_path, old_objects)
+    set before_objects to files.read(repo.objects_path)
+    files.write(repo.journal_path + ".objects", "tampered\n")
+    set entries_bad to [
+        {key: "objects", hash: AppGit.content_hash(checked.bundle.objects)},
+        {key: "refs", hash: AppGit.content_hash(checked.bundle.refs)},
+        {key: "head", hash: AppGit.content_hash(checked.bundle.head)},
+        {key: "index", hash: AppGit.content_hash(checked.bundle.index)}
+    ]
+    files.write(repo.journal_path, json.stringify({format: "app-git-restore-journal", version: 1, entries: entries_bad}))
+    set bad_open to AppGit.open_repo(root)
+    expect bad_open.ok to be no
+    expect contains(bad_open.message, "hash mismatch") to be yes
+    expect files.read(repo.objects_path) to be before_objects
+    AppGit.remove_repo(root)
+    AppGit.remove_repo(source_root)
+end

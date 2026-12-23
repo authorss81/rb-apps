@@ -202,8 +202,8 @@ test "public read delete stage and rename helpers reject symlink and non-regular
     expect caps.descriptor_io to be no
     expect caps.no_follow_open to be no
     expect caps.dirfd_read to be no
-    expect caps.dirfd_delete to be no
-    expect caps.dirfd_rename to be no
+    expect caps.dirfd_delete to be yes
+    expect caps.dirfd_rename to be yes
     expect caps.race_free to be no
     expect caps.blocker to be "GIT-010"
 end

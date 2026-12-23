@@ -1,0 +1,100 @@
+// Review 44 closure: stale tracked deletion uses descriptor-anchored unlink,
+// updates the work tree and index, and non-root targets (subdirectory,
+// trailing slash, and relative external target inside the work tree) honour
+// their index prefix.
+
+test "stale tracked deletion removes stale files through descriptor anchor"
+    import AppGit
+    set root to "tests/fixtures/work"
+    set stale_path to root + "/r44-stale.txt"
+    set new_path to root + "/r44-new.txt"
+    AppGit.remove_repo(root)
+    for each path in [stale_path, new_path]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set old_blob to AppGit.write_blob(repo, "old stale\n")
+    set new_blob to AppGit.write_blob(repo, "new file\n")
+    expect AppGit.write_index(repo, [{path: "r44-stale.txt", id: old_blob.id, mode: "100644"}]).ok to be yes
+    files.write(stale_path, "old stale\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "r44-new.txt", id: new_blob.id}])
+    expect tree.ok to be yes
+    set before_refs to files.read(repo.refs_path)
+    set before_head to files.read(repo.head_path)
+    set checked to AppGit.checkout(repo, tree.id, root)
+    expect checked.ok to be yes
+    expect checked.files to be 1
+    expect files.exists(stale_path) to be no
+    expect files.exists(new_path) to be yes
+    expect files.read(new_path) to be "new file\n"
+    set new_index to AppGit.read_index(repo)
+    expect new_index.ok to be yes
+    expect length(new_index.entries) to be 1
+    expect new_index.entries[0].path to be "r44-new.txt"
+    expect files.read(repo.refs_path) to be before_refs
+    expect files.read(repo.head_path) to be before_head
+    for each path in [stale_path, new_path]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "subdirectory and in-tree external targets protect untracked files by index prefix"
+    import AppGit
+    set root to "tests/fixtures/work"
+    set sub to root + "/nested"
+    set target_path to sub + "/r44-untracked.txt"
+    set external_path to sub + "/r44-external.txt"
+    AppGit.remove_repo(root)
+    for each path in [target_path, external_path]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "tree content\n")
+    expect blob.ok to be yes
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "r44-untracked.txt", id: blob.id}])
+    expect tree.ok to be yes
+    set ext_tree to AppGit.write_tree(repo, [{mode: "100644", name: "r44-external.txt", id: blob.id}])
+    expect ext_tree.ok to be yes
+
+    // A subdirectory target refuses to overwrite an untracked file, and a
+    // trailing slash spelling is rejected by canonical path validation.
+    files.write(target_path, "precious\n")
+    set trailing_rejected to AppGit.checkout(repo, tree.id, "nested/")
+    expect trailing_rejected.ok to be no
+    set nested_blocked to AppGit.checkout(repo, tree.id, "nested")
+    expect nested_blocked.ok to be no
+    expect contains(nested_blocked.message, "untracked file") to be yes
+    expect files.read(target_path) to be "precious\n"
+
+    // The matching prefixed index path authorizes the overwrite.
+    expect AppGit.write_index(repo, [{path: "nested/r44-untracked.txt", id: blob.id, mode: "100644"}]).ok to be yes
+    set nested_allowed to AppGit.checkout(repo, tree.id, "nested")
+    expect nested_allowed.ok to be yes
+    expect files.read(target_path) to be "tree content\n"
+
+    // A relative external target that resolves under the work tree uses the
+    // same prefixed index authorization, while an untracked file is refused.
+    files.write(external_path, "precious external\n")
+    set external_blocked to AppGit.checkout_external(repo, ext_tree.id, "tests/fixtures/work/nested")
+    expect external_blocked.ok to be no
+    expect contains(external_blocked.message, "untracked file") to be yes
+    expect files.read(external_path) to be "precious external\n"
+    expect AppGit.write_index(repo, [{path: "nested/r44-external.txt", id: blob.id, mode: "100644"}]).ok to be yes
+    set external_allowed to AppGit.checkout_external(repo, ext_tree.id, "tests/fixtures/work/nested")
+    expect external_allowed.ok to be yes
+    expect files.read(external_path) to be "tree content\n"
+
+    for each path in [target_path, external_path]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end

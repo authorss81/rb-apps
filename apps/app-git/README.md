@@ -183,6 +183,23 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_fix189_review27_hardening_test.rbl` - fail-closed byte limits for invalid/NaN/Infinity caps, explicit option-presence sentinels for empty CLI operands, and strict write-tree token parsing.
 - `tests/app-git_fix189_review28_hardening_test.rbl` - strict bounded integer syntax for every CLI numeric option, BOM/control/duplicate-key/non-finite JSON rejection, fixed-iteration token comparison, complete invisible/variation-selector coverage, and object-id syntax.
 - `tests/app-git_fix189_review29_hardening_test.rbl` - finite-only byte/size caps, real UTF-8 byte validation, total long-text NFC normalization with Hangul L/V/T composition and linear canonical mark ordering, and padded constant-time token comparison.
+- `tests/app-git_fix189_review30_hardening_test.rbl` - confusable separators rejected uniformly in refs/HEAD, external checkout targets isolated from metadata, and bounded namespace handling.
+- `tests/app-git_fix189_review31_main_result_lock_test.rbl` - top-level help/version flags reach dispatch and unknown commands fail before repository opening or lock acquisition.
+- `tests/app-git_fix189_review32_hardening_test.rbl` - linear quote-split JSON preflight on large floods, unified Windows reserved-name aliases, and non-short-circuiting constant-time token equality.
+- `tests/app-git_fix189_review33_hardening_test.rbl` - fail-closed lock reclaim preserves live owners, handles malformed/reused/clock-skewed probe states, and validates lock metadata.
+- `tests/app-git_fix189_review34_hardening_test.rbl` - absolute work-tree targets, metadata isolation for subdirectory exports, duplicate parent rejection, and rev-list queue deduplication.
+- `tests/app-git_fix189_review35_hardening_test.rbl` - default checkout target accepts absolute roots, external authorization scoped to `checkout_external()`, and pinned stale-removal behavior.
+- `tests/app-git_fix189_review36_hardening_test.rbl` - strict bundle format, cumulative work-tree memory budgets, SHA-256 index ids, and flat-index prefix collision rejection.
+- `tests/app-git_fix189_review37_hardening_test.rbl` - lock refresh quarantine-and-exclusive-install, checkout rollback ancestor re-pinning, untracked-file protection, and ref diagnostic sanitization.
+- `tests/app-git_fix189_review38_hardening_test.rbl` - atomic metadata writes fail closed on post-commit verification failure and restored lock installation pins the full ancestor chain.
+- `tests/app-git_fix189_review39_hardening_test.rbl` - malformed-number range predicates fail closed, token comparison keeps a fixed loop, and lock start markers are validated.
+- `tests/app-git_fix189_review40_hardening_test.rbl` - stale takeover compares every owner field including nested token with canonical validation, and lock-path mutations pass explicit mutation gates.
+- `tests/app-git_fix189_review41_hardening_test.rbl` - bundle restore re-serializes metadata canonically, rejects malformed records, and journals staged payloads for roll-forward recovery.
+- `tests/app-git_fix189_review42_hardening_test.rbl` - malformed nested bundle/journal records fail closed without property-access exceptions and integer parsing rejects over-length/overflow inputs.
+- `tests/app-git_fix189_review43_hardening_test.rbl` - non-root checkout targets protect conflicting untracked files through their work-tree index prefix, stale deletion uses descriptor-anchored unlink, and exported tree-entry validators bound allocation before byte conversion.
+- `tests/app-git_fix189_review44_hardening_test.rbl` - stale tracked deletion removes stale files through descriptor-anchored unlink and updates the work tree/index, and subdirectory plus in-tree external targets enforce prefix-aware untracked-file protection.
+- `tests/app-git_fix189_review45_hardening_test.rbl` - checkout path mutation gate rejects shared and symlinked targets, descriptor-anchored writes refuse symlink leaf/ancestor escapes, and exported validators reject oversized multibyte input before byte materialization.
+- `tests/app-git_fix189_review46_hardening_test.rbl` - constant-time comparison rejects huge inputs before byte conversion, oversized-bundle key scanning ignores string values and nested keys, and descriptor-anchored unlink refuses symlink leaves.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -349,15 +366,16 @@ the object if the stored id does not match its content.
   reports the protocol honestly (`exclusive_create: yes`, `advisory_flock: no`,
   `blocker: "GIT-004"`).
 - Redblue exposes path-based file APIs but no no-follow open handle,
-  `openat`/`renameat`/`unlinkat` anchors, directory descriptors, or handle-based
-  `fstat`/read API (GIT-010). App-git therefore fails closed on every observable
+  `openat`/`renameat`/`unlinkat` parameters, or handle-based `fstat`/read API
+  (GIT-010). Metadata writes and checkout create/rename/unlink mutations pin the
+  verified parent directory with a `files.open_lines` directory handle and
+  perform descriptor-relative operations through `/proc/self/fd/N`, rejecting
+  symlinked leaves/ancestors and requiring canonical directory spelling; if
+  descriptor inspection is unavailable these mutations fail closed. Path-based
+  reads and lock-quarantine mutations still fail closed on every observable
   symlink, ancestor, canonical-identity, non-regular-file, size, or content
-  change around metadata/proc/temp reads, exclusive staging checks, renames,
-  deletes, and post-rename readback. A local attacker able to swap and restore a
-  path, parent directory, or leaf symlink inside the remaining check-to-syscall
-  window can still redirect a single path-based operation before the
-  post-check runs; closing that residual completely requires core no-follow
-  handles and anchored directory operations.
+  change, but a swap-and-restore inside a path-based syscall window remains a
+  documented GIT-010 residual until core exposes no-follow descriptors.
 - Object appends and atomic metadata rewrites cannot call `fsync`, so recovery
   handles torn records after a process crash but power-loss durability depends on
   the operating system writeback policy.
@@ -367,6 +385,13 @@ the object if the stored id does not match its content.
   repository configuration files (`.gitignore`, `.gitattributes`) are
   explicitly trackable. Tree, index, bundle, scan and checkout cleanup agree
   on that policy, so other hidden paths cannot be tracked invisibly.
+- Checkout deletes stale tracked files through descriptor-anchored unlink and
+  installs files with descriptor-anchored exclusive staging plus rename; removed
+  files are journaled for rollback. Non-root targets protect conflicting
+  untracked files using their work-tree index prefix. Checkout also passes a
+  fail-closed trusted-target gate (`checkout_path_mutation_gate`) and refuses
+  missing, symlinked or shared-root targets, while descriptor anchoring fails
+  closed if `/proc/self/fd` descriptor inspection is unavailable.
 - Tree and index names reject platform-reserved device names and trailing dots or
   spaces. Checkout rejects symlink (`120000`) and executable (`100755`) entries
   during preflight because Redblue has no symlink-creation or chmod API, while
@@ -375,4 +400,4 @@ the object if the stored id does not match its content.
   result record and stderr instead of a non-zero process status.
 
 These core limitations are recorded in `docs/ledger/app-git.md`; the shared
-ledger records `GIT-001` through `GIT-011`.
+ledger records `GIT-001` through `GIT-013`.

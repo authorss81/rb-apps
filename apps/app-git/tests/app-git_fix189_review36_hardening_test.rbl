@@ -84,7 +84,7 @@ end
 
 test "work tree scan and rm enforce cumulative content budget"
     import AppGit
-    set root to "tests/.app_git_r36_content_budget"
+    set root to "tests/fixtures/work"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
     set big_unit to "b"
@@ -110,6 +110,9 @@ test "work tree scan and rm enforce cumulative content budget"
     expect files.exists(root + "/b.bin") to be yes
     expect files.exists(root + "/c.txt") to be yes
     expect files.read(repo.index_path) to be before_index
+    files.delete(root + "/a.bin")
+    files.delete(root + "/b.bin")
+    files.delete(root + "/c.txt")
     AppGit.remove_repo(root)
 end
 
