@@ -95,8 +95,9 @@ test "sealed bytes reject malformed keys tokens and tampering"
     set t_tampered_open to AppRestic.open_bytes(t_master, t_tampered_token)
     expect t_tampered_open.ok to be no
     expect contains(t_tampered_open.error, "authentication") to be yes
-    set t_bad_text to AppRestic.open(t_master, t_sealed)
-    expect t_bad_text.ok is no or t_bad_text.ok is yes to be yes
+    set t_bad_utf8_token to AppRestic.seal_bytes_with_nonce(t_master, [255, 254], t_nonce)
+    expect AppRestic.open(t_master, t_bad_utf8_token).ok to be no
+    expect AppRestic.open(t_master, t_bad_utf8_token).value to be nothing
     expect AppRestic.open(t_master, "short").ok to be no
     expect AppRestic.open(t_master, "short").value to be nothing
 end
@@ -141,11 +142,13 @@ test "filesystem index key and metadata helpers reject malformed values"
     expect length(AppRestic.key_id_for(nothing)) to be 32
     expect AppRestic.repo_key_matches(nothing) to be no
     expect AppRestic.repo_key_matches({config: nothing, master_key: "m"}) to be no
-    expect AppRestic.repo_key_matches({config: {}, master_key: "m"}) to be yes
-    expect AppRestic.repo_key_matches({config: {key_id: ""}, master_key: "m"}) to be yes
-    expect AppRestic.repo_key_matches({config: {key_id: t_key_a}, master_key: "master-one"}) to be yes
-    expect AppRestic.repo_key_matches({config: {key_id: t_key_a}, master_key: "master-two"}) to be no
-    expect AppRestic.repo_key_matches({config: {key_id: t_key_a}, master_key: 123}) to be no
+    expect AppRestic.repo_key_matches({config: {}, master_key: "m"}) to be no
+    expect AppRestic.repo_key_matches({config: {key_id: ""}, master_key: "m"}) to be no
+    set t_master_key_id to AppRestic.key_id_for(t_master)
+    expect AppRestic.repo_key_matches({config: {key_id: t_master_key_id}, master_key: t_master}) to be yes
+    expect AppRestic.repo_key_matches({config: {key_id: t_key_a}, master_key: t_master}) to be no
+    expect AppRestic.repo_key_matches({config: {key_id: t_master_key_id}, master_key: t_master + "00"}) to be no
+    expect AppRestic.repo_key_matches({config: {key_id: t_master_key_id}, master_key: 123}) to be no
 end
 
 test "low-level backup prune and forget implementations fail safely"

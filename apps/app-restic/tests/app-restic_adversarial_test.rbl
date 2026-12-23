@@ -19,7 +19,7 @@ test "adversarial crypto nonce and chunk helper edges"
     expect length(t_mac) to be 32
     expect length(t_msg) to be 7
     expect length(t_key) to be 3
-    expect AppRestic.equal_bytes([], []) to be yes
+    expect AppRestic.equal_bytes([], []) to be no
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     expect AppRestic.seal_bytes_with_nonce(t_master, [], "00112233445566778899aabbccddeeff") is not "" to be yes
     set t_empty_sealed to AppRestic.seal_bytes_with_nonce(t_master, [], "00112233445566778899aabbccddeeff")
@@ -309,8 +309,9 @@ test "adversarial upload journal pack writer and store failures"
 
     expect AppRestic.store_open("   ").ok to be no
     expect AppRestic.store_open("s3://bucket/prefix").store.base to be "https://bucket.s3.amazonaws.com/prefix"
-    expect AppRestic.store_open("s3+http://host/bucket").store.base to be "http://host/bucket"
-    expect AppRestic.store_open("s3+https://host/bucket").store.base to be "https://host/bucket"
+    expect AppRestic.store_open("s3+http://host/bucket").ok to be no
+    expect AppRestic.store_open("s3+https://host/bucket").ok to be no
+    expect AppRestic.store_open("s3+https://example.test/bucket").store.base to be "https://example.test/bucket"
     expect AppRestic.open_remote_store(123, "").ok to be no
     expect AppRestic.open_remote_store("https://example.test/r", "").ok to be yes
     expect AppRestic.store_key_path({root: "", list_prefix: ""}, "config") to be "config"

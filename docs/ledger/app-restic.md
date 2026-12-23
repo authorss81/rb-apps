@@ -16,4 +16,4 @@
 - `[BLOCKED_BY_CORE] RESTIC-APP-008` No streaming file IO/chunking from disk handles; chunking operates on in-memory bytes/text, bounded by pack assembly but not true zero-copy streaming.
 
 ## Notes
-- No shared `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` was edited.
+- Shared `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` records review-hardening core gaps as `RESTIC-004` (portable process identity/liveness), `RESTIC-005` (no-follow/handle-based file reads), and `RESTIC-006` (remote conditional writes).

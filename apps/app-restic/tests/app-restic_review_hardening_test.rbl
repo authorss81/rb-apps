@@ -1,0 +1,190 @@
+// Review-driven hardening coverage for descriptor-pinned source reads,
+// fail-closed identity/lock handling without procfs, and upload journal
+// conflict/orphan/retry cleanup.
+test "source reads revalidate identity size and symlink state at read time"
+    import AppRestic
+    set t_src to "tests/restic_review_src.txt"
+    set t_victim to "tests/restic_review_victim.txt"
+    files.write(t_src, "source payload\n")
+    files.write(t_victim, "victim payload\n")
+    set t_collected to AppRestic.collect_source_files([t_src], [])
+    expect t_collected.ok to be yes
+    expect length(t_collected.entries) to be 1
+    set t_entry to t_collected.entries[0]
+    expect t_entry.size to be length(bytes.from_text("source payload\n"))
+    set t_read to AppRestic.source_read_entry(t_entry)
+    expect t_read.ok to be yes
+    expect t_read.text to be "source payload\n"
+
+    set t_mutated to {path: t_entry.path, source: t_victim, root_real: t_entry.root_real, real: t_entry.real, size: t_entry.size}
+    set t_mutated_read to AppRestic.source_read_entry(t_mutated)
+    expect t_mutated_read.ok to be no
+    expect contains(t_mutated_read.message, "changed identity") to be yes
+
+    files.write(t_src, "source payload changed size\n")
+    set t_changed_read to AppRestic.source_read_entry(t_entry)
+    expect t_changed_read.ok to be no
+    expect contains(t_changed_read.message, "changed size") to be yes
+
+    files.write(t_src, "source payload\n")
+    files.rename(t_src, t_src + ".original")
+    files.rename("tests/fixtures/symlink_backup_file", t_src)
+    set t_swap_read to AppRestic.source_read_entry(t_entry)
+    expect t_swap_read.ok to be no
+    expect contains(t_swap_read.message, "unsafe") to be yes
+    files.rename(t_src, "tests/fixtures/symlink_backup_file")
+    files.rename(t_src + ".original", t_src)
+
+    set t_fixtures_real to AppRestic.path_real_text("tests/fixtures")
+    set t_symlink_real to AppRestic.path_real_text("tests/fixtures/symlink_backup_file")
+    set t_symlink_entry to {path: "symlink_backup_file", source: "tests/fixtures/symlink_backup_file", root_real: t_fixtures_real, real: t_symlink_real, size: 1}
+    set t_symlink_read to AppRestic.source_read_entry(t_symlink_entry)
+    expect t_symlink_read.ok to be no
+    expect contains(t_symlink_read.message, "unsafe") to be yes
+
+    files.delete(t_src)
+    files.delete(t_victim)
+end
+
+test "identity helpers fail closed and reject pid zero without procfs"
+    import AppRestic
+    set t_missing_proc to "tests/restic_review_missing_proc"
+    set t_pid_a to AppRestic.current_pid_from_proc(t_missing_proc)
+    set t_pid_b to AppRestic.current_pid_from_proc(t_missing_proc)
+    expect is_number(t_pid_a) to be yes
+    expect t_pid_a > 0 to be yes
+    expect floor(t_pid_a) to be t_pid_a
+    expect t_pid_a is not 2147483647 to be yes
+    expect t_pid_b to be t_pid_a
+    expect AppRestic.process_alive_in(t_pid_a, t_missing_proc) to be yes
+    expect AppRestic.process_alive_in(2147483647, t_missing_proc) to be yes
+    expect AppRestic.process_alive_in(0, t_missing_proc) to be no
+
+    set t_host_a to AppRestic.current_host_from_proc(t_missing_proc)
+    set t_host_b to AppRestic.current_host_from_proc(t_missing_proc)
+    expect is_text(t_host_a) to be yes
+    expect starts_with(t_host_a, "unknown-host-") to be yes
+    expect t_host_a is not "localhost" to be yes
+    expect t_host_b to be t_host_a
+
+    set t_store to AppRestic.store_open("tests/restic_review_identity").store
+    AppRestic.remove_repo(t_store)
+    set t_zero_lock to {version: 1, owner: "pid:0", pid: 0, host: AppRestic.current_host(), time: 1, token: "zero", note: ""}
+    expect AppRestic.valid_lock_record(t_zero_lock) to be no
+    expect AppRestic.store_put(t_store, "lock", json.stringify(t_zero_lock)).ok to be yes
+    expect AppRestic.lock_load(t_store).malformed to be yes
+    expect AppRestic.lock_acquire(t_store, {owner: "owner-a"}).code to be "lock_contention"
+    expect AppRestic.lock_force_release(t_store).ok to be yes
+    set t_unknown_lock to {version: 1, owner: "pid:123", pid: 123, host: "unknown-host-" + hash.sha256("unknown-host-test"), time: 1, token: "unknown", note: ""}
+    expect AppRestic.lock_is_stale(t_unknown_lock, 1) to be no
+    set t_local_stale to {version: 1, owner: "pid:123", pid: 123, host: AppRestic.current_host(), time: 1, token: "local", note: ""}
+    expect AppRestic.lock_is_stale_with_proc(t_local_stale, 1, t_missing_proc) to be no
+    expect AppRestic.lock_is_stale(t_local_stale, 1) to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "upload begin conflicts and abort cleans corrupt-journal orphan parts"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_review_upload").store
+    AppRestic.remove_repo(t_store)
+    set t_text to "abcdefgh"
+    set t_pack_key to "pack-" + hash.sha256(t_text)
+    expect AppRestic.upload_begin(t_store, "corrupt-existing", t_pack_key, t_text, 4).ok to be yes
+    expect AppRestic.store_put(t_store, "upload-meta-corrupt-existing", "not-json").ok to be yes
+    set t_corrupt_conflict to AppRestic.upload_begin(t_store, "corrupt-existing", t_pack_key, t_text, 4)
+    expect t_corrupt_conflict.ok to be no
+    expect t_corrupt_conflict.code to be "upload_conflict"
+    expect AppRestic.store_get(t_store, "upload-meta-corrupt-existing").text to be "not-json"
+    expect AppRestic.upload_abort(t_store, "corrupt-existing").ok to be yes
+    set t_begin to AppRestic.upload_begin(t_store, "conflict-journal", t_pack_key, t_text, 4)
+    expect t_begin.ok to be yes
+    expect AppRestic.upload_write_part(t_store, "conflict-journal", 0, t_text).ok to be yes
+    set t_conflict to AppRestic.upload_begin(t_store, "conflict-journal", "pack-" + hash.sha256("different"), "different", 4)
+    expect t_conflict.ok to be no
+    expect t_conflict.code to be "upload_conflict"
+    set t_loaded to AppRestic.upload_load(t_store, "conflict-journal")
+    expect t_loaded.ok to be yes
+    expect t_loaded.upload.checksum to be hash.sha256(t_text)
+    expect AppRestic.upload_status(t_store, "conflict-journal").present to be 1
+    expect AppRestic.upload_abort(t_store, "conflict-journal").ok to be yes
+    expect AppRestic.upload_status(t_store, "conflict-journal").ok to be no
+
+    set t_orphan_id to "corrupt-orphan"
+    expect AppRestic.upload_begin(t_store, t_orphan_id, t_pack_key, t_text, 4).ok to be yes
+    expect AppRestic.upload_write_part(t_store, t_orphan_id, 0, t_text).ok to be yes
+    set t_orphan_key to AppRestic.upload_part_key(t_orphan_id, 99)
+    expect AppRestic.store_put_atomic(t_store, t_orphan_key, "orphan").ok to be yes
+    expect AppRestic.store_put(t_store, "upload-meta-" + t_orphan_id, "not-json").ok to be yes
+    expect AppRestic.upload_load(t_store, t_orphan_id).code to be "upload_corrupt"
+    set t_abort_corrupt to AppRestic.upload_abort(t_store, t_orphan_id)
+    expect t_abort_corrupt.ok to be yes
+    expect AppRestic.store_has(t_store, "upload-meta-" + t_orphan_id) to be no
+    expect AppRestic.store_has(t_store, AppRestic.upload_part_key(t_orphan_id, 0)) to be no
+    expect AppRestic.store_has(t_store, t_orphan_key) to be no
+
+    set t_retry_text to "finish retry payload"
+    set t_retry_pack to "pack-" + hash.sha256(t_retry_text)
+    expect AppRestic.upload_begin(t_store, "finish-retry", t_retry_pack, t_retry_text, 8).ok to be yes
+    expect AppRestic.store_put_atomic(t_store, t_retry_pack, t_retry_text).ok to be yes
+    set t_finish_retry to AppRestic.upload_finish(t_store, "finish-retry")
+    expect t_finish_retry.ok to be yes
+    expect AppRestic.store_has(t_store, "upload-meta-finish-retry") to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "upload abort preserves metadata on cleanup failure and succeeds after repair"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/fixtures/cleanup_retry").store
+    set t_text to "abcdef"
+    set t_pack_key to "pack-" + hash.sha256(t_text)
+    set t_link to "tests/fixtures/cleanup_retry/link.tmp"
+    set t_part to "tests/fixtures/cleanup_retry/upload-part-retry-clean-0"
+    set t_begin to AppRestic.upload_begin(t_store, "retry-clean", t_pack_key, t_text, 6)
+    expect t_begin.ok to be yes
+    files.rename(t_link, t_part)
+    set t_abort_fail to AppRestic.upload_abort(t_store, "retry-clean")
+    expect t_abort_fail.ok to be no
+    expect t_abort_fail.code to be "upload_cleanup_failed"
+    expect AppRestic.store_has(t_store, "upload-meta-retry-clean") to be yes
+    expect path.lstat(t_part).is_symlink to be yes
+    set t_abort_still_fail to AppRestic.upload_abort(t_store, "retry-clean")
+    expect t_abort_still_fail.ok to be no
+    expect AppRestic.store_has(t_store, "upload-meta-retry-clean") to be yes
+    files.rename(t_part, t_link)
+    set t_abort_ok to AppRestic.upload_abort(t_store, "retry-clean")
+    expect t_abort_ok.ok to be yes
+    expect AppRestic.store_has(t_store, "upload-meta-retry-clean") to be no
+    expect files.exists(t_part) to be no
+end
+
+test "upload finish preserves journal on cleanup failure and retries cleanly"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/fixtures/cleanup_finish").store
+    set t_text to "finish cleanup retry payload"
+    set t_pack_key to "pack-" + hash.sha256(t_text)
+    set t_link to "tests/fixtures/cleanup_finish/link.tmp"
+    set t_part to "tests/fixtures/cleanup_finish/upload-part-retry-finish-0"
+    set t_orphan to "tests/fixtures/cleanup_finish/upload-part-retry-finish-99"
+    expect AppRestic.upload_begin(t_store, "retry-finish", t_pack_key, t_text, 64).ok to be yes
+    expect AppRestic.upload_write_part(t_store, "retry-finish", 0, t_text).ok to be yes
+    files.rename(t_link, t_orphan)
+    set t_finish_fail to AppRestic.upload_finish(t_store, "retry-finish")
+    expect t_finish_fail.ok to be no
+    expect t_finish_fail.code to be "upload_cleanup_failed"
+    expect AppRestic.store_has(t_store, "upload-meta-retry-finish") to be yes
+    expect AppRestic.store_has(t_store, t_pack_key) to be yes
+    expect path.lstat(t_orphan).is_symlink to be yes
+    expect AppRestic.store_has(t_store, AppRestic.upload_part_key("retry-finish", 0)) to be yes
+    set t_finish_still_fail to AppRestic.upload_finish(t_store, "retry-finish")
+    expect t_finish_still_fail.ok to be no
+    expect AppRestic.store_has(t_store, "upload-meta-retry-finish") to be yes
+    files.rename(t_orphan, t_link)
+    set t_finish_ok to AppRestic.upload_finish(t_store, "retry-finish")
+    expect t_finish_ok.ok to be yes
+    expect AppRestic.store_has(t_store, "upload-meta-retry-finish") to be no
+    expect AppRestic.store_has(t_store, AppRestic.upload_part_key("retry-finish", 0)) to be no
+    expect files.exists(t_orphan) to be no
+    expect AppRestic.store_get(t_store, t_pack_key).text to be t_text
+    expect AppRestic.store_delete(t_store, t_pack_key).ok to be yes
+    AppRestic.remove_repo(t_store)
+end

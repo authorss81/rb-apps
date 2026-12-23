@@ -457,7 +457,7 @@ test "check config validation orphans and prune preflight detect tampering"
     expect AppRestic.store_put(t_store, "config", t_original_config).ok to be yes
     expect AppRestic.check_config(t_repo).ok to be yes
     set t_bad_config to json.parse(t_original_config)
-    set t_bad_config.iterations to 999999
+    set t_bad_config.iterations to 10000001
     set t_bad_config.mac to AppRestic.config_mac(t_bad_config, t_repo.master_key)
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad_config)).ok to be yes
     expect contains(join(AppRestic.check_config(t_repo).errors, " "), "iterations") to be yes

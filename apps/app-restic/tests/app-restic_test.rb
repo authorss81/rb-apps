@@ -52,7 +52,7 @@ test "authenticated encryption round trips and rejects tampering"
     expect AppRestic.open(t_key, t_token + "AAAA").ok to be no
     expect AppRestic.open(t_key, "AAAA").ok to be no
     expect AppRestic.open(t_key, "not base64!!").ok to be no
-    expect AppRestic.seal(t_key, "same text") to be AppRestic.seal(t_key, "same text")
+    expect AppRestic.seal(t_key, "same text") is not AppRestic.seal(t_key, "same text") to be yes
 end
 
 test "content-defined chunking is deterministic and respects bounds"
@@ -952,7 +952,7 @@ test "invalid CLI numeric options fail cleanly"
     set t_bad_iter to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "p", "init", "--iterations", "abc"])
     expect t_bad_iter.ok to be no
     expect contains(t_bad_iter.message, "iterations") to be yes
-    set t_bad_range to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "p", "init", "--iterations", "999999"])
+    set t_bad_range to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "p", "init", "--iterations", "10000001"])
     expect t_bad_range.ok to be no
     expect contains(t_bad_range.message, "range") to be yes
     set t_bad_salt to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "p", "init", "--salt", "zzzz"])
@@ -1013,12 +1013,14 @@ test "malformed index and snapshot metadata return errors instead of crashing"
     set t_original_index to AppRestic.store_get(t_store, "index").text
     set t_original_snapshots to AppRestic.store_get(t_store, "snapshots").text
     set t_bad_index to {version: 1, generation: 0, chunks: ["not-a-record"], packs: [], checksum: "", mac: ""}
+    set t_bad_index.mac to AppRestic.index_mac(t_bad_index, t_backup.repo.master_key)
     AppRestic.store_put(t_store, "index", json.stringify(t_bad_index))
     set t_checked to AppRestic.check_repo(t_backup.repo)
     expect t_checked.ok to be no
     expect contains(join(t_checked.errors, " "), "invalid chunk or pack entry") to be yes
     AppRestic.store_put(t_store, "index", t_original_index)
     set t_bad_snapshots to {version: 1, ids: [123], checksum: "", mac: ""}
+    set t_bad_snapshots.mac to AppRestic.snapshots_mac(t_bad_snapshots.ids, t_backup.repo.master_key)
     AppRestic.store_put(t_store, "snapshots", json.stringify(t_bad_snapshots))
     set t_opened to AppRestic.open_repo(t_store, "master")
     expect t_opened.ok to be no

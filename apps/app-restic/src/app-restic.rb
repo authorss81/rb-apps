@@ -20,7 +20,7 @@ module AppRestic
     constant CHECK_NONCE to "00112233445566778899aabbccddeeff"
     constant STREAM_LABEL to "app-restic:stream:"
     constant TAG_LABEL to "app-restic:tag:"
-    constant DEFAULT_ITERATIONS to 2048
+    constant DEFAULT_ITERATIONS to 600000
     constant DEFAULT_HOST to "localhost"
     constant HASH_MODULUS to 4294967296
     constant HASH_WINDOW to 48
@@ -34,28 +34,130 @@ module AppRestic
     constant DEFAULT_PACK_SIZE to 8192
     constant DEFAULT_PART_SIZE to 4096
     constant DEFAULT_LOCK_STALE_SECONDS to 86400
-    constant MAX_ITERATIONS to 2048
+    constant MAX_ITERATIONS to 10000000
     constant MIN_HASH_ITERATIONS to 1
     constant MAX_SOURCE_DEPTH to 32
     constant MIN_CHUNK_MIN to 64
     constant MAX_CHUNK_MAX to 1048576
     constant MAX_UPLOAD_PARTS to 100000
     constant MAX_UPLOAD_PART_SIZE to 67108864
+    constant MAX_INDEX_BYTES to 1048576
+    constant MAX_SNAPSHOTS_BYTES to 262144
+    constant MAX_PACK_BYTES to 1048576
+    constant MAX_UPLOAD_META_BYTES to 1048576
+    constant MAX_CONFIG_BYTES to 16384
+    constant MAX_SNAPSHOT_BYTES to 4194304
+    constant MAX_SNAPSHOT_FILES to 100000
+    constant MAX_SNAPSHOT_CHUNKS to 500000
+    constant MAX_SNAPSHOT_TAGS to 1024
+    constant MAX_SNAPSHOT_PATHS to 100000
+    constant MAX_CHUNK_BYTES to 2097152
+    constant MAX_INDEX_ENTRIES to 100000
+    constant MAX_SNAPSHOT_IDS to 100000
+    constant MAX_PACK_ENTRIES to 100000
+    constant MAX_LOCK_BYTES to 8192
+    constant MIN_SALT_HEX to 32
+    constant MAX_SALT_HEX to 128
     constant HEX_DIGITS to "0123456789abcdef"
+    constant SAFE_KEY_CHARS to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 
     // ---- Process and identity helpers -------------------------------------
 
-    to current_pid()
-        try
-            set cp_stat to files.read("/proc/self/stat")
-            set cp_parts to split(cp_stat, " ")
-            give back floor(to_number(cp_parts[0]))
-        catch cp_error
-            give back 0
+    // Module-local fallbacks keep identity stable for this process when procfs
+    // is unavailable. They are deliberately distinct from every other process
+    // rather than shared sentinels such as pid 0 or the hostname "localhost".
+    set process_fallback_pid_state to nothing
+    set process_fallback_host_state to nothing
+
+    to fallback_process_pid()
+        if process_fallback_pid_state is nothing then
+            set fpp_seed to uuid.generate() + ":" + to_text(time.now().seconds) + ":" + to_text(time.now().nanoseconds)
+            set fpp_digest to hash.sha256("app-restic:fallback-pid:" + fpp_seed)
+            set fpp_digits to ""
+            set fpp_i to 0
+            while fpp_i < length(fpp_digest) and length(fpp_digits) < 12
+                set fpp_char to text.slice(fpp_digest, fpp_i, 1)
+                if contains("0123456789", fpp_char) then
+                    set fpp_digits to fpp_digits + fpp_char
+                end
+                set fpp_i to fpp_i + 1
+            end
+            set fpp_value to 1000000001
+            if length(fpp_digits) > 0 then
+                try
+                    set fpp_value to 1000000000 + (floor(to_number(fpp_digits)) % 900000000)
+                catch fpp_number_error
+                    set fpp_value to 1000000001
+                end
+            end
+            if floor(fpp_value) is 2147483647 then
+                set fpp_value to 2147483648
+            end
+            if floor(fpp_value) < 1 then
+                set fpp_value to 1000000001
+            end
+            set process_fallback_pid_state to floor(fpp_value)
         end
+        give back process_fallback_pid_state
     end
 
-    to process_alive(pa_pid)
+    to proc_stat_pid_from_text(pspt_text)
+        if not is_text(pspt_text) or trim(pspt_text) is "" then
+            give back 0
+        end
+        set pspt_line to trim(pspt_text)
+        set pspt_space to text.index_of(pspt_line, " ")
+        if pspt_space is nothing then
+            give back 0
+        end
+        set pspt_value to 0
+        try
+            set pspt_value to to_number(text.slice(pspt_line, 0, pspt_space))
+        catch pspt_number_error
+            give back 0
+        end
+        if is_number(pspt_value) is no then
+            give back 0
+        end
+        if floor(pspt_value) is not pspt_value then
+            give back 0
+        end
+        if pspt_value < 1 or pspt_value > 4294967295 then
+            give back 0
+        end
+        give back floor(pspt_value)
+    end
+
+    to proc_identity_from_root(pifr_root)
+        if not is_text(pifr_root) or pifr_root is "" then
+            give back 0
+        end
+        set pifr_text to ""
+        try
+            set pifr_text to files.read(pifr_root + "/self/stat")
+        catch pifr_error
+            give back 0
+        end
+        give back proc_stat_pid_from_text(pifr_text)
+    end
+
+    to current_pid_from_proc(cpfp_root)
+        set cpfp_pid to proc_identity_from_root(cpfp_root)
+        if cpfp_pid > 0 then
+            give back cpfp_pid
+        end
+        give back fallback_process_pid()
+    end
+
+    to current_pid()
+        give back current_pid_from_proc("/proc")
+    end
+
+    to proc_liveness_trusted(plt_root)
+        give back proc_identity_from_root(plt_root) > 0
+    end
+
+    to process_alive_in(pa_pid, pa_root)
         if is_number(pa_pid) is no then
             give back no
         end
@@ -63,26 +165,138 @@ module AppRestic
         if pa_value < 1 then
             give back no
         end
-        if pa_value is current_pid() then
+        if pa_value is current_pid_from_proc(pa_root) then
             give back yes
         end
+        if proc_liveness_trusted(pa_root) is no then
+            // Without a trusted procfs identity probe, liveness is unknown.
+            // Fail closed and never classify a possible live owner as dead.
+            give back yes
+        end
+        set pa_dir to pa_root + "/" + to_text(pa_value)
+        set pa_stat_path to pa_dir + "/stat"
+        set pa_stat_text to ""
+        set pa_read_ok to yes
         try
-            give back files.exists("/proc/" + to_text(pa_value))
-        catch pa_error
+            set pa_stat_text to files.read(pa_stat_path)
+        catch pa_read_error
+            set pa_read_ok to no
+        end
+        if pa_read_ok is no then
+            set pa_dir_exists to yes
+            try
+                set pa_dir_exists to files.exists(pa_dir)
+            catch pa_exists_error
+                set pa_dir_exists to yes
+            end
+            if pa_dir_exists is no then
+                give back no
+            end
             give back yes
         end
+        set pa_actual to proc_stat_pid_from_text(pa_stat_text)
+        if pa_actual is pa_value then
+            give back yes
+        end
+        // A malformed or unexpected proc entry is an unknown liveness result,
+        // not proof that the recorded owner is dead.
+        give back yes
+    end
+
+    to process_alive(pa_pid)
+        give back process_alive_in(pa_pid, "/proc")
+    end
+
+    to proc_start_time_from_text(pst_text)
+        if not is_text(pst_text) or pst_text is "" then
+            give back ""
+        end
+        set pst_parts to split(pst_text, ")")
+        if length(pst_parts) < 2 then
+            give back ""
+        end
+        set pst_tail to pst_parts[length(pst_parts) - 1]
+        set pst_tokens to []
+        for each pst_raw in split(trim(pst_tail), " ")
+            if pst_raw is not "" then
+                append("pst_tokens", pst_raw)
+            end
+        end
+        if length(pst_tokens) < 20 then
+            give back ""
+        end
+        set pst_start to pst_tokens[19]
+        if not is_text(pst_start) or pst_start is "" then
+            give back ""
+        end
+        set pst_i to 0
+        while pst_i < length(pst_start)
+            if contains("0123456789", text.slice(pst_start, pst_i, 1)) is no then
+                give back ""
+            end
+            set pst_i to pst_i + 1
+        end
+        give back pst_start
+    end
+
+    to proc_start_time_from_root(pstr_root, pstr_pid)
+        if not is_text(pstr_root) or pstr_root is "" or is_number(pstr_pid) is no then
+            give back ""
+        end
+        set pstr_value to floor(pstr_pid)
+        if pstr_value < 1 then
+            give back ""
+        end
+        set pstr_text to ""
+        try
+            set pstr_text to files.read(pstr_root + "/" + to_text(pstr_value) + "/stat")
+        catch pstr_error
+            give back ""
+        end
+        give back proc_start_time_from_text(pstr_text)
+    end
+
+    to current_process_start_time()
+        give back proc_start_time_from_root("/proc", current_pid())
+    end
+
+    to fallback_host_identity()
+        if process_fallback_host_state is nothing then
+            set fhh_seed to uuid.generate() + ":" + to_text(time.now().seconds) + ":" + to_text(time.now().nanoseconds) + ":" + to_text(fallback_process_pid())
+            set fhh_digest to hash.sha256("app-restic:fallback-host:" + fhh_seed)
+            set process_fallback_host_state to "unknown-host-" + text.slice(fhh_digest, 0, 32)
+        end
+        give back process_fallback_host_state
+    end
+
+    to current_host_from_proc(chfp_root)
+        if is_text(chfp_root) and chfp_root is not "" then
+            set chfp_name to ""
+            try
+                set chfp_name to trim(files.read(chfp_root + "/sys/kernel/hostname"))
+            catch chfp_error
+                set chfp_name to ""
+            end
+            if chfp_name is not "" then
+                give back chfp_name
+            end
+        end
+        give back fallback_host_identity()
     end
 
     to current_host()
-        try
-            set ch_name to trim(files.read("/proc/sys/kernel/hostname"))
-            if ch_name is not "" then
-                give back ch_name
-            end
-        catch ch_error
-            set ch_name to DEFAULT_HOST
+        give back current_host_from_proc("/proc")
+    end
+
+    to current_host_useable()
+        set chu_name to current_host()
+        if not is_text(chu_name) or chu_name is "" then
+            give back no
         end
-        give back DEFAULT_HOST
+        if starts_with(chu_name, "unknown-host-") then
+            give back no
+        end
+        give back yes
     end
 
     to current_owner()
@@ -148,6 +362,274 @@ module AppRestic
         give back hash.sha256("app-restic:invalid-id:" + json.stringify(sit_value))
     end
 
+    to safe_lstat(sl_path)
+        if not is_text(sl_path) or sl_path is "" then
+            give back nothing
+        end
+        try
+            give back path.lstat(sl_path)
+        catch sl_lstat_error
+            give back nothing
+        end
+    end
+
+    to is_symlink_path(isp_path)
+        set isp_stat to safe_lstat(isp_path)
+        if isp_stat is nothing or not is_record(isp_stat) then
+            give back no
+        end
+        if isp_stat.is_symlink is yes or isp_stat.kind is "symlink" then
+            give back yes
+        end
+        give back no
+    end
+
+    to path_real_text(prt_path)
+        if not is_text(prt_path) or prt_path is "" then
+            give back ""
+        end
+        try
+            give back to_text(path.realpath(prt_path))
+        catch prt_error
+            give back ""
+        end
+    end
+
+    to path_is_under(piu_base, piu_candidate)
+        if piu_base is "" or piu_candidate is "" then
+            give back no
+        end
+        if piu_candidate is piu_base then
+            give back yes
+        end
+        if piu_base is "/" then
+            give back starts_with(piu_candidate, "/")
+        end
+        give back starts_with(piu_candidate, piu_base + "/")
+    end
+
+    to path_join_text(pjt_base, pjt_name)
+        try
+            give back to_text(path.join(pjt_base, pjt_name))
+        catch pjt_error
+            give back ""
+        end
+    end
+
+    to path_same_file_text(psft_left, psft_right)
+        if not is_text(psft_left) or psft_left is "" or not is_text(psft_right) or psft_right is "" then
+            give back no
+        end
+        try
+            if path.same_file(psft_left, psft_right) is yes then
+                give back yes
+            end
+        catch psft_error
+            give back no
+        end
+        give back no
+    end
+
+    to source_read_entry(sre_entry)
+        // Revalidate the collected path identity, open a descriptor, verify
+        // that descriptor still names the expected regular file under the
+        // source root, and read through /proc/self/fd/N rather than re-opening
+        // the mutable pathname. A swap-and-restore around the path read cannot
+        // redirect the bytes or silently mix a different snapshot source.
+        if not is_record(sre_entry) then
+            give back {ok: no, text: "", message: "Backup source entry is malformed."}
+        end
+        if not is_text(sre_entry.source) or sre_entry.source is "" then
+            give back {ok: no, text: "", message: "Backup source path is malformed."}
+        end
+        if not is_text(sre_entry.root_real) or sre_entry.root_real is "" or not is_text(sre_entry.real) or sre_entry.real is "" then
+            give back {ok: no, text: "", message: "Backup source identity is missing for " + sre_entry.source + "."}
+        end
+        set sre_pre_stat to safe_lstat(sre_entry.source)
+        if sre_pre_stat is nothing or not is_record(sre_pre_stat) or sre_pre_stat.is_symlink is yes or sre_pre_stat.kind is not "file" then
+            give back {ok: no, text: "", message: "Refusing unsafe or missing backup source file " + sre_entry.source + "."}
+        end
+        set sre_pre_real to path_real_text(sre_entry.source)
+        if sre_pre_real is "" or sre_pre_real is not sre_entry.real or path_is_under(sre_entry.root_real, sre_pre_real) is no then
+            give back {ok: no, text: "", message: "Backup source file changed identity or escaped its root: " + sre_entry.source + "."}
+        end
+        if path_same_file_text(sre_entry.source, sre_pre_real) is no then
+            give back {ok: no, text: "", message: "Backup source file identity changed before open: " + sre_entry.source + "."}
+        end
+        if is_number(sre_pre_stat.size) is no or floor(sre_pre_stat.size) is not sre_pre_stat.size or sre_pre_stat.size < 0 then
+            give back {ok: no, text: "", message: "Cannot determine backup source file size: " + sre_entry.source + "."}
+        end
+        set sre_size to floor(sre_pre_stat.size)
+        if sre_entry.size is not nothing then
+            if is_number(sre_entry.size) is no or floor(sre_entry.size) is not sre_entry.size or floor(sre_entry.size) is not sre_size then
+                give back {ok: no, text: "", message: "Backup source file changed size before read: " + sre_entry.source + "."}
+            end
+        end
+        set sre_handle to nothing
+        try
+            set sre_handle to files.open_lines(sre_entry.source)
+        catch sre_open_error
+            give back {ok: no, text: "", message: "Cannot read " + sre_entry.source + " (binary or unreadable files are not supported)."}
+        end
+        if sre_handle is nothing then
+            give back {ok: no, text: "", message: "Cannot read " + sre_entry.source + " (binary or unreadable files are not supported)."}
+        end
+        set sre_fds to []
+        try
+            set sre_fds to path.list("/proc/self/fd")
+        catch sre_fd_list_error
+            try
+                files.close(sre_handle)
+            catch sre_close_error
+            end
+            give back {ok: no, text: "", message: "Cannot pin backup source file descriptor: " + sre_entry.source + "."}
+        end
+        set sre_fd_path to ""
+        for each sre_fd_entry in sre_fds
+            set sre_candidate to "/proc/self/fd/" + to_text(sre_fd_entry)
+            set sre_candidate_real to path_real_text(sre_candidate)
+            if sre_candidate_real is sre_pre_real then
+                if path_same_file_text(sre_candidate, sre_pre_real) is yes then
+                    set sre_fd_path to sre_candidate
+                end
+            end
+        end
+        if sre_fd_path is "" then
+            try
+                files.close(sre_handle)
+            catch sre_close_error
+            end
+            give back {ok: no, text: "", message: "Cannot pin backup source file descriptor: " + sre_entry.source + "."}
+        end
+        if path_real_text(sre_fd_path) is not sre_pre_real or path_same_file_text(sre_fd_path, sre_pre_real) is no then
+            try
+                files.close(sre_handle)
+            catch sre_close_error
+            end
+            give back {ok: no, text: "", message: "Pinned backup source descriptor identity changed: " + sre_entry.source + "."}
+        end
+        if path_real_text(sre_entry.source) is not sre_pre_real or path_same_file_text(sre_fd_path, sre_entry.source) is no then
+            try
+                files.close(sre_handle)
+            catch sre_close_error
+            end
+            give back {ok: no, text: "", message: "Backup source file changed during open: " + sre_entry.source + "."}
+        end
+        set sre_text to ""
+        set sre_read_ok to yes
+        try
+            set sre_text to files.read(sre_fd_path)
+        catch sre_read_error
+            set sre_read_ok to no
+            try
+                files.close(sre_handle)
+            catch sre_close_error
+            end
+            give back {ok: no, text: "", message: "Cannot read " + sre_entry.source + " (binary or unreadable files are not supported)."}
+        end
+        set sre_post_fd_real to path_real_text(sre_fd_path)
+        set sre_post_fd_same to path_same_file_text(sre_fd_path, sre_pre_real)
+        set sre_post_source_real to path_real_text(sre_entry.source)
+        set sre_post_source_same to path_same_file_text(sre_entry.source, sre_pre_real)
+        set sre_post_stat to safe_lstat(sre_pre_real)
+        try
+            files.close(sre_handle)
+        catch sre_close_error
+        end
+        if sre_post_fd_real is not sre_pre_real or sre_post_fd_same is no then
+            give back {ok: no, text: "", message: "Pinned backup source descriptor changed during read: " + sre_entry.source + "."}
+        end
+        if sre_post_source_real is not sre_pre_real or sre_post_source_same is no then
+            give back {ok: no, text: "", message: "Backup source file changed during read: " + sre_entry.source + "."}
+        end
+        if sre_post_stat is nothing or not is_record(sre_post_stat) or sre_post_stat.is_symlink is yes or sre_post_stat.kind is not "file" then
+            give back {ok: no, text: "", message: "Backup source file became unsafe during read: " + sre_entry.source + "."}
+        end
+        if is_number(sre_post_stat.size) is no or floor(sre_post_stat.size) is not sre_size then
+            give back {ok: no, text: "", message: "Backup source file size changed during read: " + sre_entry.source + "."}
+        end
+        set sre_bytes to bytes.from_text(sre_text)
+        if length(sre_bytes) is not sre_size then
+            give back {ok: no, text: "", message: "Backup source file payload size changed during read: " + sre_entry.source + "."}
+        end
+        give back {ok: yes, text: sre_text, message: ""}
+    end
+
+    to valid_salt_hex(vsh_value)
+        if is_hex_string(vsh_value) is no then
+            give back no
+        end
+        if length(vsh_value) < MIN_SALT_HEX or length(vsh_value) > MAX_SALT_HEX then
+            give back no
+        end
+        give back yes
+    end
+
+    to valid_master_hex(vmh_value)
+        give back is_hex_text(vmh_value, 64)
+    end
+
+    to valid_nonce_hex(vnh_value)
+        if is_hex_text(vnh_value, 32) is no then
+            give back no
+        end
+        if vnh_value is "00000000000000000000000000000000" then
+            give back no
+        end
+        give back yes
+    end
+
+    to temp_zero_nonce_check(tzn_nonce)
+        if not is_list(tzn_nonce) then
+            give back yes
+        end
+        if length(tzn_nonce) is not 16 then
+            give back yes
+        end
+        set tzn_i to 0
+        while tzn_i < length(tzn_nonce)
+            if tzn_nonce[tzn_i] is not 0 then
+                give back no
+            end
+            set tzn_i to tzn_i + 1
+        end
+        give back yes
+    end
+
+    to valid_sealed_token(vst_value)
+        if not is_text(vst_value) or vst_value is "" then
+            give back no
+        end
+        set vst_raw to []
+        try
+            set vst_raw to base64.decode(vst_value)
+        catch vst_decode_error
+            give back no
+        end
+        if length(vst_raw) < 48 then
+            give back no
+        end
+        give back yes
+    end
+
+    to has_duplicates(hd_values)
+        if not is_list(hd_values) then
+            give back no
+        end
+        if length(hd_values) < 2 then
+            give back no
+        end
+        set hd_sorted to sort(hd_values)
+        set hd_i to 1
+        while hd_i < length(hd_sorted)
+            if hd_sorted[hd_i] is hd_sorted[hd_i - 1] then
+                give back yes
+            end
+            set hd_i to hd_i + 1
+        end
+        give back no
+    end
+
     to is_safe_component(isc_value)
         if not is_text(isc_value) then
             give back no
@@ -160,6 +642,17 @@ module AppRestic
         end
         if contains(isc_value, "/") or contains(isc_value, "\\") or contains(isc_value, "..") then
             give back no
+        end
+        if starts_with(isc_value, ".") or text.slice(isc_value, length(isc_value) - 1, 1) is "." then
+            give back no
+        end
+        set isc_i to 0
+        while isc_i < length(isc_value)
+            set isc_char to text.slice(isc_value, isc_i, 1)
+            if contains(SAFE_KEY_CHARS, isc_char) is no then
+                give back no
+            end
+            set isc_i to isc_i + 1
         end
         give back yes
     end
@@ -203,7 +696,10 @@ module AppRestic
             end
         end
         if vpr_pack.size is not nothing then
-            if is_number(vpr_pack.size) is no or floor(vpr_pack.size) is not vpr_pack.size or vpr_pack.size < 0 then
+            if is_number(vpr_pack.size) is no then
+                give back no
+            end
+            if floor(vpr_pack.size) is not vpr_pack.size or vpr_pack.size < 0 then
                 give back no
             end
         end
@@ -211,17 +707,18 @@ module AppRestic
             if not is_list(vpr_pack.chunks) then
                 give back no
             end
+            if length(vpr_pack.chunks) > MAX_PACK_ENTRIES then
+                give back no
+            end
             set vpr_seen to []
             for each vpr_id in vpr_pack.chunks
                 if is_valid_id(vpr_id) is no then
                     give back no
                 end
-                for each vpr_seen_id in vpr_seen
-                    if vpr_seen_id is vpr_id then
-                        give back no
-                    end
-                end
-                set vpr_seen to push(vpr_seen, vpr_id)
+                append("vpr_seen", vpr_id)
+            end
+            if has_duplicates(vpr_seen) is yes then
+                give back no
             end
         end
         give back yes
@@ -248,14 +745,14 @@ module AppRestic
     end
 
     to equal_bytes(eb_left, eb_right)
-        set eb_diff to 0
-        if length(eb_left) is not length(eb_right) then
-            set eb_diff to 1
+        if not is_list(eb_left) or not is_list(eb_right) then
+            give back no
         end
         set eb_count to length(eb_left)
-        if length(eb_right) < eb_count then
-            set eb_count to length(eb_right)
+        if eb_count is 0 or length(eb_right) is not eb_count then
+            give back no
         end
+        set eb_diff to 0
         set eb_i to 0
         while eb_i < eb_count
             if eb_left[eb_i] is not eb_right[eb_i] then
@@ -264,6 +761,74 @@ module AppRestic
             set eb_i to eb_i + 1
         end
         give back eb_diff is 0
+    end
+
+    to secure_text_equal(ste_left, ste_right)
+        if not is_text(ste_left) or not is_text(ste_right) then
+            give back no
+        end
+        if ste_left is "" or ste_right is "" then
+            give back no
+        end
+        give back equal_bytes(bytes.from_text(ste_left), bytes.from_text(ste_right))
+    end
+
+    to sorted_contains(sc_items, sc_value)
+        if not is_list(sc_items) then
+            give back no
+        end
+        set sc_low to 0
+        set sc_high to length(sc_items) - 1
+        while sc_low <= sc_high
+            set sc_mid to floor((sc_low + sc_high) / 2)
+            set sc_item to sc_items[sc_mid]
+            if sc_item is sc_value then
+                give back yes
+            end
+            if sc_item < sc_value then
+                set sc_low to sc_mid + 1
+            else
+                set sc_high to sc_mid - 1
+            end
+        end
+        give back no
+    end
+
+    to sorted_unique_list(sul_items)
+        if not is_list(sul_items) then
+            give back []
+        end
+        set sul_sorted to sort(sul_items)
+        set sul_out to []
+        set sul_have to no
+        set sul_prev to ""
+        for each sul_item in sul_sorted
+            if sul_have is no or sul_item is not sul_prev then
+                append("sul_out", sul_item)
+                set sul_prev to sul_item
+                set sul_have to yes
+            end
+        end
+        give back sul_out
+    end
+
+    to sorted_lists_equal(sle_left, sle_right)
+        if not is_list(sle_left) or not is_list(sle_right) then
+            give back no
+        end
+        if length(sle_left) is not length(sle_right) then
+            give back no
+        end
+        set sle_a to sort(sle_left)
+        set sle_b to sort(sle_right)
+        set sle_i to 0
+        while sle_i < length(sle_a)
+            if sle_a[sle_i] is not sle_b[sle_i] then
+                give back no
+            end
+            set sle_i to sle_i + 1
+        end
+        give back yes
     end
 
     to byte_slice(bs_items, bs_start, bs_count)
@@ -374,17 +939,23 @@ module AppRestic
     end
 
     to derive_key(dk_password, dk_salt_hex, dk_iterations)
+        if not is_text(dk_password) or valid_salt_hex(dk_salt_hex) is no then
+            give back ""
+        end
+        if is_number(dk_iterations) is no then
+            give back ""
+        end
+        if floor(dk_iterations) is not dk_iterations then
+            give back ""
+        end
+        set dk_rounds to floor(dk_iterations)
+        if dk_rounds < MIN_HASH_ITERATIONS or dk_rounds > MAX_ITERATIONS then
+            give back ""
+        end
         set dk_password_bytes to bytes.from_text(dk_password)
         set dk_block to chain(hex.decode(dk_salt_hex), [0, 0, 0, 1])
         set dk_u to hmac_bytes(dk_password_bytes, dk_block)
         set dk_result to dk_u
-        set dk_rounds to floor(dk_iterations)
-        if dk_rounds < MIN_HASH_ITERATIONS then
-            set dk_rounds to MIN_HASH_ITERATIONS
-        end
-        if dk_rounds > MAX_ITERATIONS then
-            set dk_rounds to MAX_ITERATIONS
-        end
         set dk_i to 1
         while dk_i < dk_rounds
             set dk_u to hmac_bytes(dk_password_bytes, dk_u)
@@ -404,6 +975,12 @@ module AppRestic
     end
 
     to seal_bytes_with_nonce(sbw_master_hex, sbw_data, sbw_nonce_hex)
+        if valid_master_hex(sbw_master_hex) is no or valid_nonce_hex(sbw_nonce_hex) is no then
+            give back ""
+        end
+        if not is_list(sbw_data) then
+            give back ""
+        end
         set sbw_enc_key to hex.decode(subkey_text(sbw_master_hex, "enc"))
         set sbw_mac_key to hex.decode(subkey_text(sbw_master_hex, "mac"))
         set sbw_nonce to hex.decode(sbw_nonce_hex)
@@ -414,6 +991,9 @@ module AppRestic
 
     to open_bytes(ob_master_hex, ob_token)
         set ob_raw to []
+        if valid_master_hex(ob_master_hex) is no then
+            give back {ok: no, value: [], error: "master key is malformed"}
+        end
         if not is_text(ob_token) then
             give back {ok: no, value: [], error: "token is not valid base64"}
         end
@@ -426,6 +1006,9 @@ module AppRestic
             give back {ok: no, value: [], error: "token is too short"}
         end
         set ob_nonce to byte_slice(ob_raw, 0, 16)
+        if temp_zero_nonce_check(ob_nonce) is yes then
+            give back {ok: no, value: [], error: "nonce is malformed"}
+        end
         set ob_ciphertext to byte_slice(ob_raw, 16, length(ob_raw) - 48)
         set ob_tag to byte_slice(ob_raw, length(ob_raw) - 32, 32)
         set ob_mac_key to hex.decode(subkey_text(ob_master_hex, "mac"))
@@ -458,28 +1041,6 @@ module AppRestic
         give back text.slice(sh_value, sh_start, sh_stop - sh_start)
     end
 
-    to seal_with_nonce(swm_master_hex, swm_text, swm_nonce_hex)
-        give back seal_bytes_with_nonce(swm_master_hex, bytes.from_text(swm_text), swm_nonce_hex)
-    end
-
-    to seal(se_master_hex, se_text)
-        give back seal_with_nonce(se_master_hex, se_text, slice_hex(hash.sha256(se_text), 0, 32))
-    end
-
-    to open(op_master_hex, op_token)
-        set op_opened to open_bytes(op_master_hex, op_token)
-        if op_opened.ok is no then
-            give back {ok: no, value: nothing, error: op_opened.error}
-        end
-        set op_text to ""
-        try
-            set op_text to bytes.text(op_opened.value)
-        catch op_text_error
-            give back {ok: no, value: nothing, error: "plaintext is not valid text"}
-        end
-        give back {ok: yes, value: op_text, error: nothing}
-    end
-
     to random_hex(rh_count)
         if is_number(rh_count) is no then
             give back ""
@@ -497,6 +1058,28 @@ module AppRestic
 
     to fresh_nonce()
         give back random_hex(32)
+    end
+
+    to seal_with_nonce(swm_master_hex, swm_text, swm_nonce_hex)
+        give back seal_bytes_with_nonce(swm_master_hex, bytes.from_text(swm_text), swm_nonce_hex)
+    end
+
+    to seal(se_master_hex, se_text)
+        give back seal_with_nonce(se_master_hex, se_text, fresh_nonce())
+    end
+
+    to open(op_master_hex, op_token)
+        set op_opened to open_bytes(op_master_hex, op_token)
+        if op_opened.ok is no then
+            give back {ok: no, value: nothing, error: op_opened.error}
+        end
+        set op_text to ""
+        try
+            set op_text to bytes.text(op_opened.value)
+        catch op_text_error
+            give back {ok: no, value: nothing, error: "plaintext is not valid text"}
+        end
+        give back {ok: yes, value: op_text, error: nothing}
     end
 
     // ---- Content-defined chunking ----------------------------------------
@@ -540,6 +1123,9 @@ module AppRestic
         end
         if cbk_max < cbk_min then
             set cbk_max to cbk_min
+        end
+        if cbk_max > MAX_CHUNK_MAX then
+            set cbk_max to MAX_CHUNK_MAX
         end
         if cbk_divisor < 1 then
             set cbk_divisor to 1
@@ -623,11 +1209,207 @@ module AppRestic
 
     // ---- Store backends ---------------------------------------------------
 
+    to text_has_control_char(thc_value)
+        if not is_text(thc_value) then
+            give back yes
+        end
+        for each thc_byte in bytes.from_text(thc_value)
+            if thc_byte < 32 or thc_byte is 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to valid_s3_bucket(vsb_value)
+        if not is_text(vsb_value) then
+            give back no
+        end
+        if length(vsb_value) < 3 or length(vsb_value) > 63 then
+            give back no
+        end
+        if starts_with(vsb_value, ".") or starts_with(vsb_value, "-") or text.ends_with(vsb_value, ".") or text.ends_with(vsb_value, "-") then
+            give back no
+        end
+        if contains(vsb_value, "..") then
+            give back no
+        end
+        set vsb_i to 0
+        while vsb_i < length(vsb_value)
+            set vsb_char to text.slice(vsb_value, vsb_i, 1)
+            if contains("abcdefghijklmnopqrstuvwxyz0123456789.-", vsb_char) is no then
+                give back no
+            end
+            set vsb_i to vsb_i + 1
+        end
+        give back yes
+    end
+
+    to host_is_safe_remote(hsr_host)
+        if not is_text(hsr_host) or hsr_host is "" then
+            give back no
+        end
+        set hsr_lower to lowercase(hsr_host)
+        if text_has_control_char(hsr_lower) is yes then
+            give back no
+        end
+        if contains(hsr_lower, ":") or contains(hsr_lower, "[") or contains(hsr_lower, "]") then
+            give back no
+        end
+        if starts_with(hsr_lower, ".") or text.ends_with(hsr_lower, ".") or starts_with(hsr_lower, "-") or text.ends_with(hsr_lower, "-") or contains(hsr_lower, "..") then
+            give back no
+        end
+        set hsr_i to 0
+        while hsr_i < length(hsr_lower)
+            set hsr_char to text.slice(hsr_lower, hsr_i, 1)
+            if contains("abcdefghijklmnopqrstuvwxyz0123456789.-", hsr_char) is no then
+                give back no
+            end
+            set hsr_i to hsr_i + 1
+        end
+        if hsr_lower is "localhost" or text.ends_with(hsr_lower, ".localhost") or text.ends_with(hsr_lower, ".local") or text.ends_with(hsr_lower, ".internal") or text.ends_with(hsr_lower, ".localdomain") or text.ends_with(hsr_lower, ".home.arpa") or text.ends_with(hsr_lower, ".lan") or text.ends_with(hsr_lower, ".intranet") or text.ends_with(hsr_lower, ".corp") then
+            give back no
+        end
+        // Reject IPv4 literals in loopback, private, link-local, CGNAT,
+        // multicast, and reserved ranges. Hostnames must be multi-label.
+        set hsr_only_ip_chars to yes
+        set hsr_i to 0
+        while hsr_i < length(hsr_lower)
+            set hsr_char to text.slice(hsr_lower, hsr_i, 1)
+            if contains("0123456789.", hsr_char) is no then
+                set hsr_only_ip_chars to no
+            end
+            set hsr_i to hsr_i + 1
+        end
+        if hsr_only_ip_chars is yes then
+            set hsr_octets to split(hsr_lower, ".")
+            if length(hsr_octets) is not 4 then
+                give back no
+            end
+            set hsr_vals to []
+            for each hsr_octet in hsr_octets
+                if hsr_octet is "" then
+                    give back no
+                end
+                set hsr_octet_num to 0
+                try
+                    set hsr_octet_num to to_number(hsr_octet)
+                catch hsr_octet_error
+                    give back no
+                end
+                if is_number(hsr_octet_num) is no or floor(hsr_octet_num) is not hsr_octet_num or hsr_octet_num < 0 or hsr_octet_num > 255 then
+                    give back no
+                end
+                append("hsr_vals", floor(hsr_octet_num))
+            end
+            set hsr_a to hsr_vals[0]
+            set hsr_b to hsr_vals[1]
+            if hsr_a is 0 or hsr_a is 10 or hsr_a is 127 or hsr_a >= 224 then
+                give back no
+            end
+            if hsr_a is 169 and hsr_b is 254 then
+                give back no
+            end
+            if hsr_a is 192 and hsr_b is 168 then
+                give back no
+            end
+            if hsr_a is 172 and hsr_b >= 16 and hsr_b <= 31 then
+                give back no
+            end
+            if hsr_a is 100 and hsr_b >= 64 and hsr_b <= 127 then
+                give back no
+            end
+            if hsr_a is 198 and (hsr_b is 18 or hsr_b is 19) then
+                give back no
+            end
+            if hsr_a is 192 and hsr_b is 0 and hsr_vals[2] is 2 then
+                give back no
+            end
+            give back yes
+        end
+        if contains(hsr_lower, ".") is no then
+            give back no
+        end
+        if hsr_lower is "metadata.google.internal" or hsr_lower is "metadata" then
+            give back no
+        end
+        give back yes
+    end
+
+    to url_segments_safe(uss_text)
+        if contains(uss_text, "\\") or contains(uss_text, "?") or contains(uss_text, "#") or contains(uss_text, "@") or contains(uss_text, "%") then
+            give back no
+        end
+        if text_has_control_char(uss_text) is yes then
+            give back no
+        end
+        set uss_segments to split(uss_text, "/")
+        set uss_i to 0
+        while uss_i < length(uss_segments)
+            set uss_segment to uss_segments[uss_i]
+            if uss_segment is "." or uss_segment is ".." then
+                give back no
+            end
+            if contains(uss_segment, "..") then
+                give back no
+            end
+            if uss_segment is "" and uss_i < length(uss_segments) - 1 then
+                give back no
+            end
+            set uss_i to uss_i + 1
+        end
+        give back yes
+    end
+
+    to valid_remote_base(vrb_value)
+        if not is_text(vrb_value) then
+            give back no
+        end
+        if vrb_value is "" or trim(vrb_value) is not vrb_value then
+            give back no
+        end
+        if contains(vrb_value, " ") or contains(vrb_value, "\t") or contains(vrb_value, "\n") or contains(vrb_value, "\r") or contains(vrb_value, "%") then
+            give back no
+        end
+        if text_has_control_char(vrb_value) is yes then
+            give back no
+        end
+        set vrb_lower to lowercase(vrb_value)
+        // Only HTTPS is accepted for remote stores; cleartext HTTP and
+        // S3+HTTP endpoints are rejected to prevent credential/key exposure
+        // and unsafe transport fallback.
+        if starts_with(vrb_lower, "https://") is no then
+            give back no
+        end
+        set vrb_rest to text.slice(vrb_value, 8, length(vrb_value) - 8)
+        if vrb_rest is "" or starts_with(vrb_rest, "/") then
+            give back no
+        end
+        if url_segments_safe(vrb_rest) is no then
+            give back no
+        end
+        set vrb_host to split(vrb_rest, "/")[0]
+        if host_is_safe_remote(vrb_host) is no then
+            give back no
+        end
+        give back yes
+    end
+
     to is_directory(isd_path)
-        if not is_text(isd_path) then
+        if not is_text(isd_path) or isd_path is "" then
             give back no
         end
         if not files.exists(isd_path) then
+            give back no
+        end
+        set isd_stat to safe_lstat(isd_path)
+        if isd_stat is nothing or not is_record(isd_stat) then
+            give back no
+        end
+        if isd_stat.is_symlink is yes or isd_stat.kind is "symlink" then
+            give back no
+        end
+        if isd_stat.kind is not "directory" then
             give back no
         end
         try
@@ -652,38 +1434,51 @@ module AppRestic
             if trim(so_remote_base) is "" then
                 give back {ok: no, store: nothing, message: "Remote URI needs an endpoint or base URL."}
             end
+            if valid_remote_base(so_remote_base) is no then
+                give back {ok: no, store: nothing, message: "Remote URI has an invalid or unsafe base URL."}
+            end
             give back {ok: yes, store: {kind: "remote", base: so_remote_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
         if starts_with(so_lower, "s3://") then
             set so_s3_rest to text.slice(so_clean, 5, length(so_clean) - 5)
             set so_s3_parts to split(so_s3_rest, "/")
-            if length(so_s3_parts) < 1 or so_s3_parts[0] is "" then
-                give back {ok: no, store: nothing, message: "S3 URI needs a bucket name."}
+            if length(so_s3_parts) < 1 or so_s3_parts[0] is "" or valid_s3_bucket(so_s3_parts[0]) is no then
+                give back {ok: no, store: nothing, message: "S3 URI needs a safe bucket name."}
             end
             set so_s3_base to "https://" + so_s3_parts[0] + ".s3.amazonaws.com"
             if length(so_s3_parts) > 1 then
                 set so_s3_key to join(skip(so_s3_parts, 1), "/")
                 if so_s3_key is not "" then
+                    if url_segments_safe(so_s3_key) is no then
+                        give back {ok: no, store: nothing, message: "S3 URI contains an unsafe object prefix."}
+                    end
                     set so_s3_base to so_s3_base + "/" + so_s3_key
                 end
+            end
+            if valid_remote_base(so_s3_base) is no then
+                give back {ok: no, store: nothing, message: "S3 URI maps to an invalid base URL."}
             end
             give back {ok: yes, store: {kind: "remote", base: so_s3_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
         if starts_with(so_lower, "s3+http://") then
-            set so_s3h_base to text.slice(so_clean, 10, length(so_clean) - 10)
-            if trim(so_s3h_base) is "" then
-                give back {ok: no, store: nothing, message: "S3-compatible URI needs an endpoint host and bucket."}
-            end
-            give back {ok: yes, store: {kind: "remote", base: "http://" + so_s3h_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            give back {ok: no, store: nothing, message: "S3-compatible URI must use s3+https://; cleartext endpoints are refused."}
         end
         if starts_with(so_lower, "s3+https://") then
-            set so_s3s_base to text.slice(so_clean, 11, length(so_clean) - 11)
-            if trim(so_s3s_base) is "" then
-                give back {ok: no, store: nothing, message: "S3-compatible URI needs an endpoint host and bucket."}
+            set so_s3s_rest to text.slice(so_clean, 11, length(so_clean) - 11)
+            set so_s3s_base to "https://" + so_s3s_rest
+            set so_s3s_parts to split(so_s3s_rest, "/")
+            if trim(so_s3s_rest) is "" or length(so_s3s_parts) < 2 or valid_remote_base(so_s3s_base) is no then
+                give back {ok: no, store: nothing, message: "S3-compatible URI needs a safe endpoint host and bucket."}
             end
-            give back {ok: yes, store: {kind: "remote", base: "https://" + so_s3s_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            give back {ok: yes, store: {kind: "remote", base: so_s3s_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
-        if starts_with(so_lower, "http://") or starts_with(so_lower, "https://") then
+        if starts_with(so_lower, "http://") then
+            give back {ok: no, store: nothing, message: "Remote URI must use https://; cleartext http:// is refused."}
+        end
+        if starts_with(so_lower, "https://") then
+            if valid_remote_base(so_clean) is no then
+                give back {ok: no, store: nothing, message: "Remote URI has an invalid or unsafe base URL."}
+            end
             give back {ok: yes, store: {kind: "remote", base: so_clean, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
         end
         if starts_with(so_lower, "local:") then
@@ -711,6 +1506,9 @@ module AppRestic
         if trim(ors_base) is "" then
             give back {ok: no, store: nothing, message: "Remote store base URL must be non-empty text."}
         end
+        if valid_remote_base(ors_base) is no then
+            give back {ok: no, store: nothing, message: "Remote store base URL is invalid or unsafe."}
+        end
         set ors_store to {kind: "remote", base: ors_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}
         if ors_mirror_uri is not nothing and ors_mirror_uri is not "" then
             set ors_mirror to store_open(ors_mirror_uri)
@@ -723,6 +1521,9 @@ module AppRestic
     end
 
     to store_key_path(skp_store, skp_key)
+        if not is_record(skp_store) or is_safe_component(skp_key) is no then
+            give back ""
+        end
         if skp_store.root is "" then
             give back skp_key
         end
@@ -733,83 +1534,364 @@ module AppRestic
     end
 
     to remote_url(ru_base, ru_key)
-        if ends_with(ru_base, "/") then
+        if valid_remote_base(ru_base) is no then
+            give back ""
+        end
+        set ru_key_ok to is_safe_component(ru_key)
+        if ru_key_ok is no and is_text(ru_key) and starts_with(ru_key, "delete/") then
+            set ru_key_ok to is_safe_component(text.slice(ru_key, 7, length(ru_key) - 7))
+        end
+        if ru_key_ok is no then
+            give back ""
+        end
+        if starts_with(ru_base, "/") or text.slice(ru_base, length(ru_base) - 1, 1) is "/" then
             give back ru_base + ru_key
         end
         give back ru_base + "/" + ru_key
     end
 
-    to store_get(sg_store, sg_key)
-        if sg_store.kind is "remote" then
-            if sg_store.mirror is not nothing then
-                give back store_get(sg_store.mirror, sg_key)
-            end
+    to safe_local_read(slr_path, slr_max)
+        if not is_text(slr_path) or slr_path is "" then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Repository path is unsafe."}
+        end
+        set slr_stat to safe_lstat(slr_path)
+        if slr_stat is nothing or not is_record(slr_stat) then
+            give back {ok: yes, found: no, text: "", oversized: no, message: ""}
+        end
+        if slr_stat.is_symlink is yes or slr_stat.kind is "symlink" then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Refusing to read repository symlink " + slr_path + "."}
+        end
+        if slr_stat.kind is not "file" then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Refusing to read non-file repository object " + slr_path + "."}
+        end
+        if is_number(slr_stat.size) is no or floor(slr_stat.size) is not slr_stat.size or slr_stat.size < 0 then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Cannot determine repository object size for " + slr_path + "."}
+        end
+        set slr_size to floor(slr_stat.size)
+        if is_number(slr_max) and slr_size > floor(slr_max) then
+            give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
+        end
+        set slr_pre_real to path_real_text(slr_path)
+        if slr_pre_real is "" then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Cannot resolve repository object " + slr_path + "."}
+        end
+        if path_same_file_text(slr_path, slr_pre_real) is no then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Repository object identity is unstable: " + slr_path + "."}
+        end
+        set slr_handle to nothing
+        try
+            set slr_handle to files.open_lines(slr_path)
+        catch slr_open_error
+            give back {ok: no, found: no, text: "", oversized: no, message: "Cannot read " + slr_path + "."}
+        end
+        if slr_handle is nothing then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Cannot read " + slr_path + "."}
+        end
+        set slr_fds to []
+        try
+            set slr_fds to path.list("/proc/self/fd")
+        catch slr_fd_error
             try
-                set sg_body to network.get(remote_url(sg_store.base, sg_key))
-                if sg_body is "" then
-                    give back {ok: yes, found: no, text: "", message: ""}
+                files.close(slr_handle)
+            catch slr_close_error
+            end
+            give back {ok: no, found: no, text: "", oversized: no, message: "Cannot pin repository object descriptor for " + slr_path + "."}
+        end
+        set slr_fd_path to ""
+        for each slr_fd_entry in slr_fds
+            set slr_candidate to "/proc/self/fd/" + to_text(slr_fd_entry)
+            if path_real_text(slr_candidate) is slr_pre_real then
+                if path_same_file_text(slr_candidate, slr_pre_real) is yes then
+                    set slr_fd_path to slr_candidate
                 end
-                give back {ok: yes, found: yes, text: sg_body, message: ""}
-            catch sg_error
-                give back {ok: no, found: no, text: "", message: "Remote read failed for " + sg_key + "."}
             end
         end
-        if is_safe_component(sg_key) is no then
-            give back {ok: no, found: no, text: "", message: "Repository key is not a safe local object name."}
+        if slr_fd_path is "" then
+            try
+                files.close(slr_handle)
+            catch slr_close_error
+            end
+            give back {ok: no, found: no, text: "", oversized: no, message: "Cannot pin repository object descriptor for " + slr_path + "."}
         end
-        set sg_path to store_key_path(sg_store, sg_key)
-        if files.exists(sg_path) is no then
+        if path_real_text(slr_fd_path) is not slr_pre_real or path_same_file_text(slr_fd_path, slr_pre_real) is no or path_real_text(slr_path) is not slr_pre_real then
+            try
+                files.close(slr_handle)
+            catch slr_close_error
+            end
+            give back {ok: no, found: no, text: "", oversized: no, message: "Repository object changed during open: " + slr_path + "."}
+        end
+        set slr_text to ""
+        set slr_read_ok to yes
+        try
+            set slr_text to files.read(slr_fd_path)
+        catch slr_read_error
+            set slr_read_ok to no
+        end
+        set slr_post_fd_real to path_real_text(slr_fd_path)
+        set slr_post_fd_same to path_same_file_text(slr_fd_path, slr_pre_real)
+        set slr_post_path_real to path_real_text(slr_path)
+        set slr_post_path_same to path_same_file_text(slr_path, slr_pre_real)
+        set slr_post_stat to safe_lstat(slr_path)
+        try
+            files.close(slr_handle)
+        catch slr_close_error
+        end
+        if slr_read_ok is no then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Cannot read " + slr_path + "."}
+        end
+        if slr_post_fd_real is not slr_pre_real or slr_post_fd_same is no then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Pinned repository object descriptor changed during read: " + slr_path + "."}
+        end
+        if slr_post_path_real is not slr_pre_real or slr_post_path_same is no then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Repository object changed during read: " + slr_path + "."}
+        end
+        if slr_post_stat is nothing or not is_record(slr_post_stat) or slr_post_stat.is_symlink is yes or slr_post_stat.kind is not "file" then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Repository object became unsafe during read: " + slr_path + "."}
+        end
+        if is_number(slr_post_stat.size) is no or floor(slr_post_stat.size) is not slr_post_stat.size or floor(slr_post_stat.size) is not slr_size then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Repository object size changed during read: " + slr_path + "."}
+        end
+        set slr_byte_len to length(bytes.from_text(slr_text))
+        if slr_byte_len is not slr_size then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Repository object payload size changed during read: " + slr_path + "."}
+        end
+        if is_number(slr_max) and slr_byte_len > floor(slr_max) then
+            give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
+        end
+        give back {ok: yes, found: yes, text: slr_text, oversized: no, message: ""}
+    end
+
+    to safe_local_write_staged(slw_path, slw_text)
+        if is_symlink_path(slw_path) is yes then
+            give back {ok: no, message: "Refusing to write repository symlink " + slw_path + "."}
+        end
+        set slw_tmp to slw_path + ".pending-" + random_hex(8)
+        set slw_created to no
+        try
+            set slw_created to files.create_exclusive(slw_tmp, slw_text)
+        catch slw_create_error
+            give back {ok: no, message: "Cannot stage write " + slw_path + "."}
+        end
+        if slw_created is no then
+            give back {ok: no, message: "Cannot stage write " + slw_path + " (staging object already exists)."}
+        end
+        set slw_ok to no
+        set slw_stage to "verify staged"
+        set slw_tmp_stat to safe_lstat(slw_tmp)
+        if slw_tmp_stat is nothing or not is_record(slw_tmp_stat) or slw_tmp_stat.is_symlink is yes or slw_tmp_stat.kind is not "file" then
+            set slw_stage to "reject unsafe staged object"
+        else
+            set slw_tmp_text to ""
+            set slw_read_ok to no
+            try
+                set slw_tmp_text to files.read(slw_tmp)
+                set slw_read_ok to yes
+            catch slw_read_error
+                set slw_read_ok to no
+            end
+            if slw_read_ok is no or slw_tmp_text is not slw_text then
+                set slw_stage to "verify staged contents"
+            else if is_symlink_path(slw_path) is yes then
+                set slw_stage to "reject destination symlink"
+            else
+                set slw_stage to "rename"
+                set slw_renamed to no
+                try
+                    files.rename(slw_tmp, slw_path)
+                    set slw_renamed to yes
+                catch slw_rename_error
+                    set slw_renamed to no
+                end
+                if slw_renamed is yes then
+                    set slw_stage to "verify committed object"
+                    set slw_committed to safe_local_read(slw_path, length(bytes.from_text(slw_text)) + 1)
+                    if slw_committed.ok is yes and slw_committed.found is yes and slw_committed.text is slw_text then
+                        set slw_ok to yes
+                    end
+                end
+            end
+        end
+        if slw_ok is yes then
+            give back {ok: yes, message: ""}
+        end
+        set slw_tmp_stat to safe_lstat(slw_tmp)
+        if slw_tmp_stat is not nothing then
+            try
+                files.delete(slw_tmp)
+            catch slw_cleanup_error
+            end
+        end
+        give back {ok: no, message: "Cannot atomically " + slw_stage + " " + slw_path + "."}
+    end
+
+    to store_get_capped(sgc_store, sgc_key, sgc_max)
+        if is_record(sgc_store) and sgc_store.kind is "local" then
+            set sgc_path to store_key_path(sgc_store, sgc_key)
+            if sgc_path is not "" then
+                set sgc_pre_stat to safe_lstat(sgc_path)
+                if sgc_pre_stat is not nothing and is_record(sgc_pre_stat) then
+                    if is_number(sgc_pre_stat.size) and floor(sgc_pre_stat.size) > floor(sgc_max) then
+                        give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
+                    end
+                end
+            end
+        end
+        set sgc_read to store_get(sgc_store, sgc_key)
+        if sgc_read.ok is yes and sgc_read.found is yes and is_text(sgc_read.text) then
+            if length(bytes.from_text(sgc_read.text)) > floor(sgc_max) then
+                give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
+            end
+        end
+        give back sgc_read
+    end
+
+    to remote_get_raw(rgr_store, rgr_key)
+        if not is_record(rgr_store) or rgr_store.kind is not "remote" or is_safe_component(rgr_key) is no then
+            give back {ok: no, found: no, text: "", message: "Remote repository key is unsafe."}
+        end
+        set rgr_url to remote_url(rgr_store.base, rgr_key)
+        if rgr_url is "" then
+            give back {ok: no, found: no, text: "", message: "Remote repository key is unsafe."}
+        end
+        set rgr_body to ""
+        try
+            set rgr_body to network.get(rgr_url)
+        catch rgr_error
+            give back {ok: no, found: no, text: "", message: "Remote read failed for " + rgr_key + "."}
+        end
+        if not is_text(rgr_body) then
+            give back {ok: no, found: no, text: "", message: "Remote read failed for " + rgr_key + "."}
+        end
+        if length(bytes.from_text(rgr_body)) > MAX_SNAPSHOT_BYTES then
+            give back {ok: yes, found: yes, text: "", oversized: yes, message: "Remote repository object exceeds the maximum supported size."}
+        end
+        if rgr_body is "" then
             give back {ok: yes, found: no, text: "", message: ""}
         end
-        try
-            give back {ok: yes, found: yes, text: files.read(sg_path), message: ""}
-        catch sg_read_error
-            give back {ok: no, found: no, text: "", message: "Cannot read " + sg_path + "."}
+        give back {ok: yes, found: yes, text: rgr_body, message: ""}
+    end
+
+    to remote_put_raw(rpr_store, rpr_key, rpr_text)
+        if not is_record(rpr_store) or rpr_store.kind is not "remote" or is_safe_component(rpr_key) is no then
+            give back {ok: no, message: "Remote repository key is unsafe."}
         end
+        set rpr_url to remote_url(rpr_store.base, rpr_key)
+        if rpr_url is "" then
+            give back {ok: no, message: "Remote repository key is unsafe."}
+        end
+        try
+            network.post(rpr_url, rpr_text)
+        catch rpr_error
+            give back {ok: no, message: "Remote write failed for " + rpr_key + "."}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to remote_delete_raw(rdr_store, rdr_key)
+        if not is_record(rdr_store) or rdr_store.kind is not "remote" or is_safe_component(rdr_key) is no then
+            give back {ok: no, removed: no, message: "Remote repository key is unsafe."}
+        end
+        set rdr_url to remote_url(rdr_store.base, "delete/" + rdr_key)
+        if rdr_url is "" then
+            give back {ok: no, removed: no, message: "Remote repository key is unsafe."}
+        end
+        try
+            network.post(rdr_url, "")
+        catch rdr_error
+            give back {ok: no, removed: no, message: "Remote delete failed for " + rdr_key + "."}
+        end
+        give back {ok: yes, removed: yes, message: ""}
+    end
+
+    to store_get(sg_store, sg_key)
+        if not is_record(sg_store) or is_safe_component(sg_key) is no then
+            give back {ok: no, found: no, text: "", message: "Repository key is not a safe object name."}
+        end
+        if sg_store.kind is "remote" then
+            set sg_primary to remote_get_raw(sg_store, sg_key)
+            if sg_primary.ok is yes then
+                give back sg_primary
+            end
+            if sg_store.mirror is not nothing then
+                set sg_mirrored to store_get(sg_store.mirror, sg_key)
+                if sg_mirrored.ok is yes then
+                    if sg_mirrored.found is yes then
+                        give back {ok: yes, found: yes, text: sg_mirrored.text, message: "Remote read failed; using local mirror. " + sg_primary.message}
+                    end
+                    give back sg_mirrored
+                end
+            end
+            give back sg_primary
+        end
+        set sg_path to store_key_path(sg_store, sg_key)
+        if sg_path is "" then
+            give back {ok: no, found: no, text: "", message: "Repository key is not a safe local object name."}
+        end
+        give back safe_local_read(sg_path, MAX_SNAPSHOT_BYTES)
     end
 
     to store_put(sp_store, sp_key, sp_text)
-        if sp_store.kind is "remote" then
-            if sp_store.mirror is not nothing then
-                give back store_put(sp_store.mirror, sp_key, sp_text)
-            end
-            try
-                network.post(remote_url(sp_store.base, sp_key), sp_text)
-                give back {ok: yes, message: ""}
-            catch sp_remote_error
-                give back {ok: no, message: "Remote write failed for " + sp_key + "."}
-            end
+        if not is_record(sp_store) or is_safe_component(sp_key) is no then
+            give back {ok: no, message: "Repository key is not a safe object name."}
         end
-        if is_safe_component(sp_key) is no then
-            give back {ok: no, message: "Repository key is not a safe local object name."}
+        if not is_text(sp_text) then
+            give back {ok: no, message: "Repository object content must be text."}
+        end
+        if sp_store.kind is "remote" then
+            set sp_remote to remote_put_raw(sp_store, sp_key, sp_text)
+            if sp_store.mirror is nothing then
+                give back sp_remote
+            end
+            set sp_mirror to store_put(sp_store.mirror, sp_key, sp_text)
+            if sp_mirror.ok is no then
+                if sp_remote.ok is yes then
+                    give back {ok: no, message: sp_mirror.message}
+                end
+                give back {ok: no, message: sp_mirror.message + " Remote write also failed: " + sp_remote.message}
+            end
+            if sp_remote.ok is yes then
+                give back {ok: yes, message: ""}
+            end
+            give back {ok: yes, remote_ok: no, message: "Remote write failed; local mirror updated. " + sp_remote.message}
         end
         set sp_path to store_key_path(sp_store, sp_key)
-        try
-            files.write(sp_path, sp_text)
-            give back {ok: yes, message: ""}
-        catch sp_write_error
-            give back {ok: no, message: "Cannot write " + sp_path + "."}
+        if sp_path is "" then
+            give back {ok: no, message: "Repository key is not a safe local object name."}
         end
+        give back safe_local_write_staged(sp_path, sp_text)
     end
 
     to store_delete(sd_store, sd_key)
-        if sd_store.kind is "remote" then
-            if sd_store.mirror is not nothing then
-                give back store_delete(sd_store.mirror, sd_key)
-            end
-            try
-                network.post(remote_url(sd_store.base, "delete/" + sd_key), "")
-                give back {ok: yes, removed: yes, message: ""}
-            catch sd_remote_error
-                give back {ok: no, removed: no, message: "Remote delete failed for " + sd_key + "."}
-            end
+        if not is_record(sd_store) or is_safe_component(sd_key) is no then
+            give back {ok: no, removed: no, message: "Repository key is not a safe object name."}
         end
-        if is_safe_component(sd_key) is no then
-            give back {ok: no, removed: no, message: "Repository key is not a safe local object name."}
+        if sd_store.kind is "remote" then
+            set sd_remote to remote_delete_raw(sd_store, sd_key)
+            if sd_store.mirror is nothing then
+                give back sd_remote
+            end
+            set sd_mirror to store_delete(sd_store.mirror, sd_key)
+            if sd_mirror.ok is no then
+                give back {ok: no, removed: no, message: sd_mirror.message}
+            end
+            if sd_remote.ok is yes then
+                give back sd_mirror
+            end
+            give back {ok: yes, removed: sd_mirror.removed, remote_ok: no, message: "Remote delete failed; local mirror updated. " + sd_remote.message}
         end
         set sd_path to store_key_path(sd_store, sd_key)
-        if files.exists(sd_path) is no then
+        if sd_path is "" then
+            give back {ok: no, removed: no, message: "Repository key is not a safe local object name."}
+        end
+        if is_symlink_path(sd_path) is yes then
+            give back {ok: no, removed: no, message: "Refusing to delete repository symlink " + sd_path + "."}
+        end
+        set sd_stat to safe_lstat(sd_path)
+        if sd_stat is nothing then
             give back {ok: yes, removed: no, message: ""}
+        end
+        if not is_record(sd_stat) or sd_stat.is_symlink is yes then
+            give back {ok: no, removed: no, message: "Refusing to delete unsafe repository object " + sd_path + "."}
         end
         try
             files.delete(sd_path)
@@ -819,34 +1901,182 @@ module AppRestic
         end
     end
 
+    to store_put_exclusive(pe_store, pe_key, pe_text)
+        if not is_record(pe_store) or is_safe_component(pe_key) is no then
+            give back {ok: no, message: "Repository key is not a safe object name."}
+        end
+        if not is_text(pe_text) then
+            give back {ok: no, message: "Repository object content must be text."}
+        end
+        if pe_store.kind is "remote" then
+            if pe_store.mirror is not nothing then
+                set pe_mirror to store_put_exclusive(pe_store.mirror, pe_key, pe_text)
+                if pe_mirror.ok is no then
+                    give back pe_mirror
+                end
+                set pe_remote to remote_get_raw(pe_store, pe_key)
+                if pe_remote.ok is no then
+                    give back {ok: yes, remote_ok: no, message: "Local mirror claimed key; remote verification failed. " + pe_remote.message}
+                end
+                if pe_remote.found is yes then
+                    set pe_rollback to store_delete(pe_store.mirror, pe_key)
+                    if pe_rollback.ok is no then
+                        give back {ok: no, message: "Remote key already exists and mirror rollback failed: " + pe_rollback.message}
+                    end
+                    give back {ok: no, message: "Remote repository key already exists: " + pe_key + "."}
+                end
+                set pe_remote_write to remote_put_raw(pe_store, pe_key, pe_text)
+                if pe_remote_write.ok is no then
+                    give back {ok: yes, remote_ok: no, message: "Local mirror claimed key; remote write failed. " + pe_remote_write.message}
+                end
+                set pe_remote_check to remote_get_raw(pe_store, pe_key)
+                if pe_remote_check.ok is yes and pe_remote_check.found is yes and pe_remote_check.text is pe_text then
+                    give back {ok: yes, message: ""}
+                end
+                give back {ok: no, message: "Remote exclusive write verification failed for " + pe_key + "."}
+            end
+            // Core exposes no conditional remote put.  Fail closed if the key
+            // already exists or cannot be read, then write and verify content.
+            set pe_existing to remote_get_raw(pe_store, pe_key)
+            if pe_existing.ok is no then
+                give back {ok: no, message: "Cannot verify remote absence for " + pe_key + ": " + pe_existing.message}
+            end
+            if pe_existing.found is yes then
+                give back {ok: no, message: "Repository key already exists: " + pe_key + "."}
+            end
+            set pe_remote_write to remote_put_raw(pe_store, pe_key, pe_text)
+            if pe_remote_write.ok is no then
+                give back pe_remote_write
+            end
+            set pe_remote_after to remote_get_raw(pe_store, pe_key)
+            if pe_remote_after.ok is no or pe_remote_after.found is no or pe_remote_after.text is not pe_text then
+                give back {ok: no, message: "Remote exclusive write readback verification failed for " + pe_key + "."}
+            end
+            give back {ok: yes, message: ""}
+        end
+        set pe_path to store_key_path(pe_store, pe_key)
+        if pe_path is "" then
+            give back {ok: no, message: "Repository key is not a safe local object name."}
+        end
+        if is_symlink_path(pe_path) is yes then
+            give back {ok: no, message: "Refusing to create lock through a symlink " + pe_path + "."}
+        end
+        set pe_created to no
+        try
+            set pe_created to files.create_exclusive(pe_path, pe_text)
+        catch pe_create_error
+            give back {ok: no, message: "Cannot exclusively create " + pe_path + "."}
+        end
+        if pe_created is not yes then
+            give back {ok: no, message: "Repository key already exists: " + pe_key + "."}
+        end
+        set pe_readback to safe_local_read(pe_path, length(bytes.from_text(pe_text)) + 1)
+        if pe_readback.ok is no or pe_readback.found is no or pe_readback.text is not pe_text then
+            try
+                files.delete(pe_path)
+            catch pe_cleanup_error
+                give back {ok: no, message: "Cannot verify " + pe_path + " and rollback cleanup failed."}
+            end
+            give back {ok: no, message: "Cannot verify exclusively written " + pe_path + "."}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to store_put_atomic(spa_store, spa_key, spa_text)
+        if not is_record(spa_store) or is_safe_component(spa_key) is no then
+            give back {ok: no, message: "Repository key is not a safe object name."}
+        end
+        if not is_text(spa_text) then
+            give back {ok: no, message: "Repository object content must be text."}
+        end
         set spa_tmp_key to spa_key + ".pending-" + random_hex(8)
         if spa_store.kind is "remote" then
-            set spa_first to store_put(spa_store, spa_tmp_key, spa_text)
-            if spa_first.ok is no then
-                give back spa_first
+            set spa_first to remote_put_raw(spa_store, spa_tmp_key, spa_text)
+            set spa_second to nothing
+            set spa_cleanup to nothing
+            if spa_first.ok is yes then
+                set spa_second to remote_put_raw(spa_store, spa_key, spa_text)
+                set spa_cleanup to remote_delete_raw(spa_store, spa_tmp_key)
             end
-            set spa_second to store_put(spa_store, spa_key, spa_text)
-            store_delete(spa_store, spa_tmp_key)
-            give back spa_second
-        end
-        if is_safe_component(spa_key) is no then
-            give back {ok: no, message: "Repository key is not a safe local object name."}
+            set spa_remote_ok to yes
+            set spa_remote_msg to ""
+            if spa_first.ok is no then
+                set spa_remote_ok to no
+                set spa_remote_msg to spa_first.message
+            else if spa_second.ok is no then
+                set spa_remote_ok to no
+                set spa_remote_msg to spa_second.message
+            else if spa_cleanup.ok is no then
+                set spa_remote_ok to no
+                set spa_remote_msg to "Remote atomic write cleanup failed for " + spa_key + ": " + spa_cleanup.message
+            end
+            if spa_store.mirror is nothing then
+                if spa_remote_ok is yes then
+                    give back {ok: yes, message: ""}
+                end
+                give back {ok: no, message: spa_remote_msg}
+            end
+            set spa_mirror to store_put_atomic(spa_store.mirror, spa_key, spa_text)
+            if spa_mirror.ok is no then
+                give back spa_mirror
+            end
+            if spa_remote_ok is yes then
+                give back {ok: yes, message: ""}
+            end
+            give back {ok: yes, remote_ok: no, message: "Remote atomic write failed; local mirror updated. " + spa_remote_msg}
         end
         set spa_path to store_key_path(spa_store, spa_key)
         set spa_tmp_path to store_key_path(spa_store, spa_tmp_key)
+        if spa_path is "" or spa_tmp_path is "" then
+            give back {ok: no, message: "Repository key is not a safe local object name."}
+        end
+        if is_symlink_path(spa_path) is yes or is_symlink_path(spa_tmp_path) is yes then
+            give back {ok: no, message: "Refusing atomic write through a repository symlink for " + spa_key + "."}
+        end
+        set spa_stage to "write"
+        set spa_created to no
         try
-            files.write(spa_tmp_path, spa_text)
-            files.rename(spa_tmp_path, spa_path)
-            give back {ok: yes, message: ""}
-        catch spa_atomic_error
+            set spa_created to files.create_exclusive(spa_tmp_path, spa_text)
+        catch spa_create_error
+            give back {ok: no, message: "Cannot atomically write " + spa_path + "."}
+        end
+        if spa_created is no then
+            give back {ok: no, message: "Cannot atomically write " + spa_path + " (staging object already exists)."}
+        end
+        set spa_verified to safe_local_read(spa_tmp_path, length(bytes.from_text(spa_text)) + 1)
+        if spa_verified.ok is no or spa_verified.found is no or spa_verified.text is not spa_text then
+            set spa_stage to "verify staged write"
             try
                 files.delete(spa_tmp_path)
             catch spa_cleanup_error
-                store_delete(spa_store, spa_tmp_key)
+                give back {ok: no, message: "Cannot atomically verify " + spa_path + ". Temporary file cleanup also failed."}
             end
-            give back store_put(spa_store, spa_key, spa_text)
+            give back {ok: no, message: "Cannot atomically verify " + spa_path + "."}
         end
+        set spa_renamed to no
+        try
+            files.rename(spa_tmp_path, spa_path)
+            set spa_renamed to yes
+        catch spa_rename_error
+            set spa_renamed to no
+        end
+        if spa_renamed is yes then
+            set spa_committed to safe_local_read(spa_path, length(bytes.from_text(spa_text)) + 1)
+            if spa_committed.ok is yes and spa_committed.found is yes and spa_committed.text is spa_text then
+                give back {ok: yes, message: ""}
+            end
+            give back {ok: no, message: "Cannot verify atomically committed " + spa_path + "."}
+        end
+        set spa_cleanup_note to ""
+        set spa_tmp_stat to safe_lstat(spa_tmp_path)
+        if spa_tmp_stat is not nothing then
+            try
+                files.delete(spa_tmp_path)
+            catch spa_cleanup_error
+                set spa_cleanup_note to " Temporary file cleanup also failed."
+            end
+        end
+        give back {ok: no, message: "Cannot atomically rename " + spa_path + "." + spa_cleanup_note}
     end
 
     to store_has(sh_store, sh_key)
@@ -887,16 +2117,99 @@ module AppRestic
     to store_clear(sc_store)
         set sc_listed to store_list(sc_store, "")
         if sc_listed.ok is no then
-            give back {ok: no, removed: 0, message: sc_listed.message}
+            give back {ok: no, removed: 0, errors: [sc_listed.message], message: sc_listed.message}
         end
         set sc_removed to 0
+        set sc_errors to []
         for each sc_key in sc_listed.keys
             set sc_deleted to store_delete(sc_store, sc_key)
             if sc_deleted.ok is yes and sc_deleted.removed is yes then
                 set sc_removed to sc_removed + 1
+            else if sc_deleted.ok is no then
+                append("sc_errors", sc_deleted.message)
             end
         end
+        if length(sc_errors) > 0 then
+            give back {ok: no, removed: sc_removed, errors: sc_errors, message: join(sc_errors, " ")}
+        end
         give back {ok: yes, removed: sc_removed, message: ""}
+    end
+
+    to is_repo_owned_key(iro_key)
+        if not is_text(iro_key) or iro_key is "" then
+            give back no
+        end
+        if iro_key is CONFIG_KEY or iro_key is INDEX_KEY or iro_key is SNAPSHOTS_KEY or iro_key is LOCK_KEY or iro_key is INDEX_PENDING_KEY or iro_key is SNAPSHOTS_PENDING_KEY then
+            give back yes
+        end
+        if starts_with(iro_key, "chunk-") then
+            if is_valid_id(text.slice(iro_key, 6, length(iro_key) - 6)) then
+                give back yes
+            end
+        end
+        if starts_with(iro_key, PACK_PREFIX) then
+            if is_valid_id(text.slice(iro_key, length(PACK_PREFIX), length(iro_key) - length(PACK_PREFIX))) then
+                give back yes
+            end
+        end
+        if starts_with(iro_key, "snapshot-") then
+            if is_valid_id(text.slice(iro_key, 9, length(iro_key) - 9)) then
+                give back yes
+            end
+        end
+        if starts_with(iro_key, UPLOAD_META_PREFIX) then
+            if is_safe_component(text.slice(iro_key, length(UPLOAD_META_PREFIX), length(iro_key) - length(UPLOAD_META_PREFIX))) then
+                give back yes
+            end
+        end
+        if starts_with(iro_key, UPLOAD_PART_PREFIX) then
+            if is_safe_component(text.slice(iro_key, length(UPLOAD_PART_PREFIX), length(iro_key) - length(UPLOAD_PART_PREFIX))) then
+                give back yes
+            end
+        end
+        if starts_with(iro_key, CONFIG_KEY + ".pending-") then
+            if length(iro_key) is length(CONFIG_KEY + ".pending-") + 8 then
+                if is_hex_text(text.slice(iro_key, length(iro_key) - 8, 8), 8) then
+                    give back yes
+                end
+            end
+        end
+        if starts_with(iro_key, INDEX_KEY + ".pending-") then
+            if length(iro_key) is length(INDEX_KEY + ".pending-") + 8 then
+                if is_hex_text(text.slice(iro_key, length(iro_key) - 8, 8), 8) then
+                    give back yes
+                end
+            end
+        end
+        if starts_with(iro_key, SNAPSHOTS_KEY + ".pending-") then
+            if length(iro_key) is length(SNAPSHOTS_KEY + ".pending-") + 8 then
+                if is_hex_text(text.slice(iro_key, length(iro_key) - 8, 8), 8) then
+                    give back yes
+                end
+            end
+        end
+        if starts_with(iro_key, LOCK_KEY + ".pending-") then
+            if length(iro_key) is length(LOCK_KEY + ".pending-") + 8 then
+                if is_hex_text(text.slice(iro_key, length(iro_key) - 8, 8), 8) then
+                    give back yes
+                end
+            end
+        end
+        if starts_with(iro_key, INDEX_PENDING_KEY + ".pending-") then
+            if length(iro_key) is length(INDEX_PENDING_KEY + ".pending-") + 8 then
+                if is_hex_text(text.slice(iro_key, length(iro_key) - 8, 8), 8) then
+                    give back yes
+                end
+            end
+        end
+        if starts_with(iro_key, SNAPSHOTS_PENDING_KEY + ".pending-") then
+            if length(iro_key) is length(SNAPSHOTS_PENDING_KEY + ".pending-") + 8 then
+                if is_hex_text(text.slice(iro_key, length(iro_key) - 8, 8), 8) then
+                    give back yes
+                end
+            end
+        end
+        give back no
     end
 
     // ---- Repository metadata and lifecycle --------------------------------
@@ -948,7 +2261,7 @@ module AppRestic
         if not is_text(im_master) then
             give back ""
         end
-        if length(im_master) < 2 or is_hex_string(im_master) is no then
+        if valid_master_hex(im_master) is no then
             give back ""
         end
         give back hmac_hex(hex.decode(im_master), bytes.from_text("app-restic:index-mac:" + json.stringify(index_payload(im_index))))
@@ -984,7 +2297,7 @@ module AppRestic
         if not is_text(sm_master) then
             give back ""
         end
-        if length(sm_master) < 2 or is_hex_string(sm_master) is no then
+        if valid_master_hex(sm_master) is no then
             give back ""
         end
         give back hmac_hex(hex.decode(sm_master), bytes.from_text("app-restic:snapshots-mac:" + json.stringify({version: FORMAT_VERSION, ids: sm_ids})))
@@ -1016,7 +2329,7 @@ module AppRestic
         if not is_text(cm_master) then
             give back ""
         end
-        if length(cm_master) < 2 or is_hex_string(cm_master) is no then
+        if valid_master_hex(cm_master) is no then
             give back ""
         end
         give back hmac_hex(hex.decode(cm_master), bytes.from_text("app-restic:config-mac:" + json.stringify(config_payload(cm_config))))
@@ -1095,23 +2408,23 @@ module AppRestic
             give back {ok: no, repo: nothing, code: "already_exists", message: "Repository already exists."}
         end
         set ir_salt to option_get(ir_options, "salt", random_hex(32))
-        if is_hex_string(ir_salt) is no then
-            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Salt must be an even-length hexadecimal string."}
+        if valid_salt_hex(ir_salt) is no then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Salt must be a hexadecimal string of " + to_text(MIN_SALT_HEX) + "-" + to_text(MAX_SALT_HEX) + " characters."}
         end
         set ir_iterations_raw to option_get(ir_options, "iterations", DEFAULT_ITERATIONS)
         if is_number(ir_iterations_raw) is no then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations must be a number."}
         end
-        set ir_iterations to floor(ir_iterations_raw)
-        if ir_iterations < MIN_HASH_ITERATIONS then
-            set ir_iterations to MIN_HASH_ITERATIONS
+        if floor(ir_iterations_raw) is not ir_iterations_raw then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations must be a whole number."}
         end
-        if ir_iterations > MAX_ITERATIONS then
-            set ir_iterations to MAX_ITERATIONS
+        set ir_iterations to floor(ir_iterations_raw)
+        if ir_iterations < MIN_HASH_ITERATIONS or ir_iterations > MAX_ITERATIONS then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations are outside the supported range (" + to_text(MIN_HASH_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + ")."}
         end
         set ir_master to option_get(ir_options, "master_key", random_hex(64))
-        if is_hex_string(ir_master) is no then
-            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Master key must be an even-length hexadecimal string."}
+        if valid_master_hex(ir_master) is no then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Master key must be a 64-character hexadecimal string."}
         end
         set ir_chunker_checked to normalize_chunker(option_get(ir_options, "chunker", default_chunker()))
         if ir_chunker_checked.ok is no then
@@ -1119,9 +2432,17 @@ module AppRestic
         end
         set ir_chunker to ir_chunker_checked.chunker
         set ir_created to option_get(ir_options, "created", time.now().seconds)
+        if is_number(ir_created) is no then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Created time must be a non-negative whole number."}
+        end
+        if floor(ir_created) is not ir_created or ir_created < 0 then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Created time must be a non-negative whole number."}
+        end
         set ir_kek to derive_key(ir_password, ir_salt, ir_iterations)
-        set ir_key_nonce to slice_hex(hash.sha256("app-restic:config:" + ir_salt), 0, 32)
-        set ir_config to {version: FORMAT_VERSION, repo_id: slice_hex(hash.sha256("app-restic:repo:" + ir_salt + ":" + ir_master), 0, 32), key_id: slice_hex(hash.sha256("app-restic:key:" + ir_master), 0, 32), salt: ir_salt, iterations: ir_iterations, key: seal_with_nonce(ir_kek, ir_master, ir_key_nonce), check: seal_with_nonce(ir_kek, CHECK_PLAINTEXT, CHECK_NONCE), chunker: ir_chunker, created: ir_created}
+        if ir_kek is "" then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Repository key derivation parameters are invalid."}
+        end
+        set ir_config to {version: FORMAT_VERSION, repo_id: slice_hex(hash.sha256("app-restic:repo:" + ir_salt + ":" + ir_master), 0, 32), key_id: slice_hex(hash.sha256("app-restic:key:" + ir_master), 0, 32), salt: ir_salt, iterations: ir_iterations, key: seal(ir_kek, ir_master), check: seal(ir_kek, CHECK_PLAINTEXT), chunker: ir_chunker, created: ir_created}
         set ir_config.mac to config_mac(ir_config, ir_master)
         set ir_index to index_with_mac(empty_index(), ir_master)
         set ir_snapshots to snapshots_with_mac([], ir_master)
@@ -1163,6 +2484,9 @@ module AppRestic
         if li_read.ok is no or li_read.found is no then
             give back {ok: no, index: empty_index(), code: "index_missing", message: "Repository index is missing."}
         end
+        if length(li_read.text) > MAX_INDEX_BYTES then
+            give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index exceeds the maximum supported size."}
+        end
         set li_parsed to nothing
         try
             set li_parsed to json.parse(li_read.text)
@@ -1189,41 +2513,42 @@ module AppRestic
         if li_parsed.packs is not nothing and not is_list(li_parsed.packs) then
             give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index has a malformed pack list."}
         end
+        if length(li_parsed.chunks) > MAX_INDEX_ENTRIES or length(index_packs(li_parsed)) > MAX_INDEX_ENTRIES then
+            give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index contains too many entries."}
+        end
+        if valid_master_hex(li_repo.master_key) is no then
+            give back {ok: no, index: empty_index(), code: "index_tampered", message: "Repository index cannot be authenticated without a valid master key."}
+        end
+        if secure_text_equal(li_parsed.mac, index_mac(li_parsed, li_repo.master_key)) is no then
+            give back {ok: no, index: empty_index(), code: "index_tampered", message: "Repository index authentication code does not match its contents."}
+        end
         if li_parsed.checksum is not nothing and li_parsed.checksum is not "" then
             if li_parsed.checksum is not index_digest(li_parsed) then
                 give back {ok: no, index: empty_index(), code: "index_tampered", message: "Repository index checksum does not match its contents."}
             end
         end
         set li_bad_entry to no
-        set li_seen_chunks to []
+        set li_chunk_ids to []
         for each li_chunk in li_parsed.chunks
             if valid_chunk_record(li_chunk) is no then
                 set li_bad_entry to yes
-            else if list_contains(li_seen_chunks, li_chunk.id) then
-                set li_bad_entry to yes
             else
-                set li_seen_chunks to push(li_seen_chunks, li_chunk.id)
+                append("li_chunk_ids", li_chunk.id)
             end
         end
-        set li_seen_packs to []
+        set li_pack_ids to []
         for each li_pack in index_packs(li_parsed)
             if valid_pack_record(li_pack) is no then
                 set li_bad_entry to yes
-            else if list_contains(li_seen_packs, li_pack.id) then
-                set li_bad_entry to yes
             else
-                set li_seen_packs to push(li_seen_packs, li_pack.id)
+                append("li_pack_ids", li_pack.id)
             end
+        end
+        if has_duplicates(li_chunk_ids) is yes or has_duplicates(li_pack_ids) is yes then
+            set li_bad_entry to yes
         end
         if li_bad_entry is yes then
             give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index contains an invalid chunk or pack entry (malformed or duplicate)."}
-        end
-        if is_text(li_repo.master_key) then
-            if length(li_repo.master_key) >= 2 then
-                if li_parsed.mac is not index_mac(li_parsed, li_repo.master_key) then
-                    give back {ok: no, index: empty_index(), code: "index_tampered", message: "Repository index authentication code does not match its contents."}
-                end
-            end
         end
         give back {ok: yes, index: index_with_mac(li_parsed, li_repo.master_key), code: "", message: ""}
     end
@@ -1232,6 +2557,9 @@ module AppRestic
         set ls_read to store_get(ls_repo.store, SNAPSHOTS_KEY)
         if ls_read.ok is no or ls_read.found is no then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_missing", message: "Snapshot list is missing."}
+        end
+        if length(ls_read.text) > MAX_SNAPSHOTS_BYTES then
+            give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list exceeds the maximum supported size."}
         end
         set ls_parsed to nothing
         try
@@ -1245,78 +2573,246 @@ module AppRestic
         if ls_parsed.version is not FORMAT_VERSION then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list has an unsupported version."}
         end
+        if length(ls_parsed.ids) > MAX_SNAPSHOT_IDS then
+            give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list contains too many ids."}
+        end
+        if valid_master_hex(ls_repo.master_key) is no then
+            give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_tampered", message: "Snapshot list cannot be authenticated without a valid master key."}
+        end
+        if secure_text_equal(ls_parsed.mac, snapshots_mac(ls_parsed.ids, ls_repo.master_key)) is no then
+            give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_tampered", message: "Snapshot list authentication code does not match its contents."}
+        end
         if ls_parsed.checksum is not nothing and ls_parsed.checksum is not "" then
             if ls_parsed.checksum is not snapshots_digest(ls_parsed.ids) then
                 give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_tampered", message: "Snapshot list checksum does not match its contents."}
             end
         end
         set ls_bad_entry to no
-        set ls_seen to []
         for each ls_id in ls_parsed.ids
             if is_valid_id(ls_id) is no then
                 set ls_bad_entry to yes
-            else if list_contains(ls_seen, ls_id) then
-                set ls_bad_entry to yes
-            else
-                set ls_seen to push(ls_seen, ls_id)
             end
+        end
+        if has_duplicates(ls_parsed.ids) is yes then
+            set ls_bad_entry to yes
         end
         if ls_bad_entry is yes then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list contains an invalid or duplicate snapshot id."}
         end
-        if is_text(ls_repo.master_key) then
-            if length(ls_repo.master_key) >= 2 then
-                if ls_parsed.mac is not snapshots_mac(ls_parsed.ids, ls_repo.master_key) then
-                    give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_tampered", message: "Snapshot list authentication code does not match its contents."}
-                end
-            end
-        end
         give back {ok: yes, snapshots: snapshots_with_mac(ls_parsed.ids, ls_repo.master_key), code: "", message: ""}
     end
 
-    to commit_index(ci_repo)
-        set ci_generation to index_generation(ci_repo.index)
-        set ci_disk_read to store_get(ci_repo.store, INDEX_KEY)
-        if ci_disk_read.ok is yes and ci_disk_read.found is yes then
-            set ci_disk_loaded to load_index(ci_repo)
-            if ci_disk_loaded.ok is yes and index_generation(ci_disk_loaded.index) > ci_generation then
-                set ci_generation to index_generation(ci_disk_loaded.index)
+    to merge_records_by_id(mr_left, mr_right)
+        set mr_out to []
+        set mr_ids to []
+        if is_list(mr_left) then
+            for each mr_item in mr_left
+                if is_record(mr_item) and is_valid_id(mr_item.id) and list_contains(mr_ids, mr_item.id) is no then
+                    append("mr_out", mr_item)
+                    append("mr_ids", mr_item.id)
+                end
             end
         end
-        set ci_base to {version: FORMAT_VERSION, generation: ci_generation + 1, chunks: index_payload(ci_repo.index).chunks, packs: index_packs(ci_repo.index)}
-        set ci_norm to index_with_mac(ci_base, ci_repo.master_key)
-        set ci_text to json.stringify(ci_norm)
-        set ci_pending to store_put_atomic(ci_repo.store, INDEX_PENDING_KEY, ci_text)
-        if ci_pending.ok is no then
-            give back {ok: no, code: "index_write_failed", message: ci_pending.message}
+        if is_list(mr_right) then
+            for each mr_item in mr_right
+                if is_record(mr_item) and is_valid_id(mr_item.id) and list_contains(mr_ids, mr_item.id) is no then
+                    append("mr_out", mr_item)
+                    append("mr_ids", mr_item.id)
+                end
+            end
         end
-        set ci_written to store_put_atomic(ci_repo.store, INDEX_KEY, ci_text)
-        if ci_written.ok is no then
-            give back {ok: no, code: "index_write_failed", message: ci_written.message}
+        give back mr_out
+    end
+
+    to commit_index(ci_repo)
+        if not is_record(ci_repo) or not is_record(ci_repo.store) then
+            give back {ok: no, code: "invalid_argument", message: "Repository record is malformed."}
         end
-        store_delete(ci_repo.store, INDEX_PENDING_KEY)
-        set ci_repo.index to ci_norm
-        give back {ok: yes, generation: ci_norm.generation, code: "", message: ""}
+        if valid_master_hex(ci_repo.master_key) is no then
+            give back {ok: no, code: "key_invalid", message: "Repository master key is malformed."}
+        end
+        set ci_attempt to 0
+        while ci_attempt < 3
+            set ci_disk_loaded to load_index(ci_repo)
+            set ci_disk_chunks to []
+            set ci_disk_packs to []
+            set ci_disk_gen to 0
+            if ci_disk_loaded.ok is yes then
+                set ci_disk_chunks to index_payload(ci_disk_loaded.index).chunks
+                set ci_disk_packs to index_packs(ci_disk_loaded.index)
+                set ci_disk_gen to index_generation(ci_disk_loaded.index)
+            end
+            set ci_merged_chunks to merge_records_by_id(ci_disk_chunks, index_payload(ci_repo.index).chunks)
+            set ci_merged_packs to merge_records_by_id(ci_disk_packs, index_packs(ci_repo.index))
+            if length(ci_merged_chunks) > MAX_INDEX_ENTRIES or length(ci_merged_packs) > MAX_INDEX_ENTRIES then
+                give back {ok: no, code: "index_too_large", message: "Repository index would exceed the maximum entry count."}
+            end
+            set ci_mem_gen to index_generation(ci_repo.index)
+            set ci_generation to ci_mem_gen
+            if ci_disk_gen > ci_generation then
+                set ci_generation to ci_disk_gen
+            end
+            set ci_base to {version: FORMAT_VERSION, generation: ci_generation + 1, chunks: ci_merged_chunks, packs: ci_merged_packs}
+            set ci_norm to index_with_mac(ci_base, ci_repo.master_key)
+            set ci_text to json.stringify(ci_norm)
+            set ci_pending to store_put_atomic(ci_repo.store, INDEX_PENDING_KEY, ci_text)
+            if ci_pending.ok is no then
+                give back {ok: no, code: "index_write_failed", message: ci_pending.message}
+            end
+            set ci_written to store_put_atomic(ci_repo.store, INDEX_KEY, ci_text)
+            if ci_written.ok is no then
+                set ci_cleanup to store_delete(ci_repo.store, INDEX_PENDING_KEY)
+                if ci_cleanup.ok is no then
+                    give back {ok: no, code: "index_write_failed", message: ci_written.message + " Pending journal cleanup also failed: " + ci_cleanup.message}
+                end
+                give back {ok: no, code: "index_write_failed", message: ci_written.message}
+            end
+            set ci_readback to store_get(ci_repo.store, INDEX_KEY)
+            if ci_readback.ok is yes and ci_readback.found is yes and ci_readback.text is ci_text then
+                set ci_repo.index to ci_norm
+                set ci_deleted to store_delete(ci_repo.store, INDEX_PENDING_KEY)
+                if ci_deleted.ok is no then
+                    give back {ok: no, code: "index_pending_delete_failed", message: "Index committed but pending journal cleanup failed: " + ci_deleted.message}
+                end
+                give back {ok: yes, generation: ci_norm.generation, code: "", message: ""}
+            end
+            set ci_conflict_cleanup to store_delete(ci_repo.store, INDEX_PENDING_KEY)
+            if ci_conflict_cleanup.ok is no then
+                give back {ok: no, code: "index_pending_delete_failed", message: "Concurrent index write detected and pending journal cleanup failed: " + ci_conflict_cleanup.message}
+            end
+            set ci_attempt to ci_attempt + 1
+        end
+        give back {ok: no, code: "index_conflict", message: "Repository index changed concurrently and could not be merged safely."}
     end
 
     to save_index(si_repo)
         give back commit_index(si_repo)
     end
 
-    to commit_snapshots(cs_repo)
-        set cs_norm to snapshots_with_mac(cs_repo.snapshots.ids, cs_repo.master_key)
-        set cs_text to json.stringify(cs_norm)
-        set cs_pending to store_put_atomic(cs_repo.store, SNAPSHOTS_PENDING_KEY, cs_text)
-        if cs_pending.ok is no then
-            give back {ok: no, code: "snapshots_write_failed", message: cs_pending.message}
+    to commit_index_exact(cix_repo)
+        if not is_record(cix_repo) or not is_record(cix_repo.store) then
+            give back {ok: no, code: "invalid_argument", message: "Repository record is malformed."}
         end
-        set cs_written to store_put_atomic(cs_repo.store, SNAPSHOTS_KEY, cs_text)
-        if cs_written.ok is no then
-            give back {ok: no, code: "snapshots_write_failed", message: cs_written.message}
+        if valid_master_hex(cix_repo.master_key) is no then
+            give back {ok: no, code: "key_invalid", message: "Repository master key is malformed."}
         end
-        store_delete(cs_repo.store, SNAPSHOTS_PENDING_KEY)
-        set cs_repo.snapshots to cs_norm
+        set cix_norm to index_with_mac(cix_repo.index, cix_repo.master_key)
+        set cix_text to json.stringify(cix_norm)
+        set cix_pending to store_put_atomic(cix_repo.store, INDEX_PENDING_KEY, cix_text)
+        if cix_pending.ok is no then
+            give back {ok: no, code: "index_write_failed", message: cix_pending.message}
+        end
+        set cix_written to store_put_atomic(cix_repo.store, INDEX_KEY, cix_text)
+        if cix_written.ok is no then
+            set cix_cleanup to store_delete(cix_repo.store, INDEX_PENDING_KEY)
+            if cix_cleanup.ok is no then
+                give back {ok: no, code: "index_write_failed", message: cix_written.message + " Pending journal cleanup also failed: " + cix_cleanup.message}
+            end
+            give back {ok: no, code: "index_write_failed", message: cix_written.message}
+        end
+        set cix_repo.index to cix_norm
+        set cix_deleted to store_delete(cix_repo.store, INDEX_PENDING_KEY)
+        if cix_deleted.ok is no then
+            give back {ok: no, code: "index_pending_delete_failed", message: "Index committed but pending journal cleanup failed: " + cix_deleted.message}
+        end
+        give back {ok: yes, generation: cix_norm.generation, code: "", message: ""}
+    end
+
+    to commit_snapshots_exact(csx_repo)
+        if not is_record(csx_repo) or not is_record(csx_repo.store) then
+            give back {ok: no, code: "invalid_argument", message: "Repository record is malformed."}
+        end
+        if valid_master_hex(csx_repo.master_key) is no then
+            give back {ok: no, code: "key_invalid", message: "Repository master key is malformed."}
+        end
+        set csx_ids to []
+        if is_record(csx_repo.snapshots) and is_list(csx_repo.snapshots.ids) then
+            set csx_ids to csx_repo.snapshots.ids
+        end
+        set csx_norm to snapshots_with_mac(csx_ids, csx_repo.master_key)
+        set csx_text to json.stringify(csx_norm)
+        set csx_pending to store_put_atomic(csx_repo.store, SNAPSHOTS_PENDING_KEY, csx_text)
+        if csx_pending.ok is no then
+            give back {ok: no, code: "snapshots_write_failed", message: csx_pending.message}
+        end
+        set csx_written to store_put_atomic(csx_repo.store, SNAPSHOTS_KEY, csx_text)
+        if csx_written.ok is no then
+            set csx_cleanup to store_delete(csx_repo.store, SNAPSHOTS_PENDING_KEY)
+            if csx_cleanup.ok is no then
+                give back {ok: no, code: "snapshots_write_failed", message: csx_written.message + " Pending journal cleanup also failed: " + csx_cleanup.message}
+            end
+            give back {ok: no, code: "snapshots_write_failed", message: csx_written.message}
+        end
+        set csx_repo.snapshots to csx_norm
+        set csx_deleted to store_delete(csx_repo.store, SNAPSHOTS_PENDING_KEY)
+        if csx_deleted.ok is no then
+            give back {ok: no, code: "snapshots_pending_delete_failed", message: "Snapshot list committed but pending journal cleanup failed: " + csx_deleted.message}
+        end
         give back {ok: yes, code: "", message: ""}
+    end
+
+    to commit_snapshots(cs_repo)
+        if not is_record(cs_repo) or not is_record(cs_repo.store) then
+            give back {ok: no, code: "invalid_argument", message: "Repository record is malformed."}
+        end
+        if valid_master_hex(cs_repo.master_key) is no then
+            give back {ok: no, code: "key_invalid", message: "Repository master key is malformed."}
+        end
+        set cs_attempt to 0
+        while cs_attempt < 3
+            set cs_disk to load_snapshots(cs_repo)
+            set cs_disk_ids to []
+            if cs_disk.ok is yes then
+                set cs_disk_ids to cs_disk.snapshots.ids
+            end
+            set cs_mem_ids to []
+            if is_record(cs_repo.snapshots) and is_list(cs_repo.snapshots.ids) then
+                set cs_mem_ids to cs_repo.snapshots.ids
+            end
+            set cs_merged_ids to []
+            for each cs_id in cs_disk_ids
+                if is_valid_id(cs_id) and list_contains(cs_merged_ids, cs_id) is no then
+                    append("cs_merged_ids", cs_id)
+                end
+            end
+            for each cs_id in cs_mem_ids
+                if is_valid_id(cs_id) and list_contains(cs_merged_ids, cs_id) is no then
+                    append("cs_merged_ids", cs_id)
+                end
+            end
+            if length(cs_merged_ids) > MAX_SNAPSHOT_IDS then
+                give back {ok: no, code: "snapshots_too_large", message: "Snapshot list would exceed the maximum entry count."}
+            end
+            set cs_norm to snapshots_with_mac(cs_merged_ids, cs_repo.master_key)
+            set cs_text to json.stringify(cs_norm)
+            set cs_pending to store_put_atomic(cs_repo.store, SNAPSHOTS_PENDING_KEY, cs_text)
+            if cs_pending.ok is no then
+                give back {ok: no, code: "snapshots_write_failed", message: cs_pending.message}
+            end
+            set cs_written to store_put_atomic(cs_repo.store, SNAPSHOTS_KEY, cs_text)
+            if cs_written.ok is no then
+                set cs_cleanup to store_delete(cs_repo.store, SNAPSHOTS_PENDING_KEY)
+                if cs_cleanup.ok is no then
+                    give back {ok: no, code: "snapshots_write_failed", message: cs_written.message + " Pending journal cleanup also failed: " + cs_cleanup.message}
+                end
+                give back {ok: no, code: "snapshots_write_failed", message: cs_written.message}
+            end
+            set cs_readback to store_get(cs_repo.store, SNAPSHOTS_KEY)
+            if cs_readback.ok is yes and cs_readback.found is yes and cs_readback.text is cs_text then
+                set cs_repo.snapshots to cs_norm
+                set cs_deleted to store_delete(cs_repo.store, SNAPSHOTS_PENDING_KEY)
+                if cs_deleted.ok is no then
+                    give back {ok: no, code: "snapshots_pending_delete_failed", message: "Snapshot list committed but pending journal cleanup failed: " + cs_deleted.message}
+                end
+                give back {ok: yes, code: "", message: ""}
+            end
+            set cs_conflict_cleanup to store_delete(cs_repo.store, SNAPSHOTS_PENDING_KEY)
+            if cs_conflict_cleanup.ok is no then
+                give back {ok: no, code: "snapshots_pending_delete_failed", message: "Concurrent snapshot list write detected and pending journal cleanup failed: " + cs_conflict_cleanup.message}
+            end
+            set cs_attempt to cs_attempt + 1
+        end
+        give back {ok: no, code: "snapshots_conflict", message: "Snapshot list changed concurrently and could not be merged safely."}
     end
 
     to save_snapshots(ss_repo)
@@ -1331,6 +2827,9 @@ module AppRestic
         if opr_read.found is no then
             give back {ok: no, repo: nothing, code: "repo_missing", message: "Repository not found. Run init first."}
         end
+        if length(opr_read.text) > MAX_CONFIG_BYTES then
+            give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository config exceeds the maximum supported size."}
+        end
         set opr_config to nothing
         try
             set opr_config to json.parse(opr_read.text)
@@ -1343,7 +2842,7 @@ module AppRestic
         if opr_config.version is not FORMAT_VERSION then
             give back {ok: no, repo: nothing, code: "repo_version", message: "Unsupported repository version."}
         end
-        if is_hex_string(opr_config.salt) is no then
+        if valid_salt_hex(opr_config.salt) is no then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository salt is malformed."}
         end
         if is_number(opr_config.iterations) is no then
@@ -1352,13 +2851,19 @@ module AppRestic
         if floor(opr_config.iterations) is not opr_config.iterations or floor(opr_config.iterations) < MIN_HASH_ITERATIONS or floor(opr_config.iterations) > MAX_ITERATIONS then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository iterations are outside the supported range."}
         end
-        if not is_text(opr_config.key) or not is_text(opr_config.check) then
+        if valid_sealed_token(opr_config.key) is no or valid_sealed_token(opr_config.check) is no then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository key material is malformed."}
+        end
+        if is_hex_text(opr_config.key_id, 32) is no then
+            give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository key id is missing or malformed."}
         end
         if opr_config.repo_id is not nothing and opr_config.repo_id is not "" and is_hex_text(opr_config.repo_id, 32) is no then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository id is malformed."}
         end
         set opr_kek to derive_key(opr_password, opr_config.salt, floor(opr_config.iterations))
+        if opr_kek is "" then
+            give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository key derivation parameters are invalid."}
+        end
         set opr_opened to open(opr_kek, opr_config.key)
         if opr_opened.ok is no then
             give back {ok: no, repo: nothing, code: "password_mismatch", message: "Wrong password or corrupted repository."}
@@ -1367,13 +2872,14 @@ module AppRestic
         if opr_check.ok is no or opr_check.value is not CHECK_PLAINTEXT then
             give back {ok: no, repo: nothing, code: "key_mismatch", message: "Repository key check failed (key mismatch or tampering)."}
         end
-        if opr_config.key_id is not nothing and opr_config.key_id is not "" then
-            set opr_actual_key_id to slice_hex(hash.sha256("app-restic:key:" + opr_opened.value), 0, 32)
-            if opr_actual_key_id is not opr_config.key_id then
-                give back {ok: no, repo: nothing, code: "key_mismatch", message: "Repository master key does not match config key id (key mismatch)."}
-            end
+        if valid_master_hex(opr_opened.value) is no then
+            give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository master key is malformed."}
         end
-        if opr_config.mac is not config_mac(opr_config, opr_opened.value) then
+        set opr_actual_key_id to slice_hex(hash.sha256("app-restic:key:" + opr_opened.value), 0, 32)
+        if secure_text_equal(opr_actual_key_id, opr_config.key_id) is no then
+            give back {ok: no, repo: nothing, code: "key_mismatch", message: "Repository master key does not match config key id (key mismatch)."}
+        end
+        if secure_text_equal(opr_config.mac, config_mac(opr_config, opr_opened.value)) is no then
             give back {ok: no, repo: nothing, code: "config_tampered", message: "Repository config authentication code does not match its contents."}
         end
         set opr_chunker_checked to normalize_chunker(opr_config.chunker)
@@ -1393,7 +2899,29 @@ module AppRestic
     end
 
     to remove_repo(rr_store)
-        give back store_clear(rr_store)
+        if not is_record(rr_store) then
+            give back {ok: no, removed: 0, errors: ["Repository store is malformed."], message: "Repository store is malformed."}
+        end
+        set rr_listed to store_list(rr_store, "")
+        if rr_listed.ok is no then
+            give back {ok: no, removed: 0, errors: [rr_listed.message], message: rr_listed.message}
+        end
+        set rr_removed to 0
+        set rr_errors to []
+        for each rr_key in rr_listed.keys
+            if is_repo_owned_key(rr_key) is yes then
+                set rr_deleted to store_delete(rr_store, rr_key)
+                if rr_deleted.ok is yes and rr_deleted.removed is yes then
+                    set rr_removed to rr_removed + 1
+                else if rr_deleted.ok is no then
+                    append("rr_errors", rr_deleted.message)
+                end
+            end
+        end
+        if length(rr_errors) > 0 then
+            give back {ok: no, removed: rr_removed, errors: rr_errors, message: join(rr_errors, " ")}
+        end
+        give back {ok: yes, removed: rr_removed, errors: [], message: ""}
     end
 
     // ---- Chunk index helpers ----------------------------------------------
@@ -1495,6 +3023,12 @@ module AppRestic
     end
 
     to parse_pack(pp_text, pp_expected)
+        if not is_text(pp_text) then
+            give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack is not valid text."}
+        end
+        if length(pp_text) > MAX_PACK_BYTES then
+            give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack exceeds the maximum supported size."}
+        end
         set pp_parsed to nothing
         try
             set pp_parsed to json.parse(pp_text)
@@ -1503,6 +3037,9 @@ module AppRestic
         end
         if not is_record(pp_parsed) or not is_list(pp_parsed.chunks) then
             give back {ok: no, code: "partial_pack", pack: nothing, message: "Pack is incomplete or malformed."}
+        end
+        if length(pp_parsed.chunks) > MAX_PACK_ENTRIES then
+            give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack contains too many chunk entries."}
         end
         if pp_parsed.version is not FORMAT_VERSION then
             give back {ok: no, code: "tampered_pack", pack: pp_parsed, message: "Pack has an unsupported version."}
@@ -1520,11 +3057,12 @@ module AppRestic
                 set pp_bad_entry to yes
             else if not is_text(pp_entry.data) then
                 set pp_bad_entry to yes
-            else if list_contains(pp_seen_ids, pp_entry.id) then
-                set pp_bad_entry to yes
             else
-                set pp_seen_ids to push(pp_seen_ids, pp_entry.id)
+                append("pp_seen_ids", pp_entry.id)
             end
+        end
+        if has_duplicates(pp_seen_ids) is yes then
+            set pp_bad_entry to yes
         end
         if pp_bad_entry is yes then
             give back {ok: no, code: "partial_pack", pack: nothing, message: "Pack contains a malformed chunk entry."}
@@ -1570,15 +3108,12 @@ module AppRestic
         end
         if is_record(lp_pack_record) then
             if is_list(lp_pack_record.chunks) then
-                for each vp_expected_id in lp_pack_record.chunks
-                    if list_contains(vp_ids, vp_expected_id) is no then
-                        append("vp_errors", "Pack " + lp_pack_record.id + " is missing index chunk " + vp_expected_id + ".")
-                    end
-                end
-                for each vp_actual_id in vp_ids
-                    if list_contains(lp_pack_record.chunks, vp_actual_id) is no then
-                        append("vp_errors", "Pack " + lp_pack_record.id + " contains chunk " + vp_actual_id + " that is not in the index.")
-                    end
+                if length(lp_pack_record.chunks) > MAX_PACK_ENTRIES then
+                    append("vp_errors", "Pack " + lp_pack_record.id + " index chunk list is too large.")
+                else if has_duplicates(lp_pack_record.chunks) is yes then
+                    append("vp_errors", "Pack " + lp_pack_record.id + " index chunk list contains duplicates.")
+                else if sorted_lists_equal(lp_pack_record.chunks, vp_ids) is no then
+                    append("vp_errors", "Pack " + lp_pack_record.id + " chunk membership does not match the index.")
                 end
             end
         end
@@ -1663,6 +3198,9 @@ module AppRestic
             set upm_size to MAX_UPLOAD_PART_SIZE
         end
         set upm_count to upload_part_count(length(upm_text), upm_size)
+        if upm_count > MAX_UPLOAD_PARTS then
+            give back []
+        end
         set upm_i to 0
         while upm_i < upm_count
             set upm_part_text to upload_part_text(upm_text, upm_i, upm_size)
@@ -1718,6 +3256,23 @@ module AppRestic
         if upload_part_count(floor(vur_upload.total_length), floor(vur_upload.part_size)) is not length(vur_upload.parts) then
             give back no
         end
+        if length(vur_upload.parts) > MAX_UPLOAD_PARTS then
+            give back no
+        end
+        if vur_upload.version is not FORMAT_VERSION then
+            give back no
+        end
+        if vur_upload.status is not nothing and vur_upload.status is not "pending" then
+            give back no
+        end
+        if vur_upload.created is not nothing then
+            if is_number(vur_upload.created) is no then
+                give back no
+            end
+            if floor(vur_upload.created) is not vur_upload.created or vur_upload.created < 0 then
+                give back no
+            end
+        end
         if is_pack_key(vur_upload.pack_key) is no then
             give back no
         end
@@ -1759,10 +3314,10 @@ module AppRestic
             if is_hex_text(vur_part.hash, 64) is no then
                 give back no
             end
-            if list_contains(vur_seen, vur_index) then
-                give back no
-            end
-            set vur_seen to push(vur_seen, vur_index)
+            append("vur_seen", vur_index)
+        end
+        if has_duplicates(vur_seen) is yes then
+            give back no
         end
         give back yes
     end
@@ -1774,6 +3329,9 @@ module AppRestic
         set ul_read to store_get(ul_store, upload_meta_key(ul_id))
         if ul_read.ok is no or ul_read.found is no then
             give back {ok: no, code: "upload_missing", upload: nothing, message: "Upload " + ul_id + " is not pending."}
+        end
+        if length(ul_read.text) > MAX_UPLOAD_META_BYTES then
+            give back {ok: no, code: "upload_corrupt", upload: nothing, message: "Upload journal " + ul_id + " exceeds the maximum supported size."}
         end
         set ul_parsed to nothing
         try
@@ -1788,6 +3346,94 @@ module AppRestic
             give back {ok: no, code: "upload_corrupt", upload: nothing, message: "Upload journal " + ul_id + " id does not match its filename."}
         end
         give back {ok: yes, code: "", upload: ul_parsed, message: ""}
+    end
+
+    to upload_part_prefix(upp_id)
+        if is_safe_component(upp_id) then
+            give back UPLOAD_PART_PREFIX + upp_id + "-"
+        end
+        give back ""
+    end
+
+    to upload_cleanup(uc_store, uc_id, uc_upload, uc_require_enum)
+        // Remove all journal-listed parts and any additional orphan parts that
+        // share this upload id prefix. Metadata is deleted only after every
+        // part deletion succeeds so a retry can always find and finish the
+        // cleanup instead of leaving untracked repository orphans.
+        if not is_record(uc_store) or is_safe_component(uc_id) is no then
+            give back {ok: no, code: "invalid_argument", errors: ["Upload cleanup arguments are malformed."], message: "Upload cleanup arguments are malformed."}
+        end
+        set uc_errors to []
+        set uc_keys to []
+        if is_record(uc_upload) then
+            if is_list(uc_upload.parts) then
+                for each uc_part in uc_upload.parts
+                    if is_record(uc_part) then
+                        if is_number(uc_part.index) then
+                            if floor(uc_part.index) is uc_part.index and uc_part.index >= 0 then
+                                set uc_part_key to upload_part_key(uc_id, floor(uc_part.index))
+                                if list_contains(uc_keys, uc_part_key) is no then
+                                    append("uc_keys", uc_part_key)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        set uc_prefix to upload_part_prefix(uc_id)
+        if uc_prefix is not "" then
+            set uc_listed to store_list(uc_store, uc_prefix)
+            if uc_listed.ok is yes then
+                for each uc_listed_key in uc_listed.keys
+                    if is_text(uc_listed_key) and starts_with(uc_listed_key, uc_prefix) and is_safe_component(uc_listed_key) then
+                        if list_contains(uc_keys, uc_listed_key) is no then
+                            append("uc_keys", uc_listed_key)
+                        end
+                    end
+                end
+            else if uc_require_enum is yes then
+                append("uc_errors", "Cannot enumerate upload parts for cleanup: " + uc_listed.message)
+            end
+        end
+        if uc_require_enum is yes and uc_keys is [] and length(uc_errors) is 0 then
+            // Successful local listing with no parts is valid; remote listing
+            // failure above already recorded an error.
+            set uc_enum_ok to yes
+        end
+        // Preflight local keys before deleting anything: a symlink in the part
+        // set is a cleanup failure, and preserving all parts plus metadata
+        // keeps a later retry deterministic after the obstruction is removed.
+        if uc_store.kind is not "remote" then
+            for each uc_preflight_key in uc_keys
+                set uc_preflight_path to store_key_path(uc_store, uc_preflight_key)
+                if uc_preflight_path is "" then
+                    append("uc_errors", "Repository key is not a safe local object name: " + uc_preflight_key)
+                else if is_symlink_path(uc_preflight_path) is yes then
+                    append("uc_errors", "Refusing to delete repository symlink " + uc_preflight_path + ".")
+                end
+            end
+        end
+        if length(uc_errors) > 0 then
+            give back {ok: no, code: "upload_cleanup_failed", errors: uc_errors, message: "Upload cleanup failed: " + join(uc_errors, " ")}
+        end
+        for each uc_key in uc_keys
+            set uc_deleted to store_delete(uc_store, uc_key)
+            if uc_deleted.ok is no then
+                append("uc_errors", uc_deleted.message)
+            end
+        end
+        if length(uc_errors) > 0 then
+            give back {ok: no, code: "upload_cleanup_failed", errors: uc_errors, message: "Upload cleanup failed: " + join(uc_errors, " ")}
+        end
+        set uc_meta_deleted to store_delete(uc_store, upload_meta_key(uc_id))
+        if uc_meta_deleted.ok is no then
+            append("uc_errors", uc_meta_deleted.message)
+        end
+        if length(uc_errors) > 0 then
+            give back {ok: no, code: "upload_cleanup_failed", errors: uc_errors, message: "Upload cleanup failed: " + join(uc_errors, " ")}
+        end
+        give back {ok: yes, code: "", errors: [], message: ""}
     end
 
     to upload_begin(ub_store, ub_id, ub_pack_key, ub_text, ub_part_size)
@@ -1807,9 +3453,32 @@ module AppRestic
         if ub_size > MAX_UPLOAD_PART_SIZE then
             set ub_size to MAX_UPLOAD_PART_SIZE
         end
-        set ub_manifest to {version: FORMAT_VERSION, id: ub_id, pack_key: ub_pack_key, total_length: length(ub_text), total_bytes: length(bytes.from_text(ub_text)), part_size: ub_size, total_parts: upload_part_count(length(ub_text), ub_size), checksum: hash.sha256(ub_text), status: "pending", created: time.now().seconds, parts: upload_parts_meta(ub_text, ub_size)}
-        set ub_written to store_put_atomic(ub_store, upload_meta_key(ub_id), json.stringify(ub_manifest))
+        set ub_count to upload_part_count(length(ub_text), ub_size)
+        if ub_count > MAX_UPLOAD_PARTS then
+            give back {ok: no, code: "upload_too_large", upload: nothing, message: "Upload requires " + to_text(ub_count) + " parts; the maximum is " + to_text(MAX_UPLOAD_PARTS) + "."}
+        end
+        set ub_meta_key to upload_meta_key(ub_id)
+        set ub_existing to store_get(ub_store, ub_meta_key)
+        if ub_existing.ok is no then
+            give back {ok: no, code: "upload_write_failed", upload: nothing, message: ub_existing.message}
+        end
+        if ub_existing.found is yes then
+            give back {ok: no, code: "upload_conflict", upload: nothing, message: "Upload " + ub_id + " already has a journal; abort it or choose a new upload id."}
+        end
+        set ub_parts to upload_parts_meta(ub_text, ub_size)
+        if length(ub_parts) > MAX_UPLOAD_PARTS then
+            give back {ok: no, code: "upload_too_large", upload: nothing, message: "Upload requires too many parts."}
+        end
+        set ub_manifest to {version: FORMAT_VERSION, id: ub_id, pack_key: ub_pack_key, total_length: length(ub_text), total_bytes: length(bytes.from_text(ub_text)), part_size: ub_size, total_parts: ub_count, checksum: hash.sha256(ub_text), status: "pending", created: time.now().seconds, parts: ub_parts}
+        // Claim the journal with create-if-absent (local create_exclusive) so
+        // two concurrent begins cannot overwrite each other's state. Remote
+        // stores still fall back to their atomic write convention.
+        set ub_written to store_put_exclusive(ub_store, ub_meta_key, json.stringify(ub_manifest))
         if ub_written.ok is no then
+            set ub_after to store_get(ub_store, ub_meta_key)
+            if ub_after.ok is yes and ub_after.found is yes then
+                give back {ok: no, code: "upload_conflict", upload: nothing, message: "Upload " + ub_id + " already has a journal; abort it or choose a new upload id."}
+            end
             give back {ok: no, code: "upload_write_failed", upload: ub_manifest, message: ub_written.message}
         end
         give back {ok: yes, code: "", upload: ub_manifest, message: ""}
@@ -1872,32 +3541,41 @@ module AppRestic
         if uf_loaded.ok is no then
             give back {ok: no, code: uf_loaded.code, upload: nothing, message: uf_loaded.message}
         end
-        set uf_text to ""
-        set uf_missing to []
-        for each uf_part in uf_loaded.upload.parts
-            set uf_read to store_get(uf_store, upload_part_key(uf_id, uf_part.index))
-            if uf_read.ok is no or uf_read.found is no then
-                append("uf_missing", uf_part.index)
-            else if hash.sha256(uf_read.text) is not uf_part.hash then
-                append("uf_missing", uf_part.index)
-            else
-                set uf_text to uf_text + uf_read.text
+        set uf_pack_written to no
+        set uf_existing_pack to store_get(uf_store, uf_loaded.upload.pack_key)
+        if uf_existing_pack.ok is yes and uf_existing_pack.found is yes and hash.sha256(uf_existing_pack.text) is uf_loaded.upload.checksum then
+            // A prior finish already wrote the pack but failed part cleanup.
+            // Skip reassembly so retrying after cleanup repair can complete.
+            set uf_pack_written to yes
+        end
+        if uf_pack_written is no then
+            set uf_text to ""
+            set uf_missing to []
+            for each uf_part in uf_loaded.upload.parts
+                set uf_read to store_get(uf_store, upload_part_key(uf_id, uf_part.index))
+                if uf_read.ok is no or uf_read.found is no then
+                    append("uf_missing", uf_part.index)
+                else if hash.sha256(uf_read.text) is not uf_part.hash then
+                    append("uf_missing", uf_part.index)
+                else
+                    set uf_text to uf_text + uf_read.text
+                end
+            end
+            if length(uf_missing) > 0 then
+                give back {ok: no, code: "partial_upload", upload: uf_loaded.upload, missing: uf_missing, message: "Upload " + uf_id + " is incomplete; " + to_text(length(uf_missing)) + " part(s) missing."}
+            end
+            if hash.sha256(uf_text) is not uf_loaded.upload.checksum then
+                give back {ok: no, code: "upload_corrupt", upload: uf_loaded.upload, missing: [], message: "Upload " + uf_id + " checksum does not match its parts."}
+            end
+            set uf_written to store_put_atomic(uf_store, uf_loaded.upload.pack_key, uf_text)
+            if uf_written.ok is no then
+                give back {ok: no, code: "upload_write_failed", upload: uf_loaded.upload, missing: [], message: uf_written.message}
             end
         end
-        if length(uf_missing) > 0 then
-            give back {ok: no, code: "partial_upload", upload: uf_loaded.upload, missing: uf_missing, message: "Upload " + uf_id + " is incomplete; " + to_text(length(uf_missing)) + " part(s) missing."}
+        set uf_cleanup to upload_cleanup(uf_store, uf_id, uf_loaded.upload, no)
+        if uf_cleanup.ok is no then
+            give back {ok: no, code: "upload_cleanup_failed", upload: uf_loaded.upload, pack_key: uf_loaded.upload.pack_key, errors: uf_cleanup.errors, message: "Pack was written but upload cleanup failed: " + uf_cleanup.message}
         end
-        if hash.sha256(uf_text) is not uf_loaded.upload.checksum then
-            give back {ok: no, code: "upload_corrupt", upload: uf_loaded.upload, missing: [], message: "Upload " + uf_id + " checksum does not match its parts."}
-        end
-        set uf_written to store_put_atomic(uf_store, uf_loaded.upload.pack_key, uf_text)
-        if uf_written.ok is no then
-            give back {ok: no, code: "upload_write_failed", upload: uf_loaded.upload, missing: [], message: uf_written.message}
-        end
-        for each uf_part in uf_loaded.upload.parts
-            store_delete(uf_store, upload_part_key(uf_id, uf_part.index))
-        end
-        store_delete(uf_store, upload_meta_key(uf_id))
         give back {ok: yes, code: "", upload: uf_loaded.upload, pack_key: uf_loaded.upload.pack_key, message: ""}
     end
 
@@ -1906,12 +3584,19 @@ module AppRestic
             give back {ok: no, code: "invalid_argument", message: "Upload id is malformed."}
         end
         set ua_loaded to upload_load(ua_store, ua_id)
+        set ua_upload to nothing
+        set ua_require_enum to no
         if ua_loaded.ok is yes then
-            for each ua_part in ua_loaded.upload.parts
-                store_delete(ua_store, upload_part_key(ua_id, ua_part.index))
-            end
+            set ua_upload to ua_loaded.upload
+        else if ua_loaded.code is "upload_corrupt" then
+            // Corrupt metadata cannot supply a trustworthy part list, so a
+            // complete store enumeration is mandatory before metadata removal.
+            set ua_require_enum to yes
         end
-        store_delete(ua_store, upload_meta_key(ua_id))
+        set ua_cleanup to upload_cleanup(ua_store, ua_id, ua_upload, ua_require_enum)
+        if ua_cleanup.ok is no then
+            give back {ok: no, code: "upload_cleanup_failed", errors: ua_cleanup.errors, message: ua_cleanup.message}
+        end
         give back {ok: yes, code: "", message: ""}
     end
 
@@ -1925,6 +3610,10 @@ module AppRestic
         end
         if upr_size > MAX_UPLOAD_PART_SIZE then
             set upr_size to MAX_UPLOAD_PART_SIZE
+        end
+        set upr_count to upload_part_count(length(upr_text), upr_size)
+        if upr_count > MAX_UPLOAD_PARTS then
+            give back {ok: no, code: "upload_too_large", upload: nothing, resumed: 0, message: "Upload requires " + to_text(upr_count) + " parts; the maximum is " + to_text(MAX_UPLOAD_PARTS) + "."}
         end
         set upr_upload_id to upr_id
         if upr_upload_id is "" then
@@ -1972,11 +3661,17 @@ module AppRestic
         if length(wp_chunks) is 0 then
             give back {ok: yes, code: "", pack: nothing, dedup: yes, resumed: 0, message: ""}
         end
+        if length(wp_chunks) > MAX_PACK_ENTRIES then
+            give back {ok: no, code: "pack_too_large", pack: nothing, dedup: no, resumed: 0, message: "Pack exceeds the maximum chunk entry count."}
+        end
         set wp_part_raw to option_get(wp_options, "part_size", DEFAULT_PART_SIZE)
         if is_number(wp_part_raw) is no then
             give back {ok: no, code: "invalid_argument", pack: nothing, dedup: no, resumed: 0, message: "Pack part size must be a number."}
         end
         set wp_built to build_pack(wp_master, wp_chunks)
+        if wp_built.bytes > MAX_PACK_BYTES then
+            give back {ok: no, code: "pack_too_large", pack: nothing, dedup: no, resumed: 0, message: "Pack exceeds the maximum supported size."}
+        end
         set wp_part_size to floor(wp_part_raw)
         set wp_upload_id to to_text(option_get(wp_options, "upload_id", ""))
         if wp_upload_id is "" then
@@ -2079,10 +3774,47 @@ module AppRestic
 
     // ---- Repository locks -------------------------------------------------
 
+    to valid_lock_record(vlr_lock)
+        if not is_record(vlr_lock) then
+            give back no
+        end
+        if vlr_lock.version is not FORMAT_VERSION then
+            give back no
+        end
+        if not is_text(vlr_lock.owner) or vlr_lock.owner is "" then
+            give back no
+        end
+        if is_number(vlr_lock.pid) is no then
+            give back no
+        end
+        if floor(vlr_lock.pid) is not vlr_lock.pid or vlr_lock.pid < 1 then
+            give back no
+        end
+        if not is_text(vlr_lock.host) or vlr_lock.host is "" then
+            give back no
+        end
+        if is_number(vlr_lock.time) is no then
+            give back no
+        end
+        if floor(vlr_lock.time) is not vlr_lock.time or vlr_lock.time < 0 then
+            give back no
+        end
+        if not is_text(vlr_lock.token) or vlr_lock.token is "" or length(vlr_lock.token) > 256 then
+            give back no
+        end
+        if vlr_lock.note is not nothing and not is_text(vlr_lock.note) then
+            give back no
+        end
+        give back yes
+    end
+
     to lock_load(ll_store)
         set ll_read to store_get(ll_store, LOCK_KEY)
         if ll_read.ok is no or ll_read.found is no then
             give back {ok: yes, locked: no, lock: nothing, malformed: no, code: "", message: ""}
+        end
+        if length(ll_read.text) > MAX_LOCK_BYTES then
+            give back {ok: yes, locked: yes, lock: {raw: text.slice(ll_read.text, 0, MAX_LOCK_BYTES)}, malformed: yes, code: "", message: ""}
         end
         set ll_parsed to nothing
         try
@@ -2090,13 +3822,13 @@ module AppRestic
         catch ll_parse_error
             give back {ok: yes, locked: yes, lock: {raw: ll_read.text}, malformed: yes, code: "", message: ""}
         end
-        if not is_record(ll_parsed) then
-            give back {ok: yes, locked: yes, lock: {raw: ll_read.text}, malformed: yes, code: "", message: ""}
+        if valid_lock_record(ll_parsed) is no then
+            give back {ok: yes, locked: yes, lock: ll_parsed, malformed: yes, code: "", message: ""}
         end
         give back {ok: yes, locked: yes, lock: ll_parsed, malformed: no, code: "", message: ""}
     end
 
-    to lock_is_stale(lis_lock, lis_seconds)
+    to lock_is_stale_with_proc(lis_lock, lis_seconds, lis_proc_root)
         if lis_lock is nothing then
             give back no
         end
@@ -2107,12 +3839,29 @@ module AppRestic
         if lis_lock.pid is not nothing then
             set lis_pid to floor(number_value(lis_lock.pid, 0))
         end
+        set lis_host to ""
+        if lis_lock.host is not nothing then
+            set lis_host to to_text(lis_lock.host)
+        end
         set lis_local to yes
-        if lis_lock.host is not nothing and to_text(lis_lock.host) is not current_host() then
+        if lis_host is not "" and lis_host is not current_host() then
             set lis_local to no
         end
-        if lis_local is yes and lis_pid > 0 then
-            if process_alive(lis_pid) is yes then
+        if lis_host is "" or starts_with(lis_host, "unknown-host-") then
+            // Unknown or fail-closed local identity can never be reclaimed
+            // solely from an untrusted age or synthetic pid.
+            give back no
+        end
+        if lis_local is yes then
+            if lis_pid < 1 then
+                give back no
+            end
+            if proc_liveness_trusted(lis_proc_root) is no then
+                // Missing/untrusted procfs means liveness is unknown; fail
+                // closed instead of treating the owner as dead.
+                give back no
+            end
+            if process_alive_in(lis_pid, lis_proc_root) is yes then
                 give back no
             end
             give back yes
@@ -2124,6 +3873,10 @@ module AppRestic
             end
         end
         give back no
+    end
+
+    to lock_is_stale(lis_lock, lis_seconds)
+        give back lock_is_stale_with_proc(lis_lock, lis_seconds, "/proc")
     end
 
     to lock_is_mine(lim_lock, lim_owner)
@@ -2139,7 +3892,10 @@ module AppRestic
         if floor(number_value(lim_lock.pid, -1)) is not current_pid() then
             give back no
         end
-        if lim_lock.host is not nothing and to_text(lim_lock.host) is not current_host() then
+        if not is_text(lim_lock.host) or lim_lock.host is "" then
+            give back no
+        end
+        if to_text(lim_lock.host) is not current_host() then
             give back no
         end
         give back yes
@@ -2212,8 +3968,18 @@ module AppRestic
         end
         set la_token to random_hex(32)
         set la_record to {version: FORMAT_VERSION, owner: to_text(option_get(la_options, "owner", current_owner())), pid: current_pid(), host: current_host(), time: time.now().seconds, token: la_token, note: to_text(option_get(la_options, "note", ""))}
-        set la_written to store_put_atomic(la_store, LOCK_KEY, json.stringify(la_record))
+        if la_inspected.locked is yes then
+            set la_removed to store_delete(la_store, LOCK_KEY)
+            if la_removed.ok is no then
+                give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_removed.message}
+            end
+        end
+        set la_written to store_put_exclusive(la_store, LOCK_KEY, json.stringify(la_record))
         if la_written.ok is no then
+            set la_retry_inspect to lock_inspect(la_store, la_options)
+            if la_retry_inspect.locked is yes then
+                give back {ok: no, code: "lock_contention", lock: la_retry_inspect.lock, message: "Another writer acquired the repository lock concurrently."}
+            end
             give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_written.message}
         end
         set la_verify to lock_load(la_store)
@@ -2231,10 +3997,10 @@ module AppRestic
         if not is_text(lr_token) or lr_token is "" then
             give back {ok: no, code: "lock_contention", released: no, message: "A non-empty lock token is required to release a lock."}
         end
-        if lr_loaded.lock.token is nothing then
+        if not is_record(lr_loaded.lock) or lr_loaded.malformed is yes or lr_loaded.lock.token is nothing or not is_text(lr_loaded.lock.token) or lr_loaded.lock.token is "" then
             give back {ok: no, code: "lock_contention", released: no, message: "Lock has no token; use lock_force_release only after confirming no writer is active."}
         end
-        if to_text(lr_loaded.lock.token) is not lr_token then
+        if lr_loaded.lock.token is not lr_token then
             give back {ok: no, code: "lock_contention", released: no, message: "Refusing to release a lock held by another writer."}
         end
         set lr_deleted to store_delete(lr_store, LOCK_KEY)
@@ -2299,11 +4065,25 @@ module AppRestic
 
     to collect_source_files(csf_sources, csf_excludes)
         set csf_entries to []
+        if not is_list(csf_sources) then
+            give back {ok: no, entries: [], message: "Backup sources must be a list."}
+        end
         for each csf_source in csf_sources
-            if files.exists(csf_source) is no then
+            if not is_text(csf_source) or csf_source is "" then
+                give back {ok: no, entries: [], message: "Backup source path is malformed."}
+            end
+            set csf_source_stat to safe_lstat(csf_source)
+            if csf_source_stat is nothing or not is_record(csf_source_stat) then
                 give back {ok: no, entries: [], message: "Backup source not found: " + csf_source}
             end
-            if is_directory(csf_source) then
+            if csf_source_stat.is_symlink is yes or csf_source_stat.kind is "symlink" then
+                give back {ok: no, entries: [], message: "Refusing symlink backup source (possible symlink cycle or escape beyond maximum depth): " + csf_source}
+            end
+            set csf_source_real to path_real_text(csf_source)
+            if csf_source_real is "" then
+                give back {ok: no, entries: [], message: "Cannot resolve backup source: " + csf_source}
+            end
+            if csf_source_stat.kind is "directory" then
                 set csf_stack to [{dir: csf_source, rel: "", depth: 0}]
                 while length(csf_stack) > 0
                     set csf_frame to csf_stack[length(csf_stack) - 1]
@@ -2315,38 +4095,70 @@ module AppRestic
                     try
                         set csf_names to sort(path.list(csf_frame.dir))
                     catch csf_list_error
-                        set csf_names to []
+                        give back {ok: no, entries: [], message: "Cannot list backup source directory: " + csf_frame.dir}
                     end
                     for each csf_name in csf_names
-                        set csf_full to to_text(path.join(csf_frame.dir, csf_name))
+                        if not is_text(csf_name) or csf_name is "" or csf_name is "." or csf_name is ".." or contains(csf_name, "/") or contains(csf_name, "\\") then
+                            give back {ok: no, entries: [], message: "Backup source contains an unsafe child name."}
+                        end
+                        set csf_full to path_join_text(csf_frame.dir, csf_name)
+                        if csf_full is "" then
+                            give back {ok: no, entries: [], message: "Cannot resolve backup source child: " + csf_name}
+                        end
+                        set csf_child_stat to safe_lstat(csf_full)
+                        if csf_child_stat is nothing or not is_record(csf_child_stat) then
+                            give back {ok: no, entries: [], message: "Cannot inspect backup source child: " + csf_full}
+                        end
+                        if csf_child_stat.is_symlink is yes or csf_child_stat.kind is "symlink" then
+                            give back {ok: no, entries: [], message: "Refusing symlink in backup source (possible symlink cycle or escape beyond maximum depth): " + csf_full}
+                        end
+                        set csf_child_real to path_real_text(csf_full)
+                        if csf_child_real is "" or path_is_under(csf_source_real, csf_child_real) is no then
+                            give back {ok: no, entries: [], message: "Backup source child escapes its source root: " + csf_full}
+                        end
                         set csf_rel to csf_name
                         if csf_frame.rel is not "" then
                             set csf_rel to csf_frame.rel + "/" + csf_name
                         end
-                        if is_directory(csf_full) then
+                        if csf_child_stat.kind is "directory" then
                             append("csf_stack", {dir: csf_full, rel: csf_rel, depth: floor(csf_frame.depth) + 1})
-                        else if path_excluded(csf_rel, csf_full, csf_excludes) is no then
-                            append("csf_entries", {path: csf_rel, source: csf_full})
+                        else if csf_child_stat.kind is "file" then
+                            if path_excluded(csf_rel, csf_full, csf_excludes) is no then
+                                append("csf_entries", {path: csf_rel, source: csf_full, root_real: csf_source_real, real: csf_child_real, size: csf_child_stat.size})
+                            end
+                        else
+                            give back {ok: no, entries: [], message: "Refusing unsupported backup source entry type: " + csf_full}
                         end
                     end
                 end
-            else
+            else if csf_source_stat.kind is "file" then
                 set csf_name to path.filename(csf_source)
                 if csf_name is nothing then
                     set csf_name to csf_source
                 end
                 if path_excluded(to_text(csf_name), csf_source, csf_excludes) is no then
-                    append("csf_entries", {path: to_text(csf_name), source: csf_source})
+                    append("csf_entries", {path: to_text(csf_name), source: csf_source, root_real: csf_source_real, real: csf_source_real, size: csf_source_stat.size})
                 end
+            else
+                give back {ok: no, entries: [], message: "Refusing unsupported backup source type: " + csf_source}
             end
         end
         set csf_sorted to sort(csf_entries, "path")
-        set csf_seen to []
+        set csf_seen_paths to []
         for each csf_entry in csf_sorted
-            if list_contains(csf_seen, csf_entry.path) then
-                give back {ok: no, entries: [], message: "Duplicate backup path: " + csf_entry.path}
+            append("csf_seen_paths", csf_entry.path)
+        end
+        if has_duplicates(csf_seen_paths) is yes then
+            set csf_prev to ""
+            set csf_have_prev to no
+            for each csf_path in csf_seen_paths
+                if csf_have_prev is yes and csf_path is csf_prev then
+                    give back {ok: no, entries: [], message: "Duplicate backup path: " + csf_path}
+                end
+                set csf_prev to csf_path
+                set csf_have_prev to yes
             end
-            set csf_seen to push(csf_seen, csf_entry.path)
+            give back {ok: no, entries: [], message: "Duplicate backup path detected."}
         end
         give back {ok: yes, entries: csf_sorted, message: ""}
     end
@@ -2477,13 +4289,13 @@ module AppRestic
         if not is_record(rkm_repo.config) then
             give back no
         end
-        if rkm_repo.config.key_id is nothing or rkm_repo.config.key_id is "" then
-            give back yes
-        end
-        if is_text(rkm_repo.master_key) is no then
+        if is_hex_text(rkm_repo.config.key_id, 32) is no then
             give back no
         end
-        give back key_id_for(rkm_repo.master_key) is rkm_repo.config.key_id
+        if valid_master_hex(rkm_repo.master_key) is no then
+            give back no
+        end
+        give back secure_text_equal(key_id_for(rkm_repo.master_key), rkm_repo.config.key_id)
     end
 
     // Re-read and authenticate the config from the store instead of trusting
@@ -2492,6 +4304,9 @@ module AppRestic
         set cc_read to store_get(cc_repo.store, CONFIG_KEY)
         if cc_read.ok is no or cc_read.found is no then
             give back {ok: no, code: "config_missing", errors: ["Repository config is missing or unreadable."]}
+        end
+        if length(cc_read.text) > MAX_CONFIG_BYTES then
+            give back {ok: no, code: "config_corrupt", errors: ["Repository config exceeds the maximum supported size."]}
         end
         set cc_parsed to nothing
         try
@@ -2506,7 +4321,7 @@ module AppRestic
         if cc_parsed.version is not FORMAT_VERSION then
             append("cc_errors", "Repository config has an unsupported version.")
         end
-        if is_hex_string(cc_parsed.salt) is no then
+        if valid_salt_hex(cc_parsed.salt) is no then
             append("cc_errors", "Repository config salt is malformed.")
         end
         if is_number(cc_parsed.iterations) is no then
@@ -2518,30 +4333,30 @@ module AppRestic
         else if floor(cc_parsed.iterations) > MAX_ITERATIONS then
             append("cc_errors", "Repository config iterations are outside the supported range.")
         end
-        if not is_text(cc_parsed.key) or not is_text(cc_parsed.check) then
+        if valid_sealed_token(cc_parsed.key) is no or valid_sealed_token(cc_parsed.check) is no then
             append("cc_errors", "Repository config key material is malformed.")
         end
         if cc_parsed.repo_id is not nothing and cc_parsed.repo_id is not "" and is_hex_text(cc_parsed.repo_id, 32) is no then
             append("cc_errors", "Repository config repo id is malformed.")
         end
-        if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" and is_hex_text(cc_parsed.key_id, 32) is no then
-            append("cc_errors", "Repository config key id is malformed.")
+        if is_hex_text(cc_parsed.key_id, 32) is no then
+            append("cc_errors", "Repository config key id is missing or malformed.")
         end
         set cc_chunker to normalize_chunker(cc_parsed.chunker)
         if cc_chunker.ok is no then
             append("cc_errors", "Repository config chunker is malformed.")
         end
-        if is_text(cc_repo.master_key) then
-            if length(cc_repo.master_key) >= 2 then
-                if cc_parsed.mac is not config_mac(cc_parsed, cc_repo.master_key) then
-                    append("cc_errors", "Repository config authentication code does not match its contents.")
-                end
-                if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" then
-                    if key_id_for(cc_repo.master_key) is not cc_parsed.key_id then
-                        append("cc_errors", "Repository config key id does not match the master key (key mismatch).")
-                    end
+        if valid_master_hex(cc_repo.master_key) is yes then
+            if secure_text_equal(cc_parsed.mac, config_mac(cc_parsed, cc_repo.master_key)) is no then
+                append("cc_errors", "Repository config authentication code does not match its contents.")
+            end
+            if is_hex_text(cc_parsed.key_id, 32) is yes then
+                if secure_text_equal(key_id_for(cc_repo.master_key), cc_parsed.key_id) is no then
+                    append("cc_errors", "Repository config key id does not match the master key (key mismatch).")
                 end
             end
+        else
+            append("cc_errors", "Repository master key is malformed.")
         end
         if length(cc_errors) > 0 then
             give back {ok: no, code: "config_tampered", errors: cc_errors}
@@ -2659,11 +4474,12 @@ module AppRestic
         for each bk_entry in bk_collected.entries
             set bk_text to ""
             set bk_read_ok to yes
-            try
-                set bk_text to files.read(bk_entry.source)
-            catch bk_read_error
+            set bk_read_entry to source_read_entry(bk_entry)
+            if bk_read_entry.ok is no then
                 set bk_read_ok to no
-                append("bk_errors", "Cannot read " + bk_entry.source + " (binary or unreadable files are not supported).")
+                append("bk_errors", bk_read_entry.message)
+            else
+                set bk_text to bk_read_entry.text
             end
             if bk_read_ok is yes then
                 set bk_data to bytes.from_text(bk_text)
@@ -2734,7 +4550,7 @@ module AppRestic
             if bk_index_written.ok is no then
                 give back {ok: no, code: bk_index_written.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_index_written.message], message: bk_index_written.message}
             end
-            set bk_snapshot_written to store_put_atomic(bk_repo.store, snapshot_key(bk_id), seal_with_nonce(bk_repo.master_key, json.stringify(bk_snapshot), snapshot_nonce(bk_id)))
+            set bk_snapshot_written to store_put_atomic(bk_repo.store, snapshot_key(bk_id), seal(bk_repo.master_key, json.stringify(bk_snapshot)))
             if bk_snapshot_written.ok is no then
                 give back {ok: no, code: "snapshot_write_failed", repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_snapshot_written.message], message: bk_snapshot_written.message}
             end
@@ -2783,6 +4599,28 @@ module AppRestic
         give back hash.sha256(json.stringify(fd_file.chunks)) + ":" + to_text(fd_file.size)
     end
 
+    to restore_path_has_symlink(rphs_base, rphs_name)
+        set rphs_current to rphs_base
+        set rphs_segments to split(rphs_name, "/")
+        for each rphs_segment in rphs_segments
+            if rphs_segment is "" or rphs_segment is "." or rphs_segment is ".." then
+                give back yes
+            end
+            set rphs_current to path_join_text(rphs_current, rphs_segment)
+            if rphs_current is "" then
+                give back yes
+            end
+            set rphs_stat to safe_lstat(rphs_current)
+            if rphs_stat is nothing then
+                give back no
+            end
+            if is_record(rphs_stat) and (rphs_stat.is_symlink is yes or rphs_stat.kind is "symlink") then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     to unsafe_restore_path(urp_name)
         if not is_text(urp_name) or urp_name is "" then
             give back yes
@@ -2808,8 +4646,12 @@ module AppRestic
     end
 
     to restore_snapshot(rs_repo, rs_id, rs_target, rs_options)
-        if is_directory(rs_target) is no then
-            give back {ok: no, restored: [], errors: ["Restore target is not an existing directory: " + rs_target], message: "Restore target is not an existing directory."}
+        if not is_text(rs_target) or rs_target is "" or is_directory(rs_target) is no then
+            give back {ok: no, restored: [], errors: ["Restore target is not an existing directory: " + to_text(rs_target)], message: "Restore target is not an existing directory."}
+        end
+        set rs_target_real to path_real_text(rs_target)
+        if rs_target_real is "" then
+            give back {ok: no, restored: [], errors: ["Cannot resolve restore target: " + rs_target], message: "Cannot resolve restore target."}
         end
         set rs_loaded to load_snapshot(rs_repo, rs_id)
         if rs_loaded.ok is no then
@@ -2833,10 +4675,36 @@ module AppRestic
                 end
             end
             if unsafe_restore_path(rs_plan_name) is no then
-                if list_contains(rs_planned, rs_plan_name) then
+                if has_duplicates(push(rs_planned, rs_plan_name)) is yes then
                     append("rs_plan_errors", "Duplicate restore path " + rs_plan_name + ".")
                 else
                     set rs_planned to push(rs_planned, rs_plan_name)
+                end
+                set rs_plan_out to path_join_text(rs_target, rs_plan_name)
+                set rs_plan_parent to nothing
+                if rs_plan_out is not "" then
+                    set rs_plan_parent to path.parent(rs_plan_out)
+                end
+                if rs_plan_out is "" or rs_plan_parent is nothing then
+                    append("rs_plan_errors", "Restore path is malformed: " + rs_plan_name + ".")
+                else
+                    set rs_plan_parent_text to to_text(rs_plan_parent)
+                    if restore_path_has_symlink(rs_target, rs_plan_name) is yes then
+                        append("rs_plan_errors", "Refusing symlink in restore path " + rs_plan_name + ".")
+                    else if is_directory(rs_plan_parent_text) is no then
+                        append("rs_plan_errors", "Missing directory for " + rs_plan_name + ". Redblue has no mkdir API.")
+                    else
+                        set rs_plan_parent_real to path_real_text(rs_plan_parent_text)
+                        if rs_plan_parent_real is "" or path_is_under(rs_target_real, rs_plan_parent_real) is no then
+                            append("rs_plan_errors", "Restore path escapes target via symlink " + rs_plan_name + ".")
+                        end
+                    end
+                    set rs_plan_dest_stat to safe_lstat(rs_plan_out)
+                    if rs_plan_dest_stat is not nothing and is_record(rs_plan_dest_stat) then
+                        if rs_plan_dest_stat.is_symlink is yes or rs_plan_dest_stat.kind is "symlink" then
+                            append("rs_plan_errors", "Refusing to overwrite restore destination symlink " + rs_plan_name + ".")
+                        end
+                    end
                 end
             end
         end
@@ -2858,11 +4726,37 @@ module AppRestic
                 append("rs_errors", "Refusing unsafe restore path " + rs_name + ".")
                 set rs_ready to no
             end
-            set rs_out to to_text(path.join(rs_target, rs_name))
-            set rs_parent to path.parent(rs_out)
-            if rs_ready is yes and rs_parent is not nothing and files.exists(rs_parent) is no then
-                append("rs_errors", "Missing directory for " + rs_name + ". Redblue has no mkdir API.")
+            set rs_out to path_join_text(rs_target, rs_name)
+            set rs_parent to nothing
+            if rs_out is not "" then
+                set rs_parent to path.parent(rs_out)
+            end
+            if rs_ready is yes and (rs_out is "" or rs_parent is nothing) then
+                append("rs_errors", "Restore path is malformed: " + rs_name + ".")
                 set rs_ready to no
+            end
+            if rs_ready is yes then
+                set rs_parent_text to to_text(rs_parent)
+                if restore_path_has_symlink(rs_target, rs_name) is yes then
+                    append("rs_errors", "Refusing symlink in restore path " + rs_name + ".")
+                    set rs_ready to no
+                else if is_directory(rs_parent_text) is no then
+                    append("rs_errors", "Missing directory for " + rs_name + ". Redblue has no mkdir API.")
+                    set rs_ready to no
+                else
+                    set rs_parent_real to path_real_text(rs_parent_text)
+                    if rs_parent_real is "" or path_is_under(rs_target_real, rs_parent_real) is no then
+                        append("rs_errors", "Restore path escapes target via symlink " + rs_name + ".")
+                        set rs_ready to no
+                    end
+                end
+                set rs_dest_stat to safe_lstat(rs_out)
+                if rs_ready is yes and rs_dest_stat is not nothing and is_record(rs_dest_stat) then
+                    if rs_dest_stat.is_symlink is yes or rs_dest_stat.kind is "symlink" then
+                        append("rs_errors", "Refusing to overwrite restore destination symlink " + rs_name + ".")
+                        set rs_ready to no
+                    end
+                end
             end
             if rs_ready is yes then
                 set rs_data to []
@@ -3242,7 +5136,7 @@ module AppRestic
         // Commit the smaller, consistent index BEFORE deleting any object.  A
         // crash here leaves only unreferenced garbage, never a dangling index.
         set pr_repo.index to {version: FORMAT_VERSION, generation: index_generation(pr_repo.index), chunks: pr_kept, packs: pr_kept_packs, checksum: ""}
-        set pr_saved to save_index(pr_repo)
+        set pr_saved to commit_index_exact(pr_repo)
         if pr_saved.ok is no then
             give back {ok: no, code: pr_saved.code, repo: pr_repo, removed: 0, kept: length(pr_kept), removed_packs: 0, kept_packs: length(pr_kept_packs), message: pr_saved.message}
         end
@@ -3341,7 +5235,7 @@ module AppRestic
         // Commit the new snapshot list first so a crash can only leave an
         // orphan snapshot object, never a list that points at a missing one.
         set fs_repo.snapshots to snapshots_normalized(fs_ids)
-        set fs_saved to save_snapshots(fs_repo)
+        set fs_saved to commit_snapshots_exact(fs_repo)
         if fs_saved.ok is no then
             give back {ok: no, code: fs_saved.code, repo: fs_repo, message: fs_saved.message}
         end

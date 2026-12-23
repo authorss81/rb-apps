@@ -1,0 +1,464 @@
+// Adversarial regression coverage for config/KDF/nonce fail-closed
+// validation, repository namespacing, locking, pre-auth resource limits,
+// remote URL traversal, upload part caps, symlink escape, and cleanup
+// failure propagation.
+test "adversarial config KDF nonce validation fails closed"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt_custom to "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    expect AppRestic.derive_key("master", t_salt_custom, 1) is not "" to be yes
+    expect AppRestic.derive_key("master", t_salt_custom, 2) is not "" to be yes
+    expect AppRestic.derive_key("master", t_salt_custom, 1) is not AppRestic.derive_key("master", t_salt_custom, 2) to be yes
+    expect AppRestic.derive_key("master", t_salt_custom, 1) to be AppRestic.derive_key("master", t_salt_custom, 1)
+    expect AppRestic.derive_key("master", "zz", 1) to be ""
+    expect AppRestic.derive_key("master", "00", 1) to be ""
+    expect AppRestic.derive_key("master", text.pad("", 130, "a"), 1) to be ""
+    expect AppRestic.derive_key("master", t_salt_custom, 0) to be ""
+    expect AppRestic.derive_key("master", t_salt_custom, -1) to be ""
+    expect AppRestic.derive_key("master", t_salt_custom, 1.5) to be ""
+    expect AppRestic.derive_key("master", t_salt_custom, "2") to be ""
+    expect AppRestic.derive_key("master", t_salt_custom, 10000001) to be ""
+    expect AppRestic.derive_key(123, t_salt_custom, 1) to be ""
+
+    set t_zero to "00000000000000000000000000000000"
+    set t_good_nonce to "ffeeddccbbaa99887766554433221100"
+    expect AppRestic.valid_nonce_hex(t_good_nonce) to be yes
+    expect AppRestic.valid_nonce_hex(t_zero) to be no
+    expect AppRestic.valid_nonce_hex("ff") to be no
+    expect AppRestic.valid_nonce_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") to be no
+    expect AppRestic.seal_with_nonce(t_master, "payload", t_zero) to be ""
+    expect AppRestic.seal_with_nonce(t_master, "payload", "ff") to be ""
+    expect AppRestic.seal_with_nonce(t_master, "payload", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") to be ""
+    expect AppRestic.seal_bytes_with_nonce(t_master, bytes.from_text("x"), t_zero) to be ""
+    expect length(AppRestic.fresh_nonce()) to be 32
+    expect AppRestic.is_hex_string(AppRestic.fresh_nonce()) to be yes
+    expect AppRestic.fresh_nonce() is not AppRestic.fresh_nonce() to be yes
+
+    set t_zero_bytes to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    set t_enc_key to hex.decode(AppRestic.subkey_text(t_master, "enc"))
+    set t_mac_key to hex.decode(AppRestic.subkey_text(t_master, "mac"))
+    set t_plain to bytes.from_text("zero nonce payload")
+    set t_cipher to AppRestic.xor_keystream(t_enc_key, t_zero_bytes, t_plain)
+    set t_tag to AppRestic.auth_tag(t_mac_key, t_zero_bytes, t_cipher)
+    set t_zero_token to base64.encode(chain(chain(t_zero_bytes, t_cipher), t_tag))
+    set t_zero_open to AppRestic.open_bytes(t_master, t_zero_token)
+    expect t_zero_open.ok to be no
+    expect contains(t_zero_open.error, "nonce") to be yes
+
+    set t_store to AppRestic.store_open("tests/restic_advreg_config").store
+    AppRestic.remove_repo(t_store)
+    expect AppRestic.init_repo(t_store, 123, {}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "zz"}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "00", iterations: 1, master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: text.pad("", 130, "a"), iterations: 1, master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 0, master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: -1, master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 1.5, master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 10000001, master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: "2", master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 1, master_key: "bad"}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 1, master_key: t_master, created: -1}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 1, master_key: t_master, created: 1.5}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 1, master_key: t_master, created: "bad"}).ok to be no
+    expect AppRestic.store_has(t_store, "config") to be no
+
+    set t_options to {salt: t_salt_custom, iterations: 1, master_key: t_master, created: 1000}
+    set t_init to AppRestic.init_repo(t_store, "master", t_options)
+    expect t_init.ok to be yes
+    set t_repo to t_init.repo
+    expect t_repo.config.salt to be t_salt_custom
+    expect t_repo.config.iterations to be 1
+    expect AppRestic.open_repo(t_store, "master").ok to be yes
+    expect AppRestic.open_repo(t_store, "wrong").code to be "password_mismatch"
+
+    set t_original_config to AppRestic.store_get(t_store, "config").text
+    set t_bad to json.parse(t_original_config)
+    set t_bad.key_id to ""
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+
+    set t_bad to json.parse(t_original_config)
+    set t_bad.key_id to "not-hex"
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+
+    set t_bad to json.parse(t_original_config)
+    set t_bad.salt to "zz"
+    set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    set t_checked to AppRestic.check_config(t_repo)
+    expect t_checked.ok to be no
+    expect contains(join(t_checked.errors, " "), "salt") to be yes
+
+    set t_bad to json.parse(t_original_config)
+    set t_bad.iterations to 0
+    set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect contains(join(AppRestic.check_config(t_repo).errors, " "), "iterations") to be yes
+
+    set t_bad to json.parse(t_original_config)
+    set t_bad.iterations to 1.5
+    set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+
+    set t_bad to json.parse(t_original_config)
+    set t_bad.key to "not-base64!"
+    set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+
+    set t_bad to json.parse(t_original_config)
+    set t_bad.check to ""
+    set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+
+    set t_bad to json.parse(t_original_config)
+    set t_bad.mac to ""
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_tampered"
+    expect AppRestic.check_config(t_repo).ok to be no
+
+    set t_bad to json.parse(t_original_config)
+    set t_bad.key_id to AppRestic.key_id_for("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+    set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "key_mismatch"
+    expect AppRestic.check_config(t_repo).ok to be no
+
+    expect AppRestic.store_put(t_store, "config", t_original_config).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").ok to be yes
+    AppRestic.remove_repo(t_store)
+
+    set t_big_store to AppRestic.store_open("tests/restic_advreg_bigcfg").store
+    AppRestic.remove_repo(t_big_store)
+    expect AppRestic.store_put(t_big_store, "config", text.pad("", 16385, "x")).ok to be yes
+    set t_big_open to AppRestic.open_repo(t_big_store, "master")
+    expect t_big_open.ok to be no
+    expect t_big_open.code to be "config_corrupt"
+    expect contains(t_big_open.message, "size") to be yes
+    AppRestic.remove_repo(t_big_store)
+end
+
+test "adversarial repository key namespacing preserves unrelated files and reports failures"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_advreg_remove").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    expect AppRestic.init_repo(t_store, "master", t_options).ok to be yes
+    set t_id to hash.sha256("namespaced id")
+    expect AppRestic.is_repo_owned_key("config") to be yes
+    expect AppRestic.is_repo_owned_key("index") to be yes
+    expect AppRestic.is_repo_owned_key("snapshots") to be yes
+    expect AppRestic.is_repo_owned_key("lock") to be yes
+    expect AppRestic.is_repo_owned_key("index.pending") to be yes
+    expect AppRestic.is_repo_owned_key("snapshots.pending") to be yes
+    expect AppRestic.is_repo_owned_key("chunk-" + t_id) to be yes
+    expect AppRestic.is_repo_owned_key("pack-" + t_id) to be yes
+    expect AppRestic.is_repo_owned_key("snapshot-" + t_id) to be yes
+    expect AppRestic.is_repo_owned_key("upload-meta-safe-id") to be yes
+    expect AppRestic.is_repo_owned_key("upload-part-safe-id-0") to be yes
+    expect AppRestic.is_repo_owned_key("config.pending-12345678") to be yes
+    expect AppRestic.is_repo_owned_key("index.pending-12345678") to be yes
+    expect AppRestic.is_repo_owned_key("config.pending-12345678-extra") to be no
+    expect AppRestic.is_repo_owned_key("config.pending-zzzzzzzz") to be no
+    expect AppRestic.is_repo_owned_key("index.pending-12345678-extra") to be no
+    expect AppRestic.is_repo_owned_key("chunk-not-a-valid-id") to be no
+    expect AppRestic.is_repo_owned_key("unrelated-note") to be no
+    expect AppRestic.is_repo_owned_key("../config") to be no
+    expect AppRestic.is_repo_owned_key(nothing) to be no
+
+    set t_unrelated to ["unrelated-note", "README", "config.pending-12345678-extra", "config.pending-zzzzzzzz", "chunk-not-a-valid-id"]
+    for each t_key in t_unrelated
+        expect AppRestic.store_put(t_store, t_key, "keep " + t_key).ok to be yes
+    end
+    set t_removed to AppRestic.remove_repo(t_store)
+    expect t_removed.ok to be yes
+    expect t_removed.removed >= 3 to be yes
+    expect AppRestic.store_has(t_store, "config") to be no
+    expect AppRestic.store_has(t_store, "index") to be no
+    expect AppRestic.store_has(t_store, "snapshots") to be no
+    for each t_key in t_unrelated
+        expect AppRestic.store_get(t_store, t_key).found to be yes
+        expect AppRestic.store_get(t_store, t_key).text to be "keep " + t_key
+        expect AppRestic.store_delete(t_store, t_key).ok to be yes
+    end
+
+    set t_fail_store to AppRestic.store_open("tests/fixtures/remove_repo_fail").store
+    set t_failed_remove to AppRestic.remove_repo(t_fail_store)
+    expect t_failed_remove.ok to be no
+    expect length(t_failed_remove.errors) > 0 to be yes
+    expect path.lstat("tests/fixtures/remove_repo_fail/chunk-0000000000000000000000000000000000000000000000000000000000000000").is_symlink to be yes
+end
+
+test "adversarial lock acquisition exclusion and malformed lock safety"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_advreg_lock").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    expect AppRestic.init_repo(t_store, "master", t_options).ok to be yes
+    set t_lock_a to AppRestic.lock_acquire(t_store, {owner: "owner-a"})
+    expect t_lock_a.ok to be yes
+    expect length(t_lock_a.token) to be 32
+    expect AppRestic.is_hex_string(t_lock_a.token) to be yes
+    set t_blocked to AppRestic.lock_acquire(t_store, {owner: "owner-b"})
+    expect t_blocked.ok to be no
+    expect t_blocked.code to be "lock_contention"
+    expect AppRestic.lock_release(t_store, "wrong-token").ok to be no
+    expect AppRestic.lock_leave(t_store, {acquired: yes, token: "wrong-token"}).ok to be no
+    expect AppRestic.lock_inspect(t_store, {}).locked to be yes
+    expect AppRestic.lock_release(t_store, t_lock_a.token).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    set t_old_token to "11111111111111111111111111111111"
+    set t_stale_record to {version: 1, owner: "dead-owner", pid: 2147483647, host: AppRestic.current_host(), time: 1, token: t_old_token, note: "stale"}
+    expect AppRestic.store_put(t_store, "lock", json.stringify(t_stale_record)).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {stale_seconds: 1}).stale to be yes
+    set t_new to AppRestic.lock_acquire(t_store, {owner: "new-owner", stale_seconds: 1})
+    expect t_new.ok to be yes
+    expect t_new.stolen to be yes
+    expect t_new.token is not t_old_token to be yes
+    expect AppRestic.lock_release(t_store, t_old_token).ok to be no
+    expect AppRestic.lock_inspect(t_store, {}).locked to be yes
+    expect AppRestic.lock_release(t_store, t_new.token).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    expect AppRestic.store_put(t_store, "lock", text.pad("", 8193, "a")).ok to be yes
+    set t_big_lock to AppRestic.lock_load(t_store)
+    expect t_big_lock.locked to be yes
+    expect t_big_lock.malformed to be yes
+    expect AppRestic.lock_acquire(t_store, {owner: "owner-c"}).code to be "lock_contention"
+    expect AppRestic.lock_release(t_store, t_old_token).ok to be no
+    expect AppRestic.lock_force_release(t_store).ok to be yes
+
+    expect AppRestic.store_put(t_store, "lock", "{\"version\":1}").ok to be yes
+    expect AppRestic.lock_load(t_store).malformed to be yes
+    expect AppRestic.lock_acquire(t_store, {owner: "owner-d", force: yes}).ok to be no
+    expect AppRestic.lock_guard(t_store, {owner: "owner-d"}).ok to be no
+    expect AppRestic.lock_force_release(t_store).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial pre-auth resource limits and authenticated loaders"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_advreg_limits").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+
+    set t_oversized to text.pad("", 1000000, "x") + text.pad("", 48577, "x")
+    expect length(t_oversized) to be 1048577
+    expect AppRestic.store_put(t_store, "index", t_oversized).ok to be yes
+    set t_big_index to AppRestic.load_index(t_repo)
+    expect t_big_index.ok to be no
+    expect t_big_index.code to be "index_corrupt"
+    expect contains(t_big_index.message, "size") to be yes
+
+    expect AppRestic.store_put(t_store, "snapshots", text.pad("", 262145, "x")).ok to be yes
+    set t_big_snaps to AppRestic.load_snapshots(t_repo)
+    expect t_big_snaps.ok to be no
+    expect t_big_snaps.code to be "snapshots_corrupt"
+    expect contains(t_big_snaps.message, "size") to be yes
+
+    set t_chunk_id to hash.sha256("duplicate chunk loader")
+    set t_dup_index to {version: 1, generation: 0, chunks: [{id: t_chunk_id, size: 1}, {id: t_chunk_id, size: 1}], packs: [], checksum: "", mac: ""}
+    set t_dup_index to AppRestic.index_with_mac(t_dup_index, t_master)
+    expect AppRestic.store_put(t_store, "index", json.stringify(t_dup_index)).ok to be yes
+    set t_dup_loaded to AppRestic.load_index(t_repo)
+    expect t_dup_loaded.ok to be no
+    expect t_dup_loaded.code to be "index_corrupt"
+    expect contains(t_dup_loaded.message, "duplicate") to be yes
+
+    set t_bad_index to {version: 1, generation: 0, chunks: [123], packs: [], mac: "zz"}
+    expect AppRestic.store_put(t_store, "index", json.stringify(t_bad_index)).ok to be yes
+    set t_bad_loaded to AppRestic.load_index(t_repo)
+    expect t_bad_loaded.ok to be no
+    expect t_bad_loaded.code to be "index_tampered"
+
+    set t_dup_snaps to AppRestic.snapshots_with_mac([t_chunk_id, t_chunk_id], t_master)
+    expect AppRestic.store_put(t_store, "snapshots", json.stringify(t_dup_snaps)).ok to be yes
+    set t_dup_snaps_loaded to AppRestic.load_snapshots(t_repo)
+    expect t_dup_snaps_loaded.ok to be no
+    expect t_dup_snaps_loaded.code to be "snapshots_corrupt"
+    expect contains(t_dup_snaps_loaded.message, "duplicate") to be yes
+
+    set t_bad_snaps to {version: 1, ids: [123], mac: "zz"}
+    expect AppRestic.store_put(t_store, "snapshots", json.stringify(t_bad_snaps)).ok to be yes
+    set t_bad_snaps_loaded to AppRestic.load_snapshots(t_repo)
+    expect t_bad_snaps_loaded.ok to be no
+    expect t_bad_snaps_loaded.code to be "snapshots_tampered"
+
+    set t_many to ["0"]
+    while length(t_many) < 100001
+        set t_many to chain(t_many, t_many)
+    end
+    set t_many to take(t_many, 100001)
+    expect length(t_many) to be 100001
+    set t_many_text to "{\"version\": 1, \"ids\": [" + join(t_many, ",") + "]}"
+    expect length(t_many_text) < 262144 to be yes
+    expect AppRestic.store_put(t_store, "snapshots", t_many_text).ok to be yes
+    set t_many_loaded to AppRestic.load_snapshots(t_repo)
+    expect t_many_loaded.ok to be no
+    expect t_many_loaded.code to be "snapshots_corrupt"
+    expect contains(t_many_loaded.message, "too many") to be yes
+
+    set t_big_pack to AppRestic.parse_pack(t_oversized, "")
+    expect t_big_pack.ok to be no
+    expect t_big_pack.code to be "pack_corrupt"
+    expect contains(t_big_pack.message, "size") to be yes
+
+    expect AppRestic.store_put(t_store, "upload-meta-bigmeta", t_oversized).ok to be yes
+    set t_big_upload to AppRestic.upload_load(t_store, "bigmeta")
+    expect t_big_upload.ok to be no
+    expect t_big_upload.code to be "upload_corrupt"
+    expect contains(t_big_upload.message, "size") to be yes
+    expect AppRestic.upload_status(t_store, "bigmeta").code to be "upload_corrupt"
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial remote URL traversal and upload payload part limits"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    expect AppRestic.store_open("https://example.test/repo").ok to be yes
+    expect AppRestic.store_open("remote:https://example.test/repo/prefix").ok to be yes
+    expect AppRestic.store_open("https://example.test/repo/../escape").ok to be no
+    expect AppRestic.store_open("https://example.test/repo/%2e%2e/escape").ok to be no
+    expect AppRestic.store_open("https://example.test/repo/..").ok to be no
+    expect AppRestic.store_open("https://example.test/repo/./escape").ok to be no
+    expect AppRestic.store_open("https://example.test/repo\\escape").ok to be no
+    expect AppRestic.store_open("https://example.test/repo?x=1").ok to be no
+    expect AppRestic.store_open("https://example.test/repo#frag").ok to be no
+    expect AppRestic.store_open("https://user:pass@example.test/repo").ok to be no
+    expect AppRestic.store_open("https://example.test//repo").ok to be no
+    expect AppRestic.store_open("remote:https://example.test/repo/../x").ok to be no
+    expect AppRestic.store_open("remote:ftp://example.test/repo").ok to be no
+    expect AppRestic.store_open("s3://../bucket").ok to be no
+    expect AppRestic.store_open("s3://bucket/../escape").ok to be no
+    expect AppRestic.store_open("s3://bucket/%2e%2e/escape").ok to be no
+    expect AppRestic.store_open("s3+https://host/bucket/../escape").ok to be no
+    expect AppRestic.open_remote_store("https://example.test/repo/../escape", "").ok to be no
+    expect AppRestic.open_remote_store("https://example.test/repo", "local:bad/../mirror").ok to be yes
+    expect AppRestic.open_remote_store("https://example.test/repo", "https://example.test/../mirror").ok to be no
+    expect AppRestic.remote_url("https://example.test/repo", "../escape") to be ""
+    expect AppRestic.remote_url("https://example.test/repo", "a/b") to be ""
+    expect AppRestic.remote_url("https://example.test/repo", "a\\b") to be ""
+    expect AppRestic.remote_url("https://example.test/repo", "a%2fb") to be ""
+    expect AppRestic.remote_url("https://example.test/repo", "delete/../x") to be ""
+    expect AppRestic.remote_url("https://example.test/repo", ".") to be ""
+    expect AppRestic.remote_url("https://example.test/repo", "foo..bar") to be ""
+    expect AppRestic.remote_url("https://example.test/repo", "config") to be "https://example.test/repo/config"
+    expect AppRestic.remote_url("https://example.test/repo/", "config") to be "https://example.test/repo/config"
+
+    set t_store to AppRestic.store_open("tests/restic_advreg_upload").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    expect AppRestic.init_repo(t_store, "master", t_options).ok to be yes
+    set t_big_text to text.pad("", 100001, "a")
+    expect length(t_big_text) to be 100001
+    set t_pack_key to "pack-" + hash.sha256(t_big_text)
+    expect AppRestic.upload_parts_meta(t_big_text, 1) to be []
+    set t_begin to AppRestic.upload_begin(t_store, "too-many-parts", t_pack_key, t_big_text, 1)
+    expect t_begin.ok to be no
+    expect t_begin.code to be "upload_too_large"
+    expect AppRestic.store_has(t_store, "upload-meta-too-many-parts") to be no
+    set t_resume to AppRestic.upload_pack_resumable(t_store, t_pack_key, t_big_text, 1, "too-many-parts")
+    expect t_resume.ok to be no
+    expect t_resume.code to be "upload_too_large"
+    expect AppRestic.store_has(t_store, "upload-meta-too-many-parts") to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial symlink escape backup restore and write cleanup failures"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_advreg_symlink").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+
+    set t_c1 to AppRestic.collect_source_files(["tests/fixtures/symlink_backup_source"], [])
+    expect t_c1.ok to be no
+    expect contains(t_c1.message, "symlink") to be yes
+    set t_c2 to AppRestic.collect_source_files(["tests/fixtures/symlink_backup_file"], [])
+    expect t_c2.ok to be no
+    expect contains(t_c2.message, "symlink") to be yes
+    set t_c3 to AppRestic.collect_source_files(["tests/fixtures/symlink_source"], [])
+    expect t_c3.ok to be no
+    expect contains(t_c3.message, "symlink") to be yes
+    set t_bad_backup to AppRestic.backup(t_repo, ["tests/fixtures/symlink_backup_file"], {time: 60000, host: "adv"})
+    expect t_bad_backup.ok to be no
+    expect length(t_repo.snapshots.ids) to be 0
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+    set t_cycle_backup to AppRestic.backup(t_repo, ["tests/fixtures/backup_cycle"], {time: 60001, host: "adv"})
+    expect t_cycle_backup.ok to be no
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    files.write("tests/restic_advreg_symlink_src.txt", "symlink restore payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_advreg_symlink_src.txt"], {time: 60002, host: "adv"})
+    expect t_backup.ok to be yes
+    set t_file to t_backup.snapshot.files[0]
+    set t_summary to {files: 1, bytes: t_file.size, chunks: length(t_file.chunks), new_chunks: 0, packs: 0}
+
+    set t_escape_file to {path: "escape.txt", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_escape_snap to {version: 1, id: "", parent: nothing, time: 60003, host: "adv", tags: [], paths: ["escape.txt"], summary: t_summary, files: [t_escape_file]}
+    set t_escape_id to AppRestic.snapshot_digest(t_escape_snap)
+    set t_escape_snap.id to t_escape_id
+    set t_escape_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_escape_snap), AppRestic.snapshot_nonce(t_escape_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_escape_id), t_escape_sealed).ok to be yes
+    files.write("tests/restic_symlink_victim.txt", "victim untouched\n")
+    set t_escape_restore to AppRestic.restore_snapshot(t_repo, t_escape_id, "tests/fixtures/symlink_restore_target", {})
+    expect t_escape_restore.ok to be no
+    expect contains(join(t_escape_restore.errors, " "), "symlink") to be yes
+    expect files.read("tests/restic_symlink_victim.txt") to be "victim untouched\n"
+
+    set t_dir_file to {path: "linkdir/payload.txt", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_dir_snap to {version: 1, id: "", parent: nothing, time: 60004, host: "adv", tags: [], paths: ["linkdir/payload.txt"], summary: t_summary, files: [t_dir_file]}
+    set t_dir_id to AppRestic.snapshot_digest(t_dir_snap)
+    set t_dir_snap.id to t_dir_id
+    set t_dir_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_dir_snap), AppRestic.snapshot_nonce(t_dir_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_dir_id), t_dir_sealed).ok to be yes
+    set t_dir_restore to AppRestic.restore_snapshot(t_repo, t_dir_id, "tests/fixtures/symlink_restore_target", {})
+    expect t_dir_restore.ok to be no
+    expect contains(join(t_dir_restore.errors, " "), "symlink") to be yes
+    expect files.exists("tests/fixtures/symlink_restore_outside/payload.txt") to be no
+
+    set t_symlink_target to AppRestic.restore_snapshot(t_repo, t_backup.snapshot.id, "tests/fixtures/symlink_backup_source", {flat: yes})
+    expect t_symlink_target.ok to be no
+
+    set t_wf_store to AppRestic.store_open("tests/fixtures/write_fail").store
+    set t_wf to AppRestic.store_put_atomic(t_wf_store, "index", "{}")
+    expect t_wf.ok to be no
+    expect contains(t_wf.message, "atomically") to be yes
+    set t_wf_listed to AppRestic.store_list(t_wf_store, "")
+    expect t_wf_listed.ok to be yes
+    for each t_wf_key in t_wf_listed.keys
+        expect contains(t_wf_key, "pending") to be no
+    end
+    expect path.lstat("tests/fixtures/write_fail/index").kind to be "directory"
+
+    set t_cf_store to AppRestic.store_open("tests/fixtures/cleanup_fail").store
+    set t_cf_pack_key to "pack-" + hash.sha256("failure cleanup payload")
+    set t_cf_begin to AppRestic.upload_begin(t_cf_store, "fail-clean", t_cf_pack_key, "abcdef", 6)
+    expect t_cf_begin.ok to be yes
+    set t_cf_abort to AppRestic.upload_abort(t_cf_store, "fail-clean")
+    expect t_cf_abort.ok to be no
+    expect t_cf_abort.code to be "upload_cleanup_failed"
+    expect length(t_cf_abort.errors) > 0 to be yes
+    expect AppRestic.store_has(t_cf_store, "upload-meta-fail-clean") to be yes
+    expect path.lstat("tests/fixtures/cleanup_fail/upload-part-fail-clean-0").is_symlink to be yes
+    set t_cf_retry to AppRestic.upload_abort(t_cf_store, "fail-clean")
+    expect t_cf_retry.ok to be no
+    expect AppRestic.store_has(t_cf_store, "upload-meta-fail-clean") to be yes
+    expect AppRestic.store_delete(t_cf_store, "upload-meta-fail-clean").ok to be yes
+
+    files.delete("tests/restic_advreg_symlink_src.txt")
+    files.delete("tests/restic_symlink_victim.txt")
+    AppRestic.remove_repo(t_store)
+end
