@@ -1,0 +1,217 @@
+test "numeric: decimal and exponent forms beyond the exact integer range are rejected"
+    import Spreadsheet
+    expect Spreadsheet.number_or_nothing("9007199254740991") to be 9007199254740991
+    expect Spreadsheet.number_or_nothing("9007199254740991.0") to be 9007199254740991
+    expect Spreadsheet.number_or_nothing("9007199254740991e0") to be 9007199254740991
+    expect Spreadsheet.number_or_nothing("9007199254740992") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("-9007199254740992") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("-9007199254740993") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("9007199254740993.0") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("-9007199254740993.0") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("9007199254740993e0") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("9.007199254740993e15") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("1e300") is nothing to be yes
+    expect Spreadsheet.read_number("9007199254740993e0", 0).token.value to be "#NUM!"
+    expect Spreadsheet.read_number("9007199254740993.0", 0).token.value to be "#NUM!"
+    set sheet to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "9007199254740993.0")
+    expect Spreadsheet.get_value(sheet, "A1") to be "9007199254740993.0"
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "=9007199254740993e0")
+    expect Spreadsheet.get_value(sheet, "A2") to be "#NUM!"
+end
+
+test "csv: bounded preflight rejects separator amplification without splitting"
+    import Spreadsheet
+    set commas to Spreadsheet.load_csv_status(Spreadsheet.repeat_text(",", 5000))
+    expect commas.ok to be no
+    expect contains(commas.error, "columns exceed limit") to be yes
+    set parsed_commas to Spreadsheet.parse_csv_delimited_status(Spreadsheet.repeat_text(",", 5000), ",")
+    expect parsed_commas.ok to be no
+    expect parsed_commas.rows to be []
+    set newlines to Spreadsheet.load_csv_status(Spreadsheet.repeat_text("\n", 100005))
+    expect newlines.ok to be no
+    expect contains(newlines.error, "rows exceed limit") to be yes
+    set long_field to Spreadsheet.load_csv_status(Spreadsheet.repeat_text("x", 32769))
+    expect long_field.ok to be no
+    expect contains(long_field.error, "field is too long") to be yes
+    set quoted_long to Spreadsheet.load_csv_status("\"" + Spreadsheet.repeat_text("x", 32769) + "\"")
+    expect quoted_long.ok to be no
+    expect contains(quoted_long.error, "field is too long") to be yes
+end
+
+test "options: non-record options are rejected or safely guarded across public APIs"
+    import Spreadsheet
+    set sheet to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "value")
+    set exported to Spreadsheet.export_csv_status(sheet, "bad")
+    expect exported.ok to be no
+    expect contains(exported.error, "options must be an object") to be yes
+    expect Spreadsheet.export_csv_options(sheet, "bad") is nothing to be yes
+    set bounds to Spreadsheet.export_bounds(sheet, "bad")
+    expect is_record(bounds) to be yes
+    expect bounds.start_row to be 0
+    expect bounds.end_row to be 0
+    expect Spreadsheet.export_area_too_large(sheet, "bad") to be no
+    set loaded to Spreadsheet.load_csv_status_options("a,b", 7)
+    expect loaded.ok to be no
+    expect contains(loaded.error, "options must be an object") to be yes
+    expect Spreadsheet.render_sheet(sheet, "bad") to be ""
+    set path to "tests/.spreadsheet_slice14_options.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+    set saved to Spreadsheet.save_workbook_locked(sheet, path, "bad")
+    expect saved.ok to be no
+    expect contains(saved.error, "options must be an object") to be yes
+    expect files.exists(path) to be no
+    expect files.exists(path + ".lock") to be no
+    set csv_path to "tests/.spreadsheet_slice14_options.csv"
+    if files.exists(csv_path) then
+        files.delete(csv_path)
+    end
+    set written to Spreadsheet.write_csv_options_atomic(sheet, csv_path, "bad")
+    expect written.ok to be no
+    expect contains(written.error, "options must be an object") to be yes
+    expect files.exists(csv_path) to be no
+end
+
+test "csv: formulas are disabled by default and require explicit opt-in"
+    import Spreadsheet
+    set status to Spreadsheet.load_csv_status("=1+1,2\n")
+    expect status.ok to be yes
+    expect Spreadsheet.get_value(status.sheet, "A1") to be "=1+1"
+    expect Spreadsheet.get_value(status.sheet, "B1") to be 2
+    set safe to Spreadsheet.load_csv("=1+1,2\n")
+    expect Spreadsheet.get_value(safe, "A1") to be "=1+1"
+    set opted to Spreadsheet.load_csv_status_options("=1+1,2\n", {formulas: yes})
+    expect opted.ok to be yes
+    expect Spreadsheet.get_value(opted.sheet, "A1") to be 2
+    set default_rows to Spreadsheet.csv_rows_to_sheet([["=1+1", "2"]])
+    expect Spreadsheet.get_value(default_rows, "A1") to be "=1+1"
+    set opted_rows to Spreadsheet.csv_rows_to_sheet_mode_status([["=1+1", "2"]], yes)
+    expect opted_rows.ok to be yes
+    expect Spreadsheet.get_value(opted_rows.sheet, "A1") to be 2
+    set path to "tests/.spreadsheet_slice14_formula.csv"
+    files.write(path, "=1+1,2\n")
+    set default_file to Spreadsheet.read_csv_status(path)
+    expect default_file.ok to be yes
+    expect Spreadsheet.get_value(default_file.sheet, "A1") to be "=1+1"
+    set opted_file to Spreadsheet.read_csv_status_mode(path, ",", yes)
+    expect opted_file.ok to be yes
+    expect Spreadsheet.get_value(opted_file.sheet, "A1") to be 2
+    files.delete(path)
+end
+
+test "sheets: control characters are rejected in names and sanitized in rendering"
+    import Spreadsheet
+    expect contains(Spreadsheet.workbook_sheet_name_error("bad\u0000name"), "control") to be yes
+    expect contains(Spreadsheet.workbook_sheet_name_error("bad\u001b[31m"), "control") to be yes
+    expect contains(Spreadsheet.workbook_sheet_name_error("bad\u0085"), "control") to be yes
+    expect contains(Spreadsheet.workbook_sheet_name_error("bad\u202e"), "control") to be yes
+    expect Spreadsheet.workbook_sheet_name_error("normal name") to be ""
+    set path to "tests/.spreadsheet_slice14_badname.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet.name to "bad\u001bname"
+    set saved to Spreadsheet.save_workbook(sheet, path)
+    expect saved.ok to be no
+    expect contains(saved.error, "control characters") to be yes
+    expect files.exists(path) to be no
+    set safe_sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "a\u001b[31mb")
+    set rendered to Spreadsheet.render_sheet(safe_sheet, {width: 2, height: 2})
+    expect contains(rendered, "\u001b") to be no
+    expect contains(rendered, "a") to be yes
+    expect contains(Spreadsheet.sanitize_display_text("x\u001b\u0085y"), "\u001b") to be no
+end
+
+test "workbook: schema validation rejects fractional out-of-range and malformed cells"
+    import Spreadsheet
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 1.5, cols: 2, cells: []}), "rows are invalid") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: "1", cols: 2, cells: []}), "rows are not a number") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 0, cols: 2, cells: []}), "rows are invalid") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 100001, cols: 2, cells: []}), "rows exceed limit") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 1, cols: 4097, cells: []}), "columns exceed limit") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 2, cols: 2, cells: "bad"}), "cells are not a list") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 2, cols: 2, cells: [{row: 0.5, col: 0, input: "x"}]}), "row is not an integer") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 2, cols: 2, cells: [{row: 0, col: -1, input: "x"}]}), "column is out of range") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 2, cols: 2, cells: [{row: "0", col: 0, input: "x"}]}), "row is not a number") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 2, cols: 2, cells: [{row: 0, col: 0, input: 5}]}), "input is not text") to be yes
+    expect contains(Spreadsheet.workbook_sheet_error({name: "s", rows: 2, cols: 2, cells: [{row: 0, col: 0, input: "x"}, {row: 0, col: 0, input: "y"}]}), "duplicate cells") to be yes
+    expect contains(Spreadsheet.workbook_cell_shape({row: 0, col: 0, input: "x", literal: "bad"}, 2, 2).error, "literal flag is invalid") to be yes
+    set raw to {format: "spreadsheet-workbook", version: 1, name: "s", rows: "1", cols: 1, cells: [], integrity: "sha256:"}
+    expect contains(Spreadsheet.workbook_shape(raw).error, "rows are not a number") to be yes
+    set raw.rows to 1
+    set raw.cols to 1.5
+    expect contains(Spreadsheet.workbook_shape(raw).error, "columns are invalid") to be yes
+end
+
+test "files: restore stages atomically and leaves no temporary files"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice14_restore.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set regular to "tests/fixtures/regular.csv"
+    set original to files.read(regular)
+    expect Spreadsheet.restore_old_text_quiet("tests/fixtures/link.csv", "hacked") to be no
+    expect files.read(regular) to be original
+    expect Spreadsheet.restore_old_text_quiet("tests/fixtures/linkdir/regular.csv", "hacked") to be no
+    expect files.read(regular) to be original
+    expect Spreadsheet.restore_old_text_quiet(path, 5) to be no
+    expect files.exists(path) to be no
+    files.write(path, "old")
+    expect Spreadsheet.restore_old_text_quiet(path, "new text") to be yes
+    expect files.read(path) to be "new text"
+    set leftovers to 0
+    for each entry in path.list("tests")
+        if contains(entry, ".spreadsheet_slice14_restore.txt.restore") then
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
+    files.delete(path)
+end
+
+test "quarantine: reserves a unique byte-exact copy and refuses special sources"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice14_quarantine.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set content to "{bad \u00e9\u00e9"
+    files.write(path, content)
+    set quarantined to Spreadsheet.quarantine_workbook(path)
+    expect is_text(quarantined) to be yes
+    expect contains(quarantined, path + ".corrupt") to be yes
+    expect files.exists(path) to be no
+    expect files.read(quarantined) to be content
+    files.delete(quarantined)
+    expect Spreadsheet.quarantine_workbook(path) to be ""
+    expect Spreadsheet.quarantine_workbook("tests/fixtures/link.csv") to be ""
+    expect Spreadsheet.quarantine_workbook("tests") to be ""
+    expect files.exists("tests/fixtures/link.csv") to be yes
+end
+
+test "files: relative and symlinked ancestor paths fail closed before read or write"
+    import Spreadsheet
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor("tests/fixtures/linkdir/regular.csv") to be yes
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor("tests/fixtures/regular.csv") to be no
+    set cwd to to_text(path.resolve("."))
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor(cwd + "/tests/fixtures/linkdir/regular.csv") to be yes
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor(cwd + "/tests/fixtures/regular.csv") to be no
+    set missing_read to Spreadsheet.workbook_read_bounded("tests/.spreadsheet_slice14_missing.txt", 100)
+    expect missing_read.ok to be no
+    expect missing_read.error is not "" to be yes
+    set path to "tests/.spreadsheet_slice14_limit.txt"
+    files.write(path, "1234")
+    set exact_read to Spreadsheet.read_text_limited_quiet(path, 4)
+    expect exact_read.ok to be yes
+    expect exact_read.text to be "1234"
+    set short_read to Spreadsheet.read_text_limited_quiet(path, 3)
+    expect short_read.ok to be no
+    expect contains(short_read.error, "too large") to be yes
+    files.delete(path)
+end

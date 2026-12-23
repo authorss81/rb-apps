@@ -7,13 +7,13 @@ test "numeric: overflow and domain errors become spreadsheet errors"
     expect Spreadsheet.get_value(sheet, "A2") to be "#DIV/0!"
     set sheet to Spreadsheet.set_cell(sheet, "A3", "=5%0")
     expect Spreadsheet.get_value(sheet, "A3") to be "#DIV/0!"
-    set sheet to Spreadsheet.set_cell(sheet, "B1", "=1e308*1e308")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "=POWER(10,308)*POWER(10,308)")
     expect Spreadsheet.get_value(sheet, "B1") to be "#NUM!"
-    set sheet to Spreadsheet.set_cell(sheet, "B2", "=1e308+1e308")
+    set sheet to Spreadsheet.set_cell(sheet, "B2", "=POWER(10,308)+POWER(10,308)")
     expect Spreadsheet.get_value(sheet, "B2") to be "#NUM!"
-    set sheet to Spreadsheet.set_cell(sheet, "B3", "=POWER(1e308,2)")
+    set sheet to Spreadsheet.set_cell(sheet, "B3", "=POWER(POWER(10,308),2)")
     expect Spreadsheet.get_value(sheet, "B3") to be "#NUM!"
-    set sheet to Spreadsheet.set_cell(sheet, "C1", "=1e308*10")
+    set sheet to Spreadsheet.set_cell(sheet, "C1", "=POWER(10,308)*10")
     expect Spreadsheet.get_value(sheet, "C1") to be "#NUM!"
     set sheet to Spreadsheet.set_cell(sheet, "C2", "=2^100000")
     expect Spreadsheet.get_value(sheet, "C2") to be "#NUM!"
@@ -28,8 +28,8 @@ end
 test "numeric: aggregate overflow is reported instead of wrapping"
     import Spreadsheet
     set sheet to Spreadsheet.create_sheet(2, 3)
-    set sheet to Spreadsheet.set_cell(sheet, "A1", "1e308")
-    set sheet to Spreadsheet.set_cell(sheet, "A2", "1e308")
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "=POWER(10,308)")
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "=POWER(10,308)")
     set sheet to Spreadsheet.set_cell(sheet, "B1", "=SUM(A1:A2)")
     expect Spreadsheet.get_value(sheet, "B1") to be "#NUM!"
     set sheet to Spreadsheet.set_cell(sheet, "B2", "=PRODUCT(A1:A2)")
@@ -45,11 +45,11 @@ test "numeric: round clamps absurd digit counts while preserving large magnitude
     expect Spreadsheet.get_value(sheet, "A1") to be 1.2345
     set sheet to Spreadsheet.set_cell(sheet, "A2", "=ROUND(1.2345,-1000)")
     expect Spreadsheet.get_value(sheet, "A2") to be 0
-    set sheet to Spreadsheet.set_cell(sheet, "A3", "=ROUND(1e308,-20)")
+    set sheet to Spreadsheet.set_cell(sheet, "A3", "=ROUND(POWER(10,308),-20)")
     expect Spreadsheet.get_value(sheet, "A3") to be 1e308
-    set sheet to Spreadsheet.set_cell(sheet, "A4", "=ROUNDUP(1e308,-20)")
+    set sheet to Spreadsheet.set_cell(sheet, "A4", "=ROUNDUP(POWER(10,308),-20)")
     expect Spreadsheet.get_value(sheet, "A4") to be 1e308
-    set sheet to Spreadsheet.set_cell(sheet, "A5", "=ROUNDDOWN(1e308,-20)")
+    set sheet to Spreadsheet.set_cell(sheet, "A5", "=ROUNDDOWN(POWER(10,308),-20)")
     expect Spreadsheet.get_value(sheet, "A5") to be 1e308
     set sheet to Spreadsheet.set_cell(sheet, "B1", "=ROUNDUP(1.5,-1000)")
     expect Spreadsheet.get_value(sheet, "B1") to be "#NUM!"

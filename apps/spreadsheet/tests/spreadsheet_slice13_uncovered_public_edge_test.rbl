@@ -1,0 +1,350 @@
+test "text helpers: ASCII and identifier edge inputs fail safely"
+    import Spreadsheet
+    expect Spreadsheet.is_ascii_text(nothing) to be no
+    expect Spreadsheet.is_ascii_text("café") to be no
+    expect Spreadsheet.is_ascii_text("") to be yes
+    expect Spreadsheet.ascii_upper_char(nothing) is nothing to be yes
+    expect Spreadsheet.ascii_upper_char("é") to be "é"
+    expect Spreadsheet.ascii_upper_char("ab") to be "ab"
+    expect Spreadsheet.ascii_upper_char("z") to be "Z"
+    expect Spreadsheet.ascii_upper_text("aéZ1") to be "AéZ1"
+    expect Spreadsheet.is_ident_start_char("$") to be yes
+    expect Spreadsheet.is_ident_start_char("_") to be yes
+    expect Spreadsheet.is_ident_start_char("1") to be no
+    expect Spreadsheet.is_ident_start_char("") to be no
+    expect Spreadsheet.is_ident_char("9") to be yes
+    expect Spreadsheet.is_ident_char("!") to be no
+end
+
+test "formula helpers: bounded reads and traversal reject malformed inputs"
+    import Spreadsheet
+    expect Spreadsheet.skip_spaces(" \t\n\rx", 0) to be 4
+    expect Spreadsheet.skip_spaces("abc", 3) to be 3
+    expect Spreadsheet.skip_spaces("abc", 99) to be 99
+    expect Spreadsheet.read_string("\"a\\\"b\"", 0).closed to be yes
+    expect Spreadsheet.read_string("\"a\\\"b\"", 0).token.value to be "a\"b"
+    expect Spreadsheet.read_string("\"abc", 0).closed to be no
+    expect Spreadsheet.read_identifier("SUM1+", 0).token to be "SUM1"
+    expect Spreadsheet.read_identifier("", 0).token to be ""
+    expect Spreadsheet.read_identifier("@", 0).token to be ""
+    expect Spreadsheet.append_unique([], "x") to be ["x"]
+    expect Spreadsheet.append_unique(["x"], "x") to be ["x"]
+    expect Spreadsheet.append_unique(["x"], "y") to be ["x", "y"]
+    expect Spreadsheet.column_index_from_letters(nothing) to be -1
+    expect Spreadsheet.column_index_from_letters("café") to be -1
+    expect Spreadsheet.column_index_from_letters("AAAAAAAAA") to be -1
+    expect Spreadsheet.column_index_from_letters("ZZZZ") to be -1
+    expect Spreadsheet.column_index_from_letters("a") to be 0
+    expect Spreadsheet.normalize_reference("$b$2") to be "B2"
+    expect Spreadsheet.normalize_reference("A0") to be ""
+    expect Spreadsheet.is_reference(nothing) to be no
+    expect Spreadsheet.is_reference("A0") to be no
+    expect Spreadsheet.formula_body(nothing) to be "nothing"
+    expect Spreadsheet.formula_body("  = A1 ") to be " A1"
+    expect Spreadsheet.is_formula_input(nothing) to be no
+    expect Spreadsheet.is_formula_input("   ") to be no
+    expect Spreadsheet.operator_precedence("?") to be 0
+    expect Spreadsheet.operator_precedence("=") to be 20
+    expect Spreadsheet.operator_right_associative("+") to be no
+    expect Spreadsheet.operator_right_associative("^") to be yes
+    set too_long to "=" + Spreadsheet.repeat_text("1", 8193)
+    set tokenized to Spreadsheet.tokenize_formula(too_long)
+    expect tokenized.ok to be no
+    expect tokenized.tokens to be []
+    expect Spreadsheet.tokenize_formula("=.").ok to be no
+    expect Spreadsheet.tokenize_formula("=1.").ok to be yes
+    expect Spreadsheet.tokenize_formula("=\"abc").ok to be no
+end
+
+test "stack helpers: empty, non-finite, and fractional counts are bounded"
+    import Spreadsheet
+    expect Spreadsheet.drop_last([]) to be []
+    expect Spreadsheet.drop_last(["only"]) to be []
+    expect Spreadsheet.drop_last([1, 2]) to be [1]
+    expect Spreadsheet.mark_top_frame_content([]) to be []
+    expect Spreadsheet.mark_top_frame_content([{has_content: no}])[0].has_content to be yes
+    set already to Spreadsheet.mark_top_frame_content([{has_content: yes}])
+    expect already[0].has_content to be yes
+    expect Spreadsheet.drop_first([]) to be []
+    expect Spreadsheet.drop_first([1, 2]) to be [2]
+    expect Spreadsheet.drop_last_n([1, 2, 3], -2) to be [1, 2, 3]
+    expect Spreadsheet.drop_last_n([1, 2, 3], nothing) to be [1, 2, 3]
+    expect Spreadsheet.drop_last_n([1, 2, 3], 99) to be []
+    expect Spreadsheet.drop_last_n([1, 2, 3], 1.9) to be [1, 2]
+end
+
+test "numeric helpers: overflow, empty, and coercion boundaries report errors"
+    import Spreadsheet
+    set deps to Spreadsheet.collect_dependencies([{type: "ref", value: "A1"}, {type: "ref", value: "A1"}, {type: "range", start: "A1", finish: "B2"}])
+    expect deps.refs to be ["A1"]
+    expect length(deps.ranges) to be 1
+    expect Spreadsheet.format_number(0) to be "0"
+    expect Spreadsheet.format_number(2.5) to be "2.5"
+    expect Spreadsheet.format_number(9007199254740993) to be "9007199254740992"
+    expect Spreadsheet.format_number(nothing) to be "#NUM!"
+    expect Spreadsheet.flatten_values([[1, 2], 3]) to be [1, 2, 3]
+    expect Spreadsheet.flatten_values([[[1]]]) to be [[1]]
+    expect Spreadsheet.sum_numbers([]) to be 0
+    expect Spreadsheet.sum_numbers([1, "bad"]) to be "#NUM!"
+    expect Spreadsheet.sum_numbers([1.7976931348623157e308, 1.7976931348623157e308]) to be "#NUM!"
+    expect Spreadsheet.min_numbers([]) to be 0
+    expect Spreadsheet.min_numbers([1, nothing]) to be "#NUM!"
+    expect Spreadsheet.max_numbers([]) to be 0
+    expect Spreadsheet.max_numbers([1, nothing]) to be "#NUM!"
+    expect Spreadsheet.product_numbers([]) to be 0
+    expect Spreadsheet.product_numbers([2, 3]) to be 6
+    expect Spreadsheet.product_numbers([1.7976931348623157e308, 2]) to be "#NUM!"
+    expect Spreadsheet.compare_text_values("abc", "ABC") to be 0
+    expect Spreadsheet.compare_text_values("a", "b") to be -1
+    expect Spreadsheet.compare_text_values("b", "a") to be 1
+    expect Spreadsheet.apply_unary_operator("u-", [1]) to be "#VALUE!"
+    expect Spreadsheet.apply_unary_operator("u-", "bad") to be "#VALUE!"
+    expect Spreadsheet.apply_unary_operator("u+", "12") to be 12
+    expect Spreadsheet.round_directional(1.234, 20, yes) to be 1.234
+    expect Spreadsheet.round_directional(1, 400, yes) to be 1
+    expect Spreadsheet.round_directional(1, -400, yes) to be "#NUM!"
+    expect Spreadsheet.round_directional(0, -400, no) to be 0
+    expect Spreadsheet.round_directional("x", 2, no) to be "#VALUE!"
+    expect Spreadsheet.median_numbers([]) to be "#NUM!"
+    expect Spreadsheet.median_numbers([1, nothing]) to be "#NUM!"
+    expect Spreadsheet.median_numbers([1, 2, 3]) to be 2
+    expect Spreadsheet.median_numbers([1.7976931348623157e308, 1.7976931348623157e308]) to be "#NUM!"
+end
+
+test "grid helpers: sorted insertion, range bounds, and cell records stay consistent"
+    import Spreadsheet
+    set cells to []
+    set cells to Spreadsheet.insert_cell_sorted(cells, {row: 1, col: 1})
+    set cells to Spreadsheet.insert_cell_sorted(cells, {row: 0, col: 5})
+    set cells to Spreadsheet.insert_cell_sorted(cells, {row: 0, col: 1})
+    expect Spreadsheet.cell_key(cells[0].row, cells[0].col) < Spreadsheet.cell_key(cells[1].row, cells[1].col) to be yes
+    expect Spreadsheet.cell_key(cells[1].row, cells[1].col) < Spreadsheet.cell_key(cells[2].row, cells[2].col) to be yes
+    expect Spreadsheet.cell_value(Spreadsheet.empty_sheet(), "A1") is nothing to be yes
+    expect Spreadsheet.range_cell_count({start: "A1", finish: "B2"}) to be 4
+    expect Spreadsheet.range_cell_count({start: "bad", finish: "B2"}) to be -1
+    set budget to Spreadsheet.work_budget_new()
+    expect budget.used to be 0
+    expect budget.limit to be 1000000
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "old")
+    set replaced to Spreadsheet.replace_cell_record(sheet, 0, 0, {row: 0, col: 0, input: "new", value: "new", rpn: [], deps: [], parse_ok: no, literal: no})
+    expect Spreadsheet.get_input(replaced, "A1") to be "new"
+    expect Spreadsheet.set_cell_value(sheet, 9, 9, "x") is sheet to be yes
+    set valued to Spreadsheet.set_cell_value(sheet, 0, 0, "v")
+    expect valued.cells[0].value to be "v"
+    set prepared to Spreadsheet.prepare_cells(sheet)
+    expect Spreadsheet.get_input(prepared, "A1") to be "old"
+    set literal_sheet to Spreadsheet.csv_rows_to_sheet_status([["'=1+1"]]).sheet
+    set prepared_literal to Spreadsheet.prepare_cells(literal_sheet)
+    expect prepared_literal.cells[0].literal to be yes
+    expect Spreadsheet.get_value(prepared_literal, "A1") to be "=1+1"
+    set bad_formula to Spreadsheet.set_cell(Spreadsheet.create_sheet(1, 1), "A1", "=A1:")
+    set prepared_bad to Spreadsheet.prepare_cells(bad_formula)
+    expect prepared_bad.cells[0].parse_ok to be no
+    expect Spreadsheet.sorted_key_contains([], "") to be no
+    expect Spreadsheet.sorted_key_contains(["a", "c"], "c") to be yes
+    expect Spreadsheet.sorted_key_contains(["a", "c"], "b") to be no
+    set indexed_cells to [{row: 0, col: 0}, {row: 1, col: 1}]
+    set entries to Spreadsheet.build_cell_index(indexed_cells)
+    expect Spreadsheet.index_find(entries, Spreadsheet.cell_key(0, 0)) >= 0 to be yes
+    expect Spreadsheet.index_find(entries, Spreadsheet.cell_key(9, 9)) to be -1
+    expect Spreadsheet.cell_index_for_key(entries, Spreadsheet.cell_key(1, 1)) to be 1
+    expect Spreadsheet.cell_index_for_key(entries, Spreadsheet.cell_key(9, 9)) to be -1
+    set order_entries to Spreadsheet.build_order_index(["A1", "B2"])
+    expect Spreadsheet.order_position_for_key(order_entries, Spreadsheet.cell_key_for_ref("B2")) to be 1
+    expect Spreadsheet.order_position_for_key(order_entries, Spreadsheet.cell_key_for_ref("Z9")) to be -1
+    set updated to Spreadsheet.apply_cell_updates(indexed_cells, [{index: 0, value: "x"}, {index: 0, value: "y"}])
+    expect updated[0].value to be "y"
+    expect updated[1].value is nothing to be yes
+    set cycle_sheet to Spreadsheet.set_cell(Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "=B1"), "B1", "=A1")
+    set recalculated to Spreadsheet.recalculate(cycle_sheet)
+    expect Spreadsheet.get_value(recalculated, "A1") to be "#CYCLE!"
+end
+
+test "CSV helpers: danger classification, neutralization, and malformed rows fail safely"
+    import Spreadsheet
+    expect Spreadsheet.unicode_format_dangerous(-1) to be no
+    expect Spreadsheet.unicode_format_dangerous(8238) to be yes
+    expect Spreadsheet.unicode_format_dangerous(65279) to be yes
+    expect Spreadsheet.csv_neutralize_text("=1+1") to be "'=1+1"
+    expect Spreadsheet.csv_neutralize_text("'quoted") to be "''quoted"
+    expect Spreadsheet.csv_restore_text("''quoted") to be "'quoted"
+    expect Spreadsheet.csv_restore_text(42) to be 42
+    expect Spreadsheet.csv_import_is_literal("'x") to be yes
+    expect Spreadsheet.csv_import_is_literal(nothing) to be no
+    expect Spreadsheet.csv_import_literal_text("'x") to be "x"
+    expect Spreadsheet.csv_import_literal_text(42) to be 42
+    expect Spreadsheet.export_value(nothing, yes) to be ""
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(1, 1), "A1", "=1+1")
+    set cell to sheet.cells[0]
+    expect Spreadsheet.export_value(cell, yes) to be "'=1+1"
+    expect Spreadsheet.export_value(cell, no) to be "2"
+    expect Spreadsheet.export_area_too_large(sheet, {start_ref: "B2", end_ref: "A1"}) to be no
+    set wide_area to Spreadsheet.export_area_too_large(sheet, {start_ref: "A1", end_ref: "Z10000"})
+    expect wide_area to be yes
+    set too_long_cell to Spreadsheet.repeat_text("x", 32769)
+    set rejected_row to Spreadsheet.csv_rows_to_sheet_mode_status([[too_long_cell]], no)
+    expect rejected_row.ok to be no
+    expect rejected_row.sheet is nothing to be yes
+    set non_list to Spreadsheet.csv_rows_to_sheet_mode_status(nothing, no)
+    expect non_list.ok to be no
+    set bad_row to Spreadsheet.csv_rows_to_sheet_mode_status([["ok"], 42], no)
+    expect bad_row.ok to be no
+    set literal_csv to Spreadsheet.csv_rows_to_sheet_status([["=1+1"]])
+    expect literal_csv.ok to be yes
+    expect Spreadsheet.get_input(literal_csv.sheet, "A1") to be "=1+1"
+    expect Spreadsheet.csv_parse_body(42) to be 42
+    expect Spreadsheet.csv_parse_body(bytes.text([239, 187, 191]) + "a,b") to be "a,b"
+end
+
+test "workbook helpers: blank checks, file type checks, and bounded reads fail closed"
+    import Spreadsheet
+    expect Spreadsheet.workbook_blank(nothing) to be yes
+    expect Spreadsheet.workbook_blank(" \t") to be yes
+    expect Spreadsheet.workbook_blank("x") to be no
+    expect Spreadsheet.workbook_text_too_large("abcd", 4) to be no
+    expect Spreadsheet.workbook_text_too_large("abcde", 4) to be yes
+    expect Spreadsheet.workbook_text_too_large(42, 4) to be no
+    expect Spreadsheet.workbook_path_is_special(nothing) to be no
+    expect Spreadsheet.workbook_path_is_special("/dev/null") to be yes
+    expect Spreadsheet.workbook_path_is_special("/proc/self/stat") to be yes
+    expect Spreadsheet.workbook_path_is_special("tests/fixtures/regular.csv") to be no
+    expect Spreadsheet.workbook_path_is_special("tests/fixtures/link.csv") to be yes
+    set read_ok to Spreadsheet.workbook_read_regular("tests/fixtures/regular.csv", 15)
+    expect read_ok.ok to be yes
+    expect Spreadsheet.workbook_read_regular("tests/fixtures/regular.csv", 14).ok to be no
+    expect Spreadsheet.workbook_read_regular("tests/.spreadsheet_slice13_missing.txt", 10).ok to be no
+    expect Spreadsheet.workbook_path_is_directory(nothing) to be no
+    expect Spreadsheet.workbook_path_is_directory("tests/.spreadsheet_slice13_missing_dir") to be no
+    expect Spreadsheet.workbook_path_is_directory("tests") to be yes
+    expect Spreadsheet.workbook_path_is_directory("tests/fixtures/linkdir") to be no
+    expect Spreadsheet.workbook_procfs_available() to be files.exists("/proc/self/stat")
+    set fallback_a to Spreadsheet.workbook_fallback_pid()
+    set fallback_b to Spreadsheet.workbook_fallback_pid()
+    expect fallback_a to be fallback_b
+    expect fallback_a > 1 to be yes
+    expect Spreadsheet.workbook_pid_start("not-a-pid") to be ""
+    expect Spreadsheet.workbook_pid_start(0) to be ""
+    expect Spreadsheet.workbook_pid_start(-5) to be ""
+    expect Spreadsheet.workbook_pid_alive(nothing) to be no
+    expect Spreadsheet.workbook_pid_alive(0) to be no
+    expect Spreadsheet.workbook_pid_alive(-5) to be no
+    expect Spreadsheet.workbook_pid_alive(999999999) to be no
+    expect Spreadsheet.restore_old_text_quiet("", "x") to be no
+    expect Spreadsheet.restore_old_text_quiet("tests", "x") to be no
+    expect Spreadsheet.restore_old_text_quiet("/dev/null", "x") to be no
+    set restore_path to "tests/.spreadsheet_slice13_restore.txt"
+    files.write(restore_path, "old")
+    expect Spreadsheet.restore_old_text_quiet(restore_path, "new") to be yes
+    expect files.read(restore_path) to be "new"
+    expect Spreadsheet.restore_old_text_quiet(restore_path, "") to be yes
+    expect files.read(restore_path) to be ""
+    files.delete(restore_path)
+end
+
+test "workbook serialization helpers: sorting, payload hash, and integrity errors"
+    import Spreadsheet
+    set sheet to Spreadsheet.csv_rows_to_sheet_status([["'literal"]]).sheet
+    set sheet to Spreadsheet.set_cell(sheet, "B2", "1")
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "2")
+    set sorted to Spreadsheet.workbook_sorted_cells(sheet)
+    expect length(sorted) to be 3
+    expect sorted[0].row to be 0
+    expect sorted[2].row to be 1
+    expect sorted[0].literal to be yes
+    set core to Spreadsheet.workbook_core(sheet)
+    expect core.format to be "spreadsheet-workbook"
+    expect length(core.cells) to be 3
+    set payload to Spreadsheet.workbook_payload(sheet)
+    expect starts_with(payload.integrity, "sha256:") to be yes
+    expect Spreadsheet.workbook_integrity_format_ok(payload.integrity) to be yes
+    expect Spreadsheet.workbook_read_integrity("").ok to be no
+    expect Spreadsheet.workbook_read_integrity("tests/.spreadsheet_slice13_missing.json").ok to be no
+    expect Spreadsheet.workbook_read_integrity("tests").ok to be no
+    expect Spreadsheet.workbook_read_integrity("/dev/null").ok to be no
+    set corrupt_path to "tests/.spreadsheet_slice13_corrupt.json"
+    files.write(corrupt_path, "{bad json")
+    expect Spreadsheet.workbook_read_integrity(corrupt_path).ok to be no
+    files.write(corrupt_path, json.stringify({format: "spreadsheet-workbook", version: 1, name: "S", rows: 1, cols: 1, cells: [], integrity: "bad"}))
+    expect Spreadsheet.workbook_read_integrity(corrupt_path).ok to be no
+    files.delete(corrupt_path)
+    expect Spreadsheet.default_workbook_lock_path("") to be ""
+    expect Spreadsheet.default_workbook_lock_path("   ") to be ""
+    expect Spreadsheet.default_workbook_lock_path(42) to be ""
+    expect Spreadsheet.default_workbook_lock_path("book.json") to be "book.json.lock"
+end
+
+test "CSV status and terminal sanitization helpers handle malformed data"
+    import Spreadsheet
+    expect Spreadsheet.load_csv_status_mode(42, ",", no).kind to be "parse"
+    set huge to Spreadsheet.repeat_text("x", 1000000)
+    set huge to huge + huge + huge + huge + Spreadsheet.repeat_text("x", 194305)
+    expect Spreadsheet.load_csv_status_mode(huge, ",", no).kind to be "io"
+    expect Spreadsheet.sanitize_display_text("a" + bytes.text([7]) + "b") to be "a b"
+    set sanitized to Spreadsheet.sanitize_display_text("x" + bytes.text([27]) + "[2Jy")
+    expect contains(sanitized, bytes.text([27])) to be no
+    expect Spreadsheet.sanitize_terminal_output("a\nb") to be "a\nb"
+    set terminal to Spreadsheet.sanitize_terminal_output("a" + bytes.text([27]) + "[31mb")
+    expect contains(terminal, bytes.text([27])) to be no
+    expect Spreadsheet.display_cell("a|b") to be "a\u00a6b"
+    expect Spreadsheet.pad_display("x", nothing) to be ""
+    expect Spreadsheet.pad_display("x", 1.5) to be ""
+    expect Spreadsheet.pad_display("x", -1) to be ""
+    expect Spreadsheet.pad_display("x", 8388609) to be ""
+    expect Spreadsheet.pad_display("ab", 4) to be "ab  "
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(2, 2), "A1", "hello")
+    set widths to Spreadsheet.render_column_widths(sheet, 0, 1, 0, 1, 3)
+    expect widths to be [3, 3]
+end
+
+test "TUI state helpers: visibility, clamping, commands, and assignment parsing"
+    import Spreadsheet
+    set sheet to Spreadsheet.set_cell(Spreadsheet.create_sheet(3, 3), "A1", "1")
+    set state to Spreadsheet.initial_state(sheet)
+    set state.offset_row to -4
+    set state.offset_col to -4
+    set visible to Spreadsheet.keep_state_visible(state)
+    expect visible.offset_row to be 0
+    expect visible.offset_col to be 0
+    set moved to Spreadsheet.move_state(Spreadsheet.initial_state(sheet), -5, -5)
+    expect moved.cursor_row to be 0
+    expect moved.cursor_col to be 0
+    set clamped to Spreadsheet.move_state(Spreadsheet.initial_state(sheet), 99, 99)
+    expect clamped.cursor_row to be 2
+    expect clamped.cursor_col to be 2
+    set state to Spreadsheet.set_state_cell(Spreadsheet.initial_state(sheet), "42")
+    expect Spreadsheet.get_input(state.sheet, "A1") to be "42"
+    set state to Spreadsheet.clear_state_cell(state)
+    expect Spreadsheet.has_cell(state.sheet, "A1") to be no
+    expect Spreadsheet.words_of("") to be []
+    expect Spreadsheet.words_of("  a   b  ") to be ["a", "b"]
+    expect Spreadsheet.words_of("a\tb") to be ["a", "b"]
+    expect Spreadsheet.words_of(nothing) to be []
+    expect Spreadsheet.parse_assignment(nothing).ok to be no
+    expect Spreadsheet.parse_assignment("noequals").ok to be no
+    expect Spreadsheet.parse_assignment("A0=1").ok to be no
+    set assignment to Spreadsheet.parse_assignment("b2==1+1")
+    expect assignment.ok to be yes
+    expect assignment.ref to be "B2"
+    expect assignment.input to be "=1+1"
+    expect starts_with(Spreadsheet.usage(), "Usage:") to be yes
+    expect contains(Spreadsheet.usage(), "--export-formulas") to be yes
+    expect Spreadsheet.strip_script_argument(nothing) is nothing to be yes
+    expect Spreadsheet.strip_script_argument([]) to be []
+    expect Spreadsheet.strip_script_argument([42, "A1"]) to be [42, "A1"]
+    expect Spreadsheet.strip_script_argument(["spreadsheet.rbl", "--help"]) to be ["--help"]
+    expect Spreadsheet.strip_script_argument(["/x/src/spreadsheet.rb", "a.csv"]) to be ["a.csv"]
+    expect Spreadsheet.strip_script_argument(["a.csv"]) to be ["a.csv"]
+end
+
+test "path helpers: canonicalization and alias checks reject non-text and NUL"
+    import Spreadsheet
+    expect Spreadsheet.same_path(nothing, "a") to be no
+    expect Spreadsheet.same_path("a", nothing) to be no
+    expect Spreadsheet.same_path("", "a") to be no
+    expect Spreadsheet.same_path("a" + bytes.text([0]) + "b", "a") to be no
+    expect Spreadsheet.same_path("tests/../tests/fixtures/regular.csv", "tests/fixtures/regular.csv") to be yes
+    expect Spreadsheet.same_path("tests/fixtures/regular.csv", "tests/fixtures/link.csv") to be no
+    set canonical to Spreadsheet.canonical_path_best_effort("tests/fixtures/regular.csv")
+    expect is_text(canonical) to be yes
+    expect ends_with(canonical, "regular.csv") to be yes
+end

@@ -398,7 +398,10 @@ test "csv: status helpers classify files and atomic export matches export_csv"
     files.write(path, "1,2\n=A1+B1,ok\n")
     set loaded to Spreadsheet.read_csv_status(path)
     expect loaded.ok to be yes
-    expect Spreadsheet.get_value(loaded.sheet, "A2") to be 3
+    expect Spreadsheet.get_value(loaded.sheet, "A2") to be "=A1+B1"
+    set opted to Spreadsheet.read_csv_status_mode(path, ",", yes)
+    expect opted.ok to be yes
+    expect Spreadsheet.get_value(opted.sheet, "A2") to be 3
     expect Spreadsheet.load_csv_status("1,2\n3,4\n").ok to be yes
     set sheet to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "5")
     set sheet to Spreadsheet.set_cell(sheet, "B1", "=A1*2")

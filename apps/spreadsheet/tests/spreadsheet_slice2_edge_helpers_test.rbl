@@ -102,8 +102,11 @@ test "csv: row conversion status rejects oversized cells and preserves literals"
     expect safe_rows.ok to be yes
     expect Spreadsheet.get_value(safe_rows.sheet, "A1") to be "=1+1"
     expect Spreadsheet.get_value(safe_rows.sheet, "B1") to be 2
-    set formula_rows to Spreadsheet.csv_rows_to_sheet([["=1+1", "2"]])
-    expect Spreadsheet.get_value(formula_rows, "A1") to be 2
+    set default_rows to Spreadsheet.csv_rows_to_sheet([["=1+1", "2"]])
+    expect Spreadsheet.get_value(default_rows, "A1") to be "=1+1"
+    set formula_mode to Spreadsheet.csv_rows_to_sheet_mode_status([["=1+1", "2"]], yes)
+    expect formula_mode.ok to be yes
+    expect Spreadsheet.get_value(formula_mode.sheet, "A1") to be 2
     set delta to Spreadsheet.csv_rows_to_sheet_mode_status([["'=9+1", "''apostrophe"]], yes)
     expect delta.ok to be yes
     expect Spreadsheet.get_value(delta.sheet, "A1") to be "=9+1"
@@ -123,7 +126,10 @@ test "csv: file status modes distinguish literal and formula imports"
     expect Spreadsheet.get_value(safe.sheet, "B1") to be "ok"
     set regular to Spreadsheet.read_csv_status(path)
     expect regular.ok to be yes
-    expect Spreadsheet.get_value(regular.sheet, "A1") to be 2
+    expect Spreadsheet.get_value(regular.sheet, "A1") to be "=1+1"
+    set explicit to Spreadsheet.read_csv_status_mode(path, ",", yes)
+    expect explicit.ok to be yes
+    expect Spreadsheet.get_value(explicit.sheet, "A1") to be 2
     set safe_delim to Spreadsheet.read_csv_status_safe_with_delimiter(path, ",")
     expect safe_delim.ok to be yes
     expect Spreadsheet.get_value(safe_delim.sheet, "A1") to be "=1+1"

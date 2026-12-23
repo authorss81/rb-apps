@@ -17,8 +17,9 @@ test "numeric helpers: plain integer parsing and safe-limit boundaries fail clos
 
     expect Spreadsheet.integer_text_over_safe_limit("0") to be no
     expect Spreadsheet.integer_text_over_safe_limit("00000000000000000042") to be no
-    expect Spreadsheet.integer_text_over_safe_limit("9007199254740992") to be no
-    expect Spreadsheet.integer_text_over_safe_limit("-9007199254740992") to be no
+    expect Spreadsheet.integer_text_over_safe_limit("9007199254740991") to be no
+    expect Spreadsheet.integer_text_over_safe_limit("9007199254740992") to be yes
+    expect Spreadsheet.integer_text_over_safe_limit("-9007199254740992") to be yes
     expect Spreadsheet.integer_text_over_safe_limit("9007199254740993") to be yes
     expect Spreadsheet.integer_text_over_safe_limit("-9007199254740993") to be yes
     expect Spreadsheet.integer_text_over_safe_limit("999999999999999999999") to be yes

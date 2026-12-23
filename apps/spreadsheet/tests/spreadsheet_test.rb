@@ -467,15 +467,21 @@ test "csv: export can emit formulas or a bounded range"
     expect Spreadsheet.export_csv(Spreadsheet.empty_sheet()) to be ""
 end
 
-test "csv: load parses literals, formulas and empty cells"
+test "csv: load parses literals and formulas only with explicit opt-in"
     import Spreadsheet
-    set sheet to Spreadsheet.load_csv("1,2\n=A1+B1,hello\n,3\n")
-    expect Spreadsheet.get_value(sheet, "A1") to be 1
-    expect Spreadsheet.get_value(sheet, "B1") to be 2
-    expect Spreadsheet.get_value(sheet, "A2") to be 3
-    expect Spreadsheet.get_value(sheet, "B2") to be "hello"
-    expect Spreadsheet.has_cell(sheet, "A3") to be no
-    expect Spreadsheet.get_value(sheet, "B3") to be 3
+    set safe to Spreadsheet.load_csv("1,2\n=A1+B1,hello\n,3\n")
+    expect Spreadsheet.get_value(safe, "A1") to be 1
+    expect Spreadsheet.get_value(safe, "B1") to be 2
+    expect Spreadsheet.get_value(safe, "A2") to be "=A1+B1"
+    expect Spreadsheet.get_value(safe, "B2") to be "hello"
+    expect Spreadsheet.has_cell(safe, "A3") to be no
+    expect Spreadsheet.get_value(safe, "B3") to be 3
+    set opted to Spreadsheet.load_csv_status_options("1,2\n=A1+B1,hello\n,3\n", {formulas: yes})
+    expect opted.ok to be yes
+    expect Spreadsheet.get_value(opted.sheet, "A2") to be 3
+    expect Spreadsheet.get_value(opted.sheet, "B2") to be "hello"
+    expect Spreadsheet.has_cell(opted.sheet, "A3") to be no
+    expect Spreadsheet.get_value(opted.sheet, "B3") to be 3
 end
 
 test "csv: write and read round trip through a file"
@@ -642,13 +648,13 @@ test "tui: import and export commands persist through the sheet"
     files.write(path, "3,4\n=A1+B1,ok\n")
     set state to Spreadsheet.initial_state(Spreadsheet.empty_sheet())
     set state to Spreadsheet.apply_command(state, "import " + path)
-    expect Spreadsheet.get_value(state.sheet, "A2") to be 7
+    expect Spreadsheet.get_value(state.sheet, "A2") to be "=A1+B1"
     set state to Spreadsheet.apply_command(state, "goto B2")
     set state to Spreadsheet.apply_command(state, "set done")
     set out_path to "tests/spreadsheet_tui_out.csv"
     set state to Spreadsheet.apply_command(state, "export " + out_path)
     expect files.exists(out_path) to be yes
-    expect files.read(out_path) to be "3,4\n7,done"
+    expect files.read(out_path) to be "3,4\n'=A1+B1,done"
     files.delete(path)
     files.delete(out_path)
 end

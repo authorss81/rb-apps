@@ -136,7 +136,13 @@ test "numeric: unsafe integer literals stay text instead of silently rounding"
     import Spreadsheet
     expect Spreadsheet.number_or_nothing("9007199254740993") is nothing to be yes
     expect Spreadsheet.number_or_nothing("-9007199254740993") is nothing to be yes
-    expect Spreadsheet.number_or_nothing("9007199254740992") to be 9007199254740992
+    expect Spreadsheet.number_or_nothing("9007199254740991") to be 9007199254740991
+    expect Spreadsheet.number_or_nothing("9007199254740992") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("9007199254740993.0") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("9007199254740993e0") is nothing to be yes
+    expect Spreadsheet.number_or_nothing("9.007199254740993e15") is nothing to be yes
+    expect Spreadsheet.read_number("9007199254740993e0", 0).token.value to be "#NUM!"
+    expect Spreadsheet.read_number("9007199254740993.0", 0).token.value to be "#NUM!"
     expect Spreadsheet.number_or_nothing(" 42 ") to be 42
     expect Spreadsheet.literal_value("9007199254740993") to be "9007199254740993"
     expect Spreadsheet.literal_value("-9007199254740993") to be "-9007199254740993"
