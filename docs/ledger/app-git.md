@@ -1,8 +1,8 @@
 # app-git findings ledger
 
 This file records app-git-specific `[BLOCKED_BY_CORE]` items. The shared
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
-edited by the app-git slice.
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and mirrors
+the app-git core blockers.
 
 | ID | Status | Target | Summary |
 |---|---|---|---|
@@ -15,10 +15,11 @@ edited by the app-git slice.
 | GIT-007 | [BLOCKED_BY_CORE] | app-git / stdlib files | Core exposes `path.lstat`, `path.readlink`, `path.realpath`, and `path.same_file`, but no `openat`/directory-descriptor `O_NOFOLLOW` API. Symlink checks are now non-mutating `path.lstat` checks and detect dangling and absolute symlinks, but a check-then-open/rename race remains against concurrent filesystem changes and hardlink aliases still need `path.same_file` normalization. |
 | GIT-008 | [BLOCKED_BY_CORE] | app-git / stdlib files | `path.lstat` exposes size and type, so repository metadata, object database/index, lock, bundle, checkout and work-tree reads now reject oversized or symlinked files before `files.read`; there is still no streaming/chunked read or fd-based open, so a file growing after the preflight check can still be fully read into memory before the post-read byte cap rejects it. |
 | GIT-009 | [BLOCKED_BY_CORE] | app-git / stdlib files | No symlink-creation or chmod API exists. Checkout rejects `120000` symlink and `100755` executable entries during whole-tree preflight so neither a link target nor an executable bit is silently lost, and keeps executable `100755` mode representable in trees/indexes. |
-| GIT-010 | [BLOCKED_BY_CORE] | app-git / stdlib files | Core exposes path-based `path.lstat`, `path.realpath`, `path.same_file`, `files.create_exclusive`, `files.read`, `files.delete`, and `files.rename` but no direct no-follow open handle, `openat`/`renameat`/`unlinkat`, directory-descriptor API, or handle-based `fstat`/read API. Metadata writes and checkout create/rename/unlink mutations anchor operations to a verified parent directory descriptor obtained from `files.open_lines` and addressed through Linux `/proc/self/fd/N`, failing closed if descriptor inspection is unavailable; path-based reads, lock/quarantine mutations, and pre/post lstat/canonical-identity checks retain a check-to-syscall residual until core exposes no-follow descriptors. |
+| GIT-010 | [BLOCKED_BY_CORE] | app-git / stdlib files | Core exposes path-based `path.lstat`, `path.realpath`, `path.same_file`, `files.open_lines`, `files.create_exclusive`, `files.read`, `files.delete`, and `files.rename` but no direct no-follow open handle, `openat`/`renameat`/`unlinkat`, directory-descriptor API, ownership/permission metadata, or handle-based `fstat`/read API. Metadata writes, checkout create/rename/unlink and lock quarantine rename/delete/restore anchor operations to verified parent directory descriptors obtained from `files.open_lines` and addressed through Linux `/proc/self/fd/N`. Regular/status reads reject kernel pseudo-file paths (`/proc`, `/sys`, `/dev`), revalidate the path immediately before open, open a handle, verify the opened descriptor's `/proc/self/fd/N` canonical-realpath and same-file identity before and after reading descriptor bytes, and fail closed on substitution or size mismatch. Because core still lacks `O_NOFOLLOW`/handle `fstat`, an open-time special-file/no-follow residual remains; repository roots are trusted only via an allowlist under the canonical working directory plus an explicit private single-user root operator contract because uid/gid/mode checks are unavailable, and capability reports remain `race_free: no`, `production_ready: no`, `release_blocked: yes`, `blocked_by_core: yes`. |
 | GIT-011 | [BLOCKED_BY_CORE] | app-git / core concurrency | Core exposes no process-spawn, thread, signal, or shared-memory coordination primitives, so tests can exercise static symlink/non-regular fixtures and document the check-to-syscall TOCTOU window, but cannot deterministically run a concurrent attacker-loop race against path-based operations. The residual runtime race remains documented under GIT-010 and the capability report states `race_free: no`. |
 | GIT-012 | [BLOCKED_BY_CORE] | app-git / core boolean operators | `and` and `or` evaluate both operands eagerly (no short-circuiting), so `while i < length(xs) and xs[i] ...` raises an out-of-bounds error at the final iteration and `ok is yes and result.obj.type ...` dereferences `nothing` on failure. app-git restructures bounds-guarded indexing and nullable record dereferences into nested control flow; callers cannot rely on short-circuit semantics as in other languages. |
 | GIT-013 | [BLOCKED_BY_CORE] | app-git / stdlib files | Core exposes no `fsync`/directory sync, no atomic multi-file rename/generation pointer primitive, and no crash-safe compare-and-swap file operation. Restore stages canonical payloads and publishes a content-hashed journal that `open_repo()` uses to roll forward or reject tampered staging after process crashes, but power-loss durability of the journal and staged files and atomic switching of all repository metadata remain OS-writeback dependent. |
+| GIT-014 | [BLOCKED_BY_CORE] | app-git / core constant-time primitives | Core exposes no bitwise operators, branchless select/conditional-move, constant-time byte-list equality, or constant-time memory primitive. `constant_time_text_equal()` converts bounded inputs to fixed 256-byte blocks using native NUL padding and folds validation/type/length flags into the accumulator before running a fixed comparison loop with no data-dependent branches, but input validation branches and block construction remain language/runtime timing residual. Oversized/malformed/non-text inputs are rejected (including multibyte inputs over 256 bytes) without truncating to a shared prefix and without short-circuiting the 256-byte comparison loop. | Bitwise ops, branchless select, and constant-time equality/memory APIs are unavailable; app-git compares fixed-length byte lists with arithmetic accumulation and documents the validation-branch residual. |
 
 Slice 2 hardening added no new core-language blockers beyond these existing
 file, crypto, concurrency, and exit-status gaps. Repair, durable rewrite
@@ -547,3 +548,93 @@ instead of blocker-accepting capability flags; the new review-46 regression
 suite covers huge constant-time inputs, key-aware oversized-bundle diagnostics,
 and descriptor-anchored unlink refusal for symlink leaves. Path-based reads and
 lock-quarantine mutation gates retain their documented GIT-010 residual.
+
+
+The app-fix-189 review-49 closure eliminates the fixed shared-temp prefix
+denylist in favor of an allowlist requiring repository roots to resolve
+strictly beneath the canonical current working directory, rejecting arbitrary
+outside roots not named in the old prefix list (ownership/mode checks remain
+`[BLOCKED_BY_CORE]` under GIT-010). Regular and status file reads now open a
+handle through `files.open_lines`, verify the descriptor's live
+`/proc/self/fd/N` canonical-realpath and same-file identity against the pinned
+pre-read path before reading descriptor bytes, and fail closed on substitution;
+remaining open-time `O_NOFOLLOW`/handle-`fstat` gaps remain honestly documented
+with `race_free: no`, `production_ready: no`, `release_blocked: yes`, and
+`blocked_by_core: yes` under GIT-010. JSON preflight now counts commas, colons
+and bracket delimiters into bounded structural-token budgets before bare-token
+splitting or `to_number()`, rejecting multi-megabyte flat numeric arrays and
+object floods without millions of numeric conversions. The review-49
+adversarial tests cover non-denylisted outside roots, descriptor-verified read
+substitution/symlink rejection, honest blocked capability fields, and flat
+numeric array/object token-budget rejection.
+
+The app-fix-189 review-50 closure hardens regular-file reads further without
+claiming unavailable core guarantees. All ordinary anchored/regular read paths
+now reject kernel pseudo-file trees (`/proc`, `/sys`, `/dev`) by logical and
+resolved path, revalidate symlink/ancestor/regularity/size/identity immediately
+before the path-based open, and verify the opened descriptor's live
+`/proc/self/fd/N` identity, regularity and exact size after reading as well as
+before; substitution or size mismatch fails closed with no payload returned.
+Explicit CSPRNG and `/proc/<pid>/stat` process readers remain separate bounded
+paths. `repository_trust_contract()` and capability records now expose
+`read_pre_open_validation`, `read_post_read_identity_check`,
+`kernel_pseudo_file_rejected`, `owner_permission_metadata_available: no`,
+`private_root_contract_required: yes`, and fail-closed trust-decision fields
+while keeping `owner_check: no`, `permission_check: no`, `race_free: no`,
+`production_ready: no`, `release_blocked: yes`, `blocked_by_core: yes`,
+`blocker: "GIT-010"`, and `core_blockers: ["GIT-004", "GIT-010"]` honest.
+The review-50 adversarial tests cover pseudo-file read refusal, mismatched
+descriptor realpath/size/symlink substitution, non-cooperating lock/guard
+tampering and symlink write refusal, plus outside/shared/proc root trust
+refusals; remaining `O_NOFOLLOW`/`fstat`/uid-gid-mode and kernel-lock gaps stay
+documented under GIT-010/GIT-004 `[BLOCKED_BY_CORE]`.
+
+The app-fix-189 review-51 closure addresses the remaining four review
+findings. Work-tree scanning now performs descriptor-anchored directory
+traversal and file reads through pinned `/proc/self/fd/N` directory handles
+(`descriptor_child_dir_open()` / `descriptor_anchored_file_read()`), rejecting
+symlinked leaves and ancestors before any bytes are returned instead of
+rescanning pathnames. Default checkout preflight compares existing tracked
+content against the old index blob and refuses to overwrite uncommitted tracked
+modifications or delete dirty stale tracked files; explicit force paths
+(`checkout_force()`, `checkout_external_force()`, `restore_tree_force()`, and
+CLI `--force`/`-f`) are required to discard them. Lock parsing fails closed when
+token or start ownership proof is missing, empty or malformed, and stale
+reclaim/forced unlock require complete ownership proof. Exported
+`codepoint_in_ranges()` validates every range row (sorted numeric finite
+bounded scalar pairs) before indexing, and Unicode decomposition/NFC helpers
+validate scalar code points and shapes so malformed inputs fail closed without
+exceptions. The review-51 regression suite covers symlink scan refusal and
+normal descriptor-anchored reads, dirty checkout/stale deletion refusal plus
+force behavior, missing/empty lock proof rejection and valid dead-owner
+reclaim, malformed range rows/code points/finite checks, and malformed NFC code
+point lists. Remaining no-follow/fstat/uid-gid-mode, advisory-lock and
+fsync/multi-file atomicity gaps stay documented honestly under GIT-004,
+GIT-010 and GIT-013 with `production_ready: no`, `release_blocked: yes`, and
+`blocked_by_core: yes`.
+
+The app-fix-189 review-53 closure confines `hash-object` absolute path inputs
+to the canonical repository work tree. Symlinked, missing, pseudo-file and
+non-regular absolute inputs keep descriptive diagnostics (including the
+existing `/dev/null` `non-regular` rejection), regular files outside the
+canonical root are refused without being read or stored in `-w` mode, and
+in-tree absolute paths are validated through the same safe-target/descriptor
+read path as relative inputs. Constant-time token comparison was rebuilt on a
+bounded text-block helper: accepted inputs are padded to exact 256-byte blocks
+with native `text.pad` plus one `bytes_from_text` conversion, and non-text,
+malformed, over-256-character or over-256-byte inputs are rejected without
+prefix truncation and still run the complete 256-byte comparison loop; the
+validation-branch residual is recorded as GIT-014 `[BLOCKED_BY_CORE]` because
+core exposes no bitwise/branchless/constant-time primitives. Ordinary bounded
+regular-file reads now pin the canonical parent directory descriptor and open
+the leaf via `/proc/self/fd/N/<name>` before descriptor identity/size
+verification, and capabilities/trust contract expose
+`read_parent_descriptor_anchored: yes` while keeping
+`read_open_nofollow: no`, `read_fstat_available: no`,
+`owner_permission_metadata_available: no`, `race_free: no`,
+`production_ready: no`, `release_blocked: yes`, `blocked_by_core: yes`, and
+`blocker: "GIT-010"` honest under GIT-004/GIT-010. The review-53 regression
+suite covers in-tree and outside absolute `hash-object`, `/dev/null`
+rejection, 256/257-byte and multibyte token boundaries without prefix
+truncation, malformed/non-text inputs, parent-descriptor anchored reads, and
+honest capability/trust-contract fields.

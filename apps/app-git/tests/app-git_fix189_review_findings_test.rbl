@@ -111,7 +111,7 @@ test "quarantined oversized lock payload restores without clobbering"
     while AppGit.text_byte_length(oversized) <= 65536
         set oversized to oversized + oversized
     end
-    set hold to root + "-lock.oversize-hold"
+    set hold to repo.lock_path + ".oversize-hold"
     files.write(hold, oversized)
     set bounded_restore to AppGit.restore_quarantined_path(repo.lock_path, hold)
     expect bounded_restore.ok to be no

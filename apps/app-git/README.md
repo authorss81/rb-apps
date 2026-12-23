@@ -23,7 +23,10 @@ Redblue does not expose SHA-1 or zlib compression.
   `--porcelain` machine-readable mode.
 - Checkout of a commit or tree into an existing directory. Every entry is
   validated before any file is written, so a broken tree cannot leave a partial
-  checkout behind.
+  checkout behind. The default checkout refuses to overwrite uncommitted tracked
+  modifications or delete dirty stale tracked files; calls that explicitly
+  intend to discard them must use `checkout_force()`/`checkout_external_force()`
+  or the CLI `--force`/`-f` flag.
 - Crash recovery: `repair` and `fsck --repair` drop torn or corrupt object
   records, remove duplicate records, and keep every valid object.
 - Deep `fsck` verification of tree entries, commit trees and parents, duplicate
@@ -49,8 +52,11 @@ Redblue does not expose SHA-1 or zlib compression.
   `files.create_exclusive` (O_CREAT|O_EXCL), reads the installed lease back, and
   fails clearly unless its own token is present, so two cooperating writers
   cannot both acquire and a mutating command never reports success while running
-  without its own lock. Core exposes no `flock`/`fcntl` advisory lock, so a
-  process that ignores the lock file is out of scope (GIT-004).
+  without its own lock. Lock parsing fails closed when the owner token or
+  process start marker is missing, empty or malformed, so stale reclaim and
+  forced unlock require complete ownership proof. Core exposes no
+  `flock`/`fcntl` advisory lock, so a process that ignores the lock file is out
+  of scope (GIT-004).
 - Portable JSON bundles (`bundle`/`restore`) that capture objects, refs, HEAD,
   and the index. Restore validates every object, ref, HEAD, and index entry
   before writing, including deep tree/commit reference checks, type matching for
@@ -200,6 +206,9 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_fix189_review44_hardening_test.rbl` - stale tracked deletion removes stale files through descriptor-anchored unlink and updates the work tree/index, and subdirectory plus in-tree external targets enforce prefix-aware untracked-file protection.
 - `tests/app-git_fix189_review45_hardening_test.rbl` - checkout path mutation gate rejects shared and symlinked targets, descriptor-anchored writes refuse symlink leaf/ancestor escapes, and exported validators reject oversized multibyte input before byte materialization.
 - `tests/app-git_fix189_review46_hardening_test.rbl` - constant-time comparison rejects huge inputs before byte conversion, oversized-bundle key scanning ignores string values and nested keys, and descriptor-anchored unlink refuses symlink leaves.
+- `tests/app-git_fix189_review51_hardening_test.rbl` - descriptor-anchored work-tree scanning rejects symlink leaves/ancestors without leaking outside bytes, checkout refuses dirty tracked overwrites and dirty stale deletions unless explicit force is used, lock ownership proof fails closed on missing token/start markers, and exported range/NFC validators reject malformed rows and code points without exceptions.
+- `tests/app-git_fix189_review52_hardening_test.rbl` - descriptor-anchored scan/checkout/rollback and lock-proof edge hardening with symlink-swap fixtures and honest core-blocker capability reporting.
+- `tests/app-git_fix189_review53_hardening_test.rbl` - absolute `hash-object` paths are confined to the canonical work tree (including `-w`), multibyte constant-time token overflow is rejected without prefix truncation, and ordinary bounded reads open relative to a pinned parent directory descriptor while keeping `O_NOFOLLOW`/`fstat`/owner gaps honestly reported.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -315,7 +324,9 @@ Important functions:
 | `write_commit(repo, tree, parents, author, message, timestamp)` | `{ok, id, commit, created, message}` |
 | `read_commit(repo, id)` | `{ok, id, commit, message}` |
 | `commit(repo, message, author, timestamp)` | Commits the work tree and updates HEAD. |
-| `checkout(repo, id, target)` | `{ok, id, target, files, paths, entries, message}` |
+| `checkout(repo, id, target)` | `{ok, id, target, files, paths, entries, message}` (refuses dirty tracked changes) |
+| `checkout_force(repo, id, target)`, `checkout_external_force(repo, id, target)` | Explicitly discard dirty tracked changes during checkout. |
+| `restore_tree_force(repo, tree, target)` | Force-restoring wrapper for a tree into an existing target. |
 | `history(repo, start)` | `{ok, commits, message}` |
 | `rev_list(repo, start, limit)` | `{ok, ids, message}` with commits reachable from `start` (or HEAD). |
 | `status(repo)` | `{ok, head, changed, missing, untracked, clean, message}` |
@@ -354,28 +365,82 @@ JSON line per object:
 Tree entries are sorted by name. Reading an object recomputes its id and rejects
 the object if the stored id does not match its content.
 
+## Mutation API contract
+
+All exported repository mutation entry points acquire or reuse the single
+cooperative repository lock through `mutation_begin()` / `mutation_finish()`
+(or its current-process variant for `init`), and CLI mutating commands hold one
+lease across the whole command. Low-level path helpers (`atomic_write_text`,
+`remove_if_exists`, `write_temp_verified`, `temp_cleanup`) remain usable on
+ordinary work-tree or temporary paths, but detect repository metadata paths
+and fail closed unless the current process owns that repository's cooperative
+lock. `mutation_api_contract()` reports this boundary explicitly for module
+consumers.
+
 ## Limitations
 
 - Standard Git interoperability is not possible without SHA-1 and zlib support.
 - Directory creation is not available; `init` and `checkout` require their target
   directories to exist.
 - The lock uses `files.create_exclusive` for installation and token read-back
-  verification, and reclaims stale or dead-owner leases; stale takeover and
-  refresh still have a narrow check-then-replace window because no atomic
-  compare-and-unlink primitive is available. `lock_protocol_capabilities()`
-  reports the protocol honestly (`exclusive_create: yes`, `advisory_flock: no`,
+  verification, and reclaims stale or dead-owner leases. Stale takeover,
+  refresh and release serialize on the dedicated advisory flock guard and
+  quarantine rename/delete/restore execute relative to pinned directory
+  descriptors. Lock payload reads open a handle, verify its resolved
+  `/proc/self/fd/N` identity against the pinned canonical realpath before
+  reading descriptor bytes, and fail closed on substitution with a documented
+  open-time no-follow residual. `lock_protocol_capabilities()` reports the
+  protocol honestly (`exclusive_create: yes`, `advisory_flock: yes`,
+  `lock_quarantine_descriptor_relative: yes`, `path_mutation_race_free: no`,
+  `production_ready: no`, `release_blocked: yes`, `blocked_by_core: yes`,
   `blocker: "GIT-004"`).
+- Constant-time token comparisons (`constant_time_text_equal()` and the
+  lock-owner helpers built on it) pad accepted text into exact 256-byte blocks
+  with native NUL padding and run a fixed 256-byte arithmetic comparison loop
+  with no content/length/bounds branch. Inputs that are non-text, malformed,
+  over 256 characters or over 256 UTF-8 bytes are rejected without truncating a
+  longer secret to a shared prefix; type/length validation branches remain a
+  language/runtime timing residual documented under GIT-014.
 - Redblue exposes path-based file APIs but no no-follow open handle,
   `openat`/`renameat`/`unlinkat` parameters, or handle-based `fstat`/read API
-  (GIT-010). Metadata writes and checkout create/rename/unlink mutations pin the
-  verified parent directory with a `files.open_lines` directory handle and
-  perform descriptor-relative operations through `/proc/self/fd/N`, rejecting
-  symlinked leaves/ancestors and requiring canonical directory spelling; if
-  descriptor inspection is unavailable these mutations fail closed. Path-based
-  reads and lock-quarantine mutations still fail closed on every observable
-  symlink, ancestor, canonical-identity, non-regular-file, size, or content
-  change, but a swap-and-restore inside a path-based syscall window remains a
-  documented GIT-010 residual until core exposes no-follow descriptors.
+  (GIT-010). Metadata writes, checkout create/rename/unlink mutations and lock
+  quarantine rename/delete/restore pin the verified parent directory with a
+  `files.open_lines` directory handle and perform descriptor-relative
+  operations through `/proc/self/fd/N`, rejecting symlinked leaves/ancestors
+  and requiring canonical directory spelling; if descriptor inspection is
+  unavailable these mutations fail closed. Metadata, lock and checkout
+  regular-file reads pin the canonical parent directory descriptor and open the
+  leaf through `/proc/self/fd/N/<name>`, then verify the live `/proc/self/fd/N`
+  identity against the pinned canonical realpath and same-file identity before
+  reading descriptor bytes and revalidate after read, so an observable
+  symlink/swap cannot redirect the payload and substitution fails closed.
+  Regular pipeline reads reject kernel pseudo-file paths (`/proc`, `/sys`,
+  `/dev`) except the explicit bounded CSPRNG and `/proc/<pid>/stat` process
+  helpers. Core still lacks `O_NOFOLLOW`/handle `fstat` metadata, so an
+  open-time special-file/no-follow window remains `[BLOCKED_BY_CORE]` under
+  GIT-010; capability records report
+  `descriptor_anchored_reads: yes`, `read_parent_descriptor_anchored: yes`,
+  `read_pre_open_validation: yes`,
+  `read_post_read_identity_check: yes`, `kernel_pseudo_file_rejected: yes`,
+  `read_open_nofollow: no`, `race_free: no`, `production_ready: no`,
+  `release_blocked: yes`, `blocked_by_core: yes`, and `blocker: "GIT-010"`
+  rather than claiming end-to-end production readiness.
+- `hash-object` confines absolute inputs to the canonical repository work tree:
+  symlinks, missing paths, kernel pseudo-files and non-regular files (for
+  example `/dev/null`) are rejected with descriptive diagnostics, regular files
+  outside the canonical root are refused without being read or stored, and
+  in-tree absolute paths are revalidated and read through the same
+  descriptor-verified bounded read path as relative inputs.
+- Repository roots are trusted only through an allowlist under the canonical
+  current working directory rather than a fixed shared-temp prefix denylist,
+  because core exposes no uid/gid/mode ownership or permission primitive.
+  Arbitrary outside roots, parent traversals, symlinked roots/ancestors and
+  non-directory roots fail closed; capability records report
+  `trusted_root_allowlist: yes`, `owner_check: no`, and `permission_check: no`.
+  `repository_trust_contract()` documents the explicit private single-user root
+  operator contract plus `trust_decisions_fail_closed: yes` while keeping
+  `production_ready: no`, `release_blocked: yes`, `blocked_by_core: yes`,
+  `blocker: "GIT-010"`, and `core_blockers: ["GIT-004", "GIT-010"]`.
 - Object appends and atomic metadata rewrites cannot call `fsync`, so recovery
   handles torn records after a process crash but power-loss durability depends on
   the operating system writeback policy.
@@ -391,7 +456,14 @@ the object if the stored id does not match its content.
   untracked files using their work-tree index prefix. Checkout also passes a
   fail-closed trusted-target gate (`checkout_path_mutation_gate`) and refuses
   missing, symlinked or shared-root targets, while descriptor anchoring fails
-  closed if `/proc/self/fd` descriptor inspection is unavailable.
+  closed if `/proc/self/fd` descriptor inspection is unavailable. Uncommitted
+  tracked modifications and dirty stale tracked deletions are refused unless an
+  explicit force entry point or CLI `--force` is used.
+- Work-tree scanning traverses directories and reads files through pinned
+  directory descriptors rather than pathname rescans, rejecting symlinked
+  leaves and ancestors before content can escape the repository. Exported
+  `codepoint_in_ranges()` and `unicode_nfc_normalize_cps()` validate every
+  input element/range row and fail closed without throwing on malformed data.
 - Tree and index names reject platform-reserved device names and trailing dots or
   spaces. Checkout rejects symlink (`120000`) and executable (`100755`) entries
   during preflight because Redblue has no symlink-creation or chmod API, while

@@ -33,7 +33,11 @@ test "non-root checkout targets protect untracked files"
     // actually tracks it.
     expect AppGit.write_index(repo, [{path: "nested/r43-conflict.txt", id: blob.id, mode: "100644"}]).ok to be yes
     files.write(nested + "/r43-conflict.txt", "tracked old content\n")
-    set allowed to AppGit.checkout(repo, tree.id, "nested")
+    set dirty_blocked to AppGit.checkout(repo, tree.id, "nested")
+    expect dirty_blocked.ok to be no
+    expect contains(dirty_blocked.message, "uncommitted tracked modifications") to be yes
+    expect files.read(nested + "/r43-conflict.txt") to be "tracked old content\n"
+    set allowed to AppGit.checkout_force(repo, tree.id, "nested")
     expect allowed.ok to be yes
     expect files.read(nested + "/r43-conflict.txt") to be "new content\n"
 

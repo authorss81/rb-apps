@@ -109,7 +109,7 @@ test "quarantine restore never clobbers or follows a swapped destination"
     set root to "tests/.app_git_fix189_r11_restore"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
-    set hold to root + "-lock.hold"
+    set hold to repo.lock_path + ".hold"
     set payload to "{\"pid\":1,\"time\":1,\"token\":\"old-owner\"}\n"
     files.write(hold, payload)
     // Existing destination must be preserved and the isolated payload kept.
@@ -137,7 +137,7 @@ test "quarantine restore never clobbers or follows a swapped destination"
     expect restored.ok to be yes
     expect files.exists(hold) to be no
     expect files.read(repo.lock_path) to be payload
-    set second_hold to root + "-lock.hold2"
+    set second_hold to repo.lock_path + ".hold2"
     files.write(second_hold, payload)
     set second_blocked to AppGit.restore_quarantined_path_any(repo.lock_path, second_hold)
     expect second_blocked.ok to be no

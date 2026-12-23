@@ -291,7 +291,11 @@ test "checkout writes a commit to an existing directory and restores it"
     files.write(root + "/a.txt", "changed\n")
     set dirty to AppGit.status(repo)
     expect dirty.changed to be ["a.txt"]
-    set restored to AppGit.checkout(repo, committed.id, nothing)
+    set restored_refused to AppGit.checkout(repo, committed.id, nothing)
+    expect restored_refused.ok to be no
+    expect contains(restored_refused.message, "uncommitted tracked modifications") to be yes
+    expect files.read(root + "/a.txt") to be "changed\n"
+    set restored to AppGit.checkout_force(repo, committed.id, nothing)
     expect restored.ok to be yes
     expect files.read(root + "/a.txt") to be "version one\n"
     expect AppGit.status(repo).clean to be yes
@@ -313,14 +317,17 @@ end
 
 test "CLI object commands hash read build trees and create commits"
     import AppGit
-    set root to "tests/.app_git_cli_objects"
+    set root to "tests/fixtures/cli_objects"
     AppGit.remove_repo(root)
     if files.exists("tests/.app_git_cli_input.txt") then
         files.delete("tests/.app_git_cli_input.txt")
     end
     expect AppGit.run_command(root, ["init"]).ok to be yes
-    files.write("tests/.app_git_cli_input.txt", "cli body\n")
-    set hashed to AppGit.run_command(root, ["hash-object", "-w", "tests/.app_git_cli_input.txt"])
+    if files.exists(root + "/input.txt") then
+        files.delete(root + "/input.txt")
+    end
+    files.write(root + "/input.txt", "cli body\n")
+    set hashed to AppGit.run_command(root, ["hash-object", "-w", "input.txt"])
     expect hashed.ok to be yes
     expect length(hashed.output) to be 64
     expect AppGit.run_command(root, ["cat-file", "-t", hashed.output]).output to be "blob"
@@ -345,6 +352,9 @@ test "CLI object commands hash read build trees and create commits"
     expect contains(AppGit.run_command(root, ["cat-file", "-p", commit.output]).output, "Ada <ada@example.test>") to be yes
     set refs to AppGit.run_command(root, ["refs"])
     expect refs.ok to be yes
+    if files.exists(root + "/input.txt") then
+        files.delete(root + "/input.txt")
+    end
     AppGit.remove_repo(root)
     if files.exists("tests/.app_git_cli_input.txt") then
         files.delete("tests/.app_git_cli_input.txt")

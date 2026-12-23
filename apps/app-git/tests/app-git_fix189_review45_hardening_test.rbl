@@ -14,12 +14,15 @@ test "checkout path mutation gate and anchored writes reject symlink and shared-
     expect caps.pinned_directory_descriptor to be yes
     expect caps.path_based_install_rename to be no
     expect caps.path_based_stale_unlink to be no
-    expect caps.race_free to be yes
+    expect caps.race_free to be no
+    expect caps.mutation_race_free to be yes
+    expect caps.blocker to be "GIT-010"
     set writes to AppGit.path_write_capabilities()
     expect writes.metadata_dirfd_write to be yes
     expect writes.checkout_dirfd_write to be yes
     expect writes.checkout_stale_deletion_supported to be yes
-    expect writes.checkout_stale_deletion_fail_closed to be no
+    expect writes.checkout_stale_deletion_fail_closed to be yes
+    expect writes.lock_quarantine_dirfd to be yes
     expect writes.dirfd_rename to be yes
     expect writes.dirfd_delete to be yes
 

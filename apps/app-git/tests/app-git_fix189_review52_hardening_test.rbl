@@ -1,0 +1,88 @@
+// Review 52 hardening: guard payloads are installed with an anchored
+// exclusive create so a final-component symlink cannot redirect the write,
+// and unavailable/untrusted proc probes report unknown liveness fail-closed.
+
+test "lock guard refuses symlink leaf swaps without clobbering the target"
+    import AppGit
+    // Pre-existing symlink at the guard leaf pointing at a victim file and a
+    // dangling guard symlink: acquisition must fail closed without following
+    // either link or writing the fresh guard token into the target.
+    set link_root to "tests/fixtures/review52_swap/repo"
+    set victim_path to link_root + "/victim.txt"
+    set linked_repo to AppGit.store_paths(link_root)
+    set linked_guard to AppGit.lock_guard_path(linked_repo.lock_path)
+    expect AppGit.path_appears_symlink(linked_guard, nothing) to be yes
+    set linked_begin to AppGit.lock_guard_begin(linked_repo)
+    expect linked_begin.ok to be no
+    expect files.read(victim_path) to be "victim-original\n"
+    expect AppGit.path_appears_symlink(linked_guard, nothing) to be yes
+
+    set dangling_root to "tests/fixtures/review52_swap/dangling"
+    set dangling_repo to AppGit.store_paths(dangling_root)
+    set dangling_guard to AppGit.lock_guard_path(dangling_repo.lock_path)
+    expect AppGit.path_appears_symlink(dangling_guard, nothing) to be yes
+    set dangling_begin to AppGit.lock_guard_begin(dangling_repo)
+    expect dangling_begin.ok to be no
+    expect files.exists(dangling_root + "/missing-target.txt") to be no
+    expect AppGit.path_appears_symlink(dangling_guard, nothing) to be yes
+
+    // Normal acquisition still works, stores exactly the returned token, and
+    // releases through the pinned descriptor.
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set guard_path to AppGit.lock_guard_path(repo.lock_path)
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    set holder to AppGit.lock_guard_begin(repo)
+    expect holder.ok to be yes
+    expect holder.reentrant to be no
+    expect files.read(guard_path) to be holder.token
+    expect AppGit.lock_guard_end(holder).ok to be yes
+    expect files.exists(guard_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "unavailable or untrusted proc roots never report unknown owners dead"
+    import AppGit
+    set root to "tests/.app_git_r52_unknown_liveness"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set trusted_proc to "tests/fixtures/review9_proc/trusted"
+    set hidden_proc to "tests/fixtures/review9_proc/hidden"
+    set missing_proc to "tests/fixtures/review9_proc/does_not_exist"
+    set now to floor(time_now().seconds)
+    // Non-fallback pid with full ownership proof: alive must stay unknown-yes
+    // when /proc is missing or untrusted, and age must never make it stale.
+    set payload to json.stringify({pid: 999999, time: now - 5000, app: "app-git", version: "0.3.0", token: "r52-owner-token", start: "12345"}) + "\n"
+    files.write(repo.lock_path, payload)
+
+    set missing_status to AppGit.lock_status_with_proc(repo, 1, missing_proc)
+    expect missing_status.exists to be yes
+    expect missing_status.valid to be yes
+    expect missing_status.probe_available to be no
+    expect missing_status.alive to be yes
+    expect missing_status.stale to be no
+
+    set hidden_status to AppGit.lock_status_with_proc(repo, 1, hidden_proc)
+    expect hidden_status.exists to be yes
+    expect hidden_status.valid to be yes
+    expect hidden_status.probe_available to be yes
+    expect hidden_status.probe_trusted to be no
+    expect hidden_status.alive to be yes
+    expect hidden_status.stale to be no
+
+    // A trusted probe that lacks the pid still proves death as before.
+    set trusted_status to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect trusted_status.exists to be yes
+    expect trusted_status.valid to be yes
+    expect trusted_status.probe_available to be yes
+    expect trusted_status.probe_trusted to be yes
+    expect trusted_status.alive to be no
+    expect trusted_status.stale to be yes
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    AppGit.remove_repo(root)
+end

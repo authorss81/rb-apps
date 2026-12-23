@@ -106,7 +106,7 @@ test "trusted repository root policy rejects shared writable and traversing root
     expect caps.ok to be yes
     expect caps.shared_root_rejected to be yes
     expect caps.parent_traversal_rejected to be yes
-    expect caps.trusted_root_policy to be "reject-shared-writable-temp-and-symlink-ancestors"
+    expect caps.trusted_root_policy to be "allowlist-under-canonical-working-directory-and-no-symlink-ancestors"
     expect caps.owner_check to be no
     expect caps.race_free to be no
     expect caps.blocker to be "GIT-010"

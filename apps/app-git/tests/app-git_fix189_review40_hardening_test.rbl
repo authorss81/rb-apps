@@ -139,7 +139,7 @@ test "lock path mutation gate rejects swaps outside namespace and restore never 
 
     // Restore refuses to clobber a concurrently installed lock and keeps the
     // quarantined payload isolated; after the destination clears it restores.
-    set hold to "tests/.app_git_r40_restore_hold"
+    set hold to repo.lock_path + ".restore-hold"
     if files.exists(hold) then
         files.delete(hold)
     end

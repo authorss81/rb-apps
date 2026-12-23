@@ -151,7 +151,7 @@ test "locks held by dead processes are reclaimed while live locks are respected"
     set repo to AppGit.init(root).repo
     set live_pid to AppGit.current_pid("/proc")
     expect live_pid > 0 to be yes
-    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds), app: "app-git", version: "test", start: "1"}) + "\n")
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds), app: "app-git", version: "test", token: "dead-owner-token", start: "1"}) + "\n")
     set dead to AppGit.lock_status(repo, 0)
     expect dead.exists to be yes
     expect dead.valid to be yes

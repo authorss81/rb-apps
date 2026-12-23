@@ -47,7 +47,7 @@ test "a reclaimed lock is not deleted by its previous owner"
     set first to AppGit.acquire_lock(repo)
     expect first.ok to be yes
     // Simulate another process reclaiming the lease with its own token.
-    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds), app: "app-git", version: "test", token: "second-owner"}) + "\n")
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds), app: "app-git", version: "test", token: "second-owner", start: AppGit.process_start_time(AppGit.current_pid("/proc"))}) + "\n")
     set stale_release to AppGit.release_lock_owned(repo, first.token)
     expect stale_release.ok to be no
     expect stale_release.removed to be no

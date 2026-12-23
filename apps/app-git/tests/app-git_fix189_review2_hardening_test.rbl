@@ -120,7 +120,7 @@ test "stale lock takeover quarantines payload and restore never clobbers"
     end
     expect length(leftovers) to be 0
     expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
-    set hold to root + "-lock.hold-test"
+    set hold to repo.lock_path + ".hold-test"
     files.write(hold, "old-stale\n")
     files.write(repo.lock_path, "new-owner\n")
     set blocked_restore to AppGit.restore_quarantined_path(repo.lock_path, hold)

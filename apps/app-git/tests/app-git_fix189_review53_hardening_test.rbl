@@ -1,0 +1,115 @@
+// Review 53 hardening: absolute hash-object inputs are confined to the
+// canonical work tree, constant-time token blocks use native byte padding
+// without truncating oversized multibyte secrets, and ordinary bounded reads
+// open relative to a pinned parent directory descriptor while keeping core
+// blockers honest.
+
+test "hash-object confines absolute inputs to the canonical work tree"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    files.write(root + "/r53-abs.txt", "absolute payload\n")
+    set abs_file to to_text(path.realpath(root + "/r53-abs.txt"))
+    set abs_ok to AppGit.run_command(root, ["hash-object", abs_file])
+    set rel_ok to AppGit.run_command(root, ["hash-object", "r53-abs.txt"])
+    expect abs_ok.ok to be yes
+    expect rel_ok.ok to be yes
+    expect abs_ok.output is rel_ok.output to be yes
+    set abs_write to AppGit.run_command(root, ["hash-object", "-w", abs_file])
+    expect abs_write.ok to be yes
+    expect AppGit.object_exists(repo, abs_write.output) to be yes
+
+    // A readable regular file outside the work tree is never hashed or stored.
+    set secret_path to "tests/fixtures_symlink/secret.txt"
+    set outside_abs to to_text(path.realpath(secret_path))
+    set outside_read to files.read(secret_path)
+    set outside_id to AppGit.object_id({type: "blob", content: outside_read})
+    expect AppGit.object_exists(repo, outside_id) to be no
+    set outside_res to AppGit.run_command(root, ["hash-object", "-w", outside_abs])
+    expect outside_res.ok to be no
+    expect contains(lowercase(outside_res.message), "outside the repository work tree") to be yes
+    expect AppGit.object_exists(repo, outside_id) to be no
+
+    // Host non-regular absolute inputs retain their descriptive rejection.
+    set dev_res to AppGit.run_command(root, ["hash-object", "/dev/null"])
+    expect dev_res.ok to be no
+    expect contains(lowercase(dev_res.message), "non-regular") to be yes
+
+    if files.exists(root + "/r53-abs.txt") then
+        files.delete(root + "/r53-abs.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "constant-time token blocks reject byte overflow without prefix truncation"
+    import AppGit
+    set ascii256 to "a"
+    while AppGit.text_byte_length(ascii256) < 256
+        set ascii256 to ascii256 + "a"
+    end
+    expect AppGit.constant_time_text_equal(ascii256, ascii256) to be yes
+
+    // 128 two-byte characters occupy exactly the 256-byte token domain.
+    set mb to ""
+    while length(mb) < 128
+        set mb to mb + "\u00e9"
+    end
+    expect AppGit.text_byte_length(mb) is 256 to be yes
+    expect AppGit.constant_time_text_equal(mb, mb) to be yes
+
+    // Longer multibyte secrets that share the first 256 bytes must not be
+    // truncated into an equal prefix.
+    set mb_over_a to mb + "a"
+    set mb_over_b to mb + "b"
+    expect AppGit.text_byte_length(mb_over_a) is 257 to be yes
+    expect AppGit.constant_time_text_equal(mb_over_a, mb_over_b) to be no
+    expect AppGit.constant_time_text_equal(mb_over_a, mb_over_a) to be no
+    expect AppGit.constant_time_text_equal(mb_over_a, mb) to be no
+    expect AppGit.constant_time_text_equal(mb, mb_over_a) to be no
+
+    // A 256-character multibyte string (512 bytes) is outside the byte domain.
+    set mb_chars to ""
+    while length(mb_chars) < 256
+        set mb_chars to mb_chars + "\u00e9"
+    end
+    expect AppGit.text_byte_length(mb_chars) is 512 to be yes
+    expect AppGit.constant_time_text_equal(mb_chars, mb_chars) to be no
+    expect AppGit.lock_token_equal(mb_chars, mb_chars) to be no
+    for each bad in [nothing, 123, yes, ["token"], {a: 1}]
+        expect AppGit.constant_time_text_equal(bad, mb) to be no
+        expect AppGit.constant_time_text_equal(mb, bad) to be no
+    end
+end
+
+test "bounded regular reads are parent-descriptor anchored with honest blockers"
+    import AppGit
+    set probe to "tests/fixtures/checkout/nested/.keep"
+    set good to AppGit.read_regular_file_bounded(probe, 4096)
+    expect good.ok to be yes
+    expect good.text to be "ok\n"
+    set linked to AppGit.read_regular_file_bounded("tests/fixtures_symlink/work/leak.txt", 4096)
+    expect linked.ok to be no
+    expect contains(lowercase(linked.message), "symlink") to be yes
+    expect contains(linked.message, "secret") to be no
+
+    set caps to AppGit.path_write_capabilities()
+    expect caps.descriptor_anchored_reads to be yes
+    expect caps.read_parent_descriptor_anchored to be yes
+    expect caps.read_open_nofollow to be no
+    expect caps.read_fstat_available to be no
+    expect caps.owner_permission_metadata_available to be no
+    expect caps.race_free to be no
+    expect caps.production_ready to be no
+    expect caps.release_blocked to be yes
+    expect caps.blocked_by_core to be yes
+    expect caps.blocker to be "GIT-010"
+
+    set contract to AppGit.repository_trust_contract()
+    expect contract.read_parent_descriptor_anchored to be yes
+    expect contract.read_open_nofollow_available to be no
+    expect contract.production_ready to be no
+    expect contract.release_blocked to be yes
+    expect contains(contract.core_blockers, "GIT-004") to be yes
+    expect contains(contract.core_blockers, "GIT-010") to be yes
+end

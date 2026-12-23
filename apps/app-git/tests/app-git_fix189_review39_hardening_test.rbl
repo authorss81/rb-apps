@@ -89,9 +89,10 @@ test "lock owner start markers are canonical and proc probe honors custom roots"
     files.write(repo.lock_path, json.stringify(no_start) + "\n")
     set trusted_proc to "tests/fixtures/review9_proc/trusted"
     set missing_start_status to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
-    expect missing_start_status.valid to be yes
+    expect missing_start_status.valid to be no
     expect missing_start_status.start to be ""
     expect missing_start_status.stale to be no
+    expect contains(missing_start_status.message, "missing a process start marker") to be yes
     expect AppGit.acquire_lock_aged(repo, 1).ok to be no
     expect files.exists(repo.lock_path) to be yes
 

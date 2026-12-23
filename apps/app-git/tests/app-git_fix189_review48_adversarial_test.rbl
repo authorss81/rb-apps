@@ -1,0 +1,242 @@
+// Review 48 adversarial closure: canonical guard binding, forged guard
+// content/reentrancy rejection, legacy restore namespace enforcement, CSPRNG
+// source lockdown, lock-status exfiltration rejection, and pinned guard release.
+
+test "lock guard is bound to the trusted repository namespace and rejects forged content"
+    import AppGit
+    set root to "tests/.app_git_r48_adv_guard"
+    set outside_lock to "tests/.app_git_r48_adv_outside.app-git-lock"
+    set outside_guard to outside_lock + ".guard"
+    AppGit.remove_repo(root)
+    if files.exists(outside_lock) then
+        files.delete(outside_lock)
+    end
+    if files.exists(outside_guard) then
+        files.delete(outside_guard)
+    end
+    set repo to AppGit.init(root).repo
+    set guard_path to AppGit.lock_guard_path(repo.lock_path)
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    files.write(outside_guard, "sentinel-guard\n")
+    set crafted to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: outside_lock, object_index_path: repo.object_index_path}
+    set rejected to AppGit.lock_guard_begin(crafted)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "does not match") to be yes
+    expect files.read(outside_guard) to be "sentinel-guard\n"
+    expect files.exists(outside_lock) to be no
+
+    // A legitimate guard token is CSPRNG-derived, not the predictable process
+    // identity, and nested/forged same-process guards are never reentrant.
+    set holder to AppGit.lock_guard_begin(repo)
+    expect holder.ok to be yes
+    expect holder.reentrant to be no
+    set predictable to AppGit.lock_guard_process_token()
+    expect predictable is not "" to be yes
+    expect holder.token is not predictable to be yes
+    files.write(guard_path, predictable)
+    set forged_nested to AppGit.lock_guard_begin(repo)
+    expect forged_nested.ok to be no
+    expect forged_nested.reentrant to be no
+    expect contains(forged_nested.message, "Cannot acquire") to be yes
+    expect files.read(guard_path) to be predictable
+    files.write(guard_path, holder.token)
+    set released to AppGit.lock_guard_end(holder)
+    expect released.ok to be yes
+    expect files.exists(guard_path) to be no
+
+    // A pre-existing guard file containing the process token does not satisfy
+    // acquisition either.
+    files.write(guard_path, AppGit.lock_guard_process_token())
+    set forged_file to AppGit.lock_guard_begin(repo)
+    expect forged_file.ok to be no
+    expect forged_file.reentrant to be no
+    expect files.exists(guard_path) to be yes
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    if files.exists(outside_guard) then
+        files.delete(outside_guard)
+    end
+    if files.exists(outside_lock) then
+        files.delete(outside_lock)
+    end
+    AppGit.remove_repo(root)
+end
+
+test "legacy restore wrappers refuse arbitrary paths symlinks and out-of-namespace holds"
+    import AppGit
+    set root to "tests/.app_git_r48_adv_restore"
+    set victim to "tests/.app_git_r48_adv_victim.txt"
+    set outside_hold to "tests/.app_git_r48_adv_hold.txt"
+    AppGit.remove_repo(root)
+    if files.exists(victim) then
+        files.delete(victim)
+    end
+    if files.exists(outside_hold) then
+        files.delete(outside_hold)
+    end
+    set repo to AppGit.init(root).repo
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    files.write(victim, "victim\n")
+    files.write(outside_hold, "hold\n")
+
+    set blocked_single to AppGit.restore_quarantined_path(victim, outside_hold)
+    expect blocked_single.ok to be no
+    expect files.read(victim) to be "victim\n"
+    expect files.read(outside_hold) to be "hold\n"
+    set blocked_any to AppGit.restore_quarantined_path_any(victim, outside_hold)
+    expect blocked_any.ok to be no
+    expect files.read(victim) to be "victim\n"
+    expect files.read(outside_hold) to be "hold\n"
+
+    // Canonical destination still rejects a quarantined payload outside the
+    // lock namespace before it can be moved into the repository.
+    set blocked_hold to AppGit.restore_quarantined_path(repo.lock_path, outside_hold)
+    expect blocked_hold.ok to be no
+    expect files.exists(repo.lock_path) to be no
+    expect files.read(outside_hold) to be "hold\n"
+
+    // Symlinked destinations and payloads are refused without touching secrets.
+    set before_secret to files.read("tests/fixtures_symlink/secret.txt")
+    set ns_hold to repo.lock_path + ".hold"
+    if files.exists(ns_hold) then
+        files.delete(ns_hold)
+    end
+    files.write(ns_hold, "payload\n")
+    set blocked_sym_dest to AppGit.restore_quarantined_path("tests/fixtures_symlink/work/leak.txt", ns_hold)
+    expect blocked_sym_dest.ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be before_secret
+    set blocked_sym_hold to AppGit.restore_quarantined_path_any(repo.lock_path, "tests/fixtures_symlink/work/leak.txt")
+    expect blocked_sym_hold.ok to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be before_secret
+    expect files.read(ns_hold) to be "payload\n"
+
+    // Legitimate in-namespace restore still works and removes the hold file.
+    set restored to AppGit.restore_quarantined_path(repo.lock_path, ns_hold)
+    expect restored.ok to be yes
+    expect files.read(repo.lock_path) to be "payload\n"
+    expect files.exists(ns_hold) to be no
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    if files.exists(victim) then
+        files.delete(victim)
+    end
+    if files.exists(outside_hold) then
+        files.delete(outside_hold)
+    end
+    if files.exists(ns_hold) then
+        files.delete(ns_hold)
+    end
+    AppGit.remove_repo(root)
+end
+
+test "lock tokens reject overridden CSPRNG sources and lock status refuses arbitrary reads"
+    import AppGit
+    set root to "tests/.app_git_r48_adv_status"
+    set controlled to "tests/.app_git_r48_adv_entropy.txt"
+    set secret_path to "tests/.app_git_r48_adv_secret.txt"
+    set secret_token to "r48-secret-owner-token"
+    AppGit.remove_repo(root)
+    if files.exists(controlled) then
+        files.delete(controlled)
+    end
+    if files.exists(secret_path) then
+        files.delete(secret_path)
+    end
+    files.write(controlled, "11111111-1111-4111-8111-111111111111\n22222222-2222-4222-8222-222222222222\n33333333-3333-4333-8333-333333333333\n44444444-4444-4444-8444-444444444444\n")
+    set direct to AppGit.csprng_read_direct_uuid(controlled)
+    expect direct.ok to be no
+    expect contains(direct.message, "fixed kernel CSPRNG") to be yes
+    set overridden to AppGit.new_lock_token_checked_in("r48-seed", controlled)
+    expect overridden.ok to be no
+    expect overridden.token to be ""
+    set alternate_proc to AppGit.new_lock_token_checked_in("r48-seed", "/proc/self/stat")
+    expect alternate_proc.ok to be no
+    set fixed_ok to AppGit.new_lock_token_checked_in("r48-seed", "/proc/sys/kernel/random/uuid")
+    expect fixed_ok.ok to be yes
+    expect AppGit.lock_token_valid(fixed_ok.token) to be yes
+
+    set repo to AppGit.init(root).repo
+    set now to floor(time_now().seconds)
+    files.write(secret_path, json.stringify({pid: 4245, time: now, app: "r48-secret-app", version: "9.9.9", token: secret_token, start: "999"}) + "\n")
+    set crafted to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: secret_path, object_index_path: repo.object_index_path}
+    set leaked to AppGit.lock_status_with_proc(crafted, 0, "/proc")
+    expect leaked.ok to be no
+    expect leaked.exists to be no
+    expect leaked.valid to be no
+    expect leaked.token to be ""
+    expect leaked.owner is nothing to be yes
+    expect contains(leaked.message, secret_token) to be no
+    expect contains(leaked.message, "r48-secret-app") to be no
+    set no_repo_status to AppGit.lock_status_with_proc(nothing, 0, nothing)
+    expect no_repo_status.ok to be no
+    expect no_repo_status.exists to be no
+    expect no_repo_status.token to be ""
+    set outside_status to AppGit.lock_status_with_proc(repo, 0, nothing)
+    expect outside_status.exists to be no
+    if files.exists(controlled) then
+        files.delete(controlled)
+    end
+    if files.exists(secret_path) then
+        files.delete(secret_path)
+    end
+    AppGit.remove_repo(root)
+end
+
+test "lock guard release is descriptor pinned and rejects replacement or tampering"
+    import AppGit
+    set root to "tests/.app_git_r48_adv_release"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set guard_path to AppGit.lock_guard_path(repo.lock_path)
+    set backup to guard_path + ".moved"
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+
+    // Replacing the guard path with a new file carrying the same token must
+    // fail identity verification and leave the replacement untouched.
+    set first to AppGit.lock_guard_begin(repo)
+    expect first.ok to be yes
+    files.rename(guard_path, backup)
+    files.write(guard_path, first.token)
+    set replaced_release to AppGit.lock_guard_end(first)
+    expect replaced_release.ok to be no
+    expect files.read(guard_path) to be first.token
+    expect files.exists(backup) to be yes
+    files.delete(guard_path)
+    files.delete(backup)
+
+    // Same-path content tampering is detected through the pinned descriptor
+    // and the path is not deleted as if it were still owned.
+    set second to AppGit.lock_guard_begin(repo)
+    expect second.ok to be yes
+    files.write(guard_path, "tampered-token")
+    set tampered_release to AppGit.lock_guard_end(second)
+    expect tampered_release.ok to be no
+    expect contains(lowercase(tampered_release.message), "guard") to be yes
+    expect files.read(guard_path) to be "tampered-token"
+    files.delete(guard_path)
+
+    // Clean acquisition/release still works after the rejected attacks.
+    set third to AppGit.lock_guard_begin(repo)
+    expect third.ok to be yes
+    set third_release to AppGit.lock_guard_end(third)
+    expect third_release.ok to be yes
+    expect files.exists(guard_path) to be no
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    AppGit.remove_repo(root)
+end

@@ -81,7 +81,7 @@ test "fallback pid locks stay protected when proc identity is unreadable"
     set no_marker to json.stringify({pid: 2147483647, time: now - 3600, app: "app-git", version: "0.3.0", token: "synthetic-token"}) + "\n"
     files.write(repo.lock_path, no_marker)
     set trusted_checked to AppGit.lock_status_with_proc(repo, 0, trusted_proc)
-    expect trusted_checked.alive to be yes
+    expect trusted_checked.valid to be no
     expect trusted_checked.stale to be no
     set real_checked to AppGit.lock_status(repo, 0)
     expect real_checked.alive to be yes
@@ -91,7 +91,7 @@ test "fallback pid locks stay protected when proc identity is unreadable"
     expect contains(blocked.message, "locked") to be yes
     set forced_unlock to AppGit.run_command(root, ["unlock", "--force"])
     expect forced_unlock.ok to be no
-    expect contains(forced_unlock.message, "active lock") to be yes
+    expect contains(forced_unlock.message, "refusing forced removal") or contains(forced_unlock.message, "active lock") to be yes
     expect files.read(repo.lock_path) to be no_marker
     AppGit.remove_repo(root)
 end

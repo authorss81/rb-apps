@@ -1,0 +1,233 @@
+// Review 51 hardening: descriptor-anchored work-tree scanning, clean-worktree
+// checkout guard with explicit force, fail-closed lock ownership proof, and
+// strict exported Unicode/range validation.
+
+test "work-tree scan is descriptor anchored and rejects symlink leaves without leaking outside bytes"
+    import AppGit
+    set secret_text to files.read("tests/fixtures_symlink/secret.txt")
+    set linked_to_secret to AppGit.scan_directory("tests/fixtures_symlink/work/sub", "", [])
+    expect linked_to_secret.ok to be no
+    expect contains(linked_to_secret.message, "symlink") to be yes
+    expect contains(json.stringify(linked_to_secret.files), secret_text) to be no
+    set linked_root to AppGit.scan_work_tree("tests/fixtures_symlink/work")
+    expect linked_root.ok to be no
+    expect contains(linked_root.message, "symlink") to be yes
+    expect contains(json.stringify(linked_root.files), secret_text) to be no
+
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    for each leftover in [root + "/r51-root.txt", root + "/nested/r51-child.txt"]
+        if files.exists(leftover) then
+            files.delete(leftover)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    files.write(root + "/r51-root.txt", "root payload\n")
+    files.write(root + "/nested/r51-child.txt", "child payload\n")
+    set scanned to AppGit.scan_work_tree(root)
+    expect scanned.ok to be yes
+    expect AppGit.find_file_by_path(scanned.files, "r51-root.txt").content to be "root payload\n"
+    expect AppGit.find_file_by_path(scanned.files, "nested/r51-child.txt").content to be "child payload\n"
+    for each leftover in [root + "/r51-root.txt", root + "/nested/r51-child.txt"]
+        if files.exists(leftover) then
+            files.delete(leftover)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "checkout refuses dirty tracked overwrites and stale deletions unless force is explicit"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    for each leftover in [root + "/r51-keep.txt", root + "/r51-stale.txt"]
+        if files.exists(leftover) then
+            files.delete(leftover)
+        end
+    end
+    expect AppGit.init(root).ok to be yes
+    files.write(root + "/r51-keep.txt", "base\n")
+    expect AppGit.run_command(root, ["add", "r51-keep.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "first", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set first_id to AppGit.head_commit(repo).id
+    expect first_id is not nothing to be yes
+    files.write(root + "/r51-stale.txt", "stale base\n")
+    expect AppGit.run_command(root, ["add", "r51-stale.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "--staged", "-m", "second", "--time", "2"]).ok to be yes
+    set before_index to files.read(repo.index_path)
+    set before_head to files.read(repo.head_path)
+
+    // Dirty stale tracked file: default refuses and preserves payload/index/HEAD.
+    files.write(root + "/r51-stale.txt", "uncommitted stale edit\n")
+    set stale_refused to AppGit.checkout(repo, first_id, nothing)
+    expect stale_refused.ok to be no
+    expect contains(stale_refused.message, "uncommitted tracked modifications") to be yes
+    expect files.read(root + "/r51-stale.txt") to be "uncommitted stale edit\n"
+    expect files.read(repo.index_path) to be before_index
+    expect files.read(repo.head_path) to be before_head
+
+    // Force discards dirty stale content and performs the checkout atomically.
+    set forced to AppGit.checkout_force(repo, first_id, nothing)
+    expect forced.ok to be yes
+    expect files.exists(root + "/r51-stale.txt") to be no
+    expect files.read(root + "/r51-keep.txt") to be "base\n"
+
+    // Dirty tracked overwrite: default refuses; CLI --force discards it.
+    files.write(root + "/r51-keep.txt", "uncommitted keep edit\n")
+    set overwrite_refused to AppGit.checkout(repo, first_id, nothing)
+    expect overwrite_refused.ok to be no
+    expect contains(overwrite_refused.message, "uncommitted tracked modifications") to be yes
+    expect files.read(root + "/r51-keep.txt") to be "uncommitted keep edit\n"
+    set cli_forced to AppGit.run_command(root, ["checkout", first_id, "--force"])
+    expect cli_forced.ok to be yes
+    expect files.read(root + "/r51-keep.txt") to be "base\n"
+
+    // Clean tracked files still restore without force.
+    set clean to AppGit.checkout(repo, first_id, nothing)
+    expect clean.ok to be yes
+    expect files.read(root + "/r51-keep.txt") to be "base\n"
+
+    for each path in [root + "/r51-keep.txt", root + "/r51-stale.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "lock parser fails closed on missing token or start ownership proof"
+    import AppGit
+    set root to "tests/.app_git_r51_lock_proof"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set now to floor(time_now().seconds)
+    set old to now - 5000
+    set trusted_proc to "tests/fixtures/review9_proc/trusted"
+    set live_start to AppGit.process_start_time(AppGit.current_pid("/proc"))
+    expect live_start is not "" to be yes
+
+    set missing_token to json.stringify({pid: 999999, time: old, app: "app-git", version: "0.3.0", start: "12345"}) + "\n"
+    files.write(repo.lock_path, missing_token)
+    set token_status to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect token_status.exists to be yes
+    expect token_status.valid to be no
+    expect token_status.stale to be no
+    expect token_status.token to be ""
+    expect contains(token_status.message, "missing an ownership token") to be yes
+    set token_acquire to AppGit.acquire_lock_aged(repo, 1)
+    expect token_acquire.ok to be no
+    expect files.read(repo.lock_path) to be missing_token
+
+    set missing_start to json.stringify({pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r51-no-start"}) + "\n"
+    files.write(repo.lock_path, missing_start)
+    set start_status to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect start_status.exists to be yes
+    expect start_status.valid to be no
+    expect start_status.stale to be no
+    expect start_status.start to be ""
+    expect contains(start_status.message, "missing a process start marker") to be yes
+    set start_acquire to AppGit.acquire_lock_aged(repo, 1)
+    expect start_acquire.ok to be no
+    expect files.read(repo.lock_path) to be missing_start
+
+    set empty_start to json.stringify({pid: AppGit.current_pid("/proc"), time: old, app: "app-git", version: "0.3.0", token: "r51-empty-start", start: ""}) + "\n"
+    files.write(repo.lock_path, empty_start)
+    set empty_status to AppGit.lock_status(repo, 1)
+    expect empty_status.valid to be no
+    expect empty_status.stale to be no
+    expect contains(empty_status.message, "empty process start marker") to be yes
+    expect AppGit.acquire_lock_aged(repo, 1).ok to be no
+    expect files.read(repo.lock_path) to be empty_start
+
+    // Complete ownership proof still classifies dead owner stale safely.
+    set valid_dead to json.stringify({pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r51-dead", start: "12345"}) + "\n"
+    files.write(repo.lock_path, valid_dead)
+    set dead_status to AppGit.lock_status_with_proc(repo, 1, trusted_proc)
+    expect dead_status.valid to be yes
+    expect dead_status.stale to be yes
+    set reclaimed to AppGit.acquire_lock_aged(repo, 1)
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect AppGit.release_lock_owned(repo, reclaimed.token).ok to be yes
+
+    // Same-owner binding also fails closed on missing proof records.
+    set owner_missing_token to {pid: 999999, time: old, app: "app-git", version: "0.3.0", start: "12345"}
+    set with_missing_token to {valid: yes, token: "r51-dead", pid: 999999, time: old, start: "12345", owner: owner_missing_token}
+    expect AppGit.lock_status_same_owner(with_missing_token, with_missing_token) to be no
+    set owner_missing_start to {pid: 999999, time: old, app: "app-git", version: "0.3.0", token: "r51-dead"}
+    set with_missing_start to {valid: yes, token: "r51-dead", pid: 999999, time: old, start: "", owner: owner_missing_start}
+    expect AppGit.lock_status_same_owner(with_missing_start, with_missing_start) to be no
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    AppGit.remove_repo(root)
+end
+
+test "range membership and NFC normalization reject malformed rows and elements without exceptions"
+    import AppGit
+    set valid_ranges to AppGit.invisible_control_ranges()
+    expect AppGit.codepoint_in_ranges(1541, valid_ranges) to be yes
+    expect AppGit.codepoint_in_ranges(1542, valid_ranges) to be no
+    set malformed_ranges to [
+        nothing,
+        123,
+        "ranges",
+        [],
+        [nothing],
+        ["bad"],
+        {start: 1, stop: 2},
+        [[127]],
+        [[127, 159, 1]],
+        [[127, "159"]],
+        [["127", 159]],
+        [[-1, 159]],
+        [[200, 159]],
+        [[127, 2000000]],
+        [{start: 127, stop: 159}],
+        [[127.5, 159]],
+        [[127, 159.5]],
+        [[200, 300], [100, 150]],
+        [[100, 150], [200]]
+    ]
+    for each bad_ranges in malformed_ranges
+        expect AppGit.codepoint_in_ranges(150, bad_ranges) to be no
+        expect AppGit.codepoint_in_ranges(1541, bad_ranges) to be no
+    end
+    for each bad_cp in [nothing, "769", -1, 1114112, 0.5, {a: 1}, [769]]
+        expect AppGit.codepoint_in_ranges(bad_cp, valid_ranges) to be no
+    end
+    set nan to nothing
+    set inf to nothing
+    set neg_inf to nothing
+    try
+        set nan to 0.0 / 0.0
+        set inf to 1.0 / 0.0
+        set neg_inf to -1.0 / 0.0
+    catch non_finite_error
+        set nan to nothing
+    end
+    if nan is not nothing then
+        expect AppGit.codepoint_in_ranges(nan, valid_ranges) to be no
+        expect AppGit.codepoint_in_ranges(inf, valid_ranges) to be no
+        expect AppGit.codepoint_in_ranges(neg_inf, valid_ranges) to be no
+        expect AppGit.codepoint_in_ranges(1541, [[nan, 1541]]) to be no
+        expect AppGit.codepoint_in_ranges(1541, [[1, inf]]) to be no
+    end
+
+    // Valid normalization is unchanged; malformed cp lists fail closed to [].
+    expect AppGit.unicode_nfc_normalize_cps([65, 769]) to be [193]
+    for each bad_cps in [nothing, 123, "65", {}, [nothing], [65, nothing], [65, "769"], [65, ["769"]], [-1], [1114112], [55296], [65, 55296], [1.5]]
+        expect length(AppGit.unicode_nfc_normalize_cps(bad_cps)) to be 0
+    end
+    if nan is not nothing then
+        expect length(AppGit.unicode_nfc_normalize_cps([65, nan])) to be 0
+        expect length(AppGit.unicode_nfc_normalize_cps([65, inf])) to be 0
+        expect length(AppGit.unicode_nfc_normalize_cps([nan])) to be 0
+    end
+    expect AppGit.unicode_decompose_cp(nothing) to be []
+    expect AppGit.unicode_decompose_cp(-1) to be []
+    expect AppGit.unicode_decompose_cp(1114112) to be []
+    expect AppGit.unicode_decompose_cp(55296) to be []
+    expect AppGit.unicode_decompose_cp(65.5) to be []
+end

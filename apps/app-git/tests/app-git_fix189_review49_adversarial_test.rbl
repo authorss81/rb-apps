@@ -1,0 +1,113 @@
+// Review 49 adversarial closure: canonical-working-directory allowlist trust
+// policy instead of shared-prefix denylist, descriptor-verified reads that
+// reject substitutions and expose the honest GIT-010 no-follow residual, and
+// JSON preflight token budgets that reject flat numeric arrays/objects before
+// millions of to_number() calls.
+
+test "trusted repository root allowlist rejects arbitrary outside-cwd roots"
+    import AppGit
+    for each outside in ["/etc", "/usr", "/usr/share", "/opt/app-git-untrusted-repo", "/home/app-git-untrusted-repo"]
+        set problem to AppGit.trusted_repository_root_problem(outside)
+        expect problem is not "" to be yes
+        expect contains(problem, "trusted working-directory allowlist") to be yes
+        expect AppGit.untrusted_shared_root_path(outside) to be yes
+        expect AppGit.open_repo(outside).ok to be no
+    end
+    expect AppGit.untrusted_shared_root_path("/tmp/anything") to be yes
+    expect AppGit.untrusted_shared_root_path("/var/tmp/anything") to be yes
+    expect AppGit.untrusted_shared_root_path("tests/fixtures/work") to be no
+    expect AppGit.trusted_repository_root_problem("tests/fixtures/work") to be ""
+    set writes to AppGit.path_write_capabilities()
+    expect writes.trusted_root_allowlist to be yes
+    expect writes.trusted_root_policy to be "allowlist-under-canonical-working-directory-and-no-symlink-ancestors"
+    expect writes.owner_check to be no
+    expect writes.permission_check to be no
+    expect writes.production_ready to be no
+    expect writes.release_blocked to be yes
+    expect writes.blocked_by_core to be yes
+    expect writes.blocker to be "GIT-010"
+end
+
+test "descriptor-verified reads reject symlink and identity substitution with honest blocked residual"
+    import AppGit
+    set secret to "tests/fixtures_symlink/secret.txt"
+    set secret_text to files.read(secret)
+    set link to "tests/fixtures_symlink/work/leak.txt"
+    set linked to AppGit.anchored_regular_read(link, 4096)
+    expect linked.ok to be no
+    expect contains(lowercase(linked.message), "symlink") to be yes
+    expect contains(linked.text, secret_text) to be no
+    set bounded_link to AppGit.read_regular_file_bounded(link, 4096)
+    expect bounded_link.ok to be no
+    expect contains(lowercase(bounded_link.message), "symlink") to be yes
+    expect contains(bounded_link.text, secret_text) to be no
+
+    // A descriptor opened for the probe path cannot satisfy a different pinned
+    // canonical realpath (simulating a swap/substitution around check-to-read).
+    set probe to "tests/fixtures/checkout/nested/.keep"
+    set probe_size to path.lstat(probe).size
+    set other_real to to_text(path.realpath(secret))
+    set mismatched to AppGit.descriptor_read_fd(probe, other_real, 4096, probe_size)
+    expect mismatched.ok to be no
+    expect mismatched.text is "" to be yes
+    expect contains(lowercase(mismatched.message), "descriptor") or contains(lowercase(mismatched.message), "identity") to be yes
+
+    // Ordinary regular reads still work through the anchored descriptor path.
+    set good to AppGit.anchored_regular_read(probe, 4096)
+    expect good.ok to be yes
+    expect good.text is "ok\n" to be yes
+    set bounded_good to AppGit.read_regular_file_bounded(probe, 4096)
+    expect bounded_good.ok to be yes
+    expect bounded_good.text is "ok\n" to be yes
+
+    set writes to AppGit.path_write_capabilities()
+    expect writes.descriptor_anchored_reads to be yes
+    expect writes.read_open_nofollow to be no
+    expect writes.read_fstat_available to be no
+    expect writes.race_free to be no
+    expect writes.production_ready to be no
+    expect writes.release_blocked to be yes
+    expect writes.blocked_by_core to be yes
+    expect writes.blocker to be "GIT-010"
+    set checkout_caps to AppGit.checkout_path_mutation_capabilities()
+    expect checkout_caps.descriptor_anchored_reads to be yes
+    expect checkout_caps.read_open_nofollow to be no
+    expect checkout_caps.race_free to be no
+    expect checkout_caps.production_ready to be no
+    expect checkout_caps.release_blocked to be yes
+    expect checkout_caps.blocked_by_core to be yes
+end
+
+test "JSON preflight token budget rejects flat numeric array and object floods"
+    import AppGit
+    // ~4 MiB flat numeric array: only two structural brackets, but millions of
+    // comma-separated bare tokens. Must fail on token budget before
+    // json_bare_number_problem can split and to_number() every element.
+    set nums to "1,1,"
+    while AppGit.text_byte_length(nums) < 2000000
+        set nums to nums + nums
+    end
+    set extra to text.slice(nums, 0, 2000000)
+    set flat_array to "[" + nums + extra + "1]"
+    expect AppGit.text_byte_length(flat_array) > 4000000 to be yes
+    expect AppGit.text_byte_length(flat_array) <= 4194304 to be yes
+    set array_guard to AppGit.json_parse_bounded(flat_array, 67108864)
+    expect array_guard.ok to be no
+    expect contains(array_guard.message, "too many structural tokens") or contains(array_guard.message, "too many structural delimiters") to be yes
+
+    // ~1 MiB flat sequence of one-field numeric objects: unique scope per
+    // object avoids duplicate-key rejection and drives colon/comma token flood.
+    set fields to "{\"a\":1},"
+    while AppGit.text_byte_length(fields) < 1000000
+        set fields to fields + fields
+    end
+    set flat_objects to "[" + fields + "{\"a\":1}]"
+    expect AppGit.text_byte_length(flat_objects) > 1000000 to be yes
+    set object_guard to AppGit.json_parse_bounded(flat_objects, 67108864)
+    expect object_guard.ok to be no
+    expect contains(object_guard.message, "too many structural tokens") or contains(object_guard.message, "too many structural delimiters") to be yes
+
+    // Small valid JSON remains accepted after the token-budget hardening.
+    expect AppGit.json_parse_bounded("[1,2,3]", 4096).ok to be yes
+    expect AppGit.json_parse_bounded("{\"a\":1,\"b\":[true,false,null]}", 4096).ok to be yes
+end

@@ -73,9 +73,13 @@ test "subdirectory and in-tree external targets protect untracked files by index
     expect contains(nested_blocked.message, "untracked file") to be yes
     expect files.read(target_path) to be "precious\n"
 
-    // The matching prefixed index path authorizes the overwrite.
+    // The matching prefixed index path makes the file tracked, but the local
+    // edit still requires explicit force before checkout may discard it.
     expect AppGit.write_index(repo, [{path: "nested/r44-untracked.txt", id: blob.id, mode: "100644"}]).ok to be yes
-    set nested_allowed to AppGit.checkout(repo, tree.id, "nested")
+    set nested_dirty_blocked to AppGit.checkout(repo, tree.id, "nested")
+    expect nested_dirty_blocked.ok to be no
+    expect contains(nested_dirty_blocked.message, "uncommitted tracked modifications") to be yes
+    set nested_allowed to AppGit.checkout_force(repo, tree.id, "nested")
     expect nested_allowed.ok to be yes
     expect files.read(target_path) to be "tree content\n"
 
@@ -87,7 +91,10 @@ test "subdirectory and in-tree external targets protect untracked files by index
     expect contains(external_blocked.message, "untracked file") to be yes
     expect files.read(external_path) to be "precious external\n"
     expect AppGit.write_index(repo, [{path: "nested/r44-external.txt", id: blob.id, mode: "100644"}]).ok to be yes
-    set external_allowed to AppGit.checkout_external(repo, ext_tree.id, "tests/fixtures/work/nested")
+    set external_dirty_blocked to AppGit.checkout_external(repo, ext_tree.id, "tests/fixtures/work/nested")
+    expect external_dirty_blocked.ok to be no
+    expect contains(external_dirty_blocked.message, "uncommitted tracked modifications") to be yes
+    set external_allowed to AppGit.checkout_external_force(repo, ext_tree.id, "tests/fixtures/work/nested")
     expect external_allowed.ok to be yes
     expect files.read(external_path) to be "tree content\n"
 

@@ -93,7 +93,7 @@ test "release_lock_owned restores quarantined payload on oversize"
     AppGit.remove_repo(root)
     set repo to AppGit.init(root).repo
     set token to "tok-123"
-    files.write(repo.lock_path, "{\"pid\":1,\"time\":1,\"token\":\"" + token + "\"}")
+    files.write(repo.lock_path, "{\"pid\":1,\"time\":1,\"token\":\"" + token + "\",\"start\":\"1\"}")
 
     // Oversize payload should not be removed while leaving repo unlocked.
     set big to "0123456789abcdef"
@@ -107,7 +107,7 @@ test "release_lock_owned restores quarantined payload on oversize"
     set restored_text to files.read(repo.lock_path)
     expect restored_text to be big
 
-    files.write(repo.lock_path, "{\"pid\":1,\"time\":1,\"token\":\"" + token + "\"}")
+    files.write(repo.lock_path, "{\"pid\":1,\"time\":1,\"token\":\"" + token + "\",\"start\":\"1\"}")
     set released2 to AppGit.release_lock_owned(repo, token)
     expect released2.ok to be yes
     expect released2.removed to be yes

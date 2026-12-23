@@ -1,0 +1,167 @@
+// Review 47 hardening: journal recovery only happens while open_repo owns
+// the mutation lock, unborn staged repositories export as consistent
+// bundles, and CLI rm uses pinned-parent identity-verified deletion.
+
+test "open_repo defers restore journal recovery until it owns the mutation lock"
+    import AppGit
+    set root to "tests/.app_git_r47_journal_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set keys to ["objects", "refs", "head", "index"]
+    set vals to ["", "[]", "refs/heads/main", "[]"]
+    set entries to []
+    set i to 0
+    while i < 4
+        files.write(repo.journal_path + "." + keys[i], vals[i])
+        set entries to push(entries, {key: keys[i], hash: AppGit.content_hash(vals[i])})
+        set i to i + 1
+    end
+    files.write(repo.journal_path, json.stringify({format: "app-git-restore-journal", version: 1, entries: entries}))
+
+    // Another process owns the lock: open_repo must not recover locklessly.
+    set held to AppGit.acquire_lock_aged(repo, 0)
+    expect held.ok to be yes
+    set blocked to AppGit.open_repo(root)
+    expect blocked.ok to be no
+    expect files.exists(repo.journal_path) to be yes
+    expect files.exists(repo.journal_path + ".head") to be yes
+    expect AppGit.release_lock_owned(repo, held.token).ok to be yes
+
+    // Once unlocked, open_repo recovers under its own lock and cleans up.
+    set opened to AppGit.open_repo(root)
+    expect opened.ok to be yes
+    expect files.exists(repo.journal_path) to be no
+    expect files.exists(repo.journal_path + ".head") to be no
+    expect files.exists(repo.lock_path) to be no
+    expect files.read(repo.head_path) to be "refs/heads/main"
+    AppGit.remove_repo(root)
+end
+
+test "unborn repository with staged index exports a self-consistent bundle"
+    import AppGit
+    set root to "tests/.app_git_r47_unborn"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "staged\n")
+    expect blob.ok to be yes
+    files.write(repo.index_path, json.stringify([{path: "staged.txt", id: blob.id, mode: "100644", type: "blob"}]))
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be yes
+    expect exported.objects to be 1
+    set checked to AppGit.validate_bundle_text(exported.text)
+    expect checked.ok to be yes
+    set parsed to json.parse(exported.text)
+    expect parsed.head to be "refs/heads/main"
+    expect parsed.refs to be "[]"
+    expect contains(parsed.index, "staged.txt") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "CLI rm removes staged regular file through pinned descriptor path"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    set target to root + "/r47-remove-me.txt"
+    if files.exists(target) then
+        files.delete(target)
+    end
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(target, "remove me\n")
+    expect AppGit.run_command(root, ["add", "r47-remove-me.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["rm", "r47-remove-me.txt"]).ok to be yes
+    expect files.exists(target) to be no
+    set repo to AppGit.open_repo(root).repo
+    set idx to AppGit.read_index(repo)
+    expect idx.ok to be yes
+    expect length(idx.entries) to be 0
+    AppGit.remove_repo(root)
+end
+
+test "pinned descriptor unlink survives parent symlink swap and rejects leaf and descriptor substitution"
+    import AppGit
+    set base to "tests/fixtures_symlink/r47"
+    set real_parent to base + "/real_parent"
+    set moved_parent to base + "/real_parent_moved"
+    set swap_parent to base + "/swap_parent"
+    set outside to base + "/outside"
+    set keep to outside + "/keep.txt"
+    set victim_name to "victim.txt"
+    set victim to real_parent + "/" + victim_name
+    if files.exists(moved_parent + "/" + victim_name) then
+        files.delete(moved_parent + "/" + victim_name)
+    end
+    if files.exists(victim) then
+        files.delete(victim)
+    end
+    if files.exists(base + "/real_parent_moved") then
+        // restore left-over fixture state from an earlier interrupted run
+        if files.exists(base + "/real_parent") and AppGit.path_appears_symlink(base + "/real_parent", nothing) is yes then
+            files.rename(base + "/real_parent", swap_parent)
+        end
+        files.rename(moved_parent, real_parent)
+    end
+    files.write(victim, "victim\n")
+    expect files.read(keep) to be "keep\n"
+
+    // Real final-component symlink: descriptor-anchored unlink refuses it and
+    // never follows the leaf to the outside target.
+    set parent_snap to AppGit.path_parent_snapshot(victim)
+    expect parent_snap.ok to be yes
+    set anchor to AppGit.descriptor_anchor_open(parent_snap.real)
+    expect anchor.ok to be yes
+    set leaf_removed to AppGit.anchored_remove_name(anchor, "link_leaf")
+    expect leaf_removed.ok to be no
+    expect contains(lowercase(leaf_removed.message), "symlink") to be yes
+    expect AppGit.path_appears_symlink(real_parent + "/link_leaf", nothing) to be yes
+    expect files.read(keep) to be "keep\n"
+
+    // Forged descriptor substitution: an fd for another directory paired
+    // with the original anchor's dir must fail closed.
+    set outside_snap to AppGit.path_parent_snapshot(keep)
+    expect outside_snap.ok to be yes
+    set outside_anchor to AppGit.descriptor_anchor_open(outside_snap.real)
+    expect outside_anchor.ok to be yes
+    set forged to {ok: yes, handle: nothing, fd_path: outside_anchor.fd_path, dir: anchor.dir}
+    set forged_result to AppGit.anchored_remove_name(forged, victim_name)
+    expect forged_result.ok to be no
+    expect contains(lowercase(forged_result.message), "descriptor") to be yes
+    expect files.exists(victim) to be yes
+    AppGit.descriptor_anchor_close(outside_anchor)
+
+    // TOCTOU parent-directory swap after the descriptor is pinned: replace
+    // real_parent with a symlink to outside. The unlink must still resolve
+    // through the pinned descriptor into the moved original directory, never
+    // into the symlink target.
+    files.rename(real_parent, moved_parent)
+    files.rename(swap_parent, real_parent)
+    expect AppGit.path_appears_symlink(real_parent, nothing) to be yes
+    expect AppGit.path_parent_unchanged(parent_snap, victim) to be no
+    expect AppGit.descriptor_anchor_open(real_parent).ok to be no
+    set swapped_remove to AppGit.anchored_remove_name(anchor, victim_name)
+    expect swapped_remove.ok to be yes
+    expect swapped_remove.removed to be yes
+    expect files.exists(moved_parent + "/" + victim_name) to be no
+    expect files.exists(outside + "/" + victim_name) to be no
+    expect files.read(keep) to be "keep\n"
+    AppGit.descriptor_anchor_close(anchor)
+
+    // Closed/replaced descriptor: reuse of a stale anchor record fails closed
+    // and cannot remove anything through an unrelated descriptor.
+    files.write(moved_parent + "/" + victim_name, "again\n")
+    set stale_parent_snap to AppGit.path_parent_snapshot(moved_parent + "/" + victim_name)
+    expect stale_parent_snap.ok to be yes
+    set stale_anchor to AppGit.descriptor_anchor_open(stale_parent_snap.real)
+    expect stale_anchor.ok to be yes
+    expect AppGit.descriptor_anchor_close(stale_anchor) to be yes
+    set stale_remove to AppGit.anchored_remove_name(stale_anchor, victim_name)
+    expect stale_remove.ok to be no
+    expect files.exists(moved_parent + "/" + victim_name) to be yes
+    if files.exists(moved_parent + "/" + victim_name) then
+        files.delete(moved_parent + "/" + victim_name)
+    end
+
+    // Restore fixture state for repeatable runs.
+    files.rename(real_parent, swap_parent)
+    files.rename(moved_parent, real_parent)
+    expect files.read(keep) to be "keep\n"
+end

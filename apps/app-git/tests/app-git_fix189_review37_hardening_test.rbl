@@ -102,9 +102,14 @@ test "checkout refuses to overwrite untracked regular files at work-tree root"
     expect files.read(root + "/victim.txt") to be "untracked precious\n"
     expect files.read(repo.index_path) to be before_index
 
-    // A path that is tracked in the index may still be restored normally.
+    // Once tracked in the index, a dirty local edit requires explicit force;
+    // default checkout still refuses to discard uncommitted modifications.
     expect AppGit.write_index(repo, [{path: "victim.txt", id: blob.id, mode: "100644"}]).ok to be yes
-    set allowed to AppGit.checkout(repo, commit.id, root)
+    set dirty_blocked to AppGit.checkout(repo, commit.id, root)
+    expect dirty_blocked.ok to be no
+    expect contains(dirty_blocked.message, "uncommitted tracked modifications") to be yes
+    expect files.read(root + "/victim.txt") to be "untracked precious\n"
+    set allowed to AppGit.checkout_force(repo, commit.id, root)
     expect allowed.ok to be yes
     expect files.read(root + "/victim.txt") to be "committed\n"
     if files.exists(root + "/victim.txt") then

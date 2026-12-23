@@ -50,7 +50,7 @@ test "hidepid and unreadable proc stat fail closed while trusted stale locks rec
     // Missing start marker cannot be trusted stale even when aged.
     files.write(repo.lock_path, json.stringify({pid: 4244, time: now - 1000, app: "app-git", version: "0.3.0", token: "no-marker"}) + "\n")
     set no_marker to AppGit.lock_status_with_proc(repo, 60, trusted_proc)
-    expect no_marker.valid to be yes
+    expect no_marker.valid to be no
     expect no_marker.stale to be no
     // Existing pid directory with unreadable/missing stat fails closed.
     files.write(repo.lock_path, json.stringify({pid: 4243, time: now - 1000, app: "app-git", version: "0.3.0", token: "unreadable", start: "1"}) + "\n")

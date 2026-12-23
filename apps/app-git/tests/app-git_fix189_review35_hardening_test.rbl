@@ -1,8 +1,9 @@
 // Review 35 closure: default target=nothing accepts absolute repository roots,
 // external-target authorization is scoped to checkout_external() instead of
 // mutating the repo record, safe_external_target_path returns and callers use
-// the canonical validated path, and checkout stale-delete/rename paths re-pin
-// parent and temp identity around descriptor-anchored mutations.
+// the canonical validated path, checkout stale-delete/rename paths re-pin
+// parent and temp identity around descriptor-anchored mutations, and dirty
+// tracked modifications require an explicit force checkout.
 
 test "default checkout target accepts an absolute repository root"
     import AppGit
@@ -28,14 +29,22 @@ test "default checkout target accepts an absolute repository root"
     expect root_safe.ok to be yes
     expect root_safe.path to be abs_root
 
+    // Uncommitted tracked modifications are refused unless force is explicit.
     files.write(abs_root + "/r35-abs-a.txt", "dirty\n")
-    set restored to AppGit.checkout(repo, commit_id, nothing)
+    set refused to AppGit.checkout(repo, commit_id, nothing)
+    expect refused.ok to be no
+    expect contains(refused.message, "uncommitted tracked modifications") to be yes
+    expect files.read(abs_root + "/r35-abs-a.txt") to be "dirty\n"
+    set restored to AppGit.checkout_force(repo, commit_id, nothing)
     expect restored.ok to be yes
     expect restored.target to be abs_root
     expect files.read(abs_root + "/r35-abs-a.txt") to be "absolute one\n"
 
     files.write(abs_root + "/r35-abs-b.txt", "dirty again\n")
-    set restored_tree to AppGit.restore_tree(repo, commit_id, nothing)
+    set refused_tree to AppGit.restore_tree(repo, commit_id, nothing)
+    expect refused_tree.ok to be no
+    expect files.read(abs_root + "/r35-abs-b.txt") to be "dirty again\n"
+    set restored_tree to AppGit.restore_tree_force(repo, commit_id, nothing)
     expect restored_tree.ok to be yes
     expect files.read(abs_root + "/r35-abs-b.txt") to be "absolute two\n"
 

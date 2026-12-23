@@ -171,12 +171,13 @@ test "tokenless and stale locks cannot be mistaken for caller ownership"
     expect files.exists(repo.lock_path) to be yes
 
     files.write(repo.lock_path, json.stringify({pid: 2147483647, time: now, app: "app-git", version: "0.3.0", start: "1"}) + "\n")
-    set reclaimed to AppGit.write_blob(repo, "reclaimed\n")
-    expect reclaimed.ok to be yes
-    expect files.exists(repo.lock_path) to be no
+    set unproven_dead to AppGit.write_blob(repo, "reclaimed\n")
+    expect unproven_dead.ok to be no
+    expect files.exists(repo.lock_path) to be yes
 
     files.write(repo.lock_path, json.stringify({pid: 2147483647, time: now, app: "app-git", version: "0.3.0", token: "dead-owner", start: "1"}) + "\n")
-    expect AppGit.write_blob(repo, "reclaimed-2\n").ok to be yes
+    set reclaimed to AppGit.write_blob(repo, "reclaimed-2\n")
+    expect reclaimed.ok to be yes
     expect files.exists(repo.lock_path) to be no
 
     set acquired to AppGit.acquire_lock(repo)

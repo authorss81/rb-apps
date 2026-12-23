@@ -1,0 +1,212 @@
+// Review 50 hardening: kernel pseudo-file rejection for regular reads,
+// pre-open/post-read descriptor identity validation, explicit trust contract
+// accounting (honest blocked core metadata/lock/read capabilities), and
+// adversarial non-cooperating writer / substitution / permission-policy cases.
+
+test "review50 trust contract reports strict allowlist while keeping core blockers honest"
+    import AppGit
+    set contract to AppGit.repository_trust_contract()
+    expect contract.ok to be yes
+    expect contract.schema to be "app-git-trust-contract-v1"
+    expect contract.canonical_cwd_allowlist to be yes
+    expect contract.parent_traversal_rejected to be yes
+    expect contract.symlink_ancestors_rejected to be yes
+    expect contract.shared_root_rejected to be yes
+    expect contract.private_root_contract_required to be yes
+    expect contract.owner_permission_metadata_available to be no
+    expect contract.owner_check to be no
+    expect contract.permission_check to be no
+    expect contract.owner_permission_validation_fail_closed to be yes
+    expect contract.read_open_nofollow_available to be no
+    expect contract.read_fstat_available to be no
+    expect contract.kernel_payload_lock_available to be no
+    expect contract.non_cooperating_writer_protected to be no
+    expect contract.trust_decisions_fail_closed to be yes
+    expect contains(contract.core_blockers, "GIT-004") to be yes
+    expect contains(contract.core_blockers, "GIT-010") to be yes
+    expect contract.production_ready to be no
+    expect contract.release_blocked to be yes
+    expect contract.blocked_by_core to be yes
+    expect contract.blocker to be "GIT-010"
+
+    set writes to AppGit.path_write_capabilities()
+    expect writes.kernel_pseudo_file_rejected to be yes
+    expect writes.read_pre_open_validation to be yes
+    expect writes.read_post_read_identity_check to be yes
+    expect writes.owner_permission_metadata_available to be no
+    expect writes.private_root_contract_required to be yes
+    expect writes.production_ready to be no
+    set checkout_caps to AppGit.checkout_path_mutation_capabilities()
+    expect checkout_caps.kernel_pseudo_file_rejected to be yes
+    expect checkout_caps.read_pre_open_validation to be yes
+    expect checkout_caps.read_post_read_identity_check to be yes
+    expect checkout_caps.production_ready to be no
+
+    // Ownership/permission failure policy: shared/system/proc roots,
+    // parent traversal and symlinked roots all fail closed before trust.
+    for each outside in ["/tmp/app-git-r50", "/var/tmp/app-git-r50", "/dev/shm/app-git-r50", "/proc/self", "/sys/kernel", "/dev", "/"]
+        expect AppGit.untrusted_shared_root_path(outside) to be yes
+        expect AppGit.trusted_repository_root_problem(outside) is not "" to be yes
+        expect AppGit.open_repo(outside).ok to be no
+    end
+    for each bad_root in ["../outside-r50", "tests/../tests", "tests/fixtures_symlink/work/linkdir", "tests/fixtures_symlink/work/leak.txt"]
+        expect AppGit.trusted_repository_root_problem(bad_root) is not "" to be yes
+        expect AppGit.open_repo(bad_root).ok to be no
+    end
+end
+
+test "review50 regular reads reject kernel pseudo-files and descriptor substitution"
+    import AppGit
+    for each pseudo in ["/proc/self/status", "/proc/self/cmdline", "/proc/version", "/sys/kernel", "/dev/null"]
+        expect AppGit.path_is_kernel_pseudo_path(pseudo) to be yes
+        set anchored to AppGit.anchored_regular_read(pseudo, 4096)
+        expect anchored.ok to be no
+        expect anchored.text is "" to be yes
+        expect contains(lowercase(anchored.message), "kernel pseudo-file") or contains(lowercase(anchored.message), "not a regular") or contains(lowercase(anchored.message), "symlink") to be yes
+        set bounded to AppGit.read_regular_file_bounded(pseudo, 4096)
+        expect bounded.ok to be no
+        expect bounded.text is "" to be yes
+    end
+    set probe to "tests/fixtures/checkout/nested/.keep"
+    expect AppGit.path_is_kernel_pseudo_path(probe) to be no
+    set probe_size to path.lstat(probe).size
+    set probe_real to to_text(path.realpath(probe))
+    expect AppGit.path_lstat_safe(probe).kind to be "file"
+
+    // Wrong pinned realpath, wrong expected size, symlink leaf and pseudo
+    // realpath must all fail before any bytes are returned.
+    set secret_real to to_text(path.realpath("tests/fixtures_symlink/secret.txt"))
+    set mismatched to AppGit.descriptor_read_fd(probe, secret_real, 4096, probe_size)
+    expect mismatched.ok to be no
+    expect mismatched.text is "" to be yes
+    expect contains(lowercase(mismatched.message), "identity") or contains(lowercase(mismatched.message), "descriptor") to be yes
+    set wrong_size to AppGit.descriptor_read_fd(probe, probe_real, 4096, probe_size + 1)
+    expect wrong_size.ok to be no
+    expect wrong_size.text is "" to be yes
+    expect contains(lowercase(wrong_size.message), "size") or contains(lowercase(wrong_size.message), "identity") to be yes
+    set pseudo_real to to_text(path.realpath("/proc/self/status"))
+    set pseudo_desc to AppGit.descriptor_read_fd(probe, pseudo_real, 4096, probe_size)
+    expect pseudo_desc.ok to be no
+    expect pseudo_desc.text is "" to be yes
+    set symlink_desc to AppGit.descriptor_read_fd("tests/fixtures_symlink/work/leak.txt", secret_real, 4096, 7)
+    expect symlink_desc.ok to be no
+    expect symlink_desc.text is "" to be yes
+    set secret_text to files.read("tests/fixtures_symlink/secret.txt")
+    expect contains(symlink_desc.text, secret_text) to be no
+
+    // Exact descriptor read still works and returns the validated payload.
+    set good to AppGit.descriptor_read_fd(probe, probe_real, 4096, probe_size)
+    expect good.ok to be yes
+    expect good.text is "ok\n" to be yes
+    expect AppGit.anchored_regular_read(probe, 4096).ok to be yes
+    expect AppGit.read_regular_file_bounded(probe, 4096).ok to be yes
+end
+
+test "review50 non-cooperating writer lock tamper fails closed before metadata writes"
+    import AppGit
+    set root to "tests/.app_git_r50_non_coop"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "trusted\n")
+    expect blob.ok to be yes
+    set objects_before to files.read(repo.objects_path)
+    set head_before to files.read(repo.head_path)
+
+    // A non-cooperating writer overwrites the lock payload with unreadable
+    // bytes while another owner holds the namespace. Metadata writes refuse.
+    set lock_acq to AppGit.acquire_lock(repo)
+    expect lock_acq.ok to be yes
+    files.write(repo.lock_path, "not-json-non-cooperating\n")
+    set blocked_blob to AppGit.write_blob(repo, "should-not-commit\n")
+    expect blocked_blob.ok to be no
+    expect files.read(repo.objects_path) to be objects_before
+    set blocked_write to AppGit.atomic_write_text(repo.head_path, "refs/heads/tampered")
+    expect blocked_write.ok to be no
+    expect files.read(repo.head_path) to be head_before
+
+    // Replace the lock with a valid payload owned by a different live process
+    // (our parent): current process does not own it and cannot mutate.
+    set self_raw to trim(files.read("/proc/self/stat"))
+    set self_parts to text.split(self_raw, ")")
+    set self_tail to trim(self_parts[length(self_parts) - 1])
+    set self_fields to text.split(self_tail, " ")
+    set parent_pid to to_number(self_fields[1])
+    expect parent_pid > 0 to be yes
+    set parent_start to AppGit.process_start_time(parent_pid)
+    expect parent_start is not "" to be yes
+    set foreign_token to AppGit.new_lock_token("r50-foreign")
+    expect foreign_token is not "" to be yes
+    set foreign_payload to json.stringify({pid: parent_pid, time: floor(time_now().seconds), app: "app-git", version: "0.3.0", token: foreign_token, start: parent_start}) + "\n"
+    files.write(repo.lock_path, foreign_payload)
+    set foreign_blob to AppGit.write_blob(repo, "foreign-blocked\n")
+    expect foreign_blob.ok to be no
+    expect contains(foreign_blob.message, "locked") to be yes
+    expect files.read(repo.objects_path) to be objects_before
+    set foreign_release to AppGit.release_lock_owned(repo, lock_acq.token)
+    expect foreign_release.ok to be no
+    expect files.read(repo.lock_path) to be foreign_payload
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    if files.exists(AppGit.lock_guard_path(repo.lock_path)) then
+        files.delete(AppGit.lock_guard_path(repo.lock_path))
+    end
+
+    // A locked repository with a valid owned token still writes normally, then
+    // the lock is released cleanly.
+    set recovered_blob to AppGit.write_blob(repo, "trusted-again\n")
+    expect recovered_blob.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "review50 lock guard tampering and symlink swap mutations fail closed"
+    import AppGit
+    set root to "tests/.app_git_r50_guard_tamper"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set guard_path to AppGit.lock_guard_path(repo.lock_path)
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+
+    // Non-cooperating writer overwrites the guard token: release must refuse
+    // and not unlink a guard file it no longer owns.
+    set holder to AppGit.lock_guard_begin(repo)
+    expect holder.ok to be yes
+    files.write(guard_path, "forged-non-cooperating-guard-token")
+    set tampered_end to AppGit.lock_guard_end(holder)
+    expect tampered_end.ok to be no
+    expect contains(tampered_end.message, "ownership") to be yes
+    expect files.exists(guard_path) to be yes
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+
+    // Non-cooperating writer deletes the guard file: release fails closed.
+    set holder2 to AppGit.lock_guard_begin(repo)
+    expect holder2.ok to be yes
+    files.delete(guard_path)
+    set missing_end to AppGit.lock_guard_end(holder2)
+    expect missing_end.ok to be no
+    expect contains(lowercase(missing_end.message), "disappeared") or contains(lowercase(missing_end.message), "guard") to be yes
+
+    // Symlink leaf and symlink ancestor targets for generic metadata writes
+    // are refused and the secret/outside target stays unchanged.
+    set secret_before to files.read("tests/fixtures_symlink/secret.txt")
+    set sym_write to AppGit.atomic_write_text("tests/fixtures_symlink/work/leak.txt", "overwritten\n")
+    expect sym_write.ok to be no
+    expect contains(lowercase(sym_write.message), "symlink") to be yes
+    expect files.read("tests/fixtures_symlink/secret.txt") to be secret_before
+    set ancestor_write to AppGit.atomic_write_text("tests/fixtures_symlink/work/linkdir/escape-r50.txt", "escape\n")
+    expect ancestor_write.ok to be no
+    expect files.exists("tests/fixtures_symlink/work/sub/escape-r50.txt") to be no
+    expect AppGit.remove_if_exists("tests/fixtures_symlink/work/leak.txt") to be no
+    expect files.read("tests/fixtures_symlink/secret.txt") to be secret_before
+
+    // Checkout gate rejects symlink and shared-root targets before mutation.
+    expect AppGit.checkout_path_mutation_gate(repo, "tests/fixtures_symlink/work/linkdir").ok to be no
+    expect AppGit.checkout_path_mutation_gate(repo, "/tmp").ok to be no
+    expect AppGit.checkout_path_mutation_gate(repo, "/etc").ok to be no
+    AppGit.remove_repo(root)
+end

@@ -1,0 +1,119 @@
+test "lock guard path is bound to trusted repository root and rejects crafted lock paths"
+    import AppGit
+    set root to "tests/.app_git_r49_guard_root"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+
+    // Crafted repo record pointing lock_path outside canonical namespace must be refused.
+    set outside_lock to "tests/.app_git_r49_outside.lock"
+    if files.exists(outside_lock) then
+        files.delete(outside_lock)
+    end
+    set crafted to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: outside_lock, object_index_path: repo.object_index_path}
+    set begun to AppGit.lock_guard_begin(crafted)
+    expect begun.ok to be no
+    expect contains(begun.message, "canonical trusted repository") or contains(begun.message, "trusted repository") or contains(begun.message, "outside the repository lock namespace") or contains(begun.message, "does not match") to be yes
+    expect files.exists(outside_lock + ".guard") to be no
+
+    // A crafted in-namespace-but-different-name lock_path is also refused for exact guard binding.
+    set alt_lock to repo.lock_path + ".alt"
+    set crafted_alt to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: alt_lock, object_index_path: repo.object_index_path}
+    set begun_alt to AppGit.lock_guard_begin(crafted_alt)
+    expect begun_alt.ok to be no
+    expect files.exists(alt_lock + ".guard") to be no
+    AppGit.remove_repo(root)
+end
+
+test "lock guard does not trust forged guard file contents for reentrancy"
+    import AppGit
+    set root to "tests/.app_git_r49_guard_forge"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set guard_path to AppGit.lock_guard_path(repo.lock_path)
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    // Forge a predictable/attacker-chosen token in the guard file.
+    files.write(guard_path, "1:1")
+    set begun to AppGit.lock_guard_begin(repo)
+    // If acquired, it must be a real guarded handle (not reentrant) and must
+    // not expose/accept the forged token as ownership.
+    if begun.ok is yes then
+        expect begun.reentrant to be no
+        expect begun.token is not "1:1" to be yes
+        expect begun.path to be guard_path
+        set ended to AppGit.lock_guard_end(begun)
+        expect ended.ok to be yes
+    else
+        // Fail-closed is also acceptable; the forged file must not grant access.
+        expect contains(begun.message, "guard") or contains(begun.message, "lock") to be yes
+    end
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    AppGit.remove_repo(root)
+end
+
+test "legacy restore wrappers refuse non-canonical and out-of-root lock paths"
+    import AppGit
+    set outside to "tests/.app_git_r49_legacy_outside.lock"
+    set hold to "tests/.app_git_r49_legacy_hold.lock"
+    if files.exists(outside) then
+        files.delete(outside)
+    end
+    if files.exists(hold) then
+        files.delete(hold)
+    end
+    files.write(hold, "{\"pid\":1,\"time\":1,\"token\":\"deadbeef\"}\n")
+    set restored to AppGit.restore_quarantined_path(outside, hold)
+    expect restored.ok to be no
+    expect files.exists(outside) to be no
+    expect files.exists(hold) to be yes
+
+    set restored_any to AppGit.restore_quarantined_path_any(outside, hold)
+    expect restored_any.ok to be no
+    expect files.exists(outside) to be no
+    expect files.exists(hold) to be yes
+
+    if files.exists(hold) then
+        files.delete(hold)
+    end
+end
+
+test "CSPRNG source override is rejected"
+    import AppGit
+    set source to "tests/.app_git_r49_fake_uuid"
+    files.write(source, "00000000-0000-4000-8000-000000000001\n00000000-0000-4000-8000-000000000002\n00000000-0000-4000-8000-000000000003\n00000000-0000-4000-8000-000000000004\n")
+    set token to AppGit.new_lock_token_checked_in("seed", source)
+    expect token.ok to be no
+    expect contains(token.message, "CSPRNG source") to be yes
+    if files.exists(source) then
+        files.delete(source)
+    end
+end
+
+test "lock status refuses crafted repo lock path outside canonical namespace"
+    import AppGit
+    set root to "tests/.app_git_r49_status_root"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set secret to "tests/.app_git_r49_secret.lock"
+    files.write(secret, "{\"pid\":123,\"time\":1,\"token\":\"tokensecret\",\"app\":\"app-git\",\"version\":\"0.3.0\",\"start\":\"1\"}\n")
+    set crafted to {root: repo.root, work_tree: repo.work_tree, base: repo.base, objects_path: repo.objects_path, refs_path: repo.refs_path, head_path: repo.head_path, index_path: repo.index_path, lock_path: secret, object_index_path: repo.object_index_path}
+    set status to AppGit.lock_status(crafted, 1)
+    expect status.ok to be no
+    expect status.valid to be no
+    expect status.token to be ""
+    expect contains(status.message, "canonical") or contains(status.message, "namespace") or contains(status.message, "trusted") to be yes
+    if files.exists(secret) then
+        files.delete(secret)
+    end
+    AppGit.remove_repo(root)
+end
+
+test "lock guard end refuses invalid or tampered handle"
+    import AppGit
+    set bad to {ok: yes, path: "", token: "", reentrant: no, name: "", anchor: nothing, file_handle: nothing, file_fd_path: "", gate: nothing}
+    set ended to AppGit.lock_guard_end(bad)
+    expect ended.ok to be no
+end

@@ -34,7 +34,10 @@ test "path and filesystem helpers handle empty missing and malformed inputs"
     expect AppGit.store_paths("   ").refs_path to be ""
     expect AppGit.remove_if_exists(root + "-missing") to be yes
     set repo to AppGit.init(root).repo
+    set held to AppGit.acquire_lock(repo)
+    expect held.ok to be yes
     expect AppGit.remove_if_exists(repo.objects_path) to be yes
+    expect AppGit.release_lock_owned(repo, held.token).ok to be yes
     set temporary to AppGit.unique_temp_path(root, "tag")
     expect temporary is not "" to be yes
     expect starts_with(temporary, root) to be yes

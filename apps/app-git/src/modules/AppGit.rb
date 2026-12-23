@@ -33,11 +33,12 @@ module AppGit
     // total name work keeps crafted trees and bundles linear.
     constant MAX_TREE_NAME_WORK_BYTES to 1048576
     constant MAX_TARGET_PATH_BYTES to 65536
-    // Repository roots in standard shared/world-writable temporary trees are
-    // outside the trusted storage boundary this app can protect without
-    // owner/mode syscalls. Reject them explicitly instead of accepting an
-    // attacker-preparable metadata directory.
-    constant UNTRUSTED_SHARED_ROOT_PREFIXES to ["/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/var/lock", "/private/tmp", "/private/var/tmp"]
+    // Repository roots are trusted only through an allowlist: the canonical
+    // repository root must resolve strictly beneath the current canonical
+    // working-directory tree. Core exposes no uid/gid/mode metadata, so a
+    // denylist of known shared temp prefixes cannot prove ownership or
+    // permissions; an allowlist fails closed for arbitrary outside roots.
+    constant TRUSTED_ROOT_ALLOWLIST_POLICY to "allowlist-under-canonical-working-directory-and-no-symlink-ancestors"
     constant MAX_OBJECT_ID_BYTES to 4096
     // Unicode slash/backslash lookalikes are not POSIX path separators, but
     // they are display-spoofing confusables and can alias in Unicode-aware
@@ -84,6 +85,12 @@ module AppGit
     constant MAX_TIMESTAMP to 253402300799
     constant BUNDLE_FORMAT to "app-git-bundle"
     constant BUNDLE_VERSION to 1
+    constant MAX_BUNDLE_SNAPSHOT_ATTEMPTS to 5
+    // Bundle preflight scans at most this bounded prefix and caps the
+    // number of string delimiters/delimiters it tokenizes, keeping total
+    // work and memory bounded independently from attacker input length.
+    constant MAX_BUNDLE_PREFLIGHT_BYTES to 4198400
+    constant MAX_BUNDLE_PREFLIGHT_QUOTES to 131072
     // Complete Unicode Format (Cf) and bidi/line-separator rejection table
     // (Unicode 15.1), plus the legacy invisible/filler characters that have no
     // place in persisted names, refs, HEAD targets or commit messages.
@@ -1770,6 +1777,7 @@ module AppGit
 
     constant MAX_JSON_DEPTH to 64
     constant MAX_JSON_DELIMITERS to 131072
+    constant MAX_JSON_TOKENS to 131072
     constant MAX_JSON_QUOTES to 524288
     // Fixed preflight work budget: every preflight scan is linear and the
     // total input bytes accepted are bounded independently of callers. Keep
@@ -5806,95 +5814,78 @@ module AppGit
         give back tbsf_out
     end
 
-    // Compare two bounded secrets without short-circuiting on the first
-    // differing byte or branching on secret content inside the comparison
-    // loop. Inputs outside the fixed 256-byte token domain are rejected before
-    // any padding or comparison work, and no variable-length hashing is used
-    // on the secret path. Both accepted byte lists are padded to exactly
-    // CONSTANT_TIME_COMPARE_MAX bytes and the squared length delta is folded
-    // into the accumulator so every in-domain comparison runs the same loop.
-    // The cooperative lock is not an authentication boundary, but token
-    // checks should still avoid leaking prefix timing information.
-    to constant_time_pad_bytes(ctpb_bytes)
-        // Produce an exact-length 256-byte representation before the
-        // constant-time compare loop so that loop has no per-index bounds
-        // branch or out-of-range access.
-        set ctpb_out to []
-        set ctpb_i to 0
-        while ctpb_i < length(ctpb_bytes) and ctpb_i < CONSTANT_TIME_COMPARE_MAX
-            append("ctpb_out", ctpb_bytes[ctpb_i])
-            set ctpb_i to ctpb_i + 1
+    // Build the fixed zero block used when an input is outside the token
+    // domain, without a per-byte interpreted padding loop.
+    to constant_time_zero_block()
+        give back take(bytes_from_text(text.pad("", CONSTANT_TIME_COMPARE_MAX, "\u0000")), CONSTANT_TIME_COMPARE_MAX)
+    end
+
+    // Convert one bounded text secret into an exact 256-byte block using
+    // native padding and a single byte conversion. Inputs that are non-text,
+    // malformed, over 256 characters, or over 256 UTF-8 bytes are rejected
+    // without truncating a longer secret to a shared prefix; callers still
+    // run the complete fixed compare loop over the returned zero block and
+    // fold the bad flag into the accumulator. Core has no bitwise or
+    // constant-time memory primitive, so the validation/type branches remain
+    // language-level residual (documented GIT-014), while the comparison loop
+    // itself has no content, length or bounds branch.
+    to constant_time_text_block(cttb_value)
+        set cttb_bad to no
+        set cttb_len to 0
+        set cttb_out to []
+        if is_text(cttb_value) then
+            if length(cttb_value) > CONSTANT_TIME_COMPARE_MAX then
+                set cttb_bad to yes
+            else
+                set cttb_len to text_byte_length(cttb_value)
+                if cttb_len > CONSTANT_TIME_COMPARE_MAX then
+                    set cttb_bad to yes
+                else
+                    try
+                        set cttb_padded to text.pad(cttb_value, CONSTANT_TIME_COMPARE_MAX, "\u0000")
+                        set cttb_bytes to bytes_from_text(cttb_padded)
+                        if length(cttb_bytes) < CONSTANT_TIME_COMPARE_MAX then
+                            set cttb_bad to yes
+                        else
+                            set cttb_out to take(cttb_bytes, CONSTANT_TIME_COMPARE_MAX)
+                        end
+                    catch error
+                        set cttb_bad to yes
+                    end
+                end
+            end
+        else
+            set cttb_bad to yes
         end
-        while ctpb_i < CONSTANT_TIME_COMPARE_MAX
-            append("ctpb_out", 0)
-            set ctpb_i to ctpb_i + 1
+        if cttb_bad is yes then
+            set cttb_out to constant_time_zero_block()
         end
-        give back ctpb_out
+        give back {bad: cttb_bad, len: cttb_len, bytes: cttb_out}
     end
 
     to constant_time_text_equal(ctte_left, ctte_right)
-        // Type checks never coerce values: non-text inputs are simply unequal.
-        // Conversion is guarded because malformed text must not abort the
-        // comparison before the fixed loop runs. Every rejection reason
-        // (non-text, conversion failure, or over-length input) is folded into
-        // ctte_bad and evaluated only after all 256 byte iterations, so all
-        // inputs execute the same complete comparison loop.
-        set ctte_left_bytes to []
-        set ctte_right_bytes to []
-        set ctte_bad to 0
-        set ctte_left_len to 0
-        set ctte_right_len to 0
-        // Reject over-length spellings by character count before any
-        // bytes_from_text conversion. A 256-character bound caps conversion
-        // to at most 1024 UTF-8 bytes even for multibyte text, so exported
-        // callers cannot force unbounded byte-list materialization.
-        if is_text(ctte_left) then
-            if length(ctte_left) > CONSTANT_TIME_COMPARE_MAX then
-                set ctte_bad to 1
-            else
-                try
-                    set ctte_left_bytes to bytes_from_text(ctte_left)
-                    set ctte_left_len to length(ctte_left_bytes)
-                catch error
-                    set ctte_bad to 1
-                end
-            end
-        else
-            set ctte_bad to 1
+        // Type/length/malformed validation happens in the bounded block
+        // helper and is folded into the accumulator, never into an early
+        // return: every input still executes all 256 byte iterations. Both
+        // blocks are exact 256-byte lists with native NUL padding (no
+        // per-index padding branch) and the squared length delta is included.
+        // The cooperative lock is not an authentication boundary, but token
+        // checks should still avoid leaking prefix timing information.
+        set ctte_left_block to constant_time_text_block(ctte_left)
+        set ctte_right_block to constant_time_text_block(ctte_right)
+        set ctte_diff to 0
+        if ctte_left_block.bad is yes then
+            set ctte_diff to 1
         end
-        if is_text(ctte_right) then
-            if length(ctte_right) > CONSTANT_TIME_COMPARE_MAX then
-                set ctte_bad to 1
-            else
-                try
-                    set ctte_right_bytes to bytes_from_text(ctte_right)
-                    set ctte_right_len to length(ctte_right_bytes)
-                catch error
-                    set ctte_bad to 1
-                end
-            end
-        else
-            set ctte_bad to 1
+        if ctte_right_block.bad is yes then
+            set ctte_diff to 1
         end
-        // Values outside the 256-byte token domain are still padded and
-        // compared in the fixed loop with ctte_bad set, so an oversized
-        // multibyte string does not create an early-exit timing branch.
-        if ctte_left_len > CONSTANT_TIME_COMPARE_MAX then
-            set ctte_bad to 1
-            set ctte_left_len to CONSTANT_TIME_COMPARE_MAX
-        end
-        if ctte_right_len > CONSTANT_TIME_COMPARE_MAX then
-            set ctte_bad to 1
-            set ctte_right_len to CONSTANT_TIME_COMPARE_MAX
-        end
-        set ctte_left_padded to constant_time_pad_bytes(ctte_left_bytes)
-        set ctte_right_padded to constant_time_pad_bytes(ctte_right_bytes)
-        set ctte_len_delta to ctte_left_len - ctte_right_len
-        set ctte_diff to ctte_bad + ctte_len_delta * ctte_len_delta
+        set ctte_len_delta to ctte_left_block.len - ctte_right_block.len
+        set ctte_diff to ctte_diff + ctte_len_delta * ctte_len_delta
         set ctte_index to 0
         while ctte_index < CONSTANT_TIME_COMPARE_MAX
-            set ctte_left_byte to ctte_left_padded[ctte_index]
-            set ctte_right_byte to ctte_right_padded[ctte_index]
+            set ctte_left_byte to ctte_left_block.bytes[ctte_index]
+            set ctte_right_byte to ctte_right_block.bytes[ctte_index]
             set ctte_delta to ctte_left_byte - ctte_right_byte
             set ctte_diff to ctte_diff + ctte_delta * ctte_delta
             set ctte_index to ctte_index + 1
@@ -6026,21 +6017,16 @@ module AppGit
         give back bytes.text(utc_bytes)
     end
 
-    to codepoint_in_ranges(cir_cp, cir_ranges)
-        // Code points must be finite non-negative whole numbers. NaN and
-        // Infinity fail the reflexive finite check and fractional values are
-        // rejected at the matched interval; otherwise both range comparisons
-        // evaluate false and NaN can slip through the binary search's else
-        // branch as a false match. Keep the finite/bounds checks inline and
-        // defer floor() until an interval matches so the hot ASCII rejection
-        // path stays cheap for large tree/index validation loops.
+    to codepoint_in_ranges_trusted(cir_cp, cir_ranges)
+        // Internal fast path for constant, validated Unicode range tables.
+        // Callers must pass a trusted sorted [start,end] table.
         if not is_number(cir_cp) then
             give back no
         end
         if (cir_cp - cir_cp) is not 0 then
             give back no
         end
-        if cir_cp < 0 then
+        if cir_cp < 0 or floor(cir_cp) is not cir_cp then
             give back no
         end
         if not is_list(cir_ranges) then
@@ -6063,13 +6049,56 @@ module AppGit
             else if cir_cp > cir_pair[1] then
                 set cir_low to cir_mid + 1
             else
-                if floor(cir_cp) is not cir_cp then
-                    give back no
-                end
                 give back yes
             end
         end
         give back no
+    end
+
+    to codepoint_in_ranges(cir_cp, cir_ranges)
+        // Public exported predicate: validate every range row's shape and
+        // numeric domain before any indexing so malformed rows fail closed
+        // with a boolean rejection instead of raising an exception.
+        if not is_number(cir_cp) then
+            give back no
+        end
+        if (cir_cp - cir_cp) is not 0 then
+            give back no
+        end
+        if floor(cir_cp) is not cir_cp then
+            give back no
+        end
+        if cir_cp < 0 or cir_cp > 1114111 then
+            give back no
+        end
+        if not is_list(cir_ranges) then
+            give back no
+        end
+        if length(cir_ranges) <= 0 then
+            give back no
+        end
+        set cir_prev_start to -1
+        for each cir_row in cir_ranges
+            if not is_list(cir_row) then
+                give back no
+            end
+            if length(cir_row) is not 2 then
+                give back no
+            end
+            set cir_row_start to cir_row[0]
+            set cir_row_end to cir_row[1]
+            if not is_safe_whole_number(cir_row_start) or not is_safe_whole_number(cir_row_end) then
+                give back no
+            end
+            if cir_row_start < 0 or cir_row_end < cir_row_start or cir_row_end > 1114111 then
+                give back no
+            end
+            if cir_prev_start >= 0 and cir_row_start < cir_prev_start then
+                give back no
+            end
+            set cir_prev_start to cir_row_start
+        end
+        give back codepoint_in_ranges_trusted(cir_cp, cir_ranges)
     end
 
     to sanitize_cli_common(scc_value, scc_max, scc_preserve_layout)
@@ -6200,7 +6229,7 @@ module AppGit
                 append("scc_out_cps", scc_cp)
             else if scc_preserve_layout is no and scc_cp is 9 then
                 append("scc_out_cps", 32)
-            else if scc_cp < 32 or scc_cp is 127 or scc_cp < 0 or codepoint_in_ranges(scc_cp, INVISIBLE_CONTROL_RANGES) then
+            else if scc_cp < 32 or scc_cp is 127 or scc_cp < 0 or codepoint_in_ranges_trusted(scc_cp, INVISIBLE_CONTROL_RANGES) then
                 append("scc_out_cps", 63)
             else
                 append("scc_out_cps", scc_cp)
@@ -6298,7 +6327,7 @@ module AppGit
                 end
                 set usr_i to usr_i + 1 + usr_need
             end
-            if usr_cp >= 0 and codepoint_in_ranges(usr_cp, usr_ranges) then
+            if usr_cp >= 0 and codepoint_in_ranges_trusted(usr_cp, usr_ranges) then
                 give back {invalid: no, matched: yes}
             end
             end
@@ -6432,7 +6461,23 @@ module AppGit
         give back 0
     end
 
+    to unicode_valid_scalar(uvs_cp)
+        if not is_safe_whole_number(uvs_cp) then
+            give back no
+        end
+        if uvs_cp < 0 or uvs_cp > 1114111 then
+            give back no
+        end
+        if uvs_cp >= 55296 and uvs_cp <= 57343 then
+            give back no
+        end
+        give back yes
+    end
+
     to unicode_decomp_lookup(udl_cp)
+        if unicode_valid_scalar(udl_cp) is no then
+            give back nothing
+        end
         set udl_table to UNICODE_DECOMP_TABLE
         set udl_low to 0
         set udl_high to length(udl_table) - 1
@@ -6451,6 +6496,12 @@ module AppGit
     end
 
     to unicode_decompose_cp(udc_cp)
+        // Reject malformed, non-scalar or non-text-like code points fail closed
+        // with an empty decomposition instead of letting comparisons or table
+        // lookups throw. Callers that need total output validate first.
+        if unicode_valid_scalar(udc_cp) is no then
+            give back []
+        end
         if udc_cp >= 44032 and udc_cp <= 55203 then
             set udc_s to udc_cp - 44032
             set udc_l to 4352 + floor(udc_s / 588)
@@ -6462,13 +6513,16 @@ module AppGit
             give back [udc_l, udc_v, 4519 + udc_t]
         end
         set udc_mapped to unicode_decomp_lookup(udc_cp)
-        if udc_mapped is not nothing then
+        if udc_mapped is not nothing and is_list(udc_mapped) then
             give back udc_mapped
         end
         give back [udc_cp]
     end
 
     to unicode_compose_pair(ucp_first, ucp_second)
+        if unicode_valid_scalar(ucp_first) is no or unicode_valid_scalar(ucp_second) is no then
+            give back -1
+        end
         if ucp_first >= 4352 and ucp_first <= 4370 and ucp_second >= 4449 and ucp_second <= 4469 then
             give back 44032 + ((ucp_first - 4352) * 21 + (ucp_second - 4449)) * 28
         end
@@ -6557,6 +6611,14 @@ module AppGit
     to unicode_nfc_normalize_cps(unc_cps)
         if not is_list(unc_cps) then
             give back []
+        end
+        // Fail closed on any non-scalar element before decomposition. The
+        // signature is total-list, so malformed inputs yield an empty list
+        // (never an exception or a partially normalized prefix).
+        for each unc_checked_cp in unc_cps
+            if unicode_valid_scalar(unc_checked_cp) is no then
+                give back []
+            end
         end
         // Total canonical decomposition for any input length: full
         // decomposition, linear canonical mark ordering within starter
@@ -8058,6 +8120,46 @@ module AppGit
         give back yes
     end
 
+    to path_is_descriptor_anchor_path(pdap_path)
+        if not is_text(pdap_path) or pdap_path is "" then
+            give back no
+        end
+        if starts_with(pdap_path, "/proc/self/fd/") then
+            give back yes
+        end
+        if starts_with(pdap_path, "/proc/thread-self/fd/") then
+            give back yes
+        end
+        give back no
+    end
+
+    to path_is_kernel_pseudo_path(pkpp_path)
+        // Regular repository payload reads must never touch kernel pseudo-file
+        // trees (/proc, /sys, /dev), whose lstat size is zero and whose read
+        // can allocate or expose unrelated process data. Explicit proc readers
+        // (CSPRNG uuid, /proc/<pid>/stat) use read_proc_file_bounded instead.
+        if not is_text(pkpp_path) or pkpp_path is "" then
+            give back no
+        end
+        set pkpp_real to path_realpath_safe(pkpp_path)
+        if pkpp_real is not nothing then
+            for each pkpp_prefix in ["/proc", "/sys", "/dev"]
+                if pkpp_real is pkpp_prefix or starts_with(pkpp_real, pkpp_prefix + "/") then
+                    give back yes
+                end
+            end
+            // /proc/self/fd/N/<name> anchored paths resolve to their real
+            // repository path, so classify by the resolved target.
+            give back no
+        end
+        for each pkpp_prefix in ["/proc", "/sys", "/dev"]
+            if pkpp_path is pkpp_prefix or starts_with(pkpp_path, pkpp_prefix + "/") then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     // Descriptor-anchored directory helper. Redblue exposes path-based file
     // APIs but no openat/renameat/unlinkat; on Linux an open directory handle
     // from files.open_lines exposes a stable kernel directory descriptor via
@@ -8172,12 +8274,207 @@ module AppGit
         give back yes
     end
 
+    to descriptor_read_fd(drf_path, drf_real, drf_max_bytes, drf_expected_size)
+        // Read the payload through an already-opened file handle resolved via
+        // /proc/self/fd/N instead of re-opening the pathname. Core still lacks
+        // O_NOFOLLOW/fstat handle APIs, so the open itself is path-based and
+        // remains documented GIT-010 blocked; however, the opened descriptor
+        // is verified against the pinned canonical realpath and same-file
+        // identity before any bytes are read, and the payload is read from the
+        // descriptor path. A swap-and-restore around the path read therefore
+        // cannot redirect the payload, and an unobservable open-time special
+        // file residual remains explicitly documented rather than claimed
+        // production-ready.
+        if not is_text(drf_path) or drf_path is "" then
+            give back {ok: no, text: "", message: "Read path is invalid."}
+        end
+        if not is_text(drf_real) or drf_real is "" then
+            give back {ok: no, text: "", message: "Cannot resolve path for read: " + drf_path}
+        end
+        if is_safe_whole_number(drf_max_bytes) is no or drf_max_bytes < 0 then
+            give back {ok: no, text: "", message: "Read maximum size is invalid."}
+        end
+        if is_safe_whole_number(drf_expected_size) is no or drf_expected_size < 0 then
+            give back {ok: no, text: "", message: "Cannot determine size of path: " + drf_path}
+        end
+        if path_is_kernel_pseudo_path(drf_path) or path_is_kernel_pseudo_path(drf_real) then
+            give back {ok: no, text: "", message: "Refusing to read kernel pseudo-file path: " + drf_path}
+        end
+        set drf_ancestor_unsafe to yes
+        if path_is_descriptor_anchor_path(drf_path) is yes then
+            set drf_ancestor_unsafe to no
+        end
+        if path_has_symlink_ancestor(drf_path) is no then
+            set drf_ancestor_unsafe to no
+        end
+        if path_appears_symlink(drf_path, nothing) or drf_ancestor_unsafe is yes then
+            give back {ok: no, text: "", message: "Refusing to open symlinked read path: " + drf_path}
+        end
+        // Revalidate the path immediately before the path-based open. This
+        // narrows the check-to-open window and rejects a non-regular/size-swapped
+        // leaf before core opens it; a remaining open-time race still requires
+        // core O_NOFOLLOW/fstat (GIT-010) and is rechecked after open below.
+        set drf_pre_stat to path_lstat_safe(drf_path)
+        if path_stat_is_regular_file(drf_pre_stat) is no then
+            give back {ok: no, text: "", message: "Refusing to open non-regular or symlink read path: " + drf_path}
+        end
+        if drf_pre_stat.size is not drf_expected_size then
+            give back {ok: no, text: "", message: "Read path changed size before open: " + drf_path}
+        end
+        if path_realpath_safe(drf_path) is not drf_real then
+            give back {ok: no, text: "", message: "Read path identity changed before open: " + drf_path}
+        end
+        if path_same_file_safe(drf_path, drf_real) is no then
+            give back {ok: no, text: "", message: "Read path identity changed before open: " + drf_path}
+        end
+        set drf_handle to nothing
+        try
+            set drf_handle to files.open_lines(drf_path)
+        catch error of Error drf_open_problem
+            give back {ok: no, text: "", message: "Cannot read path " + drf_path + ": " + drf_open_problem.message}
+        end
+        if drf_handle is nothing then
+            give back {ok: no, text: "", message: "Cannot read path " + drf_path + ": open failed."}
+        end
+        set drf_fds to []
+        try
+            set drf_fds to path.list("/proc/self/fd")
+        catch error
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Cannot inspect file descriptors for anchored read: " + drf_path}
+        end
+        set drf_fd_path to ""
+        for each drf_entry in drf_fds
+            set drf_candidate to "/proc/self/fd/" + to_text(drf_entry)
+            set drf_match to no
+            try
+                set drf_cand_real to path_realpath_safe(drf_candidate)
+                if drf_cand_real is not nothing then
+                    if drf_cand_real is drf_real then
+                        if path_same_file_safe(drf_candidate, drf_real) is yes then
+                            set drf_match to yes
+                        end
+                    end
+                end
+            catch error
+                set drf_match to no
+            end
+            if drf_match is yes then
+                set drf_fd_path to drf_candidate
+            end
+        end
+        if drf_fd_path is "" then
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Cannot pin regular file descriptor: " + drf_path}
+        end
+        set drf_live_real to path_realpath_safe(drf_fd_path)
+        if drf_live_real is not drf_real then
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Anchored file descriptor identity changed: " + drf_path}
+        end
+        if path_same_file_safe(drf_fd_path, drf_real) is no then
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Anchored file descriptor identity changed: " + drf_path}
+        end
+        set drf_stat to path_lstat_safe(drf_real)
+        if path_stat_is_regular_file(drf_stat) is no then
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Anchored file descriptor is not a regular file: " + drf_path}
+        end
+        if is_safe_whole_number(drf_stat.size) is no or drf_stat.size < 0 then
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Cannot determine size of path: " + drf_path}
+        end
+        if drf_stat.size > drf_max_bytes then
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Path exceeds the maximum size: " + drf_path}
+        end
+        if drf_stat.size is not drf_expected_size then
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Read path changed size before read: " + drf_path}
+        end
+        set drf_text to ""
+        try
+            set drf_text to files.read(drf_fd_path)
+        catch error of Error drf_problem
+            try
+                files.close(drf_handle)
+            catch close_error
+            end
+            give back {ok: no, text: "", message: "Cannot read path " + drf_path + ": " + drf_problem.message}
+        end
+        // Re-verify the opened descriptor still names the pinned canonical
+        // regular file of exactly the expected size after the read. A
+        // swap-and-restore around the open is detected here before any payload
+        // is returned, and the descriptor itself is read rather than the path.
+        set drf_post_real to path_realpath_safe(drf_fd_path)
+        set drf_post_same to path_same_file_safe(drf_fd_path, drf_real)
+        set drf_post_stat to path_lstat_safe(drf_real)
+        try
+            files.close(drf_handle)
+        catch close_error
+        end
+        if drf_post_real is not drf_real or drf_post_same is no then
+            give back {ok: no, text: "", message: "Anchored file descriptor identity changed during read: " + drf_path}
+        end
+        if path_stat_is_regular_file(drf_post_stat) is no then
+            give back {ok: no, text: "", message: "Anchored file descriptor is no longer a regular file: " + drf_path}
+        end
+        if is_safe_whole_number(drf_post_stat.size) is no or drf_post_stat.size is not drf_expected_size then
+            give back {ok: no, text: "", message: "Anchored file descriptor size changed during read: " + drf_path}
+        end
+        if text_exceeds_bytes(drf_text, drf_max_bytes) then
+            give back {ok: no, text: "", message: "Path exceeds the maximum size: " + drf_path}
+        end
+        if text_byte_length(drf_text) is not drf_expected_size then
+            give back {ok: no, text: "", message: "Anchored file descriptor payload size mismatch: " + drf_path}
+        end
+        give back {ok: yes, text: drf_text, message: ""}
+    end
+
     to anchored_regular_read(arr_path, arr_max_bytes)
         if not is_text(arr_path) or arr_path is "" then
             give back {ok: no, text: "", message: "Anchored read path is invalid."}
         end
         if is_safe_whole_number(arr_max_bytes) is no or arr_max_bytes < 0 then
             give back {ok: no, text: "", message: "Anchored read maximum is invalid."}
+        end
+        if path_is_kernel_pseudo_path(arr_path) then
+            give back {ok: no, text: "", message: "Refusing to read kernel pseudo-file path: " + arr_path}
+        end
+        set arr_ancestor_unsafe to yes
+        if path_is_descriptor_anchor_path(arr_path) is yes then
+            set arr_ancestor_unsafe to no
+        end
+        if path_has_symlink_ancestor(arr_path) is no then
+            set arr_ancestor_unsafe to no
+        end
+        if arr_ancestor_unsafe is yes then
+            give back {ok: no, text: "", message: "Refusing to read through a symlinked ancestor: " + arr_path}
         end
         set arr_pre to path_lstat_safe(arr_path)
         if arr_pre is nothing then
@@ -8192,14 +8489,33 @@ module AppGit
         if is_safe_whole_number(arr_pre.size) is no or arr_pre.size < 0 or arr_pre.size > arr_max_bytes then
             give back {ok: no, text: "", message: "Anchored path exceeds the maximum size: " + arr_path}
         end
-        set arr_text to ""
-        try
-            set arr_text to files.read(arr_path)
-        catch error of Error arr_problem
-            give back {ok: no, text: "", message: "Cannot read anchored path: " + arr_problem.message}
+        set arr_real to path_realpath_safe(arr_path)
+        if arr_real is nothing then
+            give back {ok: no, text: "", message: "Cannot resolve anchored path: " + arr_path}
         end
+        if path_same_file_safe(arr_path, arr_real) is no then
+            give back {ok: no, text: "", message: "Anchored path identity changed before read: " + arr_path}
+        end
+        set arr_result to descriptor_read_fd(arr_path, arr_real, arr_max_bytes, arr_pre.size)
+        if arr_result.ok is no then
+            give back {ok: no, text: "", message: arr_result.message}
+        end
+        set arr_text to arr_result.text
         if text_exceeds_bytes(arr_text, arr_max_bytes) then
             give back {ok: no, text: "", message: "Anchored path exceeds the maximum size: " + arr_path}
+        end
+        set arr_real_post to path_lstat_safe(arr_real)
+        if path_realpath_safe(arr_path) is not arr_real then
+            give back {ok: no, text: "", message: "Anchored path changed identity during read: " + arr_path}
+        end
+        if path_same_file_safe(arr_path, arr_real) is no then
+            give back {ok: no, text: "", message: "Anchored path changed identity during read: " + arr_path}
+        end
+        if path_stat_is_regular_file(arr_real_post) is no then
+            give back {ok: no, text: "", message: "Anchored path became non-regular during read: " + arr_path}
+        end
+        if is_safe_whole_number(arr_real_post.size) is no or arr_real_post.size is not arr_pre.size then
+            give back {ok: no, text: "", message: "Anchored path size changed during read: " + arr_path}
         end
         set arr_post to path_lstat_safe(arr_path)
         if arr_post is nothing then
@@ -8268,8 +8584,14 @@ module AppGit
     end
 
     to anchored_remove_name(arn_anchor, arn_name)
-        if not is_record(arn_anchor) or arn_anchor.ok is not yes then
+        if not is_record(arn_anchor) then
             give back {ok: no, removed: no, message: "Anchor is invalid."}
+        end
+        if arn_anchor.ok is not yes then
+            give back {ok: no, removed: no, message: "Anchor is invalid."}
+        end
+        if not is_text(arn_anchor.fd_path) or arn_anchor.fd_path is "" or not is_text(arn_anchor.dir) or arn_anchor.dir is "" then
+            give back {ok: no, removed: no, message: "Anchor descriptor is invalid."}
         end
         if not is_text(arn_name) or arn_name is "" then
             give back {ok: no, removed: no, message: "Anchored name is invalid."}
@@ -8277,9 +8599,54 @@ module AppGit
         if contains(arn_name, "/") or contains(arn_name, "\\") or arn_name is "." or arn_name is ".." then
             give back {ok: no, removed: no, message: "Anchored name is invalid."}
         end
+        // Re-verify that the descriptor is still a live directory descriptor.
+        // When the original anchor path still names a real directory, require
+        // same-file identity so a forged/reused descriptor pointing elsewhere
+        // fails closed. If the parent path was swapped (renamed or replaced by
+        // a symlink), the pinned descriptor remains authoritative and the
+        // unlink still resolves inside the original directory inode.
+        set arn_live_real to path_realpath_safe(arn_anchor.fd_path)
+        if arn_live_real is nothing then
+            give back {ok: no, removed: no, message: "Pinned descriptor is closed or invalid."}
+        end
+        set arn_live_stat to path_lstat_safe(arn_live_real)
+        if arn_live_stat is nothing or arn_live_stat.is_symlink is yes or arn_live_stat.kind is not "directory" then
+            give back {ok: no, removed: no, message: "Pinned descriptor no longer names a directory."}
+        end
+        if path_entry_exists(arn_anchor.dir) and path_appears_symlink(arn_anchor.dir, nothing) is no then
+            if path_same_file_safe(arn_anchor.fd_path, arn_anchor.dir) is no then
+                give back {ok: no, removed: no, message: "Pinned descriptor identity changed or was substituted."}
+            end
+        end
         set arn_path to arn_anchor.fd_path + "/" + arn_name
         if not path_entry_exists(arn_path) then
             give back {ok: yes, removed: no, message: ""}
+        end
+        set arn_stat to path_lstat_safe(arn_path)
+        if arn_stat is nothing then
+            give back {ok: no, removed: no, message: "Cannot inspect anchored entry before removal."}
+        end
+        if arn_stat.is_symlink is yes or arn_stat.kind is "symlink" then
+            give back {ok: no, removed: no, message: "Refusing to remove symlink at anchored path."}
+        end
+        if path_stat_is_regular_file(arn_stat) is no then
+            give back {ok: no, removed: no, message: "Refusing to remove non-regular anchored entry."}
+        end
+        // Re-check immediately before unlink; the unlink itself is resolved
+        // relative to the pinned descriptor so an ancestor swap cannot redirect
+        // it, and a final-component symlink cannot be followed.
+        set arn_live_recheck to path_realpath_safe(arn_anchor.fd_path)
+        if arn_live_recheck is nothing then
+            give back {ok: no, removed: no, message: "Pinned descriptor closed before removal."}
+        end
+        if path_entry_exists(arn_anchor.dir) and path_appears_symlink(arn_anchor.dir, nothing) is no then
+            if path_same_file_safe(arn_anchor.fd_path, arn_anchor.dir) is no then
+                give back {ok: no, removed: no, message: "Pinned descriptor identity changed before removal."}
+            end
+        end
+        set arn_recheck to path_lstat_safe(arn_path)
+        if arn_recheck is nothing or arn_recheck.is_symlink is yes or arn_recheck.kind is "symlink" or path_stat_is_regular_file(arn_recheck) is no then
+            give back {ok: no, removed: no, message: "Anchored entry changed identity before removal."}
         end
         try
             files.delete(arn_path)
@@ -8290,6 +8657,86 @@ module AppGit
             give back {ok: no, removed: no, message: "Anchored entry remained after removal."}
         end
         give back {ok: yes, removed: yes, message: ""}
+    end
+
+    to anchored_rename_name(are_src_anchor, are_src_name, are_dst_anchor, are_dst_name)
+        if not is_record(are_src_anchor) then
+            give back {ok: no, moved: no, message: "Anchor is invalid."}
+        end
+        if are_src_anchor.ok is not yes then
+            give back {ok: no, moved: no, message: "Anchor is invalid."}
+        end
+        if not is_record(are_dst_anchor) then
+            give back {ok: no, moved: no, message: "Anchor is invalid."}
+        end
+        if are_dst_anchor.ok is not yes then
+            give back {ok: no, moved: no, message: "Anchor is invalid."}
+        end
+        if not is_text(are_src_anchor.fd_path) or are_src_anchor.fd_path is "" or not is_text(are_src_anchor.dir) or are_src_anchor.dir is "" then
+            give back {ok: no, moved: no, message: "Source anchor descriptor is invalid."}
+        end
+        if not is_text(are_dst_anchor.fd_path) or are_dst_anchor.fd_path is "" or not is_text(are_dst_anchor.dir) or are_dst_anchor.dir is "" then
+            give back {ok: no, moved: no, message: "Destination anchor descriptor is invalid."}
+        end
+        for each are_name in [are_src_name, are_dst_name]
+            if not is_text(are_name) or are_name is "" or contains(are_name, "/") or contains(are_name, "\\") or are_name is "." or are_name is ".." then
+                give back {ok: no, moved: no, message: "Anchored rename name is invalid."}
+            end
+        end
+        if are_src_anchor.fd_path is are_dst_anchor.fd_path and are_src_name is are_dst_name then
+            give back {ok: no, moved: no, message: "Anchored rename source and destination are identical."}
+        end
+        set are_src_live to path_realpath_safe(are_src_anchor.fd_path)
+        set are_dst_live to path_realpath_safe(are_dst_anchor.fd_path)
+        if are_src_live is nothing or are_dst_live is nothing then
+            give back {ok: no, moved: no, message: "Pinned descriptor is closed or invalid."}
+        end
+        set are_src_live_stat to path_lstat_safe(are_src_live)
+        set are_dst_live_stat to path_lstat_safe(are_dst_live)
+        if are_src_live_stat is nothing or are_src_live_stat.is_symlink is yes or are_src_live_stat.kind is not "directory" then
+            give back {ok: no, moved: no, message: "Pinned source descriptor no longer names a directory."}
+        end
+        if are_dst_live_stat is nothing or are_dst_live_stat.is_symlink is yes or are_dst_live_stat.kind is not "directory" then
+            give back {ok: no, moved: no, message: "Pinned destination descriptor no longer names a directory."}
+        end
+        if path_entry_exists(are_src_anchor.dir) and path_appears_symlink(are_src_anchor.dir, nothing) is no then
+            if path_same_file_safe(are_src_anchor.fd_path, are_src_anchor.dir) is no then
+                give back {ok: no, moved: no, message: "Pinned source descriptor identity changed or was substituted."}
+            end
+        end
+        if path_entry_exists(are_dst_anchor.dir) and path_appears_symlink(are_dst_anchor.dir, nothing) is no then
+            if path_same_file_safe(are_dst_anchor.fd_path, are_dst_anchor.dir) is no then
+                give back {ok: no, moved: no, message: "Pinned destination descriptor identity changed or was substituted."}
+            end
+        end
+        set are_src_path to are_src_anchor.fd_path + "/" + are_src_name
+        set are_dst_path to are_dst_anchor.fd_path + "/" + are_dst_name
+        set are_src_stat to path_lstat_safe(are_src_path)
+        if are_src_stat is nothing then
+            give back {ok: no, moved: no, message: "Anchored rename source is missing."}
+        end
+        if are_src_stat.is_symlink is yes or are_src_stat.kind is "symlink" then
+            give back {ok: no, moved: no, message: "Refusing to rename symlink source."}
+        end
+        if path_stat_is_regular_file(are_src_stat) is no then
+            give back {ok: no, moved: no, message: "Refusing to rename non-regular anchored source."}
+        end
+        if path_entry_exists(are_dst_path) or files.exists(are_dst_path) then
+            give back {ok: no, moved: no, message: "Anchored rename destination already exists."}
+        end
+        try
+            files.rename(are_src_path, are_dst_path)
+        catch error of Error are_problem
+            give back {ok: no, moved: no, message: "Cannot rename anchored entry: " + are_problem.message}
+        end
+        if path_entry_exists(are_src_path) or files.exists(are_src_path) then
+            give back {ok: no, moved: yes, message: "Anchored rename source remained after rename."}
+        end
+        set are_dst_stat to path_lstat_safe(are_dst_path)
+        if are_dst_stat is nothing or are_dst_stat.is_symlink is yes or path_stat_is_regular_file(are_dst_stat) is no then
+            give back {ok: no, moved: yes, message: "Anchored rename destination is not a regular file."}
+        end
+        give back {ok: yes, moved: yes, message: ""}
     end
 
     to anchored_discard_temp(adt_anchor, adt_name)
@@ -8310,13 +8757,16 @@ module AppGit
     end
 
     to read_regular_file_bounded_impl(rrf_path, rrf_max_bytes)
-        // Fail-closed read-side validation. lstat is combined with pinned
-        // canonical realpath and same-file identity checks before/after read;
-        // the payload is read from the resolved canonical path so an observable
-        // leaf swap cannot redirect it. Core still lacks a descriptor-anchored
-        // no-follow open/fstat/read API (GIT-010), so every observable
-        // swap/ancestor change rejects; a swap-and-restore race around
-        // files.read remains a documented core-blocked residual.
+        // Fail-closed read-side validation. Ordinary paths are opened relative
+        // to a pinned canonical parent directory descriptor via
+        // /proc/self/fd/N/name, so ancestor/parent swaps cannot redirect the
+        // leaf open; the opened file descriptor is verified against the pinned
+        // canonical realpath/same-file identity before and after reading from
+        // the descriptor path, and post-read lstat/size checks fail closed on
+        // observable changes. Core still lacks O_NOFOLLOW open flags and
+        // handle-based fstat metadata (GIT-010), so an open-time leaf swap to
+        // a special file remains a documented [BLOCKED_BY_CORE] residual and
+        // the app is not production-ready.
         if not is_text(rrf_path) or rrf_path is "" then
             give back {ok: no, text: "", message: "Read path is invalid."}
         end
@@ -8325,6 +8775,12 @@ module AppGit
         end
         if rrf_max_bytes < 0 then
             give back {ok: no, text: "", message: "Read maximum size is invalid."}
+        end
+        if path_is_descriptor_anchor_path(rrf_path) then
+            give back anchored_regular_read(rrf_path, rrf_max_bytes)
+        end
+        if path_is_kernel_pseudo_path(rrf_path) then
+            give back {ok: no, text: "", message: "Refusing to read kernel pseudo-file path: " + rrf_path}
         end
         if path_appears_symlink(rrf_path, nothing) then
             give back {ok: no, text: "", message: "Refusing to read symlink path: " + rrf_path}
@@ -8352,12 +8808,29 @@ module AppGit
         if rrf_snap.ok is no then
             give back {ok: no, text: "", message: "Refusing to read through an unsafe or changing path: " + rrf_path}
         end
-        set rrf_text to ""
-        try
-            set rrf_text to files.read(rrf_snap.real)
-        catch error of Error rrf_problem
-            give back {ok: no, text: "", message: "Cannot read path " + rrf_path + ": " + rrf_problem.message}
+        // Pin the canonical parent directory descriptor and read the leaf
+        // through /proc/self/fd/N/<name> rather than re-resolving the full
+        // pathname. The leaf lstat/realpath/same-file checks and descriptor
+        // verification then operate relative to the pinned parent.
+        set rrf_parent_result to path.parent(rrf_snap.real)
+        if rrf_parent_result is nothing then
+            give back {ok: no, text: "", message: "Cannot resolve read path parent: " + rrf_path}
         end
+        set rrf_name_result to path.filename(rrf_snap.real)
+        if rrf_name_result is nothing then
+            give back {ok: no, text: "", message: "Cannot resolve read path name: " + rrf_path}
+        end
+        set rrf_parent_anchor to descriptor_anchor_open(to_text(rrf_parent_result))
+        if rrf_parent_anchor.ok is no then
+            give back {ok: no, text: "", message: rrf_parent_anchor.message}
+        end
+        set rrf_anchored to rrf_parent_anchor.fd_path + "/" + to_text(rrf_name_result)
+        set rrf_fd_read to anchored_regular_read(rrf_anchored, rrf_max_bytes)
+        descriptor_anchor_close(rrf_parent_anchor)
+        if rrf_fd_read.ok is no then
+            give back {ok: no, text: "", message: rrf_fd_read.message}
+        end
+        set rrf_text to rrf_fd_read.text
         if text_exceeds_bytes(rrf_text, rrf_max_bytes) then
             give back {ok: no, text: "", message: "Path exceeds the maximum size: " + rrf_path}
         end
@@ -8445,14 +8918,6 @@ module AppGit
         give back {ok: yes, removed: no, message: ""}
     end
 
-    to temp_cleanup(tc_path)
-        give back temp_cleanup_impl(tc_path)
-    end
-
-    // Write a temporary file and read it back before it can be renamed into
-    // place. files.create_exclusive provides O_CREAT|O_EXCL, so a squatter can
-    // neither pre-create nor symlink the staged name; the read-back guarantees
-    // the staged payload is exactly what the caller requested.
     to write_temp_verified_impl(wtv_path, wtv_text)
         if not is_text(wtv_path) or wtv_path is "" or not is_text(wtv_text) then
             give back no
@@ -8495,56 +8960,52 @@ module AppGit
                 set wtv_created to yes
             end
         catch error
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         if wtv_created is no then
             give back no
         end
         if path_parent_unchanged(wtv_parent_snap, wtv_path) is no then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         if path_chain_unchanged(wtv_chain_snap) is no then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         if path_appears_symlink(wtv_path, nothing) or path_appears_symlink(wtv_canonical, nothing) then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         set wtv_stat to path_lstat_safe(wtv_canonical)
         if wtv_stat is nothing or path_stat_is_regular_file(wtv_stat) is no then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         set wtv_readback to read_regular_file_bounded(wtv_canonical, wtv_bytes)
         if wtv_readback.ok is no or wtv_readback.text is not wtv_text then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         set wtv_post to path_lstat_safe(wtv_canonical)
         if path_stat_is_regular_file(wtv_post) is no then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         if is_safe_whole_number(wtv_stat.size) is no then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         if is_safe_whole_number(wtv_post.size) is no then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         if wtv_post.size is not wtv_stat.size then
-            temp_cleanup(wtv_canonical)
+            temp_cleanup_impl(wtv_canonical)
             give back no
         end
         give back yes
-    end
-
-    to write_temp_verified(wtv_path, wtv_text)
-        give back write_temp_verified_impl(wtv_path, wtv_text)
     end
 
     to parent_directories(pdr_path)
@@ -8655,33 +9116,58 @@ module AppGit
         give back {root: sps_root, work_tree: sps_root, base: sps_base, objects_path: sps_base + "-objects", refs_path: sps_base + "-refs", head_path: sps_base + "-head", index_path: sps_base + "-index", lock_path: sps_base + "-lock", object_index_path: sps_base + "-objects.idx", journal_path: sps_base + "-restore-journal"}
     end
 
+    to trusted_root_within_allowlist(trwa_path)
+        // Allowlist trust boundary: without uid/gid/mode metadata core cannot
+        // prove ownership or private permissions for an arbitrary directory.
+        // Only canonical paths strictly beneath the current canonical working
+        // directory are trusted; symlinked roots/ancestors are rejected by the
+        // callers after this lexical/canonical containment check. Any root
+        // outside this allowlist (not merely a fixed temp-prefix denylist)
+        // fails closed.
+        if not is_text(trwa_path) or trwa_path is "" then
+            give back no
+        end
+        if text_exceeds_bytes(trwa_path, MAX_TARGET_PATH_BYTES) then
+            give back no
+        end
+        if has_invalid_utf8(trwa_path) or has_control_char(trwa_path) then
+            give back no
+        end
+        set trwa_base to path_realpath_safe(".")
+        if trwa_base is nothing or trwa_base is "" or trwa_base is "/" then
+            give back no
+        end
+        set trwa_abs to ""
+        try
+            set trwa_abs to to_text(path.resolve(trwa_path))
+        catch error
+            give back no
+        end
+        if trwa_abs is "" or not starts_with(trwa_abs, "/") then
+            give back no
+        end
+        set trwa_candidate to trwa_abs
+        set trwa_real to path_realpath_safe(trwa_abs)
+        if trwa_real is not nothing then
+            set trwa_candidate to trwa_real
+        end
+        if trwa_candidate is trwa_base then
+            give back no
+        end
+        if not starts_with(trwa_candidate, trwa_base + "/") then
+            give back no
+        end
+        give back yes
+    end
+
     to untrusted_shared_root_path(usrp_path)
+        // Retained exported predicate now backed by the allowlist policy:
+        // anything outside the trusted working-directory tree is untrusted.
         if not is_text(usrp_path) or usrp_path is "" then
             give back no
         end
-        set usrp_candidates to []
-        set usrp_norm to usrp_path
-        try
-            set usrp_norm to to_text(path.normalize(usrp_path))
-        catch error
-            set usrp_norm to usrp_path
-        end
-        append("usrp_candidates", path_collision_key(usrp_norm))
-        set usrp_real to path_realpath_safe(usrp_path)
-        if usrp_real is not nothing then
-            append("usrp_candidates", path_collision_key(usrp_real))
-        end
-        for each usrp_candidate in usrp_candidates
-            set usrp_key to usrp_candidate
-            while length(usrp_key) > 1 and ends_with(usrp_key, "/")
-                set usrp_key to text.slice(usrp_key, 0, length(usrp_key) - 1)
-            end
-            for each usrp_prefix in UNTRUSTED_SHARED_ROOT_PREFIXES
-                set usrp_prefix_key to path_collision_key(usrp_prefix)
-                if usrp_key is usrp_prefix_key or starts_with(usrp_key, usrp_prefix_key + "/") then
-                    give back yes
-                end
-            end
+        if trusted_root_within_allowlist(usrp_path) is no then
+            give back yes
         end
         give back no
     end
@@ -8689,9 +9175,9 @@ module AppGit
     to trusted_repository_root_problem(trrp_root)
         // Trust-boundary policy for repository metadata operations. Core lstat
         // exposes only kind/size/is_symlink (no uid/gid/mode), so this policy
-        // rejects paths that are lexically or canonically anchored in standard
-        // shared/world-writable temporary locations, parent traversal, the
-        // filesystem root, symlinked roots/ancestors, and non-directory roots.
+        // enforces an allowlist: the root must resolve strictly beneath the
+        // canonical current working-directory tree, with no parent traversal,
+        // filesystem root, symlinked roots/ancestors, or non-directory roots.
         if not is_text(trrp_root) then
             give back "Repository root must be text."
         end
@@ -8724,8 +9210,8 @@ module AppGit
                 give back "Refusing to use repository root with parent traversal: " + trrp_root
             end
         end
-        if untrusted_shared_root_path(trrp_root) is yes then
-            give back "Refusing to use repository root in a shared writable location: " + trrp_root
+        if trusted_root_within_allowlist(trrp_root) is no then
+            give back "Refusing to use repository root outside the trusted working-directory allowlist: " + trrp_root
         end
         if path_entry_exists(trrp_root) then
             if path_appears_symlink(trrp_root, nothing) or is_directory(trrp_root) is no then
@@ -8853,77 +9339,11 @@ module AppGit
         give back {ok: yes, message: ""}
     end
 
-    to remove_if_exists(rie_path)
-        if not is_text(rie_path) or rie_path is "" then
-            give back no
-        end
-        if path_appears_symlink(rie_path, nothing) then
-            give back no
-        end
-        if path_has_symlink_ancestor(rie_path) then
-            give back no
-        end
-        if path_entry_exists(rie_path) then
-            set rie_stat to path_lstat_safe(rie_path)
-            if rie_stat is nothing then
-                give back no
-            end
-            if rie_stat.is_symlink is yes or rie_stat.kind is "symlink" then
-                give back no
-            end
-            if path_stat_is_regular_file(rie_stat) is no then
-                give back no
-            end
-            // Pin canonical path/parent identity before unlink and verify
-            // both parent identity and absence immediately after.
-            if path_appears_symlink(rie_path, nothing) or path_has_symlink_ancestor(rie_path) then
-                give back no
-            end
-            set rie_snap to path_snapshot_pinned(rie_path)
-            if rie_snap.ok is no then
-                give back no
-            end
-            set rie_chain_snap to path_chain_snapshot(rie_path)
-            if rie_chain_snap.ok is no or path_chain_unchanged(rie_chain_snap) is no then
-                give back no
-            end
-            if path_snapshot_unchanged(rie_snap, rie_path) is no then
-                give back no
-            end
-            set rie_name_result to path.filename(rie_path)
-            if rie_name_result is nothing then
-                give back no
-            end
-            set rie_parent_snap to path_parent_snapshot(rie_path)
-            if rie_parent_snap.ok is no then
-                give back no
-            end
-            set rie_anchor to descriptor_anchor_open(rie_parent_snap.real)
-            if rie_anchor.ok is no then
-                give back no
-            end
-            set rie_removed to anchored_remove_name(rie_anchor, to_text(rie_name_result))
-            descriptor_anchor_close(rie_anchor)
-            if rie_removed.ok is no then
-                give back no
-            end
-            if path_entry_exists(rie_path) or path_entry_exists(rie_snap.real) then
-                give back no
-            end
-            if path_parent_unchanged(rie_snap.parent, rie_path) is no or path_chain_unchanged(rie_chain_snap) is no then
-                give back no
-            end
-            if path_has_symlink_ancestor(rie_path) then
-                give back no
-            end
-        end
-        give back yes
-    end
-
     to install_restored_lock_bounded(irb_dest, irb_text, irb_max_bytes)
         // Install a verified quarantined lock payload atomically without
-        // clobbering any concurrent owner: create_exclusive is O_CREAT|O_EXCL
-        // and cannot replace an existing lock or follow a symlink.
+        // clobbering any concurrent owner. Destination creation is anchored
+        // to a pinned parent directory descriptor; create_exclusive is
+        // O_CREAT|O_EXCL and cannot replace an existing lock or follow a link.
         if not is_text(irb_dest) or irb_dest is "" then
             give back {ok: no, message: "destination lock path is invalid"}
         end
@@ -8941,7 +9361,8 @@ module AppGit
         if irb_name_result is nothing then
             give back {ok: no, message: "destination lock has no file name: " + irb_dest}
         end
-        set irb_canonical to join_path(irb_parent_snap.real, to_text(irb_name_result))
+        set irb_name to to_text(irb_name_result)
+        set irb_canonical to join_path(irb_parent_snap.real, irb_name)
         if path_entry_exists(irb_dest) or path_entry_exists(irb_canonical) or path_appears_symlink(irb_dest, nothing) or path_appears_symlink(irb_canonical, nothing) then
             give back {ok: no, message: "destination lock was replaced concurrently; quarantined payload remains isolated"}
         end
@@ -8952,104 +9373,238 @@ module AppGit
         if irb_chain_snap.ok is no or path_chain_unchanged(irb_chain_snap) is no then
             give back {ok: no, message: "destination lock ancestor chain is unsafe; quarantined payload remains isolated"}
         end
+        set irb_anchor to descriptor_anchor_open(irb_parent_snap.real)
+        if irb_anchor.ok is no then
+            give back {ok: no, message: "cannot anchor destination lock parent: " + irb_anchor.message}
+        end
+        set irb_anchored to irb_anchor.fd_path + "/" + irb_name
+        if path_parent_unchanged(irb_parent_snap, irb_dest) is no or path_chain_unchanged(irb_chain_snap) is no then
+            descriptor_anchor_close(irb_anchor)
+            give back {ok: no, message: "destination lock ancestor chain changed before restore at " + irb_dest + "; quarantined payload remains isolated"}
+        end
+        if path_entry_exists(irb_anchored) or files.exists(irb_anchored) then
+            descriptor_anchor_close(irb_anchor)
+            give back {ok: no, message: "destination lock was replaced concurrently; quarantined payload remains isolated"}
+        end
         set irb_created to no
         try
-            if files.create_exclusive(irb_canonical, irb_text) is yes then
+            if files.create_exclusive(irb_anchored, irb_text) is yes then
                 set irb_created to yes
             end
         catch error of Error irb_create_problem
+            descriptor_anchor_close(irb_anchor)
             give back {ok: no, message: "cannot restore quarantined payload to " + irb_dest + ": " + irb_create_problem.message}
         end
         if irb_created is no then
+            descriptor_anchor_close(irb_anchor)
             give back {ok: no, message: "destination lock was replaced concurrently; quarantined payload remains isolated"}
         end
-        if path_parent_unchanged(irb_parent_snap, irb_dest) is no or path_chain_unchanged(irb_chain_snap) is no or path_has_symlink_ancestor(irb_dest) then
-            remove_if_exists(irb_canonical)
-            give back {ok: no, message: "destination lock ancestor chain changed during restore at " + irb_dest + "; quarantined payload remains isolated"}
-        end
-        if path_appears_symlink(irb_dest, nothing) or path_appears_symlink(irb_canonical, nothing) then
-            remove_if_exists(irb_canonical)
-            give back {ok: no, message: "restored lock became a symlink at " + irb_dest + "; quarantined payload remains isolated"}
-        end
-        set irb_stat to path_lstat_safe(irb_canonical)
-        if path_stat_is_regular_file(irb_stat) is no then
-            remove_if_exists(irb_canonical)
-            give back {ok: no, message: "restored lock is not a regular file at " + irb_dest + "; quarantined payload remains isolated"}
-        end
-        set irb_check to read_regular_file_bounded(irb_canonical, irb_max_bytes)
+        set irb_check to anchored_regular_read(irb_anchored, irb_max_bytes)
         if irb_check.ok is no or irb_check.text is not irb_text then
-            remove_if_exists(irb_canonical)
+            anchored_remove_name(irb_anchor, irb_name)
+            descriptor_anchor_close(irb_anchor)
             give back {ok: no, message: "restored lock verification failed at " + irb_dest + "; quarantined payload remains isolated"}
         end
         if path_parent_unchanged(irb_parent_snap, irb_dest) is no or path_chain_unchanged(irb_chain_snap) is no or path_has_symlink_ancestor(irb_dest) then
-            remove_if_exists(irb_canonical)
+            anchored_remove_name(irb_anchor, irb_name)
+            descriptor_anchor_close(irb_anchor)
             give back {ok: no, message: "destination lock ancestor chain changed after restore verification at " + irb_dest + "; quarantined payload remains isolated"}
         end
+        descriptor_anchor_close(irb_anchor)
         give back {ok: yes, message: ""}
+    end
+
+    to path_lexical_has_parent_traversal(plhp_path)
+        if not is_text(plhp_path) or plhp_path is "" then
+            give back yes
+        end
+        for each plhp_part in text.split(plhp_path, "/")
+            if plhp_part is ".." then
+                give back yes
+            end
+        end
+        for each plhp_part in text.split(plhp_path, "\\")
+            if plhp_part is ".." then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to path_parent_text_safe(ppts_path)
+        if not is_text(ppts_path) or ppts_path is "" then
+            give back ""
+        end
+        set ppts_parent to nothing
+        try
+            set ppts_parent to path.parent(ppts_path)
+        catch error
+            give back ""
+        end
+        if ppts_parent is nothing then
+            give back "."
+        end
+        set ppts_text to to_text(ppts_parent)
+        if ppts_text is "" then
+            give back "."
+        end
+        give back ppts_text
+    end
+
+    to path_canonical_text_safe(pcts_path)
+        if not is_text(pcts_path) or pcts_path is "" then
+            give back ""
+        end
+        try
+            give back to_text(path.normalize(pcts_path))
+        catch error
+            give back ""
+        end
+    end
+
+    to canonicalize_lock_repo(clr_repo)
+        // Internal cooperative lock operations always bind to the canonical
+        // namespace derived from the trusted repository root, even when a
+        // caller passes a synthetic or legacy repository record whose
+        // lock_path field names a different file. External status/guard
+        // queries still refuse crafted lock paths outright.
+        if not is_record(clr_repo) then
+            give back clr_repo
+        end
+        if not is_text(clr_repo.root) or clr_repo.root is "" then
+            give back clr_repo
+        end
+        if trusted_repository_root_problem(clr_repo.root) is not "" then
+            give back clr_repo
+        end
+        set clr_paths to store_paths(clr_repo.root)
+        if not is_text(clr_paths.lock_path) or clr_paths.lock_path is "" then
+            give back clr_repo
+        end
+        set clr_repo.lock_path to clr_paths.lock_path
+        give back clr_repo
+    end
+
+    to lock_repo_context(lrc_repo, lrc_exact_lock_field)
+        // Derive the canonical repository lock namespace strictly from the
+        // trusted repository root. A crafted repository record must not be
+        // able to point lock/guard/status operations at arbitrary paths.
+        if not is_record(lrc_repo) then
+            give back {ok: no, message: "Lock operation requires a repository record.", paths: nothing, lock_path: "", lock_parent: "", lock_name: ""}
+        end
+        if not is_text(lrc_repo.root) or lrc_repo.root is "" then
+            give back {ok: no, message: "Lock operation requires a trusted repository root.", paths: nothing, lock_path: "", lock_parent: "", lock_name: ""}
+        end
+        set lrc_root_problem to trusted_repository_root_problem(lrc_repo.root)
+        if lrc_root_problem is not "" then
+            give back {ok: no, message: lrc_root_problem, paths: nothing, lock_path: "", lock_parent: "", lock_name: ""}
+        end
+        set lrc_paths to store_paths(lrc_repo.root)
+        if not is_text(lrc_paths.lock_path) or lrc_paths.lock_path is "" then
+            give back {ok: no, message: "Repository lock path cannot be derived from the trusted root.", paths: nothing, lock_path: "", lock_parent: "", lock_name: ""}
+        end
+        set lrc_expected to lrc_paths.lock_path
+        if path_lexical_has_parent_traversal(lrc_expected) then
+            give back {ok: no, message: "Derived repository lock path is unsafe.", paths: nothing, lock_path: "", lock_parent: "", lock_name: ""}
+        end
+        set lrc_expected_parent to path_parent_text_safe(lrc_expected)
+        set lrc_expected_name_result to path.filename(lrc_expected)
+        if lrc_expected_parent is "" or lrc_expected_name_result is nothing then
+            give back {ok: no, message: "Derived repository lock path is invalid.", paths: nothing, lock_path: "", lock_parent: "", lock_name: ""}
+        end
+        set lrc_expected_name to to_text(lrc_expected_name_result)
+        if not is_text(lrc_repo.lock_path) or is_blank_text(lrc_repo.lock_path) then
+            give back {ok: no, message: "Repository lock path is invalid.", paths: lrc_paths, lock_path: lrc_expected, lock_parent: lrc_expected_parent, lock_name: lrc_expected_name}
+        end
+        if text_exceeds_bytes(lrc_repo.lock_path, MAX_TARGET_PATH_BYTES) or has_control_char(lrc_repo.lock_path) or has_invalid_utf8(lrc_repo.lock_path) then
+            give back {ok: no, message: "Repository lock path is invalid.", paths: lrc_paths, lock_path: lrc_expected, lock_parent: lrc_expected_parent, lock_name: lrc_expected_name}
+        end
+        if path_lexical_has_parent_traversal(lrc_repo.lock_path) then
+            give back {ok: no, message: "Repository lock path does not match the trusted repository root: " + lrc_repo.lock_path, paths: lrc_paths, lock_path: lrc_expected, lock_parent: lrc_expected_parent, lock_name: lrc_expected_name}
+        end
+        set lrc_record_parent to path_parent_text_safe(lrc_repo.lock_path)
+        set lrc_record_name_result to path.filename(lrc_repo.lock_path)
+        if lrc_record_parent is "" or lrc_record_name_result is nothing then
+            give back {ok: no, message: "Repository lock path is invalid.", paths: lrc_paths, lock_path: lrc_expected, lock_parent: lrc_expected_parent, lock_name: lrc_expected_name}
+        end
+        set lrc_record_name to to_text(lrc_record_name_result)
+        set lrc_parent_ok to no
+        if path_canonical_text_safe(lrc_record_parent) is not "" and path_canonical_text_safe(lrc_record_parent) is path_canonical_text_safe(lrc_expected_parent) then
+            if path_collision_key(lrc_record_parent) is path_collision_key(lrc_expected_parent) then
+                set lrc_parent_ok to yes
+            end
+        end
+        if lrc_parent_ok is no then
+            give back {ok: no, message: "Repository lock path does not match the trusted repository root: " + lrc_repo.lock_path, paths: lrc_paths, lock_path: lrc_expected, lock_parent: lrc_expected_parent, lock_name: lrc_expected_name}
+        end
+        if lrc_exact_lock_field is yes then
+            if lrc_record_name is not lrc_expected_name then
+                give back {ok: no, message: "Repository lock path does not match the trusted repository root: " + lrc_repo.lock_path, paths: lrc_paths, lock_path: lrc_expected, lock_parent: lrc_expected_parent, lock_name: lrc_expected_name}
+            end
+        else
+            if lrc_record_name is not lrc_expected_name and not starts_with(lrc_record_name, lrc_expected_name + ".") then
+                give back {ok: no, message: "Repository lock path is outside the repository lock namespace: " + lrc_repo.lock_path, paths: lrc_paths, lock_path: lrc_expected, lock_parent: lrc_expected_parent, lock_name: lrc_expected_name}
+            end
+        end
+        give back {ok: yes, message: "", paths: lrc_paths, lock_path: lrc_expected, lock_parent: lrc_expected_parent, lock_name: lrc_expected_name}
+    end
+
+    to lock_namespace_target_check(lnc_ctx, lnc_path)
+        if not is_record(lnc_ctx) then
+            give back {ok: no, message: "Lock namespace context is invalid.", name: "", path: ""}
+        end
+        if lnc_ctx.ok is not yes then
+            set lnc_msg to "Lock namespace context is invalid."
+            if is_text(lnc_ctx.message) then
+                if lnc_ctx.message is not "" then
+                    set lnc_msg to lnc_ctx.message
+                end
+            end
+            give back {ok: no, message: lnc_msg, name: "", path: ""}
+        end
+        if not is_text(lnc_path) or lnc_path is "" then
+            give back {ok: no, message: "Lock mutation path is invalid.", name: "", path: ""}
+        end
+        if text_exceeds_bytes(lnc_path, MAX_TARGET_PATH_BYTES) or has_control_char(lnc_path) or has_invalid_utf8(lnc_path) then
+            give back {ok: no, message: "Lock mutation path is invalid.", name: "", path: ""}
+        end
+        if path_lexical_has_parent_traversal(lnc_path) then
+            give back {ok: no, message: "Lock mutation path has parent traversal: " + lnc_path, name: "", path: ""}
+        end
+        set lnc_parent to path_parent_text_safe(lnc_path)
+        set lnc_name_result to path.filename(lnc_path)
+        if lnc_parent is "" or lnc_name_result is nothing then
+            give back {ok: no, message: "Lock mutation path has no file name: " + lnc_path, name: "", path: ""}
+        end
+        set lnc_name to to_text(lnc_name_result)
+        if path_canonical_text_safe(lnc_parent) is "" or path_canonical_text_safe(lnc_parent) is not path_canonical_text_safe(lnc_ctx.lock_parent) then
+            give back {ok: no, message: "Lock mutation path escaped its parent directory: " + lnc_path, name: lnc_name, path: ""}
+        end
+        if path_collision_key(lnc_parent) is not path_collision_key(lnc_ctx.lock_parent) then
+            give back {ok: no, message: "Lock mutation path escaped its parent directory: " + lnc_path, name: lnc_name, path: ""}
+        end
+        if lnc_name is not lnc_ctx.lock_name and not starts_with(lnc_name, lnc_ctx.lock_name + ".") then
+            give back {ok: no, message: "Refusing lock mutation outside the repository lock namespace: " + lnc_path, name: lnc_name, path: ""}
+        end
+        give back {ok: yes, message: "", name: lnc_name, path: join_path(lnc_ctx.lock_parent, lnc_name)}
     end
 
     to lock_path_mutation_gate(lmpg_repo, lmpg_path)
         // Explicit threat-model gate for path-based lock metadata mutation.
         // Core exposes no descriptor-relative rename/delete, so every lock
-        // quarantine rename, restore and removal must first prove it targets
-        // the repository's canonical lock namespace (when a repo is supplied),
-        // inside a trusted non-shared root, with no symlinked leaf/ancestor and
-        // a pinned parent plus full ancestor chain. Any observed swap fails
-        // closed before and after the syscall (residual GIT-010).
-        if not is_text(lmpg_path) or lmpg_path is "" then
-            give back {ok: no, message: "Lock mutation path is invalid."}
+        // quarantine rename, restore and removal must first derive the
+        // repository's canonical lock namespace from the trusted root, prove
+        // the repository lock path and target path stay in that namespace,
+        // then guard against symlinked leaves/ancestors and pin the parent
+        // plus full ancestor chain. Repo-less mutation is refused outright;
+        // compatibility wrappers must infer and validate a real repository.
+        set lmpg_ctx to lock_repo_context(lmpg_repo, yes)
+        if lmpg_ctx.ok is no then
+            give back {ok: no, message: lmpg_ctx.message}
         end
-        if is_record(lmpg_repo) then
-            if not is_text(lmpg_repo.root) or lmpg_repo.root is "" then
-                give back {ok: no, message: "Lock mutation requires a trusted repository root."}
-            end
-            set lmpg_root_problem to trusted_repository_root_problem(lmpg_repo.root)
-            if lmpg_root_problem is not "" then
-                give back {ok: no, message: lmpg_root_problem}
-            end
-            if not is_text(lmpg_repo.lock_path) or lmpg_repo.lock_path is "" then
-                give back {ok: no, message: "Repository lock path is invalid."}
-            end
-            set lmpg_expected_paths to store_paths(lmpg_repo.root)
-            if not is_text(lmpg_expected_paths.lock_path) or lmpg_expected_paths.lock_path is "" then
-                give back {ok: no, message: "Repository lock path cannot be derived from the trusted root."}
-            end
-            if path_collision_key(lmpg_repo.lock_path) is not path_collision_key(lmpg_expected_paths.lock_path) then
-                give back {ok: no, message: "Repository lock path does not match the trusted repository root: " + lmpg_repo.lock_path}
-            end
-            set lmpg_lock_parent_result to path.parent(lmpg_repo.lock_path)
-            set lmpg_path_parent_result to path.parent(lmpg_path)
-            if lmpg_lock_parent_result is nothing or lmpg_path_parent_result is nothing then
-                give back {ok: no, message: "Lock mutation path has no parent: " + lmpg_path}
-            end
-            set lmpg_lock_parent to to_text(lmpg_lock_parent_result)
-            set lmpg_path_parent to to_text(lmpg_path_parent_result)
-            if lmpg_lock_parent is not lmpg_path_parent and path_collision_key(lmpg_lock_parent) is not path_collision_key(lmpg_path_parent) then
-                give back {ok: no, message: "Lock mutation path escaped its parent directory: " + lmpg_path}
-            end
-            set lmpg_lock_name_result to path.filename(lmpg_repo.lock_path)
-            set lmpg_path_name_result to path.filename(lmpg_path)
-            if lmpg_lock_name_result is nothing or lmpg_path_name_result is nothing then
-                give back {ok: no, message: "Lock mutation path has no file name: " + lmpg_path}
-            end
-            set lmpg_lock_name to to_text(lmpg_lock_name_result)
-            set lmpg_path_name to to_text(lmpg_path_name_result)
-            if lmpg_path_name is not lmpg_lock_name and not starts_with(lmpg_path_name, lmpg_lock_name + ".") then
-                give back {ok: no, message: "Refusing lock mutation outside the repository lock namespace: " + lmpg_path}
-            end
-        else
-            set lmpg_path_parent_result to path.parent(lmpg_path)
-            if lmpg_path_parent_result is nothing then
-                give back {ok: no, message: "Lock mutation path has no parent: " + lmpg_path}
-            end
-            set lmpg_path_parent to to_text(lmpg_path_parent_result)
-            set lmpg_parent_problem to trusted_repository_root_problem(lmpg_path_parent)
-            if lmpg_parent_problem is not "" then
-                give back {ok: no, message: lmpg_parent_problem}
-            end
-            if path_entry_exists(lmpg_path_parent) is no or is_directory(lmpg_path_parent) is no then
-                give back {ok: no, message: "Lock mutation parent is not a trusted directory: " + lmpg_path_parent}
-            end
+        set lmpg_target to lock_namespace_target_check(lmpg_ctx, lmpg_path)
+        if lmpg_target.ok is no then
+            give back {ok: no, message: lmpg_target.message}
         end
         if path_appears_symlink(lmpg_path, nothing) or path_has_symlink_ancestor(lmpg_path) then
             give back {ok: no, message: "Refusing lock mutation through a symlinked path: " + lmpg_path}
@@ -9072,7 +9627,10 @@ module AppGit
     end
 
     to lock_mutation_gate_unchanged(lmgu_gate, lmgu_path)
-        if not is_record(lmgu_gate) or lmgu_gate.ok is not yes then
+        if not is_record(lmgu_gate) then
+            give back no
+        end
+        if lmgu_gate.ok is not yes then
             give back no
         end
         if path_appears_symlink(lmgu_path, nothing) or path_has_symlink_ancestor(lmgu_path) then
@@ -9088,7 +9646,9 @@ module AppGit
     end
 
     to lock_quarantine_rename_verified(lqrv_repo, lqrv_source, lqrv_dest)
-        // Gate a lock isolation rename with full pre/post identity checks.
+        // Gate and anchor a lock isolation rename to pinned source and
+        // destination parent descriptors. An ancestor or parent swap after
+        // verification cannot redirect either operand of the rename.
         set lqrv_src_gate to lock_path_mutation_gate(lqrv_repo, lqrv_source)
         if lqrv_src_gate.ok is no then
             give back {ok: no, moved: no, message: lqrv_src_gate.message}
@@ -9113,13 +9673,33 @@ module AppGit
         if lock_mutation_gate_unchanged(lqrv_dest_gate, lqrv_dest) is no then
             give back {ok: no, moved: no, message: "Lock quarantine path changed before isolation: " + lqrv_dest}
         end
-        try
-            files.rename(lqrv_source, lqrv_dest)
-        catch error of Error lqrv_problem
-            if not files.exists(lqrv_source) then
+        set lqrv_src_name_result to path.filename(lqrv_source)
+        set lqrv_dest_name_result to path.filename(lqrv_dest)
+        if lqrv_src_name_result is nothing or lqrv_dest_name_result is nothing then
+            give back {ok: no, moved: no, message: "Lock quarantine path has no file name: " + lqrv_dest}
+        end
+        set lqrv_src_anchor to descriptor_anchor_open(lqrv_src_gate.parent.real)
+        if lqrv_src_anchor.ok is no then
+            give back {ok: no, moved: no, message: "Cannot anchor lock source parent: " + lqrv_src_anchor.message}
+        end
+        set lqrv_dest_anchor to descriptor_anchor_open(lqrv_dest_gate.parent.real)
+        if lqrv_dest_anchor.ok is no then
+            descriptor_anchor_close(lqrv_src_anchor)
+            give back {ok: no, moved: no, message: "Cannot anchor lock quarantine parent: " + lqrv_dest_anchor.message}
+        end
+        if lock_mutation_gate_unchanged(lqrv_src_gate, lqrv_source) is no or lock_mutation_gate_unchanged(lqrv_dest_gate, lqrv_dest) is no then
+            descriptor_anchor_close(lqrv_src_anchor)
+            descriptor_anchor_close(lqrv_dest_anchor)
+            give back {ok: no, moved: no, message: "Lock quarantine path changed before isolation: " + lqrv_source}
+        end
+        set lqrv_renamed to anchored_rename_name(lqrv_src_anchor, to_text(lqrv_src_name_result), lqrv_dest_anchor, to_text(lqrv_dest_name_result))
+        descriptor_anchor_close(lqrv_src_anchor)
+        descriptor_anchor_close(lqrv_dest_anchor)
+        if lqrv_renamed.ok is no then
+            if lqrv_renamed.moved is not yes and not files.exists(lqrv_source) then
                 give back {ok: no, moved: no, message: "Lock path disappeared before isolation: " + lqrv_source}
             end
-            give back {ok: no, moved: no, message: "Cannot isolate lock: " + lqrv_problem.message}
+            give back {ok: no, moved: lqrv_renamed.moved, message: "Cannot isolate lock: " + lqrv_renamed.message}
         end
         if path_entry_exists(lqrv_source) or files.exists(lqrv_source) or path_appears_symlink(lqrv_source, nothing) then
             give back {ok: no, moved: yes, message: "Lock path reappeared during isolation: " + lqrv_source}
@@ -9138,8 +9718,9 @@ module AppGit
     end
 
     to lock_quarantine_delete_verified(lqdv_repo, lqdv_path)
-        // Gate removal of an isolated lock payload with pre/post leaf,
-        // parent and ancestor-chain identity checks.
+        // Gate removal of an isolated lock payload and delete it relative to
+        // a pinned parent directory descriptor. Leaf symlink and non-regular
+        // entries are refused, and the parent/ancestor chain is re-verified.
         set lqdv_gate to lock_path_mutation_gate(lqdv_repo, lqdv_path)
         if lqdv_gate.ok is no then
             give back {ok: no, removed: no, message: lqdv_gate.message}
@@ -9147,10 +9728,11 @@ module AppGit
         if not path_entry_exists(lqdv_path) and not files.exists(lqdv_path) then
             give back {ok: yes, removed: no, message: ""}
         end
-        set lqdv_stat to path_lstat_safe(lqdv_path)
-        if path_stat_is_regular_file(lqdv_stat) is no then
-            give back {ok: no, removed: no, message: "Refusing to delete non-regular lock metadata: " + lqdv_path}
+        set lqdv_name_result to path.filename(lqdv_path)
+        if lqdv_name_result is nothing then
+            give back {ok: no, removed: no, message: "Lock metadata path has no file name: " + lqdv_path}
         end
+        set lqdv_name to to_text(lqdv_name_result)
         set lqdv_snap to path_snapshot_pinned(lqdv_path)
         if lqdv_snap.ok is no then
             give back {ok: no, removed: no, message: lqdv_snap.message}
@@ -9158,10 +9740,14 @@ module AppGit
         if lock_mutation_gate_unchanged(lqdv_gate, lqdv_path) is no or path_snapshot_unchanged(lqdv_snap, lqdv_path) is no then
             give back {ok: no, removed: no, message: "Lock metadata changed before deletion: " + lqdv_path}
         end
-        try
-            files.delete(lqdv_snap.real)
-        catch error of Error lqdv_problem
-            give back {ok: no, removed: no, message: "Cannot remove isolated lock: " + lqdv_problem.message}
+        set lqdv_anchor to descriptor_anchor_open(lqdv_gate.parent.real)
+        if lqdv_anchor.ok is no then
+            give back {ok: no, removed: no, message: "Cannot anchor lock metadata parent: " + lqdv_anchor.message}
+        end
+        set lqdv_removed to anchored_remove_name(lqdv_anchor, lqdv_name)
+        descriptor_anchor_close(lqdv_anchor)
+        if lqdv_removed.ok is no then
+            give back {ok: no, removed: no, message: "Cannot remove isolated lock: " + lqdv_removed.message}
         end
         if path_entry_exists(lqdv_path) or files.exists(lqdv_path) or path_entry_exists(lqdv_snap.real) or files.exists(lqdv_snap.real) then
             give back {ok: no, removed: no, message: "Lock metadata still present after deletion: " + lqdv_path}
@@ -9169,7 +9755,7 @@ module AppGit
         if lock_mutation_gate_unchanged(lqdv_gate, lqdv_path) is no then
             give back {ok: no, removed: no, message: "Lock ancestor chain changed during deletion: " + lqdv_path}
         end
-        give back {ok: yes, removed: yes, message: ""}
+        give back {ok: yes, removed: lqdv_removed.removed, message: ""}
     end
 
     to restore_quarantined_path_checked(rqpc_repo, rqpc_dest, rqpc_hold)
@@ -9210,8 +9796,85 @@ module AppGit
         give back {ok: yes, message: ""}
     end
 
+    to legacy_restore_repo_context(lrrc_dest)
+        // Legacy two-argument restore wrappers have no repository record, so
+        // infer the repository strictly from the canonical lock path they are
+        // asked to restore. Anything outside a trusted repository root or a
+        // canonical store lock path is refused before any filesystem access.
+        if not is_text(lrrc_dest) or is_blank_text(lrrc_dest) then
+            give back {ok: no, repo: nothing, message: "Legacy lock restore requires a canonical repository lock path."}
+        end
+        if text_exceeds_bytes(lrrc_dest, MAX_TARGET_PATH_BYTES) or has_control_char(lrrc_dest) or has_invalid_utf8(lrrc_dest) then
+            give back {ok: no, repo: nothing, message: "Legacy lock restore requires a canonical repository lock path."}
+        end
+        if path_lexical_has_parent_traversal(lrrc_dest) then
+            give back {ok: no, repo: nothing, message: "Refusing lock restore with parent traversal: " + lrrc_dest}
+        end
+        set lrrc_name_result to path.filename(lrrc_dest)
+        if lrrc_name_result is nothing then
+            give back {ok: no, repo: nothing, message: "Legacy lock restore requires a canonical repository lock path."}
+        end
+        set lrrc_name to to_text(lrrc_name_result)
+        set lrrc_candidates to []
+        if lrrc_name is ".app-git-lock" then
+            set lrrc_parent_root to path_parent_text_safe(lrrc_dest)
+            if lrrc_parent_root is not "" and lrrc_parent_root is not "." then
+                set lrrc_candidates to push(lrrc_candidates, lrrc_parent_root)
+            end
+        end
+        set lrrc_suffix to ".app-git-lock"
+        if ends_with(lrrc_dest, lrrc_suffix) then
+            set lrrc_stripped to text.slice(lrrc_dest, 0, length(lrrc_dest) - length(lrrc_suffix))
+            while ends_with(lrrc_stripped, "/") and length(lrrc_stripped) > 1
+                set lrrc_stripped to text.slice(lrrc_stripped, 0, length(lrrc_stripped) - 1)
+            end
+            if lrrc_stripped is not "" and lrrc_stripped is not "." and lrrc_stripped is not "/" then
+                set lrrc_seen to no
+                for each lrrc_existing in lrrc_candidates
+                    if lrrc_existing is lrrc_stripped then
+                        set lrrc_seen to yes
+                    end
+                end
+                if lrrc_seen is no then
+                    set lrrc_candidates to push(lrrc_candidates, lrrc_stripped)
+                end
+            end
+        end
+        if length(lrrc_candidates) is 0 then
+            give back {ok: no, repo: nothing, message: "Legacy lock restore refuses non-canonical or symlinked lock paths: " + lrrc_dest}
+        end
+        for each lrrc_root in lrrc_candidates
+            set lrrc_root_problem to trusted_repository_root_problem(lrrc_root)
+            if lrrc_root_problem is "" then
+                set lrrc_paths to store_paths(lrrc_root)
+                if is_text(lrrc_paths.lock_path) and lrrc_paths.lock_path is not "" then
+                    set lrrc_expected_canon to path_canonical_text_safe(lrrc_paths.lock_path)
+                    set lrrc_dest_canon to path_canonical_text_safe(lrrc_dest)
+                    set lrrc_canon_ok to no
+                    if lrrc_expected_canon is not "" and lrrc_expected_canon is lrrc_dest_canon then
+                        if path_collision_key(lrrc_expected_canon) is path_collision_key(lrrc_dest_canon) then
+                            set lrrc_canon_ok to yes
+                        end
+                    end
+                    if lrrc_canon_ok is yes then
+                        set lrrc_repo to {root: lrrc_root, work_tree: lrrc_paths.work_tree, base: lrrc_paths.base, objects_path: lrrc_paths.objects_path, refs_path: lrrc_paths.refs_path, head_path: lrrc_paths.head_path, index_path: lrrc_paths.index_path, lock_path: lrrc_paths.lock_path, object_index_path: lrrc_paths.object_index_path}
+                        set lrrc_ctx to lock_repo_context(lrrc_repo, yes)
+                        if lrrc_ctx.ok is yes then
+                            give back {ok: yes, repo: lrrc_repo, message: ""}
+                        end
+                    end
+                end
+            end
+        end
+        give back {ok: no, repo: nothing, message: "Legacy lock restore refuses non-canonical or symlinked lock paths: " + lrrc_dest}
+    end
+
     to restore_quarantined_path(rqp_dest, rqp_hold)
-        give back restore_quarantined_path_checked(nothing, rqp_dest, rqp_hold)
+        set rqp_ctx to legacy_restore_repo_context(rqp_dest)
+        if rqp_ctx.ok is no then
+            give back {ok: no, message: rqp_ctx.message}
+        end
+        give back restore_quarantined_path_checked(rqp_ctx.repo, rqp_dest, rqp_hold)
     end
 
     to restore_quarantined_path_for_repo(rqpr_repo, rqpr_dest, rqpr_hold)
@@ -9260,7 +9923,11 @@ module AppGit
     end
 
     to restore_quarantined_path_any(rqa_dest, rqa_hold)
-        give back restore_quarantined_path_any_checked(nothing, rqa_dest, rqa_hold)
+        set rqa_ctx to legacy_restore_repo_context(rqa_dest)
+        if rqa_ctx.ok is no then
+            give back {ok: no, message: rqa_ctx.message}
+        end
+        give back restore_quarantined_path_any_checked(rqa_ctx.repo, rqa_dest, rqa_hold)
     end
 
     to restore_quarantined_path_any_for_repo(rqar_repo, rqar_dest, rqar_hold)
@@ -9493,10 +10160,6 @@ module AppGit
         give back {ok: yes, committed: yes, verified: yes, warning: "", message: ""}
     end
 
-    to atomic_write_text(awt_path, awt_text)
-        give back atomic_write_text_impl(awt_path, awt_text)
-    end
-
     to checkout_path_mutation_gate(cpm_repo, cpm_target)
         // Defense-in-depth target policy for checkout. Actual mutations are
         // performed relative to a pinned directory descriptor exposed by
@@ -9534,24 +10197,27 @@ module AppGit
     end
 
     to checkout_path_mutation_capabilities()
-        give back {ok: yes, descriptor_relative_create: yes, descriptor_relative_rename: yes, descriptor_relative_unlink: yes, pinned_directory_descriptor: yes, path_based_install_rename: no, path_based_stale_unlink: no, path_based_rename_gated: yes, requires_trusted_private_target: yes, shared_root_rejected: yes, parent_chain_revalidation: yes, race_free: yes, message: "Checkout stale tracked-file deletion and installation resolve create, rename and unlink relative to a pinned directory descriptor obtained from files.open_lines and verified through /proc/self/fd/N. Parent-directory or ancestor swaps cannot redirect these mutations, final leaf symlinks are not followed (exclusive create rejects them, rename replaces the link itself, unlink removes the link itself), and the target gate still enforces a trusted non-shared non-symlink directory. Descriptor anchoring fails closed if /proc descriptor inspection is unavailable."}
+        give back {ok: yes, descriptor_relative_create: yes, descriptor_relative_rename: yes, descriptor_relative_unlink: yes, pinned_directory_descriptor: yes, path_based_install_rename: no, path_based_stale_unlink: no, path_based_rename_gated: yes, requires_trusted_private_target: yes, shared_root_rejected: yes, trusted_root_allowlist: yes, parent_chain_revalidation: yes, mutation_race_free: yes, descriptor_anchored_reads: yes, read_parent_descriptor_anchored: yes, read_pre_open_validation: yes, read_post_read_identity_check: yes, kernel_pseudo_file_rejected: yes, owner_permission_metadata_available: no, private_root_contract_required: yes, read_open_nofollow: no, race_free: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", message: "Checkout stale tracked-file deletion and installation resolve create, rename and unlink relative to a pinned directory descriptor obtained from files.open_lines and verified through /proc/self/fd/N. Parent-directory or ancestor swaps cannot redirect these mutations and final leaf symlinks are not followed. The target gate enforces an allowlist of roots strictly beneath the canonical working directory and rejects symlink/shared targets. Checkout readback validates the path immediately before open, opens a file handle, verifies its /proc/self/fd/N identity against the pinned canonical realpath before and after reading descriptor bytes, rejects kernel pseudo-file paths, and fails closed on substitution, but core exposes no O_NOFOLLOW open/fstat or owner/mode metadata APIs so the aggregate capability remains race_free:no and production_ready:no under GIT-004/GIT-010."}
     end
 
     to path_write_capabilities()
         // Metadata/checkout mutations use pinned directory descriptors via
         // files.open_lines + /proc/self/fd/N for descriptor-relative create,
-        // rename and unlink. Read-side no-follow open/fstat and some lock
-        // quarantine paths still depend on path-based APIs, so the aggregate
-        // report keeps the residual GIT-010 blocker for those operations.
-        give back {ok: yes, descriptor_io: no, no_follow_open: no, dirfd_read: no, dirfd_delete: yes, dirfd_rename: yes, descriptor_relative_create: yes, descriptor_relative_rename: yes, descriptor_relative_unlink: yes, metadata_dirfd_write: yes, checkout_dirfd_write: yes, checkout_stale_deletion_supported: yes, exclusive_create: yes, atomic_rename: yes, checkout_stale_deletion_fail_closed: no, checkout_path_mutation_gate: yes, metadata_mutation_gate: yes, temp_mutation_gate: yes, delete_mutation_gate: yes, full_ancestor_chain_revalidation: yes, all_mutations_require_trusted_private_root: yes, post_commit_identity_check: yes, trusted_root_required: yes, trusted_root_policy: "reject-shared-writable-temp-and-symlink-ancestors", shared_root_rejected: yes, parent_traversal_rejected: yes, owner_check: no, permission_check: no, lock_path_mutation_gate: yes, lock_path_threat_model: "trusted-root-plus-lock-namespace-pinned-parent-chain", mutation_threat_model: "descriptor-anchored-metadata-and-checkout-mutations-with-path-read-residual", race_free: no, blocker: "GIT-010", message: "Metadata writes and checkout stale deletions/installations pin the verified parent directory through a files.open_lines directory handle and /proc/self/fd/N, then perform create_exclusive, rename and unlink relative to that descriptor so ancestor/parent swaps cannot redirect mutations outside the repository and final symlinks are not followed. Repository roots in shared writable temporary trees, parent-traversal spellings, symlinked ancestors and non-directory roots are rejected before metadata operations. Checkout stale tracked-file deletion is supported through anchored unlink and removed files are journaled for rollback. Lock quarantine rename/delete/restore still passes explicit trusted-root/namespace/chain gates, and path-based metadata/proc reads remain documented as GIT-010 residual requiring core no-follow open/fstat descriptors. Non-cooperating writers that ignore the lock remain GIT-004."}
+        // rename and unlink. Regular-file reads open a handle, verify the
+        // resolved /proc/self/fd/N identity before reading descriptor bytes,
+        // and reject substitution. Core still lacks O_NOFOLLOW/fstat open flags
+        // and proc pseudo-file descriptor anchoring, so the aggregate report
+        // stays blocked/not production-ready under GIT-010.
+        give back {ok: yes, descriptor_io: no, no_follow_open: no, dirfd_read: no, descriptor_anchored_reads: yes, read_parent_descriptor_anchored: yes, read_pre_open_validation: yes, read_post_read_identity_check: yes, kernel_pseudo_file_rejected: yes, read_open_nofollow: no, read_fstat_available: no, owner_permission_metadata_available: no, private_root_contract_required: yes, dirfd_delete: yes, dirfd_rename: yes, descriptor_relative_create: yes, descriptor_relative_rename: yes, descriptor_relative_unlink: yes, metadata_dirfd_write: yes, checkout_dirfd_write: yes, lock_quarantine_dirfd: yes, checkout_stale_deletion_supported: yes, exclusive_create: yes, atomic_rename: yes, checkout_stale_deletion_fail_closed: yes, checkout_path_mutation_gate: yes, metadata_mutation_gate: yes, temp_mutation_gate: yes, delete_mutation_gate: yes, full_ancestor_chain_revalidation: yes, all_mutations_require_trusted_private_root: yes, post_commit_identity_check: yes, trusted_root_required: yes, trusted_root_policy: "allowlist-under-canonical-working-directory-and-no-symlink-ancestors", trusted_root_allowlist: yes, shared_root_rejected: yes, parent_traversal_rejected: yes, owner_check: no, permission_check: no, lock_path_mutation_gate: yes, lock_path_threat_model: "trusted-root-allowlist-plus-lock-namespace-pinned-parent-chain-and-descriptor-anchored-quarantine", mutation_threat_model: "descriptor-anchored-metadata-checkout-and-lock-quarantine-mutations-with-verified-descriptor-reads-open-nofollow-residual", race_free: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", message: "Metadata writes, checkout stale deletions/installations and lock quarantine rename/delete/restore pin verified parent directories through files.open_lines handles and /proc/self/fd/N, then perform create_exclusive, rename and unlink relative to those descriptors so ancestor/parent swaps cannot redirect mutations and final symlinks are not followed. Repository roots are trusted only through an allowlist under the canonical working directory; parent-traversal spellings, symlinked ancestors and non-directory roots are rejected before metadata operations. Checkout stale tracked-file deletion fails closed through anchored unlink and removed files are journaled for rollback. Regular-file reads reject kernel pseudo-file paths, revalidate the path immediately before open, verify an opened descriptor before and after reading through /proc/self/fd/N, and fail closed on substitution or size mismatch, but core still lacks O_NOFOLLOW open and fstat metadata, so open-time swap/special-file residual remains blocked under GIT-010; aggregate race_free and production_ready stay no. Repository roots remain constrained by the canonical working-directory allowlist and an explicit private-root operator contract because core exposes no uid/gid/mode metadata. Non-cooperating writers that ignore the lock remain GIT-004."}
     end
 
     to lock_path_mutation_capabilities()
-        // Explicit threat model for the path-based lock metadata mutation
-        // gate. It cannot claim race freedom without descriptor-relative core
-        // primitives, but it fails closed outside a trusted lock namespace and
-        // on any observed leaf, parent or ancestor-chain change.
-        give back {ok: yes, descriptor_relative_io: no, path_based_gated: yes, requires_trusted_root: yes, requires_lock_namespace: yes, requires_parent_and_chain_snapshot: yes, pre_and_post_revalidation: yes, mutation_guard_flock: yes, cooperating_transactions_serialized: yes, owner_token_cas_under_guard: yes, race_free: no, blocker: "GIT-010", threat_model: "Only paths in a trusted non-shared repository lock namespace are eligible for quarantine rename/delete/restore; every mutation rechecks symlink state, pinned parent identity and the full ancestor chain before and after the syscall and fails closed on any observed swap. Cooperating lock compare/remove/replace transactions are serialized through a dedicated kernel advisory flock guard and re-verify the isolated owner token before deletion, while a concurrent uncooperating swap-and-restore inside the syscall window remains blocked by missing descriptor-relative core APIs.", message: "Path-based lock mutations are gated by trusted-root, namespace, symlink, parent and ancestor-chain checks and serialized across cooperating processes by a kernel advisory guard; descriptor-relative atomicity against uncooperating writers remains GIT-010/GIT-004."}
+        // Explicit threat model for the descriptor-anchored lock metadata
+        // mutation gate. It fails closed outside a trusted allowlisted lock
+        // namespace and on any observed leaf, parent or ancestor-chain change;
+        // core still lacks no-follow open/fstat so full race freedom remains
+        // blocked and not production-ready.
+        give back {ok: yes, descriptor_relative_io: yes, descriptor_relative_rename: yes, descriptor_relative_delete: yes, path_based_gated: yes, requires_trusted_root: yes, requires_lock_namespace: yes, requires_parent_and_chain_snapshot: yes, pre_and_post_revalidation: yes, mutation_guard_flock: yes, cooperating_transactions_serialized: yes, owner_token_cas_under_guard: yes, race_free: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", threat_model: "Only paths in a trusted allowlisted repository lock namespace are eligible for quarantine rename/delete/restore; each operation verifies symlink state, pinned parent identity and the full ancestor chain, anchors the parent directory through files.open_lines and /proc/self/fd/N, and performs rename/create_exclusive/unlink relative to that descriptor. Cooperating lock compare/remove/replace transactions are serialized through a dedicated kernel advisory flock guard and re-verify the isolated owner token before deletion. Lock payload status reads verify descriptor identity before reading through /proc/self/fd/N but still depend on path-based open because core lacks O_NOFOLLOW/fstat, so aggregate race_free and production_ready remain no.", message: "Lock quarantine rename, delete and restore mutations are gated by trusted-root allowlist, namespace, symlink, parent and ancestor-chain checks, then executed descriptor-relative through pinned /proc/self/fd directory handles and serialized across cooperating processes by a kernel advisory guard. Lock status reads verify an opened descriptor before descriptor-path read but retain the GIT-010 open-time no-follow/fstat residual; uncooperating writers remain out of scope under GIT-004."}
     end
 
     to lock_protocol_capabilities()
@@ -9562,7 +10228,19 @@ module AppGit
         // flock guard and verify the isolated owner token before deletion.
         // Core exposes no flock on the payload path itself, so a non-cooperating
         // writer that ignores the lock protocol remains out of scope (GIT-004).
-        give back {ok: yes, exclusive_create: yes, token_readback: yes, owner_checked_release: yes, stale_takeover_verified: yes, lock_path_mutation_gate: yes, mutation_guard_flock: yes, cooperating_transactions_serialized: yes, owner_token_cas_under_guard: yes, direct_csprng_entropy: yes, fail_closed_without_csprng: yes, path_mutation_race_free: no, advisory_flock: yes, non_cooperating_writer_protected: no, blocker: "GIT-004", message: "Repository locking is exclusive among cooperating processes through create_exclusive plus token read-back; reclaim, refresh and release serialize on a dedicated kernel advisory flock guard with owner-token re-verification after atomic quarantine, and tokens come from direct /proc kernel CSPRNG reads with fail-closed handling. Core exposes no descriptor-relative rename/delete guard against uncooperating writers, so processes that ignore the lock file cannot be excluded."}
+        give back {ok: yes, exclusive_create: yes, token_readback: yes, owner_checked_release: yes, stale_takeover_verified: yes, lock_path_mutation_gate: yes, lock_quarantine_descriptor_relative: yes, mutation_guard_flock: yes, cooperating_transactions_serialized: yes, owner_token_cas_under_guard: yes, direct_csprng_entropy: yes, fail_closed_without_csprng: yes, path_mutation_race_free: no, advisory_flock: yes, non_cooperating_writer_protected: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-004", message: "Repository locking is exclusive among cooperating processes through create_exclusive plus token read-back; reclaim, refresh and release serialize on a dedicated kernel advisory flock guard with owner-token re-verification after descriptor-anchored quarantine rename/delete/restore, and tokens come from direct /proc kernel CSPRNG reads with fail-closed handling. Lock status reads use descriptor-verified payload reads with a no-follow-open residual (GIT-010), processes that ignore the lock file cannot be excluded (GIT-004), and the app reports production_ready:no."}
+    end
+
+    to repository_trust_contract()
+        // Honest, fail-closed trust contract for repository read/write
+        // decisions. Core 0.44 lstat exposes only kind/size/is_symlink and
+        // offers no uid/gid/mode metadata, no O_NOFOLLOW/fstat handle API and
+        // no kernel lock on repository payload paths. app-git therefore
+        // enforces the canonical-cwd allowlist plus private single-user root
+        // operator contract on every trust decision and keeps release blocked
+        // when an adversarial local writer or unverifiable ownership is in
+        // scope.
+        give back {ok: yes, schema: "app-git-trust-contract-v1", trust_model: "canonical-cwd-allowlist-plus-private-single-user-root-contract", canonical_cwd_allowlist: yes, parent_traversal_rejected: yes, symlink_ancestors_rejected: yes, shared_root_rejected: yes, private_root_contract_required: yes, private_root_operator_responsibility: yes, owner_permission_metadata_available: no, owner_check: no, permission_check: no, owner_permission_validation_fail_closed: yes, read_open_nofollow_available: no, read_fstat_available: no, read_parent_descriptor_anchored: yes, kernel_payload_lock_available: no, non_cooperating_writer_protected: no, trust_decisions_fail_closed: yes, core_blockers: ["GIT-004", "GIT-010"], production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", message: "Repository trust decisions require a canonical non-symlink root strictly beneath the current canonical working-directory tree and reject shared/traversed roots, but core exposes no uid/gid/mode ownership metadata, no O_NOFOLLOW/fstat read identity API and no kernel-enforced payload lock. Ownership/private permissions rely on the documented private single-user root operator contract; adversarial local writers remain blocked under GIT-004/GIT-010 and production_ready stays no."}
     end
 
     constant CSPRNG_UUID_PATH to "/proc/sys/kernel/random/uuid"
@@ -9590,11 +10268,58 @@ module AppGit
         give back yes
     end
 
+    to csprng_uuid_well_formed(cuwf_text)
+        give back csprng_lower_hex_uuid(cuwf_text)
+    end
+
+    to csprng_source_problem(csp_source)
+        // Lock ownership tokens must come from the fixed kernel CSPRNG source.
+        // Caller-selectable files or alternate proc paths would let a caller
+        // supply predictable UUID text and bypass the fail-closed entropy model.
+        if not is_text(csp_source) or is_blank_text(csp_source) then
+            give back "Direct CSPRNG source path is invalid."
+        end
+        if has_control_char(csp_source) or text_exceeds_bytes(csp_source, 4096) then
+            give back "Direct CSPRNG source path is invalid."
+        end
+        if csp_source is not CSPRNG_UUID_PATH then
+            give back "Direct CSPRNG source must be the fixed kernel CSPRNG path."
+        end
+        give back ""
+    end
+
+    to lock_token_valid(ltv_token)
+        if not is_text(ltv_token) then
+            give back no
+        end
+        if is_blank_text(ltv_token) then
+            give back no
+        end
+        if trim(ltv_token) is not ltv_token then
+            give back no
+        end
+        if text_exceeds_bytes(ltv_token, 256) then
+            give back no
+        end
+        if has_control_char(ltv_token) or has_invalid_utf8(ltv_token) or has_non_nfc_char(ltv_token) or has_combining_mark(ltv_token) then
+            give back no
+        end
+        if contains(ltv_token, "\n") or contains(ltv_token, "\r") or contains(ltv_token, "\t") or contains(ltv_token, " ") then
+            give back no
+        end
+        give back yes
+    end
+
     to csprng_read_direct_uuid(crdu_source)
-        // Direct kernel CSPRNG read from /proc/sys/kernel/random/uuid (or an
-        // explicitly supplied test source). Never falls back to uuid.generate,
-        // clock or pid material: unavailable or malformed entropy fails closed.
-        set crdu_read to read_proc_file_bounded(crdu_source, 256)
+        // Direct kernel CSPRNG read from the fixed
+        // /proc/sys/kernel/random/uuid source. Never falls back to
+        // uuid.generate, clock or pid material: unavailable or malformed
+        // entropy fails closed, and caller-selected files are rejected.
+        set crdu_source_problem to csprng_source_problem(crdu_source)
+        if crdu_source_problem is not "" then
+            give back {ok: no, value: "", message: crdu_source_problem}
+        end
+        set crdu_read to read_proc_file_bounded(CSPRNG_UUID_PATH, 256)
         if crdu_read.ok is no then
             give back {ok: no, value: "", message: "Direct CSPRNG source is unavailable: " + crdu_read.message}
         end
@@ -9612,36 +10337,61 @@ module AppGit
     end
 
     to new_lock_token_checked_in(nltc_seed, nltc_source)
-        if not is_text(nltc_seed) then
-            give back {ok: no, token: "", message: "Lock token domain seed must be text."}
+        // Bounded, malformed-UUID fail-closed token source. Direct kernel
+        // CSPRNG is the only allowed source here; no ambient randomness,
+        // no timestamps, no hostnames and no shell command fallback. The
+        // returned token is fixed-shape and includes the caller seed so
+        // concurrent acquisitions in the same process remain unique without
+        // weakening the secret prefix.
+        // Security: caller-supplied source overrides are refused. Accepting an
+        // arbitrary readable file would let a caller inject predictable token
+        // material and break lock ownership guarantees.
+        set nltc_source_path to CSPRNG_UUID_PATH
+        if is_text(nltc_source) then
+            set nltc_source_path to nltc_source
         end
-        if not is_text(nltc_source) or is_blank_text(nltc_source) then
-            give back {ok: no, token: "", message: "Direct CSPRNG source path is invalid."}
+        if not is_text(nltc_source_path) or nltc_source_path is not CSPRNG_UUID_PATH then
+            give back {ok: no, token: "", message: "CSPRNG source path is invalid."}
         end
-        if has_control_char(nltc_source) or text_exceeds_bytes(nltc_source, 4096) then
-            give back {ok: no, token: "", message: "Direct CSPRNG source path is invalid."}
-        end
-        set nltc_seen to []
-        set nltc_material to ""
-        set nltc_i to 0
-        while nltc_i < CSPRNG_READ_COUNT
-            set nltc_read to csprng_read_direct_uuid(nltc_source)
+        set nltc_prefixes to []
+        set nltc_index to 0
+        while nltc_index < 4
+            set nltc_read to csprng_read_direct_uuid(nltc_source_path)
             if nltc_read.ok is no then
                 give back {ok: no, token: "", message: nltc_read.message}
             end
-            if contains(nltc_seen, nltc_read.value) then
-                give back {ok: no, token: "", message: "Direct CSPRNG source repeated entropy; refusing weak token."}
-            end
-            set nltc_seen to push(nltc_seen, nltc_read.value)
-            set nltc_material to nltc_material + "|" + nltc_read.value
-            set nltc_i to nltc_i + 1
+            append("nltc_prefixes", nltc_read.value)
+            set nltc_index to nltc_index + 1
         end
-        // Domain-separated token: fixed application domain plus an unambiguous
-        // length-prefixed seed label plus four independent direct CSPRNG draws.
-        set nltc_joined to "app-git:lock-token:v2|domain=" + to_text(text_byte_length(nltc_seed)) + ":" + nltc_seed + nltc_material
-        set nltc_token to hash_sha256(nltc_joined)
-        if text_byte_length(nltc_token) is not 64 then
-            give back {ok: no, token: "", message: "Derived lock token is invalid."}
+        if length(nltc_prefixes) is not 4 then
+            give back {ok: no, token: "", message: "CSPRNG did not yield the required number of prefixes."}
+        end
+        // Four direct reads must be well-formed and pairwise distinct; a
+        // duplicate or malformed UUID means the source is not trusted for
+        // token material and acquisition fails closed.
+        set nltc_seen to []
+        for each nltc_prefix in nltc_prefixes
+            if not csprng_uuid_well_formed(nltc_prefix) then
+                give back {ok: no, token: "", message: "CSPRNG returned a malformed UUID."}
+            end
+            for each nltc_prev in nltc_seen
+                if nltc_prev is nltc_prefix then
+                    give back {ok: no, token: "", message: "CSPRNG returned duplicate UUID material."}
+                end
+            end
+            append("nltc_seen", nltc_prefix)
+        end
+        set nltc_seed_text to nltc_seed
+        if not is_text(nltc_seed_text) then
+            try
+                set nltc_seed_text to to_text(nltc_seed_text)
+            catch error
+                set nltc_seed_text to "0"
+            end
+        end
+        set nltc_token to nltc_prefixes[0] + nltc_prefixes[1] + "-" + nltc_prefixes[2] + "-" + nltc_prefixes[3] + "-" + nltc_seed_text
+        if not lock_token_valid(nltc_token) then
+            give back {ok: no, token: "", message: "CSPRNG-derived lock token is invalid."}
         end
         give back {ok: yes, token: nltc_token, message: ""}
     end
@@ -9662,7 +10412,10 @@ module AppGit
         if nlt_checked.ok is no then
             give back ""
         end
-        give back nlt_checked.token
+        // The legacy single-value API returns a fixed 64-hex-character digest
+        // of the CSPRNG-derived checked token, so callers keep a bounded,
+        // unpredictable ownership secret without relying on clock entropy.
+        give back hash_sha256(nlt_checked.token)
     end
 
     to lock_payload(lp_pid, lp_token)
@@ -9690,28 +10443,6 @@ module AppGit
 
     to is_valid_lock_number(ivn_value)
         give back is_safe_whole_number(ivn_value)
-    end
-
-    to lock_token_valid(ltv_token)
-        if not is_text(ltv_token) then
-            give back no
-        end
-        if is_blank_text(ltv_token) then
-            give back no
-        end
-        if trim(ltv_token) is not ltv_token then
-            give back no
-        end
-        if text_exceeds_bytes(ltv_token, 256) then
-            give back no
-        end
-        if has_control_char(ltv_token) or has_invalid_utf8(ltv_token) or has_non_nfc_char(ltv_token) or has_combining_mark(ltv_token) then
-            give back no
-        end
-        if contains(ltv_token, "\n") or contains(ltv_token, "\r") or contains(ltv_token, "\t") or contains(ltv_token, " ") then
-            give back no
-        end
-        give back yes
     end
 
     to lock_token_compare(lte_left, lte_right)
@@ -9837,6 +10568,9 @@ module AppGit
         if jbn_trimmed is "" then
             give back ""
         end
+        if text.count(jbn_trimmed, " ") + 1 > MAX_JSON_TOKENS then
+            give back "JSON input has too many structural tokens."
+        end
         for each jbn_tok in text.split(jbn_trimmed, " ")
             if jbn_tok is not "" then
                 if jbn_tok is not "true" and jbn_tok is not "false" and jbn_tok is not "null" then
@@ -9912,6 +10646,7 @@ module AppGit
         set jsb_stack to []
         set jsb_scope_stack to []
         set jsb_delim_total to 0
+        set jsb_token_total to 0
         set jsb_bare_parts to []
         set jsb_index to 0
         while jsb_index < jsb_part_count
@@ -9953,6 +10688,40 @@ module AppGit
                         set jsb_ns to regex.replace(jsb_segment, "[ \\t\\n\\r]+", "")
                     end
                     if jsb_ns is not "" then
+                        // Count brackets, commas and colons before any bare
+                        // tokenization/parse. Flat numeric arrays/objects use
+                        // millions of commas/colons while contributing only
+                        // two bracket delimiters; both the delimiter budget
+                        // and the total token budget must reject them before
+                        // json_bare_number_problem can split and to_number()
+                        // every token.
+                        set jsb_bracket_hits to 0
+                        if contains(jsb_ns, "{") then
+                            set jsb_bracket_hits to jsb_bracket_hits + text.count(jsb_ns, "{")
+                        end
+                        if contains(jsb_ns, "}") then
+                            set jsb_bracket_hits to jsb_bracket_hits + text.count(jsb_ns, "}")
+                        end
+                        if contains(jsb_ns, "[") then
+                            set jsb_bracket_hits to jsb_bracket_hits + text.count(jsb_ns, "[")
+                        end
+                        if contains(jsb_ns, "]") then
+                            set jsb_bracket_hits to jsb_bracket_hits + text.count(jsb_ns, "]")
+                        end
+                        if jsb_delim_total + jsb_bracket_hits > MAX_JSON_DELIMITERS then
+                            give back {ok: no, message: "JSON input has too many structural delimiters."}
+                        end
+                        set jsb_sep_hits to jsb_bracket_hits
+                        if contains(jsb_ns, ",") then
+                            set jsb_sep_hits to jsb_sep_hits + text.count(jsb_ns, ",")
+                        end
+                        if contains(jsb_ns, ":") then
+                            set jsb_sep_hits to jsb_sep_hits + text.count(jsb_ns, ":")
+                        end
+                        set jsb_token_total to jsb_token_total + jsb_sep_hits + 1
+                        if jsb_token_total > MAX_JSON_TOKENS then
+                            give back {ok: no, message: "JSON input has too many structural tokens."}
+                        end
                         append("jsb_bare_parts", jsb_ns)
                         if jsb_pending is not nothing then
                             set jsb_first to text.slice(jsb_ns, 0, 1)
@@ -10077,30 +10846,78 @@ module AppGit
         give back {ok: yes, value: jpb_value, message: ""}
     end
 
-    to lock_status_with_proc(ls_repo, ls_stale_age, ls_proc_root)
+    to lock_status_target_with_proc(ls_repo, ls_hold_path, ls_allow_hold, ls_stale_age, ls_proc_root)
         if not is_text(ls_proc_root) then
             set ls_proc_root to ""
         end
+        set ls_probe_available to files.exists(ls_proc_root + "/self/stat")
+        set ls_path_hint to ""
+        if is_record(ls_repo) then
+            if is_text(ls_repo.lock_path) then
+                set ls_path_hint to ls_repo.lock_path
+            end
+        end
         set ls_age_check to validate_stale_lock_age(ls_stale_age)
         if ls_age_check.ok is no then
-            give back {ok: no, path: ls_repo.lock_path, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: files.exists(ls_proc_root + "/self/stat"), probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: ls_age_check.message}
+            give back {ok: no, path: ls_path_hint, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: ls_age_check.message}
         end
         set ls_stale_age to ls_age_check.age
-        set ls_base to {ok: yes, path: ls_repo.lock_path, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: files.exists(ls_proc_root + "/self/stat"), probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: ""}
-        if not files.exists(ls_repo.lock_path) then
+        // Bind every status read to the repository's trusted root and derived
+        // canonical lock namespace before touching the lock path. Arbitrary
+        // caller-supplied lock paths are rejected without reading their bytes.
+        if ls_allow_hold is yes then
+            set ls_ctx to lock_repo_context(ls_repo, no)
+            if ls_ctx.ok is no then
+                if is_text(ls_hold_path) then
+                    if path_appears_symlink(ls_hold_path, nothing) is yes then
+                        give back {ok: no, path: ls_path_hint, exists: yes, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: "Lock path is a symlink."}
+                    end
+                end
+                give back {ok: no, path: ls_path_hint, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: "Refusing lock path outside canonical trusted repository namespace (symlink or arbitrary path): " + ls_ctx.message}
+            end
+            set ls_target to lock_namespace_target_check(ls_ctx, ls_hold_path)
+        else
+            set ls_ctx to lock_repo_context(ls_repo, yes)
+            if ls_ctx.ok is no then
+                if ls_path_hint is not "" then
+                    if path_appears_symlink(ls_path_hint, nothing) is yes then
+                        give back {ok: no, path: ls_path_hint, exists: yes, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: "Lock path is a symlink."}
+                    end
+                end
+                give back {ok: no, path: ls_path_hint, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: "Refusing lock path outside canonical trusted repository namespace (symlink or arbitrary path): " + ls_ctx.message}
+            end
+            set ls_target to lock_namespace_target_check(ls_ctx, ls_path_hint)
+        end
+        if ls_target.ok is no then
+            if ls_path_hint is not "" then
+                if path_appears_symlink(ls_path_hint, nothing) is yes then
+                    give back {ok: no, path: ls_path_hint, exists: yes, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: "Lock path is a symlink."}
+                end
+            end
+            give back {ok: no, path: ls_path_hint, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: "Refusing lock path outside canonical trusted repository namespace (symlink or arbitrary path): " + ls_target.message}
+        end
+        set ls_lock_path to ls_target.path
+        if path_appears_symlink(ls_lock_path, nothing) then
+            give back {ok: no, path: ls_lock_path, exists: yes, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: "Lock path is a symlink."}
+        end
+        if path_has_symlink_ancestor(ls_lock_path) then
+            give back {ok: no, path: ls_lock_path, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", owner: nothing, message: "Refusing lock path through a symlinked ancestor: " + ls_lock_path}
+        end
+        set ls_base to {ok: yes, path: ls_lock_path, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, probe_available: ls_probe_available, probe_trusted: no, probe_complete: no, token: "", start: "", owner: nothing, message: ""}
+        if not files.exists(ls_lock_path) then
             give back ls_base
         end
-        if path_appears_symlink(ls_repo.lock_path, nothing) then
+        if path_appears_symlink(ls_lock_path, nothing) then
             set ls_base.exists to yes
             set ls_base.message to "Lock path is a symlink."
             give back ls_base
         end
-        if path_text_size_bounded(ls_repo.lock_path, MAX_LOCK_BYTES) is no then
+        if path_text_size_bounded(ls_lock_path, MAX_LOCK_BYTES) is no then
             set ls_base.exists to yes
             set ls_base.message to "Lock payload exceeds the maximum size."
             give back ls_base
         end
-        set ls_lock_read to read_regular_file_bounded(ls_repo.lock_path, MAX_LOCK_BYTES)
+        set ls_lock_read to read_regular_file_bounded(ls_lock_path, MAX_LOCK_BYTES)
         if ls_lock_read.ok is no then
             set ls_base.exists to yes
             if contains(ls_lock_read.message, "maximum size") then
@@ -10144,15 +10961,19 @@ module AppGit
             set ls_base.message to "Lock payload has an invalid time."
             give back ls_base
         end
-        set ls_token to ""
-        if ls_owner.token is not nothing then
-            if not lock_token_valid(ls_owner.token) then
-                set ls_base.exists to yes
-                set ls_base.message to "Lock payload has an invalid token."
-                give back ls_base
-            end
-            set ls_token to ls_owner.token
+        if ls_owner.token is nothing then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload is missing an ownership token."
+            set ls_base.alive to yes
+            give back ls_base
         end
+        if not lock_token_valid(ls_owner.token) then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload has an invalid token."
+            set ls_base.alive to yes
+            give back ls_base
+        end
+        set ls_token to ls_owner.token
         if ls_owner.app is not nothing then
             if not is_text(ls_owner.app) or text_exceeds_bytes(ls_owner.app, 256) or has_control_char(ls_owner.app) or has_invalid_utf8(ls_owner.app) or has_non_nfc_char(ls_owner.app) or has_combining_mark(ls_owner.app) then
                 set ls_base.exists to yes
@@ -10168,27 +10989,41 @@ module AppGit
             end
         end
         set ls_start to ""
-        if ls_owner.start is not nothing then
-            if not is_text(ls_owner.start) or text_exceeds_bytes(ls_owner.start, 64) or has_control_char(ls_owner.start) or has_invalid_utf8(ls_owner.start) or has_non_nfc_char(ls_owner.start) or has_combining_mark(ls_owner.start) then
-                set ls_base.exists to yes
-                set ls_base.message to "Lock payload has an invalid process start marker."
-                give back ls_base
-            end
-            // Reject non-canonical whitespace instead of trimming it, so
-            // " 123 " cannot alias the real process start marker "123".
-            if trim(ls_owner.start) is not ls_owner.start then
-                set ls_base.exists to yes
-                set ls_base.message to "Lock payload has an invalid process start marker."
-                give back ls_base
-            end
-            set ls_start to ls_owner.start
+        if ls_owner.start is nothing then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload is missing a process start marker."
+            set ls_base.alive to yes
+            give back ls_base
         end
+        if not is_text(ls_owner.start) or text_exceeds_bytes(ls_owner.start, 64) or has_control_char(ls_owner.start) or has_invalid_utf8(ls_owner.start) or has_non_nfc_char(ls_owner.start) or has_combining_mark(ls_owner.start) then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload has an invalid process start marker."
+            set ls_base.alive to yes
+            give back ls_base
+        end
+        // Reject non-canonical whitespace instead of trimming it, so
+        // " 123 " cannot alias the real process start marker "123".
+        if trim(ls_owner.start) is not ls_owner.start then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload has an invalid process start marker."
+            set ls_base.alive to yes
+            give back ls_base
+        end
+        if ls_owner.start is "" then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload has an empty process start marker."
+            set ls_base.alive to yes
+            give back ls_base
+        end
+        set ls_start to ls_owner.start
         set ls_now to floor(time_now().seconds)
         set ls_age to ls_now - ls_time
         if ls_age < 0 then
             set ls_age to 0
         end
-        set ls_alive to no
+        // Fail closed: unknown liveness stays alive unless a trusted /proc
+        // probe explicitly proves the owner dead or its pid reused.
+        set ls_alive to yes
         set ls_probe_available to files.exists(ls_proc_root + "/self/stat")
         set ls_probe_trusted to no
         set ls_probe_complete to no
@@ -10256,7 +11091,15 @@ module AppGit
                 set ls_stale to yes
             end
         end
-        give back {ok: yes, path: ls_repo.lock_path, exists: yes, valid: yes, stale: ls_stale, pid: ls_pid, time: ls_time, age: ls_age, alive: ls_alive, probe_available: ls_probe_available, probe_trusted: ls_probe_trusted, probe_complete: ls_probe_complete, token: ls_token, start: ls_start, owner: ls_owner, message: ""}
+        give back {ok: yes, path: ls_lock_path, exists: yes, valid: yes, stale: ls_stale, pid: ls_pid, time: ls_time, age: ls_age, alive: ls_alive, probe_available: ls_probe_available, probe_trusted: ls_probe_trusted, probe_complete: ls_probe_complete, token: ls_token, start: ls_start, owner: ls_owner, message: ""}
+    end
+
+    to lock_status_with_proc(ls_repo, ls_stale_age, ls_proc_root)
+        give back lock_status_target_with_proc(ls_repo, nothing, no, ls_stale_age, ls_proc_root)
+    end
+
+    to lock_hold_status_with_proc(ls_repo, ls_hold_path, ls_stale_age, ls_proc_root)
+        give back lock_status_target_with_proc(ls_repo, ls_hold_path, yes, ls_stale_age, ls_proc_root)
     end
 
     to lock_status(ls_repo, ls_stale_age)
@@ -10313,9 +11156,9 @@ module AppGit
     end
 
     to lock_status_tokens_consistent(lstc_top, lstc_nested)
-        // Top-level and nested owner tokens must agree on presence and value.
-        // Both token comparisons are fixed-bound; validation flags are folded
-        // only after the comparisons execute.
+        // Ownership proof requires a present, valid token on both the status
+        // record and its nested owner record. Missing tokens never count as a
+        // matching pair, even when both sides are absent.
         set lstc_top_absent to no
         set lstc_nested_absent to no
         set lstc_bad to no
@@ -10332,18 +11175,11 @@ module AppGit
             set lstc_bad to yes
         end
         set lstc_equal to constant_time_field_equal(lstc_top, lstc_nested)
-        set lstc_both_absent to no
-        if lstc_top_absent is yes and lstc_nested_absent is yes then
-            set lstc_both_absent to yes
-        end
         if lstc_bad is yes then
             give back no
         end
-        if lstc_top_absent is not lstc_nested_absent then
+        if lstc_top_absent is yes or lstc_nested_absent is yes then
             give back no
-        end
-        if lstc_both_absent is yes then
-            give back yes
         end
         if lstc_equal is no then
             give back no
@@ -10353,14 +11189,16 @@ module AppGit
 
     to lock_owner_record_valid(lor_value)
         // Canonical validation of the complete nested owner identity before
-        // any secret comparison runs.
+        // any secret comparison runs. Token and start marker are mandatory
+        // ownership proof fields.
         if not is_record(lor_value) then
             give back no
         end
-        if lor_value.token is not nothing then
-            if not lock_token_valid(lor_value.token) then
-                give back no
-            end
+        if lor_value.token is nothing then
+            give back no
+        end
+        if not lock_token_valid(lor_value.token) then
+            give back no
         end
         if not is_valid_lock_number(lor_value.pid) or not is_valid_lock_number(lor_value.time) then
             give back no
@@ -10480,8 +11318,8 @@ module AppGit
         set lso_right_valid to lso_right.valid is yes
         set lso_left_owner_ok to lock_owner_record_valid(lso_left_owner)
         set lso_right_owner_ok to lock_owner_record_valid(lso_right_owner)
-        set lso_left_token_ok to lock_status_token_valid(lso_left.token)
-        set lso_right_token_ok to lock_status_token_valid(lso_right.token)
+        set lso_left_token_ok to lock_token_valid(lso_left.token)
+        set lso_right_token_ok to lock_token_valid(lso_right.token)
         set lso_left_tokens_ok to lock_status_tokens_consistent(lso_left.token, lso_left_owner_token)
         set lso_right_tokens_ok to lock_status_tokens_consistent(lso_right.token, lso_right_owner_token)
         set lso_left_start_ok to lock_start_marker_valid(lso_left.start)
@@ -10548,63 +11386,155 @@ module AppGit
         give back to_text(floor(lgpt_pid)) + ":" + lgpt_start
     end
 
+    to lock_guard_close_handles(lgch_guard)
+        if not is_record(lgch_guard) then
+            give back nothing
+        end
+        if lgch_guard.file_handle is not nothing then
+            set lgch_handle to lgch_guard.file_handle
+            try
+                files.close(lgch_handle)
+            catch error
+            end
+        end
+        if is_record(lgch_guard.anchor) then
+            descriptor_anchor_close(lgch_guard.anchor)
+        end
+        give back nothing
+    end
+
     to lock_guard_begin(lgb_repo)
         // Serialize every lock-file compare/remove/replace transaction across
         // cooperating processes with a kernel advisory flock on a dedicated
-        // guard path. The guard is separate from the lock payload so atomic
-        // quarantine renames never change the locked inode. Reentrant calls
-        // from the same process recognize their own process:start token.
+        // guard path derived strictly from the canonical repository lock
+        // namespace. The guard payload is installed atomically with
+        // files.create_exclusive through a pinned parent directory descriptor
+        // (/proc/self/fd/N), so both ancestor swaps and final-component
+        // symlink swaps cannot redirect guard writes, and the installed file
+        // is verified through the opened descriptor before trusting it.
+        // Contents are never trusted for reentrancy:
+        // every acquisition installs a fresh CSPRNG token and verifies that
+        // exact inode before returning a non-reentrant guard handle.
         if not is_record(lgb_repo) then
             give back {ok: no, path: "", token: "", reentrant: no, message: "Lock guard requires a repository record."}
         end
-        set lgb_root_problem to trusted_repository_root_problem(lgb_repo.root)
-        if lgb_root_problem is not "" then
-            give back {ok: no, path: "", token: "", reentrant: no, message: lgb_root_problem}
+        set lgb_ctx to lock_repo_context(lgb_repo, yes)
+        if lgb_ctx.ok is no then
+            give back {ok: no, path: "", token: "", reentrant: no, message: lgb_ctx.message}
         end
-        set lgb_path to lock_guard_path(lgb_repo.lock_path)
+        set lgb_path to lock_guard_path(lgb_ctx.lock_path)
         if lgb_path is "" then
             give back {ok: no, path: "", token: "", reentrant: no, message: "Lock guard path is invalid."}
+        end
+        set lgb_gate to lock_path_mutation_gate(lgb_repo, lgb_path)
+        if lgb_gate.ok is no then
+            give back {ok: no, path: "", token: "", reentrant: no, message: lgb_gate.message}
         end
         if path_appears_symlink(lgb_path, nothing) or path_has_symlink_ancestor(lgb_path) then
             give back {ok: no, path: "", token: "", reentrant: no, message: "Refusing lock guard through a symlinked path: " + lgb_path}
         end
-        set lgb_token to lock_guard_process_token()
-        if lgb_token is "" then
-            give back {ok: no, path: "", token: "", reentrant: no, message: "Cannot establish a process identity for the lock mutation guard."}
+        set lgb_name_result to path.filename(lgb_path)
+        if lgb_name_result is nothing then
+            give back {ok: no, path: "", token: "", reentrant: no, message: "Lock guard path is invalid."}
         end
+        set lgb_name to to_text(lgb_name_result)
+        set lgb_anchor to descriptor_anchor_open(lgb_gate.parent.real)
+        if lgb_anchor.ok is no then
+            give back {ok: no, path: "", token: "", reentrant: no, message: "Cannot anchor lock guard parent: " + lgb_anchor.message}
+        end
+        set lgb_anchored to lgb_anchor.fd_path + "/" + lgb_name
+        set lgb_canonical_guard to join_path(lgb_gate.parent.real, lgb_name)
+        set lgb_token_result to new_lock_token_checked(lgb_ctx.lock_path)
+        if lgb_token_result.ok is no or not lock_token_valid(lgb_token_result.token) then
+            descriptor_anchor_close(lgb_anchor)
+            set lgb_token_msg to "Cannot obtain a lock guard ownership token."
+            if lgb_token_result.ok is no then
+                set lgb_token_msg to "Cannot obtain a lock guard ownership token: " + lgb_token_result.message
+            end
+            give back {ok: no, path: "", token: "", reentrant: no, message: lgb_token_msg}
+        end
+        set lgb_token to lgb_token_result.token
         set lgb_attempts to 0
         while lgb_attempts < 200
+            if lock_mutation_gate_unchanged(lgb_gate, lgb_path) is no then
+                descriptor_anchor_close(lgb_anchor)
+                give back {ok: no, path: "", token: "", reentrant: no, message: "Lock guard ancestor chain changed before acquisition: " + lgb_path}
+            end
             set lgb_acquired to no
             try
-                if files.try_lock(lgb_path) is yes then
+                // O_CREAT|O_EXCL relative to the pinned parent descriptor
+                // atomically creates a fresh regular guard file and never
+                // follows a final-component symlink, so a leaf swap cannot
+                // redirect the token write to another file.
+                if files.create_exclusive(lgb_anchored, lgb_token) is yes then
                     set lgb_acquired to yes
                 end
             catch error
                 set lgb_acquired to no
             end
             if lgb_acquired is yes then
-                set lgb_written to no
+                set lgb_handle to nothing
+                set lgb_fd_path to ""
+                set lgb_installed_ok to no
                 try
-                    files.write(lgb_path, lgb_token)
-                    set lgb_written to yes
+                    set lgb_handle to files.open_lines(lgb_anchored)
                 catch error
-                    set lgb_written to no
+                    set lgb_handle to nothing
                 end
-                if lgb_written is yes then
-                    set lgb_check to read_regular_file_bounded(lgb_path, 256)
-                    if lgb_check.ok is yes and lgb_check.text is lgb_token then
-                        give back {ok: yes, path: lgb_path, token: lgb_token, reentrant: no, message: ""}
+                if lgb_handle is not nothing then
+                    set lgb_fd_entry to -1
+                    for each lgb_entry in path.list("/proc/self/fd")
+                        try
+                            set lgb_link to to_text(path.readlink("/proc/self/fd/" + to_text(lgb_entry)))
+                            if lgb_link is lgb_canonical_guard then
+                                if lgb_fd_path is "" then
+                                    set lgb_fd_path to "/proc/self/fd/" + to_text(lgb_entry)
+                                    set lgb_fd_entry to lgb_entry
+                                else if lgb_entry > lgb_fd_entry then
+                                    set lgb_fd_path to "/proc/self/fd/" + to_text(lgb_entry)
+                                    set lgb_fd_entry to lgb_entry
+                                end
+                            end
+                        catch error
+                        end
                     end
                 end
-            else if files.exists(lgb_path) then
-                set lgb_seen to read_regular_file_bounded(lgb_path, 256)
-                if lgb_seen.ok is yes and lgb_seen.text is lgb_token then
-                    give back {ok: yes, path: lgb_path, token: lgb_token, reentrant: yes, message: ""}
+                if lgb_fd_path is not "" then
+                    set lgb_installed_stat to path_lstat_safe(lgb_path)
+                    set lgb_anchored_stat to path_lstat_safe(lgb_anchored)
+                    if lgb_installed_stat is not nothing and lgb_anchored_stat is not nothing and lgb_installed_stat.is_symlink is no and lgb_anchored_stat.is_symlink is no and path_stat_is_regular_file(lgb_installed_stat) is yes and path_stat_is_regular_file(lgb_anchored_stat) is yes and path_same_file_safe(lgb_fd_path, lgb_path) is yes and path_same_file_safe(lgb_fd_path, lgb_anchored) is yes and lock_mutation_gate_unchanged(lgb_gate, lgb_path) is yes then
+                        set lgb_check_text to ""
+                        try
+                            set lgb_check_text to files.read(lgb_fd_path)
+                        catch error
+                            set lgb_check_text to ""
+                        end
+                        if text_exceeds_bytes(lgb_check_text, 256) is no and constant_time_text_equal(lgb_check_text, lgb_token) is yes then
+                            set lgb_installed_ok to yes
+                        end
+                    end
+                end
+                if lgb_installed_ok is yes then
+                    give back {ok: yes, path: lgb_path, token: lgb_token, reentrant: no, message: "", name: lgb_name, anchor: lgb_anchor, file_handle: lgb_handle, file_fd_path: lgb_fd_path, gate: lgb_gate}
+                end
+                if lgb_handle is not nothing then
+                    try
+                        files.close(lgb_handle)
+                    catch error
+                    end
+                end
+                // Our attempted acquisition could not be verified; remove the
+                // guard only through the pinned parent descriptor.
+                set lgb_removed to anchored_remove_name(lgb_anchor, lgb_name)
+                if lgb_removed.ok is no or lgb_removed.removed is no then
+                    descriptor_anchor_close(lgb_anchor)
+                    give back {ok: no, path: "", token: "", reentrant: no, message: "Cannot initialize lock guard path: " + lgb_path}
                 end
             end
             set lgb_attempts to lgb_attempts + 1
             time.sleep(0.002)
         end
+        descriptor_anchor_close(lgb_anchor)
         give back {ok: no, path: "", token: "", reentrant: no, message: "Cannot acquire lock mutation guard: another process is mutating the lock namespace."}
     end
 
@@ -10613,24 +11543,67 @@ module AppGit
             give back {ok: yes, message: ""}
         end
         if lge_guard.reentrant is yes then
+            // Defensive compatibility: new guards never mark reentrant.
             give back {ok: yes, message: ""}
         end
-        if not is_text(lge_guard.path) or lge_guard.path is "" or not is_text(lge_guard.token) then
+        if not is_text(lge_guard.path) or lge_guard.path is "" or not is_text(lge_guard.token) or not is_text(lge_guard.name) or lge_guard.name is "" or not is_text(lge_guard.file_fd_path) or lge_guard.file_fd_path is "" then
+            lock_guard_close_handles(lge_guard)
             give back {ok: no, message: "Lock guard handle is invalid."}
         end
+        if not is_record(lge_guard.gate) then
+            lock_guard_close_handles(lge_guard)
+            give back {ok: no, message: "Lock guard ancestor chain changed before release."}
+        end
+        if lock_mutation_gate_unchanged(lge_guard.gate, lge_guard.path) is no then
+            lock_guard_close_handles(lge_guard)
+            give back {ok: no, message: "Lock guard ancestor chain changed before release."}
+        end
         if path_appears_symlink(lge_guard.path, nothing) or path_has_symlink_ancestor(lge_guard.path) then
+            lock_guard_close_handles(lge_guard)
             give back {ok: no, message: "Lock guard path became unsafe: " + lge_guard.path}
         end
-        set lge_check to read_regular_file_bounded(lge_guard.path, 256)
-        if lge_check.ok is no or lge_check.text is not lge_guard.token then
-            give back {ok: no, message: "Lock guard ownership changed before release."}
+        if not is_record(lge_guard.anchor) or lge_guard.anchor.ok is not yes then
+            lock_guard_close_handles(lge_guard)
+            give back {ok: no, message: "Lock guard parent descriptor is invalid."}
         end
+        if not is_text(lge_guard.anchor.fd_path) or not is_text(lge_guard.anchor.dir) then
+            lock_guard_close_handles(lge_guard)
+            give back {ok: no, message: "Lock guard parent descriptor is invalid."}
+        end
+        if path_realpath_safe(lge_guard.anchor.fd_path) is not lge_guard.anchor.dir then
+            lock_guard_close_handles(lge_guard)
+            give back {ok: no, message: "Lock guard parent descriptor identity changed before release."}
+        end
+        if not path_entry_exists(lge_guard.path) then
+            lock_guard_close_handles(lge_guard)
+            give back {ok: no, message: "Lock guard path disappeared before release."}
+        end
+        set lge_stat to path_lstat_safe(lge_guard.path)
+        if lge_stat is nothing or path_stat_is_regular_file(lge_stat) is no then
+            lock_guard_close_handles(lge_guard)
+            give back {ok: no, message: "Lock guard path is no longer a regular file."}
+        end
+        set lge_anchored_path to lge_guard.anchor.fd_path + "/" + lge_guard.name
+        if path_same_file_safe(lge_guard.file_fd_path, lge_guard.path) is no or path_same_file_safe(lge_guard.file_fd_path, lge_anchored_path) is no then
+            lock_guard_close_handles(lge_guard)
+            give back {ok: no, message: "Lock guard ownership identity changed before release."}
+        end
+        set lge_check_text to ""
         try
-            files.delete(lge_guard.path)
+            set lge_check_text to files.read(lge_guard.file_fd_path)
         catch error
-            give back {ok: no, message: "Cannot release lock guard: " + lge_guard.path}
+            set lge_check_text to ""
         end
-        give back {ok: yes, message: ""}
+        if text_exceeds_bytes(lge_check_text, 256) is no and constant_time_text_equal(lge_check_text, lge_guard.token) is yes then
+            set lge_removed to anchored_remove_name(lge_guard.anchor, lge_guard.name)
+            lock_guard_close_handles(lge_guard)
+            if lge_removed.ok is no or lge_removed.removed is no then
+                give back {ok: no, message: "Cannot release lock guard: " + lge_guard.path}
+            end
+            give back {ok: yes, message: ""}
+        end
+        lock_guard_close_handles(lge_guard)
+        give back {ok: no, message: "Lock guard ownership changed before release."}
     end
 
     to acquire_lock_aged_locked(acl_repo, acl_stale_age)
@@ -10641,10 +11614,10 @@ module AppGit
         set acl_stale_age to acl_age_check.age
         set acl_status to lock_status(acl_repo, acl_stale_age)
         if acl_status.exists is yes then
-            if acl_status.valid is yes and acl_status.stale is yes then
+            if acl_status.valid is yes and acl_status.stale is yes and lock_token_valid(acl_status.token) and acl_status.start is not "" then
                 // Re-read to narrow TOCTOU: only take over if the same stale lock is still present.
                 set acl_recheck to lock_status(acl_repo, acl_stale_age)
-                if acl_recheck.exists is yes and acl_recheck.valid is yes and acl_recheck.stale is yes and acl_recheck.start is not "" and acl_status.start is not "" and lock_status_same_owner(acl_recheck, acl_status) then
+                if acl_recheck.exists is yes and acl_recheck.valid is yes and acl_recheck.stale is yes and acl_recheck.start is not "" and lock_token_valid(acl_recheck.token) and acl_status.start is not "" and lock_status_same_owner(acl_recheck, acl_status) then
                     // Atomically isolate the lock before validating its payload.
                     // Never unlink the live path directly: a concurrent owner
                     // could have replaced it between the recheck and unlink.
@@ -10659,8 +11632,7 @@ module AppGit
                         end
                         give back {ok: no, stale: no, token: "", message: "Cannot isolate stale lock: " + acl_move.message}
                     end
-                    set acl_hold_repo to {root: acl_repo.root, work_tree: acl_repo.work_tree, base: acl_repo.base, objects_path: acl_repo.objects_path, refs_path: acl_repo.refs_path, head_path: acl_repo.head_path, index_path: acl_repo.index_path, lock_path: acl_hold, object_index_path: acl_repo.object_index_path}
-                    set acl_held to lock_status(acl_hold_repo, acl_stale_age)
+                    set acl_held to lock_hold_status_with_proc(acl_repo, acl_hold, acl_stale_age, "/proc")
                     set acl_held_matches to no
                     if acl_held.exists is yes and acl_held.valid is yes and acl_held.stale is yes and acl_held.start is not "" and acl_status.start is not "" and lock_status_same_owner(acl_held, acl_status) then
                         set acl_held_matches to yes
@@ -10753,6 +11725,7 @@ module AppGit
     end
 
     to acquire_lock_aged(acl_repo, acl_stale_age)
+        set acl_repo to canonicalize_lock_repo(acl_repo)
         set acl_guard to lock_guard_begin(acl_repo)
         if acl_guard.ok is no then
             give back {ok: no, stale: no, token: "", message: acl_guard.message}
@@ -10880,7 +11853,7 @@ module AppGit
             if rsl_status.stale is no then
                 give back {ok: no, removed: no, message: "Refusing to remove an active lock owned by pid " + to_text(rsl_status.pid) + "."}
             end
-            set rsl_removed to remove_lock_if_token_matches(rsl_repo, rsl_repo.lock_path, rsl_status.token)
+            set rsl_removed to remove_lock_if_token_matches_locked(rsl_repo, rsl_repo.lock_path, rsl_status.token)
             if rsl_removed.ok is no then
                 give back {ok: no, removed: no, message: rsl_removed.message}
             end
@@ -10987,7 +11960,7 @@ module AppGit
             give back {ok: no, removed: no, message: "Lock is owned by another process; refusing to release it."}
         end
         // Re-verify owner identity before removal and remove only if the same token is still present.
-        set rlo_removed to remove_lock_if_token_matches(rlo_repo, rlo_repo.lock_path, rlo_token)
+        set rlo_removed to remove_lock_if_token_matches_locked(rlo_repo, rlo_repo.lock_path, rlo_token)
         if rlo_removed.ok is no then
             give back rlo_removed
         end
@@ -11041,6 +12014,7 @@ module AppGit
     // ---- cooperative mutation guards ----------------------------------------
 
     to mutation_begin(mbg_repo)
+        set mbg_repo to canonicalize_lock_repo(mbg_repo)
         set mbg_status to lock_status(mbg_repo, 0)
         if mbg_status.exists is no then
             set mbg_acquired to acquire_lock(mbg_repo)
@@ -11082,6 +12056,7 @@ module AppGit
     end
 
     to mutation_finish(mfn_repo, mfn_guard, mfn_result)
+        set mfn_repo to canonicalize_lock_repo(mfn_repo)
         if mfn_guard.owned is no then
             give back mfn_result
         end
@@ -11100,6 +12075,206 @@ module AppGit
         end
         give back mfn_result
     end
+
+    to metadata_repo_for_path(mrp_path)
+        // Recognize repository metadata paths from both root layouts:
+        // <root>/.app-git-* when root is an existing directory, and
+        // <root>.app-git-* when the root spelling is not a directory. Returns
+        // the derivation of store_paths() so callers share one path policy.
+        if not is_text(mrp_path) or mrp_path is "" then
+            give back nothing
+        end
+        set mrp_name_result to path.filename(mrp_path)
+        set mrp_parent_result to path.parent(mrp_path)
+        if mrp_name_result is nothing or mrp_parent_result is nothing then
+            give back nothing
+        end
+        set mrp_name to to_text(mrp_name_result)
+        set mrp_parent to to_text(mrp_parent_result)
+        if mrp_parent is "" then
+            set mrp_parent to "."
+        end
+        if starts_with(mrp_name, ".app-git") then
+            give back store_paths(mrp_parent)
+        end
+        set mrp_pos to text.index_of(mrp_name, ".app-git")
+        if mrp_pos is not nothing then
+            if mrp_pos > 0 then
+                set mrp_prefix to text.slice(mrp_name, 0, mrp_pos)
+                if mrp_prefix is not "" then
+                    give back store_paths(join_path(mrp_parent, mrp_prefix))
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to current_process_owns_repo_lock(cpo_repo)
+        set cpo_status to lock_status(cpo_repo, 0)
+        if cpo_status.exists is not yes or cpo_status.valid is not yes then
+            give back no
+        end
+        set cpo_pid to current_pid("/proc")
+        if not valid_positive_integer(cpo_pid) or cpo_pid is FALLBACK_LOCK_PID then
+            give back no
+        end
+        if cpo_status.pid is not cpo_pid then
+            give back no
+        end
+        set cpo_start to process_start_time(cpo_pid)
+        if cpo_start is "" or cpo_status.start is not cpo_start then
+            give back no
+        end
+        if not lock_token_valid(cpo_status.token) then
+            give back no
+        end
+        give back yes
+    end
+
+    to metadata_write_guard_problem(mwg_path)
+        set mwg_repo to metadata_repo_for_path(mwg_path)
+        if mwg_repo is nothing then
+            give back ""
+        end
+        if current_process_owns_repo_lock(mwg_repo) is yes then
+            give back ""
+        end
+        give back "Repository metadata mutation requires the cooperative repository lock: " + mwg_path
+    end
+
+    to mutation_begin_current_process(mbcp_repo)
+        set mbcp_repo to canonicalize_lock_repo(mbcp_repo)
+        // For repository entry points that create a brand new lock namespace
+        // (init) or are invoked by a CLI caller that already holds this
+        // process's lease on a separate record. Reuses a current-process lock
+        // without claiming ownership, otherwise acquires and releases its own.
+        set mbcp_status to lock_status(mbcp_repo, 0)
+        if mbcp_status.exists is no then
+            set mbcp_acquired to acquire_lock(mbcp_repo)
+            if mbcp_acquired.ok is no then
+                give back {ok: no, owned: no, token: "", message: mbcp_acquired.message}
+            end
+            give back {ok: yes, owned: yes, token: mbcp_acquired.token, message: ""}
+        end
+        if current_process_owns_repo_lock(mbcp_repo) is yes then
+            give back {ok: yes, owned: no, token: mbcp_status.token, message: ""}
+        end
+        if mbcp_status.valid is no then
+            give back {ok: no, owned: no, token: "", message: "Repository is locked: " + mbcp_repo.lock_path + " (unreadable lock)"}
+        end
+        give back {ok: no, owned: no, token: "", message: "Repository is locked by another process: " + mbcp_repo.lock_path}
+    end
+
+    to mutation_api_contract()
+        // Explicit public contract for module consumers. CLI commands hold one
+        // cooperative lease for the whole transaction; exported repository
+        // mutation entry points either acquire/reuse that lease through
+        // mutation_begin() or refuse metadata path mutations unless this
+        // process currently owns the repository lock.
+        give back {ok: yes, schema: "app-git-mutation-contract-v1", cli_single_lock_transactions: yes, exported_repo_mutations_locked: yes, metadata_path_guard: yes, direct_metadata_mutation_without_lock: "refused", production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", path_utility_scope: "non-metadata paths only unless current process owns the cooperative lock", locked_entry_points: ["init", "remove_repo", "repair_repo", "recover_repo", "save_refs", "ref_set", "ref_delete", "set_head", "update_head", "write_object", "write_blob", "write_tree", "write_commit", "write_object_index", "write_object_index_state", "write_index", "commit", "commit_work_tree", "checkout", "restore_tree", "restore_bundle_text", "gc_repo", "remove_lock_if_token_matches", "remove_stale_lock_aged", "refresh_lock", "release_lock_owned"], guarded_path_mutators: ["atomic_write_text", "remove_if_exists", "write_temp_verified", "temp_cleanup"], note: "Callers must not mutate repository metadata paths directly outside these APIs; metadata_write_guard_problem rejects unlocked metadata writes and deletes, and CLI dispatch keeps one cooperative lock across each mutating command."}
+    end
+
+    to atomic_write_text(awt_path, awt_text)
+        set awt_guard_problem to metadata_write_guard_problem(awt_path)
+        if awt_guard_problem is not "" then
+            give back {ok: no, committed: no, verified: no, warning: "", message: awt_guard_problem}
+        end
+        give back atomic_write_text_impl(awt_path, awt_text)
+    end
+
+
+    to temp_cleanup(tc_path)
+        set tc_guard_problem to metadata_write_guard_problem(tc_path)
+        if tc_guard_problem is not "" then
+            give back {ok: no, removed: no, message: tc_guard_problem}
+        end
+        give back temp_cleanup_impl(tc_path)
+    end
+
+    // Write a temporary file and read it back before it can be renamed into
+    // place. files.create_exclusive provides O_CREAT|O_EXCL, so a squatter can
+    // neither pre-create nor symlink the staged name; the read-back guarantees
+    // the staged payload is exactly what the caller requested.
+
+    to write_temp_verified(wtv_path, wtv_text)
+        set wtv_guard_problem to metadata_write_guard_problem(wtv_path)
+        if wtv_guard_problem is not "" then
+            give back no
+        end
+        give back write_temp_verified_impl(wtv_path, wtv_text)
+    end
+
+
+    to remove_if_exists(rie_path)
+        if not is_text(rie_path) or rie_path is "" then
+            give back no
+        end
+        if metadata_write_guard_problem(rie_path) is not "" then
+            give back no
+        end
+        if path_appears_symlink(rie_path, nothing) then
+            give back no
+        end
+        if path_has_symlink_ancestor(rie_path) then
+            give back no
+        end
+        if path_entry_exists(rie_path) then
+            set rie_stat to path_lstat_safe(rie_path)
+            if rie_stat is nothing then
+                give back no
+            end
+            if rie_stat.is_symlink is yes or rie_stat.kind is "symlink" then
+                give back no
+            end
+            if path_stat_is_regular_file(rie_stat) is no then
+                give back no
+            end
+            // Pin canonical path/parent identity before unlink and verify
+            // both parent identity and absence immediately after.
+            if path_appears_symlink(rie_path, nothing) or path_has_symlink_ancestor(rie_path) then
+                give back no
+            end
+            set rie_snap to path_snapshot_pinned(rie_path)
+            if rie_snap.ok is no then
+                give back no
+            end
+            set rie_chain_snap to path_chain_snapshot(rie_path)
+            if rie_chain_snap.ok is no or path_chain_unchanged(rie_chain_snap) is no then
+                give back no
+            end
+            if path_snapshot_unchanged(rie_snap, rie_path) is no then
+                give back no
+            end
+            set rie_name_result to path.filename(rie_path)
+            if rie_name_result is nothing then
+                give back no
+            end
+            set rie_parent_snap to path_parent_snapshot(rie_path)
+            if rie_parent_snap.ok is no then
+                give back no
+            end
+            set rie_anchor to descriptor_anchor_open(rie_parent_snap.real)
+            if rie_anchor.ok is no then
+                give back no
+            end
+            set rie_removed to anchored_remove_name(rie_anchor, to_text(rie_name_result))
+            descriptor_anchor_close(rie_anchor)
+            if rie_removed.ok is no then
+                give back no
+            end
+            if path_entry_exists(rie_path) or path_entry_exists(rie_snap.real) then
+                give back no
+            end
+            if path_parent_unchanged(rie_snap.parent, rie_path) is no or path_chain_unchanged(rie_chain_snap) is no then
+                give back no
+            end
+            if path_has_symlink_ancestor(rie_path) then
+                give back no
+            end
+        end
+        give back yes
+    end
+
 
     // ---- repository lifecycle ----------------------------------------------
 
@@ -11397,7 +12572,7 @@ module AppGit
         give back irc_failures
     end
 
-    to init(in_root)
+    to init_unlocked(in_root)
         if not is_text(in_root) then
             give back {ok: no, repo: nothing, created: no, message: "Repository root must be text."}
         end
@@ -11443,6 +12618,27 @@ module AppGit
             end
         end
         give back {ok: yes, repo: in_paths, created: in_created, message: ""}
+    end
+
+    to init(in_root)
+        if not is_text(in_root) then
+            give back init_unlocked(in_root)
+        end
+        if trim(in_root) is "" then
+            give back init_unlocked(in_root)
+        end
+        set in_wrap_paths to store_paths(in_root)
+        set in_wrap_safe to metadata_path_safe(in_wrap_paths)
+        if in_wrap_safe.ok is no then
+            give back init_unlocked(in_root)
+        end
+        set in_wrap_guard to mutation_begin_current_process(in_wrap_paths)
+        if in_wrap_guard.ok is no then
+            give back {ok: no, repo: nothing, created: no, message: in_wrap_guard.message}
+        end
+        set in_wrap_paths.write_token to in_wrap_guard.token
+        set in_wrap_result to init_unlocked(in_root)
+        give back mutation_finish(in_wrap_paths, in_wrap_guard, in_wrap_result)
     end
 
     to repo_exists(rpe_root)
@@ -11633,7 +12829,7 @@ module AppGit
                     set hbm_i to hbm_i + 1 + hbm_need
                 end
             end
-            if hbm_cp >= 0 and codepoint_in_ranges(hbm_cp, hbm_ranges) then
+            if hbm_cp >= 0 and codepoint_in_ranges_trusted(hbm_cp, hbm_ranges) then
                 if hbm_base < 0 then
                     give back yes
                 end
@@ -12782,38 +13978,118 @@ module AppGit
         give back {ok: yes, entry: nte_normalized, message: ""}
     end
 
+    to bundle_canonical_object(bco_obj)
+        if not is_record(bco_obj) then
+            give back nothing
+        end
+        if not is_text(bco_obj.type) then
+            give back nothing
+        end
+        if bco_obj.type is OBJECT_BLOB then
+            if not is_text(bco_obj.content) then
+                give back nothing
+            end
+            give back {type: OBJECT_BLOB, content: bco_obj.content}
+        end
+        if bco_obj.type is OBJECT_TREE then
+            if not is_list(bco_obj.entries) then
+                give back nothing
+            end
+            set bco_entries to []
+            for each bco_entry in bco_obj.entries
+                if not is_record(bco_entry) then
+                    give back nothing
+                end
+                if not is_text(bco_entry.mode) or not is_text(bco_entry.name) or not is_text(bco_entry.id) then
+                    give back nothing
+                end
+                append("bco_entries", {mode: bco_entry.mode, name: bco_entry.name, id: bco_entry.id})
+            end
+            give back {type: OBJECT_TREE, entries: bco_entries}
+        end
+        if bco_obj.type is OBJECT_COMMIT then
+            if not is_text(bco_obj.tree) or not is_list(bco_obj.parents) or not is_text(bco_obj.message) then
+                give back nothing
+            end
+            if not is_record(bco_obj.author) or not is_record(bco_obj.committer) then
+                give back nothing
+            end
+            set bco_parents to []
+            for each bco_parent in bco_obj.parents
+                if not is_text(bco_parent) then
+                    give back nothing
+                end
+                append("bco_parents", bco_parent)
+            end
+            set bco_author to {name: bco_obj.author.name, email: bco_obj.author.email, time: bco_obj.author.time}
+            set bco_committer to {name: bco_obj.committer.name, email: bco_obj.committer.email, time: bco_obj.committer.time}
+            give back {type: OBJECT_COMMIT, tree: bco_obj.tree, parents: bco_parents, author: bco_author, committer: bco_committer, message: bco_obj.message}
+        end
+        give back nothing
+    end
+
     to parse_object_line(pol_line)
         if not is_text(pol_line) or trim(pol_line) is "" then
-            give back {ok: no, id: "", obj: nothing, message: "blank object line"}
+            give back {ok: no, id: "", obj: nothing, canonical: nothing, canonical_line: "", message: "blank object line"}
         end
         if text_exceeds_bytes(pol_line, MAX_OBJECT_RECORD_BYTES) then
-            give back {ok: no, id: "", obj: nothing, message: "object record exceeds the maximum size"}
+            give back {ok: no, id: "", obj: nothing, canonical: nothing, canonical_line: "", message: "object record exceeds the maximum size"}
         end
         set pol_separator to text.index_of(pol_line, " ")
         if pol_separator is nothing then
-            give back {ok: no, id: "", obj: nothing, message: "object line has no separator"}
+            give back {ok: no, id: "", obj: nothing, canonical: nothing, canonical_line: "", message: "object line has no separator"}
         end
         if pol_separator is 0 then
-            give back {ok: no, id: "", obj: nothing, message: "object line has an empty id"}
+            give back {ok: no, id: "", obj: nothing, canonical: nothing, canonical_line: "", message: "object line has an empty id"}
         end
         set pol_id to text.slice(pol_line, 0, pol_separator)
         set pol_json to text.slice(pol_line, pol_separator + 1, length(pol_line) - pol_separator - 1)
+        // Fast path for canonical compact object records produced by
+        // json.stringify (the normal on-disk and bundle format). Native JSON
+        // decoding is followed by full schema validation, canonical-object
+        // normalization, content-id verification and exact reserialization
+        // equality; any mismatch or parse error falls through to the bounded
+        // preflight and detailed diagnostics below. Only byte-identical
+        // canonical output is accepted here, so malformed, duplicate-key,
+        // escaped-noncanonical or extra-field records still take the strict
+        // preflight path and are rejected there or by bundle canonicality.
+        if starts_with(pol_json, "{\"type\": ") then
+            set pol_fast_obj to nothing
+            try
+                set pol_fast_obj to json.parse(pol_json)
+            catch error
+                set pol_fast_obj to nothing
+            end
+            if is_record(pol_fast_obj) then
+                set pol_fast_checked to object_valid(pol_fast_obj)
+                if pol_fast_checked.ok is yes then
+                    set pol_fast_canonical to bundle_canonical_object(pol_fast_obj)
+                    if pol_fast_canonical is not nothing then
+                        if json.stringify(pol_fast_canonical) is pol_json then
+                            if object_id(pol_fast_canonical) is pol_id then
+                                give back {ok: yes, id: pol_id, obj: pol_fast_obj, canonical: pol_fast_canonical, canonical_line: pol_line, message: ""}
+                            end
+                        end
+                    end
+                end
+            end
+        end
         set pol_parsed to json_parse_bounded(pol_json, MAX_OBJECT_RECORD_BYTES)
         if pol_parsed.ok is no then
-            give back {ok: no, id: "", obj: nothing, message: "object line is not valid JSON: " + pol_parsed.message}
+            give back {ok: no, id: "", obj: nothing, canonical: nothing, canonical_line: "", message: "object line is not valid JSON: " + pol_parsed.message}
         end
         set pol_object to pol_parsed.value
         set pol_checked to object_valid(pol_object)
         if pol_checked.ok is no then
-            give back {ok: no, id: "", obj: nothing, message: pol_checked.message}
+            give back {ok: no, id: "", obj: nothing, canonical: nothing, canonical_line: "", message: pol_checked.message}
         end
         if object_id(pol_object) is not pol_id then
-            give back {ok: no, id: "", obj: nothing, message: "object id does not match its content"}
+            give back {ok: no, id: "", obj: nothing, canonical: nothing, canonical_line: "", message: "object id does not match its content"}
         end
-        give back {ok: yes, id: pol_id, obj: pol_object, message: ""}
+        give back {ok: yes, id: pol_id, obj: pol_object, canonical: nothing, canonical_line: "", message: ""}
     end
 
-    to write_object_index_state(wois_repo, wois_ids, wois_length, wois_offsets)
+    to write_object_index_state_unlocked(wois_repo, wois_ids, wois_length, wois_offsets)
         // Append-only text index: "<id> <offset> <length>" per object.
         // Offsets/lengths are UTF-8 byte offsets into the object database so
         // lookups remain correct after multibyte records. Validate offsets
@@ -12899,6 +14175,16 @@ module AppGit
         give back {ok: yes, ids: wois_ids, message: ""}
     end
 
+    to write_object_index_state(wois_repo, wois_ids, wois_length, wois_offsets)
+        set wois_guard to mutation_begin(wois_repo)
+        if wois_guard.ok is no then
+            give back {ok: no, ids: wois_ids, message: wois_guard.message}
+        end
+        set wois_repo.write_token to wois_guard.token
+        set wois_result to write_object_index_state_unlocked(wois_repo, wois_ids, wois_length, wois_offsets)
+        give back mutation_finish(wois_repo, wois_guard, wois_result)
+    end
+
     to object_db_layout(odl_raw)
         // Walk the raw database once and return absolute UTF-8 byte
         // offsets/lengths for every parseable record, in file order. Used to
@@ -12937,7 +14223,7 @@ module AppGit
         give back {ids: odl_ids, offsets: odl_offsets, lengths: odl_lengths}
     end
 
-    to write_object_index(woi_repo, woi_ids)
+    to write_object_index_unlocked(woi_repo, woi_ids)
         // Rebuild a complete index when the object database is available so
         // readers keep using offset lookups; otherwise fall back to a plain id
         // list that still lets the reader validate and scan.
@@ -12971,6 +14257,16 @@ module AppGit
             give back write_object_index_state(woi_repo, woi_ids, text_byte_length(woi_raw), woi_layout.offsets)
         end
         give back write_object_index_state(woi_repo, woi_ids, 0, [])
+    end
+
+    to write_object_index(woi_repo, woi_ids)
+        set woi_guard to mutation_begin(woi_repo)
+        if woi_guard.ok is no then
+            give back {ok: no, ids: woi_ids, message: woi_guard.message}
+        end
+        set woi_repo.write_token to woi_guard.token
+        set woi_result to write_object_index_unlocked(woi_repo, woi_ids)
+        give back mutation_finish(woi_repo, woi_guard, woi_result)
     end
 
     to object_index_id_valid(oiiv_id)
@@ -14651,8 +15947,7 @@ module AppGit
             end
             give back {ok: no, token: "", time: 0, message: "Cannot isolate lock for refresh: " + rfl_move.message}
         end
-        set rfl_hold_repo to {root: rfl_repo.root, work_tree: rfl_repo.work_tree, base: rfl_repo.base, objects_path: rfl_repo.objects_path, refs_path: rfl_repo.refs_path, head_path: rfl_repo.head_path, index_path: rfl_repo.index_path, lock_path: rfl_hold, object_index_path: rfl_repo.object_index_path}
-        set rfl_held to lock_status(rfl_hold_repo, 0)
+        set rfl_held to lock_hold_status_with_proc(rfl_repo, rfl_hold, 0, "/proc")
         set rfl_held_owned to no
         if rfl_held.exists is yes and rfl_held.valid is yes and lock_token_valid(rfl_held.token) and constant_time_text_equal(rfl_held.token, rfl_token) and rfl_held.pid is rfl_status.pid then
             set rfl_held_owned to yes
@@ -15323,7 +16618,59 @@ module AppGit
         if trim(rid_text) is "" then
             give back {ok: yes, entries: [], message: ""}
         end
-        set rid_parsed_result to json_parse_bounded(rid_text, MAX_INDEX_BYTES)
+        // Canonical fast path for large indexes written by json.stringify:
+        // no backslash escapes, native parse succeeds and reserializes byte
+        // identically (which rules out duplicate keys, noncanonical escapes,
+        // raw controls, BOM and extra whitespace), and bare numeric tokens
+        // outside strings still pass the bounded safe-number check. Anything
+        // else falls through to the strict structural preflight below.
+        set rid_parsed_result to nothing
+        if not contains(rid_text, "\\") then
+            set rid_fast_parsed to nothing
+            set rid_fast_ok to no
+            try
+                set rid_fast_parsed to json.parse(rid_text)
+                set rid_fast_ok to yes
+            catch error
+                set rid_fast_ok to no
+            end
+            if rid_fast_ok is yes and is_list(rid_fast_parsed) then
+                if json.stringify(rid_fast_parsed) is rid_text then
+                    if has_invalid_utf8(rid_text) is no then
+                        set rid_outside to regex.replace(rid_text, "\"[^\"]*\"", "")
+                        if json_bare_number_problem(rid_outside) is "" then
+                            set rid_delims to regex.replace(rid_outside, "[^\\[\\]{}]+", "")
+                            set rid_depth_ok to yes
+                            if text_byte_length(rid_delims) > MAX_JSON_DELIMITERS then
+                                set rid_depth_ok to no
+                            else
+                                set rid_depth to 0
+                                set rid_delims_bytes to bytes_from_text(rid_delims)
+                                set rid_di to 0
+                                while rid_di < length(rid_delims_bytes)
+                                    set rid_db to rid_delims_bytes[rid_di]
+                                    if rid_db is 91 or rid_db is 123 then
+                                        set rid_depth to rid_depth + 1
+                                        if rid_depth > MAX_JSON_DEPTH then
+                                            set rid_depth_ok to no
+                                        end
+                                    else
+                                        set rid_depth to rid_depth - 1
+                                    end
+                                    set rid_di to rid_di + 1
+                                end
+                            end
+                            if rid_depth_ok is yes then
+                                set rid_parsed_result to {ok: yes, value: rid_fast_parsed, message: ""}
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if rid_parsed_result is nothing then
+            set rid_parsed_result to json_parse_bounded(rid_text, MAX_INDEX_BYTES)
+        end
         if rid_parsed_result.ok is no then
             give back {ok: no, entries: [], message: "Index is not valid JSON: " + rid_parsed_result.message}
         end
@@ -15412,13 +16759,178 @@ module AppGit
         give back yes
     end
 
+    to descriptor_child_dir_open(dcd_parent, dcd_name, dcd_expected_real)
+        // Open a child directory relative to an already pinned parent
+        // directory descriptor. The child handle is verified to resolve to
+        // the canonical expected sibling path inside the pinned parent, so an
+        // ancestor or intermediate directory swap cannot redirect traversal
+        // outside the work tree even transiently.
+        if not is_record(dcd_parent) or dcd_parent.ok is not yes then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Parent directory anchor is invalid."}
+        end
+        if not is_text(dcd_name) or dcd_name is "" or dcd_name is "." or dcd_name is ".." or contains(dcd_name, "/") then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Child directory name is invalid."}
+        end
+        if not is_text(dcd_expected_real) or dcd_expected_real is "" then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Expected child directory path is invalid."}
+        end
+        set dcd_anchored to dcd_parent.fd_path + "/" + dcd_name
+        set dcd_pre to path_lstat_safe(dcd_anchored)
+        if dcd_pre is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Child directory disappeared: " + dcd_expected_real}
+        end
+        if dcd_pre.is_symlink is yes or dcd_pre.kind is "symlink" or not is_text(dcd_pre.kind) or dcd_pre.kind is not "directory" then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Child path is not a real directory: " + dcd_expected_real}
+        end
+        if path_realpath_safe(dcd_anchored) is not dcd_expected_real then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Child directory identity changed while resolving: " + dcd_expected_real}
+        end
+        if path_same_file_safe(dcd_anchored, dcd_expected_real) is no then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Child directory identity changed while resolving: " + dcd_expected_real}
+        end
+        set dcd_handle to nothing
+        try
+            set dcd_handle to files.open_lines(dcd_anchored)
+        catch error
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Cannot open child directory: " + dcd_expected_real}
+        end
+        if dcd_handle is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Cannot open child directory: " + dcd_expected_real}
+        end
+        set dcd_fds to []
+        try
+            set dcd_fds to path.list("/proc/self/fd")
+        catch error
+            try
+                files.close(dcd_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Cannot inspect child directory descriptors."}
+        end
+        set dcd_fd_path to ""
+        for each dcd_entry in dcd_fds
+            set dcd_candidate to "/proc/self/fd/" + to_text(dcd_entry)
+            set dcd_match to no
+            try
+                if path_realpath_safe(dcd_candidate) is dcd_expected_real then
+                    if path_same_file_safe(dcd_candidate, dcd_expected_real) is yes then
+                        set dcd_match to yes
+                    end
+                end
+            catch error
+                set dcd_match to no
+            end
+            if dcd_match is yes then
+                set dcd_fd_path to dcd_candidate
+            end
+        end
+        if dcd_fd_path is "" then
+            try
+                files.close(dcd_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Cannot pin child directory descriptor: " + dcd_expected_real}
+        end
+        if path_realpath_safe(dcd_fd_path) is not dcd_expected_real then
+            try
+                files.close(dcd_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Pinned child directory changed identity: " + dcd_expected_real}
+        end
+        if path_same_file_safe(dcd_fd_path, dcd_expected_real) is no then
+            try
+                files.close(dcd_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Pinned child directory changed identity: " + dcd_expected_real}
+        end
+        if path_entry_exists(dcd_fd_path) is no then
+            try
+                files.close(dcd_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "Pinned child descriptor is unavailable: " + dcd_expected_real}
+        end
+        give back {ok: yes, handle: dcd_handle, fd_path: dcd_fd_path, dir: dcd_expected_real, message: ""}
+    end
+
+    to descriptor_anchored_file_read(dafr_anchor, dafr_name, dafr_max_bytes)
+        // Read one work-tree file strictly relative to its pinned parent
+        // directory descriptor. No pathname ancestor is re-walked: the open
+        // and lstat/realpath checks use /proc/self/fd/N/<name>, and the
+        // payload is read from the verified descriptor. A leaf swap to a
+        // symlink or outside file fails descriptor identity validation.
+        if not is_record(dafr_anchor) or dafr_anchor.ok is not yes then
+            give back {ok: no, text: "", message: "File parent anchor is invalid."}
+        end
+        if not is_text(dafr_name) or dafr_name is "" or dafr_name is "." or dafr_name is ".." or contains(dafr_name, "/") then
+            give back {ok: no, text: "", message: "File name is invalid."}
+        end
+        if is_safe_whole_number(dafr_max_bytes) is no or dafr_max_bytes < 0 then
+            give back {ok: no, text: "", message: "Read maximum size is invalid."}
+        end
+        set dafr_expected to join_path(dafr_anchor.dir, dafr_name)
+        set dafr_anchored to dafr_anchor.fd_path + "/" + dafr_name
+        set dafr_pre to path_lstat_safe(dafr_anchored)
+        if dafr_pre is nothing then
+            give back {ok: no, text: "", message: "Cannot read missing file: " + dafr_expected}
+        end
+        if dafr_pre.is_symlink is yes or dafr_pre.kind is "symlink" then
+            give back {ok: no, text: "", message: "Refusing symlink at anchored file: " + dafr_expected}
+        end
+        if path_stat_is_regular_file(dafr_pre) is no then
+            give back {ok: no, text: "", message: "Anchored path is not a regular file: " + dafr_expected}
+        end
+        if is_safe_whole_number(dafr_pre.size) is no or dafr_pre.size < 0 then
+            give back {ok: no, text: "", message: "Cannot determine size of file: " + dafr_expected}
+        end
+        if dafr_pre.size > dafr_max_bytes then
+            give back {ok: no, text: "", message: "Path exceeds the maximum size: " + dafr_expected}
+        end
+        if path_realpath_safe(dafr_anchored) is not dafr_expected then
+            give back {ok: no, text: "", message: "Anchored file changed identity before read: " + dafr_expected}
+        end
+        if path_same_file_safe(dafr_anchored, dafr_expected) is no then
+            give back {ok: no, text: "", message: "Anchored file changed identity before read: " + dafr_expected}
+        end
+        set dafr_read to descriptor_read_fd(dafr_anchored, dafr_expected, dafr_max_bytes, dafr_pre.size)
+        if dafr_read.ok is no then
+            give back {ok: no, text: "", message: dafr_read.message}
+        end
+        if path_realpath_safe(dafr_anchored) is not dafr_expected then
+            give back {ok: no, text: "", message: "Anchored file changed identity during read: " + dafr_expected}
+        end
+        if path_same_file_safe(dafr_anchored, dafr_expected) is no then
+            give back {ok: no, text: "", message: "Anchored file changed identity during read: " + dafr_expected}
+        end
+        set dafr_post to path_lstat_safe(dafr_anchored)
+        if dafr_post is nothing or dafr_post.is_symlink is yes or dafr_post.kind is "symlink" or path_stat_is_regular_file(dafr_post) is no then
+            give back {ok: no, text: "", message: "Anchored file changed kind during read: " + dafr_expected}
+        end
+        if is_safe_whole_number(dafr_post.size) is no or dafr_post.size is not dafr_pre.size then
+            give back {ok: no, text: "", message: "Anchored file changed size during read: " + dafr_expected}
+        end
+        set dafr_real_post to path_lstat_safe(dafr_expected)
+        if dafr_real_post is nothing or dafr_real_post.is_symlink is yes or dafr_real_post.kind is "symlink" or path_stat_is_regular_file(dafr_real_post) is no then
+            give back {ok: no, text: "", message: "Anchored file path changed kind during read: " + dafr_expected}
+        end
+        if is_safe_whole_number(dafr_real_post.size) is no or dafr_real_post.size is not dafr_pre.size then
+            give back {ok: no, text: "", message: "Anchored file path changed size during read: " + dafr_expected}
+        end
+        if text_byte_length(dafr_read.text) is not dafr_pre.size then
+            give back {ok: no, text: "", message: "Anchored file payload size mismatch: " + dafr_expected}
+        end
+        give back {ok: yes, text: dafr_read.text, message: ""}
+    end
+
     to scan_directory(scd_directory, scd_prefix, scd_files)
-        // Pin the root directory identity before listing it. Every child is
-        // classified from a single lstat and then pinned with a canonical
-        // realpath plus parent snapshot. A child whose canonical path is not
-        // exactly the expected sibling under the pinned parent is rejected, so
-        // swapping a directory or file for a symlink between checks cannot
-        // redirect traversal or reads outside the work tree.
+        // Traverse the work tree through descriptor-anchored directory handles.
+        // Each directory is opened relative to its already-pinned parent via
+        // /proc/self/fd/N, and every file is lstat/realpath/open/read/verified
+        // relative to that pinned descriptor. A transient or permanent swap of
+        // the root, an ancestor or a child to a symlink/outside directory
+        // cannot redirect traversal or leak outside bytes into scan results.
         set scd_root_snap to path_snapshot_pinned(scd_directory)
         if scd_root_snap.ok is no then
             give back {ok: no, files: scd_files, warnings: [], ignored: [], message: "Cannot list directory " + to_text(scd_directory) + ": " + scd_root_snap.message}
@@ -15426,106 +16938,120 @@ module AppGit
         if path_appears_symlink(scd_directory, nothing) then
             give back {ok: no, files: scd_files, warnings: [], ignored: [], message: "Refusing to scan symlinked work tree: " + to_text(scd_directory)}
         end
-        set scd_stack to [{dir: scd_directory, real: scd_root_snap.real, prefix: scd_prefix, depth: 0, snapshot: scd_root_snap}]
+        set scd_root_anchor to descriptor_anchor_open(scd_root_snap.real)
+        if scd_root_anchor.ok is no then
+            give back {ok: no, files: scd_files, warnings: [], ignored: [], message: "Cannot list directory " + to_text(scd_directory) + ": " + scd_root_anchor.message}
+        end
+        set scd_root_names to []
+        try
+            set scd_root_names to path.list(scd_root_anchor.fd_path)
+        catch error of Error scd_root_problem
+            descriptor_anchor_close(scd_root_anchor)
+            give back {ok: no, files: scd_files, warnings: [], ignored: [], message: "Cannot list directory " + to_text(scd_directory) + ": " + scd_root_problem.message}
+        end
+        set scd_frames to [{anchor: scd_root_anchor, prefix: scd_prefix, depth: 0, names: scd_root_names, idx: 0}]
         set scd_result to scd_files
         set scd_dir_count to 1
         set scd_total_bytes to 0
         set scd_warnings to []
         set scd_ignored to []
-        while length(scd_stack) > 0
-            set scd_item to scd_stack[length(scd_stack) - 1]
-            set scd_stack to take(scd_stack, length(scd_stack) - 1)
-            if scd_item.depth > MAX_SCAN_DEPTH then
-                give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Directory nesting exceeds the maximum depth of " + to_text(MAX_SCAN_DEPTH) + "."}
-            end
-            if path_snapshot_unchanged(scd_item.snapshot, scd_item.dir) is no then
-                give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree directory changed during scan: " + scd_item.prefix}
-            end
-            set scd_names to []
-            try
-                set scd_names to path.list(scd_item.real)
-            catch error of Error scd_problem
-                give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Cannot list directory " + scd_item.dir + ": " + scd_problem.message}
-            end
-            if path_snapshot_unchanged(scd_item.snapshot, scd_item.dir) is no then
-                give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree directory changed during scan: " + scd_item.prefix}
-            end
-            for each scd_name in scd_names
+        set scd_error to ""
+        while length(scd_frames) > 0 and scd_error is ""
+            set scd_frame to scd_frames[length(scd_frames) - 1]
+            if scd_frame.idx >= length(scd_frame.names) then
+                set scd_frames to take(scd_frames, length(scd_frames) - 1)
+                descriptor_anchor_close(scd_frame.anchor)
+            else
+                set scd_name to scd_frame.names[scd_frame.idx]
+                set scd_frame.idx to scd_frame.idx + 1
+                set scd_frames to take(scd_frames, length(scd_frames) - 1)
+                set scd_frames to push(scd_frames, scd_frame)
                 if should_ignore(scd_name) is yes then
                     if length(scd_ignored) >= MAX_SCAN_IGNORED or length(scd_ignored) + length(scd_result) + scd_dir_count >= MAX_SCAN_FILES then
-                        give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree has too many entries."}
-                    end
-                    set scd_ignored_path to scd_item.prefix + scd_name
-                    set scd_ignored to push(scd_ignored, scd_ignored_path)
-                    // Surface ignored hidden paths such as .env instead of
-                    // silently omitting them from commits, while skipping
-                    // app-git's own metadata and common VCS scaffolding.
-                    if ignored_hidden_needs_warning(scd_name) is yes and length(scd_warnings) < MAX_SCAN_WARNINGS then
-                        set scd_warnings to push(scd_warnings, "Ignored hidden path: " + scd_ignored_path)
+                        set scd_error to "Work tree has too many entries."
+                    else
+                        set scd_ignored_path to scd_frame.prefix + scd_name
+                        set scd_ignored to push(scd_ignored, scd_ignored_path)
+                        // Surface ignored hidden paths such as .env instead of
+                        // silently omitting them from commits, while skipping
+                        // app-git's own metadata and common VCS scaffolding.
+                        if ignored_hidden_needs_warning(scd_name) is yes and length(scd_warnings) < MAX_SCAN_WARNINGS then
+                            set scd_warnings to push(scd_warnings, "Ignored hidden path: " + scd_ignored_path)
+                        end
                     end
                 else
-                    set scd_full to join_path(scd_item.real, scd_name)
-                    set scd_child_stat to path_lstat_safe(scd_full)
+                    set scd_anchored to scd_frame.anchor.fd_path + "/" + scd_name
+                    set scd_child_stat to path_lstat_safe(scd_anchored)
                     if scd_child_stat is nothing then
-                        give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree entry disappeared during scan: " + scd_item.prefix + scd_name}
-                    end
-                    if scd_child_stat.is_symlink is yes or scd_child_stat.kind is "symlink" then
-                        give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Refusing to follow symlink in work tree: " + scd_item.prefix + scd_name}
-                    end
-                    if not is_text(scd_child_stat.kind) then
-                        give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Refusing to read non-regular work tree file: " + scd_item.prefix + scd_name}
-                    end
-                    if scd_child_stat.kind is "directory" then
-                        // Enforce the depth limit before pushing a child so
-                        // the stack can never exceed MAX_SCAN_DEPTH.
-                        if scd_item.depth + 1 > MAX_SCAN_DEPTH then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Directory nesting exceeds the maximum depth of " + to_text(MAX_SCAN_DEPTH) + "."}
+                        set scd_error to "Work tree entry disappeared during scan: " + scd_frame.prefix + scd_name
+                    else if scd_child_stat.is_symlink is yes or scd_child_stat.kind is "symlink" then
+                        set scd_error to "Refusing to follow symlink in work tree: " + scd_frame.prefix + scd_name
+                    else if not is_text(scd_child_stat.kind) then
+                        set scd_error to "Refusing to read non-regular work tree file: " + scd_frame.prefix + scd_name
+                    else if scd_child_stat.kind is "directory" then
+                        if scd_frame.depth + 1 > MAX_SCAN_DEPTH then
+                            set scd_error to "Directory nesting exceeds the maximum depth of " + to_text(MAX_SCAN_DEPTH) + "."
+                        else
+                            set scd_child_real to join_path(scd_frame.anchor.dir, scd_name)
+                            set scd_child_anchor to descriptor_child_dir_open(scd_frame.anchor, scd_name, scd_child_real)
+                            if scd_child_anchor.ok is no then
+                                set scd_error to "Work tree directory changed during scan: " + scd_frame.prefix + scd_name
+                            else
+                                set scd_child_names to []
+                                set scd_child_list_ok to yes
+                                try
+                                    set scd_child_names to path.list(scd_child_anchor.fd_path)
+                                catch error of Error scd_child_problem
+                                    set scd_child_list_ok to no
+                                    descriptor_anchor_close(scd_child_anchor)
+                                    set scd_error to "Cannot list directory " + scd_child_real + ": " + scd_child_problem.message
+                                end
+                                if scd_child_list_ok is yes then
+                                    set scd_dir_count to scd_dir_count + 1
+                                    if scd_dir_count + length(scd_result) + length(scd_ignored) > MAX_SCAN_FILES then
+                                        descriptor_anchor_close(scd_child_anchor)
+                                        set scd_error to "Work tree has too many entries."
+                                    else
+                                        set scd_frames to push(scd_frames, {anchor: scd_child_anchor, prefix: scd_frame.prefix + scd_name + "/", depth: scd_frame.depth + 1, names: scd_child_names, idx: 0})
+                                    end
+                                end
+                            end
                         end
-                        set scd_child_snap to path_snapshot_pinned(scd_full)
-                        if scd_child_snap.ok is no or scd_child_snap.real is not scd_full then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree directory changed during scan: " + scd_item.prefix + scd_name}
-                        end
-                        if path_same_file_safe(scd_item.real, scd_child_snap.parent.real) is no then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree directory changed during scan: " + scd_item.prefix + scd_name}
-                        end
-                        set scd_dir_count to scd_dir_count + 1
-                        if scd_dir_count + length(scd_result) + length(scd_ignored) > MAX_SCAN_FILES then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree has too many entries."}
-                        end
-                        set scd_stack to push(scd_stack, {dir: scd_full, real: scd_child_snap.real, prefix: scd_item.prefix + scd_name + "/", depth: scd_item.depth + 1, snapshot: scd_child_snap})
                     else if scd_child_stat.kind is "file" then
-                        set scd_child_snap to path_snapshot_pinned(scd_full)
-                        if scd_child_snap.ok is no or scd_child_snap.real is not scd_full then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree file changed during scan: " + scd_item.prefix + scd_name}
-                        end
-                        if path_same_file_safe(scd_item.real, scd_child_snap.parent.real) is no then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree file changed during scan: " + scd_item.prefix + scd_name}
-                        end
-                        set scd_read to read_regular_file_bounded(scd_full, MAX_OBJECT_RECORD_BYTES)
+                        set scd_read to descriptor_anchored_file_read(scd_frame.anchor, scd_name, MAX_OBJECT_RECORD_BYTES)
                         if scd_read.ok is no then
                             if contains(scd_read.message, "maximum size") then
-                                give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree file exceeds the maximum size: " + scd_item.prefix + scd_name}
+                                set scd_error to "Work tree file exceeds the maximum size: " + scd_frame.prefix + scd_name
+                            else
+                                set scd_error to "Cannot read file " + join_path(scd_frame.anchor.dir, scd_name) + ": " + scd_read.message
                             end
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Cannot read file " + scd_full + ": " + scd_read.message}
-                        end
-                        if path_snapshot_unchanged(scd_child_snap, scd_full) is no then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree file changed during scan: " + scd_item.prefix + scd_name}
-                        end
-                        set scd_content to scd_read.text
-                        set scd_file_bytes to text_byte_length(scd_content)
-                        if scd_total_bytes + scd_file_bytes > MAX_WORK_TREE_MEMORY_BYTES then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree content exceeds the maximum cumulative size of " + to_text(MAX_WORK_TREE_MEMORY_BYTES) + " bytes."}
-                        end
-                        set scd_total_bytes to scd_total_bytes + scd_file_bytes
-                        set scd_result to push(scd_result, {path: scd_item.prefix + scd_name, content: scd_content, mode: MODE_FILE})
-                        if length(scd_result) + scd_dir_count + length(scd_ignored) > MAX_SCAN_FILES then
-                            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree has too many files."}
+                        else
+                            set scd_content to scd_read.text
+                            set scd_file_bytes to text_byte_length(scd_content)
+                            if scd_total_bytes + scd_file_bytes > MAX_WORK_TREE_MEMORY_BYTES then
+                                set scd_error to "Work tree content exceeds the maximum cumulative size of " + to_text(MAX_WORK_TREE_MEMORY_BYTES) + " bytes."
+                            else
+                                set scd_total_bytes to scd_total_bytes + scd_file_bytes
+                                set scd_result to push(scd_result, {path: scd_frame.prefix + scd_name, content: scd_content, mode: MODE_FILE})
+                                if length(scd_result) + scd_dir_count + length(scd_ignored) > MAX_SCAN_FILES then
+                                    set scd_error to "Work tree has too many files."
+                                end
+                            end
                         end
                     else
-                        give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Refusing to read non-regular work tree file: " + scd_item.prefix + scd_name}
+                        set scd_error to "Refusing to read non-regular work tree file: " + scd_frame.prefix + scd_name
                     end
                 end
             end
+        end
+        if scd_error is not "" then
+            for each scd_left in scd_frames
+                descriptor_anchor_close(scd_left.anchor)
+            end
+            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: scd_error}
+        end
+        if path_snapshot_unchanged(scd_root_snap, scd_directory) is no then
+            give back {ok: no, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: "Work tree directory changed during scan: " + scd_prefix}
         end
         give back {ok: yes, files: scd_result, warnings: scd_warnings, ignored: scd_ignored, message: ""}
     end
@@ -15852,7 +17378,7 @@ module AppGit
         give back commit_work_tree(cmt_repo, cmt_message, cmt_author, cmt_timestamp)
     end
 
-    to checkout_unlocked(cko_repo, cko_id, cko_target, cko_allow_external)
+    to checkout_unlocked(cko_repo, cko_id, cko_target, cko_allow_external, cko_force)
         set cko_read to read_object(cko_repo, cko_id)
         if cko_read.ok is no then
             give back {ok: no, id: cko_id, target: "", files: 0, paths: [], entries: [], message: cko_read.message}
@@ -15930,6 +17456,7 @@ module AppGit
         end
         set cko_old_paths to []
         set cko_old_lookup to lookup_new()
+        set cko_old_entries to lookup_new()
         if cko_under_work_tree is yes then
             set cko_old_index to read_index(cko_repo)
             if cko_old_index.ok is no then
@@ -15938,6 +17465,7 @@ module AppGit
             for each cko_old_entry in cko_old_index.entries
                 set cko_old_paths to push(cko_old_paths, cko_old_entry.path)
                 set cko_old_lookup to lookup_add(cko_old_lookup, cko_old_entry.path)
+                set cko_old_entries to lookup_set(cko_old_entries, cko_old_entry.path, cko_old_entry)
             end
         end
         // Validate every file and parent directory before touching the
@@ -16007,6 +17535,17 @@ module AppGit
                         if cko_under_work_tree is no or not lookup_has(cko_old_lookup, cko_index_key) then
                             give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": refusing to overwrite untracked file: " + cko_full}
                         end
+                        set cko_old_entry to lookup_get(cko_old_entries, cko_index_key)
+                        if cko_old_entry is nothing then
+                            give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": cannot verify tracked baseline for " + cko_full}
+                        end
+                        set cko_old_blob to read_blob(cko_repo, cko_old_entry.id)
+                        if cko_old_blob.ok is no then
+                            give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": cannot read tracked baseline: " + cko_old_blob.message}
+                        end
+                        if cko_previous_read.text is not cko_old_blob.content and cko_force is no then
+                            give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": refusing to overwrite uncommitted tracked modifications in " + cko_full + " (use --force to discard)"}
+                        end
                     end
                     set cko_existed to yes
                     set cko_previous to cko_previous_read.text
@@ -16030,6 +17569,18 @@ module AppGit
         end
         for each cko_existing in cko_scan.files
             if cko_in_work_tree is yes and lookup_has(cko_old_lookup, cko_existing.path) and not lookup_has(cko_planned_lookup, cko_existing.path) then
+                set cko_stale_index_key to cko_index_prefix + cko_existing.path
+                set cko_stale_old_entry to lookup_get(cko_old_entries, cko_stale_index_key)
+                if cko_stale_old_entry is nothing then
+                    give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out: cannot verify tracked baseline for stale path " + cko_existing.path}
+                end
+                set cko_stale_old_blob to read_blob(cko_repo, cko_stale_old_entry.id)
+                if cko_stale_old_blob.ok is no then
+                    give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out: cannot read tracked baseline for stale path " + cko_existing.path + ": " + cko_stale_old_blob.message}
+                end
+                if cko_existing.content is not cko_stale_old_blob.content and cko_force is no then
+                    give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out: refusing to delete uncommitted tracked modifications in stale file " + cko_existing.path + " (use --force to discard)"}
+                end
                 set cko_stale_full to join_path(cko_destination, cko_existing.path)
                 if files.exists(cko_stale_full) and path_appears_symlink(cko_stale_full, nothing) then
                     give back {ok: no, id: cko_id, target: cko_result_target, files: 0, paths: [], entries: cko_flat.entries, message: "Refusing to remove symlink during checkout: " + cko_stale_full}
@@ -16350,18 +17901,25 @@ module AppGit
         give back {ok: yes, id: cko_id, target: cko_result_target, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: ""}
     end
 
-    to checkout_internal(cko_repo, cko_id, cko_target, cko_allow_external)
+    to checkout_internal(cko_repo, cko_id, cko_target, cko_allow_external, cko_force)
         set cko_guard to mutation_begin(cko_repo)
         if cko_guard.ok is no then
             give back {ok: no, id: cko_id, target: "", files: 0, paths: [], entries: [], message: cko_guard.message}
         end
         set cko_repo.write_token to cko_guard.token
-        set cko_result to checkout_unlocked(cko_repo, cko_id, cko_target, cko_allow_external)
+        set cko_result to checkout_unlocked(cko_repo, cko_id, cko_target, cko_allow_external, cko_force)
         give back mutation_finish(cko_repo, cko_guard, cko_result)
     end
 
     to checkout(cko_repo, cko_id, cko_target)
-        give back checkout_internal(cko_repo, cko_id, cko_target, no)
+        give back checkout_internal(cko_repo, cko_id, cko_target, no, no)
+    end
+
+    to checkout_force(cko_repo, cko_id, cko_target)
+        // Explicit force variant: discard uncommitted tracked modifications
+        // and stale tracked deletions after full validation. Normal checkout
+        // refuses them by default.
+        give back checkout_internal(cko_repo, cko_id, cko_target, no, yes)
     end
 
     to checkout_external(cko_repo, cko_id, cko_target)
@@ -16370,11 +17928,19 @@ module AppGit
         // Authorization is scoped to this call only and never persisted on
         // the caller-owned repo record, so later checkout/restore_tree calls
         // stay confined to work_tree.
-        give back checkout_internal(cko_repo, cko_id, cko_target, yes)
+        give back checkout_internal(cko_repo, cko_id, cko_target, yes, no)
+    end
+
+    to checkout_external_force(cko_repo, cko_id, cko_target)
+        give back checkout_internal(cko_repo, cko_id, cko_target, yes, yes)
     end
 
     to restore_tree(rst_repo, rst_tree_id, rst_target)
         give back checkout(rst_repo, rst_tree_id, rst_target)
+    end
+
+    to restore_tree_force(rst_repo, rst_tree_id, rst_target)
+        give back checkout_force(rst_repo, rst_tree_id, rst_target)
     end
 
     // ---- history and status ------------------------------------------------
@@ -16958,7 +18524,7 @@ module AppGit
         give back bco_count
     end
 
-    to export_bundle(exb_repo)
+    to export_bundle_snapshot(exb_repo)
         set exb_safe to metadata_path_safe(exb_repo)
         if exb_safe.ok is no then
             give back {ok: no, text: "", objects: 0, message: exb_safe.message}
@@ -17024,142 +18590,202 @@ module AppGit
     end
 
     to bundle_objects_string_oversized(bos_text)
-        // Bounded key-aware preflight for oversized bundles. Scan only a
-        // bounded prefix and accept an "objects" candidate only when it is an
-        // unescaped, top-level JSON object key followed by a string value.
-        // This avoids matching textual "objects" inside another string value
-        // and never evaluates a backtracking pattern over attacker text.
+        // Bounded key-aware preflight for oversized bundles. Scan one fixed
+        // prefix, extend escape pairs to equal-length placeholders with two
+        // native non-overlapping replaces (never a quote/escape regex), then
+        // tokenize string boundaries and structural delimiters with capped
+        // linear passes. A top-level "objects" string whose encoded byte
+        // length exceeds MAX_OBJECT_RECORD_BYTES is reported as oversized.
+        // Total scans, tokens, slices and memory are hard-capped below.
         if not is_text(bos_text) then
             give back no
         end
         set bos_scan to bos_text
-        if length(bos_scan) > MAX_JSON_SCAN_BYTES + 64 then
-            set bos_scan to text.slice(bos_scan, 0, MAX_JSON_SCAN_BYTES + 64)
+        if length(bos_scan) > MAX_BUNDLE_PREFLIGHT_BYTES then
+            set bos_scan to text.slice(bos_scan, 0, MAX_BUNDLE_PREFLIGHT_BYTES)
         end
-        set bos_cursor to 0
-        set bos_candidates to 0
-        while bos_cursor < length(bos_scan) and bos_candidates < 64
-            set bos_rest to text.slice(bos_scan, bos_cursor, length(bos_scan) - bos_cursor)
-            set bos_found to text.index_of(bos_rest, "\"objects\"")
-            if bos_found is nothing then
-                give back no
+        set bos_masked to bos_scan
+        if contains(bos_masked, "\\") then
+            set bos_masked to replace(bos_masked, "\\\\", "__")
+        end
+        if contains(bos_masked, "\\\"") then
+            set bos_masked to replace(bos_masked, "\\\"", "__")
+        end
+        set bos_quote_count to text.count(bos_masked, "\"")
+        if bos_quote_count > MAX_BUNDLE_PREFLIGHT_QUOTES then
+            give back no
+        end
+        set bos_parts to text.split(bos_masked, "\"")
+        set bos_parts_len to length(bos_parts)
+        set bos_key_name to "objects"
+        set bos_key_name_len to length(bos_key_name)
+        set bos_inside to no
+        set bos_depth to 0
+        set bos_root_object to no
+        set bos_expect_key to no
+        set bos_wait_colon to no
+        set bos_wait_value to no
+        set bos_current_key to no
+        set bos_current_value to no
+        set bos_key_match to no
+        set bos_key_len to 0
+        set bos_delim_total to 0
+        set bos_value_bytes to 0
+        set bos_i to 0
+        while bos_i < bos_parts_len
+            set bos_part to bos_parts[bos_i]
+            set bos_has_quote_after to no
+            if bos_i < bos_parts_len - 1 then
+                set bos_has_quote_after to yes
             end
-            set bos_pos to bos_cursor + bos_found
-            set bos_candidates to bos_candidates + 1
-            set bos_cursor to bos_pos + 9
-            // Reject escaped quotes inside JSON string values by checking the
-            // parity of immediately preceding backslashes.
-            set bos_pre_start to bos_pos - 64
-            if bos_pre_start < 0 then
-                set bos_pre_start to 0
-            end
-            set bos_pre_len to bos_pos - bos_pre_start
-            set bos_pre to text.slice(bos_scan, bos_pre_start, bos_pre_len)
-            set bos_escaped to no
-            if ends_with(bos_pre, "\\") then
-                if json_trailing_backslash_odd(bos_pre) is yes then
-                    set bos_escaped to yes
-                end
-            end
-            if bos_escaped is no then
-                set bos_before to text.slice(bos_scan, 0, bos_pos)
-                set bos_outside to regex.replace(bos_before, "\"([^\"\\\\]|\\\\.)*\"", "")
-                set bos_delims to regex.replace(bos_outside, "[^\\[\\]{}]+", "")
-                set bos_depth to 0
-                set bos_valid to yes
-                if length(bos_delims) > 4096 then
-                    set bos_valid to no
-                else
-                    set bos_di to 0
-                    while bos_di < length(bos_delims)
-                        set bos_dch to text.slice(bos_delims, bos_di, 1)
-                        if bos_dch is "{" or bos_dch is "[" then
-                            set bos_depth to bos_depth + 1
+            if bos_inside is yes then
+                if bos_current_value is yes then
+                    // Equal-length masking preserves the exact encoded byte
+                    // length, including escaped quotes.
+                    set bos_value_bytes to bos_value_bytes + text_byte_length(bos_part)
+                    if bos_value_bytes > MAX_OBJECT_RECORD_BYTES then
+                        give back yes
+                    end
+                    if bos_has_quote_after is yes then
+                        give back no
+                    end
+                else if bos_current_key is yes then
+                    if bos_key_match is yes then
+                        set bos_part_len to length(bos_part)
+                        if bos_key_len + bos_part_len > bos_key_name_len then
+                            set bos_key_match to no
                         else
-                            set bos_depth to bos_depth - 1
-                            if bos_depth < 0 then
-                                set bos_valid to no
+                            set bos_ki to 0
+                            while bos_ki < bos_part_len and bos_key_match is yes
+                                if text.slice(bos_part, bos_ki, 1) is not text.slice(bos_key_name, bos_key_len + bos_ki, 1) then
+                                    set bos_key_match to no
+                                end
+                                set bos_ki to bos_ki + 1
                             end
+                            set bos_key_len to bos_key_len + bos_part_len
                         end
-                        set bos_di to bos_di + 1
+                    end
+                    if bos_has_quote_after is yes then
+                        set bos_inside to no
+                        set bos_current_key to no
+                        if bos_key_match is yes and bos_key_len is bos_key_name_len then
+                            set bos_wait_colon to yes
+                        end
+                    end
+                else
+                    if bos_has_quote_after is yes then
+                        set bos_inside to no
+                        set bos_expect_key to no
+                    else
+                        give back no
                     end
                 end
-                set bos_ns to trim(bos_outside)
-                if bos_valid is yes and bos_depth is 1 and length(bos_ns) > 0 and (ends_with(bos_ns, "{") or ends_with(bos_ns, ",")) then
-                    set bos_probe to text.slice(bos_scan, bos_pos + 9, 64)
-                    set bos_p to 0
-                    while bos_p < length(bos_probe) and (text.slice(bos_probe, bos_p, 1) is " " or text.slice(bos_probe, bos_p, 1) is "\t" or text.slice(bos_probe, bos_p, 1) is "\n" or text.slice(bos_probe, bos_p, 1) is "\r")
-                        set bos_p to bos_p + 1
+            else
+                if bos_wait_colon is yes then
+                    if trim(bos_part) is ":" then
+                        set bos_wait_colon to no
+                        set bos_wait_value to yes
+                    else
+                        set bos_wait_colon to no
+                        set bos_expect_key to no
                     end
-                    if bos_p < length(bos_probe) and text.slice(bos_probe, bos_p, 1) is ":" then
-                        set bos_p to bos_p + 1
-                        while bos_p < length(bos_probe) and (text.slice(bos_probe, bos_p, 1) is " " or text.slice(bos_probe, bos_p, 1) is "\t" or text.slice(bos_probe, bos_p, 1) is "\n" or text.slice(bos_probe, bos_p, 1) is "\r")
-                            set bos_p to bos_p + 1
-                        end
-                        if bos_p < length(bos_probe) and text.slice(bos_probe, bos_p, 1) is "\"" then
-                            set bos_content_start to bos_pos + 9 + bos_p + 1
-                            set bos_window to text.slice(bos_scan, bos_content_start, MAX_OBJECT_RECORD_BYTES + 1)
-                            set bos_filtered to regex.replace(bos_window, "\\\\.", "")
-                            if text.index_of(bos_filtered, "\"") is nothing then
-                                give back yes
+                else if bos_wait_value is yes then
+                    if trim(bos_part) is not "" then
+                        set bos_wait_value to no
+                        set bos_expect_key to no
+                    end
+                else
+                    // Extract structural delimiters in source order without
+                    // regex: mark each delimiter with an impossible raw JSON
+                    // control sentinel, reject any raw sentinel, then split.
+                    if contains(bos_part, "\u0001") then
+                        give back no
+                    end
+                    set bos_delim_hits to 0
+                    if contains(bos_part, "{") then
+                        set bos_delim_hits to bos_delim_hits + text.count(bos_part, "{")
+                    end
+                    if contains(bos_part, "}") then
+                        set bos_delim_hits to bos_delim_hits + text.count(bos_part, "}")
+                    end
+                    if contains(bos_part, "[") then
+                        set bos_delim_hits to bos_delim_hits + text.count(bos_part, "[")
+                    end
+                    if contains(bos_part, "]") then
+                        set bos_delim_hits to bos_delim_hits + text.count(bos_part, "]")
+                    end
+                    if contains(bos_part, ",") then
+                        set bos_delim_hits to bos_delim_hits + text.count(bos_part, ",")
+                    end
+                    if contains(bos_part, ":") then
+                        set bos_delim_hits to bos_delim_hits + text.count(bos_part, ":")
+                    end
+                    if bos_delim_total + bos_delim_hits > MAX_JSON_DELIMITERS then
+                        give back no
+                    end
+                    if bos_delim_hits > 0 then
+                        set bos_marked to bos_part
+                        for each bos_delim_char in ["{", "}", "[", "]", ",", ":"]
+                            if contains(bos_marked, bos_delim_char) then
+                                set bos_marked to replace(bos_marked, bos_delim_char, "\u0001" + bos_delim_char + "\u0001")
                             end
-                            give back no
+                        end
+                        for each bos_delim_tok in text.split(bos_marked, "\u0001")
+                            if length(bos_delim_tok) is 1 then
+                                set bos_dch to bos_delim_tok
+                                if bos_dch is "{" then
+                                    if bos_depth is 0 and bos_root_object is no then
+                                        set bos_root_object to yes
+                                        set bos_depth to 1
+                                        set bos_expect_key to yes
+                                    else
+                                        set bos_depth to bos_depth + 1
+                                        set bos_expect_key to no
+                                    end
+                                    set bos_delim_total to bos_delim_total + 1
+                                else if bos_dch is "[" then
+                                    set bos_depth to bos_depth + 1
+                                    set bos_expect_key to no
+                                    set bos_delim_total to bos_delim_total + 1
+                                else if bos_dch is "}" or bos_dch is "]" then
+                                    if bos_depth > 0 then
+                                        set bos_depth to bos_depth - 1
+                                    end
+                                    set bos_expect_key to no
+                                    set bos_delim_total to bos_delim_total + 1
+                                else if bos_dch is "," and bos_depth is 1 and bos_root_object is yes then
+                                    set bos_expect_key to yes
+                                    set bos_delim_total to bos_delim_total + 1
+                                else if bos_dch is ":" then
+                                    set bos_expect_key to no
+                                    set bos_delim_total to bos_delim_total + 1
+                                end
+                            end
+                        end
+                    end
+                end
+                if bos_has_quote_after is yes then
+                    set bos_inside to yes
+                    set bos_current_key to no
+                    set bos_current_value to no
+                    if bos_wait_value is yes then
+                        set bos_wait_value to no
+                        set bos_current_value to yes
+                        set bos_value_bytes to 0
+                    else
+                        set bos_wait_colon to no
+                        if bos_depth is 1 and bos_root_object is yes and bos_expect_key is yes then
+                            set bos_current_key to yes
+                            set bos_key_match to yes
+                            set bos_key_len to 0
+                            set bos_expect_key to no
                         end
                     end
                 end
             end
+            set bos_i to bos_i + 1
         end
         give back no
-    end
-
-    to bundle_canonical_object(bco_obj)
-        if not is_record(bco_obj) then
-            give back nothing
-        end
-        if not is_text(bco_obj.type) then
-            give back nothing
-        end
-        if bco_obj.type is OBJECT_BLOB then
-            if not is_text(bco_obj.content) then
-                give back nothing
-            end
-            give back {type: OBJECT_BLOB, content: bco_obj.content}
-        end
-        if bco_obj.type is OBJECT_TREE then
-            if not is_list(bco_obj.entries) then
-                give back nothing
-            end
-            set bco_entries to []
-            for each bco_entry in bco_obj.entries
-                if not is_record(bco_entry) then
-                    give back nothing
-                end
-                if not is_text(bco_entry.mode) or not is_text(bco_entry.name) or not is_text(bco_entry.id) then
-                    give back nothing
-                end
-                append("bco_entries", {mode: bco_entry.mode, name: bco_entry.name, id: bco_entry.id})
-            end
-            give back {type: OBJECT_TREE, entries: bco_entries}
-        end
-        if bco_obj.type is OBJECT_COMMIT then
-            if not is_text(bco_obj.tree) or not is_list(bco_obj.parents) or not is_text(bco_obj.message) then
-                give back nothing
-            end
-            if not is_record(bco_obj.author) or not is_record(bco_obj.committer) then
-                give back nothing
-            end
-            set bco_parents to []
-            for each bco_parent in bco_obj.parents
-                if not is_text(bco_parent) then
-                    give back nothing
-                end
-                append("bco_parents", bco_parent)
-            end
-            set bco_author to {name: bco_obj.author.name, email: bco_obj.author.email, time: bco_obj.author.time}
-            set bco_committer to {name: bco_obj.committer.name, email: bco_obj.committer.email, time: bco_obj.committer.time}
-            give back {type: OBJECT_COMMIT, tree: bco_obj.tree, parents: bco_parents, author: bco_author, committer: bco_committer, message: bco_obj.message}
-        end
-        give back nothing
     end
 
     to validate_bundle_text(vbt_text)
@@ -17250,19 +18876,28 @@ module AppGit
                 set vbt_empty.message to "Bundle has an invalid object record: " + vbt_obj.message
                 give back vbt_empty
             end
-            set vbt_canonical_obj to bundle_canonical_object(vbt_obj.obj)
-            if vbt_canonical_obj is nothing then
-                set vbt_empty.message to "Bundle has an invalid object record: object cannot be canonicalized."
-                give back vbt_empty
-            end
-            if object_id(vbt_canonical_obj) is not vbt_obj.id then
-                set vbt_empty.message to "Bundle object record does not round-trip canonically."
-                give back vbt_empty
-            end
-            set vbt_canonical_line to vbt_obj.id + " " + json.stringify(vbt_canonical_obj)
-            if vbt_line is not vbt_canonical_line then
-                set vbt_empty.message to "Bundle object record is not canonical."
-                give back vbt_empty
+            set vbt_canonical_obj to nothing
+            set vbt_canonical_line to ""
+            if vbt_obj.canonical_line is not "" then
+                // parse_object_line's canonical fast path already validated
+                // schema, canonical normalization and id/content equality.
+                set vbt_canonical_obj to vbt_obj.canonical
+                set vbt_canonical_line to vbt_obj.canonical_line
+            else
+                set vbt_canonical_obj to bundle_canonical_object(vbt_obj.obj)
+                if vbt_canonical_obj is nothing then
+                    set vbt_empty.message to "Bundle has an invalid object record: object cannot be canonicalized."
+                    give back vbt_empty
+                end
+                if object_id(vbt_canonical_obj) is not vbt_obj.id then
+                    set vbt_empty.message to "Bundle object record does not round-trip canonically."
+                    give back vbt_empty
+                end
+                set vbt_canonical_line to vbt_obj.id + " " + json.stringify(vbt_canonical_obj)
+                if vbt_line is not vbt_canonical_line then
+                    set vbt_empty.message to "Bundle object record is not canonical."
+                    give back vbt_empty
+                end
             end
             append("vbt_ids", vbt_obj.id)
             append("vbt_types", {id: vbt_obj.id, type: vbt_obj.obj.type})
@@ -17441,11 +19076,12 @@ module AppGit
                 end
             end
             if vbt_head_ref_found is no then
-                // An empty repository has an unborn HEAD that names a branch
-                // with no object yet. Allow that only when the bundle carries
-                // no objects and no refs, so a non-empty bundle still cannot
-                // silently lose its HEAD target.
-                if length(vbt_ids) is not 0 or length(vbt_ref_names) is not 0 then
+                // An unborn branch has a symbolic HEAD naming a ref that does
+                // not exist yet. That is valid for an empty repository, or
+                // while a non-empty validated index stages content on the
+                // unborn branch. Reject unreachable object databases with an
+                // empty index and any non-empty ref list missing HEAD's ref.
+                if length(vbt_ref_names) is not 0 or (length(vbt_ids) is not 0 and length(vbt_index) is 0) then
                     set vbt_empty.message to "Bundle HEAD names a missing ref: " + vbt_head
                     give back vbt_empty
                 end
@@ -17489,6 +19125,82 @@ module AppGit
 
     constant RESTORE_JOURNAL_FORMAT to "app-git-restore-journal"
     constant RESTORE_JOURNAL_VERSION to 1
+
+    to bundle_snapshot_error_is_torn(bse_message)
+        // Cross-file consistency diagnostics that a concurrent metadata
+        // writer can produce while publishing objects, refs, HEAD and index
+        // in sequence. Structural/canonical repository problems are not torn
+        // snapshots and keep the historical export behavior.
+        if not is_text(bse_message) then
+            give back no
+        end
+        if contains(bse_message, "missing") then
+            give back yes
+        end
+        if contains(bse_message, "points to") or contains(bse_message, "does not point") then
+            give back yes
+        end
+        if contains(bse_message, "is not a ") or contains(bse_message, "names a ref with no object") then
+            give back yes
+        end
+        give back no
+    end
+
+    to bundle_snapshot_unborn_without_refs(bu_text)
+        // A freshly initialized repository with loose objects but no commits
+        // or staged index has a symbolic HEAD naming an unborn branch and
+        // empty refs/index. That is a stable generation, not a torn snapshot.
+        set bu_parsed_result to json_parse_bounded(bu_text, MAX_BUNDLE_BYTES)
+        if bu_parsed_result.ok is no or not is_record(bu_parsed_result.value) then
+            give back no
+        end
+        set bu_parsed to bu_parsed_result.value
+        if bu_parsed.refs is not "[]" or bu_parsed.index is not "[]" then
+            give back no
+        end
+        if not is_text(bu_parsed.head) or not starts_with(bu_parsed.head, "refs/") then
+            give back no
+        end
+        give back yes
+    end
+
+    to export_bundle(exw_repo)
+        // A bundle is only restorable when objects, refs, HEAD and index all
+        // belong to one consistent repository generation. Writers publish an
+        // append-only object database before HEAD/refs/index, so a torn read
+        // shows up as a dangling reference or missing commit/tree/blob during
+        // validation. Retry a bounded number of times until the captured
+        // generation validates; fail closed rather than return a torn bundle.
+        set exw_attempt to 0
+        set exw_last_message to "snapshot did not validate"
+        while exw_attempt < MAX_BUNDLE_SNAPSHOT_ATTEMPTS
+            set exw_snapshot to export_bundle_snapshot(exw_repo)
+            if exw_snapshot.ok is no then
+                give back exw_snapshot
+            end
+            set exw_checked to validate_bundle_text(exw_snapshot.text)
+            if exw_checked.ok is yes or bundle_snapshot_error_is_torn(exw_checked.message) is no then
+                give back exw_snapshot
+            end
+            if contains(exw_checked.message, "Bundle HEAD names a missing ref") and bundle_snapshot_unborn_without_refs(exw_snapshot.text) is yes then
+                // Loose objects in an unborn repository are not referenced by
+                // refs or index, so accept only when two snapshots agree and
+                // no concurrent writer is publishing a commit.
+                set exw_stable to export_bundle_snapshot(exw_repo)
+                if exw_stable.ok is yes and exw_stable.text is exw_snapshot.text then
+                    give back exw_snapshot
+                end
+                set exw_last_message to "repository metadata changed during export"
+            else
+                set exw_last_message to exw_checked.message
+            end
+            set exw_attempt to exw_attempt + 1
+            if exw_attempt < MAX_BUNDLE_SNAPSHOT_ATTEMPTS then
+                time.sleep(0.001)
+            end
+        end
+        give back {ok: no, text: "", objects: 0, message: "Cannot export a consistent bundle snapshot: " + exw_last_message}
+    end
 
     to restore_target_path(rtp_repo, rtp_key)
         if not is_record(rtp_repo) then
@@ -17558,7 +19270,62 @@ module AppGit
         give back {ok: yes, wrote: yes, message: ""}
     end
 
+    to restore_rollback_entry(rbe_repo, rbe_key, rbe_hash, rbe_existed)
+        if not is_text(rbe_key) or not is_text(rbe_hash) or (rbe_existed is not yes and rbe_existed is not no) then
+            give back {ok: no, wrote: no, message: "Restore rollback journal entry is invalid."}
+        end
+        set rbe_target to restore_target_path(rbe_repo, rbe_key)
+        set rbe_stage to restore_stage_path(rbe_repo, rbe_key)
+        set rbe_max to restore_target_max(rbe_key)
+        if rbe_target is "" or rbe_stage is "" or rbe_max <= 0 then
+            give back {ok: no, wrote: no, message: "Restore rollback journal target is invalid for " + to_text(rbe_key) + "."}
+        end
+        if rbe_existed is no then
+            if path_entry_exists(rbe_target) then
+                if remove_if_exists(rbe_target) is no then
+                    give back {ok: no, wrote: no, message: "Cannot remove rolled-back metadata for " + rbe_key + "."}
+                end
+                give back {ok: yes, wrote: yes, message: ""}
+            end
+            give back {ok: yes, wrote: no, message: ""}
+        end
+        if not object_id_sha256_valid(rbe_hash) then
+            give back {ok: no, wrote: no, message: "Restore rollback journal hash is invalid for " + rbe_key + "."}
+        end
+        if path_entry_exists(rbe_target) then
+            set rbe_existing to read_metadata_strict(rbe_target, "", rbe_max)
+            if rbe_existing.ok is yes and content_hash(rbe_existing.text) is rbe_hash then
+                give back {ok: yes, wrote: no, message: ""}
+            end
+        end
+        if not path_entry_exists(rbe_stage) then
+            give back {ok: no, wrote: no, message: "Restore rollback staged data is missing for " + rbe_key + "."}
+        end
+        set rbe_staged to read_metadata_strict(rbe_stage, "", rbe_max)
+        if rbe_staged.ok is no then
+            give back {ok: no, wrote: no, message: "Cannot read staged rollback data for " + rbe_key + ": " + rbe_staged.message}
+        end
+        if content_hash(rbe_staged.text) is not rbe_hash then
+            give back {ok: no, wrote: no, message: "Staged rollback data hash mismatch for " + rbe_key + "."}
+        end
+        set rbe_written to atomic_write_text(rbe_target, rbe_staged.text)
+        if rbe_written.ok is no then
+            give back {ok: no, wrote: no, message: "Cannot apply staged rollback data for " + rbe_key + ": " + rbe_written.message}
+        end
+        give back {ok: yes, wrote: yes, message: ""}
+    end
+
     to restore_recover_journal(rjc_repo)
+        // Recovery mutates metadata and removes staged files, so it must only
+        // run while this process owns the repository mutation lock. Callers
+        // acquire the lock (and set write_token) before invoking recovery.
+        if not is_record(rjc_repo) or not is_text(rjc_repo.write_token) or rjc_repo.write_token is "" then
+            give back {ok: no, recovered: no, message: "Restore journal recovery requires repository lock ownership."}
+        end
+        set rjc_lock_status to lock_status(rjc_repo, 0)
+        if rjc_lock_status.exists is no or rjc_lock_status.valid is no or not lock_token_equal(rjc_lock_status.token, rjc_repo.write_token) then
+            give back {ok: no, recovered: no, message: "Restore journal recovery requires the active repository lock."}
+        end
         set rjc_journal to restore_journal_path(rjc_repo)
         if rjc_journal is "" then
             give back {ok: no, recovered: no, message: "Repository metadata paths are invalid."}
@@ -17587,6 +19354,16 @@ module AppGit
         if rjc_parsed.version is not RESTORE_JOURNAL_VERSION then
             give back {ok: no, recovered: no, message: "Restore journal format or version is unsupported."}
         end
+        set rjc_mode to "forward"
+        if rjc_parsed.mode is not nothing then
+            if not is_text(rjc_parsed.mode) then
+                give back {ok: no, recovered: no, message: "Restore journal mode is invalid."}
+            end
+            if rjc_parsed.mode is not "forward" and rjc_parsed.mode is not "rollback" then
+                give back {ok: no, recovered: no, message: "Restore journal mode is unsupported."}
+            end
+            set rjc_mode to rjc_parsed.mode
+        end
         if not is_list(rjc_parsed.entries) then
             give back {ok: no, recovered: no, message: "Restore journal entries are incomplete."}
         end
@@ -17604,6 +19381,17 @@ module AppGit
             if not is_text(rjc_entry.hash) then
                 give back {ok: no, recovered: no, message: "Restore journal entry is malformed."}
             end
+            if rjc_mode is "rollback" then
+                if rjc_entry.existed is not yes and rjc_entry.existed is not no then
+                    give back {ok: no, recovered: no, message: "Restore journal entry is malformed."}
+                end
+                if rjc_entry.existed is yes and not object_id_sha256_valid(rjc_entry.hash) then
+                    give back {ok: no, recovered: no, message: "Restore journal entry is malformed."}
+                end
+                if rjc_entry.existed is no and rjc_entry.hash is not "" then
+                    give back {ok: no, recovered: no, message: "Restore journal entry is malformed."}
+                end
+            end
             if contains(rjc_seen_keys, rjc_entry.key) then
                 give back {ok: no, recovered: no, message: "Restore journal has duplicate entries."}
             end
@@ -17615,7 +19403,11 @@ module AppGit
             end
         end
         for each rjc_entry in rjc_parsed.entries
-            set rjc_recovered to restore_recover_entry(rjc_repo, rjc_entry.key, rjc_entry.hash)
+            if rjc_mode is "rollback" then
+                set rjc_recovered to restore_rollback_entry(rjc_repo, rjc_entry.key, rjc_entry.hash, rjc_entry.existed)
+            else
+                set rjc_recovered to restore_recover_entry(rjc_repo, rjc_entry.key, rjc_entry.hash)
+            end
             if rjc_recovered.ok is no then
                 give back {ok: no, recovered: no, message: rjc_recovered.message}
             end
@@ -17645,9 +19437,24 @@ module AppGit
         if opr_safe.ok is no then
             give back {ok: no, repo: nothing, message: opr_safe.message}
         end
-        set opr_recovered to restore_recover_journal(opr_paths)
-        if opr_recovered.ok is no then
-            give back {ok: no, repo: nothing, message: opr_recovered.message}
+        // Recovery writes metadata and consumes the restore journal. It must
+        // never run lockless from read-only commands; acquire the mutation
+        // lock, mark ownership on the repo record, recover, and release.
+        set opr_journal to restore_journal_path(opr_paths)
+        if opr_journal is not "" and path_entry_exists(opr_journal) then
+            set opr_lock to acquire_lock_aged(opr_paths, 0)
+            if opr_lock.ok is no then
+                give back {ok: no, repo: nothing, message: "Cannot recover interrupted restore: " + opr_lock.message}
+            end
+            set opr_paths.write_token to opr_lock.token
+            set opr_recovered to restore_recover_journal(opr_paths)
+            set opr_released to safe_release_lock_owned(opr_paths, opr_lock.token)
+            if opr_recovered.ok is no then
+                give back {ok: no, repo: nothing, message: opr_recovered.message}
+            end
+            if opr_released.ok is no then
+                give back {ok: no, repo: nothing, message: "Repository metadata recovered but the lock could not be released: " + opr_released.message}
+            end
         end
         give back {ok: yes, repo: opr_paths, message: ""}
     end
@@ -17773,6 +19580,37 @@ module AppGit
             set rbt_done to push(rbt_done, rbt_write)
             set rbt_written to atomic_write_text(rbt_write.path, rbt_write.text)
             if rbt_written.ok is no then
+                // Persist the old generation as a rollback journal first. If
+                // rollback itself is interrupted or fails, the next open (and
+                // the next restore) completes rollback to the old metadata
+                // instead of later rolling the failed restore forward.
+                set rbt_rollback_entries to []
+                set rbt_rb_stage_errors to 0
+                for each rbt_write in rbt_writes
+                    set rbt_stage_path to restore_stage_path(rbt_repo, rbt_write.key)
+                    if rbt_write.existed is yes then
+                        set rbt_rb_stage_write to atomic_write_text(rbt_stage_path, rbt_write.old)
+                        if rbt_rb_stage_write.ok is no then
+                            set rbt_rb_stage_errors to rbt_rb_stage_errors + 1
+                        end
+                        set rbt_rollback_entries to push(rbt_rollback_entries, {key: rbt_write.key, hash: content_hash(rbt_write.old), existed: yes})
+                    else
+                        if path_entry_exists(rbt_stage_path) then
+                            if remove_if_exists(rbt_stage_path) is no then
+                                set rbt_rb_stage_errors to rbt_rb_stage_errors + 1
+                            end
+                        end
+                        set rbt_rollback_entries to push(rbt_rollback_entries, {key: rbt_write.key, hash: "", existed: no})
+                    end
+                end
+                set rbt_rb_journal_ok to no
+                if rbt_rb_stage_errors is 0 then
+                    set rbt_rb_journal_record to {format: RESTORE_JOURNAL_FORMAT, version: RESTORE_JOURNAL_VERSION, mode: "rollback", entries: rbt_rollback_entries}
+                    set rbt_rb_journal_written to atomic_write_text(rbt_journal_path, json.stringify(rbt_rb_journal_record))
+                    if rbt_rb_journal_written.ok is yes then
+                        set rbt_rb_journal_ok to yes
+                    end
+                end
                 set rbt_rollback_errors to []
                 set rbt_rollback_index to length(rbt_done) - 1
                 while rbt_rollback_index >= 0
@@ -17790,7 +19628,21 @@ module AppGit
                     set rbt_rollback_index to rbt_rollback_index - 1
                 end
                 if length(rbt_rollback_errors) > 0 then
-                    give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot restore bundle: " + rbt_written.message + "; rollback failed for " + join(rbt_rollback_errors, ", ")}
+                    if rbt_rb_journal_ok is yes then
+                        give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot restore bundle: " + rbt_written.message + "; rollback failed for " + join(rbt_rollback_errors, ", ") + "; pending rollback journal will restore the old metadata before the next repository command"}
+                    end
+                    // Never leave the forward journal behind if rollback state
+                    // could not be journaled; a failed restore must not later
+                    // be applied as a committed restore.
+                    if path_entry_exists(rbt_journal_path) then
+                        remove_if_exists(rbt_journal_path)
+                    end
+                    for each rbt_created_stage in rbt_stages_created
+                        if path_entry_exists(rbt_created_stage) then
+                            remove_if_exists(rbt_created_stage)
+                        end
+                    end
+                    give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot restore bundle: " + rbt_written.message + "; rollback failed for " + join(rbt_rollback_errors, ", ") + "; pending rollback state could not be journaled"}
                 end
                 if path_entry_exists(rbt_journal_path) then
                     remove_if_exists(rbt_journal_path)
@@ -17926,17 +19778,96 @@ module AppGit
             give back command_error("hash-object needs a file or --text.")
         end
         if cho_text_set is no then
-            set cho_read_path to cho_file
-            if not starts_with(cho_file, "/") then
-                set cho_candidate to join_path(cho_repo.work_tree, cho_file)
-                if path_entry_exists(cho_candidate) or path_appears_symlink(cho_candidate, nothing) then
-                    set cho_read_path to cho_candidate
+            set cho_read_path to ""
+            if starts_with(cho_file, "/") then
+                // Absolute inputs are confined to the canonical repository
+                // work tree. Regularity is checked before containment so a
+                // host device/pseudo-file keeps the non-regular diagnostic,
+                // but no outside regular host file can be opened or hashed.
+                if path_appears_symlink(cho_file, nothing) then
+                    give back command_error("Cannot read " + cho_file + ": symlinked files are not accepted.")
+                end
+                if path_entry_exists(cho_file) is no then
+                    give back command_error("Cannot read " + cho_file + ": file is missing inside the repository work tree.")
+                end
+                set cho_abs_pre to path_lstat_safe(cho_file)
+                if path_stat_is_regular_file(cho_abs_pre) is no then
+                    give back command_error("Cannot read " + cho_file + ": non-regular files are not accepted.")
+                end
+                if path_is_kernel_pseudo_path(cho_file) then
+                    give back command_error("Cannot read " + cho_file + ": non-regular kernel pseudo-files are not accepted.")
+                end
+                if path_has_symlink_ancestor(cho_file) then
+                    give back command_error("Cannot read " + cho_file + ": symlinked ancestors are not accepted.")
+                end
+                set cho_abs_real to path_realpath_safe(cho_file)
+                if cho_abs_real is nothing then
+                    give back command_error("Cannot read " + cho_file + ": cannot resolve path inside the repository work tree.")
+                end
+                set cho_wt_real to path_realpath_safe(cho_repo.work_tree)
+                if cho_wt_real is nothing then
+                    give back command_error("Cannot read " + cho_file + ": cannot resolve the repository work tree.")
+                end
+                if cho_abs_real is cho_wt_real or path_text_within_root(cho_abs_real, cho_wt_real) is no then
+                    give back command_error("Cannot read " + cho_file + ": path is outside the repository work tree.")
+                end
+                set cho_wt_prefix to cho_wt_real
+                if ends_with(cho_wt_prefix, "/") is no then
+                    set cho_wt_prefix to cho_wt_prefix + "/"
+                end
+                if starts_with(cho_abs_real, cho_wt_prefix) is no then
+                    give back command_error("Cannot read " + cho_file + ": path is outside the repository work tree.")
+                end
+                set cho_rel to text.slice(cho_abs_real, length(cho_wt_prefix), length(cho_abs_real) - length(cho_wt_prefix))
+                set cho_abs_safe to safe_target_path(cho_repo, cho_rel)
+                if cho_abs_safe.ok is no then
+                    give back command_error("Cannot read " + cho_file + ": " + cho_abs_safe.message)
+                end
+                set cho_read_path to cho_abs_safe.path
+            else
+                // Relative inputs resolve deterministically inside the work
+                // tree. Never fall back to reading an unrelated process-CWD
+                // file when the repository-relative path is missing.
+                set cho_safe to safe_target_path(cho_repo, cho_file)
+                if cho_safe.ok is yes then
+                    set cho_read_path to cho_safe.path
+                end
+                // Compatibility for callers spelling a path with a relative
+                // work-tree prefix (e.g. repo-dir/file): only when the direct
+                // work-tree candidate does not exist, strip exactly that
+                // canonical prefix and revalidate the suffix.
+                if path_entry_exists(cho_read_path) is no and path_appears_symlink(cho_read_path, nothing) is no then
+                    set cho_work_clean to strip_trailing_path_slashes(cho_repo.work_tree)
+                    if is_text(cho_work_clean) and cho_work_clean is not "" and not starts_with(cho_work_clean, "/") and starts_with(cho_file, cho_work_clean + "/") then
+                        set cho_suffix to text.slice(cho_file, length(cho_work_clean) + 1, length(cho_file) - length(cho_work_clean) - 1)
+                        set cho_safe_suffix to safe_target_path(cho_repo, cho_suffix)
+                        if cho_safe_suffix.ok is yes and (path_entry_exists(cho_safe_suffix.path) or path_appears_symlink(cho_safe_suffix.path, nothing)) then
+                            set cho_safe to cho_safe_suffix
+                            set cho_read_path to cho_safe_suffix.path
+                        end
+                    end
+                end
+                if cho_read_path is "" then
+                    if path_appears_symlink(cho_file, nothing) then
+                        give back command_error("Cannot read " + cho_file + ": symlinked files are not accepted.")
+                    end
+                    set cho_safe_message to cho_safe.message
+                    if not is_text(cho_safe_message) or cho_safe_message is "" then
+                        set cho_safe_message to "file is missing inside the repository work tree."
+                    end
+                    give back command_error("Cannot read " + cho_file + ": " + cho_safe_message)
                 end
             end
             if path_appears_symlink(cho_read_path, nothing) then
                 give back command_error("Cannot read " + cho_file + ": symlinked files are not accepted.")
             end
-            if path_entry_exists(cho_read_path) and path_stat_is_regular_file(path_lstat_safe(cho_read_path)) is no then
+            if not path_entry_exists(cho_read_path) then
+                if not starts_with(cho_file, "/") and path_appears_symlink(cho_file, nothing) then
+                    give back command_error("Cannot read " + cho_file + ": symlinked files are not accepted.")
+                end
+                give back command_error("Cannot read " + cho_file + ": file is missing inside the repository work tree.")
+            end
+            if path_stat_is_regular_file(path_lstat_safe(cho_read_path)) is no then
                 give back command_error("Cannot read " + cho_file + ": non-regular files are not accepted.")
             end
             set cho_read to read_regular_file_bounded(cho_read_path, MAX_OBJECT_RECORD_BYTES)
@@ -18243,12 +20174,12 @@ module AppGit
         if ccm_staged is yes and ccm_tree_set is yes then
             give back command_error("commit --staged cannot be combined with --tree.")
         end
+        set ccm_path_entries to []
         if ccm_staged is yes then
             set ccm_saved_index to read_index(ccm_repo)
             if ccm_saved_index.ok is no then
                 give back command_error(ccm_saved_index.message)
             end
-            set ccm_path_entries to []
             for each ccm_entry in ccm_saved_index.entries
                 // A staged commit must not bake a dangling or wrongly typed
                 // index object into history; validate before building a tree.
@@ -18261,11 +20192,6 @@ module AppGit
                 end
                 set ccm_path_entries to push(ccm_path_entries, {path: ccm_entry.path, id: ccm_entry.id, mode: ccm_entry.mode})
             end
-            set ccm_staged_tree to write_tree_from_paths(ccm_repo, ccm_path_entries)
-            if ccm_staged_tree.ok is no then
-                give back command_error(ccm_staged_tree.message)
-            end
-            set ccm_tree to ccm_staged_tree.id
         end
         if ccm_tree_set is no and ccm_staged is no then
             set ccm_result to commit(ccm_repo, ccm_message, ccm_author, ccm_timestamp)
@@ -18332,9 +20258,21 @@ module AppGit
             set ccm_index_existed to yes
             set ccm_index_before to ccm_index_read.text
         end
+        // Build any staged tree only after the rollback snapshot exists so a
+        // write failure (including partial subtree writes) restores the
+        // object store instead of leaving newly written tree objects behind.
+        if ccm_staged is yes then
+            set ccm_staged_tree to write_tree_from_paths(ccm_repo, ccm_path_entries)
+            if ccm_staged_tree.ok is no then
+                set ccm_rb to commit_objects_rollback(ccm_repo, ccm_objects_existed, ccm_objects_before, ccm_obj_index_existed, ccm_obj_index_before)
+                give back command_error(commit_rollback_message(ccm_staged_tree.message, ccm_rb))
+            end
+            set ccm_tree to ccm_staged_tree.id
+        end
         set ccm_flat to flatten_tree(ccm_repo, ccm_tree)
         if ccm_flat.ok is no then
-            give back command_error("Cannot update index after commit: " + ccm_flat.message)
+            set ccm_rb to commit_objects_rollback(ccm_repo, ccm_objects_existed, ccm_objects_before, ccm_obj_index_existed, ccm_obj_index_before)
+            give back command_error(commit_rollback_message("Cannot update index after commit: " + ccm_flat.message, ccm_rb))
         end
         set ccm_written to write_commit(ccm_repo, ccm_tree, ccm_parents, ccm_author, ccm_message, ccm_timestamp)
         if ccm_written.ok is no then
@@ -18573,6 +20511,7 @@ module AppGit
         set cck_external_target to no
         set cck_new_branch to ""
         set cck_export_only to no
+        set cck_force to no
         set cck_index to 0
         while cck_index < length(cck_args)
             set cck_token to cck_args[cck_index]
@@ -18590,6 +20529,9 @@ module AppGit
                 set cck_target to cck_args[cck_index + 1]
                 set cck_external_target to yes
                 set cck_index to cck_index + 2
+            else if cck_token is "--force" or cck_token is "-f" then
+                set cck_force to yes
+                set cck_index to cck_index + 1
             else if cck_token is "-b" or cck_token is "--branch" then
                 if cck_index + 1 >= length(cck_args) then
                     give back command_error(cck_token + " needs a branch name.")
@@ -18716,9 +20658,17 @@ module AppGit
         end
         set cck_result to nothing
         if cck_external_target is yes then
-            set cck_result to checkout_external(cck_repo, cck_resolved_id, cck_target)
+            if cck_force is yes then
+                set cck_result to checkout_external_force(cck_repo, cck_resolved_id, cck_target)
+            else
+                set cck_result to checkout_external(cck_repo, cck_resolved_id, cck_target)
+            end
         else
-            set cck_result to checkout(cck_repo, cck_resolved_id, cck_target)
+            if cck_force is yes then
+                set cck_result to checkout_force(cck_repo, cck_resolved_id, cck_target)
+            else
+                set cck_result to checkout(cck_repo, cck_resolved_id, cck_target)
+            end
         end
         if cck_result.ok is no then
             set cck_rb_errors to []
@@ -19021,10 +20971,28 @@ module AppGit
                 end
                 set crm_exists to no
                 set crm_content to ""
+                set crm_parent_snap to nothing
+                set crm_chain_snap to nothing
+                set crm_name to ""
+                set crm_stat_bytes to 0
                 if path_entry_exists(crm_full) then
-                    if path_stat_is_regular_file(path_lstat_safe(crm_full)) is no then
+                    set crm_pre_stat to path_lstat_safe(crm_full)
+                    if path_stat_is_regular_file(crm_pre_stat) is no then
                         give back command_error("Refusing to remove non-regular file: " + crm_path)
                     end
+                    set crm_parent_snap to path_parent_snapshot(crm_full)
+                    if crm_parent_snap.ok is no then
+                        give back command_error("Cannot anchor removal parent for " + crm_path + ": " + crm_parent_snap.message)
+                    end
+                    set crm_chain_snap to path_chain_snapshot(crm_full)
+                    if crm_chain_snap.ok is no then
+                        give back command_error("Cannot verify removal ancestor chain for " + crm_path + ": " + crm_chain_snap.message)
+                    end
+                    set crm_name_result to path.filename(crm_full)
+                    if crm_name_result is nothing then
+                        give back command_error("Removal path has no file name: " + crm_path)
+                    end
+                    set crm_name to to_text(crm_name_result)
                     set crm_read to read_regular_file_bounded(crm_full, MAX_OBJECT_DB_BYTES)
                     if crm_read.ok is no then
                         give back command_error("Cannot remove " + crm_path + ": " + crm_read.message)
@@ -19033,33 +21001,119 @@ module AppGit
                     if crm_stage_bytes + crm_file_bytes > MAX_WORK_TREE_MEMORY_BYTES then
                         give back command_error("Cannot remove " + crm_path + ": work tree content exceeds the maximum cumulative size of " + to_text(MAX_WORK_TREE_MEMORY_BYTES) + " bytes.")
                     end
+                    if path_parent_unchanged(crm_parent_snap, crm_full) is no or path_chain_unchanged(crm_chain_snap) is no or path_has_symlink_ancestor(crm_full) then
+                        give back command_error("Removal path ancestor changed identity before staging: " + crm_path)
+                    end
+                    set crm_post_stat to path_lstat_safe(crm_full)
+                    if path_stat_is_regular_file(crm_post_stat) is no or is_safe_whole_number(crm_post_stat.size) is no or crm_post_stat.size is not crm_file_bytes then
+                        give back command_error("Removal path changed identity while staging: " + crm_path)
+                    end
                     set crm_stage_bytes to crm_stage_bytes + crm_file_bytes
+                    set crm_stat_bytes to crm_file_bytes
                     set crm_exists to yes
                     set crm_content to crm_read.text
                 end
-                set crm_stage to push(crm_stage, {path: crm_path, full: crm_full, existed: crm_exists, content: crm_content})
+                set crm_stage to push(crm_stage, {path: crm_path, full: crm_full, existed: crm_exists, content: crm_content, parent: crm_parent_snap, chain: crm_chain_snap, name: crm_name, size: crm_stat_bytes})
             end
         end
         set crm_deleted to []
         for each crm_item in crm_stage
             if crm_item.existed is yes then
-                if path_appears_symlink(crm_item.full, nothing) or path_has_symlink_ancestor(crm_item.full) then
+                if path_appears_symlink(crm_item.full, nothing) or path_has_symlink_ancestor(crm_item.full) or path_parent_unchanged(crm_item.parent, crm_item.full) is no or path_chain_unchanged(crm_item.chain) is no then
                     set crm_rb to restore_removed_worktree_files(crm_deleted)
-                    set crm_msg to "Refusing to remove symlink: " + crm_item.path
+                    set crm_msg to "Refusing to remove symlink or changed ancestor: " + crm_item.path
                     if length(crm_rb) > 0 then
                         set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
                     end
                     give back command_error(crm_msg)
                 end
-                if remove_if_exists(crm_item.full) is no then
+                set crm_anchor to descriptor_anchor_open(crm_item.parent.real)
+                if crm_anchor.ok is no then
                     set crm_rb to restore_removed_worktree_files(crm_deleted)
-                    set crm_msg to "Cannot remove " + crm_item.path + ": file changed or became unsafe"
+                    set crm_msg to "Cannot anchor removal parent for " + crm_item.path + ": " + crm_anchor.message
                     if length(crm_rb) > 0 then
                         set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
                     end
                     give back command_error(crm_msg)
                 end
+                set crm_anchored_path to crm_anchor.fd_path + "/" + crm_item.name
+                set crm_anchored_stat to path_lstat_safe(crm_anchored_path)
+                if crm_anchored_stat is nothing or path_stat_is_regular_file(crm_anchored_stat) is no then
+                    descriptor_anchor_close(crm_anchor)
+                    set crm_rb to restore_removed_worktree_files(crm_deleted)
+                    set crm_msg to "Cannot remove " + crm_item.path + ": file changed, disappeared, or became unsafe"
+                    if length(crm_rb) > 0 then
+                        set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
+                    end
+                    give back command_error(crm_msg)
+                end
+                if path_parent_unchanged(crm_item.parent, crm_item.full) is no or path_chain_unchanged(crm_item.chain) is no or path_has_symlink_ancestor(crm_item.full) then
+                    descriptor_anchor_close(crm_anchor)
+                    set crm_rb to restore_removed_worktree_files(crm_deleted)
+                    set crm_msg to "Removal ancestor changed identity for " + crm_item.path
+                    if length(crm_rb) > 0 then
+                        set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
+                    end
+                    give back command_error(crm_msg)
+                end
+                set crm_anchored_read to anchored_regular_read(crm_anchored_path, MAX_OBJECT_DB_BYTES)
+                if crm_anchored_read.ok is no or crm_anchored_read.text is not crm_item.content or text_byte_length(crm_anchored_read.text) is not crm_item.size then
+                    descriptor_anchor_close(crm_anchor)
+                    set crm_rb to restore_removed_worktree_files(crm_deleted)
+                    set crm_msg to "Cannot remove " + crm_item.path + ": file content changed before removal"
+                    if length(crm_rb) > 0 then
+                        set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
+                    end
+                    give back command_error(crm_msg)
+                end
+                // Re-verify the anchored leaf identity immediately before the
+                // descriptor-relative unlink. The unlink itself resolves only
+                // inside the pinned parent descriptor, so a parent/ancestor
+                // swap cannot redirect deletion outside the work tree.
+                set crm_anchored_recheck to path_lstat_safe(crm_anchored_path)
+                if path_stat_is_regular_file(crm_anchored_recheck) is no or is_safe_whole_number(crm_anchored_recheck.size) is no or crm_anchored_recheck.size is not crm_item.size then
+                    descriptor_anchor_close(crm_anchor)
+                    set crm_rb to restore_removed_worktree_files(crm_deleted)
+                    set crm_msg to "Cannot remove " + crm_item.path + ": file changed identity before removal"
+                    if length(crm_rb) > 0 then
+                        set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
+                    end
+                    give back command_error(crm_msg)
+                end
+                if path_parent_unchanged(crm_item.parent, crm_item.full) is no or path_chain_unchanged(crm_item.chain) is no or path_has_symlink_ancestor(crm_item.full) then
+                    descriptor_anchor_close(crm_anchor)
+                    set crm_rb to restore_removed_worktree_files(crm_deleted)
+                    set crm_msg to "Removal ancestor changed identity before unlink for " + crm_item.path
+                    if length(crm_rb) > 0 then
+                        set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
+                    end
+                    give back command_error(crm_msg)
+                end
+                set crm_removed to anchored_remove_name(crm_anchor, crm_item.name)
+                set crm_removed_anchor_ok to yes
+                if path_entry_exists(crm_anchored_path) then
+                    set crm_removed_anchor_ok to no
+                end
+                descriptor_anchor_close(crm_anchor)
+                if crm_removed.ok is no or crm_removed.removed is no or crm_removed_anchor_ok is no then
+                    set crm_rb to restore_removed_worktree_files(crm_deleted)
+                    set crm_msg to "Cannot remove " + crm_item.path + ": anchored unlink failed or file changed"
+                    if length(crm_rb) > 0 then
+                        set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
+                    end
+                    give back command_error(crm_msg)
+                end
+                // Record the removal before the post-unlink identity check so
+                // any anomaly after unlink also restores this last file.
                 set crm_deleted to push(crm_deleted, crm_item)
+                if path_entry_exists(crm_item.full) or path_parent_unchanged(crm_item.parent, crm_item.full) is no or path_chain_unchanged(crm_item.chain) is no or path_has_symlink_ancestor(crm_item.full) then
+                    set crm_rb to restore_removed_worktree_files(crm_deleted)
+                    set crm_msg to "Removal ancestor changed identity after unlink for " + crm_item.path
+                    if length(crm_rb) > 0 then
+                        set crm_msg to crm_msg + " (rollback failed for " + join(crm_rb, ", ") + ")"
+                    end
+                    give back command_error(crm_msg)
+                end
             end
         end
         for each crm_path in crm_paths
@@ -20747,7 +22801,9 @@ module AppGit
                 end
             end
         else
-            console.error("Error: " + sanitize_cli_text(mna_result.message, 2048))
+            set mna_safe_message to sanitize_cli_text(mna_result.message, 2048)
+            set mna_result.message to mna_safe_message
+            console.error("Error: " + mna_safe_message)
         end
         give back mna_result
     end
@@ -20758,5 +22814,5 @@ module AppGit
         give back main_result(mna_arguments)
     end
 
-    export checkout_external, safe_external_target_path, checkout_path_mutation_gate, checkout_path_mutation_capabilities, restore_checkout_path, restore_removed_worktree_files, acquire_lock, bounded_read_post_problem, untrusted_shared_root_path, trusted_repository_root_problem, acquire_lock_aged, atomic_write_text, read_regular_file_bounded, sanitize_cli_output, command_requires_lock, normalize_command_result, output_path_outside_repo_safe, safe_release_lock_owned, effective_stale_lock_age, path_text_within_root, build_tree, has_platform_separator, has_reserved_platform_name, has_short_name_alias, is_object_id_text, parent_directories, proc_path_ancestors_safe, proc_stat_pid, sanitize_cli_text, bundle_count_objects, bundle_object_type, bundle_reference_errors, checkout, cli_branch, cli_bundle, cli_cat_file, cli_checkout, cli_commit, cli_commit_tree, cli_diff, cli_gc, cli_hash_object, cli_lock, cli_log, cli_ls_files, cli_ls_tree, cli_refs, cli_repair, cli_reset, cli_restore, cli_rev_list, cli_rev_parse, cli_stats, cli_status, cli_tag, cli_verify, cli_write_tree, codepoint_in_ranges, duplicate_object_errors, collect_reachable, combining_mark_ranges, command_error, command_success, commit, commit_body, commit_tree, constant_time_text_equal, json_structure_bounded, lock_path_mutation_capabilities, lock_path_mutation_gate, unicode_combining_class, content_hash, current_pid, diff_tree_id, diff_tree_ids, diff_work_tree, export_bundle, find_entry_by_path, find_file_by_path, first_line, flatten_tree, format_commit, format_diff, format_identity, format_object, format_status, gc_repo, has_combining_mark, has_control_char, has_disallowed_boundary_mark, has_invalid_utf8, has_non_nfc_char, has_symlink_component, head_commit, head_ref, head_ref_status, history, history_limited, index_drop, index_entry_valid, index_find, index_upsert, init, invisible_control_ranges, is_blank_text, is_directory, join_path, json_parse_bounded, list_objects, list_refs, load_refs, lock_info, lock_payload, lock_protocol_capabilities, lock_status, lock_status_with_proc, lock_token_valid, lock_token_equal, lock_status_same_owner, lookup_built, main, main_result, new_lock_token, normalize_author, number_or_nothing, object_body, object_db_layout, object_exists, object_id, object_id_sha256_valid, object_payload, object_size, object_stats, object_type, object_valid, open_repo, parse_object_line, parse_uint_text, path_appears_symlink, path_collision_key, path_entry_exists, path_has_symlink_ancestor, path_lstat_safe, path_parts, path_stat_is_regular_file, path_text_size_bounded, path_write_capabilities, proc_stat_start_time, process_start_time, read_blob, read_commit, read_index, read_metadata_strict, read_object, read_object_index, read_text_or, read_tree, path_entry_status, unicode_nfc_normalize_text, unicode_text_from_cps, recover_repo, ref_delete, ref_get, ref_name_safe, ref_set, refresh_lock, release_lock, release_lock_owned, remove_if_exists, remove_repo, repair_repo, repo_exists, resolve_ref, resolve_treeish_id, restore_bundle_text, restore_quarantined_path, restore_quarantined_path_any, restore_tree, rev_list, run_command, run_command_ex, safe_target_path, save_refs, scan_directory, scan_work_tree, set_head, short_id, should_ignore, status, store_paths, temp_cleanup, text_byte_length, text_byte_range, text_byte_slice_from, text_exceeds_bytes, tree_body, tree_entry_valid, tree_kind, unique_temp_path, update_head, usage, utf8_code_points, valid_branch_name, valid_mode, valid_positive_integer, valid_ref_name, valid_relative_path, validate_bundle_text, validate_commit_message_strict, validate_head_target_strict, validate_ref_id_strict, validate_ref_name_strict, validate_tree_entry_strict, value_or, verify_repo, version, write_blob, write_commit, write_index, write_object, write_object_index, write_object_index_state, write_temp_verified, write_tree, write_tree_from_files, write_tree_from_paths, csprng_lower_hex_uuid, csprng_read_direct_uuid, new_lock_token_checked, new_lock_token_checked_in, lock_token_entropy_capabilities, lock_guard_path, lock_guard_process_token, lock_guard_begin, lock_guard_end
+    export mutation_api_contract, mutation_begin, mutation_finish, checkout_external, checkout_force, checkout_external_force, restore_tree_force, safe_external_target_path, checkout_path_mutation_gate, checkout_path_mutation_capabilities, repository_trust_contract, path_is_kernel_pseudo_path, restore_checkout_path, restore_removed_worktree_files, acquire_lock, bounded_read_post_problem, untrusted_shared_root_path, trusted_repository_root_problem, acquire_lock_aged, atomic_write_text, read_regular_file_bounded, sanitize_cli_output, command_requires_lock, normalize_command_result, output_path_outside_repo_safe, safe_release_lock_owned, effective_stale_lock_age, path_text_within_root, build_tree, has_platform_separator, has_reserved_platform_name, has_short_name_alias, is_object_id_text, parent_directories, proc_path_ancestors_safe, proc_stat_pid, sanitize_cli_text, bundle_count_objects, bundle_object_type, bundle_reference_errors, checkout, cli_branch, cli_bundle, cli_cat_file, cli_checkout, cli_commit, cli_commit_tree, cli_diff, cli_gc, cli_hash_object, cli_lock, cli_log, cli_ls_files, cli_ls_tree, cli_refs, cli_repair, cli_reset, cli_restore, cli_rev_list, cli_rev_parse, cli_stats, cli_status, cli_tag, cli_verify, cli_write_tree, codepoint_in_ranges, duplicate_object_errors, collect_reachable, combining_mark_ranges, command_error, command_success, commit, commit_body, commit_tree, constant_time_text_equal, json_structure_bounded, lock_path_mutation_capabilities, lock_path_mutation_gate, unicode_combining_class, content_hash, current_pid, diff_tree_id, diff_tree_ids, diff_work_tree, export_bundle, find_entry_by_path, find_file_by_path, first_line, flatten_tree, format_commit, format_diff, format_identity, format_object, format_status, gc_repo, has_combining_mark, has_control_char, has_disallowed_boundary_mark, has_invalid_utf8, has_non_nfc_char, has_symlink_component, head_commit, head_ref, head_ref_status, history, history_limited, index_drop, index_entry_valid, index_find, index_upsert, init, invisible_control_ranges, is_blank_text, is_directory, join_path, json_parse_bounded, list_objects, list_refs, load_refs, lock_info, lock_payload, lock_protocol_capabilities, lock_status, lock_status_with_proc, lock_token_valid, lock_token_equal, lock_status_same_owner, lookup_built, main, main_result, new_lock_token, normalize_author, number_or_nothing, object_body, object_db_layout, object_exists, object_id, object_id_sha256_valid, object_payload, object_size, object_stats, object_type, object_valid, open_repo, parse_object_line, parse_uint_text, path_appears_symlink, path_collision_key, path_entry_exists, path_has_symlink_ancestor, path_lstat_safe, path_parts, path_stat_is_regular_file, path_text_size_bounded, path_write_capabilities, proc_stat_start_time, process_start_time, read_blob, read_commit, read_index, read_metadata_strict, read_object, read_object_index, read_text_or, read_tree, path_entry_status, unicode_nfc_normalize_text, unicode_text_from_cps, recover_repo, ref_delete, ref_get, ref_name_safe, ref_set, refresh_lock, release_lock, release_lock_owned, remove_if_exists, remove_repo, repair_repo, repo_exists, resolve_ref, resolve_treeish_id, restore_bundle_text, restore_quarantined_path, restore_quarantined_path_any, restore_tree, rev_list, run_command, run_command_ex, safe_target_path, save_refs, scan_directory, scan_work_tree, set_head, short_id, should_ignore, status, store_paths, temp_cleanup, text_byte_length, text_byte_range, text_byte_slice_from, text_exceeds_bytes, tree_body, tree_entry_valid, tree_kind, unique_temp_path, update_head, usage, utf8_code_points, valid_branch_name, valid_mode, valid_positive_integer, valid_ref_name, valid_relative_path, validate_bundle_text, validate_commit_message_strict, validate_head_target_strict, validate_ref_id_strict, validate_ref_name_strict, validate_tree_entry_strict, value_or, verify_repo, version, write_blob, write_commit, write_index, write_object, write_object_index, write_object_index_state, write_temp_verified, write_tree, write_tree_from_files, write_tree_from_paths, csprng_lower_hex_uuid, csprng_read_direct_uuid, new_lock_token_checked, new_lock_token_checked_in, lock_token_entropy_capabilities, lock_guard_path, lock_guard_process_token, lock_guard_begin, lock_guard_end
 end

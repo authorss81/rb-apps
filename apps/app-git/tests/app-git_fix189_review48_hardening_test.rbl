@@ -1,0 +1,183 @@
+// Review 48 closure: one honest capability/blocker model, descriptor-anchored
+// lock quarantine operations, locked/guarded exported mutation primitives, and
+// sanitized structured error results.
+
+test "capability model honestly reports aggregate read residual and mutation closure"
+    import AppGit
+    set checkout_caps to AppGit.checkout_path_mutation_capabilities()
+    expect checkout_caps.ok to be yes
+    expect checkout_caps.mutation_race_free to be yes
+    expect checkout_caps.race_free to be no
+    expect checkout_caps.blocker to be "GIT-010"
+    set writes to AppGit.path_write_capabilities()
+    expect writes.checkout_stale_deletion_fail_closed to be yes
+    expect writes.lock_quarantine_dirfd to be yes
+    expect writes.descriptor_relative_create to be yes
+    expect writes.descriptor_relative_rename to be yes
+    expect writes.descriptor_relative_unlink to be yes
+    expect writes.race_free to be no
+    expect writes.blocker to be "GIT-010"
+    set lock_path_caps to AppGit.lock_path_mutation_capabilities()
+    expect lock_path_caps.descriptor_relative_io to be yes
+    expect lock_path_caps.descriptor_relative_rename to be yes
+    expect lock_path_caps.descriptor_relative_delete to be yes
+    expect lock_path_caps.race_free to be no
+    expect lock_path_caps.blocker to be "GIT-010"
+    set lock_caps to AppGit.lock_protocol_capabilities()
+    expect lock_caps.lock_quarantine_descriptor_relative to be yes
+    expect lock_caps.path_mutation_race_free to be no
+end
+
+test "exported mutation contract and metadata lock guard reject bypasses"
+    import AppGit
+    set root to "tests/.app_git_r48_mutation_contract"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set guard_path to AppGit.lock_guard_path(repo.lock_path)
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    set contract to AppGit.mutation_api_contract()
+    expect contract.ok to be yes
+    expect contract.cli_single_lock_transactions to be yes
+    expect contract.exported_repo_mutations_locked to be yes
+    expect contract.metadata_path_guard to be yes
+    expect contract.direct_metadata_mutation_without_lock to be "refused"
+
+    // Unlocked direct metadata writes/deletes fail closed and leave metadata intact.
+    set before_objects to files.read(repo.objects_path)
+    set blocked_write to AppGit.atomic_write_text(repo.objects_path, "tampered\n")
+    expect blocked_write.ok to be no
+    expect contains(blocked_write.message, "cooperative repository lock") to be yes
+    expect files.read(repo.objects_path) to be before_objects
+    expect AppGit.remove_if_exists(repo.objects_path) to be no
+    expect files.exists(repo.objects_path) to be yes
+    expect AppGit.temp_cleanup(repo.lock_path).ok to be no
+    expect AppGit.write_temp_verified(repo.lock_path, "x") to be no
+
+    // Direct exported object/ref mutations self-lock and release cleanly.
+    set blob to AppGit.write_blob(repo, "safe\n")
+    expect blob.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "safe.txt", id: blob.id}])
+    expect tree.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    set head_set to AppGit.set_head(repo, blob.id)
+    expect head_set.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+
+    // Hermetic live-owner proof: use this live test process as the lock owner
+    // (never ambient /proc/1), age the lease far beyond its threshold, and
+    // prove the owner is recognized as live and protected from stale reclaim.
+    set now to floor(time_now().seconds)
+    set old to now - 10000
+    // Derive a guaranteed-live foreign pid dynamically from this process's
+    // parent instead of hardcoding an ambient /proc/1 dependency.
+    set self_raw to trim(files.read("/proc/self/stat"))
+    set self_parts to text.split(self_raw, ")")
+    set self_tail to trim(self_parts[length(self_parts) - 1])
+    set self_fields to text.split(self_tail, " ")
+    set live_pid to to_number(self_fields[1])
+    set current_pid to AppGit.current_pid("/proc")
+    expect live_pid > 0 to be yes
+    expect floor(live_pid) is live_pid to be yes
+    expect live_pid is not current_pid to be yes
+    set live_start to AppGit.process_start_time(live_pid)
+    expect live_start is not "" to be yes
+    set live_payload to json.stringify({pid: live_pid, time: old, app: "app-git", version: "0.3.0", token: "r48-live-owner", start: live_start}) + "\n"
+    files.write(repo.lock_path, live_payload)
+    set live_status to AppGit.lock_status(repo, 1)
+    expect live_status.exists to be yes
+    expect live_status.valid to be yes
+    expect live_status.alive to be yes
+    expect live_status.probe_complete to be yes
+    expect live_status.stale to be no
+    set stale_reclaim to AppGit.acquire_lock_aged(repo, 1)
+    expect stale_reclaim.ok to be no
+    expect contains(stale_reclaim.message, "locked") to be yes
+    expect files.read(repo.lock_path) to be live_payload
+    set blocked_blob to AppGit.write_blob(repo, "blocked\n")
+    expect blocked_blob.ok to be no
+    expect contains(blocked_blob.message, "locked") to be yes
+    expect files.read(repo.lock_path) to be live_payload
+    set foreign_guard to AppGit.atomic_write_text(repo.head_path, "refs/heads/x")
+    expect foreign_guard.ok to be no
+    expect contains(foreign_guard.message, "cooperative repository lock") to be yes
+    expect files.read(repo.lock_path) to be live_payload
+
+    // Empty and missing start markers are never allowed to classify an aged
+    // lease as reclaimable either; the exact payload must stay in place.
+    set no_start_payload to json.stringify({pid: live_pid, time: old, app: "app-git", version: "0.3.0", token: "r48-no-start"}) + "\n"
+    files.write(repo.lock_path, no_start_payload)
+    set no_start_status to AppGit.lock_status(repo, 1)
+    expect no_start_status.valid to be no
+    expect no_start_status.start to be ""
+    expect no_start_status.stale to be no
+    expect contains(no_start_status.message, "missing a process start marker") to be yes
+    expect AppGit.acquire_lock_aged(repo, 1).ok to be no
+    expect files.read(repo.lock_path) to be no_start_payload
+    set empty_start_payload to json.stringify({pid: live_pid, time: old, app: "app-git", version: "0.3.0", token: "r48-empty-start", start: ""}) + "\n"
+    files.write(repo.lock_path, empty_start_payload)
+    set empty_start_status to AppGit.lock_status(repo, 1)
+    expect empty_start_status.valid to be no
+    expect empty_start_status.stale to be no
+    expect contains(empty_start_status.message, "empty process start marker") to be yes
+    expect AppGit.acquire_lock_aged(repo, 1).ok to be no
+    expect files.read(repo.lock_path) to be empty_start_payload
+
+    // The discriminator really is start-marker-bound liveness: the same pid
+    // with a mismatched start marker is a reused pid and is reclaimable.
+    set reused_payload to json.stringify({pid: live_pid, time: old, app: "app-git", version: "0.3.0", token: "r48-reused", start: live_start + "0"}) + "\n"
+    files.write(repo.lock_path, reused_payload)
+    set reused_status to AppGit.lock_status(repo, 1)
+    expect reused_status.valid to be yes
+    expect reused_status.alive to be no
+    expect reused_status.probe_complete to be yes
+    expect reused_status.stale to be yes
+    set reclaimed to AppGit.acquire_lock_aged(repo, 1)
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect contains(reclaimed.token, "r48-reused") to be no
+    expect AppGit.release_lock_owned(repo, reclaimed.token).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    AppGit.remove_repo(root)
+end
+
+test "structured CLI error result message is sanitized at every boundary"
+    import AppGit
+    // Use a control-character repository path that cannot resolve. The same
+    // sanitized message must be both printed and returned in the result.
+    set hostile to "tests/.app_git_r48_" + "\u001b" + "[31m" + "\u202e" + "\u0007" + "\u009b" + "missing"
+    set result to AppGit.main_result(["--repo", hostile, "status"])
+    expect result.ok to be no
+    expect is_text(result.message) to be yes
+    expect contains(result.message, "\u001b") to be no
+    expect contains(result.message, "\u202e") to be no
+    expect contains(result.message, "\u0007") to be no
+    expect contains(result.message, "\u009b") to be no
+    expect AppGit.text_byte_length(result.message) <= 2048 to be yes
+
+    set huge to hostile
+    while length(huge) < 6000
+        set huge to huge + "a"
+    end
+    set long_result to AppGit.main_result(["--repo", huge, "status"])
+    expect long_result.ok to be no
+    expect AppGit.text_byte_length(long_result.message) <= 2048 to be yes
+    expect contains(long_result.message, "\u001b") to be no
+
+    // Command-level errors carrying hostile input are sanitized too.
+    set cmd_result to AppGit.main_result(["--repo", "tests/fixtures/hardening", "no-such-" + "\u202e" + "command"])
+    expect cmd_result.ok to be no
+    expect contains(cmd_result.message, "\u202e") to be no
+end
