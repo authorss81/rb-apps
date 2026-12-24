@@ -1,0 +1,256 @@
+test "list deque helpers: empty, single, and multi-chunk round trips stay ordered"
+    import Spreadsheet
+    set empty_deque to collections.deque()
+    expect Spreadsheet.list_deque_to_list(empty_deque) to be []
+    set one to Spreadsheet.list_deque_push(empty_deque, "only")
+    expect Spreadsheet.list_deque_to_list(one) to be ["only"]
+    set deque to collections.deque()
+    set expected to []
+    set index to 0
+    while index < 130
+        set deque to Spreadsheet.list_deque_push(deque, index)
+        set expected to push(expected, index)
+        set index to index + 1
+    end
+    expect Spreadsheet.list_deque_to_list(deque) to be expected
+    // Re-reading the same deque must not consume or mutate it.
+    expect Spreadsheet.list_deque_to_list(deque) to be expected
+    expect length(Spreadsheet.list_deque_to_list(deque)) to be 130
+    expect Spreadsheet.list_deque_to_list(deque)[0] to be 0
+    expect Spreadsheet.list_deque_to_list(deque)[129] to be 129
+end
+
+test "csv text builder: empty, chunk boundaries, unicode, and repeat finish are stable"
+    import Spreadsheet
+    set empty_builder to Spreadsheet.csv_text_builder_new()
+    expect Spreadsheet.csv_text_builder_empty(empty_builder) to be yes
+    expect Spreadsheet.csv_text_builder_finish(empty_builder) to be ""
+    set blank_text_builder to Spreadsheet.csv_text_builder_push(empty_builder, "")
+    expect Spreadsheet.csv_text_builder_empty(blank_text_builder) to be no
+    expect Spreadsheet.csv_text_builder_finish(blank_text_builder) to be ""
+
+    set builder to Spreadsheet.csv_text_builder_new()
+    set parts to []
+    set index to 0
+    while index < 130
+        set part to "p" + to_text(index) + ","
+        set builder to Spreadsheet.csv_text_builder_push(builder, part)
+        set parts to push(parts, part)
+        set index to index + 1
+    end
+    expect Spreadsheet.csv_text_builder_empty(builder) to be no
+    set expected to text.join(parts, "")
+    expect Spreadsheet.csv_text_builder_finish(builder) to be expected
+    expect Spreadsheet.csv_text_builder_finish(builder) to be expected
+
+    set unicode_builder to Spreadsheet.csv_text_builder_push(empty_builder, "caf\u00e9")
+    expect Spreadsheet.csv_text_builder_finish(unicode_builder) to be "caf\u00e9"
+end
+
+test "numeric literal classifier: rejects malformed, signed, exponent, and non-ASCII edge forms"
+    import Spreadsheet
+    expect Spreadsheet.is_numeric_literal_text(nothing) to be no
+    expect Spreadsheet.is_numeric_literal_text(42) to be no
+    expect Spreadsheet.is_numeric_literal_text([]) to be no
+    expect Spreadsheet.is_numeric_literal_text("") to be no
+    expect Spreadsheet.is_numeric_literal_text("+") to be no
+    expect Spreadsheet.is_numeric_literal_text("-") to be no
+    expect Spreadsheet.is_numeric_literal_text(".") to be no
+    expect Spreadsheet.is_numeric_literal_text(".e2") to be no
+    expect Spreadsheet.is_numeric_literal_text("1e") to be no
+    expect Spreadsheet.is_numeric_literal_text("1e+") to be no
+    expect Spreadsheet.is_numeric_literal_text("1e-") to be no
+    expect Spreadsheet.is_numeric_literal_text("1.2.3") to be no
+    expect Spreadsheet.is_numeric_literal_text("1e2e3") to be no
+    expect Spreadsheet.is_numeric_literal_text(" 1") to be no
+    expect Spreadsheet.is_numeric_literal_text("1 ") to be no
+    expect Spreadsheet.is_numeric_literal_text("0x10") to be no
+    expect Spreadsheet.is_numeric_literal_text("NaN") to be no
+    expect Spreadsheet.is_numeric_literal_text("Infinity") to be no
+    expect Spreadsheet.is_numeric_literal_text("1_000") to be no
+    expect Spreadsheet.is_numeric_literal_text("\u0661\u0662") to be no
+    expect Spreadsheet.is_numeric_literal_text("0") to be yes
+    expect Spreadsheet.is_numeric_literal_text("+1") to be yes
+    expect Spreadsheet.is_numeric_literal_text("-12.5") to be yes
+    expect Spreadsheet.is_numeric_literal_text(".5") to be yes
+    expect Spreadsheet.is_numeric_literal_text("1.") to be yes
+    expect Spreadsheet.is_numeric_literal_text("1e-2") to be yes
+    expect Spreadsheet.is_numeric_literal_text("1E+309") to be yes
+end
+
+test "read_string_budgeted: exhaustion, escapes, and unclosed input are bounded"
+    import Spreadsheet
+    set zero_budget to {used: 0, limit: 0}
+    set limited_zero to Spreadsheet.read_string_budgeted("\"abc\"", 0, zero_budget)
+    expect limited_zero.limited to be yes
+    expect limited_zero.closed to be no
+    expect limited_zero.token.value to be ""
+    expect limited_zero.next to be 1
+    expect limited_zero.budget.used to be 0
+
+    set clipped to Spreadsheet.read_string_budgeted("\"abc\"", 0, {used: 0, limit: 3})
+    expect clipped.limited to be yes
+    expect clipped.closed to be no
+    expect clipped.token.value to be ""
+    expect clipped.next to be 4
+
+    set exact to Spreadsheet.read_string_budgeted("\"abc\"", 0, {used: 0, limit: 4})
+    expect exact.limited to be no
+    expect exact.closed to be yes
+    expect exact.token.value to be "abc"
+    expect exact.next to be 5
+    expect exact.budget.used to be 4
+
+    set escaped to Spreadsheet.read_string_budgeted("\"a\\nb\\\"c\\\\d\\\"\"", 0, Spreadsheet.work_budget_new())
+    expect escaped.limited to be no
+    expect escaped.closed to be yes
+    expect escaped.token.value to be "a\nb\"c\\d\""
+
+    set trailing to Spreadsheet.read_string_budgeted("\"ab\\", 0, Spreadsheet.work_budget_new())
+    expect trailing.limited to be no
+    expect trailing.closed to be no
+    expect trailing.token.value to be "ab\\"
+    expect trailing.next to be 4
+
+    set unclosed to Spreadsheet.read_string_budgeted("\"abc", 0, Spreadsheet.work_budget_new())
+    expect unclosed.closed to be no
+    expect unclosed.token.value to be "abc"
+    expect unclosed.next to be 4
+end
+
+test "mark_top_frame_value: empty and non-empty frames gain value flags without losing fields"
+    import Spreadsheet
+    expect Spreadsheet.mark_top_frame_value([]) to be []
+    set original to [{kind: "root", has_content: no, has_value: no}, {kind: "paren", has_content: no, has_value: no, extra: "keep"}]
+    set marked to Spreadsheet.mark_top_frame_value(original)
+    expect length(marked) to be 2
+    expect marked[0].has_content to be no
+    expect marked[0].has_value to be no
+    expect marked[1].kind to be "paren"
+    expect marked[1].has_content to be yes
+    expect marked[1].has_value to be yes
+    expect marked[1].extra to be "keep"
+    set remark to Spreadsheet.mark_top_frame_value(marked)
+    expect remark[1].has_value to be yes
+    set missing_flags to Spreadsheet.mark_top_frame_value([{}])
+    expect missing_flags[0].has_content to be yes
+    expect missing_flags[0].has_value to be yes
+end
+
+test "shunting_yard_budgeted: zero budget, exact budget, and malformed token failures"
+    import Spreadsheet
+    set tokens to Spreadsheet.tokenize_formula("=1+2").tokens
+    expect length(tokens) to be 3
+    set starved to Spreadsheet.shunting_yard_budgeted(tokens, {used: 0, limit: 0})
+    expect starved.ok to be no
+    expect starved.limited to be yes
+    expect starved.rpn to be []
+    expect contains(starved.message, "budget") to be yes
+    set clipped to Spreadsheet.shunting_yard_budgeted(tokens, {used: 0, limit: 3})
+    expect clipped.ok to be no
+    expect clipped.limited to be yes
+    set parsed to Spreadsheet.shunting_yard_budgeted(tokens, {used: 0, limit: 100})
+    expect parsed.ok to be yes
+    expect parsed.limited to be no
+    expect length(parsed.rpn) to be 3
+    expect parsed.budget.used > 0 to be yes
+    expect parsed.budget.used <= 100 to be yes
+    set missing_operand to Spreadsheet.shunting_yard_budgeted(Spreadsheet.tokenize_formula("=1+").tokens, Spreadsheet.work_budget_new())
+    expect missing_operand.ok to be no
+    expect missing_operand.limited to be no
+    expect contains(missing_operand.message, "Missing operand") to be yes
+    expect Spreadsheet.shunting_yard([]).ok to be no
+end
+
+test "formula_result_bytes: counts UTF-8 bytes and nested list text only"
+    import Spreadsheet
+    expect Spreadsheet.formula_result_bytes("") to be 0
+    expect Spreadsheet.formula_result_bytes("abc") to be 3
+    expect Spreadsheet.formula_result_bytes("caf\u00e9") to be 5
+    expect Spreadsheet.formula_result_bytes(42) to be 0
+    expect Spreadsheet.formula_result_bytes(nothing) to be 0
+    expect Spreadsheet.formula_result_bytes(yes) to be 0
+    expect Spreadsheet.formula_result_bytes(["ab", ["caf\u00e9", 5, nothing], "!"]) to be 8
+    expect Spreadsheet.formula_result_bytes([]) to be 0
+end
+
+test "workbook_unlink_matching_text: refuses directories, missing paths, and special files"
+    import Spreadsheet
+    set base to "tests/.spreadsheet_slice17_unlink_match"
+    if files.exists(base) then
+        files.delete(base)
+    end
+    expect Spreadsheet.workbook_unlink_matching_text(base, "x") to be no
+    expect Spreadsheet.workbook_unlink_matching_text("   ", "x") to be no
+    expect Spreadsheet.workbook_unlink_matching_text("tests/fixtures", "x") to be no
+    expect files.exists("tests/fixtures") to be yes
+    expect Spreadsheet.workbook_unlink_matching_text("/dev/null", "") to be no
+    expect Spreadsheet.workbook_unlink_matching_text("tests", "x") to be no
+    expect files.exists("tests") to be yes
+end
+
+test "workbook_unlink_matching_text: only deletes exact byte matches and preserves replacements"
+    import Spreadsheet
+    set base to "tests/.spreadsheet_slice17_unlink_match_file"
+    if files.exists(base) then
+        files.delete(base)
+    end
+    files.write(base, "owner-one\n")
+    expect Spreadsheet.workbook_unlink_matching_text(base, "owner-two\n") to be no
+    expect files.exists(base) to be yes
+    expect files.read(base) to be "owner-one\n"
+    expect Spreadsheet.workbook_unlink_matching_text(base, nothing) to be no
+    expect files.exists(base) to be yes
+    expect files.read(base) to be "owner-one\n"
+    expect Spreadsheet.workbook_unlink_matching_text(base, "owner-one\n") to be yes
+    expect files.exists(base) to be no
+    expect Spreadsheet.workbook_unlink_matching_text(base, "owner-one\n") to be no
+end
+
+test "workbook_unlink_unreadable_stale: validates limits, restores readable files, and removes stale"
+    import Spreadsheet
+    set base to "tests/.spreadsheet_slice17_unlink_stale"
+    if files.exists(base) then
+        files.delete(base)
+    end
+    files.write(base, "payload")
+    expect Spreadsheet.workbook_unlink_unreadable_stale(base, -1) to be no
+    expect Spreadsheet.workbook_unlink_unreadable_stale(base, nothing) to be no
+    expect files.exists(base) to be yes
+    expect files.read(base) to be "payload"
+
+    // Readable under the limit: preserve the exact bytes and report no removal.
+    expect Spreadsheet.workbook_unlink_unreadable_stale(base, 64) to be no
+    expect files.exists(base) to be yes
+    expect files.read(base) to be "payload"
+
+    // Over the limit: elects the stale entry and removes the tombstone.
+    expect Spreadsheet.workbook_unlink_unreadable_stale(base, 4) to be yes
+    expect files.exists(base) to be no
+
+    expect Spreadsheet.workbook_unlink_unreadable_stale(base, 10) to be no
+    expect Spreadsheet.workbook_unlink_unreadable_stale("tests", 10) to be no
+    expect files.exists("tests") to be yes
+    expect Spreadsheet.workbook_unlink_unreadable_stale("/dev/null", 10) to be no
+end
+
+test "quarantine_workbook_guarded: validates inputs and quarantines regular files byte-exactly"
+    import Spreadsheet
+    set base to "tests/.spreadsheet_slice17_quarantine_guarded"
+    set dest to ""
+    expect Spreadsheet.quarantine_workbook_guarded(base) to be ""
+    expect Spreadsheet.quarantine_workbook_guarded("") to be ""
+    expect Spreadsheet.quarantine_workbook_guarded(nothing) to be ""
+    expect Spreadsheet.quarantine_workbook_guarded("tests") to be ""
+    expect Spreadsheet.quarantine_workbook_guarded("/dev/null") to be ""
+
+    set content to "{\"corrupt\": true, \"note\": \"caf\u00e9\"}"
+    files.write(base, content)
+    set result to Spreadsheet.quarantine_workbook_guarded(base)
+    expect is_text(result) to be yes
+    expect contains(result, base + ".corrupt") to be yes
+    expect files.exists(base) to be no
+    expect files.read(result) to be content
+    files.delete(result)
+    expect Spreadsheet.quarantine_workbook_guarded(base) to be ""
+end

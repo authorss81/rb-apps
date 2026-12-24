@@ -44,8 +44,31 @@ module Spreadsheet
     constant MAX_JSON_DEPTH to 128
     constant MAX_FORMULA_TEXT_BYTES to 262144
     constant MAX_SAFE_INTEGER to 9007199254740991
+    constant CSPRNG_UUID_PATH to "/proc/sys/kernel/random/uuid"
 
     set workbook_fallback_pid_state to nothing
+    set workbook_guard_tokens_state to []
+
+    to workbook_text_is_ascii(wtia_text)
+        if is_text(wtia_text) is no then
+            give back no
+        end
+        give back regex.is_match(wtia_text, "^[\\x00-\\x7F]*$")
+    end
+
+    to workbook_text_size(wts_text)
+        if is_text(wts_text) is no then
+            give back 0
+        end
+        if workbook_text_is_ascii(wts_text) then
+            give back length(wts_text)
+        end
+        give back length(bytes.from_text(wts_text))
+    end
+
+    to workbook_text_too_large(wtl_text, wtl_limit)
+        give back workbook_text_size(wtl_text) > wtl_limit
+    end
 
     to work_budget_new()
         give back {used: 0, limit: MAX_RECALC_WORK}
@@ -127,21 +150,16 @@ module Spreadsheet
             set ctb_only to collections.pop_left(ctb_parts)
             give back text.join(ctb_only.value, "")
         end
-        give back text.join(list_deque_to_list(ctb_parts), "")
+        // The deque holds fixed-size chunks of text parts; flatten each chunk
+        // before joining so multi-chunk builders never stringify inner lists.
+        set ctb_chunks to list_deque_to_list(ctb_parts)
+        set ctb_joined to []
+        for each ctb_chunk in ctb_chunks
+            set ctb_joined to push(ctb_joined, text.join(ctb_chunk, ""))
+        end
+        give back text.join(ctb_joined, "")
     end
 
-    to work_budget_charge(wbc_budget, wbc_amount)
-        if wbc_amount < 0 then
-            set wbc_amount to 0
-        end
-        set wbc_next to wbc_budget.used + wbc_amount
-        if wbc_next > wbc_budget.limit then
-            give back {ok: no, budget: wbc_budget}
-        end
-        give back {ok: yes, budget: {used: wbc_next, limit: wbc_budget.limit}}
-    end
-
-    // ---- Numeric and text safety helpers ---------------------------------
     to is_finite_number(vnf_value)
         if is_number(vnf_value) is no then
             give back no
@@ -155,6 +173,63 @@ module Spreadsheet
         give back yes
     end
 
+    to work_budget_charge(wbc_budget, wbc_amount)
+        // Validate the caller-supplied budget on every charge so NaN/Infinity,
+        // negative, fractional, string, missing, or inconsistent fields fail
+        // closed rather than bypassing the limit comparison.
+        if is_record(wbc_budget) is no then
+            give back {ok: no, budget: {used: 0, limit: 0}}
+        end
+        set wbc_used to wbc_budget.used
+        set wbc_limit to wbc_budget.limit
+        if is_number(wbc_used) is no or is_number(wbc_limit) is no then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if wbc_used is not wbc_used or wbc_limit is not wbc_limit then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if wbc_used < 0 or wbc_limit < 0 then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if wbc_used > MAX_FINITE_NUMBER or wbc_limit > MAX_FINITE_NUMBER then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if math.floor(wbc_used) is not wbc_used or math.floor(wbc_limit) is not wbc_limit then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if wbc_used > wbc_limit then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if is_number(wbc_amount) is no then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if wbc_amount is not wbc_amount then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if wbc_amount > MAX_FINITE_NUMBER or wbc_amount < -MAX_FINITE_NUMBER then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if wbc_amount < 0 then
+            set wbc_amount to 0
+        end
+        if math.floor(wbc_amount) is not wbc_amount then
+            give back {ok: no, budget: wbc_budget}
+        end
+        set wbc_remaining to wbc_limit - wbc_used
+        if wbc_amount > wbc_remaining then
+            give back {ok: no, budget: wbc_budget}
+        end
+        set wbc_next to wbc_used + wbc_amount
+        if wbc_next is not wbc_next or wbc_next > MAX_FINITE_NUMBER then
+            give back {ok: no, budget: wbc_budget}
+        end
+        if wbc_next < wbc_used or wbc_next > wbc_limit then
+            give back {ok: no, budget: wbc_budget}
+        end
+        give back {ok: yes, budget: {used: wbc_next, limit: wbc_limit}}
+    end
+
+    // ---- Numeric and text safety helpers ---------------------------------
     to finite_number_or_error(v41a_value)
         if is_finite_number(v41a_value) is no then
             give back ERROR_NUM
@@ -1842,6 +1917,169 @@ module Spreadsheet
         give back ERROR_VALUE
     end
 
+    to decimal_round_parse(drp_value)
+        // Decompose to_text(n) into exact decimal digits and a decimal-point
+        // position so rounding is independent of binary-float scaling.
+        set drp_raw to to_text(drp_value)
+        if starts_with(drp_raw, "-") then
+            set drp_raw to text.slice(drp_raw, 1, length(drp_raw) - 1)
+        end
+        set drp_exp to 0
+        set drp_epos to text.index_of(drp_raw, "e")
+        if drp_epos is nothing then
+            set drp_epos to text.index_of(drp_raw, "E")
+        end
+        if drp_epos is not nothing then
+            set drp_etext to text.slice(drp_raw, drp_epos + 1, length(drp_raw) - drp_epos - 1)
+            try
+                set drp_exp to to_number(drp_etext)
+            catch drp_exp_error
+                set drp_exp to 0
+            end
+            set drp_raw to text.slice(drp_raw, 0, drp_epos)
+        end
+        set drp_dot to text.index_of(drp_raw, ".")
+        set drp_int to drp_raw
+        set drp_frac to ""
+        if drp_dot is not nothing then
+            set drp_int to text.slice(drp_raw, 0, drp_dot)
+            set drp_frac to text.slice(drp_raw, drp_dot + 1, length(drp_raw) - drp_dot - 1)
+        end
+        if drp_int is "" then
+            set drp_int to "0"
+        end
+        give back {digits: drp_int + drp_frac, dec_pos: length(drp_int) + drp_exp}
+    end
+
+    to decimal_round_increment(dri_text)
+        set dri_out to ""
+        set dri_carry to 1
+        set dri_i to length(dri_text) - 1
+        while dri_i >= 0
+            set dri_ch to text.slice(dri_text, dri_i, 1)
+            set dri_digit to text.index_of("0123456789", dri_ch)
+            set dri_sum to dri_digit + dri_carry
+            if dri_sum >= 10 then
+                set dri_sum to dri_sum - 10
+                set dri_carry to 1
+            else
+                set dri_carry to 0
+            end
+            set dri_out to text.slice("0123456789", dri_sum, 1) + dri_out
+            set dri_i to dri_i - 1
+        end
+        if dri_carry is 1 then
+            set dri_out to "1" + dri_out
+        end
+        give back dri_out
+    end
+
+    to decimal_round_nonzero(drn_text)
+        set drn_i to 0
+        while drn_i < length(drn_text)
+            if text.slice(drn_text, drn_i, 1) is not "0" then
+                give back yes
+            end
+            set drn_i to drn_i + 1
+        end
+        give back no
+    end
+
+    to decimal_round_number(drn_value, drn_places, drn_mode)
+        if is_finite_number(drn_value) is no then
+            give back ERROR_NUM
+        end
+        if is_finite_number(drn_places) is no then
+            give back ERROR_VALUE
+        end
+        if math.floor(drn_places) is not drn_places then
+            give back ERROR_VALUE
+        end
+        if drn_places > MAX_ROUND_DIGITS then
+            give back drn_value
+        end
+        set drn_count to drn_places
+        if drn_places < 0 then
+            set drn_count to 0 - drn_places
+        end
+        if drn_count > 308 then
+            if drn_mode is "up" and drn_value is not 0 then
+                give back ERROR_NUM
+            end
+            give back 0
+        end
+        if drn_value is 0 then
+            give back 0
+        end
+        set drn_parsed to decimal_round_parse(drn_value)
+        set drn_digits to drn_parsed.digits
+        set drn_cut to drn_parsed.dec_pos + drn_places
+        if drn_cut >= length(drn_digits) then
+            give back finite_number_or_error(drn_value)
+        end
+        set drn_kept to "0"
+        if drn_cut > 0 then
+            set drn_kept to text.slice(drn_digits, 0, drn_cut)
+        end
+        set drn_discard_nonzero to no
+        if drn_cut <= 0 then
+            set drn_discard_nonzero to yes
+        else
+            set drn_rem to text.slice(drn_digits, drn_cut, length(drn_digits) - drn_cut)
+            set drn_discard_nonzero to decimal_round_nonzero(drn_rem)
+        end
+        set drn_round_up to no
+        if drn_mode is "down" then
+            set drn_round_up to no
+        else if drn_mode is "up" then
+            set drn_round_up to drn_discard_nonzero
+        else
+            if drn_cut < 0 then
+                set drn_round_up to no
+            else if drn_cut is 0 then
+                if text.index_of("56789", text.slice(drn_digits, 0, 1)) is nothing then
+                    set drn_round_up to no
+                else
+                    set drn_round_up to yes
+                end
+            else
+                set drn_first to text.slice(drn_digits, drn_cut, 1)
+                if text.index_of("56789", drn_first) is nothing then
+                    set drn_round_up to no
+                else
+                    set drn_round_up to yes
+                end
+            end
+        end
+        set drn_rounded to drn_kept
+        if drn_round_up is yes then
+            set drn_rounded to decimal_round_increment(drn_rounded)
+        end
+        if decimal_round_nonzero(drn_rounded) is no then
+            give back 0
+        end
+        set drn_exp to drn_parsed.dec_pos - drn_cut
+        set drn_decimal_pos to length(drn_rounded) + drn_exp
+        set drn_out to drn_rounded
+        if drn_decimal_pos <= 0 then
+            set drn_out to "0." + text.pad("", 0 - drn_decimal_pos, "0") + drn_rounded
+        else if drn_decimal_pos < length(drn_rounded) then
+            set drn_out to text.slice(drn_rounded, 0, drn_decimal_pos) + "." + text.slice(drn_rounded, drn_decimal_pos, length(drn_rounded) - drn_decimal_pos)
+        else if drn_decimal_pos > length(drn_rounded) then
+            set drn_out to drn_rounded + text.pad("", drn_decimal_pos - length(drn_rounded), "0")
+        end
+        if drn_value < 0 then
+            set drn_out to "-" + drn_out
+        end
+        set drn_result to 0
+        try
+            set drn_result to to_number(drn_out)
+        catch drn_error
+            give back ERROR_NUM
+        end
+        give back finite_number_or_error(drn_result)
+    end
+
     to round_directional(rdu_value, rdu_digits, rdu_up)
         set rdu_number to coerce_number(rdu_value)
         if rdu_number.ok is no then
@@ -1852,58 +2090,10 @@ module Spreadsheet
             give back rdu_digit_number.error
         end
         set rdu_places to math.floor(rdu_digit_number.value)
-        if rdu_places > MAX_ROUND_DIGITS then
-            give back rdu_number.value
-        end
-        set rdu_count to rdu_places
-        if rdu_places < 0 then
-            set rdu_count to 0 - rdu_places
-        end
-        if rdu_count > 308 then
-            if rdu_up is yes and rdu_number.value is not 0 then
-                give back ERROR_NUM
-            end
-            give back 0
-        end
-        set rdu_factor to 1
-        repeat rdu_count times
-            set rdu_factor to rdu_factor * 10
-        end
-        set rdu_scaled to 0
-        try
-            if rdu_places >= 0 then
-                set rdu_scaled to rdu_number.value * rdu_factor
-            else
-                set rdu_scaled to rdu_number.value / rdu_factor
-            end
-        catch error
-            give back ERROR_NUM
-        end
-        set rdu_rounded to 0
         if rdu_up is yes then
-            if rdu_scaled >= 0 then
-                set rdu_rounded to math.ceil(rdu_scaled)
-            else
-                set rdu_rounded to math.floor(rdu_scaled)
-            end
-        else
-            if rdu_scaled >= 0 then
-                set rdu_rounded to math.floor(rdu_scaled)
-            else
-                set rdu_rounded to math.ceil(rdu_scaled)
-            end
+            give back decimal_round_number(rdu_number.value, rdu_places, "up")
         end
-        set rdu_result to rdu_rounded
-        try
-            if rdu_places >= 0 then
-                set rdu_result to rdu_rounded / rdu_factor
-            else
-                set rdu_result to rdu_rounded * rdu_factor
-            end
-        catch error
-            give back ERROR_NUM
-        end
-        give back finite_number_or_error(rdu_result)
+        give back decimal_round_number(rdu_number.value, rdu_places, "down")
     end
 
     to median_numbers(med_numbers)
@@ -2047,38 +2237,7 @@ module Spreadsheet
                 end
                 set v43_digits to math.floor(v43_digit_number.value)
             end
-            if v43_digits > MAX_ROUND_DIGITS then
-                give back finite_number_or_error(v43_number.value)
-            end
-            set v43_count to v43_digits
-            if v43_digits < 0 then
-                set v43_count to 0 - v43_digits
-            end
-            if v43_count > 308 then
-                give back 0
-            end
-            set v43_factor to 1
-            set v43_rounded to v43_number.value
-            if v43_digits >= 0 then
-                repeat v43_digits times
-                    set v43_factor to v43_factor * 10
-                end
-                try
-                    set v43_rounded to math.round(v43_number.value * v43_factor) / v43_factor
-                catch error
-                    set v43_rounded to v43_number.value
-                end
-                give back finite_number_or_error(v43_rounded)
-            end
-            repeat (0 - v43_digits) times
-                set v43_factor to v43_factor * 10
-            end
-            try
-                set v43_rounded to math.round(v43_number.value / v43_factor) * v43_factor
-            catch error
-                set v43_rounded to v43_number.value
-            end
-            give back finite_number_or_error(v43_rounded)
+            give back decimal_round_number(v43_number.value, v43_digits, "nearest")
         end
         if v43_fname is "ROUNDUP" then
             if length(v43_args) < 1 or length(v43_args) > 2 then
@@ -3130,17 +3289,24 @@ module Spreadsheet
     end
 
     to formula_result_bytes(frb_value)
-        if is_text(frb_value) is yes then
-            give back length(bytes.from_text(frb_value))
-        end
-        if is_list(frb_value) is yes then
-            set frb_total to 0
-            for each frb_item in frb_value
-                set frb_total to frb_total + formula_result_bytes(frb_item)
+        // Iterative traversal avoids relying on recursive dispatch and keeps
+        // deeply nested formula results bounded and linear.
+        set frb_total to 0
+        set frb_stack to collections.deque()
+        set frb_stack to collections.push_right(frb_stack, frb_value)
+        while length(frb_stack) > 0
+            set frb_pop to collections.pop_right(frb_stack)
+            set frb_stack to frb_pop.deque
+            set frb_current to frb_pop.value
+            if is_text(frb_current) is yes then
+                set frb_total to frb_total + length(bytes.from_text(frb_current))
+            else if is_list(frb_current) is yes then
+                for each frb_item in frb_current
+                    set frb_stack to collections.push_right(frb_stack, frb_item)
+                end
             end
-            give back frb_total
         end
-        give back 0
+        give back frb_total
     end
 
     to recalculate(v60_sheet)
@@ -3216,8 +3382,8 @@ module Spreadsheet
             give back {ok: no, sheet: v61a_sheet, truncated: no, error: "cell column is out of range"}
         end
         set v61a_text to input_text(v61a_input)
-        if length(v61a_text) > MAX_CELL_INPUT then
-            give back {ok: no, sheet: v61a_sheet, truncated: yes, error: "cell input is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
+        if workbook_text_size(v61a_text) > MAX_CELL_INPUT then
+            give back {ok: no, sheet: v61a_sheet, truncated: yes, error: "cell input is too long (limit " + to_text(MAX_CELL_INPUT) + " bytes)"}
         end
         set v61a_cell to find_cell(v61a_sheet, v61a_position.row, v61a_position.col)
         if v61a_cell is nothing then
@@ -3523,11 +3689,10 @@ module Spreadsheet
             give back yes
         end
         set v71a_i to 0
-        while v71a_i < length(v71a_text) and v71a_i < 64 and csv_char_ignorable(text.slice(v71a_text, v71a_i, 1)) is yes
+        // Scan the full bounded field: a fixed prefix window would let an
+        // attacker hide a formula trigger behind more ignorable characters.
+        while v71a_i < length(v71a_text) and csv_char_ignorable(text.slice(v71a_text, v71a_i, 1)) is yes
             set v71a_i to v71a_i + 1
-        end
-        if v71a_i > 0 and v71a_i is 64 then
-            give back yes
         end
         if v71a_i < length(v71a_text) then
             set v71a_stripped_first to text.slice(v71a_text, v71a_i, 1)
@@ -3788,8 +3953,8 @@ module Spreadsheet
         for each crs_row in crs_rows
             set crs_col_index to 0
             for each crs_value in crs_row
-                if is_text(crs_value) and length(crs_value) > MAX_CELL_INPUT then
-                    give back {ok: no, sheet: nothing, error: "CSV cell input is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
+                if is_text(crs_value) and workbook_text_size(crs_value) > MAX_CELL_INPUT then
+                    give back {ok: no, sheet: nothing, error: "CSV cell input is too long (limit " + to_text(MAX_CELL_INPUT) + " bytes)"}
                 end
                 set crs_literal to no
                 set crs_restored to crs_value
@@ -4429,16 +4594,6 @@ module Spreadsheet
         give back wrs_result
     end
 
-    to workbook_text_size(wts_text)
-        if is_text(wts_text) is no then
-            give back 0
-        end
-        give back length(bytes.from_text(wts_text))
-    end
-
-    to workbook_text_too_large(wtl_text, wtl_limit)
-        give back workbook_text_size(wtl_text) > wtl_limit
-    end
 
     to workbook_lstat_safe(wls_path)
         if is_text(wls_path) is no then
@@ -4469,6 +4624,50 @@ module Spreadsheet
             give back no
         end
         give back yes
+    end
+
+    to workbook_realpath_safe(wrp_path)
+        if is_text(wrp_path) is no then
+            give back ""
+        end
+        if trim(wrp_path) is "" then
+            give back ""
+        end
+        try
+            set wrp_real to to_text(path.realpath(wrp_path))
+            if is_text(wrp_real) and wrp_real is not "" then
+                give back wrp_real
+            end
+        catch wrp_error
+            give back ""
+        end
+        give back ""
+    end
+
+    to workbook_path_parent_directory(wppd_path)
+        if is_text(wppd_path) is no then
+            give back ""
+        end
+        set wppd_slash to text.last_index_of(wppd_path, "/")
+        if wppd_slash is nothing then
+            give back "."
+        end
+        if wppd_slash is 0 then
+            give back "/"
+        end
+        give back text.slice(wppd_path, 0, wppd_slash)
+    end
+
+    to workbook_path_parent_real_matches(wpm_path, wpm_expected_parent)
+        set wpm_real to workbook_realpath_safe(wpm_path)
+        if wpm_real is "" then
+            give back no
+        end
+        set wpm_parent_real to workbook_realpath_safe(workbook_path_parent_directory(wpm_real))
+        if wpm_parent_real is "" then
+            give back no
+        end
+        give back constant_time_text_equal(wpm_parent_real, wpm_expected_parent)
     end
 
     to workbook_env_pwd()
@@ -4708,48 +4907,699 @@ module Spreadsheet
         end
     end
 
-    to workbook_read_bounded(wrb_file_path, wrb_limit)
-        if workbook_path_is_special(wrb_file_path) is yes then
-            give back {ok: no, text: "", error: "path is not a regular file"}
+
+    to workbook_same_file_safe(wsf_a, wsf_b)
+        if is_text(wsf_a) is no or is_text(wsf_b) is no then
+            give back no
         end
-        if workbook_path_is_directory(wrb_file_path) is yes then
-            give back {ok: no, text: "", error: "path is a directory"}
-        end
-        set wrb_precheck to workbook_validate_regular_for_read(wrb_file_path, wrb_limit)
-        if wrb_precheck.ok is no then
-            set wrb_precheck_error to wrb_precheck.error
-            if wrb_precheck_error is "" then
-                set wrb_precheck_error to "path is not a readable regular file"
+        try
+            if path.same_file(wsf_a, wsf_b) is yes then
+                give back yes
             end
-            give back {ok: no, text: "", error: wrb_precheck_error}
+        catch wsf_error
+            give back no
         end
-        set wrb_pre_stat to workbook_lstat_safe(wrb_file_path)
-        set wrb_read to workbook_read_status(wrb_file_path)
-        if wrb_read.ok is no then
-            give back wrb_read
-        end
-        if workbook_text_too_large(wrb_read.text, wrb_limit) then
-            give back {ok: no, text: "", error: "file is too large (limit " + to_text(wrb_limit) + " bytes)"}
-        end
-        if workbook_path_is_special(wrb_file_path) is yes then
-            give back {ok: no, text: "", error: "path is not a regular file"}
-        end
-        set wrb_postcheck to workbook_validate_regular_for_read(wrb_file_path, wrb_limit)
-        if wrb_postcheck.ok is no and wrb_postcheck.error is not "" then
-            give back {ok: no, text: "", error: wrb_postcheck.error}
-        end
-        set wrb_post_stat to workbook_lstat_safe(wrb_file_path)
-        if workbook_stat_is_regular(wrb_post_stat) is no then
-            give back {ok: no, text: "", error: "path is not a regular file"}
-        end
-        if is_finite_number(wrb_pre_stat.size) is yes and is_finite_number(wrb_post_stat.size) is yes then
-            if wrb_pre_stat.size is not wrb_post_stat.size then
-                give back {ok: no, text: "", error: "file changed while it was being read"}
-            end
-        end
-        give back wrb_read
+        give back no
     end
 
+    to workbook_csprng_uuid()
+        // Direct kernel CSPRNG source with fail-closed validation. Never uses
+        // global random_seed()/random(), timestamps, or pid material.
+        set wcu_read to {ok: no, text: "", error: ""}
+        try
+            set wcu_read to {ok: yes, text: files.read(CSPRNG_UUID_PATH), error: ""}
+        catch wcu_error
+            set wcu_read to {ok: no, text: "", error: to_text(wcu_error)}
+        end
+        if wcu_read.ok is no or is_text(wcu_read.text) is no then
+            give back ""
+        end
+        if workbook_text_size(wcu_read.text) > 128 then
+            give back ""
+        end
+        set wcu_text to wcu_read.text
+        if ends_with(wcu_text, "\n") then
+            set wcu_text to text.slice(wcu_text, 0, length(wcu_text) - 1)
+        end
+        if ends_with(wcu_text, "\r") then
+            set wcu_text to text.slice(wcu_text, 0, length(wcu_text) - 1)
+        end
+        if length(wcu_text) is not 36 then
+            give back ""
+        end
+        set wcu_i to 0
+        while wcu_i < 36
+            set wcu_ch to text.slice(wcu_text, wcu_i, 1)
+            if wcu_i is 8 or wcu_i is 13 or wcu_i is 18 or wcu_i is 23 then
+                if wcu_ch is not "-" then
+                    give back ""
+                end
+            else if text.index_of("0123456789abcdef", wcu_ch) is nothing then
+                give back ""
+            end
+            set wcu_i to wcu_i + 1
+        end
+        give back wcu_text
+    end
+
+    to workbook_csprng_token(wct_prefix)
+        if is_text(wct_prefix) is no or trim(wct_prefix) is "" then
+            give back ""
+        end
+        set wct_uuid to workbook_csprng_uuid()
+        if wct_uuid is "" then
+            give back ""
+        end
+        give back wct_prefix + "-" + wct_uuid
+    end
+
+    to workbook_hex_prefix_number(whp_hex)
+        if is_text(whp_hex) is no then
+            give back nothing
+        end
+        if length(whp_hex) is 0 or length(whp_hex) > 12 then
+            give back nothing
+        end
+        set whp_value to 0
+        set whp_i to 0
+        while whp_i < length(whp_hex)
+            set whp_digit to text.index_of("0123456789abcdef", text.slice(whp_hex, whp_i, 1))
+            if whp_digit is nothing then
+                give back nothing
+            end
+            set whp_value to whp_value * 16 + whp_digit
+            set whp_i to whp_i + 1
+        end
+        give back whp_value
+    end
+
+    to workbook_guard_token_set(wgts_path, wgts_token)
+        set wgts_next to []
+        for each wgts_item in workbook_guard_tokens_state
+            if wgts_item.path is not wgts_path then
+                set wgts_next to push(wgts_next, wgts_item)
+            end
+        end
+        set wgts_next to push(wgts_next, {path: wgts_path, token: wgts_token})
+        set workbook_guard_tokens_state to wgts_next
+        give back nothing
+    end
+
+    to workbook_guard_token_get(wgtg_path)
+        for each wgtg_item in workbook_guard_tokens_state
+            if wgtg_item.path is wgtg_path then
+                give back wgtg_item.token
+            end
+        end
+        give back ""
+    end
+
+    to workbook_guard_token_clear(wgtc_path)
+        set wgtc_next to []
+        for each wgtc_item in workbook_guard_tokens_state
+            if wgtc_item.path is not wgtc_path then
+                set wgtc_next to push(wgtc_next, wgtc_item)
+            end
+        end
+        set workbook_guard_tokens_state to wgtc_next
+        give back nothing
+    end
+
+    to workbook_path_child(wpc_dir, wpc_name)
+        if is_text(wpc_dir) is no or is_text(wpc_name) is no then
+            give back ""
+        end
+        if wpc_dir is "/" then
+            give back "/" + wpc_name
+        end
+        give back wpc_dir + "/" + wpc_name
+    end
+
+    to workbook_path_display_child(wpdc_parent, wpdc_name)
+        if is_text(wpdc_parent) is no or is_text(wpdc_name) is no then
+            give back ""
+        end
+        if wpdc_parent is "." then
+            give back wpdc_name
+        end
+        if wpdc_parent is "/" then
+            give back "/" + wpdc_name
+        end
+        give back wpdc_parent + "/" + wpdc_name
+    end
+
+    to workbook_split_path(wsp_path)
+        if is_text(wsp_path) is no then
+            give back nothing
+        end
+        if trim(wsp_path) is "" then
+            give back nothing
+        end
+        if ends_with(wsp_path, "/") then
+            give back nothing
+        end
+        set wsp_idx to text.last_index_of(wsp_path, "/")
+        if wsp_idx is nothing then
+            give back {parent: ".", leaf: wsp_path}
+        end
+        set wsp_leaf to text.slice(wsp_path, wsp_idx + 1, length(wsp_path) - wsp_idx - 1)
+        if wsp_leaf is "" or wsp_leaf is "." or wsp_leaf is ".." then
+            give back nothing
+        end
+        set wsp_parent to "."
+        if wsp_idx is 0 then
+            set wsp_parent to "/"
+        else
+            set wsp_parent to text.slice(wsp_path, 0, wsp_idx)
+        end
+        give back {parent: wsp_parent, leaf: wsp_leaf}
+    end
+
+    to workbook_anchor_open(wao_path)
+        // Pin the canonical parent directory through files.open_lines and
+        // address all leaf operations through /proc/self/fd/N/<leaf>. This
+        // removes ancestor/parent path re-walks from the mutation/read path;
+        // core still lacks O_NOFOLLOW open flags and fstat metadata, so the
+        // remaining open-time special-file/fstat residual is documented as
+        // [BLOCKED_BY_CORE] in the ledger.
+        set wao_split to workbook_split_path(wao_path)
+        if wao_split is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "path is not a regular file"}
+        end
+        if workbook_path_has_unsafe_ancestor(wao_path) is yes then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "path is not a regular file"}
+        end
+        set wao_parent to wao_split.parent
+        set wao_parent_stat to workbook_lstat_safe(wao_parent)
+        if wao_parent_stat is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "parent directory is not available"}
+        end
+        if wao_parent_stat.is_symlink is yes or wao_parent_stat.kind is "symlink" then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "path is not a regular file"}
+        end
+        if wao_parent_stat.kind is not "directory" then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "parent directory is not available"}
+        end
+        set wao_parent_real to workbook_realpath_safe(wao_parent)
+        if wao_parent_real is "" then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "parent directory is not available"}
+        end
+        if wao_parent_real is not "/" then
+            if workbook_same_file_safe(wao_parent, wao_parent_real) is no then
+                give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "parent directory is not available"}
+            end
+        end
+        set wao_handle to nothing
+        try
+            set wao_handle to files.open_lines(wao_parent_real)
+        catch wao_open_error
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "parent directory is not available"}
+        end
+        if wao_handle is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "parent directory is not available"}
+        end
+        set wao_fds to []
+        try
+            set wao_fds to path.list("/proc/self/fd")
+        catch wao_fd_error
+            try
+                files.close(wao_handle)
+            catch wao_close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "cannot inspect directory descriptors"}
+        end
+        set wao_fd to nothing
+        for each wao_entry in wao_fds
+            try
+                set wao_link to to_text(path.readlink("/proc/self/fd/" + to_text(wao_entry)))
+                if wao_link is wao_parent_real then
+                    if wao_fd is nothing then
+                        set wao_fd to wao_entry
+                    else if wao_entry > wao_fd then
+                        set wao_fd to wao_entry
+                    end
+                end
+            catch wao_link_error
+            end
+        end
+        if wao_fd is nothing then
+            try
+                files.close(wao_handle)
+            catch wao_close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "cannot pin directory descriptor"}
+        end
+        set wao_fd_path to "/proc/self/fd/" + to_text(wao_fd)
+        if workbook_realpath_safe(wao_fd_path) is not wao_parent_real then
+            try
+                files.close(wao_handle)
+            catch wao_close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", leaf: "", error: "pinned directory changed identity"}
+        end
+        give back {ok: yes, handle: wao_handle, fd_path: wao_fd_path, dir: wao_parent_real, leaf: wao_split.leaf, parent: wao_parent, error: ""}
+    end
+
+    to workbook_anchor_close(wac_anchor)
+        if is_record(wac_anchor) is no then
+            give back nothing
+        end
+        if wac_anchor.handle is nothing then
+            give back nothing
+        end
+        try
+            files.close(wac_anchor.handle)
+        catch wac_error
+        end
+        give back nothing
+    end
+
+    to workbook_anchor_entry_path(wap_anchor, wap_name)
+        set wap_split to workbook_split_path(wap_name)
+        if wap_split is nothing then
+            give back nothing
+        end
+        if wap_split.parent is not "." then
+            give back nothing
+        end
+        give back workbook_path_child(wap_anchor.fd_path, wap_split.leaf)
+    end
+
+    to workbook_anchored_read_at(war_anchor, war_name, war_limit)
+        if is_record(war_anchor) is no or war_anchor.ok is not yes then
+            give back {ok: no, text: "", error: "parent directory is not available"}
+        end
+        if is_text(war_name) is no or war_name is "" or war_name is "." or war_name is ".." or contains(war_name, "/") then
+            give back {ok: no, text: "", error: "path is not a regular file"}
+        end
+        if is_finite_number(war_limit) is no or war_limit < 0 then
+            give back {ok: no, text: "", error: "invalid read limit"}
+        end
+        set war_anchored to workbook_path_child(war_anchor.fd_path, war_name)
+        set war_expected to workbook_path_child(war_anchor.dir, war_name)
+        set war_pre to workbook_lstat_safe(war_anchored)
+        if war_pre is nothing then
+            give back {ok: no, text: "", error: "path is not a readable regular file"}
+        end
+        if war_pre.is_symlink is yes or war_pre.kind is "symlink" then
+            give back {ok: no, text: "", error: "path is not a regular file"}
+        end
+        if is_text(war_pre.kind) and war_pre.kind is "directory" then
+            give back {ok: no, text: "", error: "path is a directory"}
+        end
+        if workbook_stat_is_regular(war_pre) is no then
+            give back {ok: no, text: "", error: "path is not a regular file"}
+        end
+        if is_finite_number(war_pre.size) is no or war_pre.size < 0 then
+            give back {ok: no, text: "", error: "cannot determine file size"}
+        end
+        if math.floor(war_pre.size) > war_limit then
+            give back {ok: no, text: "", error: "file is too large (limit " + to_text(war_limit) + " bytes)"}
+        end
+        if workbook_realpath_safe(war_anchored) is not war_expected then
+            give back {ok: no, text: "", error: "file changed while it was being read"}
+        end
+        if workbook_same_file_safe(war_anchored, war_expected) is no then
+            give back {ok: no, text: "", error: "file changed while it was being read"}
+        end
+        set war_handle to nothing
+        try
+            set war_handle to files.open_lines(war_anchored)
+        catch war_open_error
+            give back {ok: no, text: "", error: "cannot read file"}
+        end
+        if war_handle is nothing then
+            give back {ok: no, text: "", error: "cannot read file"}
+        end
+        set war_fds to []
+        try
+            set war_fds to path.list("/proc/self/fd")
+        catch war_fd_error
+            try
+                files.close(war_handle)
+            catch war_close_error
+            end
+            give back {ok: no, text: "", error: "cannot inspect file descriptors"}
+        end
+        set war_fd_path to ""
+        for each war_entry in war_fds
+            set war_candidate to "/proc/self/fd/" + to_text(war_entry)
+            set war_match to no
+            try
+                if workbook_realpath_safe(war_candidate) is war_expected then
+                    if workbook_same_file_safe(war_candidate, war_expected) is yes then
+                        set war_match to yes
+                    end
+                end
+            catch war_candidate_error
+                set war_match to no
+            end
+            if war_match is yes then
+                set war_fd_path to war_candidate
+            end
+        end
+        if war_fd_path is "" then
+            try
+                files.close(war_handle)
+            catch war_close_error
+            end
+            give back {ok: no, text: "", error: "cannot pin file descriptor"}
+        end
+        if workbook_realpath_safe(war_fd_path) is not war_expected then
+            try
+                files.close(war_handle)
+            catch war_close_error
+            end
+            give back {ok: no, text: "", error: "file changed while it was being read"}
+        end
+        if workbook_same_file_safe(war_fd_path, war_expected) is no then
+            try
+                files.close(war_handle)
+            catch war_close_error
+            end
+            give back {ok: no, text: "", error: "file changed while it was being read"}
+        end
+        set war_after_open to workbook_lstat_safe(war_expected)
+        if workbook_stat_is_regular(war_after_open) is no then
+            try
+                files.close(war_handle)
+            catch war_close_error
+            end
+            give back {ok: no, text: "", error: "path is not a regular file"}
+        end
+        if math.floor(war_after_open.size) > war_limit then
+            try
+                files.close(war_handle)
+            catch war_close_error
+            end
+            give back {ok: no, text: "", error: "file is too large (limit " + to_text(war_limit) + " bytes)"}
+        end
+        if war_after_open.size is not war_pre.size then
+            try
+                files.close(war_handle)
+            catch war_close_error
+            end
+            give back {ok: no, text: "", error: "file changed while it was being read"}
+        end
+        set war_text to ""
+        set war_read_ok to yes
+        set war_read_error to ""
+        try
+            set war_text to files.read(war_fd_path)
+        catch war_read_problem
+            set war_read_ok to no
+            set war_read_error to to_text(war_read_problem)
+        end
+        set war_post_real to workbook_realpath_safe(war_fd_path)
+        set war_post_same to workbook_same_file_safe(war_fd_path, war_expected)
+        set war_post_stat to workbook_lstat_safe(war_expected)
+        try
+            files.close(war_handle)
+        catch war_close_error
+        end
+        if war_read_ok is no then
+            give back {ok: no, text: "", error: "cannot read file: " + war_read_error}
+        end
+        if is_text(war_text) is no then
+            give back {ok: no, text: "", error: "cannot read file: non-text content"}
+        end
+        if war_post_real is not war_expected or war_post_same is no then
+            give back {ok: no, text: "", error: "file changed while it was being read"}
+        end
+        if workbook_stat_is_regular(war_post_stat) is no then
+            give back {ok: no, text: "", error: "path is not a regular file"}
+        end
+        if war_post_stat.size is not war_pre.size then
+            give back {ok: no, text: "", error: "file changed while it was being read"}
+        end
+        if workbook_text_size(war_text) > war_limit then
+            give back {ok: no, text: "", error: "file is too large (limit " + to_text(war_limit) + " bytes)"}
+        end
+        if workbook_text_size(war_text) is not war_pre.size then
+            give back {ok: no, text: "", error: "file changed while it was being read"}
+        end
+        give back {ok: yes, text: war_text, error: ""}
+    end
+
+    to workbook_anchored_read_path(warp_path, warp_limit)
+        if workbook_path_is_special(warp_path) is yes then
+            give back {ok: no, text: "", error: "path is not a regular file"}
+        end
+        if workbook_path_is_directory(warp_path) is yes then
+            give back {ok: no, text: "", error: "path is a directory"}
+        end
+        set warp_anchor to workbook_anchor_open(warp_path)
+        if warp_anchor.ok is no then
+            give back {ok: no, text: "", error: warp_anchor.error}
+        end
+        set warp_read to workbook_anchored_read_at(warp_anchor, warp_anchor.leaf, warp_limit)
+        workbook_anchor_close(warp_anchor)
+        give back warp_read
+    end
+
+    to workbook_unique_leaf(wul_anchor, wul_base, wul_suffix)
+        if is_record(wul_anchor) is no or wul_anchor.ok is not yes then
+            give back ""
+        end
+        if is_text(wul_base) is no or is_text(wul_suffix) is no then
+            give back ""
+        end
+        set wul_now to time.now()
+        set wul_attempt to 0
+        while wul_attempt < 100
+            set wul_nonce to text.replace(uuid.generate(), "-", "")
+            set wul_candidate to wul_base + wul_suffix + "." + to_text(wul_now.seconds) + "." + to_text(wul_now.nanoseconds) + "." + wul_nonce + "." + to_text(wul_attempt)
+            if workbook_lstat_safe(workbook_path_child(wul_anchor.fd_path, wul_candidate)) is nothing then
+                give back wul_candidate
+            end
+            set wul_attempt to wul_attempt + 1
+        end
+        give back ""
+    end
+
+    to workbook_create_sibling_anchored(wcsa_anchor, wcsa_base, wcsa_suffix, wcsa_content)
+        if is_record(wcsa_anchor) is no or wcsa_anchor.ok is not yes then
+            give back {ok: no, name: "", error: "parent directory is not available"}
+        end
+        if is_text(wcsa_content) is no then
+            give back {ok: no, name: "", error: "content must be text"}
+        end
+        set wcsa_attempt to 0
+        while wcsa_attempt < 100
+            set wcsa_name to workbook_unique_leaf(wcsa_anchor, wcsa_base, wcsa_suffix)
+            if wcsa_name is "" then
+                give back {ok: no, name: "", error: "temporary path is not available"}
+            end
+            set wcsa_created to no
+            set wcsa_create_error to ""
+            try
+                set wcsa_created to files.create_exclusive(workbook_path_child(wcsa_anchor.fd_path, wcsa_name), wcsa_content)
+            catch wcsa_error
+                set wcsa_created to no
+                set wcsa_create_error to to_text(wcsa_error)
+            end
+            if wcsa_created is yes then
+                give back {ok: yes, name: wcsa_name, error: ""}
+            end
+            set wcsa_attempt to wcsa_attempt + 1
+        end
+        give back {ok: no, name: "", error: "temporary path is not available"}
+    end
+
+    to workbook_create_exclusive_anchored(wcea_path, wcea_content)
+        set wcea_anchor to workbook_anchor_open(wcea_path)
+        if wcea_anchor.ok is no then
+            give back {ok: no, error: wcea_anchor.error}
+        end
+        set wcea_created to no
+        set wcea_error to ""
+        try
+            set wcea_created to files.create_exclusive(workbook_path_child(wcea_anchor.fd_path, wcea_anchor.leaf), wcea_content)
+        catch wcea_problem
+            set wcea_created to no
+            set wcea_error to to_text(wcea_problem)
+        end
+        workbook_anchor_close(wcea_anchor)
+        give back {ok: wcea_created, error: wcea_error}
+    end
+
+    to workbook_remove_anchored_quiet(wraq_anchor, wraq_name)
+        if is_record(wraq_anchor) is no or wraq_anchor.ok is not yes then
+            give back nothing
+        end
+        if is_text(wraq_name) is no or wraq_name is "" or wraq_name is "." or wraq_name is ".." or contains(wraq_name, "/") then
+            give back nothing
+        end
+        set wraq_anchored to workbook_path_child(wraq_anchor.fd_path, wraq_name)
+        set wraq_stat to workbook_lstat_safe(wraq_anchored)
+        if wraq_stat is nothing then
+            give back nothing
+        end
+        if wraq_stat.is_symlink is yes or wraq_stat.kind is "symlink" then
+            give back nothing
+        end
+        if workbook_stat_is_regular(wraq_stat) is no then
+            give back nothing
+        end
+        try
+            files.delete(wraq_anchored)
+        catch wraq_error
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to workbook_restore_old_text_anchored(rota_anchor, rota_leaf, rota_old_text)
+        if is_record(rota_anchor) is no or rota_anchor.ok is not yes then
+            give back no
+        end
+        if is_text(rota_leaf) is no or rota_leaf is "" or contains(rota_leaf, "/") then
+            give back no
+        end
+        if is_text(rota_old_text) is no then
+            give back no
+        end
+        set rota_limit to workbook_text_size(rota_old_text) + 1
+        if rota_limit < MAX_WORKBOOK_BYTES then
+            set rota_limit to MAX_WORKBOOK_BYTES
+        end
+        set rota_created to workbook_create_sibling_anchored(rota_anchor, rota_leaf, ".restore", rota_old_text)
+        if rota_created.ok is no then
+            give back no
+        end
+        set rota_tmp_leaf to rota_created.name
+        set rota_tmp_stat to workbook_lstat_safe(workbook_path_child(rota_anchor.fd_path, rota_tmp_leaf))
+        if workbook_stat_is_regular(rota_tmp_stat) is no then
+            workbook_remove_anchored_quiet(rota_anchor, rota_tmp_leaf)
+            give back no
+        end
+        set rota_tmp_check to workbook_anchored_read_at(rota_anchor, rota_tmp_leaf, rota_limit)
+        if rota_tmp_check.ok is no or constant_time_text_equal(rota_tmp_check.text, rota_old_text) is no then
+            workbook_remove_anchored_quiet(rota_anchor, rota_tmp_leaf)
+            give back no
+        end
+        set rota_dest_stat to workbook_lstat_safe(workbook_path_child(rota_anchor.fd_path, rota_leaf))
+        if rota_dest_stat is not nothing then
+            if workbook_stat_is_regular(rota_dest_stat) is no then
+                workbook_remove_anchored_quiet(rota_anchor, rota_tmp_leaf)
+                give back no
+            end
+        end
+        try
+            files.rename(workbook_path_child(rota_anchor.fd_path, rota_tmp_leaf), workbook_path_child(rota_anchor.fd_path, rota_leaf))
+        catch rota_rename_error
+            workbook_remove_anchored_quiet(rota_anchor, rota_tmp_leaf)
+            give back no
+        end
+        set rota_final_check to workbook_anchored_read_at(rota_anchor, rota_leaf, rota_limit)
+        if rota_final_check.ok is yes and constant_time_text_equal(rota_final_check.text, rota_old_text) then
+            give back yes
+        end
+        give back no
+    end
+
+    to workbook_write_text_atomic_anchored(wtaa_anchor, wtaa_path, wtaa_content)
+        if is_record(wtaa_anchor) is no or wtaa_anchor.ok is not yes then
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": parent directory is not available"}
+        end
+        set wtaa_leaf to wtaa_anchor.leaf
+        set wtaa_dest_path to workbook_path_child(wtaa_anchor.fd_path, wtaa_leaf)
+        set wtaa_dest_stat to workbook_lstat_safe(wtaa_dest_path)
+        if wtaa_dest_stat is not nothing then
+            if wtaa_dest_stat.is_symlink is yes or wtaa_dest_stat.kind is "symlink" then
+                give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": path is not a regular file"}
+            end
+            if is_text(wtaa_dest_stat.kind) and wtaa_dest_stat.kind is "directory" then
+                give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": path is a directory"}
+            end
+            if workbook_stat_is_regular(wtaa_dest_stat) is no then
+                give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": path is not a regular file"}
+            end
+        end
+        set wtaa_check_limit to workbook_text_size(wtaa_content) + 1
+        if wtaa_check_limit < MAX_WORKBOOK_BYTES then
+            set wtaa_check_limit to MAX_WORKBOOK_BYTES
+        end
+        set wtaa_had_old to no
+        set wtaa_old_text to ""
+        if wtaa_dest_stat is not nothing then
+            set wtaa_old_read to workbook_anchored_read_at(wtaa_anchor, wtaa_leaf, MAX_WORKBOOK_BYTES)
+            if wtaa_old_read.ok is no then
+                give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": cannot read existing file (" + wtaa_old_read.error + ")"}
+            end
+            set wtaa_had_old to yes
+            set wtaa_old_text to wtaa_old_read.text
+        end
+        set wtaa_created to workbook_create_sibling_anchored(wtaa_anchor, wtaa_leaf, ".tmp", wtaa_content)
+        if wtaa_created.ok is no then
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": " + wtaa_created.error}
+        end
+        set wtaa_tmp_leaf to wtaa_created.name
+        set wtaa_temp_stat to workbook_lstat_safe(workbook_path_child(wtaa_anchor.fd_path, wtaa_tmp_leaf))
+        if workbook_stat_is_regular(wtaa_temp_stat) is no then
+            workbook_remove_anchored_quiet(wtaa_anchor, wtaa_tmp_leaf)
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": temporary path is not a regular file"}
+        end
+        set wtaa_temp_check to workbook_anchored_read_at(wtaa_anchor, wtaa_tmp_leaf, wtaa_check_limit)
+        if wtaa_temp_check.ok is no then
+            workbook_remove_anchored_quiet(wtaa_anchor, wtaa_tmp_leaf)
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": temporary write verification failed (" + wtaa_temp_check.error + ")"}
+        end
+        if constant_time_text_equal(wtaa_temp_check.text, wtaa_content) is no then
+            workbook_remove_anchored_quiet(wtaa_anchor, wtaa_tmp_leaf)
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": temporary write verification failed (content mismatch)"}
+        end
+        set wtaa_dest_recheck to workbook_lstat_safe(wtaa_dest_path)
+        if wtaa_dest_recheck is not nothing then
+            if wtaa_dest_recheck.is_symlink is yes or wtaa_dest_recheck.kind is "symlink" then
+                workbook_remove_anchored_quiet(wtaa_anchor, wtaa_tmp_leaf)
+                give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": path is not a regular file"}
+            end
+            if workbook_stat_is_regular(wtaa_dest_recheck) is no then
+                workbook_remove_anchored_quiet(wtaa_anchor, wtaa_tmp_leaf)
+                give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": path is not a regular file"}
+            end
+        end
+        try
+            files.rename(workbook_path_child(wtaa_anchor.fd_path, wtaa_tmp_leaf), wtaa_dest_path)
+        catch wtaa_rename_problem
+            workbook_remove_anchored_quiet(wtaa_anchor, wtaa_tmp_leaf)
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": " + to_text(wtaa_rename_problem)}
+        end
+        set wtaa_final_stat to workbook_lstat_safe(wtaa_dest_path)
+        if workbook_stat_is_regular(wtaa_final_stat) is no then
+            workbook_remove_anchored_quiet(wtaa_anchor, wtaa_leaf)
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": destination is not a regular file after rename"}
+        end
+        set wtaa_verify to workbook_anchored_read_at(wtaa_anchor, wtaa_leaf, wtaa_check_limit)
+        if wtaa_verify.ok is no then
+            if wtaa_had_old is yes then
+                set wtaa_restored to workbook_restore_old_text_anchored(wtaa_anchor, wtaa_leaf, wtaa_old_text)
+                if wtaa_restored is yes then
+                    give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": verification failed (" + wtaa_verify.error + "); restored the previous file"}
+                end
+                give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": verification failed (" + wtaa_verify.error + "); the previous file could not be restored"}
+            end
+            workbook_remove_anchored_quiet(wtaa_anchor, wtaa_leaf)
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": verification failed (" + wtaa_verify.error + ")"}
+        end
+        if constant_time_text_equal(wtaa_verify.text, wtaa_content) is no then
+            if wtaa_had_old is yes then
+                set wtaa_restored to workbook_restore_old_text_anchored(wtaa_anchor, wtaa_leaf, wtaa_old_text)
+                if wtaa_restored is yes then
+                    give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": verification failed (content mismatch); restored the previous file"}
+                end
+                give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": verification failed (content mismatch); the previous file could not be restored"}
+            end
+            workbook_remove_anchored_quiet(wtaa_anchor, wtaa_leaf)
+            give back {ok: no, path: "", error: "cannot write " + wtaa_path + ": verification failed (content mismatch)"}
+        end
+        give back {ok: yes, path: wtaa_path, error: ""}
+    end
+
+    to workbook_read_bounded(wrb_file_path, wrb_limit)
+        give back workbook_anchored_read_path(wrb_file_path, wrb_limit)
+    end
     to workbook_read_regular(wrr_file_path, wrr_limit)
         give back workbook_read_bounded(wrr_file_path, wrr_limit)
     end
@@ -4760,17 +5610,33 @@ module Spreadsheet
 
     to workbook_fallback_pid()
         if workbook_fallback_pid_state is nothing then
-            set wfp_seed to time.now().nanoseconds + math.floor(time.now().seconds)
-            random_seed(wfp_seed)
-            set wfp_value to 1000000000 + math.floor(random() * 9000000000000000)
-            if wfp_value <= 1 then
+            // Derive a stable per-process lock identity from direct kernel
+            // CSPRNG UUID material. Never seeds or consumes the global PRNG.
+            // On hosts without /proc, uuid.generate() is used only as a
+            // last-resort identity source, hashed into a positive safe int.
+            set wfp_uuid to workbook_csprng_uuid()
+            if wfp_uuid is "" then
+                try
+                    set wfp_uuid to to_text(uuid.generate())
+                catch wfp_uuid_error
+                    set wfp_uuid to ""
+                end
+            end
+            if wfp_uuid is "" then
+                set wfp_uuid to to_text(time.now().seconds) + ":" + to_text(time.now().nanoseconds)
+            end
+            set wfp_digest to hash.sha256("spreadsheet-fallback-pid-v1:" + wfp_uuid)
+            set wfp_value to workbook_hex_prefix_number(text.slice(wfp_digest, 0, 12))
+            if wfp_value is nothing then
                 set wfp_value to 2
+            end
+            if wfp_value <= 1 then
+                set wfp_value to wfp_value + 2
             end
             set workbook_fallback_pid_state to wfp_value
         end
         give back workbook_fallback_pid_state
     end
-
     to workbook_pid()
         set wpid_read to workbook_read_status("/proc/self/stat")
         if wpid_read.ok is yes then
@@ -4880,26 +5746,27 @@ module Spreadsheet
         if is_text(wes_content) is no then
             give back nothing
         end
-        set wes_attempt to 0
-        while wes_attempt < 100
-            set wes_candidate to workbook_unique_path(wes_file_path, wes_suffix)
-            if wes_candidate is nothing then
-                give back nothing
-            end
-            set wes_created to no
-            try
-                set wes_created to files.create_exclusive(wes_candidate, wes_content)
-            catch wes_error
-                set wes_created to no
-            end
-            if wes_created is yes then
-                give back wes_candidate
-            end
-            set wes_attempt to wes_attempt + 1
+        if workbook_path_is_directory(wes_file_path) is yes then
+            give back nothing
         end
-        give back nothing
+        if workbook_path_is_special(wes_file_path) is yes then
+            give back nothing
+        end
+        set wes_split to workbook_split_path(wes_file_path)
+        if wes_split is nothing then
+            give back nothing
+        end
+        set wes_anchor to workbook_anchor_open(wes_file_path)
+        if wes_anchor.ok is no then
+            give back nothing
+        end
+        set wes_created to workbook_create_sibling_anchored(wes_anchor, wes_split.leaf, wes_suffix, wes_content)
+        workbook_anchor_close(wes_anchor)
+        if wes_created.ok is no then
+            give back nothing
+        end
+        give back workbook_path_display_child(wes_split.parent, wes_created.name)
     end
-
     to workbook_remove_quiet(wrq_file_path)
         if is_text(wrq_file_path) is no then
             give back nothing
@@ -4907,23 +5774,17 @@ module Spreadsheet
         if trim(wrq_file_path) is "" then
             give back nothing
         end
-        if files.exists(wrq_file_path) is no then
-            give back nothing
-        end
-        if workbook_path_is_directory(wrq_file_path) is yes then
-            give back nothing
-        end
         if workbook_path_is_special(wrq_file_path) is yes then
             give back nothing
         end
-        try
-            files.delete(wrq_file_path)
-        catch error
+        set wrq_anchor to workbook_anchor_open(wrq_file_path)
+        if wrq_anchor.ok is no then
             give back nothing
         end
+        workbook_remove_anchored_quiet(wrq_anchor, wrq_anchor.leaf)
+        workbook_anchor_close(wrq_anchor)
         give back nothing
     end
-
     to read_text_quiet(rtq_file_path)
         try
             give back {ok: yes, text: files.read(rtq_file_path), error: ""}
@@ -4933,47 +5794,8 @@ module Spreadsheet
     end
 
     to read_text_limited_quiet(rtl_file_path, rtl_limit)
-        if workbook_path_is_special(rtl_file_path) is yes then
-            give back {ok: no, text: "", error: "path is not a regular file"}
-        end
-        if workbook_path_is_directory(rtl_file_path) is yes then
-            give back {ok: no, text: "", error: "path is a directory"}
-        end
-        set rtl_precheck to workbook_validate_regular_for_read(rtl_file_path, rtl_limit)
-        if rtl_precheck.ok is no then
-            set rtl_precheck_error to rtl_precheck.error
-            if rtl_precheck_error is "" then
-                set rtl_precheck_error to "path is not a readable regular file"
-            end
-            give back {ok: no, text: "", error: rtl_precheck_error}
-        end
-        set rtl_pre_stat to workbook_lstat_safe(rtl_file_path)
-        set rtl_read to read_text_quiet(rtl_file_path)
-        if rtl_read.ok is no then
-            give back rtl_read
-        end
-        if workbook_text_too_large(rtl_read.text, rtl_limit) then
-            give back {ok: no, text: "", error: "file is too large (limit " + to_text(rtl_limit) + " bytes)"}
-        end
-        if workbook_path_is_special(rtl_file_path) is yes then
-            give back {ok: no, text: "", error: "path is not a regular file"}
-        end
-        set rtl_postcheck to workbook_validate_regular_for_read(rtl_file_path, rtl_limit)
-        if rtl_postcheck.ok is no and rtl_postcheck.error is not "" then
-            give back {ok: no, text: "", error: rtl_postcheck.error}
-        end
-        set rtl_post_stat to workbook_lstat_safe(rtl_file_path)
-        if workbook_stat_is_regular(rtl_post_stat) is no then
-            give back {ok: no, text: "", error: "path is not a regular file"}
-        end
-        if is_finite_number(rtl_pre_stat.size) is yes and is_finite_number(rtl_post_stat.size) is yes then
-            if rtl_pre_stat.size is not rtl_post_stat.size then
-                give back {ok: no, text: "", error: "file changed while it was being read"}
-            end
-        end
-        give back rtl_read
+        give back workbook_anchored_read_path(rtl_file_path, rtl_limit)
     end
-
     to restore_old_text_quiet(rot_file_path, rot_old_text)
         if workbook_blank(rot_file_path) then
             give back no
@@ -4987,46 +5809,20 @@ module Spreadsheet
         if workbook_path_is_special(rot_file_path) is yes then
             give back no
         end
-        set rot_limit to workbook_text_size(rot_old_text) + 1
-        if rot_limit < MAX_WORKBOOK_BYTES then
-            set rot_limit to MAX_WORKBOOK_BYTES
-        end
-        // Never write the destination directly: stage through an exclusively
-        // created sibling and rename it into place after verifying content.
-        set rot_tmp to workbook_exclusive_sibling(rot_file_path, ".restore", rot_old_text)
-        if rot_tmp is nothing then
+        set rot_anchor to workbook_anchor_open(rot_file_path)
+        if rot_anchor.ok is no then
             give back no
         end
-        set rot_tmp_stat to workbook_lstat_safe(rot_tmp)
-        if workbook_stat_is_regular(rot_tmp_stat) is no then
-            workbook_remove_quiet(rot_tmp)
-            give back no
-        end
-        set rot_tmp_check to read_text_limited_quiet(rot_tmp, rot_limit)
-        if rot_tmp_check.ok is no or constant_time_text_equal(rot_tmp_check.text, rot_old_text) is no then
-            workbook_remove_quiet(rot_tmp)
-            give back no
-        end
-        if workbook_path_is_directory(rot_file_path) is yes or workbook_path_is_special(rot_file_path) is yes then
-            workbook_remove_quiet(rot_tmp)
-            give back no
-        end
-        try
-            files.rename(rot_tmp, rot_file_path)
-        catch error
-            workbook_remove_quiet(rot_tmp)
-            give back no
-        end
-        set rot_final_check to read_text_limited_quiet(rot_file_path, rot_limit)
-        if rot_final_check.ok is yes and constant_time_text_equal(rot_final_check.text, rot_old_text) then
-            give back yes
-        end
-        give back no
+        set rot_restored to workbook_restore_old_text_anchored(rot_anchor, rot_anchor.leaf, rot_old_text)
+        workbook_anchor_close(rot_anchor)
+        give back rot_restored
     end
-
     to write_text_atomic(wta_file_path, wta_content)
         if workbook_blank(wta_file_path) then
             give back {ok: no, path: "", error: "no output path given"}
+        end
+        if is_text(wta_content) is no then
+            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": content must be text"}
         end
         if workbook_path_is_directory(wta_file_path) is yes then
             give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": path is a directory"}
@@ -5034,92 +5830,14 @@ module Spreadsheet
         if workbook_path_is_special(wta_file_path) is yes then
             give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": path is not a regular file"}
         end
-        set wta_dest_stat to workbook_lstat_safe(wta_file_path)
-        if wta_dest_stat is not nothing then
-            if workbook_stat_is_regular(wta_dest_stat) is no then
-                give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": path is not a regular file"}
-            end
+        set wta_anchor to workbook_anchor_open(wta_file_path)
+        if wta_anchor.ok is no then
+            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": " + wta_anchor.error}
         end
-        set wta_check_limit to workbook_text_size(wta_content) + 1
-        if wta_check_limit < MAX_WORKBOOK_BYTES then
-            set wta_check_limit to MAX_WORKBOOK_BYTES
-        end
-        set wta_had_old to no
-        set wta_old_text to ""
-        if files.exists(wta_file_path) is yes then
-            set wta_old_read to read_text_limited_quiet(wta_file_path, MAX_WORKBOOK_BYTES)
-            if wta_old_read.ok is no then
-                give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": cannot read existing file (" + wta_old_read.error + ")"}
-            end
-            set wta_had_old to yes
-            set wta_old_text to wta_old_read.text
-        end
-        set wta_temporary to workbook_exclusive_sibling(wta_file_path, ".tmp", wta_content)
-        if wta_temporary is nothing then
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": temporary path is not available"}
-        end
-        set wta_temp_stat to workbook_lstat_safe(wta_temporary)
-        if workbook_stat_is_regular(wta_temp_stat) is no then
-            workbook_remove_quiet(wta_temporary)
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": temporary path is not a regular file"}
-        end
-        set wta_temp_check to read_text_limited_quiet(wta_temporary, wta_check_limit)
-        if wta_temp_check.ok is no then
-            workbook_remove_quiet(wta_temporary)
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": temporary write verification failed (" + wta_temp_check.error + ")"}
-        end
-        if constant_time_text_equal(wta_temp_check.text, wta_content) is no then
-            workbook_remove_quiet(wta_temporary)
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": temporary write verification failed (content mismatch)"}
-        end
-        if workbook_path_is_special(wta_file_path) is yes then
-            workbook_remove_quiet(wta_temporary)
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": path is not a regular file"}
-        end
-        set wta_dest_recheck to workbook_lstat_safe(wta_file_path)
-        if wta_dest_recheck is not nothing then
-            if workbook_stat_is_regular(wta_dest_recheck) is no then
-                workbook_remove_quiet(wta_temporary)
-                give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": path is not a regular file"}
-            end
-        end
-        try
-            files.rename(wta_temporary, wta_file_path)
-        catch error of Error wta_rename_problem
-            workbook_remove_quiet(wta_temporary)
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": " + to_text(wta_rename_problem.message)}
-        end
-        set wta_final_stat to workbook_lstat_safe(wta_file_path)
-        if workbook_stat_is_regular(wta_final_stat) is no then
-            workbook_remove_quiet(wta_file_path)
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": destination is not a regular file after rename"}
-        end
-        set wta_verify to read_text_limited_quiet(wta_file_path, wta_check_limit)
-        if wta_verify.ok is no then
-            if wta_had_old is yes then
-                set wta_restored to restore_old_text_quiet(wta_file_path, wta_old_text)
-                if wta_restored is yes then
-                    give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": verification failed (" + wta_verify.error + "); restored the previous file"}
-                end
-                give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": verification failed (" + wta_verify.error + "); the previous file could not be restored"}
-            end
-            workbook_remove_quiet(wta_file_path)
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": verification failed (" + wta_verify.error + ")"}
-        end
-        if constant_time_text_equal(wta_verify.text, wta_content) is no then
-            if wta_had_old is yes then
-                set wta_restored to restore_old_text_quiet(wta_file_path, wta_old_text)
-                if wta_restored is yes then
-                    give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": verification failed (content mismatch); restored the previous file"}
-                end
-                give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": verification failed (content mismatch); the previous file could not be restored"}
-            end
-            workbook_remove_quiet(wta_file_path)
-            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": verification failed (content mismatch)"}
-        end
-        give back {ok: yes, path: wta_file_path, error: ""}
+        set wta_result to workbook_write_text_atomic_anchored(wta_anchor, wta_file_path, wta_content)
+        workbook_anchor_close(wta_anchor)
+        give back wta_result
     end
-
     to workbook_sorted_cells(wsc_sheet)
         set wsc_items to []
         for each wsc_cell in wsc_sheet.cells
@@ -5184,6 +5902,80 @@ module Spreadsheet
         give back ""
     end
 
+    to workbook_json_record_bytes(wjrb_text)
+        if is_text(wjrb_text) is no then
+            give back 2
+        end
+        try
+            give back workbook_text_size(json.stringify(wjrb_text))
+        catch wjrb_error
+            give back 12
+        end
+    end
+
+    to workbook_payload_size_error(wpse_sheet)
+        // Preflight the serialized workbook size before json.stringify so a
+        // sheet with up to 200,000 cells of 32 KiB input cannot force multi-GB
+        // materialization before returning "too large". The first pass counts
+        // raw bytes plus a conservative record floor and stops as soon as the
+        // limit is crossed; a second pass computes a tight per-record encoded
+        // upper bound only for sheets that may plausibly fit.
+        set wpse_limit to MAX_WORKBOOK_BYTES
+        set wpse_raw to workbook_text_size(wpse_sheet.name)
+        if wpse_raw > wpse_limit then
+            give back "workbook is too large (limit " + to_text(wpse_limit) + " bytes)"
+        end
+        set wpse_cell_count to 0
+        set wpse_nonempty to 0
+        for each wpse_cell in wpse_sheet.cells
+            set wpse_cell_count to wpse_cell_count + 1
+            if wpse_cell.input is not "" then
+                set wpse_nonempty to wpse_nonempty + 1
+                set wpse_raw to wpse_raw + workbook_text_size(wpse_cell.input)
+                if wpse_raw + wpse_nonempty * 40 > wpse_limit then
+                    give back "workbook is too large (limit " + to_text(wpse_limit) + " bytes)"
+                end
+            end
+        end
+        // Header/footer/integrity overhead is bounded and small; per-record
+        // encoding is measured on individual cells (at most 32 KiB each) so
+        // the full payload is never materialized during preflight.
+        set wpse_total to 256 + workbook_text_size(json.stringify(wpse_sheet.name))
+        set wpse_i to 0
+        for each wpse_cell in wpse_sheet.cells
+            if wpse_cell.input is not "" then
+                set wpse_record to {row: wpse_cell.row, col: wpse_cell.col, input: wpse_cell.input}
+                if wpse_cell.literal is yes then
+                    set wpse_record.literal to yes
+                end
+                set wpse_total to wpse_total + workbook_text_size(json.stringify(wpse_record)) + 2
+                if wpse_total > wpse_limit then
+                    give back "workbook is too large (limit " + to_text(wpse_limit) + " bytes)"
+                end
+            end
+            set wpse_i to wpse_i + 1
+        end
+        give back ""
+    end
+
+    to workbook_payload_json(wplj_sheet)
+        // Serialize the core object once; the integrity hash is computed over
+        // that exact JSON and appended as the final field, matching
+        // json.stringify(workbook_payload(sheet)) without a second full copy.
+        set wplj_core to workbook_core(wplj_sheet)
+        set wplj_core_json to json.stringify(wplj_core)
+        set wplj_integrity to "sha256:" + hash.sha256(wplj_core_json)
+        if length(wplj_core_json) < 1 then
+            give back ""
+        end
+        set wplj_prefix to text.slice(wplj_core_json, 0, length(wplj_core_json) - 1)
+        set wplj_text to wplj_prefix + ", \"integrity\": \"" + wplj_integrity + "\"}"
+        if workbook_text_too_large(wplj_text, MAX_WORKBOOK_BYTES) then
+            give back ""
+        end
+        give back wplj_text
+    end
+
     to workbook_payload(wpl_sheet)
         set wpl_core to workbook_core(wpl_sheet)
         give back {format: wpl_core.format, version: wpl_core.version, name: wpl_core.name, rows: wpl_core.rows, cols: wpl_core.cols, cells: wpl_core.cells, integrity: workbook_integrity(wpl_core)}
@@ -5242,7 +6034,7 @@ module Spreadsheet
         if is_text(wcs_raw_cell.input) is no then
             give back {ok: no, row: 0, col: 0, input: "", error: "cell input is not text"}
         end
-        if length(wcs_raw_cell.input) > MAX_CELL_INPUT then
+        if workbook_text_size(wcs_raw_cell.input) > MAX_CELL_INPUT then
             give back {ok: no, row: 0, col: 0, input: "", literal: no, error: "cell input is too long"}
         end
         set wcs_literal to no
@@ -5440,7 +6232,14 @@ module Spreadsheet
         if svw_sheet_error is not "" then
             give back {ok: no, path: "", backup: "", error: "cannot save workbook: " + svw_sheet_error}
         end
-        set svw_text to json.stringify(workbook_payload(svw_sheet))
+        set svw_size_error to workbook_payload_size_error(svw_sheet)
+        if svw_size_error is not "" then
+            give back {ok: no, path: "", backup: "", error: "cannot save workbook: " + svw_size_error}
+        end
+        set svw_text to workbook_payload_json(svw_sheet)
+        if svw_text is "" then
+            give back {ok: no, path: "", backup: "", error: "cannot save workbook: workbook is too large (limit " + to_text(MAX_WORKBOOK_BYTES) + " bytes)"}
+        end
         if workbook_text_too_large(svw_text, MAX_WORKBOOK_BYTES) then
             give back {ok: no, path: "", backup: "", error: "cannot save workbook: workbook is too large (limit " + to_text(MAX_WORKBOOK_BYTES) + " bytes)"}
         end
@@ -5450,7 +6249,6 @@ module Spreadsheet
         end
         give back {ok: yes, path: svw_file_path, backup: "", error: ""}
     end
-
     to load_workbook(lwb_file_path)
         if workbook_blank(lwb_file_path) then
             give back {ok: no, kind: "missing", sheet: nothing, error: "no workbook path given"}
@@ -5686,11 +6484,13 @@ module Spreadsheet
                 give back no
             end
         end
-        // A timestamp far in the future is treated as corrupt/unsafe only when
-        // the owner could not be authenticated by live process identity.
+        // A timestamp far in the future is invalid metadata, not proof that
+        // an owner is dead: clock rollback, NTP skew, or forgery must never
+        // let a live lock be reclaimed. Only PID liveness/start identity can
+        // mark a future-stamped owner stale, and that check ran above.
         if wls_latest is not nothing then
             if wls_latest > wls_now + LOCK_STALE_SECONDS then
-                give back yes
+                give back no
             end
         end
         if wls_latest is not nothing then
@@ -5741,104 +6541,146 @@ module Spreadsheet
     end
 
     to workbook_unlink_matching_text(wumt_file_path, wumt_expected)
+        if workbook_blank(wumt_file_path) then
+            give back no
+        end
         if workbook_path_is_special(wumt_file_path) is yes then
             give back no
         end
-        set wumt_tombstone to wumt_file_path + ".remove." + text.replace(uuid.generate(), "-", "")
+        set wumt_anchor to workbook_anchor_open(wumt_file_path)
+        if wumt_anchor.ok is no then
+            give back no
+        end
+        set wumt_leaf to wumt_anchor.leaf
+        set wumt_anchored to workbook_path_child(wumt_anchor.fd_path, wumt_leaf)
+        set wumt_pre_stat to workbook_lstat_safe(wumt_anchored)
+        if workbook_stat_is_regular(wumt_pre_stat) is no then
+            workbook_anchor_close(wumt_anchor)
+            give back no
+        end
+        set wumt_tomb_leaf to wumt_leaf + ".remove." + text.replace(uuid.generate(), "-", "")
+        set wumt_tomb to workbook_path_child(wumt_anchor.fd_path, wumt_tomb_leaf)
         set wumt_renamed to no
         try
-            files.rename(wumt_file_path, wumt_tombstone)
+            files.rename(wumt_anchored, wumt_tomb)
             set wumt_renamed to yes
         catch wumt_rename_error
             set wumt_renamed to no
         end
         if wumt_renamed is no then
+            workbook_anchor_close(wumt_anchor)
             give back no
         end
-        set wumt_moved to read_text_limited_quiet(wumt_tombstone, MAX_LOCK_BYTES)
-        if wumt_moved.ok is yes then
-            if constant_time_text_equal(wumt_moved.text, wumt_expected) is yes then
-                workbook_remove_quiet(wumt_tombstone)
-                give back yes
+        set wumt_moved to workbook_anchored_read_at(wumt_anchor, wumt_tomb_leaf, MAX_LOCK_BYTES)
+        if wumt_moved.ok is no then
+            // The claimed file could not be inspected (unreadable, malformed
+            // UTF-8, or over the lock size cap). Put it back under its
+            // original name when that name is still free.
+            set wumt_moved_stat to workbook_lstat_safe(wumt_tomb)
+            if workbook_stat_is_regular(wumt_moved_stat) is yes then
+                if workbook_lstat_safe(wumt_anchored) is nothing then
+                    try
+                        files.rename(wumt_tomb, wumt_anchored)
+                    catch wumt_unreadable_restore_error
+                    end
+                end
             end
+            workbook_anchor_close(wumt_anchor)
+            give back no
+        end
+        if constant_time_text_equal(wumt_moved.text, wumt_expected) is yes then
+            workbook_remove_anchored_quiet(wumt_anchor, wumt_tomb_leaf)
+            workbook_anchor_close(wumt_anchor)
+            give back yes
         end
         // The entry changed before it could be claimed. Restore the exact
         // moved contents with O_EXCL semantics instead of deleting a live file.
         set wumt_restored to no
-        if wumt_moved.ok is yes then
-            try
-                set wumt_restored to files.create_exclusive(wumt_file_path, wumt_moved.text)
-            catch wumt_restore_error
-                set wumt_restored to no
-            end
+        try
+            set wumt_restored to files.create_exclusive(wumt_anchored, wumt_moved.text)
+        catch wumt_restore_error
+            set wumt_restored to no
         end
         if wumt_restored is yes then
-            workbook_remove_quiet(wumt_tombstone)
+            workbook_remove_anchored_quiet(wumt_anchor, wumt_tomb_leaf)
         end
+        workbook_anchor_close(wumt_anchor)
         give back no
     end
-
     to workbook_unlink_unreadable_stale(wuus_file_path, wuus_limit)
+        if workbook_blank(wuus_file_path) then
+            give back no
+        end
+        if is_finite_number(wuus_limit) is no then
+            give back no
+        end
+        if wuus_limit < 0 then
+            give back no
+        end
         if workbook_path_is_special(wuus_file_path) is yes then
             give back no
         end
-        set wuus_pre_stat to workbook_lstat_safe(wuus_file_path)
-        if workbook_stat_is_regular(wuus_pre_stat) is no then
+        set wuus_anchor to workbook_anchor_open(wuus_file_path)
+        if wuus_anchor.ok is no then
             give back no
         end
-        set wuus_tombstone to wuus_file_path + ".remove." + text.replace(uuid.generate(), "-", "")
+        set wuus_leaf to wuus_anchor.leaf
+        set wuus_anchored to workbook_path_child(wuus_anchor.fd_path, wuus_leaf)
+        set wuus_pre_stat to workbook_lstat_safe(wuus_anchored)
+        if workbook_stat_is_regular(wuus_pre_stat) is no then
+            workbook_anchor_close(wuus_anchor)
+            give back no
+        end
+        set wuus_tomb_leaf to wuus_leaf + ".remove." + text.replace(uuid.generate(), "-", "")
+        set wuus_tomb to workbook_path_child(wuus_anchor.fd_path, wuus_tomb_leaf)
         set wuus_renamed to no
         try
-            files.rename(wuus_file_path, wuus_tombstone)
+            files.rename(wuus_anchored, wuus_tomb)
             set wuus_renamed to yes
         catch wuus_rename_error
             set wuus_renamed to no
         end
         if wuus_renamed is no then
+            workbook_anchor_close(wuus_anchor)
             give back no
         end
-        set wuus_moved to read_text_limited_quiet(wuus_tombstone, wuus_limit)
+        set wuus_moved to workbook_anchored_read_at(wuus_anchor, wuus_tomb_leaf, wuus_limit)
         if wuus_moved.ok is no then
-            set wuus_moved_stat to workbook_lstat_safe(wuus_tombstone)
+            set wuus_moved_stat to workbook_lstat_safe(wuus_tomb)
             if workbook_stat_is_regular(wuus_moved_stat) is yes then
-                // The claimed entry is still unreadable/oversized, matching
-                // the stale profile that was elected for replacement.
-                workbook_remove_quiet(wuus_tombstone)
+                workbook_remove_anchored_quiet(wuus_anchor, wuus_tomb_leaf)
+                workbook_anchor_close(wuus_anchor)
                 give back yes
             end
-            if files.exists(wuus_file_path) is no then
+            if workbook_lstat_safe(wuus_anchored) is nothing then
                 try
-                    files.rename(wuus_tombstone, wuus_file_path)
-                    give back no
+                    files.rename(wuus_tomb, wuus_anchored)
                 catch wuus_restore_error
-                    give back no
                 end
             end
+            workbook_anchor_close(wuus_anchor)
             give back no
         end
-        // It became readable; preserve the exact moved bytes with O_EXCL
-        // instead of deleting an entry that may now be a live lock.
         set wuus_restored to no
         try
-            set wuus_restored to files.create_exclusive(wuus_file_path, wuus_moved.text)
+            set wuus_restored to files.create_exclusive(wuus_anchored, wuus_moved.text)
         catch wuus_create_error
             set wuus_restored to no
         end
         if wuus_restored is yes then
-            workbook_remove_quiet(wuus_tombstone)
+            workbook_remove_anchored_quiet(wuus_anchor, wuus_tomb_leaf)
+            workbook_anchor_close(wuus_anchor)
             give back no
         end
-        if files.exists(wuus_file_path) is no then
+        if workbook_lstat_safe(wuus_anchored) is nothing then
             try
-                files.rename(wuus_tombstone, wuus_file_path)
-                give back no
+                files.rename(wuus_tomb, wuus_anchored)
             catch wuus_rename_back_error
-                give back no
             end
         end
+        workbook_anchor_close(wuus_anchor)
         give back no
     end
-
     to acquire_lock_mutation_guard(almg_lock_path)
         if workbook_blank(almg_lock_path) then
             give back {ok: no, path: "", error: "no lock path given"}
@@ -5848,15 +6690,15 @@ module Spreadsheet
             give back {ok: no, path: "", error: "lock guard " + almg_guard_path + " is not a regular file"}
         end
         set almg_pid to workbook_pid()
-        set almg_session to "guard-" + to_text(almg_pid)
-        set almg_raw to json.stringify(workbook_lock_payload(almg_pid, almg_session)) + "\n"
-        set almg_created to no
-        try
-            set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
-        catch almg_create_error
-            set almg_created to no
+        set almg_session to workbook_csprng_token("guard")
+        if almg_session is "" then
+            give back {ok: no, path: "", error: "cannot acquire lock mutation guard: CSPRNG token unavailable"}
         end
+        set almg_raw to json.stringify(workbook_lock_payload(almg_pid, almg_session)) + "\n"
+        set almg_create to workbook_create_exclusive_anchored(almg_guard_path, almg_raw)
+        set almg_created to almg_create.ok
         if almg_created is yes then
+            workbook_guard_token_set(almg_guard_path, almg_session)
             give back {ok: yes, path: almg_guard_path, error: ""}
         end
         set almg_existing to read_workbook_lock(almg_guard_path)
@@ -5864,16 +6706,9 @@ module Spreadsheet
             if workbook_lock_owner_stale(almg_existing.owner, time.now().seconds) is yes then
                 set almg_sig to lock_guard_owner_signature(almg_existing.owner)
                 set almg_claim_path to almg_guard_path + ".reclaim." + almg_sig
-                set almg_claim_created to no
-                try
-                    set almg_claim_created to files.create_exclusive(almg_claim_path, almg_raw)
-                catch almg_claim_error
-                    set almg_claim_created to no
-                end
+                set almg_claim_create to workbook_create_exclusive_anchored(almg_claim_path, almg_raw)
+                set almg_claim_created to almg_claim_create.ok
                 if almg_claim_created is yes then
-                    // Only the holder of the deterministic per-stale-guard claim
-                    // may replace it, so two reclaimers cannot delete each
-                    // other's freshly created live guard.
                     set almg_recheck to read_workbook_lock(almg_guard_path)
                     if almg_recheck.ok is yes then
                         if workbook_lock_owner_stale(almg_recheck.owner, time.now().seconds) is yes then
@@ -5881,11 +6716,8 @@ module Spreadsheet
                                 set almg_expected_raw to read_text_limited_quiet(almg_guard_path, MAX_LOCK_BYTES)
                                 if almg_expected_raw.ok is yes then
                                     if workbook_unlink_matching_text(almg_guard_path, almg_expected_raw.text) is yes then
-                                        try
-                                            set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
-                                        catch almg_recreate_error
-                                            set almg_created to no
-                                        end
+                                        set almg_recreate to workbook_create_exclusive_anchored(almg_guard_path, almg_raw)
+                                        set almg_created to almg_recreate.ok
                                     end
                                 end
                             end
@@ -5896,11 +6728,11 @@ module Spreadsheet
             end
         end
         if almg_created is yes then
+            workbook_guard_token_set(almg_guard_path, almg_session)
             give back {ok: yes, path: almg_guard_path, error: ""}
         end
         give back {ok: no, path: "", error: "another spreadsheet command is already using " + almg_lock_path + " (lock mutation in progress)"}
     end
-
     to text_ends_with(tew_value, tew_suffix)
         if is_text(tew_value) is no or is_text(tew_suffix) is no then
             give back no
@@ -5926,26 +6758,38 @@ module Spreadsheet
         if text_ends_with(rlmg_guard_path, ".guard") is no then
             give back nothing
         end
+        set rlmg_stored_token to workbook_guard_token_get(rlmg_guard_path)
+        if rlmg_stored_token is "" then
+            // A guard not acquired through this process has no in-process
+            // token ownership and must never be removed by path alone.
+            give back nothing
+        end
         set rlmg_current to read_workbook_lock(rlmg_guard_path)
         if rlmg_current.ok is no then
+            workbook_guard_token_clear(rlmg_guard_path)
             give back nothing
         end
         set rlmg_owner_pid to number_or_nothing(rlmg_current.owner.pid)
         if rlmg_owner_pid is nothing then
+            workbook_guard_token_clear(rlmg_guard_path)
             give back nothing
         end
         set rlmg_pid to workbook_pid()
         if math.floor(rlmg_owner_pid) is not rlmg_pid then
+            workbook_guard_token_clear(rlmg_guard_path)
             give back nothing
         end
         if is_text(rlmg_current.owner.session) is no then
+            workbook_guard_token_clear(rlmg_guard_path)
             give back nothing
         end
-        if constant_time_text_equal(to_text(rlmg_current.owner.session), "guard-" + to_text(rlmg_pid)) is no then
+        if constant_time_text_equal(to_text(rlmg_current.owner.session), rlmg_stored_token) is no then
+            workbook_guard_token_clear(rlmg_guard_path)
             give back nothing
         end
         set rlmg_expected_raw to read_text_limited_quiet(rlmg_guard_path, MAX_LOCK_BYTES)
         if rlmg_expected_raw.ok is no then
+            workbook_guard_token_clear(rlmg_guard_path)
             give back nothing
         end
         // Claim the guard by atomic rename, verify the moved bytes are still
@@ -5953,9 +6797,9 @@ module Spreadsheet
         // writer replaced it between read and rename the helper restores it
         // with O_EXCL semantics instead of deleting the live replacement.
         workbook_unlink_matching_text(rlmg_guard_path, rlmg_expected_raw.text)
+        workbook_guard_token_clear(rlmg_guard_path)
         give back nothing
     end
-
     to renew_workbook_lock(rnl_file_path, rnl_pid, rnl_session)
         if workbook_blank(rnl_file_path) then
             give back {ok: no, renewed: no, owner: nothing, heartbeat: 0, error: "no lock path given"}
@@ -6146,14 +6990,11 @@ module Spreadsheet
         end
         set awl_payload to workbook_lock_payload(awl_pid, awl_session)
         set awl_raw to json.stringify(awl_payload)
-        set awl_created to no
-        try
-            // O_CREAT|O_EXCL acquisition prevents two racing owners from both
-            // appending themselves into the same lock file.
-            set awl_created to files.create_exclusive(awl_file_path, awl_raw + "\n")
-        catch error of Error awl_problem
+        set awl_create to workbook_create_exclusive_anchored(awl_file_path, awl_raw + "\n")
+        set awl_created to awl_create.ok
+        if awl_created is not yes and awl_create.error is not "" then
             release_lock_mutation_guard(awl_guard_path)
-            give back {ok: no, acquired: no, stale: awl_stale, owner: awl_payload, error: "cannot write lock " + awl_file_path + ": " + to_text(awl_problem.message)}
+            give back {ok: no, acquired: no, stale: awl_stale, owner: awl_payload, error: "cannot write lock " + awl_file_path + ": " + awl_create.error}
         end
         release_lock_mutation_guard(awl_guard_path)
         if awl_created is not yes then
@@ -6233,14 +7074,34 @@ module Spreadsheet
         give back blt_wait
     end
 
+    to workbook_monotonic_seconds()
+        // Prefer Linux's monotonic uptime clock so wall-clock rollback or NTP
+        // jumps cannot shorten or extend the bounded lock wait. Fall back to
+        // wall time only where /proc/uptime is unavailable.
+        try
+            set wms_raw to trim(files.read("/proc/uptime"))
+            set wms_parts to text.split(wms_raw, " ")
+            if length(wms_parts) > 0 then
+                set wms_value to to_number(wms_parts[0])
+                if is_finite_number(wms_value) is yes and wms_value >= 0 then
+                    give back wms_value
+                end
+            end
+        catch wms_error
+            set wms_raw to ""
+        end
+        set wms_now to time.now()
+        give back wms_now.seconds + wms_now.nanoseconds / 1000000000
+    end
+
     to acquire_workbook_lock_wait(aww_file_path, aww_pid, aww_session, aww_timeout)
         set aww_wait to bounded_lock_timeout(aww_timeout)
         if aww_wait <= 0 then
             give back acquire_workbook_lock(aww_file_path, aww_pid, aww_session)
         end
-        set aww_deadline to time.now().seconds + aww_wait
+        set aww_start to workbook_monotonic_seconds()
         set aww_result to acquire_workbook_lock(aww_file_path, aww_pid, aww_session)
-        while aww_result.ok is no and workbook_lock_wait_retryable(aww_result.error) is yes and time.now().seconds < aww_deadline
+        while aww_result.ok is no and workbook_lock_wait_retryable(aww_result.error) is yes and workbook_monotonic_seconds() - aww_start < aww_wait
             time.sleep(0.05)
             set aww_result to acquire_workbook_lock(aww_file_path, aww_pid, aww_session)
         end
@@ -6357,8 +7218,10 @@ module Spreadsheet
         end
         set swl_lock_path to default_workbook_lock_path(swl_file_path)
         set swl_pid to workbook_pid()
-        set swl_now to time.now()
-        set swl_session to to_text(swl_pid) + "-" + to_text(swl_now.seconds) + "-" + to_text(swl_now.nanoseconds) + "-" + text.replace(uuid.generate(), "-", "")
+        set swl_session to workbook_csprng_token("lock")
+        if swl_session is "" then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: swl_lock_path, owner: nothing, released: no, conflict: no, error: "cannot save workbook: CSPRNG lock session token unavailable"}
+        end
         set swl_timeout to bounded_lock_timeout(swl_opts.lock_timeout)
         set swl_acquired to acquire_workbook_lock_wait(swl_lock_path, swl_pid, swl_session, swl_timeout)
         if swl_acquired.ok is no then
@@ -6406,13 +7269,16 @@ module Spreadsheet
     end
 
     to quarantine_workbook_guarded(qwb_file_path)
-        if files.exists(qwb_file_path) is no then
+        if workbook_blank(qwb_file_path) then
             give back ""
         end
         if workbook_path_is_directory(qwb_file_path) is yes then
             give back ""
         end
         if workbook_path_is_special(qwb_file_path) is yes then
+            give back ""
+        end
+        if files.exists(qwb_file_path) is no then
             give back ""
         end
         set qwb_read to read_text_limited_quiet(qwb_file_path, MAX_WORKBOOK_BYTES)
@@ -6469,9 +7335,7 @@ module Spreadsheet
                 give back ""
             end
         end
-        try
-            files.delete(qwb_file_path)
-        catch qwb_error
+        if workbook_unlink_matching_text(qwb_file_path, qwb_confirm.text) is no then
             workbook_remove_quiet(qwb_destination)
             give back ""
         end
@@ -6496,8 +7360,10 @@ module Spreadsheet
         // read/copy/delete so a concurrent valid save cannot be quarantined.
         set qwb_lock_path to default_workbook_lock_path(qwb_file_path)
         set qwb_pid to workbook_pid()
-        set qwb_now to time.now()
-        set qwb_session to "quarantine-" + to_text(qwb_pid) + "-" + to_text(qwb_now.seconds) + "-" + to_text(qwb_now.nanoseconds) + "-" + text.replace(uuid.generate(), "-", "")
+        set qwb_session to workbook_csprng_token("quarantine")
+        if qwb_session is "" then
+            give back ""
+        end
         set qwb_lock to acquire_workbook_lock_wait(qwb_lock_path, qwb_pid, qwb_session, 0)
         if qwb_lock.ok is no then
             give back ""

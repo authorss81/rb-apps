@@ -1,0 +1,190 @@
+test "budgets: invalid records amounts and public entry points fail closed"
+    import Spreadsheet
+    set valid to Spreadsheet.work_budget_new()
+    expect Spreadsheet.work_budget_charge(nothing, 1).ok to be no
+    expect Spreadsheet.work_budget_charge("budget", 1).ok to be no
+    expect Spreadsheet.work_budget_charge({}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: "0", limit: 10}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: 0, limit: "10"}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: "NaN", limit: 10}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: 0, limit: "Infinity"}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: -1, limit: 10}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: 0, limit: -1}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: 0.5, limit: 10}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: 0, limit: 1.5}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: 11, limit: 10}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: 10, limit: 10}, 1).ok to be no
+    expect Spreadsheet.work_budget_charge({used: 0, limit: 10}, 10).ok to be yes
+    expect Spreadsheet.work_budget_charge({used: 0, limit: 10}, 11).ok to be no
+    expect Spreadsheet.work_budget_charge(valid, "NaN").ok to be no
+    expect Spreadsheet.work_budget_charge(valid, "Infinity").ok to be no
+    expect Spreadsheet.work_budget_charge(valid, -3).ok to be yes
+    expect Spreadsheet.work_budget_charge(valid, 1.5).ok to be no
+    set max_budget to {used: 1.7976931348623157e308, limit: 1.7976931348623157e308}
+    expect Spreadsheet.work_budget_charge(max_budget, 1).ok to be no
+    set sheet to Spreadsheet.create_sheet(4, 4)
+    set range to {start: "A1", finish: "B2"}
+    set invalid_positions to Spreadsheet.range_positions_in_sheet_budgeted(range, sheet, {used: 0, limit: "5"})
+    expect invalid_positions.limited to be yes
+    expect invalid_positions.positions to be []
+    set negative_positions to Spreadsheet.range_positions_in_sheet_budgeted(range, sheet, {used: -1, limit: 5})
+    expect negative_positions.limited to be yes
+    set tokenized to Spreadsheet.tokenize_formula_budgeted("=1+1", {used: 0, limit: 1.5})
+    expect tokenized.limited to be yes
+    set parsed to Spreadsheet.parse_formula_budgeted("=1+1", {used: 0, limit: "5"})
+    expect parsed.ok to be no
+    expect parsed.limited to be yes
+    set evaluated to Spreadsheet.evaluate_rpn_budgeted([{type: "number", value: 1}], sheet, {used: 0, limit: "5"})
+    expect evaluated.limited to be yes
+end
+
+test "csv: formula neutralization scans beyond 64 ignorable prefix chars"
+    import Spreadsheet
+    set prefix to Spreadsheet.repeat_text("\u200b", 65)
+    for each trigger in ["=", "+", "-", "@"]
+        set payload to prefix + trigger + "1+1"
+        expect Spreadsheet.csv_dangerous_prefix(payload) to be yes
+        expect Spreadsheet.csv_neutralize_text(payload) to be "'" + payload
+        expect Spreadsheet.export_value({input: payload, value: payload, literal: no}, no) to be "'" + payload
+        expect Spreadsheet.export_value({input: payload, value: payload, literal: no}, yes) to be "'" + payload
+    end
+    set mixed to Spreadsheet.repeat_text("\ufeff", 33) + Spreadsheet.repeat_text("\u200d", 33) + "-cmd"
+    expect Spreadsheet.csv_dangerous_prefix(mixed) to be yes
+    expect starts_with(Spreadsheet.csv_neutralize_text(mixed), "'") to be yes
+    set sheet to Spreadsheet.create_sheet(1, 1)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", prefix + "=cmd|' /C calc'!A0")
+    set exported to Spreadsheet.export_csv_status(sheet, {})
+    expect exported.ok to be yes
+    expect starts_with(exported.text, "'") to be yes
+end
+
+test "rounding: decimal half-way and directional cases are exact"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(20, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "=ROUND(1.005,2)")
+    expect Spreadsheet.get_value(sheet, "A1") to be 1.01
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "=ROUND(2.675,2)")
+    expect Spreadsheet.get_value(sheet, "A2") to be 2.68
+    set sheet to Spreadsheet.set_cell(sheet, "A3", "=ROUND(-1.005,2)")
+    expect Spreadsheet.get_value(sheet, "A3") to be -1.01
+    set sheet to Spreadsheet.set_cell(sheet, "A4", "=ROUND(2.5,0)")
+    expect Spreadsheet.get_value(sheet, "A4") to be 3
+    set sheet to Spreadsheet.set_cell(sheet, "A5", "=ROUND(-2.5,0)")
+    expect Spreadsheet.get_value(sheet, "A5") to be -3
+    set sheet to Spreadsheet.set_cell(sheet, "A6", "=ROUND(1.25,1)")
+    expect Spreadsheet.get_value(sheet, "A6") to be 1.3
+    set sheet to Spreadsheet.set_cell(sheet, "A7", "=ROUND(0.05,1)")
+    expect Spreadsheet.get_value(sheet, "A7") to be 0.1
+    set sheet to Spreadsheet.set_cell(sheet, "A8", "=ROUND(1234,-2)")
+    expect Spreadsheet.get_value(sheet, "A8") to be 1200
+    set sheet to Spreadsheet.set_cell(sheet, "A9", "=ROUND(1250,-2)")
+    expect Spreadsheet.get_value(sheet, "A9") to be 1300
+    set sheet to Spreadsheet.set_cell(sheet, "A10", "=ROUND(9.995,2)")
+    expect Spreadsheet.get_value(sheet, "A10") to be 10
+    set sheet to Spreadsheet.set_cell(sheet, "A11", "=ROUND(0.00000000012345,12)")
+    expect Spreadsheet.get_value(sheet, "A11") to be 1.23e-10
+    set sheet to Spreadsheet.set_cell(sheet, "A12", "=ROUND(0,5)")
+    expect Spreadsheet.get_value(sheet, "A12") to be 0
+    set sheet to Spreadsheet.set_cell(sheet, "A13", "=ROUNDUP(1.001,2)")
+    expect Spreadsheet.get_value(sheet, "A13") to be 1.01
+    set sheet to Spreadsheet.set_cell(sheet, "A14", "=ROUNDDOWN(1.009,2)")
+    expect Spreadsheet.get_value(sheet, "A14") to be 1
+    set sheet to Spreadsheet.set_cell(sheet, "A15", "=ROUNDUP(-1.001,2)")
+    expect Spreadsheet.get_value(sheet, "A15") to be -1.01
+    set sheet to Spreadsheet.set_cell(sheet, "A16", "=ROUNDDOWN(-1.009,2)")
+    expect Spreadsheet.get_value(sheet, "A16") to be -1
+    set sheet to Spreadsheet.set_cell(sheet, "A17", "=ROUNDUP(0.0001,2)")
+    expect Spreadsheet.get_value(sheet, "A17") to be 0.01
+    set sheet to Spreadsheet.set_cell(sheet, "A18", "=ROUNDDOWN(0.0001,2)")
+    expect Spreadsheet.get_value(sheet, "A18") to be 0
+end
+
+test "locks: future timestamps stay live and waits use bounded monotonic time"
+    import Spreadsheet
+    set now to time.now().seconds
+    set pid to Spreadsheet.workbook_pid()
+    set start to Spreadsheet.workbook_pid_start(pid)
+    set live_future to {app: "spreadsheet", pid: pid, session: "future", epoch: now + 100000, heartbeat: now + 100000}
+    set live_old to {app: "spreadsheet", pid: pid, session: "old", epoch: now - 1000, heartbeat: now - 1000}
+    if start is not "" then
+        set live_future.pid_start to start
+        set live_old.pid_start to start
+    end
+    expect Spreadsheet.workbook_lock_owner_stale(live_future, now) to be no
+    expect Spreadsheet.workbook_lock_owner_stale(live_old, now) to be no
+    set dead_future to {app: "spreadsheet", pid: 99999999, session: "dead", epoch: now + 100000, heartbeat: now + 100000}
+    expect Spreadsheet.workbook_lock_owner_stale(dead_future, now) to be yes
+    if start is not "" then
+        set reused to live_future
+        set reused.pid_start to "recycled-start"
+        expect Spreadsheet.workbook_lock_owner_stale(reused, now) to be yes
+    end
+    set path to "tests/.spreadsheet_slice18_future.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, json.stringify(live_future))
+    set blocked_live to Spreadsheet.acquire_workbook_lock(path, pid, "intruder")
+    expect blocked_live.ok to be no
+    expect files.exists(path) to be yes
+    files.delete(path)
+    set first to Spreadsheet.workbook_monotonic_seconds()
+    expect first >= 0 to be yes
+    time.sleep(0.02)
+    set second to Spreadsheet.workbook_monotonic_seconds()
+    expect second >= first to be yes
+    set held to Spreadsheet.workbook_lock_payload(pid, "held")
+    files.write(path, json.stringify(held) + "\n")
+    set wait_start to Spreadsheet.workbook_monotonic_seconds()
+    set timed_out to Spreadsheet.acquire_workbook_lock_wait(path, pid, "other", 0.05)
+    set elapsed to Spreadsheet.workbook_monotonic_seconds() - wait_start
+    expect timed_out.ok to be no
+    expect elapsed >= 0.03 to be yes
+    expect elapsed < 2 to be yes
+    files.delete(path)
+end
+
+test "files: symlink and identity revalidation fail closed"
+    import Spreadsheet
+    expect Spreadsheet.workbook_realpath_safe("") to be ""
+    expect Spreadsheet.workbook_realpath_safe(nothing) to be ""
+    expect Spreadsheet.workbook_realpath_safe("tests/.spreadsheet_slice18_absent.tmp") to be ""
+    set regular to "tests/fixtures/regular.csv"
+    set link to "tests/fixtures/link.csv"
+    set ancestor_link to "tests/fixtures/linkdir/regular.csv"
+    set regular_real to Spreadsheet.workbook_realpath_safe(regular)
+    set link_real to Spreadsheet.workbook_realpath_safe(link)
+    set fixture_parent to Spreadsheet.workbook_realpath_safe("tests/fixtures")
+    expect regular_real is not "" to be yes
+    expect link_real is regular_real to be yes
+    expect Spreadsheet.workbook_path_parent_real_matches(link, fixture_parent) to be yes
+    expect Spreadsheet.workbook_path_has_unsafe_ancestor(ancestor_link) to be yes
+    set original to files.read(regular)
+    expect Spreadsheet.read_text_limited_quiet(link, 1024).ok to be no
+    expect Spreadsheet.read_text_limited_quiet(ancestor_link, 1024).ok to be no
+    expect Spreadsheet.load_workbook(link).ok to be no
+    expect Spreadsheet.load_workbook(ancestor_link).ok to be no
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "1")
+    expect Spreadsheet.write_text_atomic(link, "overwrite").ok to be no
+    expect Spreadsheet.save_workbook(sheet, link).ok to be no
+    expect Spreadsheet.restore_old_text_quiet(link, "hacked") to be no
+    expect files.read(regular) is original to be yes
+    // Simulate a path swap between preflight and publish: moving the file away
+    // must invalidate both its realpath and its parent identity check.
+    set swap to "tests/.spreadsheet_slice18_swap.json"
+    set moved to swap + ".moved"
+    for each candidate in [swap, moved]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(swap, "before")
+    expect Spreadsheet.workbook_path_parent_real_matches(swap, Spreadsheet.workbook_realpath_safe("tests")) to be yes
+    files.rename(swap, moved)
+    expect Spreadsheet.workbook_realpath_safe(swap) to be ""
+    expect Spreadsheet.workbook_path_parent_real_matches(swap, Spreadsheet.workbook_realpath_safe("tests")) to be no
+    files.rename(moved, swap)
+    expect Spreadsheet.workbook_path_parent_real_matches(swap, Spreadsheet.workbook_realpath_safe("tests")) to be yes
+    files.delete(swap)
+end

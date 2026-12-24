@@ -35,7 +35,7 @@ test "locking: aged live owners are protected and heartbeat renewal updates payl
     set dead_owner to {app: "spreadsheet", pid: 99999999, session: "dead", epoch: now - 1000, heartbeat: now - 1000}
     expect Spreadsheet.workbook_lock_owner_stale(dead_owner, now) to be yes
     set future_owner to {app: "spreadsheet", pid: pid, session: "future", epoch: now + 10000, heartbeat: now + 10000}
-    expect Spreadsheet.workbook_lock_owner_stale(future_owner, now) to be yes
+    expect Spreadsheet.workbook_lock_owner_stale(future_owner, now) to be no
     files.write(lock, "{\"app\":\"spreadsheet\",\"pid\":")
     expect Spreadsheet.read_workbook_lock(lock).ok to be no
     set reclaimed to Spreadsheet.acquire_workbook_lock(lock, pid, "fresh")

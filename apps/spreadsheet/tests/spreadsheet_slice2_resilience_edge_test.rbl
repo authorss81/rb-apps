@@ -203,7 +203,8 @@ test "concurrency: stale owner classification handles malformed and future locks
     expect Spreadsheet.workbook_lock_owner_stale("not a record", now) to be yes
     expect Spreadsheet.workbook_lock_owner_stale({pid: Spreadsheet.workbook_pid(), epoch: now}, now) to be no
     expect Spreadsheet.workbook_lock_owner_stale({pid: 99999999, epoch: now}, now) to be yes
-    expect Spreadsheet.workbook_lock_owner_stale({pid: 1, epoch: now + 10000}, now) to be yes
+    expect Spreadsheet.workbook_lock_owner_stale({pid: 99999999, epoch: now + 10000}, now) to be yes
+    expect Spreadsheet.workbook_lock_owner_stale({pid: Spreadsheet.workbook_pid(), epoch: now + 10000}, now) to be no
     expect Spreadsheet.workbook_pid_alive(0) to be no
     expect Spreadsheet.workbook_pid_alive(-1) to be no
     expect Spreadsheet.workbook_pid_alive(Spreadsheet.workbook_pid()) to be yes

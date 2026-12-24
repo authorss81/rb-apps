@@ -425,12 +425,18 @@ test "workbook: unicode and control text survive a persistence round trip"
     set sheet to Spreadsheet.set_cell(sheet, "A1", "café 😀")
     set sheet to Spreadsheet.set_cell(sheet, "B1", "line1\nline2\ttab")
     set sheet to Spreadsheet.set_cell(sheet, "C1", "=LEN(A1)")
+    set sheet to Spreadsheet.set_cell(sheet, "D1", "=LEFT(A1,4)")
+    set sheet to Spreadsheet.set_cell(sheet, "E1", "=RIGHT(A1,2)")
+    set sheet to Spreadsheet.set_cell(sheet, "F1", "=MID(A1,6,1)")
     expect Spreadsheet.save_workbook(sheet, path).ok to be yes
     set loaded to Spreadsheet.load_workbook(path)
     expect loaded.ok to be yes
     expect Spreadsheet.get_value(loaded.sheet, "A1") to be "café 😀"
     expect Spreadsheet.get_value(loaded.sheet, "B1") to be "line1\nline2\ttab"
-    expect Spreadsheet.get_value(loaded.sheet, "C1") to be Spreadsheet.get_value(sheet, "C1")
+    expect Spreadsheet.get_value(loaded.sheet, "C1") to be 6
+    expect Spreadsheet.get_value(loaded.sheet, "D1") to be "café"
+    expect Spreadsheet.get_value(loaded.sheet, "E1") to be " 😀"
+    expect Spreadsheet.get_value(loaded.sheet, "F1") to be "😀"
     files.delete(path)
 end
 

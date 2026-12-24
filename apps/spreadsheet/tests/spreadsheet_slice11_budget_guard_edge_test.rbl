@@ -87,7 +87,9 @@ test "locking guards: acquire/release require ownership and stale guards are rec
     set payload to Spreadsheet.read_workbook_lock(guard)
     expect payload.ok to be yes
     expect payload.owner.pid to be pid
-    expect payload.owner.session to be "guard-" + to_text(pid)
+    expect starts_with(payload.owner.session, "guard-") to be yes
+    expect payload.owner.session is not "guard-" + to_text(pid) to be yes
+    expect length(payload.owner.session) > length("guard-" + to_text(pid)) to be yes
     set blocked to Spreadsheet.acquire_lock_mutation_guard(lock)
     expect blocked.ok to be no
     expect blocked.path to be ""
@@ -109,7 +111,8 @@ test "locking guards: acquire/release require ownership and stale guards are rec
     set reclaimed to Spreadsheet.acquire_lock_mutation_guard(lock)
     expect reclaimed.ok to be yes
     expect Spreadsheet.read_workbook_lock(guard).owner.pid to be pid
-    expect Spreadsheet.read_workbook_lock(guard).owner.session to be "guard-" + to_text(pid)
+    expect starts_with(Spreadsheet.read_workbook_lock(guard).owner.session, "guard-") to be yes
+    expect Spreadsheet.read_workbook_lock(guard).owner.session is not "guard-" + to_text(pid) to be yes
     Spreadsheet.release_lock_mutation_guard(reclaimed.path)
     expect files.exists(guard) to be no
 end

@@ -1,0 +1,31 @@
+test "probe19 save amplification and utf8"
+    import Spreadsheet
+    set bad to Spreadsheet.load_workbook("tests/fixtures/malformed_utf8.json")
+    expect bad.ok to be no
+    say "bad err=" + bad.error
+    set rr to Spreadsheet.read_text_limited_quiet("tests/fixtures/malformed_utf8.json", 1024)
+    expect rr.ok to be no
+    say "rr err=" + rr.error
+    set input to Spreadsheet.repeat_text("x", 32768)
+    set cells to []
+    set i to 0
+    while i < 200000
+        set row to i % 100000
+        set col to math.floor(i / 100000)
+        set cells to push(cells, {row: row, col: col, input: input})
+        set i to i + 1
+    end
+    set sheet to Spreadsheet.create_sheet(100000, 2)
+    set sheet.cells to cells
+    set start to time.now()
+    set path to "tests/.probe19_amp.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set saved to Spreadsheet.save_workbook(sheet, path)
+    set elapsed to (time.now().seconds - start.seconds) * 1000 + math.floor((time.now().nanoseconds - start.nanoseconds) / 1000000)
+    say "saved ok=" + to_text(saved.ok) + " err=" + saved.error + " elapsed=" + to_text(elapsed)
+    expect saved.ok to be no
+    expect contains(saved.error, "too large") to be yes
+    expect files.exists(path) to be no
+end

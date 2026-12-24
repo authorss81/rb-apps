@@ -171,6 +171,7 @@ workbook format.
   codepoint slicing on multi-character text, duplicate cell updates, RPN budget
   exhaustion, literal/CSV modes, workbook read/restore failures, and render
   column clamping.
+- `tests/spreadsheet_slice17_uncovered_public_edge_test.rbl` — final edge-case coverage for uncovered public helpers: deque chunk conversion, CSV text builder chunk flattening, numeric literal classification, budgeted strings, frame flags, shunting-yard budgets, formula result byte accounting, and lock/guard unlink and guarded quarantine behavior.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run
