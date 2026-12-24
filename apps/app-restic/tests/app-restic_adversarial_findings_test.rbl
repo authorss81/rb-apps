@@ -1,0 +1,197 @@
+// Adversarial regression coverage for the final review findings: non-finite
+// random_hex counts, CSPRNG failure fail-closed locking, constant-time token
+// checks, production KDF bounds, all-or-nothing multi-file restore, bounded
+// streamed reads under source growth, and symlink-swap fail-closed commits.
+test "review findings non-finite random_hex and draw failures fail closed"
+    import AppRestic
+    set t_finite to AppRestic.finite_integer(9007199254740992 * 9007199254740992)
+    expect t_finite to be no
+    set t_bad_counts to [0, -1, 1.5, 257, 9007199254740992, 9007199254740992 * 9007199254740992, "32", nothing, yes]
+    for each t_bad in t_bad_counts
+        expect AppRestic.valid_random_hex_count(t_bad) to be no
+        expect AppRestic.random_hex(t_bad) to be ""
+        expect AppRestic.random_hex_from_draws(t_bad, []) to be ""
+    end
+    expect AppRestic.valid_random_hex_count(1) to be yes
+    expect AppRestic.valid_random_hex_count(256) to be yes
+    expect length(AppRestic.random_hex(1)) to be 1
+    expect length(AppRestic.random_hex(256)) to be 256
+    set t_draws to ["00112233445566778899aabbccddeeff", "00112233445566778899aabbccddeeff", "00112233445566778899aabbccddeeff"]
+    expect AppRestic.random_hex_from_draws(32, [t_draws[0], t_draws[1]]) to be ""
+    expect AppRestic.random_hex_from_draws(32, ["", "", ""]) to be ""
+    expect AppRestic.random_hex_from_draws(32, ["0011", "0011", "0011"]) to be ""
+    expect AppRestic.random_hex_from_draws(32, chain([nothing, nothing, nothing], t_draws)) to be ""
+    expect AppRestic.is_hex_text(AppRestic.random_hex_from_draws(32, t_draws), 32) to be yes
+    set t_salt to "00112233445566778899aabbccddeeff"
+    expect AppRestic.derive_key("password", t_salt, 9007199254740992 * 9007199254740992) to be ""
+    expect AppRestic.derive_key("password", t_salt, 1) to be ""
+    expect AppRestic.derive_key("password", t_salt, 100001) to be ""
+    expect length(AppRestic.derive_key("password", t_salt, 2)) to be 64
+end
+
+test "review findings CSPRNG failure lock tokens and constant-time checks fail closed"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_r5_csprng_lock").store
+    AppRestic.remove_repo(t_store)
+    set t_bad_tokens to ["", "not-hex", "0011", text.pad("a", 129, "a"), nothing, 12345]
+    for each t_bad in t_bad_tokens
+        set t_failed to AppRestic.lock_acquire_with_token(t_store, {owner: "r5"}, t_bad)
+        expect t_failed.ok to be no
+        expect t_failed.code to be "csprng_unavailable"
+        expect AppRestic.store_has(t_store, "lock") to be no
+    end
+    set t_token to "00112233445566778899aabbccddeeff"
+    expect AppRestic.secure_text_equal(t_token, t_token) to be yes
+    expect AppRestic.secure_text_equal(t_token, "00112233445566778899aabbccddee00") to be no
+    expect AppRestic.secure_text_equal(t_token, "0011") to be no
+    expect AppRestic.secure_text_equal("", "") to be no
+    expect AppRestic.secure_text_equal(t_token, nothing) to be no
+    set t_acquired to AppRestic.lock_acquire_with_token(t_store, {owner: "r5"}, t_token)
+    expect t_acquired.ok to be yes
+    set t_wrong_release to AppRestic.lock_release(t_store, "00112233445566778899aabbccddee00")
+    expect t_wrong_release.ok to be no
+    expect t_wrong_release.code to be "lock_contention"
+    expect AppRestic.store_has(t_store, "lock") to be yes
+    expect AppRestic.lock_release(t_store, t_token).ok to be yes
+    expect AppRestic.store_has(t_store, "lock") to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "review findings multi-file restore preflight refuses unsafe destinations without partial writes"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r5_restore_all").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_src1 to "tests/restic_r5_a.txt"
+    set t_src2 to "tests/restic_r5_b.txt"
+    files.write(t_src1, "first review payload\n")
+    files.write(t_src2, "second review payload\n")
+    set t_backup to AppRestic.backup(t_repo, [t_src1, t_src2], {time: 120010, host: "r5", part_size: 0})
+    expect t_backup.ok to be yes
+    set t_dest1 to "tests/fixtures/restore/restic_r5_a.txt"
+    set t_dest2 to "tests/fixtures/restore/restic_r5_b.txt"
+    if files.exists(t_dest1) then
+        files.delete(t_dest1)
+    end
+    if files.exists(t_dest2) then
+        files.delete(t_dest2)
+    end
+    set t_snap_token to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text
+    set t_doc to json.parse(AppRestic.open(t_master, t_snap_token).value)
+    set t_bad_data to [255, 254, 253]
+    set t_bad_id to hash.sha256(t_bad_data)
+    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_bad_id), AppRestic.seal_bytes_with_nonce(t_master, t_bad_data, AppRestic.fresh_nonce())).ok to be yes
+    set t_files to []
+    set t_idx to 0
+    set t_target_idx to 0
+    for each t_doc_file in t_doc.files
+        if contains(t_doc_file.path, "restic_r5_b.txt") then
+            set t_target_idx to t_idx
+        end
+        append("t_files", t_doc_file)
+        set t_idx to t_idx + 1
+    end
+    set t_bad_file to t_files[t_target_idx]
+    set t_orig_size to t_bad_file.size
+    set t_bad_file.chunks to [{id: t_bad_id, size: length(t_bad_data)}]
+    set t_bad_file.size to length(t_bad_data)
+    set t_summary to t_doc.summary
+    set t_summary.bytes to t_summary.bytes - t_orig_size + length(t_bad_data)
+    set t_doc.summary to t_summary
+    set t_fixed_files to []
+    set t_idx to 0
+    for each t_doc_file in t_files
+        if t_idx is t_target_idx then
+            append("t_fixed_files", t_bad_file)
+        else
+            append("t_fixed_files", t_doc_file)
+        end
+        set t_idx to t_idx + 1
+    end
+    set t_doc.files to t_fixed_files
+    set t_doc.id to ""
+    set t_bad_snap_id to AppRestic.snapshot_digest(t_doc)
+    set t_doc.id to t_bad_snap_id
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_snap_id), AppRestic.seal_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_snap_id))).ok to be yes
+    set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_bad_snap_id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be no
+    expect length(t_restored.restored) to be 0
+    expect contains(join(t_restored.errors, " "), "non-UTF-8") to be yes
+    expect files.exists(t_dest1) to be no
+    expect files.exists(t_dest2) to be no
+    // A directory at a restore destination is refused before any commit.
+    set t_dir_dest to "tests/fixtures/restic_r5_a.txt"
+    files.write(t_dir_dest, "existing sentinel\n")
+    expect AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, "tests/fixtures", {flat: yes}).ok to be yes
+    expect files.read(t_dir_dest) to be "first review payload\n"
+    files.delete(t_dir_dest)
+    if files.exists("tests/fixtures/restic_r5_b.txt") then
+        files.delete("tests/fixtures/restic_r5_b.txt")
+    end
+    files.delete(t_src1)
+    files.delete(t_src2)
+    AppRestic.remove_repo(t_store)
+end
+
+test "review findings concurrent source growth and capped stream reads fail closed"
+    import AppRestic
+    set t_growth to "tests/restic_r5_growth.txt"
+    files.write(t_growth, "line1\nline2\n")
+    set t_handle to files.open_lines(t_growth)
+    files.write(t_growth, "line1\nline2\nline3\nline4\n")
+    set t_changed to AppRestic.read_handle_text_capped(t_handle, 12, 100)
+    expect t_changed.ok to be no
+    expect t_changed.reason to be "changed"
+    expect t_changed.fallback to be no
+    try
+        files.close(t_handle)
+    catch t_close_error
+    end
+    set t_over_cap to AppRestic.read_handle_text_capped(files.open_lines(t_growth), 24, 8)
+    expect t_over_cap.ok to be no
+    expect t_over_cap.reason to be "cap"
+    expect AppRestic.read_handle_text_capped(nothing, 1, 1).reason to be "invalid"
+    set t_over_sized to AppRestic.safe_local_read(t_growth, 8)
+    expect t_over_sized.ok to be yes
+    expect t_over_sized.oversized to be yes
+    expect t_over_sized.text to be ""
+    // A source that grows after collection is rejected before being backed up.
+    set t_source to "tests/restic_r5_source_growth.txt"
+    files.write(t_source, "stable\n")
+    set t_collected to AppRestic.collect_source_files([t_source], [])
+    expect t_collected.ok to be yes
+    files.write(t_source, "stable\ngrown after collection\n")
+    set t_source_read to AppRestic.source_read_entry(t_collected.entries[0])
+    expect t_source_read.ok to be no
+    expect contains(t_source_read.message, "changed") to be yes
+    files.delete(t_growth)
+    files.delete(t_source)
+end
+
+test "review findings symlink swap staged commits and rollback helpers fail closed"
+    import AppRestic
+    set t_victim to "tests/restic_r5_symlink_victim.txt"
+    files.write(t_victim, "outside victim untouched\n")
+    set t_sym_dir to "tests/fixtures/symlink_restore_target"
+    set t_sym_real to AppRestic.path_real_text(t_sym_dir)
+    set t_leaf_write to AppRestic.restore_write_staged(t_sym_dir, t_sym_real, "escape.txt", "attacker payload\n")
+    expect t_leaf_write.ok to be no
+    expect contains(t_leaf_write.message, "symlink") to be yes
+    expect files.read(t_victim) to be "outside victim untouched\n"
+    set t_parent_write to AppRestic.restore_write_staged(t_sym_dir, t_sym_real, "linkdir/payload.txt", "attacker payload\n")
+    expect t_parent_write.ok to be no
+    expect contains(t_parent_write.message, "symlink") to be yes
+    expect files.exists("tests/fixtures/symlink_restore_outside/payload.txt") to be no
+    expect AppRestic.restore_delete_committed(t_sym_dir, t_sym_real, "escape.txt").ok to be no
+    expect files.read(t_victim) to be "outside victim untouched\n"
+    expect AppRestic.pin_directory_fd(t_sym_dir + "/linkdir", AppRestic.path_real_text("tests/fixtures/symlink_restore_outside")).ok to be no
+    set t_restore_dir to "tests/fixtures/restore"
+    set t_restore_real to AppRestic.path_real_text(t_restore_dir)
+    set t_target to "tests/fixtures/restore/restic_r5_rollback.txt"
+    files.write(t_target, "committed during restore\n")
+    expect AppRestic.restore_delete_committed(t_restore_dir, t_restore_real, "restic_r5_rollback.txt").ok to be yes
+    expect files.exists(t_target) to be no
+    expect AppRestic.restore_delete_committed(t_restore_dir, t_restore_real, "restic_r5_rollback.txt").ok to be no
+    files.delete(t_victim)
+end

@@ -1,0 +1,204 @@
+// Round-2 review regression coverage: per-copy exact-commit CAS,
+// finite-integer validation, strict boolean options, platform-safe paths,
+// canonical duplicate detection, and mutation/lock fail-closed behavior.
+
+test "round2 finite numeric and boolean option validation fails closed"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_round2_numeric").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+
+    expect AppRestic.finite_number(1.5) to be yes
+    expect AppRestic.finite_number(1.5) is not nothing to be yes
+    expect AppRestic.finite_integer(1.5) to be no
+    expect AppRestic.finite_integer(9007199254740991) to be yes
+    expect AppRestic.finite_integer(9007199254740992) to be no
+    expect AppRestic.finite_integer("2") to be no
+    expect AppRestic.valid_nonnegative_integer(0, nothing) to be yes
+    expect AppRestic.valid_nonnegative_integer(1.5, nothing) to be no
+    expect AppRestic.valid_nonnegative_integer(-1, nothing) to be no
+    expect AppRestic.valid_nonnegative_integer("1", nothing) to be no
+    expect AppRestic.valid_nonnegative_integer(9007199254740992, nothing) to be no
+    expect AppRestic.positive_mod(4, 2) to be 0
+    expect AppRestic.positive_mod(1.5, 1) to be 0.5
+    expect AppRestic.positive_mod("4", 2) to be 0
+
+    expect AppRestic.normalize_chunker({min: 1, max: 4, divisor: 1}).ok to be yes
+    expect AppRestic.normalize_chunker({min: 1.5, max: 4, divisor: 1}).ok to be no
+    expect AppRestic.normalize_chunker({min: 1, max: "4", divisor: 1}).ok to be no
+    expect AppRestic.normalize_chunker({min: 1, max: 4, divisor: 1.5}).ok to be no
+    expect AppRestic.normalize_chunker({min: 1, max: 4, divisor: 9007199254740992}).ok to be no
+    set t_chunks to AppRestic.chunk_text("abcdefghij", 1.5, 2.5, 1.5)
+    expect length(t_chunks) >= 1 to be yes
+    set t_total to 0
+    for each t_chunk in t_chunks
+        set t_total to t_total + t_chunk.size
+    end
+    expect t_total to be 10
+
+    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 1.5, master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 9007199254740992, master_key: t_master}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1.5}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 9007199254740992}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, chunker: {min: 1, max: 1.5, divisor: 1}}).ok to be no
+
+    files.write("tests/restic_round2_numeric_src.txt", "round2 numeric source\n")
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {dry_run: "false"}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {dry_run: 0}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {force: "yes"}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {force: 1}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {time: -1}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {time: 1.5}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {time: "12000"}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {time: 9007199254740992}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {min: 1.5}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {max: "8"}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {divisor: 1.5}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {pack_size: -1}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {part_size: 1.5}).code to be "invalid_argument"
+    expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {part_size: 9007199254740992}).code to be "invalid_argument"
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {time: 13000, host: "round2"})
+    expect t_backup.ok to be yes
+
+    expect AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, "tests/fixtures/restore", {flat: "yes"}).ok to be no
+    expect AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, "tests/fixtures/restore", {flat: 0}).ok to be no
+    expect AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, "tests/fixtures/restore", {flat: ""}).ok to be no
+    expect AppRestic.forget_snapshot(t_backup.repo, t_backup.snapshot.id, {keep_file: "no"}).code to be "invalid_argument"
+    expect AppRestic.forget_snapshot(t_backup.repo, t_backup.snapshot.id, {defer_delete: 1}).code to be "invalid_argument"
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+    expect AppRestic.prune_repo_with(t_backup.repo, {defer_delete: "false"}).code to be "invalid_argument"
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    files.delete("tests/restic_round2_numeric_src.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "round2 malformed lock force and stale_seconds fail closed"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_round2_lock").store
+    AppRestic.remove_repo(t_store)
+    set t_holder to AppRestic.lock_acquire(t_store, {owner: "round2-holder"})
+    expect t_holder.ok to be yes
+
+    set t_bad_forces to ["false", "true", "", 0, 1, "yes", "no"]
+    for each t_bad in t_bad_forces
+        set t_inspect to AppRestic.lock_inspect(t_store, {force: t_bad})
+        expect t_inspect.ok to be no
+        expect t_inspect.code to be "invalid_argument"
+        expect AppRestic.lock_guard(t_store, {owner: "attacker", force: t_bad}).ok to be no
+        expect AppRestic.lock_acquire(t_store, {owner: "attacker", force: t_bad}).ok to be no
+        expect AppRestic.lock_enter(t_store, {owner: "attacker", force: t_bad}).ok to be no
+    end
+    set t_bad_seconds to [1.5, -1, "10", 9007199254740992, 315360001]
+    for each t_bad_s in t_bad_seconds
+        expect AppRestic.lock_inspect(t_store, {stale_seconds: t_bad_s}).ok to be no
+        expect AppRestic.lock_guard(t_store, {owner: "attacker", stale_seconds: t_bad_s}).ok to be no
+        expect AppRestic.lock_acquire(t_store, {owner: "attacker", stale_seconds: t_bad_s}).ok to be no
+    end
+    expect AppRestic.lock_guard(t_store, {owner: "round2-holder", stale_seconds: "bad"}).ok to be no
+    expect AppRestic.lock_inspect(t_store, {}).locked to be yes
+    expect AppRestic.lock_inspect(t_store, {}).lock.token to be t_holder.token
+    expect AppRestic.lock_release(t_store, t_holder.token).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "round2 platform unsafe paths and canonical duplicate restore paths"
+    import AppRestic
+    expect AppRestic.valid_snapshot_path_text("dir/file.txt") to be yes
+    expect AppRestic.valid_snapshot_path_text("file:stream") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/a:b") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/trailing.") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/trailing ") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/CON") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/nul.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/COM1.log") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/LPT9") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/CONIN$") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/conout$.log") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/a:b/child") to be no
+    expect AppRestic.unsafe_restore_path("file:stream") to be yes
+    expect AppRestic.unsafe_restore_path("dir/trailing.") to be yes
+    expect AppRestic.unsafe_restore_path("COM1") to be yes
+    expect AppRestic.unsafe_restore_path("normal.txt") to be no
+    expect AppRestic.canonical_restore_path_key("Report.TXT") to be "report.txt"
+
+    files.write("tests/round2_case_dup.txt", "case duplicate fixture\n")
+    files.write("tests/ROUND2_CASE_DUP.TXT", "case duplicate fixture\n")
+    set t_case_dup to AppRestic.collect_source_files(["tests/round2_case_dup.txt", "tests/ROUND2_CASE_DUP.TXT"], [])
+    expect t_case_dup.ok to be no
+    expect contains(t_case_dup.message, "Duplicate") to be yes
+    files.delete("tests/round2_case_dup.txt")
+    files.delete("tests/ROUND2_CASE_DUP.TXT")
+
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_round2_paths").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    files.write("tests/restic_round2_paths_src.txt", "canonical duplicate payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_round2_paths_src.txt"], {time: 14000, host: "round2"})
+    expect t_backup.ok to be yes
+    set t_file to t_backup.snapshot.files[0]
+    set t_first to {path: "Round2Case.txt", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_second to {path: "round2case.txt", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_summary to {files: 2, bytes: t_file.size + t_file.size, chunks: length(t_first.chunks) + length(t_second.chunks), new_chunks: 0, packs: 0}
+    set t_snap to {version: 1, id: "", parent: nothing, time: 14001, host: "round2", tags: [], paths: ["Round2Case.txt", "round2case.txt"], summary: t_summary, files: [t_first, t_second]}
+    set t_snap_id to AppRestic.snapshot_digest(t_snap)
+    set t_snap.id to t_snap_id
+    set t_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_snap), AppRestic.snapshot_nonce(t_snap_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_snap_id), t_sealed).ok to be yes
+    set t_restore to AppRestic.restore_snapshot(t_repo, t_snap_id, "tests/fixtures/restore", {})
+    expect t_restore.ok to be no
+    expect contains(join(t_restore.errors, " "), "Duplicate restore path") to be yes
+    expect files.exists("tests/fixtures/restore/Round2Case.txt") to be no
+    expect files.exists("tests/fixtures/restore/round2case.txt") to be no
+    files.delete("tests/restic_round2_paths_src.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "round2 copied repository records retain independent CAS preconditions"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_round2_cas").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_copy to t_repo
+    set t_id_a to hash.sha256("round2 cas chunk a")
+    set t_id_b to hash.sha256("round2 cas chunk b")
+
+    set t_repo.index to AppRestic.index_add(t_repo.index, t_id_a, 10)
+    set t_commit_a to AppRestic.commit_index_exact(t_repo)
+    expect t_commit_a.ok to be yes
+    set t_repo to t_commit_a.repo
+    expect t_copy.index_base_checksum is not t_repo.index_base_checksum to be yes
+    set t_copy.index to AppRestic.index_add(t_copy.index, t_id_b, 20)
+    set t_commit_b to AppRestic.commit_index_exact(t_copy)
+    expect t_commit_b.ok to be no
+    expect t_commit_b.code to be "index_conflict"
+    set t_disk_index to AppRestic.load_index(t_repo).index
+    expect length(t_disk_index.chunks) to be 1
+    expect t_disk_index.chunks[0].id to be t_id_a
+
+    set t_snap_copy to t_repo
+    set t_snap_id_a to hash.sha256("round2 cas snapshot a")
+    set t_snap_id_b to hash.sha256("round2 cas snapshot b")
+    set t_repo_snaps to t_repo.snapshots
+    set t_repo_snaps.ids to [t_snap_id_a]
+    set t_repo.snapshots to t_repo_snaps
+    set t_snap_commit_a to AppRestic.commit_snapshots_exact(t_repo)
+    expect t_snap_commit_a.ok to be yes
+    set t_repo to t_snap_commit_a.repo
+    expect t_snap_copy.snapshots_base_checksum is not t_repo.snapshots_base_checksum to be yes
+    set t_snap_copy_snaps to t_snap_copy.snapshots
+    set t_snap_copy_snaps.ids to [t_snap_id_b]
+    set t_snap_copy.snapshots to t_snap_copy_snaps
+    set t_snap_commit_b to AppRestic.commit_snapshots_exact(t_snap_copy)
+    expect t_snap_commit_b.ok to be no
+    expect t_snap_commit_b.code to be "snapshots_conflict"
+    set t_disk_snapshots to AppRestic.load_snapshots(t_repo).snapshots
+    expect t_disk_snapshots.ids to be [t_snap_id_a]
+    AppRestic.remove_repo(t_store)
+end

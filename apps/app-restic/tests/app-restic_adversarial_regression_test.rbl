@@ -6,10 +6,10 @@ test "adversarial config KDF nonce validation fails closed"
     import AppRestic
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt_custom to "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-    expect AppRestic.derive_key("master", t_salt_custom, 1) is not "" to be yes
+    expect AppRestic.derive_key("master", t_salt_custom, 1) to be ""
     expect AppRestic.derive_key("master", t_salt_custom, 2) is not "" to be yes
-    expect AppRestic.derive_key("master", t_salt_custom, 1) is not AppRestic.derive_key("master", t_salt_custom, 2) to be yes
-    expect AppRestic.derive_key("master", t_salt_custom, 1) to be AppRestic.derive_key("master", t_salt_custom, 1)
+    expect AppRestic.derive_key("master", t_salt_custom, 2) is not AppRestic.derive_key("master", t_salt_custom, 3) to be yes
+    expect AppRestic.derive_key("master", t_salt_custom, 2) to be AppRestic.derive_key("master", t_salt_custom, 2)
     expect AppRestic.derive_key("master", "zz", 1) to be ""
     expect AppRestic.derive_key("master", "00", 1) to be ""
     expect AppRestic.derive_key("master", text.pad("", 130, "a"), 1) to be ""
@@ -62,12 +62,12 @@ test "adversarial config KDF nonce validation fails closed"
     expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 1, master_key: t_master, created: "bad"}).ok to be no
     expect AppRestic.store_has(t_store, "config") to be no
 
-    set t_options to {salt: t_salt_custom, iterations: 1, master_key: t_master, created: 1000}
+    set t_options to {salt: t_salt_custom, iterations: 2, master_key: t_master, created: 1000}
     set t_init to AppRestic.init_repo(t_store, "master", t_options)
     expect t_init.ok to be yes
     set t_repo to t_init.repo
     expect t_repo.config.salt to be t_salt_custom
-    expect t_repo.config.iterations to be 1
+    expect t_repo.config.iterations to be 2
     expect AppRestic.open_repo(t_store, "master").ok to be yes
     expect AppRestic.open_repo(t_store, "wrong").code to be "password_mismatch"
 
@@ -444,8 +444,9 @@ test "adversarial symlink escape backup restore and write cleanup failures"
     expect path.lstat("tests/fixtures/write_fail/index").kind to be "directory"
 
     set t_cf_store to AppRestic.store_open("tests/fixtures/cleanup_fail").store
-    set t_cf_pack_key to "pack-" + hash.sha256("failure cleanup payload")
-    set t_cf_begin to AppRestic.upload_begin(t_cf_store, "fail-clean", t_cf_pack_key, "abcdef", 6)
+    set t_cf_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [])
+    set t_cf_pack_key to t_cf_built.key
+    set t_cf_begin to AppRestic.upload_begin(t_cf_store, "fail-clean", t_cf_pack_key, t_cf_built.text, 6)
     expect t_cf_begin.ok to be yes
     set t_cf_abort to AppRestic.upload_abort(t_cf_store, "fail-clean")
     expect t_cf_abort.ok to be no

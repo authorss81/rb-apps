@@ -1,0 +1,82 @@
+// Review round 3 hardening coverage: bounded KDF/config cost, degraded CLI
+// reporting, finite upload numeric validation, traversal budgets, and
+// unique newly-opened descriptor pinning.
+test "kdf bounds reject weak and excessive work before config trust"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    expect AppRestic.derive_key("master", t_salt, 1) to be ""
+    expect AppRestic.derive_key("master", t_salt, 2) is not "" to be yes
+    expect AppRestic.derive_key("master", t_salt, 100001) to be ""
+    set t_store to AppRestic.store_open("tests/restic_round3_kdf").store
+    AppRestic.remove_repo(t_store)
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 1, master_key: t_master, created: 1000}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 100001, master_key: t_master, created: 1000}).ok to be no
+    set t_cli_bad to AppRestic.run_command(["--repo", "tests/restic_round3_cli_kdf", "--password", "pw", "init", "--iterations", "1"])
+    expect t_cli_bad.ok to be no
+    set t_init to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000})
+    expect t_init.ok to be yes
+    set t_original to AppRestic.store_get(t_store, "config").text
+    set t_cfg to json.parse(t_original)
+    set t_cfg.iterations to 1
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    set t_cfg to json.parse(t_original)
+    set t_cfg.iterations to 1000000
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_expensive to AppRestic.open_repo(t_store, "master")
+    expect t_expensive.ok to be no
+    expect t_expensive.code to be "config_corrupt"
+    expect AppRestic.check_config(t_init.repo).ok to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "finite upload validation and traversal budget guardrails"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_round3_upload").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    expect AppRestic.upload_part_text("abcdef", 1.9, 2.9) to be "cd"
+    expect AppRestic.upload_part_text("abcdef", 9007199254740992, 2) to be ""
+    expect AppRestic.upload_part_text("abcdef", 0, 9007199254740992) to be ""
+    set t_big to 9007199254740992
+    expect AppRestic.upload_write_part(t_store, "round3", t_big, "abcdef").code to be "invalid_argument"
+    expect AppRestic.upload_write_part(t_store, "round3", 0, "abcdef").code to be "upload_missing"
+    expect AppRestic.upload_part_ranges("abcdef", t_big) is not [] to be yes
+    expect AppRestic.upload_part_count(t_big, t_big) >= 1 to be yes
+    set t_src to "tests/restic_round3_src.txt"
+    files.write(t_src, "round3 payload\n")
+    set t_collected to AppRestic.collect_source_files([t_src], [])
+    expect t_collected.ok to be yes
+    files.delete(t_src)
+    AppRestic.remove_repo(t_store)
+end
+
+test "descriptor pinning ignores inherited handles and degraded CLI helper fails closed"
+    import AppRestic
+    set t_src to "tests/restic_round3_pin.txt"
+    set t_store_path to "tests/restic_round3_pin_repo"
+    files.write(t_src, "pinned payload\n")
+    set t_inherited to files.open_lines(t_src)
+    set t_before to AppRestic.live_fd_names()
+    set t_opened to files.open_lines(t_src)
+    set t_after to AppRestic.live_fd_names()
+    set t_real to AppRestic.path_real_text(t_src)
+    set t_pinned to AppRestic.pinned_new_fd_path(t_before, t_after, t_real)
+    expect t_pinned is not "" to be yes
+    expect AppRestic.pinned_new_fd_path(t_before, t_before, t_real) to be ""
+    files.close(t_opened)
+    files.close(t_inherited)
+    set t_collected to AppRestic.collect_source_files([t_src], [])
+    expect t_collected.ok to be yes
+    set t_entry to t_collected.entries[0]
+    set t_extra to files.open_lines(t_src)
+    set t_read to AppRestic.source_read_entry(t_entry)
+    expect t_read.ok to be yes
+    expect t_read.text to be "pinned payload\n"
+    files.close(t_extra)
+    expect AppRestic.degraded_command_error("Snapshot", {ok: yes, message: "Remote write failed; local mirror updated."}).ok to be no
+    expect contains(AppRestic.degraded_command_error("Snapshot", {ok: yes, message: "Remote write failed."}).message, "Remote write failed") to be yes
+    files.delete(t_src)
+end

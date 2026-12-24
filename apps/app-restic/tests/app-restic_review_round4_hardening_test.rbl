@@ -1,0 +1,215 @@
+// Review round 4 hardening coverage: bounded CSPRNG parameters and fail-closed
+// lock token generation, production KDF minimums, all-or-nothing multi-file
+// restore preflight, bounded line-streamed reads, and descriptor-pinned
+// directory commits.
+test "random_hex inputs are bounded and CSPRNG draw failure fails closed"
+    import AppRestic
+    expect AppRestic.random_hex(0) to be ""
+    expect AppRestic.random_hex(-1) to be ""
+    expect AppRestic.random_hex(1.5) to be ""
+    expect AppRestic.random_hex(9007199254740992) to be ""
+    expect AppRestic.random_hex(257) to be ""
+    expect AppRestic.random_hex("32") to be ""
+    expect AppRestic.random_hex(nothing) to be ""
+    expect length(AppRestic.random_hex(256)) to be 256
+    expect AppRestic.random_hex_from_draws(32, []) to be ""
+    expect AppRestic.random_hex_from_draws(32, ["", "", ""]) to be ""
+    expect AppRestic.random_hex_from_draws(32, ["not-hex", "not-hex", "not-hex"]) to be ""
+    set t_draws to ["00112233445566778899aabbccddeeff", "00112233445566778899aabbccddeeff", "00112233445566778899aabbccddeeff"]
+    expect AppRestic.is_hex_text(AppRestic.random_hex_from_draws(32, t_draws), 32) to be yes
+    set t_store to AppRestic.store_open("tests/restic_r4_csprng_lock").store
+    AppRestic.remove_repo(t_store)
+    expect AppRestic.lock_acquire_with_token(t_store, {owner: "empty-token"}, "").code to be "csprng_unavailable"
+    expect AppRestic.lock_acquire_with_token(t_store, {owner: "bad-token"}, "not-hex").code to be "csprng_unavailable"
+    expect AppRestic.lock_acquire_with_token(t_store, {owner: "short-token"}, "0011").code to be "csprng_unavailable"
+    expect AppRestic.store_has(t_store, "lock") to be no
+    set t_ok to AppRestic.lock_acquire_with_token(t_store, {owner: "valid-token"}, "00112233445566778899aabbccddeeff")
+    expect t_ok.ok to be yes
+    set t_bad_release to AppRestic.lock_release(t_store, "00112233445566778899aabbccddee00")
+    expect t_bad_release.ok to be no
+    expect t_bad_release.code to be "lock_contention"
+    expect AppRestic.lock_release(t_store, t_ok.token).ok to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "production CLI KDF minimum rejects weak iteration counts"
+    import AppRestic
+    expect AppRestic.parse_init_options(["--iterations", "9999"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "100001"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "10000"]).ok to be yes
+    set t_cli to AppRestic.run_command(["--repo", "tests/restic_r4_cli_weak", "--password", "pw", "init", "--iterations", "3"])
+    expect t_cli.ok to be no
+    expect contains(t_cli.message, "production-supported range") to be yes
+    expect AppRestic.store_open("tests/restic_r4_cli_weak").ok to be yes
+    set t_store to AppRestic.store_open("tests/restic_r4_cli_weak").store
+    AppRestic.remove_repo(t_store)
+end
+
+test "multi-file restore validates every chunk and UTF-8 before writing any file"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r4_restore_missing").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_src1 to "tests/restic_r4_a.txt"
+    set t_src2 to "tests/restic_r4_b.txt"
+    files.write(t_src1, "first valid restore payload\n")
+    files.write(t_src2, "second valid restore payload distinct\n")
+    set t_backup to AppRestic.backup(t_repo, [t_src1, t_src2], {time: 120000, host: "r4", part_size: 0})
+    expect t_backup.ok to be yes
+    set t_dest1 to "tests/fixtures/restore/restic_r4_a.txt"
+    set t_dest2 to "tests/fixtures/restore/restic_r4_b.txt"
+    if files.exists(t_dest1) then
+        files.delete(t_dest1)
+    end
+    if files.exists(t_dest2) then
+        files.delete(t_dest2)
+    end
+    set t_second to nothing
+    for each t_file in t_backup.snapshot.files
+        if contains(t_file.path, "restic_r4_b.txt") then
+            set t_second to t_file
+        end
+    end
+    expect t_second is not nothing to be yes
+    set t_chunk_id to t_second.chunks[0].id
+    expect AppRestic.store_delete(t_store, AppRestic.chunk_key(t_chunk_id)).ok to be yes
+    set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be no
+    expect length(t_restored.restored) to be 0
+    expect contains(join(t_restored.errors, " "), "Missing chunk") to be yes
+    expect files.exists(t_dest1) to be no
+    expect files.exists(t_dest2) to be no
+    files.delete(t_src1)
+    files.delete(t_src2)
+    AppRestic.remove_repo(t_store)
+
+    set t_store2 to AppRestic.store_open("tests/restic_r4_restore_utf8").store
+    AppRestic.remove_repo(t_store2)
+    set t_repo2 to AppRestic.init_repo(t_store2, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    files.write(t_src1, "valid first file before bad utf8\n")
+    files.write(t_src2, "valid second file before tamper\n")
+    set t_backup2 to AppRestic.backup(t_repo2, [t_src1, t_src2], {time: 120001, host: "r4", part_size: 0})
+    expect t_backup2.ok to be yes
+    set t_snap_token to AppRestic.store_get(t_store2, AppRestic.snapshot_key(t_backup2.snapshot.id)).text
+    set t_doc to json.parse(AppRestic.open(t_master, t_snap_token).value)
+    set t_bad_data to [255, 254, 253, 252]
+    set t_bad_id to hash.sha256(t_bad_data)
+    set t_bad_chunk_token to AppRestic.seal_bytes_with_nonce(t_master, t_bad_data, AppRestic.fresh_nonce())
+    expect AppRestic.store_put(t_store2, AppRestic.chunk_key(t_bad_id), t_bad_chunk_token).ok to be yes
+    set t_old_bytes to t_doc.summary.bytes
+    set t_changed_size to 0
+    set t_bad_file_index to 0
+    set t_idx to 0
+    for each t_doc_file in t_doc.files
+        if contains(t_doc_file.path, "restic_r4_b.txt") then
+            set t_changed_size to t_doc_file.size
+            set t_bad_file_index to t_idx
+        end
+        set t_idx to t_idx + 1
+    end
+    set t_bad_file to t_doc.files[t_bad_file_index]
+    set t_bad_file.chunks to [{id: t_bad_id, size: length(t_bad_data)}]
+    set t_bad_file.size to length(t_bad_data)
+    set t_fixed_files to []
+    set t_file_index to 0
+    for each t_doc_file in t_doc.files
+        if t_file_index is t_bad_file_index then
+            append("t_fixed_files", t_bad_file)
+        else
+            append("t_fixed_files", t_doc_file)
+        end
+        set t_file_index to t_file_index + 1
+    end
+    set t_doc.files to t_fixed_files
+    set t_summary to t_doc.summary
+    set t_summary.bytes to t_old_bytes - t_changed_size + length(t_bad_data)
+    set t_doc.summary to t_summary
+    set t_doc.id to ""
+    set t_bad_snap_id to AppRestic.snapshot_digest(t_doc)
+    set t_doc.id to t_bad_snap_id
+    set t_bad_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_snap_id))
+    expect AppRestic.store_put(t_store2, AppRestic.snapshot_key(t_bad_snap_id), t_bad_sealed).ok to be yes
+    if files.exists(t_dest1) then
+        files.delete(t_dest1)
+    end
+    if files.exists(t_dest2) then
+        files.delete(t_dest2)
+    end
+    set t_utf8_restore to AppRestic.restore_snapshot(t_backup2.repo, t_bad_snap_id, "tests/fixtures/restore", {flat: yes})
+    expect t_utf8_restore.ok to be no
+    expect length(t_utf8_restore.restored) to be 0
+    expect contains(join(t_utf8_restore.errors, " "), "non-UTF-8") to be yes
+    expect files.exists(t_dest1) to be no
+    expect files.exists(t_dest2) to be no
+    files.delete(t_src1)
+    files.delete(t_src2)
+    AppRestic.remove_repo(t_store2)
+end
+
+test "streaming reads enforce caps and preserve CRLF content exactly"
+    import AppRestic
+    set t_lf to "tests/restic_r4_lf.txt"
+    set t_crlf to "tests/restic_r4_crlf.txt"
+    set t_grown to "tests/restic_r4_grown.txt"
+    files.write(t_lf, "alpha\nbeta\ngamma\n")
+    files.write(t_crlf, "alpha\r\nbeta\r\ngamma\r\n")
+    files.write(t_grown, "line1\nline2\nline3\nline4\n")
+    set t_lf_read to AppRestic.safe_local_read(t_lf, 100)
+    expect t_lf_read.ok to be yes
+    expect t_lf_read.text to be "alpha\nbeta\ngamma\n"
+    set t_crlf_read to AppRestic.safe_local_read(t_crlf, 100)
+    expect t_crlf_read.ok to be yes
+    expect t_crlf_read.text to be "alpha\r\nbeta\r\ngamma\r\n"
+    set t_cap_read to AppRestic.safe_local_read(t_grown, 8)
+    expect t_cap_read.ok to be yes
+    expect t_cap_read.oversized to be yes
+    set t_collected to AppRestic.collect_source_files([t_crlf], [])
+    expect t_collected.ok to be yes
+    set t_source_read to AppRestic.source_read_entry(t_collected.entries[0])
+    expect t_source_read.ok to be yes
+    expect t_source_read.text to be "alpha\r\nbeta\r\ngamma\r\n"
+    set t_grown_handle to files.open_lines(t_grown)
+    set t_changed_read to AppRestic.read_handle_text_capped(t_grown_handle, length(bytes.from_text("line1\n")), 100)
+    expect t_changed_read.ok to be no
+    expect t_changed_read.reason to be "changed"
+    try
+        files.close(t_grown_handle)
+    catch t_grown_close_error
+    end
+    set t_cap_handle to files.open_lines(t_grown)
+    set t_line_cap_read to AppRestic.read_handle_text_capped(t_cap_handle, 100, 5)
+    expect t_line_cap_read.ok to be no
+    expect t_line_cap_read.reason to be "cap"
+    try
+        files.close(t_cap_handle)
+    catch t_cap_close_error
+    end
+    files.delete(t_lf)
+    files.delete(t_crlf)
+    files.delete(t_grown)
+end
+
+test "pinned directory descriptors commit relative to the opened directory"
+    import AppRestic
+    set t_dir to "tests/fixtures/symlink_restore_outside"
+    set t_dir_real to AppRestic.path_real_text(t_dir)
+    set t_pin to AppRestic.pin_directory_fd(t_dir, t_dir_real)
+    expect t_pin.ok to be yes
+    expect t_pin.fd_path is not "" to be yes
+    expect AppRestic.path_real_text(t_pin.fd_path) to be t_dir_real
+    set t_bad_pin to AppRestic.pin_directory_fd(t_dir, "/tmp")
+    expect t_bad_pin.ok to be no
+    set t_pinned_file to t_pin.fd_path + "/restic_r4_pinned_commit.txt"
+    set t_tmp_file to t_pin.fd_path + "/restic_r4_pinned_commit.txt.tmp"
+    set t_created to files.create_exclusive(t_tmp_file, "descriptor pinned payload\n")
+    expect t_created to be yes
+    files.rename(t_tmp_file, t_pinned_file)
+    expect files.read(t_dir + "/restic_r4_pinned_commit.txt") to be "descriptor pinned payload\n"
+    files.delete(t_pinned_file)
+    files.close(t_pin.handle)
+    set t_write to AppRestic.safe_local_write_staged(t_dir + "/restic_r4_staged_commit.txt", "staged through pinned dir\n")
+    expect t_write.ok to be yes
+    expect files.read(t_dir + "/restic_r4_staged_commit.txt") to be "staged through pinned dir\n"
+    files.delete(t_dir + "/restic_r4_staged_commit.txt")
+end

@@ -259,33 +259,40 @@ test "upload journals validate structure and reject corruption"
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
-    set t_pack_key to "pack-" + hash.sha256("upload edge pack")
-    expect AppRestic.upload_begin(t_store, "../bad", t_pack_key, "abc", 4).ok to be no
-    expect AppRestic.upload_begin(t_store, "up-ok", "bad-key", "abc", 4).ok to be no
+    set t_pack_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [])
+    set t_pack_text to t_pack_built.text
+    set t_pack_key to t_pack_built.key
+    set t_pack_len to length(bytes.from_text(t_pack_text))
+    expect AppRestic.upload_begin(t_store, "../bad", t_pack_key, t_pack_text, 4).ok to be no
+    expect AppRestic.upload_begin(t_store, "up-ok", "bad-key", t_pack_text, 4).ok to be no
     expect AppRestic.upload_begin(t_store, "up-ok", t_pack_key, 12, 4).ok to be no
-    set t_zero to AppRestic.upload_begin(t_store, "up-zero", t_pack_key, "abcdef", 0)
+    set t_zero to AppRestic.upload_begin(t_store, "up-zero", t_pack_key, t_pack_text, 0)
     expect t_zero.ok to be yes
     expect t_zero.upload.part_size to be 1
     expect AppRestic.upload_abort(t_store, "up-zero").ok to be yes
-    set t_begin to AppRestic.upload_begin(t_store, "up-edge", t_pack_key, "abcdefghij", 4)
+    set t_begin to AppRestic.upload_begin(t_store, "up-edge", t_pack_key, t_pack_text, 32)
     expect t_begin.ok to be yes
-    expect length(t_begin.upload.parts) to be 3
-    expect t_begin.upload.parts[2].size to be 2
+    set t_part_total to length(t_begin.upload.parts)
+    expect t_part_total > 1 to be yes
+    expect t_begin.upload.parts[0].size to be 32
+    expect t_begin.upload.parts[t_part_total - 1].size to be t_pack_len - (t_part_total - 1) * 32
     expect AppRestic.upload_load(t_store, "../bad").code to be "upload_invalid"
     expect AppRestic.upload_load(t_store, "missing").code to be "upload_missing"
-    expect AppRestic.upload_write_part(t_store, "up-edge", "not-number", "abcdefghij").code to be "invalid_argument"
-    expect AppRestic.upload_write_part(t_store, "up-edge", 99, "abcdefghij").code to be "upload_part_missing"
-    set t_w0 to AppRestic.upload_write_part(t_store, "up-edge", 0, "abcdefghij")
+    expect AppRestic.upload_write_part(t_store, "up-edge", "not-number", t_pack_text).code to be "invalid_argument"
+    expect AppRestic.upload_write_part(t_store, "up-edge", 99, t_pack_text).code to be "upload_part_missing"
+    set t_w0 to AppRestic.upload_write_part(t_store, "up-edge", 0, t_pack_text)
     expect t_w0.ok to be yes
     expect t_w0.wrote to be yes
-    set t_w0_again to AppRestic.upload_write_part(t_store, "up-edge", 0, "abcdefghij")
+    set t_w0_again to AppRestic.upload_write_part(t_store, "up-edge", 0, t_pack_text)
     expect t_w0_again.ok to be yes
     expect t_w0_again.wrote to be no
     set t_partial to AppRestic.upload_status(t_store, "up-edge")
     expect t_partial.present to be 1
-    expect t_partial.missing to be [1, 2]
+    expect t_partial.missing[0] to be 1
+    expect length(t_partial.missing) to be t_part_total - 1
     expect AppRestic.upload_finish(t_store, "up-edge").code to be "partial_upload"
-    expect AppRestic.upload_write_part(t_store, "up-edge", 1, "ZZZZ").ok to be yes
+    set t_bad_text to text.slice(t_pack_text, 0, 32) + "Z" + text.slice(t_pack_text, 33, t_pack_len - 33)
+    expect AppRestic.upload_write_part(t_store, "up-edge", 1, t_bad_text).ok to be yes
     set t_bad_part to AppRestic.upload_status(t_store, "up-edge")
     expect t_bad_part.bad to be [1]
     expect contains(t_bad_part.missing, 1) to be yes
@@ -294,7 +301,7 @@ test "upload journals validate structure and reject corruption"
     expect AppRestic.upload_abort(t_store, "up-edge").ok to be yes
     expect AppRestic.upload_status(t_store, "up-edge").ok to be no
     expect AppRestic.upload_pack_resumable(t_store, "bad", "abc", 4, "x").ok to be no
-    set t_corrupt_begin to AppRestic.upload_begin(t_store, "up-corrupt", t_pack_key, "abcdefgh", 4)
+    set t_corrupt_begin to AppRestic.upload_begin(t_store, "up-corrupt", t_pack_key, t_pack_text, 4)
     expect t_corrupt_begin.ok to be yes
     set t_journal to json.parse(AppRestic.store_get(t_store, "upload-meta-up-corrupt").text)
     expect AppRestic.valid_upload_record(t_journal) to be yes
@@ -530,9 +537,10 @@ test "init validates options and CLI parses edge arguments and password files"
     expect AppRestic.parse_init_options(["--unknown"]).ok to be no
     expect AppRestic.parse_init_options(["--salt", "zz"]).ok to be no
     expect AppRestic.parse_init_options(["--master-key", "xyz"]).ok to be no
-    set t_parsed_init to AppRestic.parse_init_options(["--iterations", "3", "--created", "123"])
+    set t_parsed_init to AppRestic.parse_init_options(["--iterations", "100000", "--created", "123"])
     expect t_parsed_init.ok to be yes
-    expect t_parsed_init.options.iterations to be 3
+    expect t_parsed_init.options.iterations to be 100000
+    expect AppRestic.parse_init_options(["--iterations", "3"]).ok to be no
     expect AppRestic.parse_backup_options([]).ok to be no
     expect AppRestic.parse_backup_options(["--tag"]).ok to be no
     expect AppRestic.parse_backup_options(["--host"]).ok to be no

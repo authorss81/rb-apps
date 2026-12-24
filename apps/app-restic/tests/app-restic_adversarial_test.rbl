@@ -121,8 +121,9 @@ test "adversarial index and snapshot metadata validation"
     AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
     expect AppRestic.load_snapshot(t_repo, t_bad_id).ok to be no
 
-    set t_pack_key to "pack-" + hash.sha256("adversarial upload manifest")
-    set t_begin to AppRestic.upload_begin(t_store, "adv-frac", t_pack_key, "abcdefgh", 4)
+    set t_adv_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [])
+    set t_pack_key to t_adv_built.key
+    set t_begin to AppRestic.upload_begin(t_store, "adv-frac", t_pack_key, t_adv_built.text, 4)
     expect t_begin.ok to be yes
     set t_frac to json.parse(json.stringify(t_begin.upload))
     set t_frac.total_parts to t_frac.total_parts + 0.5
@@ -227,8 +228,9 @@ test "adversarial cat_chunk integrity and check validation edges"
     set t_lock to AppRestic.lock_acquire(t_store, {owner: "adv-stale"})
     expect t_lock.ok to be yes
     set t_inspected to AppRestic.lock_inspect(t_store, {stale_seconds: "bad"})
-    expect t_inspected.ok to be yes
+    expect t_inspected.ok to be no
     expect t_inspected.locked to be yes
+    expect contains(t_inspected.message, "stale_seconds") to be yes
     expect AppRestic.lock_release(t_store, t_lock.token).ok to be yes
     expect AppRestic.lock_is_stale("bad", 10) to be no
     expect AppRestic.lock_is_stale({version: 1, owner: "dead", pid: 2147483647, host: AppRestic.current_host(), time: time.now().seconds, token: "x"}, 10) to be yes
@@ -251,8 +253,9 @@ test "adversarial upload journal pack writer and store failures"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
     AppRestic.init_repo(t_store, "master", t_options)
-    set t_pack_text to "adversarial upload payload"
-    set t_pack_key to "pack-" + hash.sha256(t_pack_text)
+    set t_pack_built to AppRestic.build_pack(t_master, [])
+    set t_pack_text to t_pack_built.text
+    set t_pack_key to t_pack_built.key
 
     set t_begin to AppRestic.upload_begin(t_store, "adv-corrupt-resume", t_pack_key, t_pack_text, 8)
     expect t_begin.ok to be yes

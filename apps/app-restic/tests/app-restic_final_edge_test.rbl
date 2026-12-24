@@ -1,0 +1,596 @@
+// Final edge and failure-path coverage for previously direct-uncovered
+// public helpers: process identity, validators, local/capped stores, raw
+// remote guards, repository commits, upload range/cleanup helpers, and
+// restore staging helpers.
+test "final edge process identity and proc parsing helpers fail closed"
+    import AppRestic
+    set t_fallback_pid to AppRestic.fallback_process_pid()
+    expect is_number(t_fallback_pid) to be yes
+    expect floor(t_fallback_pid) to be t_fallback_pid
+    expect t_fallback_pid > 0 to be yes
+    expect t_fallback_pid is not 2147483647 to be yes
+    expect AppRestic.fallback_process_pid() to be t_fallback_pid
+    set t_fallback_host to AppRestic.fallback_host_identity()
+    expect starts_with(t_fallback_host, "unknown-host-") to be yes
+    expect length(t_fallback_host) to be 45
+    expect AppRestic.fallback_host_identity() to be t_fallback_host
+    expect AppRestic.current_host_useable() to be yes
+    expect is_text(AppRestic.current_process_start_time()) to be yes
+    expect AppRestic.current_process_start_time() to be AppRestic.current_process_start_time()
+
+    expect AppRestic.proc_stat_pid_from_text("123 (cmd) S 1") to be 123
+    expect AppRestic.proc_stat_pid_from_text("  42 (spaced) S") to be 42
+    expect AppRestic.proc_stat_pid_from_text("") to be 0
+    expect AppRestic.proc_stat_pid_from_text(nothing) to be 0
+    expect AppRestic.proc_stat_pid_from_text(123) to be 0
+    expect AppRestic.proc_stat_pid_from_text("(no-pid) S") to be 0
+    expect AppRestic.proc_stat_pid_from_text("abc (x) S") to be 0
+    expect AppRestic.proc_stat_pid_from_text("1.5 (x) S") to be 0
+    expect AppRestic.proc_stat_pid_from_text("0 (x) S") to be 0
+    expect AppRestic.proc_stat_pid_from_text("-3 (x) S") to be 0
+    expect AppRestic.proc_stat_pid_from_text("4294967296 (x) S") to be 0
+
+    set t_proc_root to "tests/fixtures/final_proc"
+    expect AppRestic.proc_identity_from_root("") to be 0
+    expect AppRestic.proc_identity_from_root(nothing) to be 0
+    expect AppRestic.proc_identity_from_root("tests/fixtures/final_missing_proc") to be 0
+    expect AppRestic.proc_identity_from_root(t_proc_root) to be 4321
+    expect AppRestic.current_pid_from_proc(t_proc_root) to be 4321
+    expect AppRestic.proc_liveness_trusted(t_proc_root) to be yes
+    expect AppRestic.proc_liveness_trusted("tests/fixtures/final_missing_proc") to be no
+    expect AppRestic.process_alive_in(4321, t_proc_root) to be yes
+    expect AppRestic.process_alive_in(999, t_proc_root) to be no
+    expect AppRestic.process_alive_in(4321.5, t_proc_root) to be no
+    expect AppRestic.process_alive_in("4321", t_proc_root) to be no
+
+    set t_stat_line to "4321 (redblue) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123456"
+    expect AppRestic.proc_start_time_from_text(t_stat_line) to be "123456"
+    expect AppRestic.proc_start_time_from_text("4321 (redblue) S 1 2") to be ""
+    expect AppRestic.proc_start_time_from_text("4321 (redblue) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 xyz") to be ""
+    expect AppRestic.proc_start_time_from_text("") to be ""
+    expect AppRestic.proc_start_time_from_text(nothing) to be ""
+    expect AppRestic.proc_start_time_from_root(t_proc_root, 4321) to be "123456789"
+    expect AppRestic.proc_start_time_from_root(t_proc_root, 4321.5) to be ""
+    expect AppRestic.proc_start_time_from_root(t_proc_root, 0) to be ""
+    expect AppRestic.proc_start_time_from_root(t_proc_root, 999) to be ""
+    expect AppRestic.proc_start_time_from_root("", 4321) to be ""
+    expect AppRestic.proc_start_time_from_root(nothing, 4321) to be ""
+end
+
+test "final edge path crypto and remote validators reject malformed values"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    expect AppRestic.valid_salt_hex("00112233445566778899aabbccddeeff") to be yes
+    expect AppRestic.valid_salt_hex("0011") to be no
+    expect AppRestic.valid_salt_hex(text.pad("", 129, "a")) to be no
+    expect AppRestic.valid_salt_hex(text.pad("", 32, "z")) to be no
+    expect AppRestic.valid_salt_hex(123) to be no
+    expect AppRestic.valid_master_hex(t_master) to be yes
+    expect AppRestic.valid_master_hex(text.slice(t_master, 0, 63)) to be no
+    expect AppRestic.valid_master_hex("ZZ" + text.slice(t_master, 2, 62)) to be no
+    expect AppRestic.valid_master_hex(nothing) to be no
+
+    expect AppRestic.temp_zero_nonce_check([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) to be yes
+    expect AppRestic.temp_zero_nonce_check([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) to be no
+    expect AppRestic.temp_zero_nonce_check([0, 0]) to be yes
+    expect AppRestic.temp_zero_nonce_check("bad") to be yes
+    expect AppRestic.temp_zero_nonce_check(nothing) to be yes
+
+    set t_token48 to base64.encode(bytes.from_text(text.pad("", 48, "a")))
+    expect AppRestic.valid_sealed_token(t_token48) to be yes
+    expect AppRestic.valid_sealed_token(base64.encode([1, 2, 3])) to be no
+    expect AppRestic.valid_sealed_token("!!!not-base64!!!") to be no
+    expect AppRestic.valid_sealed_token("") to be no
+    expect AppRestic.valid_sealed_token(nothing) to be no
+    expect AppRestic.valid_sealed_token(123) to be no
+
+    expect AppRestic.has_duplicates([]) to be no
+    expect AppRestic.has_duplicates("bad") to be no
+    expect AppRestic.has_duplicates(["a"]) to be no
+    expect AppRestic.has_duplicates(["a", "b", "a"]) to be yes
+    expect AppRestic.has_duplicates([1, 1]) to be yes
+    expect AppRestic.secure_text_equal("hello", "hello") to be yes
+    expect AppRestic.secure_text_equal("hello", "hellp") to be no
+    expect AppRestic.secure_text_equal("", "") to be no
+    expect AppRestic.secure_text_equal("hello", 123) to be no
+    expect AppRestic.sorted_contains(["a", "c", "e"], "a") to be yes
+    expect AppRestic.sorted_contains(["a", "c", "e"], "e") to be yes
+    expect AppRestic.sorted_contains(["a", "c", "e"], "b") to be no
+    expect AppRestic.sorted_contains(["a", "c", "e"], "z") to be no
+    expect AppRestic.sorted_contains(nothing, "a") to be no
+    expect AppRestic.sorted_unique_list(nothing) to be []
+    expect AppRestic.sorted_unique_list(["b", "a", "b", "c", "a"]) to be ["a", "b", "c"]
+    expect AppRestic.sorted_unique_list([3, 1, 3, 2]) to be [1, 2, 3]
+    expect AppRestic.sorted_lists_equal(["b", "a"], ["a", "b"]) to be yes
+    expect AppRestic.sorted_lists_equal(["a"], ["a", "b"]) to be no
+    expect AppRestic.sorted_lists_equal(nothing, []) to be no
+    expect AppRestic.text_has_control_char("") to be no
+    expect AppRestic.text_has_control_char("plain text") to be no
+    expect AppRestic.text_has_control_char("line\nbreak") to be yes
+    expect AppRestic.text_has_control_char("tab\tchar") to be yes
+    expect AppRestic.text_has_control_char(bytes.text([127])) to be yes
+    expect AppRestic.text_has_control_char(nothing) to be yes
+    expect AppRestic.text_has_control_char(123) to be yes
+
+    expect AppRestic.valid_s3_bucket("abc") to be yes
+    expect AppRestic.valid_s3_bucket("my-bucket.123") to be yes
+    expect AppRestic.valid_s3_bucket("ab") to be no
+    expect AppRestic.valid_s3_bucket(text.pad("", 64, "a")) to be no
+    expect AppRestic.valid_s3_bucket("Abc") to be no
+    expect AppRestic.valid_s3_bucket(".abc") to be no
+    expect AppRestic.valid_s3_bucket("abc.") to be no
+    expect AppRestic.valid_s3_bucket("-abc") to be no
+    expect AppRestic.valid_s3_bucket("abc-") to be no
+    expect AppRestic.valid_s3_bucket("a..b") to be no
+    expect AppRestic.valid_s3_bucket("a_b") to be no
+    expect AppRestic.valid_s3_bucket(nothing) to be no
+
+    expect AppRestic.host_is_safe_remote("example.com") to be yes
+    expect AppRestic.host_is_safe_remote("Sub.Example.COM") to be yes
+    expect AppRestic.host_is_safe_remote("93.184.216.34") to be yes
+    expect AppRestic.host_is_safe_remote("172.32.0.1") to be yes
+    expect AppRestic.host_is_safe_remote("") to be no
+    expect AppRestic.host_is_safe_remote(nothing) to be no
+    expect AppRestic.host_is_safe_remote("localhost") to be no
+    expect AppRestic.host_is_safe_remote("foo.localhost") to be no
+    expect AppRestic.host_is_safe_remote("foo.local") to be no
+    expect AppRestic.host_is_safe_remote("foo.internal") to be no
+    expect AppRestic.host_is_safe_remote("127.0.0.1") to be no
+    expect AppRestic.host_is_safe_remote("10.0.0.1") to be no
+    expect AppRestic.host_is_safe_remote("169.254.1.1") to be no
+    expect AppRestic.host_is_safe_remote("172.16.0.1") to be no
+    expect AppRestic.host_is_safe_remote("172.31.255.255") to be no
+    expect AppRestic.host_is_safe_remote("192.168.1.1") to be no
+    expect AppRestic.host_is_safe_remote("100.64.0.1") to be no
+    expect AppRestic.host_is_safe_remote("198.18.0.1") to be no
+    expect AppRestic.host_is_safe_remote("192.0.2.1") to be no
+    expect AppRestic.host_is_safe_remote("224.0.0.1") to be no
+    expect AppRestic.host_is_safe_remote("0.0.0.0") to be no
+    expect AppRestic.host_is_safe_remote("127.1") to be no
+    expect AppRestic.host_is_safe_remote("127.0.0.01") to be no
+    expect AppRestic.host_is_safe_remote("0x7f.0.0.1") to be no
+    expect AppRestic.host_is_safe_remote("1.2.3") to be no
+    expect AppRestic.host_is_safe_remote("12345") to be no
+    expect AppRestic.host_is_safe_remote(".example.com") to be no
+    expect AppRestic.host_is_safe_remote("example.com.") to be no
+    expect AppRestic.host_is_safe_remote("-bad.com") to be no
+    expect AppRestic.host_is_safe_remote("bad-.com") to be no
+    expect AppRestic.host_is_safe_remote("a..b") to be no
+    expect AppRestic.host_is_safe_remote("re_bad.com") to be no
+    expect AppRestic.host_is_safe_remote("user@example.com") to be no
+    expect AppRestic.host_is_safe_remote("example.com:443") to be no
+    expect AppRestic.host_is_safe_remote("example.com/path") to be no
+    expect AppRestic.host_is_safe_remote("[::1]") to be no
+    expect AppRestic.host_is_safe_remote("bad\nhost.com") to be no
+
+    expect AppRestic.url_segments_safe("repo/path") to be yes
+    expect AppRestic.url_segments_safe("repo/") to be yes
+    expect AppRestic.url_segments_safe("repo//path") to be no
+    expect AppRestic.url_segments_safe("/repo") to be no
+    expect AppRestic.url_segments_safe("repo/../path") to be no
+    expect AppRestic.url_segments_safe("repo/./path") to be no
+    expect AppRestic.url_segments_safe("repo\\path") to be no
+    expect AppRestic.url_segments_safe("repo?x") to be no
+    expect AppRestic.url_segments_safe("repo#x") to be no
+    expect AppRestic.url_segments_safe("repo@x") to be no
+    expect AppRestic.url_segments_safe("repo%2f") to be no
+    expect AppRestic.url_segments_safe("repo\npath") to be no
+    expect AppRestic.url_segments_safe(nothing) to be no
+    expect AppRestic.url_segments_safe(123) to be no
+
+    expect AppRestic.valid_remote_base("https://example.test/repo") to be yes
+    expect AppRestic.valid_remote_base("https://example.test/repo/") to be yes
+    expect AppRestic.valid_remote_base("https://example.test") to be yes
+    expect AppRestic.valid_remote_base("HTTPS://example.test/repo") to be yes
+    expect AppRestic.valid_remote_base("http://example.test/repo") to be no
+    expect AppRestic.valid_remote_base("https://localhost/repo") to be no
+    expect AppRestic.valid_remote_base("https://127.0.0.1/repo") to be no
+    expect AppRestic.valid_remote_base("https://example.test//repo") to be no
+    expect AppRestic.valid_remote_base("https://example.test/repo?x=1") to be no
+    expect AppRestic.valid_remote_base("https://user:pass@example.test/repo") to be no
+    expect AppRestic.valid_remote_base("https://example.test/repo%2f") to be no
+    expect AppRestic.valid_remote_base(" https://example.test/repo") to be no
+    expect AppRestic.valid_remote_base("https://example.test/repo ") to be no
+    expect AppRestic.valid_remote_base("https://") to be no
+    expect AppRestic.valid_remote_base("") to be no
+    expect AppRestic.valid_remote_base(nothing) to be no
+    expect AppRestic.valid_remote_base(123) to be no
+
+    expect AppRestic.path_is_under("/tmp", "/tmp/x") to be yes
+    expect AppRestic.path_is_under("/tmp", "/tmp") to be yes
+    expect AppRestic.path_is_under("/tmp", "/tmp2/x") to be no
+    expect AppRestic.path_is_under("/", "/anything") to be yes
+    expect AppRestic.path_is_under("/tmp", "tmp/x") to be no
+    expect AppRestic.path_is_under("", "/x") to be no
+    expect AppRestic.path_is_under(nothing, "/x") to be no
+    expect AppRestic.path_is_under("/tmp", nothing) to be no
+    expect contains(AppRestic.path_join_text("tests/fixtures/restore", "child.txt"), "child.txt") to be yes
+    expect AppRestic.path_same_file_text("tests/fixtures/backup_tree/a.txt", "tests/fixtures/backup_tree/a.txt") to be yes
+    expect AppRestic.path_same_file_text("tests/fixtures/backup_tree/a.txt", "tests/fixtures/backup_tree/sub/b.txt") to be no
+    expect AppRestic.path_same_file_text("tests/fixtures/final_missing", "tests/fixtures/final_missing") to be no
+    expect AppRestic.path_same_file_text("", "") to be no
+    expect AppRestic.path_same_file_text(nothing, "tests/fixtures/backup_tree/a.txt") to be no
+    expect AppRestic.safe_lstat("") to be nothing
+    expect AppRestic.safe_lstat(nothing) to be nothing
+    expect AppRestic.safe_lstat("tests/fixtures/final_missing") to be nothing
+    set t_stat to AppRestic.safe_lstat("tests/fixtures/backup_tree/a.txt")
+    expect is_record(t_stat) to be yes
+    expect t_stat.kind to be "file"
+    expect AppRestic.is_symlink_path("tests/fixtures/backup_tree/a.txt") to be no
+    expect AppRestic.is_symlink_path("tests/fixtures/symlink_backup_file") to be yes
+    expect AppRestic.is_symlink_path("") to be no
+    expect AppRestic.is_symlink_path(nothing) to be no
+end
+
+test "final edge local reads staged writes capped reads and exclusive puts"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_final_io").store
+    AppRestic.remove_repo(t_store)
+    set t_file to "tests/restic_final_io_read.txt"
+    set t_write_file to "tests/restic_final_io_write.txt"
+    if files.exists(t_file) then
+        files.delete(t_file)
+    end
+    if files.exists(t_write_file) then
+        files.delete(t_write_file)
+    end
+    files.write(t_file, "ten bytes!")
+    set t_read_ok to AppRestic.safe_local_read(t_file, 100)
+    expect t_read_ok.ok to be yes
+    expect t_read_ok.found to be yes
+    expect t_read_ok.text to be "ten bytes!"
+    expect t_read_ok.oversized to be no
+    expect AppRestic.safe_local_read(t_file, 10).oversized to be no
+    expect AppRestic.safe_local_read(t_file, 3).oversized to be yes
+    set t_missing to AppRestic.safe_local_read("tests/restic_final_io_missing.txt", 100)
+    expect t_missing.ok to be yes
+    expect t_missing.found to be no
+    expect AppRestic.safe_local_read("", 10).ok to be no
+    expect AppRestic.safe_local_read(nothing, 10).ok to be no
+    expect AppRestic.safe_local_read(123, 10).ok to be no
+    set t_dir_read to AppRestic.safe_local_read("tests/fixtures/backup_tree", 100)
+    expect t_dir_read.ok to be no
+    expect contains(t_dir_read.message, "non-file") to be yes
+    set t_link_read to AppRestic.safe_local_read("tests/fixtures/symlink_backup_file", 100)
+    expect t_link_read.ok to be no
+    expect contains(t_link_read.message, "symlink") to be yes
+
+    set t_staged to AppRestic.safe_local_write_staged(t_write_file, "staged payload\n")
+    expect t_staged.ok to be yes
+    expect files.read(t_write_file) to be "staged payload\n"
+    set t_staged_link to AppRestic.safe_local_write_staged("tests/fixtures/symlink_backup_file", "cannot write")
+    expect t_staged_link.ok to be no
+    expect contains(t_staged_link.message, "symlink") to be yes
+    expect AppRestic.is_symlink_path("tests/fixtures/symlink_backup_file") to be yes
+    set t_staged_bad to AppRestic.safe_local_write_staged("tests/restic_final_missing_dir/file.txt", "x")
+    expect t_staged_bad.ok to be no
+    files.delete(t_write_file)
+
+    expect AppRestic.store_put(t_store, "config", "12345").ok to be yes
+    set t_capped to AppRestic.store_get_capped(t_store, "config", 10)
+    expect t_capped.ok to be yes
+    expect t_capped.found to be yes
+    expect t_capped.oversized to be no
+    expect t_capped.text to be "12345"
+    set t_capped_over to AppRestic.store_get_capped(t_store, "config", 4)
+    expect t_capped_over.ok to be yes
+    expect t_capped_over.found to be yes
+    expect t_capped_over.oversized to be yes
+    expect t_capped_over.text to be ""
+    expect AppRestic.store_get_capped(t_store, "missing", 10).found to be no
+    expect AppRestic.store_get_capped(nothing, "small", 10).ok to be no
+    expect AppRestic.store_get_capped(t_store, "../bad", 10).ok to be no
+
+    set t_ex_key to "lock"
+    set t_ex_first to AppRestic.store_put_exclusive(t_store, t_ex_key, "first")
+    expect t_ex_first.ok to be yes
+    set t_ex_second to AppRestic.store_put_exclusive(t_store, t_ex_key, "second")
+    expect t_ex_second.ok to be no
+    expect contains(t_ex_second.message, "already exists") to be yes
+    expect AppRestic.store_get(t_store, t_ex_key).text to be "first"
+    expect AppRestic.store_put_exclusive(t_store, "../bad", "x").ok to be no
+    expect AppRestic.store_put_exclusive(t_store, "valid-key", 123).ok to be no
+    expect AppRestic.store_put_exclusive(nothing, "valid-key", "x").ok to be no
+    set t_link_store to AppRestic.store_open("tests/fixtures/symlink_restore_target").store
+    set t_ex_link to AppRestic.store_put_exclusive(t_link_store, "escape.txt", "x")
+    expect t_ex_link.ok to be no
+    expect contains(t_ex_link.message, "symlink") to be yes
+    set t_bare_remote to {kind: "remote", base: "https://example.test/repo", mirror: nothing}
+    set t_ex_bare to AppRestic.store_put_exclusive(t_bare_remote, "lock-key", "x")
+    expect t_ex_bare.ok to be no
+    expect contains(t_ex_bare.message, "conditional") to be yes
+
+    set t_mirror_store to AppRestic.store_open("tests/restic_final_mirror").store
+    AppRestic.remove_repo(t_mirror_store)
+    set t_failing_remote to {kind: "remote", base: "http://invalid.test/repo", mirror: t_mirror_store}
+    set t_ex_remote to AppRestic.store_put_exclusive(t_failing_remote, "lock", "mirrored")
+    expect t_ex_remote.ok to be yes
+    expect t_ex_remote.remote_ok to be no
+    expect AppRestic.store_get(t_mirror_store, "lock").text to be "mirrored"
+    expect AppRestic.store_put_exclusive(t_failing_remote, "lock", "again").ok to be no
+
+    set t_remote_bad to {kind: "remote", base: "http://bad.test/repo", mirror: nothing}
+    expect AppRestic.remote_get_raw(t_remote_bad, "key").ok to be no
+    expect AppRestic.remote_put_raw(t_remote_bad, "key", "text").ok to be no
+    expect AppRestic.remote_delete_raw(t_remote_bad, "key").ok to be no
+    set t_remote_shape to {kind: "remote", base: "https://example.test/repo", mirror: nothing}
+    expect AppRestic.remote_get_raw(t_remote_shape, "../bad").ok to be no
+    expect AppRestic.remote_put_raw(t_remote_shape, "../bad", "x").ok to be no
+    expect AppRestic.remote_delete_raw(t_remote_shape, "../bad").ok to be no
+    expect AppRestic.remote_get_raw(t_store, "safe-key").ok to be no
+    expect AppRestic.remote_put_raw(t_store, "safe-key", "x").ok to be no
+    expect AppRestic.remote_delete_raw(t_store, "safe-key").ok to be no
+
+    files.delete(t_file)
+    AppRestic.remove_repo(t_mirror_store)
+    AppRestic.remove_repo(t_store)
+end
+
+test "final edge repo ownership pending detection and exact commits"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_final_repo").store
+    AppRestic.remove_repo(t_store)
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_id1 to hash.sha256("final merge id one")
+    set t_id2 to hash.sha256("final merge id two")
+    set t_pack_id to hash.sha256("final retired pack id")
+
+    expect AppRestic.is_repo_base_owned_key("config") to be yes
+    expect AppRestic.is_repo_base_owned_key("index") to be yes
+    expect AppRestic.is_repo_base_owned_key("snapshots") to be yes
+    expect AppRestic.is_repo_base_owned_key("lock") to be yes
+    expect AppRestic.is_repo_base_owned_key("index.pending") to be yes
+    expect AppRestic.is_repo_base_owned_key("snapshots.pending") to be yes
+    expect AppRestic.is_repo_base_owned_key("chunk-" + t_id1) to be yes
+    expect AppRestic.is_repo_base_owned_key("pack-" + t_id1) to be yes
+    expect AppRestic.is_repo_base_owned_key("snapshot-" + t_id1) to be yes
+    expect AppRestic.is_repo_base_owned_key("upload-meta-up") to be yes
+    expect AppRestic.is_repo_base_owned_key("upload-part-up-0") to be yes
+    expect AppRestic.is_repo_base_owned_key("upload-part-up-invalid") to be yes
+    expect AppRestic.is_repo_base_owned_key("") to be no
+    expect AppRestic.is_repo_base_owned_key(nothing) to be no
+    expect AppRestic.is_repo_base_owned_key("../bad") to be no
+    expect AppRestic.is_repo_base_owned_key("chunk-short") to be no
+    expect AppRestic.is_repo_base_owned_key("pack-short") to be no
+    expect AppRestic.is_repo_base_owned_key("snapshot-short") to be no
+    expect AppRestic.is_repo_base_owned_key("upload-meta-../x") to be no
+    expect AppRestic.is_repo_base_owned_key("upload-part-up-01") to be no
+    expect AppRestic.is_repo_base_owned_key("upload-part--0") to be no
+
+    expect AppRestic.is_repo_pending_key("index.pending") to be yes
+    expect AppRestic.is_repo_pending_key("snapshots.pending") to be yes
+    expect AppRestic.is_repo_pending_key("chunk-" + t_id1 + ".pending-deadbeef") to be yes
+    expect AppRestic.is_repo_pending_key("index.pending-stale") to be yes
+    expect AppRestic.is_repo_pending_key("pack-" + t_id1 + ".pending-00112233") to be yes
+    expect AppRestic.is_repo_pending_key("") to be no
+    expect AppRestic.is_repo_pending_key(nothing) to be no
+    expect AppRestic.is_repo_pending_key("index") to be no
+    expect AppRestic.is_repo_pending_key("chunk-" + t_id1) to be no
+    expect AppRestic.is_repo_pending_key("unrelated.pending-deadbeef") to be no
+    expect AppRestic.is_repo_pending_key("chunk-notvalid.pending-deadbeef") to be no
+
+    set t_merged to AppRestic.merge_records_by_id([{id: t_id1, value: "left"}, {id: t_id1, value: "dup"}, {id: "bad", value: "skip"}], [{id: t_id2, value: "right"}, {id: t_id1, value: "right-dup"}, "bad"])
+    expect length(t_merged) to be 2
+    expect t_merged[0].value to be "left"
+    expect t_merged[1].value to be "right"
+    expect AppRestic.merge_records_by_id(nothing, nothing) to be []
+
+    set t_pack_rec to {id: t_pack_id, key: "pack-" + t_pack_id, size: 5, chunks: [t_id1]}
+    set t_repo.index to AppRestic.empty_index()
+    set t_repo.index to AppRestic.index_add(t_repo.index, t_id1, 10)
+    set t_idx to AppRestic.index_add_pack(t_repo.index, t_pack_rec)
+    set t_idx.generation to 4
+    set t_repo.index to t_idx
+    set t_exact to AppRestic.commit_index_exact(t_repo)
+    expect t_exact.ok to be yes
+    expect t_exact.generation to be 4
+    expect AppRestic.commit_index_exact(nothing).code to be "invalid_argument"
+    expect AppRestic.commit_index_exact({store: nothing, master_key: t_master, index: AppRestic.empty_index()}).code to be "invalid_argument"
+    expect AppRestic.commit_index_exact({store: t_store, master_key: "bad", index: AppRestic.empty_index()}).code to be "key_invalid"
+
+    set t_retire_repo to {store: t_store, master_key: t_master, config: t_repo.config, index: AppRestic.empty_index(), snapshots: AppRestic.empty_snapshots()}
+    expect AppRestic.commit_index_retire(nothing, []).code to be "invalid_argument"
+    expect AppRestic.commit_index_retire({store: t_store, master_key: "bad"}, []).code to be "key_invalid"
+    set t_retire to AppRestic.commit_index_retire(t_retire_repo, [t_pack_id])
+    expect t_retire.ok to be yes
+    expect t_retire.generation to be 5
+    set t_loaded_index to AppRestic.load_index(t_retire_repo)
+    expect t_loaded_index.ok to be yes
+    expect length(t_loaded_index.index.packs) to be 0
+    expect length(t_loaded_index.index.chunks) to be 1
+    expect t_loaded_index.index.chunks[0].id to be t_id1
+
+    set t_write_fail_store to AppRestic.store_open("tests/fixtures/write_fail").store
+    set t_write_fail_repo to {store: t_write_fail_store, master_key: t_master, index: AppRestic.empty_index(), snapshots: AppRestic.empty_snapshots()}
+    set t_failed_exact to AppRestic.commit_index_exact(t_write_fail_repo)
+    expect t_failed_exact.ok to be no
+    expect t_failed_exact.code to be "index_write_failed"
+    expect files.exists("tests/fixtures/write_fail/index.pending") to be no
+    expect path.lstat("tests/fixtures/write_fail/index").kind to be "directory"
+
+    set t_snap_ids to [t_id1]
+    set t_repo.snapshots to AppRestic.snapshots_with_mac(t_snap_ids, t_master)
+    set t_cs to AppRestic.commit_snapshots_exact(t_repo)
+    expect t_cs.ok to be yes
+    set t_repo to t_cs.repo
+    expect t_repo.snapshots.ids to be t_snap_ids
+    set t_loaded_snaps to AppRestic.load_snapshots(t_repo)
+    expect t_loaded_snaps.ok to be yes
+    expect t_loaded_snaps.snapshots.ids to be t_snap_ids
+    expect AppRestic.commit_snapshots_exact(nothing).code to be "invalid_argument"
+    expect AppRestic.commit_snapshots_exact({store: nothing, master_key: t_master, snapshots: t_repo.snapshots}).code to be "invalid_argument"
+    expect AppRestic.commit_snapshots_exact({store: t_store, master_key: "bad", snapshots: t_repo.snapshots}).code to be "key_invalid"
+    set t_repo.snapshots to "not-a-record"
+    set t_cs_empty to AppRestic.commit_snapshots_exact(t_repo)
+    expect t_cs_empty.ok to be yes
+    expect AppRestic.load_snapshots(t_repo).snapshots.ids to be []
+
+    AppRestic.remove_repo(t_store)
+end
+
+test "final edge upload ranges UTF-8 widths and cleanups reject malformed input"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_final_upload").store
+    AppRestic.remove_repo(t_store)
+    expect AppRestic.upload_utf8_width([65], 0) to be 1
+    expect AppRestic.upload_utf8_width([195, 169], 0) to be 2
+    expect AppRestic.upload_utf8_width([226, 130, 172], 0) to be 3
+    expect AppRestic.upload_utf8_width([240, 159, 152, 128], 0) to be 4
+    expect AppRestic.upload_utf8_width([128], 0) to be 0
+    expect AppRestic.upload_utf8_width([255], 0) to be 0
+    expect AppRestic.upload_utf8_width([], 0) to be 0
+    expect AppRestic.upload_utf8_width("bad", 0) to be 0
+    expect AppRestic.upload_utf8_width([226, 130, 172], -1) to be 0
+    expect AppRestic.upload_utf8_width([226, 130, 172], 1.5) to be 0
+    expect AppRestic.upload_utf8_width([226, 130, 172], "bad") to be 0
+    expect AppRestic.upload_utf8_width([226, 130, 172], 3) to be 0
+
+    set t_ranges to AppRestic.upload_part_ranges("abcdefgh", 4)
+    expect length(t_ranges) to be 2
+    expect t_ranges[0].index to be 0
+    expect t_ranges[0].start to be 0
+    expect t_ranges[0].count to be 4
+    expect t_ranges[1].start to be 4
+    expect t_ranges[1].count to be 4
+    set t_empty_ranges to AppRestic.upload_part_ranges("", 4)
+    expect length(t_empty_ranges) to be 1
+    expect t_empty_ranges[0].count to be 0
+    expect length(AppRestic.upload_part_ranges(bytes.text([195, 169, 195, 169]), 2)) to be 2
+    expect AppRestic.upload_part_ranges(bytes.text([195, 169]), 1) to be []
+    expect AppRestic.upload_part_ranges("abc", 0) to be []
+    expect AppRestic.upload_part_ranges("abc", -1) to be []
+    expect AppRestic.upload_part_ranges(nothing, 4) to be []
+    expect AppRestic.upload_part_ranges("abc", "bad") to be []
+
+    set t_bytes to bytes.from_text("abcdef")
+    expect AppRestic.upload_range_text(t_bytes, {start: 0, count: 3}) to be "abc"
+    expect AppRestic.upload_range_text(t_bytes, {start: 3, count: 3}) to be "def"
+    expect AppRestic.upload_range_text(t_bytes, {start: 0, count: 7}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, {start: 6, count: 1}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, {start: -1, count: 2}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, {start: 0, count: 0}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, {start: 0.5, count: 2}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, {start: 0, count: 2.5}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, {start: "0", count: 2}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, {count: 2}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, {start: 0}) to be ""
+    expect AppRestic.upload_range_text(t_bytes, nothing) to be ""
+    expect AppRestic.upload_range_text(nothing, {start: 0, count: 2}) to be ""
+    set t_unicode_bytes to bytes.from_text(bytes.text([195, 169]))
+    expect AppRestic.upload_range_text(t_unicode_bytes, {start: 0, count: 2}) to be bytes.text([195, 169])
+    expect AppRestic.upload_range_text(t_unicode_bytes, {start: 0, count: 1}) to be ""
+
+    expect AppRestic.upload_part_prefix("up") to be "upload-part-up-"
+    expect AppRestic.upload_part_prefix("../bad") to be ""
+    expect AppRestic.upload_part_prefix("") to be ""
+    expect AppRestic.upload_part_prefix(nothing) to be ""
+    expect AppRestic.upload_part_key_belongs("upload-part-up-0", "up") to be yes
+    expect AppRestic.upload_part_key_belongs("upload-part-up-invalid", "up") to be yes
+    expect AppRestic.upload_part_key_belongs("upload-part-up-10", "up") to be yes
+    expect AppRestic.upload_part_key_belongs("upload-part-up-01", "up") to be no
+    expect AppRestic.upload_part_key_belongs("upload-part-up--1", "up") to be no
+    expect AppRestic.upload_part_key_belongs("upload-part-up-", "up") to be no
+    expect AppRestic.upload_part_key_belongs("upload-part-other-0", "up") to be no
+    expect AppRestic.upload_part_key_belongs("upload-part-up-abc", "up") to be no
+    expect AppRestic.upload_part_key_belongs("upload-part-up-0", "../bad") to be no
+    expect AppRestic.upload_part_key_belongs(nothing, "up") to be no
+    expect AppRestic.upload_part_key_belongs("upload-part-up-0", nothing) to be no
+
+    expect AppRestic.upload_cleanup(t_store, "../bad", nothing, yes).code to be "invalid_argument"
+    expect AppRestic.upload_cleanup(nothing, "up", nothing, yes).code to be "invalid_argument"
+    set t_pack_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [])
+    set t_pack_text to t_pack_built.text
+    set t_pack_key to t_pack_built.key
+    set t_begin to AppRestic.upload_begin(t_store, "cleanup-final", t_pack_key, t_pack_text, 32)
+    expect t_begin.ok to be yes
+    expect AppRestic.upload_write_part(t_store, "cleanup-final", 0, t_pack_text).ok to be yes
+    expect AppRestic.upload_write_part(t_store, "cleanup-final", 1.5, "efgh").code to be "invalid_argument"
+    expect AppRestic.upload_write_part(t_store, "cleanup-final", -1, "efgh").code to be "invalid_argument"
+    expect AppRestic.upload_write_part(t_store, "cleanup-final", 1, 123).code to be "invalid_argument"
+    expect AppRestic.store_put_atomic(t_store, AppRestic.upload_part_key("cleanup-final", 99), "orphan").ok to be yes
+    set t_loaded_upload to AppRestic.upload_load(t_store, "cleanup-final")
+    set t_clean to AppRestic.upload_cleanup(t_store, "cleanup-final", t_loaded_upload.upload, yes)
+    expect t_clean.ok to be yes
+    expect AppRestic.store_has(t_store, "upload-meta-cleanup-final") to be no
+    expect AppRestic.store_has(t_store, AppRestic.upload_part_key("cleanup-final", 0)) to be no
+    expect AppRestic.store_has(t_store, AppRestic.upload_part_key("cleanup-final", 1)) to be no
+    expect AppRestic.store_has(t_store, AppRestic.upload_part_key("cleanup-final", 99)) to be no
+
+    expect AppRestic.upload_begin(t_store, "cleanup-norec", t_pack_key, t_pack_text, 32).ok to be yes
+    expect AppRestic.store_put_atomic(t_store, AppRestic.upload_part_key("cleanup-norec", 0), "part").ok to be yes
+    set t_clean_norec to AppRestic.upload_cleanup(t_store, "cleanup-norec", nothing, yes)
+    expect t_clean_norec.ok to be yes
+    expect AppRestic.store_has(t_store, "upload-meta-cleanup-norec") to be no
+    expect AppRestic.store_has(t_store, AppRestic.upload_part_key("cleanup-norec", 0)) to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "final edge restore path staging cleanup and byte concatenation helpers"
+    import AppRestic
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", "safe.txt") to be no
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", "") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", ".") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", "..") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", "a//b") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", "a/./b") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", "../escape.txt") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/symlink_restore_target", "escape.txt") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/symlink_restore_target", "linkdir") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/symlink_backup_source", "safe.txt") to be yes
+    expect AppRestic.restore_path_has_symlink("", "safe.txt") to be yes
+    expect AppRestic.restore_path_has_symlink(nothing, "safe.txt") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", nothing) to be yes
+
+    expect AppRestic.concat_byte_parts([]) to be []
+    expect AppRestic.concat_byte_parts(nothing) to be []
+    expect AppRestic.concat_byte_parts("bad") to be []
+    expect AppRestic.concat_byte_parts([[], [1, 2], [], [3, 4, 5]]) to be [1, 2, 3, 4, 5]
+    expect AppRestic.concat_byte_parts([[1], [2], [3], [4], [5]]) to be [1, 2, 3, 4, 5]
+    expect AppRestic.concat_byte_parts(["bad", [1, 2], 3, [3]]) to be [1, 2, 3]
+
+    set t_cleanup_file to "tests/restic_final_cleanup.txt"
+    if files.exists(t_cleanup_file) then
+        files.delete(t_cleanup_file)
+    end
+    files.write(t_cleanup_file, "temp")
+    AppRestic.restore_cleanup_temp(t_cleanup_file)
+    expect files.exists(t_cleanup_file) to be no
+    AppRestic.restore_cleanup_temp(t_cleanup_file)
+    AppRestic.restore_cleanup_temp("tests/fixtures/backup_tree")
+    expect files.exists("tests/fixtures/backup_tree/a.txt") to be yes
+    AppRestic.restore_cleanup_temp("tests/fixtures/symlink_backup_file")
+    expect AppRestic.is_symlink_path("tests/fixtures/symlink_backup_file") to be yes
+
+    set t_target to "tests/fixtures/restore"
+    set t_target_real to AppRestic.path_real_text(t_target)
+    set t_stage_name to "restic_final_staged.txt"
+    set t_stage_out to "tests/fixtures/restore/restic_final_staged.txt"
+    if files.exists(t_stage_out) then
+        files.delete(t_stage_out)
+    end
+    set t_stage_write to AppRestic.restore_write_staged(t_target, t_target_real, t_stage_name, "staged restore payload\n")
+    expect t_stage_write.ok to be yes
+    expect files.read(t_stage_out) to be "staged restore payload\n"
+    files.delete(t_stage_out)
+    files.write(t_stage_out, "old")
+    set t_stage_overwrite to AppRestic.restore_write_staged(t_target, t_target_real, t_stage_name, "new payload")
+    expect t_stage_overwrite.ok to be yes
+    expect files.read(t_stage_out) to be "new payload"
+    files.delete(t_stage_out)
+    set t_stage_escape to AppRestic.restore_write_staged(t_target, t_target_real, "../restic_final_escape.txt", "x")
+    expect t_stage_escape.ok to be no
+    expect files.exists("tests/fixtures/restic_final_escape.txt") to be no
+    set t_stage_missing to AppRestic.restore_write_staged(t_target, t_target_real, "missing_dir/file.txt", "x")
+    expect t_stage_missing.ok to be no
+    set t_stage_wrong_real to AppRestic.restore_write_staged(t_target, "/tmp", t_stage_name, "x")
+    expect t_stage_wrong_real.ok to be no
+    expect contains(t_stage_wrong_real.message, "escapes") to be yes
+    set t_stage_symlink_target to AppRestic.restore_write_staged("tests/fixtures/symlink_backup_source", AppRestic.path_real_text("tests/fixtures/symlink_backup_source"), t_stage_name, "x")
+    expect t_stage_symlink_target.ok to be no
+    set t_stage_symlink_dest to AppRestic.restore_write_staged("tests/fixtures/symlink_restore_target", AppRestic.path_real_text("tests/fixtures/symlink_restore_target"), "escape.txt", "x")
+    expect t_stage_symlink_dest.ok to be no
+    expect AppRestic.is_symlink_path("tests/fixtures/symlink_restore_target/escape.txt") to be yes
+    expect files.exists(t_stage_out) to be no
+end

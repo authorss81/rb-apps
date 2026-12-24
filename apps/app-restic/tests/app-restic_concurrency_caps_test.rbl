@@ -1,0 +1,172 @@
+// Regression coverage for degraded remote reporting, write-side caps,
+// exact-commit CAS conflicts, token-guarded lock release, PID start-time
+// identity, local-root pinning, and CLI failure/argument boundaries.
+
+test "concurrency caps remote degradation lock lease and CAS boundaries"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_mirror to AppRestic.store_open("tests/restic_concurrency_mirror").store
+    AppRestic.remove_repo(t_mirror)
+    set t_remote to {kind: "remote", base: "http://invalid.test/repo", mirror: t_mirror}
+
+    set t_init to AppRestic.init_repo(t_remote, "remote-pass", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000})
+    expect t_init.ok to be yes
+    expect t_init.remote_ok to be no
+    expect t_init.degraded to be yes
+    expect AppRestic.store_has(t_mirror, "config") to be yes
+    set t_opened to AppRestic.open_repo(t_remote, "remote-pass")
+    expect t_opened.ok to be yes
+
+    set t_lock to AppRestic.lock_acquire(t_remote, {owner: "remote-owner"})
+    expect t_lock.ok to be yes
+    expect t_lock.remote_ok to be no
+    expect t_lock.degraded to be yes
+    expect length(t_lock.token) to be 32
+    set t_release to AppRestic.lock_release(t_remote, t_lock.token)
+    expect t_release.ok to be yes
+    expect t_release.remote_ok to be no
+    expect t_release.degraded to be yes
+    expect AppRestic.lock_inspect(t_mirror, {}).locked to be no
+
+    files.write("tests/restic_concurrency_src.txt", text.pad("", 256, "backup-data\n"))
+    set t_backup to AppRestic.backup(t_opened.repo, ["tests/restic_concurrency_src.txt"], {time: 12000, host: "concurrency"})
+    expect t_backup.ok to be yes
+    expect t_backup.remote_ok to be no
+    expect t_backup.degraded to be yes
+    expect AppRestic.store_has(t_mirror, AppRestic.snapshot_key(t_backup.snapshot.id)) to be yes
+
+    set t_forget to AppRestic.forget_snapshot(t_backup.repo, t_backup.snapshot.id, {keep_file: yes})
+    expect t_forget.ok to be yes
+    expect t_forget.remote_ok to be no
+    expect t_forget.degraded to be yes
+    set t_prune to AppRestic.prune_repo(t_forget.repo)
+    expect t_prune.ok to be yes
+    expect t_prune.remote_ok to be no
+    expect t_prune.degraded to be yes
+    expect t_prune.removed_snapshots >= 1 to be yes
+    files.delete("tests/restic_concurrency_src.txt")
+
+    set t_removed to AppRestic.remove_repo(t_remote)
+    expect t_removed.ok to be yes
+    expect t_removed.remote_ok to be no
+    expect t_removed.degraded to be yes
+    expect AppRestic.store_has(t_mirror, "config") to be no
+
+    // Exact commits detect another repository handle committing first.
+    set t_store to AppRestic.store_open("tests/restic_concurrency_cas").store
+    AppRestic.remove_repo(t_store)
+    set t_repo0 to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_repo_a to AppRestic.open_repo(t_store, "master").repo
+    set t_repo_b to AppRestic.open_repo(t_store, "master").repo
+    expect t_repo_a._base_id is not t_repo_b._base_id to be yes
+    set t_id_a to hash.sha256("exact cas chunk a")
+    set t_id_b to hash.sha256("exact cas chunk b")
+    set t_repo_a.index to AppRestic.index_add(t_repo_a.index, t_id_a, 10)
+    set t_commit_a to AppRestic.commit_index_exact(t_repo_a)
+    expect t_commit_a.ok to be yes
+    set t_repo_b.index to AppRestic.index_add(t_repo_b.index, t_id_b, 20)
+    set t_commit_b to AppRestic.commit_index_exact(t_repo_b)
+    expect t_commit_b.ok to be no
+    expect t_commit_b.code to be "index_conflict"
+    set t_disk_index to AppRestic.load_index(t_repo0).index
+    expect length(t_disk_index.chunks) to be 1
+    expect t_disk_index.chunks[0].id to be t_id_a
+
+    // Commit rejects an index that would exceed the read-side size cap.
+    set t_huge_index to {version: 1, generation: 1, chunks: [{id: t_id_b, size: 1, pad: text.pad("", 1000000, "x") + text.pad("", 48577, "x")}], packs: []}
+    set t_repo_a.index to t_huge_index
+    set t_huge_commit to AppRestic.commit_index_exact(t_repo_a)
+    expect t_huge_commit.ok to be no
+    expect t_huge_commit.code to be "index_too_large"
+    expect AppRestic.index_write_problem(t_huge_index) is not "" to be yes
+
+    set t_snap_ids to [t_id_a]
+    while length(t_snap_ids) < 5000
+        set t_snap_ids to chain(t_snap_ids, t_snap_ids)
+    end
+    set t_snap_ids to take(t_snap_ids, 5000)
+    set t_huge_snaps to AppRestic.snapshots_with_mac(t_snap_ids, t_master)
+    expect AppRestic.snapshots_write_problem(t_huge_snaps) is not "" to be yes
+    set t_huge_snaps_commit to AppRestic.commit_snapshots_exact({store: t_store, master_key: t_master, snapshots: t_huge_snaps})
+    expect t_huge_snaps_commit.ok to be no
+    expect t_huge_snaps_commit.code to be "snapshots_too_large"
+
+    // A reclaim guard claimed by another reclaimer blocks token release.
+    set t_guard_lock to AppRestic.lock_acquire(t_store, {owner: "lease-owner"})
+    expect t_guard_lock.ok to be yes
+    set t_guard_key to "lock.pending-" + text.slice(hash.sha256("app-restic:lock-reclaim:" + t_guard_lock.token), 0, 8)
+    expect AppRestic.store_put_exclusive(t_store, t_guard_key, "other-reclaimer").ok to be yes
+    set t_guard_contend to AppRestic.lock_release(t_store, t_guard_lock.token)
+    expect t_guard_contend.ok to be no
+    expect t_guard_contend.code to be "lock_contention"
+    expect AppRestic.lock_inspect(t_store, {}).locked to be yes
+    expect AppRestic.store_delete(t_store, t_guard_key).ok to be yes
+    set t_guard_released to AppRestic.lock_release(t_store, t_guard_lock.token)
+    expect t_guard_released.ok to be yes
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    // Reclaim staleness rejects a recycled pid whose process start differs.
+    set t_proc_root to "tests/fixtures/final_proc"
+    set t_own_pid to AppRestic.current_pid_from_proc(t_proc_root)
+    set t_same_lock to {version: 1, owner: "pid:4321", pid: 4321, host: AppRestic.current_host(), time: time.now().seconds, token: "lease-token", note: "", start_time: "123456789"}
+    set t_recycled_lock to {version: 1, owner: "pid:4321", pid: 4321, host: AppRestic.current_host(), time: time.now().seconds, token: "lease-token", note: "", start_time: "987654321"}
+    expect t_own_pid to be 4321
+    expect AppRestic.lock_is_stale_with_proc(t_same_lock, 86400, t_proc_root) to be no
+    expect AppRestic.lock_is_stale_with_proc(t_recycled_lock, 86400, t_proc_root) to be yes
+
+    // Local path checks reject roots, parents, and symlinks outside the pin.
+    set t_root_dir to "tests/fixtures/backup_tree"
+    set t_root_real to AppRestic.path_real_text(t_root_dir)
+    set t_local to {kind: "local", base: t_root_dir, root: t_root_dir, root_real: t_root_real, list_dir: t_root_dir, list_prefix: ""}
+    expect AppRestic.local_path_check(t_local, "tests/fixtures/backup_tree/a.txt").ok to be yes
+    expect AppRestic.local_path_check(t_local, "tests/fixtures/restore/escape.txt").ok to be no
+    expect AppRestic.local_path_check(t_local, "tests/fixtures/symlink_backup_file").ok to be no
+    expect AppRestic.local_root_listing_check(t_local).ok to be yes
+    set t_changed_root to {kind: "local", root: t_root_dir, root_real: AppRestic.path_real_text("tests/fixtures/restore"), list_dir: t_root_dir, list_prefix: ""}
+    expect AppRestic.local_root_listing_check(t_changed_root).ok to be no
+
+    AppRestic.remove_repo(t_store)
+end
+
+test "cli empty password separator failure contract and upload journal caps"
+    import AppRestic
+    set t_store_path to "tests/restic_cli_boundary"
+    set t_store to AppRestic.store_open(t_store_path).store
+    AppRestic.remove_repo(t_store)
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_init to AppRestic.init_repo(t_store, "cli-pass", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000})
+    expect t_init.ok to be yes
+
+    set t_missing to AppRestic.run_command(["--repo", t_store_path, "init"])
+    expect t_missing.ok to be no
+    expect contains(t_missing.message, "Missing --password") to be yes
+    set t_empty to AppRestic.run_command(["--repo", t_store_path, "--password", "", "snapshots"])
+    expect t_empty.ok to be no
+    expect contains(t_empty.message, "Missing --password") to be yes
+
+    set t_sep to AppRestic.run_command(["--repo", t_store_path, "--password", "cli-pass", "snapshots", "--", "--repo", "ignored-after-separator"])
+    expect t_sep.ok to be yes
+    expect contains(t_sep.output, "No snapshots") to be yes
+    set t_after_sep to AppRestic.run_command(["--repo", t_store_path, "--password", "cli-pass", "--", "snapshots"])
+    expect t_after_sep.ok to be no
+    expect contains(t_after_sep.message, "Unknown command") to be yes
+
+    set t_main_fail to AppRestic.main_result([])
+    expect t_main_fail.ok to be no
+    set t_main_help to AppRestic.main_result(["help"])
+    expect t_main_help.ok to be yes
+    expect contains(t_main_help.output, "app-restic") to be yes
+
+    // A 12,000-part journal is below the part count cap but exceeds the
+    // journal byte cap, so begin fails before writing metadata.
+    set t_text to text.pad("", 12000, "a")
+    set t_pack_key to "pack-" + hash.sha256(t_text)
+    set t_begin to AppRestic.upload_begin(t_store, "oversized-journal", t_pack_key, t_text, 1)
+    expect t_begin.ok to be no
+    expect t_begin.code to be "upload_too_large"
+    expect AppRestic.store_has(t_store, "upload-meta-oversized-journal") to be no
+
+    AppRestic.remove_repo(t_store)
+end

@@ -1,0 +1,301 @@
+// Regression coverage for the app-043 review findings: lock stale thresholds,
+// index chunk bounds and repair, snapshot metadata/id binding, local parent
+// pinning, non-UTF-8 restore refusal, lock-free dry-run, keep-file prune
+// rejection, and fail-closed remote transport.
+
+test "review fixes lock thresholds chunk bounds and index repair"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_review_lock_index").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
+
+    set t_lock to AppRestic.lock_acquire(t_store, {owner: "review-owner"})
+    expect t_lock.ok to be yes
+    set t_lock_record to AppRestic.lock_inspect(t_store, {}).lock
+    expect t_lock_record.owner to be "review-owner"
+    expect t_lock_record.pid is not nothing to be yes
+    expect t_lock_record.host is not "" to be yes
+    expect t_lock_record.time is not nothing to be yes
+    expect t_lock_record.token is not "" to be yes
+
+    set t_neg to AppRestic.lock_inspect(t_store, {stale_seconds: -1})
+    expect t_neg.ok to be no
+    expect t_neg.code to be "invalid_argument"
+    expect t_neg.stale to be no
+    expect contains(t_neg.message, "stale_seconds") to be yes
+    set t_frac to AppRestic.lock_inspect(t_store, {stale_seconds: 1.5})
+    expect t_frac.ok to be no
+    expect t_frac.code to be "invalid_argument"
+    set t_str to AppRestic.lock_inspect(t_store, {stale_seconds: "bad"})
+    expect t_str.ok to be no
+    expect t_str.code to be "invalid_argument"
+    expect AppRestic.lock_is_stale_with_proc(t_lock_record, -1, "tests/fixtures/final_proc") to be no
+    expect AppRestic.lock_is_stale_with_proc(t_lock_record, 1.5, "tests/fixtures/final_proc") to be no
+    expect AppRestic.lock_acquire(t_store, {owner: "bad-stale", stale_seconds: -1}).code to be "invalid_argument"
+    expect AppRestic.lock_release(t_store, t_lock.token).ok to be yes
+    expect AppRestic.lock_acquire(t_store, {owner: "bad-stale", stale_seconds: -1}).ok to be no
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    set t_chunk_id to hash.sha256("review chunk limit")
+    expect AppRestic.valid_chunk_record({id: t_chunk_id, size: 2097152}) to be yes
+    expect AppRestic.valid_chunk_record({id: t_chunk_id, size: 2097153}) to be no
+    expect AppRestic.valid_chunk_record({id: t_chunk_id, size: 2097153.5}) to be no
+
+    set t_base_index to AppRestic.empty_index()
+    set t_added_one to AppRestic.index_add(t_base_index, t_chunk_id, 10)
+    set t_replaced to AppRestic.index_add(t_added_one, t_chunk_id, 25)
+    expect length(t_replaced.chunks) to be 1
+    expect t_replaced.chunks[0].size to be 25
+    set t_same to AppRestic.index_add(t_replaced, t_chunk_id, 25)
+    expect length(t_same.chunks) to be 1
+    expect t_same.chunks[0].size to be 25
+
+    files.write("tests/restic_review_index.txt", "review index repair payload\n")
+    set t_first to AppRestic.backup(t_repo, ["tests/restic_review_index.txt"], {time: 70000, host: "review", part_size: 0})
+    expect t_first.ok to be yes
+    expect length(t_first.repo.index.chunks) to be 1
+    set t_chunk to t_first.snapshot.files[0].chunks[0]
+    set t_bad_index to AppRestic.index_add(t_first.repo.index, t_chunk.id, t_chunk.size + 7)
+    set t_bad_repo to t_first.repo
+    set t_bad_repo.index to t_bad_index
+    set t_bad_commit to AppRestic.commit_index_exact(t_bad_repo)
+    expect t_bad_commit.ok to be yes
+    set t_bad_loaded to AppRestic.load_index(t_first.repo)
+    expect t_bad_loaded.ok to be yes
+    expect t_bad_loaded.index.chunks[0].size to be t_chunk.size + 7
+
+    set t_second to AppRestic.backup(t_first.repo, ["tests/restic_review_index.txt"], {time: 70001, host: "review", part_size: 0})
+    expect t_second.ok to be yes
+    expect t_second.summary.new_chunks to be 0
+    set t_fixed_loaded to AppRestic.load_index(t_second.repo)
+    expect t_fixed_loaded.ok to be yes
+    expect t_fixed_loaded.index.chunks[0].size to be t_chunk.size
+    expect AppRestic.check_repo(t_second.repo).ok to be yes
+
+    files.delete("tests/restic_review_index.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "review fixes snapshot metadata control characters path validation and filename binding"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_review_metadata").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
+    files.write("tests/restic_review_metadata.txt", "review metadata payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_review_metadata.txt"], {time: 71000, host: "review", tags: ["daily"], part_size: 0})
+    expect t_backup.ok to be yes
+    set t_sealed_original to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text
+    set t_original_text to AppRestic.open(t_master, t_sealed_original).value
+
+    expect AppRestic.valid_snapshot_path_text("dir/file.txt") to be yes
+    expect AppRestic.valid_snapshot_path_text("") to be no
+    expect AppRestic.valid_snapshot_path_text("/abs/file.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("../escape.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("a/../escape.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("a/./file.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("a//file.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("a\\file.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/file\n.txt") to be no
+    expect AppRestic.valid_snapshot_text_field("host", 64, no) to be yes
+    expect AppRestic.valid_snapshot_text_field("", 64, no) to be no
+    expect AppRestic.valid_snapshot_text_field("bad\nhost", 64, no) to be no
+
+    set t_other_id to hash.sha256("review different snapshot filename")
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_other_id), t_sealed_original).ok to be yes
+    set t_swap to AppRestic.load_snapshot(t_backup.repo, t_other_id)
+    expect t_swap.ok to be no
+    expect contains(t_swap.message, "filename") to be yes
+    set t_swap_repo to {store: t_store, config: t_backup.repo.config, master_key: t_backup.repo.master_key, index: t_backup.repo.index, snapshots: {ids: [t_other_id]}}
+    expect AppRestic.list_snapshots(t_swap_repo).ok to be no
+
+    set t_bad_host_doc to json.parse(t_original_text)
+    set t_bad_host_doc.host to "review\nhost"
+    set t_bad_host_doc.id to ""
+    set t_bad_host_id to AppRestic.snapshot_digest(t_bad_host_doc)
+    set t_bad_host_doc.id to t_bad_host_id
+    set t_bad_host_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_bad_host_doc), AppRestic.snapshot_nonce(t_bad_host_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_host_id), t_bad_host_sealed).ok to be yes
+    set t_bad_host to AppRestic.load_snapshot(t_backup.repo, t_bad_host_id)
+    expect t_bad_host.ok to be no
+    expect contains(t_bad_host.message, "control") to be yes
+
+    set t_bad_tag_doc to json.parse(t_original_text)
+    set t_bad_tag_doc.tags to ["daily\tbad"]
+    set t_bad_tag_doc.id to ""
+    set t_bad_tag_id to AppRestic.snapshot_digest(t_bad_tag_doc)
+    set t_bad_tag_doc.id to t_bad_tag_id
+    set t_bad_tag_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_bad_tag_doc), AppRestic.snapshot_nonce(t_bad_tag_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_tag_id), t_bad_tag_sealed).ok to be yes
+    set t_bad_tag to AppRestic.load_snapshot(t_backup.repo, t_bad_tag_id)
+    expect t_bad_tag.ok to be no
+    expect contains(t_bad_tag.message, "control") to be yes
+
+    set t_bad_paths_doc to json.parse(t_original_text)
+    set t_bad_paths_doc.paths to ["review\nsource"]
+    set t_bad_paths_doc.id to ""
+    set t_bad_paths_id to AppRestic.snapshot_digest(t_bad_paths_doc)
+    set t_bad_paths_doc.id to t_bad_paths_id
+    set t_bad_paths_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_bad_paths_doc), AppRestic.snapshot_nonce(t_bad_paths_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_paths_id), t_bad_paths_sealed).ok to be yes
+    set t_bad_paths to AppRestic.load_snapshot(t_backup.repo, t_bad_paths_id)
+    expect t_bad_paths.ok to be no
+    expect contains(t_bad_paths.message, "control") to be yes
+
+    set t_bad_file_doc to json.parse(t_original_text)
+    set t_bad_file_entry to t_bad_file_doc.files[0]
+    set t_bad_file_entry.path to "../escape.txt"
+    set t_bad_file_doc.files to [t_bad_file_entry]
+    set t_bad_file_doc.id to ""
+    set t_bad_file_id to AppRestic.snapshot_digest(t_bad_file_doc)
+    set t_bad_file_doc.id to t_bad_file_id
+    set t_bad_file_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_bad_file_doc), AppRestic.snapshot_nonce(t_bad_file_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_file_id), t_bad_file_sealed).ok to be yes
+    set t_bad_file to AppRestic.load_snapshot(t_backup.repo, t_bad_file_id)
+    expect t_bad_file.ok to be no
+    expect contains(t_bad_file.message, "unsafe restore path") to be yes
+
+    set t_bad_backup_host to AppRestic.backup_impl(t_backup.repo, ["tests/restic_review_metadata.txt"], {time: 71001, host: "bad\nhost"})
+    expect t_bad_backup_host.ok to be no
+    expect t_bad_backup_host.code to be "invalid_argument"
+    set t_bad_backup_tag to AppRestic.backup_impl(t_backup.repo, ["tests/restic_review_metadata.txt"], {time: 71001, tags: ["bad\ntag"]})
+    expect t_bad_backup_tag.ok to be no
+    expect t_bad_backup_tag.code to be "invalid_argument"
+    set t_bad_backup_src to AppRestic.backup_impl(t_backup.repo, ["tests/restic_review_bad\nsource.txt"], {time: 71001})
+    expect t_bad_backup_src.ok to be no
+    expect contains(t_bad_backup_src.message, "control") to be yes
+
+    expect AppRestic.load_snapshot(t_backup.repo, t_backup.snapshot.id).ok to be yes
+    files.delete("tests/restic_review_metadata.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "review fixes local parent identity and symlinked parent writes"
+    import AppRestic
+    set t_fix_root to "tests/fixtures"
+    set t_fix_local to {kind: "local", base: t_fix_root, root: t_fix_root, root_real: AppRestic.path_real_text(t_fix_root), list_dir: t_fix_root, list_prefix: ""}
+    expect AppRestic.local_path_check(t_fix_local, "tests/fixtures/backup_tree/a.txt").ok to be yes
+    set t_symlink_parent_check to AppRestic.local_path_check(t_fix_local, "tests/fixtures/symlink_backup_source/a.txt")
+    expect t_symlink_parent_check.ok to be no
+    expect contains(t_symlink_parent_check.message, "symlink") to be yes
+    set t_parent_id to AppRestic.local_parent_identity("tests/fixtures/symlink_backup_source/a.txt", AppRestic.path_real_text(t_fix_root))
+    expect t_parent_id.ok to be no
+    expect contains(t_parent_id.message, "symlink") to be yes
+    set t_parent_changed to AppRestic.local_parent_identity_matches("tests/fixtures/backup_tree/a.txt", AppRestic.path_real_text(t_fix_root), "/tmp")
+    expect t_parent_changed.ok to be no
+    expect contains(t_parent_changed.message, "changed") to be yes
+
+    set t_staged_sym to AppRestic.safe_local_write_staged("tests/fixtures/symlink_backup_source/restic_parent_probe.txt", "blocked")
+    expect t_staged_sym.ok to be no
+    expect contains(t_staged_sym.message, "symlink") to be yes
+    expect files.exists("tests/fixtures/backup_tree/restic_parent_probe.txt") to be no
+
+    set t_sym_store to {kind: "local", base: "tests/fixtures/symlink_backup_source", root: "tests/fixtures/symlink_backup_source", root_real: AppRestic.path_real_text("tests/fixtures/symlink_backup_source"), list_dir: "tests/fixtures", list_prefix: ""}
+    set t_atomic_sym to AppRestic.store_put_atomic(t_sym_store, "restic_parent_probe.txt", "blocked")
+    expect t_atomic_sym.ok to be no
+    expect contains(t_atomic_sym.message, "symlink") to be yes
+    expect files.exists("tests/fixtures/backup_tree/restic_parent_probe.txt") to be no
+    set t_exclusive_sym to AppRestic.store_put_exclusive(t_sym_store, "restic_exclusive_probe.txt", "blocked")
+    expect t_exclusive_sym.ok to be no
+    expect contains(t_exclusive_sym.message, "symlink") to be yes
+    expect files.exists("tests/fixtures/backup_tree/restic_exclusive_probe.txt") to be no
+
+    files.write("tests/fixtures/backup_tree/restic_delete_probe.txt", "keep me\n")
+    set t_delete_sym to AppRestic.store_delete_local(t_sym_store, "restic_delete_probe.txt")
+    expect t_delete_sym.ok to be no
+    expect contains(t_delete_sym.message, "symlink") to be yes
+    expect files.read("tests/fixtures/backup_tree/restic_delete_probe.txt") to be "keep me\n"
+    files.delete("tests/fixtures/backup_tree/restic_delete_probe.txt")
+end
+
+test "review fixes non-UTF-8 restore refuses cleanly"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_review_nonutf8").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
+
+    set t_raw to [255, 254, 128, 129]
+    set t_chunk_id to hash.sha256(t_raw)
+    set t_chunk_sealed to AppRestic.seal_bytes_with_nonce(t_master, t_raw, AppRestic.chunk_nonce(t_chunk_id))
+    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_chunk_id), t_chunk_sealed).ok to be yes
+    set t_file_entry to {path: "binary.bin", size: length(t_raw), metadata: nothing, chunks: [{id: t_chunk_id, size: length(t_raw)}]}
+    set t_doc to {version: 1, id: "", parent: nothing, time: 72000, host: "review", tags: [], paths: ["binary.bin"], summary: {files: 1, bytes: length(t_raw), chunks: 1, new_chunks: 0, packs: 0}, files: [t_file_entry]}
+    set t_snap_id to AppRestic.snapshot_digest(t_doc)
+    set t_doc.id to t_snap_id
+    set t_sealed_snap to AppRestic.seal_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_snap_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_snap_id), t_sealed_snap).ok to be yes
+
+    set t_restore to AppRestic.restore_snapshot(t_repo, t_snap_id, "tests/fixtures/restore", {flat: yes})
+    expect t_restore.ok to be no
+    expect contains(t_restore.message, "non-UTF-8") to be yes
+    expect files.exists("tests/fixtures/restore/binary.bin") to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "review fixes dry-run lock free and keep-file prune rejection"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_path to "tests/restic_review_dry"
+    set t_store to AppRestic.store_open(t_path).store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
+    files.write("tests/restic_review_dry_src.txt", "dry run source payload\n")
+
+    set t_live_lock to AppRestic.lock_acquire(t_store, {owner: "live-writer"})
+    expect t_live_lock.ok to be yes
+    set t_lock_before to AppRestic.store_get(t_store, "lock").text
+    set t_dry_lib to AppRestic.backup(t_repo, ["tests/restic_review_dry_src.txt"], {time: 73000, host: "review", dry_run: yes, part_size: 0})
+    expect t_dry_lib.ok to be yes
+    expect t_dry_lib.summary.files to be 1
+    expect AppRestic.store_get(t_store, "lock").text to be t_lock_before
+    expect AppRestic.lock_inspect(t_store, {}).locked to be yes
+    expect length(t_repo.snapshots.ids) to be 0
+    expect length(AppRestic.load_index(t_repo).index.chunks) to be 0
+    expect files.exists(AppRestic.snapshot_key("tests/restic_review_should_not_exist")) to be no
+
+    set t_dry_cli to AppRestic.run_command(["--repo", t_path, "--password", "master", "backup", "--dry-run", "tests/restic_review_dry_src.txt"])
+    expect t_dry_cli.ok to be yes
+    expect AppRestic.store_get(t_store, "lock").text to be t_lock_before
+    expect AppRestic.lock_inspect(t_store, {}).locked to be yes
+    expect AppRestic.lock_release(t_store, t_live_lock.token).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_review_dry_src.txt"], {time: 73001, host: "review", part_size: 0})
+    expect t_backup.ok to be yes
+    set t_forget to AppRestic.run_command(["--repo", t_path, "--password", "master", "forget", t_backup.snapshot.id, "--prune", "--keep-file"])
+    expect t_forget.ok to be no
+    expect contains(t_forget.message, "--keep-file") to be yes
+    expect contains(t_forget.message, "--prune") to be yes
+    expect AppRestic.store_has(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)) to be yes
+    expect AppRestic.store_has(t_store, AppRestic.chunk_key(t_backup.snapshot.files[0].chunks[0].id)) to be yes
+    expect length(AppRestic.list_snapshots(t_backup.repo).snapshots) to be 1
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+
+    files.delete("tests/restic_review_dry_src.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "review fixes remote reads writes and deletes fail closed"
+    import AppRestic
+    set t_bare to AppRestic.open_remote_store("https://example.test/repo", nothing).store
+    set t_get to AppRestic.remote_get_raw(t_bare, "config")
+    expect t_get.ok to be no
+    expect contains(t_get.message, "stream-cap") to be yes
+    set t_put to AppRestic.remote_put_raw(t_bare, "config", "{}")
+    expect t_put.ok to be no
+    expect contains(t_put.message, "conditional") to be yes
+    set t_delete to AppRestic.remote_delete_raw(t_bare, "config")
+    expect t_delete.ok to be no
+    expect contains(t_delete.message, "conditional") to be yes
+    expect AppRestic.store_get(t_bare, "config").ok to be no
+    expect AppRestic.store_put(t_bare, "config", "{}").ok to be no
+    expect AppRestic.store_put_exclusive(t_bare, "lock", "x").ok to be no
+    expect AppRestic.store_put_atomic(t_bare, "index", "{}").ok to be no
+    expect AppRestic.store_delete(t_bare, "config").ok to be no
+end

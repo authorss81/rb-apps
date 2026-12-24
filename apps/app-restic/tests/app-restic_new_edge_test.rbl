@@ -1,0 +1,106 @@
+// Additional edge-case and failure-path coverage for helper boundaries not
+// exercised by the main suites: integer validation, UTF-8 boundary encoding,
+// malformed merge inputs, and degraded-result message merging.
+test "new edge nonnegative integer validation rejects fractional and malformed values"
+    import AppRestic
+    expect AppRestic.valid_nonnegative_integer(0, 10) to be yes
+    expect AppRestic.valid_nonnegative_integer(10, 10) to be yes
+    expect AppRestic.valid_nonnegative_integer(11, 10) to be no
+    expect AppRestic.valid_nonnegative_integer(5, nothing) to be yes
+    expect AppRestic.valid_nonnegative_integer(5, "bad") to be yes
+    expect AppRestic.valid_nonnegative_integer(-1, 10) to be no
+    expect AppRestic.valid_nonnegative_integer(1.5, 10) to be no
+    expect AppRestic.valid_nonnegative_integer("5", 10) to be no
+    expect AppRestic.valid_nonnegative_integer(nothing, 10) to be no
+    expect AppRestic.valid_nonnegative_integer(yes, 10) to be no
+end
+
+test "new edge upload utf8 width boundaries and range rejection"
+    import AppRestic
+    expect AppRestic.upload_utf8_width([194, 128], 0) to be 2
+    expect AppRestic.upload_utf8_width([223, 191], 0) to be 2
+    expect AppRestic.upload_utf8_width([224, 160, 128], 0) to be 3
+    expect AppRestic.upload_utf8_width([237, 159, 191], 0) to be 3
+    expect AppRestic.upload_utf8_width([239, 191, 191], 0) to be 3
+    expect AppRestic.upload_utf8_width([240, 144, 128, 128], 0) to be 4
+    expect AppRestic.upload_utf8_width([244, 143, 191, 191], 0) to be 4
+    // Overlong, surrogate, out-of-range, truncated, and stray continuation
+    // sequences are rejected rather than split blindly.
+    expect AppRestic.upload_utf8_width([192, 128], 0) to be 0
+    expect AppRestic.upload_utf8_width([193, 191], 0) to be 0
+    expect AppRestic.upload_utf8_width([224, 159, 191], 0) to be 0
+    expect AppRestic.upload_utf8_width([237, 160, 128], 0) to be 0
+    expect AppRestic.upload_utf8_width([240, 143, 191, 191], 0) to be 0
+    expect AppRestic.upload_utf8_width([244, 144, 128, 128], 0) to be 0
+    expect AppRestic.upload_utf8_width([245, 128, 128, 128], 0) to be 0
+    expect AppRestic.upload_utf8_width([194], 0) to be 0
+    expect AppRestic.upload_utf8_width([226, 130], 0) to be 0
+    expect AppRestic.upload_utf8_width([226, 65, 172], 0) to be 0
+    expect AppRestic.upload_utf8_width([128], 0) to be 0
+    expect AppRestic.upload_utf8_width([128, 128], 1) to be 0
+    expect AppRestic.upload_utf8_width([256], 0) to be 0
+    expect AppRestic.upload_utf8_width([-1], 0) to be 0
+    expect AppRestic.upload_utf8_width([65.5], 0) to be 0
+
+    set t_two to AppRestic.upload_part_ranges(bytes.text([195, 169]), 2)
+    expect length(t_two) to be 1
+    expect t_two[0].count to be 2
+    expect AppRestic.upload_part_ranges(bytes.text([195, 169]), 1) to be []
+    expect AppRestic.upload_part_ranges(bytes.text([240, 159, 152, 128]), 2) to be []
+    expect AppRestic.upload_part_ranges(bytes.text([240, 159, 152, 128]), 3) to be []
+    set t_four to AppRestic.upload_part_ranges(bytes.text([240, 159, 152, 128]), 4)
+    expect length(t_four) to be 1
+    expect t_four[0].count to be 4
+end
+
+test "new edge merge helpers ignore malformed records and prefer right ids"
+    import AppRestic
+    set t_id_a to hash.sha256("merge-a")
+    set t_id_b to hash.sha256("merge-b")
+    set t_left to [{id: t_id_a, value: "left-a"}, "bad", {id: "short", value: "ignored"}, {id: t_id_b, value: "left-b"}]
+    set t_right to [{id: t_id_a, value: "right-a"}, nothing, {id: t_id_b}]
+    set t_merged to AppRestic.merge_records_by_id_prefer_right(t_left, t_right)
+    expect length(t_merged) to be 2
+    expect t_merged[0].id to be t_id_a
+    expect t_merged[0].value to be "right-a"
+    expect t_merged[1].id to be t_id_b
+    expect t_merged[1].value is nothing to be yes
+    expect AppRestic.merge_records_by_id_prefer_right(nothing, "bad") to be []
+
+    set t_index to {version: 1, generation: 1, chunks: [{id: "c1", size: 1}, {id: "c1", size: 2}, {id: 5}, "bad"], packs: [{id: "p1", size: 3}, {id: "p1", size: 4}, {id: nothing}]}
+    set t_chunk_map to AppRestic.index_chunk_map(t_index)
+    expect collections.get(t_chunk_map, "c1").value.size to be 2
+    expect collections.get(t_chunk_map, "missing").value is nothing to be yes
+    set t_pack_map to AppRestic.index_pack_map(t_index)
+    expect collections.get(t_pack_map, "p1").value.size to be 4
+    expect collections.get(t_pack_map, "missing").value is nothing to be yes
+    expect collections.get(AppRestic.index_chunk_map(nothing), "x").value is nothing to be yes
+    expect collections.get(AppRestic.index_pack_map(nothing), "x").value is nothing to be yes
+
+    set t_files to [{path: "a.txt", size: 1}, {path: "a.txt", size: 2}, {path: 5}, "bad", {path: "b.txt", size: 3}]
+    set t_file_map to AppRestic.files_path_map(t_files)
+    expect collections.get(t_file_map, "a.txt").value.size to be 1
+    expect collections.get(t_file_map, "b.txt").value.size to be 3
+    expect collections.get(t_file_map, "missing").value is nothing to be yes
+    expect collections.get(AppRestic.files_path_map(nothing), "a.txt").value is nothing to be yes
+end
+
+test "new edge merge degraded results preserves failures and appends messages"
+    import AppRestic
+    set t_fail to {ok: no, code: "failed", message: "base"}
+    set t_fail_merged to AppRestic.merge_degraded(t_fail, "remote failed")
+    expect t_fail_merged.ok to be no
+    expect t_fail_merged.message to be "base"
+    expect t_fail_merged.degraded is nothing to be yes
+
+    set t_ok to {ok: yes, code: "", message: ""}
+    expect AppRestic.merge_degraded(t_ok, nothing).remote_ok is nothing to be yes
+    expect AppRestic.merge_degraded(t_ok, "").remote_ok is nothing to be yes
+    set t_empty_msg to AppRestic.merge_degraded(t_ok, "remote only")
+    expect t_empty_msg.remote_ok to be no
+    expect t_empty_msg.degraded to be yes
+    expect t_empty_msg.message to be "remote only"
+    set t_some_msg to AppRestic.merge_degraded({ok: yes, code: "", message: "local ok"}, "remote fail")
+    expect t_some_msg.message to be "local ok remote fail"
+    expect AppRestic.merge_degraded(nothing, "x") is nothing to be yes
+end

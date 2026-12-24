@@ -16,7 +16,9 @@ upstream restic repository format.
   1024, window 48 by default).
 - SHA-256 chunk ids and cross-snapshot deduplication.
 - PBKDF2-HMAC-SHA256 password key derivation with a per-repository salt and
-  iteration count.
+  iteration count. The production CLI `init` path requires `--iterations`
+  between 10000 and 100000 (default 100000); library `init_repo` keeps the
+  lower core minimum for deterministic repositories and tests.
 - HMAC-SHA256 keystream encryption with encrypt-then-MAC authentication for
   config keys, chunks, and snapshots.
 - Snapshot listing, restore, integrity checks, `find`, `diff`, `stats`,
@@ -24,6 +26,16 @@ upstream restic repository format.
   decrypted chunk id and size before writing and rejects absolute or `..`
   traversal paths, so tampered repositories fail cleanly instead of producing
   corrupt or out-of-tree output.
+- Bounded-cryptographic-input hardening: OS random draws fail closed and
+  requested random hex lengths are capped at 256 characters; lock-release and
+  ownership tokens are compared without early-exit equality; local source and
+  repository reads pin descriptors through `/proc/self/fd`, stream capped
+  lines, reconstruct LF/CRLF content exactly, and reject oversized or changed
+  files; multi-file restore decrypts, authenticates, size-checks, and
+  UTF-8-validates every file before writing any destination, snapshots prior
+  destination bytes, and rolls back committed files if a later staged write
+  fails; staged local and restore commits stage, verify, and rename relative
+  to a pinned destination directory descriptor.
 - Encrypted, content-addressed pack objects assembled with a bounded
   `--pack-size` buffer in addition to per-chunk objects. `check` and `prune`
   cross-check each pack's decrypted chunk list against its index record, so
@@ -95,11 +107,16 @@ file. `--help` prints full usage.
 | `s3+http://host/bucket` | Unencrypted S3-compatible endpoint. |
 | `s3+https://host/bucket` | TLS S3-compatible endpoint. |
 
-For remote stores, objects are read with `network.get(URL/key)` and written with
-`network.post(URL/key, body)`. Deletion uses `network.post(URL/delete/key, "")`.
-`open_remote_store(base, mirror_uri)` attaches a local mirror so remote
-operations are deterministic in tests; without a mirror, listing and clearing a
-remote repository are not supported.
+Remote transport is fail-closed when the core network API cannot provide the
+guarantees the repository needs: `network.get` buffers a complete response with
+no streaming/size cap, and `network.post` has no conditional create, CAS,
+status, or header support. Live remote reads, writes, and deletes are therefore
+refused instead of risking unbounded allocation or overwriting another writer's
+objects. `open_remote_store(base, mirror_uri)` attaches a local mirror; mirrored
+stores perform deterministic local operations and report degraded remote status
+(`remote_ok: no`, `degraded: yes`) when the remote endpoint cannot be mutated or
+read. Without a mirror, listing and clearing a remote repository are not
+supported.
 
 ## CLI commands
 
@@ -201,8 +218,12 @@ authentication.
 
 - No directory-creation API: local repository directories and nested restore
   targets must already exist. Flat prefix repositories avoid this for storage.
-- No binary-safe file reader: backup uses `files.read`, so invalid UTF-8 files
-  are rejected.
+- No native binary-safe, bounded, or no-follow reader: local reads require
+  `/proc/self/fd` descriptor pinning and line streaming, a single huge line can
+  still allocate before the app cap runs, and invalid UTF-8 files are rejected.
+- No native directory-fd mutation API: staged writes approximate it through
+  `/proc/self/fd/N`; procfs is required, path-based delete and revalidation
+  retain a narrow micro-window, and no-replace/no-follow renames are unavailable.
 - The network API exposes request bodies only, with no status, headers, or
   DELETE verb. Remote object lookup treats an empty body as missing, and delete
   uses the `delete/<key>` POST convention.
@@ -217,8 +238,8 @@ authentication.
   `metadata` record (or list of records keyed by `path`) to preserve them.
 
 Core limitations are recorded in `docs/ledger/app-restic.md` as
-`RESTIC-APP-001` through `RESTIC-APP-008`; the older shared summary entries
-remain `RESTIC-001`, `RESTIC-002`, and `RESTIC-003`.
+`RESTIC-APP-001` through `RESTIC-011`; the older shared summary entries
+remain `RESTIC-001` through `RESTIC-008`.
 
 ## Test
 

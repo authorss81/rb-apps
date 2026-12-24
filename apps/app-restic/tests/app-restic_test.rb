@@ -26,11 +26,11 @@ end
 test "key derivation is deterministic and password salt and rounds matter"
     import AppRestic
     set t_salt to "00112233445566778899aabbccddeeff"
-    set t_a to AppRestic.derive_key("master", t_salt, 1)
-    set t_b to AppRestic.derive_key("master", t_salt, 1)
-    set t_c to AppRestic.derive_key("master", t_salt, 2)
-    set t_d to AppRestic.derive_key("other", t_salt, 1)
-    set t_e to AppRestic.derive_key("master", "ffeeddccbbaa99887766554433221100", 1)
+    set t_a to AppRestic.derive_key("master", t_salt, 2)
+    set t_b to AppRestic.derive_key("master", t_salt, 2)
+    set t_c to AppRestic.derive_key("master", t_salt, 3)
+    set t_d to AppRestic.derive_key("other", t_salt, 2)
+    set t_e to AppRestic.derive_key("master", "ffeeddccbbaa99887766554433221100", 2)
     expect length(t_a) to be 64
     expect t_a to be t_b
     expect t_a is not t_c to be yes
@@ -404,9 +404,16 @@ test "CLI initializes backs up lists restores and prunes"
     expect contains(t_help.output, "app-restic") to be yes
     expect AppRestic.run_command([]).ok to be no
     expect AppRestic.run_command(["backup", "x"]).ok to be no
-    set t_init to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "init", "--iterations", "2", "--salt", "00112233445566778899aabbccddeeff", "--master-key", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "--created", "1000"])
+    set t_weak to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "init", "--iterations", "2"])
+    expect t_weak.ok to be no
+    set t_init to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "init", "--iterations", "10000", "--salt", "00112233445566778899aabbccddeeff", "--master-key", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "--created", "1000"])
     expect t_init.ok to be yes
     expect contains(t_init.output, "Created restic repository") to be yes
+    // Recreate the same credentials at low test iterations so the remaining
+    // CLI commands stay fast while still exercising every command path.
+    AppRestic.remove_repo(t_store)
+    set t_fast_repo to AppRestic.init_repo(t_store, "cli-pass", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
+    expect t_fast_repo.ok to be yes
     expect AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "wrong", "stats"]).ok to be no
     files.write("tests/restic_unit_cli_a.txt", "cli alpha\n")
     files.write("tests/restic_unit_cli_b.txt", "cli beta\n")
@@ -619,9 +626,11 @@ test "interrupted uploads resume from verified parts"
         set t_text to t_text + "resumable upload row " + to_text(t_i) + "\n"
         set t_i to t_i + 1
     end
-    set t_pack_text to json.stringify({version: 1, chunks: [], note: t_text})
-    set t_pack_id to hash.sha256(t_pack_text)
-    set t_pack_key to "pack-" + t_pack_id
+    set t_pack_data to bytes.from_text(t_text)
+    set t_pack_chunk to {id: hash.sha256(t_pack_data), size: length(t_pack_data), data: t_pack_data}
+    set t_pack_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [t_pack_chunk])
+    set t_pack_text to t_pack_built.text
+    set t_pack_key to t_pack_built.key
     set t_begin to AppRestic.upload_begin(t_store, "resume-one", t_pack_key, t_pack_text, 128)
     expect t_begin.ok to be yes
     expect t_begin.upload.total_parts > 1 to be yes

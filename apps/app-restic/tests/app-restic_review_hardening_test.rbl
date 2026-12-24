@@ -77,7 +77,7 @@ test "identity helpers fail closed and reject pid zero without procfs"
     expect AppRestic.lock_force_release(t_store).ok to be yes
     set t_unknown_lock to {version: 1, owner: "pid:123", pid: 123, host: "unknown-host-" + hash.sha256("unknown-host-test"), time: 1, token: "unknown", note: ""}
     expect AppRestic.lock_is_stale(t_unknown_lock, 1) to be no
-    set t_local_stale to {version: 1, owner: "pid:123", pid: 123, host: AppRestic.current_host(), time: 1, token: "local", note: ""}
+    set t_local_stale to {version: 1, owner: "pid:4294967295", pid: 4294967295, host: AppRestic.current_host(), time: 1, token: "local", note: ""}
     expect AppRestic.lock_is_stale_with_proc(t_local_stale, 1, t_missing_proc) to be no
     expect AppRestic.lock_is_stale(t_local_stale, 1) to be yes
     AppRestic.remove_repo(t_store)
@@ -87,8 +87,10 @@ test "upload begin conflicts and abort cleans corrupt-journal orphan parts"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_review_upload").store
     AppRestic.remove_repo(t_store)
-    set t_text to "abcdefgh"
-    set t_pack_key to "pack-" + hash.sha256(t_text)
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_pack_built to AppRestic.build_pack(t_master, [])
+    set t_text to t_pack_built.text
+    set t_pack_key to t_pack_built.key
     expect AppRestic.upload_begin(t_store, "corrupt-existing", t_pack_key, t_text, 4).ok to be yes
     expect AppRestic.store_put(t_store, "upload-meta-corrupt-existing", "not-json").ok to be yes
     set t_corrupt_conflict to AppRestic.upload_begin(t_store, "corrupt-existing", t_pack_key, t_text, 4)
@@ -99,7 +101,10 @@ test "upload begin conflicts and abort cleans corrupt-journal orphan parts"
     set t_begin to AppRestic.upload_begin(t_store, "conflict-journal", t_pack_key, t_text, 4)
     expect t_begin.ok to be yes
     expect AppRestic.upload_write_part(t_store, "conflict-journal", 0, t_text).ok to be yes
-    set t_conflict to AppRestic.upload_begin(t_store, "conflict-journal", "pack-" + hash.sha256("different"), "different", 4)
+    set t_other_data to bytes.from_text("different valid journal pack")
+    set t_other_chunk to {id: hash.sha256(t_other_data), size: length(t_other_data), data: t_other_data}
+    set t_other_built to AppRestic.build_pack(t_master, [t_other_chunk])
+    set t_conflict to AppRestic.upload_begin(t_store, "conflict-journal", t_other_built.key, t_other_built.text, 4)
     expect t_conflict.ok to be no
     expect t_conflict.code to be "upload_conflict"
     set t_loaded to AppRestic.upload_load(t_store, "conflict-journal")
@@ -122,8 +127,11 @@ test "upload begin conflicts and abort cleans corrupt-journal orphan parts"
     expect AppRestic.store_has(t_store, AppRestic.upload_part_key(t_orphan_id, 0)) to be no
     expect AppRestic.store_has(t_store, t_orphan_key) to be no
 
-    set t_retry_text to "finish retry payload"
-    set t_retry_pack to "pack-" + hash.sha256(t_retry_text)
+    set t_retry_data to bytes.from_text("finish retry payload")
+    set t_retry_chunk to {id: hash.sha256(t_retry_data), size: length(t_retry_data), data: t_retry_data}
+    set t_retry_built to AppRestic.build_pack(t_master, [t_retry_chunk])
+    set t_retry_text to t_retry_built.text
+    set t_retry_pack to t_retry_built.key
     expect AppRestic.upload_begin(t_store, "finish-retry", t_retry_pack, t_retry_text, 8).ok to be yes
     expect AppRestic.store_put_atomic(t_store, t_retry_pack, t_retry_text).ok to be yes
     set t_finish_retry to AppRestic.upload_finish(t_store, "finish-retry")
@@ -134,11 +142,12 @@ end
 
 test "upload abort preserves metadata on cleanup failure and succeeds after repair"
     import AppRestic
-    set t_store to AppRestic.store_open("tests/fixtures/cleanup_retry").store
-    set t_text to "abcdef"
-    set t_pack_key to "pack-" + hash.sha256(t_text)
-    set t_link to "tests/fixtures/cleanup_retry/link.tmp"
-    set t_part to "tests/fixtures/cleanup_retry/upload-part-retry-clean-0"
+    set t_store to AppRestic.store_open("tests/fixtures/cleanup_fail").store
+    set t_pack_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [])
+    set t_text to t_pack_built.text
+    set t_pack_key to t_pack_built.key
+    set t_link to "tests/fixtures/symlink_backup_file"
+    set t_part to "tests/fixtures/cleanup_fail/upload-part-retry-clean-0"
     set t_begin to AppRestic.upload_begin(t_store, "retry-clean", t_pack_key, t_text, 6)
     expect t_begin.ok to be yes
     files.rename(t_link, t_part)
@@ -159,13 +168,14 @@ end
 
 test "upload finish preserves journal on cleanup failure and retries cleanly"
     import AppRestic
-    set t_store to AppRestic.store_open("tests/fixtures/cleanup_finish").store
-    set t_text to "finish cleanup retry payload"
-    set t_pack_key to "pack-" + hash.sha256(t_text)
-    set t_link to "tests/fixtures/cleanup_finish/link.tmp"
-    set t_part to "tests/fixtures/cleanup_finish/upload-part-retry-finish-0"
-    set t_orphan to "tests/fixtures/cleanup_finish/upload-part-retry-finish-99"
-    expect AppRestic.upload_begin(t_store, "retry-finish", t_pack_key, t_text, 64).ok to be yes
+    set t_store to AppRestic.store_open("tests/fixtures/remove_repo_fail").store
+    set t_pack_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [])
+    set t_text to t_pack_built.text
+    set t_pack_key to t_pack_built.key
+    set t_link to "tests/fixtures/remove_repo_fail/chunk-0000000000000000000000000000000000000000000000000000000000000000"
+    set t_part to "tests/fixtures/remove_repo_fail/upload-part-retry-finish-0"
+    set t_orphan to "tests/fixtures/remove_repo_fail/upload-part-retry-finish-99"
+    expect AppRestic.upload_begin(t_store, "retry-finish", t_pack_key, t_text, 4096).ok to be yes
     expect AppRestic.upload_write_part(t_store, "retry-finish", 0, t_text).ok to be yes
     files.rename(t_link, t_orphan)
     set t_finish_fail to AppRestic.upload_finish(t_store, "retry-finish")

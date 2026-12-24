@@ -1,0 +1,227 @@
+// Regression coverage for app-043 review findings: pre-decode token caps,
+// pack structural validation, restore total-size checks, mirror-aware capped
+// reads, CSPRNG-backed random material, and TOCTOU revalidation at mutation.
+
+test "tokens reject oversized input before base64 decode and random material varies"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_huge to ""
+    set t_i to 0
+    while t_i < 5
+        set t_huge to t_huge + text.pad("", 1000000, "A")
+        set t_i to t_i + 1
+    end
+    expect length(t_huge) > 4194304 to be yes
+    expect AppRestic.valid_sealed_token(t_huge) to be no
+    set t_opened to AppRestic.open_bytes(t_master, t_huge)
+    expect t_opened.ok to be no
+    expect contains(t_opened.error, "exceeds") to be yes
+    expect AppRestic.valid_sealed_token(AppRestic.seal(t_master, "small token")) to be yes
+    set t_open_ok to AppRestic.open(t_master, AppRestic.seal(t_master, "small token"))
+    expect t_open_ok.ok to be yes
+    expect t_open_ok.value to be "small token"
+    expect length(AppRestic.random_hex(64)) to be 64
+    expect AppRestic.random_hex(64) is not AppRestic.random_hex(64) to be yes
+    expect AppRestic.is_hex_text(AppRestic.random_hex(32), 32) to be yes
+end
+
+test "packs reject oversized entry sizes and missing index membership metadata"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_findings_pack").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_data to bytes.from_text("pack findings payload\n")
+    set t_chunk to {id: hash.sha256(t_data), size: length(t_data), data: t_data}
+    set t_built to AppRestic.build_pack(t_master, [t_chunk])
+    expect AppRestic.parse_pack(t_built.text, t_built.id).ok to be yes
+    set t_parsed to json.parse(t_built.text)
+    set t_big_entry to t_parsed.chunks[0]
+    set t_big_entry.size to 2097153
+    set t_parsed.chunks to [t_big_entry]
+    set t_parsed.id to hash.sha256(json.stringify({version: 1, chunks: t_parsed.chunks}))
+    set t_big_pack to AppRestic.parse_pack(json.stringify(t_parsed), "")
+    expect t_big_pack.ok to be no
+    expect t_big_pack.code to be "partial_pack"
+    set t_neg to json.parse(t_built.text)
+    set t_neg_entry to t_neg.chunks[0]
+    set t_neg_entry.size to -1
+    set t_neg.chunks to [t_neg_entry]
+    set t_neg.id to hash.sha256(json.stringify({version: 1, chunks: t_neg.chunks}))
+    expect AppRestic.parse_pack(json.stringify(t_neg), "").ok to be no
+    set t_bad_meta to AppRestic.load_pack(t_repo, t_built.id)
+    expect t_bad_meta.ok to be no
+    expect AppRestic.valid_pack_record({id: t_built.id, key: t_built.key, size: t_built.bytes}) to be no
+    expect AppRestic.valid_pack_record({id: t_built.id, key: t_built.key, size: t_built.bytes, chunks: t_built.ids}) to be yes
+    expect AppRestic.store_put(t_store, t_built.key, t_built.text).ok to be yes
+    set t_verified to AppRestic.verify_pack(t_repo, {id: t_built.id, chunks: [hash.sha256("wrong member")]})
+    expect t_verified.ok to be no
+    expect contains(join(t_verified.errors, " "), "membership") to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "capped reads reject oversized mirror-backed objects before parsing"
+    import AppRestic
+    set t_mirror to AppRestic.store_open("tests/restic_findings_mirror").store
+    AppRestic.remove_repo(t_mirror)
+    set t_remote to {kind: "remote", base: "http://invalid.test/repo", mirror: t_mirror}
+    set t_text to text.pad("", 100, "m")
+    expect AppRestic.store_put(t_mirror, "config", t_text).ok to be yes
+    set t_small_cap to AppRestic.store_get_capped(t_remote, "config", 50)
+    expect t_small_cap.ok to be yes
+    expect t_small_cap.found to be yes
+    expect t_small_cap.oversized to be yes
+    expect t_small_cap.text to be ""
+    set t_large_cap to AppRestic.store_get_capped(t_remote, "config", 200)
+    expect t_large_cap.ok to be yes
+    expect t_large_cap.found to be yes
+    expect t_large_cap.oversized to be no
+    expect t_large_cap.text to be t_text
+    expect AppRestic.store_get_capped(t_remote, "../bad", 200).ok to be no
+    AppRestic.remove_repo(t_mirror)
+end
+
+test "restore rejects mismatched file sizes without writing output"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_findings_restore").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    files.write("tests/restic_findings_restore_src.txt", "restore findings payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_findings_restore_src.txt"], {time: 94000, host: "findings", part_size: 0})
+    expect t_backup.ok to be yes
+    set t_snap_text to AppRestic.open(t_master, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text).value
+    set t_doc to json.parse(t_snap_text)
+    set t_bad_file to t_doc.files[0]
+    set t_bad_size to t_bad_file.size + 3
+    set t_bad_file.size to t_bad_size
+    set t_doc.files to [t_bad_file]
+    set t_summary to t_doc.summary
+    set t_summary.bytes to t_bad_size
+    set t_doc.summary to t_summary
+    set t_doc.id to ""
+    set t_bad_id to AppRestic.snapshot_digest(t_doc)
+    set t_doc.id to t_bad_id
+    set t_bad_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), t_bad_sealed).ok to be yes
+    set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_bad_id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be no
+    expect files.exists("tests/fixtures/restore/restic_findings_restore_src.txt") to be no
+    set t_size_check to AppRestic.restore_snapshot(t_backup.repo, t_bad_id, "tests/fixtures/restore", {})
+    expect t_size_check.ok to be no
+    files.delete("tests/restic_findings_restore_src.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "mutations revalidate symlink parent and destination identity"
+    import AppRestic
+    set t_victim to "tests/fixtures/backup_tree/restic_findings_race.txt"
+    files.write(t_victim, "do not delete\n")
+    set t_sym_store to {kind: "local", base: "tests/fixtures/symlink_backup_source", root: "tests/fixtures/symlink_backup_source", root_real: AppRestic.path_real_text("tests/fixtures/backup_tree"), list_dir: "tests/fixtures", list_prefix: ""}
+    set t_sym_delete to AppRestic.store_delete_local(t_sym_store, "restic_findings_race.txt")
+    expect t_sym_delete.ok to be no
+    expect contains(t_sym_delete.message, "symlink") to be yes
+    expect files.read(t_victim) to be "do not delete\n"
+    set t_sym_write to AppRestic.safe_local_write_staged("tests/fixtures/symlink_backup_source/restic_findings_race_new.txt", "blocked")
+    expect t_sym_write.ok to be no
+    expect files.exists("tests/fixtures/backup_tree/restic_findings_race_new.txt") to be no
+    set t_restore_sym to AppRestic.restore_write_staged("tests/fixtures/symlink_restore_target", AppRestic.path_real_text("tests/fixtures/symlink_restore_target"), "escape.txt", "blocked")
+    expect t_restore_sym.ok to be no
+    expect contains(t_restore_sym.message, "symlink") to be yes
+    set t_real_store to {kind: "local", base: "tests/fixtures/backup_tree", root: "tests/fixtures/backup_tree", root_real: AppRestic.path_real_text("tests/fixtures/backup_tree"), list_dir: "tests/fixtures/backup_tree", list_prefix: ""}
+    set t_deleted to AppRestic.store_delete_local(t_real_store, "restic_findings_race.txt")
+    expect t_deleted.ok to be yes
+    expect t_deleted.removed to be yes
+    expect files.exists(t_victim) to be no
+    expect AppRestic.store_delete_local(t_real_store, "restic_findings_race.txt").removed to be no
+    expect AppRestic.local_parent_identity_matches(t_victim, AppRestic.path_real_text("tests/fixtures/backup_tree"), "/tmp").ok to be no
+end
+
+test "CSPRNG-backed key and nonce generation fails closed and stays unique"
+    import AppRestic
+    set t_entropy to AppRestic.kernel_random_uuid()
+    if t_entropy is "" then
+        expect AppRestic.random_hex(32) to be ""
+    else
+        expect AppRestic.is_hex_text(t_entropy, 32) to be yes
+        set t_nonce_a to AppRestic.fresh_nonce()
+        set t_nonce_b to AppRestic.fresh_nonce()
+        expect AppRestic.valid_nonce_hex(t_nonce_a) to be yes
+        expect AppRestic.valid_nonce_hex(t_nonce_b) to be yes
+        expect t_nonce_a is not t_nonce_b to be yes
+        expect AppRestic.random_hex(64) is not AppRestic.random_hex(64) to be yes
+        set t_store to AppRestic.store_open("tests/restic_edge_csprng").store
+        AppRestic.remove_repo(t_store)
+        set t_init to AppRestic.init_repo(t_store, "pw", {salt: "00112233445566778899aabbccddeeff", iterations: 2})
+        expect t_init.ok to be yes
+        expect AppRestic.valid_master_hex(t_init.repo.master_key) to be yes
+        expect length(t_init.repo.master_key) to be 64
+        AppRestic.remove_repo(t_store)
+    end
+end
+
+test "pack parser enforces sealed payload length and bounded finite sizes"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_edge_pack_payload").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_data to bytes.from_text("sealed payload check\n")
+    set t_chunk to {id: hash.sha256(t_data), size: length(t_data), data: t_data}
+    set t_built to AppRestic.build_pack(t_master, [t_chunk])
+    expect AppRestic.parse_pack(t_built.text, t_built.id).ok to be yes
+    set t_short to json.parse(t_built.text)
+    set t_short_entry to t_short.chunks[0]
+    set t_short_entry.size to t_short_entry.size - 1
+    set t_short.chunks to [t_short_entry]
+    set t_short.id to hash.sha256(json.stringify({version: 1, chunks: t_short.chunks}))
+    expect AppRestic.parse_pack(json.stringify(t_short), "").code to be "partial_pack"
+    set t_huge to json.parse(t_built.text)
+    set t_huge_entry to t_huge.chunks[0]
+    set t_huge_entry.size to 1e100
+    set t_huge.chunks to [t_huge_entry]
+    set t_huge.id to hash.sha256(json.stringify({version: 1, chunks: t_huge.chunks}))
+    expect AppRestic.parse_pack(json.stringify(t_huge), "").code to be "partial_pack"
+    expect AppRestic.sealed_payload_length(t_built.text) to be -1
+    expect AppRestic.sealed_payload_length(json.parse(t_built.text).chunks[0].data) to be t_chunk.size
+    expect AppRestic.valid_pack_record({id: t_built.id, size: t_built.bytes, chunks: t_built.ids}) to be no
+    expect AppRestic.valid_pack_record({id: t_built.id, key: t_built.key, size: 1e100, chunks: t_built.ids}) to be no
+    expect AppRestic.valid_pack_record({id: t_built.id, key: t_built.key, size: -1, chunks: t_built.ids}) to be no
+    expect AppRestic.valid_pack_record({id: t_built.id, key: t_built.key, size: t_built.bytes, chunks: t_built.ids}) to be yes
+    expect AppRestic.store_put(t_store, t_built.key, t_built.text).ok to be yes
+    set t_missing_meta to AppRestic.verify_pack(t_repo, {id: t_built.id, key: t_built.key})
+    expect t_missing_meta.ok to be no
+    expect contains(join(t_missing_meta.errors, " "), "membership") to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "pre-read caps reject oversized local objects and remote-only reads fail closed"
+    import AppRestic
+    set t_path to "tests/restic_edge_capped_object.txt"
+    files.write(t_path, text.pad("", 200, "c"))
+    set t_capped to AppRestic.safe_local_read(t_path, 50)
+    expect t_capped.ok to be yes
+    expect t_capped.found to be yes
+    expect t_capped.oversized to be yes
+    expect t_capped.text to be ""
+    set t_allowed to AppRestic.safe_local_read(t_path, 200)
+    expect t_allowed.ok to be yes
+    expect t_allowed.oversized to be no
+    expect length(t_allowed.text) to be 200
+    files.delete(t_path)
+    set t_remote_only to AppRestic.store_get_capped({kind: "remote", base: "http://invalid.test/repo", mirror: nothing}, "config", 100)
+    expect t_remote_only.ok to be no
+    expect t_remote_only.text to be ""
+end
+
+test "restore staging refuses symlinked parent directories"
+    import AppRestic
+    set t_target to "tests/fixtures/symlink_restore_target"
+    set t_target_real to AppRestic.path_real_text(t_target)
+    set t_linked_parent to AppRestic.restore_write_staged(t_target, t_target_real, "linkdir/escape.txt", "blocked")
+    expect t_linked_parent.ok to be no
+    expect contains(t_linked_parent.message, "symlink") to be yes
+    expect files.exists("tests/fixtures/symlink_restore_outside/escape.txt") to be no
+    set t_parent_matches to AppRestic.local_parent_identity_matches(t_target + "/linkdir/escape.txt", t_target_real, AppRestic.path_real_text(t_target + "/linkdir"))
+    expect t_parent_matches.ok to be no
+end
