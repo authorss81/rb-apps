@@ -4,6 +4,7 @@
 
 test "tokens reject oversized input before base64 decode and random material varies"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_huge to ""
     set t_i to 0
@@ -27,10 +28,11 @@ end
 
 test "packs reject oversized entry sizes and missing index membership metadata"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_findings_pack").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     set t_data to bytes.from_text("pack findings payload\n")
     set t_chunk to {id: hash.sha256(t_data), size: length(t_data), data: t_data}
     set t_built to AppRestic.build_pack(t_master, [t_chunk])
@@ -62,6 +64,7 @@ end
 
 test "capped reads reject oversized mirror-backed objects before parsing"
     import AppRestic
+    import AppResticTestFixture
     set t_mirror to AppRestic.store_open("tests/restic_findings_mirror").store
     AppRestic.remove_repo(t_mirror)
     set t_remote to {kind: "remote", base: "http://invalid.test/repo", mirror: t_mirror}
@@ -83,10 +86,11 @@ end
 
 test "restore rejects mismatched file sizes without writing output"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_findings_restore").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     files.write("tests/restic_findings_restore_src.txt", "restore findings payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_findings_restore_src.txt"], {time: 94000, host: "findings", part_size: 0})
     expect t_backup.ok to be yes
@@ -115,6 +119,7 @@ end
 
 test "mutations revalidate symlink parent and destination identity"
     import AppRestic
+    import AppResticTestFixture
     set t_victim to "tests/fixtures/backup_tree/restic_findings_race.txt"
     files.write(t_victim, "do not delete\n")
     set t_sym_store to {kind: "local", base: "tests/fixtures/symlink_backup_source", root: "tests/fixtures/symlink_backup_source", root_real: AppRestic.path_real_text("tests/fixtures/backup_tree"), list_dir: "tests/fixtures", list_prefix: ""}
@@ -139,6 +144,7 @@ end
 
 test "CSPRNG-backed key and nonce generation fails closed and stays unique"
     import AppRestic
+    import AppResticTestFixture
     set t_entropy to AppRestic.kernel_random_uuid()
     if t_entropy is "" then
         expect AppRestic.random_hex(32) to be ""
@@ -152,7 +158,7 @@ test "CSPRNG-backed key and nonce generation fails closed and stays unique"
         expect AppRestic.random_hex(64) is not AppRestic.random_hex(64) to be yes
         set t_store to AppRestic.store_open("tests/restic_edge_csprng").store
         AppRestic.remove_repo(t_store)
-        set t_init to AppRestic.init_repo(t_store, "pw", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes})
+        set t_init to AppResticTestFixture.init_repo(t_store, "pw", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes})
         expect t_init.ok to be yes
         expect AppRestic.valid_master_hex(t_init.repo.master_key) to be yes
         expect length(t_init.repo.master_key) to be 64
@@ -162,10 +168,11 @@ end
 
 test "pack parser enforces sealed payload length and bounded finite sizes"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_edge_pack_payload").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     set t_data to bytes.from_text("sealed payload check\n")
     set t_chunk to {id: hash.sha256(t_data), size: length(t_data), data: t_data}
     set t_built to AppRestic.build_pack(t_master, [t_chunk])
@@ -197,6 +204,7 @@ end
 
 test "pre-read caps reject oversized local objects and remote-only reads fail closed"
     import AppRestic
+    import AppResticTestFixture
     set t_path to "tests/restic_edge_capped_object.txt"
     files.write(t_path, text.pad("", 200, "c"))
     set t_capped to AppRestic.safe_local_read(t_path, 50)
@@ -216,6 +224,7 @@ end
 
 test "restore staging refuses symlinked parent directories"
     import AppRestic
+    import AppResticTestFixture
     set t_target to "tests/fixtures/symlink_restore_target"
     set t_target_real to AppRestic.path_real_text(t_target)
     set t_linked_parent to AppRestic.restore_write_staged(t_target, t_target_real, "linkdir/escape.txt", "blocked")

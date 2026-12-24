@@ -5,6 +5,7 @@
 
 test "round5 malformed bounds caps and local URI whitespace fail closed"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.valid_nonnegative_integer(5, "bad") to be no
     expect AppRestic.valid_nonnegative_integer(5, -1) to be no
     expect AppRestic.valid_snapshot_text_field("abc", "bad", no) to be no
@@ -34,6 +35,7 @@ end
 
 test "round5 per-key read caps allow large chunks and upload cleanup preserves unrelated parts"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_r5_caps").store
     AppRestic.remove_repo(t_store)
     set t_chunk_id to hash.sha256("round5 large chunk")
@@ -73,6 +75,7 @@ end
 
 test "round5 local root identity rejects replacement at the same canonical path"
     import AppRestic
+    import AppResticTestFixture
     set t_path to "tests/fixtures/r5_store_a"
     set t_old to "tests/fixtures/r5_store_a_old"
     set t_other to "tests/fixtures/r5_store_b"
@@ -81,7 +84,7 @@ test "round5 local root identity rejects replacement at the same canonical path"
     expect AppRestic.local_path_check(t_store, t_path + "/probe").ok to be yes
     expect AppRestic.local_root_listing_check(t_store).ok to be yes
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-    set t_init to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    set t_init to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
     expect t_init.ok to be yes
     files.rename(t_path, t_old)
     files.rename(t_other, t_path)
@@ -99,6 +102,7 @@ end
 
 test "round5 unicode normalization and NFC NFD restore aliases fail closed"
     import AppRestic
+    import AppResticTestFixture
     set t_nfc to "caf\u00e9.txt"
     set t_nfd to "cafe\u0301.txt"
     expect AppRestic.valid_snapshot_path_text(t_nfc) to be no
@@ -111,7 +115,7 @@ test "round5 unicode normalization and NFC NFD restore aliases fail closed"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_r5_unicode").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     files.write("tests/restic_r5_unicode_src.txt", "unicode restore payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_r5_unicode_src.txt"], {time: 95000, host: "r5"})
     expect t_backup.ok to be yes
@@ -137,6 +141,7 @@ end
 
 test "round5 mixed and ambiguous endings read raw exactly while empty lines stay bounded"
     import AppRestic
+    import AppResticTestFixture
     set t_amb to "tests/restic_r5_ambiguous.txt"
     files.write(t_amb, "a\r\nb")
     expect length(bytes.from_text("a\r\nb")) to be 4
@@ -176,6 +181,7 @@ end
 
 test "round5 crypto byte helpers reject invalid domains without throwing"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_nonce to "00112233445566778899aabbccddeeff"
     expect AppRestic.xor_byte(-1, 0) to be -1
@@ -210,6 +216,7 @@ end
 
 test "round5 init claims exclusively and rolls back partial writes"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     set t_fail_store to AppRestic.store_open("tests/fixtures/write_fail").store
@@ -217,7 +224,7 @@ test "round5 init claims exclusively and rolls back partial writes"
         AppRestic.store_delete(t_fail_store, "config")
     end
     expect AppRestic.store_has(t_fail_store, "config") to be no
-    set t_failed to AppRestic.init_repo(t_fail_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    set t_failed to AppResticTestFixture.init_repo(t_fail_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
     expect t_failed.ok to be no
     expect t_failed.code to be "write_failed"
     expect AppRestic.store_has(t_fail_store, "config") to be no
@@ -226,20 +233,20 @@ test "round5 init claims exclusively and rolls back partial writes"
 
     set t_store to AppRestic.store_open("tests/restic_r5_init").store
     AppRestic.remove_repo(t_store)
-    set t_no_salt to AppRestic.init_repo(t_store, "master", {salt: "", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    set t_no_salt to AppResticTestFixture.init_repo(t_store, "master", {salt: "", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
     expect t_no_salt.ok to be no
     expect t_no_salt.code to be "csprng_unavailable"
     expect AppRestic.store_has(t_store, "config") to be no
-    set t_no_master to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: "", created: 1000})
+    set t_no_master to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: "", created: 1000})
     expect t_no_master.ok to be no
     expect t_no_master.code to be "csprng_unavailable"
     expect AppRestic.store_has(t_store, "config") to be no
     set t_base_token to AppRestic.new_repo_base_token()
     expect AppRestic.is_hex_text(t_base_token, 32) to be yes
-    set t_init to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    set t_init to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
     expect t_init.ok to be yes
     set t_config_before to AppRestic.store_get(t_store, "config").text
-    set t_again to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 2000})
+    set t_again to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 2000})
     expect t_again.ok to be no
     expect t_again.code to be "already_exists"
     expect AppRestic.store_get(t_store, "config").text to be t_config_before

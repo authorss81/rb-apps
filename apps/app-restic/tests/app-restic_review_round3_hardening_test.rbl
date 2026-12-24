@@ -3,6 +3,7 @@
 // unique newly-opened descriptor pinning.
 test "kdf bounds reject weak and excessive work before config trust"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     expect AppRestic.derive_key_test("master", t_salt, 1) to be ""
@@ -14,7 +15,7 @@ test "kdf bounds reject weak and excessive work before config trust"
     expect AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 100001, master_key: t_master, created: 1000}).ok to be no
     set t_cli_bad to AppRestic.run_command(["--repo", "tests/restic_round3_cli_kdf", "--password", "pw", "init", "--iterations", "1"])
     expect t_cli_bad.ok to be no
-    set t_init to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    set t_init to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
     expect t_init.ok to be yes
     set t_original to AppRestic.store_get(t_store, "config").text
     set t_cfg to json.parse(t_original)
@@ -33,10 +34,11 @@ end
 
 test "finite upload validation and traversal budget guardrails"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_round3_upload").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     expect AppRestic.upload_part_text("abcdef", 1.9, 2.9) to be "cd"
     expect AppRestic.upload_part_text("abcdef", 9007199254740992, 2) to be ""
     expect AppRestic.upload_part_text("abcdef", 0, 9007199254740992) to be ""
@@ -55,6 +57,7 @@ end
 
 test "descriptor pinning ignores inherited handles and degraded CLI helper fails closed"
     import AppRestic
+    import AppResticTestFixture
     set t_src to "tests/restic_round3_pin.txt"
     set t_store_path to "tests/restic_round3_pin_repo"
     files.write(t_src, "pinned payload\n")

@@ -16,9 +16,10 @@ upstream restic repository format.
   1024, window 48 by default).
 - SHA-256 chunk ids and cross-snapshot deduplication.
 - PBKDF2-HMAC-SHA256 password key derivation with a per-repository salt and
-  iteration count. The production CLI `init` path requires `--iterations`
-  between 10000 and 100000 (default 100000); library `init_repo` keeps the
-  lower core minimum for deterministic repositories and tests.
+  iteration count. Both the CLI `init` path and library `init_repo` require
+  iterations between 10000 and 100000 (default 100000); there is no weak-KDF
+  escape hatch. Deterministic low-iteration repositories in tests are created
+  by an isolated test fixture module outside `src/`.
 - HMAC-SHA256 keystream encryption with encrypt-then-MAC authentication for
   config keys, chunks, and snapshots.
 - Snapshot listing, restore, integrity checks, `find`, `diff`, `stats`,

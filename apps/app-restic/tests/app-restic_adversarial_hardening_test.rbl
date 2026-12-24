@@ -5,6 +5,7 @@
 
 test "adversarial library KDF floor requires explicit weak test escape"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     expect AppRestic.derive_key("master", t_salt, 2) to be ""
@@ -17,8 +18,11 @@ test "adversarial library KDF floor requires explicit weak test escape"
     expect contains(t_weak.message, "production") to be yes
     set t_bad_escape to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: "yes", master_key: t_master, created: 1000})
     expect t_bad_escape.ok to be no
+    set t_bool_escape to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_bool_escape.ok to be no
+    expect contains(t_bool_escape.message, "production") to be yes
     expect AppRestic.store_has(t_store, "config") to be no
-    set t_test_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    set t_test_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
     expect t_test_repo.ok to be yes
     expect AppRestic.open_repo(t_store, "master").ok to be yes
     expect AppRestic.open_repo(t_store, "wrong").code to be "password_mismatch"
@@ -27,6 +31,7 @@ end
 
 test "adversarial mixed line endings fail closed without raw fallback reads"
     import AppRestic
+    import AppResticTestFixture
     set t_mixed to "tests/restic_adv_mixed_endings.txt"
     files.write(t_mixed, "one\r\ntwo\nthree\r\n")
     set t_read to AppRestic.safe_local_read(t_mixed, 100)
@@ -55,10 +60,11 @@ end
 
 test "adversarial snapshot loader rejects duplicate restore paths and bad metadata"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_adv_snapshot_loader").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     files.write("tests/restic_adv_snapshot_src.txt", "snapshot metadata payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_adv_snapshot_src.txt"], {time: 91000, host: "adv", metadata: {mode: "0644", owner: "unit", mtime: 1234}})
     expect t_backup.ok to be yes
@@ -134,6 +140,7 @@ end
 
 test "adversarial remote host denylist rejects reserved ranges and transport fails closed"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.host_is_safe_remote("192.0.0.1") to be no
     expect AppRestic.host_is_safe_remote("192.0.0.255") to be no
     expect AppRestic.host_is_safe_remote("192.0.2.55") to be no
@@ -162,6 +169,7 @@ end
 
 test "adversarial Unicode controls and windows-forbidden path segments are rejected"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.text_has_control_char("normal text") to be no
     expect AppRestic.text_has_control_char("caf\u00e9") to be no
     expect AppRestic.text_has_control_char("\u0085") to be yes
@@ -190,6 +198,7 @@ end
 
 test "adversarial exclusion matching is anchored to path segments"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["sec"]) to be no
     expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["cret"]) to be no
     expect AppRestic.path_excluded("notskip/keep.txt", "/tmp/notskip/keep.txt", ["skip"]) to be no
@@ -204,6 +213,7 @@ end
 
 test "adversarial sealed token caps reflect base64 expansion"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_payload to text.pad("", 100, "x")
     set t_token to AppRestic.seal(t_master, t_payload)
@@ -243,6 +253,7 @@ end
 
 test "adversarial pinned parent mutations refuse swapped symlink parents"
     import AppRestic
+    import AppResticTestFixture
     set t_victim_dir to "tests/fixtures/backup_tree"
     set t_victim_new to t_victim_dir + "/restic_adv_pin_new.txt"
     set t_victim_del to t_victim_dir + "/restic_adv_pin_del.txt"

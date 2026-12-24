@@ -4,6 +4,7 @@
 // directory commits.
 test "random_hex inputs are bounded and CSPRNG draw failure fails closed"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.random_hex(0) to be ""
     expect AppRestic.random_hex(-1) to be ""
     expect AppRestic.random_hex(1.5) to be ""
@@ -34,6 +35,7 @@ end
 
 test "production CLI KDF minimum rejects weak iteration counts"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.parse_init_options(["--iterations", "9999"]).ok to be no
     expect AppRestic.parse_init_options(["--iterations", "100001"]).ok to be no
     expect AppRestic.parse_init_options(["--iterations", "10000"]).ok to be yes
@@ -47,10 +49,11 @@ end
 
 test "multi-file restore validates every chunk and UTF-8 before writing any file"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_r4_restore_missing").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     set t_src1 to "tests/restic_r4_a.txt"
     set t_src2 to "tests/restic_r4_b.txt"
     files.write(t_src1, "first valid restore payload\n")
@@ -86,7 +89,7 @@ test "multi-file restore validates every chunk and UTF-8 before writing any file
 
     set t_store2 to AppRestic.store_open("tests/restic_r4_restore_utf8").store
     AppRestic.remove_repo(t_store2)
-    set t_repo2 to AppRestic.init_repo(t_store2, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo2 to AppResticTestFixture.init_repo(t_store2, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     files.write(t_src1, "valid first file before bad utf8\n")
     files.write(t_src2, "valid second file before tamper\n")
     set t_backup2 to AppRestic.backup(t_repo2, [t_src1, t_src2], {time: 120001, host: "r4", part_size: 0})
@@ -149,6 +152,7 @@ end
 
 test "streaming reads enforce caps and preserve CRLF content exactly"
     import AppRestic
+    import AppResticTestFixture
     set t_lf to "tests/restic_r4_lf.txt"
     set t_crlf to "tests/restic_r4_crlf.txt"
     set t_grown to "tests/restic_r4_grown.txt"
@@ -192,6 +196,7 @@ end
 
 test "pinned directory descriptors commit relative to the opened directory"
     import AppRestic
+    import AppResticTestFixture
     set t_dir to "tests/fixtures/symlink_restore_outside"
     set t_dir_real to AppRestic.path_real_text(t_dir)
     set t_pin to AppRestic.pin_directory_fd(t_dir, t_dir_real)

@@ -3,6 +3,7 @@
 // integrity checks, pruning, and CLI option parsing.
 test "helper edge cases clamp bounds and reject malformed records"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.positive_mod(7, 0) to be 0
     expect AppRestic.positive_mod(-1, 5) to be 4
     expect AppRestic.byte_slice([1, 2, 3], -2, 2) to be [1, 2]
@@ -70,6 +71,7 @@ end
 
 test "store edge cases reject empty URIs and unsafe keys"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.store_open("local:").ok to be no
     expect AppRestic.store_open("remote:").ok to be no
     expect AppRestic.store_open("s3://").ok to be no
@@ -100,13 +102,14 @@ end
 
 test "malformed index and snapshot lists are rejected without trusting metadata"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_edge_meta").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccdceeff", created: 1000}
-    set t_init to AppRestic.init_repo(t_store, "master", t_options)
+    set t_init to AppResticTestFixture.init_repo(t_store, "master", t_options)
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_init to AppRestic.init_repo(t_store, "master", t_options)
+    set t_init to AppResticTestFixture.init_repo(t_store, "master", t_options)
     set t_repo to t_init.repo
     set t_id to hash.sha256("meta chunk")
     set t_pid to hash.sha256("meta pack")
@@ -180,11 +183,12 @@ end
 
 test "pack build parse verify and resumable write edge cases"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_edge_pack").store
     AppRestic.remove_repo(t_store)
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     set t_data to bytes.from_text("pack edge payload with enough bytes for testing\n")
     set t_chunk to {id: hash.sha256(t_data), size: length(t_data), data: t_data}
     set t_built to AppRestic.build_pack(t_master, [t_chunk])
@@ -233,7 +237,7 @@ test "pack build parse verify and resumable write edge cases"
     expect t_dedup.ok to be yes
     expect t_dedup.dedup to be yes
     AppRestic.remove_repo(t_store)
-    set t_repo2 to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo2 to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     set t_text to ""
     set t_i to 0
     while t_i < 20
@@ -255,10 +259,11 @@ end
 
 test "upload journals validate structure and reject corruption"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_edge_upload").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     set t_pack_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [])
     set t_pack_text to t_pack_built.text
     set t_pack_key to t_pack_built.key
@@ -330,10 +335,11 @@ end
 
 test "lock helpers enforce ownership tokens and malformed lock handling"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_edge_lock").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    AppRestic.init_repo(t_store, "master", t_options)
+    AppResticTestFixture.init_repo(t_store, "master", t_options)
     expect AppRestic.lock_load(t_store).locked to be no
     expect AppRestic.lock_guard(t_store, {owner: "guard"}).ok to be yes
     set t_a to AppRestic.lock_acquire(t_store, {owner: "owner-a"})
@@ -374,6 +380,7 @@ end
 
 test "path collection snapshot helpers and unsafe restore paths reject edge inputs"
     import AppRestic
+    import AppResticTestFixture
     expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", [""]) to be no
     expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", ["skip"]) to be no
     expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", ["a.txt"]) to be yes
@@ -412,10 +419,11 @@ end
 
 test "restore rejects duplicate flat basenames and backslash paths before writing"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_edge_restore").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_edge_restore_src.txt", "restore edge payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_edge_restore_src.txt"], {time: 50000, host: "edge"})
     expect t_backup.ok to be yes
@@ -445,10 +453,11 @@ end
 
 test "check config validation orphans and prune preflight detect tampering"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_edge_check").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_edge_check_src.txt", "check edge payload aaaaaaaaaaaaaaaaaaaa\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_edge_check_src.txt"], {time: 51000, host: "edge", pack_size: 256, part_size: 0})
     expect t_backup.ok to be yes
@@ -520,6 +529,7 @@ end
 
 test "init validates options and CLI parses edge arguments and password files"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_edge_init").store
     AppRestic.remove_repo(t_store)
     expect AppRestic.init_repo(t_store, 123, {}).ok to be no
@@ -570,7 +580,7 @@ test "init validates options and CLI parses edge arguments and password files"
     expect AppRestic.command_success("ok").output to be "ok"
     expect contains(AppRestic.usage(), "Usage") to be yes
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    AppRestic.init_repo(t_store, "master", t_options)
+    AppResticTestFixture.init_repo(t_store, "master", t_options)
     expect AppRestic.open_repo(t_store, "wrong").code to be "password_mismatch"
     expect AppRestic.open_repo(AppRestic.store_open("tests/restic_edge_absent").store, "master").code to be "repo_missing"
     files.write("tests/restic_edge_password.txt", "master\n")

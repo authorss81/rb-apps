@@ -3,10 +3,11 @@
 // validation, upload conflict handling, and forced lock recovery.
 test "repeated files and incremental runs deduplicate deterministically"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_extra_dedup").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     set t_text to ""
     set t_i to 0
     while t_i < 120
@@ -41,10 +42,11 @@ end
 
 test "backup repairs tampered chunk and pack objects before committing the index"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_extra_repair").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_extra_repair.txt", "repair pack payload\n")
     set t_first to AppRestic.backup(t_repo, ["tests/restic_extra_repair.txt"], {time: 20100, host: "repair", pack_size: 256, part_size: 0})
     expect t_first.ok to be yes
@@ -72,10 +74,11 @@ end
 
 test "snapshot metadata validation rejects impossible sizes and parent ids"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_extra_meta_valid").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_extra_meta.txt", "snapshot metadata payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_extra_meta.txt"], {time: 20200, host: "meta"})
     expect t_backup.ok to be yes
@@ -109,10 +112,11 @@ end
 
 test "upload conflicts and forced lock recovery are reported cleanly"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_extra_conflict").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    AppRestic.init_repo(t_store, "master", t_options)
+    AppResticTestFixture.init_repo(t_store, "master", t_options)
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_pack_built to AppRestic.build_pack(t_master, [])
     set t_pack_text to t_pack_built.text
@@ -146,10 +150,11 @@ end
 
 test "unsafe local keys are refused and pack index metadata is cross-checked"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_extra_safe").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_extra_victim.txt", "victim data\n")
     set t_escape_put to AppRestic.store_put(t_store, "../restic_extra_victim.txt", "overwritten\n")
     expect t_escape_put.ok to be no

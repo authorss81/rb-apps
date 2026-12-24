@@ -1696,6 +1696,9 @@ module AppRestic
         if not is_list(cbk_data) then
             give back []
         end
+        if valid_byte_list(cbk_data) is no then
+            give back []
+        end
         if finite_integer(cbk_min) is no then
             set cbk_min to 1
         end
@@ -1817,6 +1820,9 @@ module AppRestic
         end
         set tcc_len to length(tcc_bytes)
         if tcc_len is 1 then
+            if tcc_bytes[0] > 127 then
+                give back -1
+            end
             give back tcc_bytes[0]
         end
         if tcc_len is 2 then
@@ -1829,10 +1835,22 @@ module AppRestic
             if tcc_bytes[0] < 224 or tcc_bytes[0] > 239 or tcc_bytes[1] < 128 or tcc_bytes[1] > 191 or tcc_bytes[2] < 128 or tcc_bytes[2] > 191 then
                 give back -1
             end
+            if tcc_bytes[0] is 224 and tcc_bytes[1] < 160 then
+                give back -1
+            end
+            if tcc_bytes[0] is 237 and tcc_bytes[1] > 159 then
+                give back -1
+            end
             give back (tcc_bytes[0] - 224) * 4096 + (tcc_bytes[1] - 128) * 64 + (tcc_bytes[2] - 128)
         end
         if tcc_len is 4 then
             if tcc_bytes[0] < 240 or tcc_bytes[0] > 244 or tcc_bytes[1] < 128 or tcc_bytes[1] > 191 or tcc_bytes[2] < 128 or tcc_bytes[2] > 191 or tcc_bytes[3] < 128 or tcc_bytes[3] > 191 then
+                give back -1
+            end
+            if tcc_bytes[0] is 240 and tcc_bytes[1] < 144 then
+                give back -1
+            end
+            if tcc_bytes[0] is 244 and tcc_bytes[1] > 143 then
                 give back -1
             end
             give back (tcc_bytes[0] - 240) * 262144 + (tcc_bytes[1] - 128) * 4096 + (tcc_bytes[2] - 128) * 64 + (tcc_bytes[3] - 128)
@@ -3804,8 +3822,6 @@ module AppRestic
             set og_value to og_options.defer_delete
         else if og_name is "note" then
             set og_value to og_options.note
-        else if og_name is "allow_weak_kdf" then
-            set og_value to og_options.allow_weak_kdf
         end
         if og_value is nothing then
             give back og_default
@@ -3878,15 +3894,8 @@ module AppRestic
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations must be a finite whole number."}
         end
         set ir_iterations to ir_iterations_raw
-        if ir_iterations < MIN_HASH_ITERATIONS or ir_iterations > MAX_ITERATIONS then
-            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations are outside the supported range (" + to_text(MIN_HASH_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + ")."}
-        end
-        set ir_allow_weak_raw to option_get(ir_options, "allow_weak_kdf", no)
-        if strict_bool(ir_allow_weak_raw) is no then
-            give back {ok: no, repo: nothing, code: "invalid_argument", message: "allow_weak_kdf must be a boolean yes or no."}
-        end
-        if ir_iterations < MIN_PRODUCTION_ITERATIONS and ir_allow_weak_raw is not yes then
-            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations are below the production minimum (" + to_text(MIN_PRODUCTION_ITERATIONS) + ")."}
+        if ir_iterations < MIN_PRODUCTION_ITERATIONS or ir_iterations > MAX_ITERATIONS then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations are outside the production-supported range (" + to_text(MIN_PRODUCTION_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + ")."}
         end
         set ir_master to option_get(ir_options, "master_key", random_hex(64))
         if not is_text(ir_master) or ir_master is "" then
@@ -3904,12 +3913,7 @@ module AppRestic
         if valid_nonnegative_integer(ir_created, nothing) is no then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Created time must be a finite non-negative whole number."}
         end
-        set ir_kek to ""
-        if ir_allow_weak_raw is yes and ir_iterations < MIN_PRODUCTION_ITERATIONS then
-            set ir_kek to derive_key_test(ir_password, ir_salt, ir_iterations)
-        else
-            set ir_kek to derive_key(ir_password, ir_salt, ir_iterations)
-        end
+        set ir_kek to derive_key(ir_password, ir_salt, ir_iterations)
         if ir_kek is "" then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Repository key derivation parameters are invalid."}
         end
@@ -4576,6 +4580,19 @@ module AppRestic
         if la_supplied_token is "" or length(la_supplied_token) > 128 or is_hex_text(la_supplied_token, 32) is no then
             give back {ok: no, code: "csprng_unavailable", lock: nothing, message: "Cannot generate a valid lock token from the OS CSPRNG; refusing to acquire the repository lock."}
         end
+        set la_force_check to option_bool(la_options, "force", no)
+        if la_force_check.ok is no then
+            give back {ok: no, code: "invalid_argument", lock: nothing, message: la_force_check.message}
+        end
+        set la_force to la_force_check.value
+        set la_owner_option to option_get(la_options, "owner", current_owner())
+        if not is_text(la_owner_option) then
+            give back {ok: no, code: "invalid_argument", lock: nothing, message: "Lock owner must be text."}
+        end
+        set la_note_option to option_get(la_options, "note", "")
+        if not is_text(la_note_option) then
+            give back {ok: no, code: "invalid_argument", lock: nothing, message: "Lock note must be text."}
+        end
         set la_inspected to lock_inspect(la_store, la_options)
         if la_inspected.ok is no then
             set la_code to "lock_read_failed"
@@ -4588,7 +4605,7 @@ module AppRestic
             if la_inspected.malformed is yes then
                 give back {ok: no, code: "lock_contention", lock: la_inspected.lock, message: "Repository lock file is malformed; remove it only after confirming no writer is active."}
             end
-            set la_owner to to_text(option_get(la_options, "owner", current_owner()))
+            set la_owner to la_owner_option
             set la_pid to 0
             if la_inspected.lock.pid is not nothing and finite_integer(la_inspected.lock.pid) is yes then
                 set la_pid to floor(la_inspected.lock.pid)
@@ -4598,7 +4615,7 @@ module AppRestic
                 set la_lock_owner to to_text(la_inspected.lock.owner)
             end
             set la_mine to lock_is_mine(la_inspected.lock, la_owner)
-            if la_inspected.stale is no and la_mine is no and option_get(la_options, "force", no) is no then
+            if la_inspected.stale is no and la_mine is no and la_force is not yes then
                 give back {ok: no, code: "lock_contention", lock: la_inspected.lock, message: "Repository is locked by " + la_lock_owner + " (pid " + to_text(la_pid) + "); retry after the holder finishes or remove a stale lock."}
             end
             if la_mine is yes and la_inspected.lock.token is not nothing then
@@ -4608,7 +4625,10 @@ module AppRestic
         set la_remote_ok to yes
         set la_remote_msg to ""
         set la_token to la_supplied_token
-        set la_record to {version: FORMAT_VERSION, owner: to_text(option_get(la_options, "owner", current_owner())), pid: current_pid(), host: current_host(), time: time.now().seconds, token: la_token, note: to_text(option_get(la_options, "note", "")), start_time: current_process_start_time()}
+        set la_record to {version: FORMAT_VERSION, owner: la_owner_option, pid: current_pid(), host: current_host(), time: time.now().seconds, token: la_token, note: la_note_option, start_time: current_process_start_time()}
+        if valid_lock_record(la_record) is no then
+            give back {ok: no, code: "invalid_argument", lock: nothing, message: "Lock owner or note is malformed (single-line bounded text without control characters)."}
+        end
         if la_inspected.locked is yes then
             // Serialize stale/forced lock replacement with an exclusive
             // reclaim guard keyed by the observed token. Concurrent reclaimers
@@ -4645,7 +4665,7 @@ module AppRestic
                     set la_abort_guard to yes
                 else if secure_text_equal(to_text(la_recheck.lock.token), la_expected_token) is no then
                     set la_abort_guard to yes
-                else if la_recheck.stale is no and option_get(la_options, "force", no) is no then
+                else if la_recheck.stale is no and la_force is not yes then
                     set la_abort_guard to yes
                 end
             end
@@ -6112,43 +6132,31 @@ module AppRestic
         if length(vur_upload.parts) > MAX_UPLOAD_PARTS then
             give back no
         end
-        if is_number(vur_upload.part_size) is no then
+        if finite_integer(vur_upload.part_size) is no then
             give back no
         end
-        if floor(vur_upload.part_size) is not vur_upload.part_size then
+        if vur_upload.part_size < 1 or vur_upload.part_size > MAX_UPLOAD_PART_SIZE then
             give back no
         end
-        if floor(vur_upload.part_size) < 1 or floor(vur_upload.part_size) > MAX_UPLOAD_PART_SIZE then
+        if finite_integer(vur_upload.total_length) is no or vur_upload.total_length < 0 then
             give back no
         end
-        if is_number(vur_upload.total_length) is no then
+        if finite_integer(vur_upload.total_bytes) is no or vur_upload.total_bytes < 0 then
             give back no
         end
-        if floor(vur_upload.total_length) is not vur_upload.total_length or vur_upload.total_length < 0 then
+        if vur_upload.total_bytes > MAX_PACK_BYTES then
             give back no
         end
-        if is_number(vur_upload.total_bytes) is no then
+        if vur_upload.total_length > MAX_PACK_BYTES then
             give back no
         end
-        if floor(vur_upload.total_bytes) is not vur_upload.total_bytes or vur_upload.total_bytes < 0 then
+        if vur_upload.total_length is not vur_upload.total_bytes then
             give back no
         end
-        if floor(vur_upload.total_bytes) > MAX_PACK_BYTES then
+        if finite_integer(vur_upload.total_parts) is no then
             give back no
         end
-        if floor(vur_upload.total_length) > MAX_PACK_BYTES then
-            give back no
-        end
-        if floor(vur_upload.total_length) is not floor(vur_upload.total_bytes) then
-            give back no
-        end
-        if is_number(vur_upload.total_parts) is no then
-            give back no
-        end
-        if floor(vur_upload.total_parts) is not vur_upload.total_parts then
-            give back no
-        end
-        if floor(vur_upload.total_parts) is not length(vur_upload.parts) then
+        if vur_upload.total_parts is not length(vur_upload.parts) then
             give back no
         end
         if length(vur_upload.parts) > MAX_UPLOAD_PARTS then
@@ -6161,10 +6169,7 @@ module AppRestic
             give back no
         end
         if vur_upload.created is not nothing then
-            if is_number(vur_upload.created) is no then
-                give back no
-            end
-            if floor(vur_upload.created) is not vur_upload.created or vur_upload.created < 0 then
+            if finite_integer(vur_upload.created) is no or vur_upload.created < 0 then
                 give back no
             end
         end
@@ -6181,13 +6186,10 @@ module AppRestic
             if not is_record(vur_part) then
                 give back no
             end
-            if is_number(vur_part.index) is no then
+            if finite_integer(vur_part.index) is no then
                 give back no
             end
-            if floor(vur_part.index) is not vur_part.index then
-                give back no
-            end
-            set vur_index to floor(vur_part.index)
+            set vur_index to vur_part.index
             if vur_index < 0 or vur_index >= length(vur_upload.parts) then
                 give back no
             end
@@ -6195,22 +6197,19 @@ module AppRestic
                 give back no
             end
             set vur_expected_index to vur_expected_index + 1
-            if is_number(vur_part.size) is no then
+            if finite_integer(vur_part.size) is no or vur_part.size < 0 then
                 give back no
             end
-            if floor(vur_part.size) is not vur_part.size or vur_part.size < 0 then
-                give back no
-            end
-            if floor(vur_upload.total_length) is 0 then
-                if floor(vur_part.size) is not 0 then
+            if vur_upload.total_length is 0 then
+                if vur_part.size is not 0 then
                     give back no
                 end
             else
-                if floor(vur_part.size) < 1 or floor(vur_part.size) > floor(vur_upload.part_size) then
+                if vur_part.size < 1 or vur_part.size > vur_upload.part_size then
                     give back no
                 end
             end
-            set vur_total_size to vur_total_size + floor(vur_part.size)
+            set vur_total_size to vur_total_size + vur_part.size
             if is_hex_text(vur_part.hash, 64) is no then
                 give back no
             end
@@ -6219,10 +6218,10 @@ module AppRestic
         if has_duplicates(vur_seen) is yes then
             give back no
         end
-        if vur_total_size is not floor(vur_upload.total_bytes) then
+        if vur_total_size is not vur_upload.total_bytes then
             give back no
         end
-        if floor(vur_upload.total_length) is 0 and length(vur_upload.parts) is not 1 then
+        if vur_upload.total_length is 0 and length(vur_upload.parts) is not 1 then
             give back no
         end
         give back yes

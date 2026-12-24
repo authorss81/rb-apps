@@ -1,9 +1,10 @@
 test "backup restore round trip preserves content metadata and snapshot history"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_hardening_roundtrip").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_hardening_rt.txt", "roundtrip content\n")
     set t_meta to {path: "restic_hardening_rt.txt", mode: "0640", mtime: 1700000000, owner: "alice"}
     set t_first to AppRestic.backup(t_repo, ["tests/restic_hardening_rt.txt"], {time: 30000, host: "rt-host", tags: ["daily"], metadata: t_meta})
@@ -33,10 +34,11 @@ end
 
 test "incremental backup dedupes unchanged content and keeps snapshot history"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_hardening_incr").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     set t_text to ""
     set t_i to 0
     while t_i < 120
@@ -64,10 +66,11 @@ end
 
 test "lock contention and partial uploads surface actionable codes"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_hardening_lockup").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     set t_lock to AppRestic.lock_acquire(t_store, {owner: "holder-a", note: "test"})
     expect t_lock.ok to be yes
     set t_blocked to AppRestic.backup(t_repo, ["README.md"], {owner: "holder-b"})
@@ -94,10 +97,11 @@ end
 
 test "interrupted upload leaves index intact and repo remains usable after cleanup"
     import AppRestic
+    import AppResticTestFixture
     set t_store to AppRestic.store_open("tests/restic_hardening_partial_index").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_hardening_partial.txt", "baseline snapshot content\n")
     set t_first to AppRestic.backup(t_repo, ["tests/restic_hardening_partial.txt"], {time: 32000, host: "partial"})
     expect t_first.ok to be yes

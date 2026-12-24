@@ -5,11 +5,12 @@
 
 test "review fixes lock thresholds chunk bounds and index repair"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_review_lock_index").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
 
     set t_lock to AppRestic.lock_acquire(t_store, {owner: "review-owner"})
     expect t_lock.ok to be yes
@@ -80,11 +81,12 @@ end
 
 test "review fixes snapshot metadata control characters path validation and filename binding"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_review_metadata").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     files.write("tests/restic_review_metadata.txt", "review metadata payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_review_metadata.txt"], {time: 71000, host: "review", tags: ["daily"], part_size: 0})
     expect t_backup.ok to be yes
@@ -175,6 +177,7 @@ end
 
 test "review fixes local parent identity and symlinked parent writes"
     import AppRestic
+    import AppResticTestFixture
     set t_fix_root to "tests/fixtures"
     set t_fix_local to {kind: "local", base: t_fix_root, root: t_fix_root, root_real: AppRestic.path_real_text(t_fix_root), list_dir: t_fix_root, list_prefix: ""}
     expect AppRestic.local_path_check(t_fix_local, "tests/fixtures/backup_tree/a.txt").ok to be yes
@@ -213,11 +216,12 @@ end
 
 test "review fixes non-UTF-8 restore refuses cleanly"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_review_nonutf8").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
 
     set t_raw to [255, 254, 128, 129]
     set t_chunk_id to hash.sha256(t_raw)
@@ -239,12 +243,13 @@ end
 
 test "review fixes dry-run lock free and keep-file prune rejection"
     import AppRestic
+    import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     set t_path to "tests/restic_review_dry"
     set t_store to AppRestic.store_open(t_path).store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     files.write("tests/restic_review_dry_src.txt", "dry run source payload\n")
 
     set t_live_lock to AppRestic.lock_acquire(t_store, {owner: "live-writer"})
@@ -283,6 +288,7 @@ end
 
 test "review fixes remote reads writes and deletes fail closed"
     import AppRestic
+    import AppResticTestFixture
     set t_bare to AppRestic.open_remote_store("https://example.test/repo", nothing).store
     set t_get to AppRestic.remote_get_raw(t_bare, "config")
     expect t_get.ok to be no
