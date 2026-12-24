@@ -7,7 +7,7 @@ test "new edge nonnegative integer validation rejects fractional and malformed v
     expect AppRestic.valid_nonnegative_integer(10, 10) to be yes
     expect AppRestic.valid_nonnegative_integer(11, 10) to be no
     expect AppRestic.valid_nonnegative_integer(5, nothing) to be yes
-    expect AppRestic.valid_nonnegative_integer(5, "bad") to be yes
+    expect AppRestic.valid_nonnegative_integer(5, "bad") to be no
     expect AppRestic.valid_nonnegative_integer(-1, 10) to be no
     expect AppRestic.valid_nonnegative_integer(1.5, 10) to be no
     expect AppRestic.valid_nonnegative_integer("5", 10) to be no

@@ -1,0 +1,247 @@
+// Round-5 review hardening coverage: malformed caps, local URI whitespace,
+// per-key read caps, upload cleanup ownership, pinned local root replacement,
+// Unicode path alias rejection, raw mixed-ending handling, bounded empty-line
+// reads, strict byte-domain crypto validation, and atomic init rollback.
+
+test "round5 malformed bounds caps and local URI whitespace fail closed"
+    import AppRestic
+    expect AppRestic.valid_nonnegative_integer(5, "bad") to be no
+    expect AppRestic.valid_nonnegative_integer(5, -1) to be no
+    expect AppRestic.valid_snapshot_text_field("abc", "bad", no) to be no
+    expect AppRestic.valid_snapshot_text_field("abc", -1, no) to be no
+    expect AppRestic.valid_snapshot_text_field("abc", 2, no) to be no
+    expect AppRestic.valid_snapshot_text_field("abc", 3, no) to be yes
+    expect AppRestic.store_open("local:tests/fixtures/r5_store_b").ok to be yes
+    expect AppRestic.store_open("local: tests/fixtures/r5_store_b").ok to be no
+    expect AppRestic.store_open("local:tests/fixtures/r5_store_b ").ok to be no
+    expect AppRestic.store_open(" local:tests/fixtures/r5_store_b").ok to be no
+
+    set t_file to "tests/restic_r5_cap.txt"
+    files.write(t_file, "abc\n")
+    set t_handle to files.open_lines(t_file)
+    expect AppRestic.read_handle_text_capped(t_handle, "bad", 10).reason to be "invalid"
+    expect AppRestic.read_handle_text_capped(t_handle, 10, "bad").reason to be "invalid"
+    expect AppRestic.read_handle_text_capped(t_handle, -1, 10).reason to be "invalid"
+    expect AppRestic.read_handle_text_capped(t_handle, 10, -1).reason to be "invalid"
+    files.close(t_handle)
+    expect AppRestic.read_path_text_exact_capped(t_file, "bad", 10).reason to be "invalid"
+    expect AppRestic.read_path_text_exact_capped(t_file, 4, "bad").reason to be "invalid"
+    expect AppRestic.safe_local_read(t_file, "bad").ok to be no
+    set t_fake_store to {kind: "local", base: "tests", root: "tests", root_real: AppRestic.path_real_text("tests"), list_dir: "tests", list_prefix: ""}
+    expect AppRestic.store_get_capped(t_fake_store, "restic_r5_capkey", "bad").ok to be no
+    files.delete(t_file)
+end
+
+test "round5 per-key read caps allow large chunks and upload cleanup preserves unrelated parts"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_r5_caps").store
+    AppRestic.remove_repo(t_store)
+    set t_chunk_id to hash.sha256("round5 large chunk")
+    set t_chunk_key to AppRestic.chunk_key(t_chunk_id)
+    set t_large to text.pad("", 300000, "x")
+    expect AppRestic.store_put(t_store, t_chunk_key, t_large).ok to be yes
+    set t_read to AppRestic.store_get(t_store, t_chunk_key)
+    expect t_read.ok to be yes
+    expect t_read.found to be yes
+    expect t_read.oversized to be no
+    expect length(t_read.text) to be 300000
+    set t_capped to AppRestic.store_get_capped(t_store, t_chunk_key, 262144)
+    expect t_capped.ok to be yes
+    expect t_capped.oversized to be yes
+    expect t_capped.text to be ""
+    expect AppRestic.safe_local_read("tests/restic_r5_caps-generic-large", "bad").ok to be no
+
+    expect AppRestic.store_put(t_store, "upload-part-user-1", "keep").ok to be yes
+    expect AppRestic.store_put(t_store, "upload-part-orphan-0", "keep").ok to be yes
+    expect AppRestic.store_put(t_store, "upload-meta-real", "{}").ok to be yes
+    expect AppRestic.store_put(t_store, "upload-part-real-0", "{}").ok to be yes
+    set t_pending_meta to "upload-meta-pend.pending-00112233"
+    set t_pending_part to "upload-part-pend-0.pending-aabbccdd"
+    expect AppRestic.store_put(t_store, t_pending_meta, "{}").ok to be yes
+    expect AppRestic.store_put(t_store, t_pending_part, "{}").ok to be yes
+    set t_removed to AppRestic.remove_repo(t_store)
+    expect t_removed.ok to be yes
+    expect AppRestic.store_has(t_store, t_chunk_key) to be no
+    expect AppRestic.store_has(t_store, "upload-part-real-0") to be no
+    expect AppRestic.store_has(t_store, t_pending_part) to be no
+    expect AppRestic.store_has(t_store, t_pending_meta) to be no
+    expect AppRestic.store_has(t_store, "upload-part-user-1") to be yes
+    expect AppRestic.store_has(t_store, "upload-part-orphan-0") to be yes
+    expect AppRestic.store_delete(t_store, "upload-part-user-1").ok to be yes
+    expect AppRestic.store_delete(t_store, "upload-part-orphan-0").ok to be yes
+end
+
+test "round5 local root identity rejects replacement at the same canonical path"
+    import AppRestic
+    set t_path to "tests/fixtures/r5_store_a"
+    set t_old to "tests/fixtures/r5_store_a_old"
+    set t_other to "tests/fixtures/r5_store_b"
+    set t_store to AppRestic.store_open(t_path).store
+    expect t_store.root_fd is not "" to be yes
+    expect AppRestic.local_path_check(t_store, t_path + "/probe").ok to be yes
+    expect AppRestic.local_root_listing_check(t_store).ok to be yes
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_init to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_init.ok to be yes
+    files.rename(t_path, t_old)
+    files.rename(t_other, t_path)
+    set t_read to AppRestic.store_get(t_store, "config")
+    expect t_read.ok to be no
+    expect contains(t_read.message, "root") to be yes
+    expect AppRestic.local_path_check(t_store, t_path + "/probe").ok to be no
+    expect AppRestic.local_root_listing_check(t_store).ok to be no
+    expect AppRestic.store_list(t_store, "").ok to be no
+    files.rename(t_path, t_other)
+    files.rename(t_old, t_path)
+    expect AppRestic.store_get(t_store, "config").ok to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "round5 unicode normalization and NFC NFD restore aliases fail closed"
+    import AppRestic
+    set t_nfc to "caf\u00e9.txt"
+    set t_nfd to "cafe\u0301.txt"
+    expect AppRestic.valid_snapshot_path_text(t_nfc) to be no
+    expect AppRestic.valid_snapshot_path_text(t_nfd) to be no
+    expect AppRestic.canonical_restore_path_key(t_nfc) to be ""
+    expect AppRestic.canonical_restore_path_key(t_nfd) to be ""
+    expect AppRestic.unsafe_restore_path(t_nfc) to be yes
+    expect AppRestic.unsafe_restore_path(t_nfd) to be yes
+
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r5_unicode").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    files.write("tests/restic_r5_unicode_src.txt", "unicode restore payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_r5_unicode_src.txt"], {time: 95000, host: "r5"})
+    expect t_backup.ok to be yes
+    set t_orig to AppRestic.open(t_master, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text).value
+    set t_doc to json.parse(t_orig)
+    set t_file to t_doc.files[0]
+    set t_bad_file to {path: t_nfc, size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_doc.files to [t_bad_file]
+    set t_doc.id to ""
+    set t_bad_id to AppRestic.snapshot_digest(t_doc)
+    set t_doc.id to t_bad_id
+    set t_bad_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), t_bad_sealed).ok to be yes
+    set t_loaded to AppRestic.load_snapshot(t_repo, t_bad_id)
+    expect t_loaded.ok to be no
+    expect contains(t_loaded.message, "unsafe restore path") to be yes
+    set t_restore to AppRestic.restore_snapshot(t_repo, t_bad_id, "tests/fixtures/r5_store_b", {})
+    expect t_restore.ok to be no
+    expect files.exists("tests/fixtures/r5_store_b/" + t_nfc) to be no
+    files.delete("tests/restic_r5_unicode_src.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "round5 mixed and ambiguous endings read raw exactly while empty lines stay bounded"
+    import AppRestic
+    set t_amb to "tests/restic_r5_ambiguous.txt"
+    files.write(t_amb, "a\r\nb")
+    expect length(bytes.from_text("a\r\nb")) to be 4
+    set t_handle to files.open_lines(t_amb)
+    set t_handled to AppRestic.read_handle_text_capped(t_handle, 4, 100)
+    expect t_handled.ok to be no
+    expect t_handled.reason to be "line-endings"
+    expect t_handled.fallback to be yes
+    files.close(t_handle)
+    set t_read to AppRestic.safe_local_read(t_amb, 100)
+    expect t_read.ok to be yes
+    expect t_read.text to be "a\r\nb"
+    set t_capped to AppRestic.safe_local_read(t_amb, 3)
+    expect t_capped.ok to be yes
+    expect t_capped.oversized to be yes
+    expect t_capped.text to be ""
+    files.delete(t_amb)
+
+    set t_mixed to "tests/restic_r5_mixed.txt"
+    files.write(t_mixed, "a\r\nb\nc\n")
+    expect AppRestic.safe_local_read(t_mixed, 100).ok to be no
+    files.delete(t_mixed)
+
+    set t_empty to "tests/restic_r5_empty_lines.txt"
+    files.write(t_empty, text.pad("", 4098, "\n"))
+    set t_empty_handle to files.open_lines(t_empty)
+    set t_empty_capped to AppRestic.read_handle_text_capped(t_empty_handle, 4098, 4098)
+    expect t_empty_capped.ok to be no
+    expect t_empty_capped.reason to be "line-endings"
+    expect t_empty_capped.fallback to be yes
+    files.close(t_empty_handle)
+    set t_empty_read to AppRestic.safe_local_read(t_empty, 5000)
+    expect t_empty_read.ok to be yes
+    expect length(t_empty_read.text) to be 4098
+    files.delete(t_empty)
+end
+
+test "round5 crypto byte helpers reject invalid domains without throwing"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    expect AppRestic.xor_byte(-1, 0) to be -1
+    expect AppRestic.xor_byte(256, 0) to be -1
+    expect AppRestic.xor_byte(1, 1.5) to be -1
+    expect AppRestic.xor_byte("a", 1) to be -1
+    expect AppRestic.equal_bytes([256], [0]) to be no
+    expect AppRestic.equal_bytes([1], [1.5]) to be no
+    expect AppRestic.equal_bytes("x", [1]) to be no
+    expect AppRestic.byte_slice([1, 256, 3], 0, 2) to be []
+    expect AppRestic.byte_slice([1, 2, 3], "bad", 1) to be []
+    expect AppRestic.xor_keystream([1, 2], [3, 4], [5, 256, 6]) to be []
+    expect AppRestic.xor_bytes_result([1, 300], [1, 2]) to be []
+    expect AppRestic.xor_bytes_result([1, 2], [1, "x"]) to be []
+    expect AppRestic.hmac_bytes([256], [1]) to be []
+    expect AppRestic.hmac_bytes("key", [1.5]) to be []
+    expect AppRestic.hmac_bytes_with_pads({}, [1]) to be []
+    expect AppRestic.hmac_bytes_with_pads({ipad: [256], opad: []}, [1]) to be []
+    expect AppRestic.hmac_hex([256], [1]) to be ""
+    expect length(AppRestic.hmac_bytes("key", "message")) to be 32
+    expect AppRestic.seal_bytes_with_nonce(t_master, [256], t_nonce) to be ""
+    expect AppRestic.seal_bytes_with_nonce(t_master, [1.5], t_nonce) to be ""
+    expect AppRestic.seal_bytes_with_nonce(t_master, "not-a-list", t_nonce) to be ""
+    expect AppRestic.seal_with_nonce(t_master, 123, t_nonce) to be ""
+    expect AppRestic.seal_with_nonce(t_master, [1, 2], t_nonce) to be ""
+    expect AppRestic.seal(t_master, [1, 2]) to be ""
+    expect AppRestic.seal(t_master, nothing) to be ""
+    set t_opened to AppRestic.open_bytes(t_master, [1, 2])
+    expect t_opened.ok to be no
+    expect t_opened.value to be []
+end
+
+test "round5 init claims exclusively and rolls back partial writes"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_fail_store to AppRestic.store_open("tests/fixtures/write_fail").store
+    if AppRestic.store_has(t_fail_store, "config") then
+        AppRestic.store_delete(t_fail_store, "config")
+    end
+    expect AppRestic.store_has(t_fail_store, "config") to be no
+    set t_failed to AppRestic.init_repo(t_fail_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_failed.ok to be no
+    expect t_failed.code to be "write_failed"
+    expect AppRestic.store_has(t_fail_store, "config") to be no
+    expect AppRestic.store_has(t_fail_store, "snapshots") to be no
+    expect path.lstat("tests/fixtures/write_fail/index").kind to be "directory"
+
+    set t_store to AppRestic.store_open("tests/restic_r5_init").store
+    AppRestic.remove_repo(t_store)
+    set t_no_salt to AppRestic.init_repo(t_store, "master", {salt: "", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_no_salt.ok to be no
+    expect t_no_salt.code to be "csprng_unavailable"
+    expect AppRestic.store_has(t_store, "config") to be no
+    set t_no_master to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: "", created: 1000})
+    expect t_no_master.ok to be no
+    expect t_no_master.code to be "csprng_unavailable"
+    expect AppRestic.store_has(t_store, "config") to be no
+    set t_base_token to AppRestic.new_repo_base_token()
+    expect AppRestic.is_hex_text(t_base_token, 32) to be yes
+    set t_init to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_init.ok to be yes
+    set t_config_before to AppRestic.store_get(t_store, "config").text
+    set t_again to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 2000})
+    expect t_again.ok to be no
+    expect t_again.code to be "already_exists"
+    expect AppRestic.store_get(t_store, "config").text to be t_config_before
+    AppRestic.remove_repo(t_store)
+end

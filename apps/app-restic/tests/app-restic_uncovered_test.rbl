@@ -155,7 +155,7 @@ test "low-level backup prune and forget implementations fail safely"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_uncovered_impl").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_missing to AppRestic.backup_impl(t_repo, ["tests/restic_uncovered_missing_source.txt"], {})
     expect t_missing.ok to be no
@@ -218,7 +218,7 @@ test "lock error inspection and main entry report failures without crashing"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_uncovered_lock").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_unlocked to AppRestic.check_lock_errors(t_repo)
     expect t_unlocked.errors to be []

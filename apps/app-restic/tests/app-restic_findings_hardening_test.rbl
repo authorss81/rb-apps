@@ -7,11 +7,11 @@ test "tokens reject oversized input before base64 decode and random material var
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_huge to ""
     set t_i to 0
-    while t_i < 5
+    while t_i < 6
         set t_huge to t_huge + text.pad("", 1000000, "A")
         set t_i to t_i + 1
     end
-    expect length(t_huge) > 4194304 to be yes
+    expect length(t_huge) > 5592472 to be yes
     expect AppRestic.valid_sealed_token(t_huge) to be no
     set t_opened to AppRestic.open_bytes(t_master, t_huge)
     expect t_opened.ok to be no
@@ -30,7 +30,7 @@ test "packs reject oversized entry sizes and missing index membership metadata"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_findings_pack").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     set t_data to bytes.from_text("pack findings payload\n")
     set t_chunk to {id: hash.sha256(t_data), size: length(t_data), data: t_data}
     set t_built to AppRestic.build_pack(t_master, [t_chunk])
@@ -86,7 +86,7 @@ test "restore rejects mismatched file sizes without writing output"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_findings_restore").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     files.write("tests/restic_findings_restore_src.txt", "restore findings payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_findings_restore_src.txt"], {time: 94000, host: "findings", part_size: 0})
     expect t_backup.ok to be yes
@@ -152,7 +152,7 @@ test "CSPRNG-backed key and nonce generation fails closed and stays unique"
         expect AppRestic.random_hex(64) is not AppRestic.random_hex(64) to be yes
         set t_store to AppRestic.store_open("tests/restic_edge_csprng").store
         AppRestic.remove_repo(t_store)
-        set t_init to AppRestic.init_repo(t_store, "pw", {salt: "00112233445566778899aabbccddeeff", iterations: 2})
+        set t_init to AppRestic.init_repo(t_store, "pw", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes})
         expect t_init.ok to be yes
         expect AppRestic.valid_master_hex(t_init.repo.master_key) to be yes
         expect length(t_init.repo.master_key) to be 64
@@ -165,7 +165,7 @@ test "pack parser enforces sealed payload length and bounded finite sizes"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_edge_pack_payload").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     set t_data to bytes.from_text("sealed payload check\n")
     set t_chunk to {id: hash.sha256(t_data), size: length(t_data), data: t_data}
     set t_built to AppRestic.build_pack(t_master, [t_chunk])

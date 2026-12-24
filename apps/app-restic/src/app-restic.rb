@@ -41,6 +41,7 @@ module AppRestic
     constant MAX_SOURCE_DIRECTORIES to 1024
     constant MAX_SOURCE_ENTRIES to 100000
     constant MAX_SOURCE_FILE_BYTES to 4194304
+    constant MAX_STREAM_LINES to 4096
     constant MAX_SOURCE_TOTAL_BYTES to 67108864
     constant MIN_CHUNK_MIN to 64
     constant MAX_CHUNK_MAX to 1048576
@@ -59,11 +60,22 @@ module AppRestic
     constant MAX_SNAPSHOT_TAG_BYTES to 1024
     constant MAX_SNAPSHOT_PATH_BYTES to 4096
     constant MAX_CHUNK_BYTES to 2097152
-    constant MAX_SEALED_TOKEN_CHARS to 4194304
+    // Sealed tokens are base64(nonce[16] + ciphertext + tag[32]), so the
+    // text representation expands by 4/3 plus the 48-byte overhead. Keep the
+    // plaintext caps above and apply these derived caps to on-disk token text.
+    constant MAX_SNAPSHOT_TOKEN_CHARS to 5592472
+    constant MAX_CHUNK_TOKEN_CHARS to 2796268
+    constant MAX_SEALED_TOKEN_CHARS to 5592472
     constant MAX_INDEX_ENTRIES to 100000
     constant MAX_SNAPSHOT_IDS to 100000
     constant MAX_PACK_ENTRIES to 100000
     constant MAX_LOCK_BYTES to 8192
+    constant MAX_LOCK_TEXT_BYTES to 256
+    constant MAX_LOCK_NOTE_BYTES to 1024
+    constant MAX_PROCESS_PID to 4294967295
+    constant MAX_EXCLUDE_PATTERNS to 128
+    constant MAX_EXCLUDE_BYTES to 65536
+    constant MAX_EXCLUDE_PATTERN_BYTES to 4096
     constant MAX_RANDOM_HEX_CHARS to 256
     constant MAX_PASSWORD_FILE_BYTES to 4096
     constant MAX_SAFE_INTEGER to 9007199254740991
@@ -124,8 +136,11 @@ module AppRestic
         if vni_value < 0 then
             give back no
         end
-        if is_number(vni_max) then
-            if finite_number(vni_max) is no then
+        if vni_max is not nothing then
+            if finite_integer(vni_max) is no then
+                give back no
+            end
+            if vni_max < 0 then
                 give back no
             end
             if vni_value > vni_max then
@@ -133,6 +148,23 @@ module AppRestic
             end
         end
         give back yes
+    end
+
+    to result_locally_ok(rlo_result)
+        if not is_record(rlo_result) then
+            give back no
+        end
+        if rlo_result.ok is yes then
+            give back yes
+        end
+        if rlo_result.partial is yes and rlo_result.local_ok is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    to result_locally_failed(rlf_result)
+        give back result_locally_ok(rlf_result) is no
     end
 
     to strict_bool(sb_value)
@@ -205,13 +237,10 @@ module AppRestic
         catch pspt_number_error
             give back 0
         end
-        if is_number(pspt_value) is no then
+        if finite_integer(pspt_value) is no then
             give back 0
         end
-        if floor(pspt_value) is not pspt_value then
-            give back 0
-        end
-        if pspt_value < 1 or pspt_value > 4294967295 then
+        if pspt_value < 1 or pspt_value > MAX_PROCESS_PID then
             give back 0
         end
         give back floor(pspt_value)
@@ -247,14 +276,11 @@ module AppRestic
     end
 
     to process_alive_in(pa_pid, pa_root)
-        if is_number(pa_pid) is no then
-            give back no
-        end
-        if floor(pa_pid) is not pa_pid then
+        if finite_integer(pa_pid) is no then
             give back no
         end
         set pa_value to floor(pa_pid)
-        if pa_value < 1 then
+        if pa_value < 1 or pa_value > MAX_PROCESS_PID then
             give back no
         end
         if pa_value is current_pid_from_proc(pa_root) then
@@ -332,14 +358,11 @@ module AppRestic
     end
 
     to proc_start_time_from_root(pstr_root, pstr_pid)
-        if not is_text(pstr_root) or pstr_root is "" or is_number(pstr_pid) is no then
-            give back ""
-        end
-        if floor(pstr_pid) is not pstr_pid then
+        if not is_text(pstr_root) or pstr_root is "" or finite_integer(pstr_pid) is no then
             give back ""
         end
         set pstr_value to floor(pstr_pid)
-        if pstr_value < 1 then
+        if pstr_value < 1 or pstr_value > MAX_PROCESS_PID then
             give back ""
         end
         set pstr_text to ""
@@ -567,8 +590,53 @@ module AppRestic
         give back pnf_matches[0]
     end
 
+    to text_byte_length_capped(tbl_text, tbl_limit)
+        // Exact UTF-8 byte length without materializing a whole-file byte list.
+        // Processes bounded text slices so large capped fallbacks stay bounded
+        // in working memory; returns early when the limit is exceeded.
+        if not is_text(tbl_text) then
+            give back -1
+        end
+        if finite_number(tbl_limit) is no or tbl_limit < 0 then
+            give back -1
+        end
+        set tbl_total to 0
+        set tbl_pos to 0
+        set tbl_len to length(tbl_text)
+        while tbl_pos < tbl_len
+            set tbl_count to 65536
+            if tbl_pos + tbl_count > tbl_len then
+                set tbl_count to tbl_len - tbl_pos
+            end
+            set tbl_chunk to text.slice(tbl_text, tbl_pos, tbl_count)
+            try
+                set tbl_bytes to length(bytes.from_text(tbl_chunk))
+            catch tbl_error
+                give back -1
+            end
+            set tbl_total to tbl_total + tbl_bytes
+            if tbl_total > tbl_limit then
+                give back tbl_total
+            end
+            set tbl_pos to tbl_pos + tbl_count
+        end
+        give back tbl_total
+    end
+
     to read_handle_text_capped(rhc_handle, rhc_expected, rhc_max)
-        if not is_record(rhc_handle) or finite_integer(rhc_expected) is no or rhc_expected < 0 or finite_integer(rhc_max) is no or rhc_max < 0 then
+        if not is_record(rhc_handle) then
+            give back {ok: no, text: "", reason: "invalid", fallback: no}
+        end
+        if finite_integer(rhc_expected) is no then
+            give back {ok: no, text: "", reason: "invalid", fallback: no}
+        end
+        if rhc_expected < 0 then
+            give back {ok: no, text: "", reason: "invalid", fallback: no}
+        end
+        if finite_integer(rhc_max) is no then
+            give back {ok: no, text: "", reason: "invalid", fallback: no}
+        end
+        if rhc_max < 0 then
             give back {ok: no, text: "", reason: "invalid", fallback: no}
         end
         if rhc_expected > rhc_max then
@@ -576,6 +644,7 @@ module AppRestic
         end
         set rhc_lines to []
         set rhc_content_bytes to 0
+        set rhc_count to 0
         set rhc_more to yes
         set rhc_failed to ""
         while rhc_more is yes
@@ -593,20 +662,34 @@ module AppRestic
                     set rhc_failed to "read"
                     set rhc_more to no
                 else
-                    set rhc_line_bytes to length(bytes.from_text(rhc_line))
-                    if rhc_line_bytes > rhc_max then
+                    set rhc_line_bytes to text_byte_length_capped(rhc_line, rhc_max)
+                    if rhc_line_bytes < 0 then
+                        set rhc_failed to "read"
+                        set rhc_more to no
+                    else if rhc_line_bytes > rhc_max then
+                        // Check all bounds before appending so an empty-line or
+                        // huge-line amplification input cannot allocate a list
+                        // beyond the declared size or max cap.
                         set rhc_failed to "cap"
                         set rhc_more to no
+                    else if rhc_count >= MAX_STREAM_LINES then
+                        // Too many lines to reconstruct safely in memory; let
+                        // the caller use the exact bounded raw fallback.
+                        give back {ok: no, text: "", reason: "line-endings", fallback: yes}
                     else
-                        set rhc_content_bytes to rhc_content_bytes + rhc_line_bytes
-                        append("rhc_lines", rhc_line)
-                        set rhc_count to length(rhc_lines)
-                        if rhc_count > rhc_max + 1 or rhc_content_bytes + rhc_count - 1 > rhc_max then
-                            set rhc_failed to "cap"
-                            set rhc_more to no
-                        else if rhc_content_bytes + rhc_count - 1 > rhc_expected then
+                        set rhc_next_count to rhc_count + 1
+                        set rhc_next_content to rhc_content_bytes + rhc_line_bytes
+                        set rhc_next_lower to rhc_next_content + rhc_next_count - 1
+                        if rhc_next_lower > rhc_expected then
                             set rhc_failed to "changed"
                             set rhc_more to no
+                        else if rhc_next_lower > rhc_max then
+                            set rhc_failed to "cap"
+                            set rhc_more to no
+                        else
+                            set rhc_content_bytes to rhc_next_content
+                            set rhc_count to rhc_next_count
+                            append("rhc_lines", rhc_line)
                         end
                     end
                 end
@@ -615,7 +698,6 @@ module AppRestic
         if rhc_failed is not "" then
             give back {ok: no, text: "", reason: rhc_failed, fallback: no}
         end
-        set rhc_count to length(rhc_lines)
         if rhc_count is 0 then
             if rhc_expected is 0 then
                 give back {ok: yes, text: "", reason: "", fallback: no}
@@ -625,15 +707,102 @@ module AppRestic
         set rhc_joined to join(rhc_lines, "\n")
         set rhc_lower_bytes to rhc_content_bytes + rhc_count - 1
         if rhc_lower_bytes is rhc_expected then
+            // Minimum-length encoding: all separators are single LF bytes and
+            // there is no trailing terminator, so this reconstruction is
+            // uniquely determined by the byte total.
             give back {ok: yes, text: rhc_joined, reason: "", fallback: no}
         end
-        if rhc_lower_bytes + 1 is rhc_expected then
+        if rhc_count is 1 and rhc_lower_bytes + 1 is rhc_expected then
+            // A single line plus exactly one extra byte can only be the LF
+            // terminator; CRLF adds two bytes and takes the exact fallback.
             give back {ok: yes, text: rhc_joined + "\n", reason: "", fallback: no}
         end
-        if rhc_lower_bytes < rhc_expected and rhc_expected - rhc_lower_bytes <= rhc_count + 1 then
-            give back {ok: no, text: "", reason: "line-endings", fallback: yes}
+        // next_line strips both LF and CRLF, so any other total length is
+        // ambiguous between uniform LF/CRLF and mixed terminators (for example
+        // "a\r\nb" and "a\nb\n" both have length 4). Never guess: request
+        // exact raw fallback so mixed endings fail closed.
+        give back {ok: no, text: "", reason: "line-endings", fallback: yes}
+    end
+
+    to text_line_endings_uniform(teu_text)
+        if not is_text(teu_text) then
+            give back no
         end
-        give back {ok: no, text: "", reason: "changed", fallback: no}
+        if contains(teu_text, "\r") is no then
+            give back yes
+        end
+        set teu_without_crlf to replace(teu_text, "\r\n", "")
+        if contains(teu_without_crlf, "\r") then
+            give back no
+        end
+        if contains(teu_without_crlf, "\n") then
+            give back no
+        end
+        give back yes
+    end
+
+    to read_path_text_exact_capped(rpt_path, rpt_expected, rpt_max)
+        // Exact bounded fallback for line-ending ambiguity. The path may be
+        // a pinned /proc/self/fd descriptor path supplied by the caller; verify
+        // its resolved identity, size, exact byte length, and uniform line
+        // endings. Pre/post checks narrow concurrent replacement/growth races,
+        // although core files.read itself has no byte limit (RESTIC-005).
+        if not is_text(rpt_path) then
+            give back {ok: no, text: "", reason: "invalid"}
+        end
+        if rpt_path is "" then
+            give back {ok: no, text: "", reason: "invalid"}
+        end
+        if finite_integer(rpt_expected) is no then
+            give back {ok: no, text: "", reason: "invalid"}
+        end
+        if rpt_expected < 0 then
+            give back {ok: no, text: "", reason: "invalid"}
+        end
+        if finite_integer(rpt_max) is no then
+            give back {ok: no, text: "", reason: "invalid"}
+        end
+        if rpt_max < 0 then
+            give back {ok: no, text: "", reason: "invalid"}
+        end
+        if rpt_expected > rpt_max then
+            give back {ok: no, text: "", reason: "cap"}
+        end
+        set rpt_real to path_real_text(rpt_path)
+        if rpt_real is "" then
+            give back {ok: no, text: "", reason: "changed"}
+        end
+        set rpt_pre to safe_lstat(rpt_real)
+        if is_record(rpt_pre) is no or rpt_pre.is_symlink is yes or rpt_pre.kind is not "file" or valid_nonnegative_integer(rpt_pre.size, nothing) is no or rpt_pre.size is not rpt_expected then
+            give back {ok: no, text: "", reason: "changed"}
+        end
+        set rpt_text to ""
+        try
+            set rpt_text to files.read(rpt_path)
+        catch rpt_read_error
+            give back {ok: no, text: "", reason: "read"}
+        end
+        if not is_text(rpt_text) then
+            give back {ok: no, text: "", reason: "read"}
+        end
+        set rpt_byte_len to text_byte_length_capped(rpt_text, rpt_max)
+        if rpt_byte_len < 0 then
+            give back {ok: no, text: "", reason: "read"}
+        end
+        if rpt_byte_len > rpt_max then
+            give back {ok: no, text: "", reason: "cap"}
+        end
+        if rpt_byte_len is not rpt_expected then
+            give back {ok: no, text: "", reason: "changed"}
+        end
+        set rpt_post to safe_lstat(rpt_real)
+        if is_record(rpt_post) is no or rpt_post.is_symlink is yes or rpt_post.kind is not "file" or valid_nonnegative_integer(rpt_post.size, nothing) is no or rpt_post.size is not rpt_expected then
+            give back {ok: no, text: "", reason: "changed"}
+        end
+        if text_line_endings_uniform(rpt_text) is no then
+            give back {ok: no, text: "", reason: "line-endings"}
+        end
+        give back {ok: yes, text: rpt_text, reason: ""}
     end
 
     to source_read_entry(sre_entry)
@@ -756,12 +925,17 @@ module AppRestic
         if sre_capped.ok is yes then
             set sre_text to sre_capped.text
         else if sre_capped.fallback is yes then
-            try
-                set sre_text to files.read(sre_fd_path)
-            catch sre_read_error
+            set sre_exact to read_path_text_exact_capped(sre_fd_path, sre_size, MAX_SOURCE_FILE_BYTES)
+            if sre_exact.ok is yes then
+                set sre_text to sre_exact.text
+            else
+                set sre_read_reason to sre_exact.reason
                 try
                     files.close(sre_handle)
                 catch sre_close_error
+                end
+                if sre_read_reason is "cap" then
+                    give back {ok: no, text: "", message: "Backup source read exceeds the maximum supported size: " + sre_entry.source + "."}
                 end
                 give back {ok: no, text: "", message: "Cannot read " + sre_entry.source + " (binary or unreadable files are not supported)."}
             end
@@ -984,14 +1158,42 @@ module AppRestic
 
     // ---- Byte and cryptographic helpers -----------------------------------
 
+    to valid_byte_value(vbv_value)
+        if finite_integer(vbv_value) is no then
+            give back no
+        end
+        if vbv_value < 0 or vbv_value > 255 then
+            give back no
+        end
+        give back yes
+    end
+
+    to valid_byte_list(vbl_items)
+        if not is_list(vbl_items) then
+            give back no
+        end
+        // hex.encode is a native strict byte-domain validator: it rejects
+        // non-integers, out-of-range values, and non-numbers without an
+        // interpreter-scale per-byte loop or throwing out of the helper.
+        try
+            hex.encode(vbl_items)
+        catch vbl_error
+            give back no
+        end
+        give back yes
+    end
+
     to xor_byte(xb_a, xb_b)
+        if valid_byte_value(xb_a) is no or valid_byte_value(xb_b) is no then
+            give back -1
+        end
         set xb_low to XOR_NIBBLE_TABLE[(xb_a % 16) * 16 + (xb_b % 16)]
         set xb_high to XOR_NIBBLE_TABLE[floor(xb_a / 16) * 16 + floor(xb_b / 16)]
         give back xb_high * 16 + xb_low
     end
 
     to equal_bytes(eb_left, eb_right)
-        if not is_list(eb_left) or not is_list(eb_right) then
+        if valid_byte_list(eb_left) is no or valid_byte_list(eb_right) is no then
             give back no
         end
         set eb_left_count to length(eb_left)
@@ -1081,7 +1283,7 @@ module AppRestic
 
     to byte_slice(bs_items, bs_start, bs_count)
         set bs_out to []
-        if not is_list(bs_items) or is_number(bs_start) is no or is_number(bs_count) is no then
+        if not is_list(bs_items) or finite_number(bs_start) is no or finite_number(bs_count) is no then
             give back bs_out
         end
         if bs_start < 0 then
@@ -1090,21 +1292,44 @@ module AppRestic
         if bs_count <= 0 then
             give back bs_out
         end
-        set bs_i to floor(bs_start)
-        set bs_stop to floor(bs_start) + floor(bs_count)
+        set bs_start to floor(bs_start)
+        set bs_count to floor(bs_count)
+        if bs_count <= 0 then
+            give back bs_out
+        end
+        set bs_i to bs_start
+        set bs_stop to bs_start + bs_count
         while bs_i < bs_stop and bs_i < length(bs_items)
+            if valid_byte_value(bs_items[bs_i]) is no then
+                give back []
+            end
             append("bs_out", bs_items[bs_i])
             set bs_i to bs_i + 1
         end
         give back bs_out
     end
 
+    to valid_byte_or_text(vbot_value)
+        if is_text(vbot_value) then
+            try
+                give back valid_byte_list(bytes.from_text(vbot_value))
+            catch vbot_error
+                give back no
+            end
+        end
+        give back valid_byte_list(vbot_value)
+    end
+
     to hmac_pads(hp_key)
         set hp_k to hp_key
         if is_text(hp_k) then
-            set hp_k to bytes.from_text(hp_k)
+            try
+                set hp_k to bytes.from_text(hp_k)
+            catch hp_key_error
+                set hp_k to []
+            end
         end
-        if not is_list(hp_k) then
+        if valid_byte_list(hp_k) is no then
             set hp_k to []
         end
         set hp_k to chain(hp_k, [])
@@ -1128,16 +1353,26 @@ module AppRestic
     to hmac_bytes_with_pads(hbwp_pads, hbwp_message)
         set hbwp_msg to hbwp_message
         if is_text(hbwp_msg) then
-            set hbwp_msg to bytes.from_text(hbwp_msg)
+            try
+                set hbwp_msg to bytes.from_text(hbwp_msg)
+            catch hbwp_key_error
+                give back []
+            end
         end
-        if not is_list(hbwp_msg) then
-            set hbwp_msg to []
+        if valid_byte_list(hbwp_msg) is no then
+            give back []
+        end
+        if not is_record(hbwp_pads) or valid_byte_list(hbwp_pads.ipad) is no or valid_byte_list(hbwp_pads.opad) is no then
+            give back []
         end
         set hbwp_inner to hex.decode(hash.sha256(chain(hbwp_pads.ipad, hbwp_msg)))
         give back hex.decode(hash.sha256(chain(hbwp_pads.opad, hbwp_inner)))
     end
 
     to hmac_bytes(hm_key, hm_message)
+        if valid_byte_or_text(hm_key) is no or valid_byte_or_text(hm_message) is no then
+            give back []
+        end
         give back hmac_bytes_with_pads(hmac_pads(hm_key), hm_message)
     end
 
@@ -1158,7 +1393,7 @@ module AppRestic
 
     to xor_keystream(xk_key, xk_nonce, xk_data)
         set xk_out to []
-        if not is_list(xk_key) or not is_list(xk_nonce) or not is_list(xk_data) then
+        if valid_byte_list(xk_key) is no or valid_byte_list(xk_nonce) is no or valid_byte_list(xk_data) is no then
             give back xk_out
         end
         set xk_label to bytes.from_text(STREAM_LABEL)
@@ -1179,7 +1414,7 @@ module AppRestic
 
     to xor_bytes_result(xbr_left, xbr_right)
         set xbr_out to []
-        if not is_list(xbr_left) or not is_list(xbr_right) then
+        if valid_byte_list(xbr_left) is no or valid_byte_list(xbr_right) is no then
             give back xbr_out
         end
         set xbr_count to length(xbr_left)
@@ -1194,28 +1429,39 @@ module AppRestic
         give back xbr_out
     end
 
+    to derive_key_rounds(dkr_password, dkr_salt_hex, dkr_iterations, dkr_min)
+        if not is_text(dkr_password) or valid_salt_hex(dkr_salt_hex) is no then
+            give back ""
+        end
+        if finite_integer(dkr_iterations) is no then
+            give back ""
+        end
+        set dkr_rounds to dkr_iterations
+        if dkr_rounds < dkr_min or dkr_rounds > MAX_ITERATIONS then
+            give back ""
+        end
+        set dkr_pads to hmac_pads(dkr_password)
+        set dkr_block to chain(hex.decode(dkr_salt_hex), [0, 0, 0, 1])
+        set dkr_u to hmac_bytes_with_pads(dkr_pads, dkr_block)
+        set dkr_result to dkr_u
+        set dkr_i to 1
+        while dkr_i < dkr_rounds
+            set dkr_u to hmac_bytes_with_pads(dkr_pads, dkr_u)
+            set dkr_result to xor_bytes_result(dkr_result, dkr_u)
+            set dkr_i to dkr_i + 1
+        end
+        give back hex.encode(dkr_result)
+    end
+
     to derive_key(dk_password, dk_salt_hex, dk_iterations)
-        if not is_text(dk_password) or valid_salt_hex(dk_salt_hex) is no then
-            give back ""
-        end
-        if finite_integer(dk_iterations) is no then
-            give back ""
-        end
-        set dk_rounds to dk_iterations
-        if dk_rounds < MIN_HASH_ITERATIONS or dk_rounds > MAX_ITERATIONS then
-            give back ""
-        end
-        set dk_pads to hmac_pads(dk_password)
-        set dk_block to chain(hex.decode(dk_salt_hex), [0, 0, 0, 1])
-        set dk_u to hmac_bytes_with_pads(dk_pads, dk_block)
-        set dk_result to dk_u
-        set dk_i to 1
-        while dk_i < dk_rounds
-            set dk_u to hmac_bytes_with_pads(dk_pads, dk_u)
-            set dk_result to xor_bytes_result(dk_result, dk_u)
-            set dk_i to dk_i + 1
-        end
-        give back hex.encode(dk_result)
+        // Production library callers must not accept weak iteration counts.
+        give back derive_key_rounds(dk_password, dk_salt_hex, dk_iterations, MIN_PRODUCTION_ITERATIONS)
+    end
+
+    to derive_key_test(dk_password, dk_salt_hex, dk_iterations)
+        // Explicit test-only escape for deterministic low-cost vectors. Never
+        // accept weak parameters through derive_key or init_repo.
+        give back derive_key_rounds(dk_password, dk_salt_hex, dk_iterations, MIN_HASH_ITERATIONS)
     end
 
     to subkey_text(skt_master_hex, skt_label)
@@ -1231,7 +1477,7 @@ module AppRestic
         if valid_master_hex(sbw_master_hex) is no or valid_nonce_hex(sbw_nonce_hex) is no then
             give back ""
         end
-        if not is_list(sbw_data) then
+        if valid_byte_list(sbw_data) is no then
             give back ""
         end
         set sbw_enc_key to hex.decode(subkey_text(sbw_master_hex, "enc"))
@@ -1256,6 +1502,9 @@ module AppRestic
         try
             set ob_raw to base64.decode(ob_token)
         catch ob_decode_error
+            give back {ok: no, value: [], error: "token is not valid base64"}
+        end
+        if valid_byte_list(ob_raw) is no then
             give back {ok: no, value: [], error: "token is not valid base64"}
         end
         if length(ob_raw) < 48 then
@@ -1374,10 +1623,22 @@ module AppRestic
     end
 
     to seal_with_nonce(swm_master_hex, swm_text, swm_nonce_hex)
-        give back seal_bytes_with_nonce(swm_master_hex, bytes.from_text(swm_text), swm_nonce_hex)
+        if valid_master_hex(swm_master_hex) is no or valid_nonce_hex(swm_nonce_hex) is no or not is_text(swm_text) then
+            give back ""
+        end
+        set swm_bytes to []
+        try
+            set swm_bytes to bytes.from_text(swm_text)
+        catch swm_bytes_error
+            give back ""
+        end
+        give back seal_bytes_with_nonce(swm_master_hex, swm_bytes, swm_nonce_hex)
     end
 
     to seal(se_master_hex, se_text)
+        if valid_master_hex(se_master_hex) is no or not is_text(se_text) then
+            give back ""
+        end
         give back seal_with_nonce(se_master_hex, se_text, fresh_nonce())
     end
 
@@ -1547,14 +1808,72 @@ module AppRestic
 
     // ---- Store backends ---------------------------------------------------
 
+    to text_char_codepoint(tcc_char)
+        set tcc_bytes to []
+        try
+            set tcc_bytes to bytes.from_text(tcc_char)
+        catch tcc_error
+            give back -1
+        end
+        set tcc_len to length(tcc_bytes)
+        if tcc_len is 1 then
+            give back tcc_bytes[0]
+        end
+        if tcc_len is 2 then
+            if tcc_bytes[0] < 194 or tcc_bytes[0] > 223 or tcc_bytes[1] < 128 or tcc_bytes[1] > 191 then
+                give back -1
+            end
+            give back (tcc_bytes[0] - 192) * 64 + (tcc_bytes[1] - 128)
+        end
+        if tcc_len is 3 then
+            if tcc_bytes[0] < 224 or tcc_bytes[0] > 239 or tcc_bytes[1] < 128 or tcc_bytes[1] > 191 or tcc_bytes[2] < 128 or tcc_bytes[2] > 191 then
+                give back -1
+            end
+            give back (tcc_bytes[0] - 224) * 4096 + (tcc_bytes[1] - 128) * 64 + (tcc_bytes[2] - 128)
+        end
+        if tcc_len is 4 then
+            if tcc_bytes[0] < 240 or tcc_bytes[0] > 244 or tcc_bytes[1] < 128 or tcc_bytes[1] > 191 or tcc_bytes[2] < 128 or tcc_bytes[2] > 191 or tcc_bytes[3] < 128 or tcc_bytes[3] > 191 then
+                give back -1
+            end
+            give back (tcc_bytes[0] - 240) * 262144 + (tcc_bytes[1] - 128) * 4096 + (tcc_bytes[2] - 128) * 64 + (tcc_bytes[3] - 128)
+        end
+        give back -1
+    end
+
     to text_has_control_char(thc_value)
         if not is_text(thc_value) then
             give back yes
         end
-        for each thc_byte in bytes.from_text(thc_value)
-            if thc_byte < 32 or thc_byte is 127 then
+        set thc_i to 0
+        while thc_i < length(thc_value)
+            set thc_char to text.slice(thc_value, thc_i, 1)
+            set thc_code to text_char_codepoint(thc_char)
+            if thc_code < 0 or thc_code < 32 or thc_code is 127 then
                 give back yes
             end
+            // C1 controls, soft hyphen, bidi and other invisible format chars.
+            if thc_code >= 128 and thc_code <= 159 then
+                give back yes
+            end
+            if thc_code is 173 or thc_code is 1564 or thc_code is 1806 or thc_code is 65279 then
+                give back yes
+            end
+            if thc_code >= 8192 and thc_code <= 8207 then
+                give back yes
+            end
+            if thc_code >= 8232 and thc_code <= 8238 then
+                give back yes
+            end
+            if thc_code >= 8288 and thc_code <= 8303 then
+                give back yes
+            end
+            if thc_code >= 65529 and thc_code <= 65531 then
+                give back yes
+            end
+            if thc_code >= 917505 and thc_code <= 917631 then
+                give back yes
+            end
+            set thc_i to thc_i + 1
         end
         give back no
     end
@@ -1563,7 +1882,7 @@ module AppRestic
         if not is_text(pups_segment) or pups_segment is "" or pups_segment is "." or pups_segment is ".." then
             give back yes
         end
-        if contains(pups_segment, ":") then
+        if contains(pups_segment, ":") or contains(pups_segment, "<") or contains(pups_segment, ">") or contains(pups_segment, "\"") or contains(pups_segment, "|") or contains(pups_segment, "?") or contains(pups_segment, "*") then
             give back yes
         end
         if text.ends_with(pups_segment, ".") or text.ends_with(pups_segment, " ") then
@@ -1591,6 +1910,26 @@ module AppRestic
         give back no
     end
 
+    to text_has_non_ascii(thn_value)
+        if not is_text(thn_value) then
+            give back yes
+        end
+        set thn_bytes to []
+        try
+            set thn_bytes to bytes.from_text(thn_value)
+        catch thn_error
+            give back yes
+        end
+        set thn_i to 0
+        while thn_i < length(thn_bytes)
+            if thn_bytes[thn_i] > 127 then
+                give back yes
+            end
+            set thn_i to thn_i + 1
+        end
+        give back no
+    end
+
     to valid_snapshot_path_text(vspt_path)
         if not is_text(vspt_path) or vspt_path is "" then
             give back no
@@ -1599,6 +1938,12 @@ module AppRestic
             give back no
         end
         if text_has_control_char(vspt_path) is yes then
+            give back no
+        end
+        // Reject non-ASCII restore paths instead of attempting Unicode
+        // normalization/case-folding that core does not expose. This closes
+        // NFC/NFD and homoglyph alias collisions across filesystems.
+        if text_has_non_ascii(vspt_path) is yes then
             give back no
         end
         if contains(vspt_path, "\\") or starts_with(vspt_path, "/") then
@@ -1616,6 +1961,9 @@ module AppRestic
         if not is_text(crpk_path) then
             give back ""
         end
+        if text_has_non_ascii(crpk_path) is yes then
+            give back ""
+        end
         give back lowercase(crpk_path)
     end
 
@@ -1626,7 +1974,10 @@ module AppRestic
         if vstf_allow_empty is no and vstf_value is "" then
             give back no
         end
-        if is_number(vstf_max_bytes) and length(bytes.from_text(vstf_value)) > vstf_max_bytes then
+        if valid_nonnegative_integer(vstf_max_bytes, nothing) is no then
+            give back no
+        end
+        if length(bytes.from_text(vstf_value)) > vstf_max_bytes then
             give back no
         end
         if text_has_control_char(vstf_value) is yes then
@@ -1774,7 +2125,16 @@ module AppRestic
             if hsr_a is 198 and (hsr_b is 18 or hsr_b is 19) then
                 give back no
             end
-            if hsr_a is 192 and hsr_b is 0 and hsr_vals[2] is 2 then
+            if hsr_a is 192 and hsr_b is 0 and (hsr_vals[2] is 0 or hsr_vals[2] is 2) then
+                give back no
+            end
+            if hsr_a is 192 and hsr_b is 88 and hsr_vals[2] is 99 then
+                give back no
+            end
+            if hsr_a is 198 and hsr_b is 51 and hsr_vals[2] is 100 then
+                give back no
+            end
+            if hsr_a is 203 and hsr_b is 0 and hsr_vals[2] is 113 then
                 give back no
             end
             give back yes
@@ -1875,9 +2235,56 @@ module AppRestic
         end
     end
 
+    to pin_directory_fd(pdf_path, pdf_expected_real)
+        if not is_text(pdf_path) or pdf_path is "" or not is_text(pdf_expected_real) or pdf_expected_real is "" then
+            give back {ok: no, fd_path: "", handle: nothing, message: "Destination directory is malformed."}
+        end
+        set pdf_stat to safe_lstat(pdf_path)
+        if is_record(pdf_stat) is no or pdf_stat.is_symlink is yes or pdf_stat.kind is not "directory" then
+            give back {ok: no, fd_path: "", handle: nothing, message: "Destination directory is missing or unsafe."}
+        end
+        set pdf_before to []
+        try
+            set pdf_before to live_fd_names()
+        catch pdf_before_error
+            give back {ok: no, fd_path: "", handle: nothing, message: "Cannot enumerate descriptors to pin destination directory."}
+        end
+        set pdf_handle to nothing
+        try
+            set pdf_handle to files.open_lines(pdf_path)
+        catch pdf_open_error
+            give back {ok: no, fd_path: "", handle: nothing, message: "Cannot open destination directory descriptor."}
+        end
+        if pdf_handle is nothing then
+            give back {ok: no, fd_path: "", handle: nothing, message: "Cannot open destination directory descriptor."}
+        end
+        set pdf_after to []
+        try
+            set pdf_after to live_fd_names()
+        catch pdf_after_error
+            try
+                files.close(pdf_handle)
+            catch pdf_close_error
+            end
+            give back {ok: no, fd_path: "", handle: nothing, message: "Cannot enumerate descriptors to pin destination directory."}
+        end
+        set pdf_fd_path to pinned_new_fd_path(pdf_before, pdf_after, pdf_expected_real)
+        if pdf_fd_path is "" or path_real_text(pdf_fd_path) is not pdf_expected_real or path_same_file_text(pdf_fd_path, pdf_expected_real) is no then
+            try
+                files.close(pdf_handle)
+            catch pdf_close_error
+            end
+            give back {ok: no, fd_path: "", handle: nothing, message: "Destination directory descriptor identity mismatch."}
+        end
+        give back {ok: yes, fd_path: pdf_fd_path, handle: pdf_handle, message: ""}
+    end
+
     to store_open(so_uri)
         if not is_text(so_uri) then
             give back {ok: no, store: nothing, message: "Repository URI must be text."}
+        end
+        if trim(so_uri) is not so_uri and starts_with(lowercase(trim(so_uri)), "local:") then
+            give back {ok: no, store: nothing, message: "Local repository URI must not have leading or trailing whitespace."}
         end
         set so_clean to trim(so_uri)
         if so_clean is "" then
@@ -1938,8 +2345,8 @@ module AppRestic
         end
         if starts_with(so_lower, "local:") then
             set so_clean to text.slice(so_clean, 6, length(so_clean) - 6)
-            if trim(so_clean) is "" then
-                give back {ok: no, store: nothing, message: "Local repository URI needs a path after local:."}
+            if trim(so_clean) is "" or trim(so_clean) is not so_clean then
+                give back {ok: no, store: nothing, message: "Local repository URI needs a path after local: with no leading or trailing whitespace."}
             end
         end
         if is_directory(so_clean) then
@@ -1947,7 +2354,11 @@ module AppRestic
             if so_dir_real is "" then
                 give back {ok: no, store: nothing, message: "Cannot resolve local repository directory " + so_clean + "."}
             end
-            give back {ok: yes, store: {kind: "local", base: so_clean, mirror: nothing, root: so_clean, root_real: so_dir_real, list_dir: so_clean, list_prefix: ""}, message: ""}
+            set so_pin to pin_directory_fd(so_clean, so_dir_real)
+            if so_pin.ok is no then
+                give back {ok: no, store: nothing, message: so_pin.message}
+            end
+            give back {ok: yes, store: {kind: "local", base: so_clean, mirror: nothing, root: so_clean, root_real: so_dir_real, root_fd: so_pin.fd_path, root_handle: so_pin.handle, list_dir: so_clean, list_prefix: ""}, message: ""}
         end
         set so_parent to path.parent(so_clean)
         if so_parent is nothing then
@@ -1956,7 +2367,16 @@ module AppRestic
             set so_parent to to_text(so_parent)
         end
         set so_parent_real to path_real_text(so_parent)
-        give back {ok: yes, store: {kind: "local", base: so_clean, mirror: nothing, root: so_clean, root_real: so_parent_real, list_dir: so_parent, list_prefix: to_text(path.filename(so_clean)) + "-"}, message: ""}
+        set so_parent_fd to ""
+        set so_parent_handle to nothing
+        if so_parent_real is not "" and is_directory(so_parent) then
+            set so_parent_pin to pin_directory_fd(so_parent, so_parent_real)
+            if so_parent_pin.ok is yes then
+                set so_parent_fd to so_parent_pin.fd_path
+                set so_parent_handle to so_parent_pin.handle
+            end
+        end
+        give back {ok: yes, store: {kind: "local", base: so_clean, mirror: nothing, root: so_clean, root_real: so_parent_real, root_fd: so_parent_fd, root_handle: so_parent_handle, list_dir: so_parent, list_prefix: to_text(path.filename(so_clean)) + "-"}, message: ""}
     end
 
     to local_parent_real(lpr_path)
@@ -1972,6 +2392,24 @@ module AppRestic
         give back path_real_text(to_text(lpr_parent))
     end
 
+    to local_root_identity_ok(lrio_store)
+        if not is_record(lrio_store) then
+            give back no
+        end
+        if lrio_store.kind is not "local" then
+            give back no
+        end
+        if not is_text(lrio_store.root_real) or lrio_store.root_real is "" then
+            give back no
+        end
+        if is_text(lrio_store.root_fd) and lrio_store.root_fd is not "" then
+            if path_same_file_text(lrio_store.root_fd, lrio_store.root_real) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to local_path_check(lpc_store, lpc_path)
         if not is_text(lpc_path) or lpc_path is "" then
             give back {ok: no, message: "Repository path is malformed."}
@@ -1982,7 +2420,7 @@ module AppRestic
         if lpc_store.kind is not "local" then
             give back {ok: no, message: "Local repository store is malformed."}
         end
-        if not is_text(lpc_store.root_real) or lpc_store.root_real is "" then
+        if local_root_identity_ok(lpc_store) is no then
             give back {ok: no, message: "Local repository root is not pinned or unsafe."}
         end
         set lpc_parent to "."
@@ -2034,8 +2472,13 @@ module AppRestic
         if lrlc_store.kind is not "local" then
             give back {ok: no, message: "Local repository store is malformed."}
         end
-        if not is_text(lrlc_store.root_real) or lrlc_store.root_real is "" then
+        if local_root_identity_ok(lrlc_store) is no then
             give back {ok: no, message: "Local repository root is not pinned or unsafe."}
+        end
+        if is_text(lrlc_store.root_fd) and lrlc_store.root_fd is not "" then
+            if path_same_file_text(lrlc_store.root_fd, lrlc_store.list_dir) is no then
+                give back {ok: no, message: "Local repository directory identity changed: " + lrlc_store.list_dir + "."}
+            end
         end
         set lrlc_stat to safe_lstat(lrlc_store.list_dir)
         if lrlc_stat is nothing or not is_record(lrlc_stat) then
@@ -2105,6 +2548,9 @@ module AppRestic
         if not is_text(slr_path) or slr_path is "" then
             give back {ok: no, found: no, text: "", oversized: no, message: "Repository path is unsafe."}
         end
+        if valid_nonnegative_integer(slr_max, nothing) is no then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Repository read cap is malformed."}
+        end
         set slr_stat to safe_lstat(slr_path)
         if slr_stat is nothing or not is_record(slr_stat) then
             give back {ok: yes, found: no, text: "", oversized: no, message: ""}
@@ -2119,7 +2565,7 @@ module AppRestic
             give back {ok: no, found: no, text: "", oversized: no, message: "Cannot determine repository object size for " + slr_path + "."}
         end
         set slr_size to slr_stat.size
-        if is_number(slr_max) and finite_integer(slr_max) is yes and slr_size > slr_max then
+        if slr_size > slr_max then
             give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
         end
         set slr_pre_real to path_real_text(slr_path)
@@ -2177,7 +2623,7 @@ module AppRestic
             end
             give back {ok: no, found: no, text: "", oversized: no, message: "Repository object changed before read: " + slr_path + "."}
         end
-        if is_number(slr_max) and finite_integer(slr_max) is yes and slr_size > slr_max then
+        if slr_size > slr_max then
             try
                 files.close(slr_handle)
             catch slr_close_error
@@ -2187,10 +2633,7 @@ module AppRestic
         set slr_text to ""
         set slr_read_ok to yes
         set slr_read_reason to ""
-        set slr_read_max to MAX_SOURCE_TOTAL_BYTES
-        if is_number(slr_max) and finite_integer(slr_max) is yes and slr_max >= 0 then
-            set slr_read_max to slr_max
-        end
+        set slr_read_max to slr_max
         set slr_stream to nothing
         set slr_stream_ok to yes
         try
@@ -2213,9 +2656,11 @@ module AppRestic
         if slr_capped.ok is yes then
             set slr_text to slr_capped.text
         else if slr_capped.fallback is yes then
-            try
-                set slr_text to files.read(slr_fd_path)
-            catch slr_read_error
+            set slr_exact to read_path_text_exact_capped(slr_fd_path, slr_size, slr_read_max)
+            if slr_exact.ok is yes then
+                set slr_text to slr_exact.text
+            else
+                set slr_read_reason to slr_exact.reason
                 set slr_read_ok to no
             end
         else
@@ -2255,11 +2700,14 @@ module AppRestic
         if valid_nonnegative_integer(slr_post_stat.size, nothing) is no or slr_post_stat.size is not slr_size then
             give back {ok: no, found: no, text: "", oversized: no, message: "Repository object size changed during read: " + slr_path + "."}
         end
-        set slr_byte_len to length(bytes.from_text(slr_text))
+        set slr_byte_len to text_byte_length_capped(slr_text, slr_max)
+        if slr_byte_len < 0 then
+            give back {ok: no, found: no, text: "", oversized: no, message: "Cannot decode repository object " + slr_path + "."}
+        end
         if slr_byte_len is not slr_size then
             give back {ok: no, found: no, text: "", oversized: no, message: "Repository object payload size changed during read: " + slr_path + "."}
         end
-        if is_number(slr_max) and finite_integer(slr_max) is yes and slr_byte_len > slr_max then
+        if slr_byte_len > slr_max then
             give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
         end
         give back {ok: yes, found: yes, text: slr_text, oversized: no, message: ""}
@@ -2319,48 +2767,14 @@ module AppRestic
         give back lpim_check
     end
 
-    to pin_directory_fd(pdf_path, pdf_expected_real)
-        if not is_text(pdf_path) or pdf_path is "" or not is_text(pdf_expected_real) or pdf_expected_real is "" then
-            give back {ok: no, fd_path: "", handle: nothing, message: "Destination directory is malformed."}
-        end
-        set pdf_stat to safe_lstat(pdf_path)
-        if is_record(pdf_stat) is no or pdf_stat.is_symlink is yes or pdf_stat.kind is not "directory" then
-            give back {ok: no, fd_path: "", handle: nothing, message: "Destination directory is missing or unsafe."}
-        end
-        set pdf_before to []
-        try
-            set pdf_before to live_fd_names()
-        catch pdf_before_error
-            give back {ok: no, fd_path: "", handle: nothing, message: "Cannot enumerate descriptors to pin destination directory."}
-        end
-        set pdf_handle to nothing
-        try
-            set pdf_handle to files.open_lines(pdf_path)
-        catch pdf_open_error
-            give back {ok: no, fd_path: "", handle: nothing, message: "Cannot open destination directory descriptor."}
-        end
-        if pdf_handle is nothing then
-            give back {ok: no, fd_path: "", handle: nothing, message: "Cannot open destination directory descriptor."}
-        end
-        set pdf_after to []
-        try
-            set pdf_after to live_fd_names()
-        catch pdf_after_error
+    to close_quiet(cq_handle)
+        if cq_handle is not nothing then
             try
-                files.close(pdf_handle)
-            catch pdf_close_error
+                files.close(cq_handle)
+            catch cq_close_error
             end
-            give back {ok: no, fd_path: "", handle: nothing, message: "Cannot enumerate descriptors to pin destination directory."}
         end
-        set pdf_fd_path to pinned_new_fd_path(pdf_before, pdf_after, pdf_expected_real)
-        if pdf_fd_path is "" or path_real_text(pdf_fd_path) is not pdf_expected_real or path_same_file_text(pdf_fd_path, pdf_expected_real) is no then
-            try
-                files.close(pdf_handle)
-            catch pdf_close_error
-            end
-            give back {ok: no, fd_path: "", handle: nothing, message: "Destination directory descriptor identity mismatch."}
-        end
-        give back {ok: yes, fd_path: pdf_fd_path, handle: pdf_handle, message: ""}
+        give back nothing
     end
 
     to safe_local_write_staged_in(slw_store, slw_path, slw_text)
@@ -2551,6 +2965,37 @@ module AppRestic
         give back {ok: no, removed: no, message: "Remote deletes require a conditional primitive unavailable in the network API."}
     end
 
+    to store_get_cap_for_key(gck_key)
+        if gck_key is CONFIG_KEY then
+            give back MAX_CONFIG_BYTES
+        end
+        if gck_key is INDEX_KEY or gck_key is INDEX_PENDING_KEY then
+            give back MAX_INDEX_BYTES
+        end
+        if gck_key is SNAPSHOTS_KEY or gck_key is SNAPSHOTS_PENDING_KEY then
+            give back MAX_SNAPSHOTS_BYTES
+        end
+        if gck_key is LOCK_KEY then
+            give back MAX_LOCK_BYTES
+        end
+        if starts_with(gck_key, "snapshot-") then
+            give back MAX_SNAPSHOT_TOKEN_CHARS
+        end
+        if starts_with(gck_key, "chunk-") then
+            give back MAX_CHUNK_TOKEN_CHARS
+        end
+        if starts_with(gck_key, PACK_PREFIX) then
+            give back MAX_PACK_BYTES
+        end
+        if starts_with(gck_key, UPLOAD_META_PREFIX) then
+            give back MAX_UPLOAD_META_BYTES
+        end
+        if starts_with(gck_key, UPLOAD_PART_PREFIX) then
+            give back MAX_UPLOAD_PART_SIZE + 1048576
+        end
+        give back MAX_SOURCE_TOTAL_BYTES
+    end
+
     to store_get_local(sgl_store, sgl_key)
         set sgl_path to store_key_path(sgl_store, sgl_key)
         if sgl_path is "" then
@@ -2560,7 +3005,7 @@ module AppRestic
         if sgl_check.ok is no then
             give back {ok: no, found: no, text: "", message: sgl_check.message}
         end
-        give back safe_local_read(sgl_path, MAX_SNAPSHOT_BYTES)
+        give back safe_local_read(sgl_path, store_get_cap_for_key(sgl_key))
     end
 
     to store_put_local(spl_store, spl_key, spl_text)
@@ -2601,32 +3046,58 @@ module AppRestic
         if sdl_parent.ok is no then
             give back {ok: no, removed: no, message: sdl_parent.message}
         end
+        set sdl_child_raw to nothing
+        try
+            set sdl_child_raw to path.filename(sdl_path)
+        catch sdl_child_error
+            set sdl_child_raw to nothing
+        end
+        if sdl_child_raw is nothing or to_text(sdl_child_raw) is "" then
+            give back {ok: no, removed: no, message: "Repository delete filename is malformed: " + sdl_path + "."}
+        end
+        set sdl_child to to_text(sdl_child_raw)
+        set sdl_pin to pin_directory_fd(sdl_parent.parent, sdl_parent.real)
+        if sdl_pin.ok is no then
+            give back {ok: no, removed: no, message: sdl_pin.message}
+        end
+        set sdl_pin_handle to sdl_pin.handle
+        set sdl_pinned_path to sdl_pin.fd_path + "/" + sdl_child
         set sdl_pre_parent to local_parent_identity_matches(sdl_path, sdl_store.root_real, sdl_parent.real)
         if sdl_pre_parent.ok is no then
+            close_quiet(sdl_pin_handle)
             give back {ok: no, removed: no, message: sdl_pre_parent.message}
         end
-        set sdl_pre_stat to safe_lstat(sdl_path)
+        set sdl_pre_stat to safe_lstat(sdl_pinned_path)
         if is_record(sdl_pre_stat) is no or sdl_pre_stat.is_symlink is yes or sdl_pre_stat.kind is not "file" then
+            close_quiet(sdl_pin_handle)
             give back {ok: no, removed: no, message: "Repository object changed before delete " + sdl_path + "."}
         end
-        set sdl_pre_real to path_real_text(sdl_path)
-        if sdl_pre_real is "" or path_same_file_text(sdl_path, sdl_pre_real) is no then
+        set sdl_pre_real to path_real_text(sdl_pinned_path)
+        if sdl_pre_real is "" or path_same_file_text(sdl_pinned_path, sdl_pre_real) is no or path_real_text(sdl_path) is not sdl_pre_real or path_same_file_text(sdl_path, sdl_pre_real) is no then
+            close_quiet(sdl_pin_handle)
             give back {ok: no, removed: no, message: "Repository object identity changed before delete " + sdl_path + "."}
         end
         set sdl_pre_parent2 to local_parent_identity_matches(sdl_path, sdl_store.root_real, sdl_parent.real)
         if sdl_pre_parent2.ok is no then
+            close_quiet(sdl_pin_handle)
             give back {ok: no, removed: no, message: sdl_pre_parent2.message}
         end
         try
-            files.delete(sdl_path)
+            files.delete(sdl_pinned_path)
         catch sdl_delete_error
+            close_quiet(sdl_pin_handle)
             give back {ok: no, removed: no, message: "Cannot delete " + sdl_path + "."}
         end
         set sdl_post_parent to local_parent_identity_matches(sdl_path, sdl_store.root_real, sdl_parent.real)
+        set sdl_post_stat to safe_lstat(sdl_pinned_path)
+        set sdl_post_fd_real to path_real_text(sdl_pin.fd_path)
+        close_quiet(sdl_pin_handle)
         if sdl_post_parent.ok is no then
             give back {ok: no, removed: no, message: "Repository parent changed during delete " + sdl_path + "."}
         end
-        set sdl_post_stat to safe_lstat(sdl_path)
+        if sdl_post_fd_real is not sdl_parent.real then
+            give back {ok: no, removed: no, message: "Repository pinned parent changed during delete " + sdl_path + "."}
+        end
         if sdl_post_stat is not nothing then
             give back {ok: no, removed: no, message: "Repository object reappeared during delete " + sdl_path + "."}
         end
@@ -2649,36 +3120,75 @@ module AppRestic
         if sel_parent.ok is no then
             give back {ok: no, message: sel_parent.message}
         end
+        set sel_child_raw to nothing
+        try
+            set sel_child_raw to path.filename(sel_path)
+        catch sel_child_error
+            set sel_child_raw to nothing
+        end
+        if sel_child_raw is nothing or to_text(sel_child_raw) is "" then
+            give back {ok: no, message: "Repository create filename is malformed: " + sel_path + "."}
+        end
+        set sel_child to to_text(sel_child_raw)
+        set sel_pin to pin_directory_fd(sel_parent.parent, sel_parent.real)
+        if sel_pin.ok is no then
+            give back {ok: no, message: sel_pin.message}
+        end
+        set sel_pin_handle to sel_pin.handle
+        set sel_pinned_path to sel_pin.fd_path + "/" + sel_child
         set sel_pre_parent to local_parent_identity_matches(sel_path, sel_store.root_real, sel_parent.real)
         if sel_pre_parent.ok is no then
+            close_quiet(sel_pin_handle)
             give back {ok: no, message: sel_pre_parent.message}
+        end
+        if is_symlink_path(sel_pinned_path) is yes then
+            close_quiet(sel_pin_handle)
+            give back {ok: no, message: "Refusing to create lock through a symlink " + sel_path + "."}
         end
         set sel_created to no
         try
-            set sel_created to files.create_exclusive(sel_path, sel_text)
+            set sel_created to files.create_exclusive(sel_pinned_path, sel_text)
         catch sel_create_error
+            close_quiet(sel_pin_handle)
             give back {ok: no, message: "Cannot exclusively create " + sel_path + "."}
         end
         if sel_created is not yes then
+            close_quiet(sel_pin_handle)
             give back {ok: no, message: "Repository key already exists: " + sel_key + "."}
         end
         set sel_post_parent to local_parent_identity_matches(sel_path, sel_store.root_real, sel_parent.real)
         if sel_post_parent.ok is no then
             try
-                files.delete(sel_path)
+                files.delete(sel_pinned_path)
             catch sel_cleanup_error
             end
+            close_quiet(sel_pin_handle)
             give back {ok: no, message: sel_post_parent.message}
         end
-        set sel_readback to safe_local_read(sel_path, length(bytes.from_text(sel_text)) + 1)
+        set sel_readback to safe_local_read(sel_pinned_path, length(bytes.from_text(sel_text)) + 1)
         if sel_readback.ok is no or sel_readback.found is no or sel_readback.text is not sel_text then
+            set sel_cleanup_ok to yes
             try
-                files.delete(sel_path)
+                files.delete(sel_pinned_path)
             catch sel_cleanup_error
+                set sel_cleanup_ok to no
+            end
+            close_quiet(sel_pin_handle)
+            if sel_cleanup_ok is no then
                 give back {ok: no, message: "Cannot verify " + sel_path + " and rollback cleanup failed."}
             end
             give back {ok: no, message: "Cannot verify exclusively written " + sel_path + "."}
         end
+        set sel_post_parent2 to local_parent_identity_matches(sel_path, sel_store.root_real, sel_parent.real)
+        if sel_post_parent2.ok is no then
+            try
+                files.delete(sel_pinned_path)
+            catch sel_cleanup_error
+            end
+            close_quiet(sel_pin_handle)
+            give back {ok: no, message: sel_post_parent2.message}
+        end
+        close_quiet(sel_pin_handle)
         give back {ok: yes, message: ""}
     end
 
@@ -2745,6 +3255,9 @@ module AppRestic
         if not is_record(sgc_store) or is_safe_component(sgc_key) is no then
             give back {ok: no, found: no, text: "", message: "Repository key is not a safe object name."}
         end
+        if valid_nonnegative_integer(sgc_max, nothing) is no then
+            give back {ok: no, found: no, text: "", message: "Repository read cap is malformed."}
+        end
         set sgc_current to sgc_store
         set sgc_primary_msg to ""
         while is_record(sgc_current)
@@ -2765,7 +3278,7 @@ module AppRestic
             end
             set sgc_primary to remote_get_raw(sgc_current, sgc_key)
             if sgc_primary.ok is yes then
-                if is_number(sgc_max) and length(bytes.from_text(sgc_primary.text)) > floor(sgc_max) then
+                if length(bytes.from_text(sgc_primary.text)) > sgc_max then
                     give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
                 end
                 give back sgc_primary
@@ -2805,7 +3318,7 @@ module AppRestic
                 end
             end
             if sp_remote_failed is yes then
-                give back {ok: yes, remote_ok: no, message: "Remote write failed; local mirror updated. " + sp_remote_msg}
+                give back {ok: no, partial: yes, local_ok: yes, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + sp_remote_msg}
             end
             give back {ok: yes, message: ""}
         end
@@ -2835,7 +3348,7 @@ module AppRestic
                 end
             end
             if sd_remote_failed is yes then
-                give back {ok: yes, removed: sd_mirror.removed, remote_ok: no, message: "Remote delete failed; local mirror updated. " + sd_remote_msg}
+                give back {ok: no, partial: yes, local_ok: yes, removed: sd_mirror.removed, remote_ok: no, degraded: yes, message: "Remote delete failed; local mirror updated. " + sd_remote_msg}
             end
             give back sd_mirror
         end
@@ -2871,7 +3384,7 @@ module AppRestic
                 end
             end
             if pe_remote_failed is yes then
-                give back {ok: yes, remote_ok: no, message: "Local mirror claimed key; remote write failed. " + pe_remote_msg}
+                give back {ok: no, partial: yes, local_ok: yes, remote_ok: no, degraded: yes, message: "Local mirror claimed key; remote write failed. " + pe_remote_msg}
             end
             give back {ok: yes, message: ""}
         end
@@ -2904,7 +3417,7 @@ module AppRestic
                 end
             end
             if spa_remote_failed is yes then
-                give back {ok: yes, remote_ok: no, message: "Remote atomic write failed; local mirror updated. " + spa_remote_msg}
+                give back {ok: no, partial: yes, local_ok: yes, remote_ok: no, degraded: yes, message: "Remote atomic write failed; local mirror updated. " + spa_remote_msg}
             end
             give back {ok: yes, message: ""}
         end
@@ -2965,7 +3478,7 @@ module AppRestic
         set sc_remote_msg to ""
         for each sc_key in sc_listed.keys
             set sc_deleted to store_delete(sc_store, sc_key)
-            if sc_deleted.ok is yes then
+            if result_locally_ok(sc_deleted) then
                 if sc_deleted.removed is yes then
                     set sc_removed to sc_removed + 1
                 end
@@ -2981,7 +3494,7 @@ module AppRestic
             give back {ok: no, removed: sc_removed, errors: sc_errors, message: join(sc_errors, " ")}
         end
         if sc_remote_ok is no then
-            give back {ok: yes, removed: sc_removed, remote_ok: no, degraded: yes, message: "Remote delete failed; local mirror updated. " + sc_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, removed: sc_removed, remote_ok: no, degraded: yes, message: "Remote delete failed; local mirror updated. " + sc_remote_msg}
         end
         give back {ok: yes, removed: sc_removed, message: ""}
     end
@@ -3291,6 +3804,8 @@ module AppRestic
             set og_value to og_options.defer_delete
         else if og_name is "note" then
             set og_value to og_options.note
+        else if og_name is "allow_weak_kdf" then
+            set og_value to og_options.allow_weak_kdf
         end
         if og_value is nothing then
             give back og_default
@@ -3299,7 +3814,10 @@ module AppRestic
     end
 
     to new_repo_base_token()
-        give back uuid.generate()
+        // Fail closed on OS CSPRNG failure rather than using uuid.generate()
+        // which exposes no failure signal in this runtime. 32 hex chars gives
+        // a 128-bit process-local repository handle token.
+        give back random_hex(32)
     end
 
     to register_repo_base(rb_repo, rb_index_checksum, rb_snapshots_checksum)
@@ -3363,6 +3881,13 @@ module AppRestic
         if ir_iterations < MIN_HASH_ITERATIONS or ir_iterations > MAX_ITERATIONS then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations are outside the supported range (" + to_text(MIN_HASH_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + ")."}
         end
+        set ir_allow_weak_raw to option_get(ir_options, "allow_weak_kdf", no)
+        if strict_bool(ir_allow_weak_raw) is no then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "allow_weak_kdf must be a boolean yes or no."}
+        end
+        if ir_iterations < MIN_PRODUCTION_ITERATIONS and ir_allow_weak_raw is not yes then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations are below the production minimum (" + to_text(MIN_PRODUCTION_ITERATIONS) + ")."}
+        end
         set ir_master to option_get(ir_options, "master_key", random_hex(64))
         if not is_text(ir_master) or ir_master is "" then
             give back {ok: no, repo: nothing, code: "csprng_unavailable", message: "Cannot generate repository master key from the OS CSPRNG."}
@@ -3379,21 +3904,53 @@ module AppRestic
         if valid_nonnegative_integer(ir_created, nothing) is no then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Created time must be a finite non-negative whole number."}
         end
-        set ir_kek to derive_key(ir_password, ir_salt, ir_iterations)
+        set ir_kek to ""
+        if ir_allow_weak_raw is yes and ir_iterations < MIN_PRODUCTION_ITERATIONS then
+            set ir_kek to derive_key_test(ir_password, ir_salt, ir_iterations)
+        else
+            set ir_kek to derive_key(ir_password, ir_salt, ir_iterations)
+        end
         if ir_kek is "" then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Repository key derivation parameters are invalid."}
         end
-        set ir_config to {version: FORMAT_VERSION, repo_id: slice_hex(hash.sha256("app-restic:repo:" + ir_salt + ":" + ir_master), 0, 32), key_id: slice_hex(hash.sha256("app-restic:key:" + ir_master), 0, 32), salt: ir_salt, iterations: ir_iterations, key: seal(ir_kek, ir_master), check: seal(ir_kek, CHECK_PLAINTEXT), chunker: ir_chunker, created: ir_created}
+        set ir_key_sealed to seal(ir_kek, ir_master)
+        set ir_check_sealed to seal(ir_kek, CHECK_PLAINTEXT)
+        if ir_key_sealed is "" or ir_check_sealed is "" then
+            give back {ok: no, repo: nothing, code: "csprng_unavailable", message: "Cannot generate repository sealed tokens from the OS CSPRNG."}
+        end
+        if valid_sealed_token(ir_key_sealed) is no or valid_sealed_token(ir_check_sealed) is no then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Repository sealed token generation failed."}
+        end
+        set ir_config to {version: FORMAT_VERSION, repo_id: slice_hex(hash.sha256("app-restic:repo:" + ir_salt + ":" + ir_master), 0, 32), key_id: slice_hex(hash.sha256("app-restic:key:" + ir_master), 0, 32), salt: ir_salt, iterations: ir_iterations, key: ir_key_sealed, check: ir_check_sealed, chunker: ir_chunker, created: ir_created}
         set ir_config.mac to config_mac(ir_config, ir_master)
         if length(bytes.from_text(json.stringify(ir_config))) > MAX_CONFIG_BYTES then
             give back {ok: no, repo: nothing, code: "config_too_large", message: "Repository config exceeds the maximum supported size."}
         end
         set ir_index to index_with_mac(empty_index(), ir_master)
         set ir_snapshots to snapshots_with_mac([], ir_master)
+        set ir_base_id to new_repo_base_token()
+        if not is_text(ir_base_id) or ir_base_id is "" then
+            give back {ok: no, repo: nothing, code: "csprng_unavailable", message: "Cannot generate repository handle token from the OS CSPRNG."}
+        end
         set ir_remote_ok to yes
         set ir_remote_msg to ""
+        // Claim config exclusively first. A concurrent init observer either
+        // sees config or fails the exclusive create before touching shared
+        // index/snapshots. Roll back every object created here on failure.
+        set ir_config_written to store_put_exclusive(ir_store, CONFIG_KEY, json.stringify(ir_config))
+        if result_locally_failed(ir_config_written) then
+            if contains(ir_config_written.message, "already exists") then
+                give back {ok: no, repo: nothing, code: "already_exists", message: "Repository already exists."}
+            end
+            give back {ok: no, repo: nothing, code: "write_failed", message: ir_config_written.message}
+        end
+        if ir_config_written.remote_ok is no then
+            set ir_remote_ok to no
+            set ir_remote_msg to ir_config_written.message
+        end
         set ir_index_written to store_put_atomic(ir_store, INDEX_KEY, json.stringify(ir_index))
-        if ir_index_written.ok is no then
+        if result_locally_failed(ir_index_written) then
+            store_delete(ir_store, CONFIG_KEY)
             give back {ok: no, repo: nothing, code: "write_failed", message: ir_index_written.message}
         end
         if ir_index_written.remote_ok is no then
@@ -3401,26 +3958,19 @@ module AppRestic
             set ir_remote_msg to ir_index_written.message
         end
         set ir_snapshots_written to store_put_atomic(ir_store, SNAPSHOTS_KEY, json.stringify(ir_snapshots))
-        if ir_snapshots_written.ok is no then
+        if result_locally_failed(ir_snapshots_written) then
+            store_delete(ir_store, INDEX_KEY)
+            store_delete(ir_store, CONFIG_KEY)
             give back {ok: no, repo: nothing, code: "write_failed", message: ir_snapshots_written.message}
         end
         if ir_snapshots_written.remote_ok is no then
             set ir_remote_ok to no
             set ir_remote_msg to ir_snapshots_written.message
         end
-        set ir_config_written to store_put_atomic(ir_store, CONFIG_KEY, json.stringify(ir_config))
-        if ir_config_written.ok is no then
-            give back {ok: no, repo: nothing, code: "write_failed", message: ir_config_written.message}
-        end
-        if ir_config_written.remote_ok is no then
-            set ir_remote_ok to no
-            set ir_remote_msg to ir_config_written.message
-        end
-        set ir_base_id to new_repo_base_token()
         set ir_repo to {store: ir_store, config: ir_config, master_key: ir_master, index: ir_index, snapshots: ir_snapshots, index_base_generation: ir_index.generation, index_base_checksum: index_digest(ir_index), snapshots_base_checksum: snapshots_digest(ir_snapshots.ids), _base_id: ir_base_id}
         set ir_repo to register_repo_base(ir_repo, index_digest(ir_index), snapshots_digest(ir_snapshots.ids))
         if ir_remote_ok is no then
-            give back {ok: yes, repo: ir_repo, remote_ok: no, degraded: yes, code: "", message: "Remote write failed; local mirror updated. " + ir_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, repo: ir_repo, remote_ok: no, degraded: yes, code: "", message: "Remote write failed; local mirror updated. " + ir_remote_msg}
         end
         give back {ok: yes, repo: ir_repo, remote_ok: yes, code: "", message: ""}
     end
@@ -3656,12 +4206,604 @@ module AppRestic
         give back ""
     end
 
+    // ---- Repository locks -------------------------------------------------
+
+    to valid_lock_record(vlr_lock)
+        if not is_record(vlr_lock) then
+            give back no
+        end
+        if vlr_lock.version is not FORMAT_VERSION then
+            give back no
+        end
+        if not is_text(vlr_lock.owner) then
+            give back no
+        end
+        if vlr_lock.owner is "" or text_has_control_char(vlr_lock.owner) is yes then
+            give back no
+        end
+        if length(bytes.from_text(vlr_lock.owner)) > MAX_LOCK_TEXT_BYTES then
+            give back no
+        end
+        if finite_integer(vlr_lock.pid) is no then
+            give back no
+        end
+        if floor(vlr_lock.pid) < 1 or floor(vlr_lock.pid) > MAX_PROCESS_PID then
+            give back no
+        end
+        if not is_text(vlr_lock.host) then
+            give back no
+        end
+        if vlr_lock.host is "" or text_has_control_char(vlr_lock.host) is yes then
+            give back no
+        end
+        if length(bytes.from_text(vlr_lock.host)) > MAX_LOCK_TEXT_BYTES then
+            give back no
+        end
+        if finite_integer(vlr_lock.time) is no then
+            give back no
+        end
+        if floor(vlr_lock.time) < 0 then
+            give back no
+        end
+        if not is_text(vlr_lock.token) then
+            give back no
+        end
+        if vlr_lock.token is "" or text_has_control_char(vlr_lock.token) is yes then
+            give back no
+        end
+        if length(bytes.from_text(vlr_lock.token)) > MAX_LOCK_TEXT_BYTES then
+            give back no
+        end
+        if vlr_lock.note is not nothing then
+            if not is_text(vlr_lock.note) then
+                give back no
+            end
+            if text_has_control_char(vlr_lock.note) is yes then
+                give back no
+            end
+            if length(bytes.from_text(vlr_lock.note)) > MAX_LOCK_NOTE_BYTES then
+                give back no
+            end
+        end
+        if vlr_lock.start_time is not nothing then
+            if not is_text(vlr_lock.start_time) or length(vlr_lock.start_time) > 64 then
+                give back no
+            end
+            set vlr_st to vlr_lock.start_time
+            if vlr_st is not "" then
+                set vlr_i to 0
+                while vlr_i < length(vlr_st)
+                    if contains("0123456789", text.slice(vlr_st, vlr_i, 1)) is no then
+                        give back no
+                    end
+                    set vlr_i to vlr_i + 1
+                end
+            end
+        end
+        give back yes
+    end
+
+    to lock_load(ll_store)
+        set ll_read to store_get_capped(ll_store, LOCK_KEY, MAX_LOCK_BYTES)
+        if ll_read.ok is no then
+            give back {ok: no, locked: no, lock: nothing, malformed: no, code: "lock_read_failed", message: ll_read.message}
+        end
+        if ll_read.found is no then
+            give back {ok: yes, locked: no, lock: nothing, malformed: no, code: "", message: ""}
+        end
+        if ll_read.oversized is yes or length(bytes.from_text(ll_read.text)) > MAX_LOCK_BYTES then
+            set ll_preview to ""
+            if is_text(ll_read.text) and ll_read.text is not "" then
+                set ll_preview to text.slice(ll_read.text, 0, MAX_LOCK_BYTES)
+            end
+            give back {ok: yes, locked: yes, lock: {raw: ll_preview}, malformed: yes, code: "", message: ""}
+        end
+        set ll_parsed to nothing
+        try
+            set ll_parsed to json.parse(ll_read.text)
+        catch ll_parse_error
+            give back {ok: yes, locked: yes, lock: {raw: ll_read.text}, malformed: yes, code: "", message: ""}
+        end
+        if valid_lock_record(ll_parsed) is no then
+            give back {ok: yes, locked: yes, lock: ll_parsed, malformed: yes, code: "", message: ""}
+        end
+        give back {ok: yes, locked: yes, lock: ll_parsed, malformed: no, code: "", message: ""}
+    end
+
+    to lock_is_stale_with_proc(lis_lock, lis_seconds, lis_proc_root)
+        if valid_nonnegative_integer(lis_seconds, 315360000) is no then
+            give back no
+        end
+        if lis_lock is nothing then
+            give back no
+        end
+        if not is_record(lis_lock) then
+            give back no
+        end
+        set lis_pid to 0
+        if lis_lock.pid is not nothing then
+            if finite_integer(lis_lock.pid) is no then
+                give back no
+            end
+            set lis_pid to floor(lis_lock.pid)
+            if lis_pid < 1 or lis_pid > MAX_PROCESS_PID then
+                give back no
+            end
+        end
+        set lis_host to ""
+        if lis_lock.host is not nothing then
+            set lis_host to to_text(lis_lock.host)
+        end
+        set lis_local to yes
+        if lis_host is not "" and lis_host is not current_host() then
+            set lis_local to no
+        end
+        if lis_host is "" or starts_with(lis_host, "unknown-host-") then
+            // Unknown or fail-closed local identity can never be reclaimed
+            // solely from an untrusted age or synthetic pid.
+            give back no
+        end
+        if lis_local is yes then
+            if lis_pid < 1 then
+                give back no
+            end
+            if proc_liveness_trusted(lis_proc_root) is no then
+                // Missing/untrusted procfs means liveness is unknown; fail
+                // closed instead of treating the owner as dead.
+                give back no
+            end
+            if process_alive_in(lis_pid, lis_proc_root) is yes then
+                // A live pid whose process start time differs from the one
+                // recorded by the original lock holder is a recycled pid, not
+                // the owner.  Fail closed when either start time is unknown.
+                set lis_declared_start to ""
+                if is_text(lis_lock.start_time) then
+                    set lis_declared_start to lis_lock.start_time
+                end
+                if lis_declared_start is not "" and proc_liveness_trusted(lis_proc_root) is yes then
+                    set lis_actual_start to proc_start_time_from_root(lis_proc_root, lis_pid)
+                    if lis_actual_start is not "" and lis_actual_start is not lis_declared_start then
+                        give back yes
+                    end
+                end
+                give back no
+            end
+            give back yes
+        end
+        if lis_lock.time is not nothing then
+            if finite_integer(lis_lock.time) is no then
+                give back no
+            end
+            if floor(lis_lock.time) < 0 then
+                give back no
+            end
+            set lis_age to time.now().seconds - floor(lis_lock.time)
+            if lis_age > lis_seconds then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to lock_is_stale(lis_lock, lis_seconds)
+        give back lock_is_stale_with_proc(lis_lock, lis_seconds, "/proc")
+    end
+
+    to lock_is_mine(lim_lock, lim_owner)
+        if not is_record(lim_lock) then
+            give back no
+        end
+        if lim_lock.owner is nothing or to_text(lim_lock.owner) is not lim_owner then
+            give back no
+        end
+        if finite_integer(lim_lock.pid) is no then
+            give back no
+        end
+        set lim_pid_value to floor(lim_lock.pid)
+        if lim_pid_value < 1 or lim_pid_value > MAX_PROCESS_PID then
+            give back no
+        end
+        if lim_pid_value is not current_pid() then
+            give back no
+        end
+        if not is_text(lim_lock.host) or lim_lock.host is "" then
+            give back no
+        end
+        if to_text(lim_lock.host) is not current_host() then
+            give back no
+        end
+        if is_text(lim_lock.start_time) and lim_lock.start_time is not "" then
+            set lim_current_start to current_process_start_time()
+            if lim_current_start is not "" and lim_current_start is not lim_lock.start_time then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to lock_inspect(li_store, li_options)
+        set li_loaded to lock_load(li_store)
+        if li_loaded.ok is no then
+            give back {ok: no, locked: no, stale: no, lock: nothing, code: li_loaded.code, message: li_loaded.message}
+        end
+        set li_seconds to option_get(li_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS)
+        if valid_nonnegative_integer(li_seconds, 315360000) is no then
+            give back {ok: no, locked: li_loaded.locked, stale: no, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "invalid_argument", message: "stale_seconds must be a finite non-negative integer number of seconds."}
+        end
+        set li_force to option_bool(li_options, "force", no)
+        if li_force.ok is no then
+            give back {ok: no, locked: li_loaded.locked, stale: no, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "invalid_argument", message: li_force.message}
+        end
+        if li_loaded.locked is no then
+            give back {ok: yes, locked: no, stale: no, lock: nothing, code: "", message: ""}
+        end
+        set li_stale to lock_is_stale(li_loaded.lock, floor(li_seconds))
+        give back {ok: yes, locked: yes, stale: li_stale, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "", message: ""}
+    end
+
+    to lock_guard(lg_store, lg_options)
+        set lg_inspected to lock_inspect(lg_store, lg_options)
+        if lg_inspected.ok is no then
+            set lg_code to "lock_read_failed"
+            if lg_inspected.code is not "" then
+                set lg_code to lg_inspected.code
+            end
+            give back {ok: no, code: lg_code, lock: lg_inspected.lock, message: lg_inspected.message}
+        end
+        if lg_inspected.locked is no then
+            give back {ok: yes, code: "", lock: nothing, message: ""}
+        end
+        if lg_inspected.malformed is yes then
+            give back {ok: no, code: "lock_contention", lock: lg_inspected.lock, message: "Repository lock file is malformed; remove it only after confirming no writer is active."}
+        end
+        set lg_owner to to_text(option_get(lg_options, "owner", current_owner()))
+        set lg_pid to 0
+        if lg_inspected.lock.pid is not nothing and finite_integer(lg_inspected.lock.pid) is yes then
+            set lg_pid to floor(lg_inspected.lock.pid)
+        end
+        set lg_lock_owner to ""
+        if lg_inspected.lock.owner is not nothing then
+            set lg_lock_owner to to_text(lg_inspected.lock.owner)
+        end
+        if option_get(lg_options, "force", no) is yes then
+            give back {ok: yes, code: "", lock: lg_inspected.lock, message: ""}
+        end
+        if lg_inspected.stale is yes then
+            give back {ok: yes, code: "", lock: lg_inspected.lock, stale: yes, message: ""}
+        end
+        if lock_is_mine(lg_inspected.lock, lg_owner) is yes then
+            give back {ok: yes, code: "", lock: lg_inspected.lock, message: ""}
+        end
+        give back {ok: no, code: "lock_contention", lock: lg_inspected.lock, message: "Repository is locked by " + lg_lock_owner + " (pid " + to_text(lg_pid) + "); retry after the holder finishes or remove a stale lock."}
+    end
+
+    to lock_release(lr_store, lr_token)
+        set lr_loaded to lock_load(lr_store)
+        if lr_loaded.ok is no then
+            give back {ok: no, code: "lock_read_failed", released: no, message: lr_loaded.message}
+        end
+        if lr_loaded.locked is no then
+            give back {ok: yes, code: "", released: no, message: ""}
+        end
+        if not is_text(lr_token) or lr_token is "" then
+            give back {ok: no, code: "lock_contention", released: no, message: "A non-empty lock token is required to release a lock."}
+        end
+        if lr_loaded.malformed is yes or not is_record(lr_loaded.lock) then
+            give back {ok: no, code: "lock_contention", released: no, message: "Lock has no token; use lock_force_release only after confirming no writer is active."}
+        end
+        if lr_loaded.lock.token is nothing or not is_text(lr_loaded.lock.token) or lr_loaded.lock.token is "" then
+            give back {ok: no, code: "lock_contention", released: no, message: "Lock has no token; use lock_force_release only after confirming no writer is active."}
+        end
+        if secure_text_equal(lr_loaded.lock.token, lr_token) is no then
+            give back {ok: no, code: "lock_contention", released: no, message: "Refusing to release a lock held by another writer."}
+        end
+        // Serialize release with lock reclamation using the same exclusive
+        // token-keyed guard.  Re-check the token while holding the guard and
+        // only then delete the lock, so a stale/forced reclaim that replaced
+        // LOCK_KEY cannot make the old holder erase the new owner's lock.
+        set lr_guard_key to LOCK_KEY + ".pending-" + slice_hex(hash.sha256("app-restic:lock-reclaim:" + lr_token), 0, 8)
+        set lr_remote_ok to yes
+        set lr_remote_msg to ""
+        set lr_guard to store_put_exclusive(lr_store, lr_guard_key, "release:" + lr_token)
+        if result_locally_failed(lr_guard) then
+            give back {ok: no, code: "lock_contention", released: no, message: "Cannot acquire token-guarded lock release claim; another writer may be reclaiming the lock. " + lr_guard.message}
+        end
+        if lr_guard.remote_ok is no then
+            set lr_remote_ok to no
+            set lr_remote_msg to lr_guard.message
+        end
+        set lr_recheck to lock_load(lr_store)
+        if lr_recheck.ok is no then
+            set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
+            give back {ok: no, code: "lock_release_failed", released: no, message: lr_recheck.message}
+        end
+        if lr_recheck.locked is no then
+            set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
+            if result_locally_failed(lr_guard_cleanup) then
+                give back {ok: no, code: "lock_release_failed", released: no, message: "Lock was already released but reclaim guard cleanup failed: " + lr_guard_cleanup.message}
+            end
+            if lr_guard_cleanup.remote_ok is no then
+                set lr_remote_ok to no
+                set lr_remote_msg to lr_guard_cleanup.message
+            end
+            if lr_remote_ok is no then
+                give back {ok: no, partial: yes, local_ok: yes, code: "", released: no, remote_ok: no, degraded: yes, message: "Remote lock cleanup failed; local mirror updated. " + lr_remote_msg}
+            end
+            give back {ok: yes, code: "", released: no, message: ""}
+        end
+        if lr_recheck.malformed is yes or not is_record(lr_recheck.lock) then
+            set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
+            give back {ok: no, code: "lock_contention", released: no, message: "Lock became malformed during release; use lock_force_release only after confirming no writer is active."}
+        end
+        if lr_recheck.lock.token is nothing or not is_text(lr_recheck.lock.token) or secure_text_equal(lr_recheck.lock.token, lr_token) is no then
+            set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
+            give back {ok: no, code: "lock_contention", released: no, message: "Lock changed to another writer during release."}
+        end
+        set lr_deleted to store_delete(lr_store, LOCK_KEY)
+        set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
+        if result_locally_failed(lr_deleted) then
+            give back {ok: no, code: "lock_release_failed", released: no, message: lr_deleted.message}
+        end
+        if lr_deleted.remote_ok is no then
+            set lr_remote_ok to no
+            set lr_remote_msg to lr_deleted.message
+        end
+        if result_locally_failed(lr_guard_cleanup) then
+            give back {ok: no, code: "lock_release_failed", released: yes, message: "Lock released but reclaim guard cleanup failed: " + lr_guard_cleanup.message}
+        end
+        if lr_guard_cleanup.remote_ok is no then
+            set lr_remote_ok to no
+            set lr_remote_msg to lr_guard_cleanup.message
+        end
+        if lr_remote_ok is no then
+            give back {ok: no, partial: yes, local_ok: yes, code: "", released: yes, remote_ok: no, degraded: yes, message: "Remote lock delete failed; local mirror updated. " + lr_remote_msg}
+        end
+        give back {ok: yes, code: "", released: yes, message: ""}
+    end
+
+    to lock_acquire_with_token(la_store, la_options, la_supplied_token)
+        if not is_record(la_store) then
+            give back {ok: no, code: "invalid_argument", lock: nothing, message: "Repository store is malformed."}
+        end
+        if la_store.kind is "remote" then
+            if la_store.mirror is nothing then
+                give back {ok: no, code: "lock_write_failed", lock: nothing, message: "Remote store does not support atomic conditional lock acquisition; refusing lock."}
+            end
+        end
+        if not is_text(la_supplied_token) then
+            give back {ok: no, code: "csprng_unavailable", lock: nothing, message: "Cannot generate a valid lock token from the OS CSPRNG; refusing to acquire the repository lock."}
+        end
+        if la_supplied_token is "" or length(la_supplied_token) > 128 or is_hex_text(la_supplied_token, 32) is no then
+            give back {ok: no, code: "csprng_unavailable", lock: nothing, message: "Cannot generate a valid lock token from the OS CSPRNG; refusing to acquire the repository lock."}
+        end
+        set la_inspected to lock_inspect(la_store, la_options)
+        if la_inspected.ok is no then
+            set la_code to "lock_read_failed"
+            if la_inspected.code is not "" then
+                set la_code to la_inspected.code
+            end
+            give back {ok: no, code: la_code, lock: la_inspected.lock, message: la_inspected.message}
+        end
+        if la_inspected.locked is yes then
+            if la_inspected.malformed is yes then
+                give back {ok: no, code: "lock_contention", lock: la_inspected.lock, message: "Repository lock file is malformed; remove it only after confirming no writer is active."}
+            end
+            set la_owner to to_text(option_get(la_options, "owner", current_owner()))
+            set la_pid to 0
+            if la_inspected.lock.pid is not nothing and finite_integer(la_inspected.lock.pid) is yes then
+                set la_pid to floor(la_inspected.lock.pid)
+            end
+            set la_lock_owner to ""
+            if la_inspected.lock.owner is not nothing then
+                set la_lock_owner to to_text(la_inspected.lock.owner)
+            end
+            set la_mine to lock_is_mine(la_inspected.lock, la_owner)
+            if la_inspected.stale is no and la_mine is no and option_get(la_options, "force", no) is no then
+                give back {ok: no, code: "lock_contention", lock: la_inspected.lock, message: "Repository is locked by " + la_lock_owner + " (pid " + to_text(la_pid) + "); retry after the holder finishes or remove a stale lock."}
+            end
+            if la_mine is yes and la_inspected.lock.token is not nothing then
+                give back {ok: yes, code: "", token: la_inspected.lock.token, lock: la_inspected.lock, stolen: no, message: ""}
+            end
+        end
+        set la_remote_ok to yes
+        set la_remote_msg to ""
+        set la_token to la_supplied_token
+        set la_record to {version: FORMAT_VERSION, owner: to_text(option_get(la_options, "owner", current_owner())), pid: current_pid(), host: current_host(), time: time.now().seconds, token: la_token, note: to_text(option_get(la_options, "note", "")), start_time: current_process_start_time()}
+        if la_inspected.locked is yes then
+            // Serialize stale/forced lock replacement with an exclusive
+            // reclaim guard keyed by the observed token. Concurrent reclaimers
+            // share the same guard, and no delete happens before the guard is
+            // held. The lock is re-inspected after acquiring the guard so a
+            // newly acquired lock is never deleted by mistake.
+            set la_expected_token to ""
+            if is_record(la_inspected.lock) then
+                if la_inspected.lock.token is not nothing then
+                    set la_expected_token to to_text(la_inspected.lock.token)
+                end
+            end
+            set la_guard_key to LOCK_KEY + ".pending-" + slice_hex(hash.sha256("app-restic:lock-reclaim:" + la_expected_token), 0, 8)
+            set la_guard to store_put_exclusive(la_store, la_guard_key, la_token)
+            if result_locally_failed(la_guard) then
+                set la_guard_retry to lock_inspect(la_store, la_options)
+                if la_guard_retry.locked is yes then
+                    give back {ok: no, code: "lock_contention", lock: la_guard_retry.lock, message: "Another writer acquired the repository lock concurrently."}
+                end
+                give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_guard.message}
+            end
+            if la_guard.remote_ok is no then
+                set la_remote_ok to no
+                set la_remote_msg to la_guard.message
+            end
+            set la_recheck to lock_inspect(la_store, la_options)
+            set la_abort_guard to no
+            if la_recheck.locked is yes then
+                if la_recheck.malformed is yes then
+                    set la_abort_guard to yes
+                else if is_record(la_recheck.lock) is no then
+                    set la_abort_guard to yes
+                else if la_recheck.lock.token is nothing then
+                    set la_abort_guard to yes
+                else if secure_text_equal(to_text(la_recheck.lock.token), la_expected_token) is no then
+                    set la_abort_guard to yes
+                else if la_recheck.stale is no and option_get(la_options, "force", no) is no then
+                    set la_abort_guard to yes
+                end
+            end
+            if la_abort_guard is yes then
+                set la_guard_cleanup to store_delete(la_store, la_guard_key)
+                give back {ok: no, code: "lock_contention", lock: la_recheck.lock, message: "Another writer acquired the repository lock concurrently."}
+            end
+            if la_recheck.locked is yes then
+                set la_removed to store_delete(la_store, LOCK_KEY)
+                if result_locally_failed(la_removed) then
+                    set la_guard_cleanup to store_delete(la_store, la_guard_key)
+                    give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_removed.message}
+                end
+                if la_removed.remote_ok is no then
+                    set la_remote_ok to no
+                    set la_remote_msg to la_removed.message
+                end
+            end
+            set la_written to store_put_exclusive(la_store, LOCK_KEY, json.stringify(la_record))
+            if result_locally_failed(la_written) then
+                set la_guard_cleanup to store_delete(la_store, la_guard_key)
+                set la_retry_inspect to lock_inspect(la_store, la_options)
+                if la_retry_inspect.locked is yes then
+                    give back {ok: no, code: "lock_contention", lock: la_retry_inspect.lock, message: "Another writer acquired the repository lock concurrently."}
+                end
+                give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_written.message}
+            end
+            if la_written.remote_ok is no then
+                set la_remote_ok to no
+                set la_remote_msg to la_written.message
+            end
+            set la_guard_deleted to store_delete(la_store, la_guard_key)
+            if result_locally_failed(la_guard_deleted) then
+                set la_rollback to lock_release(la_store, la_token)
+                give back {ok: no, code: "lock_write_failed", lock: la_record, message: "Lock acquired but reclaim guard cleanup failed: " + la_guard_deleted.message}
+            end
+            if la_guard_deleted.remote_ok is no then
+                set la_remote_ok to no
+                set la_remote_msg to la_guard_deleted.message
+            end
+        else
+            set la_written to store_put_exclusive(la_store, LOCK_KEY, json.stringify(la_record))
+            if result_locally_failed(la_written) then
+                set la_retry_inspect to lock_inspect(la_store, la_options)
+                if la_retry_inspect.locked is yes then
+                    give back {ok: no, code: "lock_contention", lock: la_retry_inspect.lock, message: "Another writer acquired the repository lock concurrently."}
+                end
+                give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_written.message}
+            end
+            if la_written.remote_ok is no then
+                set la_remote_ok to no
+                set la_remote_msg to la_written.message
+            end
+        end
+        set la_verify to lock_load(la_store)
+        set la_verify_ok to yes
+        if la_verify.locked is no or la_verify.malformed is yes then
+            set la_verify_ok to no
+        else if is_record(la_verify.lock) is no then
+            set la_verify_ok to no
+        else if la_verify.lock.token is nothing then
+            set la_verify_ok to no
+        else if secure_text_equal(to_text(la_verify.lock.token), la_token) is no then
+            set la_verify_ok to no
+        end
+        if la_verify_ok is no then
+            give back {ok: no, code: "lock_contention", lock: la_verify.lock, message: "Another writer acquired the repository lock concurrently."}
+        end
+        if la_remote_ok is no then
+            give back {ok: no, partial: yes, local_ok: yes, code: "", token: la_token, lock: la_record, stolen: la_inspected.locked, remote_ok: no, degraded: yes, message: "Remote lock write failed; local mirror updated. " + la_remote_msg}
+        end
+        give back {ok: yes, code: "", token: la_token, lock: la_record, stolen: la_inspected.locked, message: ""}
+    end
+
+    to lock_acquire(la_store, la_options)
+        set la_generated_token to random_hex(32)
+        give back lock_acquire_with_token(la_store, la_options, la_generated_token)
+    end
+
+    to lock_force_release(lfr_store)
+        set lfr_deleted to store_delete(lfr_store, LOCK_KEY)
+        give back lfr_deleted
+    end
+
+    // Acquire a lock unless this process already owns it.  Mutating operations
+    // use this so direct API callers get real mutual exclusion, while callers
+    // that already hold the lock (for example the CLI) keep their outer lock.
+    to lock_enter(le_store, le_options)
+        set le_owner to to_text(option_get(le_options, "owner", current_owner()))
+        set le_inspected to lock_inspect(le_store, le_options)
+        if le_inspected.ok is no then
+            set le_code to "lock_read_failed"
+            if le_inspected.code is not "" then
+                set le_code to le_inspected.code
+            end
+            give back {ok: no, acquired: no, token: "", lock: le_inspected.lock, code: le_code, message: le_inspected.message}
+        end
+        if le_inspected.locked is yes and le_inspected.malformed is no then
+            if lock_is_mine(le_inspected.lock, le_owner) is yes then
+                set le_token to ""
+                if le_inspected.lock.token is not nothing then
+                    set le_token to to_text(le_inspected.lock.token)
+                end
+                give back {ok: yes, acquired: no, token: le_token, lock: le_inspected.lock, code: "", message: ""}
+            end
+        end
+        set le_acquired to lock_acquire(le_store, le_options)
+        if result_locally_failed(le_acquired) then
+            give back {ok: no, acquired: no, token: "", lock: le_acquired.lock, code: le_acquired.code, message: le_acquired.message}
+        end
+        if le_acquired.remote_ok is no then
+            give back {ok: no, partial: yes, local_ok: yes, acquired: yes, token: le_acquired.token, lock: le_acquired.lock, code: "", remote_ok: no, degraded: yes, message: le_acquired.message}
+        end
+        give back {ok: yes, acquired: yes, token: le_acquired.token, lock: le_acquired.lock, code: "", message: ""}
+    end
+
+    to merge_degraded(md_result, md_remote_msg)
+        if not is_record(md_result) then
+            give back md_result
+        end
+        if result_locally_failed(md_result) then
+            give back md_result
+        end
+        if md_remote_msg is nothing then
+            give back md_result
+        end
+        if is_text(md_remote_msg) and md_remote_msg is "" then
+            give back md_result
+        end
+        set md_result.ok to no
+        set md_result.partial to yes
+        set md_result.local_ok to yes
+        set md_result.remote_ok to no
+        set md_result.degraded to yes
+        if is_text(md_result.message) and md_result.message is not "" then
+            set md_result.message to md_result.message + " " + md_remote_msg
+        else
+            set md_result.message to md_remote_msg
+        end
+        give back md_result
+    end
+
+    to lock_leave(ll_store, ll_entry)
+        if ll_entry is nothing then
+            give back {ok: yes, code: "", message: ""}
+        end
+        if ll_entry.acquired is not yes then
+            give back {ok: yes, code: "", message: ""}
+        end
+        give back lock_release(ll_store, ll_entry.token)
+    end
+
     to commit_remote_degraded(cm_results, cm_has_remote_failure)
         // helper is intentionally small; callers inspect remote_ok inline
         give back cm_has_remote_failure
     end
 
-    to commit_index_retire(ci_repo, ci_retired_pack_ids)
+    to commit_index_retire_unlocked(ci_repo, ci_retired_pack_ids)
         if not is_record(ci_repo) then
             give back {ok: no, code: "invalid_argument", message: "Repository record is malformed."}
         end
@@ -3728,7 +4870,7 @@ module AppRestic
             end
             set ci_text to json.stringify(ci_norm)
             set ci_pending to store_put_atomic(ci_repo.store, INDEX_PENDING_KEY, ci_text)
-            if ci_pending.ok is no then
+            if result_locally_failed(ci_pending) then
                 give back {ok: no, code: "index_write_failed", message: ci_pending.message}
             end
             if ci_pending.remote_ok is no then
@@ -3736,9 +4878,9 @@ module AppRestic
                 set ci_remote_msg to ci_pending.message
             end
             set ci_written to store_put_atomic(ci_repo.store, INDEX_KEY, ci_text)
-            if ci_written.ok is no then
+            if result_locally_failed(ci_written) then
                 set ci_cleanup to store_delete(ci_repo.store, INDEX_PENDING_KEY)
-                if ci_cleanup.ok is no then
+                if result_locally_failed(ci_cleanup) then
                     give back {ok: no, code: "index_write_failed", message: ci_written.message + " Pending journal cleanup also failed: " + ci_cleanup.message}
                 end
                 give back {ok: no, code: "index_write_failed", message: ci_written.message}
@@ -3754,7 +4896,7 @@ module AppRestic
                 set ci_repo.index_base_checksum to index_digest(ci_norm)
                 set ci_base_updated to update_repo_base(ci_repo, "index", index_digest(ci_norm))
                 set ci_deleted to store_delete(ci_repo.store, INDEX_PENDING_KEY)
-                if ci_deleted.ok is no then
+                if result_locally_failed(ci_deleted) then
                     give back {ok: no, code: "index_pending_delete_failed", message: "Index committed but pending journal cleanup failed: " + ci_deleted.message}
                 end
                 if ci_deleted.remote_ok is no then
@@ -3762,12 +4904,12 @@ module AppRestic
                     set ci_remote_msg to ci_deleted.message
                 end
                 if ci_remote_ok is no then
-                    give back {ok: yes, generation: ci_norm.generation, code: "", repo: ci_repo, index: ci_norm, checksum: index_digest(ci_norm), remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + ci_remote_msg}
+                    give back {ok: no, partial: yes, local_ok: yes, generation: ci_norm.generation, code: "", repo: ci_repo, index: ci_norm, checksum: index_digest(ci_norm), remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + ci_remote_msg}
                 end
                 give back {ok: yes, generation: ci_norm.generation, code: "", repo: ci_repo, index: ci_norm, checksum: index_digest(ci_norm), remote_ok: yes, message: ""}
             end
             set ci_conflict_cleanup to store_delete(ci_repo.store, INDEX_PENDING_KEY)
-            if ci_conflict_cleanup.ok is no then
+            if result_locally_failed(ci_conflict_cleanup) then
                 give back {ok: no, code: "index_pending_delete_failed", message: "Concurrent index write detected and pending journal cleanup failed: " + ci_conflict_cleanup.message}
             end
             set ci_attempt to ci_attempt + 1
@@ -3775,15 +4917,7 @@ module AppRestic
         give back {ok: no, code: "index_conflict", message: "Repository index changed concurrently and could not be merged safely."}
     end
 
-    to commit_index(ci_repo)
-        give back commit_index_retire(ci_repo, [])
-    end
-
-    to save_index(si_repo)
-        give back commit_index(si_repo)
-    end
-
-    to commit_index_exact(cix_repo)
+    to commit_index_exact_unlocked(cix_repo)
         if not is_record(cix_repo) then
             give back {ok: no, code: "invalid_argument", message: "Repository record is malformed."}
         end
@@ -3812,7 +4946,7 @@ module AppRestic
         end
         set cix_text to json.stringify(cix_norm)
         set cix_pending to store_put_atomic(cix_repo.store, INDEX_PENDING_KEY, cix_text)
-        if cix_pending.ok is no then
+        if result_locally_failed(cix_pending) then
             give back {ok: no, code: "index_write_failed", message: cix_pending.message}
         end
         set cix_remote_ok to yes
@@ -3822,9 +4956,9 @@ module AppRestic
             set cix_remote_msg to cix_pending.message
         end
         set cix_written to store_put_atomic(cix_repo.store, INDEX_KEY, cix_text)
-        if cix_written.ok is no then
+        if result_locally_failed(cix_written) then
             set cix_cleanup to store_delete(cix_repo.store, INDEX_PENDING_KEY)
-            if cix_cleanup.ok is no then
+            if result_locally_failed(cix_cleanup) then
                 give back {ok: no, code: "index_write_failed", message: cix_written.message + " Pending journal cleanup also failed: " + cix_cleanup.message}
             end
             give back {ok: no, code: "index_write_failed", message: cix_written.message}
@@ -3836,7 +4970,7 @@ module AppRestic
         set cix_readback to store_get(cix_repo.store, INDEX_KEY)
         if cix_readback.ok is no or cix_readback.found is no or cix_readback.text is not cix_text then
             set cix_conflict_cleanup to store_delete(cix_repo.store, INDEX_PENDING_KEY)
-            if cix_conflict_cleanup.ok is no then
+            if result_locally_failed(cix_conflict_cleanup) then
                 give back {ok: no, code: "index_pending_delete_failed", message: "Concurrent index write detected and pending journal cleanup failed: " + cix_conflict_cleanup.message}
             end
             give back {ok: no, code: "index_conflict", message: "Repository index changed concurrently during exact commit."}
@@ -3846,7 +4980,7 @@ module AppRestic
         set cix_repo.index_base_checksum to index_digest(cix_norm)
         set cix_base_updated to update_repo_base(cix_repo, "index", index_digest(cix_norm))
         set cix_deleted to store_delete(cix_repo.store, INDEX_PENDING_KEY)
-        if cix_deleted.ok is no then
+        if result_locally_failed(cix_deleted) then
             give back {ok: no, code: "index_pending_delete_failed", message: "Index committed but pending journal cleanup failed: " + cix_deleted.message}
         end
         if cix_deleted.remote_ok is no then
@@ -3854,12 +4988,12 @@ module AppRestic
             set cix_remote_msg to cix_deleted.message
         end
         if cix_remote_ok is no then
-            give back {ok: yes, generation: cix_norm.generation, code: "", repo: cix_repo, index: cix_norm, checksum: index_digest(cix_norm), remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + cix_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, generation: cix_norm.generation, code: "", repo: cix_repo, index: cix_norm, checksum: index_digest(cix_norm), remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + cix_remote_msg}
         end
         give back {ok: yes, generation: cix_norm.generation, code: "", repo: cix_repo, index: cix_norm, checksum: index_digest(cix_norm), remote_ok: yes, message: ""}
     end
 
-    to commit_snapshots_exact(csx_repo)
+    to commit_snapshots_exact_unlocked(csx_repo)
         if not is_record(csx_repo) then
             give back {ok: no, code: "invalid_argument", message: "Repository record is malformed."}
         end
@@ -3894,7 +5028,7 @@ module AppRestic
         end
         set csx_text to json.stringify(csx_norm)
         set csx_pending to store_put_atomic(csx_repo.store, SNAPSHOTS_PENDING_KEY, csx_text)
-        if csx_pending.ok is no then
+        if result_locally_failed(csx_pending) then
             give back {ok: no, code: "snapshots_write_failed", message: csx_pending.message}
         end
         set csx_remote_ok to yes
@@ -3904,9 +5038,9 @@ module AppRestic
             set csx_remote_msg to csx_pending.message
         end
         set csx_written to store_put_atomic(csx_repo.store, SNAPSHOTS_KEY, csx_text)
-        if csx_written.ok is no then
+        if result_locally_failed(csx_written) then
             set csx_cleanup to store_delete(csx_repo.store, SNAPSHOTS_PENDING_KEY)
-            if csx_cleanup.ok is no then
+            if result_locally_failed(csx_cleanup) then
                 give back {ok: no, code: "snapshots_write_failed", message: csx_written.message + " Pending journal cleanup also failed: " + csx_cleanup.message}
             end
             give back {ok: no, code: "snapshots_write_failed", message: csx_written.message}
@@ -3918,7 +5052,7 @@ module AppRestic
         set csx_readback to store_get(csx_repo.store, SNAPSHOTS_KEY)
         if csx_readback.ok is no or csx_readback.found is no or csx_readback.text is not csx_text then
             set csx_conflict_cleanup to store_delete(csx_repo.store, SNAPSHOTS_PENDING_KEY)
-            if csx_conflict_cleanup.ok is no then
+            if result_locally_failed(csx_conflict_cleanup) then
                 give back {ok: no, code: "snapshots_pending_delete_failed", message: "Concurrent snapshot list write detected and pending journal cleanup failed: " + csx_conflict_cleanup.message}
             end
             give back {ok: no, code: "snapshots_conflict", message: "Snapshot list changed concurrently during exact commit."}
@@ -3927,7 +5061,7 @@ module AppRestic
         set csx_repo.snapshots_base_checksum to snapshots_digest(csx_norm.ids)
         set csx_base_updated to update_repo_base(csx_repo, "snapshots", snapshots_digest(csx_norm.ids))
         set csx_deleted to store_delete(csx_repo.store, SNAPSHOTS_PENDING_KEY)
-        if csx_deleted.ok is no then
+        if result_locally_failed(csx_deleted) then
             give back {ok: no, code: "snapshots_pending_delete_failed", message: "Snapshot list committed but pending journal cleanup failed: " + csx_deleted.message}
         end
         if csx_deleted.remote_ok is no then
@@ -3935,12 +5069,12 @@ module AppRestic
             set csx_remote_msg to csx_deleted.message
         end
         if csx_remote_ok is no then
-            give back {ok: yes, code: "", repo: csx_repo, snapshots: csx_norm, checksum: snapshots_digest(csx_norm.ids), remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + csx_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", repo: csx_repo, snapshots: csx_norm, checksum: snapshots_digest(csx_norm.ids), remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + csx_remote_msg}
         end
         give back {ok: yes, code: "", repo: csx_repo, snapshots: csx_norm, checksum: snapshots_digest(csx_norm.ids), remote_ok: yes, message: ""}
     end
 
-    to commit_snapshots(cs_repo)
+    to commit_snapshots_unlocked(cs_repo)
         if not is_record(cs_repo) or not is_record(cs_repo.store) then
             give back {ok: no, code: "invalid_argument", message: "Repository record is malformed."}
         end
@@ -3986,7 +5120,7 @@ module AppRestic
             end
             set cs_text to json.stringify(cs_norm)
             set cs_pending to store_put_atomic(cs_repo.store, SNAPSHOTS_PENDING_KEY, cs_text)
-            if cs_pending.ok is no then
+            if result_locally_failed(cs_pending) then
                 give back {ok: no, code: "snapshots_write_failed", message: cs_pending.message}
             end
             set cs_remote_ok to yes
@@ -3996,9 +5130,9 @@ module AppRestic
                 set cs_remote_msg to cs_pending.message
             end
             set cs_written to store_put_atomic(cs_repo.store, SNAPSHOTS_KEY, cs_text)
-            if cs_written.ok is no then
+            if result_locally_failed(cs_written) then
                 set cs_cleanup to store_delete(cs_repo.store, SNAPSHOTS_PENDING_KEY)
-                if cs_cleanup.ok is no then
+                if result_locally_failed(cs_cleanup) then
                     give back {ok: no, code: "snapshots_write_failed", message: cs_written.message + " Pending journal cleanup also failed: " + cs_cleanup.message}
                 end
                 give back {ok: no, code: "snapshots_write_failed", message: cs_written.message}
@@ -4013,7 +5147,7 @@ module AppRestic
                 set cs_repo.snapshots_base_checksum to snapshots_digest(cs_norm.ids)
                 set cs_base_updated to update_repo_base(cs_repo, "snapshots", snapshots_digest(cs_norm.ids))
                 set cs_deleted to store_delete(cs_repo.store, SNAPSHOTS_PENDING_KEY)
-                if cs_deleted.ok is no then
+                if result_locally_failed(cs_deleted) then
                     give back {ok: no, code: "snapshots_pending_delete_failed", message: "Snapshot list committed but pending journal cleanup failed: " + cs_deleted.message}
                 end
                 if cs_deleted.remote_ok is no then
@@ -4021,17 +5155,138 @@ module AppRestic
                     set cs_remote_msg to cs_deleted.message
                 end
                 if cs_remote_ok is no then
-                    give back {ok: yes, code: "", repo: cs_repo, snapshots: cs_norm, checksum: snapshots_digest(cs_norm.ids), remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + cs_remote_msg}
+                    give back {ok: no, partial: yes, local_ok: yes, code: "", repo: cs_repo, snapshots: cs_norm, checksum: snapshots_digest(cs_norm.ids), remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + cs_remote_msg}
                 end
                 give back {ok: yes, code: "", repo: cs_repo, snapshots: cs_norm, checksum: snapshots_digest(cs_norm.ids), remote_ok: yes, message: ""}
             end
             set cs_conflict_cleanup to store_delete(cs_repo.store, SNAPSHOTS_PENDING_KEY)
-            if cs_conflict_cleanup.ok is no then
+            if result_locally_failed(cs_conflict_cleanup) then
                 give back {ok: no, code: "snapshots_pending_delete_failed", message: "Concurrent snapshot list write detected and pending journal cleanup failed: " + cs_conflict_cleanup.message}
             end
             set cs_attempt to cs_attempt + 1
         end
         give back {ok: no, code: "snapshots_conflict", message: "Snapshot list changed concurrently and could not be merged safely."}
+    end
+
+    to commit_lock_begin(cl_repo)
+        if not is_record(cl_repo) then
+            give back {entry: nothing, result: nothing}
+        end
+        if not is_record(cl_repo.store) then
+            give back {entry: nothing, result: nothing}
+        end
+        if valid_master_hex(cl_repo.master_key) is no then
+            give back {entry: nothing, result: nothing}
+        end
+        set cl_owner to current_owner()
+        if cl_repo._lock_owner is not nothing and is_text(cl_repo._lock_owner) then
+            set cl_owner to cl_repo._lock_owner
+        end
+        set cl_entry to lock_enter(cl_repo.store, {owner: cl_owner, stale_seconds: DEFAULT_LOCK_STALE_SECONDS, force: no})
+        if result_locally_failed(cl_entry) then
+            set cl_code to "lock_contention"
+            if cl_entry.code is not nothing and is_text(cl_entry.code) and cl_entry.code is not "" then
+                set cl_code to cl_entry.code
+            end
+            give back {entry: nothing, result: {ok: no, code: cl_code, message: cl_entry.message}}
+        end
+        give back {entry: cl_entry, result: nothing}
+    end
+
+    to commit_lock_finish(cl_result, cl_store, cl_entry)
+        if cl_entry is nothing then
+            give back cl_result
+        end
+        if cl_entry.acquired is not yes then
+            give back cl_result
+        end
+        set cl_release to lock_release(cl_store, cl_entry.token)
+        if result_locally_failed(cl_release) then
+            set cl_msg to "Repository lock release failed: " + cl_release.message
+            if is_record(cl_result) and result_locally_failed(cl_result) then
+                if is_text(cl_result.message) and cl_result.message is not "" then
+                    set cl_result.message to cl_result.message + " " + cl_msg
+                else
+                    set cl_result.message to cl_msg
+                end
+                give back cl_result
+            end
+            if is_record(cl_result) and is_text(cl_result.message) and cl_result.message is not "" then
+                set cl_msg to cl_result.message + " " + cl_msg
+            end
+            give back {ok: no, code: "lock_release_failed", message: cl_msg}
+        end
+        if cl_release.remote_ok is no and is_record(cl_result) then
+            if result_locally_ok(cl_result) then
+                set cl_result.ok to no
+                set cl_result.partial to yes
+                set cl_result.local_ok to yes
+                set cl_result.remote_ok to no
+                set cl_result.degraded to yes
+                if is_text(cl_result.message) and cl_result.message is not "" then
+                    set cl_result.message to cl_result.message + " " + cl_release.message
+                else
+                    set cl_result.message to cl_release.message
+                end
+            end
+        end
+        give back cl_result
+    end
+
+    to commit_index_retire(ci_repo, ci_retired_pack_ids)
+        set ci_lock_begin to commit_lock_begin(ci_repo)
+        if ci_lock_begin.result is not nothing then
+            give back ci_lock_begin.result
+        end
+        set ci_result to commit_index_retire_unlocked(ci_repo, ci_retired_pack_ids)
+        if ci_lock_begin.entry is nothing then
+            give back ci_result
+        end
+        give back commit_lock_finish(ci_result, ci_repo.store, ci_lock_begin.entry)
+    end
+
+    to commit_index_exact(cix_repo)
+        set cix_lock_begin to commit_lock_begin(cix_repo)
+        if cix_lock_begin.result is not nothing then
+            give back cix_lock_begin.result
+        end
+        set cix_result to commit_index_exact_unlocked(cix_repo)
+        if cix_lock_begin.entry is nothing then
+            give back cix_result
+        end
+        give back commit_lock_finish(cix_result, cix_repo.store, cix_lock_begin.entry)
+    end
+
+    to commit_snapshots_exact(csx_repo)
+        set csx_lock_begin to commit_lock_begin(csx_repo)
+        if csx_lock_begin.result is not nothing then
+            give back csx_lock_begin.result
+        end
+        set csx_result to commit_snapshots_exact_unlocked(csx_repo)
+        if csx_lock_begin.entry is nothing then
+            give back csx_result
+        end
+        give back commit_lock_finish(csx_result, csx_repo.store, csx_lock_begin.entry)
+    end
+
+    to commit_snapshots(cs_repo)
+        set cs_lock_begin to commit_lock_begin(cs_repo)
+        if cs_lock_begin.result is not nothing then
+            give back cs_lock_begin.result
+        end
+        set cs_result to commit_snapshots_unlocked(cs_repo)
+        if cs_lock_begin.entry is nothing then
+            give back cs_result
+        end
+        give back commit_lock_finish(cs_result, cs_repo.store, cs_lock_begin.entry)
+    end
+
+    to commit_index(ci_repo)
+        give back commit_index_retire(ci_repo, [])
+    end
+
+    to save_index(si_repo)
+        give back commit_index(si_repo)
     end
 
     to save_snapshots(ss_repo)
@@ -4079,7 +5334,14 @@ module AppRestic
         if opr_config.repo_id is not nothing and opr_config.repo_id is not "" and is_hex_text(opr_config.repo_id, 32) is no then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository id is malformed."}
         end
-        set opr_kek to derive_key(opr_password, opr_config.salt, opr_config.iterations)
+        if opr_config.iterations < MIN_PRODUCTION_ITERATIONS then
+            // Legacy repositories and explicit test repositories may have
+            // weak iteration counts; opening must still derive their config
+            // keys while production init/derive never create weak configs.
+            set opr_kek to derive_key_test(opr_password, opr_config.salt, opr_config.iterations)
+        else
+            set opr_kek to derive_key(opr_password, opr_config.salt, opr_config.iterations)
+        end
         if opr_kek is "" then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository key derivation parameters are invalid."}
         end
@@ -4115,6 +5377,9 @@ module AppRestic
             give back {ok: no, repo: nothing, code: opr_loaded_snapshots.code, message: opr_loaded_snapshots.message}
         end
         set opr_base_id to new_repo_base_token()
+        if not is_text(opr_base_id) or opr_base_id is "" then
+            give back {ok: no, repo: nothing, code: "csprng_unavailable", message: "Cannot generate repository handle token from the OS CSPRNG."}
+        end
         set opr_repo to {store: opr_store, config: opr_config, master_key: opr_opened.value, index: opr_loaded_index.index, snapshots: opr_loaded_snapshots.snapshots, index_base_generation: index_generation(opr_loaded_index.index), index_base_checksum: index_digest(opr_loaded_index.index), snapshots_base_checksum: snapshots_digest(opr_loaded_snapshots.snapshots.ids), _base_id: opr_base_id}
         set opr_repo to register_repo_base(opr_repo, index_digest(opr_loaded_index.index), snapshots_digest(opr_loaded_snapshots.snapshots.ids))
         give back {ok: yes, repo: opr_repo, code: "", message: ""}
@@ -4132,13 +5397,61 @@ module AppRestic
         set rr_errors to []
         set rr_remote_ok to yes
         set rr_remote_msg to ""
+        set rr_upload_meta_ids to collections.defaultdict(no)
+        for each rr_meta_key in rr_listed.keys
+            set rr_meta_base to rr_meta_key
+            if is_repo_pending_key(rr_meta_key) is yes and is_repo_owned_key(rr_meta_key) is yes then
+                if length(rr_meta_key) >= 18 then
+                    if text.slice(rr_meta_key, length(rr_meta_key) - 17, 9) is ".pending-" then
+                        set rr_meta_base to text.slice(rr_meta_key, 0, length(rr_meta_key) - 17)
+                    end
+                end
+            end
+            if starts_with(rr_meta_base, UPLOAD_META_PREFIX) then
+                set rr_meta_id to text.slice(rr_meta_base, length(UPLOAD_META_PREFIX), length(rr_meta_base) - length(UPLOAD_META_PREFIX))
+                if is_safe_component(rr_meta_id) then
+                    set rr_upload_meta_ids to collections.put(rr_upload_meta_ids, rr_meta_id, yes)
+                end
+            end
+        end
         for each rr_key in rr_listed.keys
-            if is_repo_owned_key(rr_key) is yes then
+            set rr_owned to is_repo_owned_key(rr_key)
+            if rr_owned is yes then
+                set rr_key_base to rr_key
+                if is_repo_pending_key(rr_key) is yes and length(rr_key) >= 18 then
+                    if text.slice(rr_key, length(rr_key) - 17, 9) is ".pending-" then
+                        set rr_key_base to text.slice(rr_key, 0, length(rr_key) - 17)
+                    end
+                end
+                if starts_with(rr_key_base, UPLOAD_PART_PREFIX) then
+                    // Only remove upload parts associated with an upload
+                    // journal present in this repository; otherwise an
+                    // unrelated user file named upload-part-*-N survives.
+                    set rr_part_rest to text.slice(rr_key_base, length(UPLOAD_PART_PREFIX), length(rr_key_base) - length(UPLOAD_PART_PREFIX))
+                    set rr_part_sep to -1
+                    set rr_part_i to 0
+                    while rr_part_i < length(rr_part_rest)
+                        if text.slice(rr_part_rest, rr_part_i, 1) is "-" then
+                            set rr_part_sep to rr_part_i
+                        end
+                        set rr_part_i to rr_part_i + 1
+                    end
+                    if rr_part_sep <= 0 then
+                        set rr_owned to no
+                    else
+                        set rr_part_id to text.slice(rr_part_rest, 0, rr_part_sep)
+                        if collections.get(rr_upload_meta_ids, rr_part_id).value is no then
+                            set rr_owned to no
+                        end
+                    end
+                end
+            end
+            if rr_owned is yes then
                 set rr_deleted to store_delete(rr_store, rr_key)
-                if rr_deleted.ok is yes and rr_deleted.removed is yes then
+                if result_locally_ok(rr_deleted) and rr_deleted.removed is yes then
                     set rr_removed to rr_removed + 1
                 end
-                if rr_deleted.ok is no then
+                if result_locally_failed(rr_deleted) then
                     append("rr_errors", rr_deleted.message)
                 else if rr_deleted.remote_ok is no then
                     set rr_remote_ok to no
@@ -4150,7 +5463,7 @@ module AppRestic
             give back {ok: no, removed: rr_removed, errors: rr_errors, message: join(rr_errors, " ")}
         end
         if rr_remote_ok is no then
-            give back {ok: yes, removed: rr_removed, errors: [], remote_ok: no, degraded: yes, message: "Remote delete failed; local mirror updated. " + rr_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, removed: rr_removed, errors: [], remote_ok: no, degraded: yes, message: "Remote delete failed; local mirror updated. " + rr_remote_msg}
         end
         give back {ok: yes, removed: rr_removed, errors: [], message: ""}
     end
@@ -4304,15 +5617,18 @@ module AppRestic
         if is_valid_id(cov_chunk.id) is no then
             give back no
         end
-        set cov_read to store_get_capped(cov_store, chunk_key(cov_chunk.id), MAX_CHUNK_BYTES)
+        set cov_read to store_get_capped(cov_store, chunk_key(cov_chunk.id), MAX_CHUNK_TOKEN_CHARS)
         if cov_read.ok is no or cov_read.found is no then
             give back no
         end
-        if cov_read.oversized is yes then
+        if cov_read.oversized is yes or length(bytes.from_text(cov_read.text)) > MAX_CHUNK_TOKEN_CHARS then
             give back no
         end
         set cov_opened to open_bytes(cov_master, cov_read.text)
         if cov_opened.ok is no then
+            give back no
+        end
+        if length(cov_opened.value) > MAX_CHUNK_BYTES then
             give back no
         end
         if hash.sha256(cov_opened.value) is not cov_chunk.id then
@@ -5042,7 +6358,7 @@ module AppRestic
         set uc_remote_msg to ""
         for each uc_key in uc_keys
             set uc_deleted to store_delete(uc_store, uc_key)
-            if uc_deleted.ok is no then
+            if result_locally_failed(uc_deleted) then
                 append("uc_errors", uc_deleted.message)
             else if uc_deleted.remote_ok is no then
                 set uc_remote_ok to no
@@ -5053,7 +6369,7 @@ module AppRestic
             give back {ok: no, code: "upload_cleanup_failed", errors: uc_errors, message: "Upload cleanup failed: " + join(uc_errors, " ")}
         end
         set uc_meta_deleted to store_delete(uc_store, upload_meta_key(uc_id))
-        if uc_meta_deleted.ok is no then
+        if result_locally_failed(uc_meta_deleted) then
             append("uc_errors", uc_meta_deleted.message)
         else if uc_meta_deleted.remote_ok is no then
             set uc_remote_ok to no
@@ -5063,7 +6379,7 @@ module AppRestic
             give back {ok: no, code: "upload_cleanup_failed", errors: uc_errors, message: "Upload cleanup failed: " + join(uc_errors, " ")}
         end
         if uc_remote_ok is no then
-            give back {ok: yes, code: "", errors: [], remote_ok: no, degraded: yes, message: "Remote upload cleanup delete failed; local mirror updated. " + uc_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", errors: [], remote_ok: no, degraded: yes, message: "Remote upload cleanup delete failed; local mirror updated. " + uc_remote_msg}
         end
         give back {ok: yes, code: "", errors: [], message: ""}
     end
@@ -5162,7 +6478,7 @@ module AppRestic
         // two concurrent begins cannot overwrite each other's state. Remote
         // stores still fall back to their atomic write convention.
         set ub_written to store_put_exclusive(ub_store, ub_meta_key, ub_manifest_text)
-        if ub_written.ok is no then
+        if result_locally_failed(ub_written) then
             set ub_after to store_get_capped(ub_store, ub_meta_key, MAX_UPLOAD_META_BYTES)
             if ub_after.ok is yes and ub_after.found is yes then
                 give back {ok: no, code: "upload_conflict", upload: nothing, message: "Upload " + ub_id + " already has a journal; abort it or choose a new upload id."}
@@ -5170,7 +6486,7 @@ module AppRestic
             give back {ok: no, code: "upload_write_failed", upload: ub_manifest, message: ub_written.message}
         end
         if ub_written.remote_ok is no then
-            give back {ok: yes, code: "", upload: ub_manifest, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + ub_written.message}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", upload: ub_manifest, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + ub_written.message}
         end
         give back {ok: yes, code: "", upload: ub_manifest, message: ""}
     end
@@ -5235,11 +6551,11 @@ module AppRestic
             give back {ok: yes, wrote: no, code: "", message: ""}
         end
         set uwp_written to store_put_atomic(uwp_store, uwp_key, uwp_data)
-        if uwp_written.ok is no then
+        if result_locally_failed(uwp_written) then
             give back {ok: no, wrote: no, code: "upload_write_failed", message: uwp_written.message}
         end
         if uwp_written.remote_ok is no then
-            give back {ok: yes, wrote: yes, code: "", remote_ok: no, degraded: yes, message: "Remote upload part write failed; local mirror updated. " + uwp_written.message}
+            give back {ok: no, partial: yes, local_ok: yes, wrote: yes, code: "", remote_ok: no, degraded: yes, message: "Remote upload part write failed; local mirror updated. " + uwp_written.message}
         end
         give back {ok: yes, wrote: yes, code: "", message: ""}
     end
@@ -5294,7 +6610,7 @@ module AppRestic
                 give back {ok: no, code: uf_bound.code, upload: uf_loaded.upload, missing: [], message: "Upload " + uf_id + " pack payload does not match its key: " + uf_bound.message}
             end
             set uf_written to store_put_atomic(uf_store, uf_loaded.upload.pack_key, uf_text)
-            if uf_written.ok is no then
+            if result_locally_failed(uf_written) then
                 give back {ok: no, code: "upload_write_failed", upload: uf_loaded.upload, missing: [], message: uf_written.message}
             end
             if uf_written.remote_ok is no then
@@ -5303,7 +6619,7 @@ module AppRestic
             end
         end
         set uf_cleanup to upload_cleanup(uf_store, uf_id, uf_loaded.upload, no)
-        if uf_cleanup.ok is no then
+        if result_locally_failed(uf_cleanup) then
             give back {ok: no, code: "upload_cleanup_failed", upload: uf_loaded.upload, pack_key: uf_loaded.upload.pack_key, errors: uf_cleanup.errors, message: "Pack was written but upload cleanup failed: " + uf_cleanup.message}
         end
         if uf_cleanup.remote_ok is no then
@@ -5311,7 +6627,7 @@ module AppRestic
             set uf_remote_msg to uf_cleanup.message
         end
         if uf_remote_ok is no then
-            give back {ok: yes, code: "", upload: uf_loaded.upload, pack_key: uf_loaded.upload.pack_key, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + uf_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", upload: uf_loaded.upload, pack_key: uf_loaded.upload.pack_key, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + uf_remote_msg}
         end
         give back {ok: yes, code: "", upload: uf_loaded.upload, pack_key: uf_loaded.upload.pack_key, message: ""}
     end
@@ -5335,7 +6651,7 @@ module AppRestic
             give back {ok: no, code: "upload_cleanup_failed", errors: ua_cleanup.errors, message: ua_cleanup.message}
         end
         if ua_cleanup.remote_ok is no then
-            give back {ok: yes, code: "", remote_ok: no, degraded: yes, message: ua_cleanup.message}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", remote_ok: no, degraded: yes, message: ua_cleanup.message}
         end
         give back {ok: yes, code: "", message: ""}
     end
@@ -5388,7 +6704,7 @@ module AppRestic
             give back {ok: no, code: upr_loaded.code, upload: nothing, resumed: 0, message: upr_loaded.message}
         else
             set upr_started to upload_begin(upr_store, upr_upload_id, upr_pack_key, upr_text, upr_size)
-            if upr_started.ok is no then
+            if result_locally_failed(upr_started) then
                 give back {ok: no, code: upr_started.code, upload: upr_started.upload, resumed: 0, message: upr_started.message}
             end
             if upr_started.remote_ok is no then
@@ -5410,7 +6726,7 @@ module AppRestic
                     set upr_data to upload_range_text(upr_data_bytes, upr_manifest_ranges[floor(upr_part.index)])
                 end
                 set upr_written to store_put_atomic(upr_store, upload_part_key(upr_upload_id, upr_part.index), upr_data)
-                if upr_written.ok is no then
+                if result_locally_failed(upr_written) then
                     give back {ok: no, code: "upload_failed", upload: upr_manifest, resumed: upr_resumed, message: upr_written.message}
                 end
                 if upr_written.remote_ok is no then
@@ -5420,7 +6736,7 @@ module AppRestic
             end
         end
         set upr_finished to upload_finish(upr_store, upr_upload_id)
-        if upr_finished.ok is no then
+        if result_locally_failed(upr_finished) then
             give back {ok: no, code: upr_finished.code, upload: upr_finished.upload, resumed: upr_resumed, message: upr_finished.message}
         end
         if upr_finished.remote_ok is no then
@@ -5428,9 +6744,50 @@ module AppRestic
             set upr_remote_msg to upr_finished.message
         end
         if upr_remote_ok is no then
-            give back {ok: yes, code: "", upload: upr_finished.upload, resumed: upr_resumed, pack_key: upr_pack_key, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + upr_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", upload: upr_finished.upload, resumed: upr_resumed, pack_key: upr_pack_key, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + upr_remote_msg}
         end
         give back {ok: yes, code: "", upload: upr_finished.upload, resumed: upr_resumed, pack_key: upr_pack_key, message: ""}
+    end
+
+    to projected_pack_bytes(ppb_chunks)
+        // Conservative JSON byte bound for the complete sealed pack before any
+        // ciphertext/token allocation occurs: per-entry syntax overhead plus
+        // the id/length fields plus the base64 token length derived from the
+        // plaintext/ciphertext byte count and the 48-byte nonce+tag overhead.
+        if not is_list(ppb_chunks) then
+            give back MAX_PACK_BYTES + 1
+        end
+        if length(ppb_chunks) > MAX_PACK_ENTRIES then
+            give back MAX_PACK_BYTES + 1
+        end
+        set ppb_total to 128
+        for each ppb_chunk in ppb_chunks
+            if not is_record(ppb_chunk) then
+                give back MAX_PACK_BYTES + 1
+            end
+            set ppb_token_len to 0
+            if ppb_chunk.sealed is not nothing then
+                if not is_text(ppb_chunk.sealed) then
+                    give back MAX_PACK_BYTES + 1
+                end
+                set ppb_token_len to length(bytes.from_text(ppb_chunk.sealed))
+            else
+                if not is_list(ppb_chunk.data) then
+                    give back MAX_PACK_BYTES + 1
+                end
+                set ppb_raw_len to length(ppb_chunk.data) + 48
+                set ppb_token_len to floor((ppb_raw_len + 2) / 3) * 4
+            end
+            set ppb_id_len to 64
+            if is_text(ppb_chunk.id) then
+                set ppb_id_len to length(bytes.from_text(ppb_chunk.id))
+            end
+            set ppb_total to ppb_total + ppb_token_len + ppb_id_len + 96
+            if ppb_total > MAX_PACK_BYTES then
+                give back ppb_total
+            end
+        end
+        give back ppb_total
     end
 
     to write_pack(wp_store, wp_master, wp_chunks, wp_options)
@@ -5445,10 +6802,17 @@ module AppRestic
         end
         set wp_part_raw to option_get(wp_options, "part_size", DEFAULT_PART_SIZE)
         if finite_integer(wp_part_raw) is no then
-            give back {ok: no, code: "invalid_argument", pack: nothing, dedup: no, resumed: 0, message: "Pack part size must be a finite integer."}
+            give back {ok: no, code: "invalid_argument", pack: nothing, dedup: no, resumed: 0, message: "Pack part size must be a finite non-negative integer within the upload part cap."}
+        end
+        if floor(wp_part_raw) < 0 or floor(wp_part_raw) > MAX_UPLOAD_PART_SIZE then
+            give back {ok: no, code: "invalid_argument", pack: nothing, dedup: no, resumed: 0, message: "Pack part size must be a finite non-negative integer within the upload part cap."}
+        end
+        set wp_projected to projected_pack_bytes(wp_chunks)
+        if wp_projected > MAX_PACK_BYTES then
+            give back {ok: no, code: "pack_too_large", pack: nothing, dedup: no, resumed: 0, message: "Pack exceeds the maximum supported size."}
         end
         set wp_built to build_pack(wp_master, wp_chunks)
-        if wp_built.bytes > MAX_PACK_BYTES then
+        if wp_built.bytes > MAX_PACK_BYTES or length(bytes.from_text(wp_built.text)) > MAX_PACK_BYTES then
             give back {ok: no, code: "pack_too_large", pack: nothing, dedup: no, resumed: 0, message: "Pack exceeds the maximum supported size."}
         end
         set wp_part_size to floor(wp_part_raw)
@@ -5478,7 +6842,7 @@ module AppRestic
         set wp_remote_msg to ""
         if wp_part_size < 1 then
             set wp_written to store_put_atomic(wp_store, wp_built.key, wp_built.text)
-            if wp_written.ok is no then
+            if result_locally_failed(wp_written) then
                 give back {ok: no, code: "pack_write_failed", pack: nothing, dedup: no, resumed: 0, message: wp_written.message}
             end
             if wp_written.remote_ok is no then
@@ -5487,7 +6851,7 @@ module AppRestic
             end
         else
             set wp_uploaded to upload_pack_resumable(wp_store, wp_built.key, wp_built.text, wp_part_size, wp_upload_id)
-            if wp_uploaded.ok is no then
+            if result_locally_failed(wp_uploaded) then
                 give back {ok: no, code: wp_uploaded.code, pack: nothing, dedup: no, resumed: wp_uploaded.resumed, message: wp_uploaded.message}
             end
             set wp_resumed to wp_uploaded.resumed
@@ -5498,7 +6862,7 @@ module AppRestic
         end
         set wp_record to {id: wp_built.id, key: wp_built.key, size: wp_built.bytes, chunks: wp_built.ids, checksum: hash.sha256(wp_built.text)}
         if wp_remote_ok is no then
-            give back {ok: yes, code: "", pack: wp_record, dedup: no, resumed: wp_resumed, remote_ok: no, degraded: yes, message: "Remote pack write failed; local mirror updated. " + wp_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", pack: wp_record, dedup: no, resumed: wp_resumed, remote_ok: no, degraded: yes, message: "Remote pack write failed; local mirror updated. " + wp_remote_msg}
         end
         give back {ok: yes, code: "", pack: wp_record, dedup: no, resumed: wp_resumed, message: ""}
     end
@@ -5507,9 +6871,12 @@ module AppRestic
         if finite_integer(pwn_target) is no then
             set pwn_target to DEFAULT_PACK_SIZE
         end
-        set pwn_size to pwn_target
+        set pwn_size to floor(pwn_target)
         if pwn_size < 64 then
             set pwn_size to 64
+        end
+        if pwn_size > MAX_PACK_BYTES then
+            set pwn_size to MAX_PACK_BYTES
         end
         give back {store: pwn_store, master: pwn_master, target: pwn_size, chunks: [], bytes: 0, packs: [], errors: [], remote_ok: yes, remote_msg: ""}
     end
@@ -5519,7 +6886,7 @@ module AppRestic
             give back {ok: yes, code: "", writer: pwf_writer, pack: nothing, remote_ok: pwf_writer.remote_ok, message: ""}
         end
         set pwf_result to write_pack(pwf_writer.store, pwf_writer.master, pwf_writer.chunks, {})
-        if pwf_result.ok is no then
+        if result_locally_failed(pwf_result) then
             set pwf_writer.errors to push(pwf_writer.errors, pwf_result.message)
             give back {ok: no, code: pwf_result.code, writer: pwf_writer, pack: nothing, message: pwf_result.message}
         end
@@ -5532,7 +6899,10 @@ module AppRestic
         end
         set pwf_writer.chunks to []
         set pwf_writer.bytes to 0
-        give back {ok: yes, code: "", writer: pwf_writer, pack: pwf_result.pack, remote_ok: pwf_writer.remote_ok, message: pwf_writer.remote_msg}
+        if pwf_writer.remote_ok is no then
+            give back {ok: no, partial: yes, local_ok: yes, code: "", writer: pwf_writer, pack: pwf_result.pack, remote_ok: no, degraded: yes, message: pwf_writer.remote_msg}
+        end
+        give back {ok: yes, code: "", writer: pwf_writer, pack: pwf_result.pack, remote_ok: yes, message: ""}
     end
 
     to pack_writer_add(pwa_writer, pwa_chunk, pwa_options)
@@ -5540,7 +6910,7 @@ module AppRestic
         set pwa_writer.bytes to pwa_writer.bytes + pwa_chunk.size
         if pwa_writer.bytes >= pwa_writer.target then
             set pwa_flush to write_pack(pwa_writer.store, pwa_writer.master, pwa_writer.chunks, pwa_options)
-            if pwa_flush.ok is no then
+            if result_locally_failed(pwa_flush) then
                 set pwa_writer.errors to push(pwa_writer.errors, pwa_flush.message)
                 give back {ok: no, code: pwa_flush.code, writer: pwa_writer, pack: nothing, message: pwa_flush.message}
             end
@@ -5553,14 +6923,20 @@ module AppRestic
             end
             set pwa_writer.chunks to []
             set pwa_writer.bytes to 0
-            give back {ok: yes, code: "", writer: pwa_writer, pack: pwa_flush.pack, remote_ok: pwa_writer.remote_ok, message: pwa_writer.remote_msg}
+            if pwa_writer.remote_ok is no then
+                give back {ok: no, partial: yes, local_ok: yes, code: "", writer: pwa_writer, pack: pwa_flush.pack, remote_ok: no, degraded: yes, message: pwa_writer.remote_msg}
+            end
+            give back {ok: yes, code: "", writer: pwa_writer, pack: pwa_flush.pack, remote_ok: yes, message: ""}
         end
-        give back {ok: yes, code: "", writer: pwa_writer, pack: nothing, remote_ok: pwa_writer.remote_ok, message: pwa_writer.remote_msg}
+        if pwa_writer.remote_ok is no then
+            give back {ok: no, partial: yes, local_ok: yes, code: "", writer: pwa_writer, pack: nothing, remote_ok: no, degraded: yes, message: pwa_writer.remote_msg}
+        end
+        give back {ok: yes, code: "", writer: pwa_writer, pack: nothing, remote_ok: yes, message: ""}
     end
 
     to pack_writer_finish(pwf_writer, pwf_options)
         set pwf_flush to write_pack(pwf_writer.store, pwf_writer.master, pwf_writer.chunks, pwf_options)
-        if pwf_flush.ok is no then
+        if result_locally_failed(pwf_flush) then
             set pwf_writer.errors to push(pwf_writer.errors, pwf_flush.message)
             give back {ok: no, code: pwf_flush.code, writer: pwf_writer, pack: nothing, message: pwf_flush.message}
         end
@@ -5573,568 +6949,106 @@ module AppRestic
         end
         set pwf_writer.chunks to []
         set pwf_writer.bytes to 0
-        give back {ok: yes, code: "", writer: pwf_writer, pack: pwf_flush.pack, remote_ok: pwf_writer.remote_ok, message: pwf_writer.remote_msg}
+        if pwf_writer.remote_ok is no then
+            give back {ok: no, partial: yes, local_ok: yes, code: "", writer: pwf_writer, pack: pwf_flush.pack, remote_ok: no, degraded: yes, message: pwf_writer.remote_msg}
+        end
+        give back {ok: yes, code: "", writer: pwf_writer, pack: pwf_flush.pack, remote_ok: yes, message: ""}
     end
 
-    // ---- Repository locks -------------------------------------------------
+    // ---- Source collection ------------------------------------------------
 
-    to valid_lock_record(vlr_lock)
-        if not is_record(vlr_lock) then
-            give back no
-        end
-        if vlr_lock.version is not FORMAT_VERSION then
-            give back no
-        end
-        if not is_text(vlr_lock.owner) or vlr_lock.owner is "" or text_has_control_char(vlr_lock.owner) is yes then
-            give back no
-        end
-        if is_number(vlr_lock.pid) is no then
-            give back no
-        end
-        if floor(vlr_lock.pid) is not vlr_lock.pid or vlr_lock.pid < 1 then
-            give back no
-        end
-        if not is_text(vlr_lock.host) or vlr_lock.host is "" or text_has_control_char(vlr_lock.host) is yes then
-            give back no
-        end
-        if is_number(vlr_lock.time) is no then
-            give back no
-        end
-        if floor(vlr_lock.time) is not vlr_lock.time or vlr_lock.time < 0 then
-            give back no
-        end
-        if not is_text(vlr_lock.token) or vlr_lock.token is "" or length(vlr_lock.token) > 256 or text_has_control_char(vlr_lock.token) is yes then
-            give back no
-        end
-        if vlr_lock.note is not nothing then
-            if not is_text(vlr_lock.note) or text_has_control_char(vlr_lock.note) is yes then
-                give back no
-            end
-        end
-        if vlr_lock.start_time is not nothing then
-            if not is_text(vlr_lock.start_time) or length(vlr_lock.start_time) > 64 then
-                give back no
-            end
-            set vlr_st to vlr_lock.start_time
-            if vlr_st is not "" then
-                set vlr_i to 0
-                while vlr_i < length(vlr_st)
-                    if contains("0123456789", text.slice(vlr_st, vlr_i, 1)) is no then
-                        give back no
-                    end
-                    set vlr_i to vlr_i + 1
-                end
-            end
-        end
-        give back yes
-    end
-
-    to lock_load(ll_store)
-        set ll_read to store_get_capped(ll_store, LOCK_KEY, MAX_LOCK_BYTES)
-        if ll_read.ok is no then
-            give back {ok: no, locked: no, lock: nothing, malformed: no, code: "lock_read_failed", message: ll_read.message}
-        end
-        if ll_read.found is no then
-            give back {ok: yes, locked: no, lock: nothing, malformed: no, code: "", message: ""}
-        end
-        if ll_read.oversized is yes or length(bytes.from_text(ll_read.text)) > MAX_LOCK_BYTES then
-            set ll_preview to ""
-            if is_text(ll_read.text) and ll_read.text is not "" then
-                set ll_preview to text.slice(ll_read.text, 0, MAX_LOCK_BYTES)
-            end
-            give back {ok: yes, locked: yes, lock: {raw: ll_preview}, malformed: yes, code: "", message: ""}
-        end
-        set ll_parsed to nothing
-        try
-            set ll_parsed to json.parse(ll_read.text)
-        catch ll_parse_error
-            give back {ok: yes, locked: yes, lock: {raw: ll_read.text}, malformed: yes, code: "", message: ""}
-        end
-        if valid_lock_record(ll_parsed) is no then
-            give back {ok: yes, locked: yes, lock: ll_parsed, malformed: yes, code: "", message: ""}
-        end
-        give back {ok: yes, locked: yes, lock: ll_parsed, malformed: no, code: "", message: ""}
-    end
-
-    to lock_is_stale_with_proc(lis_lock, lis_seconds, lis_proc_root)
-        if valid_nonnegative_integer(lis_seconds, 315360000) is no then
-            give back no
-        end
-        if lis_lock is nothing then
-            give back no
-        end
-        if not is_record(lis_lock) then
-            give back no
-        end
-        set lis_pid to 0
-        if lis_lock.pid is not nothing then
-            set lis_pid to floor(number_value(lis_lock.pid, 0))
-        end
-        set lis_host to ""
-        if lis_lock.host is not nothing then
-            set lis_host to to_text(lis_lock.host)
-        end
-        set lis_local to yes
-        if lis_host is not "" and lis_host is not current_host() then
-            set lis_local to no
-        end
-        if lis_host is "" or starts_with(lis_host, "unknown-host-") then
-            // Unknown or fail-closed local identity can never be reclaimed
-            // solely from an untrusted age or synthetic pid.
-            give back no
-        end
-        if lis_local is yes then
-            if lis_pid < 1 then
-                give back no
-            end
-            if proc_liveness_trusted(lis_proc_root) is no then
-                // Missing/untrusted procfs means liveness is unknown; fail
-                // closed instead of treating the owner as dead.
-                give back no
-            end
-            if process_alive_in(lis_pid, lis_proc_root) is yes then
-                // A live pid whose process start time differs from the one
-                // recorded by the original lock holder is a recycled pid, not
-                // the owner.  Fail closed when either start time is unknown.
-                set lis_declared_start to ""
-                if is_text(lis_lock.start_time) then
-                    set lis_declared_start to lis_lock.start_time
-                end
-                if lis_declared_start is not "" and proc_liveness_trusted(lis_proc_root) is yes then
-                    set lis_actual_start to proc_start_time_from_root(lis_proc_root, lis_pid)
-                    if lis_actual_start is not "" and lis_actual_start is not lis_declared_start then
-                        give back yes
-                    end
-                end
-                give back no
-            end
+    to path_exclusion_boundary(peb_text, peb_index, peb_len)
+        if peb_index < 0 or peb_index >= peb_len then
             give back yes
         end
-        if lis_lock.time is not nothing then
-            set lis_age to time.now().seconds - number_value(lis_lock.time, 0)
-            if lis_age > lis_seconds then
-                give back yes
-            end
+        if contains("/._-", text.slice(peb_text, peb_index, 1)) then
+            give back yes
         end
         give back no
     end
 
-    to lock_is_stale(lis_lock, lis_seconds)
-        give back lock_is_stale_with_proc(lis_lock, lis_seconds, "/proc")
+    to validate_excludes(ve_patterns)
+        if ve_patterns is nothing then
+            give back {ok: yes, excludes: [], message: ""}
+        end
+        if not is_list(ve_patterns) then
+            give back {ok: no, excludes: [], message: "Backup excludes must be a list of text patterns."}
+        end
+        if length(ve_patterns) > MAX_EXCLUDE_PATTERNS then
+            give back {ok: no, excludes: [], message: "Backup has too many exclude patterns; the maximum is " + to_text(MAX_EXCLUDE_PATTERNS) + "."}
+        end
+        set ve_total to 0
+        set ve_out to []
+        for each ve_pattern in ve_patterns
+            if not is_text(ve_pattern) then
+                give back {ok: no, excludes: [], message: "Backup exclude patterns must be text."}
+            end
+            if text_has_control_char(ve_pattern) is yes then
+                give back {ok: no, excludes: [], message: "Backup exclude patterns must not contain control characters."}
+            end
+            set ve_bytes to length(bytes.from_text(ve_pattern))
+            if ve_bytes > MAX_EXCLUDE_PATTERN_BYTES then
+                give back {ok: no, excludes: [], message: "Backup exclude pattern exceeds the maximum supported size."}
+            end
+            set ve_total to ve_total + ve_bytes
+            if ve_total > MAX_EXCLUDE_BYTES then
+                give back {ok: no, excludes: [], message: "Backup exclude patterns exceed the maximum total size."}
+            end
+            append("ve_out", ve_pattern)
+        end
+        give back {ok: yes, excludes: ve_out, message: ""}
     end
 
-    to lock_is_mine(lim_lock, lim_owner)
-        if not is_record(lim_lock) then
+    to path_pattern_anchored_match(pam_path, pam_pattern)
+        if not is_text(pam_path) or not is_text(pam_pattern) or pam_pattern is "" then
             give back no
         end
-        if lim_lock.owner is nothing or to_text(lim_lock.owner) is not lim_owner then
+        set pam_len to length(pam_path)
+        set pam_plen to length(pam_pattern)
+        if pam_plen > pam_len then
             give back no
         end
-        if is_number(number_value(lim_lock.pid, -1)) is no then
-            give back no
+        if pam_path is pam_pattern then
+            give back yes
         end
-        if floor(number_value(lim_lock.pid, -1)) is not current_pid() then
-            give back no
+        if starts_with(pam_path, pam_pattern + "/") then
+            give back yes
         end
-        if not is_text(lim_lock.host) or lim_lock.host is "" then
-            give back no
-        end
-        if to_text(lim_lock.host) is not current_host() then
-            give back no
-        end
-        if is_text(lim_lock.start_time) and lim_lock.start_time is not "" then
-            set lim_current_start to current_process_start_time()
-            if lim_current_start is not "" and lim_current_start is not lim_lock.start_time then
-                give back no
+        if starts_with(pam_path, pam_pattern) and pam_plen < pam_len then
+            if contains("/._-", text.slice(pam_path, pam_plen, 1)) then
+                give back yes
             end
         end
-        give back yes
+        set pam_scan to 1
+        while pam_scan < pam_len
+            set pam_rest to text.slice(pam_path, pam_scan, pam_len - pam_scan)
+            set pam_rel to text.index_of(pam_rest, pam_pattern)
+            if pam_rel is nothing then
+                break
+            end
+            set pam_pos to pam_scan + pam_rel
+            set pam_end to pam_pos + pam_plen
+            if path_exclusion_boundary(pam_path, pam_pos - 1, pam_len) is yes and path_exclusion_boundary(pam_path, pam_end, pam_len) is yes then
+                give back yes
+            end
+            set pam_scan to pam_pos + 1
+        end
+        give back no
     end
-
-    to lock_inspect(li_store, li_options)
-        set li_loaded to lock_load(li_store)
-        if li_loaded.ok is no then
-            give back {ok: no, locked: no, stale: no, lock: nothing, code: li_loaded.code, message: li_loaded.message}
-        end
-        set li_seconds to option_get(li_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS)
-        if valid_nonnegative_integer(li_seconds, 315360000) is no then
-            give back {ok: no, locked: li_loaded.locked, stale: no, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "invalid_argument", message: "stale_seconds must be a finite non-negative integer number of seconds."}
-        end
-        set li_force to option_bool(li_options, "force", no)
-        if li_force.ok is no then
-            give back {ok: no, locked: li_loaded.locked, stale: no, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "invalid_argument", message: li_force.message}
-        end
-        if li_loaded.locked is no then
-            give back {ok: yes, locked: no, stale: no, lock: nothing, code: "", message: ""}
-        end
-        set li_stale to lock_is_stale(li_loaded.lock, floor(li_seconds))
-        give back {ok: yes, locked: yes, stale: li_stale, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "", message: ""}
-    end
-
-    to lock_guard(lg_store, lg_options)
-        set lg_inspected to lock_inspect(lg_store, lg_options)
-        if lg_inspected.ok is no then
-            set lg_code to "lock_read_failed"
-            if lg_inspected.code is not "" then
-                set lg_code to lg_inspected.code
-            end
-            give back {ok: no, code: lg_code, lock: lg_inspected.lock, message: lg_inspected.message}
-        end
-        if lg_inspected.locked is no then
-            give back {ok: yes, code: "", lock: nothing, message: ""}
-        end
-        if lg_inspected.malformed is yes then
-            give back {ok: no, code: "lock_contention", lock: lg_inspected.lock, message: "Repository lock file is malformed; remove it only after confirming no writer is active."}
-        end
-        set lg_owner to to_text(option_get(lg_options, "owner", current_owner()))
-        set lg_pid to 0
-        if lg_inspected.lock.pid is not nothing then
-            set lg_pid to floor(number_value(lg_inspected.lock.pid, 0))
-        end
-        set lg_lock_owner to ""
-        if lg_inspected.lock.owner is not nothing then
-            set lg_lock_owner to to_text(lg_inspected.lock.owner)
-        end
-        if option_get(lg_options, "force", no) is yes then
-            give back {ok: yes, code: "", lock: lg_inspected.lock, message: ""}
-        end
-        if lg_inspected.stale is yes then
-            give back {ok: yes, code: "", lock: lg_inspected.lock, stale: yes, message: ""}
-        end
-        if lock_is_mine(lg_inspected.lock, lg_owner) is yes then
-            give back {ok: yes, code: "", lock: lg_inspected.lock, message: ""}
-        end
-        give back {ok: no, code: "lock_contention", lock: lg_inspected.lock, message: "Repository is locked by " + lg_lock_owner + " (pid " + to_text(lg_pid) + "); retry after the holder finishes or remove a stale lock."}
-    end
-
-    to lock_release(lr_store, lr_token)
-        set lr_loaded to lock_load(lr_store)
-        if lr_loaded.ok is no then
-            give back {ok: no, code: "lock_read_failed", released: no, message: lr_loaded.message}
-        end
-        if lr_loaded.locked is no then
-            give back {ok: yes, code: "", released: no, message: ""}
-        end
-        if not is_text(lr_token) or lr_token is "" then
-            give back {ok: no, code: "lock_contention", released: no, message: "A non-empty lock token is required to release a lock."}
-        end
-        if lr_loaded.malformed is yes or not is_record(lr_loaded.lock) then
-            give back {ok: no, code: "lock_contention", released: no, message: "Lock has no token; use lock_force_release only after confirming no writer is active."}
-        end
-        if lr_loaded.lock.token is nothing or not is_text(lr_loaded.lock.token) or lr_loaded.lock.token is "" then
-            give back {ok: no, code: "lock_contention", released: no, message: "Lock has no token; use lock_force_release only after confirming no writer is active."}
-        end
-        if secure_text_equal(lr_loaded.lock.token, lr_token) is no then
-            give back {ok: no, code: "lock_contention", released: no, message: "Refusing to release a lock held by another writer."}
-        end
-        // Serialize release with lock reclamation using the same exclusive
-        // token-keyed guard.  Re-check the token while holding the guard and
-        // only then delete the lock, so a stale/forced reclaim that replaced
-        // LOCK_KEY cannot make the old holder erase the new owner's lock.
-        set lr_guard_key to LOCK_KEY + ".pending-" + slice_hex(hash.sha256("app-restic:lock-reclaim:" + lr_token), 0, 8)
-        set lr_remote_ok to yes
-        set lr_remote_msg to ""
-        set lr_guard to store_put_exclusive(lr_store, lr_guard_key, "release:" + lr_token)
-        if lr_guard.ok is no then
-            give back {ok: no, code: "lock_contention", released: no, message: "Cannot acquire token-guarded lock release claim; another writer may be reclaiming the lock. " + lr_guard.message}
-        end
-        if lr_guard.remote_ok is no then
-            set lr_remote_ok to no
-            set lr_remote_msg to lr_guard.message
-        end
-        set lr_recheck to lock_load(lr_store)
-        if lr_recheck.ok is no then
-            set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
-            give back {ok: no, code: "lock_release_failed", released: no, message: lr_recheck.message}
-        end
-        if lr_recheck.locked is no then
-            set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
-            if lr_guard_cleanup.ok is no then
-                give back {ok: no, code: "lock_release_failed", released: no, message: "Lock was already released but reclaim guard cleanup failed: " + lr_guard_cleanup.message}
-            end
-            if lr_guard_cleanup.remote_ok is no then
-                set lr_remote_ok to no
-                set lr_remote_msg to lr_guard_cleanup.message
-            end
-            if lr_remote_ok is no then
-                give back {ok: yes, code: "", released: no, remote_ok: no, degraded: yes, message: "Remote lock cleanup failed; local mirror updated. " + lr_remote_msg}
-            end
-            give back {ok: yes, code: "", released: no, message: ""}
-        end
-        if lr_recheck.malformed is yes or not is_record(lr_recheck.lock) then
-            set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
-            give back {ok: no, code: "lock_contention", released: no, message: "Lock became malformed during release; use lock_force_release only after confirming no writer is active."}
-        end
-        if lr_recheck.lock.token is nothing or not is_text(lr_recheck.lock.token) or secure_text_equal(lr_recheck.lock.token, lr_token) is no then
-            set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
-            give back {ok: no, code: "lock_contention", released: no, message: "Lock changed to another writer during release."}
-        end
-        set lr_deleted to store_delete(lr_store, LOCK_KEY)
-        set lr_guard_cleanup to store_delete(lr_store, lr_guard_key)
-        if lr_deleted.ok is no then
-            give back {ok: no, code: "lock_release_failed", released: no, message: lr_deleted.message}
-        end
-        if lr_deleted.remote_ok is no then
-            set lr_remote_ok to no
-            set lr_remote_msg to lr_deleted.message
-        end
-        if lr_guard_cleanup.ok is no then
-            give back {ok: no, code: "lock_release_failed", released: yes, message: "Lock released but reclaim guard cleanup failed: " + lr_guard_cleanup.message}
-        end
-        if lr_guard_cleanup.remote_ok is no then
-            set lr_remote_ok to no
-            set lr_remote_msg to lr_guard_cleanup.message
-        end
-        if lr_remote_ok is no then
-            give back {ok: yes, code: "", released: yes, remote_ok: no, degraded: yes, message: "Remote lock delete failed; local mirror updated. " + lr_remote_msg}
-        end
-        give back {ok: yes, code: "", released: yes, message: ""}
-    end
-
-    to lock_acquire_with_token(la_store, la_options, la_supplied_token)
-        if not is_record(la_store) then
-            give back {ok: no, code: "invalid_argument", lock: nothing, message: "Repository store is malformed."}
-        end
-        if la_store.kind is "remote" then
-            if la_store.mirror is nothing then
-                give back {ok: no, code: "lock_write_failed", lock: nothing, message: "Remote store does not support atomic conditional lock acquisition; refusing lock."}
-            end
-        end
-        if not is_text(la_supplied_token) then
-            give back {ok: no, code: "csprng_unavailable", lock: nothing, message: "Cannot generate a valid lock token from the OS CSPRNG; refusing to acquire the repository lock."}
-        end
-        if la_supplied_token is "" or length(la_supplied_token) > 128 or is_hex_text(la_supplied_token, 32) is no then
-            give back {ok: no, code: "csprng_unavailable", lock: nothing, message: "Cannot generate a valid lock token from the OS CSPRNG; refusing to acquire the repository lock."}
-        end
-        set la_inspected to lock_inspect(la_store, la_options)
-        if la_inspected.ok is no then
-            set la_code to "lock_read_failed"
-            if la_inspected.code is not "" then
-                set la_code to la_inspected.code
-            end
-            give back {ok: no, code: la_code, lock: la_inspected.lock, message: la_inspected.message}
-        end
-        if la_inspected.locked is yes then
-            if la_inspected.malformed is yes then
-                give back {ok: no, code: "lock_contention", lock: la_inspected.lock, message: "Repository lock file is malformed; remove it only after confirming no writer is active."}
-            end
-            set la_owner to to_text(option_get(la_options, "owner", current_owner()))
-            set la_pid to 0
-            if la_inspected.lock.pid is not nothing then
-                set la_pid to floor(number_value(la_inspected.lock.pid, 0))
-            end
-            set la_lock_owner to ""
-            if la_inspected.lock.owner is not nothing then
-                set la_lock_owner to to_text(la_inspected.lock.owner)
-            end
-            set la_mine to lock_is_mine(la_inspected.lock, la_owner)
-            if la_inspected.stale is no and la_mine is no and option_get(la_options, "force", no) is no then
-                give back {ok: no, code: "lock_contention", lock: la_inspected.lock, message: "Repository is locked by " + la_lock_owner + " (pid " + to_text(la_pid) + "); retry after the holder finishes or remove a stale lock."}
-            end
-            if la_mine is yes and la_inspected.lock.token is not nothing then
-                give back {ok: yes, code: "", token: la_inspected.lock.token, lock: la_inspected.lock, stolen: no, message: ""}
-            end
-        end
-        set la_remote_ok to yes
-        set la_remote_msg to ""
-        set la_token to la_supplied_token
-        set la_record to {version: FORMAT_VERSION, owner: to_text(option_get(la_options, "owner", current_owner())), pid: current_pid(), host: current_host(), time: time.now().seconds, token: la_token, note: to_text(option_get(la_options, "note", "")), start_time: current_process_start_time()}
-        if la_inspected.locked is yes then
-            // Serialize stale/forced lock replacement with an exclusive
-            // reclaim guard keyed by the observed token. Concurrent reclaimers
-            // share the same guard, and no delete happens before the guard is
-            // held. The lock is re-inspected after acquiring the guard so a
-            // newly acquired lock is never deleted by mistake.
-            set la_expected_token to ""
-            if is_record(la_inspected.lock) then
-                if la_inspected.lock.token is not nothing then
-                    set la_expected_token to to_text(la_inspected.lock.token)
-                end
-            end
-            set la_guard_key to LOCK_KEY + ".pending-" + slice_hex(hash.sha256("app-restic:lock-reclaim:" + la_expected_token), 0, 8)
-            set la_guard to store_put_exclusive(la_store, la_guard_key, la_token)
-            if la_guard.ok is no then
-                set la_guard_retry to lock_inspect(la_store, la_options)
-                if la_guard_retry.locked is yes then
-                    give back {ok: no, code: "lock_contention", lock: la_guard_retry.lock, message: "Another writer acquired the repository lock concurrently."}
-                end
-                give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_guard.message}
-            end
-            if la_guard.remote_ok is no then
-                set la_remote_ok to no
-                set la_remote_msg to la_guard.message
-            end
-            set la_recheck to lock_inspect(la_store, la_options)
-            set la_abort_guard to no
-            if la_recheck.locked is yes then
-                if la_recheck.malformed is yes then
-                    set la_abort_guard to yes
-                else if is_record(la_recheck.lock) is no then
-                    set la_abort_guard to yes
-                else if la_recheck.lock.token is nothing then
-                    set la_abort_guard to yes
-                else if secure_text_equal(to_text(la_recheck.lock.token), la_expected_token) is no then
-                    set la_abort_guard to yes
-                else if la_recheck.stale is no and option_get(la_options, "force", no) is no then
-                    set la_abort_guard to yes
-                end
-            end
-            if la_abort_guard is yes then
-                set la_guard_cleanup to store_delete(la_store, la_guard_key)
-                give back {ok: no, code: "lock_contention", lock: la_recheck.lock, message: "Another writer acquired the repository lock concurrently."}
-            end
-            if la_recheck.locked is yes then
-                set la_removed to store_delete(la_store, LOCK_KEY)
-                if la_removed.ok is no then
-                    set la_guard_cleanup to store_delete(la_store, la_guard_key)
-                    give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_removed.message}
-                end
-                if la_removed.remote_ok is no then
-                    set la_remote_ok to no
-                    set la_remote_msg to la_removed.message
-                end
-            end
-            set la_written to store_put_exclusive(la_store, LOCK_KEY, json.stringify(la_record))
-            if la_written.ok is no then
-                set la_guard_cleanup to store_delete(la_store, la_guard_key)
-                set la_retry_inspect to lock_inspect(la_store, la_options)
-                if la_retry_inspect.locked is yes then
-                    give back {ok: no, code: "lock_contention", lock: la_retry_inspect.lock, message: "Another writer acquired the repository lock concurrently."}
-                end
-                give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_written.message}
-            end
-            if la_written.remote_ok is no then
-                set la_remote_ok to no
-                set la_remote_msg to la_written.message
-            end
-            set la_guard_deleted to store_delete(la_store, la_guard_key)
-            if la_guard_deleted.ok is no then
-                set la_rollback to lock_release(la_store, la_token)
-                give back {ok: no, code: "lock_write_failed", lock: la_record, message: "Lock acquired but reclaim guard cleanup failed: " + la_guard_deleted.message}
-            end
-            if la_guard_deleted.remote_ok is no then
-                set la_remote_ok to no
-                set la_remote_msg to la_guard_deleted.message
-            end
-        else
-            set la_written to store_put_exclusive(la_store, LOCK_KEY, json.stringify(la_record))
-            if la_written.ok is no then
-                set la_retry_inspect to lock_inspect(la_store, la_options)
-                if la_retry_inspect.locked is yes then
-                    give back {ok: no, code: "lock_contention", lock: la_retry_inspect.lock, message: "Another writer acquired the repository lock concurrently."}
-                end
-                give back {ok: no, code: "lock_write_failed", lock: la_record, message: la_written.message}
-            end
-            if la_written.remote_ok is no then
-                set la_remote_ok to no
-                set la_remote_msg to la_written.message
-            end
-        end
-        set la_verify to lock_load(la_store)
-        set la_verify_ok to yes
-        if la_verify.locked is no or la_verify.malformed is yes then
-            set la_verify_ok to no
-        else if is_record(la_verify.lock) is no then
-            set la_verify_ok to no
-        else if la_verify.lock.token is nothing then
-            set la_verify_ok to no
-        else if secure_text_equal(to_text(la_verify.lock.token), la_token) is no then
-            set la_verify_ok to no
-        end
-        if la_verify_ok is no then
-            give back {ok: no, code: "lock_contention", lock: la_verify.lock, message: "Another writer acquired the repository lock concurrently."}
-        end
-        if la_remote_ok is no then
-            give back {ok: yes, code: "", token: la_token, lock: la_record, stolen: la_inspected.locked, remote_ok: no, degraded: yes, message: "Remote lock write failed; local mirror updated. " + la_remote_msg}
-        end
-        give back {ok: yes, code: "", token: la_token, lock: la_record, stolen: la_inspected.locked, message: ""}
-    end
-
-    to lock_acquire(la_store, la_options)
-        set la_generated_token to random_hex(32)
-        give back lock_acquire_with_token(la_store, la_options, la_generated_token)
-    end
-
-    to lock_force_release(lfr_store)
-        set lfr_deleted to store_delete(lfr_store, LOCK_KEY)
-        give back lfr_deleted
-    end
-
-    // Acquire a lock unless this process already owns it.  Mutating operations
-    // use this so direct API callers get real mutual exclusion, while callers
-    // that already hold the lock (for example the CLI) keep their outer lock.
-    to lock_enter(le_store, le_options)
-        set le_owner to to_text(option_get(le_options, "owner", current_owner()))
-        set le_inspected to lock_inspect(le_store, le_options)
-        if le_inspected.ok is no then
-            set le_code to "lock_read_failed"
-            if le_inspected.code is not "" then
-                set le_code to le_inspected.code
-            end
-            give back {ok: no, acquired: no, token: "", lock: le_inspected.lock, code: le_code, message: le_inspected.message}
-        end
-        if le_inspected.locked is yes and le_inspected.malformed is no then
-            if lock_is_mine(le_inspected.lock, le_owner) is yes then
-                set le_token to ""
-                if le_inspected.lock.token is not nothing then
-                    set le_token to to_text(le_inspected.lock.token)
-                end
-                give back {ok: yes, acquired: no, token: le_token, lock: le_inspected.lock, code: "", message: ""}
-            end
-        end
-        set le_acquired to lock_acquire(le_store, le_options)
-        if le_acquired.ok is no then
-            give back {ok: no, acquired: no, token: "", lock: le_acquired.lock, code: le_acquired.code, message: le_acquired.message}
-        end
-        if le_acquired.remote_ok is no then
-            give back {ok: yes, acquired: yes, token: le_acquired.token, lock: le_acquired.lock, code: "", remote_ok: no, degraded: yes, message: le_acquired.message}
-        end
-        give back {ok: yes, acquired: yes, token: le_acquired.token, lock: le_acquired.lock, code: "", message: ""}
-    end
-
-    to merge_degraded(md_result, md_remote_msg)
-        if not is_record(md_result) then
-            give back md_result
-        end
-        if md_result.ok is not yes then
-            give back md_result
-        end
-        if md_remote_msg is nothing then
-            give back md_result
-        end
-        if is_text(md_remote_msg) and md_remote_msg is "" then
-            give back md_result
-        end
-        set md_result.remote_ok to no
-        set md_result.degraded to yes
-        if is_text(md_result.message) and md_result.message is not "" then
-            set md_result.message to md_result.message + " " + md_remote_msg
-        else
-            set md_result.message to md_remote_msg
-        end
-        give back md_result
-    end
-
-    to lock_leave(ll_store, ll_entry)
-        if ll_entry is nothing then
-            give back {ok: yes, code: "", message: ""}
-        end
-        if ll_entry.acquired is not yes then
-            give back {ok: yes, code: "", message: ""}
-        end
-        give back lock_release(ll_store, ll_entry.token)
-    end
-
-    // ---- Source collection ------------------------------------------------
 
     to path_excluded(pe_path, pe_full, pe_patterns)
         if not is_list(pe_patterns) then
             give back no
         end
+        if length(pe_patterns) > MAX_EXCLUDE_PATTERNS then
+            give back no
+        end
         for each pe_pattern in pe_patterns
             if is_text(pe_pattern) and pe_pattern is not "" then
-                if contains(pe_path, pe_pattern) or contains(pe_full, pe_pattern) then
-                    give back yes
+                if length(bytes.from_text(pe_pattern)) <= MAX_EXCLUDE_PATTERN_BYTES then
+                    if path_pattern_anchored_match(pe_path, pe_pattern) is yes or path_pattern_anchored_match(pe_full, pe_pattern) is yes then
+                        give back yes
+                    end
                 end
             end
         end
@@ -6146,6 +7060,11 @@ module AppRestic
         if not is_list(csf_sources) then
             give back {ok: no, entries: [], message: "Backup sources must be a list."}
         end
+        set csf_excludes_check to validate_excludes(csf_excludes)
+        if csf_excludes_check.ok is no then
+            give back {ok: no, entries: [], message: csf_excludes_check.message}
+        end
+        set csf_excludes to csf_excludes_check.excludes
         if length(csf_sources) > MAX_SNAPSHOT_PATHS then
             give back {ok: no, entries: [], message: "Backup has too many source paths; the maximum is " + to_text(MAX_SNAPSHOT_PATHS) + "."}
         end
@@ -6280,20 +7199,84 @@ module AppRestic
         give back hash.sha256(json.stringify(snapshot_unsigned(sd_snapshot)))
     end
 
+    to valid_snapshot_metadata(vsm_meta)
+        if vsm_meta is nothing then
+            give back yes
+        end
+        if not is_record(vsm_meta) then
+            give back no
+        end
+        set vsm_size to 0
+        try
+            set vsm_size to length(bytes.from_text(json.stringify(vsm_meta)))
+        catch vsm_size_error
+            give back no
+        end
+        if vsm_size > MAX_SNAPSHOT_TAG_BYTES * 4 then
+            give back no
+        end
+        set vsm_path to vsm_meta.path
+        if vsm_path is not nothing then
+            if is_text(vsm_path) is no then
+                give back no
+            end
+            if valid_snapshot_path_text(vsm_path) is no then
+                give back no
+            end
+        end
+        set vsm_mode to vsm_meta.mode
+        if vsm_mode is not nothing then
+            if is_text(vsm_mode) is no then
+                give back no
+            end
+            if vsm_mode is "" then
+                give back no
+            end
+            if length(bytes.from_text(vsm_mode)) > 32 then
+                give back no
+            end
+            if text_has_control_char(vsm_mode) is yes then
+                give back no
+            end
+        end
+        set vsm_owner to vsm_meta.owner
+        if vsm_owner is not nothing then
+            if is_text(vsm_owner) is no then
+                give back no
+            end
+            if length(bytes.from_text(vsm_owner)) > MAX_SNAPSHOT_TAG_BYTES then
+                give back no
+            end
+            if text_has_control_char(vsm_owner) is yes then
+                give back no
+            end
+        end
+        set vsm_mtime to vsm_meta.mtime
+        if vsm_mtime is not nothing then
+            if valid_nonnegative_integer(vsm_mtime, MAX_SAFE_INTEGER) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to load_snapshot(lsr_repo, lsr_id)
         if is_valid_id(lsr_id) is no then
             give back {ok: no, snapshot: nothing, message: "Snapshot id is malformed."}
         end
-        set lsr_read to store_get_capped(lsr_repo.store, snapshot_key(lsr_id), MAX_SNAPSHOT_BYTES)
+        set lsr_read to store_get_capped(lsr_repo.store, snapshot_key(lsr_id), MAX_SNAPSHOT_TOKEN_CHARS)
         if lsr_read.ok is no or lsr_read.found is no then
             give back {ok: no, snapshot: nothing, message: "Snapshot not found: " + lsr_id}
         end
-        if lsr_read.oversized is yes or length(bytes.from_text(lsr_read.text)) > MAX_SNAPSHOT_BYTES then
+        if lsr_read.oversized is yes or length(bytes.from_text(lsr_read.text)) > MAX_SNAPSHOT_TOKEN_CHARS then
             give back {ok: no, snapshot: nothing, message: "Snapshot exceeds the maximum supported size: " + lsr_id}
         end
         set lsr_opened to open(lsr_repo.master_key, lsr_read.text)
         if lsr_opened.ok is no then
             give back {ok: no, snapshot: nothing, message: "Cannot decrypt snapshot " + lsr_id + "."}
+        end
+        if length(bytes.from_text(lsr_opened.value)) > MAX_SNAPSHOT_BYTES then
+            give back {ok: no, snapshot: nothing, message: "Snapshot exceeds the maximum supported size: " + lsr_id}
         end
         set lsr_snapshot to nothing
         try
@@ -6373,14 +7356,24 @@ module AppRestic
         set lsr_total_files to 0
         set lsr_total_bytes to 0
         set lsr_total_chunks to 0
+        set lsr_seen_paths to collections.defaultdict(no)
         for each lsr_file in lsr_snapshot.files
             set lsr_total_files to lsr_total_files + 1
+            if is_record(lsr_file) and is_text(lsr_file.path) and valid_snapshot_path_text(lsr_file.path) is yes then
+                set lsr_path_key to canonical_restore_path_key(lsr_file.path)
+                if collections.get(lsr_seen_paths, lsr_path_key).value is yes then
+                    give back {ok: no, snapshot: nothing, message: "Duplicate restore path " + lsr_file.path + " in snapshot: " + lsr_id}
+                end
+                set lsr_seen_paths to collections.put(lsr_seen_paths, lsr_path_key, yes)
+            end
             if not is_record(lsr_file) then
                 set lsr_bad_entry to yes
             else if not is_text(lsr_file.path) then
                 set lsr_bad_entry to yes
             else if valid_snapshot_path_text(lsr_file.path) is no then
                 give back {ok: no, snapshot: nothing, message: "Snapshot contains a malformed file entry or unsafe restore path: " + lsr_id}
+            else if valid_snapshot_metadata(lsr_file.metadata) is no then
+                set lsr_bad_entry to yes
             else if valid_nonnegative_integer(lsr_file.size, MAX_SOURCE_FILE_BYTES) is no then
                 set lsr_bad_entry to yes
             else if not is_list(lsr_file.chunks) then
@@ -6589,12 +7582,17 @@ module AppRestic
             give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup chunk divisor must be a finite integer."], message: "Backup chunk divisor must be a finite integer."}
         end
         set bk_pack_size_opt to option_get(bk_options, "pack_size", DEFAULT_PACK_SIZE)
-        if valid_nonnegative_integer(bk_pack_size_opt, nothing) is no then
-            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup pack size must be a finite non-negative integer."], message: "Backup pack size must be a finite non-negative integer."}
+        if valid_nonnegative_integer(bk_pack_size_opt, MAX_PACK_BYTES) is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup pack size must be a finite non-negative integer no larger than " + to_text(MAX_PACK_BYTES) + "."], message: "Backup pack size must be a finite non-negative integer no larger than " + to_text(MAX_PACK_BYTES) + "."}
         end
         set bk_part_size_opt to option_get(bk_options, "part_size", DEFAULT_PART_SIZE)
-        if valid_nonnegative_integer(bk_part_size_opt, nothing) is no then
-            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup part size must be a finite non-negative integer."], message: "Backup part size must be a finite non-negative integer."}
+        if valid_nonnegative_integer(bk_part_size_opt, MAX_UPLOAD_PART_SIZE) is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup part size must be a finite non-negative integer no larger than " + to_text(MAX_UPLOAD_PART_SIZE) + "."], message: "Backup part size must be a finite non-negative integer no larger than " + to_text(MAX_UPLOAD_PART_SIZE) + "."}
+        end
+        set bk_excludes_opt to option_get(bk_options, "excludes", [])
+        set bk_excludes_check to validate_excludes(bk_excludes_opt)
+        if bk_excludes_check.ok is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_excludes_check.message], message: bk_excludes_check.message}
         end
         set bk_dry to option_get(bk_options, "dry_run", no)
         set bk_disk_index to load_index(bk_repo)
@@ -6619,7 +7617,7 @@ module AppRestic
                 give back {ok: no, code: "parent_missing", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Parent snapshot not found: " + to_text(bk_parent)], message: "Parent snapshot not found: " + to_text(bk_parent)}
             end
         end
-        set bk_collected to collect_source_files(bk_sources, option_get(bk_options, "excludes", []))
+        set bk_collected to collect_source_files(bk_sources, bk_excludes_check.excludes)
         if bk_collected.ok is no then
             give back {ok: no, code: "source_error", repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_collected.message], message: bk_collected.message}
         end
@@ -6752,15 +7750,15 @@ module AppRestic
                     if bk_dry is no and (bk_found.found is no or bk_object_valid is no) then
                         set bk_sealed to nothing
                         if bk_object_valid is yes then
-                            set bk_existing to store_get(bk_repo.store, chunk_key(bk_chunk.id))
-                            if bk_existing.ok is yes and bk_existing.found is yes then
+                            set bk_existing to store_get_capped(bk_repo.store, chunk_key(bk_chunk.id), MAX_CHUNK_TOKEN_CHARS)
+                            if bk_existing.ok is yes and bk_existing.found is yes and bk_existing.oversized is not yes and length(bytes.from_text(bk_existing.text)) <= MAX_CHUNK_TOKEN_CHARS then
                                 set bk_sealed to bk_existing.text
                             end
                         end
                         if bk_sealed is nothing then
                             set bk_sealed to seal_bytes_with_nonce(bk_repo.master_key, bk_chunk.data, chunk_nonce(bk_chunk.id))
                             set bk_written to store_put_atomic(bk_repo.store, chunk_key(bk_chunk.id), bk_sealed)
-                            if bk_written.ok is no then
+                            if result_locally_failed(bk_written) then
                                 append("bk_errors", bk_written.message)
                                 set bk_sealed to nothing
                             else if bk_written.remote_ok is no then
@@ -6775,7 +7773,7 @@ module AppRestic
                             set bk_pack_chunk to {id: bk_chunk.id, size: bk_chunk.size, data: bk_chunk.data, sealed: bk_sealed}
                             set bk_packed to pack_writer_add(bk_writer, bk_pack_chunk, bk_pack_options)
                             set bk_writer to bk_packed.writer
-                            if bk_packed.ok is no then
+                            if result_locally_failed(bk_packed) then
                                 append("bk_errors", bk_packed.message)
                             else if bk_packed.remote_ok is no then
                                 set bk_remote_ok to no
@@ -6799,7 +7797,7 @@ module AppRestic
         if length(bk_errors) is 0 and bk_dry is no then
             set bk_flushed to pack_writer_finish(bk_writer, bk_pack_options)
             set bk_writer to bk_flushed.writer
-            if bk_flushed.ok is no then
+            if result_locally_failed(bk_flushed) then
                 append("bk_errors", bk_flushed.message)
             else if bk_flushed.remote_ok is no then
                 set bk_remote_ok to no
@@ -6824,13 +7822,17 @@ module AppRestic
         set bk_id to snapshot_digest(bk_snapshot)
         set bk_snapshot.id to bk_id
         if bk_dry is no then
-            set bk_snapshot_text to seal(bk_repo.master_key, json.stringify(bk_snapshot))
-            if length(bytes.from_text(bk_snapshot_text)) > MAX_SNAPSHOT_BYTES then
+            set bk_snapshot_json to json.stringify(bk_snapshot)
+            if length(bytes.from_text(bk_snapshot_json)) > MAX_SNAPSHOT_BYTES then
+                give back {ok: no, code: "snapshot_too_large", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Snapshot exceeds the maximum supported size."], message: "Snapshot exceeds the maximum supported size."}
+            end
+            set bk_snapshot_text to seal(bk_repo.master_key, bk_snapshot_json)
+            if length(bytes.from_text(bk_snapshot_text)) > MAX_SNAPSHOT_TOKEN_CHARS then
                 give back {ok: no, code: "snapshot_too_large", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Snapshot exceeds the maximum supported size."], message: "Snapshot exceeds the maximum supported size."}
             end
             set bk_repo.index to bk_index
             set bk_index_written to commit_index_retire(bk_repo, bk_invalid_packs)
-            if bk_index_written.ok is no then
+            if result_locally_failed(bk_index_written) then
                 give back {ok: no, code: bk_index_written.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_index_written.message], message: bk_index_written.message}
             end
             if is_record(bk_index_written.repo) then
@@ -6845,7 +7847,7 @@ module AppRestic
                 set bk_remote_msg to bk_index_written.message
             end
             set bk_snapshot_written to store_put_atomic(bk_repo.store, snapshot_key(bk_id), bk_snapshot_text)
-            if bk_snapshot_written.ok is no then
+            if result_locally_failed(bk_snapshot_written) then
                 give back {ok: no, code: "snapshot_write_failed", repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_snapshot_written.message], message: bk_snapshot_written.message}
             end
             if bk_snapshot_written.remote_ok is no then
@@ -6854,7 +7856,7 @@ module AppRestic
             end
             set bk_repo.snapshots to snapshots_normalized(list_add_unique(bk_repo.snapshots.ids, bk_id))
             set bk_snapshots_written to save_snapshots(bk_repo)
-            if bk_snapshots_written.ok is no then
+            if result_locally_failed(bk_snapshots_written) then
                 give back {ok: no, code: bk_snapshots_written.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_snapshots_written.message], message: bk_snapshots_written.message}
             end
             if is_record(bk_snapshots_written.repo) then
@@ -6869,7 +7871,7 @@ module AppRestic
                 set bk_remote_msg to bk_snapshots_written.message
             end
             if bk_remote_ok is no then
-                give back {ok: yes, code: "", repo: bk_repo, snapshot: bk_snapshot, summary: bk_snapshot.summary, errors: [], remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + bk_remote_msg}
+                give back {ok: no, partial: yes, local_ok: yes, code: "", repo: bk_repo, snapshot: bk_snapshot, summary: bk_snapshot.summary, errors: [], remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + bk_remote_msg}
             end
         end
         give back {ok: yes, code: "", repo: bk_repo, snapshot: bk_snapshot, summary: bk_snapshot.summary, errors: [], message: ""}
@@ -6884,14 +7886,15 @@ module AppRestic
             give back backup_impl(bk_repo, bk_sources, bk_options)
         end
         set bk_entry to lock_enter(bk_repo.store, {owner: option_get(bk_options, "owner", current_owner()), stale_seconds: option_get(bk_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(bk_options, "force", no)})
-        if bk_entry.ok is no then
+        if result_locally_failed(bk_entry) then
             give back {ok: no, code: bk_entry.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_entry.message], lock: bk_entry.lock, message: bk_entry.message}
         end
+        set bk_repo._lock_owner to to_text(option_get(bk_options, "owner", current_owner()))
         set bk_result to backup_impl(bk_repo, bk_sources, bk_options)
         set bk_left to lock_leave(bk_repo.store, bk_entry)
-        if bk_left.ok is no then
+        if result_locally_failed(bk_left) then
             set bk_lock_msg to "Repository lock release failed: " + bk_left.message
-            if bk_result.ok is no then
+            if result_locally_failed(bk_result) then
                 set bk_lock_msg to bk_result.message + " " + bk_lock_msg
             end
             give back {ok: no, code: "lock_release_failed", repo: bk_repo, snapshot: bk_result.snapshot, summary: bk_result.summary, errors: [bk_lock_msg], lock: bk_entry.lock, message: bk_lock_msg}
@@ -6985,6 +7988,9 @@ module AppRestic
             give back yes
         end
         if contains(urp_name, "\\") then
+            give back yes
+        end
+        if text_has_non_ascii(urp_name) is yes then
             give back yes
         end
         if starts_with(urp_name, "/") then
@@ -7303,17 +8309,20 @@ module AppRestic
                         append("rd_errors", "Restore chunk sizes exceed the maximum supported file size for " + rd_name + ".")
                         set rd_chunk_ok to no
                     else
-                        set rd_read to store_get_capped(rd_repo.store, chunk_key(rd_chunk.id), MAX_CHUNK_BYTES)
+                        set rd_read to store_get_capped(rd_repo.store, chunk_key(rd_chunk.id), MAX_CHUNK_TOKEN_CHARS)
                         if rd_read.ok is no or rd_read.found is no then
                             append("rd_errors", "Missing chunk " + rd_chunk.id + " for " + rd_name + ".")
                             set rd_chunk_ok to no
-                        else if rd_read.oversized is yes then
+                        else if rd_read.oversized is yes or length(bytes.from_text(rd_read.text)) > MAX_CHUNK_TOKEN_CHARS then
                             append("rd_errors", "Chunk " + rd_chunk.id + " for " + rd_name + " exceeds the maximum supported size.")
                             set rd_chunk_ok to no
                         else
                             set rd_opened to open_bytes(rd_repo.master_key, rd_read.text)
                             if rd_opened.ok is no then
                                 append("rd_errors", "Cannot decrypt chunk " + rd_chunk.id + " for " + rd_name + " (key mismatch or tampered chunk).")
+                                set rd_chunk_ok to no
+                            else if length(rd_opened.value) > MAX_CHUNK_BYTES then
+                                append("rd_errors", "Chunk " + rd_chunk.id + " for " + rd_name + " exceeds the maximum supported size.")
                                 set rd_chunk_ok to no
                             else if hash.sha256(rd_opened.value) is not rd_chunk.id then
                                 append("rd_errors", "Chunk content does not match id " + rd_chunk.id + " for " + rd_name + " (tampered chunk).")
@@ -7647,10 +8656,10 @@ module AppRestic
         set ck_object_exists to collections.defaultdict(no)
         for each ck_chunk in index_payload(ck_repo.index).chunks
             set ck_index_map to collections.put(ck_index_map, ck_chunk.id, yes)
-            set ck_read to store_get_capped(ck_repo.store, chunk_key(ck_chunk.id), MAX_CHUNK_BYTES)
+            set ck_read to store_get_capped(ck_repo.store, chunk_key(ck_chunk.id), MAX_CHUNK_TOKEN_CHARS)
             if ck_read.ok is no or ck_read.found is no then
                 append("ck_errors", "Missing chunk " + ck_chunk.id + ".")
-            else if ck_read.oversized is yes then
+            else if ck_read.oversized is yes or length(bytes.from_text(ck_read.text)) > MAX_CHUNK_TOKEN_CHARS then
                 append("ck_errors", "Chunk " + ck_chunk.id + " exceeds the maximum supported size.")
             else
                 set ck_object_exists to collections.put(ck_object_exists, ck_chunk.id, yes)
@@ -7658,6 +8667,8 @@ module AppRestic
                 if ck_opened.ok is no then
                     set ck_auth_failures to ck_auth_failures + 1
                     append("ck_errors", "Cannot decrypt chunk " + ck_chunk.id + " (key mismatch or tampered chunk).")
+                else if length(ck_opened.value) > MAX_CHUNK_BYTES then
+                    append("ck_errors", "Chunk " + ck_chunk.id + " exceeds the maximum supported size.")
                 else if hash.sha256(ck_opened.value) is not ck_chunk.id then
                     append("ck_errors", "Chunk content does not match id " + ck_chunk.id + " (tampered chunk).")
                 else if length(ck_opened.value) is not ck_chunk.size then
@@ -7909,7 +8920,7 @@ module AppRestic
         // crash here leaves only unreferenced garbage, never a dangling index.
         set pr_repo.index to {version: FORMAT_VERSION, generation: index_generation(pr_repo.index), chunks: pr_kept, packs: pr_kept_packs, checksum: ""}
         set pr_saved to commit_index_exact(pr_repo)
-        if pr_saved.ok is no then
+        if result_locally_failed(pr_saved) then
             give back {ok: no, code: pr_saved.code, repo: pr_repo, removed: 0, kept: length(pr_kept), removed_packs: 0, kept_packs: length(pr_kept_packs), message: pr_saved.message}
         end
         if is_record(pr_saved.repo) then
@@ -7925,7 +8936,7 @@ module AppRestic
         end
         if pr_defer_check.value is yes then
             if pr_remote_ok is no then
-                give back {ok: yes, code: "", repo: pr_repo, removed: 0, kept: length(pr_kept), removed_packs: 0, kept_packs: length(pr_kept_packs), deferred: yes, remote_ok: no, degraded: yes, message: "Remote index write failed; local mirror updated. " + pr_remote_msg}
+                give back {ok: no, partial: yes, local_ok: yes, code: "", repo: pr_repo, removed: 0, kept: length(pr_kept), removed_packs: 0, kept_packs: length(pr_kept_packs), deferred: yes, remote_ok: no, degraded: yes, message: "Remote index write failed; local mirror updated. " + pr_remote_msg}
             end
             give back {ok: yes, code: "", repo: pr_repo, removed: 0, kept: length(pr_kept), removed_packs: 0, kept_packs: length(pr_kept_packs), deferred: yes, message: ""}
         end
@@ -7951,7 +8962,7 @@ module AppRestic
                 set pr_id to text.slice(pr_key, 6, length(pr_key) - 6)
                 if is_valid_id(pr_id) is yes and collections.get(pr_kept_ids, pr_id).value is no then
                     set pr_deleted to store_delete(pr_repo.store, pr_key)
-                    if pr_deleted.ok is no then
+                    if result_locally_failed(pr_deleted) then
                         append("pr_errors", pr_deleted.message)
                     else
                         if pr_deleted.remote_ok is no then
@@ -7971,7 +8982,7 @@ module AppRestic
                 set pr_id to text.slice(pr_key, 5, length(pr_key) - 5)
                 if is_valid_id(pr_id) is yes and collections.get(pr_kept_pack_ids, pr_id).value is no then
                     set pr_deleted to store_delete(pr_repo.store, pr_key)
-                    if pr_deleted.ok is no then
+                    if result_locally_failed(pr_deleted) then
                         append("pr_errors", pr_deleted.message)
                     else
                         if pr_deleted.remote_ok is no then
@@ -7991,7 +9002,7 @@ module AppRestic
                 set pr_id to text.slice(pr_key, 9, length(pr_key) - 9)
                 if is_valid_id(pr_id) is yes and collections.get(pr_snapshot_ids, pr_id).value is no then
                     set pr_deleted to store_delete(pr_repo.store, pr_key)
-                    if pr_deleted.ok is no then
+                    if result_locally_failed(pr_deleted) then
                         append("pr_errors", pr_deleted.message)
                     else
                         if pr_deleted.remote_ok is no then
@@ -8009,21 +9020,22 @@ module AppRestic
             give back {ok: no, code: "prune_partial", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), removed_snapshots: pr_removed_snapshots, errors: pr_errors, message: "Index committed, but some garbage objects could not be deleted: " + join(pr_errors, " ")}
         end
         if pr_remote_ok is no then
-            give back {ok: yes, code: "", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), removed_snapshots: pr_removed_snapshots, remote_ok: no, degraded: yes, message: "Remote delete failed; local mirror updated. " + pr_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), removed_snapshots: pr_removed_snapshots, remote_ok: no, degraded: yes, message: "Remote delete failed; local mirror updated. " + pr_remote_msg}
         end
         give back {ok: yes, code: "", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), removed_snapshots: pr_removed_snapshots, message: ""}
     end
 
     to prune_repo_with(pr_repo, pr_options)
         set pr_entry to lock_enter(pr_repo.store, {owner: option_get(pr_options, "owner", current_owner()), stale_seconds: option_get(pr_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(pr_options, "force", no)})
-        if pr_entry.ok is no then
+        if result_locally_failed(pr_entry) then
             give back {ok: no, code: pr_entry.code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, lock: pr_entry.lock, message: pr_entry.message}
         end
+        set pr_repo._lock_owner to to_text(option_get(pr_options, "owner", current_owner()))
         set pr_result to prune_impl(pr_repo, pr_options)
         set pr_left to lock_leave(pr_repo.store, pr_entry)
-        if pr_left.ok is no then
+        if result_locally_failed(pr_left) then
             set pr_lock_msg to "Repository lock release failed: " + pr_left.message
-            if pr_result.ok is no then
+            if result_locally_failed(pr_result) then
                 set pr_lock_msg to pr_result.message + " " + pr_lock_msg
             end
             give back {ok: no, code: "lock_release_failed", repo: pr_repo, removed: pr_result.removed, kept: pr_result.kept, removed_packs: pr_result.removed_packs, kept_packs: pr_result.kept_packs, errors: [pr_lock_msg], lock: pr_entry.lock, message: pr_lock_msg}
@@ -8071,7 +9083,7 @@ module AppRestic
         set fs_remote_ok to yes
         set fs_remote_msg to ""
         set fs_saved to commit_snapshots_exact(fs_repo)
-        if fs_saved.ok is no then
+        if result_locally_failed(fs_saved) then
             give back {ok: no, code: fs_saved.code, repo: fs_repo, message: fs_saved.message}
         end
         if is_record(fs_saved.repo) then
@@ -8087,12 +9099,12 @@ module AppRestic
         end
         if fs_keep_check.value is yes or fs_defer_check.value is yes then
             if fs_remote_ok is no then
-                give back {ok: yes, code: "", repo: fs_repo, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + fs_remote_msg}
+                give back {ok: no, partial: yes, local_ok: yes, code: "", repo: fs_repo, remote_ok: no, degraded: yes, message: "Remote write failed; local mirror updated. " + fs_remote_msg}
             end
             give back {ok: yes, code: "", repo: fs_repo, message: ""}
         end
         set fs_deleted to store_delete(fs_repo.store, snapshot_key(fs_id))
-        if fs_deleted.ok is no then
+        if result_locally_failed(fs_deleted) then
             give back {ok: no, code: "snapshot_delete_failed", repo: fs_repo, message: "Snapshot list was updated but the snapshot object could not be deleted; run prune to finish cleanup. " + fs_deleted.message}
         end
         if fs_deleted.remote_ok is no then
@@ -8100,21 +9112,22 @@ module AppRestic
             set fs_remote_msg to fs_deleted.message
         end
         if fs_remote_ok is no then
-            give back {ok: yes, code: "", repo: fs_repo, remote_ok: no, degraded: yes, message: "Remote snapshot delete failed; local mirror updated. " + fs_remote_msg}
+            give back {ok: no, partial: yes, local_ok: yes, code: "", repo: fs_repo, remote_ok: no, degraded: yes, message: "Remote snapshot delete failed; local mirror updated. " + fs_remote_msg}
         end
         give back {ok: yes, code: "", repo: fs_repo, message: ""}
     end
 
     to forget_snapshot(fs_repo, fs_id, fs_options)
         set fs_entry to lock_enter(fs_repo.store, {owner: option_get(fs_options, "owner", current_owner()), stale_seconds: option_get(fs_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(fs_options, "force", no)})
-        if fs_entry.ok is no then
+        if result_locally_failed(fs_entry) then
             give back {ok: no, code: fs_entry.code, repo: fs_repo, lock: fs_entry.lock, message: fs_entry.message}
         end
+        set fs_repo._lock_owner to to_text(option_get(fs_options, "owner", current_owner()))
         set fs_result to forget_impl(fs_repo, fs_id, fs_options)
         set fs_left to lock_leave(fs_repo.store, fs_entry)
-        if fs_left.ok is no then
+        if result_locally_failed(fs_left) then
             set fs_lock_msg to "Repository lock release failed: " + fs_left.message
-            if fs_result.ok is no then
+            if result_locally_failed(fs_result) then
                 set fs_lock_msg to fs_result.message + " " + fs_lock_msg
             end
             give back {ok: no, code: "lock_release_failed", repo: fs_repo, errors: [fs_lock_msg], lock: fs_entry.lock, message: fs_lock_msg}
@@ -8227,16 +9240,19 @@ module AppRestic
         if is_valid_id(cc_id) is no then
             give back {ok: no, value: nothing, message: "Chunk id is malformed."}
         end
-        set cc_read to store_get_capped(cc_repo.store, chunk_key(cc_id), MAX_CHUNK_BYTES)
+        set cc_read to store_get_capped(cc_repo.store, chunk_key(cc_id), MAX_CHUNK_TOKEN_CHARS)
         if cc_read.ok is no or cc_read.found is no then
             give back {ok: no, value: nothing, message: "Chunk not found: " + cc_id}
         end
-        if cc_read.oversized is yes then
+        if cc_read.oversized is yes or length(bytes.from_text(cc_read.text)) > MAX_CHUNK_TOKEN_CHARS then
             give back {ok: no, value: nothing, message: "Chunk exceeds the maximum supported size: " + cc_id}
         end
         set cc_opened to open_bytes(cc_repo.master_key, cc_read.text)
         if cc_opened.ok is no then
             give back {ok: no, value: nothing, message: cc_opened.error}
+        end
+        if length(cc_opened.value) > MAX_CHUNK_BYTES then
+            give back {ok: no, value: nothing, message: "Chunk exceeds the maximum supported size: " + cc_id}
         end
         if hash.sha256(cc_opened.value) is not cc_id then
             give back {ok: no, value: nothing, message: "Chunk content does not match id " + cc_id + " (tampered chunk)."}
@@ -8291,8 +9307,11 @@ module AppRestic
         catch pno_error
             give back {ok: no, value: 0, message: pno_label + " must be a number."}
         end
-        if is_number(pno_value) is no then
-            give back {ok: no, value: 0, message: pno_label + " must be a number."}
+        if finite_number(pno_value) is no then
+            give back {ok: no, value: 0, message: pno_label + " must be a finite number."}
+        end
+        if floor(pno_value) is not pno_value then
+            give back {ok: no, value: 0, message: pno_label + " must be a whole number."}
         end
         give back {ok: yes, value: pno_value, message: ""}
     end
@@ -8306,6 +9325,9 @@ module AppRestic
                 set pi_number to parse_number_option(pi_arguments[pi_i + 1], "--iterations")
                 if pi_number.ok is no then
                     give back {ok: no, options: {}, message: pi_number.message}
+                end
+                if finite_integer(pi_number.value) is no then
+                    give back {ok: no, options: {}, message: "--iterations must be a finite whole number."}
                 end
                 if floor(pi_number.value) < MIN_PRODUCTION_ITERATIONS or floor(pi_number.value) > MAX_ITERATIONS then
                     give back {ok: no, options: {}, message: "--iterations is outside the production-supported range (" + to_text(MIN_PRODUCTION_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + ")."}
@@ -8389,8 +9411,8 @@ module AppRestic
                 if pb_number.ok is no then
                     give back {ok: no, sources: [], options: pb_options, message: pb_number.message}
                 end
-                if pb_number.value < 0 then
-                    give back {ok: no, sources: [], options: pb_options, message: "--pack-size must not be negative."}
+                if finite_integer(pb_number.value) is no or pb_number.value < 0 or pb_number.value > MAX_PACK_BYTES then
+                    give back {ok: no, sources: [], options: pb_options, message: "--pack-size must be a finite non-negative integer no larger than " + to_text(MAX_PACK_BYTES) + "."}
                 end
                 set pb_options.pack_size to pb_number.value
                 set pb_i to pb_i + 2
@@ -8402,8 +9424,8 @@ module AppRestic
                 if pb_number.ok is no then
                     give back {ok: no, sources: [], options: pb_options, message: pb_number.message}
                 end
-                if pb_number.value < 0 then
-                    give back {ok: no, sources: [], options: pb_options, message: "--part-size must not be negative."}
+                if finite_integer(pb_number.value) is no or pb_number.value < 0 or pb_number.value > MAX_UPLOAD_PART_SIZE then
+                    give back {ok: no, sources: [], options: pb_options, message: "--part-size must be a finite non-negative integer no larger than " + to_text(MAX_UPLOAD_PART_SIZE) + "."}
                 end
                 set pb_options.part_size to pb_number.value
                 set pb_i to pb_i + 2
@@ -8535,11 +9557,11 @@ module AppRestic
                 give back command_error(rc_init_parsed.message)
             end
             set rc_initialized to init_repo(rc_store, rc_password, rc_init_parsed.options)
-            if rc_initialized.ok is no then
-                give back command_error(rc_initialized.message)
-            end
             if rc_initialized.remote_ok is no or rc_initialized.degraded is yes then
                 give back degraded_command_error("Repository was initialized only in the local mirror", rc_initialized)
+            end
+            if result_locally_failed(rc_initialized) then
+                give back command_error(rc_initialized.message)
             end
             give back command_success("Created restic repository " + rc_initialized.repo.config.repo_id + " at " + rc_repo_uri + ".")
         end
@@ -8558,24 +9580,24 @@ module AppRestic
                 set rc_result to backup(rc_repo, rc_parsed.sources, rc_parsed.options)
             else
                 set rc_lock to lock_acquire(rc_store, {owner: current_owner()})
-                if rc_lock.ok is no then
+                if result_locally_failed(rc_lock) then
                     give back command_error(rc_lock.message)
                 end
                 set rc_result to backup(rc_repo, rc_parsed.sources, rc_parsed.options)
                 set rc_unlock to lock_release(rc_store, rc_lock.token)
-                if rc_unlock.ok is no then
+                if result_locally_failed(rc_unlock) then
                     set rc_unlock_msg to "Repository lock release failed: " + rc_unlock.message
-                    if rc_result.ok is no then
+                    if result_locally_failed(rc_result) then
                         set rc_unlock_msg to rc_result.message + " " + rc_unlock_msg
                     end
                     give back command_error(rc_unlock_msg)
                 end
             end
-            if rc_result.ok is no then
-                give back command_error(rc_result.message)
-            end
             if rc_result.remote_ok is no or rc_result.degraded is yes then
                 give back degraded_command_error("Snapshot was saved only in the local mirror", rc_result)
+            end
+            if result_locally_failed(rc_result) then
+                give back command_error(rc_result.message)
             end
             set rc_summary to rc_result.summary
             give back command_success("snapshot " + rc_result.snapshot.id + " saved: " + to_text(rc_summary.files) + " files, " + to_text(rc_summary.bytes) + " bytes, " + to_text(rc_summary.new_chunks) + " new chunks, " + to_text(rc_summary.packs) + " new pack(s).")
@@ -8651,13 +9673,13 @@ module AppRestic
                 give back command_error("forget --prune cannot be combined with --keep-file; prune would delete the preserved snapshot object.")
             end
             set rc_lock to lock_acquire(rc_store, {owner: current_owner()})
-            if rc_lock.ok is no then
+            if result_locally_failed(rc_lock) then
                 give back command_error(rc_lock.message)
             end
             set rc_forgotten to forget_snapshot(rc_repo, rc_args[0], rc_forget_options)
-            if rc_forgotten.ok is no then
+            if result_locally_failed(rc_forgotten) then
                 set rc_unlock to lock_release(rc_store, rc_lock.token)
-                if rc_unlock.ok is no then
+                if result_locally_failed(rc_unlock) then
                     give back command_error(rc_forgotten.message + " Repository lock release failed: " + rc_unlock.message)
                 end
                 give back command_error(rc_forgotten.message)
@@ -8665,23 +9687,23 @@ module AppRestic
             if rc_prune is yes then
                 set rc_pruned to prune_repo(rc_forgotten.repo)
                 set rc_unlock to lock_release(rc_store, rc_lock.token)
-                if rc_unlock.ok is no then
+                if result_locally_failed(rc_unlock) then
                     set rc_unlock_msg to "Repository lock release failed: " + rc_unlock.message
-                    if rc_pruned.ok is no then
+                    if result_locally_failed(rc_pruned) then
                         set rc_unlock_msg to rc_pruned.message + " " + rc_unlock_msg
                     end
                     give back command_error(rc_unlock_msg)
                 end
-                if rc_pruned.ok is no then
-                    give back command_error(rc_pruned.message)
-                end
                 if rc_forgotten.remote_ok is no or rc_forgotten.degraded is yes or rc_pruned.remote_ok is no or rc_pruned.degraded is yes then
                     give back degraded_command_error("Forget and prune completed only in the local mirror", rc_pruned)
+                end
+                if result_locally_failed(rc_pruned) then
+                    give back command_error(rc_pruned.message)
                 end
                 give back command_success("Forgot " + rc_args[0] + " and removed " + to_text(rc_pruned.removed) + " chunk(s) and " + to_text(rc_pruned.removed_packs) + " pack(s).")
             end
             set rc_unlock to lock_release(rc_store, rc_lock.token)
-            if rc_unlock.ok is no then
+            if result_locally_failed(rc_unlock) then
                 give back command_error("Repository lock release failed: " + rc_unlock.message)
             end
             if rc_forgotten.remote_ok is no or rc_forgotten.degraded is yes or rc_unlock.remote_ok is no or rc_unlock.degraded is yes then
@@ -8691,23 +9713,23 @@ module AppRestic
         end
         if rc_command is "prune" then
             set rc_lock to lock_acquire(rc_store, {owner: current_owner()})
-            if rc_lock.ok is no then
+            if result_locally_failed(rc_lock) then
                 give back command_error(rc_lock.message)
             end
             set rc_pruned to prune_repo(rc_repo)
             set rc_unlock to lock_release(rc_store, rc_lock.token)
-            if rc_unlock.ok is no then
+            if result_locally_failed(rc_unlock) then
                 set rc_unlock_msg to "Repository lock release failed: " + rc_unlock.message
-                if rc_pruned.ok is no then
+                if result_locally_failed(rc_pruned) then
                     set rc_unlock_msg to rc_pruned.message + " " + rc_unlock_msg
                 end
                 give back command_error(rc_unlock_msg)
             end
-            if rc_pruned.ok is no then
-                give back command_error(rc_pruned.message)
-            end
             if rc_pruned.remote_ok is no or rc_pruned.degraded is yes then
                 give back degraded_command_error("Prune completed only in the local mirror", rc_pruned)
+            end
+            if result_locally_failed(rc_pruned) then
+                give back command_error(rc_pruned.message)
             end
             give back command_success("Removed " + to_text(rc_pruned.removed) + " unreferenced chunk(s) and " + to_text(rc_pruned.removed_packs) + " pack(s), kept " + to_text(rc_pruned.kept) + " chunk(s).")
         end

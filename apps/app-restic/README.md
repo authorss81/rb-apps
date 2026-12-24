@@ -221,9 +221,10 @@ authentication.
 - No native binary-safe, bounded, or no-follow reader: local reads require
   `/proc/self/fd` descriptor pinning and line streaming, a single huge line can
   still allocate before the app cap runs, and invalid UTF-8 files are rejected.
-- No native directory-fd mutation API: staged writes approximate it through
-  `/proc/self/fd/N`; procfs is required, path-based delete and revalidation
-  retain a narrow micro-window, and no-replace/no-follow renames are unavailable.
+- No native directory-fd mutation API: staged writes, exclusive creates, and
+  deletes approximate it through `/proc/self/fd/N` with parent identity
+  revalidation; procfs is required and no-replace/no-follow renames are
+  unavailable.
 - The network API exposes request bodies only, with no status, headers, or
   DELETE verb. Remote object lookup treats an empty body as missing, and delete
   uses the `delete/<key>` POST convention.

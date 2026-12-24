@@ -6,19 +6,19 @@ test "adversarial config KDF nonce validation fails closed"
     import AppRestic
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt_custom to "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-    expect AppRestic.derive_key("master", t_salt_custom, 1) to be ""
-    expect AppRestic.derive_key("master", t_salt_custom, 2) is not "" to be yes
-    expect AppRestic.derive_key("master", t_salt_custom, 2) is not AppRestic.derive_key("master", t_salt_custom, 3) to be yes
-    expect AppRestic.derive_key("master", t_salt_custom, 2) to be AppRestic.derive_key("master", t_salt_custom, 2)
-    expect AppRestic.derive_key("master", "zz", 1) to be ""
-    expect AppRestic.derive_key("master", "00", 1) to be ""
-    expect AppRestic.derive_key("master", text.pad("", 130, "a"), 1) to be ""
-    expect AppRestic.derive_key("master", t_salt_custom, 0) to be ""
-    expect AppRestic.derive_key("master", t_salt_custom, -1) to be ""
-    expect AppRestic.derive_key("master", t_salt_custom, 1.5) to be ""
-    expect AppRestic.derive_key("master", t_salt_custom, "2") to be ""
-    expect AppRestic.derive_key("master", t_salt_custom, 10000001) to be ""
-    expect AppRestic.derive_key(123, t_salt_custom, 1) to be ""
+    expect AppRestic.derive_key_test("master", t_salt_custom, 1) to be ""
+    expect AppRestic.derive_key_test("master", t_salt_custom, 2) is not "" to be yes
+    expect AppRestic.derive_key_test("master", t_salt_custom, 2) is not AppRestic.derive_key_test("master", t_salt_custom, 3) to be yes
+    expect AppRestic.derive_key_test("master", t_salt_custom, 2) to be AppRestic.derive_key_test("master", t_salt_custom, 2)
+    expect AppRestic.derive_key_test("master", "zz", 1) to be ""
+    expect AppRestic.derive_key_test("master", "00", 1) to be ""
+    expect AppRestic.derive_key_test("master", text.pad("", 130, "a"), 1) to be ""
+    expect AppRestic.derive_key_test("master", t_salt_custom, 0) to be ""
+    expect AppRestic.derive_key_test("master", t_salt_custom, -1) to be ""
+    expect AppRestic.derive_key_test("master", t_salt_custom, 1.5) to be ""
+    expect AppRestic.derive_key_test("master", t_salt_custom, "2") to be ""
+    expect AppRestic.derive_key_test("master", t_salt_custom, 10000001) to be ""
+    expect AppRestic.derive_key_test(123, t_salt_custom, 1) to be ""
 
     set t_zero to "00000000000000000000000000000000"
     set t_good_nonce to "ffeeddccbbaa99887766554433221100"
@@ -62,7 +62,7 @@ test "adversarial config KDF nonce validation fails closed"
     expect AppRestic.init_repo(t_store, "master", {salt: t_salt_custom, iterations: 1, master_key: t_master, created: "bad"}).ok to be no
     expect AppRestic.store_has(t_store, "config") to be no
 
-    set t_options to {salt: t_salt_custom, iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: t_salt_custom, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     set t_init to AppRestic.init_repo(t_store, "master", t_options)
     expect t_init.ok to be yes
     set t_repo to t_init.repo
@@ -148,7 +148,7 @@ test "adversarial repository key namespacing preserves unrelated files and repor
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_advreg_remove").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     expect AppRestic.init_repo(t_store, "master", t_options).ok to be yes
     set t_id to hash.sha256("namespaced id")
     expect AppRestic.is_repo_owned_key("config") to be yes
@@ -200,7 +200,7 @@ test "adversarial lock acquisition exclusion and malformed lock safety"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_advreg_lock").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     expect AppRestic.init_repo(t_store, "master", t_options).ok to be yes
     set t_lock_a to AppRestic.lock_acquire(t_store, {owner: "owner-a"})
     expect t_lock_a.ok to be yes
@@ -250,7 +250,7 @@ test "adversarial pre-auth resource limits and authenticated loaders"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_advreg_limits").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
 
     set t_oversized to text.pad("", 1000000, "x") + text.pad("", 48577, "x")
@@ -295,19 +295,26 @@ test "adversarial pre-auth resource limits and authenticated loaders"
     expect t_bad_snaps_loaded.ok to be no
     expect t_bad_snaps_loaded.code to be "snapshots_tampered"
 
-    set t_many to ["0"]
+    // Use structurally valid 64-hex ids so validation cannot stop at a
+    // malformed-id check. 100,001 valid ids exceed the 256 KiB read cap, so
+    // the loader must fail closed on size before parsing; the write-side
+    // entry-count guard is also exercised directly.
+    set t_many_id to hash.sha256("many snapshots id")
+    set t_many to [t_many_id]
     while length(t_many) < 100001
         set t_many to chain(t_many, t_many)
     end
     set t_many to take(t_many, 100001)
     expect length(t_many) to be 100001
+    set t_many_record to {version: 1, ids: t_many, checksum: "", mac: ""}
+    expect contains(AppRestic.snapshots_write_problem(t_many_record), "entry count") to be yes
     set t_many_text to "{\"version\": 1, \"ids\": [" + join(t_many, ",") + "]}"
-    expect length(t_many_text) < 262144 to be yes
+    expect length(t_many_text) > 262144 to be yes
     expect AppRestic.store_put(t_store, "snapshots", t_many_text).ok to be yes
     set t_many_loaded to AppRestic.load_snapshots(t_repo)
     expect t_many_loaded.ok to be no
     expect t_many_loaded.code to be "snapshots_corrupt"
-    expect contains(t_many_loaded.message, "too many") to be yes
+    expect contains(t_many_loaded.message, "exceeds") to be yes
 
     set t_big_pack to AppRestic.parse_pack(t_oversized, "")
     expect t_big_pack.ok to be no
@@ -358,7 +365,7 @@ test "adversarial remote URL traversal and upload payload part limits"
 
     set t_store to AppRestic.store_open("tests/restic_advreg_upload").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     expect AppRestic.init_repo(t_store, "master", t_options).ok to be yes
     set t_big_text to text.pad("", 100001, "a")
     expect length(t_big_text) to be 100001
@@ -380,7 +387,7 @@ test "adversarial symlink escape backup restore and write cleanup failures"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_advreg_symlink").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
 
     set t_c1 to AppRestic.collect_source_files(["tests/fixtures/symlink_backup_source"], [])
@@ -406,8 +413,8 @@ test "adversarial symlink escape backup restore and write cleanup failures"
     set t_file to t_backup.snapshot.files[0]
     set t_summary to {files: 1, bytes: t_file.size, chunks: length(t_file.chunks), new_chunks: 0, packs: 0}
 
-    set t_escape_file to {path: "escape.txt", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
-    set t_escape_snap to {version: 1, id: "", parent: nothing, time: 60003, host: "adv", tags: [], paths: ["escape.txt"], summary: t_summary, files: [t_escape_file]}
+    set t_escape_file to {path: "../escape.txt", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_escape_snap to {version: 1, id: "", parent: nothing, time: 60003, host: "adv", tags: [], paths: ["../escape.txt"], summary: t_summary, files: [t_escape_file]}
     set t_escape_id to AppRestic.snapshot_digest(t_escape_snap)
     set t_escape_snap.id to t_escape_id
     set t_escape_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_escape_snap), AppRestic.snapshot_nonce(t_escape_id))
@@ -415,7 +422,7 @@ test "adversarial symlink escape backup restore and write cleanup failures"
     files.write("tests/restic_symlink_victim.txt", "victim untouched\n")
     set t_escape_restore to AppRestic.restore_snapshot(t_repo, t_escape_id, "tests/fixtures/symlink_restore_target", {})
     expect t_escape_restore.ok to be no
-    expect contains(join(t_escape_restore.errors, " "), "symlink") to be yes
+    expect contains(join(t_escape_restore.errors, " "), "unsafe restore path") to be yes
     expect files.read("tests/restic_symlink_victim.txt") to be "victim untouched\n"
 
     set t_dir_file to {path: "linkdir/payload.txt", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}

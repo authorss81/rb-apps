@@ -304,8 +304,11 @@ test "final edge local reads staged writes capped reads and exclusive puts"
     AppRestic.remove_repo(t_mirror_store)
     set t_failing_remote to {kind: "remote", base: "http://invalid.test/repo", mirror: t_mirror_store}
     set t_ex_remote to AppRestic.store_put_exclusive(t_failing_remote, "lock", "mirrored")
-    expect t_ex_remote.ok to be yes
+    expect t_ex_remote.ok to be no
+    expect t_ex_remote.partial to be yes
+    expect t_ex_remote.local_ok to be yes
     expect t_ex_remote.remote_ok to be no
+    expect t_ex_remote.degraded to be yes
     expect AppRestic.store_get(t_mirror_store, "lock").text to be "mirrored"
     expect AppRestic.store_put_exclusive(t_failing_remote, "lock", "again").ok to be no
 
@@ -331,7 +334,7 @@ test "final edge repo ownership pending detection and exact commits"
     set t_store to AppRestic.store_open("tests/restic_final_repo").store
     AppRestic.remove_repo(t_store)
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_id1 to hash.sha256("final merge id one")
     set t_id2 to hash.sha256("final merge id two")

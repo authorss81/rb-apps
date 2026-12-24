@@ -7,7 +7,7 @@ test "round2 finite numeric and boolean option validation fails closed"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_round2_numeric").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
 
     expect AppRestic.finite_number(1.5) to be yes
@@ -40,9 +40,9 @@ test "round2 finite numeric and boolean option validation fails closed"
 
     expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 1.5, master_key: t_master}).ok to be no
     expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 9007199254740992, master_key: t_master}).ok to be no
-    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1.5}).ok to be no
-    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 9007199254740992}).ok to be no
-    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, chunker: {min: 1, max: 1.5, divisor: 1}}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1.5}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 9007199254740992}).ok to be no
+    expect AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, chunker: {min: 1, max: 1.5, divisor: 1}}).ok to be no
 
     files.write("tests/restic_round2_numeric_src.txt", "round2 numeric source\n")
     expect AppRestic.backup(t_repo, ["tests/restic_round2_numeric_src.txt"], {dry_run: "false"}).code to be "invalid_argument"
@@ -137,7 +137,7 @@ test "round2 platform unsafe paths and canonical duplicate restore paths"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_round2_paths").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     files.write("tests/restic_round2_paths_src.txt", "canonical duplicate payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_round2_paths_src.txt"], {time: 14000, host: "round2"})
     expect t_backup.ok to be yes
@@ -164,7 +164,7 @@ test "round2 copied repository records retain independent CAS preconditions"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_round2_cas").store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     set t_copy to t_repo
     set t_id_a to hash.sha256("round2 cas chunk a")
     set t_id_b to hash.sha256("round2 cas chunk b")

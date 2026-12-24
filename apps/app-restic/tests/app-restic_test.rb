@@ -26,11 +26,11 @@ end
 test "key derivation is deterministic and password salt and rounds matter"
     import AppRestic
     set t_salt to "00112233445566778899aabbccddeeff"
-    set t_a to AppRestic.derive_key("master", t_salt, 2)
-    set t_b to AppRestic.derive_key("master", t_salt, 2)
-    set t_c to AppRestic.derive_key("master", t_salt, 3)
-    set t_d to AppRestic.derive_key("other", t_salt, 2)
-    set t_e to AppRestic.derive_key("master", "ffeeddccbbaa99887766554433221100", 2)
+    set t_a to AppRestic.derive_key_test("master", t_salt, 2)
+    set t_b to AppRestic.derive_key_test("master", t_salt, 2)
+    set t_c to AppRestic.derive_key_test("master", t_salt, 3)
+    set t_d to AppRestic.derive_key_test("other", t_salt, 2)
+    set t_e to AppRestic.derive_key_test("master", "ffeeddccbbaa99887766554433221100", 2)
     expect length(t_a) to be 64
     expect t_a to be t_b
     expect t_a is not t_c to be yes
@@ -110,7 +110,7 @@ test "init writes config index and snapshot list and rejects a second init"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_init").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_init to AppRestic.init_repo(t_store, "master", t_options)
     expect t_init.ok to be yes
     expect t_init.repo.config.version to be 1
@@ -134,7 +134,7 @@ test "backup is deduplicated across repeated and shifted content"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_dedup").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_text to ""
     set t_i to 0
@@ -172,7 +172,7 @@ test "backup stores encrypted chunks and hides names in snapshot files"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_encrypted").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_secret.txt", "TOP SECRET payload marker\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_secret.txt"], {time: 3000, host: "test"})
@@ -196,7 +196,7 @@ test "snapshot listing restore stats check and ls work together"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_restore").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_restore_a.txt", "alpha\n")
     files.write("tests/restic_unit_restore_b.txt", "beta beta\n")
@@ -238,7 +238,7 @@ test "check detects a corrupted or missing chunk and restore reports it"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_corrupt").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_corrupt.txt", "integrity matters\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_corrupt.txt"], {time: 5000, host: "test"})
@@ -260,7 +260,7 @@ test "forget and prune remove only unreferenced chunks"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_prune").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_prune_a.txt", "first snapshot only aaaaaaaaaaaaaaaaaaaa\n")
     set t_one to AppRestic.backup(t_repo, ["tests/restic_unit_prune_a.txt"], {time: 6000, host: "test", min: 128, max: 512, divisor: 128})
@@ -295,7 +295,7 @@ test "diff and find compare snapshots by path and content"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_diff").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_diff_a.txt", "one\n")
     set t_one to AppRestic.backup(t_repo, ["tests/restic_unit_diff_a.txt"], {time: 7000, host: "test"})
@@ -325,7 +325,7 @@ test "excluded paths are left out of snapshots"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_exclude").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_keep.txt", "keep\n")
     files.write("tests/restic_unit_skip.log", "skip\n")
@@ -342,7 +342,7 @@ test "dry run computes a snapshot without writing chunks"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_dry").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_dry.txt", "dry run content\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_dry.txt"], {time: 9000, host: "test", dry_run: yes})
@@ -362,14 +362,22 @@ test "remote repositories work through a deterministic mirror transport"
     expect t_remote.kind to be "remote"
     expect AppRestic.remote_url("https://example.test/repo", "config") to be "https://example.test/repo/config"
     expect AppRestic.remote_url("https://example.test/repo/", "config") to be "https://example.test/repo/config"
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_init to AppRestic.init_repo(t_remote, "remote-pass", t_options)
-    expect t_init.ok to be yes
+    expect t_init.ok to be no
+    expect t_init.partial to be yes
+    expect t_init.local_ok to be yes
+    expect t_init.remote_ok to be no
+    expect t_init.degraded to be yes
     set t_opened to AppRestic.open_repo(t_remote, "remote-pass")
     expect t_opened.ok to be yes
     files.write("tests/restic_unit_remote_src.txt", "remote payload\n")
     set t_backup to AppRestic.backup(t_opened.repo, ["tests/restic_unit_remote_src.txt"], {time: 9100, host: "remote"})
-    expect t_backup.ok to be yes
+    expect t_backup.ok to be no
+    expect t_backup.partial to be yes
+    expect t_backup.local_ok to be yes
+    expect t_backup.remote_ok to be no
+    expect t_backup.degraded to be yes
     expect AppRestic.check_repo(t_backup.repo).ok to be yes
     set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, "tests/fixtures/restore", {flat: yes})
     expect t_restored.ok to be yes
@@ -412,7 +420,7 @@ test "CLI initializes backs up lists restores and prunes"
     // Recreate the same credentials at low test iterations so the remaining
     // CLI commands stay fast while still exercising every command path.
     AppRestic.remove_repo(t_store)
-    set t_fast_repo to AppRestic.init_repo(t_store, "cli-pass", {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
+    set t_fast_repo to AppRestic.init_repo(t_store, "cli-pass", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
     expect t_fast_repo.ok to be yes
     expect AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "wrong", "stats"]).ok to be no
     files.write("tests/restic_unit_cli_a.txt", "cli alpha\n")
@@ -465,7 +473,7 @@ test "packs are encrypted content addressed and verified"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_pack").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_text to ""
     set t_i to 0
@@ -502,7 +510,7 @@ test "check and prune detect a tampered pack"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_tamper_pack").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_tamper_pack.txt", "tamper proof pack payload aaaaaaaaaaaaaaaaaaaa\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_tamper_pack.txt"], {time: 11100, host: "test", pack_size: 256, part_size: 64})
@@ -528,7 +536,7 @@ test "tampered index checksum is detected without trusting cached metadata"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_tamper_index").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_tamper_index.txt", "index integrity payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_tamper_index.txt"], {time: 11200, host: "test"})
@@ -552,7 +560,7 @@ test "check and prune report a repository key mismatch"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_key_mismatch").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_key_mismatch.txt", "key mismatch payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_key_mismatch.txt"], {time: 11300, host: "test"})
@@ -575,7 +583,7 @@ test "lock contention blocks writers and stale locks are reclaimed"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_lock").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_lock.txt", "locked payload\n")
     set t_first to AppRestic.backup(t_repo, ["tests/restic_unit_lock.txt"], {time: 11400, host: "test"})
@@ -618,7 +626,7 @@ test "interrupted uploads resume from verified parts"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_resume").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_text to ""
     set t_i to 0
@@ -662,7 +670,7 @@ test "metadata round trips and prune removes orphan packs"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_meta").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_meta_a.txt", "metadata alpha\n")
     set t_one to AppRestic.backup(t_repo, ["tests/restic_unit_meta_a.txt"], {time: 11500, host: "test", pack_size: 256, metadata: {mode: "0644", owner: "unit", mtime: 1234}})
@@ -695,7 +703,7 @@ test "restore reports tampered chunks and preserves snapshot history metadata"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_restore_tamper").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_rt_a.txt", "history alpha\n")
     set t_one to AppRestic.backup(t_repo, ["tests/restic_unit_rt_a.txt"], {time: 12000, host: "h1", tags: ["alpha"], metadata: {mode: "0644", mtime: 10}})
@@ -733,7 +741,7 @@ test "check reports pending writes and malformed snapshot versions"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_pending").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_pending.txt", "pending payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_pending.txt"], {time: 12100, host: "test"})
@@ -770,7 +778,7 @@ test "pack parse detects partial and tampered packs"
     expect t_bad.code to be "tampered_pack"
     set t_store to AppRestic.store_open("tests/restic_unit_pack_partial").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_pack_partial.txt", "pack partial payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_pack_partial.txt"], {time: 12200, host: "test", pack_size: 128})
@@ -793,7 +801,7 @@ test "restore rejects path traversal snapshots"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_escape").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_escape_src.txt", "escape payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_escape_src.txt"], {time: 12300, host: "test"})
@@ -819,7 +827,7 @@ test "backup walks directory trees and restores relative paths"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_dir").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_backup to AppRestic.backup(t_repo, ["tests/fixtures/backup_tree"], {time: 13000, host: "dir"})
     expect t_backup.ok to be yes
@@ -839,7 +847,7 @@ test "backup refuses symlink cycles instead of hanging"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_cycle").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_backup to AppRestic.backup(t_repo, ["tests/fixtures/backup_cycle"], {time: 13001, host: "dir"})
     expect t_backup.ok to be no
@@ -852,7 +860,7 @@ test "malformed config is rejected and untrusted chunkers are clamped"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_config").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     set t_master to t_repo.master_key
     set t_good to json.parse(AppRestic.store_get(t_store, "config").text)
@@ -890,7 +898,7 @@ test "tampered index and snapshot ids cannot escape the repository"
     import AppRestic
     set t_store to AppRestic.store_open("tests/fixtures/traversal_repo").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_traversal_src.txt", "traversal payload\n")
     files.write("tests/restic_unit_victim.txt", "unrelated victim data\n")
@@ -928,7 +936,7 @@ test "lock release requires the token and foreign hosts do not own the lock"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_lock_token").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     AppRestic.init_repo(t_store, "master", t_options)
     set t_lock to AppRestic.lock_acquire(t_store, {owner: "owner-a"})
     expect t_lock.ok to be yes
@@ -969,7 +977,7 @@ test "invalid CLI numeric options fail cleanly"
     expect contains(t_bad_salt.message, "salt") to be yes
     set t_store to AppRestic.store_open("tests/restic_unit_cli_numbers").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     AppRestic.init_repo(t_store, "master", t_options)
     files.write("tests/restic_unit_cli_numbers_src.txt", "cli number payload\n")
     set t_bad_time to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "master", "backup", "--time", "nope", "tests/restic_unit_cli_numbers_src.txt"])
@@ -989,7 +997,7 @@ test "backup repairs a missing chunk object referenced by the index"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_repair").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_repair.txt", "repair payload aaaaaaaaaaaaaaaaaaaa\n")
     set t_one to AppRestic.backup(t_repo, ["tests/restic_unit_repair.txt"], {time: 13003, host: "test"})
@@ -1014,7 +1022,7 @@ test "malformed index and snapshot metadata return errors instead of crashing"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_unit_malformed").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_unit_malformed.txt", "malformed payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_unit_malformed.txt"], {time: 13005, host: "test"})

@@ -10,8 +10,10 @@ test "concurrency caps remote degradation lock lease and CAS boundaries"
     AppRestic.remove_repo(t_mirror)
     set t_remote to {kind: "remote", base: "http://invalid.test/repo", mirror: t_mirror}
 
-    set t_init to AppRestic.init_repo(t_remote, "remote-pass", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000})
-    expect t_init.ok to be yes
+    set t_init to AppRestic.init_repo(t_remote, "remote-pass", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_init.ok to be no
+    expect t_init.partial to be yes
+    expect t_init.local_ok to be yes
     expect t_init.remote_ok to be no
     expect t_init.degraded to be yes
     expect AppRestic.store_has(t_mirror, "config") to be yes
@@ -19,36 +21,48 @@ test "concurrency caps remote degradation lock lease and CAS boundaries"
     expect t_opened.ok to be yes
 
     set t_lock to AppRestic.lock_acquire(t_remote, {owner: "remote-owner"})
-    expect t_lock.ok to be yes
+    expect t_lock.ok to be no
+    expect t_lock.partial to be yes
+    expect t_lock.local_ok to be yes
     expect t_lock.remote_ok to be no
     expect t_lock.degraded to be yes
     expect length(t_lock.token) to be 32
     set t_release to AppRestic.lock_release(t_remote, t_lock.token)
-    expect t_release.ok to be yes
+    expect t_release.ok to be no
+    expect t_release.partial to be yes
+    expect t_release.local_ok to be yes
     expect t_release.remote_ok to be no
     expect t_release.degraded to be yes
     expect AppRestic.lock_inspect(t_mirror, {}).locked to be no
 
     files.write("tests/restic_concurrency_src.txt", text.pad("", 256, "backup-data\n"))
     set t_backup to AppRestic.backup(t_opened.repo, ["tests/restic_concurrency_src.txt"], {time: 12000, host: "concurrency"})
-    expect t_backup.ok to be yes
+    expect t_backup.ok to be no
+    expect t_backup.partial to be yes
+    expect t_backup.local_ok to be yes
     expect t_backup.remote_ok to be no
     expect t_backup.degraded to be yes
     expect AppRestic.store_has(t_mirror, AppRestic.snapshot_key(t_backup.snapshot.id)) to be yes
 
     set t_forget to AppRestic.forget_snapshot(t_backup.repo, t_backup.snapshot.id, {keep_file: yes})
-    expect t_forget.ok to be yes
+    expect t_forget.ok to be no
+    expect t_forget.partial to be yes
+    expect t_forget.local_ok to be yes
     expect t_forget.remote_ok to be no
     expect t_forget.degraded to be yes
     set t_prune to AppRestic.prune_repo(t_forget.repo)
-    expect t_prune.ok to be yes
+    expect t_prune.ok to be no
+    expect t_prune.partial to be yes
+    expect t_prune.local_ok to be yes
     expect t_prune.remote_ok to be no
     expect t_prune.degraded to be yes
     expect t_prune.removed_snapshots >= 1 to be yes
     files.delete("tests/restic_concurrency_src.txt")
 
     set t_removed to AppRestic.remove_repo(t_remote)
-    expect t_removed.ok to be yes
+    expect t_removed.ok to be no
+    expect t_removed.partial to be yes
+    expect t_removed.local_ok to be yes
     expect t_removed.remote_ok to be no
     expect t_removed.degraded to be yes
     expect AppRestic.store_has(t_mirror, "config") to be no
@@ -56,7 +70,7 @@ test "concurrency caps remote degradation lock lease and CAS boundaries"
     // Exact commits detect another repository handle committing first.
     set t_store to AppRestic.store_open("tests/restic_concurrency_cas").store
     AppRestic.remove_repo(t_store)
-    set t_repo0 to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_repo0 to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
     set t_repo_a to AppRestic.open_repo(t_store, "master").repo
     set t_repo_b to AppRestic.open_repo(t_store, "master").repo
     expect t_repo_a._base_id is not t_repo_b._base_id to be yes
@@ -136,7 +150,7 @@ test "cli empty password separator failure contract and upload journal caps"
     AppRestic.remove_repo(t_store)
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
-    set t_init to AppRestic.init_repo(t_store, "cli-pass", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000})
+    set t_init to AppRestic.init_repo(t_store, "cli-pass", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
     expect t_init.ok to be yes
 
     set t_missing to AppRestic.run_command(["--repo", t_store_path, "init"])

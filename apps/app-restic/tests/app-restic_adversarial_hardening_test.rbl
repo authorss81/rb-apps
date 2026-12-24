@@ -1,0 +1,268 @@
+// Adversarial hardening regression coverage for app-043: pinned parent
+// mutations, streaming fallback bounds, production KDF floors, snapshot
+// metadata/uniqueness validation, reserved remote ranges, Unicode/Windows path
+// validation, anchored exclusions, and base64-expanded sealed size caps.
+
+test "adversarial library KDF floor requires explicit weak test escape"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    expect AppRestic.derive_key("master", t_salt, 2) to be ""
+    expect AppRestic.derive_key("master", t_salt, 9999) to be ""
+    expect length(AppRestic.derive_key_test("master", t_salt, 2)) to be 64
+    set t_store to AppRestic.store_open("tests/restic_adv_kdf_floor").store
+    AppRestic.remove_repo(t_store)
+    set t_weak to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000})
+    expect t_weak.ok to be no
+    expect contains(t_weak.message, "production") to be yes
+    set t_bad_escape to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: "yes", master_key: t_master, created: 1000})
+    expect t_bad_escape.ok to be no
+    expect AppRestic.store_has(t_store, "config") to be no
+    set t_test_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_test_repo.ok to be yes
+    expect AppRestic.open_repo(t_store, "master").ok to be yes
+    expect AppRestic.open_repo(t_store, "wrong").code to be "password_mismatch"
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial mixed line endings fail closed without raw fallback reads"
+    import AppRestic
+    set t_mixed to "tests/restic_adv_mixed_endings.txt"
+    files.write(t_mixed, "one\r\ntwo\nthree\r\n")
+    set t_read to AppRestic.safe_local_read(t_mixed, 100)
+    expect t_read.ok to be no
+    expect t_read.text to be ""
+    set t_capped_mixed to AppRestic.safe_local_read(t_mixed, 5)
+    expect t_capped_mixed.ok to be yes
+    expect t_capped_mixed.oversized to be yes
+    expect t_capped_mixed.text to be ""
+    set t_collected to AppRestic.collect_source_files([t_mixed], [])
+    expect t_collected.ok to be yes
+    set t_source_read to AppRestic.source_read_entry(t_collected.entries[0])
+    expect t_source_read.ok to be no
+    expect t_source_read.text to be ""
+    set t_handle to files.open_lines(t_mixed)
+    set t_line_read to AppRestic.read_handle_text_capped(t_handle, length(bytes.from_text("one\r\ntwo\nthree\r\n")), 100)
+    expect t_line_read.ok to be no
+    expect t_line_read.reason to be "line-endings"
+    expect t_line_read.fallback to be yes
+    try
+        files.close(t_handle)
+    catch t_close_error
+    end
+    files.delete(t_mixed)
+end
+
+test "adversarial snapshot loader rejects duplicate restore paths and bad metadata"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_adv_snapshot_loader").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    files.write("tests/restic_adv_snapshot_src.txt", "snapshot metadata payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_adv_snapshot_src.txt"], {time: 91000, host: "adv", metadata: {mode: "0644", owner: "unit", mtime: 1234}})
+    expect t_backup.ok to be yes
+    set t_orig_token to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text
+    set t_orig_text to AppRestic.open(t_master, t_orig_token).value
+
+    set t_dup_doc to json.parse(t_orig_text)
+    set t_dup_file to t_dup_doc.files[0]
+    set t_dup_alt to {path: "RESTIC_ADV_SNAPSHOT_SRC.TXT", size: t_dup_file.size, metadata: t_dup_file.metadata, chunks: t_dup_file.chunks}
+    set t_dup_summary to t_dup_doc.summary
+    set t_dup_summary.files to 2
+    set t_dup_summary.bytes to t_dup_file.size + t_dup_file.size
+    set t_dup_summary.chunks to length(t_dup_file.chunks) + length(t_dup_file.chunks)
+    set t_dup_doc.files to [t_dup_file, t_dup_alt]
+    set t_dup_doc.summary to t_dup_summary
+    set t_dup_doc.id to ""
+    set t_dup_id to AppRestic.snapshot_digest(t_dup_doc)
+    set t_dup_doc.id to t_dup_id
+    set t_dup_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_dup_doc), AppRestic.snapshot_nonce(t_dup_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_dup_id), t_dup_sealed).ok to be yes
+    set t_dup_loaded to AppRestic.load_snapshot(t_repo, t_dup_id)
+    expect t_dup_loaded.ok to be no
+    expect contains(t_dup_loaded.message, "Duplicate restore path") to be yes
+
+    set t_meta_doc to json.parse(t_orig_text)
+    set t_meta_file to t_meta_doc.files[0]
+    set t_meta_file.metadata to "not-a-record"
+    set t_meta_doc.files to [t_meta_file]
+    set t_meta_doc.id to ""
+    set t_meta_id to AppRestic.snapshot_digest(t_meta_doc)
+    set t_meta_doc.id to t_meta_id
+    set t_meta_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_meta_doc), AppRestic.snapshot_nonce(t_meta_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_meta_id), t_meta_sealed).ok to be yes
+    expect AppRestic.load_snapshot(t_repo, t_meta_id).ok to be no
+
+    set t_mode_doc to json.parse(t_orig_text)
+    set t_mode_file to t_mode_doc.files[0]
+    set t_mode_file.metadata to {mode: 123, owner: "unit", mtime: 1}
+    set t_mode_doc.files to [t_mode_file]
+    set t_mode_doc.id to ""
+    set t_mode_id to AppRestic.snapshot_digest(t_mode_doc)
+    set t_mode_doc.id to t_mode_id
+    set t_mode_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_mode_doc), AppRestic.snapshot_nonce(t_mode_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_mode_id), t_mode_sealed).ok to be yes
+    expect AppRestic.load_snapshot(t_repo, t_mode_id).ok to be no
+
+    set t_mtime_doc to json.parse(t_orig_text)
+    set t_mtime_file to t_mtime_doc.files[0]
+    set t_mtime_file.metadata to {mode: "0644", owner: "unit", mtime: -1}
+    set t_mtime_doc.files to [t_mtime_file]
+    set t_mtime_doc.id to ""
+    set t_mtime_id to AppRestic.snapshot_digest(t_mtime_doc)
+    set t_mtime_doc.id to t_mtime_id
+    set t_mtime_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_mtime_doc), AppRestic.snapshot_nonce(t_mtime_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_mtime_id), t_mtime_sealed).ok to be yes
+    expect AppRestic.load_snapshot(t_repo, t_mtime_id).ok to be no
+
+    set t_owner_doc to json.parse(t_orig_text)
+    set t_owner_file to t_owner_doc.files[0]
+    set t_owner_file.metadata to {mode: "0644", owner: "bad\u0085owner", mtime: 1}
+    set t_owner_doc.files to [t_owner_file]
+    set t_owner_doc.id to ""
+    set t_owner_id to AppRestic.snapshot_digest(t_owner_doc)
+    set t_owner_doc.id to t_owner_id
+    set t_owner_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_owner_doc), AppRestic.snapshot_nonce(t_owner_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_owner_id), t_owner_sealed).ok to be yes
+    expect AppRestic.load_snapshot(t_repo, t_owner_id).ok to be no
+
+    expect AppRestic.load_snapshot(t_repo, t_backup.snapshot.id).ok to be yes
+    files.delete("tests/restic_adv_snapshot_src.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial remote host denylist rejects reserved ranges and transport fails closed"
+    import AppRestic
+    expect AppRestic.host_is_safe_remote("192.0.0.1") to be no
+    expect AppRestic.host_is_safe_remote("192.0.0.255") to be no
+    expect AppRestic.host_is_safe_remote("192.0.2.55") to be no
+    expect AppRestic.host_is_safe_remote("192.0.1.1") to be yes
+    expect AppRestic.host_is_safe_remote("192.88.99.1") to be no
+    expect AppRestic.host_is_safe_remote("198.51.100.7") to be no
+    expect AppRestic.host_is_safe_remote("203.0.113.9") to be no
+    expect AppRestic.host_is_safe_remote("255.255.255.255") to be no
+    expect AppRestic.host_is_safe_remote("240.0.0.1") to be no
+    expect AppRestic.host_is_safe_remote("198.18.0.1") to be no
+    expect AppRestic.host_is_safe_remote("100.100.0.1") to be no
+    expect AppRestic.host_is_safe_remote("example.com") to be yes
+    expect AppRestic.host_is_safe_remote("93.184.216.34") to be yes
+    expect AppRestic.host_is_safe_remote("172.32.0.1") to be yes
+    expect AppRestic.store_open("https://198.51.100.7/repo").ok to be no
+    expect AppRestic.store_open("https://203.0.113.9/repo").ok to be no
+    expect AppRestic.store_open("remote:https://192.88.99.1/repo").ok to be no
+    set t_remote to AppRestic.store_open("remote:https://example.com/base").store
+    set t_live_read to AppRestic.remote_get_raw(t_remote, "config")
+    expect t_live_read.ok to be no
+    expect contains(t_live_read.message, "disabled") to be yes
+    expect AppRestic.remote_put_raw(t_remote, "config", "{}").ok to be no
+    expect AppRestic.remote_delete_raw(t_remote, "config").ok to be no
+    expect AppRestic.store_get_capped(t_remote, "config", 100).ok to be no
+end
+
+test "adversarial Unicode controls and windows-forbidden path segments are rejected"
+    import AppRestic
+    expect AppRestic.text_has_control_char("normal text") to be no
+    expect AppRestic.text_has_control_char("caf\u00e9") to be no
+    expect AppRestic.text_has_control_char("\u0085") to be yes
+    expect AppRestic.text_has_control_char("\u009f") to be yes
+    expect AppRestic.text_has_control_char("\u202e") to be yes
+    expect AppRestic.text_has_control_char("\u200f") to be yes
+    expect AppRestic.text_has_control_char("\u2066") to be yes
+    expect AppRestic.text_has_control_char("\ufeff") to be yes
+    expect AppRestic.platform_unsafe_path_segment("normal.txt") to be no
+    expect AppRestic.platform_unsafe_path_segment("a<b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a>b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a\"b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a|b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a?b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a*b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a:b") to be yes
+    expect AppRestic.valid_snapshot_path_text("dir/a*b.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/a?b.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/a|b.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/a<b.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/a>b.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/a\"b.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/bad\u202ename.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/normal_name.txt") to be yes
+end
+
+test "adversarial exclusion matching is anchored to path segments"
+    import AppRestic
+    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["sec"]) to be no
+    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["cret"]) to be no
+    expect AppRestic.path_excluded("notskip/keep.txt", "/tmp/notskip/keep.txt", ["skip"]) to be no
+    expect AppRestic.path_excluded("restic_unit_skip.log", "/tmp/restic_unit_skip.log", ["skip"]) to be yes
+    expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["dir/sub"]) to be yes
+    expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["sub/file.txt"]) to be yes
+    expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["ir/sub"]) to be no
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", ["a.txt"]) to be yes
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", [""]) to be no
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", "bad") to be no
+end
+
+test "adversarial sealed token caps reflect base64 expansion"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_payload to text.pad("", 100, "x")
+    set t_token to AppRestic.seal(t_master, t_payload)
+    expect length(t_token) > length(t_payload) to be yes
+    expect AppRestic.sealed_payload_length(t_token) to be 100
+    expect AppRestic.valid_sealed_token(t_token) to be yes
+    set t_over_snapshot to ""
+    set t_pad_i to 0
+    while t_pad_i < 5
+        set t_over_snapshot to t_over_snapshot + text.pad("", 1000000, "A")
+        set t_pad_i to t_pad_i + 1
+    end
+    set t_over_snapshot to t_over_snapshot + text.pad("", 592473, "A")
+    expect length(t_over_snapshot) to be 5592473
+    expect AppRestic.valid_sealed_token(t_over_snapshot) to be no
+    set t_opened_over to AppRestic.open_bytes(t_master, t_over_snapshot)
+    expect t_opened_over.ok to be no
+    expect contains(t_opened_over.error, "exceeds") to be yes
+    set t_store to AppRestic.store_open("tests/restic_adv_token_caps").store
+    AppRestic.remove_repo(t_store)
+    set t_chunk_id to hash.sha256("adv oversized chunk token")
+    set t_over_chunk to ""
+    set t_pad_i to 0
+    while t_pad_i < 2
+        set t_over_chunk to t_over_chunk + text.pad("", 1000000, "A")
+        set t_pad_i to t_pad_i + 1
+    end
+    set t_over_chunk to t_over_chunk + text.pad("", 796269, "A")
+    expect length(t_over_chunk) to be 2796269
+    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_chunk_id), t_over_chunk).ok to be yes
+    set t_repo to {store: t_store, master_key: t_master}
+    set t_cat to AppRestic.cat_chunk(t_repo, t_chunk_id)
+    expect t_cat.ok to be no
+    expect contains(t_cat.message, "exceeds") to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "adversarial pinned parent mutations refuse swapped symlink parents"
+    import AppRestic
+    set t_victim_dir to "tests/fixtures/backup_tree"
+    set t_victim_new to t_victim_dir + "/restic_adv_pin_new.txt"
+    set t_victim_del to t_victim_dir + "/restic_adv_pin_del.txt"
+    files.write(t_victim_del, "preserve me\n")
+    set t_sym_root to "tests/fixtures/symlink_backup_source"
+    set t_sym_store to {kind: "local", base: t_sym_root, root: t_sym_root, root_real: AppRestic.path_real_text(t_victim_dir), list_dir: t_victim_dir, list_prefix: ""}
+    set t_create to AppRestic.store_put_exclusive_local(t_sym_store, "restic_adv_pin_new.txt", "blocked")
+    expect t_create.ok to be no
+    expect files.exists(t_victim_new) to be no
+    set t_delete to AppRestic.store_delete_local(t_sym_store, "restic_adv_pin_del.txt")
+    expect t_delete.ok to be no
+    expect files.read(t_victim_del) to be "preserve me\n"
+    set t_real_store to {kind: "local", base: t_victim_dir, root: t_victim_dir, root_real: AppRestic.path_real_text(t_victim_dir), list_dir: t_victim_dir, list_prefix: ""}
+    set t_ok_create to AppRestic.store_put_exclusive_local(t_real_store, "restic_adv_pin_ok.txt", "safe create\n")
+    expect t_ok_create.ok to be yes
+    expect files.read(t_victim_dir + "/restic_adv_pin_ok.txt") to be "safe create\n"
+    expect AppRestic.store_put_exclusive_local(t_real_store, "restic_adv_pin_ok.txt", "again").ok to be no
+    set t_ok_delete to AppRestic.store_delete_local(t_real_store, "restic_adv_pin_ok.txt")
+    expect t_ok_delete.ok to be yes
+    expect t_ok_delete.removed to be yes
+    expect files.exists(t_victim_dir + "/restic_adv_pin_ok.txt") to be no
+    files.delete(t_victim_del)
+end

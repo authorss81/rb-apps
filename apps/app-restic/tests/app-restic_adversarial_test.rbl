@@ -49,7 +49,7 @@ test "adversarial index and snapshot metadata validation"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_adv_meta").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     expect AppRestic.index_packs("bad") to be []
     expect AppRestic.index_packs({packs: "bad"}) to be []
@@ -146,7 +146,7 @@ test "adversarial backup config key and option failures leave repository intact"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_adv_backup").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_adv_backup.txt", "adversarial backup payload aaaaaaaaaaaaaaaaaaaa\n")
     set t_bad_repo to {store: t_repo.store, config: t_repo.config, master_key: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", index: t_repo.index, snapshots: t_repo.snapshots}
@@ -187,7 +187,7 @@ test "adversarial cat_chunk integrity and check validation edges"
     import AppRestic
     set t_store to AppRestic.store_open("tests/restic_adv_integrity").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
     files.write("tests/restic_adv_integrity.txt", "integrity swap payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_adv_integrity.txt"], {time: 42000, host: "adv"})
@@ -251,7 +251,7 @@ test "adversarial upload journal pack writer and store failures"
     set t_store to AppRestic.store_open("tests/restic_adv_upload").store
     AppRestic.remove_repo(t_store)
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: t_master, created: 1000}
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     AppRestic.init_repo(t_store, "master", t_options)
     set t_pack_built to AppRestic.build_pack(t_master, [])
     set t_pack_text to t_pack_built.text
