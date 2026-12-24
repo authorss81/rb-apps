@@ -1,22 +1,33 @@
 
 module MarkdownEditor
 
+    constant MAX_EDITOR_BYTES to 16777216
+
     to safe_slice(f0_value, f0_start, f0_count)
         import MarkdownParser
         import MarkdownHtml
         if is_text(f0_value) is no then
             give back ""
         end
+        if is_number(f0_start) is no or is_number(f0_count) is no then
+            give back ""
+        end
+        if f0_start is not f0_start or f0_count is not f0_count then
+            give back ""
+        end
         set f0_total to length(f0_value)
-        set f0_safe_start to f0_start
-        if f0_safe_start < 0 then
-            set f0_safe_start to 0
-        end
-        if f0_safe_start > f0_total then
+        set f0_safe_start to 0
+        if f0_start > f0_total then
             set f0_safe_start to f0_total
+        else if f0_start > 0 then
+            set f0_safe_start to floor(f0_start)
         end
-        set f0_safe_count to f0_count
-        if f0_safe_count < 0 then
+        set f0_safe_count to f0_total
+        if f0_count > f0_total then
+            set f0_safe_count to f0_total
+        else if f0_count > 0 then
+            set f0_safe_count to floor(f0_count)
+        else
             set f0_safe_count to 0
         end
         if f0_safe_start + f0_safe_count > f0_total then
@@ -64,27 +75,61 @@ module MarkdownEditor
     to text_of(f3_state)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(f3_state) is no then
+            give back ""
+        end
+        if type_of(f3_state.lines) is not "list" then
+            give back ""
+        end
         give back join(f3_state.lines, "\n")
     end
 
     to line_count(f4_state)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(f4_state) is no then
+            give back 0
+        end
+        if type_of(f4_state.lines) is not "list" then
+            give back 0
+        end
         give back length(f4_state.lines)
     end
 
     to current_line(f5_state)
         import MarkdownParser
         import MarkdownHtml
-        give back f5_state.lines[f5_state.cursor_line]
+        if is_record(f5_state) is no then
+            give back ""
+        end
+        if type_of(f5_state.lines) is not "list" then
+            give back ""
+        end
+        if length(f5_state.lines) is 0 then
+            give back ""
+        end
+        if is_number(f5_state.cursor_line) is no or f5_state.cursor_line is not f5_state.cursor_line then
+            give back ""
+        end
+        set f5_index to floor(f5_state.cursor_line)
+        if f5_index < 0 or f5_index >= length(f5_state.lines) then
+            give back ""
+        end
+        give back f5_state.lines[f5_index]
     end
 
     to character_count(f6_state)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(f6_state) is no then
+            give back 0
+        end
+        if type_of(f6_state.lines) is not "list" then
+            give back 0
+        end
         set f6_total to 0
         for each f6_line in f6_state.lines
-            set f6_total to f6_total + length(f6_line)
+            set f6_total to f6_total + length(to_text(f6_line))
         end
         give back f6_total
     end
@@ -111,6 +156,12 @@ module MarkdownEditor
     to word_count(f9_state)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(f9_state) is no then
+            give back 0
+        end
+        if type_of(f9_state.lines) is not "list" then
+            give back 0
+        end
         set f9_total to 0
         for each f9_line in f9_state.lines
             set f9_total to f9_total + length(MarkdownEditor.words_in(f9_line))
@@ -134,6 +185,9 @@ module MarkdownEditor
     to replace_line(f10_lines, f10_index, f10_value)
         import MarkdownParser
         import MarkdownHtml
+        if f10_lines is nothing then
+            give back []
+        end
         set f10_clean to MarkdownEditor.single_line(f10_value)
         set f10_output to []
         set f10_i to 0
@@ -151,6 +205,9 @@ module MarkdownEditor
     to remove_line(f11_lines, f11_index)
         import MarkdownParser
         import MarkdownHtml
+        if f11_lines is nothing then
+            give back []
+        end
         set f11_output to []
         set f11_i to 0
         while f11_i < length(f11_lines)
@@ -165,7 +222,27 @@ module MarkdownEditor
     to clamp_column(f12_state)
         import MarkdownParser
         import MarkdownHtml
+        if f12_state.lines is nothing then
+            set f12_state.lines to [""]
+        end
+        set f12_last_line to length(f12_state.lines) - 1
+        if is_number(f12_state.cursor_line) is no or f12_state.cursor_line is not f12_state.cursor_line then
+            set f12_state.cursor_line to 0
+        else
+            set f12_state.cursor_line to floor(f12_state.cursor_line)
+        end
+        if f12_state.cursor_line < 0 then
+            set f12_state.cursor_line to 0
+        end
+        if f12_state.cursor_line > f12_last_line then
+            set f12_state.cursor_line to f12_last_line
+        end
         set f12_length_of_line to length(f12_state.lines[f12_state.cursor_line])
+        if is_number(f12_state.cursor_col) is no or f12_state.cursor_col is not f12_state.cursor_col then
+            set f12_state.cursor_col to 0
+        else
+            set f12_state.cursor_col to floor(f12_state.cursor_col)
+        end
         if f12_state.cursor_col > f12_length_of_line then
             set f12_state.cursor_col to f12_length_of_line
         end
@@ -178,14 +255,37 @@ module MarkdownEditor
     to goto_position(f13_state, f13_line_number, f13_column_number)
         import MarkdownParser
         import MarkdownHtml
-        set f13_target_line to f13_line_number - 1
+        if f13_state.lines is nothing then
+            set f13_state.lines to [""]
+        end
+        set f13_line_value to f13_line_number
+        if is_number(f13_line_value) is no or f13_line_value is not f13_line_value then
+            set f13_line_value to 1
+        end
+        if f13_line_value > 9007199254740991 then
+            set f13_line_value to 9007199254740991
+        end
+        if f13_line_value < -9007199254740991 then
+            set f13_line_value to -9007199254740991
+        end
+        set f13_target_line to floor(f13_line_value) - 1
         if f13_target_line < 0 then
             set f13_target_line to 0
         end
         if f13_target_line >= length(f13_state.lines) then
             set f13_target_line to length(f13_state.lines) - 1
         end
-        set f13_target_col to f13_column_number - 1
+        set f13_column_value to f13_column_number
+        if is_number(f13_column_value) is no or f13_column_value is not f13_column_value then
+            set f13_column_value to 1
+        end
+        if f13_column_value > 9007199254740991 then
+            set f13_column_value to 9007199254740991
+        end
+        if f13_column_value < -9007199254740991 then
+            set f13_column_value to -9007199254740991
+        end
+        set f13_target_col to floor(f13_column_value) - 1
         if f13_target_col < 0 then
             set f13_target_col to 0
         end
@@ -460,9 +560,19 @@ module MarkdownEditor
     to dedent_line(dl_state, dl_count)
         import MarkdownParser
         import MarkdownHtml
+        if is_number(dl_count) is no or dl_count is not dl_count then
+            give back dl_state
+        end
+        if dl_count <= 0 then
+            give back dl_state
+        end
+        if dl_count > 100000 then
+            set dl_count to 100000
+        end
+        set dl_limit to floor(dl_count)
         set dl_current to dl_state.lines[dl_state.cursor_line]
         set dl_removed to 0
-        while dl_removed < dl_count and dl_removed < length(dl_current)
+        while dl_removed < dl_limit and dl_removed < length(dl_current)
             set dl_ch to MarkdownEditor.safe_slice(dl_current, dl_removed, 1)
             if dl_ch is " " or dl_ch is "\t" then
                 set dl_removed to dl_removed + 1
@@ -526,7 +636,10 @@ module MarkdownEditor
         import MarkdownParser
         import MarkdownHtml
         set fm_output to []
-        if fm_needle is "" then
+        if is_text(fm_needle) is no or fm_needle is "" then
+            give back fm_output
+        end
+        if fm_state.lines is nothing then
             give back fm_output
         end
         set fm_line_index to 0
@@ -555,8 +668,12 @@ module MarkdownEditor
     to replace_all_text(ra_state, ra_needle, ra_replacement)
         import MarkdownParser
         import MarkdownHtml
-        if ra_needle is "" then
+        if is_text(ra_needle) is no or ra_needle is "" then
             set ra_state.message to "Nothing to replace"
+            give back ra_state
+        end
+        if is_text(ra_replacement) is no then
+            set ra_state.message to "Replacement must be text"
             give back ra_state
         end
         set ra_source to MarkdownEditor.text_of(ra_state)
@@ -700,10 +817,57 @@ module MarkdownEditor
     to open_file(f30_path)
         import MarkdownParser
         import MarkdownHtml
+        if is_text(f30_path) is no then
+            give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: "No file path to open."}
+        end
+        if trim(f30_path) is "" then
+            give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: "No file path to open."}
+        end
+        set f30_resolved to f30_path
+        try
+            set f30_resolved to to_text(path.resolve(f30_path))
+        catch error
+            try
+                set f30_resolved to to_text(path.normalize(f30_path))
+            catch error
+                set f30_resolved to f30_path
+            end
+        end
+        if f30_resolved is "/dev" or starts_with(f30_resolved, "/dev/") or f30_resolved is "/proc" or starts_with(f30_resolved, "/proc/") or f30_resolved is "/sys" or starts_with(f30_resolved, "/sys/") then
+            give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: "cannot open document: path is not a regular file"}
+        end
+        if files.exists(f30_path) then
+            set f30_is_directory to no
+            try
+                set f30_directory_entries to path.list(f30_path)
+                set f30_is_directory to yes
+            catch error
+                set f30_is_directory to no
+            end
+            if f30_is_directory is yes then
+                give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: "cannot open document: path is a directory"}
+            end
+        end
         try
             set f30_content to ""
             if files.exists(f30_path) then
                 set f30_content to files.read(f30_path)
+            end
+            set f30_content_size to 0
+            try
+                set f30_encoded to bytes.from_text(f30_content)
+                if bytes.text(f30_encoded) is not f30_content then
+                    give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: "cannot open document: file is not valid UTF-8 text"}
+                end
+                set f30_content_size to length(f30_encoded)
+            catch error
+                give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: "cannot open document: file is not valid UTF-8 text"}
+            end
+            if f30_content_size > MAX_EDITOR_BYTES then
+                give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: "cannot open document: file is too large (limit " + to_text(MAX_EDITOR_BYTES) + " bytes)"}
+            end
+            if text.index_of(f30_content, bytes.text([0])) is not nothing then
+                give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: "cannot open document: content contains NUL bytes"}
             end
             give back {ok: yes, state: MarkdownEditor.new_editor(f30_content, f30_path), message: ""}
         catch error of Error f30_problem
@@ -714,6 +878,12 @@ module MarkdownEditor
     to save_file(f31_state, f31_path)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(f31_state) is no then
+            give back {ok: no, state: f31_state, message: "cannot save: invalid editor state"}
+        end
+        if type_of(f31_state.lines) is not "list" then
+            give back {ok: no, state: f31_state, message: "cannot save: invalid editor state"}
+        end
         set f31_target to f31_path
         if f31_target is nothing then
             set f31_target to f31_state.path
@@ -721,12 +891,54 @@ module MarkdownEditor
         if f31_target is nothing or trim(to_text(f31_target)) is "" then
             give back {ok: no, state: f31_state, message: "No file path to save."}
         end
+        if is_text(f31_target) is no then
+            give back {ok: no, state: f31_state, message: "cannot save: file path is not text"}
+        end
+        set f31_resolved to to_text(f31_target)
+        try
+            set f31_resolved to to_text(path.resolve(to_text(f31_target)))
+        catch error
+            try
+                set f31_resolved to to_text(path.normalize(to_text(f31_target)))
+            catch error
+                set f31_resolved to to_text(f31_target)
+            end
+        end
+        if f31_resolved is "/dev" or starts_with(f31_resolved, "/dev/") or f31_resolved is "/proc" or starts_with(f31_resolved, "/proc/") or f31_resolved is "/sys" or starts_with(f31_resolved, "/sys/") then
+            give back {ok: no, state: f31_state, message: "cannot save: path is not a regular file"}
+        end
+        if files.exists(f31_target) then
+            set f31_is_directory to no
+            try
+                set f31_directory_entries to path.list(f31_target)
+                set f31_is_directory to yes
+            catch error
+                set f31_is_directory to no
+            end
+            if f31_is_directory is yes then
+                give back {ok: no, state: f31_state, message: "cannot save: path is a directory"}
+            end
+        end
+        set f31_content to MarkdownEditor.text_of(f31_state)
+        try
+            if bytes.text(bytes.from_text(f31_content)) is not f31_content then
+                give back {ok: no, state: f31_state, message: "cannot save: content is not valid UTF-8 text"}
+            end
+        catch error
+            give back {ok: no, state: f31_state, message: "cannot save: content is not valid UTF-8 text"}
+        end
+        if text.index_of(f31_content, bytes.text([0])) is not nothing then
+            give back {ok: no, state: f31_state, message: "cannot save: content contains NUL bytes"}
+        end
+        if length(bytes.from_text(f31_content)) > MAX_EDITOR_BYTES then
+            give back {ok: no, state: f31_state, message: "cannot save: content is too large (limit " + to_text(MAX_EDITOR_BYTES) + " bytes)"}
+        end
         set f31_temporary to MarkdownEditor.save_temporary_path(f31_target)
         if f31_temporary is nothing then
             give back {ok: no, state: f31_state, message: "cannot save: no unique temporary path available"}
         end
         try
-            files.write(f31_temporary, MarkdownEditor.text_of(f31_state))
+            files.write(f31_temporary, f31_content)
             files.rename(f31_temporary, f31_target)
             set f31_state.path to f31_target
             set f31_state.dirty to no
@@ -753,6 +965,9 @@ module MarkdownEditor
     to editor_html(f34_state, f34_title)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(f34_state) is no then
+            set f34_state to MarkdownEditor.new_editor("", nothing)
+        end
         set f34_page_title to f34_title
         if f34_page_title is nothing then
             set f34_page_title to f34_state.path

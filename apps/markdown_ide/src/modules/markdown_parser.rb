@@ -6,16 +6,25 @@ module MarkdownParser
         if is_text(f0_value) is no then
             give back ""
         end
+        if is_number(f0_start) is no or is_number(f0_count) is no then
+            give back ""
+        end
+        if f0_start is not f0_start or f0_count is not f0_count then
+            give back ""
+        end
         set f0_total to length(f0_value)
-        set f0_safe_start to f0_start
-        if f0_safe_start < 0 then
-            set f0_safe_start to 0
-        end
-        if f0_safe_start > f0_total then
+        set f0_safe_start to 0
+        if f0_start > f0_total then
             set f0_safe_start to f0_total
+        else if f0_start > 0 then
+            set f0_safe_start to floor(f0_start)
         end
-        set f0_safe_count to f0_count
-        if f0_safe_count < 0 then
+        set f0_safe_count to f0_total
+        if f0_count > f0_total then
+            set f0_safe_count to f0_total
+        else if f0_count > 0 then
+            set f0_safe_count to floor(f0_count)
+        else
             set f0_safe_count to 0
         end
         if f0_safe_start + f0_safe_count > f0_total then
@@ -623,19 +632,23 @@ module MarkdownParser
 
     to assign_outline(f19_blocks)
         import MarkdownInline
-        if f19_blocks is nothing then
+        if type_of(f19_blocks) is not "list" then
             give back {blocks: [], outline: []}
         end
         set f19_output to []
         set f19_outline to []
         set f19_used to []
         for each f19_block in f19_blocks
-            if f19_block.type is "heading" then
-                set f19_slug to MarkdownParser.unique_slug(f19_block.text, f19_used)
+            if is_record(f19_block) is yes and f19_block.type is "heading" then
+                set f19_heading_text to f19_block.text
+                if is_text(f19_heading_text) is no then
+                    set f19_heading_text to to_text(f19_heading_text)
+                end
+                set f19_slug to MarkdownParser.unique_slug(f19_heading_text, f19_used)
                 set f19_used to push(f19_used, f19_slug)
-                set f19_updated to {type: "heading", line: f19_block.line, level: f19_block.level, text: f19_block.text, inlines: f19_block.inlines, slug: f19_slug}
+                set f19_updated to {type: "heading", line: f19_block.line, level: f19_block.level, text: f19_heading_text, inlines: f19_block.inlines, slug: f19_slug}
                 set f19_output to push(f19_output, f19_updated)
-                set f19_outline to push(f19_outline, {level: f19_block.level, text: f19_block.text, line: f19_block.line, slug: f19_slug})
+                set f19_outline to push(f19_outline, {level: f19_block.level, text: f19_heading_text, line: f19_block.line, slug: f19_slug})
             else
                 set f19_output to push(f19_output, f19_block)
             end
@@ -764,6 +777,9 @@ module MarkdownParser
         if is_record(f21_value) is no then
             give back []
         end
+        if type_of(f21_value.outline) is not "list" then
+            give back []
+        end
         give back f21_value.outline
     end
 
@@ -773,6 +789,9 @@ module MarkdownParser
             give back MarkdownParser.parse(f22_value).blocks
         end
         if is_record(f22_value) is no then
+            give back []
+        end
+        if type_of(f22_value.blocks) is not "list" then
             give back []
         end
         give back f22_value.blocks

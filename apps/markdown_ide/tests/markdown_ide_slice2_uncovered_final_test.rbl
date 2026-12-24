@@ -1,0 +1,211 @@
+test "slice2 final: editor movement, editing and document helpers"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md")
+    expect MarkdownEditor.current_line(state) to be "alpha"
+    expect MarkdownEditor.character_count(state) to be 14
+    expect MarkdownEditor.word_count(state) to be 3
+    set moved_left to MarkdownEditor.move_left(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"))
+    expect moved_left.cursor_col to be 0
+    set moved to MarkdownEditor.goto_position(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), 2, 3)
+    expect moved.cursor_line to be 1
+    expect moved.cursor_col to be 2
+    set left_to to MarkdownEditor.move_left(MarkdownEditor.goto_position(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), 2, 3))
+    expect left_to.cursor_line to be 1
+    expect left_to.cursor_col to be 1
+    set up_at_top to MarkdownEditor.move_up(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"))
+    expect up_at_top.cursor_line to be 0
+    set up_to to MarkdownEditor.move_up(MarkdownEditor.goto_position(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), 2, 3))
+    expect up_to.cursor_line to be 0
+    set start_to to MarkdownEditor.move_line_start(MarkdownEditor.goto_position(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), 2, 3))
+    expect start_to.cursor_col to be 0
+    set newline_to to MarkdownEditor.insert_newline(MarkdownEditor.goto_position(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), 1, 1))
+    expect MarkdownEditor.text_of(newline_to) to be "\nalpha\nbeta\ngamma"
+    set dup_to to MarkdownEditor.duplicate_line(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"))
+    expect MarkdownEditor.text_of(dup_to) to be "alpha\nalpha\nbeta\ngamma"
+    set down_line to MarkdownEditor.move_line_down(MarkdownEditor.goto_position(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), 2, 1))
+    expect MarkdownEditor.text_of(down_line) to be "alpha\ngamma\nbeta"
+    set up_line to MarkdownEditor.move_line_up(MarkdownEditor.goto_position(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), 3, 1))
+    expect MarkdownEditor.text_of(up_line) to be "alpha\ngamma\nbeta"
+    set indented to MarkdownEditor.indent_line(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), "  ")
+    expect MarkdownEditor.text_of(indented) to be "  alpha\nbeta\ngamma"
+    set dedented to MarkdownEditor.dedent_line(MarkdownEditor.new_editor("  alpha\nbeta\ngamma", "doc.md"), 2)
+    expect MarkdownEditor.text_of(dedented) to be "alpha\nbeta\ngamma"
+    expect length(MarkdownEditor.find_matches(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), "a")) to be 5
+    set opened_above to MarkdownEditor.open_line_above(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), "header")
+    expect MarkdownEditor.text_of(opened_above) to be "header\nalpha\nbeta\ngamma"
+    set replaced to MarkdownEditor.replace_text(MarkdownEditor.new_editor("alpha\nbeta\ngamma", "doc.md"), "ALPHA")
+    expect MarkdownEditor.text_of(replaced) to be "ALPHA"
+    set doc to MarkdownEditor.editor_document(state)
+    expect length(doc.blocks) > 0 to be yes
+    expect contains(MarkdownEditor.editor_html(state, "Title"), "<!DOCTYPE html>") to be yes
+    expect contains(MarkdownEditor.editor_html(state, "Title"), "<title>Title</title>") to be yes
+    expect MarkdownEditor.current_line(nothing) to be ""
+    expect MarkdownEditor.current_line({lines: []}) to be ""
+    expect MarkdownEditor.character_count(nothing) to be 0
+    expect MarkdownEditor.word_count(nothing) to be 0
+    expect type_of(MarkdownEditor.editor_document(nothing)) to be "record"
+    expect contains(MarkdownEditor.editor_html(nothing, "Empty"), "<!DOCTYPE html>") to be yes
+end
+
+test "slice2 final: ide result helpers, usage and rendering"
+    import MarkdownIde
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("hello", "doc.md")
+    expect contains(MarkdownIde.usage(), "Usage:") to be yes
+    set okr to MarkdownIde.ok_result("done", yes)
+    expect okr.ok to be yes
+    expect okr.output to be "done"
+    expect okr.changed to be yes
+    set infor to MarkdownIde.info_result(state, "info", no)
+    expect infor.ok to be yes
+    expect infor.state is state to be yes
+    set errr to MarkdownIde.error_result("bad")
+    expect errr.ok to be no
+    expect errr.message to be "bad"
+    set intr to MarkdownIde.interactive_result(state)
+    expect intr.ok to be yes
+    expect intr.interactive to be yes
+    expect intr.state is state to be yes
+    expect contains(MarkdownIde.render_editor(state), "EDITOR") to be yes
+    expect contains(MarkdownIde.render_editor(state), "hello") to be yes
+    expect contains(MarkdownIde.render_editor(nothing), "EDITOR") to be yes
+    expect contains(MarkdownIde.render_editor({lines: ["x"]}), "EDITOR") to be yes
+    expect contains(MarkdownIde.render_screen(state), "HTML PREVIEW") to be yes
+    expect contains(MarkdownIde.render_screen(state), "<p>hello</p>") to be yes
+    expect contains(MarkdownIde.render_screen(nothing), "HTML PREVIEW") to be yes
+    expect MarkdownIde.safe_slice("abc", "NaN", 1) to be ""
+    expect MarkdownIde.safe_slice("abc", nothing, 1) to be ""
+    expect MarkdownIde.safe_slice("abc", 1, 1.9) to be "b"
+end
+
+test "slice2 final: lock file helpers acquire refresh status release and stale"
+    import MarkdownIde
+    set path to "tests/.markdown_ide_s2uncovered_lock.md"
+    set lock_path to path + ".lock"
+    for each candidate in [path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set acquired to MarkdownIde.lock_acquire_file(path, "final-session")
+    expect acquired.ok to be yes
+    expect files.exists(lock_path) to be yes
+    expect MarkdownIde.lock_status_file(path).ok to be yes
+    expect contains(MarkdownIde.lock_status_file(path).output, "live") to be yes
+    expect MarkdownIde.lock_refresh_file(path, "final-session").ok to be yes
+    expect MarkdownIde.lock_release_file(path, "final-session").ok to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownIde.lock_remove_stale_file(path).ok to be yes
+    set acquired_auto to MarkdownIde.lock_acquire_file(path, nothing)
+    expect acquired_auto.ok to be yes
+    expect MarkdownIde.lock_release_file(path, nothing).ok to be yes
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+end
+
+test "slice2 final: inline helpers and parser slicing guards"
+    import MarkdownInline
+    import MarkdownParser
+    expect MarkdownInline.find_unescaped("a\\*b*c", "*", 0) to be 4
+    expect MarkdownInline.find_unescaped("a\\*b*c", "*", 4) to be 4
+    expect MarkdownInline.find_unescaped("abc", "*", 0) to be nothing
+    expect MarkdownInline.find_unescaped("abc", "", 0) to be nothing
+    expect MarkdownInline.find_unescaped(nothing, "a", 0) to be nothing
+    expect MarkdownInline.find_unescaped("abc", "a", "NaN") to be nothing
+    expect MarkdownInline.find_unescaped("abc", "a", 1.9) to be nothing
+    expect MarkdownInline.escape_html("<a href='x'>&\"") to be "&lt;a href=&#39;x&#39;&gt;&amp;&quot;"
+    expect MarkdownInline.escape_html(nothing) to be "nothing"
+    expect MarkdownParser.safe_slice("abcd", 1, 2) to be "bc"
+    expect MarkdownParser.safe_slice("abcd", "NaN", 2) to be ""
+    expect MarkdownParser.safe_slice("abcd", nothing, 2) to be ""
+    expect MarkdownParser.safe_slice("abcd", 1.9, 2.9) to be "bc"
+    expect length(MarkdownInline.parse(nothing)) to be 0
+end
+
+test "slice2 final: store limited saves, locks, sessions and pid probing"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2uncovered_store.md"
+    set target to "tests/.markdown_ide_s2uncovered_store2.md"
+    set lock_path to path + ".lock"
+    set session_path to MarkdownStore.default_session_path(path)
+    for each candidate in [path, target, lock_path, session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.pid_alive(MarkdownStore.current_pid()) to be yes
+    expect MarkdownStore.pid_alive(0) to be no
+    expect MarkdownStore.pid_alive(-1) to be no
+    expect MarkdownStore.pid_alive(nothing) to be no
+    expect MarkdownStore.pid_alive("NaN") to be no
+    expect MarkdownStore.save_document_limited(path, "hello", 100).ok to be yes
+    expect MarkdownStore.save_document_limited(path, "hello", 1).ok to be no
+    expect MarkdownStore.save_document_limited(path, "hello", -1).ok to be no
+    expect MarkdownStore.save_document_limited(path, "hello", "NaN").ok to be no
+    expect MarkdownStore.save_document_limited(path, 7, 100).ok to be no
+    expect MarkdownStore.save_document_limited(path, "a" + bytes.text([0]), 100).ok to be no
+    set hash1 to MarkdownStore.load_document(path).hash
+    expect MarkdownStore.save_document_checked_limited(path, "next", "sha256:wrong", 100).ok to be no
+    expect MarkdownStore.save_document_checked_limited(path, "next", "sha256:wrong", 100).conflict to be yes
+    expect MarkdownStore.save_document_checked_limited(path, "next", hash1, 100).ok to be yes
+    expect MarkdownStore.save_document_checked_limited(path, "third", nothing, 100).ok to be yes
+    expect files.read(path) to be "third"
+    expect MarkdownStore.read_lock(lock_path).ok to be no
+    files.write(lock_path, "   \n")
+    expect MarkdownStore.read_lock(lock_path).ok to be no
+    files.write(lock_path, "{bad")
+    expect MarkdownStore.read_lock(lock_path).ok to be no
+    files.write(lock_path, "[]")
+    expect MarkdownStore.read_lock(lock_path).ok to be no
+    files.write(lock_path, "{\"app\":\"markdown_ide\",\"pid\":1}")
+    set lock_read to MarkdownStore.read_lock(lock_path)
+    expect lock_read.ok to be yes
+    expect lock_read.owner.pid to be 1
+    expect MarkdownStore.default_session_path(path) to be path + ".session.json"
+    expect MarkdownStore.default_session_path("") to be ""
+    set payload to MarkdownStore.session_payload(nothing)
+    expect payload.text to be ""
+    expect payload.format to be "markdown-ide-session"
+    expect MarkdownStore.read_session_integrity(session_path).ok to be no
+    expect MarkdownStore.save_session(nothing, session_path).ok to be no
+    for each candidate in [path, target, lock_path, session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 final: html renderer malformed ast and titles"
+    import MarkdownHtml
+    import MarkdownIde
+    import MarkdownInline
+    expect MarkdownHtml.render_block(nothing) to be ""
+    expect MarkdownHtml.render_block({type: "heading", level: 999, slug: "s", inlines: []}) to be "<h1 id=\"s\"></h1>"
+    expect MarkdownHtml.render_block({type: "heading", level: "bad", slug: 5, inlines: []}) to be "<h1 id=\"5\"></h1>"
+    expect contains(MarkdownHtml.render_block({type: "list", ordered: yes, start: "bad", items: "bad"}), "<ol></ol>") to be yes
+    expect contains(MarkdownHtml.render_block({type: "table", header: "bad", aligns: "bad", rows: "bad"}), "<table>") to be yes
+    expect contains(MarkdownHtml.render_block({type: "code", language: "x\"y", text: "<z>"}), "language-x&quot;y") to be yes
+    expect MarkdownHtml.document_title(nothing) to be "Markdown"
+    expect MarkdownHtml.document_title({outline: "bad"}) to be "Markdown"
+    expect MarkdownHtml.document_title({outline: [{level: 1, text: "First"}, {level: 2, text: "Second"}]}) to be "First"
+    expect MarkdownHtml.render_fragment({blocks: "bad"}) to be ""
+    expect contains(MarkdownHtml.render_document(nothing, nothing), "<!DOCTYPE html>") to be yes
+    set doc to MarkdownInline.parse("Title\n")
+    expect contains(MarkdownHtml.to_html("# Hi", "Page"), "<title>Page</title>") to be yes
+    expect doc is not nothing to be yes
+    set malformed_outline to MarkdownIde.render_outline({outline: [{level: "bad", text: "x", line: 1}]})
+    expect contains(malformed_outline, "#1 x") to be yes
+    set malformed_preview to MarkdownIde.render_preview({blocks: [{type: "heading", level: "bad", text: "h"}, {type: "list", ordered: yes, start: "bad", items: "bad"}, {type: "table", header: "bad", aligns: "bad", rows: "bad"}]})
+    expect contains(malformed_preview, "# h") to be yes
+end
+
+test "slice2 final: live and main entrypoints exit safely on missing files"
+    import MarkdownIde
+    set missing to "tests/.markdown_ide_s2uncovered_missing.md"
+    if files.exists(missing) then
+        files.delete(missing)
+    end
+    expect MarkdownIde.run_live("tests") is nothing to be yes
+    expect MarkdownIde.main(["--help"]) is nothing to be yes
+end

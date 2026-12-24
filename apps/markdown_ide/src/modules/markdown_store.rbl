@@ -20,10 +20,20 @@ module MarkdownStore
         if is_text(sc_value) is no then
             give back ""
         end
-        if sc_index < 0 or sc_index >= length(sc_value) then
+        if is_number(sc_index) is no then
             give back ""
         end
-        give back text.slice(sc_value, sc_index, 1)
+        if sc_index is not sc_index then
+            give back ""
+        end
+        if sc_index > 9007199254740991 or sc_index < -9007199254740991 then
+            give back ""
+        end
+        set sc_safe_index to floor(sc_index)
+        if sc_safe_index < 0 or sc_safe_index >= length(sc_value) then
+            give back ""
+        end
+        give back text.slice(sc_value, sc_safe_index, 1)
     end
 
     to text_is_utf8(tu_value)
@@ -632,13 +642,20 @@ module MarkdownStore
     end
 
     to lock_owner_stale(m27_owner, m27_now)
+        if is_record(m27_owner) is no then
+            give back yes
+        end
+        set m27_now_value to MarkdownStore.finite_number_or_nothing(m27_now)
+        if m27_now_value is nothing then
+            set m27_now_value to time.now().seconds
+        end
         set m27_epoch to MarkdownStore.number_or_nothing(m27_owner.epoch)
         if m27_epoch is not nothing then
             if m27_epoch > 0 then
-                if m27_now - m27_epoch > LOCK_STALE_SECONDS then
+                if m27_now_value - m27_epoch > LOCK_STALE_SECONDS then
                     give back yes
                 end
-                if m27_epoch > m27_now + LOCK_STALE_SECONDS then
+                if m27_epoch > m27_now_value + LOCK_STALE_SECONDS then
                     give back yes
                 end
             end
@@ -868,7 +885,30 @@ module MarkdownStore
 
     to session_core(m37_state)
         import MarkdownEditor
-        give back {path: m37_state.path, cursor_line: m37_state.cursor_line, cursor_col: m37_state.cursor_col, dirty: m37_state.dirty, text: MarkdownEditor.text_of(m37_state)}
+        if is_record(m37_state) is no then
+            give back {path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: ""}
+        end
+        set m37_text to ""
+        if type_of(m37_state.lines) is "list" then
+            set m37_text to MarkdownEditor.text_of(m37_state)
+        end
+        set m37_path to nothing
+        if m37_state.path is not nothing then
+            set m37_path to m37_state.path
+        end
+        set m37_cursor_line to 0
+        if MarkdownStore.whole_number_or_nothing(m37_state.cursor_line) is not nothing then
+            set m37_cursor_line to m37_state.cursor_line
+        end
+        set m37_cursor_col to 0
+        if MarkdownStore.whole_number_or_nothing(m37_state.cursor_col) is not nothing then
+            set m37_cursor_col to m37_state.cursor_col
+        end
+        set m37_dirty to no
+        if m37_state.dirty is yes then
+            set m37_dirty to yes
+        end
+        give back {path: m37_path, cursor_line: m37_cursor_line, cursor_col: m37_cursor_col, dirty: m37_dirty, text: m37_text}
     end
 
     to session_integrity(m38_core)
@@ -990,8 +1030,17 @@ module MarkdownStore
         if MarkdownStore.blank(m43_file_path) then
             give back {ok: no, path: "", error: "no session path given"}
         end
+        if is_record(m43_state) is no then
+            give back {ok: no, path: "", error: "cannot save session: state is not an editor state"}
+        end
+        if type_of(m43_state.lines) is not "list" then
+            give back {ok: no, path: "", error: "cannot save session: state has no lines"}
+        end
         if m43_state.path is not nothing and is_text(m43_state.path) is yes and MarkdownStore.text_has_nul(m43_state.path) is yes then
             give back {ok: no, path: "", error: "cannot save session: path contains NUL bytes"}
+        end
+        if is_text(m43_state.path) is no and m43_state.path is not nothing then
+            give back {ok: no, path: "", error: "cannot save session: path is not text"}
         end
         set m43_text to MarkdownEditor.text_of(m43_state)
         if MarkdownStore.text_is_utf8(m43_text) is no then

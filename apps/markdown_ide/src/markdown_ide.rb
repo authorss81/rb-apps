@@ -14,16 +14,25 @@ module MarkdownIde
         if is_text(f0_value) is no then
             give back ""
         end
+        if is_number(f0_start) is no or is_number(f0_count) is no then
+            give back ""
+        end
+        if f0_start is not f0_start or f0_count is not f0_count then
+            give back ""
+        end
         set f0_total to length(f0_value)
-        set f0_safe_start to f0_start
-        if f0_safe_start < 0 then
-            set f0_safe_start to 0
-        end
-        if f0_safe_start > f0_total then
+        set f0_safe_start to 0
+        if f0_start > f0_total then
             set f0_safe_start to f0_total
+        else if f0_start > 0 then
+            set f0_safe_start to floor(f0_start)
         end
-        set f0_safe_count to f0_count
-        if f0_safe_count < 0 then
+        set f0_safe_count to f0_total
+        if f0_count > f0_total then
+            set f0_safe_count to f0_total
+        else if f0_count > 0 then
+            set f0_safe_count to floor(f0_count)
+        else
             set f0_safe_count to 0
         end
         if f0_safe_start + f0_safe_count > f0_total then
@@ -65,14 +74,28 @@ module MarkdownIde
         import MarkdownHtml
         import MarkdownEditor
         set f2_lines to []
-        set f2_heading_total to length(f2_document.outline)
+        set f2_outline to []
+        if is_record(f2_document) is yes then
+            if type_of(f2_document.outline) is "list" then
+                set f2_outline to f2_document.outline
+            end
+        end
+        set f2_heading_total to length(f2_outline)
         set f2_lines to push(f2_lines, "OUTLINE (" + to_text(f2_heading_total) + " headings)")
         if f2_heading_total is 0 then
             set f2_lines to push(f2_lines, "  (no headings)")
         else
-            for each f2_heading in f2_document.outline
-                set f2_indent to MarkdownIde.repeat_text("  ", f2_heading.level - 1)
-                set f2_lines to push(f2_lines, f2_indent + "#" + to_text(f2_heading.level) + " " + f2_heading.text + "  (line " + to_text(f2_heading.line) + ")")
+            for each f2_heading in f2_outline
+                if is_record(f2_heading) is yes then
+                    set f2_level to 1
+                    if is_number(f2_heading.level) is yes then
+                        if f2_heading.level is f2_heading.level and f2_heading.level >= 1 and f2_heading.level <= 6 then
+                            set f2_level to floor(f2_heading.level)
+                        end
+                    end
+                    set f2_indent to MarkdownIde.repeat_text("  ", f2_level - 1)
+                    set f2_lines to push(f2_lines, f2_indent + "#" + to_text(f2_level) + " " + to_text(f2_heading.text) + "  (line " + to_text(f2_heading.line) + ")")
+                end
             end
         end
         give back join(f2_lines, "\n")
@@ -84,52 +107,95 @@ module MarkdownIde
         import MarkdownHtml
         import MarkdownEditor
         set f3_lines to ["PREVIEW"]
+        if is_record(f3_document) is no then
+            set f3_lines to push(f3_lines, "(empty document)")
+            give back join(f3_lines, "\n")
+        end
+        if type_of(f3_document.blocks) is not "list" then
+            set f3_lines to push(f3_lines, "(empty document)")
+            give back join(f3_lines, "\n")
+        end
         if length(f3_document.blocks) is 0 then
             set f3_lines to push(f3_lines, "(empty document)")
             give back join(f3_lines, "\n")
         end
         for each f3_block in f3_document.blocks
+            if is_record(f3_block) is no then
+                set f3_block to {type: "unknown"}
+            end
             if f3_block.type is "heading" then
-                set f3_lines to push(f3_lines, MarkdownIde.repeat_text("#", f3_block.level) + " " + f3_block.text)
+                set f3_level to 1
+                if is_number(f3_block.level) is yes then
+                    if f3_block.level is f3_block.level and f3_block.level >= 1 and f3_block.level <= 6 then
+                        set f3_level to floor(f3_block.level)
+                    end
+                end
+                set f3_lines to push(f3_lines, MarkdownIde.repeat_text("#", f3_level) + " " + to_text(f3_block.text))
             else if f3_block.type is "paragraph" then
-                set f3_lines to push(f3_lines, f3_block.text)
+                set f3_lines to push(f3_lines, to_text(f3_block.text))
             else if f3_block.type is "code" then
-                if f3_block.language is not "" then
-                    set f3_lines to push(f3_lines, "```" + f3_block.language)
+                set f3_language to to_text(f3_block.language)
+                if f3_language is not "" then
+                    set f3_lines to push(f3_lines, "```" + f3_language)
                 else
                     set f3_lines to push(f3_lines, "```")
                 end
-                for each f3_code_line in text.split(f3_block.text, "\n")
-                    set f3_lines to push(f3_lines, f3_code_line)
+                if is_text(f3_block.text) is yes then
+                    for each f3_code_line in text.split(f3_block.text, "\n")
+                        set f3_lines to push(f3_lines, f3_code_line)
+                    end
                 end
                 set f3_lines to push(f3_lines, "```")
             else if f3_block.type is "blockquote" then
-                for each f3_quote_line in text.split(f3_block.text, "\n")
-                    set f3_lines to push(f3_lines, "> " + f3_quote_line)
+                if is_text(f3_block.text) is yes then
+                    for each f3_quote_line in text.split(f3_block.text, "\n")
+                        set f3_lines to push(f3_lines, "> " + f3_quote_line)
+                    end
                 end
             else if f3_block.type is "list" then
-                set f3_number to f3_block.start
-                for each f3_item in f3_block.items
-                    if f3_block.ordered is yes then
-                        set f3_lines to push(f3_lines, to_text(f3_number) + ". " + f3_item.text)
-                        set f3_number to f3_number + 1
-                    else
-                        set f3_lines to push(f3_lines, "- " + f3_item.text)
+                set f3_number to 1
+                if is_number(f3_block.start) is yes then
+                    if f3_block.start is f3_block.start and f3_block.start >= -9007199254740991 and f3_block.start <= 9007199254740991 then
+                        set f3_number to floor(f3_block.start)
+                    end
+                end
+                if type_of(f3_block.items) is "list" then
+                    for each f3_item in f3_block.items
+                        if is_record(f3_item) is yes then
+                            if f3_block.ordered is yes then
+                                set f3_lines to push(f3_lines, to_text(f3_number) + ". " + to_text(f3_item.text))
+                                set f3_number to f3_number + 1
+                            else
+                                set f3_lines to push(f3_lines, "- " + to_text(f3_item.text))
+                            end
+                        end
                     end
                 end
             else if f3_block.type is "table" then
                 set f3_header_cells to []
-                for each f3_cell in f3_block.header
-                    set f3_header_cells to push(f3_header_cells, MarkdownInline.plain(f3_cell))
+                if type_of(f3_block.header) is "list" then
+                    for each f3_cell in f3_block.header
+                        set f3_header_cells to push(f3_header_cells, MarkdownInline.plain(f3_cell))
+                    end
                 end
                 set f3_lines to push(f3_lines, "| " + join(f3_header_cells, " | ") + " |")
-                set f3_lines to push(f3_lines, "| " + join(f3_block.aligns, " | ") + " |")
-                for each f3_row in f3_block.rows
-                    set f3_row_cells to []
-                    for each f3_cell in f3_row
-                        set f3_row_cells to push(f3_row_cells, MarkdownInline.plain(f3_cell))
+                set f3_aligns to []
+                if type_of(f3_block.aligns) is "list" then
+                    for each f3_align in f3_block.aligns
+                        set f3_aligns to push(f3_aligns, to_text(f3_align))
                     end
-                    set f3_lines to push(f3_lines, "| " + join(f3_row_cells, " | ") + " |")
+                end
+                set f3_lines to push(f3_lines, "| " + join(f3_aligns, " | ") + " |")
+                if type_of(f3_block.rows) is "list" then
+                    for each f3_row in f3_block.rows
+                        set f3_row_cells to []
+                        if type_of(f3_row) is "list" then
+                            for each f3_cell in f3_row
+                                set f3_row_cells to push(f3_row_cells, MarkdownInline.plain(f3_cell))
+                            end
+                        end
+                        set f3_lines to push(f3_lines, "| " + join(f3_row_cells, " | ") + " |")
+                    end
                 end
             else if f3_block.type is "hr" then
                 set f3_lines to push(f3_lines, "---")
@@ -144,6 +210,9 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if is_record(f4_state) is no then
+            give back "markdown_ide  (untitled)  line 1, col 1"
+        end
         set f4_path_text to "(untitled)"
         if f4_state.path is not nothing then
             set f4_path_text to to_text(f4_state.path)
@@ -152,7 +221,15 @@ module MarkdownIde
         if f4_state.dirty is yes then
             set f4_dirty_text to "  [modified]"
         end
-        give back "markdown_ide  " + f4_path_text + "  line " + to_text(f4_state.cursor_line + 1) + ", col " + to_text(f4_state.cursor_col + 1) + f4_dirty_text
+        set f4_line to 0
+        if is_number(f4_state.cursor_line) is yes and f4_state.cursor_line is f4_state.cursor_line then
+            set f4_line to floor(f4_state.cursor_line)
+        end
+        set f4_col to 0
+        if is_number(f4_state.cursor_col) is yes and f4_state.cursor_col is f4_state.cursor_col then
+            set f4_col to floor(f4_state.cursor_col)
+        end
+        give back "markdown_ide  " + f4_path_text + "  line " + to_text(f4_line + 1) + ", col " + to_text(f4_col + 1) + f4_dirty_text
     end
 
     to render_editor(f5_state)
@@ -160,6 +237,12 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if is_record(f5_state) is no then
+            set f5_state to MarkdownEditor.new_editor("", nothing)
+        end
+        if type_of(f5_state.lines) is not "list" then
+            set f5_state to MarkdownEditor.new_editor("", nothing)
+        end
         set f5_document to MarkdownEditor.editor_document(f5_state)
         set f5_lines to [MarkdownIde.editor_heading(f5_state), "EDITOR"]
         set f5_index to 0
@@ -172,8 +255,12 @@ module MarkdownIde
             set f5_lines to push(f5_lines, f5_marker + " " + f5_number + " | " + f5_state.lines[f5_index])
             set f5_index to f5_index + 1
         end
-        if f5_state.message is not "" then
-            set f5_lines to push(f5_lines, "STATUS: " + f5_state.message)
+        set f5_message_text to ""
+        if is_text(f5_state.message) is yes then
+            set f5_message_text to f5_state.message
+        end
+        if f5_message_text is not "" then
+            set f5_lines to push(f5_lines, "STATUS: " + f5_message_text)
         end
         set f5_lines to push(f5_lines, "")
         set f5_outline_text to MarkdownIde.render_outline(f5_document)
@@ -188,6 +275,12 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        if is_record(f6_state) is no then
+            set f6_state to MarkdownEditor.new_editor("", nothing)
+        end
+        if type_of(f6_state.lines) is not "list" then
+            set f6_state to MarkdownEditor.new_editor("", nothing)
+        end
         set f6_document to MarkdownEditor.editor_document(f6_state)
         set f6_lines to [MarkdownIde.render_editor(f6_state), "", "HTML PREVIEW", MarkdownHtml.render_fragment(f6_document)]
         give back join(f6_lines, "\n")
@@ -455,7 +548,11 @@ module MarkdownIde
                 end
                 set f15_replace_parts to MarkdownIde.split_first(f15_argument)
                 set f15_state to MarkdownEditor.replace_all_text(f15_state, f15_replace_parts.first, f15_replace_parts.rest)
-                set f15_result to MarkdownIde.ok_result(f15_state.message, yes)
+                set f15_replace_changed to yes
+                if f15_state.message is "No matches found" or f15_replace_parts.first is "" then
+                    set f15_replace_changed to no
+                end
+                set f15_result to MarkdownIde.ok_result(f15_state.message, f15_replace_changed)
                 set f15_result.state to f15_state
                 give back f15_result
             end
@@ -562,11 +659,17 @@ module MarkdownIde
                 if f15_line_number is nothing then
                     give back MarkdownIde.error_result(":goto needs a whole line number.")
                 end
+                if f15_line_number < 1 then
+                    give back MarkdownIde.error_result(":goto needs a positive line number.")
+                end
                 set f15_column_number to 1
                 if length(f15_parts) > 1 then
                     set f15_parsed_col to MarkdownIde.parse_int(f15_parts[1])
                     if f15_parsed_col is nothing then
                         give back MarkdownIde.error_result(":goto needs a whole column number.")
+                    end
+                    if f15_parsed_col < 1 then
+                        give back MarkdownIde.error_result(":goto needs a positive column number.")
                     end
                     set f15_column_number to f15_parsed_col
                 end
@@ -614,6 +717,9 @@ module MarkdownIde
                 give back f15_result
             end
             if f15_name is "verify" then
+                if f15_state.path is nothing then
+                    give back MarkdownIde.error_result(":verify needs a saved document.")
+                end
                 set f15_checked to MarkdownStore.verify_document(f15_state.path)
                 if f15_checked.ok is no then
                     give back MarkdownIde.error_result(f15_checked.error)
@@ -621,6 +727,9 @@ module MarkdownIde
                 give back MarkdownIde.info_result(f15_state, to_text(f15_checked.lines) + " lines, " + to_text(f15_checked.blocks) + " blocks, " + to_text(f15_checked.headings) + " headings, " + f15_checked.hash, no)
             end
             if f15_name is "backup" then
+                if f15_state.path is nothing then
+                    give back MarkdownIde.error_result(":backup needs a saved document.")
+                end
                 set f15_backed to MarkdownStore.backup_document(f15_state.path)
                 if f15_backed.ok is no then
                     give back MarkdownIde.error_result(f15_backed.error)
@@ -661,11 +770,17 @@ module MarkdownIde
                 if f15_argument is not "" then
                     set f15_target to f15_argument
                 end
+                set f15_was_dirty to f15_state.dirty
+                set f15_before_path to f15_state.path
                 set f15_saved to MarkdownStore.save_editor_locked(f15_state, {path: f15_target})
                 if f15_saved.ok is no then
                     give back MarkdownIde.error_result(f15_saved.error)
                 end
-                set f15_result to MarkdownIde.ok_result("Saved " + to_text(f15_saved.state.path) + ".", yes)
+                set f15_save_changed to no
+                if f15_was_dirty is yes or f15_before_path is not f15_saved.state.path then
+                    set f15_save_changed to yes
+                end
+                set f15_result to MarkdownIde.ok_result("Saved " + to_text(f15_saved.state.path) + ".", f15_save_changed)
                 set f15_result.state to f15_saved.state
                 give back f15_result
             end
@@ -674,11 +789,17 @@ module MarkdownIde
                 if f15_argument is not "" then
                     set f15_target to f15_argument
                 end
+                set f15_was_dirty to f15_state.dirty
+                set f15_before_path to f15_state.path
                 set f15_saved to MarkdownStore.save_editor_locked(f15_state, {path: f15_target})
                 if f15_saved.ok is no then
                     give back MarkdownIde.error_result(f15_saved.error)
                 end
-                set f15_result to MarkdownIde.ok_result("Saved " + to_text(f15_saved.state.path) + ".", yes)
+                set f15_save_changed to no
+                if f15_was_dirty is yes or f15_before_path is not f15_saved.state.path then
+                    set f15_save_changed to yes
+                end
+                set f15_result to MarkdownIde.ok_result("Saved " + to_text(f15_saved.state.path) + ".", f15_save_changed)
                 set f15_result.state to f15_saved.state
                 set f15_result.quit to yes
                 give back f15_result
@@ -737,7 +858,21 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
-        give back f17_path + ": " + to_text(f17_document.line_count) + " lines, " + to_text(length(f17_document.blocks)) + " blocks, " + to_text(length(f17_document.outline)) + " headings"
+        set f17_lines to 0
+        set f17_blocks to 0
+        set f17_headings to 0
+        if is_record(f17_document) is yes then
+            if f17_document.line_count is not nothing then
+                set f17_lines to f17_document.line_count
+            end
+            if f17_document.blocks is not nothing then
+                set f17_blocks to length(f17_document.blocks)
+            end
+            if f17_document.outline is not nothing then
+                set f17_headings to length(f17_document.outline)
+            end
+        end
+        give back to_text(f17_path) + ": " + to_text(f17_lines) + " lines, " + to_text(f17_blocks) + " blocks, " + to_text(f17_headings) + " headings"
     end
 
     to require_path(f18_arguments)
@@ -766,6 +901,9 @@ module MarkdownIde
         import MarkdownHtml
         import MarkdownEditor
         import MarkdownStore
+        if is_text(f19_value) is no then
+            give back MarkdownIde.error_result("append needs text.")
+        end
         set f19_loaded to MarkdownStore.load_document(f19_path)
         set f19_state to nothing
         set f19_expected to nothing
@@ -851,6 +989,9 @@ module MarkdownIde
 
     to state_stats(st_state)
         import MarkdownEditor
+        if is_record(st_state) is no then
+            give back {lines: 0, words: 0, characters: 0, blocks: 0, headings: 0}
+        end
         set st_document to MarkdownEditor.editor_document(st_state)
         give back {lines: MarkdownEditor.line_count(st_state), words: MarkdownEditor.word_count(st_state), characters: MarkdownEditor.character_count(st_state), blocks: length(st_document.blocks), headings: length(st_document.outline)}
     end
@@ -893,6 +1034,9 @@ module MarkdownIde
     to replace_file(rf2_path, rf2_from, rf2_to)
         import MarkdownStore
         import MarkdownEditor
+        if is_text(rf2_from) is no or is_text(rf2_to) is no then
+            give back MarkdownIde.error_result("replace needs text to find and replacement text.")
+        end
         if rf2_from is "" then
             give back MarkdownIde.error_result("replace needs text to find.")
         end

@@ -1,0 +1,103 @@
+test "slice2 store: save_document_with_backup preserves prior bytes and validates input"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2final_backup.md"
+    set backup to path + ".bak"
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set missing_saved to MarkdownStore.save_document_with_backup(path, "first")
+    expect missing_saved.ok to be yes
+    expect missing_saved.path to be path
+    expect missing_saved.backup to be ""
+    expect files.read(path) to be "first"
+    set replaced_saved to MarkdownStore.save_document_with_backup(path, "second")
+    expect replaced_saved.ok to be yes
+    expect replaced_saved.backup to be backup
+    expect files.read(path) to be "second"
+    expect files.read(backup) to be "first"
+    expect MarkdownStore.save_document_with_backup(path, 42).ok to be no
+    expect MarkdownStore.save_document_with_backup(path, "bad" + bytes.text([0]) + "bytes").ok to be no
+    expect files.read(path) to be "second"
+    expect files.read(backup) to be "first"
+    expect MarkdownStore.save_document_with_backup("tests", "x").ok to be no
+    expect MarkdownStore.save_document_with_backup("", "x").ok to be no
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 store: release_lock refuses wrong owners and is idempotent"
+    import MarkdownStore
+    set lock_path to "tests/.markdown_ide_s2final_lock.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to MarkdownStore.current_pid()
+    expect MarkdownStore.release_lock("", pid).ok to be no
+    expect MarkdownStore.release_lock(lock_path, pid).ok to be yes
+    expect MarkdownStore.release_lock("tests", pid).ok to be no
+    expect MarkdownStore.release_lock("/dev/null", pid).ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, pid, "final-owner").ok to be yes
+    set wrong to MarkdownStore.release_lock(lock_path, pid + 1)
+    expect wrong.ok to be no
+    expect contains(wrong.error, "owned by pid") to be yes
+    expect files.exists(lock_path) to be yes
+    expect MarkdownStore.release_lock(lock_path, pid).ok to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownStore.release_lock(lock_path, pid).ok to be yes
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+end
+
+test "slice2 hardening: nil, blank and binary editor inputs fail safely"
+    import MarkdownStore
+    import MarkdownEditor
+    import MarkdownIde
+    set now to time.now().seconds
+    expect MarkdownStore.lock_owner_stale(nothing, now) to be yes
+    expect MarkdownStore.lock_owner_stale("corrupt", now) to be yes
+    expect MarkdownStore.lock_owner_stale({pid: 999999, session: "dead", epoch: 1}, now) to be yes
+    expect MarkdownStore.lock_owner_stale({pid: 1, session: "self", epoch: now}, now) to be no
+    expect MarkdownStore.lock_owner_stale({pid: 1, session: "self", epoch: now}, nothing) to be no
+    set binary_path to "tests/.markdown_ide_s2final_binary.md"
+    files.write(binary_path, "a" + bytes.text([0]) + "b")
+    set binary_open to MarkdownEditor.open_file(binary_path)
+    expect binary_open.ok to be no
+    expect contains(binary_open.message, "NUL") to be yes
+    files.delete(binary_path)
+    expect MarkdownEditor.open_file("").ok to be no
+    expect MarkdownEditor.open_file("   ").ok to be no
+    expect MarkdownEditor.open_file(nothing).ok to be no
+    set target to "tests/.markdown_ide_s2final_save.md"
+    if files.exists(target) then
+        files.delete(target)
+    end
+    files.write(target, "keep")
+    set bad_state to MarkdownEditor.new_editor("x" + bytes.text([0]) + "y", target)
+    set bad_save to MarkdownEditor.save_file(bad_state, target)
+    expect bad_save.ok to be no
+    expect contains(bad_save.message, "NUL") to be yes
+    expect files.read(target) to be "keep"
+    files.delete(target)
+    expect MarkdownIde.render_outline(nothing) to be "OUTLINE (0 headings)\n  (no headings)"
+    expect MarkdownIde.render_preview(nothing) to be "PREVIEW\n(empty document)"
+    expect MarkdownIde.check_text("x.md", nothing) to be "x.md: 0 lines, 0 blocks, 0 headings"
+    set empty_stats to MarkdownIde.state_stats(nothing)
+    expect empty_stats.lines to be 0
+    expect empty_stats.words to be 0
+    expect empty_stats.blocks to be 0
+    set state to MarkdownEditor.new_editor("abc", "doc.md")
+    set no_match to MarkdownIde.apply_command(state, ":replace z y")
+    expect no_match.ok to be yes
+    expect no_match.changed to be no
+    expect MarkdownEditor.text_of(no_match.state) to be "abc"
+    set matched to MarkdownIde.apply_command(state, ":replace b B")
+    expect matched.ok to be yes
+    expect matched.changed to be yes
+    expect MarkdownEditor.text_of(matched.state) to be "aBc"
+end

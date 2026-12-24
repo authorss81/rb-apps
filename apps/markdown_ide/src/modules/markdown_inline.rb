@@ -4,16 +4,25 @@ module MarkdownInline
         if is_text(f0_value) is no then
             give back ""
         end
+        if is_number(f0_start) is no or is_number(f0_count) is no then
+            give back ""
+        end
+        if f0_start is not f0_start or f0_count is not f0_count then
+            give back ""
+        end
         set f0_total to length(f0_value)
-        set f0_safe_start to f0_start
-        if f0_safe_start < 0 then
-            set f0_safe_start to 0
-        end
-        if f0_safe_start > f0_total then
+        set f0_safe_start to 0
+        if f0_start > f0_total then
             set f0_safe_start to f0_total
+        else if f0_start > 0 then
+            set f0_safe_start to floor(f0_start)
         end
-        set f0_safe_count to f0_count
-        if f0_safe_count < 0 then
+        set f0_safe_count to f0_total
+        if f0_count > f0_total then
+            set f0_safe_count to f0_total
+        else if f0_count > 0 then
+            set f0_safe_count to floor(f0_count)
+        else
             set f0_safe_count to 0
         end
         if f0_safe_start + f0_safe_count > f0_total then
@@ -29,6 +38,16 @@ module MarkdownInline
         if f1_needle is "" then
             give back nothing
         end
+        if is_number(f1_start) is no then
+            give back nothing
+        end
+        if f1_start is not f1_start then
+            give back nothing
+        end
+        if f1_start > 9007199254740991 or f1_start < -9007199254740991 then
+            give back nothing
+        end
+        set f1_start to floor(f1_start)
         if f1_start < 0 then
             set f1_start to 0
         end
@@ -47,6 +66,16 @@ module MarkdownInline
         if is_text(f1_source) is no then
             give back no
         end
+        if is_number(f1_index) is no then
+            give back no
+        end
+        if f1_index is not f1_index then
+            give back no
+        end
+        if f1_index > 9007199254740991 or f1_index < -9007199254740991 then
+            give back no
+        end
+        set f1_index to floor(f1_index)
         if f1_index <= 0 then
             give back no
         end
@@ -70,7 +99,16 @@ module MarkdownInline
         if f1_needle is "" then
             give back nothing
         end
-        set fu_i to f1_start
+        if is_number(f1_start) is no then
+            give back nothing
+        end
+        if f1_start is not f1_start then
+            give back nothing
+        end
+        if f1_start > 9007199254740991 or f1_start < -9007199254740991 then
+            give back nothing
+        end
+        set fu_i to floor(f1_start)
         if fu_i < 0 then
             set fu_i to 0
         end
@@ -91,6 +129,20 @@ module MarkdownInline
         if is_text(oe_source) is no then
             give back no
         end
+        if is_number(oe_index) is no or is_number(oe_length) is no then
+            give back no
+        end
+        if oe_index is not oe_index or oe_length is not oe_length then
+            give back no
+        end
+        if oe_index > 9007199254740991 or oe_index < -9007199254740991 then
+            give back no
+        end
+        if oe_length > 9007199254740991 or oe_length < -9007199254740991 then
+            give back no
+        end
+        set oe_index to floor(oe_index)
+        set oe_length to floor(oe_length)
         if oe_index < 0 or oe_length <= 0 then
             give back no
         end
@@ -116,6 +168,16 @@ module MarkdownInline
         if is_text(bt_source) is no then
             give back 0
         end
+        if is_number(bt_start) is no then
+            give back 0
+        end
+        if bt_start is not bt_start then
+            give back 0
+        end
+        if bt_start > 9007199254740991 or bt_start < -9007199254740991 then
+            give back 0
+        end
+        set bt_start to floor(bt_start)
         if bt_start < 0 or bt_start >= length(bt_source) then
             give back 0
         end
@@ -130,6 +192,20 @@ module MarkdownInline
         if is_text(bt_source) is no then
             give back nothing
         end
+        if is_number(bt_start) is no or is_number(bt_run) is no then
+            give back nothing
+        end
+        if bt_start is not bt_start or bt_run is not bt_run then
+            give back nothing
+        end
+        if bt_start > 9007199254740991 or bt_start < -9007199254740991 then
+            give back nothing
+        end
+        if bt_run > 9007199254740991 or bt_run < -9007199254740991 then
+            give back nothing
+        end
+        set bt_start to floor(bt_start)
+        set bt_run to floor(bt_run)
         if bt_start < 0 or bt_run <= 0 then
             give back nothing
         end
@@ -163,6 +239,16 @@ module MarkdownInline
         if is_text(f3_source) is no then
             give back nothing
         end
+        if is_number(f3_start) is no then
+            give back nothing
+        end
+        if f3_start is not f3_start then
+            give back nothing
+        end
+        if f3_start > 9007199254740991 or f3_start < -9007199254740991 then
+            give back nothing
+        end
+        set f3_start to floor(f3_start)
         if f3_start < 0 then
             give back nothing
         end
@@ -188,23 +274,76 @@ module MarkdownInline
         give back nothing
     end
 
-    to parse_link(f3_source, f3_open_index, f3_image)
-        if is_text(f3_source) is no or f3_open_index < 0 then
-            give back {ok: no, node: nothing, next: 0}
+    to parse_link_cached(f3_source, f3_open_index, f3_image, f3_cache)
+        if is_text(f3_source) is no then
+            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
         end
-        set f3_label_end to MarkdownInline.find_unescaped(f3_source, "]", f3_open_index + 1)
+        if is_record(f3_cache) is no then
+            set f3_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        end
+        if is_number(f3_open_index) is no then
+            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+        end
+        if f3_open_index is not f3_open_index then
+            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+        end
+        if f3_open_index > 9007199254740991 or f3_open_index < -9007199254740991 then
+            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+        end
+        set f3_open_index to floor(f3_open_index)
+        if f3_open_index < 0 then
+            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+        end
+        if f3_cache.paren_check is no then
+            set f3_cache.paren_check to yes
+            if text.index_of(f3_source, ")") is nothing then
+                set f3_cache.no_close_paren to yes
+            end
+        end
+        set f3_label_start to f3_open_index + 1
+        set f3_label_end to nothing
+        if f3_cache.no_label is yes and f3_label_start >= f3_cache.label_from then
+            set f3_label_end to nothing
+        else if f3_cache.label_at is nothing then
+            set f3_label_end to MarkdownInline.find_unescaped(f3_source, "]", f3_label_start)
+            set f3_cache.label_from to f3_label_start
+            set f3_cache.label_at to f3_label_end
+            if f3_label_end is nothing then
+                set f3_cache.no_label to yes
+            end
+        else if f3_label_start >= f3_cache.label_from and f3_label_start <= f3_cache.label_at then
+            set f3_label_end to f3_cache.label_at
+        else
+            set f3_label_end to MarkdownInline.find_unescaped(f3_source, "]", f3_label_start)
+            set f3_cache.label_from to f3_label_start
+            set f3_cache.label_at to f3_label_end
+            if f3_label_end is nothing then
+                set f3_cache.no_label to yes
+            end
+        end
         if f3_label_end is nothing then
-            give back {ok: no, node: nothing, next: f3_open_index + 1}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_label", at: nothing}
         end
         if f3_label_end + 1 >= length(f3_source) then
-            give back {ok: no, node: nothing, next: f3_open_index + 1}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_paren", at: f3_label_end}
         end
         if MarkdownInline.safe_slice(f3_source, f3_label_end + 1, 1) is not "(" then
-            give back {ok: no, node: nothing, next: f3_open_index + 1}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_paren", at: f3_label_end}
         end
-        set f3_url_end to MarkdownInline.find_link_paren(f3_source, f3_label_end + 2)
+        set f3_paren_start to f3_label_end + 2
+        set f3_url_end to nothing
+        if f3_cache.no_close_paren is yes then
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
+        end
+        if f3_cache.paren_from is f3_paren_start then
+            set f3_url_end to f3_cache.paren_at
+        else
+            set f3_url_end to MarkdownInline.find_link_paren(f3_source, f3_paren_start)
+            set f3_cache.paren_from to f3_paren_start
+            set f3_cache.paren_at to f3_url_end
+        end
         if f3_url_end is nothing then
-            give back {ok: no, node: nothing, next: f3_open_index + 1}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
         end
         set f3_label to MarkdownInline.safe_slice(f3_source, f3_open_index + 1, f3_label_end - f3_open_index - 1)
         set f3_target to trim(MarkdownInline.safe_slice(f3_source, f3_label_end + 2, f3_url_end - f3_label_end - 2))
@@ -244,14 +383,45 @@ module MarkdownInline
         else
             set f3_node to {type: "link", text: f3_label, href: f3_location, title: f3_title, children: MarkdownInline.parse_simple(f3_label)}
         end
-        give back {ok: yes, node: f3_node, next: f3_url_end + 1}
+        give back {ok: yes, node: f3_node, next: f3_url_end + 1, reason: "", at: f3_label_end}
+    end
+
+    to parse_link(f3_source, f3_open_index, f3_image)
+        set f3_fresh_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        give back MarkdownInline.parse_link_cached(f3_source, f3_open_index, f3_image, f3_fresh_cache)
     end
 
     to autolink_at(al_source, al_open_index)
-        if is_text(al_source) is no or al_open_index < 0 then
+        if is_text(al_source) is no then
             give back {ok: no, node: nothing, next: 0}
         end
-        set al_close_index to MarkdownInline.find_from(al_source, ">", al_open_index + 1)
+        if is_number(al_open_index) is no then
+            give back {ok: no, node: nothing, next: 0}
+        end
+        if al_open_index is not al_open_index then
+            give back {ok: no, node: nothing, next: 0}
+        end
+        if al_open_index > 9007199254740991 or al_open_index < -9007199254740991 then
+            give back {ok: no, node: nothing, next: 0}
+        end
+        set al_open_index to floor(al_open_index)
+        if al_open_index < 0 then
+            give back {ok: no, node: nothing, next: 0}
+        end
+        set al_total to length(al_source)
+        set al_i to al_open_index + 1
+        set al_close_index to nothing
+        while al_i < al_total
+            set al_ch to MarkdownInline.safe_slice(al_source, al_i, 1)
+            if al_ch is ">" then
+                set al_close_index to al_i
+                break
+            end
+            if al_ch is "<" or al_ch is " " or al_ch is "\t" or al_ch is "\n" or al_ch is "\r" then
+                break
+            end
+            set al_i to al_i + 1
+        end
         if al_close_index is nothing then
             give back {ok: no, node: nothing, next: al_open_index + 1}
         end
@@ -277,7 +447,7 @@ module MarkdownInline
     end
 
     to flush_frames(fl_frames)
-        if fl_frames is nothing then
+        if type_of(fl_frames) is not "list" then
             give back []
         end
         set fl_work to fl_frames
@@ -311,6 +481,10 @@ module MarkdownInline
         set ip_frames to push(ip_frames, {kind: "root", close: "", nodes: [], buffer: ""})
         set ip_i to 0
         set ip_total to length(f4_source)
+        set ip_link_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        set ip_link_budget to 64
+        set ip_no_links to no
+        set ip_skip_until to -1
         while ip_i < ip_total
             set ip_frame to ip_frames[length(ip_frames) - 1]
             set ip_closed to no
@@ -366,25 +540,55 @@ module MarkdownInline
                         set ip_frame.nodes to push(ip_frame.nodes, {type: "code", text: MarkdownInline.code_span_text(ip_code_text)})
                         set ip_i to ip_close_at + ip_run
                     end
-                else if ip_ch is "!" and ip_i + 1 < ip_total and MarkdownInline.safe_slice(f4_source, ip_i + 1, 1) is "[" then
-                    set ip_parsed to MarkdownInline.parse_link(f4_source, ip_i + 1, yes)
+                else if ip_ch is "!" and ip_no_links is no and ip_i + 1 < ip_total and MarkdownInline.safe_slice(f4_source, ip_i + 1, 1) is "[" and ip_i + 1 >= ip_skip_until then
+                    set ip_parsed to MarkdownInline.parse_link_cached(f4_source, ip_i + 1, yes, ip_link_cache)
                     if ip_parsed.ok is yes then
                         set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
                         set ip_frame.buffer to ""
                         set ip_frame.nodes to push(ip_frame.nodes, ip_parsed.node)
                         set ip_i to ip_parsed.next
                     else
+                        if ip_parsed.reason is "no_label" then
+                            set ip_no_links to yes
+                        else if ip_parsed.reason is "no_paren" then
+                            if ip_parsed.at is not nothing then
+                                set ip_skip_until to ip_parsed.at + 1
+                            end
+                        else if ip_parsed.reason is "unclosed_paren" then
+                            set ip_link_budget to ip_link_budget - 1
+                            if ip_link_budget <= 0 then
+                                set ip_no_links to yes
+                            end
+                            if ip_parsed.at is not nothing then
+                                set ip_skip_until to ip_parsed.at + 1
+                            end
+                        end
                         set ip_frame.buffer to ip_frame.buffer + ip_ch
                         set ip_i to ip_i + 1
                     end
-                else if ip_ch is "[" then
-                    set ip_parsed to MarkdownInline.parse_link(f4_source, ip_i, no)
+                else if ip_ch is "[" and ip_no_links is no and ip_i >= ip_skip_until then
+                    set ip_parsed to MarkdownInline.parse_link_cached(f4_source, ip_i, no, ip_link_cache)
                     if ip_parsed.ok is yes then
                         set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
                         set ip_frame.buffer to ""
                         set ip_frame.nodes to push(ip_frame.nodes, ip_parsed.node)
                         set ip_i to ip_parsed.next
                     else
+                        if ip_parsed.reason is "no_label" then
+                            set ip_no_links to yes
+                        else if ip_parsed.reason is "no_paren" then
+                            if ip_parsed.at is not nothing then
+                                set ip_skip_until to ip_parsed.at + 1
+                            end
+                        else if ip_parsed.reason is "unclosed_paren" then
+                            set ip_link_budget to ip_link_budget - 1
+                            if ip_link_budget <= 0 then
+                                set ip_no_links to yes
+                            end
+                            if ip_parsed.at is not nothing then
+                                set ip_skip_until to ip_parsed.at + 1
+                            end
+                        end
                         set ip_frame.buffer to ip_frame.buffer + ip_ch
                         set ip_i to ip_i + 1
                     end
@@ -588,9 +792,36 @@ module MarkdownInline
         give back f5_escaped
     end
 
+    to has_control_char(hc_value)
+        if is_text(hc_value) is no then
+            give back no
+        end
+        if regex.is_match(hc_value, "[\u0000-\u001f\u007f]") then
+            give back yes
+        end
+        give back no
+    end
+
+    to strip_controls(sc_value)
+        if is_text(sc_value) is no then
+            give back ""
+        end
+        give back regex.replace(sc_value, "[\u0000-\u001f\u007f]", "")
+    end
+
+    to escape_attr(ea_value)
+        if ea_value is nothing then
+            give back ""
+        end
+        if is_text(ea_value) is no then
+            set ea_value to to_text(ea_value)
+        end
+        give back MarkdownInline.escape_html(MarkdownInline.strip_controls(ea_value))
+    end
+
 
     to set_last(items, value)
-        if items is nothing then
+        if type_of(items) is not "list" then
             give back [value]
         end
         set sl_output to []
@@ -604,7 +835,7 @@ module MarkdownInline
     end
 
     to drop_last(items)
-        if items is nothing then
+        if type_of(items) is not "list" then
             give back []
         end
         set id_output to []
@@ -617,10 +848,10 @@ module MarkdownInline
     end
 
     to push_children(work, children)
-        if work is nothing then
+        if type_of(work) is not "list" then
             set work to []
         end
-        if children is nothing then
+        if type_of(children) is not "list" then
             give back work
         end
         set ic_i to length(children) - 1
@@ -658,16 +889,45 @@ module MarkdownInline
         if is_text(su_value) is no then
             give back ""
         end
+        if MarkdownInline.has_control_char(su_value) is yes then
+            give back "#"
+        end
         set su_trimmed to trim(su_value)
+        if su_trimmed is "" then
+            give back ""
+        end
+        if MarkdownInline.has_control_char(su_trimmed) is yes then
+            give back "#"
+        end
+        set su_len to length(su_trimmed)
+        set su_i to 0
+        set su_colon to nothing
+        while su_i < su_len
+            set su_ch to MarkdownInline.safe_slice(su_trimmed, su_i, 1)
+            if su_ch is ":" then
+                set su_colon to su_i
+                break
+            end
+            if su_ch is "/" or su_ch is "?" or su_ch is "#" then
+                break
+            end
+            set su_i to su_i + 1
+        end
+        if su_colon is nothing then
+            give back su_trimmed
+        end
+        if su_colon <= 0 then
+            give back "#"
+        end
         set su_scheme to MarkdownInline.url_scheme(su_trimmed)
-        if su_scheme is "" or su_scheme is "http" or su_scheme is "https" or su_scheme is "mailto" or su_scheme is "ftp" or su_scheme is "tel" then
+        if su_scheme is "http" or su_scheme is "https" or su_scheme is "mailto" or su_scheme is "ftp" or su_scheme is "tel" then
             give back su_trimmed
         end
         give back "#"
     end
 
     to render(f6_nodes)
-        if f6_nodes is nothing then
+        if type_of(f6_nodes) is not "list" then
             give back ""
         end
         set ir_work to []
@@ -684,6 +944,9 @@ module MarkdownInline
                 set ir_output to ir_output + ir_item.value
             else
                 set ir_node to ir_item.node
+                if is_record(ir_node) is no then
+                    set ir_node to {type: "text", text: ""}
+                end
                 if ir_node.type is "text" then
                     set ir_output to ir_output + MarkdownInline.escape_html(ir_node.text)
                 else if ir_node.type is "strong" then
@@ -701,17 +964,17 @@ module MarkdownInline
                 else if ir_node.type is "code" then
                     set ir_output to ir_output + "<code>" + MarkdownInline.escape_html(ir_node.text) + "</code>"
                 else if ir_node.type is "link" then
-                    set ir_output to ir_output + "<a href=\"" + MarkdownInline.escape_html(MarkdownInline.safe_url(ir_node.href)) + "\""
+                    set ir_output to ir_output + "<a href=\"" + MarkdownInline.escape_attr(MarkdownInline.safe_url(ir_node.href)) + "\""
                     if ir_node.title is not nothing then
-                        set ir_output to ir_output + " title=\"" + MarkdownInline.escape_html(ir_node.title) + "\""
+                        set ir_output to ir_output + " title=\"" + MarkdownInline.escape_attr(ir_node.title) + "\""
                     end
                     set ir_output to ir_output + ">"
                     set ir_work to push(ir_work, {kind: "html", value: "</a>"})
                     set ir_work to MarkdownInline.push_children(ir_work, ir_node.children)
                 else if ir_node.type is "image" then
-                    set ir_output to ir_output + "<img src=\"" + MarkdownInline.escape_html(MarkdownInline.safe_url(ir_node.src)) + "\" alt=\"" + MarkdownInline.escape_html(ir_node.alt) + "\""
+                    set ir_output to ir_output + "<img src=\"" + MarkdownInline.escape_attr(MarkdownInline.safe_url(ir_node.src)) + "\" alt=\"" + MarkdownInline.escape_attr(ir_node.alt) + "\""
                     if ir_node.title is not nothing then
-                        set ir_output to ir_output + " title=\"" + MarkdownInline.escape_html(ir_node.title) + "\""
+                        set ir_output to ir_output + " title=\"" + MarkdownInline.escape_attr(ir_node.title) + "\""
                     end
                     set ir_output to ir_output + ">"
                 end
@@ -721,7 +984,7 @@ module MarkdownInline
     end
 
     to plain(f7_nodes)
-        if f7_nodes is nothing then
+        if type_of(f7_nodes) is not "list" then
             give back ""
         end
         set il_work to []
@@ -735,8 +998,11 @@ module MarkdownInline
             set il_item to il_work[length(il_work) - 1]
             set il_work to MarkdownInline.drop_last(il_work)
             set il_node to il_item.node
+            if is_record(il_node) is no then
+                set il_node to {type: "text", text: ""}
+            end
             if il_node.type is "text" then
-                set il_output to il_output + il_node.text
+                set il_output to il_output + to_text(il_node.text)
             else if il_node.type is "strong" then
                 set il_work to MarkdownInline.push_children(il_work, il_node.children)
             else if il_node.type is "em" then
@@ -744,11 +1010,11 @@ module MarkdownInline
             else if il_node.type is "del" then
                 set il_work to MarkdownInline.push_children(il_work, il_node.children)
             else if il_node.type is "code" then
-                set il_output to il_output + il_node.text
+                set il_output to il_output + to_text(il_node.text)
             else if il_node.type is "link" then
                 set il_work to MarkdownInline.push_children(il_work, il_node.children)
             else if il_node.type is "image" then
-                set il_output to il_output + il_node.alt
+                set il_output to il_output + to_text(il_node.alt)
             end
         end
         give back il_output
