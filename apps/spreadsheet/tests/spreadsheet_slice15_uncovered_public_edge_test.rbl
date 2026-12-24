@@ -1,0 +1,68 @@
+test "numeric_text_over_safe_limit: malformed, non-finite, and boundary forms fail closed"
+    import Spreadsheet
+    expect Spreadsheet.numeric_text_over_safe_limit(nothing) to be no
+    expect Spreadsheet.numeric_text_over_safe_limit(42) to be no
+    expect Spreadsheet.numeric_text_over_safe_limit([]) to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("") to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("abc") to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("0") to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("-0") to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("+0009007199254740991") to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("9007199254740991.0") to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("1.5") to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("1e15") to be no
+    expect Spreadsheet.numeric_text_over_safe_limit("9007199254740992") to be yes
+    expect Spreadsheet.numeric_text_over_safe_limit("-9007199254740993") to be yes
+    expect Spreadsheet.numeric_text_over_safe_limit("9007199254740993.0") to be yes
+    expect Spreadsheet.numeric_text_over_safe_limit("9.007199254740993e15") to be yes
+    expect Spreadsheet.numeric_text_over_safe_limit("1e309") to be yes
+    expect Spreadsheet.numeric_text_over_safe_limit("-1e309") to be yes
+    expect Spreadsheet.numeric_text_over_safe_limit("999999999999999999999999") to be yes
+end
+
+test "option_record_error: missing and non-record option containers are classified"
+    import Spreadsheet
+    expect Spreadsheet.option_record_error(nothing) to be ""
+    expect Spreadsheet.option_record_error({}) to be ""
+    expect Spreadsheet.option_record_error({formulas: yes}) to be ""
+    expect Spreadsheet.option_record_error("bad") to be "options must be an object"
+    expect Spreadsheet.option_record_error(42) to be "options must be an object"
+    expect Spreadsheet.option_record_error([]) to be "options must be an object"
+    expect Spreadsheet.option_record_error(yes) to be "options must be an object"
+end
+
+test "workbook_env_pwd: environment lookup always returns safe text"
+    import Spreadsheet
+    set pwd to Spreadsheet.workbook_env_pwd()
+    expect is_text(pwd) to be yes
+    expect contains(pwd, bytes.text([0])) to be no
+    expect length(pwd) <= 4096 to be yes
+end
+
+test "workbook_exclusive_sibling: rejects invalid inputs and reserves unique byte-exact files"
+    import Spreadsheet
+    expect Spreadsheet.workbook_exclusive_sibling(nothing, ".tmp", "x") is nothing to be yes
+    expect Spreadsheet.workbook_exclusive_sibling("   ", ".tmp", "x") is nothing to be yes
+    expect Spreadsheet.workbook_exclusive_sibling("tests/.s15_base", nothing, "x") is nothing to be yes
+    expect Spreadsheet.workbook_exclusive_sibling("tests/.s15_base", ".tmp", nothing) is nothing to be yes
+    expect Spreadsheet.workbook_exclusive_sibling("tests/.s15_missing_dir/base", ".tmp", "x") is nothing to be yes
+    set base to "tests/.spreadsheet_slice15_exclusive"
+    set content to "payload \u00e9\nline2"
+    set first to Spreadsheet.workbook_exclusive_sibling(base, ".part", content)
+    set second to Spreadsheet.workbook_exclusive_sibling(base, ".part", content)
+    expect is_text(first) to be yes
+    expect is_text(second) to be yes
+    expect first is not second to be yes
+    expect files.exists(first) to be yes
+    expect files.exists(second) to be yes
+    expect files.read(first) to be content
+    expect files.read(second) to be content
+    files.delete(first)
+    files.delete(second)
+    expect files.exists(first) to be no
+    expect files.exists(second) to be no
+    set empty_suffix to Spreadsheet.workbook_exclusive_sibling(base, "", "empty")
+    expect is_text(empty_suffix) to be yes
+    expect files.read(empty_suffix) to be "empty"
+    files.delete(empty_suffix)
+end

@@ -1,0 +1,145 @@
+test "csv: preflight and parser accept exact documented column, cell, and row maxima"
+    import Spreadsheet
+    // Exactly 4096 columns in one row.
+    set max_cols to Spreadsheet.repeat_text("x,", 4095) + "x"
+    expect Spreadsheet.csv_preflight_budget_error(max_cols, ",") to be ""
+    set parsed_cols to Spreadsheet.parse_csv_delimited_status(max_cols, ",")
+    expect parsed_cols.ok to be yes
+    expect length(parsed_cols.rows) to be 1
+    expect length(parsed_cols.rows[0]) to be 4096
+    set too_many_cols to Spreadsheet.repeat_text("x,", 4096) + "x"
+    expect contains(Spreadsheet.csv_preflight_budget_error(too_many_cols, ","), "columns exceed limit") to be yes
+
+    // Exactly 200000 cells: 50 rows x 4000 columns.
+    set cell_row to Spreadsheet.repeat_text("x,", 3999) + "x"
+    set cell_lines to []
+    for each index from 1 to 50
+        set cell_lines to push(cell_lines, cell_row)
+    end
+    set max_cells to text.join(cell_lines, "\n")
+    expect Spreadsheet.csv_preflight_budget_error(max_cells, ",") to be ""
+    set over_cells to max_cells + "\nx"
+    expect contains(Spreadsheet.csv_preflight_budget_error(over_cells, ","), "cells exceed limit") to be yes
+
+    // Exactly 100000 rows; preflight must not reject the documented maximum.
+    set max_rows to Spreadsheet.repeat_text("x\n", 100000)
+    expect Spreadsheet.csv_preflight_budget_error(max_rows, ",") to be ""
+    set over_rows to Spreadsheet.repeat_text("x\n", 100001)
+    expect contains(Spreadsheet.csv_preflight_budget_error(over_rows, ","), "rows exceed limit") to be yes
+end
+
+test "csv: field-length preflight counts every byte including UTF-8 continuations and escapes"
+    import Spreadsheet
+    set ascii_max to Spreadsheet.repeat_text("x", 32768)
+    expect Spreadsheet.csv_preflight_budget_error(ascii_max, ",") to be ""
+    expect contains(Spreadsheet.csv_preflight_budget_error(ascii_max + "x", ","), "too long") to be yes
+
+    // Each sharp-e-accented character is two UTF-8 bytes, so 16384 fit but
+    // 16385 exceed the byte cap even though their character count is lower.
+    set multibyte_max to Spreadsheet.repeat_text("é", 16384)
+    expect Spreadsheet.csv_preflight_budget_error(multibyte_max, ",") to be ""
+    set multibyte_over to Spreadsheet.repeat_text("é", 16385)
+    expect contains(Spreadsheet.csv_preflight_budget_error(multibyte_over, ","), "too long") to be yes
+
+    set quoted_max to "\"" + ascii_max + "\""
+    expect Spreadsheet.csv_preflight_budget_error(quoted_max, ",") to be ""
+    set quoted_over to "\"" + Spreadsheet.repeat_text("x", 32769) + "\""
+    expect contains(Spreadsheet.csv_preflight_budget_error(quoted_over, ","), "too long") to be yes
+
+    set escaped_max to "\"" + Spreadsheet.repeat_text("\"\"", 16384) + "\""
+    expect Spreadsheet.csv_preflight_budget_error(escaped_max, ",") to be ""
+    set escaped_over to "\"" + Spreadsheet.repeat_text("\"\"", 16385) + "\""
+    expect contains(Spreadsheet.csv_preflight_budget_error(escaped_over, ","), "too long") to be yes
+end
+
+test "parser: work budget bounds formulas while long strings and formulas stay linear"
+    import Spreadsheet
+    set literal_body to "\"" + Spreadsheet.repeat_text("\"\"", 2047) + "\""
+    set parsed_lit to Spreadsheet.parse_formula("=" + literal_body)
+    expect parsed_lit.ok to be yes
+    expect parsed_lit.rpn[0].type to be "text"
+    expect length(parsed_lit.rpn[0].value) to be 2047
+
+    set long_formula to "=" + Spreadsheet.repeat_text("1+", 500) + "1"
+    set parsed_long to Spreadsheet.parse_formula(long_formula)
+    expect parsed_long.ok to be yes
+    expect length(parsed_long.rpn) to be 1001
+
+    set clipped_token to Spreadsheet.tokenize_formula_budgeted(long_formula, {used: 0, limit: 10})
+    expect clipped_token.limited to be yes
+    expect clipped_token.ok to be no
+    set clipped_parse to Spreadsheet.parse_formula_budgeted(long_formula, {used: 0, limit: 100})
+    expect clipped_parse.limited to be yes
+    expect clipped_parse.ok to be no
+    set exact_parse to Spreadsheet.parse_formula_budgeted(long_formula, {used: 0, limit: 10000})
+    expect exact_parse.ok to be yes
+    expect exact_parse.budget.used > 0 to be yes
+    expect exact_parse.budget.used <= exact_parse.budget.limit to be yes
+
+    set sheet to Spreadsheet.create_sheet(2, 1)
+    set sheet.cells to [
+        {row: 0, col: 0, input: "=1+2"},
+        {row: 1, col: 0, input: "=" + Spreadsheet.repeat_text("1+", 50) + "1"}
+    ]
+    set prepared to Spreadsheet.prepare_cells_budgeted(sheet)
+    expect prepared.budget.used > 0 to be yes
+    expect prepared.budget.used <= prepared.budget.limit to be yes
+    expect prepared.sheet.cells[0].parse_ok to be yes
+    expect prepared.sheet.cells[1].parse_ok to be yes
+end
+
+test "locking: stale guard reclaim is claim-serialized and leaves no temporary artifacts"
+    import Spreadsheet
+    set lock to "tests/.spreadsheet_slice16.lock"
+    set guard to lock + ".guard"
+    for each candidate in [lock, guard]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set stale to Spreadsheet.workbook_lock_payload(99999999, "guard-dead")
+    files.write(guard, json.stringify(stale) + "\n")
+    // A competing reclaimer that already owns the deterministic claim must
+    // stop this process from deleting or replacing the guarded stale entry.
+    set signature to Spreadsheet.lock_guard_owner_signature(stale)
+    set claim to guard + ".reclaim." + signature
+    files.write(claim, "competing reclaimer")
+    set blocked to Spreadsheet.acquire_lock_mutation_guard(lock)
+    expect blocked.ok to be no
+    expect Spreadsheet.read_workbook_lock(guard).owner.pid to be 99999999
+    expect files.exists(claim) to be yes
+    files.delete(claim)
+
+    set reclaimed to Spreadsheet.acquire_lock_mutation_guard(lock)
+    expect reclaimed.ok to be yes
+    expect Spreadsheet.read_workbook_lock(guard).owner.pid to be Spreadsheet.workbook_pid()
+    Spreadsheet.release_lock_mutation_guard(reclaimed.path)
+    expect files.exists(guard) to be no
+    if files.exists(lock) then
+        files.delete(lock)
+    end
+    set leftovers to 0
+    for each entry in path.list("tests")
+        if starts_with(entry, ".spreadsheet_slice16.lock.guard.") then
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
+end
+
+test "files: bounded reads enforce empty and exact byte limits"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice16_read.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "")
+    expect Spreadsheet.read_text_limited_quiet(path, 0).ok to be yes
+    expect Spreadsheet.workbook_read_bounded(path, 0).ok to be yes
+    files.write(path, "x")
+    expect Spreadsheet.read_text_limited_quiet(path, 0).ok to be no
+    expect Spreadsheet.workbook_read_bounded(path, 0).ok to be no
+    expect Spreadsheet.read_text_limited_quiet(path, 1).ok to be yes
+    expect Spreadsheet.workbook_read_bounded(path, 1).ok to be yes
+    files.delete(path)
+end

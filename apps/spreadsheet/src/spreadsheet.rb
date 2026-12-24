@@ -36,6 +36,7 @@ module Spreadsheet
     constant MAX_ROUND_DIGITS to 15
     constant MAX_GRAPH_WORK to 1000000
     constant MAX_RECALC_WORK to 1000000
+    constant MAX_RECALC_RESULT_BYTES to 8388608
     constant MAX_REFERENCE_LETTERS to 8
     constant MAX_REFERENCE_DIGITS to 15
     constant MAX_SHEET_NAME to 255
@@ -45,6 +46,100 @@ module Spreadsheet
     constant MAX_SAFE_INTEGER to 9007199254740991
 
     set workbook_fallback_pid_state to nothing
+
+    to work_budget_new()
+        give back {used: 0, limit: MAX_RECALC_WORK}
+    end
+
+    to list_deque_push(ldp_deque, ldp_value)
+        give back collections.push_right(ldp_deque, ldp_value)
+    end
+
+    to list_deque_to_list(ldtl_deque)
+        if length(ldtl_deque) is 0 then
+            give back []
+        end
+        // Collect small fixed-size chunks into deques, then pairwise-merge
+        // them so building a public list never repeatedly copies the tail.
+        set ldtl_chunks to collections.deque()
+        set ldtl_current to []
+        while length(ldtl_deque) > 0
+            set ldtl_pop to collections.pop_left(ldtl_deque)
+            set ldtl_deque to ldtl_pop.deque
+            set ldtl_current to push(ldtl_current, ldtl_pop.value)
+            if length(ldtl_current) >= 64 then
+                set ldtl_chunks to collections.push_right(ldtl_chunks, ldtl_current)
+                set ldtl_current to []
+            end
+        end
+        if length(ldtl_current) > 0 then
+            set ldtl_chunks to collections.push_right(ldtl_chunks, ldtl_current)
+        end
+        while length(ldtl_chunks) > 1
+            set ldtl_next to collections.deque()
+            while length(ldtl_chunks) >= 2
+                set ldtl_a to collections.pop_left(ldtl_chunks)
+                set ldtl_chunks to ldtl_a.deque
+                set ldtl_b to collections.pop_left(ldtl_chunks)
+                set ldtl_chunks to ldtl_b.deque
+                set ldtl_next to collections.push_right(ldtl_next, chain(ldtl_a.value, ldtl_b.value))
+            end
+            if length(ldtl_chunks) is 1 then
+                set ldtl_last to collections.pop_left(ldtl_chunks)
+                set ldtl_chunks to ldtl_last.deque
+                set ldtl_next to collections.push_right(ldtl_next, ldtl_last.value)
+            end
+            set ldtl_chunks to ldtl_next
+        end
+        set ldtl_only to collections.pop_left(ldtl_chunks)
+        give back ldtl_only.value
+    end
+
+    to csv_text_builder_new()
+        give back {parts: collections.deque(), current: []}
+    end
+
+    to csv_text_builder_push(ctb_builder, ctb_text)
+        set ctb_current to push(ctb_builder.current, ctb_text)
+        if length(ctb_current) < 64 then
+            give back {parts: ctb_builder.parts, current: ctb_current}
+        end
+        give back {parts: collections.push_right(ctb_builder.parts, ctb_current), current: []}
+    end
+
+    to csv_text_builder_empty(ctb_builder)
+        if length(ctb_builder.current) is 0 and length(ctb_builder.parts) is 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    to csv_text_builder_finish(ctb_builder)
+        set ctb_parts to ctb_builder.parts
+        if length(ctb_builder.current) > 0 then
+            set ctb_parts to collections.push_right(ctb_parts, ctb_builder.current)
+        end
+        set ctb_count to length(ctb_parts)
+        if ctb_count is 0 then
+            give back ""
+        end
+        if ctb_count is 1 then
+            set ctb_only to collections.pop_left(ctb_parts)
+            give back text.join(ctb_only.value, "")
+        end
+        give back text.join(list_deque_to_list(ctb_parts), "")
+    end
+
+    to work_budget_charge(wbc_budget, wbc_amount)
+        if wbc_amount < 0 then
+            set wbc_amount to 0
+        end
+        set wbc_next to wbc_budget.used + wbc_amount
+        if wbc_next > wbc_budget.limit then
+            give back {ok: no, budget: wbc_budget}
+        end
+        give back {ok: yes, budget: {used: wbc_next, limit: wbc_budget.limit}}
+    end
 
     // ---- Numeric and text safety helpers ---------------------------------
     to is_finite_number(vnf_value)
@@ -396,8 +491,15 @@ module Spreadsheet
         if iots_first is "+" or iots_first is "-" then
             set iots_digits to text.slice(iots_digits, 1, length(iots_digits) - 1)
         end
-        while length(iots_digits) > 1 and text.slice(iots_digits, 0, 1) is "0"
-            set iots_digits to text.slice(iots_digits, 1, length(iots_digits) - 1)
+        // Trim leading zeros in one linear pass rather than repeatedly
+        // slicing the remaining text, which made long zero runs quadratic.
+        set iots_len to length(iots_digits)
+        set iots_start to 0
+        while iots_start + 1 < iots_len and text.slice(iots_digits, iots_start, 1) is "0"
+            set iots_start to iots_start + 1
+        end
+        if iots_start > 0 then
+            set iots_digits to text.slice(iots_digits, iots_start, iots_len - iots_start)
         end
         if length(iots_digits) > 16 then
             give back yes
@@ -420,6 +522,75 @@ module Spreadsheet
         give back no
     end
 
+    to is_numeric_literal_text(nlt_text)
+        if is_text(nlt_text) is no then
+            give back no
+        end
+        set nlt_len to length(nlt_text)
+        if nlt_len is 0 then
+            give back no
+        end
+        set nlt_i to 0
+        set nlt_first to text.slice(nlt_text, 0, 1)
+        if nlt_first is "+" or nlt_first is "-" then
+            set nlt_i to 1
+        end
+        set nlt_digits to 0
+        set nlt_scanning to yes
+        while nlt_i < nlt_len and nlt_scanning is yes
+            if is_digit_char(text.slice(nlt_text, nlt_i, 1)) then
+                set nlt_digits to nlt_digits + 1
+                set nlt_i to nlt_i + 1
+            else
+                set nlt_scanning to no
+            end
+        end
+        if nlt_i < nlt_len then
+            if text.slice(nlt_text, nlt_i, 1) is "." then
+                set nlt_i to nlt_i + 1
+                set nlt_scanning to yes
+                while nlt_i < nlt_len and nlt_scanning is yes
+                    if is_digit_char(text.slice(nlt_text, nlt_i, 1)) then
+                        set nlt_digits to nlt_digits + 1
+                        set nlt_i to nlt_i + 1
+                    else
+                        set nlt_scanning to no
+                    end
+                end
+            end
+        end
+        if nlt_digits is 0 then
+            give back no
+        end
+        if nlt_i < nlt_len then
+            set nlt_exp to text.slice(nlt_text, nlt_i, 1)
+            if nlt_exp is not "e" and nlt_exp is not "E" then
+                give back no
+            end
+            set nlt_i to nlt_i + 1
+            if nlt_i < nlt_len then
+                set nlt_sign to text.slice(nlt_text, nlt_i, 1)
+                if nlt_sign is "+" or nlt_sign is "-" then
+                    set nlt_i to nlt_i + 1
+                end
+            end
+            set nlt_exp_digits to 0
+            set nlt_scanning to yes
+            while nlt_i < nlt_len and nlt_scanning is yes
+                if is_digit_char(text.slice(nlt_text, nlt_i, 1)) then
+                    set nlt_exp_digits to nlt_exp_digits + 1
+                    set nlt_i to nlt_i + 1
+                else
+                    set nlt_scanning to no
+                end
+            end
+            if nlt_exp_digits is 0 then
+                give back no
+            end
+        end
+        give back nlt_i is nlt_len
+    end
+
     to numeric_text_over_safe_limit(nts_text)
         // Enforce exact IEEE-754 integer safety on every numeric coercion,
         // including decimal and exponent spellings that parse outside the
@@ -434,6 +605,12 @@ module Spreadsheet
         try
             set nts_parsed to to_number(nts_text)
         catch nts_error
+            // A well-formed numeric literal that overflows the core number
+            // range (for example 1e309) must be rejected rather than being
+            // mistaken for non-numeric text after to_number throws.
+            if is_numeric_literal_text(trim(nts_text)) then
+                give back yes
+            end
             give back no
         end
         if is_finite_number(nts_parsed) is no then
@@ -503,53 +680,68 @@ module Spreadsheet
         give back {token: {type: "number", value: v11_number, text: v11_raw}, next: v11_index}
     end
 
-    to read_string(v12_src, v12_index)
+    to read_string_budgeted(v12_src, v12_index, v12_budget)
         set v12_position to v12_index + 1
-        set v12_out to ""
+        set v12_chunks to collections.deque()
         set v12_done to no
         set v12_closed to no
-        while v12_position < length(v12_src) and v12_done is no
-            set v12_ch to text.slice(v12_src, v12_position, 1)
-            if v12_ch is "\\" then
-                if v12_position + 1 < length(v12_src) then
-                    set v12_nxt to text.slice(v12_src, v12_position + 1, 1)
-                    if v12_nxt is "n" then
-                        set v12_out to v12_out + "\n"
-                    else if v12_nxt is "t" then
-                        set v12_out to v12_out + "\t"
-                    else if v12_nxt is "\"" then
-                        set v12_out to v12_out + "\""
-                    else if v12_nxt is "\\" then
-                        set v12_out to v12_out + "\\"
-                    else
-                        set v12_out to v12_out + v12_nxt
-                    end
-                    set v12_position to v12_position + 2
-                else
-                    set v12_out to v12_out + v12_ch
-                    set v12_position to v12_position + 1
-                end
-            else if v12_ch is "\"" then
-                set v12_is_escaped_quote to no
-                if v12_position + 1 < length(v12_src) then
-                    if text.slice(v12_src, v12_position + 1, 1) is "\"" then
-                        set v12_is_escaped_quote to yes
-                    end
-                end
-                if v12_is_escaped_quote is yes then
-                    set v12_out to v12_out + "\""
-                    set v12_position to v12_position + 2
-                else
-                    set v12_done to yes
-                    set v12_closed to yes
-                    set v12_position to v12_position + 1
-                end
+        set v12_limited to no
+        while v12_position < length(v12_src) and v12_done is no and v12_limited is no
+            set v12_charge to work_budget_charge(v12_budget, 1)
+            if v12_charge.ok is no then
+                set v12_limited to yes
             else
-                set v12_out to v12_out + v12_ch
-                set v12_position to v12_position + 1
+                set v12_budget to v12_charge.budget
+                set v12_ch to text.slice(v12_src, v12_position, 1)
+                if v12_ch is "\\" then
+                    if v12_position + 1 < length(v12_src) then
+                        set v12_nxt to text.slice(v12_src, v12_position + 1, 1)
+                        if v12_nxt is "n" then
+                            set v12_chunks to list_deque_push(v12_chunks, "\n")
+                        else if v12_nxt is "t" then
+                            set v12_chunks to list_deque_push(v12_chunks, "\t")
+                        else if v12_nxt is "\"" then
+                            set v12_chunks to list_deque_push(v12_chunks, "\"")
+                        else if v12_nxt is "\\" then
+                            set v12_chunks to list_deque_push(v12_chunks, "\\")
+                        else
+                            set v12_chunks to list_deque_push(v12_chunks, v12_nxt)
+                        end
+                        set v12_position to v12_position + 2
+                    else
+                        set v12_chunks to list_deque_push(v12_chunks, v12_ch)
+                        set v12_position to v12_position + 1
+                    end
+                else if v12_ch is "\"" then
+                    set v12_is_escaped_quote to no
+                    if v12_position + 1 < length(v12_src) then
+                        if text.slice(v12_src, v12_position + 1, 1) is "\"" then
+                            set v12_is_escaped_quote to yes
+                        end
+                    end
+                    if v12_is_escaped_quote is yes then
+                        set v12_chunks to list_deque_push(v12_chunks, "\"")
+                        set v12_position to v12_position + 2
+                    else
+                        set v12_done to yes
+                        set v12_closed to yes
+                        set v12_position to v12_position + 1
+                    end
+                else
+                    set v12_chunks to list_deque_push(v12_chunks, v12_ch)
+                    set v12_position to v12_position + 1
+                end
             end
         end
-        give back {token: {type: "text", value: v12_out}, next: v12_position, closed: v12_closed}
+        if v12_limited is yes then
+            give back {token: {type: "text", value: ""}, next: v12_position, closed: no, budget: v12_budget, limited: yes}
+        end
+        give back {token: {type: "text", value: text.join(list_deque_to_list(v12_chunks), "")}, next: v12_position, closed: v12_closed, budget: v12_budget, limited: no}
+    end
+
+    to read_string(v12a_src, v12a_index)
+        set v12a_result to read_string_budgeted(v12a_src, v12a_index, work_budget_new())
+        give back {token: v12a_result.token, next: v12a_result.next, closed: v12a_result.closed}
     end
 
     to read_identifier(v13_src, v13_index)
@@ -628,119 +820,150 @@ module Spreadsheet
         give back no
     end
 
-    to tokenize_formula(v19_value)
+    to tokenize_formula_budgeted(v19_value, v19_budget)
         set v19_src to formula_body(v19_value)
         if length(v19_src) > MAX_FORMULA_LENGTH then
-            give back {ok: no, tokens: [], message: "Formula is too long."}
+            give back {ok: no, tokens: [], message: "Formula is too long.", budget: v19_budget, limited: no}
         end
-        set v19_tokens to []
+        set v19_tokens to collections.deque()
         set v19_index to 0
         set v19_expect_operand to yes
-        while v19_index < length(v19_src)
-            set v19_ch to text.slice(v19_src, v19_index, 1)
-            if v19_ch is " " or v19_ch is "\t" or v19_ch is "\n" or v19_ch is "\r" then
-                set v19_index to v19_index + 1
-            else if is_digit_char(v19_ch) then
-                set v19_read to read_number(v19_src, v19_index)
-                set v19_tokens to push(v19_tokens, v19_read.token)
-                set v19_index to v19_read.next
-                set v19_expect_operand to no
-            else if v19_ch is "." then
-                set v19_is_decimal to no
-                if v19_index + 1 < length(v19_src) then
-                    if is_digit_char(text.slice(v19_src, v19_index + 1, 1)) then
-                        set v19_is_decimal to yes
-                    end
-                end
-                if v19_is_decimal is yes then
+        set v19_limited to no
+        while v19_index < length(v19_src) and v19_limited is no
+            set v19_charge to work_budget_charge(v19_budget, 1)
+            if v19_charge.ok is no then
+                set v19_limited to yes
+            else
+                set v19_budget to v19_charge.budget
+                set v19_step_start to v19_index
+                set v19_ch to text.slice(v19_src, v19_index, 1)
+                if v19_ch is " " or v19_ch is "\t" or v19_ch is "\n" or v19_ch is "\r" then
+                    set v19_index to v19_index + 1
+                else if is_digit_char(v19_ch) then
                     set v19_read to read_number(v19_src, v19_index)
-                    set v19_tokens to push(v19_tokens, v19_read.token)
+                    set v19_tokens to list_deque_push(v19_tokens, v19_read.token)
                     set v19_index to v19_read.next
                     set v19_expect_operand to no
-                else
-                    give back {ok: no, tokens: [], message: "Unexpected character: ."}
-                end
-            else if v19_ch is "\"" then
-                set v19_read to read_string(v19_src, v19_index)
-                if v19_read.closed is no then
-                    give back {ok: no, tokens: [], message: "Unterminated string literal."}
-                end
-                set v19_tokens to push(v19_tokens, v19_read.token)
-                set v19_index to v19_read.next
-                set v19_expect_operand to no
-            else if is_ident_start_char(v19_ch) then
-                set v19_read to read_identifier(v19_src, v19_index)
-                set v19_word to v19_read.token
-                set v19_index to v19_read.next
-                if is_reference(v19_word) then
-                    set v19_after to skip_spaces(v19_src, v19_index)
-                    set v19_range_done to no
-                    if v19_after < length(v19_src) then
-                        if text.slice(v19_src, v19_after, 1) is ":" then
-                            set v19_next_start to skip_spaces(v19_src, v19_after + 1)
-                            if v19_next_start < length(v19_src) then
-                                if is_ident_start_char(text.slice(v19_src, v19_next_start, 1)) then
-                                    set v19_second to read_identifier(v19_src, v19_next_start)
-                                    if is_reference(v19_second.token) then
-                                        set v19_tokens to push(v19_tokens, {type: "range", start: normalize_reference(v19_word), finish: normalize_reference(v19_second.token)})
-                                        set v19_index to v19_second.next
-                                        set v19_range_done to yes
+                else if v19_ch is "." then
+                    set v19_is_decimal to no
+                    if v19_index + 1 < length(v19_src) then
+                        if is_digit_char(text.slice(v19_src, v19_index + 1, 1)) then
+                            set v19_is_decimal to yes
+                        end
+                    end
+                    if v19_is_decimal is yes then
+                        set v19_read to read_number(v19_src, v19_index)
+                        set v19_tokens to list_deque_push(v19_tokens, v19_read.token)
+                        set v19_index to v19_read.next
+                        set v19_expect_operand to no
+                    else
+                        give back {ok: no, tokens: [], message: "Unexpected character: .", budget: v19_budget, limited: no}
+                    end
+                else if v19_ch is "\"" then
+                    set v19_read to read_string_budgeted(v19_src, v19_index, v19_budget)
+                    set v19_budget to v19_read.budget
+                    if v19_read.limited is yes then
+                        set v19_limited to yes
+                    else if v19_read.closed is no then
+                        give back {ok: no, tokens: [], message: "Unterminated string literal.", budget: v19_budget, limited: no}
+                    else
+                        set v19_tokens to list_deque_push(v19_tokens, v19_read.token)
+                        set v19_index to v19_read.next
+                        set v19_expect_operand to no
+                    end
+                else if is_ident_start_char(v19_ch) then
+                    set v19_read to read_identifier(v19_src, v19_index)
+                    set v19_word to v19_read.token
+                    set v19_index to v19_read.next
+                    if is_reference(v19_word) then
+                        set v19_after to skip_spaces(v19_src, v19_index)
+                        set v19_range_done to no
+                        if v19_after < length(v19_src) then
+                            if text.slice(v19_src, v19_after, 1) is ":" then
+                                set v19_next_start to skip_spaces(v19_src, v19_after + 1)
+                                if v19_next_start < length(v19_src) then
+                                    if is_ident_start_char(text.slice(v19_src, v19_next_start, 1)) then
+                                        set v19_second to read_identifier(v19_src, v19_next_start)
+                                        if is_reference(v19_second.token) then
+                                            set v19_tokens to list_deque_push(v19_tokens, {type: "range", start: normalize_reference(v19_word), finish: normalize_reference(v19_second.token)})
+                                            set v19_index to v19_second.next
+                                            set v19_range_done to yes
+                                        end
                                     end
                                 end
                             end
                         end
+                        if v19_range_done is no then
+                            set v19_tokens to list_deque_push(v19_tokens, {type: "ref", value: normalize_reference(v19_word)})
+                        end
+                        set v19_expect_operand to no
+                    else if uppercase(v19_word) is "TRUE" then
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "bool", value: yes})
+                        set v19_expect_operand to no
+                    else if uppercase(v19_word) is "FALSE" then
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "bool", value: no})
+                        set v19_expect_operand to no
+                    else
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "name", value: uppercase(v19_word)})
+                        set v19_expect_operand to no
                     end
-                    if v19_range_done is no then
-                        set v19_tokens to push(v19_tokens, {type: "ref", value: normalize_reference(v19_word)})
-                    end
-                    set v19_expect_operand to no
-                else if uppercase(v19_word) is "TRUE" then
-                    set v19_tokens to push(v19_tokens, {type: "bool", value: yes})
-                    set v19_expect_operand to no
-                else if uppercase(v19_word) is "FALSE" then
-                    set v19_tokens to push(v19_tokens, {type: "bool", value: no})
-                    set v19_expect_operand to no
                 else
-                    set v19_tokens to push(v19_tokens, {type: "name", value: uppercase(v19_word)})
-                    set v19_expect_operand to no
+                    set v19_operator to v19_ch
+                    if v19_index + 1 < length(v19_src) then
+                        set v19_pair to text.slice(v19_src, v19_index, 2)
+                        if v19_pair is "<=" or v19_pair is ">=" or v19_pair is "<>" or v19_pair is "!=" or v19_pair is "==" then
+                            set v19_operator to v19_pair
+                            set v19_index to v19_index + 1
+                        end
+                    end
+                    if v19_operator is "(" then
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "lparen"})
+                        set v19_expect_operand to yes
+                    else if v19_operator is ")" then
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "rparen"})
+                        set v19_expect_operand to no
+                    else if v19_operator is "," then
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "comma"})
+                        set v19_expect_operand to yes
+                    else if v19_operator is "+" or v19_operator is "-" then
+                        if v19_expect_operand is yes then
+                            set v19_operator to "u" + v19_operator
+                        end
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "op", value: v19_operator})
+                        set v19_expect_operand to yes
+                    else if v19_operator is "*" or v19_operator is "/" or v19_operator is "^" or v19_operator is "%" or v19_operator is "&" then
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "op", value: v19_operator})
+                        set v19_expect_operand to yes
+                    else if v19_operator is "=" or v19_operator is "<" or v19_operator is ">" or v19_operator is "<=" or v19_operator is ">=" or v19_operator is "<>" or v19_operator is "!=" or v19_operator is "==" then
+                        set v19_tokens to list_deque_push(v19_tokens, {type: "op", value: v19_operator})
+                        set v19_expect_operand to yes
+                    else
+                        give back {ok: no, tokens: [], message: "Unexpected character: " + v19_operator, budget: v19_budget, limited: no}
+                    end
+                    set v19_index to v19_index + 1
                 end
-            else
-                set v19_operator to v19_ch
-                if v19_index + 1 < length(v19_src) then
-                    set v19_pair to text.slice(v19_src, v19_index, 2)
-                    if v19_pair is "<=" or v19_pair is ">=" or v19_pair is "<>" or v19_pair is "!=" or v19_pair is "==" then
-                        set v19_operator to v19_pair
-                        set v19_index to v19_index + 1
+                if v19_limited is no then
+                    set v19_consumed to v19_index - v19_step_start
+                    if v19_consumed > 0 then
+                        set v19_span_charge to work_budget_charge(v19_budget, v19_consumed)
+                        if v19_span_charge.ok is no then
+                            set v19_limited to yes
+                        else
+                            set v19_budget to v19_span_charge.budget
+                        end
                     end
                 end
-                if v19_operator is "(" then
-                    set v19_tokens to push(v19_tokens, {type: "lparen"})
-                    set v19_expect_operand to yes
-                else if v19_operator is ")" then
-                    set v19_tokens to push(v19_tokens, {type: "rparen"})
-                    set v19_expect_operand to no
-                else if v19_operator is "," then
-                    set v19_tokens to push(v19_tokens, {type: "comma"})
-                    set v19_expect_operand to yes
-                else if v19_operator is "+" or v19_operator is "-" then
-                    if v19_expect_operand is yes then
-                        set v19_operator to "u" + v19_operator
-                    end
-                    set v19_tokens to push(v19_tokens, {type: "op", value: v19_operator})
-                    set v19_expect_operand to yes
-                else if v19_operator is "*" or v19_operator is "/" or v19_operator is "^" or v19_operator is "%" or v19_operator is "&" then
-                    set v19_tokens to push(v19_tokens, {type: "op", value: v19_operator})
-                    set v19_expect_operand to yes
-                else if v19_operator is "=" or v19_operator is "<" or v19_operator is ">" or v19_operator is "<=" or v19_operator is ">=" or v19_operator is "<>" or v19_operator is "!=" or v19_operator is "==" then
-                    set v19_tokens to push(v19_tokens, {type: "op", value: v19_operator})
-                    set v19_expect_operand to yes
-                else
-                    give back {ok: no, tokens: [], message: "Unexpected character: " + v19_operator}
-                end
-                set v19_index to v19_index + 1
             end
         end
-        give back {ok: yes, tokens: v19_tokens, message: ""}
+        if v19_limited is yes then
+            give back {ok: no, tokens: [], message: "Formula work budget exceeded.", budget: v19_budget, limited: yes}
+        end
+        give back {ok: yes, tokens: list_deque_to_list(v19_tokens), message: "", budget: v19_budget, limited: no}
+    end
+
+    to tokenize_formula(v19a_value)
+        set v19a_result to tokenize_formula_budgeted(v19a_value, work_budget_new())
+        give back {ok: v19a_result.ok, tokens: v19a_result.tokens, message: v19a_result.message}
     end
 
     to drop_last(v20_values)
@@ -763,6 +986,16 @@ module Spreadsheet
         end
         set v100_frame.has_content to yes
         give back push(drop_last(v100_frames), v100_frame)
+    end
+
+    to mark_top_frame_value(v100a_frames)
+        if length(v100a_frames) is 0 then
+            give back v100a_frames
+        end
+        set v100a_frame to v100a_frames[length(v100a_frames) - 1]
+        set v100a_frame.has_content to yes
+        set v100a_frame.has_value to yes
+        give back push(drop_last(v100a_frames), v100a_frame)
     end
 
     to drop_first(v21_values)
@@ -794,168 +1027,386 @@ module Spreadsheet
         give back v22_out
     end
 
-    to shunting_yard(v23_tokens)
-        set v23_output to []
-        set v23_operators to []
-        set v23_frames to []
+    to shunting_yard_budgeted(v23_tokens, v23_budget)
+        set v23_output to collections.deque()
+        set v23_operators to collections.deque()
+        set v23_frames to collections.deque()
+        // Validate operand structure while building RPN. Each frame tracks how
+        // many unconsumed values are available inside that frame so operators
+        // and unary signs can never reach across a function/parenthesis
+        // boundary and consume an outer operand. Deques make push/pop O(1).
+        set v23_expect_operand to yes
         set v23_i to 0
-        while v23_i < length(v23_tokens)
-            set v23_token to v23_tokens[v23_i]
-            if v23_token.type is "number" or v23_token.type is "text" or v23_token.type is "bool" or v23_token.type is "ref" or v23_token.type is "range" then
-                set v23_output to push(v23_output, v23_token)
-                set v23_frames to mark_top_frame_content(v23_frames)
-            else if v23_token.type is "name" then
-                if v23_i + 1 < length(v23_tokens) then
-                    if v23_tokens[v23_i + 1].type is "lparen" then
-                        set v23_operators to push(v23_operators, {type: "funcmarker", name: v23_token.value})
-                    else
-                        set v23_output to push(v23_output, {type: "error", value: ERROR_NAME})
+        set v23_limited to no
+        while v23_i < length(v23_tokens) and v23_limited is no
+            set v23_charge to work_budget_charge(v23_budget, 1)
+            if v23_charge.ok is no then
+                set v23_limited to yes
+            else
+                set v23_budget to v23_charge.budget
+                set v23_token to v23_tokens[v23_i]
+                if v23_token.type is "number" or v23_token.type is "text" or v23_token.type is "bool" or v23_token.type is "ref" or v23_token.type is "range" then
+                    if v23_expect_operand is no then
+                        // Adjacent operands are historically kept as an evaluable
+                        // #VALUE! error rather than a parse failure (e.g. "=1 2"),
+                        // but they still count as separate values below.
                     end
-                else
-                    set v23_output to push(v23_output, {type: "error", value: ERROR_NAME})
-                end
-            else if v23_token.type is "lparen" then
-                set v23_frame_kind to "paren"
-                if length(v23_operators) > 0 then
-                    if v23_operators[length(v23_operators) - 1].type is "funcmarker" then
-                        set v23_frame_kind to "func"
+                    set v23_output to list_deque_push(v23_output, v23_token)
+                    if length(v23_frames) is 0 then
+                        set v23_frames to collections.push_right(v23_frames, {kind: "root"})
                     end
-                end
-                set v23_operators to push(v23_operators, {type: "lparen"})
-                set v23_frames to push(v23_frames, {kind: v23_frame_kind, commas: 0, has_content: no})
-            else if v23_token.type is "rparen" then
-                set v23_found to no
-                while length(v23_operators) > 0 and v23_found is no
-                    set v23_top to v23_operators[length(v23_operators) - 1]
-                    if v23_top.type is "lparen" then
-                        set v23_found to yes
-                        set v23_operators to drop_last(v23_operators)
-                    else if v23_top.type is "funcmarker" then
-                        give back {ok: no, rpn: [], message: "Unexpected function marker."}
-                    else
-                        set v23_output to push(v23_output, v23_top)
-                        set v23_operators to drop_last(v23_operators)
-                    end
-                end
-                if v23_found is no then
-                    give back {ok: no, rpn: [], message: "Unmatched closing parenthesis."}
-                end
-                if length(v23_frames) is 0 then
-                    give back {ok: no, rpn: [], message: "Unmatched closing parenthesis."}
-                end
-                set v23_frame to v23_frames[length(v23_frames) - 1]
-                set v23_frames to drop_last(v23_frames)
-                set v23_arity to 0
-                if v23_frame.has_content is yes then
-                    set v23_arity to v23_frame.commas + 1
-                end
-                if v23_frame.kind is "func" then
-                    if length(v23_operators) > 0 then
-                        if v23_operators[length(v23_operators) - 1].type is "funcmarker" then
-                            set v23_marker to v23_operators[length(v23_operators) - 1]
-                            set v23_operators to drop_last(v23_operators)
-                            set v23_output to push(v23_output, {type: "func", name: v23_marker.name, arity: v23_arity})
+                    set v23_fpop to collections.pop_right(v23_frames)
+                    set v23_frame to v23_fpop.value
+                    set v23_frame.has_content to yes
+                    set v23_frame.has_value to yes
+                    set v23_frames to collections.push_right(v23_fpop.deque, v23_frame)
+                    set v23_expect_operand to no
+                else if v23_token.type is "name" then
+                    if v23_i + 1 < length(v23_tokens) then
+                        if v23_tokens[v23_i + 1].type is "lparen" then
+                            set v23_operators to collections.push_right(v23_operators, {type: "funcmarker", name: v23_token.value})
+                            set v23_expect_operand to yes
                         else
-                            give back {ok: no, rpn: [], message: "Missing function name."}
+                            set v23_output to list_deque_push(v23_output, {type: "error", value: ERROR_NAME})
+                            if length(v23_frames) is 0 then
+                                set v23_frames to collections.push_right(v23_frames, {kind: "root"})
+                            end
+                            set v23_fpop to collections.pop_right(v23_frames)
+                            set v23_frame to v23_fpop.value
+                            set v23_frame.has_content to yes
+                            set v23_frame.has_value to yes
+                            set v23_frames to collections.push_right(v23_fpop.deque, v23_frame)
+                            set v23_expect_operand to no
                         end
                     else
-                        give back {ok: no, rpn: [], message: "Missing function name."}
+                        set v23_output to list_deque_push(v23_output, {type: "error", value: ERROR_NAME})
+                        if length(v23_frames) is 0 then
+                            set v23_frames to collections.push_right(v23_frames, {kind: "root"})
+                        end
+                        set v23_fpop to collections.pop_right(v23_frames)
+                        set v23_frame to v23_fpop.value
+                        set v23_frame.has_content to yes
+                        set v23_frame.has_value to yes
+                        set v23_frames to collections.push_right(v23_fpop.deque, v23_frame)
+                        set v23_expect_operand to no
                     end
-                end
-                set v23_frames to mark_top_frame_content(v23_frames)
-            else if v23_token.type is "comma" then
-                set v23_found to no
-                while length(v23_operators) > 0 and v23_found is no
-                    set v23_top to v23_operators[length(v23_operators) - 1]
-                    if v23_top.type is "lparen" then
-                        set v23_found to yes
-                    else if v23_top.type is "funcmarker" then
-                        give back {ok: no, rpn: [], message: "Unexpected comma."}
-                    else
-                        set v23_output to push(v23_output, v23_top)
-                        set v23_operators to drop_last(v23_operators)
+                else if v23_token.type is "lparen" then
+                    set v23_frame_kind to "paren"
+                    if length(v23_operators) > 0 then
+                        set v23_opeek to collections.pop_right(v23_operators)
+                        set v23_operators to collections.push_right(v23_opeek.deque, v23_opeek.value)
+                        if v23_opeek.value.type is "funcmarker" then
+                            set v23_frame_kind to "func"
+                        end
                     end
-                end
-                if v23_found is no then
-                    give back {ok: no, rpn: [], message: "Unexpected comma."}
-                end
-                if length(v23_frames) > 0 then
-                    set v23_frame to v23_frames[length(v23_frames) - 1]
+                    set v23_operators to collections.push_right(v23_operators, {type: "lparen"})
+                    set v23_frames to collections.push_right(v23_frames, {kind: v23_frame_kind, commas: 0, has_content: no, has_value: no})
+                    set v23_expect_operand to yes
+                else if v23_token.type is "rparen" then
+                    if length(v23_frames) is 0 then
+                        give back {ok: no, rpn: [], message: "Unmatched closing parenthesis.", budget: v23_budget, limited: no}
+                    end
+                    set v23_fpop to collections.pop_right(v23_frames)
+                    set v23_frame to v23_fpop.value
+                    set v23_frames to v23_fpop.deque
+                    if v23_frame.has_content is yes then
+                        if v23_expect_operand is yes then
+                            give back {ok: no, rpn: [], message: "Missing operand before closing parenthesis.", budget: v23_budget, limited: no}
+                        end
+                        if v23_frame.has_value is no then
+                            give back {ok: no, rpn: [], message: "Missing operand in expression.", budget: v23_budget, limited: no}
+                        end
+                    else if v23_frame.commas > 0 then
+                        give back {ok: no, rpn: [], message: "Missing operand in function arguments.", budget: v23_budget, limited: no}
+                    end
+                    set v23_found to no
+                    while length(v23_operators) > 0 and v23_found is no and v23_limited is no
+                        set v23_pcharge to work_budget_charge(v23_budget, 1)
+                        if v23_pcharge.ok is no then
+                            set v23_limited to yes
+                        else
+                            set v23_budget to v23_pcharge.budget
+                            set v23_opop to collections.pop_right(v23_operators)
+                            set v23_top to v23_opop.value
+                            set v23_operators to v23_opop.deque
+                            if v23_top.type is "lparen" then
+                                set v23_found to yes
+                            else if v23_top.type is "funcmarker" then
+                                give back {ok: no, rpn: [], message: "Unexpected function marker.", budget: v23_budget, limited: no}
+                            else
+                                set v23_output to list_deque_push(v23_output, v23_top)
+                            end
+                        end
+                    end
+                    if v23_limited is yes then
+                        give back {ok: no, rpn: [], message: "Formula work budget exceeded.", budget: v23_budget, limited: yes}
+                    end
+                    if v23_found is no then
+                        give back {ok: no, rpn: [], message: "Unmatched closing parenthesis.", budget: v23_budget, limited: no}
+                    end
+                    set v23_arity to 0
+                    if v23_frame.has_content is yes then
+                        set v23_arity to v23_frame.commas + 1
+                    end
+                    if v23_frame.kind is "func" then
+                        if length(v23_operators) > 0 then
+                            set v23_mop to collections.pop_right(v23_operators)
+                            set v23_marker to v23_mop.value
+                            set v23_operators to v23_mop.deque
+                            if v23_marker.type is "funcmarker" then
+                                set v23_output to list_deque_push(v23_output, {type: "func", name: v23_marker.name, arity: v23_arity})
+                            else
+                                give back {ok: no, rpn: [], message: "Missing function name.", budget: v23_budget, limited: no}
+                            end
+                        else
+                            give back {ok: no, rpn: [], message: "Missing function name.", budget: v23_budget, limited: no}
+                        end
+                    end
+                    if length(v23_frames) is 0 then
+                        set v23_frames to collections.push_right(v23_frames, {kind: "root"})
+                    end
+                    set v23_fpop2 to collections.pop_right(v23_frames)
+                    set v23_frame2 to v23_fpop2.value
+                    set v23_frame2.has_content to yes
+                    set v23_frame2.has_value to yes
+                    set v23_frames to collections.push_right(v23_fpop2.deque, v23_frame2)
+                    set v23_expect_operand to no
+                else if v23_token.type is "comma" then
+                    if v23_expect_operand is yes then
+                        give back {ok: no, rpn: [], message: "Missing operand before comma.", budget: v23_budget, limited: no}
+                    end
+                    if length(v23_frames) is 0 then
+                        give back {ok: no, rpn: [], message: "Unexpected comma.", budget: v23_budget, limited: no}
+                    end
+                    set v23_fpop to collections.pop_right(v23_frames)
+                    set v23_frame to v23_fpop.value
+                    if v23_frame.kind is not "func" then
+                        give back {ok: no, rpn: [], message: "Unexpected comma.", budget: v23_budget, limited: no}
+                    end
+                    if v23_frame.has_value is no then
+                        give back {ok: no, rpn: [], message: "Missing function argument.", budget: v23_budget, limited: no}
+                    end
+                    set v23_found to no
+                    while length(v23_operators) > 0 and v23_found is no and v23_limited is no
+                        set v23_pcharge to work_budget_charge(v23_budget, 1)
+                        if v23_pcharge.ok is no then
+                            set v23_limited to yes
+                        else
+                            set v23_budget to v23_pcharge.budget
+                            set v23_opop to collections.pop_right(v23_operators)
+                            set v23_top to v23_opop.value
+                            if v23_top.type is "lparen" then
+                                set v23_found to yes
+                                set v23_operators to collections.push_right(v23_opop.deque, v23_top)
+                            else if v23_top.type is "funcmarker" then
+                                give back {ok: no, rpn: [], message: "Unexpected comma.", budget: v23_budget, limited: no}
+                            else
+                                set v23_operators to v23_opop.deque
+                                set v23_output to list_deque_push(v23_output, v23_top)
+                            end
+                        end
+                    end
+                    if v23_limited is yes then
+                        give back {ok: no, rpn: [], message: "Formula work budget exceeded.", budget: v23_budget, limited: yes}
+                    end
+                    if v23_found is no then
+                        give back {ok: no, rpn: [], message: "Unexpected comma.", budget: v23_budget, limited: no}
+                    end
                     set v23_frame.commas to v23_frame.commas + 1
                     set v23_frame.has_content to yes
-                    set v23_frames to push(drop_last(v23_frames), v23_frame)
-                end
-            else if v23_token.type is "op" then
-                set v23_precedence to operator_precedence(v23_token.value)
-                set v23_right_assoc to operator_right_associative(v23_token.value)
-                set v23_done to no
-                while length(v23_operators) > 0 and v23_done is no
-                    set v23_top to v23_operators[length(v23_operators) - 1]
-                    if v23_top.type is "op" then
-                        set v23_top_precedence to operator_precedence(v23_top.value)
-                        if v23_top_precedence > v23_precedence then
-                            set v23_output to push(v23_output, v23_top)
-                            set v23_operators to drop_last(v23_operators)
-                        else if v23_top_precedence is v23_precedence and v23_right_assoc is no then
-                            set v23_output to push(v23_output, v23_top)
-                            set v23_operators to drop_last(v23_operators)
-                        else
-                            set v23_done to yes
-                        end
-                    else
-                        set v23_done to yes
+                    set v23_frame.has_value to no
+                    set v23_frames to collections.push_right(v23_fpop.deque, v23_frame)
+                    set v23_expect_operand to yes
+                else if v23_token.type is "op" then
+                    set v23_is_unary to no
+                    if v23_token.value is "u-" or v23_token.value is "u+" then
+                        set v23_is_unary to yes
                     end
+                    if v23_is_unary is no then
+                        if v23_expect_operand is yes then
+                            give back {ok: no, rpn: [], message: "Missing operand before operator.", budget: v23_budget, limited: no}
+                        end
+                    end
+                    if length(v23_frames) > 0 then
+                        set v23_fpop to collections.pop_right(v23_frames)
+                        set v23_frame to v23_fpop.value
+                        set v23_frame.has_content to yes
+                        set v23_frames to collections.push_right(v23_fpop.deque, v23_frame)
+                    end
+                    set v23_precedence to operator_precedence(v23_token.value)
+                    set v23_right_assoc to operator_right_associative(v23_token.value)
+                    set v23_done to no
+                    while length(v23_operators) > 0 and v23_done is no and v23_limited is no
+                        set v23_pcharge to work_budget_charge(v23_budget, 1)
+                        if v23_pcharge.ok is no then
+                            set v23_limited to yes
+                        else
+                            set v23_budget to v23_pcharge.budget
+                            set v23_opop to collections.pop_right(v23_operators)
+                            set v23_top to v23_opop.value
+                            set v23_rest to v23_opop.deque
+                            if v23_top.type is "op" then
+                                set v23_top_precedence to operator_precedence(v23_top.value)
+                                if v23_top_precedence > v23_precedence then
+                                    set v23_output to list_deque_push(v23_output, v23_top)
+                                    set v23_operators to v23_rest
+                                else if v23_top_precedence is v23_precedence and v23_right_assoc is no then
+                                    set v23_output to list_deque_push(v23_output, v23_top)
+                                    set v23_operators to v23_rest
+                                else
+                                    set v23_done to yes
+                                    set v23_operators to collections.push_right(v23_rest, v23_top)
+                                end
+                            else
+                                set v23_done to yes
+                                set v23_operators to collections.push_right(v23_rest, v23_top)
+                            end
+                        end
+                    end
+                    if v23_limited is yes then
+                        give back {ok: no, rpn: [], message: "Formula work budget exceeded.", budget: v23_budget, limited: yes}
+                    end
+                    set v23_operators to collections.push_right(v23_operators, v23_token)
+                    set v23_expect_operand to yes
+                else if v23_token.type is "error" then
+                    set v23_output to list_deque_push(v23_output, v23_token)
+                    if length(v23_frames) is 0 then
+                        set v23_frames to collections.push_right(v23_frames, {kind: "root"})
+                    end
+                    set v23_fpop to collections.pop_right(v23_frames)
+                    set v23_frame to v23_fpop.value
+                    set v23_frame.has_content to yes
+                    set v23_frame.has_value to yes
+                    set v23_frames to collections.push_right(v23_fpop.deque, v23_frame)
+                    set v23_expect_operand to no
+                else
+                    give back {ok: no, rpn: [], message: "Unknown token.", budget: v23_budget, limited: no}
                 end
-                set v23_operators to push(v23_operators, v23_token)
-            else if v23_token.type is "error" then
-                set v23_output to push(v23_output, v23_token)
-            else
-                give back {ok: no, rpn: [], message: "Unknown token."}
             end
             set v23_i to v23_i + 1
         end
-        while length(v23_operators) > 0
-            set v23_top to v23_operators[length(v23_operators) - 1]
-            if v23_top.type is "lparen" then
-                give back {ok: no, rpn: [], message: "Unmatched opening parenthesis."}
-            else if v23_top.type is "funcmarker" then
-                give back {ok: no, rpn: [], message: "Function name without arguments."}
+        if v23_limited is yes then
+            give back {ok: no, rpn: [], message: "Formula work budget exceeded.", budget: v23_budget, limited: yes}
+        end
+        if v23_expect_operand is yes then
+            if length(v23_operators) > 0 then
+                set v23_pending_peek to collections.pop_right(v23_operators)
+                set v23_pending_top to v23_pending_peek.value
+                if v23_pending_top.type is "lparen" then
+                    give back {ok: no, rpn: [], message: "Unmatched opening parenthesis.", budget: v23_budget, limited: no}
+                end
+                if v23_pending_top.type is "funcmarker" then
+                    give back {ok: no, rpn: [], message: "Function name without arguments.", budget: v23_budget, limited: no}
+                end
+            end
+            give back {ok: no, rpn: [], message: "Missing operand at end of formula.", budget: v23_budget, limited: no}
+        end
+        while length(v23_operators) > 0 and v23_limited is no
+            set v23_dcharge to work_budget_charge(v23_budget, 1)
+            if v23_dcharge.ok is no then
+                set v23_limited to yes
             else
-                set v23_output to push(v23_output, v23_top)
-                set v23_operators to drop_last(v23_operators)
+                set v23_budget to v23_dcharge.budget
+                set v23_dop to collections.pop_right(v23_operators)
+                set v23_top to v23_dop.value
+                set v23_operators to v23_dop.deque
+                if v23_top.type is "lparen" then
+                    give back {ok: no, rpn: [], message: "Unmatched opening parenthesis.", budget: v23_budget, limited: no}
+                else if v23_top.type is "funcmarker" then
+                    give back {ok: no, rpn: [], message: "Function name without arguments.", budget: v23_budget, limited: no}
+                else
+                    set v23_output to list_deque_push(v23_output, v23_top)
+                end
             end
         end
-        give back {ok: yes, rpn: v23_output, message: ""}
+        if v23_limited is yes then
+            give back {ok: no, rpn: [], message: "Formula work budget exceeded.", budget: v23_budget, limited: yes}
+        end
+        // Validate stack arity of every operator/function in the emitted RPN.
+        // Extra top-level values remain allowed so legacy "=1 2" still parses
+        // and evaluates to #VALUE!, while missing operands are rejected now.
+        set v23_output_list to list_deque_to_list(v23_output)
+        set v23_stack to 0
+        for each v23_out_token in v23_output_list
+            set v23_vcharge to work_budget_charge(v23_budget, 1)
+            if v23_vcharge.ok is no then
+                give back {ok: no, rpn: [], message: "Formula work budget exceeded.", budget: v23_budget, limited: yes}
+            end
+            set v23_budget to v23_vcharge.budget
+            if v23_out_token.type is "number" or v23_out_token.type is "text" or v23_out_token.type is "bool" or v23_out_token.type is "ref" or v23_out_token.type is "range" or v23_out_token.type is "error" then
+                set v23_stack to v23_stack + 1
+            else if v23_out_token.type is "op" then
+                if v23_out_token.value is "u-" or v23_out_token.value is "u+" then
+                    if v23_stack < 1 then
+                        give back {ok: no, rpn: [], message: "Missing operand for unary operator.", budget: v23_budget, limited: no}
+                    end
+                else
+                    if v23_stack < 2 then
+                        give back {ok: no, rpn: [], message: "Missing operand for operator.", budget: v23_budget, limited: no}
+                    end
+                    set v23_stack to v23_stack - 1
+                end
+            else if v23_out_token.type is "func" then
+                if v23_stack < v23_out_token.arity then
+                    give back {ok: no, rpn: [], message: "Missing operand for function.", budget: v23_budget, limited: no}
+                end
+                set v23_stack to v23_stack - v23_out_token.arity + 1
+            end
+        end
+        give back {ok: yes, rpn: v23_output_list, message: "", budget: v23_budget, limited: no}
+    end
+
+    to shunting_yard(v23a_tokens)
+        set v23a_result to shunting_yard_budgeted(v23a_tokens, work_budget_new())
+        give back {ok: v23a_result.ok, rpn: v23a_result.rpn, message: v23a_result.message}
     end
 
     to collect_dependencies(v24_rpn)
-        set v24_refs to []
+        set v24_refs to collections.deque()
         set v24_seen to collections.defaultdict(no)
-        set v24_ranges to []
+        set v24_ranges to collections.deque()
         for each v24_token in v24_rpn
             if v24_token.type is "ref" then
                 if collections.get(v24_seen, v24_token.value).value is no then
                     set v24_seen to collections.put(v24_seen, v24_token.value, yes)
-                    set v24_refs to push(v24_refs, v24_token.value)
+                    set v24_refs to list_deque_push(v24_refs, v24_token.value)
                 end
             else if v24_token.type is "range" then
-                set v24_ranges to push(v24_ranges, v24_token)
+                set v24_ranges to list_deque_push(v24_ranges, v24_token)
             end
         end
-        give back {refs: v24_refs, ranges: v24_ranges}
+        give back {refs: list_deque_to_list(v24_refs), ranges: list_deque_to_list(v24_ranges)}
     end
 
-    to parse_formula(v25_value)
-        set v25_tokenized to tokenize_formula(v25_value)
+    to parse_formula_budgeted(v25_value, v25_budget)
+        set v25_tokenized to tokenize_formula_budgeted(v25_value, v25_budget)
+        set v25_budget to v25_tokenized.budget
+        if v25_tokenized.limited is yes then
+            give back {ok: no, rpn: [], refs: [], ranges: [], message: v25_tokenized.message, budget: v25_budget, limited: yes}
+        end
         if v25_tokenized.ok is no then
-            give back {ok: no, rpn: [], refs: [], ranges: [], message: v25_tokenized.message}
+            give back {ok: no, rpn: [], refs: [], ranges: [], message: v25_tokenized.message, budget: v25_budget, limited: no}
         end
-        set v25_parsed to shunting_yard(v25_tokenized.tokens)
+        set v25_parsed to shunting_yard_budgeted(v25_tokenized.tokens, v25_budget)
+        set v25_budget to v25_parsed.budget
+        if v25_parsed.limited is yes then
+            give back {ok: no, rpn: [], refs: [], ranges: [], message: v25_parsed.message, budget: v25_budget, limited: yes}
+        end
         if v25_parsed.ok is no then
-            give back {ok: no, rpn: [], refs: [], ranges: [], message: v25_parsed.message}
+            give back {ok: no, rpn: [], refs: [], ranges: [], message: v25_parsed.message, budget: v25_budget, limited: no}
         end
+        set v25_dep_charge to work_budget_charge(v25_budget, length(v25_parsed.rpn))
+        if v25_dep_charge.ok is no then
+            give back {ok: no, rpn: [], refs: [], ranges: [], message: "Formula work budget exceeded.", budget: v25_dep_charge.budget, limited: yes}
+        end
+        set v25_budget to v25_dep_charge.budget
         set v25_deps to collect_dependencies(v25_parsed.rpn)
-        give back {ok: yes, rpn: v25_parsed.rpn, refs: v25_deps.refs, ranges: v25_deps.ranges, message: ""}
+        give back {ok: yes, rpn: v25_parsed.rpn, refs: v25_deps.refs, ranges: v25_deps.ranges, message: "", budget: v25_budget, limited: no}
+    end
+
+    to parse_formula(v25a_value)
+        set v25a_result to parse_formula_budgeted(v25a_value, work_budget_new())
+        give back {ok: v25a_result.ok, rpn: v25a_result.rpn, refs: v25a_result.refs, ranges: v25a_result.ranges, message: v25a_result.message}
     end
 
     // ---- Value coercion and formatting ----------------------------------
@@ -2156,21 +2607,6 @@ module Spreadsheet
         give back v51d_positions
     end
 
-    to work_budget_new()
-        give back {used: 0, limit: MAX_RECALC_WORK}
-    end
-
-    to work_budget_charge(wbc_budget, wbc_amount)
-        if wbc_amount < 0 then
-            set wbc_amount to 0
-        end
-        set wbc_next to wbc_budget.used + wbc_amount
-        if wbc_next > wbc_budget.limit then
-            give back {ok: no, budget: wbc_budget}
-        end
-        give back {ok: yes, budget: {used: wbc_next, limit: wbc_budget.limit}}
-    end
-
     to range_positions_in_sheet_budgeted(rpb_range, rpb_sheet, rpb_budget)
         set rpb_bounds to range_bounds(rpb_range)
         if rpb_bounds is nothing then
@@ -2368,32 +2804,39 @@ module Spreadsheet
 
     to prepare_cells_budgeted(pcb_sheet)
         set pcb_budget to work_budget_new()
-        set pcb_prepared to []
+        set pcb_prepared to collections.deque()
         for each pcb_cell in pcb_sheet.cells
             if is_formula_input(pcb_cell.input) and pcb_cell.literal is not yes then
-                set pcb_parsed to parse_formula(pcb_cell.input)
-                if pcb_parsed.ok is yes then
-                    set pcb_prepared to push(pcb_prepared, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: nothing, rpn: pcb_parsed.rpn, deps: [], parse_ok: yes, limited: no, literal: no})
+                if pcb_budget.used >= pcb_budget.limit then
+                    set pcb_prepared to list_deque_push(pcb_prepared, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: ERROR_NUM, rpn: [], deps: [], parse_ok: no, limited: yes, literal: no})
                 else
-                    set pcb_prepared to push(pcb_prepared, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: ERROR_PARSE, rpn: [], deps: [], parse_ok: no, limited: no, literal: no})
+                    set pcb_parsed to parse_formula_budgeted(pcb_cell.input, pcb_budget)
+                    set pcb_budget to pcb_parsed.budget
+                    if pcb_parsed.ok is yes then
+                        set pcb_prepared to list_deque_push(pcb_prepared, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: nothing, rpn: pcb_parsed.rpn, deps: [], parse_ok: yes, limited: no, literal: no})
+                    else if pcb_parsed.limited is yes then
+                        set pcb_prepared to list_deque_push(pcb_prepared, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: ERROR_NUM, rpn: [], deps: [], parse_ok: no, limited: yes, literal: no})
+                    else
+                        set pcb_prepared to list_deque_push(pcb_prepared, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: ERROR_PARSE, rpn: [], deps: [], parse_ok: no, limited: no, literal: no})
+                    end
                 end
             else
-                set pcb_prepared to push(pcb_prepared, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: literal_value(pcb_cell.input), rpn: [], deps: [], parse_ok: no, limited: no, literal: pcb_cell.literal})
+                set pcb_prepared to list_deque_push(pcb_prepared, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: literal_value(pcb_cell.input), rpn: [], deps: [], parse_ok: no, limited: no, literal: pcb_cell.literal})
             end
         end
-        set pcb_sheet.cells to pcb_prepared
-        set pcb_with_deps to []
+        set pcb_sheet.cells to list_deque_to_list(pcb_prepared)
+        set pcb_with_deps to collections.deque()
         for each pcb_cell in pcb_sheet.cells
             if pcb_cell.parse_ok is yes then
                 set pcb_deps_result to collect_dependency_refs_budgeted(pcb_sheet, pcb_cell.rpn, pcb_budget)
                 set pcb_budget to pcb_deps_result.budget
                 set pcb_limited to pcb_deps_result.limited
-                set pcb_with_deps to push(pcb_with_deps, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: pcb_cell.value, rpn: pcb_cell.rpn, deps: pcb_deps_result.deps, parse_ok: yes, limited: pcb_limited, literal: pcb_cell.literal})
+                set pcb_with_deps to list_deque_push(pcb_with_deps, {row: pcb_cell.row, col: pcb_cell.col, input: pcb_cell.input, value: pcb_cell.value, rpn: pcb_cell.rpn, deps: pcb_deps_result.deps, parse_ok: yes, limited: pcb_limited, literal: pcb_cell.literal})
             else
-                set pcb_with_deps to push(pcb_with_deps, pcb_cell)
+                set pcb_with_deps to list_deque_push(pcb_with_deps, pcb_cell)
             end
         end
-        set pcb_sheet.cells to pcb_with_deps
+        set pcb_sheet.cells to list_deque_to_list(pcb_with_deps)
         give back {sheet: pcb_sheet, budget: pcb_budget}
     end
 
@@ -2686,6 +3129,20 @@ module Spreadsheet
         give back {order: v59_order, cycles: v59_cycles, limited: no}
     end
 
+    to formula_result_bytes(frb_value)
+        if is_text(frb_value) is yes then
+            give back length(bytes.from_text(frb_value))
+        end
+        if is_list(frb_value) is yes then
+            set frb_total to 0
+            for each frb_item in frb_value
+                set frb_total to frb_total + formula_result_bytes(frb_item)
+            end
+            give back frb_total
+        end
+        give back 0
+    end
+
     to recalculate(v60_sheet)
         set v60_prepared_result to prepare_cells_budgeted(v60_sheet)
         set v60_sheet to v60_prepared_result.sheet
@@ -2696,16 +3153,32 @@ module Spreadsheet
         set v60_order_entries to build_order_index(v60_graph.order)
         set v60_values to []
         set v60_updates to []
+        set v60_output_bytes to 0
+        set v60_output_limited to no
         for each v60_ref in v60_graph.order
             set v60_key to cell_key_for_ref(v60_ref)
             set v60_index to cell_index_for_key(v60_cell_entries, v60_key)
             if v60_index >= 0 then
                 set v60_cell to v60_cells[v60_index]
                 set v60_value to ERROR_NUM
-                if v60_cell.limited is no then
+                if v60_output_limited is yes then
+                    set v60_value to ERROR_NUM
+                else if v60_cell.limited is no then
                     set v60_eval to evaluate_rpn_indexed_budgeted(v60_cell.rpn, v60_sheet, v60_cell_entries, v60_order_entries, v60_values, v60_cells, v60_budget)
                     set v60_budget to v60_eval.budget
                     set v60_value to v60_eval.value
+                    if v60_eval.limited is yes then
+                        set v60_output_limited to yes
+                        set v60_value to ERROR_NUM
+                    else if v60_cell.parse_ok is yes then
+                        set v60_value_bytes to formula_result_bytes(v60_value)
+                        if v60_output_bytes + v60_value_bytes > MAX_RECALC_RESULT_BYTES then
+                            set v60_output_limited to yes
+                            set v60_value to ERROR_NUM
+                        else
+                            set v60_output_bytes to v60_output_bytes + v60_value_bytes
+                        end
+                    end
                 end
                 set v60_values to push(v60_values, v60_value)
                 set v60_updates to push(v60_updates, {index: v60_index, value: v60_value})
@@ -2714,6 +3187,11 @@ module Spreadsheet
         set v60_cycle_value to ERROR_CYCLE
         if v60_graph.limited is yes then
             set v60_cycle_value to ERROR_NUM
+            for each v60_cell in v60_cells
+                if is_formula_input(v60_cell.input) is yes and v60_cell.parse_ok is yes then
+                    set v60_updates to push(v60_updates, {index: cell_index_for_key(v60_cell_entries, cell_key(v60_cell.row, v60_cell.col)), value: ERROR_NUM})
+                end
+            end
         end
         for each v60_ref in v60_graph.cycles
             set v60_key to cell_key_for_ref(v60_ref)
@@ -3367,10 +3845,10 @@ module Spreadsheet
         if cfb_row_len < 0 or cfb_total < 0 then
             give back "CSV budget input is invalid"
         end
-        if cfb_row_len >= MAX_SHEET_COLS then
+        if cfb_row_len > MAX_SHEET_COLS then
             give back "CSV columns exceed limit (" + to_text(MAX_SHEET_COLS) + ")"
         end
-        if cfb_total >= MAX_SHEET_CELLS then
+        if cfb_total > MAX_SHEET_CELLS then
             give back "CSV cells exceed limit (" + to_text(MAX_SHEET_CELLS) + ")"
         end
         give back ""
@@ -3386,7 +3864,7 @@ module Spreadsheet
         if crb_row_count < 0 then
             give back "CSV budget input is invalid"
         end
-        if crb_row_count >= MAX_SHEET_ROWS then
+        if crb_row_count > MAX_SHEET_ROWS then
             give back "CSV rows exceed limit (" + to_text(MAX_SHEET_ROWS) + ")"
         end
         give back ""
@@ -3426,7 +3904,7 @@ module Spreadsheet
                 if cpb_b is 34 then
                     if cpb_i + 1 < cpb_n then
                         if cpb_raw[cpb_i + 1] is 34 then
-                            set cpb_field_chars to cpb_field_chars + 1
+                            set cpb_field_chars to cpb_field_chars + 2
                             if cpb_field_chars > MAX_CELL_INPUT then
                                 give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
                             end
@@ -3442,11 +3920,9 @@ module Spreadsheet
                         set cpb_i to cpb_i + 1
                     end
                 else
-                    if cpb_b < 128 or cpb_b >= 192 then
-                        set cpb_field_chars to cpb_field_chars + 1
-                        if cpb_field_chars > MAX_CELL_INPUT then
-                            give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
-                        end
+                    set cpb_field_chars to cpb_field_chars + 1
+                    if cpb_field_chars > MAX_CELL_INPUT then
+                        give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
                     end
                     set cpb_i to cpb_i + 1
                 end
@@ -3457,7 +3933,7 @@ module Spreadsheet
                 set cpb_skip_lf to no
                 if cpb_just_closed is yes then
                     if cpb_b is cpb_delim_byte then
-                        set cpb_err to csv_field_budget_error(cpb_row_len, cpb_total_fields)
+                        set cpb_err to csv_field_budget_error(cpb_row_len + 1, cpb_total_fields + 1)
                         if cpb_err is not "" then
                             give back cpb_err
                         end
@@ -3468,11 +3944,11 @@ module Spreadsheet
                         set cpb_record_started to yes
                         set cpb_i to cpb_i + 1
                     else if cpb_b is 13 or cpb_b is 10 then
-                        set cpb_err to csv_field_budget_error(cpb_row_len, cpb_total_fields)
+                        set cpb_err to csv_field_budget_error(cpb_row_len + 1, cpb_total_fields + 1)
                         if cpb_err is not "" then
                             give back cpb_err
                         end
-                        set cpb_err to csv_row_budget_error(cpb_row_count)
+                        set cpb_err to csv_row_budget_error(cpb_row_count + 1)
                         if cpb_err is not "" then
                             give back cpb_err
                         end
@@ -3487,18 +3963,16 @@ module Spreadsheet
                         end
                         set cpb_i to cpb_i + 1
                     else
-                        if cpb_b < 128 or cpb_b >= 192 then
-                            set cpb_field_chars to cpb_field_chars + 1
-                            if cpb_field_chars > MAX_CELL_INPUT then
-                                give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
-                            end
+                        set cpb_field_chars to cpb_field_chars + 1
+                        if cpb_field_chars > MAX_CELL_INPUT then
+                            give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
                         end
                         set cpb_just_closed to no
                         set cpb_record_started to yes
                         set cpb_i to cpb_i + 1
                     end
                 else if cpb_b is cpb_delim_byte then
-                    set cpb_err to csv_field_budget_error(cpb_row_len, cpb_total_fields)
+                    set cpb_err to csv_field_budget_error(cpb_row_len + 1, cpb_total_fields + 1)
                     if cpb_err is not "" then
                         give back cpb_err
                     end
@@ -3508,11 +3982,11 @@ module Spreadsheet
                     set cpb_record_started to yes
                     set cpb_i to cpb_i + 1
                 else if cpb_b is 13 or cpb_b is 10 then
-                    set cpb_err to csv_field_budget_error(cpb_row_len, cpb_total_fields)
+                    set cpb_err to csv_field_budget_error(cpb_row_len + 1, cpb_total_fields + 1)
                     if cpb_err is not "" then
                         give back cpb_err
                     end
-                    set cpb_err to csv_row_budget_error(cpb_row_count)
+                    set cpb_err to csv_row_budget_error(cpb_row_count + 1)
                     if cpb_err is not "" then
                         give back cpb_err
                     end
@@ -3530,21 +4004,17 @@ module Spreadsheet
                     if cpb_field_chars is 0 then
                         set cpb_in_quotes to yes
                     else
-                        if cpb_b < 128 or cpb_b >= 192 then
-                            set cpb_field_chars to cpb_field_chars + 1
-                            if cpb_field_chars > MAX_CELL_INPUT then
-                                give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
-                            end
+                        set cpb_field_chars to cpb_field_chars + 1
+                        if cpb_field_chars > MAX_CELL_INPUT then
+                            give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
                         end
                     end
                     set cpb_i to cpb_i + 1
                 else
                     set cpb_record_started to yes
-                    if cpb_b < 128 or cpb_b >= 192 then
-                        set cpb_field_chars to cpb_field_chars + 1
-                        if cpb_field_chars > MAX_CELL_INPUT then
-                            give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
-                        end
+                    set cpb_field_chars to cpb_field_chars + 1
+                    if cpb_field_chars > MAX_CELL_INPUT then
+                        give back "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"
                     end
                     set cpb_i to cpb_i + 1
                 end
@@ -3552,30 +4022,30 @@ module Spreadsheet
         end
         if cpb_in_quotes is yes then
             if cpb_record_started is yes or cpb_field_chars > 0 or cpb_row_len > 0 then
-                set cpb_err to csv_field_budget_error(cpb_row_len, cpb_total_fields)
+                set cpb_err to csv_field_budget_error(cpb_row_len + 1, cpb_total_fields + 1)
                 if cpb_err is not "" then
                     give back cpb_err
                 end
-                set cpb_err to csv_row_budget_error(cpb_row_count)
+                set cpb_err to csv_row_budget_error(cpb_row_count + 1)
                 if cpb_err is not "" then
                     give back cpb_err
                 end
             end
         else if cpb_just_closed is yes then
-            set cpb_err to csv_field_budget_error(cpb_row_len, cpb_total_fields)
+            set cpb_err to csv_field_budget_error(cpb_row_len + 1, cpb_total_fields + 1)
             if cpb_err is not "" then
                 give back cpb_err
             end
-            set cpb_err to csv_row_budget_error(cpb_row_count)
+            set cpb_err to csv_row_budget_error(cpb_row_count + 1)
             if cpb_err is not "" then
                 give back cpb_err
             end
         else if cpb_record_started is yes or cpb_field_chars > 0 or cpb_row_len > 0 then
-            set cpb_err to csv_field_budget_error(cpb_row_len, cpb_total_fields)
+            set cpb_err to csv_field_budget_error(cpb_row_len + 1, cpb_total_fields + 1)
             if cpb_err is not "" then
                 give back cpb_err
             end
-            set cpb_err to csv_row_budget_error(cpb_row_count)
+            set cpb_err to csv_row_budget_error(cpb_row_count + 1)
             if cpb_err is not "" then
                 give back cpb_err
             end
@@ -3598,9 +4068,9 @@ module Spreadsheet
         if pcd_preflight_error is not "" then
             give back {ok: no, rows: [], error: pcd_preflight_error}
         end
-        set pcd_rows to []
-        set pcd_row to []
-        set pcd_chunks to []
+        set pcd_rows to collections.deque()
+        set pcd_row to collections.deque()
+        set pcd_chunks to csv_text_builder_new()
         set pcd_field_len to 0
         set pcd_total_fields to 0
         set pcd_in_quotes to no
@@ -3622,7 +4092,7 @@ module Spreadsheet
                         end
                     end
                     if pcd_double is yes then
-                        set pcd_chunks to push(pcd_chunks, "\"")
+                        set pcd_chunks to csv_text_builder_push(pcd_chunks, "\"")
                         set pcd_field_len to pcd_field_len + 1
                         if pcd_field_len > MAX_CELL_INPUT then
                             give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
@@ -3634,7 +4104,7 @@ module Spreadsheet
                         set pcd_i to pcd_i + 1
                     end
                 else
-                    set pcd_chunks to push(pcd_chunks, pcd_ch)
+                    set pcd_chunks to csv_text_builder_push(pcd_chunks, pcd_ch)
                     set pcd_field_len to pcd_field_len + 1
                     if pcd_field_len > MAX_CELL_INPUT then
                         give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
@@ -3648,32 +4118,32 @@ module Spreadsheet
                 set pcd_skip_lf to no
                 if pcd_just_closed is yes then
                     if pcd_ch is pcd_delimiter then
-                        set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
+                        set pcd_budget_error to csv_field_budget_error(length(pcd_row) + 1, pcd_total_fields + 1)
                         if pcd_budget_error is not "" then
                             give back {ok: no, rows: [], error: pcd_budget_error}
                         end
-                        set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
+                        set pcd_row to list_deque_push(pcd_row, csv_text_builder_finish(pcd_chunks))
                         set pcd_total_fields to pcd_total_fields + 1
-                        set pcd_chunks to []
+                        set pcd_chunks to csv_text_builder_new()
                         set pcd_field_len to 0
                         set pcd_just_closed to no
                         set pcd_record_started to yes
                         set pcd_i to pcd_i + 1
                     else if pcd_ch is "\r" or pcd_ch is "\n" then
-                        set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
+                        set pcd_budget_error to csv_field_budget_error(length(pcd_row) + 1, pcd_total_fields + 1)
                         if pcd_budget_error is not "" then
                             give back {ok: no, rows: [], error: pcd_budget_error}
                         end
-                        set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
+                        set pcd_row_budget to csv_row_budget_error(length(pcd_rows) + 1)
                         if pcd_row_budget is not "" then
                             give back {ok: no, rows: [], error: pcd_row_budget}
                         end
-                        set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
+                        set pcd_row to list_deque_push(pcd_row, csv_text_builder_finish(pcd_chunks))
                         set pcd_total_fields to pcd_total_fields + 1
-                        set pcd_chunks to []
+                        set pcd_chunks to csv_text_builder_new()
                         set pcd_field_len to 0
-                        set pcd_rows to push(pcd_rows, pcd_row)
-                        set pcd_row to []
+                        set pcd_rows to list_deque_push(pcd_rows, list_deque_to_list(pcd_row))
+                        set pcd_row to collections.deque()
                         set pcd_just_closed to no
                         set pcd_record_started to no
                         if pcd_ch is "\r" then
@@ -3684,7 +4154,7 @@ module Spreadsheet
                         if pcd_error is "" then
                             set pcd_error to "unexpected character after closing quote in CSV"
                         end
-                        set pcd_chunks to push(pcd_chunks, pcd_ch)
+                        set pcd_chunks to csv_text_builder_push(pcd_chunks, pcd_ch)
                         set pcd_field_len to pcd_field_len + 1
                         if pcd_field_len > MAX_CELL_INPUT then
                             give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
@@ -3694,60 +4164,60 @@ module Spreadsheet
                         set pcd_i to pcd_i + 1
                     end
                 else if pcd_ch is pcd_delimiter then
-                    set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
+                    set pcd_budget_error to csv_field_budget_error(length(pcd_row) + 1, pcd_total_fields + 1)
                     if pcd_budget_error is not "" then
                         give back {ok: no, rows: [], error: pcd_budget_error}
                     end
-                    set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
+                    set pcd_row to list_deque_push(pcd_row, csv_text_builder_finish(pcd_chunks))
                     set pcd_total_fields to pcd_total_fields + 1
-                    set pcd_chunks to []
+                    set pcd_chunks to csv_text_builder_new()
                     set pcd_field_len to 0
                     set pcd_record_started to yes
                     set pcd_i to pcd_i + 1
                 else if pcd_ch is "\r" then
-                    set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
+                    set pcd_budget_error to csv_field_budget_error(length(pcd_row) + 1, pcd_total_fields + 1)
                     if pcd_budget_error is not "" then
                         give back {ok: no, rows: [], error: pcd_budget_error}
                     end
-                    set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
+                    set pcd_row_budget to csv_row_budget_error(length(pcd_rows) + 1)
                     if pcd_row_budget is not "" then
                         give back {ok: no, rows: [], error: pcd_row_budget}
                     end
-                    set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
+                    set pcd_row to list_deque_push(pcd_row, csv_text_builder_finish(pcd_chunks))
                     set pcd_total_fields to pcd_total_fields + 1
-                    set pcd_chunks to []
+                    set pcd_chunks to csv_text_builder_new()
                     set pcd_field_len to 0
-                    set pcd_rows to push(pcd_rows, pcd_row)
-                    set pcd_row to []
+                    set pcd_rows to list_deque_push(pcd_rows, list_deque_to_list(pcd_row))
+                    set pcd_row to collections.deque()
                     set pcd_record_started to no
                     set pcd_skip_lf to yes
                     set pcd_i to pcd_i + 1
                 else if pcd_ch is "\n" then
-                    set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
+                    set pcd_budget_error to csv_field_budget_error(length(pcd_row) + 1, pcd_total_fields + 1)
                     if pcd_budget_error is not "" then
                         give back {ok: no, rows: [], error: pcd_budget_error}
                     end
-                    set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
+                    set pcd_row_budget to csv_row_budget_error(length(pcd_rows) + 1)
                     if pcd_row_budget is not "" then
                         give back {ok: no, rows: [], error: pcd_row_budget}
                     end
-                    set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
+                    set pcd_row to list_deque_push(pcd_row, csv_text_builder_finish(pcd_chunks))
                     set pcd_total_fields to pcd_total_fields + 1
-                    set pcd_chunks to []
+                    set pcd_chunks to csv_text_builder_new()
                     set pcd_field_len to 0
-                    set pcd_rows to push(pcd_rows, pcd_row)
-                    set pcd_row to []
+                    set pcd_rows to list_deque_push(pcd_rows, list_deque_to_list(pcd_row))
+                    set pcd_row to collections.deque()
                     set pcd_record_started to no
                     set pcd_i to pcd_i + 1
                 else if pcd_ch is "\"" then
                     set pcd_record_started to yes
-                    if pcd_field_len is 0 and length(pcd_chunks) is 0 then
+                    if pcd_field_len is 0 and csv_text_builder_empty(pcd_chunks) is yes then
                         set pcd_in_quotes to yes
                     else
                         if pcd_error is "" then
                             set pcd_error to "unexpected quote in unquoted CSV field"
                         end
-                        set pcd_chunks to push(pcd_chunks, "\"")
+                        set pcd_chunks to csv_text_builder_push(pcd_chunks, "\"")
                         set pcd_field_len to pcd_field_len + 1
                         if pcd_field_len > MAX_CELL_INPUT then
                             give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
@@ -3756,7 +4226,7 @@ module Spreadsheet
                     set pcd_i to pcd_i + 1
                 else
                     set pcd_record_started to yes
-                    set pcd_chunks to push(pcd_chunks, pcd_ch)
+                    set pcd_chunks to csv_text_builder_push(pcd_chunks, pcd_ch)
                     set pcd_field_len to pcd_field_len + 1
                     if pcd_field_len > MAX_CELL_INPUT then
                         give back {ok: no, rows: [], error: "CSV field is too long (limit " + to_text(MAX_CELL_INPUT) + " characters)"}
@@ -3767,50 +4237,50 @@ module Spreadsheet
         end
         if pcd_in_quotes is yes then
             if pcd_record_started is yes or pcd_field_len > 0 or length(pcd_row) > 0 then
-                set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
+                set pcd_budget_error to csv_field_budget_error(length(pcd_row) + 1, pcd_total_fields + 1)
                 if pcd_budget_error is not "" then
                     give back {ok: no, rows: [], error: pcd_budget_error}
                 end
-                set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
+                set pcd_row_budget to csv_row_budget_error(length(pcd_rows) + 1)
                 if pcd_row_budget is not "" then
                     give back {ok: no, rows: [], error: pcd_row_budget}
                 end
-                set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
+                set pcd_row to list_deque_push(pcd_row, csv_text_builder_finish(pcd_chunks))
                 set pcd_total_fields to pcd_total_fields + 1
-                set pcd_rows to push(pcd_rows, pcd_row)
+                set pcd_rows to list_deque_push(pcd_rows, list_deque_to_list(pcd_row))
             end
             if pcd_error is "" then
                 set pcd_error to "unterminated quoted field in CSV"
             end
         else if pcd_just_closed is yes then
-            set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
+            set pcd_budget_error to csv_field_budget_error(length(pcd_row) + 1, pcd_total_fields + 1)
             if pcd_budget_error is not "" then
                 give back {ok: no, rows: [], error: pcd_budget_error}
             end
-            set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
+            set pcd_row_budget to csv_row_budget_error(length(pcd_rows) + 1)
             if pcd_row_budget is not "" then
                 give back {ok: no, rows: [], error: pcd_row_budget}
             end
-            set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
+            set pcd_row to list_deque_push(pcd_row, csv_text_builder_finish(pcd_chunks))
             set pcd_total_fields to pcd_total_fields + 1
-            set pcd_rows to push(pcd_rows, pcd_row)
+            set pcd_rows to list_deque_push(pcd_rows, list_deque_to_list(pcd_row))
         else if pcd_record_started is yes or pcd_field_len > 0 or length(pcd_row) > 0 then
-            set pcd_budget_error to csv_field_budget_error(length(pcd_row), pcd_total_fields)
+            set pcd_budget_error to csv_field_budget_error(length(pcd_row) + 1, pcd_total_fields + 1)
             if pcd_budget_error is not "" then
                 give back {ok: no, rows: [], error: pcd_budget_error}
             end
-            set pcd_row_budget to csv_row_budget_error(length(pcd_rows))
+            set pcd_row_budget to csv_row_budget_error(length(pcd_rows) + 1)
             if pcd_row_budget is not "" then
                 give back {ok: no, rows: [], error: pcd_row_budget}
             end
-            set pcd_row to push(pcd_row, text.join(pcd_chunks, ""))
+            set pcd_row to list_deque_push(pcd_row, csv_text_builder_finish(pcd_chunks))
             set pcd_total_fields to pcd_total_fields + 1
-            set pcd_rows to push(pcd_rows, pcd_row)
+            set pcd_rows to list_deque_push(pcd_rows, list_deque_to_list(pcd_row))
         end
         if pcd_error is not "" then
             give back {ok: no, rows: [], error: pcd_error}
         end
-        give back {ok: yes, rows: pcd_rows, error: ""}
+        give back {ok: yes, rows: list_deque_to_list(pcd_rows), error: ""}
     end
 
     to parse_csv_delimited(pcd_text, pcd_delimiter)
@@ -5104,105 +5574,6 @@ module Spreadsheet
         give back {ok: yes, path: swb_file_path, backup: swb_backup.path, error: ""}
     end
 
-    to quarantine_workbook(qwb_file_path)
-        if workbook_blank(qwb_file_path) then
-            give back ""
-        end
-        if files.exists(qwb_file_path) is no then
-            give back ""
-        end
-        if workbook_path_is_directory(qwb_file_path) is yes then
-            give back ""
-        end
-        if workbook_path_is_special(qwb_file_path) is yes then
-            give back ""
-        end
-        set qwb_read to read_text_limited_quiet(qwb_file_path, MAX_WORKBOOK_BYTES)
-        if qwb_read.ok is no then
-            give back ""
-        end
-        // Reserve the destination with O_EXCL semantics and copy the bytes
-        // into it instead of using rename-over-destination, which could
-        // clobber a path created by another writer between existence check
-        // and rename.
-        set qwb_destination to workbook_exclusive_sibling(qwb_file_path, WORKBOOK_CORRUPT_SUFFIX, qwb_read.text)
-        if qwb_destination is nothing then
-            give back ""
-        end
-        set qwb_check to read_text_limited_quiet(qwb_destination, MAX_WORKBOOK_BYTES)
-        if qwb_check.ok is no or constant_time_text_equal(qwb_check.text, qwb_read.text) is no then
-            workbook_remove_quiet(qwb_destination)
-            give back ""
-        end
-        if workbook_path_is_special(qwb_file_path) is yes then
-            workbook_remove_quiet(qwb_destination)
-            give back ""
-        end
-        set qwb_source_stat to workbook_lstat_safe(qwb_file_path)
-        if workbook_stat_is_regular(qwb_source_stat) is no then
-            workbook_remove_quiet(qwb_destination)
-            give back ""
-        end
-        if is_finite_number(qwb_source_stat.size) is yes then
-            if math.floor(qwb_source_stat.size) is not workbook_text_size(qwb_read.text) then
-                workbook_remove_quiet(qwb_destination)
-                give back ""
-            end
-        end
-        try
-            files.delete(qwb_file_path)
-        catch qwb_error
-            workbook_remove_quiet(qwb_destination)
-            give back ""
-        end
-        give back qwb_destination
-    end
-
-    to workbook_kind_recoverable(wkr_kind)
-        if wkr_kind is "parse" or wkr_kind is "schema" or wkr_kind is "version" or wkr_kind is "integrity" or wkr_kind is "empty" then
-            give back yes
-        end
-        give back no
-    end
-
-    to load_workbook_with_recovery(lwr_file_path)
-        set lwr_primary to load_workbook(lwr_file_path)
-        set lwr_backup_path to lwr_file_path + WORKBOOK_BACKUP_SUFFIX
-        if lwr_primary.ok is yes then
-            give back {ok: yes, sheet: lwr_primary.sheet, recovered: no, source: "primary", quarantine: "", backup: "", kind: "", integrity: lwr_primary.integrity, error: ""}
-        end
-        if lwr_primary.kind is "missing" then
-            if files.exists(lwr_backup_path) is yes then
-                set lwr_backup to load_workbook(lwr_backup_path)
-                if lwr_backup.ok is yes then
-                    set lwr_restored to save_workbook(lwr_backup.sheet, lwr_file_path)
-                    if lwr_restored.ok is yes then
-                        give back {ok: yes, sheet: lwr_backup.sheet, recovered: yes, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, integrity: lwr_backup.integrity, error: lwr_primary.error}
-                    end
-                    give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: "recovered a backup but cannot restore the workbook: " + lwr_restored.error}
-                end
-                give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error + " (backup is not usable: " + lwr_backup.error + ")"}
-            end
-            give back {ok: no, sheet: nothing, recovered: no, source: "", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error}
-        end
-        if workbook_kind_recoverable(lwr_primary.kind) is no then
-            give back {ok: no, sheet: nothing, recovered: no, source: "", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error}
-        end
-        set lwr_quarantine to quarantine_workbook(lwr_file_path)
-        if lwr_quarantine is "" then
-            give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error + " (cannot quarantine the corrupt workbook; the primary workbook was left in place)"}
-        end
-        set lwr_backup to load_workbook(lwr_backup_path)
-        if lwr_backup.ok is no then
-            give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error + " (backup is not usable: " + lwr_backup.error + "; corrupt primary saved as " + lwr_quarantine + ")"}
-        end
-        set lwr_restored to save_workbook(lwr_backup.sheet, lwr_file_path)
-        if lwr_restored.ok is yes then
-            give back {ok: yes, sheet: lwr_backup.sheet, recovered: yes, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, integrity: lwr_backup.integrity, error: lwr_primary.error}
-        end
-        give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, error: "recovered a backup but cannot restore the workbook: " + lwr_restored.error + " (corrupt primary saved as " + lwr_quarantine + ")"}
-    end
-
     to restore_workbook_file(rwf_source, rwf_destination)
         if workbook_blank(rwf_source) then
             give back {ok: no, path: "", error: "no backup path given"}
@@ -5292,15 +5663,9 @@ module Spreadsheet
                 end
             end
         end
-        // A timestamp far in the future is always treated as corrupt/unsafe.
-        if wls_latest is not nothing then
-            if wls_latest > wls_now + LOCK_STALE_SECONDS then
-                give back yes
-            end
-        end
-        // Liveness is authoritative only when the process identity can be
-        // verified with a matching start marker. A crafted lock with a live
-        // pid but no pid_start must not block saves forever.
+        // Liveness and process identity are authoritative over wall-clock
+        // timestamps. Checking them first prevents a backwards clock step from
+        // making a live owner's future heartbeat look corrupt and stealing it.
         set wls_owner_pid to number_or_nothing(wls_owner.pid)
         if wls_owner_pid is not nothing and wls_owner_pid > 0 then
             if workbook_pid_alive(wls_owner_pid) is no then
@@ -5319,6 +5684,13 @@ module Spreadsheet
                     give back yes
                 end
                 give back no
+            end
+        end
+        // A timestamp far in the future is treated as corrupt/unsafe only when
+        // the owner could not be authenticated by live process identity.
+        if wls_latest is not nothing then
+            if wls_latest > wls_now + LOCK_STALE_SECONDS then
+                give back yes
             end
         end
         if wls_latest is not nothing then
@@ -5345,6 +5717,128 @@ module Spreadsheet
         give back dlp_file_path + WORKBOOK_LOCK_SUFFIX
     end
 
+    to lock_guard_owner_signature(lgos_owner)
+        if is_record(lgos_owner) is no then
+            give back "invalid"
+        end
+        set lgos_session to ""
+        if lgos_owner.session is not nothing then
+            set lgos_session to to_text(lgos_owner.session)
+        end
+        set lgos_pid to ""
+        if lgos_owner.pid is not nothing then
+            set lgos_pid to to_text(lgos_owner.pid)
+        end
+        set lgos_epoch to ""
+        if lgos_owner.epoch is not nothing then
+            set lgos_epoch to to_text(lgos_owner.epoch)
+        end
+        set lgos_heartbeat to ""
+        if lgos_owner.heartbeat is not nothing then
+            set lgos_heartbeat to to_text(lgos_owner.heartbeat)
+        end
+        give back hash.sha256(lgos_session + "|" + lgos_pid + "|" + lgos_epoch + "|" + lgos_heartbeat)
+    end
+
+    to workbook_unlink_matching_text(wumt_file_path, wumt_expected)
+        if workbook_path_is_special(wumt_file_path) is yes then
+            give back no
+        end
+        set wumt_tombstone to wumt_file_path + ".remove." + text.replace(uuid.generate(), "-", "")
+        set wumt_renamed to no
+        try
+            files.rename(wumt_file_path, wumt_tombstone)
+            set wumt_renamed to yes
+        catch wumt_rename_error
+            set wumt_renamed to no
+        end
+        if wumt_renamed is no then
+            give back no
+        end
+        set wumt_moved to read_text_limited_quiet(wumt_tombstone, MAX_LOCK_BYTES)
+        if wumt_moved.ok is yes then
+            if constant_time_text_equal(wumt_moved.text, wumt_expected) is yes then
+                workbook_remove_quiet(wumt_tombstone)
+                give back yes
+            end
+        end
+        // The entry changed before it could be claimed. Restore the exact
+        // moved contents with O_EXCL semantics instead of deleting a live file.
+        set wumt_restored to no
+        if wumt_moved.ok is yes then
+            try
+                set wumt_restored to files.create_exclusive(wumt_file_path, wumt_moved.text)
+            catch wumt_restore_error
+                set wumt_restored to no
+            end
+        end
+        if wumt_restored is yes then
+            workbook_remove_quiet(wumt_tombstone)
+        end
+        give back no
+    end
+
+    to workbook_unlink_unreadable_stale(wuus_file_path, wuus_limit)
+        if workbook_path_is_special(wuus_file_path) is yes then
+            give back no
+        end
+        set wuus_pre_stat to workbook_lstat_safe(wuus_file_path)
+        if workbook_stat_is_regular(wuus_pre_stat) is no then
+            give back no
+        end
+        set wuus_tombstone to wuus_file_path + ".remove." + text.replace(uuid.generate(), "-", "")
+        set wuus_renamed to no
+        try
+            files.rename(wuus_file_path, wuus_tombstone)
+            set wuus_renamed to yes
+        catch wuus_rename_error
+            set wuus_renamed to no
+        end
+        if wuus_renamed is no then
+            give back no
+        end
+        set wuus_moved to read_text_limited_quiet(wuus_tombstone, wuus_limit)
+        if wuus_moved.ok is no then
+            set wuus_moved_stat to workbook_lstat_safe(wuus_tombstone)
+            if workbook_stat_is_regular(wuus_moved_stat) is yes then
+                // The claimed entry is still unreadable/oversized, matching
+                // the stale profile that was elected for replacement.
+                workbook_remove_quiet(wuus_tombstone)
+                give back yes
+            end
+            if files.exists(wuus_file_path) is no then
+                try
+                    files.rename(wuus_tombstone, wuus_file_path)
+                    give back no
+                catch wuus_restore_error
+                    give back no
+                end
+            end
+            give back no
+        end
+        // It became readable; preserve the exact moved bytes with O_EXCL
+        // instead of deleting an entry that may now be a live lock.
+        set wuus_restored to no
+        try
+            set wuus_restored to files.create_exclusive(wuus_file_path, wuus_moved.text)
+        catch wuus_create_error
+            set wuus_restored to no
+        end
+        if wuus_restored is yes then
+            workbook_remove_quiet(wuus_tombstone)
+            give back no
+        end
+        if files.exists(wuus_file_path) is no then
+            try
+                files.rename(wuus_tombstone, wuus_file_path)
+                give back no
+            catch wuus_rename_back_error
+                give back no
+            end
+        end
+        give back no
+    end
+
     to acquire_lock_mutation_guard(almg_lock_path)
         if workbook_blank(almg_lock_path) then
             give back {ok: no, path: "", error: "no lock path given"}
@@ -5359,7 +5853,7 @@ module Spreadsheet
         set almg_created to no
         try
             set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
-        catch error
+        catch almg_create_error
             set almg_created to no
         end
         if almg_created is yes then
@@ -5368,29 +5862,36 @@ module Spreadsheet
         set almg_existing to read_workbook_lock(almg_guard_path)
         if almg_existing.ok is yes then
             if workbook_lock_owner_stale(almg_existing.owner, time.now().seconds) is yes then
-                set almg_recheck to read_workbook_lock(almg_guard_path)
-                if almg_recheck.ok is yes then
-                    if workbook_lock_owner_stale(almg_recheck.owner, time.now().seconds) is yes then
-                        if constant_time_text_equal(to_text(almg_recheck.owner.session), to_text(almg_existing.owner.session)) is yes then
-                            set almg_removed to yes
-                            try
-                                files.delete(almg_guard_path)
-                            catch error
-                                set almg_removed to no
-                            end
-                            if files.exists(almg_guard_path) is yes then
-                                set almg_removed to no
-                            end
-                            if almg_removed is no then
-                                give back {ok: no, path: "", error: "cannot clear stale lock guard " + almg_guard_path}
-                            end
-                            try
-                                set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
-                            catch error
-                                set almg_created to no
+                set almg_sig to lock_guard_owner_signature(almg_existing.owner)
+                set almg_claim_path to almg_guard_path + ".reclaim." + almg_sig
+                set almg_claim_created to no
+                try
+                    set almg_claim_created to files.create_exclusive(almg_claim_path, almg_raw)
+                catch almg_claim_error
+                    set almg_claim_created to no
+                end
+                if almg_claim_created is yes then
+                    // Only the holder of the deterministic per-stale-guard claim
+                    // may replace it, so two reclaimers cannot delete each
+                    // other's freshly created live guard.
+                    set almg_recheck to read_workbook_lock(almg_guard_path)
+                    if almg_recheck.ok is yes then
+                        if workbook_lock_owner_stale(almg_recheck.owner, time.now().seconds) is yes then
+                            if constant_time_text_equal(lock_guard_owner_signature(almg_recheck.owner), almg_sig) is yes then
+                                set almg_expected_raw to read_text_limited_quiet(almg_guard_path, MAX_LOCK_BYTES)
+                                if almg_expected_raw.ok is yes then
+                                    if workbook_unlink_matching_text(almg_guard_path, almg_expected_raw.text) is yes then
+                                        try
+                                            set almg_created to files.create_exclusive(almg_guard_path, almg_raw)
+                                        catch almg_recreate_error
+                                            set almg_created to no
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
+                    workbook_remove_quiet(almg_claim_path)
                 end
             end
         end
@@ -5443,7 +5944,15 @@ module Spreadsheet
         if constant_time_text_equal(to_text(rlmg_current.owner.session), "guard-" + to_text(rlmg_pid)) is no then
             give back nothing
         end
-        workbook_remove_quiet(rlmg_guard_path)
+        set rlmg_expected_raw to read_text_limited_quiet(rlmg_guard_path, MAX_LOCK_BYTES)
+        if rlmg_expected_raw.ok is no then
+            give back nothing
+        end
+        // Claim the guard by atomic rename, verify the moved bytes are still
+        // our guard, and only then remove the private tombstone. If another
+        // writer replaced it between read and rename the helper restores it
+        // with O_EXCL semantics instead of deleting the live replacement.
+        workbook_unlink_matching_text(rlmg_guard_path, rlmg_expected_raw.text)
         give back nothing
     end
 
@@ -5620,11 +6129,15 @@ module Spreadsheet
                     give back {ok: no, acquired: no, stale: no, owner: awl_reclaim_check.owner, error: "workbook lock " + awl_file_path + " changed while reclaiming it"}
                 end
             end
-            try
-                files.delete(awl_file_path)
-            catch error of Error awl_delete_problem
+            set awl_reclaim_raw to read_text_limited_quiet(awl_file_path, MAX_LOCK_BYTES)
+            if awl_reclaim_raw.ok is yes then
+                if workbook_unlink_matching_text(awl_file_path, awl_reclaim_raw.text) is no then
+                    release_lock_mutation_guard(awl_guard_path)
+                    give back {ok: no, acquired: no, stale: yes, owner: nothing, error: "workbook lock " + awl_file_path + " changed while reclaiming it"}
+                end
+            else if workbook_unlink_unreadable_stale(awl_file_path, MAX_LOCK_BYTES) is no then
                 release_lock_mutation_guard(awl_guard_path)
-                give back {ok: no, acquired: no, stale: yes, owner: nothing, error: "cannot replace stale lock " + awl_file_path + ": " + to_text(awl_delete_problem.message)}
+                give back {ok: no, acquired: no, stale: yes, owner: nothing, error: "workbook lock " + awl_file_path + " changed while reclaiming it"}
             end
             if files.exists(awl_file_path) is yes then
                 release_lock_mutation_guard(awl_guard_path)
@@ -5813,11 +6326,14 @@ module Spreadsheet
             release_lock_mutation_guard(rlt_guard_path)
             give back {ok: no, error: "lock session changed before release"}
         end
-        try
-            files.delete(rlt_file_path)
-        catch error of Error rlt_problem
+        set rlt_expected_raw to read_text_limited_quiet(rlt_file_path, MAX_LOCK_BYTES)
+        if rlt_expected_raw.ok is no then
             release_lock_mutation_guard(rlt_guard_path)
-            give back {ok: no, error: "cannot remove lock " + rlt_file_path + ": " + to_text(rlt_problem.message)}
+            give back {ok: no, error: "cannot remove lock " + rlt_file_path + ": lock changed during release"}
+        end
+        if workbook_unlink_matching_text(rlt_file_path, rlt_expected_raw.text) is no then
+            release_lock_mutation_guard(rlt_guard_path)
+            give back {ok: no, error: "cannot remove lock " + rlt_file_path + ": lock changed during release"}
         end
         release_lock_mutation_guard(rlt_guard_path)
         give back {ok: yes, error: ""}
@@ -5887,6 +6403,159 @@ module Spreadsheet
             give back {ok: no, locked: yes, path: swl_file_path, backup: swl_saved.backup, lock_path: swl_lock_path, owner: swl_acquired.owner, released: no, conflict: no, error: swl_released_result.error}
         end
         give back {ok: yes, locked: yes, path: swl_file_path, backup: swl_saved.backup, lock_path: swl_lock_path, owner: swl_acquired.owner, released: yes, conflict: no, error: ""}
+    end
+
+    to quarantine_workbook_guarded(qwb_file_path)
+        if files.exists(qwb_file_path) is no then
+            give back ""
+        end
+        if workbook_path_is_directory(qwb_file_path) is yes then
+            give back ""
+        end
+        if workbook_path_is_special(qwb_file_path) is yes then
+            give back ""
+        end
+        set qwb_read to read_text_limited_quiet(qwb_file_path, MAX_WORKBOOK_BYTES)
+        if qwb_read.ok is no then
+            give back ""
+        end
+        // Reserve the destination with O_EXCL semantics and copy the bytes
+        // into it instead of using rename-over-destination, which could
+        // clobber a path created by another writer between existence check
+        // and rename.
+        set qwb_destination to workbook_exclusive_sibling(qwb_file_path, WORKBOOK_CORRUPT_SUFFIX, qwb_read.text)
+        if qwb_destination is nothing then
+            give back ""
+        end
+        set qwb_check to read_text_limited_quiet(qwb_destination, MAX_WORKBOOK_BYTES)
+        if qwb_check.ok is no or constant_time_text_equal(qwb_check.text, qwb_read.text) is no then
+            workbook_remove_quiet(qwb_destination)
+            give back ""
+        end
+        if workbook_path_is_special(qwb_file_path) is yes then
+            workbook_remove_quiet(qwb_destination)
+            give back ""
+        end
+        set qwb_source_stat to workbook_lstat_safe(qwb_file_path)
+        if workbook_stat_is_regular(qwb_source_stat) is no then
+            workbook_remove_quiet(qwb_destination)
+            give back ""
+        end
+        if is_finite_number(qwb_source_stat.size) is yes then
+            if math.floor(qwb_source_stat.size) is not workbook_text_size(qwb_read.text) then
+                workbook_remove_quiet(qwb_destination)
+                give back ""
+            end
+        end
+        // Re-read immediately before deletion, still under the lock guard, so a
+        // concurrent writer that replaced the file cannot lose its data.
+        set qwb_confirm to read_text_limited_quiet(qwb_file_path, MAX_WORKBOOK_BYTES)
+        if qwb_confirm.ok is no then
+            workbook_remove_quiet(qwb_destination)
+            give back ""
+        end
+        if constant_time_text_equal(qwb_confirm.text, qwb_read.text) is no then
+            workbook_remove_quiet(qwb_destination)
+            give back ""
+        end
+        set qwb_confirm_stat to workbook_lstat_safe(qwb_file_path)
+        if workbook_stat_is_regular(qwb_confirm_stat) is no then
+            workbook_remove_quiet(qwb_destination)
+            give back ""
+        end
+        if is_finite_number(qwb_confirm_stat.size) is yes then
+            if math.floor(qwb_confirm_stat.size) is not workbook_text_size(qwb_read.text) then
+                workbook_remove_quiet(qwb_destination)
+                give back ""
+            end
+        end
+        try
+            files.delete(qwb_file_path)
+        catch qwb_error
+            workbook_remove_quiet(qwb_destination)
+            give back ""
+        end
+        give back qwb_destination
+    end
+
+    to quarantine_workbook(qwb_file_path)
+        if workbook_blank(qwb_file_path) then
+            give back ""
+        end
+        if files.exists(qwb_file_path) is no then
+            give back ""
+        end
+        if workbook_path_is_directory(qwb_file_path) is yes then
+            give back ""
+        end
+        if workbook_path_is_special(qwb_file_path) is yes then
+            give back ""
+        end
+        // Serialize quarantine with cooperative saves and other lock
+        // mutations: hold the workbook lock and the lock mutation guard across
+        // read/copy/delete so a concurrent valid save cannot be quarantined.
+        set qwb_lock_path to default_workbook_lock_path(qwb_file_path)
+        set qwb_pid to workbook_pid()
+        set qwb_now to time.now()
+        set qwb_session to "quarantine-" + to_text(qwb_pid) + "-" + to_text(qwb_now.seconds) + "-" + to_text(qwb_now.nanoseconds) + "-" + text.replace(uuid.generate(), "-", "")
+        set qwb_lock to acquire_workbook_lock_wait(qwb_lock_path, qwb_pid, qwb_session, 0)
+        if qwb_lock.ok is no then
+            give back ""
+        end
+        set qwb_guard to acquire_lock_mutation_guard(qwb_lock_path)
+        if qwb_guard.ok is no then
+            release_workbook_lock_token(qwb_lock_path, qwb_pid, qwb_session)
+            give back ""
+        end
+        set qwb_result to quarantine_workbook_guarded(qwb_file_path)
+        release_lock_mutation_guard(qwb_guard.path)
+        release_workbook_lock_token(qwb_lock_path, qwb_pid, qwb_session)
+        give back qwb_result
+    end
+
+    to workbook_kind_recoverable(wkr_kind)
+        if wkr_kind is "parse" or wkr_kind is "schema" or wkr_kind is "version" or wkr_kind is "integrity" or wkr_kind is "empty" then
+            give back yes
+        end
+        give back no
+    end
+
+    to load_workbook_with_recovery(lwr_file_path)
+        set lwr_primary to load_workbook(lwr_file_path)
+        set lwr_backup_path to lwr_file_path + WORKBOOK_BACKUP_SUFFIX
+        if lwr_primary.ok is yes then
+            give back {ok: yes, sheet: lwr_primary.sheet, recovered: no, source: "primary", quarantine: "", backup: "", kind: "", integrity: lwr_primary.integrity, error: ""}
+        end
+        if lwr_primary.kind is "missing" then
+            if files.exists(lwr_backup_path) is yes then
+                set lwr_backup to load_workbook(lwr_backup_path)
+                if lwr_backup.ok is yes then
+                    set lwr_restored to save_workbook_locked(lwr_backup.sheet, lwr_file_path, {})
+                    if lwr_restored.ok is yes then
+                        give back {ok: yes, sheet: lwr_backup.sheet, recovered: yes, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, integrity: lwr_backup.integrity, error: lwr_primary.error}
+                    end
+                    give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: "recovered a backup but cannot restore the workbook: " + lwr_restored.error}
+                end
+                give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error + " (backup is not usable: " + lwr_backup.error + ")"}
+            end
+            give back {ok: no, sheet: nothing, recovered: no, source: "", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error}
+        end
+        if workbook_kind_recoverable(lwr_primary.kind) is no then
+            give back {ok: no, sheet: nothing, recovered: no, source: "", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error}
+        end
+        set lwr_quarantine to quarantine_workbook(lwr_file_path)
+        if lwr_quarantine is "" then
+            give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error + " (cannot quarantine the corrupt workbook; the primary workbook was left in place)"}
+        end
+        set lwr_backup to load_workbook(lwr_backup_path)
+        if lwr_backup.ok is no then
+            give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error + " (backup is not usable: " + lwr_backup.error + "; corrupt primary saved as " + lwr_quarantine + ")"}
+        end
+        set lwr_restored to save_workbook_locked(lwr_backup.sheet, lwr_file_path, {})
+        if lwr_restored.ok is yes then
+            give back {ok: yes, sheet: lwr_backup.sheet, recovered: yes, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, integrity: lwr_backup.integrity, error: lwr_primary.error}
+        end
+        give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, error: "recovered a backup but cannot restore the workbook: " + lwr_restored.error + " (corrupt primary saved as " + lwr_quarantine + ")"}
     end
 
     to save_workbook_checked(swc_sheet, swc_file_path, swc_expected)
@@ -6742,7 +7411,8 @@ module Spreadsheet
             give back keep_state_visible(v93_state)
         end
         if v93_command is "render" then
-            set v93_state.message to render_state(v93_state)
+            set v93_render_ref to position_to_ref(v93_state.cursor_row, v93_state.cursor_col)
+            set v93_state.message to "Rendered view at Cell " + v93_render_ref
             give back v93_state
         end
         set v93_state.message to "Unknown command: " + v93_command

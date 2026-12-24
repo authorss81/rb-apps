@@ -2,8 +2,11 @@ test "csv budgets: field and row helpers enforce exact boundaries and reject mal
     import Spreadsheet
     expect Spreadsheet.csv_field_budget_error(0, 0) to be ""
     expect Spreadsheet.csv_field_budget_error(4095, 199999) to be ""
-    expect contains(Spreadsheet.csv_field_budget_error(4096, 0), "columns exceed limit") to be yes
-    expect contains(Spreadsheet.csv_field_budget_error(0, 200000), "cells exceed limit") to be yes
+    expect Spreadsheet.csv_field_budget_error(4096, 0) to be ""
+    expect Spreadsheet.csv_field_budget_error(0, 200000) to be ""
+    expect Spreadsheet.csv_field_budget_error(4096, 200000) to be ""
+    expect contains(Spreadsheet.csv_field_budget_error(4097, 0), "columns exceed limit") to be yes
+    expect contains(Spreadsheet.csv_field_budget_error(0, 200001), "cells exceed limit") to be yes
     expect contains(Spreadsheet.csv_field_budget_error(-1, 0), "invalid") to be yes
     expect contains(Spreadsheet.csv_field_budget_error(0, -1), "invalid") to be yes
     expect contains(Spreadsheet.csv_field_budget_error(1.5, 0), "invalid") to be yes
@@ -15,7 +18,8 @@ test "csv budgets: field and row helpers enforce exact boundaries and reject mal
 
     expect Spreadsheet.csv_row_budget_error(0) to be ""
     expect Spreadsheet.csv_row_budget_error(99999) to be ""
-    expect contains(Spreadsheet.csv_row_budget_error(100000), "rows exceed limit") to be yes
+    expect Spreadsheet.csv_row_budget_error(100000) to be ""
+    expect contains(Spreadsheet.csv_row_budget_error(100001), "rows exceed limit") to be yes
     expect contains(Spreadsheet.csv_row_budget_error(100001), "rows exceed limit") to be yes
     expect contains(Spreadsheet.csv_row_budget_error(-1), "invalid") to be yes
     expect contains(Spreadsheet.csv_row_budget_error(1.5), "invalid") to be yes
