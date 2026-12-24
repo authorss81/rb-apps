@@ -25,86 +25,33 @@ module Vegeta
     constant EXIT_ATTACK to 1
     constant EXIT_STOPPED to 130
     constant BINARY_MAGIC to "VEGETA1"
+    constant REPLAY_FORMAT_VERSION to 1
+    constant REPLAY_MAC_KEY to "app-vegeta:replay-integrity:v1:9f3c2e7a4b1d8065"
+    constant MAX_SAFE_INTEGER to 9007199254740991
+    constant MAX_FINITE_NUMBER to 1e308
+    constant MAX_RATE to 1000000000
+    constant MIN_RATE to 0.001
+    constant MAX_DURATION_SECONDS to 1000000000
+    constant MAX_TIMEOUT_MS to 86400000
+    constant MAX_LATENCY_MS to 86400000
+    constant MAX_INTERVAL_MS to 1000000000
+    constant MAX_CODE to 999
+    constant MAX_ERROR_LENGTH to 1024
+    constant MAX_MESSAGE_CHARS to 4096
+    constant MAX_PATH_LENGTH to 4096
+    constant MAX_BYTE_COUNTER to 1099511627776
+    constant MAX_SCHEDULE_SLOTS to 10000
+    constant MAX_REPLAY_PAYLOAD_BYTES to 33554432
+    constant REPLAY_MIN_RESULT_BYTES to 128
+    constant MAX_REPLAY_INTEGRITY_LENGTH to 128
+    constant MAX_HMAC_KEY_BYTES to 64
+    constant MAX_PACING_SLEEP_MS to 1000
 
     to text_or(vo_value, vo_fallback)
         if is_text(vo_value) then
             give back vo_value
         end
         give back vo_fallback
-    end
-
-    to number_or(no_value, no_fallback)
-        if is_number(no_value) then
-            give back no_value
-        end
-        if not is_text(no_value) then
-            give back no_fallback
-        end
-        set no_text to text.trim(no_value)
-        if regex.is_match(no_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") is no then
-            give back no_fallback
-        end
-        try
-            give back to_number(no_text)
-        catch error of Error no_problem
-            give back no_fallback
-        end
-    end
-
-    to integer_or(io_value, io_fallback)
-        set io_number to number_or(io_value, nothing)
-        if io_number is nothing then
-            give back io_fallback
-        end
-        give back math.floor(io_number)
-    end
-
-    to is_numeric_text(int_value)
-        if not is_text(int_value) then
-            give back no
-        end
-        give back regex.is_match(text.trim(int_value), "^[+-]?[0-9]+(\\.[0-9]+)?$")
-    end
-
-    to round_to(rt_value, rt_places)
-        if not is_number(rt_value) then
-            give back 0
-        end
-        set rt_factor to math.pow(10, rt_places)
-        give back math.round(rt_value * rt_factor) / rt_factor
-    end
-
-    to format_number(fn_value, fn_places)
-        if not is_number(fn_value) then
-            give back "0"
-        end
-        set fn_rounded to round_to(fn_value, fn_places)
-        set fn_text to to_text(fn_rounded)
-        give back fn_text
-    end
-
-    to clamp(cl_value, cl_min, cl_max)
-        if cl_value < cl_min then
-            give back cl_min
-        end
-        if cl_value > cl_max then
-            give back cl_max
-        end
-        give back cl_value
-    end
-
-    to min_number(mn_a, mn_b)
-        if mn_a < mn_b then
-            give back mn_a
-        end
-        give back mn_b
-    end
-
-    to max_number(mx_a, mx_b)
-        if mx_a > mx_b then
-            give back mx_a
-        end
-        give back mx_b
     end
 
     to is_finite_number(fn_value)
@@ -137,6 +84,116 @@ module Vegeta
         give back fo_fallback
     end
 
+    to number_or(no_value, no_fallback)
+        if is_number(no_value) then
+            if is_finite_number(no_value) then
+                give back no_value
+            end
+            give back no_fallback
+        end
+        if not is_text(no_value) then
+            give back no_fallback
+        end
+        if length(no_value) > 64 then
+            give back no_fallback
+        end
+        set no_text to text.trim(no_value)
+        if regex.is_match(no_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") is no then
+            give back no_fallback
+        end
+        try
+            set no_value_parsed to to_number(no_text)
+            if is_finite_number(no_value_parsed) is no then
+                give back no_fallback
+            end
+            give back no_value_parsed
+        catch error of Error no_problem
+            give back no_fallback
+        end
+    end
+
+    to integer_or(io_value, io_fallback)
+        set io_number to number_or(io_value, nothing)
+        if io_number is nothing then
+            give back io_fallback
+        end
+        if is_finite_number(io_number) is no then
+            give back io_fallback
+        end
+        set io_result to math.floor(io_number)
+        if io_result > MAX_SAFE_INTEGER or io_result < -MAX_SAFE_INTEGER then
+            give back io_fallback
+        end
+        give back io_result
+    end
+
+    to is_numeric_text(int_value)
+        if not is_text(int_value) then
+            give back no
+        end
+        give back regex.is_match(text.trim(int_value), "^[+-]?[0-9]+(\\.[0-9]+)?$")
+    end
+
+    to round_to(rt_value, rt_places)
+        if is_finite_number(rt_value) is no then
+            give back 0
+        end
+        set rt_p to finite_or(rt_places, 0)
+        set rt_p to math.floor(rt_p)
+        if rt_p < 0 then
+            set rt_p to 0
+        end
+        if rt_p > 9 then
+            set rt_p to 9
+        end
+        set rt_factor to math.pow(10, rt_p)
+        if is_finite_number(rt_factor) is no then
+            give back rt_value
+        end
+        set rt_scaled to rt_value * rt_factor
+        if is_finite_number(rt_scaled) is no then
+            give back rt_value
+        end
+        set rt_result to math.round(rt_scaled) / rt_factor
+        if is_finite_number(rt_result) is no then
+            give back 0
+        end
+        give back rt_result
+    end
+
+    to format_number(fn_value, fn_places)
+        if is_finite_number(fn_value) is no then
+            give back "0"
+        end
+        set fn_rounded to round_to(fn_value, fn_places)
+        set fn_text to to_text(fn_rounded)
+        give back fn_text
+    end
+
+    to clamp(cl_value, cl_min, cl_max)
+        if cl_value < cl_min then
+            give back cl_min
+        end
+        if cl_value > cl_max then
+            give back cl_max
+        end
+        give back cl_value
+    end
+
+    to min_number(mn_a, mn_b)
+        if mn_a < mn_b then
+            give back mn_a
+        end
+        give back mn_b
+    end
+
+    to max_number(mx_a, mx_b)
+        if mx_a > mx_b then
+            give back mx_a
+        end
+        give back mx_b
+    end
+
     to nonnegative_int_or(ni_value, ni_fallback)
         set ni_number to finite_or(ni_value, nothing)
         if ni_number is nothing then
@@ -146,103 +203,253 @@ module Vegeta
         if ni_result < 0 then
             give back 0
         end
+        if ni_result > MAX_SAFE_INTEGER then
+            give back MAX_SAFE_INTEGER
+        end
         give back ni_result
+    end
+
+    to is_finite_whole_in_range(iwr_value, iwr_min, iwr_max)
+        if is_finite_number(iwr_value) is no then
+            give back no
+        end
+        set iwr_floor to math.floor(iwr_value)
+        if iwr_floor is not iwr_value then
+            give back no
+        end
+        if iwr_floor < iwr_min or iwr_floor > iwr_max then
+            give back no
+        end
+        give back yes
+    end
+
+    to char_codepoint(cc_value)
+        if is_text(cc_value) is no or length(cc_value) is 0 then
+            give back 0
+        end
+        set cc_bytes to bytes.from_text(text.slice(cc_value, 0, 1))
+        set cc_count to length(cc_bytes)
+        if cc_count is 1 then
+            give back cc_bytes[0]
+        end
+        if cc_count is 2 then
+            give back (cc_bytes[0] % 32) * 64 + cc_bytes[1] % 64
+        end
+        if cc_count is 3 then
+            give back (cc_bytes[0] % 16) * 4096 + (cc_bytes[1] % 64) * 64 + cc_bytes[2] % 64
+        end
+        if cc_count is 4 then
+            give back (cc_bytes[0] % 8) * 262144 + (cc_bytes[1] % 64) * 4096 + (cc_bytes[2] % 64) * 64 + cc_bytes[3] % 64
+        end
+        give back 0
+    end
+
+    to is_unsafe_text_codepoint(utc_code)
+        set utc_code_floor to math.floor(utc_code)
+        if utc_code_floor < 32 then
+            give back yes
+        end
+        if utc_code_floor is 127 then
+            give back yes
+        end
+        if utc_code_floor >= 128 and utc_code_floor <= 159 then
+            give back yes
+        end
+        if utc_code_floor is 173 or utc_code_floor is 1564 then
+            give back yes
+        end
+        if utc_code_floor >= 8203 and utc_code_floor <= 8207 then
+            give back yes
+        end
+        if utc_code_floor >= 8232 and utc_code_floor <= 8238 then
+            give back yes
+        end
+        if utc_code_floor >= 8288 and utc_code_floor <= 8297 then
+            give back yes
+        end
+        if utc_code_floor is 65279 then
+            give back yes
+        end
+        if utc_code_floor >= 65529 and utc_code_floor <= 65531 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_unsafe_url_codepoint(uuc_code)
+        set uuc_floor to math.floor(uuc_code)
+        if uuc_floor <= 32 then
+            give back yes
+        end
+        if is_unsafe_text_codepoint(uuc_floor) then
+            give back yes
+        end
+        if uuc_floor is 160 or uuc_floor is 5760 then
+            give back yes
+        end
+        if uuc_floor >= 8192 and uuc_floor <= 8202 then
+            give back yes
+        end
+        if uuc_floor is 8239 or uuc_floor is 8287 or uuc_floor is 12288 then
+            give back yes
+        end
+        give back no
     end
 
     to has_control_chars(hc_value)
         if is_text(hc_value) is no then
             give back yes
         end
-        set hc_bad to ["\r", "\n", "\t", "\u0000"]
-        for each hc_char in hc_bad
-            if text.contains(hc_value, hc_char) then
+        set hc_i to 0
+        while hc_i < length(hc_value)
+            set hc_char to text.slice(hc_value, hc_i, 1)
+            if is_unsafe_text_codepoint(char_codepoint(hc_char)) then
                 give back yes
             end
+            set hc_i to hc_i + 1
         end
         give back no
     end
 
+    to has_unsafe_url_chars(huu_value)
+        if is_text(huu_value) is no then
+            give back yes
+        end
+        set huu_i to 0
+        while huu_i < length(huu_value)
+            set huu_char to text.slice(huu_value, huu_i, 1)
+            if is_unsafe_url_codepoint(char_codepoint(huu_char)) then
+                give back yes
+            end
+            set huu_i to huu_i + 1
+        end
+        give back no
+    end
+
+    to has_unsafe_header_chars(huh_value)
+        if is_text(huh_value) is no then
+            give back yes
+        end
+        set huh_i to 0
+        while huh_i < length(huh_value)
+            set huh_char to text.slice(huh_value, huh_i, 1)
+            set huh_code to char_codepoint(huh_char)
+            // Header values are restricted to printable ASCII plus the
+            // single ASCII space delimiter; controls, DEL/C1, ESC, bidi and
+            // all other whitespace/format code points are rejected.
+            if huh_code < 32 or huh_code > 126 then
+                give back yes
+            end
+            set huh_i to huh_i + 1
+        end
+        give back no
+    end
+
+    to safe_text_bytes(st_value, st_limit)
+        if is_text(st_value) is no then
+            give back no
+        end
+        if is_finite_number(st_limit) is no or st_limit < 0 then
+            give back no
+        end
+        if length(st_value) > st_limit then
+            give back no
+        end
+        if length(bytes_from_text(st_value)) > st_limit then
+            give back no
+        end
+        give back yes
+    end
+
+    to truncate_bytes_text(tbt_value, tbt_limit)
+        set tbt_text to text_or(tbt_value, "")
+        if is_finite_number(tbt_limit) is no or tbt_limit <= 0 then
+            give back ""
+        end
+        set tbt_max to math.floor(tbt_limit)
+        if safe_text_bytes(tbt_text, tbt_max) then
+            give back tbt_text
+        end
+        set tbt_result to ""
+        set tbt_bytes to 0
+        set tbt_i to 0
+        while tbt_i < length(tbt_text)
+            set tbt_ch to text.slice(tbt_text, tbt_i, 1)
+            set tbt_ch_bytes to length(bytes_from_text(tbt_ch))
+            if tbt_bytes + tbt_ch_bytes > tbt_max then
+                give back tbt_result
+            end
+            set tbt_result to tbt_result + tbt_ch
+            set tbt_bytes to tbt_bytes + tbt_ch_bytes
+            set tbt_i to tbt_i + 1
+        end
+        give back tbt_result
+    end
+
     to safe_message_text(sm_value)
         set sm_text to text_or(sm_value, "")
-        set sm_text to text.replace(sm_text, "\r", "")
-        set sm_text to text.replace(sm_text, "\n", " ")
-        set sm_text to text.replace(sm_text, "\t", " ")
-        set sm_text to text.replace(sm_text, "\u0000", "")
-        give back sm_text
-    end
-
-    to remove_quiet(rq_path)
-        if is_text(rq_path) is no or rq_path is "" then
-            give back nothing
+        if length(sm_text) > MAX_MESSAGE_CHARS then
+            set sm_text to text.slice(sm_text, 0, MAX_MESSAGE_CHARS)
         end
-        try
-            if files.exists(rq_path) then
-                files.delete(rq_path)
+        set sm_result to ""
+        set sm_i to 0
+        while sm_i < length(sm_text)
+            set sm_char to text.slice(sm_text, sm_i, 1)
+            set sm_code to char_codepoint(sm_char)
+            if sm_code is 9 or sm_code is 10 or sm_code is 13 then
+                set sm_result to sm_result + " "
+            else if is_unsafe_text_codepoint(sm_code) is no then
+                set sm_result to sm_result + sm_char
             end
-        catch error of Error rq_problem
-            give back nothing
+            set sm_i to sm_i + 1
         end
-        give back nothing
+        give back truncate_bytes_text(sm_result, MAX_MESSAGE_CHARS)
     end
 
-    to unique_temp_path(ut_base)
-        set ut_base_text to text_or(ut_base, "")
-        if text.trim(ut_base_text) is "" then
+    to text_or_truncated(tot_value, tot_fallback, tot_limit)
+        set tot_text to text_or(tot_value, tot_fallback)
+        if tot_limit <= 0 then
             give back ""
         end
-        set ut_now to time.now()
-        set ut_stem to ut_base_text + ".tmp." + to_text(ut_now.seconds) + "." + to_text(ut_now.nanoseconds)
-        set ut_candidate to ut_stem
-        set ut_attempt to 0
-        while files.exists(ut_candidate) and ut_attempt < 100
-            set ut_attempt to ut_attempt + 1
-            set ut_candidate to ut_stem + "-" + to_text(ut_attempt)
+        if length(tot_text) > tot_limit then
+            set tot_text to text.slice(tot_text, 0, tot_limit)
         end
-        if files.exists(ut_candidate) then
-            give back ""
-        end
-        give back ut_candidate
+        give back tot_text
     end
 
-    to repeat_text(rp_value, rp_count)
-        set rp_text to text_or(rp_value, "")
-        set rp_n to nonnegative_int_or(rp_count, 0)
-        if rp_n is 0 or rp_text is "" then
-            give back ""
+    to safe_add(sa_a, sa_b, sa_limit)
+        set sa_x to finite_or(sa_a, 0)
+        set sa_y to finite_or(sa_b, 0)
+        set sa_lim to finite_or(sa_limit, MAX_SAFE_INTEGER)
+        if sa_lim < 0 then
+            set sa_lim to 0
         end
-        // Bound the result so a hostile count cannot exhaust memory.
-        set rp_max to math.floor(MAX_REPEAT_CHARS / length(rp_text))
-        if rp_n > rp_max then
-            set rp_n to rp_max
+        if sa_x > sa_lim then
+            set sa_x to sa_lim
         end
-        set rp_result to ""
-        set rp_index to 0
-        while rp_index < rp_n
-            set rp_result to rp_result + rp_text
-            set rp_index to rp_index + 1
+        if sa_x < -sa_lim then
+            set sa_x to -sa_lim
         end
-        give back rp_result
-    end
-
-    to pad_right(pr_value, pr_width)
-        if pr_width <= 0 then
-            give back ""
+        if sa_y > sa_lim then
+            set sa_y to sa_lim
         end
-        if length(pr_value) > pr_width then
-            give back text.slice(pr_value, 0, pr_width)
+        if sa_y < -sa_lim then
+            set sa_y to -sa_lim
         end
-        give back text.pad(pr_value, pr_width, " ")
-    end
-
-    to pad_left(pl_value, pl_width)
-        if pl_width <= 0 then
-            give back ""
+        set sa_sum to sa_x + sa_y
+        if is_finite_number(sa_sum) is no then
+            if sa_x >= 0 then
+                give back sa_lim
+            end
+            give back -sa_lim
         end
-        set pl_short to pl_value
-        if length(pl_value) > pl_width then
-            set pl_short to text.slice(pl_value, 0, pl_width)
+        if sa_sum > sa_lim then
+            give back sa_lim
         end
-        give back text.align(pl_short, pl_width, "right")
+        if sa_sum < -sa_lim then
+            give back -sa_lim
+        end
+        give back sa_sum
     end
 
     to record_field(rf_value, rf_key)
@@ -275,6 +482,174 @@ module Vegeta
             give back fo_fallback
         end
         give back fo_value
+    end
+
+    to path_appears_symlink(pas_path)
+        if is_text(pas_path) is no or pas_path is "" then
+            give back no
+        end
+        set pas_meta to nothing
+        set pas_missing to no
+        try
+            set pas_meta to path.lstat(pas_path)
+        catch error of Error pas_problem
+            set pas_problem_text to to_text(pas_problem)
+            if text.contains(pas_problem_text, "No such file") or text.contains(pas_problem_text, "Not a directory") then
+                set pas_missing to yes
+            else
+                give back yes
+            end
+        end
+        if pas_missing is no then
+            if is_record(pas_meta) is no then
+                give back yes
+            end
+            if field_or(pas_meta, "is_symlink", no) is yes or field_or(pas_meta, "kind", "") is "symlink" then
+                give back yes
+            end
+        end
+        try
+            set pas_link to path.readlink(pas_path)
+            if is_text(pas_link) is yes and pas_link is not "" then
+                give back yes
+            end
+        catch error of Error pas_link_problem
+            set pas_link to nothing
+        end
+        give back no
+    end
+
+    to remove_quiet(rq_path)
+        if is_text(rq_path) is no or rq_path is "" then
+            give back nothing
+        end
+        if path_appears_symlink(rq_path) then
+            give back nothing
+        end
+        try
+            if files.exists(rq_path) then
+                files.delete(rq_path)
+            end
+        catch error of Error rq_problem
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to path_has_symlink_component(phsc_path)
+        if is_text(phsc_path) is no or phsc_path is "" then
+            give back no
+        end
+        set phsc_walk to phsc_path
+        set phsc_prefix to ""
+        if starts_with(phsc_walk, "/") then
+            set phsc_prefix to "/"
+            set phsc_walk to text.slice(phsc_walk, 1, length(phsc_walk) - 1)
+            if path_appears_symlink("/") then
+                give back yes
+            end
+        end
+        for each phsc_part in text.split(phsc_walk, "/")
+            if phsc_part is not "" and phsc_part is not "." then
+                if phsc_prefix is "" then
+                    set phsc_prefix to phsc_part
+                else if phsc_prefix is "/" then
+                    set phsc_prefix to "/" + phsc_part
+                else
+                    set phsc_prefix to phsc_prefix + "/" + phsc_part
+                end
+                if path_appears_symlink(phsc_prefix) then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+
+    to valid_results_path(vrp_path)
+        if is_text(vrp_path) is no then
+            give back no
+        end
+        if text.trim(vrp_path) is "" then
+            give back no
+        end
+        if length(vrp_path) > MAX_PATH_LENGTH then
+            give back no
+        end
+        if safe_text_bytes(vrp_path, MAX_PATH_LENGTH) is no then
+            give back no
+        end
+        if has_control_chars(vrp_path) then
+            give back no
+        end
+        give back yes
+    end
+
+    to unique_temp_path(ut_base)
+        set ut_base_text to text_or(ut_base, "")
+        if text.trim(ut_base_text) is "" then
+            give back ""
+        end
+        set ut_attempt to 0
+        while ut_attempt < 100
+            set ut_now to time.now()
+            set ut_nonce to text.replace(uuid.generate(), "-", "") + text.replace(uuid.generate(), "-", "")
+            set ut_seed to ut_nonce + ":" + to_text(ut_now.seconds) + ":" + to_text(ut_now.nanoseconds) + ":" + to_text(ut_attempt) + ":" + ut_base_text
+            set ut_digest to text.slice(hash.sha256(ut_seed), 0, 32)
+            set ut_candidate to ut_base_text + ".tmp." + ut_digest
+            if files.exists(ut_candidate) is no and path_appears_symlink(ut_candidate) is no then
+                give back ut_candidate
+            end
+            set ut_attempt to ut_attempt + 1
+        end
+        give back ""
+    end
+
+    to repeat_text(rp_value, rp_count)
+        set rp_text to text_or(rp_value, "")
+        set rp_n to nonnegative_int_or(rp_count, 0)
+        if rp_n is 0 or rp_text is "" then
+            give back ""
+        end
+        // Bound the result so a hostile count cannot exhaust memory.
+        set rp_max to math.floor(MAX_REPEAT_CHARS / length(rp_text))
+        if rp_n > rp_max then
+            set rp_n to rp_max
+        end
+        set rp_result to ""
+        set rp_chunk to rp_text
+        set rp_remaining to rp_n
+        while rp_remaining > 0
+            if rp_remaining % 2 is 1 then
+                set rp_result to rp_result + rp_chunk
+            end
+            set rp_remaining to math.floor(rp_remaining / 2)
+            if rp_remaining > 0 then
+                set rp_chunk to rp_chunk + rp_chunk
+            end
+        end
+        give back rp_result
+    end
+
+    to pad_right(pr_value, pr_width)
+        if pr_width <= 0 then
+            give back ""
+        end
+        if length(pr_value) > pr_width then
+            give back text.slice(pr_value, 0, pr_width)
+        end
+        give back text.pad(pr_value, pr_width, " ")
+    end
+
+    to pad_left(pl_value, pl_width)
+        if pl_width <= 0 then
+            give back ""
+        end
+        set pl_short to pl_value
+        if length(pl_value) > pl_width then
+            set pl_short to text.slice(pl_value, 0, pl_width)
+        end
+        give back text.align(pl_short, pl_width, "right")
     end
 
     to copy_list(cl_source)
@@ -520,10 +895,13 @@ module Vegeta
         if is_text(vh_value) is no then
             give back no
         end
-        if length(vh_value) is 0 or length(vh_value) > MAX_HEADER_LENGTH then
+        if safe_text_bytes(vh_value, MAX_HEADER_LENGTH) is no then
             give back no
         end
-        if has_control_chars(vh_value) then
+        if length(bytes_from_text(vh_value)) is 0 then
+            give back no
+        end
+        if has_unsafe_header_chars(vh_value) then
             give back no
         end
         set vh_colon to text.index_of(vh_value, ":")
@@ -579,6 +957,9 @@ module Vegeta
         if pr_value <= 0 then
             give back {ok: no, value: DEFAULT_RATE, errors: push(pr_errors, "--rate must be > 0")}
         end
+        if pr_value < MIN_RATE or pr_value > MAX_RATE or is_finite_number(pr_value) is no then
+            give back {ok: no, value: DEFAULT_RATE, errors: push(pr_errors, "--rate is out of range")}
+        end
         give back {ok: yes, value: pr_value, errors: pr_errors}
     end
 
@@ -590,39 +971,65 @@ module Vegeta
         if pd_value <= 0 then
             give back {ok: no, value: DEFAULT_DURATION_SECONDS, errors: push(pd_errors, "--duration must be > 0")}
         end
+        if pd_value > MAX_DURATION_SECONDS or is_finite_number(pd_value) is no then
+            give back {ok: no, value: DEFAULT_DURATION_SECONDS, errors: push(pd_errors, "--duration is out of range")}
+        end
         give back {ok: yes, value: pd_value, errors: pd_errors}
     end
 
+    to parse_positive_int_bounded(pb_text, pb_label, pb_fallback, pb_errors, pb_max)
+        set pb_trimmed to ""
+        if is_text(pb_text) then
+            set pb_trimmed to text.trim(pb_text)
+        end
+        if is_text(pb_text) is no or regex.is_match(pb_trimmed, "^[+-]?[0-9]+$") is no then
+            give back {ok: no, value: pb_fallback, errors: push(pb_errors, pb_label + " needs an integer")}
+        end
+        if length(pb_trimmed) > 20 then
+            give back {ok: no, value: pb_fallback, errors: push(pb_errors, pb_label + " is out of range")}
+        end
+        set pb_value to integer_or(pb_text, nothing)
+        if pb_value is nothing then
+            give back {ok: no, value: pb_fallback, errors: push(pb_errors, pb_label + " needs an integer")}
+        end
+        if pb_value <= 0 then
+            give back {ok: no, value: pb_fallback, errors: push(pb_errors, pb_label + " must be > 0")}
+        end
+        if pb_value > pb_max or pb_value > MAX_SAFE_INTEGER then
+            give back {ok: no, value: pb_fallback, errors: push(pb_errors, pb_label + " is out of range")}
+        end
+        give back {ok: yes, value: pb_value, errors: pb_errors}
+    end
+
     to parse_positive_int(pi_text, pi_label, pi_fallback, pi_errors)
-        set pi_trimmed to ""
-        if is_text(pi_text) then
-            set pi_trimmed to text.trim(pi_text)
-        end
-        if is_text(pi_text) is no or regex.is_match(pi_trimmed, "^[+-]?[0-9]+$") is no then
-            give back {ok: no, value: pi_fallback, errors: push(pi_errors, pi_label + " needs an integer")}
-        end
-        set pi_value to integer_or(pi_text, nothing)
-        if pi_value is nothing then
-            give back {ok: no, value: pi_fallback, errors: push(pi_errors, pi_label + " needs an integer")}
-        end
-        if pi_value <= 0 then
-            give back {ok: no, value: pi_fallback, errors: push(pi_errors, pi_label + " must be > 0")}
-        end
-        give back {ok: yes, value: pi_value, errors: pi_errors}
+        give back parse_positive_int_bounded(pi_text, pi_label, pi_fallback, pi_errors, MAX_SAFE_INTEGER)
     end
 
     to parse_args(pa_args)
         set pa_options to default_options()
         set pa_errors to []
+        if is_list(pa_args) is no then
+            give back {ok: no, options: pa_options, errors: ["arguments must be a list"]}
+        end
+        set pa_safe_args to []
+        for each pa_raw_arg in pa_args
+            if is_text(pa_raw_arg) then
+                set pa_safe_args to push(pa_safe_args, pa_raw_arg)
+            else if is_number(pa_raw_arg) then
+                set pa_safe_args to push(pa_safe_args, to_text(pa_raw_arg))
+            else
+                set pa_safe_args to push(pa_safe_args, "")
+            end
+        end
         set pa_i to 0
         set pa_passthrough to no
-        while pa_i < length(pa_args)
-            set pa_arg to pa_args[pa_i]
+        while pa_i < length(pa_safe_args)
+            set pa_arg to pa_safe_args[pa_i]
             if pa_passthrough is yes then
                 if pa_options.url is "" then
                     set pa_options.url to pa_arg
                 else
-                    set pa_errors to push(pa_errors, "unexpected argument: " + pa_arg)
+                    set pa_errors to push(pa_errors, "unexpected argument: " + safe_message_text(pa_arg))
                 end
             else if pa_arg is "--" then
                 set pa_passthrough to yes
@@ -633,145 +1040,145 @@ module Vegeta
             else if pa_arg is "--dry-run" then
                 set pa_options.dry_run to yes
             else if pa_arg is "--rate" or pa_arg is "-r" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--rate needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_rate to parse_rate(pa_args[pa_i], pa_errors)
+                    set pa_rate to parse_rate(pa_safe_args[pa_i], pa_errors)
                     set pa_options.rate to pa_rate.value
                     set pa_errors to pa_rate.errors
                 end
             else if pa_arg is "--duration" or pa_arg is "-d" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--duration needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_dur to parse_duration(pa_args[pa_i], pa_errors)
+                    set pa_dur to parse_duration(pa_safe_args[pa_i], pa_errors)
                     set pa_options.duration_seconds to pa_dur.value
                     set pa_errors to pa_dur.errors
                 end
             else if pa_arg is "--timeout" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--timeout needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_to to parse_positive_int(pa_args[pa_i], "--timeout", DEFAULT_TIMEOUT_MS, pa_errors)
+                    set pa_to to parse_positive_int_bounded(pa_safe_args[pa_i], "--timeout", DEFAULT_TIMEOUT_MS, pa_errors, MAX_TIMEOUT_MS)
                     set pa_options.timeout_ms to pa_to.value
                     set pa_errors to pa_to.errors
                 end
             else if pa_arg is "--workers" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--workers needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_w to parse_positive_int(pa_args[pa_i], "--workers", DEFAULT_WORKERS, pa_errors)
+                    set pa_w to parse_positive_int_bounded(pa_safe_args[pa_i], "--workers", DEFAULT_WORKERS, pa_errors, MAX_WORKERS)
                     set pa_options.workers to pa_w.value
                     set pa_errors to pa_w.errors
                 end
             else if pa_arg is "--method" or pa_arg is "-m" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--method needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_method to normalize_method(pa_args[pa_i])
+                    set pa_method to normalize_method(pa_safe_args[pa_i])
                     if valid_method(pa_method) is no then
-                        set pa_errors to push(pa_errors, "unsupported method: " + pa_args[pa_i])
+                        set pa_errors to push(pa_errors, "unsupported method: " + safe_message_text(pa_safe_args[pa_i]))
                     else
                         set pa_options.method to pa_method
                     end
                 end
             else if pa_arg is "--url" or pa_arg is "-u" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--url needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_options.url to pa_args[pa_i]
+                    set pa_options.url to pa_safe_args[pa_i]
                 end
             else if pa_arg is "--body" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--body needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_options.body to pa_args[pa_i]
+                    set pa_options.body to pa_safe_args[pa_i]
                 end
             else if pa_arg is "--header" or pa_arg is "-H" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--header needs a value")
                 else
                     set pa_i to pa_i + 1
                     if length(pa_options.headers) >= MAX_HEADER_COUNT then
                         set pa_errors to push(pa_errors, "--header supports at most " + to_text(MAX_HEADER_COUNT) + " headers")
-                    else if valid_header(pa_args[pa_i]) is no then
+                    else if valid_header(pa_safe_args[pa_i]) is no then
                         set pa_errors to push(pa_errors, "--header needs a safe 'Name: Value' header")
                     else
-                        set pa_options.headers to push(pa_options.headers, pa_args[pa_i])
+                        set pa_options.headers to push(pa_options.headers, pa_safe_args[pa_i])
                     end
                 end
             else if pa_arg is "--output" or pa_arg is "-o" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--output needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_out to ascii_lower(text.trim(pa_args[pa_i]))
+                    set pa_out to ascii_lower(text.trim(pa_safe_args[pa_i]))
                     if pa_out is not "text" and pa_out is not "json" and pa_out is not "csv" then
-                        set pa_errors to push(pa_errors, "unsupported output: " + pa_args[pa_i])
+                        set pa_errors to push(pa_errors, "unsupported output: " + safe_message_text(pa_safe_args[pa_i]))
                     else
                         set pa_options.output to pa_out
                         set pa_options.report to pa_out
                     end
                 end
             else if pa_arg is "--report" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--report needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_rep to ascii_lower(text.trim(pa_args[pa_i]))
+                    set pa_rep to ascii_lower(text.trim(pa_safe_args[pa_i]))
                     if pa_rep is not "text" and pa_rep is not "json" and pa_rep is not "csv" then
-                        set pa_errors to push(pa_errors, "unsupported report: " + pa_args[pa_i])
+                        set pa_errors to push(pa_errors, "unsupported report: " + safe_message_text(pa_safe_args[pa_i]))
                     else
                         set pa_options.report to pa_rep
                         set pa_options.output to pa_rep
                     end
                 end
             else if pa_arg is "--results" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--results needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_options.results_file to pa_args[pa_i]
+                    set pa_options.results_file to pa_safe_args[pa_i]
                 end
             else if pa_arg is "--replay" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--replay needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_options.replay_file to pa_args[pa_i]
+                    set pa_options.replay_file to pa_safe_args[pa_i]
                 end
             else if pa_arg is "--total" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--total needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_total to parse_positive_int(pa_args[pa_i], "--total", 0, pa_errors)
+                    set pa_total to parse_positive_int_bounded(pa_safe_args[pa_i], "--total", 0, pa_errors, MAX_RESULTS)
                     set pa_options.total to pa_total.value
                     set pa_errors to pa_total.errors
                 end
             else if pa_arg is "--stop-after" then
-                if pa_i + 1 >= length(pa_args) then
+                if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--stop-after needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_stop to parse_positive_int(pa_args[pa_i], "--stop-after", 0, pa_errors)
+                    set pa_stop to parse_positive_int_bounded(pa_safe_args[pa_i], "--stop-after", 0, pa_errors, MAX_RESULTS)
                     set pa_options.stop_after to pa_stop.value
                     set pa_errors to pa_stop.errors
                 end
             else if starts_with(pa_arg, "-") then
-                set pa_errors to push(pa_errors, "unknown option: " + pa_arg)
+                set pa_errors to push(pa_errors, "unknown option: " + safe_message_text(pa_arg))
             else
                 if pa_options.url is "" then
                     set pa_options.url to pa_arg
                 else
-                    set pa_errors to push(pa_errors, "unexpected argument: " + pa_arg)
+                    set pa_errors to push(pa_errors, "unexpected argument: " + safe_message_text(pa_arg))
                 end
             end
             set pa_i to pa_i + 1
@@ -813,19 +1220,37 @@ module Vegeta
 
     // ---- scheduler -----------------------------------------------------------
     to plan_attack(pa_options)
-        set pa_rate to finite_or(pa_options.rate, DEFAULT_RATE)
+        set pa_rate to finite_or(field_or(pa_options, "rate", DEFAULT_RATE), DEFAULT_RATE)
         if pa_rate <= 0 then
             set pa_rate to DEFAULT_RATE
         end
-        set pa_duration to finite_or(pa_options.duration_seconds, DEFAULT_DURATION_SECONDS)
+        if pa_rate < MIN_RATE then
+            set pa_rate to MIN_RATE
+        end
+        if pa_rate > MAX_RATE then
+            set pa_rate to MAX_RATE
+        end
+        set pa_duration to finite_or(field_or(pa_options, "duration_seconds", DEFAULT_DURATION_SECONDS), DEFAULT_DURATION_SECONDS)
         if pa_duration <= 0 then
             set pa_duration to DEFAULT_DURATION_SECONDS
         end
-        set pa_total to pa_options.total
-        if pa_total is nothing or is_finite_number(pa_total) is no then
-            set pa_total to math.floor(pa_rate * pa_duration)
+        if pa_duration > MAX_DURATION_SECONDS then
+            set pa_duration to MAX_DURATION_SECONDS
+        end
+        set pa_total_raw to field_or(pa_options, "total", nothing)
+        set pa_total to 0
+        if pa_total_raw is nothing or is_finite_number(pa_total_raw) is no then
+            if pa_rate > MAX_RESULTS / pa_duration then
+                set pa_total to MAX_RESULTS
+            else
+                set pa_total to math.floor(pa_rate * pa_duration)
+            end
+        else if pa_total_raw < 0 then
+            set pa_total to 0
+        else if pa_total_raw > MAX_RESULTS then
+            set pa_total to MAX_RESULTS
         else
-            set pa_total to math.floor(pa_total)
+            set pa_total to math.floor(pa_total_raw)
         end
         if pa_total < 0 then
             set pa_total to 0
@@ -833,11 +1258,18 @@ module Vegeta
         if pa_total > MAX_RESULTS then
             set pa_total to MAX_RESULTS
         end
-        set pa_timeout to finite_or(pa_options.timeout_ms, DEFAULT_TIMEOUT_MS)
+        set pa_timeout to finite_or(field_or(pa_options, "timeout_ms", DEFAULT_TIMEOUT_MS), DEFAULT_TIMEOUT_MS)
         if pa_timeout <= 0 then
             set pa_timeout to DEFAULT_TIMEOUT_MS
         end
-        set pa_workers to finite_or(pa_options.workers, DEFAULT_WORKERS)
+        set pa_timeout to math.floor(pa_timeout)
+        if pa_timeout < 1 then
+            set pa_timeout to 1
+        end
+        if pa_timeout > MAX_TIMEOUT_MS then
+            set pa_timeout to MAX_TIMEOUT_MS
+        end
+        set pa_workers to finite_or(field_or(pa_options, "workers", DEFAULT_WORKERS), DEFAULT_WORKERS)
         if pa_workers <= 0 then
             set pa_workers to DEFAULT_WORKERS
         end
@@ -845,22 +1277,26 @@ module Vegeta
         if pa_workers > MAX_WORKERS then
             set pa_workers to MAX_WORKERS
         end
-        set pa_method to normalize_method(pa_options.method)
+        if pa_workers < 1 then
+            set pa_workers to DEFAULT_WORKERS
+        end
+        set pa_method to normalize_method(field_or(pa_options, "method", "GET"))
         if valid_method(pa_method) is no then
             set pa_method to "GET"
         end
         set pa_headers to []
-        if is_list(pa_options.headers) then
-            for each pa_header in pa_options.headers
-                if length(pa_headers) >= MAX_HEADER_COUNT then
-                    set pa_header to nothing
-                end
-                if pa_header is not nothing and valid_header(pa_header) then
+        set pa_raw_headers to field_or(pa_options, "headers", [])
+        if is_list(pa_raw_headers) then
+            for each pa_header in pa_raw_headers
+                if length(pa_headers) < MAX_HEADER_COUNT and valid_header(pa_header) then
                     set pa_headers to push(pa_headers, pa_header)
                 end
             end
         end
         set pa_interval_ms to 1000 / pa_rate
+        if is_finite_number(pa_interval_ms) is no then
+            set pa_interval_ms to 1000 / DEFAULT_RATE
+        end
         give back {
             rate: pa_rate,
             duration_seconds: pa_duration,
@@ -869,22 +1305,47 @@ module Vegeta
             timeout_ms: pa_timeout,
             workers: pa_workers,
             method: pa_method,
-            url: text_or(pa_options.url, ""),
-            body: text_or(pa_options.body, ""),
+            url: text_or(field_or(pa_options, "url", ""), ""),
+            body: text_or(field_or(pa_options, "body", ""), ""),
             headers: pa_headers
         }
     end
 
     to schedule_times(st_total, st_rate)
-        // Leaky-bucket / constant pacing: one token every interval.
+        // Leaky-bucket / constant pacing: one token every interval. The
+        // exported helper is capped like the streaming runner so hostile
+        // totals/rates cannot allocate unbounded lists.
         set st_slots to []
-        if st_rate <= 0 then
+        if is_finite_number(st_total) is no or is_finite_number(st_rate) is no then
             give back st_slots
         end
-        set st_interval to 1000 / st_rate
+        if st_total <= 0 or st_rate <= 0 then
+            give back st_slots
+        end
+        set st_count to MAX_SCHEDULE_SLOTS
+        if st_total < MAX_SCHEDULE_SLOTS then
+            set st_count to math.floor(st_total)
+        end
+        if st_count < 0 then
+            give back st_slots
+        end
+        set st_safe_rate to st_rate
+        if st_safe_rate < MIN_RATE then
+            set st_safe_rate to MIN_RATE
+        end
+        if st_safe_rate > MAX_RATE then
+            set st_safe_rate to MAX_RATE
+        end
+        set st_interval to 1000 / st_safe_rate
+        if is_finite_number(st_interval) is no then
+            give back st_slots
+        end
         set st_i to 0
-        while st_i < st_total
+        while st_i < st_count
             set st_t to st_i * st_interval
+            if is_finite_number(st_t) is no then
+                set st_t to MAX_FINITE_NUMBER
+            end
             set st_slots to push(st_slots, st_t)
             set st_i to st_i + 1
         end
@@ -892,34 +1353,66 @@ module Vegeta
     end
 
     to planned_duration_ms(pd_total, pd_rate)
+        if is_finite_number(pd_total) is no or is_finite_number(pd_rate) is no then
+            give back 0
+        end
         if pd_rate <= 0 or pd_total <= 0 then
             give back 0
         end
-        give back ((pd_total - 1) * 1000) / pd_rate
+        set pd_safe_total to pd_total
+        if pd_safe_total > MAX_RESULTS then
+            set pd_safe_total to MAX_RESULTS
+        end
+        set pd_safe_rate to pd_rate
+        if pd_safe_rate < MIN_RATE then
+            set pd_safe_rate to MIN_RATE
+        end
+        if pd_safe_rate > MAX_RATE then
+            set pd_safe_rate to MAX_RATE
+        end
+        set pd_result to ((pd_safe_total - 1) * 1000) / pd_safe_rate
+        if is_finite_number(pd_result) is no or pd_result < 0 then
+            give back 0
+        end
+        give back pd_result
     end
 
     // ---- results -------------------------------------------------------------
     to make_result(mr_seq, mr_timestamp_ms, mr_latency_ms, mr_code, mr_error, mr_bytes_out, mr_bytes_in, mr_method, mr_url, mr_body)
         set mr_ok to no
-        set mr_safe_code to mr_code
-        if is_number(mr_code) is no then
+        set mr_safe_code to integer_or(mr_code, 0)
+        if mr_safe_code < 0 then
             set mr_safe_code to 0
         end
-        set mr_safe_error to text_or(mr_error, "")
+        if mr_safe_code > MAX_CODE then
+            set mr_safe_code to MAX_CODE
+        end
+        set mr_safe_error to truncate_bytes_text(safe_message_text(mr_error), MAX_ERROR_LENGTH)
+        set mr_safe_latency to finite_or(mr_latency_ms, 0)
+        if mr_safe_latency < 0 then
+            set mr_safe_latency to 0
+        end
+        if mr_safe_latency > MAX_LATENCY_MS then
+            set mr_safe_latency to MAX_LATENCY_MS
+        end
+        set mr_safe_method to normalize_method(mr_method)
+        if valid_method(mr_safe_method) is no then
+            set mr_safe_method to "GET"
+        end
         if mr_safe_error is "" and mr_safe_code >= 200 and mr_safe_code < 400 then
             set mr_ok to yes
         end
         give back {
-            seq: mr_seq,
-            timestamp_ms: mr_timestamp_ms,
-            latency_ms: mr_latency_ms,
+            seq: nonnegative_int_or(mr_seq, 0),
+            timestamp_ms: nonnegative_int_or(mr_timestamp_ms, 0),
+            latency_ms: mr_safe_latency,
             code: mr_safe_code,
             error: mr_safe_error,
-            bytes_out: mr_bytes_out,
-            bytes_in: mr_bytes_in,
-            method: normalize_method(mr_method),
-            url: text_or(mr_url, ""),
-            body: text_or(mr_body, ""),
+            bytes_out: nonnegative_int_or(mr_bytes_out, 0),
+            bytes_in: nonnegative_int_or(mr_bytes_in, 0),
+            method: mr_safe_method,
+            url: truncate_bytes_text(text_or(mr_url, ""), MAX_URL_LENGTH),
+            body: truncate_bytes_text(text_or(mr_body, ""), MAX_BODY_BYTES),
             ok: mr_ok
         }
     end
@@ -929,11 +1422,11 @@ module Vegeta
             give back no
         end
         set isr_error to field_or(isr_result, "error", "")
-        if isr_error is not "" then
+        if is_text(isr_error) is no or isr_error is not "" then
             give back no
         end
         set isr_code to field_or(isr_result, "code", 0)
-        if is_number(isr_code) is no then
+        if is_finite_number(isr_code) is no then
             give back no
         end
         if isr_code >= 200 and isr_code < 400 then
@@ -964,26 +1457,34 @@ module Vegeta
     end
 
     to drive_once(do_driver, do_seq, do_plan)
+        set do_plan_method to normalize_method(field_or(do_plan, "method", "GET"))
+        set do_plan_url to text_or(field_or(do_plan, "url", ""), "")
+        set do_plan_body to text_or(field_or(do_plan, "body", ""), "")
         if is_record(do_driver) is no then
             give back {
                 driver: do_driver,
-                result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan.method, do_plan.url, do_plan.body)
+                result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan_method, do_plan_url, do_plan_body)
             }
         end
-        if do_driver.kind is "echo" then
-            set do_bytes_in to length(bytes_from_text(text_or(field_or(do_driver, "body", ""), "")))
+        set do_kind to field_or(do_driver, "kind", "")
+        if do_kind is "echo" then
+            set do_body to text_or(field_or(do_driver, "body", ""), "")
+            set do_bytes_in to length(bytes_from_text(do_body))
             set do_latency to finite_or(field_or(do_driver, "latency_ms", 0), 0)
             if do_latency < 0 then
                 set do_latency to 0
             end
+            if do_latency > MAX_LATENCY_MS then
+                set do_latency to MAX_LATENCY_MS
+            end
             set do_code to integer_or(field_or(do_driver, "code", 200), 200)
-            set do_bytes_out to length(bytes_from_text(text_or(do_plan.body, "")))
+            set do_bytes_out to length(bytes_from_text(do_plan_body))
             give back {
                 driver: do_driver,
-                result: make_result(do_seq, 0, do_latency, do_code, text_or(field_or(do_driver, "error", ""), ""), do_bytes_out, do_bytes_in, do_plan.method, do_plan.url, do_plan.body)
+                result: make_result(do_seq, 0, do_latency, do_code, text_or(field_or(do_driver, "error", ""), ""), do_bytes_out, do_bytes_in, do_plan_method, do_plan_url, do_plan_body)
             }
         end
-        if do_driver.kind is "scripted" then
+        if do_kind is "scripted" then
             set do_responses to field_or(do_driver, "responses", [])
             if is_list(do_responses) is no then
                 set do_responses to []
@@ -999,52 +1500,70 @@ module Vegeta
             end
             set do_next to {kind: "scripted", responses: do_responses, index: do_index + 1}
             if is_record(do_resp) is no then
-                give back {driver: do_next, result: make_result(do_seq, 0, 0, 0, "no scripted response", 0, 0, do_plan.method, do_plan.url, do_plan.body)}
+                give back {driver: do_next, result: make_result(do_seq, 0, 0, 0, "no scripted response", 0, 0, do_plan_method, do_plan_url, do_plan_body)}
             end
             set do_latency to finite_or(field_or(do_resp, "latency_ms", 0), 0)
             if do_latency < 0 then
                 set do_latency to 0
             end
+            if do_latency > MAX_LATENCY_MS then
+                set do_latency to MAX_LATENCY_MS
+            end
             set do_code to integer_or(field_or(do_resp, "code", 200), 200)
             set do_error to text_or(field_or(do_resp, "error", ""), "")
             set do_body to text_or(field_or(do_resp, "body", ""), "")
             set do_bytes_in to nonnegative_int_or(field_or(do_resp, "bytes_in", length(bytes_from_text(do_body))), 0)
-            set do_bytes_out to nonnegative_int_or(field_or(do_resp, "bytes_out", length(bytes_from_text(text_or(do_plan.body, "")))), 0)
+            set do_bytes_out to nonnegative_int_or(field_or(do_resp, "bytes_out", length(bytes_from_text(do_plan_body))), 0)
             give back {
                 driver: do_next,
-                result: make_result(do_seq, 0, do_latency, do_code, do_error, do_bytes_out, do_bytes_in, do_plan.method, do_plan.url, do_plan.body)
+                result: make_result(do_seq, 0, do_latency, do_code, do_error, do_bytes_out, do_bytes_in, do_plan_method, do_plan_url, do_plan_body)
             }
         end
         give back {
             driver: do_driver,
-            result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan.method, do_plan.url, do_plan.body)
+            result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan_method, do_plan_url, do_plan_body)
         }
     end
 
     // ---- metrics / histogram -------------------------------------------------
     to build_latency_histogram(bl_results, bl_buckets_ms)
         // buckets_ms is a sorted list of upper bounds; last bucket is +Inf.
+        set bl_buckets to []
+        if is_list(bl_buckets_ms) then
+            set bl_buckets to bl_buckets_ms
+        end
         set bl_counts to []
-        for each bl_b in bl_buckets_ms
+        set bl_bi to 0
+        while bl_bi < length(bl_buckets)
             set bl_counts to push(bl_counts, 0)
+            set bl_bi to bl_bi + 1
         end
         set bl_over to 0
-        for each bl_r in bl_results
-            set bl_latency to bl_r.latency_ms
-            set bl_placed to no
-            set bl_j to 0
-            while bl_j < length(bl_buckets_ms) and bl_placed is no
-                if bl_latency <= bl_buckets_ms[bl_j] then
-                    set bl_counts to list_set(bl_counts, bl_j, bl_counts[bl_j] + 1)
-                    set bl_placed to yes
+        if is_list(bl_results) then
+            for each bl_r in bl_results
+                set bl_latency to finite_or(field_or(bl_r, "latency_ms", 0), 0)
+                if bl_latency < 0 then
+                    set bl_latency to 0
                 end
-                set bl_j to bl_j + 1
-            end
-            if bl_placed is no then
-                set bl_over to bl_over + 1
+                if bl_latency > MAX_LATENCY_MS then
+                    set bl_latency to MAX_LATENCY_MS
+                end
+                set bl_placed to no
+                set bl_j to 0
+                while bl_j < length(bl_buckets) and bl_placed is no
+                    set bl_bucket to finite_or(bl_buckets[bl_j], MAX_LATENCY_MS)
+                    if bl_latency <= bl_bucket then
+                        set bl_counts to list_set(bl_counts, bl_j, bl_counts[bl_j] + 1)
+                        set bl_placed to yes
+                    end
+                    set bl_j to bl_j + 1
+                end
+                if bl_placed is no then
+                    set bl_over to bl_over + 1
+                end
             end
         end
-        give back {buckets_ms: bl_buckets_ms, counts: bl_counts, overflow: bl_over}
+        give back {buckets_ms: bl_buckets, counts: bl_counts, overflow: bl_over}
     end
 
     to default_buckets()
@@ -1052,6 +1571,30 @@ module Vegeta
     end
 
     to build_report(br_results, br_plan, br_stopped)
+        set br_safe_results to []
+        if is_list(br_results) then
+            set br_safe_results to br_results
+        end
+        set br_plan_rate to finite_or(field_or(br_plan, "rate", DEFAULT_RATE), DEFAULT_RATE)
+        if br_plan_rate <= 0 then
+            set br_plan_rate to DEFAULT_RATE
+        end
+        if br_plan_rate < MIN_RATE then
+            set br_plan_rate to MIN_RATE
+        end
+        if br_plan_rate > MAX_RATE then
+            set br_plan_rate to MAX_RATE
+        end
+        set br_plan_total to nonnegative_int_or(field_or(br_plan, "total", 0), 0)
+        if br_plan_total > MAX_RESULTS then
+            set br_plan_total to MAX_RESULTS
+        end
+        set br_plan_url to truncate_bytes_text(safe_message_text(field_or(br_plan, "url", "")), MAX_URL_LENGTH)
+        set br_plan_method to normalize_method(field_or(br_plan, "method", "GET"))
+        if valid_method(br_plan_method) is no then
+            set br_plan_method to "GET"
+        end
+
         set br_latencies to []
         set br_errors to 0
         set br_success to 0
@@ -1060,21 +1603,32 @@ module Vegeta
         set br_status_counts to []
         set br_status_map to collections.defaultdict(0)
         set br_status_keys to []
-        for each br_r in br_results
+        for each br_r in br_safe_results
             set br_latency to finite_or(field_or(br_r, "latency_ms", 0), 0)
+            if br_latency < 0 then
+                set br_latency to 0
+            end
+            if br_latency > MAX_LATENCY_MS then
+                set br_latency to MAX_LATENCY_MS
+            end
             set br_latencies to push(br_latencies, br_latency)
-            set br_bytes_in_total to br_bytes_in_total + nonnegative_int_or(field_or(br_r, "bytes_in", 0), 0)
-            set br_bytes_out_total to br_bytes_out_total + nonnegative_int_or(field_or(br_r, "bytes_out", 0), 0)
+            set br_bytes_in_total to safe_add(br_bytes_in_total, nonnegative_int_or(field_or(br_r, "bytes_in", 0), 0), MAX_SAFE_INTEGER)
+            set br_bytes_out_total to safe_add(br_bytes_out_total, nonnegative_int_or(field_or(br_r, "bytes_out", 0), 0), MAX_SAFE_INTEGER)
             if is_success_result(br_r) then
                 set br_success to br_success + 1
             else
                 set br_errors to br_errors + 1
             end
-            set br_code_key to to_text(integer_or(field_or(br_r, "code", 0), 0))
-            set br_error_text to text_or(field_or(br_r, "error", ""), "")
-            if br_error_text is not "" then
-                set br_code_key to "error:" + br_error_text
+            set br_code_value to integer_or(field_or(br_r, "code", 0), 0)
+            if br_code_value < 0 then
+                set br_code_value to 0
             end
+            if br_code_value > MAX_CODE then
+                set br_code_value to MAX_CODE
+            end
+            // Status keys are restricted to validated numeric codes so an
+            // error string can never forge report lines or terminal controls.
+            set br_code_key to to_text(br_code_value)
             set br_prior to collections.get(br_status_map, br_code_key).value
             if br_prior is 0 then
                 set br_status_keys to push(br_status_keys, br_code_key)
@@ -1086,7 +1640,7 @@ module Vegeta
         end
 
         set br_sorted to sort_numbers(br_latencies)
-        set br_count to length(br_results)
+        set br_count to length(br_safe_results)
         set br_min to 0
         set br_max to 0
         set br_mean to 0
@@ -1108,20 +1662,23 @@ module Vegeta
             set br_success_ratio to br_success / br_count
         end
         set br_actual_rate to 0
-        set br_duration_ms to planned_duration_ms(br_count, br_plan.rate)
+        set br_duration_ms to planned_duration_ms(br_count, br_plan_rate)
         if br_duration_ms > 0 then
             set br_actual_rate to (br_count * 1000) / br_duration_ms
+            if is_finite_number(br_actual_rate) is no then
+                set br_actual_rate to br_plan_rate
+            end
         else
             if br_count > 0 then
-                set br_actual_rate to br_plan.rate
+                set br_actual_rate to br_plan_rate
             end
         end
-        set br_hist to build_latency_histogram(br_results, default_buckets())
+        set br_hist to build_latency_histogram(br_safe_results, default_buckets())
         give back {
-            target: br_plan.url,
-            method: br_plan.method,
-            rate: br_plan.rate,
-            requested_total: br_plan.total,
+            target: br_plan_url,
+            method: br_plan_method,
+            rate: br_plan_rate,
+            requested_total: br_plan_total,
             count: br_count,
             success: br_success,
             errors: br_errors,
@@ -1137,7 +1694,7 @@ module Vegeta
             latency_p99_ms: br_p99,
             actual_rate: br_actual_rate,
             duration_ms: br_duration_ms,
-            stopped: br_stopped,
+            stopped: br_stopped is yes,
             status_counts: br_status_counts,
             histogram: br_hist
         }
@@ -1147,33 +1704,68 @@ module Vegeta
     to run_attack_with_driver(ra_options, ra_driver)
         set ra_plan to plan_attack(ra_options)
         // Stream the schedule instead of materialising one slot per request.
-        // This keeps memory bounded for the MAX_RESULTS ceiling.
-        set ra_total to nonnegative_int_or(ra_plan.total, 0)
-        set ra_interval to finite_or(ra_plan.interval_ms, 0)
+        // Static URL/body are stored once in the plan, never per sample.
+        set ra_total to nonnegative_int_or(field_or(ra_plan, "total", 0), 0)
+        if ra_total > MAX_RESULTS then
+            set ra_total to MAX_RESULTS
+        end
+        set ra_interval to finite_or(field_or(ra_plan, "interval_ms", 0), 0)
+        if ra_interval < 0 then
+            set ra_interval to 0
+        end
         set ra_results to []
         set ra_driver_state to ra_driver
-        set ra_stop_after to ra_options.stop_after
+        set ra_stop_after to nothing
+        if is_record(ra_options) then
+            set ra_stop_after to field_or(ra_options, "stop_after", nothing)
+        end
         set ra_stopped to no
+        set ra_start_clock to time.now()
+        set ra_start_ms to (ra_start_clock.seconds * 1000) + (ra_start_clock.nanoseconds / 1000000)
+        set ra_elapsed_ms to 0
         set ra_i to 0
         while ra_i < ra_total
             set ra_ts to ra_i * ra_interval
+            if is_finite_number(ra_ts) is no then
+                set ra_ts to MAX_FINITE_NUMBER
+            end
+            // Wall-clock pacing: wait until the scheduled slot before issuing
+            // the next request. Driver latency that overruns a slot is not
+            // compounded into extra drift; the loop catches up immediately.
+            set ra_wait_ms to ra_ts - ra_elapsed_ms
+            if ra_wait_ms > 0.5 then
+                if ra_wait_ms > MAX_PACING_SLEEP_MS then
+                    set ra_wait_ms to MAX_PACING_SLEEP_MS
+                end
+                try
+                    time.sleep(ra_wait_ms / 1000)
+                catch error of Error ra_sleep_problem
+                    set ra_wait_ms to 0
+                end
+            end
             set ra_step to drive_once(ra_driver_state, ra_i, ra_plan)
-            set ra_driver_state to ra_step.driver
-            set ra_result to ra_step.result
+            set ra_driver_state to field_or(ra_step, "driver", ra_driver_state)
+            set ra_result to field_or(ra_step, "result", make_result(ra_i, ra_ts, 0, 0, "driver failure", 0, 0, field_or(ra_plan, "method", "GET"), "", ""))
             set ra_result to {
-                seq: ra_result.seq,
-                timestamp_ms: ra_ts,
-                latency_ms: ra_result.latency_ms,
-                code: ra_result.code,
-                error: ra_result.error,
-                bytes_out: ra_result.bytes_out,
-                bytes_in: ra_result.bytes_in,
-                method: ra_result.method,
-                url: ra_result.url,
-                body: ra_result.body,
-                ok: ra_result.ok
+                seq: nonnegative_int_or(field_or(ra_result, "seq", ra_i), 0),
+                timestamp_ms: nonnegative_int_or(ra_ts, 0),
+                latency_ms: finite_or(field_or(ra_result, "latency_ms", 0), 0),
+                code: integer_or(field_or(ra_result, "code", 0), 0),
+                error: text_or(field_or(ra_result, "error", ""), ""),
+                bytes_out: nonnegative_int_or(field_or(ra_result, "bytes_out", 0), 0),
+                bytes_in: nonnegative_int_or(field_or(ra_result, "bytes_in", 0), 0),
+                method: normalize_method(field_or(ra_result, "method", "GET")),
+                url: "",
+                body: "",
+                ok: field_or(ra_result, "ok", no) is yes
             }
             set ra_results to push(ra_results, ra_result)
+            set ra_now_clock to time.now()
+            set ra_now_ms to (ra_now_clock.seconds * 1000) + (ra_now_clock.nanoseconds / 1000000)
+            set ra_elapsed_ms to ra_now_ms - ra_start_ms
+            if is_finite_number(ra_elapsed_ms) is no or ra_elapsed_ms < 0 then
+                set ra_elapsed_ms to ra_ts
+            end
             set ra_count to ra_i + 1
             if ra_stop_after is not nothing and is_finite_number(ra_stop_after) then
                 set ra_stop_value to math.floor(ra_stop_after)
@@ -1189,338 +1781,114 @@ module Vegeta
     end
 
     // ---- binary results persistence ------------------------------------------
-    // Format: "VEGETA1\n" + JSON payload. Stored as bytes via files.write/read.
-    // The payload is deterministic (same input => same bytes) and round-trippable.
-    to validate_replay_result(vr_value)
-        if is_record(vr_value) is no then
-            give back no
-        end
-        for each vr_key in ["seq", "timestamp_ms", "latency_ms", "code", "bytes_out", "bytes_in"]
-            if record_has(vr_value, vr_key) then
-                if is_finite_number(record_field(vr_value, vr_key)) is no then
-                    give back no
-                end
-            end
-        end
-        for each vr_text_key in ["error", "method", "url", "body"]
-            if record_has(vr_value, vr_text_key) then
-                if is_text(record_field(vr_value, vr_text_key)) is no then
-                    give back no
-                end
-            end
-        end
-        give back yes
+    // Format: "VEGETA1\n" + JSON payload. Stored as bytes via files.create_exclusive.
+    // Payloads carry a bounded HMAC-SHA256 tag over version/plan/results/report.
+    // (Compile-time key provides tamper-evidence against blind edits; it is not
+    // a substitute for host-level secret storage or filesystem trust.)
+    to sha256_digest_bytes(sdb_data)
+        set sdb_hex to hash.sha256(sdb_data)
+        give back hex.decode(sdb_hex)
     end
 
-    to validate_replay_results(vrs_results)
-        if is_list(vrs_results) is no then
+    to xor_byte(xb_left, xb_right)
+        set xb_a to math.floor(xb_left) % 256
+        set xb_b to math.floor(xb_right) % 256
+        if xb_a < 0 then
+            set xb_a to xb_a + 256
+        end
+        if xb_b < 0 then
+            set xb_b to xb_b + 256
+        end
+        set xb_result to 0
+        set xb_place to 1
+        while xb_a > 0 or xb_b > 0
+            set xb_a_bit to xb_a % 2
+            set xb_b_bit to xb_b % 2
+            if xb_a_bit is not xb_b_bit then
+                set xb_result to xb_result + xb_place
+            end
+            set xb_a to math.floor(xb_a / 2)
+            set xb_b to math.floor(xb_b / 2)
+            set xb_place to xb_place * 2
+        end
+        give back xb_result
+    end
+
+    to hmac_sha256_bytes(hm_key, hm_message)
+        set hm_key_bytes to hm_key
+        if is_list(hm_key_bytes) is no then
+            set hm_key_bytes to []
+        end
+        set hm_message_bytes to hm_message
+        if is_list(hm_message_bytes) is no then
+            set hm_message_bytes to []
+        end
+        if length(hm_key_bytes) > MAX_HMAC_KEY_BYTES then
+            set hm_key_bytes to sha256_digest_bytes(hm_key_bytes)
+        end
+        while length(hm_key_bytes) < MAX_HMAC_KEY_BYTES
+            set hm_key_bytes to push(hm_key_bytes, 0)
+        end
+        set hm_inner_pad to []
+        set hm_outer_pad to []
+        set hm_i to 0
+        while hm_i < MAX_HMAC_KEY_BYTES
+            set hm_inner_pad to push(hm_inner_pad, xor_byte(hm_key_bytes[hm_i], 54))
+            set hm_outer_pad to push(hm_outer_pad, xor_byte(hm_key_bytes[hm_i], 92))
+            set hm_i to hm_i + 1
+        end
+        set hm_inner_hash to sha256_digest_bytes(chain(hm_inner_pad, hm_message_bytes))
+        give back sha256_digest_bytes(chain(hm_outer_pad, hm_inner_hash))
+    end
+
+    to replay_integrity_for(ri_core)
+        set ri_message to bytes.from_text(json.stringify(ri_core))
+        set ri_key to bytes.from_text(REPLAY_MAC_KEY)
+        set ri_tag to hmac_sha256_bytes(ri_key, ri_message)
+        set ri_hex to lowercase(hex.encode(ri_tag))
+        give back "hmac-sha256:" + ri_hex
+    end
+
+    to constant_time_text_equal(cte_left, cte_right)
+        if is_text(cte_left) is no or is_text(cte_right) is no then
             give back no
         end
-        if length(vrs_results) > MAX_RESULTS then
+        if length(cte_left) > MAX_REPLAY_INTEGRITY_LENGTH or length(cte_right) > MAX_REPLAY_INTEGRITY_LENGTH then
             give back no
         end
-        for each vrs_result in vrs_results
-            if validate_replay_result(vrs_result) is no then
+        set cte_max to length(cte_left)
+        if length(cte_right) > cte_max then
+            set cte_max to length(cte_right)
+        end
+        set cte_diff to abs(length(cte_left) - length(cte_right))
+        set cte_i to 0
+        while cte_i < cte_max
+            set cte_l to ""
+            set cte_r to ""
+            if cte_i < length(cte_left) then
+                set cte_l to text.slice(cte_left, cte_i, 1)
+            end
+            if cte_i < length(cte_right) then
+                set cte_r to text.slice(cte_right, cte_i, 1)
+            end
+            if cte_l is not cte_r then
+                set cte_diff to cte_diff + 1
+            end
+            set cte_i to cte_i + 1
+        end
+        give back cte_diff is 0
+    end
+
+    to has_required_fields(hrf_value, hrf_keys)
+        if is_record(hrf_value) is no then
+            give back no
+        end
+        for each hrf_key in hrf_keys
+            if record_has(hrf_value, hrf_key) is no then
                 give back no
             end
         end
         give back yes
-    end
-
-    to validate_replay_plan(vrp_plan)
-        if vrp_plan is nothing then
-            give back yes
-        end
-        if is_record(vrp_plan) is no then
-            give back no
-        end
-        for each vrp_key in ["rate", "duration_seconds", "total", "interval_ms", "timeout_ms", "workers"]
-            if record_has(vrp_plan, vrp_key) then
-                if is_finite_number(record_field(vrp_plan, vrp_key)) is no then
-                    give back no
-                end
-            end
-        end
-        for each vrp_text_key in ["method", "url", "body"]
-            if record_has(vrp_plan, vrp_text_key) then
-                if is_text(record_field(vrp_plan, vrp_text_key)) is no then
-                    give back no
-                end
-            end
-        end
-        if record_has(vrp_plan, "headers") then
-            if valid_headers(record_field(vrp_plan, "headers")) is no then
-                give back no
-            end
-        end
-        give back yes
-    end
-
-    to encode_binary(enc_plan, enc_results, enc_report)
-        set enc_core to {
-            version: 1,
-            plan: enc_plan,
-            results: enc_results,
-            report: enc_report
-        }
-        set enc_payload to {
-            magic: BINARY_MAGIC,
-            version: 1,
-            plan: enc_plan,
-            results: enc_results,
-            report: enc_report,
-            integrity: "sha256:" + hash.sha256(json.stringify(enc_core))
-        }
-        give back BINARY_MAGIC + "\n" + json.stringify(enc_payload)
-    end
-
-    to decode_binary(dec_text)
-        if not is_text(dec_text) then
-            give back {ok: no, message: "binary payload must be text/bytes"}
-        end
-        if length(bytes_from_text(dec_text)) > MAX_REPLAY_BYTES then
-            give back {ok: no, message: "binary payload is too large"}
-        end
-        if starts_with(dec_text, BINARY_MAGIC + "\n") is no then
-            give back {ok: no, message: "invalid binary magic"}
-        end
-        set dec_json to text.slice(dec_text, length(BINARY_MAGIC) + 1, length(dec_text) - (length(BINARY_MAGIC) + 1))
-        try
-            set dec_payload to json.parse(dec_json)
-            if is_record(dec_payload) is no then
-                give back {ok: no, message: "invalid binary payload"}
-            end
-            set dec_magic to field_or(dec_payload, "magic", "")
-            if dec_magic is not BINARY_MAGIC then
-                give back {ok: no, message: "invalid binary payload magic"}
-            end
-            set dec_version to field_or(dec_payload, "version", 1)
-            if is_finite_number(dec_version) is no then
-                give back {ok: no, message: "invalid binary version"}
-            end
-            set dec_results to field_or(dec_payload, "results", [])
-            if validate_replay_results(dec_results) is no then
-                give back {ok: no, message: "invalid binary results"}
-            end
-            set dec_plan to field_or(dec_payload, "plan", nothing)
-            if validate_replay_plan(dec_plan) is no then
-                give back {ok: no, message: "invalid binary plan"}
-            end
-            set dec_report to field_or(dec_payload, "report", nothing)
-            if dec_report is not nothing and is_record(dec_report) is no then
-                give back {ok: no, message: "invalid binary report"}
-            end
-            if record_has(dec_payload, "integrity") then
-                set dec_integrity to field_or(dec_payload, "integrity", "")
-                if is_text(dec_integrity) is no then
-                    give back {ok: no, message: "invalid binary integrity"}
-                end
-                set dec_core to {
-                    version: dec_version,
-                    plan: dec_plan,
-                    results: dec_results,
-                    report: dec_report
-                }
-                set dec_expected to "sha256:" + hash.sha256(json.stringify(dec_core))
-                if dec_integrity is not dec_expected then
-                    give back {ok: no, message: "binary integrity check failed"}
-                end
-            end
-            give back {ok: yes, payload: dec_payload, plan: dec_plan, results: dec_results, report: dec_report}
-        catch error of Error dec_problem
-            give back {ok: no, message: "invalid binary json: " + dec_problem.message}
-        end
-    end
-
-    to write_binary_results(wb_path, wb_plan, wb_results, wb_report)
-        if is_text(wb_path) is no or text.trim(wb_path) is "" then
-            give back {ok: no, message: "results path is required"}
-        end
-        if validate_replay_plan(wb_plan) is no then
-            give back {ok: no, message: "invalid results plan"}
-        end
-        if validate_replay_results(wb_results) is no then
-            give back {ok: no, message: "invalid results samples"}
-        end
-        set wb_text to encode_binary(wb_plan, wb_results, wb_report)
-        if length(bytes_from_text(wb_text)) > MAX_REPLAY_BYTES then
-            give back {ok: no, message: "results payload is too large"}
-        end
-        set wb_temp to unique_temp_path(wb_path)
-        if wb_temp is "" then
-            give back {ok: no, message: "cannot choose a results temporary path"}
-        end
-        try
-            files.write(wb_temp, wb_text)
-            files.rename(wb_temp, wb_path)
-            give back {ok: yes, path: wb_path, bytes: length(bytes_from_text(wb_text))}
-        catch error of Error wb_problem
-            remove_quiet(wb_temp)
-            give back {ok: no, message: "cannot write results: " + wb_problem.message}
-        end
-    end
-
-    to read_binary_results(rb_path)
-        try
-            set rb_text to files.read(rb_path)
-            give back decode_binary(rb_text)
-        catch error of Error rb_problem
-            give back {ok: no, message: "cannot read results: " + rb_problem.message}
-        end
-    end
-
-    // ---- reporters -----------------------------------------------------------
-    to status_counts_text(sc_counts)
-        set sc_parts to []
-        for each sc_item in sc_counts
-            set sc_parts to push(sc_parts, sc_item.key + "=" + to_text(sc_item.count))
-        end
-        give back text.join(sc_parts, ", ")
-    end
-
-    to render_text_report(rt_report)
-        set rt_lines to []
-        set rt_lines to push(rt_lines, "Requests      " + to_text(rt_report.count))
-        set rt_lines to push(rt_lines, "Rate          " + format_number(rt_report.actual_rate, 3) + "/s")
-        set rt_lines to push(rt_lines, "Duration      " + format_number(rt_report.duration_ms, 3) + "ms")
-        set rt_lines to push(rt_lines, "Success       " + format_number(rt_report.success_ratio * 100, 2) + "%")
-        set rt_lines to push(rt_lines, "SuccessCount  " + to_text(rt_report.success))
-        set rt_lines to push(rt_lines, "ErrorCount    " + to_text(rt_report.errors))
-        set rt_lines to push(rt_lines, "BytesIn       " + to_text(rt_report.bytes_in_total))
-        set rt_lines to push(rt_lines, "BytesOut      " + to_text(rt_report.bytes_out_total))
-        set rt_lines to push(rt_lines, "Latencies")
-        set rt_lines to push(rt_lines, "  min   " + format_number(rt_report.latency_min_ms, 3) + "ms")
-        set rt_lines to push(rt_lines, "  mean  " + format_number(rt_report.latency_mean_ms, 3) + "ms")
-        set rt_lines to push(rt_lines, "  p50   " + format_number(rt_report.latency_p50_ms, 3) + "ms")
-        set rt_lines to push(rt_lines, "  p90   " + format_number(rt_report.latency_p90_ms, 3) + "ms")
-        set rt_lines to push(rt_lines, "  p95   " + format_number(rt_report.latency_p95_ms, 3) + "ms")
-        set rt_lines to push(rt_lines, "  p99   " + format_number(rt_report.latency_p99_ms, 3) + "ms")
-        set rt_lines to push(rt_lines, "  max   " + format_number(rt_report.latency_max_ms, 3) + "ms")
-        set rt_lines to push(rt_lines, "StatusCodes   " + status_counts_text(rt_report.status_counts))
-        if rt_report.stopped then
-            set rt_lines to push(rt_lines, "Stopped       true")
-        end
-        give back text.join(rt_lines, "\n") + "\n"
-    end
-
-    to json_safe_report(jr_report)
-        // Build a record with stable field names for JSON export.
-        set jr_codes to []
-        for each jr_sc in jr_report.status_counts
-            set jr_codes to push(jr_codes, {code: jr_sc.key, count: jr_sc.count})
-        end
-        set jr_buckets to []
-        set jr_i to 0
-        while jr_i < length(jr_report.histogram.buckets_ms)
-            set jr_buckets to push(jr_buckets, {le_ms: jr_report.histogram.buckets_ms[jr_i], count: jr_report.histogram.counts[jr_i]})
-            set jr_i to jr_i + 1
-        end
-        give back {
-            target: jr_report.target,
-            method: jr_report.method,
-            rate: jr_report.rate,
-            requested_total: jr_report.requested_total,
-            count: jr_report.count,
-            success: jr_report.success,
-            errors: jr_report.errors,
-            success_ratio: jr_report.success_ratio,
-            bytes_in_total: jr_report.bytes_in_total,
-            bytes_out_total: jr_report.bytes_out_total,
-            latencies_ms: {
-                min: jr_report.latency_min_ms,
-                mean: jr_report.latency_mean_ms,
-                p50: jr_report.latency_p50_ms,
-                p90: jr_report.latency_p90_ms,
-                p95: jr_report.latency_p95_ms,
-                p99: jr_report.latency_p99_ms,
-                max: jr_report.latency_max_ms
-            },
-            actual_rate: jr_report.actual_rate,
-            duration_ms: jr_report.duration_ms,
-            stopped: jr_report.stopped,
-            status_codes: jr_codes,
-            histogram: jr_buckets,
-            histogram_overflow: jr_report.histogram.overflow
-        }
-    end
-
-    to render_json_report(rj_report)
-        give back json.stringify(json_safe_report(rj_report))
-    end
-
-    to csv_escape(ce_value)
-        set ce_text to to_text(ce_value)
-        // Strip NUL so spreadsheet importers cannot truncate or split a field.
-        set ce_text to text.replace(ce_text, "\u0000", "")
-        set ce_guard to no
-        if length(ce_text) > 0 then
-            set ce_first to text.slice(ce_text, 0, 1)
-            if ce_first is "=" or ce_first is "@" then
-                set ce_guard to yes
-            end
-            if ce_first is "\t" or ce_first is "\r" then
-                set ce_guard to yes
-            end
-            // A leading +/- is safe only when the whole value is a number;
-            // otherwise it is a spreadsheet formula prefix.
-            if (ce_first is "+" or ce_first is "-") and is_numeric_text(ce_text) is no then
-                set ce_guard to yes
-            end
-        end
-        if ce_guard then
-            set ce_text to "'" + ce_text
-        end
-        if text.contains(ce_text, ",") or text.contains(ce_text, "\"") or text.contains(ce_text, "\n") or text.contains(ce_text, "\r") or text.contains(ce_text, "\t") then
-            set ce_escaped to text.replace(ce_text, "\"", "\"\"")
-            give back "\"" + ce_escaped + "\""
-        end
-        give back ce_text
-    end
-
-    to render_csv_report(rc_report)
-        set rc_lines to []
-        set rc_lines to push(rc_lines, "count,rate,success_ratio,errors,bytes_in,bytes_out,min_ms,mean_ms,p50_ms,p90_ms,p95_ms,p99_ms,max_ms")
-        set rc_row to []
-        set rc_row to push(rc_row, csv_escape(rc_report.count))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.actual_rate, 6)))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.success_ratio, 6)))
-        set rc_row to push(rc_row, csv_escape(rc_report.errors))
-        set rc_row to push(rc_row, csv_escape(rc_report.bytes_in_total))
-        set rc_row to push(rc_row, csv_escape(rc_report.bytes_out_total))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_min_ms, 6)))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_mean_ms, 6)))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_p50_ms, 6)))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_p90_ms, 6)))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_p95_ms, 6)))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_p99_ms, 6)))
-        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_max_ms, 6)))
-        set rc_lines to push(rc_lines, text.join(rc_row, ","))
-        give back text.join(rc_lines, "\n") + "\n"
-    end
-
-    to render_report(rr_report, rr_format)
-        if rr_format is "json" then
-            give back render_json_report(rr_report)
-        end
-        if rr_format is "csv" then
-            give back render_csv_report(rr_report)
-        end
-        give back render_text_report(rr_report)
-    end
-
-    // ---- dry-run / plan rendering --------------------------------------------
-    to render_plan(rp_plan)
-        set rp_lines to []
-        set rp_lines to push(rp_lines, "Attack Plan")
-        set rp_lines to push(rp_lines, "  method:    " + rp_plan.method)
-        set rp_lines to push(rp_lines, "  url:       " + rp_plan.url)
-        set rp_lines to push(rp_lines, "  rate:      " + format_number(rp_plan.rate, 3) + "/s")
-        set rp_lines to push(rp_lines, "  duration:  " + format_number(rp_plan.duration_seconds, 3) + "s")
-        set rp_lines to push(rp_lines, "  total:     " + to_text(rp_plan.total))
-        set rp_lines to push(rp_lines, "  interval:  " + format_number(rp_plan.interval_ms, 3) + "ms")
-        set rp_lines to push(rp_lines, "  timeout:   " + to_text(rp_plan.timeout_ms) + "ms")
-        set rp_lines to push(rp_lines, "  workers:   " + to_text(rp_plan.workers))
-        give back text.join(rp_lines, "\n") + "\n"
     end
 
     to is_local_echo_url(ilu_url)
@@ -1547,10 +1915,10 @@ module Vegeta
         if length(isu_url) is 0 or length(isu_url) > MAX_URL_LENGTH then
             give back no
         end
-        if has_control_chars(isu_url) then
+        if safe_text_bytes(isu_url, MAX_URL_LENGTH) is no then
             give back no
         end
-        if text.contains(isu_url, " ") then
+        if has_unsafe_url_chars(isu_url) then
             give back no
         end
         if is_local_echo_url(isu_url) then
@@ -1566,53 +1934,794 @@ module Vegeta
     end
 
     // ---- main ----------------------------------------------------------------
+    to validate_replay_result(vr_value)
+        set vr_required to ["seq", "timestamp_ms", "latency_ms", "code", "error", "bytes_out", "bytes_in", "method", "url", "body", "ok"]
+        if has_required_fields(vr_value, vr_required) is no then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vr_value, "seq"), 0, MAX_RESULTS) is no then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vr_value, "timestamp_ms"), 0, MAX_SAFE_INTEGER) is no then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vr_value, "latency_ms"), 0, MAX_LATENCY_MS) is no then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vr_value, "code"), 0, MAX_CODE) is no then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vr_value, "bytes_out"), 0, MAX_BYTE_COUNTER) is no then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vr_value, "bytes_in"), 0, MAX_BYTE_COUNTER) is no then
+            give back no
+        end
+        set vr_ok to record_field(vr_value, "ok")
+        if vr_ok is not yes and vr_ok is not no then
+            give back no
+        end
+        set vr_error to record_field(vr_value, "error")
+        if is_text(vr_error) is no or safe_text_bytes(vr_error, MAX_ERROR_LENGTH) is no or has_control_chars(vr_error) then
+            give back no
+        end
+        set vr_method to record_field(vr_value, "method")
+        if is_text(vr_method) is no or safe_text_bytes(vr_method, 16) is no then
+            give back no
+        end
+        if vr_method is not normalize_method(vr_method) or valid_method(vr_method) is no then
+            give back no
+        end
+        set vr_url to record_field(vr_value, "url")
+        if is_text(vr_url) is no or safe_text_bytes(vr_url, MAX_URL_LENGTH) is no then
+            give back no
+        end
+        if vr_url is not "" and is_supported_url(vr_url) is no then
+            give back no
+        end
+        set vr_body to record_field(vr_value, "body")
+        if is_text(vr_body) is no or safe_text_bytes(vr_body, MAX_BODY_BYTES) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to validate_replay_results(vrs_results)
+        if is_list(vrs_results) is no then
+            give back no
+        end
+        set vrs_count to length(vrs_results)
+        if vrs_count > MAX_RESULTS then
+            give back no
+        end
+        set vrs_budget to vrs_count * REPLAY_MIN_RESULT_BYTES
+        if vrs_budget > MAX_REPLAY_PAYLOAD_BYTES then
+            give back no
+        end
+        for each vrs_result in vrs_results
+            if validate_replay_result(vrs_result) is no then
+                give back no
+            end
+            set vrs_budget to vrs_budget + length(bytes_from_text(record_field(vrs_result, "error")))
+            set vrs_budget to vrs_budget + length(bytes_from_text(record_field(vrs_result, "method")))
+            set vrs_budget to vrs_budget + length(bytes_from_text(record_field(vrs_result, "url")))
+            set vrs_budget to vrs_budget + length(bytes_from_text(record_field(vrs_result, "body")))
+            if vrs_budget > MAX_REPLAY_PAYLOAD_BYTES then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to validate_replay_plan(vrp_plan)
+        set vrp_required to ["rate", "duration_seconds", "total", "interval_ms", "timeout_ms", "workers", "method", "url", "body", "headers"]
+        if has_required_fields(vrp_plan, vrp_required) is no then
+            give back no
+        end
+        set vrp_rate to record_field(vrp_plan, "rate")
+        if is_finite_number(vrp_rate) is no or vrp_rate < MIN_RATE or vrp_rate > MAX_RATE then
+            give back no
+        end
+        set vrp_duration to record_field(vrp_plan, "duration_seconds")
+        if is_finite_number(vrp_duration) is no or vrp_duration <= 0 or vrp_duration > MAX_DURATION_SECONDS then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vrp_plan, "total"), 0, MAX_RESULTS) is no then
+            give back no
+        end
+        set vrp_interval to record_field(vrp_plan, "interval_ms")
+        if is_finite_number(vrp_interval) is no or vrp_interval <= 0 or vrp_interval > MAX_INTERVAL_MS then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vrp_plan, "timeout_ms"), 1, MAX_TIMEOUT_MS) is no then
+            give back no
+        end
+        if is_finite_whole_in_range(record_field(vrp_plan, "workers"), 1, MAX_WORKERS) is no then
+            give back no
+        end
+        set vrp_method to record_field(vrp_plan, "method")
+        if is_text(vrp_method) is no or safe_text_bytes(vrp_method, 16) is no then
+            give back no
+        end
+        if vrp_method is not normalize_method(vrp_method) or valid_method(vrp_method) is no then
+            give back no
+        end
+        set vrp_url to record_field(vrp_plan, "url")
+        if is_text(vrp_url) is no or safe_text_bytes(vrp_url, MAX_URL_LENGTH) is no then
+            give back no
+        end
+        if vrp_url is not "" and is_supported_url(vrp_url) is no then
+            give back no
+        end
+        set vrp_body to record_field(vrp_plan, "body")
+        if is_text(vrp_body) is no or safe_text_bytes(vrp_body, MAX_BODY_BYTES) is no then
+            give back no
+        end
+        if valid_headers(record_field(vrp_plan, "headers")) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to validate_replay_report(vrr_report)
+        if is_record(vrr_report) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to encode_binary_unchecked(enc_plan, enc_results, enc_report)
+        set enc_core to {
+            version: REPLAY_FORMAT_VERSION,
+            plan: enc_plan,
+            results: enc_results,
+            report: enc_report
+        }
+        set enc_payload to {
+            magic: BINARY_MAGIC,
+            version: REPLAY_FORMAT_VERSION,
+            plan: enc_plan,
+            results: enc_results,
+            report: enc_report,
+            integrity: replay_integrity_for(enc_core)
+        }
+        give back BINARY_MAGIC + "\n" + json.stringify(enc_payload)
+    end
+
+    to encode_binary(enc_plan, enc_results, enc_report)
+        // Validate schema and aggregate byte budgets before any serialization
+        // or MAC computation so hostile inputs cannot amplify memory/CPU.
+        if validate_replay_plan(enc_plan) is no then
+            give back ""
+        end
+        if validate_replay_results(enc_results) is no then
+            give back ""
+        end
+        if validate_replay_report(enc_report) is no then
+            give back ""
+        end
+        set enc_text to encode_binary_unchecked(enc_plan, enc_results, enc_report)
+        if length(enc_text) > MAX_REPLAY_BYTES then
+            give back ""
+        end
+        if length(bytes_from_text(enc_text)) > MAX_REPLAY_BYTES then
+            give back ""
+        end
+        give back enc_text
+    end
+
+    to decode_binary(dec_text)
+        if is_text(dec_text) is no then
+            give back {ok: no, message: "binary payload must be text/bytes"}
+        end
+        if length(dec_text) > MAX_REPLAY_BYTES then
+            give back {ok: no, message: "binary payload is too large"}
+        end
+        if length(bytes_from_text(dec_text)) > MAX_REPLAY_BYTES then
+            give back {ok: no, message: "binary payload is too large"}
+        end
+        if starts_with(dec_text, BINARY_MAGIC + "\n") is no then
+            give back {ok: no, message: "invalid binary magic"}
+        end
+        set dec_json to text.slice(dec_text, length(BINARY_MAGIC) + 1, length(dec_text) - (length(BINARY_MAGIC) + 1))
+        try
+            set dec_payload to json.parse(dec_json)
+            if is_record(dec_payload) is no then
+                give back {ok: no, message: "invalid binary payload"}
+            end
+            set dec_required to ["magic", "version", "plan", "results", "report", "integrity"]
+            if has_required_fields(dec_payload, dec_required) is no then
+                give back {ok: no, message: "missing required binary fields"}
+            end
+            set dec_magic to field_or(dec_payload, "magic", "")
+            if dec_magic is not BINARY_MAGIC then
+                give back {ok: no, message: "invalid binary payload magic"}
+            end
+            set dec_version to field_or(dec_payload, "version", nothing)
+            if is_finite_whole_in_range(dec_version, REPLAY_FORMAT_VERSION, REPLAY_FORMAT_VERSION) is no then
+                give back {ok: no, message: "unsupported binary version"}
+            end
+            set dec_integrity to field_or(dec_payload, "integrity", nothing)
+            if is_text(dec_integrity) is no then
+                give back {ok: no, message: "invalid binary integrity"}
+            end
+            if length(dec_integrity) is not 76 or starts_with(dec_integrity, "hmac-sha256:") is no then
+                give back {ok: no, message: "invalid binary integrity"}
+            end
+            if regex.is_match(text.slice(dec_integrity, 12, 64), "^[0-9a-f]+$") is no then
+                give back {ok: no, message: "invalid binary integrity"}
+            end
+            set dec_plan to field_or(dec_payload, "plan", nothing)
+            set dec_results to field_or(dec_payload, "results", nothing)
+            set dec_report to field_or(dec_payload, "report", nothing)
+            set dec_core to {
+                version: dec_version,
+                plan: dec_plan,
+                results: dec_results,
+                report: dec_report
+            }
+            set dec_expected to replay_integrity_for(dec_core)
+            if constant_time_text_equal(dec_integrity, dec_expected) is no then
+                give back {ok: no, message: "binary integrity check failed"}
+            end
+            if validate_replay_results(dec_results) is no then
+                give back {ok: no, message: "invalid binary results"}
+            end
+            if validate_replay_plan(dec_plan) is no then
+                give back {ok: no, message: "invalid binary plan"}
+            end
+            if validate_replay_report(dec_report) is no then
+                give back {ok: no, message: "invalid binary report"}
+            end
+            give back {ok: yes, payload: dec_payload, plan: dec_plan, results: dec_results, report: dec_report}
+        catch error of Error dec_problem
+            give back {ok: no, message: "invalid binary json: " + safe_message_text(dec_problem.message)}
+        end
+    end
+
+    to seam_flag(sf_seams, sf_key)
+        give back field_or(sf_seams, sf_key, no) is yes
+    end
+
+    to write_binary_results_with_seams(wb_path, wb_plan, wb_results, wb_report, wb_seams)
+        if valid_results_path(wb_path) is no then
+            give back {ok: no, message: "results path is required and must be safe"}
+        end
+        if validate_replay_plan(wb_plan) is no then
+            give back {ok: no, message: "invalid results plan"}
+        end
+        if validate_replay_results(wb_results) is no then
+            give back {ok: no, message: "invalid results samples"}
+        end
+        if validate_replay_report(wb_report) is no then
+            give back {ok: no, message: "invalid results report"}
+        end
+        if path_has_symlink_component(wb_path) is yes or path_appears_symlink(wb_path) is yes then
+            give back {ok: no, message: "unsafe results path: refuses symlink"}
+        end
+        set wb_target_meta to nothing
+        try
+            set wb_target_meta to path.lstat(wb_path)
+        catch error of Error wb_target_missing
+            set wb_target_meta to nothing
+        end
+        if is_record(wb_target_meta) then
+            if field_or(wb_target_meta, "is_symlink", no) is yes or field_or(wb_target_meta, "kind", "") is "symlink" then
+                give back {ok: no, message: "unsafe results path: refuses symlink"}
+            end
+            if field_or(wb_target_meta, "kind", "file") is not "file" then
+                give back {ok: no, message: "unsafe results path: destination is not a regular file"}
+            end
+        end
+        set wb_text to encode_binary_unchecked(wb_plan, wb_results, wb_report)
+        if wb_text is "" then
+            give back {ok: no, message: "invalid results payload"}
+        end
+        if length(wb_text) > MAX_REPLAY_BYTES then
+            give back {ok: no, message: "results payload is too large"}
+        end
+        if length(bytes_from_text(wb_text)) > MAX_REPLAY_BYTES then
+            give back {ok: no, message: "results payload is too large"}
+        end
+        if seam_flag(wb_seams, "fail_create") then
+            give back {ok: no, message: "cannot write results: simulated stage failure"}
+        end
+        set wb_temp to ""
+        set wb_collision_path to ""
+        set wb_attempts to 0
+        while wb_attempts < 8 and wb_temp is ""
+            set wb_candidate to unique_temp_path(wb_path)
+            if wb_candidate is "" then
+                set wb_attempts to 8
+            else if path_appears_symlink(wb_candidate) is yes then
+                set wb_attempts to wb_attempts + 1
+            else
+                if wb_attempts is 0 and seam_flag(wb_seams, "force_collision_once") and wb_collision_path is "" then
+                    try
+                        if files.create_exclusive(wb_candidate, "collision") is yes then
+                            set wb_collision_path to wb_candidate
+                        end
+                    catch error of Error wb_collision_problem
+                        set wb_collision_path to ""
+                    end
+                end
+                set wb_created to no
+                try
+                    set wb_created to files.create_exclusive(wb_candidate, wb_text)
+                catch error of Error wb_create_problem
+                    give back {ok: no, message: "cannot write results: " + safe_message_text(wb_create_problem.message), collision_path: wb_collision_path}
+                end
+                if wb_created is yes then
+                    set wb_temp to wb_candidate
+                else
+                    set wb_attempts to wb_attempts + 1
+                end
+            end
+        end
+        if wb_temp is "" then
+            give back {ok: no, message: "cannot create exclusive results temporary file", collision_path: wb_collision_path}
+        end
+        // Read-back verifies the staged bytes before exposing them.
+        set wb_stage_ok to no
+        try
+            if files.read(wb_temp) is wb_text then
+                set wb_stage_ok to yes
+            end
+        catch error of Error wb_stage_problem
+            set wb_stage_ok to no
+        end
+        if seam_flag(wb_seams, "fail_stage_verify") then
+            set wb_stage_ok to no
+        end
+        if wb_stage_ok is no then
+            remove_quiet(wb_temp)
+            give back {ok: no, message: "cannot verify staged results temporary file"}
+        end
+        if path_has_symlink_component(wb_path) is yes or path_appears_symlink(wb_path) is yes then
+            remove_quiet(wb_temp)
+            give back {ok: no, message: "unsafe results path: refuses symlink"}
+        end
+        if seam_flag(wb_seams, "fail_rename") then
+            remove_quiet(wb_temp)
+            give back {ok: no, message: "cannot write results: simulated rename failure"}
+        end
+        try
+            files.rename(wb_temp, wb_path)
+        catch error of Error wb_rename_problem
+            remove_quiet(wb_temp)
+            give back {ok: no, message: "cannot write results: " + safe_message_text(wb_rename_problem.message)}
+        end
+        set wb_post_ok to no
+        try
+            if files.read(wb_path) is wb_text then
+                set wb_post_ok to yes
+            end
+        catch error of Error wb_post_problem
+            set wb_post_ok to no
+        end
+        if seam_flag(wb_seams, "fail_post_verify") then
+            set wb_post_ok to no
+        end
+        if wb_post_ok is no then
+            remove_quiet(wb_path)
+            give back {ok: no, message: "post-write verification failed for results"}
+        end
+        give back {ok: yes, path: wb_path, bytes: length(bytes_from_text(wb_text)), collision_path: wb_collision_path}
+    end
+
+    to write_binary_results(wb_path, wb_plan, wb_results, wb_report)
+        give back write_binary_results_with_seams(wb_path, wb_plan, wb_results, wb_report, {})
+    end
+
+    to read_binary_results(rb_path)
+        if valid_results_path(rb_path) is no then
+            give back {ok: no, message: "results path is required and must be safe"}
+        end
+        if path_has_symlink_component(rb_path) is yes or path_appears_symlink(rb_path) is yes then
+            give back {ok: no, message: "unsafe results path: refuses symlink"}
+        end
+        set rb_meta to nothing
+        try
+            set rb_meta to path.lstat(rb_path)
+        catch error of Error rb_stat_problem
+            give back {ok: no, message: "cannot read results: " + safe_message_text(rb_stat_problem.message)}
+        end
+        if is_record(rb_meta) is no then
+            give back {ok: no, message: "cannot read results: invalid file metadata"}
+        end
+        if field_or(rb_meta, "is_symlink", no) is yes or field_or(rb_meta, "kind", "file") is not "file" then
+            give back {ok: no, message: "unsafe results path: not a regular file"}
+        end
+        if record_has(rb_meta, "size") is no then
+            give back {ok: no, message: "cannot read results: file size unavailable"}
+        end
+        set rb_size to record_field(rb_meta, "size")
+        if is_finite_number(rb_size) is no or rb_size < 0 then
+            give back {ok: no, message: "cannot read results: invalid file size"}
+        end
+        if rb_size > MAX_REPLAY_BYTES then
+            give back {ok: no, message: "results file is too large"}
+        end
+        set rb_text to ""
+        try
+            set rb_text to files.read(rb_path)
+        catch error of Error rb_problem
+            give back {ok: no, message: "cannot read results: " + safe_message_text(rb_problem.message)}
+        end
+        if length(rb_text) > MAX_REPLAY_BYTES or length(bytes_from_text(rb_text)) > MAX_REPLAY_BYTES then
+            give back {ok: no, message: "results file is too large"}
+        end
+        if path_appears_symlink(rb_path) is yes then
+            give back {ok: no, message: "unsafe results path: refuses symlink"}
+        end
+        // Re-stat after reading to reject a path replaced mid-read.
+        set rb_post_meta to nothing
+        try
+            set rb_post_meta to path.lstat(rb_path)
+        catch error of Error rb_post_problem
+            give back {ok: no, message: "cannot verify results after read"}
+        end
+        if is_record(rb_post_meta) is no then
+            give back {ok: no, message: "cannot verify results after read"}
+        end
+        if field_or(rb_post_meta, "is_symlink", no) is yes or field_or(rb_post_meta, "kind", "file") is not "file" then
+            give back {ok: no, message: "unsafe results path: not a regular file"}
+        end
+        if record_has(rb_post_meta, "size") is yes then
+            set rb_post_size to record_field(rb_post_meta, "size")
+            if is_finite_number(rb_post_size) is no or rb_post_size is not rb_size then
+                give back {ok: no, message: "results file changed while reading"}
+            end
+        end
+        if length(bytes_from_text(rb_text)) is not rb_size then
+            give back {ok: no, message: "results file changed while reading"}
+        end
+        give back decode_binary(rb_text)
+    end
+
+    // ---- reporters -----------------------------------------------------------
+    to status_counts_text(sc_counts)
+        set sc_parts to []
+        if is_list(sc_counts) then
+            for each sc_item in sc_counts
+                if is_record(sc_item) then
+                    set sc_key to safe_message_text(field_or(sc_item, "key", ""))
+                    set sc_count to nonnegative_int_or(field_or(sc_item, "count", 0), 0)
+                    set sc_parts to push(sc_parts, sc_key + "=" + to_text(sc_count))
+                end
+            end
+        end
+        give back text.join(sc_parts, ", ")
+    end
+
+    to render_text_report(rt_report)
+        set rt_count to nonnegative_int_or(field_or(rt_report, "count", 0), 0)
+        set rt_rate to finite_or(field_or(rt_report, "actual_rate", 0), 0)
+        set rt_duration to finite_or(field_or(rt_report, "duration_ms", 0), 0)
+        set rt_ratio to finite_or(field_or(rt_report, "success_ratio", 0), 0)
+        set rt_success to nonnegative_int_or(field_or(rt_report, "success", 0), 0)
+        set rt_errors to nonnegative_int_or(field_or(rt_report, "errors", 0), 0)
+        set rt_bytes_in to nonnegative_int_or(field_or(rt_report, "bytes_in_total", 0), 0)
+        set rt_bytes_out to nonnegative_int_or(field_or(rt_report, "bytes_out_total", 0), 0)
+        set rt_min to finite_or(field_or(rt_report, "latency_min_ms", 0), 0)
+        set rt_mean to finite_or(field_or(rt_report, "latency_mean_ms", 0), 0)
+        set rt_p50 to finite_or(field_or(rt_report, "latency_p50_ms", 0), 0)
+        set rt_p90 to finite_or(field_or(rt_report, "latency_p90_ms", 0), 0)
+        set rt_p95 to finite_or(field_or(rt_report, "latency_p95_ms", 0), 0)
+        set rt_p99 to finite_or(field_or(rt_report, "latency_p99_ms", 0), 0)
+        set rt_max to finite_or(field_or(rt_report, "latency_max_ms", 0), 0)
+        set rt_lines to []
+        set rt_lines to push(rt_lines, "Requests      " + to_text(rt_count))
+        set rt_lines to push(rt_lines, "Rate          " + format_number(rt_rate, 3) + "/s")
+        set rt_lines to push(rt_lines, "Duration      " + format_number(rt_duration, 3) + "ms")
+        set rt_lines to push(rt_lines, "Success       " + format_number(rt_ratio * 100, 2) + "%")
+        set rt_lines to push(rt_lines, "SuccessCount  " + to_text(rt_success))
+        set rt_lines to push(rt_lines, "ErrorCount    " + to_text(rt_errors))
+        set rt_lines to push(rt_lines, "BytesIn       " + to_text(rt_bytes_in))
+        set rt_lines to push(rt_lines, "BytesOut      " + to_text(rt_bytes_out))
+        set rt_lines to push(rt_lines, "Latencies")
+        set rt_lines to push(rt_lines, "  min   " + format_number(rt_min, 3) + "ms")
+        set rt_lines to push(rt_lines, "  mean  " + format_number(rt_mean, 3) + "ms")
+        set rt_lines to push(rt_lines, "  p50   " + format_number(rt_p50, 3) + "ms")
+        set rt_lines to push(rt_lines, "  p90   " + format_number(rt_p90, 3) + "ms")
+        set rt_lines to push(rt_lines, "  p95   " + format_number(rt_p95, 3) + "ms")
+        set rt_lines to push(rt_lines, "  p99   " + format_number(rt_p99, 3) + "ms")
+        set rt_lines to push(rt_lines, "  max   " + format_number(rt_max, 3) + "ms")
+        set rt_lines to push(rt_lines, "StatusCodes   " + status_counts_text(field_or(rt_report, "status_counts", [])))
+        if field_or(rt_report, "stopped", no) is yes then
+            set rt_lines to push(rt_lines, "Stopped       true")
+        end
+        give back text.join(rt_lines, "\n") + "\n"
+    end
+
+    to json_safe_report(jr_report)
+        // Build a record with stable field names for JSON export.
+        set jr_codes to []
+        set jr_status_raw to field_or(jr_report, "status_counts", [])
+        if is_list(jr_status_raw) then
+            for each jr_sc in jr_status_raw
+                if is_record(jr_sc) then
+                    set jr_codes to push(jr_codes, {
+                        code: safe_message_text(field_or(jr_sc, "key", "")),
+                        count: nonnegative_int_or(field_or(jr_sc, "count", 0), 0)
+                    })
+                end
+            end
+        end
+        set jr_hist_raw to field_or(jr_report, "histogram", {})
+        set jr_buckets_ms to field_or(jr_hist_raw, "buckets_ms", [])
+        set jr_counts to field_or(jr_hist_raw, "counts", [])
+        if is_list(jr_buckets_ms) is no then
+            set jr_buckets_ms to []
+        end
+        if is_list(jr_counts) is no then
+            set jr_counts to []
+        end
+        set jr_buckets to []
+        set jr_i to 0
+        while jr_i < length(jr_buckets_ms)
+            set jr_bucket_count to 0
+            if jr_i < length(jr_counts) then
+                set jr_bucket_count to nonnegative_int_or(jr_counts[jr_i], 0)
+            end
+            set jr_buckets to push(jr_buckets, {
+                le_ms: finite_or(jr_buckets_ms[jr_i], 0),
+                count: jr_bucket_count
+            })
+            set jr_i to jr_i + 1
+        end
+        give back {
+            target: truncate_bytes_text(safe_message_text(field_or(jr_report, "target", "")), MAX_URL_LENGTH),
+            method: normalize_method(field_or(jr_report, "method", "GET")),
+            rate: finite_or(field_or(jr_report, "rate", 0), 0),
+            requested_total: nonnegative_int_or(field_or(jr_report, "requested_total", 0), 0),
+            count: nonnegative_int_or(field_or(jr_report, "count", 0), 0),
+            success: nonnegative_int_or(field_or(jr_report, "success", 0), 0),
+            errors: nonnegative_int_or(field_or(jr_report, "errors", 0), 0),
+            success_ratio: finite_or(field_or(jr_report, "success_ratio", 0), 0),
+            bytes_in_total: nonnegative_int_or(field_or(jr_report, "bytes_in_total", 0), 0),
+            bytes_out_total: nonnegative_int_or(field_or(jr_report, "bytes_out_total", 0), 0),
+            latencies_ms: {
+                min: finite_or(field_or(jr_report, "latency_min_ms", 0), 0),
+                mean: finite_or(field_or(jr_report, "latency_mean_ms", 0), 0),
+                p50: finite_or(field_or(jr_report, "latency_p50_ms", 0), 0),
+                p90: finite_or(field_or(jr_report, "latency_p90_ms", 0), 0),
+                p95: finite_or(field_or(jr_report, "latency_p95_ms", 0), 0),
+                p99: finite_or(field_or(jr_report, "latency_p99_ms", 0), 0),
+                max: finite_or(field_or(jr_report, "latency_max_ms", 0), 0)
+            },
+            actual_rate: finite_or(field_or(jr_report, "actual_rate", 0), 0),
+            duration_ms: finite_or(field_or(jr_report, "duration_ms", 0), 0),
+            stopped: field_or(jr_report, "stopped", no) is yes,
+            status_codes: jr_codes,
+            histogram: jr_buckets,
+            histogram_overflow: nonnegative_int_or(field_or(jr_hist_raw, "overflow", 0), 0)
+        }
+    end
+
+    to render_json_report(rj_report)
+        give back json.stringify(json_safe_report(rj_report))
+    end
+
+    to csv_escape(ce_value)
+        set ce_text to to_text(ce_value)
+        set ce_guard to no
+        if length(ce_text) > 0 then
+            set ce_first to text.slice(ce_text, 0, 1)
+            if ce_first is "=" or ce_first is "@" then
+                set ce_guard to yes
+            end
+            if ce_first is "\t" or ce_first is "\r" then
+                set ce_guard to yes
+            end
+            // A leading +/- is safe only when the whole value is a number;
+            // otherwise it is a spreadsheet formula prefix.
+            if (ce_first is "+" or ce_first is "-") and is_numeric_text(ce_text) is no then
+                set ce_guard to yes
+            end
+        end
+        // Strip NUL and replace every remaining control/ESC/format byte with
+        // a space so terminal or spreadsheet consumers cannot be injected.
+        set ce_clean to ""
+        set ce_i to 0
+        while ce_i < length(ce_text)
+            set ce_ch to text.slice(ce_text, ce_i, 1)
+            set ce_code to char_codepoint(ce_ch)
+            if ce_code is 0 then
+                set ce_clean to ce_clean
+            else if is_unsafe_text_codepoint(ce_code) then
+                set ce_clean to ce_clean + " "
+            else
+                set ce_clean to ce_clean + ce_ch
+            end
+            set ce_i to ce_i + 1
+        end
+        set ce_text to ce_clean
+        if ce_guard then
+            set ce_text to "'" + ce_text
+        end
+        if text.contains(ce_text, ",") or text.contains(ce_text, "\"") then
+            set ce_escaped to text.replace(ce_text, "\"", "\"\"")
+            give back "\"" + ce_escaped + "\""
+        end
+        give back ce_text
+    end
+
+    to render_csv_report(rc_report)
+        set rc_lines to []
+        set rc_lines to push(rc_lines, "count,rate,success_ratio,errors,bytes_in,bytes_out,min_ms,mean_ms,p50_ms,p90_ms,p95_ms,p99_ms,max_ms")
+        set rc_row to []
+        set rc_row to push(rc_row, csv_escape(nonnegative_int_or(field_or(rc_report, "count", 0), 0)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "actual_rate", 0), 0), 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "success_ratio", 0), 0), 6)))
+        set rc_row to push(rc_row, csv_escape(nonnegative_int_or(field_or(rc_report, "errors", 0), 0)))
+        set rc_row to push(rc_row, csv_escape(nonnegative_int_or(field_or(rc_report, "bytes_in_total", 0), 0)))
+        set rc_row to push(rc_row, csv_escape(nonnegative_int_or(field_or(rc_report, "bytes_out_total", 0), 0)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "latency_min_ms", 0), 0), 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "latency_mean_ms", 0), 0), 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "latency_p50_ms", 0), 0), 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "latency_p90_ms", 0), 0), 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "latency_p95_ms", 0), 0), 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "latency_p99_ms", 0), 0), 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(finite_or(field_or(rc_report, "latency_max_ms", 0), 0), 6)))
+        set rc_lines to push(rc_lines, text.join(rc_row, ","))
+        give back text.join(rc_lines, "\n") + "\n"
+    end
+
+    to render_report(rr_report, rr_format)
+        if rr_format is "json" then
+            give back render_json_report(rr_report)
+        end
+        if rr_format is "csv" then
+            give back render_csv_report(rr_report)
+        end
+        give back render_text_report(rr_report)
+    end
+
+    // ---- dry-run / plan rendering --------------------------------------------
+    to render_plan(rp_plan)
+        set rp_method to normalize_method(field_or(rp_plan, "method", "GET"))
+        if valid_method(rp_method) is no then
+            set rp_method to "GET"
+        end
+        set rp_url to truncate_bytes_text(safe_message_text(field_or(rp_plan, "url", "")), MAX_URL_LENGTH)
+        set rp_rate to finite_or(field_or(rp_plan, "rate", DEFAULT_RATE), DEFAULT_RATE)
+        set rp_duration to finite_or(field_or(rp_plan, "duration_seconds", DEFAULT_DURATION_SECONDS), DEFAULT_DURATION_SECONDS)
+        set rp_total to nonnegative_int_or(field_or(rp_plan, "total", 0), 0)
+        set rp_interval to finite_or(field_or(rp_plan, "interval_ms", 0), 0)
+        set rp_timeout to nonnegative_int_or(field_or(rp_plan, "timeout_ms", 0), 0)
+        set rp_workers to nonnegative_int_or(field_or(rp_plan, "workers", 0), 0)
+        set rp_lines to []
+        set rp_lines to push(rp_lines, "Attack Plan")
+        set rp_lines to push(rp_lines, "  method:    " + rp_method)
+        set rp_lines to push(rp_lines, "  url:       " + rp_url)
+        set rp_lines to push(rp_lines, "  rate:      " + format_number(rp_rate, 3) + "/s")
+        set rp_lines to push(rp_lines, "  duration:  " + format_number(rp_duration, 3) + "s")
+        set rp_lines to push(rp_lines, "  total:     " + to_text(rp_total))
+        set rp_lines to push(rp_lines, "  interval:  " + format_number(rp_interval, 3) + "ms")
+        set rp_lines to push(rp_lines, "  timeout:   " + to_text(rp_timeout) + "ms")
+        set rp_lines to push(rp_lines, "  workers:   " + to_text(rp_workers))
+        give back text.join(rp_lines, "\n") + "\n"
+    end
+
     to report_from_decoded(rd_decoded)
-        if is_record(rd_decoded) is no or rd_decoded.report is nothing then
+        if is_record(rd_decoded) is no then
             give back nothing
         end
-        if is_list(rd_decoded.results) is no then
+        set rd_report_raw to field_or(rd_decoded, "report", nothing)
+        if rd_report_raw is nothing then
             give back nothing
         end
-        // Rebuild report from results to guarantee correctness/counts.
-        set rd_plan_raw to rd_decoded.plan
-        set rd_default_plan to {rate: 1, duration_seconds: 0, total: length(rd_decoded.results), interval_ms: 1000, timeout_ms: 0, workers: 1, method: "GET", url: "", body: "", headers: []}
+        if is_record(rd_report_raw) is no then
+            give back nothing
+        end
+        set rd_results_raw to field_or(rd_decoded, "results", nothing)
+        if is_list(rd_results_raw) is no then
+            give back nothing
+        end
+        set rd_plan_raw to field_or(rd_decoded, "plan", nothing)
+        set rd_default_plan to {rate: 1, duration_seconds: 0, total: length(rd_results_raw), interval_ms: 1000, timeout_ms: 0, workers: 1, method: "GET", url: "", body: "", headers: []}
         set rd_plan to rd_default_plan
         if is_record(rd_plan_raw) then
+            set rd_rate to finite_or(field_or(rd_plan_raw, "rate", rd_default_plan.rate), rd_default_plan.rate)
+            if rd_rate <= 0 then
+                set rd_rate to rd_default_plan.rate
+            end
+            if rd_rate < MIN_RATE then
+                set rd_rate to MIN_RATE
+            end
+            if rd_rate > MAX_RATE then
+                set rd_rate to MAX_RATE
+            end
+            set rd_duration to finite_or(field_or(rd_plan_raw, "duration_seconds", rd_default_plan.duration_seconds), rd_default_plan.duration_seconds)
+            if rd_duration < 0 then
+                set rd_duration to 0
+            end
+            if rd_duration > MAX_DURATION_SECONDS then
+                set rd_duration to MAX_DURATION_SECONDS
+            end
+            set rd_total to nonnegative_int_or(field_or(rd_plan_raw, "total", length(rd_results_raw)), length(rd_results_raw))
+            if rd_total > MAX_RESULTS then
+                set rd_total to MAX_RESULTS
+            end
+            set rd_interval to finite_or(field_or(rd_plan_raw, "interval_ms", rd_default_plan.interval_ms), rd_default_plan.interval_ms)
+            if rd_interval <= 0 then
+                set rd_interval to rd_default_plan.interval_ms
+            end
+            if rd_interval > MAX_INTERVAL_MS then
+                set rd_interval to MAX_INTERVAL_MS
+            end
+            set rd_timeout to nonnegative_int_or(field_or(rd_plan_raw, "timeout_ms", rd_default_plan.timeout_ms), rd_default_plan.timeout_ms)
+            if rd_timeout > MAX_TIMEOUT_MS then
+                set rd_timeout to MAX_TIMEOUT_MS
+            end
+            set rd_workers to nonnegative_int_or(field_or(rd_plan_raw, "workers", 1), 1)
+            if rd_workers < 1 then
+                set rd_workers to 1
+            end
+            if rd_workers > MAX_WORKERS then
+                set rd_workers to MAX_WORKERS
+            end
+            set rd_method to normalize_method(field_or(rd_plan_raw, "method", "GET"))
+            if valid_method(rd_method) is no then
+                set rd_method to "GET"
+            end
+            set rd_headers_raw to field_or(rd_plan_raw, "headers", [])
+            set rd_headers to []
+            if valid_headers(rd_headers_raw) then
+                set rd_headers to rd_headers_raw
+            end
             set rd_plan to {
-                rate: finite_or(field_or(rd_plan_raw, "rate", rd_default_plan.rate), rd_default_plan.rate),
-                duration_seconds: finite_or(field_or(rd_plan_raw, "duration_seconds", rd_default_plan.duration_seconds), rd_default_plan.duration_seconds),
-                total: nonnegative_int_or(field_or(rd_plan_raw, "total", rd_default_plan.total), rd_default_plan.total),
-                interval_ms: finite_or(field_or(rd_plan_raw, "interval_ms", rd_default_plan.interval_ms), rd_default_plan.interval_ms),
-                timeout_ms: finite_or(field_or(rd_plan_raw, "timeout_ms", rd_default_plan.timeout_ms), rd_default_plan.timeout_ms),
-                workers: nonnegative_int_or(field_or(rd_plan_raw, "workers", rd_default_plan.workers), rd_default_plan.workers),
-                method: normalize_method(field_or(rd_plan_raw, "method", rd_default_plan.method)),
-                url: text_or(field_or(rd_plan_raw, "url", rd_default_plan.url), rd_default_plan.url),
-                body: text_or(field_or(rd_plan_raw, "body", rd_default_plan.body), rd_default_plan.body),
-                headers: field_or(rd_plan_raw, "headers", rd_default_plan.headers)
+                rate: rd_rate,
+                duration_seconds: rd_duration,
+                total: rd_total,
+                interval_ms: rd_interval,
+                timeout_ms: rd_timeout,
+                workers: rd_workers,
+                method: rd_method,
+                url: truncate_bytes_text(safe_message_text(field_or(rd_plan_raw, "url", "")), MAX_URL_LENGTH),
+                body: truncate_bytes_text(text_or(field_or(rd_plan_raw, "body", ""), ""), MAX_BODY_BYTES),
+                headers: rd_headers
             }
         end
-        // Normalize results from JSON (maps) into our shape.
+        // Normalize results from JSON (maps) into our shape without trusting
+        // malformed record shapes or unbounded fields.
         set rd_results to []
-        for each rd_r in rd_decoded.results
+        for each rd_r in rd_results_raw
+            set rd_latency to finite_or(field_or(rd_r, "latency_ms", 0), 0)
+            if rd_latency < 0 then
+                set rd_latency to 0
+            end
+            if rd_latency > MAX_LATENCY_MS then
+                set rd_latency to MAX_LATENCY_MS
+            end
+            set rd_code to integer_or(field_or(rd_r, "code", 0), 0)
+            if rd_code < 0 then
+                set rd_code to 0
+            end
+            if rd_code > MAX_CODE then
+                set rd_code to MAX_CODE
+            end
+            set rd_method_item to normalize_method(field_or(rd_r, "method", "GET"))
+            if valid_method(rd_method_item) is no then
+                set rd_method_item to "GET"
+            end
             set rd_item to {
                 seq: nonnegative_int_or(field_or(rd_r, "seq", length(rd_results)), length(rd_results)),
-                timestamp_ms: finite_or(field_or(rd_r, "timestamp_ms", 0), 0),
-                latency_ms: finite_or(field_or(rd_r, "latency_ms", 0), 0),
-                code: integer_or(field_or(rd_r, "code", 0), 0),
-                error: text_or(field_or(rd_r, "error", ""), ""),
+                timestamp_ms: nonnegative_int_or(field_or(rd_r, "timestamp_ms", 0), 0),
+                latency_ms: rd_latency,
+                code: rd_code,
+                error: truncate_bytes_text(safe_message_text(field_or(rd_r, "error", "")), MAX_ERROR_LENGTH),
                 bytes_out: nonnegative_int_or(field_or(rd_r, "bytes_out", 0), 0),
                 bytes_in: nonnegative_int_or(field_or(rd_r, "bytes_in", 0), 0),
-                method: normalize_method(field_or(rd_r, "method", "GET")),
-                url: text_or(field_or(rd_r, "url", ""), ""),
-                body: text_or(field_or(rd_r, "body", ""), ""),
+                method: rd_method_item,
+                url: "",
+                body: "",
                 ok: field_or(rd_r, "ok", no) is yes
             }
             set rd_results to push(rd_results, rd_item)
         end
-        set rd_stopped to no
-        if is_record(rd_decoded.report) then
-            set rd_stopped to field_or(rd_decoded.report, "stopped", no) is yes
-        end
+        set rd_stopped to field_or(rd_report_raw, "stopped", no) is yes
         give back build_report(rd_results, rd_plan, rd_stopped)
     end
 
