@@ -330,16 +330,58 @@ end
 test "usage names every command and the diagram format"
     import VectorCanvas
     set help to VectorCanvas.usage()
-    expect contains(help, "render") to be yes
-    expect contains(help, "svg") to be yes
-    expect contains(help, "init") to be yes
-    expect contains(help, "add") to be yes
-    expect contains(help, "move") to be yes
-    expect contains(help, "rename") to be yes
-    expect contains(help, "remove") to be yes
-    expect contains(help, "connect") to be yes
-    expect contains(help, "disconnect") to be yes
-    expect contains(help, "list") to be yes
+    set commands to [
+        "render", "svg", "init", "add", "move", "resize", "rename",
+        "rename-id", "remove", "connect", "disconnect", "label-edge",
+        "clear", "copy", "list", "title", "duplicate", "validate", "stats",
+        "topo", "backup", "restore", "recover", "lock-status", "snapshot",
+        "snapshots", "restore-snapshot", "diff", "fingerprint", "gc",
+        "version", "help"
+    ]
+    for each command in commands
+        expect contains(help, command) to be yes
+        expect VectorCanvas.command_help(command) is not "" to be yes
+    end
+    set aliases to [
+        "new", "mv", "rm", "del", "delete", "ls", "cat", "show", "check",
+        "export", "relabel", "set-label", "rename-id", "node-id", "reid",
+        "relabel-edge", "edge-label", "order", "toposort", "savepoint",
+        "cleanup", "prune-temp", "history", "snapshot-list", "snap-list",
+        "rollback", "restore-version", "compare", "digest", "checksum"
+    ]
+    for each alias in aliases
+        expect contains(help, alias) to be yes
+        expect VectorCanvas.command_help(alias) is not "" to be yes
+    end
+    expect VectorCanvas.canonical_command("snapshot") to be "snapshot"
+    expect VectorCanvas.canonical_command("savepoint") to be "snapshot"
+    expect VectorCanvas.canonical_command("lock-status") to be "lock-status"
+    expect VectorCanvas.canonical_command("recover") to be "recover"
+    expect VectorCanvas.canonical_command("diff") to be "diff"
+    expect VectorCanvas.canonical_command("compare") to be "diff"
+    expect VectorCanvas.canonical_command("fingerprint") to be "fingerprint"
+    expect VectorCanvas.canonical_command("digest") to be "fingerprint"
+    expect VectorCanvas.canonical_command("checksum") to be "fingerprint"
+    expect VectorCanvas.canonical_command("gc") to be "gc"
+    expect VectorCanvas.canonical_command("cleanup") to be "gc"
+    expect VectorCanvas.canonical_command("prune-temp") to be "gc"
+    expect VectorCanvas.canonical_command("rename-id") to be "rename-id"
+    expect VectorCanvas.canonical_command("node-id") to be "rename-id"
+    expect VectorCanvas.canonical_command("reid") to be "rename-id"
+    expect VectorCanvas.canonical_command("label-edge") to be "label-edge"
+    expect VectorCanvas.canonical_command("relabel-edge") to be "label-edge"
+    expect VectorCanvas.canonical_command("edge-label") to be "label-edge"
+    expect VectorCanvas.canonical_command("snapshots") to be "snapshots"
+    expect VectorCanvas.canonical_command("history") to be "snapshots"
+    expect VectorCanvas.canonical_command("snapshot-list") to be "snapshots"
+    expect VectorCanvas.canonical_command("snap-list") to be "snapshots"
+    expect VectorCanvas.canonical_command("restore-snapshot") to be "restore-snapshot"
+    expect VectorCanvas.canonical_command("rollback") to be "restore-snapshot"
+    expect VectorCanvas.canonical_command("restore-version") to be "restore-snapshot"
+    expect VectorCanvas.canonical_command("recover") to be "recover"
+    expect VectorCanvas.canonical_command("lock-status") to be "lock-status"
+    expect VectorCanvas.canonical_command("diff") to be "diff"
+    expect VectorCanvas.canonical_command("fingerprint") to be "fingerprint"
     expect contains(help, "node <id> <x> <y> <label>") to be yes
 end
 
@@ -359,51 +401,58 @@ test "run edits a file and exports ascii and svg"
     import VectorCanvas
     set path to "tests/vector_canvas_tmp.txt"
     set svg_path to "tests/vector_canvas_tmp.svg"
-    set created to VectorCanvas.run(["init", path, "CLI Flow"])
-    expect created.ok to be yes
-    expect contains(created.output, "Created") to be yes
-    set added to VectorCanvas.run(["add", path, "Start", "0", "0"])
-    expect added.ok to be yes
-    expect contains(added.output, "n1") to be yes
-    set added to VectorCanvas.run(["add", path, "Finish", "20", "8"])
-    expect added.ok to be yes
-    set connected to VectorCanvas.run(["connect", path, "n1", "n2", "go"])
-    expect connected.ok to be yes
-    expect contains(connected.output, "e1") to be yes
-    set listed to VectorCanvas.run(["list", path])
-    expect listed.ok to be yes
-    expect contains(listed.output, "CLI Flow") to be yes
-    expect contains(listed.output, "Start") to be yes
-    expect contains(listed.output, "->") to be yes
-    set rendered to VectorCanvas.run(["render", path])
-    expect rendered.ok to be yes
-    expect contains(rendered.output, "| Start |") to be yes
-    expect contains(rendered.output, "| Finish |") to be yes
-    expect contains(rendered.output, ">") to be yes
-    set exported to VectorCanvas.run(["svg", path, svg_path])
-    expect exported.ok to be yes
-    expect files.exists(svg_path) to be yes
-    set markup to files.read(svg_path)
-    expect contains(markup, "<svg") to be yes
-    expect contains(markup, "CLI") to be no
-    expect contains(markup, "Start") to be yes
-    set moved to VectorCanvas.run(["move", path, "n1", "2", "2"])
-    expect moved.ok to be yes
-    set renamed to VectorCanvas.run(["rename", path, "n1", "Begin Here"])
-    expect renamed.ok to be yes
-    set loaded to VectorCanvas.load_document(path)
-    expect loaded.ok to be yes
-    expect loaded.doc.nodes[0].x to be 2
-    expect loaded.doc.nodes[0].label to be "Begin Here"
-    set removed to VectorCanvas.run(["remove", path, "n1"])
-    expect removed.ok to be yes
-    set after to VectorCanvas.load_document(path)
-    expect length(after.doc.nodes) to be 1
-    expect length(after.doc.edges) to be 0
-    set disconnected to VectorCanvas.run(["disconnect", path, "e1"])
-    expect disconnected.ok to be no
-    files.delete(path)
-    files.delete(svg_path)
+    try
+        set created to VectorCanvas.run(["init", path, "CLI Flow"])
+        expect created.ok to be yes
+        expect contains(created.output, "Created") to be yes
+        set added to VectorCanvas.run(["add", path, "Start", "0", "0"])
+        expect added.ok to be yes
+        expect contains(added.output, "n1") to be yes
+        set added to VectorCanvas.run(["add", path, "Finish", "20", "8"])
+        expect added.ok to be yes
+        set connected to VectorCanvas.run(["connect", path, "n1", "n2", "go"])
+        expect connected.ok to be yes
+        expect contains(connected.output, "e1") to be yes
+        set listed to VectorCanvas.run(["list", path])
+        expect listed.ok to be yes
+        expect contains(listed.output, "CLI Flow") to be yes
+        expect contains(listed.output, "Start") to be yes
+        expect contains(listed.output, "->") to be yes
+        set rendered to VectorCanvas.run(["render", path])
+        expect rendered.ok to be yes
+        expect contains(rendered.output, "| Start |") to be yes
+        expect contains(rendered.output, "| Finish |") to be yes
+        expect contains(rendered.output, ">") to be yes
+        set exported to VectorCanvas.run(["svg", path, svg_path])
+        expect exported.ok to be yes
+        expect files.exists(svg_path) to be yes
+        set markup to files.read(svg_path)
+        expect contains(markup, "<svg") to be yes
+        expect contains(markup, "CLI") to be no
+        expect contains(markup, "Start") to be yes
+        set moved to VectorCanvas.run(["move", path, "n1", "2", "2"])
+        expect moved.ok to be yes
+        set renamed to VectorCanvas.run(["rename", path, "n1", "Begin Here"])
+        expect renamed.ok to be yes
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect loaded.doc.nodes[0].x to be 2
+        expect loaded.doc.nodes[0].label to be "Begin Here"
+        set removed to VectorCanvas.run(["remove", path, "n1"])
+        expect removed.ok to be yes
+        set after to VectorCanvas.load_document(path)
+        expect length(after.doc.nodes) to be 1
+        expect length(after.doc.edges) to be 0
+        set disconnected to VectorCanvas.run(["disconnect", path, "e1"])
+        expect disconnected.ok to be no
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+        if files.exists(svg_path) then
+            files.delete(svg_path)
+        end
+    end
 end
 
 test "run reports unknown node and edge ids"

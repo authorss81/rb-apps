@@ -60,16 +60,16 @@ test "node and edge limits stop unbounded growth"
 
 end
 
-test "duplicate node ids are rejected with a warning and keep the first definition"
+test "duplicate node ids are rejected with a warning and keep the last definition"
     import VectorCanvas
     set report to VectorCanvas.parse_report("title T\nnode a 0 0 First\nnode a 9 9 Second\nedge a a loop\n")
     expect length(report.doc.nodes) to be 1
-    expect report.doc.nodes[0].label to be "First"
-    expect report.doc.nodes[0].x to be 0
+    expect report.doc.nodes[0].label to be "Second"
+    expect report.doc.nodes[0].x to be 9
     expect contains(text.join(report.warnings, " | "), "duplicate node id a") to be yes
     expect length(report.doc.edges) to be 1
     expect VectorCanvas.validate_document(report.doc) to be []
-    expect VectorCanvas.parse("title T\nnode a 0 0 One\nnode a 0 0 Two\n").nodes[0].label to be "One"
+    expect VectorCanvas.parse("title T\nnode a 0 0 One\nnode a 0 0 Two\n").nodes[0].label to be "Two"
 
 end
 
@@ -608,9 +608,9 @@ test "lock staleness and direct CLI helpers report edge cases"
     files.write(path, json.stringify({pid: 0, session: "zero", epoch: 0, app: "vector_canvas", version: "0.2.0"}))
     expect VectorCanvas.lock_stale(path, "/proc") to be yes
     files.write(path, json.stringify({pid: 0, session: "zero", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
-    expect VectorCanvas.lock_stale(path, "/proc") to be no
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
     if pid > 0 then
-        files.write(path, json.stringify({pid: pid, session: "live", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+        files.write(path, json.stringify({pid: pid, session: "live", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: VectorCanvas.vc_proc_start_token(pid, "/proc"), nonce: VectorCanvas.vc_secure_token()}))
         expect VectorCanvas.lock_stale(path, "/proc") to be no
     end
     files.write(path, json.stringify({pid: 999999, session: "dead", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))

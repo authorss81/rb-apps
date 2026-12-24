@@ -1,0 +1,365 @@
+// Vector Canvas Slice 2 review hardening tests.
+//
+// Covers the previously untested public helpers and deterministic regressions
+// for real edge cases: symlinked parent lock reclamation, traversal suffixes
+// in temporary paths, short degenerate boxes, fractional lock epochs, and
+// geometry preservation when duplicating resized nodes.
+
+test "review predicates and path helpers handle blank malformed and missing inputs"
+    import VectorCanvas
+    expect VectorCanvas.vc_report_is_blank(nothing) to be yes
+    expect VectorCanvas.vc_report_is_blank({recognized: 0}) to be yes
+    expect VectorCanvas.vc_report_is_blank({recognized: 1}) to be no
+    expect VectorCanvas.vc_report_is_blank({recognized: "bad"}) to be yes
+    expect VectorCanvas.vc_report_is_blank({content: 5}) to be yes
+
+    set path to "tests/.vc_final_review_blank.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    try
+        expect VectorCanvas.vc_text_is_blank_diagram(path) to be yes
+        files.write(path, "")
+        expect VectorCanvas.vc_text_is_blank_diagram(path) to be yes
+        files.write(path, "# comment only\n\n   \n")
+        expect VectorCanvas.vc_text_is_blank_diagram(path) to be yes
+        files.write(path, "title Real\n")
+        expect VectorCanvas.vc_text_is_blank_diagram(path) to be no
+        expect VectorCanvas.vc_text_is_blank_diagram("tests") to be yes
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+
+    expect VectorCanvas.vc_realpath_safe("") to be ""
+    expect VectorCanvas.vc_realpath_safe(nothing) to be ""
+    expect VectorCanvas.vc_realpath_safe(5) to be ""
+    expect VectorCanvas.vc_realpath_safe("tests/.vc_final_review_absent") to be ""
+    set tests_real to VectorCanvas.vc_realpath_safe("tests")
+    expect tests_real is not "" to be yes
+    expect VectorCanvas.vc_real_parent_safe("tests/.vc_final_review_absent") to be tests_real
+    expect VectorCanvas.vc_real_parent_safe("file.txt") to be VectorCanvas.vc_realpath_safe(".")
+    expect VectorCanvas.vc_real_parent_safe("") to be ""
+    expect VectorCanvas.vc_real_parent_safe(nothing) to be ""
+end
+
+test "lock owner validation rejects forged fractional and malformed payloads"
+    import VectorCanvas
+    set valid_nonce to VectorCanvas.vc_secure_token()
+    set valid to {app: "vector_canvas", pid: 123, session: "owner", epoch: 1700000000, proc_start: "99", nonce: valid_nonce}
+    expect VectorCanvas.vc_lock_owner_valid(valid) to be yes
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 123, session: "owner", epoch: 1700000000, proc_start: "99"}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 123, session: "owner", epoch: 1700000000}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 0, session: "legacy", epoch: 1}) to be no
+    expect VectorCanvas.vc_lock_owner_valid(nothing) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "other", pid: 123, session: "owner", epoch: 1}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: "123", session: "owner", epoch: 1}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 1, session: "init", epoch: 1}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: -1, session: "owner", epoch: 1}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 1.5, session: "owner", epoch: 1}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 123, session: "   ", epoch: 1}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 123, session: "owner", epoch: 0}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 123, session: "owner", epoch: "bad"}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 123, session: "owner", epoch: 1.5}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 123, session: "owner", epoch: 1, proc_start: 5}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 123, session: "owner", epoch: 1, proc_start: "99", nonce: valid_nonce}) to be yes
+end
+
+test "cell overflow markers are bounded and idempotent"
+    import VectorCanvas
+    expect VectorCanvas.cell_list_overflowed(nothing) to be no
+    expect VectorCanvas.cell_list_overflowed([]) to be no
+    expect VectorCanvas.cell_list_overflowed([{overflow: no}]) to be no
+    expect VectorCanvas.cell_list_overflowed([{overflow: yes}]) to be yes
+    set base to [{x: 1, y: 1, ch: "x", width: 1}]
+    set marked to VectorCanvas.cell_mark_overflow(base)
+    expect length(marked) to be 2
+    expect VectorCanvas.cell_list_overflowed(marked) to be yes
+    expect length(VectorCanvas.cell_mark_overflow(marked)) to be 2
+    set added to VectorCanvas.cell_add(base, 2, 2, "y", 1, 1)
+    expect length(added) to be 2
+    expect VectorCanvas.cell_list_overflowed(added) to be no
+    expect length(VectorCanvas.cell_add(marked, 3, 3, "z", 1, 1)) to be 2
+end
+
+test "duplicate_node preserves resized geometry and expands for a longer label"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Duplicate")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set doc to VectorCanvas.resize_node(doc, "n1", 12, 5)
+    set dup to VectorCanvas.duplicate_node(doc, "n1", 20, 4, "")
+    expect dup.node.id to be "n2"
+    expect dup.node.width to be 12
+    expect dup.node.height to be 5
+    expect dup.doc.nodes[0].width to be 12
+    set wide to VectorCanvas.duplicate_node(doc, "n1", 40, 4, "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    expect wide.node.width to be 30
+    expect wide.node.height to be 5
+end
+
+test "short boxes never write labels over their border rows"
+    import VectorCanvas
+    set rows to VectorCanvas.blank_grid(7, 2)
+    set drawn to VectorCanvas.draw_box(rows, {x: 0, y: 0, width: 7, height: 2, label: "AB"}, 0, 0)
+    expect drawn[0] to be "+-----+"
+    expect drawn[1] to be "+-----+"
+    set single to VectorCanvas.blank_grid(7, 1)
+    set drawn_single to VectorCanvas.draw_box(single, {x: 0, y: 0, width: 7, height: 1, label: "AB"}, 0, 0)
+    expect drawn_single[0] to be "+-----+"
+    set cells to VectorCanvas.box_cells([], {x: 0, y: 0, width: 7, height: 2, label: "AB"}, 0, 0)
+    set cell_chars to ""
+    for each cell in cells
+        if is_record(cell) and is_text(cell.ch) then
+            set cell_chars to cell_chars + cell.ch
+        end
+    end
+    expect contains(cell_chars, "A") to be no
+    expect contains(cell_chars, "B") to be no
+end
+
+test "stale lock reclamation refuses paths through a symlinked ancestor"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set real_lock to fixture + "/.vc_final_review_victim.lock"
+    set linked_lock to fixture + "/linkdir/.vc_final_review_victim.lock"
+    if files.exists(real_lock) then
+        files.delete(real_lock)
+    end
+    try
+        set stale to {pid: 999999, session: "dead", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}
+        files.write(real_lock, json.stringify(stale))
+        expect VectorCanvas.vc_reclaim_stale_lock(linked_lock, "/proc") to be no
+        expect files.exists(real_lock) to be yes
+        expect contains(files.read(real_lock), "dead") to be yes
+        expect VectorCanvas.acquire_lock(linked_lock, VectorCanvas.current_pid(), "review", "/proc").ok to be no
+        expect files.exists(real_lock) to be yes
+    finally
+        if files.exists(real_lock) then
+            files.delete(real_lock)
+        end
+        for each name in path.list(fixture)
+            if starts_with(name, ".vc_final_review_victim.lock.stale.") then
+                files.delete(fixture + "/" + name)
+            end
+        end
+    end
+end
+
+test "temporary path suffixes reject traversal separators and control input"
+    import VectorCanvas
+    expect VectorCanvas.unique_temp_path("tests/.vc_final_review_tmp.txt", "") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("tests/.vc_final_review_tmp.txt", "   ") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("tests/.vc_final_review_tmp.txt", "/../evil") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("tests/.vc_final_review_tmp.txt", "a/b") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("tests/.vc_final_review_tmp.txt", "bad..suffix") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("tests/.vc_final_review_tmp.txt", "bad suffix") is nothing to be yes
+    set safe to VectorCanvas.unique_temp_path("tests/.vc_final_review_tmp.txt", ".tmp")
+    expect starts_with(safe, "tests/.vc_final_review_tmp.txt.tmp.") to be yes
+    files.write(safe, "temporary")
+    expect files.exists(safe) to be yes
+    files.delete(safe)
+end
+
+test "malformed UTF-8 byte buffers trim safely and convert with replacements"
+    import VectorCanvas
+    set replacement to bytes.text([239, 191, 189])
+    expect VectorCanvas.vc_trim_utf8_bytes([128, 128]) to be []
+    expect VectorCanvas.vc_trim_utf8_bytes([255]) to be []
+    expect VectorCanvas.vc_trim_utf8_bytes([194]) to be []
+    expect VectorCanvas.vc_trim_utf8_bytes([224, 159, 128]) to be []
+    expect VectorCanvas.vc_trim_utf8_bytes([237, 160, 128]) to be []
+    expect VectorCanvas.vc_trim_utf8_bytes([65, 255, 66]) to be [65]
+    expect VectorCanvas.vc_trim_utf8_bytes([226, 151, 161, 65]) to be [226, 151, 161, 65]
+    expect VectorCanvas.vc_trim_utf8_bytes([226, 151, 161, 226]) to be [226, 151, 161]
+    set converted to VectorCanvas.vc_bytes_to_text_safe([65, 255, 66, 128, 255])
+    expect starts_with(converted, "A" + replacement + "B") to be yes
+    expect contains(converted, replacement) to be yes
+    expect VectorCanvas.vc_bytes_to_text_safe("bad") to be ""
+    expect VectorCanvas.vc_bytes_to_text_safe([230, 151, 165]) to be "日"
+end
+
+test "forged long-lived and wrong-start locks are reclaimable"
+    import VectorCanvas
+    set path to "tests/.vc7r_forged.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set status_text to ""
+    try
+        set status_text to files.read("/proc/self/status")
+    catch error
+        set status_text to ""
+    end
+    set parent_pid to 0
+    for each line in text.split(status_text, "\n")
+        if starts_with(line, "PPid:") then
+            set words to VectorCanvas.split_ws(line)
+            if length(words) > 1 then
+                set parent_pid to VectorCanvas.to_int_or(words[1], 0)
+            end
+        end
+    end
+    try
+        if parent_pid > 1 then
+            // A forged lock naming a live long-lived process without a start
+            // token must not block writers forever.
+            files.write(path, json.stringify({pid: parent_pid, session: "forged", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+            expect VectorCanvas.lock_status(path, "/proc").owner is nothing to be yes
+            expect VectorCanvas.lock_stale(path, "/proc") to be yes
+            expect VectorCanvas.acquire_lock(path, VectorCanvas.current_pid(), "reclaimed", "/proc").ok to be yes
+            expect VectorCanvas.release_lock(path, VectorCanvas.current_pid(), "reclaimed").ok to be yes
+            // Even with a syntactically valid start token, a mismatch with the
+            // live process's actual token is stale.
+            files.write(path, json.stringify({pid: parent_pid, session: "forged2", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: "1", nonce: VectorCanvas.vc_secure_token()}))
+            expect VectorCanvas.lock_stale(path, "/proc") to be yes
+            expect VectorCanvas.acquire_lock(path, VectorCanvas.current_pid(), "reclaimed2", "/proc").ok to be yes
+            expect VectorCanvas.release_lock(path, VectorCanvas.current_pid(), "reclaimed2").ok to be yes
+        end
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc7r_forged.lock") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "huge finite coordinates clamp instead of falling back"
+    import VectorCanvas
+    expect VectorCanvas.is_finite_number(1.5e308) to be yes
+    expect VectorCanvas.is_finite_number(-1.5e308) to be yes
+    expect VectorCanvas.clamp_coord(1.5e308, 0) to be 1000000
+    expect VectorCanvas.clamp_coord(-1.5e308, 0) to be -1000000
+    expect VectorCanvas.clamp_coord("1.5e308", 0) to be 1000000
+    expect VectorCanvas.clamp_dimension(1.5e308, 9) to be 4096
+    expect VectorCanvas.point_is_finite({x: 1.5e308, y: 0}) to be no
+end
+
+test "reads reject oversized files and symlinks before parsing"
+    import VectorCanvas
+    set victim to "tests/.vc_review_growth.txt"
+    set huge to "tests/.vc_review_growth_huge.txt"
+    if files.exists(victim) then
+        files.delete(victim)
+    end
+    if files.exists(huge) then
+        files.delete(huge)
+    end
+    try
+        set block to text.pad("", 10000, "a")
+        set blocks to []
+        set i to 0
+        while i < 840
+            set blocks to push(blocks, block)
+            set i to i + 1
+        end
+        set payload to text.join(blocks, "")
+        expect (length(bytes.from_text(payload)) > 8388608) to be yes
+        files.write(huge, payload)
+        set read to VectorCanvas.vc_read_text_status(huge)
+        expect read.ok to be no
+        expect contains(read.message, "exceeds") to be yes
+        set link_read to VectorCanvas.vc_read_text_status("tests/fixtures/hardening/link.txt")
+        expect link_read.ok to be no
+        expect contains(link_read.message, "symbolic link") to be yes
+    finally
+        for each path in [victim, huge]
+            if files.exists(path) then
+                files.delete(path)
+            end
+        end
+    end
+end
+
+test "SVG output stays within its byte budget on stdout path"
+    import VectorCanvas
+    set nodes to []
+    set i to 0
+    set label to text.pad("", 600, "\"")
+    while i < 300
+        set nodes to push(nodes, {id: "n" + to_text(i), label: label, x: 0, y: 0, width: 7, height: 3})
+        set i to i + 1
+    end
+    set huge to {title: "HugeSVG", nodes: nodes, edges: [], next_node: 301, next_edge: 1}
+    expect VectorCanvas.to_svg(huge) to be ""
+    set small to VectorCanvas.new_document("Small")
+    set small to VectorCanvas.add_node(small, "A", 0, 0)
+    set markup to VectorCanvas.to_svg(small)
+    expect length(bytes.from_text(markup)) <= 1048576 to be yes
+    expect contains(markup, "<svg") to be yes
+end
+
+test "huge finite coordinates clamp through document APIs and parser paths"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Clamp")
+    set doc to VectorCanvas.add_node(doc, "A", 1.5e308, -1.5e308)
+    expect doc.nodes[0].x to be 1000000
+    expect doc.nodes[0].y to be -1000000
+    set moved to VectorCanvas.move_node(doc, "n1", -1.5e308, 1.5e308)
+    expect moved.nodes[0].x to be -1000000
+    expect moved.nodes[0].y to be 1000000
+    set huge_int to "999999999999999999999999999999999999999999999999999999"
+    set positive to VectorCanvas.parse_report("title Big\nnode a " + huge_int + " 0 A\n")
+    expect length(positive.doc.nodes) to be 1
+    expect positive.doc.nodes[0].x to be 1000000
+    set negative to VectorCanvas.parse_report("title Big\nnode a -" + huge_int + " 0 A\n")
+    expect length(negative.doc.nodes) to be 1
+    expect negative.doc.nodes[0].x to be -1000000
+end
+
+test "atomic write refuses a symlink destination and preserves its target"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set destination to fixture + "/link.txt"
+    set target to fixture + "/target.txt"
+    set before to files.read(target)
+    set saved to VectorCanvas.write_text_atomic(destination, "title Replaced\n")
+    expect saved.ok to be no
+    expect contains(saved.error, "symbolic link") to be yes
+    expect files.read(target) to be before
+    for each name in path.list(fixture)
+        if starts_with(name, ".vc_review_swap") then
+            files.delete(fixture + "/" + name)
+        end
+    end
+end
+
+test "concurrent lock reclaim ABA preserves a fresh live owner"
+    import VectorCanvas
+    set path to "tests/.vc_review_aba.lock"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc_review_aba.lock") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set pid to VectorCanvas.current_pid()
+        set start_token to VectorCanvas.vc_proc_start_token(pid, "/proc")
+        files.write(path, json.stringify({pid: 999999, session: "stale-owner", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+        expect VectorCanvas.lock_stale(path, "/proc") to be yes
+        // A fresh owner replaces the stale lock after the stale check but
+        // before the reclaimer acts; the reclaimer must not steal or drop it.
+        files.write(path, json.stringify({pid: pid, session: "fresh-owner", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: start_token, nonce: VectorCanvas.vc_secure_token()}))
+        set contender to VectorCanvas.acquire_lock(path, pid, "contender", "/proc")
+        expect contender.ok to be no
+        set ahead to VectorCanvas.read_lock(path)
+        expect ahead.ok to be yes
+        expect ahead.owner.session to be "fresh-owner"
+        expect VectorCanvas.vc_reclaim_stale_lock(path, "/proc") to be no
+        expect files.exists(path) to be yes
+        set preserved to VectorCanvas.read_lock(path)
+        expect preserved.ok to be yes
+        expect preserved.owner.session to be "fresh-owner"
+        set released to VectorCanvas.release_lock(path, pid, "fresh-owner")
+        expect released.ok to be yes
+        expect files.exists(path) to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc_review_aba.lock") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+

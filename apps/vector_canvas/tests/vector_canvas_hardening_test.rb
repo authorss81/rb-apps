@@ -108,11 +108,10 @@ test "save_document rejects blank directory and special-device paths"
     set directory to VectorCanvas.save_document("tests", doc)
     expect directory.ok to be no
     expect contains(directory.error, "directory") to be yes
-    if files.exists("/dev/null") then
-        set device to VectorCanvas.save_document("/dev/null", doc)
-        expect device.ok to be no
-        expect contains(device.error, "regular file") to be yes
-    end
+    expect files.exists("/dev/null") to be yes
+    set device to VectorCanvas.save_document("/dev/null", doc)
+    expect device.ok to be no
+    expect contains(device.error, "regular file") to be yes
 end
 
 test "load_document rejects directories and special devices"
@@ -121,11 +120,10 @@ test "load_document rejects directories and special devices"
     expect directory.ok to be no
     expect directory.kind to be "io"
     expect contains(directory.error, "directory") to be yes
-    if files.exists("/dev/null") then
-        set device to VectorCanvas.load_document("/dev/null")
-        expect device.ok to be no
-        expect contains(device.error, "regular file") to be yes
-    end
+    expect files.exists("/dev/null") to be yes
+    set device to VectorCanvas.load_document("/dev/null")
+    expect device.ok to be no
+    expect contains(device.error, "regular file") to be yes
     expect VectorCanvas.load_document("tests/.vc_missing_diagram.txt").error to be "No such file: tests/.vc_missing_diagram.txt"
 end
 
@@ -344,31 +342,36 @@ end
 test "run backup and recover commands report their work"
     import VectorCanvas
     set path to "tests/.vc_cli_backup.txt"
-    VectorCanvas.run(["init", path, "Backup Flow"])
-    VectorCanvas.run(["add", path, "A", "0", "0"])
-    set backed to VectorCanvas.run(["backup", path])
-    expect backed.ok to be yes
-    expect contains(backed.output, ".bak") to be yes
-    expect files.exists(path + ".lock") to be no
-    set intact to VectorCanvas.run(["recover", path])
-    expect intact.ok to be yes
-    expect contains(intact.output, "intact") to be yes
-    files.write(path, "deeply corrupt\n")
-    set recovered to VectorCanvas.run(["recover", path])
-    expect recovered.ok to be yes
-    expect contains(recovered.output, "Recovered") to be yes
-    expect files.exists(path) to be yes
-    files.delete(path)
-    if files.exists(path + ".bak") then
-        files.delete(path + ".bak")
-    end
-    if files.exists(path + ".lock") then
-        files.delete(path + ".lock")
-    end
-    set names to path.list("tests")
-    for each name in names
-        if starts_with(name, ".vc_cli_backup.txt.corrupt.") then
-            files.delete("tests/" + name)
+    try
+        VectorCanvas.run(["init", path, "Backup Flow"])
+        VectorCanvas.run(["add", path, "A", "0", "0"])
+        set backed to VectorCanvas.run(["backup", path])
+        expect backed.ok to be yes
+        expect contains(backed.output, ".bak") to be yes
+        expect files.exists(path + ".lock") to be no
+        set intact to VectorCanvas.run(["recover", path])
+        expect intact.ok to be yes
+        expect contains(intact.output, "intact") to be yes
+        files.write(path, "deeply corrupt\n")
+        set recovered to VectorCanvas.run(["recover", path])
+        expect recovered.ok to be yes
+        expect contains(recovered.output, "Recovered") to be yes
+        expect files.exists(path) to be yes
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+        if files.exists(path + ".bak") then
+            files.delete(path + ".bak")
+        end
+        if files.exists(path + ".lock") then
+            files.delete(path + ".lock")
+        end
+        set names to path.list("tests")
+        for each name in names
+            if starts_with(name, ".vc_cli_backup.txt.corrupt.") or starts_with(name, ".vc_cli_backup.txt.tmp.") then
+                files.delete("tests/" + name)
+            end
         end
     end
 end
@@ -438,7 +441,7 @@ test "release_lock refuses to remove another owner's lock"
     import VectorCanvas
     set path to "tests/.vc_lock_owner.lock"
     set pid to VectorCanvas.current_pid()
-    files.write(path, json.stringify({pid: pid + 1, session: "other", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    files.write(path, json.stringify({pid: pid + 1, session: "other", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: "99", nonce: VectorCanvas.vc_secure_token()}))
     set released to VectorCanvas.release_lock(path, pid)
     expect released.ok to be no
     expect contains(released.message, "owned by pid") to be yes
@@ -446,7 +449,7 @@ test "release_lock refuses to remove another owner's lock"
     files.delete(path)
 end
 
-test "a live foreign lock makes the CLI fail without stealing it"
+test "a forged foreign live lock is reclaimed by the CLI"
     import VectorCanvas
     set path to "tests/.vc_lock_foreign.txt"
     set lock_path to path + ".lock"
@@ -456,6 +459,7 @@ test "a live foreign lock makes the CLI fail without stealing it"
     catch error
         set status to ""
     end
+    expect status is not "" to be yes
     set parent_pid to 0
     for each line in text.split(status, "\n")
         if starts_with(line, "PPid:") then
@@ -465,12 +469,77 @@ test "a live foreign lock makes the CLI fail without stealing it"
             end
         end
     end
-    if parent_pid > 0 then
-        files.write(lock_path, json.stringify({pid: parent_pid, session: "parent", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
-        set blocked to VectorCanvas.run(["add", path, "Blocked", "0", "0"])
-        expect blocked.ok to be no
-        expect contains(blocked.error, "already using") to be yes
-        expect files.exists(lock_path) to be yes
-        files.delete(lock_path)
+    expect (parent_pid > 0) to be yes
+    try
+        files.write(path, "title Foreign\n")
+        files.write(lock_path, json.stringify({pid: parent_pid, session: "parent", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: VectorCanvas.vc_proc_start_token(parent_pid, "/proc"), nonce: VectorCanvas.vc_secure_token()}))
+        set added to VectorCanvas.run(["add", path, "Reclaimed", "0", "0"])
+        expect added.ok to be yes
+        expect files.exists(lock_path) to be no
+        expect VectorCanvas.load_document(path).doc.nodes[0].label to be "Reclaimed"
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc_lock_foreign.txt") then
+                files.delete("tests/" + name)
+            end
+        end
     end
+end
+
+test "empty and repeated-space labels survive serialize parse and save"
+    import VectorCanvas
+    set path to "tests/.vc_label_roundtrip.txt"
+    set doc to VectorCanvas.new_document("Title  With  Spaces")
+    set doc to VectorCanvas.add_node_id(doc, "empty", "", 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "spaced", "A  B   C", 20, 0)
+    set doc to VectorCanvas.connect(doc, "empty", "spaced", "two  spaces")
+    set serialized to VectorCanvas.serialize(doc)
+    expect contains(serialized, "node empty 0 0 \\e") to be yes
+    set report to VectorCanvas.parse_report(serialized)
+    expect report.warnings to be []
+    expect report.doc.title is "Title  With  Spaces" to be yes
+    expect length(report.doc.nodes) to be 2
+    expect report.doc.nodes[0].label is "" to be yes
+    expect report.doc.nodes[1].label is "A  B   C" to be yes
+    expect report.doc.nodes[1].width to be VectorCanvas.node_width_for("A  B   C")
+    expect report.doc.edges[0].label is "two  spaces" to be yes
+    expect VectorCanvas.serialize(report.doc) is serialized to be yes
+    expect VectorCanvas.document_digest(report.doc) is VectorCanvas.document_digest(doc) to be yes
+    try
+        expect VectorCanvas.save_document(path, doc).ok to be yes
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect loaded.doc.nodes[0].label is "" to be yes
+        expect loaded.doc.nodes[1].label is "A  B   C" to be yes
+        expect loaded.doc.edges[0].label is "two  spaces" to be yes
+        expect VectorCanvas.document_digest(loaded.doc) is VectorCanvas.document_digest(doc) to be yes
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
+
+test "duplicate edge ids are renumbered without quadratic membership scans"
+    import VectorCanvas
+    set edges to []
+    set i to 0
+    while i < 64
+        set edges to push(edges, {id: "e1", source: "a", target: "b", label: "copy " + to_text(i)})
+        set i to i + 1
+    end
+    set raw to {title: "DupEdges", nodes: [{id: "a", label: "A", x: 0, y: 0, width: 7, height: 3}, {id: "b", label: "B", x: 20, y: 0, width: 7, height: 3}], edges: edges, next_node: 3, next_edge: 2}
+    set normalized to VectorCanvas.vc_as_document(raw)
+    expect length(normalized.edges) to be 64
+    set seen to []
+    for each edge in normalized.edges
+        expect VectorCanvas.is_valid_id_text(edge.id) to be yes
+        expect contains(seen, edge.id) to be no
+        set seen to push(seen, edge.id)
+    end
+    expect normalized.edges[0].id is "e1" to be yes
+    set serialized to VectorCanvas.serialize(normalized)
+    set parsed to VectorCanvas.parse(serialized)
+    expect length(parsed.edges) to be 64
+    expect parsed.edges[63].label to be "copy 63"
 end

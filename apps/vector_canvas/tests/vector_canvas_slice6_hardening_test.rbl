@@ -94,7 +94,7 @@ test "serialization and CLI outputs cannot inject lines or control characters"
     expect bad.ok to be no
     expect contains(bad.error, "\n") to be no
     set pid to VectorCanvas.current_pid()
-    files.write(path + ".lock", json.stringify({pid: pid, session: "bad\nLock forged" + bytes.text([27]) + "[2J", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    files.write(path + ".lock", json.stringify({pid: pid, session: "bad\nLock forged" + bytes.text([27]) + "[2J", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: VectorCanvas.vc_proc_start_token(pid, "/proc"), nonce: VectorCanvas.vc_secure_token()}))
     set status to VectorCanvas.run(["lock-status", path])
     expect status.ok to be yes
     expect contains(status.output, "\n") to be no
@@ -158,7 +158,7 @@ test "lock release verifies identity again and keeps corrupt reclaim safe"
     set pid to VectorCanvas.current_pid()
     set acquired to VectorCanvas.acquire_lock(path, pid, "session-a", "/proc")
     expect acquired.ok to be yes
-    files.write(path, json.stringify({pid: pid, session: "session-b", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    files.write(path, json.stringify({pid: pid, session: "session-b", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: VectorCanvas.vc_proc_start_token(pid, "/proc"), nonce: VectorCanvas.vc_secure_token()}))
     set released to VectorCanvas.release_lock(path, pid, "session-a")
     expect released.ok to be no
     expect contains(released.message, "session") to be yes

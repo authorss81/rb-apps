@@ -22,12 +22,13 @@ test "vc_cli_line and warning helpers clean and bound hostile text"
         set i to i + 1
     end
     expect length(warnings) to be 100
+    expect warnings[99] to be "additional warnings suppressed"
     set suppressed to VectorCanvas.add_parse_warning(warnings, "extra")
-    expect length(suppressed) to be 101
-    expect suppressed[100] to be "additional warnings suppressed"
+    expect length(suppressed) to be 100
+    expect suppressed[99] to be "additional warnings suppressed"
     set again to VectorCanvas.add_parse_warning(suppressed, "more")
-    expect length(again) to be 101
-    expect again[100] to be "additional warnings suppressed"
+    expect length(again) to be 100
+    expect again[99] to be "additional warnings suppressed"
 end
 
 test "vc_split_parse_lines handles empty trailing and overlong lines"
@@ -43,7 +44,8 @@ test "vc_split_parse_lines handles empty trailing and overlong lines"
     set long_line to text.pad("", 70000, "x")
     set bounded to VectorCanvas.vc_split_parse_lines(long_line)
     expect length(bounded.lines) to be 1
-    expect length(bounded.lines[0]) to be 65540
+    expect length(bounded.lines[0]) to be 16384
+    expect bounded.clipped to be [1]
     set malformed to VectorCanvas.vc_split_parse_lines(nothing)
     expect is_list(malformed.lines) to be yes
     expect malformed.too_many to be no
@@ -107,7 +109,7 @@ test "live lock owners remain protected even when their epoch is old"
     end
     set pid to VectorCanvas.current_pid()
     if pid > 0 then
-        files.write(path, json.stringify({pid: pid, session: "old-live", epoch: 1, app: "vector_canvas", version: "0.2.0"}))
+        files.write(path, json.stringify({pid: pid, session: "old-live", epoch: 1, app: "vector_canvas", version: "0.2.0", proc_start: VectorCanvas.vc_proc_start_token(pid, "/proc"), nonce: VectorCanvas.vc_secure_token()}))
         expect VectorCanvas.lock_stale(path, "/proc") to be no
         set blocked to VectorCanvas.acquire_lock(path, pid, "different-session", "/proc")
         expect blocked.ok to be no

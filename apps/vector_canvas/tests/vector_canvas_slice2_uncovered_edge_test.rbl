@@ -1,0 +1,293 @@
+// Vector Canvas edge-case coverage for previously untested exported helpers.
+// Every low-level filesystem, descriptor, reservation, lock parsing, and lock
+// ownership helper is exercised with malformed, missing, and adversarial input.
+
+test "leaf name and pin descriptor helpers reject malformed paths"
+    import VectorCanvas
+    expect VectorCanvas.vc_leaf_name("") to be ""
+    expect VectorCanvas.vc_leaf_name(nothing) to be ""
+    expect VectorCanvas.vc_leaf_name(42) to be ""
+    expect VectorCanvas.vc_leaf_name("tests/fixtures/hardening/target.txt") to be "target.txt"
+    expect VectorCanvas.vc_leaf_name("bare.txt") to be "bare.txt"
+
+    expect VectorCanvas.vc_pin_dir_fd("").ok to be no
+    expect VectorCanvas.vc_pin_dir_fd(nothing).ok to be no
+    expect VectorCanvas.vc_pin_dir_fd("tests/.vc_uncovered_missing").ok to be no
+    expect VectorCanvas.vc_pin_dir_fd("tests/fixtures/hardening/target.txt").ok to be no
+    set dir_pin to VectorCanvas.vc_pin_dir_fd("tests")
+    expect dir_pin.ok to be yes
+    expect dir_pin.fd_path is not "" to be yes
+    VectorCanvas.vc_close_handle_quiet(dir_pin.handle)
+
+    set target to "tests/fixtures/hardening/target.txt"
+    set real to VectorCanvas.vc_realpath_safe(target)
+    expect VectorCanvas.vc_pin_file_fd("", real).ok to be no
+    expect VectorCanvas.vc_pin_file_fd(target, "").ok to be no
+    expect VectorCanvas.vc_pin_file_fd("tests/.vc_uncovered_missing", real).ok to be no
+    expect VectorCanvas.vc_pin_file_fd("tests", real).ok to be no
+    expect VectorCanvas.vc_pin_file_fd("tests/fixtures/hardening/link.txt", real).ok to be no
+    set file_pin to VectorCanvas.vc_pin_file_fd(target, real)
+    expect file_pin.ok to be yes
+    expect file_pin.fd_path is not "" to be yes
+    VectorCanvas.vc_close_handle_quiet(file_pin.handle)
+end
+
+test "anchored read and removal helpers reject non-regular and mismatched paths"
+    import VectorCanvas
+    set target to "tests/fixtures/hardening/target.txt"
+    set real to VectorCanvas.vc_realpath_safe(target)
+    set content to files.read(target)
+    set size to length(bytes.from_text(content))
+    expect VectorCanvas.vc_anchored_read("", real, size).ok to be no
+    expect VectorCanvas.vc_anchored_read("tests/.vc_uncovered_missing", real, size).ok to be no
+    expect VectorCanvas.vc_anchored_read("tests/fixtures/hardening/link.txt", real, size).ok to be no
+    expect VectorCanvas.vc_anchored_read(target, real, size + 1).ok to be no
+    set read to VectorCanvas.vc_anchored_read(target, real, size)
+    expect read.ok to be yes
+    expect read.text to be content
+
+    expect VectorCanvas.vc_read_anchored_regular("").ok to be no
+    expect VectorCanvas.vc_read_anchored_regular("tests/.vc_uncovered_missing").ok to be no
+    expect VectorCanvas.vc_read_anchored_regular("tests").ok to be no
+    set anchored_read to VectorCanvas.vc_read_anchored_regular(target)
+    expect anchored_read.ok to be yes
+    expect anchored_read.text to be content
+
+    expect VectorCanvas.vc_remove_anchored_simple("") to be no
+    expect VectorCanvas.vc_remove_anchored_simple("tests/.vc_uncovered_missing") to be no
+    expect VectorCanvas.vc_remove_anchored_simple("tests") to be no
+    set path to "tests/.vc_uncovered_simple.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    try
+        files.write(path, "temporary\n")
+        expect VectorCanvas.vc_remove_anchored_simple(path) to be yes
+        expect files.exists(path) to be no
+        expect VectorCanvas.vc_remove_anchored_simple(path) to be no
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+
+    expect VectorCanvas.vc_remove_anchored_regular("") to be no
+    expect VectorCanvas.vc_remove_anchored_regular("tests") to be no
+    expect VectorCanvas.vc_remove_anchored_regular("tests/fixtures/hardening/link.txt") to be no
+    expect files.read(target) to be content
+    set regular to "tests/.vc_uncovered_regular.txt"
+    if files.exists(regular) then
+        files.delete(regular)
+    end
+    try
+        files.write(regular, "temporary\n")
+        expect VectorCanvas.vc_remove_anchored_regular(regular) to be yes
+        expect files.exists(regular) to be no
+        // Removal stashes the file under a private .del sibling and must clean
+        // that sibling up after the identity check.
+        set leftovers to 0
+        for each name in path.list("tests")
+            if starts_with(name, ".vc_uncovered_regular.txt.del.") then
+                set leftovers to leftovers + 1
+            end
+        end
+        expect leftovers to be 0
+    finally
+        if files.exists(regular) then
+            files.delete(regular)
+        end
+    end
+end
+
+test "anchored reservations reject bad suffixes and never drop foreign tokens"
+    import VectorCanvas
+    expect VectorCanvas.vc_reserve_anchored_sibling("", ".stale").ok to be no
+    expect VectorCanvas.vc_reserve_anchored_sibling(nothing, ".stale").ok to be no
+    expect VectorCanvas.vc_reserve_anchored_sibling("tests/.vc_uncovered.lock", "").ok to be no
+    expect VectorCanvas.vc_reserve_anchored_sibling("tests/.vc_uncovered.lock", "/../evil").ok to be no
+    set base to "tests/.vc_uncovered.lock"
+    set reserved to VectorCanvas.vc_reserve_anchored_sibling(base, ".stale")
+    try
+        expect reserved.ok to be yes
+        expect files.exists(reserved.path) to be yes
+        expect files.read(reserved.path) to be reserved.token
+        // A different token at the same path belongs to someone else and must
+        // never be deleted by a stale drop attempt.
+        files.write(reserved.path, "foreign-owner")
+        expect VectorCanvas.vc_drop_reserved(reserved.path, reserved.token) to be no
+        expect files.read(reserved.path) to be "foreign-owner"
+        expect VectorCanvas.vc_drop_reserved(reserved.path, "foreign-owner") to be yes
+        expect files.exists(reserved.path) to be no
+        expect VectorCanvas.vc_drop_reserved("", "token") to be no
+        expect VectorCanvas.vc_drop_reserved("tests/.vc_uncovered_missing", "token") to be no
+    finally
+        if files.exists(reserved.path) then
+            files.delete(reserved.path)
+        end
+        for each name in path.list("tests")
+            if starts_with(name, ".vc_uncovered.lock.stale.") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "atomic failure helper never deletes unowned temporary names"
+    import VectorCanvas
+    set stamp to to_text(VectorCanvas.current_pid())
+    set temp_a to "tests/.vc_uncovered_fail_a_" + stamp + ".tmp"
+    set temp_b to "tests/.vc_uncovered_fail_b_" + stamp + ".tmp"
+    try
+        files.write(temp_a, "partial a")
+        files.write(temp_b, "partial b")
+        set failed to VectorCanvas.vc_write_atomic_fail("tests/out.txt", nothing, temp_a, temp_b, "disk full")
+        expect failed.ok to be no
+        expect contains(failed.error, "disk full") to be yes
+        expect files.exists(temp_a) to be yes
+        expect files.exists(temp_b) to be yes
+        expect files.read(temp_a) to be "partial a"
+        expect files.read(temp_b) to be "partial b"
+        set missing to VectorCanvas.vc_write_atomic_fail("", nothing, "", "", "reason")
+        expect missing.ok to be no
+        expect contains(missing.error, "reason") to be yes
+    finally
+        for each leftover in [temp_a, temp_b]
+            if files.exists(leftover) then
+                files.delete(leftover)
+            end
+        end
+    end
+end
+
+test "lock parsing and anchored lock reads reject corrupt payloads"
+    import VectorCanvas
+    expect VectorCanvas.vc_parse_lock_text("").ok to be no
+    expect VectorCanvas.vc_parse_lock_text("{bad json").ok to be no
+    expect VectorCanvas.vc_parse_lock_text("[]").ok to be no
+    expect VectorCanvas.vc_parse_lock_text("{\"app\":\"other\"}").ok to be no
+    set legacy to json.stringify({app: "vector_canvas", pid: 0, session: "legacy", epoch: time.now().seconds})
+    set parsed to VectorCanvas.vc_parse_lock_text(legacy)
+    expect parsed.ok to be no
+    expect parsed.owner is nothing to be yes
+
+    expect VectorCanvas.read_lock_anchored("").ok to be no
+    expect VectorCanvas.read_lock_anchored("tests/.vc_uncovered_missing").ok to be no
+    expect VectorCanvas.read_lock_anchored("tests").ok to be no
+    set path to "tests/.vc_uncovered_anchored.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    try
+        files.write(path, "{not json")
+        set corrupt to VectorCanvas.read_lock_anchored(path)
+        expect corrupt.ok to be no
+        expect contains(corrupt.message, "JSON") to be yes
+        files.write(path, legacy)
+        set good to VectorCanvas.read_lock_anchored(path)
+        expect good.ok to be no
+        expect good.owner is nothing to be yes
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
+
+test "lock stale checks verify real writer identity for live PIDs"
+    import VectorCanvas
+    set now to time.now().seconds
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(0, "/proc") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(1, "/proc") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(999999, "/proc") to be no
+    set pid to VectorCanvas.current_pid()
+    if pid > 1 then
+        set start to VectorCanvas.vc_proc_start_token(pid, "/proc")
+        if start is not "" then
+            expect VectorCanvas.vc_proc_is_vector_canvas_writer(pid, "/proc") to be yes
+            set live_owner to {app: "vector_canvas", pid: pid, session: "live", epoch: now, proc_start: start, nonce: VectorCanvas.vc_secure_token()}
+            expect VectorCanvas.vc_lock_owner_stale(live_owner, "/proc") to be no
+            set wrong_start to {app: "vector_canvas", pid: pid, session: "wrong", epoch: now, proc_start: "1", nonce: VectorCanvas.vc_secure_token()}
+            expect VectorCanvas.vc_lock_owner_stale(wrong_start, "/proc") to be yes
+        end
+    end
+    expect VectorCanvas.vc_lock_owner_stale({app: "vector_canvas", pid: 0, session: "legacy", epoch: now}, "/proc") to be yes
+    expect VectorCanvas.vc_lock_owner_stale({app: "vector_canvas", pid: 0, session: "legacy", epoch: now - 10000}, "/proc") to be yes
+
+    // A forged lock naming an unrelated live process with its real start
+    // token must still be reclaimed instead of blocking writers forever.
+    set status_text to ""
+    try
+        set status_text to files.read("/proc/self/status")
+    catch status_error
+        set status_text to ""
+    end
+    set parent_pid to 0
+    for each line in text.split(status_text, "\n")
+        if starts_with(line, "PPid:") then
+            set words to VectorCanvas.split_ws(line)
+            if length(words) > 1 then
+                set parent_pid to VectorCanvas.to_int_or(words[1], 0)
+            end
+        end
+    end
+    if parent_pid > 1 then
+        set parent_start to VectorCanvas.vc_proc_start_token(parent_pid, "/proc")
+        if parent_start is not "" then
+            set path to "tests/.vc_uncovered_forged.lock"
+            if files.exists(path) then
+                files.delete(path)
+            end
+            try
+                files.write(path, json.stringify({app: "vector_canvas", pid: parent_pid, session: "forged", epoch: now, proc_start: parent_start, nonce: VectorCanvas.vc_secure_token()}))
+                expect VectorCanvas.vc_proc_is_vector_canvas_writer(parent_pid, "/proc") to be no
+                expect VectorCanvas.lock_stale(path, "/proc") to be yes
+                set acquired to VectorCanvas.acquire_lock(path, pid, "reclaimer", "/proc")
+                expect acquired.ok to be yes
+                expect VectorCanvas.release_lock(path, pid, "reclaimer").ok to be yes
+            finally
+                for each name in path.list("tests")
+                    if starts_with(name, ".vc_uncovered_forged.lock") then
+                        files.delete("tests/" + name)
+                    end
+                end
+            end
+        end
+    end
+end
+
+test "anchored stale lock reclaim validates anchor and cleans pinned siblings"
+    import VectorCanvas
+    expect VectorCanvas.vc_reclaim_stale_lock_anchored(nothing, "x.lock", "/proc") to be no
+    expect VectorCanvas.vc_reclaim_stale_lock_anchored({ok: no, fd_path: ""}, "x.lock", "/proc") to be no
+    set anchor to VectorCanvas.vc_pin_dir_fd("tests")
+    try
+        expect anchor.ok to be yes
+        expect VectorCanvas.vc_reclaim_stale_lock_anchored(anchor, "", "/proc") to be no
+        expect VectorCanvas.vc_reclaim_stale_lock_anchored(anchor, ".vc_uncovered_absent.lock", "/proc") to be no
+        set leaf to ".vc_uncovered_anchored_reclaim.lock"
+        set full to "tests/" + leaf
+        if files.exists(full) then
+            files.delete(full)
+        end
+        try
+            files.write(full, json.stringify({pid: 999999, session: "dead", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+            expect VectorCanvas.vc_reclaim_stale_lock_anchored(anchor, leaf, "/proc") to be yes
+            expect files.exists(full) to be no
+            set stale_leftovers to 0
+            for each name in path.list("tests")
+                if starts_with(name, leaf + ".stale.") or starts_with(name, leaf + ".del.") then
+                    set stale_leftovers to stale_leftovers + 1
+                end
+            end
+            expect stale_leftovers to be 0
+        finally
+            for each name in path.list("tests")
+                if starts_with(name, leaf) then
+                    files.delete("tests/" + name)
+                end
+            end
+        end
+    finally
+        VectorCanvas.vc_close_handle_quiet(anchor.handle)
+    end
+end

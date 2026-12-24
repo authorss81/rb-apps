@@ -1,0 +1,75 @@
+// Additional edge-case tests for the slice 2 persistence/encoding hardening.
+test "utf8 sequence validation rejects overlong surrogate and truncated input"
+    import VectorCanvas
+    expect VectorCanvas.vc_utf8_sequence_size([65], 0) to be 1
+    expect VectorCanvas.vc_utf8_sequence_size([195, 169], 0) to be 2
+    expect VectorCanvas.vc_utf8_sequence_size([230, 151, 165], 0) to be 3
+    expect VectorCanvas.vc_utf8_sequence_size([240, 159, 152, 128], 0) to be 4
+    expect VectorCanvas.vc_utf8_sequence_size([128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([192, 175], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([224, 128, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([237, 160, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([244, 144, 128, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([226, 151], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65], -1) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65], 1) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65], 0.5) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size("not bytes", 0) to be 0
+end
+
+test "malformed byte sequences convert to replacement text safely"
+    import VectorCanvas
+    set replacement to bytes.text([239, 191, 189])
+    expect VectorCanvas.vc_bytes_to_text_safe([65, 255, 66]) to be "A" + replacement + "B"
+    expect VectorCanvas.vc_bytes_to_text_safe([226, 151]) to be replacement + replacement
+    expect VectorCanvas.vc_bytes_to_text_safe([]) to be ""
+    expect VectorCanvas.vc_bytes_to_text_safe("text") to be ""
+    expect VectorCanvas.vc_bytes_to_text_safe([230, 151, 165]) to be "日"
+end
+
+test "byte truncation never splits a multibyte character or accepts bad limits"
+    import VectorCanvas
+    expect VectorCanvas.vc_truncate_text_bytes("a日b", 1) to be "a"
+    expect VectorCanvas.vc_truncate_text_bytes("a日b", 2) to be "a"
+    expect VectorCanvas.vc_truncate_text_bytes("a日b", 4) to be "a日"
+    expect VectorCanvas.vc_truncate_text_bytes("a日b", 5) to be "a日b"
+    expect VectorCanvas.vc_truncate_text_bytes("a日b", 0) to be ""
+    expect VectorCanvas.vc_truncate_text_bytes("a日b", -3) to be ""
+    expect VectorCanvas.vc_truncate_text_bytes("a日b", "many") to be ""
+    expect VectorCanvas.vc_truncate_text_bytes("a日b", 2.9) to be "a"
+end
+
+test "directory pinning accepts relative directories and rejects symlinks"
+    import VectorCanvas
+    set relative to VectorCanvas.vc_pin_dir_fd("tests")
+    expect relative.ok to be yes
+    expect relative.fd_path is not "" to be yes
+    VectorCanvas.vc_close_handle_quiet(relative.handle)
+    set linked to VectorCanvas.vc_pin_dir_fd("tests/fixtures/hardening/linkdir")
+    expect linked.ok to be no
+    if linked.handle is not nothing then
+        VectorCanvas.vc_close_handle_quiet(linked.handle)
+    end
+    set empty_anchor to VectorCanvas.vc_pin_dir_fd("")
+    expect empty_anchor.ok to be no
+end
+
+test "clamped short boxes render and svg line budget rejects bad input"
+    import VectorCanvas
+    set report to VectorCanvas.parse_report("title Short\nnode a 0 0 AB\nsize a 7 1\n")
+    expect report.error to be ""
+    expect length(report.doc.nodes) to be 1
+    expect report.doc.nodes[0].height to be 3
+    set rendered to VectorCanvas.render_ascii(report.doc)
+    expect rendered is not "" to be yes
+    expect contains(rendered, "AB") to be yes
+    set svg to VectorCanvas.to_svg(report.doc)
+    expect starts_with(svg, "<?xml") to be yes
+    expect contains(svg, ">AB</text>") to be yes
+    set single to VectorCanvas.blank_grid(7, 1)
+    set drawn_single to VectorCanvas.draw_box(single, {x: 0, y: 0, width: 7, height: 1, label: "AB"}, 0, 0)
+    expect drawn_single[0] to be "+-----+"
+    expect VectorCanvas.svg_push_line([], -1, "x").ok to be no
+    expect VectorCanvas.svg_push_line([], 0, "x").ok to be yes
+    expect VectorCanvas.svg_push_line("bad", 0, "x").ok to be no
+end

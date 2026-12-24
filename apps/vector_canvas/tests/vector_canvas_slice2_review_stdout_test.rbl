@@ -1,0 +1,50 @@
+// Vector Canvas review tests for bounded SVG CLI exports.
+
+test "CLI SVG exports report over-budget diagrams and keep small output bounded"
+    import VectorCanvas
+    set diagram_path to "tests/.vc_review_svg_cli_huge.txt"
+    set output_path to "tests/.vc_review_svg_cli_huge.svg"
+    set small_path to "tests/.vc_review_svg_cli_small.txt"
+    set small_output to "tests/.vc_review_svg_cli_small.svg"
+    for each target in [diagram_path, output_path, small_path, small_output]
+        if files.exists(target) then
+            files.delete(target)
+        end
+    end
+    try
+        // A diagram whose canvas exceeds renderable bounds makes to_svg return
+        // the empty overflow marker without allocating a huge SVG string; the
+        // CLI must surface an explicit error on both stdout and file paths.
+        files.write(diagram_path, "title TooBig\nnode a 1000000 0 A\n")
+        set loaded to VectorCanvas.load_document(diagram_path)
+        expect loaded.ok to be yes
+        expect VectorCanvas.to_svg(loaded.doc) to be ""
+        set stdout_export to VectorCanvas.run(["svg", diagram_path])
+        expect stdout_export.ok to be no
+        expect contains(stdout_export.error, "too large") to be yes
+        set file_export to VectorCanvas.run(["svg", diagram_path, output_path])
+        expect file_export.ok to be no
+        expect contains(file_export.error, "too large") to be yes
+        expect files.exists(output_path) to be no
+        files.write(small_path, "title Small\nnode a 0 0 A\n")
+        set small_stdout to VectorCanvas.run(["svg", small_path])
+        expect small_stdout.ok to be yes
+        expect contains(small_stdout.output, "<svg") to be yes
+        expect length(bytes.from_text(small_stdout.output)) <= 1048576 to be yes
+        set small_file to VectorCanvas.run(["svg", small_path, small_output])
+        expect small_file.ok to be yes
+        expect files.exists(small_output) to be yes
+        expect length(bytes.from_text(files.read(small_output))) <= 1048576 to be yes
+    finally
+        for each target in [diagram_path, output_path, small_path, small_output]
+            if files.exists(target) then
+                files.delete(target)
+            end
+        end
+        for each name in path.list("tests")
+            if starts_with(name, ".vc_review_svg_cli_huge") or starts_with(name, ".vc_review_svg_cli_small") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

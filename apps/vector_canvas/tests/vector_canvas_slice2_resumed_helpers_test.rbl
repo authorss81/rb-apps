@@ -1,0 +1,76 @@
+// Vector Canvas Slice 2 resumed hardening tests: parser duplicate/label
+// diagnostics and edge/failure behavior for previously uncovered helpers.
+
+test "duplicate definitions retain diagnostics from discarded records"
+    import VectorCanvas
+    set invisible to bytes.text([226, 128, 139])
+    set report to VectorCanvas.parse_report("title T\nnode a 0 0 " + invisible + "\nnode a 5 5 Visible\n")
+    expect length(report.doc.nodes) to be 1
+    expect report.doc.nodes[0].label to be "Visible"
+    set joined to text.join(report.warnings, " | ")
+    expect contains(joined, "empty label") to be yes
+    expect contains(joined, "duplicate node id a") to be yes
+    expect VectorCanvas.validate_document(report.doc) to be []
+    set reversed to VectorCanvas.parse_report("title T\nnode a 0 0 Visible\nnode a 5 5 " + invisible + "\n")
+    expect reversed.doc.nodes[0].label to be "a"
+    expect reversed.doc.nodes[0].x to be 5
+    expect contains(text.join(reversed.warnings, " | "), "empty label") to be yes
+end
+
+test "secure token validation rejects malformed shapes and accepts generated tokens"
+    import VectorCanvas
+    set token to VectorCanvas.vc_secure_token()
+    expect VectorCanvas.vc_secure_token_valid(token) to be yes
+    expect VectorCanvas.vc_secure_token_valid(nothing) to be no
+    expect VectorCanvas.vc_secure_token_valid(123) to be no
+    expect VectorCanvas.vc_secure_token_valid("") to be no
+    expect VectorCanvas.vc_secure_token_valid(text.slice(token, 0, 31)) to be no
+    expect VectorCanvas.vc_secure_token_valid(token + "a") to be no
+    expect VectorCanvas.vc_secure_token_valid("g" + text.slice(token, 1, 31)) to be no
+    expect VectorCanvas.vc_secure_token_valid(text.slice(token, 0, 12) + "5" + text.slice(token, 13, 19)) to be no
+    set variant to text.slice(token, 16, 1)
+    set bad_variant to "c"
+    if variant is "c" then
+        set bad_variant to "d"
+    end
+    expect VectorCanvas.vc_secure_token_valid(text.slice(token, 0, 16) + bad_variant + text.slice(token, 17, 15)) to be no
+end
+
+test "cli diagnostic and range table helpers fail closed on hostile inputs"
+    import VectorCanvas
+    expect VectorCanvas.vc_cli_diagnostic(nothing) to be "nothing"
+    expect VectorCanvas.vc_cli_diagnostic(42) to be "42"
+    set control to "a\nb" + bytes.text([27]) + "[2J"
+    set cleaned to VectorCanvas.vc_cli_diagnostic(control)
+    expect contains(cleaned, "\n") to be no
+    expect contains(cleaned, bytes.text([27])) to be no
+    set huge to VectorCanvas.vc_cli_diagnostic(text.pad("", 100000, "x"))
+    expect length(huge) <= 259 to be yes
+    expect ends_with(huge, "...") to be yes
+    set table to [10, 12, 20, 25]
+    expect VectorCanvas.vc_range_table_contains(table, 10) to be yes
+    expect VectorCanvas.vc_range_table_contains(table, 25) to be yes
+    expect VectorCanvas.vc_range_table_contains(table, 9) to be no
+    expect VectorCanvas.vc_range_table_contains(table, 13) to be no
+    expect VectorCanvas.vc_range_table_contains(table, 26) to be no
+    expect VectorCanvas.vc_range_table_contains(nothing, 10) to be no
+    expect VectorCanvas.vc_range_table_contains(table, nothing) to be no
+    expect VectorCanvas.vc_range_table_contains(table, "10") to be no
+    expect VectorCanvas.vc_range_table_contains([], 10) to be no
+    expect VectorCanvas.vc_range_table_contains([10], 10) to be no
+end
+
+test "pinned descriptor helpers reject missing and malformed inputs"
+    import VectorCanvas
+    expect VectorCanvas.vc_pinned_stat_any("/proc/self/fd/999999", "") is nothing to be yes
+    expect VectorCanvas.vc_pinned_stat_any(nothing, nothing) is nothing to be yes
+    set status to VectorCanvas.vc_read_pinned_file_status_checked("/proc/self/fd/999999", "", nothing, "")
+    expect status.ok to be no
+    expect status.text to be ""
+    expect length(status.message) > 0 to be yes
+    set mismatch to VectorCanvas.vc_read_pinned_file_status_checked("/proc/self/fd/999999", "", nothing, "forced")
+    expect mismatch.ok to be no
+    expect VectorCanvas.vc_remove_anchored_inner_mode("", "", no) to be no
+    expect VectorCanvas.vc_remove_anchored_inner_mode("tests/.does-not-exist-slice2", "", no) to be no
+    expect VectorCanvas.vc_remove_anchored_inner_mode(nothing, nothing, yes) to be no
+end

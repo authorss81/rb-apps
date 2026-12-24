@@ -1,0 +1,314 @@
+// Vector Canvas Slice 12 hardening: failure and edge-case coverage for the
+// remaining exported helpers, plus regression tests for compile-order safety
+// and non-finite/oversized input guards.
+
+test "secure tokens and lock payloads are unique, bounded and document-bound"
+    import VectorCanvas
+    set first_token to VectorCanvas.vc_secure_token()
+    set second_token to VectorCanvas.vc_secure_token()
+    expect length(first_token) to be 32
+    expect length(second_token) to be 32
+    expect regex.is_match(first_token, "^[0-9a-f]+$") to be yes
+    expect first_token is not second_token to be yes
+    set pid to VectorCanvas.current_pid()
+    expect (pid > 0) to be yes
+    set payload_one to VectorCanvas.vc_make_lock_payload(pid, "s12-a", "tests/.vc12_payload.txt")
+    set payload_two to VectorCanvas.vc_make_lock_payload(pid, "s12-b", "tests/.vc12_payload.txt")
+    expect payload_one.app to be "vector_canvas"
+    expect payload_one.version to be "0.2.0"
+    expect payload_one.pid to be pid
+    expect payload_one.session to be "s12-a"
+    expect payload_one.document to be "tests/.vc12_payload.txt"
+    expect payload_one.started_at is not "" to be yes
+    expect payload_one.proc_start is not "" to be yes
+    expect (payload_one.epoch > 0) to be yes
+    expect length(payload_one.nonce) to be 32
+    expect payload_one.nonce is not payload_two.nonce to be yes
+    expect VectorCanvas.vc_lock_owner_valid(payload_one) to be yes
+    set empty_payload to VectorCanvas.vc_make_lock_payload(0, "s12-c", nothing)
+    expect empty_payload.proc_start to be ""
+    expect empty_payload.document to be "nothing"
+end
+
+test "codepoint display width rejects invalid, non-finite and out-of-range values"
+    import VectorCanvas
+    expect VectorCanvas.codepoint_display_width(nothing) to be 0
+    expect VectorCanvas.codepoint_display_width("65") to be 0
+    expect VectorCanvas.codepoint_display_width(-1) to be 0
+    expect VectorCanvas.codepoint_display_width(0) to be 0
+    expect VectorCanvas.codepoint_display_width(10) to be 0
+    expect VectorCanvas.codepoint_display_width(127) to be 0
+    expect VectorCanvas.codepoint_display_width(65) to be 1
+    expect VectorCanvas.codepoint_display_width(769) to be 0
+    expect VectorCanvas.codepoint_display_width(19968) to be 2
+    expect VectorCanvas.codepoint_display_width(128512) to be 2
+    expect VectorCanvas.codepoint_display_width(1114111) to be 1
+    expect VectorCanvas.codepoint_display_width(1114112) to be 0
+    expect VectorCanvas.codepoint_display_width(1e308) to be 0
+    expect VectorCanvas.char_display_width("日") to be 2
+    expect VectorCanvas.char_display_width("A") to be 1
+    expect VectorCanvas.char_display_width("") to be 0
+end
+
+test "svg coordinate clamping handles bad and out-of-range numbers without NaN"
+    import VectorCanvas
+    expect VectorCanvas.vc_svg_coord(nothing) to be 0
+    expect VectorCanvas.vc_svg_coord("123") to be 0
+    expect VectorCanvas.vc_svg_coord(0) to be 0
+    expect VectorCanvas.vc_svg_coord(12.5) to be 12.5
+    expect VectorCanvas.vc_svg_coord(-12.5) to be -12.5
+    expect VectorCanvas.vc_svg_coord(-1000000) to be -1000000
+    expect VectorCanvas.vc_svg_coord(1000000) to be 1000000
+    expect VectorCanvas.vc_svg_coord(-1e308) to be -1000000
+    expect VectorCanvas.vc_svg_coord(1e308) to be 1000000
+    set svg to VectorCanvas.to_svg(VectorCanvas.parse_report("title B\nnode a 0 0 A\n").doc)
+    expect contains(svg, "NaN") to be no
+    expect contains(svg, "inf") to be no
+end
+
+test "parse line clipping keeps UTF-8 character boundaries and rejects non-text"
+    import VectorCanvas
+    set plain to VectorCanvas.vc_clip_parse_line_text("title ok")
+    expect plain.line to be "title ok"
+    expect plain.clipped to be no
+    set non_text to VectorCanvas.vc_clip_parse_line_text(nothing)
+    expect non_text.line to be ""
+    expect non_text.clipped to be yes
+    expect VectorCanvas.vc_clip_parse_line_text(123).line to be ""
+    set long_ascii to ""
+    set ascii_i to 0
+    while ascii_i < 17000
+        set long_ascii to long_ascii + "x"
+        set ascii_i to ascii_i + 1
+    end
+    set clipped_ascii to VectorCanvas.vc_clip_parse_line_text(long_ascii)
+    expect clipped_ascii.clipped to be yes
+    expect length(clipped_ascii.line) to be 16384
+    set wide to "a"
+    set wide_i to 0
+    while wide_i < 6000
+        set wide to wide + "日"
+        set wide_i to wide_i + 1
+    end
+    set clipped_wide to VectorCanvas.vc_clip_parse_line_text(wide)
+    expect clipped_wide.clipped to be yes
+    expect length(bytes.from_text(clipped_wide.line)) <= 16384 to be yes
+    expect bytes.text(bytes.from_text(clipped_wide.line)) to be clipped_wide.line
+    set collected to VectorCanvas.vc_collect_parse_lines(["title T", nothing, long_ascii])
+    expect length(collected.lines) to be 3
+    expect collected.lines[0] to be "title T"
+    expect collected.lines[1] to be ""
+    expect length(collected.lines[2]) to be 16384
+    expect collected.clipped to be [2, 3]
+    expect VectorCanvas.vc_collect_parse_lines([]) to be {lines: [], clipped: []}
+end
+
+test "virtual path prefixes reject lookalikes and non-text values"
+    import VectorCanvas
+    expect VectorCanvas.vc_path_is_virtual_prefix("/dev") to be yes
+    expect VectorCanvas.vc_path_is_virtual_prefix("/dev/null") to be yes
+    expect VectorCanvas.vc_path_is_virtual_prefix("/proc") to be yes
+    expect VectorCanvas.vc_path_is_virtual_prefix("/proc/self/stat") to be yes
+    expect VectorCanvas.vc_path_is_virtual_prefix("/sys") to be yes
+    expect VectorCanvas.vc_path_is_virtual_prefix("/sys/class") to be yes
+    expect VectorCanvas.vc_path_is_virtual_prefix("/developer") to be no
+    expect VectorCanvas.vc_path_is_virtual_prefix("/devtools/null") to be no
+    expect VectorCanvas.vc_path_is_virtual_prefix("/procurement") to be no
+    expect VectorCanvas.vc_path_is_virtual_prefix("/syslog") to be no
+    expect VectorCanvas.vc_path_is_virtual_prefix("/tmp/dev/null") to be no
+    expect VectorCanvas.vc_path_is_virtual_prefix("") to be no
+    expect VectorCanvas.vc_path_is_virtual_prefix(nothing) to be no
+    expect VectorCanvas.vc_path_is_virtual_prefix(123) to be no
+end
+
+test "text list membership requires exact text equality"
+    import VectorCanvas
+    expect VectorCanvas.vc_text_list_has([], "a") to be no
+    expect VectorCanvas.vc_text_list_has(["a", "b"], "b") to be yes
+    expect VectorCanvas.vc_text_list_has(["a", "b"], "c") to be no
+    expect VectorCanvas.vc_text_list_has(["alpha", "beta"], "a") to be no
+    expect VectorCanvas.vc_text_list_has(["a", "b"], "") to be no
+    expect VectorCanvas.vc_text_list_has([1, {x: 1}, "a"], "a") to be yes
+    expect VectorCanvas.vc_text_list_has([1, nothing], "1") to be no
+    expect VectorCanvas.vc_text_list_has("abc", "a") to be no
+    expect VectorCanvas.vc_text_list_has(["a"], nothing) to be no
+    expect VectorCanvas.vc_text_list_has(["a"], 123) to be no
+end
+
+test "fd link and identity helpers fail closed on invalid descriptors"
+    import VectorCanvas
+    expect VectorCanvas.vc_fd_link("") to be ""
+    expect VectorCanvas.vc_fd_link(nothing) to be ""
+    expect VectorCanvas.vc_fd_link("/proc/self/fd/999999") to be ""
+    expect VectorCanvas.vc_fd_identity_info("") to be ""
+    expect VectorCanvas.vc_fd_identity_info("/proc/self/fd/notanumber") to be ""
+    expect VectorCanvas.vc_fd_identity_info("/proc/self/fd/999999") to be ""
+    expect VectorCanvas.vc_fd_candidates("") to be []
+    expect VectorCanvas.vc_fd_candidates(nothing) to be []
+    expect VectorCanvas.vc_fd_candidates("/does/not/exist/vector_canvas") to be []
+end
+
+test "pinned regular file helpers validate identity size and bounded reads"
+    import VectorCanvas
+    set pin_prefix to ".vc12_pinned_" + to_text(VectorCanvas.current_pid())
+    set path to "tests/" + pin_prefix + ".txt"
+    set crlf_path to "tests/" + pin_prefix + "_crlf.txt"
+    set body to "title Pinned\nnode a 0 0 A\n"
+    set crlf_body to "title CRLF\r\nnode a 0 0 A\r\n"
+    files.write(path, body)
+    files.write(crlf_path, crlf_body)
+    try
+        set real to VectorCanvas.vc_realpath_safe(path)
+        expect real is not "" to be yes
+        set pinned to VectorCanvas.vc_pin_exact_fd(path, real, no)
+        expect pinned.ok to be yes
+        expect starts_with(pinned.fd_path, "/proc/self/fd/") to be yes
+        expect VectorCanvas.vc_text_list_has(VectorCanvas.vc_fd_candidates(real), pinned.fd_path) to be yes
+        expect VectorCanvas.vc_fd_identity_info(pinned.fd_path) is not "" to be yes
+        set st to VectorCanvas.vc_pinned_fd_stat(pinned.fd_path, real)
+        expect VectorCanvas.vc_stat_is_regular(st) to be yes
+        expect st.size to be length(bytes.from_text(body))
+        expect VectorCanvas.vc_pinned_fd_stat(pinned.fd_path, "/other") to be nothing
+        expect VectorCanvas.vc_pinned_fd_stat("/proc/self/fd/999999", real) to be nothing
+        expect VectorCanvas.vc_pinned_fd_stat(pinned.fd_path, "") to be nothing
+        expect VectorCanvas.vc_pinned_fd_stat(nothing, real) to be nothing
+        expect VectorCanvas.vc_pinned_fd_stat("tests", real) to be nothing
+        set bounded to VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, st.size, real)
+        expect bounded.ok to be yes
+        expect bounded.text to be body
+        expect VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, st.size + 4, real).ok to be no
+        expect VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, -1, real).ok to be no
+        expect VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, 90000000, real).ok to be no
+        expect VectorCanvas.vc_read_pinned_bounded("", st.size, real).ok to be no
+        expect VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, st.size, "").ok to be yes
+        set status to VectorCanvas.vc_read_pinned_file_status(pinned.fd_path, real, st.size)
+        expect status.ok to be yes
+        expect status.text to be body
+        expect VectorCanvas.vc_read_pinned_file_status(pinned.fd_path, real, st.size + 1).ok to be no
+        expect VectorCanvas.vc_read_pinned_file_status("/proc/self/fd/999999", real, st.size).ok to be no
+        expect VectorCanvas.vc_read_pinned_file_status(pinned.fd_path, "/other", st.size).ok to be no
+        VectorCanvas.vc_close_handle_quiet(pinned.handle)
+        expect VectorCanvas.vc_pin_exact_fd(path, real, yes).ok to be no
+        expect VectorCanvas.vc_pin_exact_fd("", real, no).ok to be no
+        expect VectorCanvas.vc_pin_exact_fd("tests/.vc12_absent.txt", real, no).ok to be no
+        set crlf_real to VectorCanvas.vc_realpath_safe(crlf_path)
+        set crlf_pinned to VectorCanvas.vc_pin_exact_fd(crlf_path, crlf_real, no)
+        expect crlf_pinned.ok to be yes
+        set crlf_read to VectorCanvas.vc_read_pinned_bounded(crlf_pinned.fd_path, length(bytes.from_text(crlf_body)), crlf_real)
+        expect crlf_read.ok to be yes
+        expect contains(crlf_read.text, "\r\n") to be yes
+        VectorCanvas.vc_close_handle_quiet(crlf_pinned.handle)
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+        VectorCanvas.vc_remove_quiet(crlf_path)
+    end
+end
+
+test "exclusive reservations and anchored removal reject unsafe inputs"
+    import VectorCanvas
+    set remove_prefix to ".vc12_remove_" + to_text(VectorCanvas.current_pid()) + ".txt"
+    set path to "tests/" + remove_prefix
+    files.write(path, "title Remove\n")
+    try
+        set reserved to VectorCanvas.vc_reserve_exclusive_path(path, ".tmp")
+        expect reserved.ok to be yes
+        expect files.exists(reserved.path) to be yes
+        expect files.read(reserved.path) to be reserved.token
+        expect VectorCanvas.vc_remove_anchored_inner(reserved.path, "") to be yes
+        expect files.exists(reserved.path) to be no
+        expect VectorCanvas.vc_reserve_exclusive_path("", ".tmp").ok to be no
+        expect VectorCanvas.vc_reserve_exclusive_path(nothing, ".tmp").ok to be no
+        expect VectorCanvas.vc_reserve_exclusive_path("tests/.vc12_no_such_dir/a.txt", ".tmp").ok to be no
+        set unique to VectorCanvas.vc_unique_anchored_sibling(path, ".tmp")
+        expect unique is not "" to be yes
+        expect contains(unique, ".tmp.") to be yes
+        expect files.exists(unique) to be no
+        expect VectorCanvas.vc_unique_anchored_sibling("", ".tmp") to be ""
+        expect VectorCanvas.vc_unique_anchored_sibling(nothing, ".tmp") to be ""
+        expect VectorCanvas.vc_unique_anchored_sibling(path, "../evil") to be ""
+        expect VectorCanvas.vc_remove_anchored_inner("", "") to be no
+        expect VectorCanvas.vc_remove_anchored_inner("tests/.vc12_absent.txt", "") to be no
+        expect VectorCanvas.vc_remove_anchored_inner("tests/fixtures/hardening/link.txt", "") to be no
+        expect VectorCanvas.vc_remove_anchored_inner("tests/fixtures/hardening/realdir", "") to be no
+        // Regression: vc_remove_quiet is compiled after its anchored helper.
+        VectorCanvas.vc_remove_quiet(path)
+        expect files.exists(path) to be no
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+        for each name in path.list("tests")
+            if starts_with(name, remove_prefix + ".tmp") then
+                VectorCanvas.vc_remove_quiet("tests/" + name)
+            end
+        end
+    end
+end
+
+test "process document matching rejects invalid pids roots and unknown paths"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    expect (pid > 0) to be yes
+    expect VectorCanvas.vc_proc_cmdline_matches_document(0, "/proc", "tests") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document(1, "/proc", "tests") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document("abc", "/proc", "tests") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc/nonexistent", "tests") to be no
+    set args to VectorCanvas.vc_cmdline_args(files.read("/proc/self/cmdline"))
+    set doc to "tests/vector_canvas_slice12_hardening_test.rbl"
+    if contains(args, doc) is no then
+        set doc to "test"
+    end
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", "") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", "tests/vector_canvas") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", doc) to be yes
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", doc + ".bak") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", "tests/.vc12_no_such_document.txt") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer_for(0, "/proc", "") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer_for(1, "/proc", "") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer_for(pid, "/proc/nonexistent", "") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer_for(pid, "/proc", doc) to be yes
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer_for(pid, "/proc", "tests/.vc12_no_such_document.txt") to be no
+end
+
+test "lexical path normalization and comparison handle aliases and bad input"
+    import VectorCanvas
+    expect VectorCanvas.vc_abs_lexical_path("") to be ""
+    expect VectorCanvas.vc_abs_lexical_path(nothing) to be ""
+    expect VectorCanvas.vc_abs_lexical_path(123) to be ""
+    expect VectorCanvas.vc_abs_lexical_path("/dev/null") to be "/dev/null"
+    expect VectorCanvas.vc_abs_lexical_path("tests/../tests/fixtures") to be VectorCanvas.vc_abs_lexical_path("tests/fixtures")
+    expect starts_with(VectorCanvas.vc_abs_lexical_path("tests/fixtures"), "/") to be yes
+    expect VectorCanvas.vc_same_document_path("tests/fixtures/hardening/target.txt", "./tests/fixtures/../fixtures/hardening/target.txt") to be yes
+    expect VectorCanvas.vc_same_document_path("tests/fixtures/hardening/target.txt", "tests/fixtures/hardening/link.txt") to be yes
+    expect VectorCanvas.vc_same_document_path("tests/fixtures/hardening/target.txt", "tests/fixtures/hardening/realdir/keep.txt") to be no
+    expect VectorCanvas.vc_same_document_path("", "") to be no
+    expect VectorCanvas.vc_same_document_path(nothing, "a") to be no
+    expect VectorCanvas.vc_same_document_path("a", 123) to be no
+    expect VectorCanvas.vc_same_document_path("tests/.vc12_a.txt", "./tests/.vc12_a.txt") to be yes
+end
+
+test "CLI rejects malformed commands and invalid snapshot selectors without leaving locks"
+    import VectorCanvas
+    set cli_prefix to ".vc12_cli_" + to_text(VectorCanvas.current_pid()) + ".txt"
+    set path to "tests/" + cli_prefix
+    files.write(path, "title Cli\nnode a 0 0 A\n")
+    try
+        expect VectorCanvas.run([]).ok to be no
+        expect VectorCanvas.run(["--version"]).output to be "vector_canvas 0.2.0"
+        expect VectorCanvas.run(["init"]).ok to be no
+        expect VectorCanvas.run(["copy", path, path]).ok to be no
+        expect VectorCanvas.run(["restore-snapshot", path, "99"]).ok to be no
+        expect VectorCanvas.run(["restore-snapshot", path, ""]).ok to be no
+        expect VectorCanvas.run(["snapshot", path, "0"]).ok to be yes
+        expect VectorCanvas.run(["lock-status", path]).ok to be yes
+        expect VectorCanvas.lock_status(VectorCanvas.default_lock_path(path), "/proc").exists to be no
+        expect VectorCanvas.lock_status("", "/proc").ok to be no
+        expect VectorCanvas.load_document("tests/fixtures/hardening/realdir").ok to be no
+        expect VectorCanvas.save_document("tests/fixtures/hardening/realdir", VectorCanvas.new_document("X")).ok to be no
+        expect VectorCanvas.quarantine_document("tests/.vc12_absent_corrupt.txt") to be ""
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, cli_prefix) then
+                VectorCanvas.vc_remove_quiet("tests/" + name)
+            end
+        end
+    end
+end

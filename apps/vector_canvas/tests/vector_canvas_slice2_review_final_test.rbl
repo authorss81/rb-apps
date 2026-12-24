@@ -1,0 +1,80 @@
+// Vector Canvas Slice 2 final review regression tests.
+//
+// Direct edge-case coverage for the last two public helpers without dedicated
+// tests (`vc_utf8_sequence_size`, `svg_push_line`) plus end-to-end malformed
+// UTF-8 file handling through the CLI and parser.
+
+test "vc_utf8_sequence_size validates indices bytes and sequence shapes"
+    import VectorCanvas
+    expect VectorCanvas.vc_utf8_sequence_size(nothing, 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size("abc", 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65], -1) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65], 1) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65], 0.5) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65], "0") to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65], 0) to be 1
+    expect VectorCanvas.vc_utf8_sequence_size([127], 0) to be 1
+    expect VectorCanvas.vc_utf8_sequence_size([194, 128], 0) to be 2
+    expect VectorCanvas.vc_utf8_sequence_size([226, 151, 165], 0) to be 3
+    expect VectorCanvas.vc_utf8_sequence_size([240, 159, 152, 128], 0) to be 4
+    // Truncated, overlong, surrogate, continuation-as-lead, out-of-range, and
+    // malformed continuation bytes are all rejected.
+    expect VectorCanvas.vc_utf8_sequence_size([226, 151], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([224, 159, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([237, 160, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([244, 144, 128, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([226, 151, 65], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([255], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size(["A"], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65.5], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([256], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([-1], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([65, 194, 128], 1) to be 2
+    set replacement to bytes.text([239, 191, 189])
+    expect VectorCanvas.vc_bytes_to_text_safe([194, 65]) to be replacement + "A"
+end
+
+test "svg_push_line enforces a bounded byte budget without mutating lines"
+    import VectorCanvas
+    set base to ["head"]
+    set bad_lines to VectorCanvas.svg_push_line(nothing, 0, "x")
+    expect bad_lines.ok to be no
+    expect bad_lines.lines is nothing to be yes
+    set bad_text to VectorCanvas.svg_push_line(base, 0, 5)
+    expect bad_text.ok to be no
+    expect bad_text.lines to be base
+    expect bad_text.used to be 0
+    set bad_used to VectorCanvas.svg_push_line(base, "10", "x")
+    expect bad_used.ok to be no
+    expect VectorCanvas.svg_push_line(base, -1, "x").ok to be no
+    expect VectorCanvas.svg_push_line(base, 0.5, "x").ok to be no
+    expect VectorCanvas.svg_push_line(base, 1048576, "x").ok to be no
+    set exact to VectorCanvas.svg_push_line(base, 1048574, "a")
+    expect exact.ok to be yes
+    expect exact.used to be 1048576
+    expect length(exact.lines) to be 2
+    expect exact.lines[1] to be "a"
+    set wide to VectorCanvas.svg_push_line(base, 1048572, "日")
+    expect wide.ok to be yes
+    expect wide.used to be 1048576
+    set overflow to VectorCanvas.svg_push_line(base, 1048573, "日")
+    expect overflow.ok to be no
+    expect length(base) to be 1
+    expect base[0] to be "head"
+end
+
+test "malformed UTF-8 diagram files fail cleanly without crashing the CLI"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening/malformed_utf8.txt"
+    expect files.exists(fixture) to be yes
+    set loaded to VectorCanvas.load_document(fixture)
+    expect loaded.ok to be no
+    expect loaded.error is not "" to be yes
+    set validated to VectorCanvas.run(["validate", fixture])
+    expect validated.ok to be no
+    expect validated.error is not "" to be yes
+    set rendered to VectorCanvas.run(["render", fixture])
+    expect rendered.ok to be no
+    expect rendered.error is not "" to be yes
+end

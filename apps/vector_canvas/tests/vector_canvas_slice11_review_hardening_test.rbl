@@ -1,0 +1,135 @@
+// Vector Canvas Slice 11 review hardening tests: parser/validator label
+// agreement, size directive diagnostics, actual-cycle extraction, linear
+// boundary helpers, and cached control-character validation.
+
+test "parser repairs empty labels so parsed documents validate cleanly"
+    import VectorCanvas
+    set report to VectorCanvas.parse_report("title T\nnode a 0 0\nnode b 10 0 B\n")
+    expect length(report.doc.nodes) to be 2
+    expect report.doc.nodes[0].id to be "a"
+    expect report.doc.nodes[0].label to be "a"
+    expect report.doc.nodes[1].label to be "B"
+    set joined to text.join(report.warnings, " | ")
+    expect contains(joined, "empty label") to be yes
+    expect VectorCanvas.validate_document(report.doc) to be []
+    // A node whose label sanitizes to empty gets the same deterministic
+    // fallback, and a later valid duplicate still keeps the last definition.
+    set invisible to bytes.text([226, 128, 139])
+    set report_two to VectorCanvas.parse_report("title T\nnode a 0 0 " + invisible + "\nnode a 5 5 Visible\n")
+    expect length(report_two.doc.nodes) to be 1
+    expect report_two.doc.nodes[0].label to be "Visible"
+    expect contains(text.join(report_two.warnings, " | "), "empty label") to be yes
+    expect contains(text.join(report_two.warnings, " | "), "duplicate node id a") to be yes
+    expect VectorCanvas.validate_document(report_two.doc) to be []
+end
+
+test "size directives warn on repeats and unknown node ids"
+    import VectorCanvas
+    set report to VectorCanvas.parse_report("title T\nsize orphan 12 5\nsize a 12 5\nsize a 20 6\nnode a 0 0 A\n")
+    expect length(report.doc.nodes) to be 1
+    expect report.doc.nodes[0].width to be 20
+    expect report.doc.nodes[0].height to be 6
+    set joined to text.join(report.warnings, " | ")
+    expect contains(joined, "repeated size directive for node a") to be yes
+    expect contains(joined, "size references unknown node orphan") to be yes
+    expect VectorCanvas.validate_document(report.doc) to be []
+end
+
+test "topological_order reports only the actual cycle path"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Mixed")
+    set doc to VectorCanvas.add_node_id(doc, "root", "Root", 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "a", "A", 20, 0)
+    set doc to VectorCanvas.add_node_id(doc, "b", "B", 40, 0)
+    set doc to VectorCanvas.add_node_id(doc, "tail", "Tail", 60, 0)
+    set doc to VectorCanvas.connect(doc, "root", "a", "")
+    set doc to VectorCanvas.connect(doc, "a", "b", "")
+    set doc to VectorCanvas.connect(doc, "b", "a", "")
+    set doc to VectorCanvas.connect(doc, "b", "tail", "")
+    set result to VectorCanvas.topological_order(doc)
+    expect result.ok to be no
+    expect length(result.cycle) to be 2
+    expect contains(result.cycle, "a") to be yes
+    expect contains(result.cycle, "b") to be yes
+    expect contains(result.cycle, "tail") to be no
+    expect contains(result.cycle, "root") to be no
+    set loop_doc to VectorCanvas.new_document("Loop")
+    set loop_doc to VectorCanvas.add_node_id(loop_doc, "self", "Self", 0, 0)
+    set loop_doc to VectorCanvas.add_node_id(loop_doc, "child", "Child", 20, 0)
+    set loop_doc to VectorCanvas.connect(loop_doc, "self", "self", "")
+    set loop_doc to VectorCanvas.connect(loop_doc, "self", "child", "")
+    set loop_order to VectorCanvas.topological_order(loop_doc)
+    expect loop_order.ok to be no
+    expect loop_order.cycle to be ["self"]
+end
+
+test "byte truncation and newline offsets use exact linear boundaries"
+    import VectorCanvas
+    expect VectorCanvas.vc_truncate_text_bytes("a" + "日", 1) to be "a"
+    expect VectorCanvas.vc_truncate_text_bytes("a" + "日", 2) to be "a"
+    expect VectorCanvas.vc_truncate_text_bytes("a" + "日", 4) to be "a" + "日"
+    expect VectorCanvas.vc_truncate_text_bytes("日", 2) to be ""
+    expect VectorCanvas.vc_truncate_text_bytes("日", 3) to be "日"
+    expect VectorCanvas.vc_truncate_text_bytes("abc", 0) to be ""
+    expect VectorCanvas.vc_truncate_text_bytes("abc", -1) to be ""
+    expect VectorCanvas.vc_truncate_text_bytes("abc", nothing) to be ""
+    expect VectorCanvas.vc_find_nth_newline_offset("", 1) to be 0
+    expect VectorCanvas.vc_find_nth_newline_offset("abc", 1) to be 3
+    expect VectorCanvas.vc_find_nth_newline_offset("a\nb\nc", 1) to be 1
+    expect VectorCanvas.vc_find_nth_newline_offset("a\nb\nc", 2) to be 3
+    expect VectorCanvas.vc_find_nth_newline_offset("a\nb\nc", 0) to be 0
+    // Boundary spanning more than one internal chunk still lands exactly.
+    set wide to text.pad("", 5000, "x") + "\n" + "y\nz"
+    expect VectorCanvas.vc_find_nth_newline_offset(wide, 1) to be 5000
+    expect VectorCanvas.vc_find_nth_newline_offset(wide, 2) to be 5002
+    set multibyte to text.pad("", 5000, "日") + "\n" + "x\n"
+    expect VectorCanvas.vc_find_nth_newline_offset(multibyte, 1) to be 5000
+    expect VectorCanvas.vc_find_nth_newline_offset(multibyte, 2) to be 5002
+end
+
+test "control pattern is cached and stable across repeated sanitization"
+    import VectorCanvas
+    set first to VectorCanvas.vc_control_pattern()
+    set second to VectorCanvas.vc_control_pattern()
+    expect first is second to be yes
+    expect starts_with(first, "[") to be yes
+    expect ends_with(first, "]") to be yes
+    set controls to "a" + bytes.text([0, 7]) + "b"
+    expect VectorCanvas.strip_control_chars(controls) to be "ab"
+    expect VectorCanvas.strip_control_chars("clean") to be "clean"
+end
+
+test "mutating CLI releases its lock after probe recovery and mutation errors"
+    import VectorCanvas
+    set probe_prefix to ".vc11_lock_probe_" + to_text(VectorCanvas.current_pid())
+    set missing_prefix to ".vc11_lock_missing_" + to_text(VectorCanvas.current_pid())
+    set path to "tests/" + probe_prefix + ".txt"
+    set dir_lock to "tests/fixtures/hardening/realdir.lock"
+    for each name in path.list("tests")
+        if starts_with(name, probe_prefix) or starts_with(name, missing_prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(path, "not a diagram\n")
+        set result to VectorCanvas.run(["add", path, "X", "0", "0"])
+        expect result.ok to be yes
+        expect files.exists(path + ".lock") to be no
+        set missing to "tests/" + missing_prefix + ".txt"
+        set missing_result to VectorCanvas.run(["add", missing, "X", "0", "0"])
+        expect missing_result.ok to be no
+        expect files.exists(missing + ".lock") to be no
+        set dir_result to VectorCanvas.run(["add", "tests/fixtures/hardening/realdir", "X", "0", "0"])
+        expect dir_result.ok to be no
+        expect files.exists(dir_lock) to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, probe_prefix) or starts_with(name, missing_prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+        if files.exists(dir_lock) then
+            files.delete(dir_lock)
+        end
+    end
+end

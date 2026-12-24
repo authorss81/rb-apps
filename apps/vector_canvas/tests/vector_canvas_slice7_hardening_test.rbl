@@ -81,15 +81,45 @@ test "topological_order handles large graphs with indexed adjacency"
     expect contains(cyclic.cycle, "x511") to be yes
 end
 
-test "multi-byte line truncation never splits a UTF-8 character"
+test "multi-byte line truncation enforces both char and byte budgets"
     import VectorCanvas
     set long_unicode to text.pad("", 22000, "日")
     set split to VectorCanvas.vc_split_parse_lines(long_unicode)
     expect length(split.lines) to be 1
     expect split.too_many to be no
-    expect length(split.lines[0]) to be 21846
-    expect split.lines[0] to be text.slice(long_unicode, 0, 21846)
-    expect length(bytes.from_text(split.lines[0])) to be 65538
+    expect length(split.lines[0]) to be 5461
+    expect split.lines[0] to be text.slice(long_unicode, 0, 5461)
+    expect length(bytes.from_text(split.lines[0])) to be 16383
+    expect length(split.clipped) to be 1
+    expect split.clipped[0] to be 1
+    // Exact UTF-8 byte boundary: 5461 three-byte characters fit without clipping.
+    set exact_wide to text.pad("", 5461, "日")
+    set exact_split to VectorCanvas.vc_split_parse_lines(exact_wide)
+    expect exact_split.clipped to be []
+    expect exact_split.lines[0] to be exact_wide
+    expect length(bytes.from_text(exact_split.lines[0])) to be 16383
+    // One more three-byte character exceeds MAX_LINE_BYTES and is clipped whole.
+    set over_wide to exact_wide + "日"
+    set over_split to VectorCanvas.vc_split_parse_lines(over_wide)
+    expect over_split.clipped to be [1]
+    expect over_split.lines[0] to be exact_wide
+    // ASCII uses the full byte/character budget and clips the next byte.
+    set exact_ascii to text.pad("", 16384, "x")
+    set ascii_split to VectorCanvas.vc_split_parse_lines(exact_ascii)
+    expect ascii_split.clipped to be []
+    expect length(ascii_split.lines[0]) to be 16384
+    set over_ascii to exact_ascii + "y"
+    set over_ascii_split to VectorCanvas.vc_split_parse_lines(over_ascii)
+    expect over_ascii_split.clipped to be [1]
+    expect over_ascii_split.lines[0] to be exact_ascii
+    // Four-byte scalar boundary: 4096 fit exactly, 4097 clips without splitting.
+    set emoji to bytes.text([240, 159, 152, 128])
+    set exact_emoji to text.pad("", 4096, emoji)
+    expect VectorCanvas.vc_split_parse_lines(exact_emoji).clipped to be []
+    expect length(bytes.from_text(VectorCanvas.vc_split_parse_lines(exact_emoji).lines[0])) to be 16384
+    set over_emoji to VectorCanvas.vc_split_parse_lines(exact_emoji + emoji)
+    expect over_emoji.clipped to be [1]
+    expect over_emoji.lines[0] to be exact_emoji
     set report to VectorCanvas.parse_report("title T\nnode a 0 0 " + long_unicode + "\n")
     expect length(report.doc.nodes) to be 1
     expect length(report.doc.nodes[0].label) to be 4096
@@ -118,63 +148,36 @@ test "symlinked parent reads and writes are refused"
     expect files.exists(fixture + "/exclusive.txt") to be no
 end
 
-test "swap-after-lstat read is rejected" 
+test "symlinked file reads are rejected without following targets"
     import VectorCanvas
     set fixture to "tests/fixtures/hardening"
-    set link_original to fixture + "/link.txt"
-    set hook_link to fixture + "/.vc7_link.txt"
-    set victim to fixture + "/.vc7_victim.txt"
-    try
-        set never to 0
-        files.write(victim, "safe\n")
-        files.rename(link_original, hook_link)
-        set read to VectorCanvas.vc_read_text_status_probe(victim, victim, hook_link)
-        expect read.ok to be no
-        expect VectorCanvas.vc_path_appears_symlink(victim) to be yes
-    finally
-        if VectorCanvas.vc_path_appears_symlink(victim) is yes then
-            files.rename(victim, link_original)
-        else
-            if files.exists(victim) is yes then
-                files.delete(victim)
-            end
-            if files.exists(hook_link) is yes then
-                files.rename(hook_link, link_original)
-            end
-        end
-    end
+    set link_path to fixture + "/link.txt"
+    set dangling to fixture + "/dangling.txt"
+    set target_before to files.read(fixture + "/target.txt")
+    set read to VectorCanvas.vc_read_text_status(link_path)
+    expect read.ok to be no
+    expect contains(read.message, "symbolic link") to be yes
+    set dangling_read to VectorCanvas.vc_read_text_status(dangling)
+    expect dangling_read.ok to be no
+    expect contains(dangling_read.message, "symbolic link") to be yes
+    expect files.read(fixture + "/target.txt") to be target_before
 end
 
-test "directory-swap during atomic write fails closed"
+test "atomic write rejects missing parents and directory destinations"
     import VectorCanvas
-    set fixture to "tests/fixtures/hardening"
-    set hold to "tests/fixtures/.vc7_hold"
-    set swap_symlink to hold + "/linkdir"
-    set destination to fixture + "/.vc7_swap_out.txt"
-    try
-        set saved to VectorCanvas.write_text_atomic_probe(destination, "title Swap\n", "before-rename", fixture, hold, swap_symlink)
-        expect saved.ok to be no
-        expect contains(saved.error, "unsafe") to be yes
-        expect files.exists("tests/fixtures/.vc7_swap_out.txt") to be no
-    finally
-        if VectorCanvas.vc_path_appears_symlink(fixture) is yes then
-            files.rename(fixture, swap_symlink)
-        end
-        if files.exists(hold) is yes then
-            for each name in path.list(hold)
-                if starts_with(name, ".vc7_swap_out.txt.tmp") then
-                    files.delete(hold + "/" + name)
-                end
-            end
-            files.rename(hold, fixture)
-        end
-        if files.exists(destination) is yes then
-            files.delete(destination)
-        end
-        if files.exists("tests/fixtures/.vc7_swap_out.txt") is yes then
-            files.delete("tests/fixtures/.vc7_swap_out.txt")
-        end
+    set missing_parent to "tests/.vc7_missing_parent"
+    set destination to missing_parent + "/out.txt"
+    if files.exists(missing_parent) then
+        files.delete(missing_parent)
     end
+    set saved to VectorCanvas.write_text_atomic(destination, "title Swap\n")
+    expect saved.ok to be no
+    expect contains(saved.error, "parent directory") to be yes
+    expect files.exists(destination) to be no
+    set dir_saved to VectorCanvas.write_text_atomic("tests", "title Dir\n")
+    expect dir_saved.ok to be no
+    expect contains(dir_saved.error, "directory") to be yes
+    expect files.exists(missing_parent) to be no
 end
 
 test "zero-byte and comment-only files never poison backup or recovery"
@@ -224,6 +227,7 @@ test "zero-byte and comment-only files never poison backup or recovery"
         expect rebuilt.source to be "quarantine"
         expect rebuilt.quarantine is not "" to be yes
         expect files.exists(rebuilt.quarantine) to be yes
+        expect files.read(rebuilt.quarantine) to be ""
         expect VectorCanvas.load_document(path).ok to be yes
         // A corrupt primary with a comment-only backup does not trust the
         // blank backup; both are quarantined and a fresh diagram is written.
@@ -234,6 +238,8 @@ test "zero-byte and comment-only files never poison backup or recovery"
         expect rebuilt2.source to be "quarantine"
         expect rebuilt2.backup_quarantine is not "" to be yes
         expect files.exists(rebuilt2.backup_quarantine) to be yes
+        expect files.read(rebuilt2.quarantine) to be "not a diagram at all\n"
+        expect files.read(rebuilt2.backup_quarantine) to be "# backup comment\n"
         expect VectorCanvas.load_document(path).ok to be yes
     finally
         for each name in path.list("tests")
@@ -271,7 +277,7 @@ test "stale-lock reclaim is detach based and never removes a fresh live lock"
     expect still_live.owner.session to be "owner-a"
     // Simulate release/reacquire interleaving: once another session replaces
     // the lock payload, the old owner cannot remove the fresh lock.
-    files.write(path, json.stringify({pid: pid, session: "owner-b", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    files.write(path, json.stringify({pid: pid, session: "owner-b", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: VectorCanvas.vc_proc_start_token(pid, "/proc"), nonce: VectorCanvas.vc_secure_token()}))
     set stale_release to VectorCanvas.release_lock(path, pid, "owner-a")
     expect stale_release.ok to be no
     expect files.exists(path) to be yes
@@ -311,7 +317,7 @@ test "forged PID-1 and PID-reused locks are rejected or reclaimed"
     if pid > 0 then
         set real_start to VectorCanvas.vc_proc_start_token(pid, "/proc")
         if real_start is not "" then
-            files.write(path, json.stringify({pid: pid, session: "reused", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: "999999"}))
+            files.write(path, json.stringify({pid: pid, session: "reused", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: "999999", nonce: VectorCanvas.vc_secure_token()}))
             expect VectorCanvas.lock_stale(path, "/proc") to be yes
             set reclaimed to VectorCanvas.acquire_lock(path, pid, "fresh", "/proc")
             expect reclaimed.ok to be yes
@@ -362,4 +368,78 @@ test "exclusive snapshot creation refuses to overwrite a concurrent winner"
         end
     end
     files.delete(path)
+end
+
+test "production source exports no filesystem mutation probes"
+    import VectorCanvas
+    set source to files.read("src/vector_canvas.rb")
+    expect contains(source, "vc_read_text_status_probe") to be no
+    expect contains(source, "write_text_atomic_probe") to be no
+    expect contains(source, "quarantine_document_probe") to be no
+    expect contains(source, "vc_reclaim_stale_lock_probe") to be no
+    // Quarantine now creates its destination exclusively rather than renaming
+    // over a reserved placeholder.
+    set path to "tests/.vc7_no_probe.txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc7_no_probe.txt") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(path, "corrupt payload\n")
+        set quarantined to VectorCanvas.quarantine_document(path)
+        expect quarantined is not "" to be yes
+        expect files.exists(path) to be no
+        expect files.read(quarantined) to be "corrupt payload\n"
+        files.delete(quarantined)
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc7_no_probe.txt") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "forged locks naming an unrelated live daemon with real start token are stale"
+    import VectorCanvas
+    set path to "tests/.vc7_daemon.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set status_text to ""
+    try
+        set status_text to files.read("/proc/self/status")
+    catch status_error
+        set status_text to ""
+    end
+    set parent_pid to 0
+    for each line in text.split(status_text, "\n")
+        if starts_with(line, "PPid:") then
+            set words to VectorCanvas.split_ws(line)
+            if length(words) > 1 then
+                set parent_pid to VectorCanvas.to_int_or(words[1], 0)
+            end
+        end
+    end
+    try
+        if parent_pid > 1 then
+            set parent_start to VectorCanvas.vc_proc_start_token(parent_pid, "/proc")
+            if parent_start is not "" then
+                files.write(path, json.stringify({pid: parent_pid, session: "forged-daemon", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: parent_start, nonce: VectorCanvas.vc_secure_token()}))
+                expect VectorCanvas.vc_proc_is_vector_canvas_writer(parent_pid, "/proc") to be no
+                expect VectorCanvas.lock_stale(path, "/proc") to be yes
+                set acquired to VectorCanvas.acquire_lock(path, VectorCanvas.current_pid(), "daemon-reclaim", "/proc")
+                expect acquired.ok to be yes
+                expect acquired.stale to be yes
+                expect VectorCanvas.release_lock(path, VectorCanvas.current_pid(), "daemon-reclaim").ok to be yes
+            end
+        end
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc7_daemon.lock") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
 end

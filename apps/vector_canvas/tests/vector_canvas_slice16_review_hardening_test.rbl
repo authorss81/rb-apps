@@ -1,0 +1,176 @@
+// Vector Canvas Slice 16 review hardening: inode identity pinning and
+// post-close reads, bounded growth rejection before line allocation, unified
+// duplicate-node semantics, bounded Unicode display-width lookup, and
+// sanitized untrusted tokens in API errors.
+
+test "pinned identity rejects same-name same-size replacement and post-close reads"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc16_identity_" + suffix + ".txt"
+    VectorCanvas.vc_remove_quiet(path)
+    try
+        files.write(path, "same-size-one\n")
+        set real to VectorCanvas.vc_realpath_safe(path)
+        set old_identity to VectorCanvas.vc_path_identity(path, no)
+        expect old_identity is not "" to be yes
+        set old_pin to VectorCanvas.vc_pin_exact_fd(path, real, no)
+        expect old_pin.ok to be yes
+        expect old_pin.identity to be old_identity
+        files.delete(path)
+        files.write(path, "same-size-two\n")
+        set new_identity to VectorCanvas.vc_path_identity(path, no)
+        expect new_identity is not "" to be yes
+        expect new_identity is not old_identity to be yes
+        expect VectorCanvas.vc_fd_identity_info(old_pin.fd_path) to be old_identity
+        set rejected to VectorCanvas.vc_pin_file_fd_checked(path, real, old_identity)
+        expect rejected.ok to be no
+        if rejected.handle is not nothing then
+            VectorCanvas.vc_close_handle_quiet(rejected.handle)
+        end
+        set accepted to VectorCanvas.vc_pin_file_fd_checked(path, real, new_identity)
+        expect accepted.ok to be yes
+        expect accepted.identity to be new_identity
+        VectorCanvas.vc_close_handle_quiet(accepted.handle)
+        // The old pinned descriptor no longer names the live path.
+        expect VectorCanvas.vc_pinned_fd_stat(old_pin.fd_path, real) is nothing to be yes
+        expect VectorCanvas.vc_read_pinned_bounded(old_pin.fd_path, 14, real).ok to be no
+        VectorCanvas.vc_close_handle_quiet(old_pin.handle)
+        // A closed descriptor number must never be read as the path.
+        set closed_pin to VectorCanvas.vc_pin_exact_fd(path, real, no)
+        expect closed_pin.ok to be yes
+        VectorCanvas.vc_close_handle_quiet(closed_pin.handle)
+        expect VectorCanvas.vc_read_pinned_bounded(closed_pin.fd_path, 14, real).ok to be no
+        // Directory pin identity matches the validated directory inode.
+        set dir_identity to VectorCanvas.vc_path_identity("tests", yes)
+        expect dir_identity is not "" to be yes
+        set dir_pin to VectorCanvas.vc_pin_dir_fd("tests")
+        expect dir_pin.ok to be yes
+        expect dir_pin.identity to be dir_identity
+        expect VectorCanvas.vc_fd_identity_info(dir_pin.fd_path) to be dir_identity
+        VectorCanvas.vc_close_handle_quiet(dir_pin.handle)
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+    end
+end
+
+test "bounded pinned reads reject huge-growth lines before next_line allocation"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc16_growth_" + suffix + ".txt"
+    VectorCanvas.vc_remove_quiet(path)
+    try
+        set body to "title Growth\nnode a 0 0 A\n"
+        files.write(path, body)
+        set real to VectorCanvas.vc_realpath_safe(path)
+        set size to length(bytes.from_text(body))
+        set pinned to VectorCanvas.vc_pin_exact_fd(path, real, no)
+        expect pinned.ok to be yes
+        files.append(path, text.pad("", 100000, "x") + "\n")
+        set grown to VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, size, real)
+        expect grown.ok to be no
+        expect contains(grown.message, "grew") to be yes
+        VectorCanvas.vc_close_handle_quiet(pinned.handle)
+        // Huge replacement on the path does not affect the old fd's bounded
+        // read budget; a fresh pin sees the new inode identity only.
+        set fresh to VectorCanvas.vc_pin_exact_fd(path, real, no)
+        expect fresh.ok to be yes
+        expect VectorCanvas.vc_read_pinned_bounded(fresh.fd_path, size, real).ok to be no
+        VectorCanvas.vc_close_handle_quiet(fresh.handle)
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+    end
+end
+
+test "duplicate node ids warn and keep the last definition across boundaries"
+    import VectorCanvas
+    set source to "title Dup\nnode a 0 0 First\nnode b 5 0 B\nnode a 9 0 Last\nedge a b go\n"
+    set report to VectorCanvas.parse_report(source)
+    expect contains(text.join(report.warnings, " | "), "duplicate node id a") to be yes
+    expect length(report.doc.nodes) to be 2
+    expect report.doc.nodes[0].id to be "a"
+    expect report.doc.nodes[0].label to be "Last"
+    expect report.doc.nodes[0].x to be 9
+    expect report.doc.nodes[1].id to be "b"
+    set serialized to VectorCanvas.serialize(report.doc)
+    expect contains(serialized, "Last") to be yes
+    expect contains(serialized, "First") to be no
+    expect VectorCanvas.serialize(VectorCanvas.parse(serialized)) to be serialized
+    set rendered to VectorCanvas.render_ascii(report.doc)
+    expect contains(rendered, "Last") to be yes
+    expect contains(rendered, "First") to be no
+    set self_diff to VectorCanvas.diff_documents(report.doc, VectorCanvas.parse(source))
+    expect self_diff.ok to be yes
+    expect self_diff.changes to be 0
+    // Equivalent raw record with a duplicate keeps the last definition too.
+    set raw to {
+        title: report.doc.title,
+        nodes: [
+            {id: "a", label: "First", x: 0, y: 0, width: 7, height: 3},
+            report.doc.nodes[1],
+            report.doc.nodes[0]
+        ],
+        edges: report.doc.edges,
+        next_node: report.doc.next_node,
+        next_edge: report.doc.next_edge
+    }
+    set normalized to VectorCanvas.vc_dedupe_nodes(raw)
+    expect normalized.nodes[0].label to be "Last"
+    expect VectorCanvas.document_digest(raw) to be VectorCanvas.document_digest(report.doc)
+    expect VectorCanvas.serialize(raw) to be serialized
+    expect VectorCanvas.diff_documents(raw, report.doc).changes to be 0
+end
+
+test "Unicode width classification is table bounded and matches edge codepoints"
+    import VectorCanvas
+    expect VectorCanvas.codepoint_display_width(65) to be 1
+    expect VectorCanvas.codepoint_display_width(769) to be 0
+    expect VectorCanvas.codepoint_display_width(26085) to be 2
+    expect VectorCanvas.codepoint_display_width(1114111) to be 1
+    expect VectorCanvas.is_combining_codepoint(769) to be yes
+    expect VectorCanvas.is_combining_codepoint(1114111) to be no
+    expect VectorCanvas.is_wide_codepoint(26085) to be yes
+    expect VectorCanvas.is_wide_codepoint(1114111) to be no
+    expect VectorCanvas.is_combining_codepoint(nothing) to be no
+    set hostile_char to bytes.text([244, 143, 191, 191])
+    set hostile to text.pad("", 4000, hostile_char)
+    set started_at to time.now()
+    set started to started_at.seconds * 1000000000 + started_at.nanoseconds
+    set width to VectorCanvas.text_display_width(hostile)
+    set ended_at to time.now()
+    set elapsed to ended_at.seconds * 1000000000 + ended_at.nanoseconds - started
+    expect width to be 4000
+    expect elapsed >= 0 to be yes
+    expect elapsed < 2000000000 to be yes
+end
+
+test "API errors sanitize untrusted ids and path control sequences"
+    import VectorCanvas
+    set esc to bytes.text([27])
+    set cr to bytes.text([13])
+    set lf to bytes.text([10])
+    set tab to bytes.text([9])
+    set bad_token to esc + "[31mFAKE" + cr + lf + tab + "END"
+    set doc to VectorCanvas.new_document("Sanitize")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set renamed to VectorCanvas.rename_node_id(doc, bad_token, "b")
+    expect renamed.ok to be no
+    expect contains(renamed.error, esc) to be no
+    expect contains(renamed.error, cr) to be no
+    expect contains(renamed.error, lf) to be no
+    set relabeled to VectorCanvas.relabel_edge(doc, bad_token, "x")
+    expect relabeled.ok to be no
+    expect contains(relabeled.error, esc) to be no
+    expect contains(relabeled.error, cr) to be no
+    expect contains(relabeled.error, lf) to be no
+    set bad_path to "tests/.vc16_missing_" + to_text(VectorCanvas.current_pid()) + "_" + bad_token
+    set read to VectorCanvas.vc_read_text_status(bad_path)
+    expect read.ok to be no
+    expect contains(read.message, esc) to be no
+    expect contains(read.message, cr) to be no
+    expect contains(read.message, lf) to be no
+    set anchored to VectorCanvas.vc_anchored_read(bad_path, "/nonexistent/vector_canvas", 0)
+    expect anchored.ok to be no
+    expect contains(anchored.message, esc) to be no
+    expect contains(anchored.message, cr) to be no
+    expect contains(anchored.message, lf) to be no
+end

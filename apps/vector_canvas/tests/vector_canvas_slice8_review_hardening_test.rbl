@@ -1,0 +1,270 @@
+// Vector Canvas Slice 8 review hardening tests: hostile snapshot attempt
+// numbers, linear-time combining-mark chunking, anchored exclusive snapshots,
+// UTF-8 byte-bounded serialization round-trips, and duplicate node semantics.
+
+test "hostile snapshot attempt suffix never wedges future snapshots"
+    import VectorCanvas
+    set path to "tests/.vc8_snap.txt"
+    set prefix to ".vc8_snap.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, ".vc8_snap.txt") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set doc to VectorCanvas.new_document("Snapshot")
+        expect VectorCanvas.save_document(path, doc).ok to be yes
+        set future to to_text(time.now().seconds + 1000)
+        set hostile to "tests/" + prefix + future + "-000000000-999999999"
+        files.write(hostile, "title Hostile\n")
+        set first to VectorCanvas.snapshot_document(path, 100)
+        expect first.ok to be yes
+        expect path.filename(first.path) is not path.filename(hostile) to be yes
+        expect length(VectorCanvas.list_snapshots(path)) to be 2
+        set second to VectorCanvas.snapshot_document(path, 100)
+        expect second.ok to be yes
+        expect second.path is not first.path to be yes
+        expect length(VectorCanvas.list_snapshots(path)) to be 3
+        // No generated snapshot may carry an unlistable 10-digit attempt.
+        for each name in VectorCanvas.list_snapshots(path)
+            if path.filename(name) is not path.filename(hostile) then
+                set rest to text.slice(path.filename(name), length(prefix), length(path.filename(name)) - length(prefix))
+                set parts to text.split(rest, "-")
+                expect (length(parts) <= 3) to be yes
+                if length(parts) is 3 then
+                    expect (length(parts[2]) <= 9) to be yes
+                end
+            end
+        end
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc8_snap.txt") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "alternating combining-mark labels render and parse in linear time"
+    import VectorCanvas
+    set combining to bytes.text([204, 129])
+    set pieces to []
+    set i to 0
+    while i < 2048
+        set pieces to push(pieces, "e" + combining)
+        set i to i + 1
+    end
+    set label to text.join(pieces, "")
+    expect length(label) to be 4096
+    set started to time.now()
+    set t0 to VectorCanvas.to_int_or(started.seconds, 0) * 1000000000 + VectorCanvas.to_int_or(started.nanoseconds, 0)
+    set chunks to VectorCanvas.display_chunks(label)
+    expect length(chunks) to be 2048
+    expect chunks[0].text to be "e" + combining
+    expect chunks[2047].width to be 1
+    expect VectorCanvas.text_display_width(label) to be 2048
+    // A valid document can contain up to MAX_NODES such labels; parsing 32 of
+    // them must stay comfortably interactive rather than quadratic per node.
+    set lines to ["title Combining"]
+    set j to 0
+    while j < 32
+        set lines to push(lines, "node n" + to_text(j + 1) + " 0 0 " + label)
+        set j to j + 1
+    end
+    set report to VectorCanvas.parse_report(text.join(lines, "\n"))
+    set finished to time.now()
+    set t1 to VectorCanvas.to_int_or(finished.seconds, 0) * 1000000000 + VectorCanvas.to_int_or(finished.nanoseconds, 0)
+    expect length(report.doc.nodes) to be 32
+    expect report.doc.nodes[0].label to be label
+    expect report.doc.nodes[31].label to be label
+    expect ((t1 - t0) < 5000000000) to be yes
+end
+
+test "exclusive writes stay anchored and never remove foreign files"
+    import VectorCanvas
+    set path to "tests/.vc8_exclusive.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set fixture to "tests/fixtures/hardening"
+    try
+        set created to VectorCanvas.vc_write_text_exclusive(path, "title Created\n")
+        expect created.ok to be yes
+        expect created.conflict to be no
+        expect files.read(path) to be "title Created\n"
+        set conflict to VectorCanvas.vc_write_text_exclusive(path, "title Other\n")
+        expect conflict.ok to be no
+        expect conflict.conflict to be yes
+        expect files.read(path) to be "title Created\n"
+        // A pre-existing symlink or symlinked parent is refused without
+        // touching the target or creating a sibling in the real directory.
+        set link to fixture + "/link.txt"
+        set target_before to files.read(fixture + "/target.txt")
+        set symlink_conflict to VectorCanvas.vc_write_text_exclusive(link, "title Link\n")
+        expect symlink_conflict.ok to be no
+        expect symlink_conflict.conflict to be yes
+        expect files.read(fixture + "/target.txt") to be target_before
+        set parent_link to VectorCanvas.vc_write_text_exclusive(fixture + "/linkdir/x.txt", "title Parent\n")
+        expect parent_link.ok to be no
+        expect files.exists(fixture + "/x.txt") to be no
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
+
+test "four-byte UTF-8 labels survive serialize save and load"
+    import VectorCanvas
+    set path to "tests/.vc8_emoji.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set emoji to bytes.text([240, 159, 152, 128])
+    set long to text.pad("", 4096, emoji)
+    set doc to VectorCanvas.new_document(long)
+    set doc to VectorCanvas.add_node_id(doc, "n1", long, 0, 0)
+    set doc to VectorCanvas.connect(doc, "n1", "n1", long)
+    expect length(doc.title) to be 4032
+    expect length(doc.nodes[0].label) to be 4032
+    expect length(doc.edges[0].label) to be 4032
+    set serialized to VectorCanvas.serialize(doc)
+    for each line in text.split(serialized, "\n")
+        expect (length(bytes.from_text(line)) <= 16384) to be yes
+    end
+    set report to VectorCanvas.parse_report(serialized)
+    expect report.warnings to be []
+    expect report.doc.title to be doc.title
+    expect report.doc.nodes[0].label to be doc.nodes[0].label
+    expect report.doc.edges[0].label to be doc.edges[0].label
+    expect VectorCanvas.document_digest(report.doc) to be VectorCanvas.document_digest(doc)
+    try
+        expect VectorCanvas.save_document(path, doc).ok to be yes
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect loaded.warnings to be []
+        expect loaded.doc.title to be doc.title
+        expect loaded.doc.nodes[0].label to be doc.nodes[0].label
+        expect loaded.doc.edges[0].label to be doc.edges[0].label
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+        if files.exists(path + ".bak") then
+            files.delete(path + ".bak")
+        end
+    end
+end
+
+test "duplicate node ids normalize consistently for digest diff save and render"
+    import VectorCanvas
+    set path to "tests/.vc8_duplicate.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set doc to {
+        title: "Duplicates",
+        nodes: [
+            {id: "a", label: "First", x: 0, y: 0, width: 7, height: 3},
+            {id: "a", label: "Last", x: 5, y: 0, width: 7, height: 3}
+        ],
+        edges: [{id: "e1", source: "a", target: "a", label: "loop"}],
+        next_node: 1,
+        next_edge: 2
+    }
+    set normalized to VectorCanvas.vc_dedupe_nodes(doc)
+    expect length(normalized.nodes) to be 1
+    expect normalized.nodes[0].label to be "Last"
+    expect normalized.nodes[0].x to be 5
+    set serialized to VectorCanvas.serialize(doc)
+    expect contains(serialized, " Last") to be yes
+    expect contains(serialized, " First") to be no
+    expect VectorCanvas.serialize(normalized) to be serialized
+    expect VectorCanvas.document_digest(doc) to be VectorCanvas.document_digest(normalized)
+    set self_diff to VectorCanvas.diff_documents(doc, normalized)
+    expect self_diff.ok to be yes
+    expect self_diff.changes to be 0
+    set first_doc to {
+        title: "Duplicates",
+        nodes: [{id: "a", label: "First", x: 0, y: 0, width: 7, height: 3}],
+        edges: [{id: "e1", source: "a", target: "a", label: "loop"}],
+        next_node: 1,
+        next_edge: 2
+    }
+    set changed to VectorCanvas.diff_documents(doc, first_doc)
+    expect changed.ok to be yes
+    expect changed.changed_nodes to be 1
+    expect changed.changes to be 2
+    set joined to text.join(changed.lines, " | ")
+    expect contains(joined, "node ~ a label: Last -> First") to be yes
+    expect contains(joined, "node ~ a position: 5,0 -> 0,0") to be yes
+    expect VectorCanvas.node_from_map(VectorCanvas.node_map(doc), "a").label to be "Last"
+    set rendered to VectorCanvas.render_ascii(doc)
+    expect contains(rendered, "Last") to be yes
+    expect contains(rendered, "First") to be no
+    try
+        expect VectorCanvas.save_document(path, doc).ok to be yes
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect length(loaded.doc.nodes) to be 1
+        expect loaded.doc.nodes[0].label to be "Last"
+        expect loaded.doc.nodes[0].x to be 5
+        expect VectorCanvas.document_digest(loaded.doc) to be VectorCanvas.document_digest(doc)
+        expect VectorCanvas.serialize(loaded.doc) to be serialized
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+        if files.exists(path + ".bak") then
+            files.delete(path + ".bak")
+        end
+    end
+end
+
+test "lock ABA hardening preserves live payloads and nonce identity"
+    import VectorCanvas
+    set path to "tests/.vc8_aba.lock"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc8_aba.lock") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set pid to VectorCanvas.current_pid()
+        if pid > 0 then
+            set acquired to VectorCanvas.acquire_lock(path, pid, "aba-one", "/proc")
+            expect acquired.ok to be yes
+            set original to files.read(path)
+            expect contains(original, "\"nonce\"") to be yes
+            // A livelock misclassification must restore the exact payload and
+            // must not leave a stale tombstone behind after restoration.
+            expect VectorCanvas.vc_reclaim_stale_lock(path, "/proc") to be no
+            expect files.read(path) to be original
+            set tombstones to 0
+            for each name in path.list("tests")
+                if starts_with(name, ".vc8_aba.lock.stale.") or starts_with(name, ".vc8_aba.lock.release.") then
+                    set tombstones to tombstones + 1
+                end
+            end
+            expect tombstones to be 0
+            // Wrong-session release cannot remove the live lock payload.
+            set wrong to VectorCanvas.release_lock(path, pid, "aba-two")
+            expect wrong.ok to be no
+            expect files.read(path) to be original
+            expect VectorCanvas.release_lock(path, pid, "aba-one").ok to be yes
+            expect files.exists(path) to be no
+            // A fresh acquire gets a new nonce and can release cleanly.
+            set second to VectorCanvas.acquire_lock(path, pid, "aba-one", "/proc")
+            expect second.ok to be yes
+            expect second.owner.nonce is not acquired.owner.nonce to be yes
+            expect VectorCanvas.release_lock(path, pid, "aba-one").ok to be yes
+            expect files.exists(path) to be no
+        end
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc8_aba.lock") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

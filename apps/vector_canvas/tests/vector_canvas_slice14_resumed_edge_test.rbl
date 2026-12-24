@@ -1,0 +1,130 @@
+// Vector Canvas resumed Slice 2 edge/failure tests.
+//
+// These cover previously unreferenced public helpers and failure branches
+// around command-line parsing, recovery boundaries, persistence, snapshots,
+// orphan cleanup, and CLI alias completeness. Paths are per-process so the
+// suite remains safe when files run together or in parallel.
+
+test "vc_cmdline_args rejects non-text and drops NUL-generated gaps"
+    import VectorCanvas
+    set nul to bytes.text([0])
+    expect VectorCanvas.vc_cmdline_args(nothing) to be []
+    expect VectorCanvas.vc_cmdline_args(123) to be []
+    expect VectorCanvas.vc_cmdline_args("") to be []
+    expect VectorCanvas.vc_cmdline_args(nul) to be []
+    expect VectorCanvas.vc_cmdline_args(nul + nul) to be []
+    expect VectorCanvas.vc_cmdline_args("rb" + nul + "test" + nul) to be ["rb", "test"]
+    expect VectorCanvas.vc_cmdline_args(nul + "a b" + nul + nul + "c" + nul) to be ["a b", "c"]
+end
+
+test "recovery refuses directories and symlinks without writing sidecars"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set keep_before to files.read(fixture + "/realdir/keep.txt")
+    set target_before to files.read(fixture + "/target.txt")
+    set dir_result to VectorCanvas.load_or_recover_document(fixture + "/realdir")
+    expect dir_result.ok to be no
+    expect dir_result.recovered to be no
+    expect dir_result.quarantine to be ""
+    expect files.exists(fixture + "/realdir/keep.txt") to be yes
+    expect files.read(fixture + "/realdir/keep.txt") to be keep_before
+    set link_result to VectorCanvas.load_or_recover_document(fixture + "/link.txt")
+    expect link_result.ok to be no
+    expect link_result.recovered to be no
+    expect files.read(fixture + "/target.txt") to be target_before
+    expect files.exists(fixture + "/target.txt.bak") to be no
+end
+
+test "snapshot and copy refuse corrupt files directories and aliased self copies"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc14_persist_" + suffix + ".txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc14_persist_" + suffix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        expect VectorCanvas.snapshot_document("", 2).ok to be no
+        expect VectorCanvas.snapshot_document("tests/fixtures/hardening/realdir", 2).ok to be no
+        files.write(path, "not a diagram and no directives\n")
+        set snap to VectorCanvas.snapshot_document(path, 2)
+        expect snap.ok to be no
+        expect snap.path to be ""
+        set snap_count to 0
+        for each name in path.list("tests")
+            if starts_with(name, ".vc14_persist_" + suffix + ".txt.bak.") then
+                set snap_count to snap_count + 1
+            end
+        end
+        expect snap_count to be 0
+        expect VectorCanvas.copy_document(path, path).ok to be no
+        expect VectorCanvas.copy_document("./" + path, path).ok to be no
+        expect VectorCanvas.copy_document("", path).ok to be no
+        expect VectorCanvas.copy_document(path, "").ok to be no
+        expect VectorCanvas.resolve_snapshot(path, "latest") to be ""
+        expect VectorCanvas.resolve_snapshot(path, "-1") to be ""
+        expect VectorCanvas.restore_snapshot(path, "missing").ok to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc14_persist_" + suffix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "orphan cleanup ignores malformed names and preserves live writers"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    set suffix to to_text(pid)
+    set base to "tests/.vc14_gc_" + suffix + ".txt"
+    set prefix to ".vc14_gc_" + suffix + ".txt"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        expect VectorCanvas.gc_orphans("", "/proc").ok to be no
+        files.write(base + ".tmp.abc.1", "malformed")
+        files.write(base + ".tmp." + suffix + ".100.1", "live")
+        files.write(base + ".tmp.999999999.200.1", "dead")
+        set result to VectorCanvas.gc_orphans(base, "/proc")
+        expect result.ok to be yes
+        expect result.removed to be 1
+        expect result.kept to be 1
+        expect result.inspected to be 2
+        expect files.exists(base + ".tmp.abc.1") to be yes
+        expect files.exists(base + ".tmp." + suffix + ".100.1") to be yes
+        expect files.exists(base + ".tmp.999999999.200.1") to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "CLI aliases help errors and path helpers reject edge inputs"
+    import VectorCanvas
+    expect VectorCanvas.canonical_command("  SAVEPOINT  ") to be "snapshot"
+    expect VectorCanvas.canonical_command("Prune-Temp") to be "gc"
+    expect VectorCanvas.canonical_command(nothing) to be "nothing"
+    expect VectorCanvas.command_help("sAvEpOiNt") to be "snapshot <diagram.txt> [keep] - write a versioned .bak snapshot and prune old ones"
+    expect VectorCanvas.command_help("not-a-command") to be ""
+    expect VectorCanvas.command_help("") to be ""
+    set missing to VectorCanvas.run(["definitely-not-a-command"])
+    expect missing.ok to be no
+    expect contains(missing.error, "Unknown command") to be yes
+    set no_args to VectorCanvas.run([])
+    expect no_args.ok to be no
+    expect VectorCanvas.unique_temp_path("tests/x", "../evil") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("tests/x", "a/b") is nothing to be yes
+    expect VectorCanvas.unique_temp_path("tests/x", "ok.suffix-1") is not nothing to be yes
+    expect VectorCanvas.vc_reserve_exclusive_path("", ".tmp").ok to be no
+    expect VectorCanvas.vc_restore_no_replace("", "tests/x") to be no
+    expect VectorCanvas.default_lock_path("") to be ""
+    expect VectorCanvas.default_lock_path(nothing) to be ""
+end

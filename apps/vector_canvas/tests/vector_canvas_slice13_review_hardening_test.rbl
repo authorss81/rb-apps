@@ -1,0 +1,287 @@
+// Vector Canvas Slice 13 review hardening: fail-closed tokens and lock
+// payloads, exact argv/document matching, padded snapshot stamps, chunked
+// byte-limit checks, strict pinned-read sizes, and hermetic atomic cleanup.
+
+test "secure tokens are version-4 hex and legacy forged locks are reclaimable"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    expect (pid > 0) to be yes
+    set first to VectorCanvas.vc_secure_token()
+    set second to VectorCanvas.vc_secure_token()
+    expect length(first) to be 32
+    expect length(second) to be 32
+    expect regex.is_match(first, "^[0-9a-f]+$") to be yes
+    expect text.slice(first, 12, 1) to be "4"
+    expect contains("89ab", text.slice(first, 16, 1)) to be yes
+    expect first is not second to be yes
+    set now to time.now().seconds
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: 0, session: "legacy", epoch: now}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: pid, session: "s", epoch: now, proc_start: "1", nonce: ""}) to be no
+    expect VectorCanvas.vc_lock_owner_stale({app: "vector_canvas", pid: 0, session: "legacy", epoch: now}, "/proc") to be yes
+    set payload to VectorCanvas.vc_make_lock_payload(pid, "slice13", "tests/.vc13_doc.txt")
+    expect length(payload.nonce) to be 32
+    expect text.slice(payload.nonce, 12, 1) to be "4"
+    expect VectorCanvas.vc_lock_owner_valid(payload) to be yes
+    set path to "tests/.vc13_legacy_" + to_text(pid) + ".lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    try
+        files.write(path, json.stringify({pid: 0, session: "legacy", epoch: now, app: "vector_canvas", version: "0.2.0"}))
+        expect VectorCanvas.read_lock(path).ok to be no
+        expect VectorCanvas.lock_stale(path, "/proc") to be yes
+        set acquired to VectorCanvas.acquire_lock(path, pid, "reclaimed", "/proc")
+        expect acquired.ok to be yes
+        expect acquired.stale to be yes
+        expect VectorCanvas.release_lock(path, pid, "reclaimed").ok to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc13_legacy_" + to_text(pid)) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "process writer and document matching require exact argv paths"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    set args to VectorCanvas.vc_cmdline_args(files.read("/proc/self/cmdline"))
+    set doc to "tests/vector_canvas_slice13_review_hardening_test.rbl"
+    if contains(args, doc) is no then
+        set doc to "test"
+    end
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(pid, "/proc") to be yes
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer_for(pid, "/proc", "") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer_for(pid, "/proc", "tests/.vc13_absent.txt") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer_for(pid, "/proc", doc) to be yes
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", "") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", "tests/vector_canvas") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", doc + ".bak") to be no
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", doc) to be yes
+    expect VectorCanvas.vc_proc_cmdline_matches_document(pid, "/proc", "./" + doc) to be yes
+end
+
+test "snapshot stamps pad nanoseconds and snapshot ordering is numeric"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    set stamp to VectorCanvas.snapshot_stamp()
+    expect regex.is_match(stamp, "^[0-9]+-[0-9]+$") to be yes
+    set stamp_parts to text.split(stamp, "-")
+    expect length(stamp_parts) to be 2
+    expect length(stamp_parts[1]) to be 9
+    set path to "tests/.vc13_snap_" + to_text(pid) + ".txt"
+    set prefix to ".vc13_snap_" + to_text(pid) + ".txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write("tests/" + prefix + "100-000000005", "five")
+        files.write("tests/" + prefix + "100-000000010", "ten")
+        files.write("tests/" + prefix + "100-000000000-2", "attempt")
+        set names to VectorCanvas.list_snapshots(path)
+        expect length(names) to be 3
+        expect path.filename(names[2]) to be prefix + "100-000000010"
+        set unique to VectorCanvas.unique_snapshot_path(path)
+        expect unique is not "" to be yes
+        set unique_name to path.filename(unique)
+        set rest to text.slice(unique_name, length(prefix), length(unique_name) - length(prefix))
+        set rest_parts to text.split(rest, "-")
+        expect length(rest_parts[1]) to be 9
+        expect files.exists(unique) to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "bounded byte checks walk chunks without splitting UTF-8"
+    import VectorCanvas
+    expect VectorCanvas.vc_text_exceeds_byte_limit("abc", 2) to be yes
+    expect VectorCanvas.vc_text_exceeds_byte_limit("abc", 3) to be no
+    expect VectorCanvas.vc_text_exceeds_byte_limit("日", 2) to be yes
+    expect VectorCanvas.vc_text_exceeds_byte_limit("日", 3) to be no
+    expect VectorCanvas.vc_text_exceeds_byte_limit(text.pad("", 5000, "x"), 5000) to be no
+    expect VectorCanvas.vc_text_exceeds_byte_limit(text.pad("", 5001, "x"), 5000) to be yes
+    expect VectorCanvas.vc_text_exceeds_byte_limit("", -1) to be yes
+    expect VectorCanvas.vc_text_exceeds_byte_limit("", nothing) to be yes
+    expect VectorCanvas.vc_truncate_text_bytes("a" + "日" + "b", 4) to be "a" + "日"
+    expect VectorCanvas.vc_truncate_text_bytes("a" + "日" + "b", 5) to be "a" + "日" + "b"
+end
+
+test "pinned reads reject fractional and non-finite expected sizes"
+    import VectorCanvas
+    set path to "tests/.vc13_pinned_" + to_text(VectorCanvas.current_pid()) + ".txt"
+    files.write(path, "abc\n")
+    try
+        set real to VectorCanvas.vc_realpath_safe(path)
+        set pinned to VectorCanvas.vc_pin_exact_fd(path, real, no)
+        expect pinned.ok to be yes
+        set st to VectorCanvas.vc_pinned_fd_stat(pinned.fd_path, real)
+        expect VectorCanvas.vc_stat_is_regular(st) to be yes
+        expect VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, st.size + 0.5, real).ok to be no
+        expect VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, 1e308, real).ok to be no
+        expect VectorCanvas.vc_read_pinned_bounded(pinned.fd_path, st.size, real).ok to be yes
+        expect VectorCanvas.vc_read_pinned_file_status(pinned.fd_path, real, st.size + 0.5).ok to be no
+        expect VectorCanvas.vc_read_pinned_file_status(pinned.fd_path, real, st.size).ok to be yes
+        VectorCanvas.vc_close_handle_quiet(pinned.handle)
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+    end
+end
+
+test "atomic writes reservations and anchored removals leave no debris"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set prefix to ".vc13_atomic_" + suffix
+    set path to "tests/" + prefix + ".txt"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        expect VectorCanvas.write_text_atomic(path, "title A\n").ok to be yes
+        expect files.read(path) to be "title A\n"
+        expect VectorCanvas.write_text_atomic("tests/fixtures/hardening/realdir", "title Bad\n").ok to be no
+        expect VectorCanvas.write_text_atomic(path, "title B\n").ok to be yes
+        expect files.read(path) to be "title B\n"
+        set reserved to VectorCanvas.vc_reserve_exclusive_path(path, ".tmp")
+        expect reserved.ok to be yes
+        expect starts_with(reserved.token, "vc-reserved:") to be yes
+        set token_parts to text.split(reserved.token, ":")
+        expect length(token_parts) to be 3
+        expect length(token_parts[2]) to be 32
+        expect regex.is_match(token_parts[2], "^[0-9a-f]+$") to be yes
+        expect VectorCanvas.vc_remove_anchored_simple(reserved.path) to be yes
+        expect files.exists(reserved.path) to be no
+        set leftovers to 0
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                set leftovers to leftovers + 1
+            end
+        end
+        expect leftovers to be 1
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                VectorCanvas.vc_remove_quiet("tests/" + name)
+            end
+        end
+    end
+end
+
+test "anchored removal refuses symlinked leaves and directories safely"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set target_before to files.read(fixture + "/target.txt")
+    expect VectorCanvas.vc_remove_anchored_simple("") to be no
+    expect VectorCanvas.vc_remove_anchored_simple(nothing) to be no
+    expect VectorCanvas.vc_remove_anchored_simple(fixture + "/link.txt") to be no
+    expect VectorCanvas.vc_remove_anchored_simple(fixture + "/dangling.txt") to be no
+    expect VectorCanvas.vc_remove_anchored_simple(fixture + "/realdir") to be no
+    expect VectorCanvas.vc_path_lstat_safe(fixture + "/link.txt") is not nothing to be yes
+    expect VectorCanvas.vc_path_lstat_safe(fixture + "/dangling.txt") is not nothing to be yes
+    expect files.exists(fixture + "/realdir/keep.txt") to be yes
+    expect files.read(fixture + "/target.txt") to be target_before
+end
+
+test "legacy locks without v4 nonces are rejected before any mutation"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    expect (pid > 1) to be yes
+    set start_token to VectorCanvas.vc_proc_start_token(pid, "/proc")
+    expect start_token is not "" to be yes
+    set base to {app: "vector_canvas", pid: pid, session: "forged", epoch: time.now().seconds, proc_start: start_token, document: "tests/.vc13_legacy_doc.txt"}
+    expect VectorCanvas.vc_lock_owner_valid(base) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: pid, session: "forged", epoch: time.now().seconds, proc_start: start_token, nonce: "0"}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: pid, session: "forged", epoch: time.now().seconds, proc_start: start_token, nonce: "00000000000000000000000000000000"}) to be no
+    expect VectorCanvas.vc_lock_owner_valid({app: "vector_canvas", pid: pid, session: "forged", epoch: time.now().seconds, proc_start: start_token, nonce: "12345678-1234-4234-8234-123456789012"}) to be no
+    set path to "tests/.vc13_nonce_" + to_text(pid) + ".lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    try
+        files.write(path, json.stringify(base))
+        expect VectorCanvas.read_lock(path).ok to be no
+        expect VectorCanvas.lock_stale(path, "/proc") to be yes
+        set acquired to VectorCanvas.acquire_lock(path, pid, "reclaim", "/proc")
+        expect acquired.ok to be yes
+        expect acquired.stale to be yes
+        expect VectorCanvas.release_lock(path, pid, "reclaim").ok to be yes
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+    end
+end
+
+test "process writer identity requires exact apps/vector_canvas boundaries"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    expect VectorCanvas.vc_app_path_matches("/tmp/vector_canvas/evil") to be no
+    expect VectorCanvas.vc_app_path_matches("/tmp/apps/other/vector_canvas") to be no
+    expect VectorCanvas.vc_app_path_matches("/repo/apps/vector_canvas") to be yes
+    expect VectorCanvas.vc_app_path_matches("/repo/apps/vector_canvas/src/main.rb") to be yes
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(pid, "/proc") to be yes
+end
+
+test "owned atomic cleanup never deletes a swapped or foreign inode"
+    import VectorCanvas
+    set pid to to_text(VectorCanvas.current_pid())
+    set prefix to ".vc13_cleanup_" + pid
+    set owned_path to "tests/" + prefix + "_owned.txt"
+    set foreign_path to "tests/" + prefix + "_foreign.txt"
+    VectorCanvas.vc_remove_quiet(owned_path)
+    VectorCanvas.vc_remove_quiet(foreign_path)
+    files.write(owned_path, "owned")
+    files.write(foreign_path, "first")
+    try
+        set owned_real to VectorCanvas.vc_realpath_safe(owned_path)
+        set owned_pin to VectorCanvas.vc_pin_exact_fd(owned_path, owned_real, no)
+        expect owned_pin.ok to be yes
+        expect VectorCanvas.vc_write_atomic_cleanup_owned(owned_path, owned_pin.fd_path) to be yes
+        expect files.exists(owned_path) to be no
+        VectorCanvas.vc_close_handle_quiet(owned_pin.handle)
+
+        set foreign_real to VectorCanvas.vc_realpath_safe(foreign_path)
+        set foreign_pin to VectorCanvas.vc_pin_exact_fd(foreign_path, foreign_real, no)
+        expect foreign_pin.ok to be yes
+        files.delete(foreign_path)
+        files.write(foreign_path, "second")
+        expect VectorCanvas.vc_write_atomic_cleanup_owned(foreign_path, foreign_pin.fd_path) to be no
+        expect files.exists(foreign_path) to be yes
+        expect files.read(foreign_path) to be "second"
+        VectorCanvas.vc_close_handle_quiet(foreign_pin.handle)
+    finally
+        VectorCanvas.vc_remove_quiet(owned_path)
+        VectorCanvas.vc_remove_quiet(foreign_path)
+    end
+end
+
+test "anchored removal refuses a pinned descriptor for a different inode"
+    import VectorCanvas
+    set pid to to_text(VectorCanvas.current_pid())
+    set first to "tests/.vc13_rm_first_" + pid + ".txt"
+    set second to "tests/.vc13_rm_second_" + pid + ".txt"
+    VectorCanvas.vc_remove_quiet(first)
+    VectorCanvas.vc_remove_quiet(second)
+    files.write(first, "first")
+    files.write(second, "second")
+    try
+        set second_real to VectorCanvas.vc_realpath_safe(second)
+        set second_pin to VectorCanvas.vc_pin_exact_fd(second, second_real, no)
+        expect second_pin.ok to be yes
+        expect VectorCanvas.vc_remove_anchored_inner(first, second_pin.fd_path) to be no
+        expect files.exists(first) to be yes
+        expect files.read(first) to be "first"
+        expect files.exists(second) to be yes
+        VectorCanvas.vc_close_handle_quiet(second_pin.handle)
+    finally
+        VectorCanvas.vc_remove_quiet(first)
+        VectorCanvas.vc_remove_quiet(second)
+    end
+end

@@ -1,0 +1,143 @@
+// Vector Canvas Slice 10 review hardening tests: CSPRNG lock/reservation
+// tokens, document-bound lock liveness, special-device rejection beyond
+// /dev/null, bounded geometry/SVG coordinates, and validated UTF-8 decoding.
+
+test "lock tokens use secure nonces and document-bound liveness"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    set path to "tests/.vc10_lock_" + to_text(pid) + ".txt.lock"
+    set lock_prefix to ".vc10_lock_" + to_text(pid)
+    set other_prefix to ".vc10_other_" + to_text(pid)
+    for each name in path.list("tests")
+        if starts_with(name, lock_prefix) or starts_with(name, other_prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set payload_one to VectorCanvas.lock_payload(pid, "session-one")
+        set payload_two to VectorCanvas.lock_payload(pid, "session-two")
+        expect length(payload_one.nonce) to be 32
+        expect regex.is_match(payload_one.nonce, "^[0-9a-f]+$") to be yes
+        expect payload_one.nonce is not payload_two.nonce to be yes
+        expect VectorCanvas.vc_lock_owner_valid(payload_one) to be yes
+        set bad_nonce to {app: "vector_canvas", pid: pid, session: "bad", epoch: time.now().seconds, proc_start: VectorCanvas.vc_proc_start_token(pid, "/proc"), nonce: "0.12345"}
+        expect VectorCanvas.vc_lock_owner_valid(bad_nonce) to be no
+        // Require a real PID unconditionally so a platform failure cannot
+        // turn the lock assertions below into vacuous coverage.
+        expect (pid > 0) to be yes
+        set doc_path to VectorCanvas.vc_lock_document_path(path)
+        set start_token to VectorCanvas.vc_proc_start_token(pid, "/proc")
+        set acquired to VectorCanvas.acquire_lock(path, pid, "session-one", "/proc")
+        expect acquired.ok to be yes
+        expect acquired.owner.document is doc_path to be yes
+        expect length(acquired.owner.nonce) to be 32
+        expect regex.is_match(acquired.owner.nonce, "^[0-9a-f]+$") to be yes
+        expect VectorCanvas.release_lock(path, pid, "session-one").ok to be yes
+        // A live owner that claims a different document is stale, even
+        // when its PID, start token, and nonce format are valid.
+        set other_doc to "tests/.vc10_other_" + to_text(pid) + ".txt"
+        set mismatched to {app: "vector_canvas", pid: pid, session: "forged", epoch: time.now().seconds, proc_start: start_token, nonce: acquired.owner.nonce, document: other_doc}
+        expect VectorCanvas.vc_lock_owner_stale_for(mismatched, "/proc", doc_path) to be yes
+        files.write(path, json.stringify(mismatched))
+        expect VectorCanvas.lock_stale(path, "/proc") to be yes
+        set reclaimed to VectorCanvas.acquire_lock(path, pid, "session-two", "/proc")
+        expect reclaimed.ok to be yes
+        expect reclaimed.stale to be yes
+        expect reclaimed.owner.document is doc_path to be yes
+        expect VectorCanvas.release_lock(path, pid, "session-two").ok to be yes
+        // A non-CSPRNG-looking nonce is rejected as a malformed payload.
+        set legacy_nonce to {app: "vector_canvas", pid: pid, session: "forged", epoch: time.now().seconds, proc_start: start_token, nonce: "42", document: doc_path}
+        files.write(path, json.stringify(legacy_nonce))
+        expect VectorCanvas.read_lock(path).ok to be no
+        expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, lock_prefix) or starts_with(name, other_prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "special-device rejection covers virtual files and non-regular kinds"
+    import VectorCanvas
+    expect VectorCanvas.vc_path_is_special_device(nothing) to be no
+    expect VectorCanvas.vc_path_is_special_device("") to be no
+    expect VectorCanvas.vc_path_is_special_device("tests/fixtures/hardening/target.txt") to be no
+    expect VectorCanvas.vc_path_is_special_device("/dev/null") to be yes
+    expect VectorCanvas.vc_path_is_special_device("/proc/self/status") to be yes
+    expect VectorCanvas.vc_path_is_special_device("/sys") to be yes
+    expect VectorCanvas.vc_path_is_special_device("/proc/../proc/self/stat") to be yes
+    // Assert the device/proc preconditions explicitly so these checks fail
+    // loudly instead of passing vacuously on an unexpected platform.
+    expect files.exists("/dev/null") to be yes
+    expect files.exists("/proc/self/status") to be yes
+    set doc to VectorCanvas.new_document("Device")
+    expect VectorCanvas.load_document("/dev/null").ok to be no
+    expect VectorCanvas.save_document("/dev/null", doc).ok to be no
+    expect VectorCanvas.snapshot_document("/dev/null", 1).ok to be no
+    expect VectorCanvas.quarantine_document("/dev/null") to be ""
+    set proc_load to VectorCanvas.load_document("/proc/self/status")
+    expect proc_load.ok to be no
+    expect VectorCanvas.snapshot_document("/proc/self/status", 1).ok to be no
+    expect VectorCanvas.quarantine_document("/proc/self/status") to be ""
+end
+
+test "SVG point helper clamps extreme finite coordinates before arithmetic"
+    import VectorCanvas
+    expect VectorCanvas.svg_point({x: 1e308, y: -1e308}, 0, 0) to be "40000000,-40000000"
+    expect VectorCanvas.svg_point({x: 0, y: 0}, 1e308, -1e308) to be "40000000,-40000000"
+    expect VectorCanvas.svg_point({x: -1.5e308, y: 1.5e308}, 0, 0) to be "-40000000,40000000"
+    expect VectorCanvas.svg_point({x: 1, y: 2}, 0, 0) to be "40,80"
+    expect VectorCanvas.svg_point({x: 1, y: 2}, nothing, 0) to be "0,0"
+end
+
+test "codepoint decoding validates UTF-8 scalar boundaries"
+    import VectorCanvas
+    expect VectorCanvas.codepoint_of_char("") to be 0
+    expect VectorCanvas.codepoint_of_char("A") to be 65
+    expect VectorCanvas.codepoint_of_char("日") to be 26085
+    expect VectorCanvas.codepoint_of_char(bytes.text([240, 159, 152, 128])) to be 128512
+    expect VectorCanvas.codepoint_of_char(bytes.text([244, 143, 191, 191])) to be 1114111
+    expect VectorCanvas.codepoint_of_char(bytes.text([239, 191, 189])) to be 65533
+    expect VectorCanvas.codepoint_of_char("ab") to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([192, 175], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([237, 160, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([244, 144, 128, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([226, 151, 161], 0) to be 3
+end
+
+test "parse warning list is capped at exactly MAX_WARNINGS"
+    import VectorCanvas
+    set warnings to []
+    set i to 0
+    while i < 250
+        set warnings to VectorCanvas.add_parse_warning(warnings, "warning " + to_text(i))
+        set i to i + 1
+    end
+    expect length(warnings) to be 100
+    expect warnings[99] to be "additional warnings suppressed"
+    set extra to VectorCanvas.add_parse_warning(warnings, "another")
+    expect length(extra) to be 100
+    expect extra[99] to be "additional warnings suppressed"
+end
+
+test "direct line split helper bounds hostile line floods and oversized input"
+    import VectorCanvas
+    set flood to text.pad("", 25005, "\n")
+    set split to VectorCanvas.vc_split_parse_lines(flood)
+    expect split.too_many to be yes
+    expect length(split.lines) to be 20000
+    set huge_block to text.pad("", 1000000, "a")
+    set huge_parts to []
+    set huge_i to 0
+    while huge_i < 9
+        set huge_parts to push(huge_parts, huge_block)
+        set huge_i to huge_i + 1
+    end
+    set huge_line to text.join(huge_parts, "")
+    set huge_split to VectorCanvas.vc_split_parse_lines(huge_line)
+    expect length(huge_split.lines) to be 1
+    expect length(huge_split.lines[0]) to be 16384
+    expect huge_split.clipped to be [1]
+end

@@ -1,0 +1,197 @@
+// Vector Canvas Slice 15 review hardening: SVG output locking, blank-file
+// recovery parity for mutating commands, snapshot timestamp bounds, bounded
+// lock sidecars, and Unicode combining-mark display width coverage.
+
+test "svg locks the output target and releases it"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    set suffix to to_text(pid)
+    set input to "tests/.vc15_svg_in_" + suffix + ".txt"
+    set output to "tests/.vc15_svg_out_" + suffix + ".svg"
+    set in_lock to input + ".lock"
+    set out_lock to output + ".lock"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc15_svg_") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set doc to VectorCanvas.new_document("Svg")
+        set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+        expect VectorCanvas.save_document(input, doc).ok to be yes
+        set input_held to VectorCanvas.acquire_lock(in_lock, pid, "input-holder", "/proc")
+        expect input_held.ok to be yes
+        set exported to VectorCanvas.run(["svg", input, output])
+        expect exported.ok to be yes
+        expect files.exists(output) to be yes
+        expect contains(files.read(output), "<svg") to be yes
+        expect VectorCanvas.lock_status(out_lock, "/proc").exists to be no
+        set original to files.read(output)
+        set output_held to VectorCanvas.acquire_lock(out_lock, pid, "out-holder", "/proc")
+        expect output_held.ok to be yes
+        set blocked to VectorCanvas.run(["svg", input, output])
+        expect blocked.ok to be no
+        expect files.read(output) to be original
+        expect VectorCanvas.release_lock(out_lock, pid, "out-holder").ok to be yes
+        expect VectorCanvas.release_lock(in_lock, pid, "input-holder").ok to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc15_svg_") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "mutating commands quarantine blank and comment-only diagrams"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set comment_path to "tests/.vc15_blank_comment_" + suffix + ".txt"
+    set empty_path to "tests/.vc15_blank_empty_" + suffix + ".txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc15_blank_") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(comment_path, "# comment only\n")
+        files.write(empty_path, "")
+        expect VectorCanvas.copy_document(comment_path, empty_path).ok to be no
+        expect VectorCanvas.copy_document(empty_path, comment_path).ok to be no
+        set added to VectorCanvas.run(["add", comment_path, "Node", "0", "0"])
+        expect added.ok to be yes
+        expect contains(text.join(added.warnings, "\n"), "Recovered from a corrupt diagram") to be yes
+        expect contains(files.read(comment_path), "Node") to be yes
+        set titled to VectorCanvas.run(["title", empty_path, "Recovered"])
+        expect titled.ok to be yes
+        expect contains(text.join(titled.warnings, "\n"), "Recovered from a corrupt diagram") to be yes
+        expect contains(files.read(empty_path), "title Recovered") to be yes
+        set comment_quarantine to 0
+        set empty_quarantine to 0
+        for each name in path.list("tests")
+            if starts_with(name, ".vc15_blank_") and contains(name, ".corrupt.") then
+                if contains(name, ".vc15_blank_comment_") then
+                    set comment_quarantine to comment_quarantine + 1
+                    expect files.read("tests/" + name) to be "# comment only\n"
+                else if contains(name, ".vc15_blank_empty_") then
+                    set empty_quarantine to empty_quarantine + 1
+                    expect files.read("tests/" + name) to be ""
+                end
+            end
+        end
+        expect comment_quarantine to be 1
+        expect empty_quarantine to be 1
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc15_blank_") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "snapshot timestamp rollover stays inside listable bounds"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc15_snap_" + suffix + ".txt"
+    set prefix to ".vc15_snap_" + suffix + ".txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, ".vc15_snap_") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set doc to VectorCanvas.new_document("Snap")
+        set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+        expect VectorCanvas.save_document(path, doc).ok to be yes
+        files.write("tests/" + prefix + "999999999999999-000000000-999999999", "max")
+        expect length(VectorCanvas.list_snapshots(path)) to be 1
+        expect VectorCanvas.unique_snapshot_path(path) to be ""
+        expect VectorCanvas.snapshot_document(path, 5).ok to be no
+        expect length(VectorCanvas.list_snapshots(path)) to be 1
+        set overflow_found to no
+        for each name in path.list("tests")
+            if starts_with(name, prefix + "1000000000000000-") then
+                set overflow_found to yes
+            end
+        end
+        expect overflow_found to be no
+        files.delete("tests/" + prefix + "999999999999999-000000000-999999999")
+        files.write("tests/" + prefix + "999999999999998-000000000-999999999", "near")
+        set next to VectorCanvas.unique_snapshot_path(path)
+        expect next is not "" to be yes
+        expect starts_with(path.filename(next), prefix + "999999999999999-000000000") to be yes
+        files.write(next, "rolled")
+        expect length(VectorCanvas.list_snapshots(path)) to be 2
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc15_snap_") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "lock sidecars cap payload size session fields and diagnostics"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    set suffix to to_text(pid)
+    set doc to "tests/.vc15_lock_" + suffix + ".txt"
+    set lock_path to doc + ".lock"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc15_lock_") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set long_session to text.pad("", 500, "a")
+        set payload to VectorCanvas.vc_make_lock_payload(pid, "ok-session", doc)
+        expect VectorCanvas.vc_lock_owner_valid(payload) to be yes
+        set long_payload to {app: payload.app, pid: pid, session: long_session, epoch: payload.epoch, proc_start: payload.proc_start, nonce: payload.nonce, document: payload.document}
+        expect VectorCanvas.vc_lock_owner_valid(long_payload) to be no
+        set bad_chars to {app: payload.app, pid: pid, session: "bad session!", epoch: payload.epoch, proc_start: payload.proc_start, nonce: payload.nonce, document: payload.document}
+        expect VectorCanvas.vc_lock_owner_valid(bad_chars) to be no
+        set long_proc to {app: payload.app, pid: pid, session: "ok-session", epoch: payload.epoch, proc_start: text.pad("", 100, "9"), nonce: payload.nonce, document: payload.document}
+        expect VectorCanvas.vc_lock_owner_valid(long_proc) to be no
+        files.write(lock_path, text.pad("", 20000, "x"))
+        set oversized to VectorCanvas.read_lock(lock_path)
+        expect oversized.ok to be no
+        expect contains(oversized.message, "exceeds") to be yes
+        set status_huge to VectorCanvas.run(["lock-status", doc])
+        expect status_huge.ok to be yes
+        expect length(status_huge.output) < 1000 to be yes
+        set max_session to text.pad("", 128, "b")
+        set max_payload to VectorCanvas.vc_make_lock_payload(pid, max_session, doc)
+        expect VectorCanvas.vc_lock_owner_valid(max_payload) to be yes
+        files.write(lock_path, json.stringify(max_payload))
+        set status_live to VectorCanvas.run(["lock-status", doc])
+        expect status_live.ok to be yes
+        expect length(status_live.output) < 1000 to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc15_lock_") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "combining diacritical marks extended have zero display width"
+    import VectorCanvas
+    set mark to bytes.text([225, 170, 176])
+    expect VectorCanvas.codepoint_of_char(mark) to be 6832
+    expect VectorCanvas.is_combining_codepoint(6832) to be yes
+    expect VectorCanvas.codepoint_display_width(6832) to be 0
+    expect VectorCanvas.char_display_width(mark) to be 0
+    expect VectorCanvas.text_display_width("A" + mark + "B") to be 2
+    set label to "ABCDE" + mark + "F"
+    expect VectorCanvas.text_display_width(label) to be 6
+    expect VectorCanvas.node_width_for(label) to be 10
+    set doc to VectorCanvas.new_document("Combining")
+    set doc to VectorCanvas.add_node(doc, label, 0, 0)
+    expect doc.nodes[0].width to be 10
+    set rendered to VectorCanvas.render_ascii(doc)
+    expect contains(rendered, label) to be yes
+    set svg to VectorCanvas.to_svg(doc)
+    expect contains(svg, "ABCDE") to be yes
+end

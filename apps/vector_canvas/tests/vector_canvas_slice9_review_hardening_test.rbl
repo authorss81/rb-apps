@@ -1,0 +1,235 @@
+// Vector Canvas Slice 9 review hardening tests: symlinked ancestors at the
+// pinned-directory boundary, exact MAX_LINES boundaries, full-occupancy ID
+// allocation and capped document normalization, bounded recovery/quarantine
+// reads, line-flood rejection, CRLF preservation, and no-replace restore.
+
+test "pinned directory helper rejects real symlinked ancestors for prune and gc"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set linkdir to fixture + "/linkdir"
+    // Assert the fixture really is a symlinked ancestor so a missing or
+    // dereferenced checkout fails loudly instead of passing vacuously.
+    expect VectorCanvas.vc_path_appears_symlink(linkdir) to be yes
+    expect VectorCanvas.vc_path_has_unsafe_ancestor(linkdir + "/child.txt") to be yes
+    set linked_pin to VectorCanvas.vc_pin_dir_fd(linkdir)
+    expect linked_pin.ok to be no
+    if linked_pin.handle is not nothing then
+        VectorCanvas.vc_close_handle_quiet(linked_pin.handle)
+    end
+    set path to fixture + "/.vc9_diag.txt"
+    set linked_path to linkdir + "/.vc9_diag.txt"
+    set orphan to fixture + "/.vc9_gc.txt.tmp.999999.100.1"
+    for each name in path.list(fixture)
+        if starts_with(name, ".vc9_diag.txt") or starts_with(name, ".vc9_gc.txt") then
+            files.delete(fixture + "/" + name)
+        end
+    end
+    try
+        set doc to VectorCanvas.new_document("Diag")
+        expect VectorCanvas.save_document(path, doc).ok to be yes
+        expect VectorCanvas.snapshot_document(path, 10).ok to be yes
+        expect VectorCanvas.snapshot_document(path, 10).ok to be yes
+        set snaps to VectorCanvas.list_snapshots(path)
+        expect length(snaps) to be 2
+        set pruned_link to VectorCanvas.prune_snapshots(linked_path, 1)
+        expect pruned_link.removed to be 0
+        expect length(VectorCanvas.list_snapshots(path)) to be 2
+        set pruned_real to VectorCanvas.prune_snapshots(path, 1)
+        expect pruned_real.removed to be 1
+        expect length(VectorCanvas.list_snapshots(path)) to be 1
+        files.write(orphan, "stale")
+        set gc_link to VectorCanvas.gc_orphans(linkdir + "/.vc9_gc.txt", "/proc")
+        expect gc_link.removed to be 0
+        expect gc_link.kept to be 1
+        expect files.exists(orphan) to be yes
+        set gc_real to VectorCanvas.gc_orphans(fixture + "/.vc9_gc.txt", "/proc")
+        expect gc_real.removed to be 1
+        expect files.exists(orphan) to be no
+    finally
+        for each name in path.list(fixture)
+            if starts_with(name, ".vc9_diag.txt") or starts_with(name, ".vc9_gc.txt") then
+                files.delete(fixture + "/" + name)
+            end
+        end
+        for each name in path.list("tests/fixtures/hardening")
+            if starts_with(name, ".vc9_diag.txt") or starts_with(name, ".vc9_gc.txt") then
+                files.delete(fixture + "/" + name)
+            end
+        end
+    end
+end
+
+test "MAX_LINES boundary warns only when content exceeds the line budget"
+    import VectorCanvas
+    set exact to text.pad("", 20000, "\n")
+    set exact_split to VectorCanvas.vc_split_parse_lines(exact)
+    expect exact_split.too_many to be no
+    expect length(exact_split.lines) to be 20000
+    set exact_report to VectorCanvas.parse_report(exact)
+    expect contains(text.join(exact_report.warnings, " | "), "too many lines") to be no
+    set no_trailing to text.pad("", 19999, "\n") + "x"
+    set no_trailing_split to VectorCanvas.vc_split_parse_lines(no_trailing)
+    expect no_trailing_split.too_many to be no
+    expect length(no_trailing_split.lines) to be 20000
+    set over to exact + "\n"
+    set over_split to VectorCanvas.vc_split_parse_lines(over)
+    expect over_split.too_many to be yes
+    set over_report to VectorCanvas.parse_report(over)
+    expect contains(text.join(over_report.warnings, " | "), "too many lines") to be yes
+end
+
+test "ID allocation uses one occupancy pass at full capacity"
+    import VectorCanvas
+    set nodes to []
+    set i to 0
+    while i < 4096
+        set nodes to push(nodes, {id: "n" + to_text(i + 1), label: "N", x: 0, y: 0, width: 7, height: 3})
+        set i to i + 1
+    end
+    set full_nodes to {title: "Full", nodes: nodes, edges: [], next_node: 1, next_edge: 1}
+    set fresh_node to VectorCanvas.fresh_node_id(full_nodes)
+    expect fresh_node.id to be "n4097"
+    expect fresh_node.next to be 4098
+    set edges to []
+    set j to 0
+    while j < 8192
+        set edges to push(edges, {id: "e" + to_text(j + 1), source: "n1", target: "n2", label: ""})
+        set j to j + 1
+    end
+    set full_edges to {title: "Full", nodes: nodes, edges: edges, next_node: 1, next_edge: 1}
+    set fresh_edge to VectorCanvas.fresh_edge_id(full_edges)
+    expect fresh_edge.id to be "e8193"
+    expect fresh_edge.next to be 8194
+    set oversized_nodes to []
+    set k to 0
+    while k < 4200
+        set oversized_nodes to push(oversized_nodes, {id: "x" + to_text(k), label: "X", x: 0, y: 0, width: 7, height: 3})
+        set k to k + 1
+    end
+    set oversized_edges to []
+    set m to 0
+    while m < 8300
+        set oversized_edges to push(oversized_edges, {id: "e" + to_text(m + 1), source: "x0", target: "x1", label: ""})
+        set m to m + 1
+    end
+    set normalized to VectorCanvas.vc_as_document({title: "Big", nodes: oversized_nodes, edges: oversized_edges, next_node: 1, next_edge: 1})
+    expect length(normalized.nodes) to be 4096
+    expect length(normalized.edges) to be 8192
+end
+
+test "bounded reads reject line floods and preserve CRLF documents"
+    import VectorCanvas
+    set flood_path to "tests/.vc9_flood.txt"
+    if files.exists(flood_path) then
+        files.delete(flood_path)
+    end
+    set crlf_path to "tests/.vc9_crlf.txt"
+    if files.exists(crlf_path) then
+        files.delete(crlf_path)
+    end
+    try
+        files.write(flood_path, text.pad("", 25005, "\n"))
+        set flood to VectorCanvas.load_document(flood_path)
+        expect flood.ok to be no
+        expect contains(flood.error, "too many lines") to be yes
+        files.write(crlf_path, "title CRLF\r\nnode a 0 0 A\r\n")
+        set loaded to VectorCanvas.load_document(crlf_path)
+        expect loaded.ok to be yes
+        expect loaded.doc.title to be "CRLF"
+        expect length(loaded.doc.nodes) to be 1
+        expect loaded.doc.nodes[0].label to be "A"
+    finally
+        for each leftover in [flood_path, crlf_path]
+            if files.exists(leftover) then
+                files.delete(leftover)
+            end
+        end
+    end
+end
+
+test "oversized recovery quarantines without materializing the whole file"
+    import VectorCanvas
+    set path to "tests/.vc9_oversized.txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc9_oversized.txt") then
+            files.delete("tests/" + name)
+        end
+    end
+    set chunk_source to []
+    set i to 0
+    while i < 10000
+        set chunk_source to push(chunk_source, "a")
+        set i to i + 1
+    end
+    set block to text.join(chunk_source, "")
+    set blocks to []
+    set b to 0
+    while b < 840
+        set blocks to push(blocks, block)
+        set b to b + 1
+    end
+    files.write(path, text.join(blocks, ""))
+    try
+        set recovered to VectorCanvas.load_or_recover_document(path)
+        expect recovered.ok to be yes
+        expect recovered.recovered to be yes
+        expect recovered.source to be "quarantine"
+        expect recovered.quarantine is not "" to be yes
+        expect files.exists(recovered.quarantine) to be yes
+        expect files.exists(path) to be yes
+        // Exactly one real quarantine sidecar was created for this diagram.
+        set corrupt_count to 0
+        for each name in path.list("tests")
+            if starts_with(name, ".vc9_oversized.txt.corrupt.") then
+                set corrupt_count to corrupt_count + 1
+            end
+        end
+        expect corrupt_count to be 1
+        expect starts_with(path.filename(recovered.quarantine), ".vc9_oversized.txt.corrupt.") to be yes
+        set reloaded to VectorCanvas.load_document(path)
+        expect reloaded.ok to be yes
+        expect reloaded.doc.title to be "Untitled"
+        files.delete(recovered.quarantine)
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc9_oversized.txt") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "no-replace restore refuses a foreign destination and succeeds when absent"
+    import VectorCanvas
+    set source to "tests/.vc9_restore_src.txt"
+    set destination to "tests/.vc9_restore_dst.txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc9_restore_src.txt") or starts_with(name, ".vc9_restore_dst.txt") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(source, "source-content")
+        files.write(destination, "foreign-content")
+        expect VectorCanvas.vc_restore_no_replace(source, destination) to be no
+        expect files.read(destination) to be "foreign-content"
+        expect files.read(source) to be "source-content"
+        files.delete(destination)
+        expect VectorCanvas.vc_restore_no_replace(source, destination) to be yes
+        expect files.read(destination) to be "source-content"
+        expect files.exists(source) to be no
+        set leftovers to 0
+        for each name in path.list("tests")
+            if starts_with(name, ".vc9_restore_dst.txt.restore.") then
+                set leftovers to leftovers + 1
+            end
+        end
+        expect leftovers to be 0
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc9_restore_src.txt") or starts_with(name, ".vc9_restore_dst.txt") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
