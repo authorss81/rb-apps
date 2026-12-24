@@ -638,3 +638,62 @@ suite covers in-tree and outside absolute `hash-object`, `/dev/null`
 rejection, 256/257-byte and multibyte token boundaries without prefix
 truncation, malformed/non-text inputs, parent-descriptor anchored reads, and
 honest capability/trust-contract fields.
+
+The app-fix-189 review-54 closure anchors lock acquisition and lock status
+reads to a pinned, verified parent directory descriptor
+(`/proc/self/fd/N/<name>`), rejecting symlinked lock leaves and ancestors
+without following them or returning target bytes. The descriptor-relative
+acquisition path creates/verifies the installed payload and lock status reads
+resolve through the pinned parent; capability and protocol records expose
+`lock_acquisition_descriptor_relative: yes` and
+`lock_status_descriptor_read: yes` while preserving the honest GIT-010
+open-time no-follow/fstat residual and GIT-004 advisory-lock/cooperating-only
+limitations (`race_free: no`, `production_ready: no`, `release_blocked: yes`).
+If lock acquisition succeeds but leaving the mutation guard fails, the new
+rollback path removes only a payload whose token still matches the acquired
+token through the pinned quarantine/delete verification, so an acquisition
+failure cannot leak our fresh lease or delete another owner's lock. The
+review-54 regression suite covers symlink leaf/ancestor refusal for acquisition
+and status reads, canonical descriptor-anchored acquisition/status/release,
+and rollback cleanup versus foreign-owner preservation.
+
+The app-fix-189 review-55 closure bounds `constant_time_text_block`
+normalization to a fixed 257-character native `text.slice` probe before native
+256-character padding and a single byte conversion, so oversized attacker
+tokens no longer scale validation work with input size. Non-text values are
+never stringified, and oversized/multibyte/malformed secrets still fold into
+the exact 256-byte zero block and run the full fixed comparison loop. The
+language-level type/length branch residual stays documented as GIT-014
+`[BLOCKED_BY_CORE]`; the review-55 regression suite covers the zero-block
+normalization, 256/257-byte and multibyte boundaries, NUL padding, and
+non-text inputs.
+
+The app-fix-189 review-56 closure hardens the guard-failure rollback path so
+it validates the acquired token before attempting removal, re-acquires the
+cooperative mutation guard to serialize rollback against other cooperating
+writers, and tolerates malformed acquisition results without throwing or
+disturbing another owner's lease. Descriptor-anchored lock status reads and
+descriptor-relative acquisition now wrap pinned `/proc/self/fd/N` operations
+in fail-closed error handling that always releases the pinned directory
+handle and rolls back an unverified freshly created payload. The review-56
+adversarial suite proves token-validated rollback, foreign-owner preservation,
+bounded descriptor usage across repeated status/acquire/release cycles, and
+constant-time rejection of NUL/newline/Unicode boundary secrets. Core-level
+GIT-004, GIT-010 and GIT-014 remain `[BLOCKED_BY_CORE]` and are reported
+honestly in capability records.
+
+The app-fix-189 review-57 closure removes blocker-accepting assertions from
+the newest review-53/review-54 suites and replaces them with adversarial
+proofs of descriptor identity/size substitution refusal, untrusted root
+rejection, symlinked lock status/acquisition refusal, malformed/oversized
+token rejection without token bytes leaking, and existing-owner preservation
+on failed acquisition. Post-install lock verification failures in
+`acquire_lock_aged_locked()` now perform owner-token-matched rollback through
+`rollback_unverified_acquired_lock_locked()` while the mutation guard is held,
+so a failed readback or verification exception cannot leak a fresh lease and
+cannot disturb a foreign replacement; a dedicated regression covers matching
+token cleanup, foreign-owner preservation and invalid rollback tokens.
+Constant-time boundary mutation tests cover first/last-byte differences,
+NUL padding and over-domain Unicode secrets. Core-level GIT-004, GIT-010 and
+GIT-014 remain documented `[BLOCKED_BY_CORE]` limits rather than completion
+gates.

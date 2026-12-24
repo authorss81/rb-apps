@@ -1,0 +1,139 @@
+// Review 54 hardening: lock acquisition and lock status reads are anchored to
+// a pinned verified parent directory descriptor (/proc/self/fd/N) and reject
+// symlink leaves/ancestors without following them or clobbering targets.
+
+test "lock acquisition refuses symlink leaves and ancestors through descriptor gate"
+    import AppGit
+    set root to "tests/fixtures/review54_lock_symlink/repo"
+    set victim to "tests/fixtures/review54_lock_symlink/victim.txt"
+    set victim_before to files.read(victim)
+    set repo to AppGit.store_paths(root)
+
+    set blocked to AppGit.acquire_lock(repo)
+    expect blocked.ok to be no
+    expect contains(lowercase(blocked.message), "symlink") to be yes
+    expect files.read(victim) to be victim_before
+    expect AppGit.path_appears_symlink(repo.lock_path, nothing) to be yes
+
+    set link_root to "tests/fixtures/review54_lock_symlink/repo-ancestor-link"
+    set linked_repo to AppGit.store_paths(link_root)
+    set ancestor_blocked to AppGit.acquire_lock(linked_repo)
+    expect ancestor_blocked.ok to be no
+    expect contains(lowercase(ancestor_blocked.message), "symlink") or contains(lowercase(ancestor_blocked.message), "trusted") to be yes
+    expect files.read(victim) to be victim_before
+
+    set caps to AppGit.lock_path_mutation_capabilities()
+    expect caps.lock_acquisition_descriptor_relative to be yes
+    expect caps.lock_status_descriptor_read to be yes
+    expect caps.descriptor_relative_create to be yes
+    expect caps.requires_trusted_root to be yes
+    expect caps.requires_lock_namespace to be yes
+    expect caps.requires_parent_and_chain_snapshot to be yes
+    expect caps.pre_and_post_revalidation to be yes
+    expect caps.mutation_guard_flock to be yes
+    expect caps.cooperating_transactions_serialized to be yes
+    expect caps.owner_token_cas_under_guard to be yes
+    set protocol to AppGit.lock_protocol_capabilities()
+    expect protocol.exclusive_create to be yes
+    expect protocol.token_readback to be yes
+    expect protocol.owner_checked_release to be yes
+    expect protocol.lock_acquisition_descriptor_relative to be yes
+    expect protocol.lock_status_descriptor_read to be yes
+    expect protocol.fail_closed_without_csprng to be yes
+end
+
+test "lock status reads refuse symlink leaves and ancestors without leaking target bytes"
+    import AppGit
+    set root to "tests/fixtures/review54_lock_symlink/repo"
+    set victim to "tests/fixtures/review54_lock_symlink/victim.txt"
+    set victim_before to files.read(victim)
+    set repo to AppGit.store_paths(root)
+
+    set status to AppGit.lock_status_with_proc(repo, 0, "/proc")
+    expect status.exists to be yes
+    expect status.valid to be no
+    expect status.token is "" to be yes
+    expect contains(lowercase(status.message), "symlink") to be yes
+    expect files.read(victim) to be victim_before
+
+    set link_root to "tests/fixtures/review54_lock_symlink/repo-ancestor-link"
+    set linked_repo to AppGit.store_paths(link_root)
+    set ancestor_status to AppGit.lock_status_with_proc(linked_repo, 0, "/proc")
+    expect ancestor_status.exists to be no
+    expect ancestor_status.valid to be no
+    expect ancestor_status.token is "" to be yes
+    expect contains(lowercase(ancestor_status.message), "symlink") or contains(lowercase(ancestor_status.message), "trusted") to be yes
+    expect files.read(victim) to be victim_before
+end
+
+test "anchored lock acquisition and status still work on a canonical repository"
+    import AppGit
+    set root to "tests/.app_git_r54_canonical"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    set status to AppGit.lock_status(repo, 0)
+    expect status.exists to be yes
+    expect status.valid to be yes
+    expect AppGit.lock_token_equal(status.token, acquired.token) to be yes
+    set released to AppGit.release_lock_owned(repo, acquired.token)
+    expect released.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "guard-release failure rollback removes only the acquired token"
+    import AppGit
+    set root to "tests/.app_git_r54_guard_rollback"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set acquired to AppGit.acquire_lock_aged(repo, 0)
+    expect acquired.ok to be yes
+    set simulated_failure to {ok: no, message: "simulated guard release failure"}
+    set rolled_back to AppGit.rollback_acquired_lock_after_guard_failure(repo, acquired, simulated_failure)
+    expect rolled_back.ok to be no
+    expect rolled_back.token to be ""
+    expect contains(rolled_back.message, "guard release failed") to be yes
+    expect contains(rolled_back.message, "rolled back") to be yes
+    expect files.exists(repo.lock_path) to be no
+    expect AppGit.lock_status(repo, 0).exists to be no
+
+    // If another owner replaced the payload before rollback, the helper must
+    // report failure and leave the foreign lock untouched.
+    set foreign_token to "r54-foreign-owner"
+    set payload to AppGit.lock_payload(AppGit.current_pid("/proc"), foreign_token)
+    expect files.create_exclusive(repo.lock_path, json.stringify(payload) + "\n") to be yes
+    set stale_acquired to {ok: yes, token: "r54-our-token"}
+    set foreign_rollback to AppGit.rollback_acquired_lock_after_guard_failure(repo, stale_acquired, simulated_failure)
+    expect foreign_rollback.ok to be no
+    expect contains(foreign_rollback.message, "rollback failed") to be no
+    expect contains(foreign_rollback.message, "left intact") to be yes
+    expect files.exists(repo.lock_path) to be yes
+    expect AppGit.lock_status(repo, 0).token to be foreign_token
+    expect AppGit.release_lock_owned(repo, foreign_token).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "failed acquisition never clobbers or leaks a fresh lock lease"
+    import AppGit
+    set root to "tests/.app_git_r54_existing_owner"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set owner to AppGit.acquire_lock_aged(repo, 0)
+    expect owner.ok to be yes
+    set owner_before to files.read(repo.lock_path)
+    set contender to AppGit.acquire_lock_aged(repo, 0)
+    expect contender.ok to be no
+    expect contender.token to be ""
+    expect files.exists(repo.lock_path) to be yes
+    expect files.read(repo.lock_path) to be owner_before
+    expect AppGit.lock_status(repo, 0).token to be owner.token
+    expect AppGit.release_lock_owned(repo, owner.token).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end

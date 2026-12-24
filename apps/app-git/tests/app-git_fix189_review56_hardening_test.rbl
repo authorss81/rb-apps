@@ -1,0 +1,126 @@
+// Review 56 adversarial closure: guard-failure rollback is token-validated and
+// serialized, pinned parent descriptors are always released even on failing
+// status/acquisition paths, and constant-time normalization rejects malformed
+// secrets without unbounded work.
+
+test "guard-failure rollback validates its token and never disturbs a foreign owner"
+    import AppGit
+    set root to "tests/.app_git_r56_rollback"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set simulated_failure to {ok: no, message: "simulated guard release failure"}
+
+    // A malformed acquisition result must not throw or quarantine a lock it
+    // does not provably own.
+    for each bad_result in [nothing, 123, {ok: yes}, {ok: yes, token: ""}, {ok: yes, token: 123}, {ok: yes, token: text.pad("x", 257, "x")}]
+        set bad_rollback to AppGit.rollback_acquired_lock_after_guard_failure(repo, bad_result, simulated_failure)
+        expect bad_rollback.ok to be no
+        expect bad_rollback.token to be ""
+        expect contains(bad_rollback.message, "invalid") to be yes
+        expect files.exists(repo.lock_path) to be no
+    end
+
+    // A fresh lease rolled back after a guard failure must leave no payload.
+    set acquired to AppGit.acquire_lock_aged(repo, 0)
+    expect acquired.ok to be yes
+    set rolled_back to AppGit.rollback_acquired_lock_after_guard_failure(repo, acquired, simulated_failure)
+    expect rolled_back.ok to be no
+    expect contains(rolled_back.message, "rolled back") to be yes
+    expect files.exists(repo.lock_path) to be no
+    expect AppGit.lock_status(repo, 0).exists to be no
+
+    // A subsequent owner's lease survives a stale rollback attempt.
+    set foreign_token to "r56-foreign-owner"
+    set foreign_payload to AppGit.lock_payload(AppGit.current_pid("/proc"), foreign_token)
+    expect files.create_exclusive(repo.lock_path, json.stringify(foreign_payload) + "\n") to be yes
+    set stale_result to {ok: yes, token: "r56-our-older-token"}
+    set foreign_rollback to AppGit.rollback_acquired_lock_after_guard_failure(repo, stale_result, simulated_failure)
+    expect foreign_rollback.ok to be no
+    expect contains(foreign_rollback.message, "left intact") to be yes
+    expect AppGit.lock_status(repo, 0).token to be foreign_token
+    expect AppGit.release_lock_owned(repo, foreign_token).ok to be yes
+    expect files.exists(repo.lock_path) to be no
+
+    // Rolling back when the payload has vanished is a safe no-op.
+    set vanished to AppGit.rollback_acquired_lock_after_guard_failure(repo, acquired, simulated_failure)
+    expect vanished.ok to be no
+    expect contains(vanished.message, "no longer present") to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "descriptor-anchored lock status and acquisition never leak file descriptors"
+    import AppGit
+    set root to "tests/.app_git_r56_fd_budget"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    if files.exists(repo.lock_path) then
+        files.delete(repo.lock_path)
+    end
+    set fd_before to length(path.list("/proc/self/fd"))
+
+    for each i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        set status to AppGit.lock_status(repo, 0)
+        expect status.exists to be no
+        expect status.valid to be no
+        set acquired to AppGit.acquire_lock(repo)
+        expect acquired.ok to be yes
+        set live to AppGit.lock_status(repo, 0)
+        expect live.valid to be yes
+        expect AppGit.lock_token_equal(live.token, acquired.token) to be yes
+        expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    end
+
+    // Symlink and malformed-payload failures take the anchored read path too.
+    files.write(repo.lock_path, "{not json\n")
+    set bad_json to AppGit.lock_status(repo, 0)
+    expect bad_json.exists to be yes
+    expect bad_json.valid to be no
+    expect AppGit.release_lock_owned(repo, "r56-invalid-token").ok to be no
+    expect files.exists(repo.lock_path) to be yes
+    files.delete(repo.lock_path)
+
+    set fd_after to length(path.list("/proc/self/fd"))
+    expect fd_after <= fd_before + 2 to be yes
+    AppGit.remove_repo(root)
+end
+
+test "constant-time normalization rejects trailing NUL, newline and wide Unicode secrets"
+    import AppGit
+    set zero_block to AppGit.constant_time_zero_block()
+    expect length(zero_block) to be 256
+
+    set t255 to text.pad("k", 255, "k")
+    set t256 to t255 + "k"
+    set t257 to t256 + "k"
+    expect AppGit.constant_time_text_equal(t255, t255) to be yes
+    expect AppGit.constant_time_text_equal(t256, t256) to be yes
+    expect AppGit.constant_time_text_equal(t255, t256) to be no
+    expect AppGit.constant_time_text_equal(t256, t257) to be no
+    expect AppGit.constant_time_text_equal(t257, t257) to be no
+    expect AppGit.constant_time_text_block(t257).bytes to be zero_block
+
+    // NUL padding and trailing newline are distinct characters, never aliases.
+    for each suffix in ["\u0000", "\n", " ", "\r\n"]
+        expect AppGit.constant_time_text_equal("tok" + suffix, "tok") to be no
+        expect AppGit.constant_time_text_equal("tok", "tok" + suffix) to be no
+    end
+
+    // Multibyte secrets that fit the 256-byte domain compare exactly; the same
+    // characters crossing 256 bytes fold into the zero block.
+    set mb127 to ""
+    while length(mb127) < 127
+        set mb127 to mb127 + "\u00e9"
+    end
+    set mb128 to mb127 + "\u00e9"
+    set mb129 to mb128 + "\u00e9"
+    expect AppGit.text_byte_length(mb127) is 254 to be yes
+    expect AppGit.text_byte_length(mb128) is 256 to be yes
+    expect AppGit.text_byte_length(mb129) is 258 to be yes
+    expect AppGit.constant_time_text_equal(mb128, mb128) to be yes
+    expect AppGit.constant_time_text_equal(mb127, mb128) to be no
+    expect AppGit.constant_time_text_equal(mb129, mb129) to be no
+    expect AppGit.constant_time_text_block(mb129).bytes to be zero_block
+    expect AppGit.lock_token_equal(mb128, mb128) to be yes
+    expect AppGit.lock_token_equal(mb129, mb129) to be no
+end

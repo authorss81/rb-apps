@@ -5821,41 +5821,61 @@ module AppGit
     end
 
     // Convert one bounded text secret into an exact 256-byte block using
-    // native padding and a single byte conversion. Inputs that are non-text,
+    // native padding and a single byte conversion. Every input is first
+    // clipped to a fixed 257-character probe with native text.slice so that
+    // validation work never scales with attacker-supplied text length;
+    // non-text values are never stringified. Inputs that are non-text,
     // malformed, over 256 characters, or over 256 UTF-8 bytes are rejected
     // without truncating a longer secret to a shared prefix; callers still
     // run the complete fixed compare loop over the returned zero block and
     // fold the bad flag into the accumulator. Core has no bitwise or
     // constant-time memory primitive, so the validation/type branches remain
-    // language-level residual (documented GIT-014), while the comparison loop
-    // itself has no content, length or bounds branch.
+    // language-level residual (documented GIT-014), while both normalization
+    // and the comparison loop are bounded to fixed-size work.
     to constant_time_text_block(cttb_value)
         set cttb_bad to no
         set cttb_len to 0
-        set cttb_out to []
-        if is_text(cttb_value) then
-            if length(cttb_value) > CONSTANT_TIME_COMPARE_MAX then
-                set cttb_bad to yes
+        set cttb_out to constant_time_zero_block()
+        set cttb_probe to ""
+        try
+            if is_text(cttb_value) then
+                // text.slice fails when the requested end exceeds the text
+                // length, so a short secret falls back to the original value
+                // (already bounded below the probe width). Very long inputs
+                // are clipped before any other work.
+                try
+                    set cttb_probe to text.slice(cttb_value, 0, CONSTANT_TIME_COMPARE_MAX + 1)
+                catch error
+                    set cttb_probe to cttb_value
+                end
             else
-                set cttb_len to text_byte_length(cttb_value)
-                if cttb_len > CONSTANT_TIME_COMPARE_MAX then
+                set cttb_bad to yes
+            end
+        catch error
+            set cttb_bad to yes
+        end
+        if length(cttb_probe) > CONSTANT_TIME_COMPARE_MAX then
+            set cttb_bad to yes
+            set cttb_probe to text.slice(cttb_probe, 0, CONSTANT_TIME_COMPARE_MAX)
+        end
+        try
+            set cttb_len to text_byte_length(cttb_probe)
+            if cttb_len > CONSTANT_TIME_COMPARE_MAX then
+                set cttb_bad to yes
+                set cttb_len to 0
+            else
+                set cttb_padded to text.pad(cttb_probe, CONSTANT_TIME_COMPARE_MAX, "\u0000")
+                set cttb_bytes to bytes_from_text(cttb_padded)
+                if cttb_bad is yes or length(cttb_bytes) < CONSTANT_TIME_COMPARE_MAX then
                     set cttb_bad to yes
+                    set cttb_len to 0
                 else
-                    try
-                        set cttb_padded to text.pad(cttb_value, CONSTANT_TIME_COMPARE_MAX, "\u0000")
-                        set cttb_bytes to bytes_from_text(cttb_padded)
-                        if length(cttb_bytes) < CONSTANT_TIME_COMPARE_MAX then
-                            set cttb_bad to yes
-                        else
-                            set cttb_out to take(cttb_bytes, CONSTANT_TIME_COMPARE_MAX)
-                        end
-                    catch error
-                        set cttb_bad to yes
-                    end
+                    set cttb_out to take(cttb_bytes, CONSTANT_TIME_COMPARE_MAX)
                 end
             end
-        else
+        catch error
             set cttb_bad to yes
+            set cttb_len to 0
         end
         if cttb_bad is yes then
             set cttb_out to constant_time_zero_block()
@@ -6276,6 +6296,9 @@ module AppGit
                 set usr_b0 to usr_bytes[usr_i]
             if usr_b0 < 128 then
                 set usr_cp to usr_b0
+                if usr_cp >= 0 and codepoint_in_ranges_trusted(usr_cp, usr_ranges) then
+                    give back {invalid: no, matched: yes}
+                end
                 set usr_i to usr_i + 1
             else
                 set usr_cp to usr_b0
@@ -6325,10 +6348,10 @@ module AppGit
                     end
                     give back {invalid: yes, matched: no}
                 end
+                if usr_cp >= 0 and codepoint_in_ranges_trusted(usr_cp, usr_ranges) then
+                    give back {invalid: no, matched: yes}
+                end
                 set usr_i to usr_i + 1 + usr_need
-            end
-            if usr_cp >= 0 and codepoint_in_ranges_trusted(usr_cp, usr_ranges) then
-                give back {invalid: no, matched: yes}
             end
             end
         end
@@ -10208,7 +10231,7 @@ module AppGit
         // and reject substitution. Core still lacks O_NOFOLLOW/fstat open flags
         // and proc pseudo-file descriptor anchoring, so the aggregate report
         // stays blocked/not production-ready under GIT-010.
-        give back {ok: yes, descriptor_io: no, no_follow_open: no, dirfd_read: no, descriptor_anchored_reads: yes, read_parent_descriptor_anchored: yes, read_pre_open_validation: yes, read_post_read_identity_check: yes, kernel_pseudo_file_rejected: yes, read_open_nofollow: no, read_fstat_available: no, owner_permission_metadata_available: no, private_root_contract_required: yes, dirfd_delete: yes, dirfd_rename: yes, descriptor_relative_create: yes, descriptor_relative_rename: yes, descriptor_relative_unlink: yes, metadata_dirfd_write: yes, checkout_dirfd_write: yes, lock_quarantine_dirfd: yes, checkout_stale_deletion_supported: yes, exclusive_create: yes, atomic_rename: yes, checkout_stale_deletion_fail_closed: yes, checkout_path_mutation_gate: yes, metadata_mutation_gate: yes, temp_mutation_gate: yes, delete_mutation_gate: yes, full_ancestor_chain_revalidation: yes, all_mutations_require_trusted_private_root: yes, post_commit_identity_check: yes, trusted_root_required: yes, trusted_root_policy: "allowlist-under-canonical-working-directory-and-no-symlink-ancestors", trusted_root_allowlist: yes, shared_root_rejected: yes, parent_traversal_rejected: yes, owner_check: no, permission_check: no, lock_path_mutation_gate: yes, lock_path_threat_model: "trusted-root-allowlist-plus-lock-namespace-pinned-parent-chain-and-descriptor-anchored-quarantine", mutation_threat_model: "descriptor-anchored-metadata-checkout-and-lock-quarantine-mutations-with-verified-descriptor-reads-open-nofollow-residual", race_free: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", message: "Metadata writes, checkout stale deletions/installations and lock quarantine rename/delete/restore pin verified parent directories through files.open_lines handles and /proc/self/fd/N, then perform create_exclusive, rename and unlink relative to those descriptors so ancestor/parent swaps cannot redirect mutations and final symlinks are not followed. Repository roots are trusted only through an allowlist under the canonical working directory; parent-traversal spellings, symlinked ancestors and non-directory roots are rejected before metadata operations. Checkout stale tracked-file deletion fails closed through anchored unlink and removed files are journaled for rollback. Regular-file reads reject kernel pseudo-file paths, revalidate the path immediately before open, verify an opened descriptor before and after reading through /proc/self/fd/N, and fail closed on substitution or size mismatch, but core still lacks O_NOFOLLOW open and fstat metadata, so open-time swap/special-file residual remains blocked under GIT-010; aggregate race_free and production_ready stay no. Repository roots remain constrained by the canonical working-directory allowlist and an explicit private-root operator contract because core exposes no uid/gid/mode metadata. Non-cooperating writers that ignore the lock remain GIT-004."}
+        give back {ok: yes, descriptor_io: no, no_follow_open: no, dirfd_read: no, descriptor_anchored_reads: yes, read_parent_descriptor_anchored: yes, read_pre_open_validation: yes, read_post_read_identity_check: yes, kernel_pseudo_file_rejected: yes, read_open_nofollow: no, read_fstat_available: no, owner_permission_metadata_available: no, private_root_contract_required: yes, dirfd_delete: yes, dirfd_rename: yes, descriptor_relative_create: yes, descriptor_relative_rename: yes, descriptor_relative_unlink: yes, lock_acquisition_descriptor_relative: yes, lock_status_descriptor_read: yes, metadata_dirfd_write: yes, checkout_dirfd_write: yes, lock_quarantine_dirfd: yes, checkout_stale_deletion_supported: yes, exclusive_create: yes, atomic_rename: yes, checkout_stale_deletion_fail_closed: yes, checkout_path_mutation_gate: yes, metadata_mutation_gate: yes, temp_mutation_gate: yes, delete_mutation_gate: yes, full_ancestor_chain_revalidation: yes, all_mutations_require_trusted_private_root: yes, post_commit_identity_check: yes, trusted_root_required: yes, trusted_root_policy: "allowlist-under-canonical-working-directory-and-no-symlink-ancestors", trusted_root_allowlist: yes, shared_root_rejected: yes, parent_traversal_rejected: yes, owner_check: no, permission_check: no, lock_path_mutation_gate: yes, lock_path_threat_model: "trusted-root-allowlist-plus-lock-namespace-pinned-parent-chain-and-descriptor-anchored-quarantine", mutation_threat_model: "descriptor-anchored-metadata-checkout-and-lock-quarantine-mutations-with-verified-descriptor-reads-open-nofollow-residual", race_free: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", message: "Metadata writes, checkout stale deletions/installations and lock quarantine rename/delete/restore pin verified parent directories through files.open_lines handles and /proc/self/fd/N, then perform create_exclusive, rename and unlink relative to those descriptors so ancestor/parent swaps cannot redirect mutations and final symlinks are not followed. Repository roots are trusted only through an allowlist under the canonical working directory; parent-traversal spellings, symlinked ancestors and non-directory roots are rejected before metadata operations. Checkout stale tracked-file deletion fails closed through anchored unlink and removed files are journaled for rollback. Regular-file reads reject kernel pseudo-file paths, revalidate the path immediately before open, verify an opened descriptor before and after reading through /proc/self/fd/N, and fail closed on substitution or size mismatch, but core still lacks O_NOFOLLOW open and fstat metadata, so open-time swap/special-file residual remains blocked under GIT-010; aggregate race_free and production_ready stay no. Repository roots remain constrained by the canonical working-directory allowlist and an explicit private-root operator contract because core exposes no uid/gid/mode metadata. Non-cooperating writers that ignore the lock remain GIT-004."}
     end
 
     to lock_path_mutation_capabilities()
@@ -10217,7 +10240,7 @@ module AppGit
         // namespace and on any observed leaf, parent or ancestor-chain change;
         // core still lacks no-follow open/fstat so full race freedom remains
         // blocked and not production-ready.
-        give back {ok: yes, descriptor_relative_io: yes, descriptor_relative_rename: yes, descriptor_relative_delete: yes, path_based_gated: yes, requires_trusted_root: yes, requires_lock_namespace: yes, requires_parent_and_chain_snapshot: yes, pre_and_post_revalidation: yes, mutation_guard_flock: yes, cooperating_transactions_serialized: yes, owner_token_cas_under_guard: yes, race_free: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", threat_model: "Only paths in a trusted allowlisted repository lock namespace are eligible for quarantine rename/delete/restore; each operation verifies symlink state, pinned parent identity and the full ancestor chain, anchors the parent directory through files.open_lines and /proc/self/fd/N, and performs rename/create_exclusive/unlink relative to that descriptor. Cooperating lock compare/remove/replace transactions are serialized through a dedicated kernel advisory flock guard and re-verify the isolated owner token before deletion. Lock payload status reads verify descriptor identity before reading through /proc/self/fd/N but still depend on path-based open because core lacks O_NOFOLLOW/fstat, so aggregate race_free and production_ready remain no.", message: "Lock quarantine rename, delete and restore mutations are gated by trusted-root allowlist, namespace, symlink, parent and ancestor-chain checks, then executed descriptor-relative through pinned /proc/self/fd directory handles and serialized across cooperating processes by a kernel advisory guard. Lock status reads verify an opened descriptor before descriptor-path read but retain the GIT-010 open-time no-follow/fstat residual; uncooperating writers remain out of scope under GIT-004."}
+        give back {ok: yes, descriptor_relative_io: yes, descriptor_relative_rename: yes, descriptor_relative_delete: yes, descriptor_relative_create: yes, lock_acquisition_descriptor_relative: yes, lock_status_descriptor_read: yes, path_based_gated: yes, requires_trusted_root: yes, requires_lock_namespace: yes, requires_parent_and_chain_snapshot: yes, pre_and_post_revalidation: yes, mutation_guard_flock: yes, cooperating_transactions_serialized: yes, owner_token_cas_under_guard: yes, race_free: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-010", threat_model: "Only paths in a trusted allowlisted repository lock namespace are eligible for status reads, acquisition and quarantine rename/delete/restore; each operation verifies symlink state, pinned parent identity and the full ancestor chain, anchors the parent directory through files.open_lines and /proc/self/fd/N, and performs create_exclusive/rename/unlink/read relative to that descriptor. Cooperating lock compare/remove/replace transactions are serialized through a dedicated kernel advisory flock guard and re-verify the isolated owner token before deletion. Lock payload status reads resolve the leaf through the pinned parent descriptor, but core still lacks O_NOFOLLOW open/fstat metadata for the leaf open itself, so aggregate race_free and production_ready remain no.", message: "Lock status reads, acquisition, quarantine rename, delete and restore mutations are gated by trusted-root allowlist, namespace, symlink, parent and ancestor-chain checks, then executed descriptor-relative through pinned /proc/self/fd directory handles and serialized across cooperating processes by a kernel advisory guard. Lock status reads resolve through the pinned parent descriptor but retain the GIT-010 open-time no-follow/fstat residual; uncooperating writers remain out of scope under GIT-004."}
     end
 
     to lock_protocol_capabilities()
@@ -10228,7 +10251,7 @@ module AppGit
         // flock guard and verify the isolated owner token before deletion.
         // Core exposes no flock on the payload path itself, so a non-cooperating
         // writer that ignores the lock protocol remains out of scope (GIT-004).
-        give back {ok: yes, exclusive_create: yes, token_readback: yes, owner_checked_release: yes, stale_takeover_verified: yes, lock_path_mutation_gate: yes, lock_quarantine_descriptor_relative: yes, mutation_guard_flock: yes, cooperating_transactions_serialized: yes, owner_token_cas_under_guard: yes, direct_csprng_entropy: yes, fail_closed_without_csprng: yes, path_mutation_race_free: no, advisory_flock: yes, non_cooperating_writer_protected: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-004", message: "Repository locking is exclusive among cooperating processes through create_exclusive plus token read-back; reclaim, refresh and release serialize on a dedicated kernel advisory flock guard with owner-token re-verification after descriptor-anchored quarantine rename/delete/restore, and tokens come from direct /proc kernel CSPRNG reads with fail-closed handling. Lock status reads use descriptor-verified payload reads with a no-follow-open residual (GIT-010), processes that ignore the lock file cannot be excluded (GIT-004), and the app reports production_ready:no."}
+        give back {ok: yes, exclusive_create: yes, token_readback: yes, owner_checked_release: yes, stale_takeover_verified: yes, lock_path_mutation_gate: yes, lock_quarantine_descriptor_relative: yes, lock_acquisition_descriptor_relative: yes, lock_status_descriptor_read: yes, mutation_guard_flock: yes, cooperating_transactions_serialized: yes, owner_token_cas_under_guard: yes, direct_csprng_entropy: yes, fail_closed_without_csprng: yes, path_mutation_race_free: no, advisory_flock: yes, non_cooperating_writer_protected: no, production_ready: no, release_blocked: yes, blocked_by_core: yes, blocker: "GIT-004", message: "Repository locking is exclusive among cooperating processes through create_exclusive plus token read-back; lock acquisition installs the payload relative to a pinned parent directory descriptor, and reclaim, refresh and release serialize on a dedicated kernel advisory flock guard with owner-token re-verification after descriptor-anchored quarantine rename/delete/restore. Tokens come from direct /proc kernel CSPRNG reads with fail-closed handling. Lock status reads resolve the payload relative to a pinned parent descriptor and verify identity around the read, retaining a no-follow-open residual (GIT-010); processes that ignore the lock file cannot be excluded (GIT-004), and the app reports production_ready:no."}
     end
 
     to repository_trust_contract()
@@ -10917,7 +10940,54 @@ module AppGit
             set ls_base.message to "Lock payload exceeds the maximum size."
             give back ls_base
         end
-        set ls_lock_read to read_regular_file_bounded(ls_lock_path, MAX_LOCK_BYTES)
+        // Read the lock payload strictly relative to a pinned, verified parent
+        // directory descriptor (/proc/self/fd/N/<name>) instead of re-opening
+        // the full path. Parent swaps and leaf symlink substitutions fail
+        // closed, and the gate/parent/chain identities are revalidated around
+        // the descriptor read.
+        set ls_gate to lock_path_mutation_gate(ls_repo, ls_lock_path)
+        if ls_gate.ok is no then
+            set ls_base.exists to yes
+            if contains(lowercase(ls_gate.message), "symlink") then
+                set ls_base.message to "Lock path is a symlink."
+            else
+                set ls_base.message to "Cannot read lock: " + ls_gate.message
+            end
+            give back ls_base
+        end
+        set ls_name_result to path.filename(ls_lock_path)
+        if ls_name_result is nothing then
+            set ls_base.exists to yes
+            set ls_base.message to "Cannot read lock: lock path has no file name: " + ls_lock_path
+            give back ls_base
+        end
+        set ls_name to to_text(ls_name_result)
+        if lock_mutation_gate_unchanged(ls_gate, ls_lock_path) is no then
+            set ls_base.exists to yes
+            set ls_base.message to "Cannot read lock: lock path or ancestor changed before read: " + ls_lock_path
+            give back ls_base
+        end
+        set ls_anchor to descriptor_anchor_open(ls_gate.parent.real)
+        if ls_anchor.ok is no then
+            set ls_base.exists to yes
+            set ls_base.message to "Cannot read lock: " + ls_anchor.message
+            give back ls_base
+        end
+        set ls_anchored_path to ls_anchor.fd_path + "/" + ls_name
+        set ls_lock_read to {ok: no, text: "", message: "Cannot read lock: descriptor read did not complete."}
+        try
+            if lock_mutation_gate_unchanged(ls_gate, ls_lock_path) is no then
+                set ls_lock_read.message to "Cannot read lock: lock path or ancestor changed before descriptor read: " + ls_lock_path
+            else
+                set ls_lock_read to anchored_regular_read(ls_anchored_path, MAX_LOCK_BYTES)
+                if lock_mutation_gate_unchanged(ls_gate, ls_lock_path) is no then
+                    set ls_lock_read to {ok: no, text: "", message: "Cannot read lock: lock path or ancestor changed during read: " + ls_lock_path}
+                end
+            end
+        catch error of Error ls_anchor_error
+            set ls_lock_read to {ok: no, text: "", message: "Cannot read lock: " + ls_anchor_error.message}
+        end
+        descriptor_anchor_close(ls_anchor)
         if ls_lock_read.ok is no then
             set ls_base.exists to yes
             if contains(ls_lock_read.message, "maximum size") then
@@ -11606,12 +11676,104 @@ module AppGit
         give back {ok: no, message: "Lock guard ownership changed before release."}
     end
 
+    to remove_lock_if_token_matches_locked(rlm_repo, rlm_path, rlm_token)
+        if not is_text(rlm_path) or is_blank_text(rlm_path) then
+            give back {ok: no, removed: no, message: "Lock path is invalid."}
+        end
+        if not lock_token_valid(rlm_token) then
+            give back {ok: no, removed: no, message: "Lock token is invalid."}
+        end
+        set rlm_gate to lock_path_mutation_gate(rlm_repo, rlm_path)
+        if rlm_gate.ok is no then
+            give back {ok: no, removed: no, message: rlm_gate.message}
+        end
+        if not files.exists(rlm_path) then
+            give back {ok: yes, removed: no, message: ""}
+        end
+        set rlm_hold to unique_temp_path(rlm_path, "unlock")
+        if rlm_hold is "" then
+            give back {ok: no, removed: no, message: "Cannot choose a temporary path to remove lock: " + rlm_path}
+        end
+        set rlm_move to lock_quarantine_rename_verified(rlm_repo, rlm_path, rlm_hold)
+        if rlm_move.ok is no then
+            if not files.exists(rlm_path) then
+                give back {ok: yes, removed: no, message: ""}
+            end
+            if rlm_move.moved is yes then
+                set rlm_recover to restore_quarantined_path_any_for_repo(rlm_repo, rlm_path, rlm_hold)
+                if rlm_recover.ok is no then
+                    give back {ok: no, removed: no, message: "Cannot isolate lock before removal: " + rlm_move.message + "; " + rlm_recover.message}
+                end
+                give back {ok: no, removed: no, message: "Cannot isolate lock before removal: " + rlm_move.message + "; restored the isolated lock payload."}
+            end
+            give back {ok: no, removed: no, message: "Cannot isolate lock before removal: " + rlm_move.message}
+        end
+        if path_text_size_bounded(rlm_hold, MAX_LOCK_BYTES) is no then
+            set rlm_restore to restore_quarantined_path_any_for_repo(rlm_repo, rlm_path, rlm_hold)
+            if rlm_restore.ok is no then
+                give back {ok: no, removed: no, message: "Lock payload exceeds the maximum size; " + rlm_restore.message}
+            end
+            give back {ok: no, removed: no, message: "Lock payload exceeds the maximum size; restored the isolated lock payload."}
+        end
+        set rlm_held_text to ""
+        set rlm_held_read to read_regular_file_bounded(rlm_hold, MAX_LOCK_BYTES)
+        if rlm_held_read.ok is yes then
+            set rlm_held_text to rlm_held_read.text
+        end
+        set rlm_parse to json_parse_bounded(rlm_held_text, MAX_LOCK_BYTES)
+        set rlm_owned to no
+        if rlm_parse.ok is yes and is_record(rlm_parse.value) and is_text(rlm_parse.value.token) then
+            if lock_token_equal(rlm_parse.value.token, rlm_token) then
+                set rlm_owned to yes
+            end
+        end
+        if rlm_owned is no then
+            set rlm_restore to restore_quarantined_path_for_repo(rlm_repo, rlm_path, rlm_hold)
+            if rlm_restore.ok is no then
+                give back {ok: no, removed: no, message: "Lock changed before removal; refusing to remove another owner's lock; " + rlm_restore.message}
+            end
+            give back {ok: yes, removed: no, message: "Lock changed before removal."}
+        end
+        set rlm_delete to lock_quarantine_delete_verified(rlm_repo, rlm_hold)
+        if rlm_delete.ok is no then
+            set rlm_restore to restore_quarantined_path_any_for_repo(rlm_repo, rlm_path, rlm_hold)
+            if rlm_restore.ok is no then
+                give back {ok: no, removed: no, message: "Cannot remove isolated lock: " + rlm_delete.message + "; " + rlm_restore.message}
+            end
+            give back {ok: no, removed: no, message: "Cannot remove isolated lock: " + rlm_delete.message + "; restored the isolated lock payload."}
+        end
+        give back {ok: yes, removed: yes, message: ""}
+    end
+
+    to rollback_unverified_acquired_lock_locked(rual_repo, rual_token)
+        // Best-effort cleanup for a payload installed during acquisition that
+        // could not be verified. Removal is owner-token matched and
+        // descriptor-anchored, so a concurrent foreign lease is never touched.
+        if not lock_token_valid(rual_token) then
+            give back {ok: no, removed: no, message: "Rollback token is invalid."}
+        end
+        try
+            give back remove_lock_if_token_matches_locked(rual_repo, rual_repo.lock_path, rual_token)
+        catch error of Error rual_error
+            give back {ok: no, removed: no, message: "Rollback cleanup failed: " + rual_error.message}
+        end
+    end
+
     to acquire_lock_aged_locked(acl_repo, acl_stale_age)
         set acl_age_check to effective_stale_lock_age(acl_stale_age)
         if acl_age_check.ok is no then
             give back {ok: no, stale: no, token: "", message: acl_age_check.message}
         end
         set acl_stale_age to acl_age_check.age
+        // Reject a symlinked lock leaf or ancestor before reading status so
+        // the caller gets an explicit symlink refusal instead of a generic
+        // "unreadable lock" diagnostic that could mask an attack fixture.
+        if path_appears_symlink(acl_repo.lock_path, nothing) then
+            give back {ok: no, stale: no, token: "", message: "Lock path is a symlink: " + acl_repo.lock_path}
+        end
+        if path_has_symlink_ancestor(acl_repo.lock_path) then
+            give back {ok: no, stale: no, token: "", message: "Refusing to write lock through a symlinked ancestor: " + acl_repo.lock_path}
+        end
         set acl_status to lock_status(acl_repo, acl_stale_age)
         if acl_status.exists is yes then
             if acl_status.valid is yes and acl_status.stale is yes and lock_token_valid(acl_status.token) and acl_status.start is not "" then
@@ -11692,128 +11854,101 @@ module AppGit
         if path_has_symlink_ancestor(acl_repo.lock_path) then
             give back {ok: no, stale: no, token: "", message: "Refusing to write lock through a symlinked ancestor: " + acl_repo.lock_path}
         end
-        set acl_payload_text to json.stringify(acl_payload) + "\n"
-        set acl_created to no
-        try
-            // Core 0.17 exposes create_exclusive, which is O_CREAT|O_EXCL and
-            // cannot clobber an existing lock or follow a symlink.
-            if files.create_exclusive(acl_repo.lock_path, acl_payload_text) is yes then
-                set acl_created to yes
-            end
-        catch error of Error acl_problem
-            give back {ok: no, stale: no, token: "", message: "Cannot write lock: " + acl_problem.message}
+        // Install the lock strictly relative to a pinned, verified parent
+        // directory descriptor (/proc/self/fd/N/<name>) with full gate and
+        // ancestor-chain revalidation on both sides of the exclusive create.
+        // A parent/ancestor swap between validation and create cannot redirect
+        // lock installation outside the trusted lock namespace.
+        set acl_gate to lock_path_mutation_gate(acl_repo, acl_repo.lock_path)
+        if acl_gate.ok is no then
+            give back {ok: no, stale: no, token: "", message: "Cannot write lock: " + acl_gate.message}
         end
-        if acl_created is no then
-            give back {ok: no, stale: no, token: "", message: "Repository is locked (lock appeared during acquisition): " + acl_repo.lock_path}
+        set acl_name_result to path.filename(acl_repo.lock_path)
+        if acl_name_result is nothing then
+            give back {ok: no, stale: no, token: "", message: "Cannot write lock: lock path has no file name: " + acl_repo.lock_path}
+        end
+        set acl_name to to_text(acl_name_result)
+        if lock_mutation_gate_unchanged(acl_gate, acl_repo.lock_path) is no then
+            give back {ok: no, stale: no, token: "", message: "Cannot write lock: lock path or ancestor changed before acquisition: " + acl_repo.lock_path}
+        end
+        set acl_anchor to descriptor_anchor_open(acl_gate.parent.real)
+        if acl_anchor.ok is no then
+            give back {ok: no, stale: no, token: "", message: "Cannot write lock: " + acl_anchor.message}
+        end
+        set acl_anchored to acl_anchor.fd_path + "/" + acl_name
+        set acl_install_ok to no
+        set acl_install_message to ""
+        set acl_created to no
+        set acl_verified_install to no
+        try
+            if lock_mutation_gate_unchanged(acl_gate, acl_repo.lock_path) is no then
+                set acl_install_message to "Cannot write lock: lock path or ancestor changed before descriptor acquisition: " + acl_repo.lock_path
+            else if path_entry_exists(acl_anchored) or files.exists(acl_anchored) then
+                set acl_install_message to "Repository is locked (lock appeared during acquisition): " + acl_repo.lock_path
+            else
+                set acl_payload_text to json.stringify(acl_payload) + "\n"
+                try
+                    // O_CREAT|O_EXCL relative to the pinned parent descriptor
+                    // atomically publishes a fresh lock file and cannot clobber
+                    // an existing lock or follow a final-component symlink.
+                    if files.create_exclusive(acl_anchored, acl_payload_text) is yes then
+                        set acl_created to yes
+                    end
+                catch error of Error acl_problem
+                    set acl_install_message to "Cannot write lock: " + acl_problem.message
+                end
+                if acl_install_message is "" and acl_created is no then
+                    set acl_install_message to "Repository is locked (lock appeared during acquisition): " + acl_repo.lock_path
+                end
+                if acl_install_message is "" then
+                    set acl_installed_read to anchored_regular_read(acl_anchored, text_byte_length(acl_payload_text))
+                    if lock_mutation_gate_unchanged(acl_gate, acl_repo.lock_path) is no or acl_installed_read.ok is no or acl_installed_read.text is not acl_payload_text then
+                        anchored_remove_name(acl_anchor, acl_name)
+                        set acl_install_message to "Cannot verify installed lock payload: " + acl_repo.lock_path
+                    else
+                        set acl_verified_install to yes
+                        set acl_install_ok to yes
+                    end
+                end
+            end
+        catch error of Error acl_anchor_error
+            if acl_created is yes and acl_verified_install is no then
+                try
+                    anchored_remove_name(acl_anchor, acl_name)
+                catch cleanup_error
+                end
+            end
+            set acl_install_message to "Cannot write lock: " + acl_anchor_error.message
+        end
+        descriptor_anchor_close(acl_anchor)
+        if acl_install_ok is no then
+            give back {ok: no, stale: no, token: "", message: acl_install_message}
         end
         // Read the installed record back and only report success when it
         // carries our token, so a filesystem race cannot run a command unlocked.
-        set acl_verified to lock_status(acl_repo, 0)
-        if acl_verified.exists is yes and acl_verified.valid is yes and not lock_token_equal(acl_verified.token, acl_token) then
-            give back {ok: no, stale: no, token: "", message: "Lost the repository lock race to another writer; retry the command."}
+        // Any failure after the payload was installed attempts a token-matched
+        // rollback while the mutation guard is still held so our own fresh
+        // lease is never leaked; a foreign replacement is left untouched.
+        set acl_verified to nothing
+        try
+            set acl_verified to lock_status(acl_repo, 0)
+        catch error of Error acl_verify_error
+            rollback_unverified_acquired_lock_locked(acl_repo, acl_token)
+            give back {ok: no, stale: no, token: "", message: "Cannot verify installed repository lock: " + acl_verify_error.message}
         end
-        if acl_verified.exists is no then
+        if not is_record(acl_verified) or acl_verified.exists is no then
+            rollback_unverified_acquired_lock_locked(acl_repo, acl_token)
             give back {ok: no, stale: no, token: "", message: "Repository lock disappeared during acquisition; retry the command."}
         end
         if acl_verified.valid is no then
+            rollback_unverified_acquired_lock_locked(acl_repo, acl_token)
             give back {ok: no, stale: no, token: "", message: "Installed repository lock is unreadable: " + acl_verified.message}
         end
         if not lock_token_equal(acl_verified.token, acl_token) then
+            rollback_unverified_acquired_lock_locked(acl_repo, acl_token)
             give back {ok: no, stale: no, token: "", message: "Lost the repository lock race to another writer; retry the command."}
         end
         give back {ok: yes, stale: (acl_status.valid is yes and acl_status.stale is yes), token: acl_token, message: ""}
-    end
-
-    to acquire_lock_aged(acl_repo, acl_stale_age)
-        set acl_repo to canonicalize_lock_repo(acl_repo)
-        set acl_guard to lock_guard_begin(acl_repo)
-        if acl_guard.ok is no then
-            give back {ok: no, stale: no, token: "", message: acl_guard.message}
-        end
-        set acl_result to nothing
-        try
-            set acl_result to acquire_lock_aged_locked(acl_repo, acl_stale_age)
-        catch error of Error acl_error
-            set acl_result to {ok: no, stale: no, token: "", message: "Lock acquisition failed: " + acl_error.message}
-        end
-        set acl_guard_end to lock_guard_end(acl_guard)
-        if acl_result.ok is yes and acl_guard_end.ok is no then
-            give back {ok: no, stale: no, token: "", message: "Lock acquired but guard release failed: " + acl_guard_end.message}
-        end
-        give back acl_result
-    end
-
-    to acquire_lock(acl_repo)
-        give back acquire_lock_aged(acl_repo, 0)
-    end
-
-    to remove_lock_if_token_matches_locked(rlm_repo, rlm_path, rlm_token)
-        if not is_text(rlm_path) or is_blank_text(rlm_path) then
-            give back {ok: no, removed: no, message: "Lock path is invalid."}
-        end
-        if not lock_token_valid(rlm_token) then
-            give back {ok: no, removed: no, message: "Lock token is invalid."}
-        end
-        set rlm_gate to lock_path_mutation_gate(rlm_repo, rlm_path)
-        if rlm_gate.ok is no then
-            give back {ok: no, removed: no, message: rlm_gate.message}
-        end
-        if not files.exists(rlm_path) then
-            give back {ok: yes, removed: no, message: ""}
-        end
-        set rlm_hold to unique_temp_path(rlm_path, "unlock")
-        if rlm_hold is "" then
-            give back {ok: no, removed: no, message: "Cannot choose a temporary path to remove lock: " + rlm_path}
-        end
-        set rlm_move to lock_quarantine_rename_verified(rlm_repo, rlm_path, rlm_hold)
-        if rlm_move.ok is no then
-            if not files.exists(rlm_path) then
-                give back {ok: yes, removed: no, message: ""}
-            end
-            if rlm_move.moved is yes then
-                set rlm_recover to restore_quarantined_path_any_for_repo(rlm_repo, rlm_path, rlm_hold)
-                if rlm_recover.ok is no then
-                    give back {ok: no, removed: no, message: "Cannot isolate lock before removal: " + rlm_move.message + "; " + rlm_recover.message}
-                end
-                give back {ok: no, removed: no, message: "Cannot isolate lock before removal: " + rlm_move.message + "; restored the isolated lock payload."}
-            end
-            give back {ok: no, removed: no, message: "Cannot isolate lock before removal: " + rlm_move.message}
-        end
-        if path_text_size_bounded(rlm_hold, MAX_LOCK_BYTES) is no then
-            set rlm_restore to restore_quarantined_path_any_for_repo(rlm_repo, rlm_path, rlm_hold)
-            if rlm_restore.ok is no then
-                give back {ok: no, removed: no, message: "Lock payload exceeds the maximum size; " + rlm_restore.message}
-            end
-            give back {ok: no, removed: no, message: "Lock payload exceeds the maximum size; restored the isolated lock payload."}
-        end
-        set rlm_held_text to ""
-        set rlm_held_read to read_regular_file_bounded(rlm_hold, MAX_LOCK_BYTES)
-        if rlm_held_read.ok is yes then
-            set rlm_held_text to rlm_held_read.text
-        end
-        set rlm_parse to json_parse_bounded(rlm_held_text, MAX_LOCK_BYTES)
-        set rlm_owned to no
-        if rlm_parse.ok is yes and is_record(rlm_parse.value) and is_text(rlm_parse.value.token) then
-            if lock_token_equal(rlm_parse.value.token, rlm_token) then
-                set rlm_owned to yes
-            end
-        end
-        if rlm_owned is no then
-            set rlm_restore to restore_quarantined_path_for_repo(rlm_repo, rlm_path, rlm_hold)
-            if rlm_restore.ok is no then
-                give back {ok: no, removed: no, message: "Lock changed before removal; refusing to remove another owner's lock; " + rlm_restore.message}
-            end
-            give back {ok: yes, removed: no, message: "Lock changed before removal."}
-        end
-        set rlm_delete to lock_quarantine_delete_verified(rlm_repo, rlm_hold)
-        if rlm_delete.ok is no then
-            set rlm_restore to restore_quarantined_path_any_for_repo(rlm_repo, rlm_path, rlm_hold)
-            if rlm_restore.ok is no then
-                give back {ok: no, removed: no, message: "Cannot remove isolated lock: " + rlm_delete.message + "; " + rlm_restore.message}
-            end
-            give back {ok: no, removed: no, message: "Cannot remove isolated lock: " + rlm_delete.message + "; restored the isolated lock payload."}
-        end
-        give back {ok: yes, removed: yes, message: ""}
     end
 
     to remove_lock_if_token_matches(rlm_repo, rlm_path, rlm_token)
@@ -11832,6 +11967,80 @@ module AppGit
             give back {ok: no, removed: no, message: "Lock removal completed but guard release failed: " + rlm_guard_end.message}
         end
         give back rlm_result
+    end
+
+    to rollback_acquired_lock_after_guard_failure(ralagf_repo, ralagf_result, ralagf_guard_end)
+        // Internal helper for the narrow window where the repository lock was
+        // acquired but releasing the advisory mutation guard failed. Re-acquire
+        // the cooperative mutation guard so rollback is serialized against
+        // other cooperating writers, then remove only the payload whose token
+        // still matches ours through the pinned quarantine/delete verification
+        // used by owned release. An acquisition failure never leaves our fresh
+        // lease behind and never deletes another owner's lock.
+        set ralagf_detail to ""
+        if is_record(ralagf_guard_end) then
+            if is_text(ralagf_guard_end.message) then
+                set ralagf_detail to ralagf_guard_end.message
+            end
+        end
+        set ralagf_prefix to "Lock acquired but guard release failed"
+        if ralagf_detail is not "" then
+            set ralagf_prefix to ralagf_prefix + ": " + ralagf_detail
+        end
+        set ralagf_token to ""
+        if is_record(ralagf_result) then
+            if is_text(ralagf_result.token) then
+                set ralagf_token to ralagf_result.token
+            end
+        end
+        if not lock_token_valid(ralagf_token) then
+            give back {ok: no, stale: no, token: "", message: ralagf_prefix + "; rollback refused because the acquired token is invalid."}
+        end
+        set ralagf_repo to canonicalize_lock_repo(ralagf_repo)
+        set ralagf_guard to lock_guard_begin(ralagf_repo)
+        if ralagf_guard.ok is no then
+            give back {ok: no, stale: no, token: "", message: ralagf_prefix + "; rollback failed: " + ralagf_guard.message}
+        end
+        set ralagf_rollback to nothing
+        try
+            set ralagf_rollback to remove_lock_if_token_matches_locked(ralagf_repo, ralagf_repo.lock_path, ralagf_token)
+        catch error of Error ralagf_error
+            set ralagf_rollback to {ok: no, removed: no, message: ralagf_error.message}
+        end
+        set ralagf_guard_end2 to lock_guard_end(ralagf_guard)
+        if ralagf_guard_end2.ok is no then
+            set ralagf_rollback to {ok: no, removed: no, message: "Rollback guard release failed: " + ralagf_guard_end2.message}
+        end
+        if ralagf_rollback.ok is yes then
+            if ralagf_rollback.removed is yes then
+                give back {ok: no, stale: no, token: "", message: ralagf_prefix + "; acquired lock was rolled back"}
+            end
+            give back {ok: no, stale: no, token: "", message: ralagf_prefix + "; acquired lock no longer present and a different lock was left intact"}
+        end
+        give back {ok: no, stale: no, token: "", message: ralagf_prefix + "; rollback failed: " + ralagf_rollback.message}
+    end
+
+    to acquire_lock_aged(acl_repo, acl_stale_age)
+        set acl_repo to canonicalize_lock_repo(acl_repo)
+        set acl_guard to lock_guard_begin(acl_repo)
+        if acl_guard.ok is no then
+            give back {ok: no, stale: no, token: "", message: acl_guard.message}
+        end
+        set acl_result to nothing
+        try
+            set acl_result to acquire_lock_aged_locked(acl_repo, acl_stale_age)
+        catch error of Error acl_error
+            set acl_result to {ok: no, stale: no, token: "", message: "Lock acquisition failed: " + acl_error.message}
+        end
+        set acl_guard_end to lock_guard_end(acl_guard)
+        if acl_result.ok is yes and acl_guard_end.ok is no then
+            give back rollback_acquired_lock_after_guard_failure(acl_repo, acl_result, acl_guard_end)
+        end
+        give back acl_result
+    end
+
+    to acquire_lock(acl_repo)
+        give back acquire_lock_aged(acl_repo, 0)
     end
 
     to remove_stale_lock_aged_locked(rsl_repo, rsl_stale_age, rsl_force)
@@ -22814,5 +23023,5 @@ module AppGit
         give back main_result(mna_arguments)
     end
 
-    export mutation_api_contract, mutation_begin, mutation_finish, checkout_external, checkout_force, checkout_external_force, restore_tree_force, safe_external_target_path, checkout_path_mutation_gate, checkout_path_mutation_capabilities, repository_trust_contract, path_is_kernel_pseudo_path, restore_checkout_path, restore_removed_worktree_files, acquire_lock, bounded_read_post_problem, untrusted_shared_root_path, trusted_repository_root_problem, acquire_lock_aged, atomic_write_text, read_regular_file_bounded, sanitize_cli_output, command_requires_lock, normalize_command_result, output_path_outside_repo_safe, safe_release_lock_owned, effective_stale_lock_age, path_text_within_root, build_tree, has_platform_separator, has_reserved_platform_name, has_short_name_alias, is_object_id_text, parent_directories, proc_path_ancestors_safe, proc_stat_pid, sanitize_cli_text, bundle_count_objects, bundle_object_type, bundle_reference_errors, checkout, cli_branch, cli_bundle, cli_cat_file, cli_checkout, cli_commit, cli_commit_tree, cli_diff, cli_gc, cli_hash_object, cli_lock, cli_log, cli_ls_files, cli_ls_tree, cli_refs, cli_repair, cli_reset, cli_restore, cli_rev_list, cli_rev_parse, cli_stats, cli_status, cli_tag, cli_verify, cli_write_tree, codepoint_in_ranges, duplicate_object_errors, collect_reachable, combining_mark_ranges, command_error, command_success, commit, commit_body, commit_tree, constant_time_text_equal, json_structure_bounded, lock_path_mutation_capabilities, lock_path_mutation_gate, unicode_combining_class, content_hash, current_pid, diff_tree_id, diff_tree_ids, diff_work_tree, export_bundle, find_entry_by_path, find_file_by_path, first_line, flatten_tree, format_commit, format_diff, format_identity, format_object, format_status, gc_repo, has_combining_mark, has_control_char, has_disallowed_boundary_mark, has_invalid_utf8, has_non_nfc_char, has_symlink_component, head_commit, head_ref, head_ref_status, history, history_limited, index_drop, index_entry_valid, index_find, index_upsert, init, invisible_control_ranges, is_blank_text, is_directory, join_path, json_parse_bounded, list_objects, list_refs, load_refs, lock_info, lock_payload, lock_protocol_capabilities, lock_status, lock_status_with_proc, lock_token_valid, lock_token_equal, lock_status_same_owner, lookup_built, main, main_result, new_lock_token, normalize_author, number_or_nothing, object_body, object_db_layout, object_exists, object_id, object_id_sha256_valid, object_payload, object_size, object_stats, object_type, object_valid, open_repo, parse_object_line, parse_uint_text, path_appears_symlink, path_collision_key, path_entry_exists, path_has_symlink_ancestor, path_lstat_safe, path_parts, path_stat_is_regular_file, path_text_size_bounded, path_write_capabilities, proc_stat_start_time, process_start_time, read_blob, read_commit, read_index, read_metadata_strict, read_object, read_object_index, read_text_or, read_tree, path_entry_status, unicode_nfc_normalize_text, unicode_text_from_cps, recover_repo, ref_delete, ref_get, ref_name_safe, ref_set, refresh_lock, release_lock, release_lock_owned, remove_if_exists, remove_repo, repair_repo, repo_exists, resolve_ref, resolve_treeish_id, restore_bundle_text, restore_quarantined_path, restore_quarantined_path_any, restore_tree, rev_list, run_command, run_command_ex, safe_target_path, save_refs, scan_directory, scan_work_tree, set_head, short_id, should_ignore, status, store_paths, temp_cleanup, text_byte_length, text_byte_range, text_byte_slice_from, text_exceeds_bytes, tree_body, tree_entry_valid, tree_kind, unique_temp_path, update_head, usage, utf8_code_points, valid_branch_name, valid_mode, valid_positive_integer, valid_ref_name, valid_relative_path, validate_bundle_text, validate_commit_message_strict, validate_head_target_strict, validate_ref_id_strict, validate_ref_name_strict, validate_tree_entry_strict, value_or, verify_repo, version, write_blob, write_commit, write_index, write_object, write_object_index, write_object_index_state, write_temp_verified, write_tree, write_tree_from_files, write_tree_from_paths, csprng_lower_hex_uuid, csprng_read_direct_uuid, new_lock_token_checked, new_lock_token_checked_in, lock_token_entropy_capabilities, lock_guard_path, lock_guard_process_token, lock_guard_begin, lock_guard_end
+    export mutation_api_contract, mutation_begin, mutation_finish, checkout_external, checkout_force, checkout_external_force, restore_tree_force, safe_external_target_path, checkout_path_mutation_gate, checkout_path_mutation_capabilities, repository_trust_contract, path_is_kernel_pseudo_path, restore_checkout_path, restore_removed_worktree_files, acquire_lock, bounded_read_post_problem, untrusted_shared_root_path, trusted_repository_root_problem, acquire_lock_aged, atomic_write_text, read_regular_file_bounded, sanitize_cli_output, command_requires_lock, normalize_command_result, output_path_outside_repo_safe, safe_release_lock_owned, effective_stale_lock_age, path_text_within_root, build_tree, has_platform_separator, has_reserved_platform_name, has_short_name_alias, is_object_id_text, parent_directories, proc_path_ancestors_safe, proc_stat_pid, sanitize_cli_text, bundle_count_objects, bundle_object_type, bundle_reference_errors, checkout, cli_branch, cli_bundle, cli_cat_file, cli_checkout, cli_commit, cli_commit_tree, cli_diff, cli_gc, cli_hash_object, cli_lock, cli_log, cli_ls_files, cli_ls_tree, cli_refs, cli_repair, cli_reset, cli_restore, cli_rev_list, cli_rev_parse, cli_stats, cli_status, cli_tag, cli_verify, cli_write_tree, codepoint_in_ranges, duplicate_object_errors, collect_reachable, combining_mark_ranges, command_error, command_success, commit, commit_body, commit_tree, constant_time_text_equal, json_structure_bounded, lock_path_mutation_capabilities, lock_path_mutation_gate, unicode_combining_class, content_hash, current_pid, diff_tree_id, diff_tree_ids, diff_work_tree, export_bundle, find_entry_by_path, find_file_by_path, first_line, flatten_tree, format_commit, format_diff, format_identity, format_object, format_status, gc_repo, has_combining_mark, has_control_char, has_disallowed_boundary_mark, has_invalid_utf8, has_non_nfc_char, has_symlink_component, head_commit, head_ref, head_ref_status, history, history_limited, index_drop, index_entry_valid, index_find, index_upsert, init, invisible_control_ranges, is_blank_text, is_directory, join_path, json_parse_bounded, list_objects, list_refs, load_refs, lock_info, lock_payload, lock_protocol_capabilities, lock_status, lock_status_with_proc, lock_token_valid, lock_token_equal, lock_status_same_owner, lookup_built, main, main_result, new_lock_token, normalize_author, number_or_nothing, object_body, object_db_layout, object_exists, object_id, object_id_sha256_valid, object_payload, object_size, object_stats, object_type, object_valid, open_repo, parse_object_line, parse_uint_text, path_appears_symlink, path_collision_key, path_entry_exists, path_has_symlink_ancestor, path_lstat_safe, path_parts, path_stat_is_regular_file, path_text_size_bounded, path_write_capabilities, proc_stat_start_time, process_start_time, read_blob, read_commit, read_index, read_metadata_strict, read_object, read_object_index, read_text_or, read_tree, path_entry_status, unicode_nfc_normalize_text, unicode_text_from_cps, recover_repo, ref_delete, ref_get, ref_name_safe, ref_set, refresh_lock, release_lock, release_lock_owned, remove_if_exists, remove_repo, repair_repo, repo_exists, resolve_ref, resolve_treeish_id, restore_bundle_text, restore_quarantined_path, restore_quarantined_path_any, restore_tree, rev_list, run_command, run_command_ex, safe_target_path, save_refs, scan_directory, scan_work_tree, set_head, short_id, should_ignore, status, store_paths, temp_cleanup, text_byte_length, text_byte_range, text_byte_slice_from, text_exceeds_bytes, tree_body, tree_entry_valid, tree_kind, unique_temp_path, update_head, usage, utf8_code_points, valid_branch_name, valid_mode, valid_positive_integer, valid_ref_name, valid_relative_path, validate_bundle_text, validate_commit_message_strict, validate_head_target_strict, validate_ref_id_strict, validate_ref_name_strict, validate_tree_entry_strict, value_or, verify_repo, version, write_blob, write_commit, write_index, write_object, write_object_index, write_object_index_state, write_temp_verified, write_tree, write_tree_from_files, write_tree_from_paths, csprng_lower_hex_uuid, csprng_read_direct_uuid, new_lock_token_checked, new_lock_token_checked_in, lock_token_entropy_capabilities, lock_guard_path, lock_guard_process_token, lock_guard_begin, lock_guard_end, rollback_acquired_lock_after_guard_failure, rollback_unverified_acquired_lock_locked, constant_time_text_block, constant_time_zero_block
 end

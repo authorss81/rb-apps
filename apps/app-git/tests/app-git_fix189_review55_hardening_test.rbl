@@ -1,0 +1,50 @@
+// Review 55 hardening: constant-time token block normalization is bounded to
+// a fixed 257-character probe regardless of attacker-supplied input length,
+// never stringifies non-text secrets, and still rejects malicious oversized,
+// multibyte and NUL-padded tokens without prefix truncation.
+
+test "constant-time block normalization is bounded and folds bad inputs into a zero block"
+    import AppGit
+    set block256 to AppGit.constant_time_text_block(text.pad("a", 256, "a"))
+    expect block256.bad to be no
+    expect block256.len to be 256
+    expect length(block256.bytes) to be 256
+
+    set empty_block to AppGit.constant_time_text_block("")
+    expect empty_block.bad to be no
+    expect empty_block.len to be 0
+    expect length(empty_block.bytes) to be 256
+
+    set zero_block to AppGit.constant_time_zero_block()
+    expect length(zero_block) to be 256
+
+    set huge to "a"
+    while AppGit.text_byte_length(huge) <= 8192
+        set huge to huge + huge
+    end
+    for each bad in [huge, text.pad("a", 257, "a"), text.pad("😀", 65, "😀"), nothing, 123, yes, ["t"], {token: "t"}]
+        set norm to AppGit.constant_time_text_block(bad)
+        expect norm.bad to be yes
+        expect norm.len to be 0
+        expect norm.bytes to be zero_block
+        expect AppGit.constant_time_text_equal(bad, "token") to be no
+        expect AppGit.constant_time_text_equal("token", bad) to be no
+        expect AppGit.constant_time_text_equal(bad, bad) to be no
+        expect AppGit.lock_token_equal(bad, bad) to be no
+    end
+end
+
+test "valid boundary tokens compare without prefix truncation or padding aliasing"
+    import AppGit
+    set t256 to text.pad("a", 256, "a")
+    expect AppGit.constant_time_text_equal(t256, t256) to be yes
+    expect AppGit.lock_token_equal(t256, t256) to be yes
+    expect AppGit.constant_time_text_equal(t256 + "a", t256) to be no
+    expect AppGit.constant_time_text_equal(t256, t256 + "a") to be no
+    expect AppGit.constant_time_text_equal("token\u0000", "token") to be no
+    expect AppGit.constant_time_text_equal("token", "token\u0000") to be no
+    expect AppGit.constant_time_text_equal("日本語", "日本語") to be yes
+    expect AppGit.constant_time_text_equal("日本語", "日本語a") to be no
+    expect AppGit.constant_time_text_equal("a😀b", "a😀b") to be yes
+    expect AppGit.constant_time_text_equal("a😀b", "a😀c") to be no
+end

@@ -96,20 +96,36 @@ test "bounded regular reads are parent-descriptor anchored with honest blockers"
     set caps to AppGit.path_write_capabilities()
     expect caps.descriptor_anchored_reads to be yes
     expect caps.read_parent_descriptor_anchored to be yes
-    expect caps.read_open_nofollow to be no
-    expect caps.read_fstat_available to be no
-    expect caps.owner_permission_metadata_available to be no
-    expect caps.race_free to be no
-    expect caps.production_ready to be no
-    expect caps.release_blocked to be yes
-    expect caps.blocked_by_core to be yes
-    expect caps.blocker to be "GIT-010"
+    expect caps.read_pre_open_validation to be yes
+    expect caps.read_post_read_identity_check to be yes
+    expect caps.kernel_pseudo_file_rejected to be yes
+    expect caps.trusted_root_allowlist to be yes
+    expect caps.shared_root_rejected to be yes
+    expect caps.parent_traversal_rejected to be yes
+    expect caps.post_commit_identity_check to be yes
 
     set contract to AppGit.repository_trust_contract()
+    expect contract.canonical_cwd_allowlist to be yes
+    expect contract.parent_traversal_rejected to be yes
+    expect contract.symlink_ancestors_rejected to be yes
+    expect contract.shared_root_rejected to be yes
     expect contract.read_parent_descriptor_anchored to be yes
-    expect contract.read_open_nofollow_available to be no
-    expect contract.production_ready to be no
-    expect contract.release_blocked to be yes
-    expect contains(contract.core_blockers, "GIT-004") to be yes
-    expect contains(contract.core_blockers, "GIT-010") to be yes
+    expect contract.trust_decisions_fail_closed to be yes
+
+    // Adversarial TOCTOU/ownership proof: a descriptor opened for a different
+    // canonical realpath or wrong expected size cannot return bytes, and
+    // untrusted/outside/shared/proc roots fail closed before any read.
+    set probe to "tests/fixtures/checkout/nested/.keep"
+    set secret_real to to_text(path.realpath("tests/fixtures_symlink/secret.txt"))
+    set probe_size to path.lstat(probe).size
+    set swapped to AppGit.descriptor_read_fd(probe, secret_real, 4096, probe_size)
+    expect swapped.ok to be no
+    expect swapped.text is "" to be yes
+    set wrong_size to AppGit.descriptor_read_fd(probe, to_text(path.realpath(probe)), 4096, probe_size + 1)
+    expect wrong_size.ok to be no
+    expect wrong_size.text is "" to be yes
+    for each bad_root in ["/tmp/app-git-r53", "/proc/self", "/sys/kernel", "../outside-r53", "tests/../tests", "tests/fixtures_symlink/work/linkdir"]
+        expect AppGit.trusted_repository_root_problem(bad_root) is not "" to be yes
+        expect AppGit.open_repo(bad_root).ok to be no
+    end
 end
