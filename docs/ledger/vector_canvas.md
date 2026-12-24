@@ -52,6 +52,13 @@ atomic save-with-backup path so the current diagram is preserved in `.bak`
 before any restoration, and it participates in the same cooperative lock as
 other mutating commands.
 
+The final slice 2 review pass also required no new core features. It tightened
+lock staleness so a recorded live owner keeps its lock regardless of wall-clock
+age (the epoch timeout now applies only to unknown owners), made display
+slicing ignore zero-width marks outside non-empty ranges, guarded the cell text
+helper against malformed cell lists, and refused quarantine renames through
+symlinked ancestors.
+
 The slice 5 hardening pass also required no new core features. It bounds
 generated id allocation so huge numeric ids from a hostile file cannot stall on
 floating-point precision, rejects duplicate node definitions while warning,

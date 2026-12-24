@@ -656,3 +656,24 @@ test "quarantine and snapshot path allocators avoid existing files"
     files.delete(s2)
 
 end
+
+test "shared text helpers stay bounded and reject malformed input"
+    import VectorCanvas
+    expect VectorCanvas.pad_left_text("7", 5, "0") to be "00007"
+    expect VectorCanvas.pad_left_text("x", -3, "0") to be "x"
+    expect VectorCanvas.pad_left_text("x", "5", "0") to be "x"
+    set huge_pad to VectorCanvas.pad_left_text("x", 1e300, "0")
+    expect length(huge_pad) to be 2000000
+    expect ends_with(huge_pad, "x") to be yes
+    set padded to "a" + text.pad("", 5000, " ")
+    expect VectorCanvas.trim_right(padded) to be "a"
+    expect VectorCanvas.trim_right("   ") to be ""
+    expect VectorCanvas.trim_right("a b  ") to be "a b"
+    expect VectorCanvas.codepoint_of_char("a日") to be 0
+    expect VectorCanvas.codepoint_of_char("ab") to be 0
+    expect VectorCanvas.codepoint_of_char("日a") to be 0
+    expect VectorCanvas.codepoint_of_char(bytes.text([239, 191, 189])) to be 65533
+    expect VectorCanvas.codepoint_of_char("é") to be 233
+    expect VectorCanvas.codepoint_of_char("😀") to be 128512
+    expect VectorCanvas.char_display_width("a日") to be 0
+end

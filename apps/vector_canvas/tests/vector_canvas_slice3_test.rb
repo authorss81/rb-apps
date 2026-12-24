@@ -340,3 +340,27 @@ test "stats reports an empty canvas deterministically"
     expect contains(stats, "edges: 0") to be yes
     expect contains(stats, "canvas: 1x1") to be yes
 end
+
+test "sanitized id collisions are rejected without overwriting nodes"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Collisions")
+    set doc to VectorCanvas.add_node_id(doc, "a!b", "First", 0, 0)
+    expect doc.nodes[0].id to be "a_b"
+    set doc to VectorCanvas.add_node_id(doc, "a?b", "Second", 10, 0)
+    expect length(doc.nodes) to be 1
+    expect doc.nodes[0].label to be "First"
+    set prefix to ""
+    set i to 0
+    while i < 70
+        set prefix to prefix + "p"
+        set i to i + 1
+    end
+    set long_doc to VectorCanvas.new_document("Long")
+    set long_doc to VectorCanvas.add_node_id(long_doc, prefix + "one", "Long One", 0, 0)
+    set long_doc to VectorCanvas.add_node_id(long_doc, prefix + "two", "Long Two", 10, 0)
+    expect length(long_doc.nodes) to be 1
+    expect long_doc.nodes[0].label to be "Long One"
+    set replaced to VectorCanvas.add_node_id(doc, "a_b", "Replaced", 2, 2)
+    expect length(replaced.nodes) to be 1
+    expect replaced.nodes[0].label to be "Replaced"
+end

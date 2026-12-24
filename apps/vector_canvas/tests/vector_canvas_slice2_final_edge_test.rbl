@@ -1,0 +1,138 @@
+// Vector Canvas Slice 2 final edge-case tests.
+//
+// Direct coverage for the remaining exported low-level helpers plus review
+// fixes: live lock owners stay protected regardless of wall-clock age, display
+// slicing never leaks zero-width marks into empty ranges, and quarantine
+// refuses paths reached through a symlinked ancestor.
+
+test "vc_cli_line and warning helpers clean and bound hostile text"
+    import VectorCanvas
+    expect VectorCanvas.vc_cli_line("a\nb\rc\td") to be "a b c d"
+    set bell to bytes.text([7])
+    set escape to bytes.text([27]) + "[31m"
+    set cleaned to VectorCanvas.vc_cli_line("x" + bell + "y" + escape + "z")
+    expect cleaned to be "xy[31mz"
+    expect contains(cleaned, bell) to be no
+    expect contains(cleaned, escape) to be no
+    expect VectorCanvas.add_parse_warning(nothing, "ignored") to be []
+    set warnings to []
+    set i to 0
+    while i < 100
+        set warnings to VectorCanvas.add_parse_warning(warnings, "w" + to_text(i))
+        set i to i + 1
+    end
+    expect length(warnings) to be 100
+    set suppressed to VectorCanvas.add_parse_warning(warnings, "extra")
+    expect length(suppressed) to be 101
+    expect suppressed[100] to be "additional warnings suppressed"
+    set again to VectorCanvas.add_parse_warning(suppressed, "more")
+    expect length(again) to be 101
+    expect again[100] to be "additional warnings suppressed"
+end
+
+test "vc_split_parse_lines handles empty trailing and overlong lines"
+    import VectorCanvas
+    set empty to VectorCanvas.vc_split_parse_lines("")
+    expect empty.lines to be []
+    expect empty.too_many to be no
+    set two to VectorCanvas.vc_split_parse_lines("a\nb")
+    expect two.lines to be ["a", "b"]
+    expect two.too_many to be no
+    set trailing to VectorCanvas.vc_split_parse_lines("a\n")
+    expect trailing.lines to be ["a", ""]
+    set long_line to text.pad("", 70000, "x")
+    set bounded to VectorCanvas.vc_split_parse_lines(long_line)
+    expect length(bounded.lines) to be 1
+    expect length(bounded.lines[0]) to be 65540
+    set malformed to VectorCanvas.vc_split_parse_lines(nothing)
+    expect is_list(malformed.lines) to be yes
+    expect malformed.too_many to be no
+end
+
+test "display cell helpers tolerate malformed cells and combine wide characters"
+    import VectorCanvas
+    expect VectorCanvas.cells_to_text(nothing) to be ""
+    expect VectorCanvas.cells_to_text([nothing, {}, {text: 5}, {text: "A"}, {text: ""}]) to be "A"
+    set wide to VectorCanvas.display_cells("日")
+    expect length(wide) to be 2
+    expect wide[0].text to be "日"
+    expect wide[0].width to be 2
+    expect wide[0].cont to be no
+    expect wide[1].cont to be yes
+    expect VectorCanvas.cells_to_text(wide) to be "日"
+    set combining to bytes.text([204, 129])
+    expect VectorCanvas.cells_to_text(VectorCanvas.display_cells(combining)) to be combining
+    expect VectorCanvas.display_replace_range("abc", "bad", 2, "X") to be "abc"
+    expect VectorCanvas.display_replace_range("abc", 2, "bad", "X") to be "abc"
+    expect VectorCanvas.display_replace_range("日a", 0, 1, "X") to be "X a"
+    expect VectorCanvas.display_replace_range("a日b", 1, 3, "Z") to be "aZb"
+    expect VectorCanvas.display_replace_range("abc", -5, 100, "X") to be "X"
+end
+
+test "text_slice_display never leaks combining marks at empty or excluded ranges"
+    import VectorCanvas
+    set combining to bytes.text([204, 129])
+    expect VectorCanvas.text_slice_display(combining, 0, 0) to be ""
+    expect VectorCanvas.text_slice_display(combining, 0, 1) to be combining
+    expect VectorCanvas.text_slice_display("a" + combining + "b", 0, 1) to be "a" + combining
+    expect VectorCanvas.text_slice_display("a" + combining + "b", 1, 2) to be "b"
+    expect VectorCanvas.text_slice_display("a" + combining + "b", 2, 2) to be ""
+end
+
+test "path_work_budget rejects malformed and excessive drawing budgets"
+    import VectorCanvas
+    expect VectorCanvas.path_work_budget(nothing) to be 0
+    expect VectorCanvas.path_work_budget("bad") to be 0
+    expect VectorCanvas.path_work_budget([{x: 0, y: 0}]) to be 1
+    expect VectorCanvas.path_work_budget([{x: 0, y: 0}, {x: 0, y: 0}]) to be 3
+    expect VectorCanvas.path_work_budget([{x: -1000000, y: 0}, {x: 1000000, y: 0}]) to be -1
+    expect VectorCanvas.path_work_budget([nothing, {x: 0, y: 0}]) to be 2
+end
+
+test "run_unlocked_inner validates commands before touching the filesystem"
+    import VectorCanvas
+    expect VectorCanvas.run_unlocked_inner([]).error to be "No command given."
+    expect VectorCanvas.run_unlocked_inner(nothing).error to be "No command given."
+    expect VectorCanvas.run_unlocked_inner(["version"]).output to be "vector_canvas 0.2.0"
+    set missing to VectorCanvas.run_unlocked_inner(["add", "tests/.vc_final_absent.txt", "A", "0", "0"])
+    expect missing.ok to be no
+    expect contains(missing.error, "No such file") to be yes
+end
+
+test "live lock owners remain protected even when their epoch is old"
+    import VectorCanvas
+    set path to "tests/.vc_final_live.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to VectorCanvas.current_pid()
+    if pid > 0 then
+        files.write(path, json.stringify({pid: pid, session: "old-live", epoch: 1, app: "vector_canvas", version: "0.2.0"}))
+        expect VectorCanvas.lock_stale(path, "/proc") to be no
+        set blocked to VectorCanvas.acquire_lock(path, pid, "different-session", "/proc")
+        expect blocked.ok to be no
+        expect blocked.stale to be no
+        expect contains(blocked.message, "already using") to be yes
+        expect files.exists(path) to be yes
+        files.delete(path)
+    end
+    files.write(path, json.stringify({pid: 999999, session: "dead", epoch: 1, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    files.write(path, json.stringify({pid: 0, session: "unknown", epoch: 1, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+
+test "quarantine refuses files reached through a symlinked ancestor"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set target to fixture + "/target.txt"
+    set indirect to fixture + "/linkdir/target.txt"
+    expect files.read(target) to be "original\n"
+    expect VectorCanvas.vc_path_has_unsafe_ancestor(indirect) to be yes
+    expect VectorCanvas.quarantine_document(indirect) to be ""
+    expect files.exists(target) to be yes
+    expect files.read(target) to be "original\n"
+end

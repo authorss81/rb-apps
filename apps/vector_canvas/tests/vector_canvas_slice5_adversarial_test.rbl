@@ -301,3 +301,126 @@ test "digest_text uses the documented domain separated sha256 vector"
     expect length(digest) to be 67
 
 end
+
+test "large grids and paths are bounded linear-time work"
+    import VectorCanvas
+    expect length(VectorCanvas.spaces(100000)) to be 100000
+    set rows to VectorCanvas.blank_grid(200, 200)
+    expect length(rows) to be 200
+    expect length(rows[0]) to be 200
+    expect length(rows[199]) to be 200
+    set points to []
+    set i to 0
+    while i < 300
+        if i % 2 is 0 then
+            set points to push(points, {x: 0, y: 0})
+        else
+            set points to push(points, {x: 10000, y: 0})
+        end
+        set i to i + 1
+    end
+    set small to VectorCanvas.blank_grid(20, 3)
+    expect VectorCanvas.draw_path(small, points, ">") to be small
+    set within to VectorCanvas.draw_path(VectorCanvas.blank_grid(5, 1), [{x: 0, y: 0}, {x: 2, y: 0}], ">")
+    expect within[0] to be "-->  "
+
+end
+
+test "wide labels stay display-column aligned for later grid writes"
+    import VectorCanvas
+    set rows to VectorCanvas.blank_grid(16, 3)
+    set doc to VectorCanvas.new_document("Wide")
+    set doc to VectorCanvas.add_node(doc, "日本", 0, 0)
+    set rows to VectorCanvas.draw_box(rows, doc.nodes[0], 0, 0)
+    expect VectorCanvas.text_display_width(rows[1]) to be 16
+    expect VectorCanvas.text_slice_display(rows[1], 0, 8) to be "| 日本 |"
+    set rows to VectorCanvas.rows_set(rows, 6, 1, "X")
+    expect VectorCanvas.text_slice_display(rows[1], 0, 8) to be "| 日本X|"
+    expect VectorCanvas.rows_set(rows, 16, 1, "Z") to be rows
+    set second to {id: "n2", label: "B", x: 8, y: 0, width: 7, height: 3}
+    set rows to VectorCanvas.draw_box(VectorCanvas.blank_grid(16, 3), doc.nodes[0], 0, 0)
+    set rows to VectorCanvas.draw_box(rows, second, 0, 0)
+    expect VectorCanvas.text_slice_display(rows[1], 8, 15) to be "|  B  |"
+    expect VectorCanvas.text_display_width(rows[1]) to be 16
+    set cut to VectorCanvas.draw_segment(["| 日本 |"], {x: 3, y: 0}, {x: 4, y: 0})
+    expect cut[0] to be "|  --  |"
+    expect VectorCanvas.text_display_width(cut[0]) to be 8
+
+end
+
+test "bidi controls and line separators are stripped from every text surface"
+    import VectorCanvas
+    set rlo to bytes.text([226, 128, 174])
+    set lri to bytes.text([226, 129, 166])
+    set lsep to bytes.text([226, 128, 168])
+    set psep to bytes.text([226, 128, 169])
+    set hostile to "a" + rlo + lri + "b" + lsep + psep + "c"
+    expect VectorCanvas.strip_control_chars(hostile) to be "abc"
+    expect VectorCanvas.sanitize_label(hostile) to be "abc"
+    expect VectorCanvas.escape_xml(hostile) to be "abc"
+    set parsed to VectorCanvas.parse("title " + hostile + "\nnode a 0 0 " + hostile + "\n")
+    expect parsed.title to be "abc"
+    expect parsed.nodes[0].label to be "abc"
+    set doc to VectorCanvas.new_document("Bidi")
+    set doc to VectorCanvas.add_node(doc, hostile, 0, 0)
+    set markup to VectorCanvas.to_svg(doc)
+    expect contains(markup, "abc") to be yes
+    expect contains(markup, rlo) to be no
+    expect contains(markup, lri) to be no
+    expect contains(markup, lsep) to be no
+    expect contains(markup, psep) to be no
+
+end
+
+test "malformed node geometry is clamped and hit testing validates coordinates"
+    import VectorCanvas
+    set malformed to {
+        title: "Bad geometry",
+        nodes: [{id: "a", label: "A", x: 5000000, y: -5000000, width: 0, height: -5}],
+        edges: []
+    }
+    set node to VectorCanvas.node_from_map(VectorCanvas.node_map(malformed), "a")
+    expect node.x to be 1000000
+    expect node.y to be -1000000
+    expect node.width to be 7
+    expect node.height to be 3
+    set issues to text.join(VectorCanvas.validate_document(malformed), " | ")
+    expect contains(issues, "outside the supported coordinate range") to be yes
+    expect contains(issues, "smaller than the minimum box size") to be yes
+    expect contains(VectorCanvas.serialize(malformed), "node a 1000000 -1000000") to be yes
+    set edge_doc to {
+        title: "Edge",
+        nodes: [{id: "a", label: "A", x: 1000000, y: 0, width: 7, height: 3}],
+        edges: []
+    }
+    expect VectorCanvas.node_at(edge_doc, 1000000, 0).id to be "a"
+    expect VectorCanvas.node_at(edge_doc, 1000001, 0) is nothing to be yes
+    expect VectorCanvas.node_at(malformed, 5000000, -5000000) is nothing to be yes
+    expect VectorCanvas.node_at(edge_doc, -2000000, 0) is nothing to be yes
+
+end
+
+test "invisible format characters cannot smuggle blank labels"
+    import VectorCanvas
+    set zwsp to bytes.text([226, 128, 139])
+    set zwnj to bytes.text([226, 128, 140])
+    set zwj to bytes.text([226, 128, 141])
+    set bom to bytes.text([239, 187, 191])
+    set tag to bytes.text([243, 160, 128, 160])
+    set invisible to zwsp + zwnj + zwj + bom + tag
+    expect VectorCanvas.strip_control_chars("a" + invisible + "b") to be "ab"
+    expect VectorCanvas.sanitize_label(invisible) to be ""
+    set doc to VectorCanvas.new_document("Invisible")
+    set doc to VectorCanvas.add_node(doc, invisible + "Visible", 0, 0)
+    expect doc.nodes[0].label to be "Visible"
+    set blank_doc to VectorCanvas.add_node(doc, invisible, 10, 0)
+    expect trim(blank_doc.nodes[1].label) to be ""
+    set hostile to {
+        title: "T",
+        nodes: [{id: "n1", label: invisible, x: 0, y: 0, width: 7, height: 3}],
+        edges: [],
+        next_node: 2,
+        next_edge: 1
+    }
+    expect contains(text.join(VectorCanvas.validate_document(hostile), " | "), "empty label") to be yes
+end

@@ -1,0 +1,365 @@
+// Vector Canvas Slice 7 hardening tests: deterministic regressions for the
+// lock/reclaim races, filesystem TOCTOU/symlink guards, parser UTF-8 boundary
+// truncation, recovery empty-file handling, exclusive snapshot creation, and
+// snapshot listing under >MAX_SNAPSHOT_SCAN directory noise.
+
+test "snapshot listing filters deterministic before the scan cap"
+    import VectorCanvas
+    set path to "tests/.vc7_noise.txt"
+    set base to ".vc7_noise"
+    set prefix to base + ".txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, base) then
+            files.delete("tests/" + name)
+        end
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+    try
+        files.write("tests/" + prefix + "10-000000010", "title Ten\n")
+        files.write("tests/" + prefix + "20-000000020", "title Twenty\n")
+        // 2100 lexically-earlier unrelated entries would fill the old pre-filter cap.
+        set i to 0
+        while i < 2100
+            files.write("tests/" + base + ".n" + to_text(i), "noise")
+            set i to i + 1
+        end
+        set names to VectorCanvas.list_snapshots(path)
+        expect length(names) to be 2
+        expect path.filename(names[0]) to be prefix + "10-000000010"
+        expect path.filename(names[1]) to be prefix + "20-000000020"
+        expect path.filename(VectorCanvas.resolve_snapshot(path, "latest")) to be prefix + "20-000000020"
+        files.write(path, "title Current\n")
+        set restored to VectorCanvas.restore_snapshot(path, "oldest")
+        expect restored.ok to be yes
+        expect VectorCanvas.load_document(path).doc.title to be "Ten"
+        set pruned to VectorCanvas.prune_snapshots(path, 1)
+        expect pruned.removed to be 1
+        expect length(VectorCanvas.list_snapshots(path)) to be 1
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, base) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "topological_order handles large graphs with indexed adjacency"
+    import VectorCanvas
+    set nodes to []
+    set i to 0
+    while i < 512
+        set nodes to push(nodes, {id: "x" + to_text(i), label: "N", x: 0, y: 0, width: 7, height: 3})
+        set i to i + 1
+    end
+    set edges to []
+    set j to 0
+    while j < 511
+        set edges to push(edges, {id: "e1_" + to_text(j), source: "x" + to_text(j), target: "x" + to_text(j + 1), label: ""})
+        set j to j + 1
+    end
+    set k to 0
+    while k < 510
+        set edges to push(edges, {id: "e2_" + to_text(k), source: "x" + to_text(k), target: "x" + to_text(k + 2), label: ""})
+        set k to k + 1
+    end
+    set doc to {title: "Large", nodes: nodes, edges: edges, next_node: 513, next_edge: 2000}
+    set result to VectorCanvas.topological_order(doc)
+    expect result.ok to be yes
+    expect length(result.order) to be 512
+    expect result.order[0] to be "x0"
+    expect result.order[511] to be "x511"
+    set cyclic_edges to push(edges, {id: "back", source: "x511", target: "x510", label: ""})
+    set cyclic_doc to {title: "Cycle", nodes: nodes, edges: cyclic_edges, next_node: 513, next_edge: 2001}
+    set cyclic to VectorCanvas.topological_order(cyclic_doc)
+    expect cyclic.ok to be no
+    expect length(cyclic.order) to be 510
+    expect length(cyclic.cycle) to be 2
+    expect contains(cyclic.cycle, "x510") to be yes
+    expect contains(cyclic.cycle, "x511") to be yes
+end
+
+test "multi-byte line truncation never splits a UTF-8 character"
+    import VectorCanvas
+    set long_unicode to text.pad("", 22000, "日")
+    set split to VectorCanvas.vc_split_parse_lines(long_unicode)
+    expect length(split.lines) to be 1
+    expect split.too_many to be no
+    expect length(split.lines[0]) to be 21846
+    expect split.lines[0] to be text.slice(long_unicode, 0, 21846)
+    expect length(bytes.from_text(split.lines[0])) to be 65538
+    set report to VectorCanvas.parse_report("title T\nnode a 0 0 " + long_unicode + "\n")
+    expect length(report.doc.nodes) to be 1
+    expect length(report.doc.nodes[0].label) to be 4096
+    expect contains(text.join(report.warnings, " | "), "line is too long") to be yes
+    expect VectorCanvas.vc_trim_utf8_bytes([226, 151, 161]) to be [226, 151, 161]
+    expect VectorCanvas.vc_trim_utf8_bytes([226, 151]) to be []
+    expect VectorCanvas.vc_trim_utf8_bytes([240, 159, 152]) to be []
+end
+
+test "symlinked parent reads and writes are refused"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set linkdir to fixture + "/linkdir"
+    set linked_path to linkdir + "/target.txt"
+    set read to VectorCanvas.vc_read_text_status(linked_path)
+    expect read.ok to be no
+    expect contains(read.message, "symlink") to be yes
+    set loaded to VectorCanvas.load_document(linked_path)
+    expect loaded.ok to be no
+    expect loaded.kind to be "io"
+    set write to VectorCanvas.write_text_atomic(linkdir + "/new.txt", "body")
+    expect write.ok to be no
+    expect files.exists(fixture + "/new.txt") to be no
+    set exclusive to VectorCanvas.vc_write_text_exclusive(linkdir + "/exclusive.txt", "body")
+    expect exclusive.ok to be no
+    expect files.exists(fixture + "/exclusive.txt") to be no
+end
+
+test "swap-after-lstat read is rejected" 
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set link_original to fixture + "/link.txt"
+    set hook_link to fixture + "/.vc7_link.txt"
+    set victim to fixture + "/.vc7_victim.txt"
+    try
+        set never to 0
+        files.write(victim, "safe\n")
+        files.rename(link_original, hook_link)
+        set read to VectorCanvas.vc_read_text_status_probe(victim, victim, hook_link)
+        expect read.ok to be no
+        expect VectorCanvas.vc_path_appears_symlink(victim) to be yes
+    finally
+        if VectorCanvas.vc_path_appears_symlink(victim) is yes then
+            files.rename(victim, link_original)
+        else
+            if files.exists(victim) is yes then
+                files.delete(victim)
+            end
+            if files.exists(hook_link) is yes then
+                files.rename(hook_link, link_original)
+            end
+        end
+    end
+end
+
+test "directory-swap during atomic write fails closed"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set hold to "tests/fixtures/.vc7_hold"
+    set swap_symlink to hold + "/linkdir"
+    set destination to fixture + "/.vc7_swap_out.txt"
+    try
+        set saved to VectorCanvas.write_text_atomic_probe(destination, "title Swap\n", "before-rename", fixture, hold, swap_symlink)
+        expect saved.ok to be no
+        expect contains(saved.error, "unsafe") to be yes
+        expect files.exists("tests/fixtures/.vc7_swap_out.txt") to be no
+    finally
+        if VectorCanvas.vc_path_appears_symlink(fixture) is yes then
+            files.rename(fixture, swap_symlink)
+        end
+        if files.exists(hold) is yes then
+            for each name in path.list(hold)
+                if starts_with(name, ".vc7_swap_out.txt.tmp") then
+                    files.delete(hold + "/" + name)
+                end
+            end
+            files.rename(hold, fixture)
+        end
+        if files.exists(destination) is yes then
+            files.delete(destination)
+        end
+        if files.exists("tests/fixtures/.vc7_swap_out.txt") is yes then
+            files.delete("tests/fixtures/.vc7_swap_out.txt")
+        end
+    end
+end
+
+test "zero-byte and comment-only files never poison backup or recovery"
+    import VectorCanvas
+    set path to "tests/.vc7_empty_recovery.txt"
+    set backup to path + ".bak"
+    set prefix to ".vc7_empty_recovery.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, ".vc7_empty_recovery.txt") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set doc to VectorCanvas.new_document("Recovery")
+        set doc to VectorCanvas.add_node(doc, "Saved", 0, 0)
+        expect VectorCanvas.save_document(path, doc).ok to be yes
+        expect VectorCanvas.backup_document(path).ok to be yes
+        // Blank/comment-only primaries are rejected by backup and snapshot and
+        // never overwrite a good backup or create a snapshot.
+        files.write(path, "")
+        expect VectorCanvas.backup_document(path).ok to be no
+        expect contains(files.read(backup), "Saved") to be yes
+        expect VectorCanvas.snapshot_document(path, 5).ok to be no
+        expect length(VectorCanvas.list_snapshots(path)) to be 0
+        // Recovery treats the zero-byte primary as corrupt and restores .bak.
+        set recovered to VectorCanvas.load_or_recover_document(path)
+        expect recovered.ok to be yes
+        expect recovered.recovered to be yes
+        expect recovered.source to be "backup"
+        expect recovered.doc.nodes[0].label to be "Saved"
+        expect files.exists(backup) to be yes
+        // Comment-only primary likewise recovers from the intact backup.
+        files.write(path, "# comments only\n\n   \n")
+        expect VectorCanvas.backup_document(path).ok to be no
+        expect VectorCanvas.snapshot_document(path, 5).ok to be no
+        set recovered2 to VectorCanvas.load_or_recover_document(path)
+        expect recovered2.ok to be yes
+        expect recovered2.recovered to be yes
+        expect recovered2.source to be "backup"
+        expect recovered2.doc.nodes[0].label to be "Saved"
+        // With no backup, zero-byte/comment-only files quarantine and rebuild.
+        files.delete(backup)
+        files.write(path, "")
+        set rebuilt to VectorCanvas.load_or_recover_document(path)
+        expect rebuilt.ok to be yes
+        expect rebuilt.recovered to be yes
+        expect rebuilt.source to be "quarantine"
+        expect rebuilt.quarantine is not "" to be yes
+        expect files.exists(rebuilt.quarantine) to be yes
+        expect VectorCanvas.load_document(path).ok to be yes
+        // A corrupt primary with a comment-only backup does not trust the
+        // blank backup; both are quarantined and a fresh diagram is written.
+        files.write(backup, "# backup comment\n")
+        files.write(path, "not a diagram at all\n")
+        set rebuilt2 to VectorCanvas.load_or_recover_document(path)
+        expect rebuilt2.ok to be yes
+        expect rebuilt2.source to be "quarantine"
+        expect rebuilt2.backup_quarantine is not "" to be yes
+        expect files.exists(rebuilt2.backup_quarantine) to be yes
+        expect VectorCanvas.load_document(path).ok to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc7_empty_recovery.txt") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "stale-lock reclaim is detach based and never removes a fresh live lock"
+    import VectorCanvas
+    set path to "tests/.vc7_reclaim.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to VectorCanvas.current_pid()
+    set stale to {pid: 999999, session: "dead", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}
+    files.write(path, json.stringify(stale))
+    set reclaimed to VectorCanvas.acquire_lock(path, pid, "owner-a", "/proc")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    set blocked to VectorCanvas.acquire_lock(path, pid + 1, "owner-b", "/proc")
+    expect blocked.ok to be no
+    expect files.exists(path) to be yes
+    set current to VectorCanvas.read_lock(path)
+    expect current.ok to be yes
+    expect current.owner.session to be "owner-a"
+    // A reclaimer that misjudges a live lock must restore it, not unlink it.
+    set live_move to VectorCanvas.vc_reclaim_stale_lock(path, "/proc")
+    expect live_move to be no
+    expect files.exists(path) to be yes
+    set still_live to VectorCanvas.read_lock(path)
+    expect still_live.ok to be yes
+    expect still_live.owner.session to be "owner-a"
+    // Simulate release/reacquire interleaving: once another session replaces
+    // the lock payload, the old owner cannot remove the fresh lock.
+    files.write(path, json.stringify({pid: pid, session: "owner-b", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    set stale_release to VectorCanvas.release_lock(path, pid, "owner-a")
+    expect stale_release.ok to be no
+    expect files.exists(path) to be yes
+    set fresh_owner to VectorCanvas.read_lock(path)
+    expect fresh_owner.ok to be yes
+    expect fresh_owner.owner.session to be "owner-b"
+    // The fresh owner can still release its own lock cleanly.
+    set released to VectorCanvas.release_lock(path, pid, "owner-b")
+    expect released.ok to be yes
+    expect files.exists(path) to be no
+    set leftovers to 0
+    for each name in path.list("tests")
+        if starts_with(name, ".vc7_reclaim.lock.release.") or starts_with(name, ".vc7_reclaim.lock.stale.") then
+            files.delete("tests/" + name)
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
+end
+
+test "forged PID-1 and PID-reused locks are rejected or reclaimed"
+    import VectorCanvas
+    set path to "tests/.vc7_forged.lock"
+    set pid to VectorCanvas.current_pid()
+    files.write(path, json.stringify({pid: 999999, session: "other", epoch: time.now().seconds, app: "not_vector", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    expect VectorCanvas.lock_status(path, "/proc").stale to be yes
+    files.write(path, json.stringify({pid: "1", session: "forged", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    files.write(path, json.stringify({pid: 1, session: "init-forged", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    expect VectorCanvas.lock_status(path, "/proc").owner is nothing to be yes
+    files.write(path, json.stringify({pid: 999999, session: "  ", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    files.write(path, json.stringify({pid: 0, session: "future", epoch: time.now().seconds + 1000000, app: "vector_canvas", version: "0.2.0"}))
+    expect VectorCanvas.lock_stale(path, "/proc") to be yes
+    if pid > 0 then
+        set real_start to VectorCanvas.vc_proc_start_token(pid, "/proc")
+        if real_start is not "" then
+            files.write(path, json.stringify({pid: pid, session: "reused", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: "999999"}))
+            expect VectorCanvas.lock_stale(path, "/proc") to be yes
+            set reclaimed to VectorCanvas.acquire_lock(path, pid, "fresh", "/proc")
+            expect reclaimed.ok to be yes
+            expect reclaimed.stale to be yes
+            expect VectorCanvas.release_lock(path, pid, "fresh").ok to be yes
+        end
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+
+test "exclusive snapshot creation refuses to overwrite a concurrent winner"
+    import VectorCanvas
+    set path to "tests/.vc7_exclusive.txt"
+    set prefix to ".vc7_exclusive.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set doc to VectorCanvas.new_document("Exclusive")
+    expect VectorCanvas.save_document(path, doc).ok to be yes
+    set candidate to VectorCanvas.unique_snapshot_path(path)
+    expect candidate is not "" to be yes
+    files.write(candidate, "title Winner\n")
+    set loser to VectorCanvas.vc_write_text_exclusive(candidate, "title Loser\n")
+    expect loser.ok to be no
+    expect loser.conflict to be yes
+    expect files.read(candidate) to be "title Winner\n"
+    // A pre-existing candidate chosen by another writer is skipped, not
+    // overwritten, and concurrent snapshots get distinct file names.
+    set skipped to VectorCanvas.snapshot_document(path, 100)
+    expect skipped.ok to be yes
+    expect skipped.path is not candidate to be yes
+    expect files.read(candidate) to be "title Winner\n"
+    set second to VectorCanvas.snapshot_document(path, 100)
+    expect second.ok to be yes
+    expect second.path is not skipped.path to be yes
+    expect files.exists(skipped.path) to be yes
+    expect files.exists(second.path) to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(path)
+end

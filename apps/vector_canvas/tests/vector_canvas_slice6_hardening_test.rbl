@@ -1,0 +1,168 @@
+// Vector Canvas Slice 6 hardening tests: bounded parsing, bounded snapshot
+// directory scanning, collision-free cell keys, serialization/CLI injection,
+// lock identity checks, and monotonic snapshot ordering under clock jitter.
+
+test "parse bounds newline floods and warning growth"
+    import VectorCanvas
+    set flood to text.pad("", 25000, "\n")
+    set report to VectorCanvas.parse_report(flood)
+    set joined to text.join(report.warnings, " | ")
+    expect contains(joined, "too many lines") to be yes
+    expect (length(report.warnings) <= 2) to be yes
+    set noisy_lines to []
+    set i to 0
+    while i < 400
+        set noisy_lines to push(noisy_lines, "bogus " + to_text(i))
+        set i to i + 1
+    end
+    set noisy to VectorCanvas.parse_report(text.join(noisy_lines, "\n"))
+    expect (length(noisy.warnings) <= 101) to be yes
+    expect contains(text.join(noisy.warnings, " | "), "additional warnings suppressed") to be yes
+end
+
+test "cell ordering keys do not collide across layers"
+    import VectorCanvas
+    set high to VectorCanvas.cell_add([], 0, 0, "A", 1, 100)
+    set low to VectorCanvas.cell_add([], -1, 0, "B", 1, 0)
+    expect high[0].key is not low[0].key to be yes
+    set same_a to VectorCanvas.cell_add([], 0, 0, "A", 1, 0)
+    set same_b to VectorCanvas.cell_add([], 0, 0, "B", 1, 1)
+    expect same_a[0].key is not same_b[0].key to be yes
+    set sorted to sort(chain(chain(high, low), chain(same_a, same_b)), "key")
+    expect length(sorted) to be 4
+end
+
+test "snapshot discovery handles a large reverse-ordered directory"
+    import VectorCanvas
+    set path to "tests/.vc6_many.txt"
+    set prefix to ".vc6_many.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set i to 1
+    while i <= 150
+        set seconds to 1000 - i
+        files.write("tests/" + prefix + to_text(seconds) + "-000000001", "title T" + to_text(i) + "\n")
+        set i to i + 1
+    end
+    set names to VectorCanvas.list_snapshots(path)
+    expect length(names) to be 150
+    expect path.filename(names[0]) to be prefix + "850-000000001"
+    expect path.filename(names[149]) to be prefix + "999-000000001"
+    expect VectorCanvas.resolve_snapshot(path, "oldest") to be names[0]
+    expect VectorCanvas.resolve_snapshot(path, "latest") to be names[149]
+    set pruned to VectorCanvas.prune_snapshots(path, 2)
+    expect pruned.removed to be 148
+    expect length(VectorCanvas.list_snapshots(path)) to be 2
+    expect path.filename(VectorCanvas.list_snapshots(path)[0]) to be prefix + "998-000000001"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+end
+
+test "serialization and CLI outputs cannot inject lines or control characters"
+    import VectorCanvas
+    set hostile to {
+        title: "Safe\nnode evil 0 0 injected",
+        nodes: [{id: "n1", label: "A\nnode evil2 0 0 injected" + bytes.text([27]) + "[31m", x: 0, y: 0, width: 7, height: 3}],
+        edges: [{id: "e1", source: "n1", target: "n1", label: "go\nedge x y"}],
+        next_node: 2,
+        next_edge: 2
+    }
+    set serialized to VectorCanvas.serialize(hostile)
+    expect contains(serialized, "\nnode evil") to be no
+    expect contains(serialized, "\nedge x y") to be no
+    expect contains(serialized, bytes.text([27])) to be no
+    expect length(text.split(serialized, "\n")) to be 4
+    set listed to VectorCanvas.list_document(hostile)
+    expect contains(listed, bytes.text([27])) to be no
+    expect contains(listed, "\nnode evil") to be no
+    set path to "tests/.vc6_cli.txt"
+    expect VectorCanvas.run(["init", path, "Flow"]).ok to be yes
+    set titled to VectorCanvas.run(["title", path, "Line1\nLine2"])
+    expect titled.ok to be yes
+    expect contains(titled.output, "\n") to be no
+    expect contains(titled.output, "Line1 Line2") to be yes
+    set bad to VectorCanvas.run(["unknown\ncommand"])
+    expect bad.ok to be no
+    expect contains(bad.error, "\n") to be no
+    set pid to VectorCanvas.current_pid()
+    files.write(path + ".lock", json.stringify({pid: pid, session: "bad\nLock forged" + bytes.text([27]) + "[2J", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    set status to VectorCanvas.run(["lock-status", path])
+    expect status.ok to be yes
+    expect contains(status.output, "\n") to be no
+    expect contains(status.output, bytes.text([27])) to be no
+    expect contains(status.output, "bad Lock forged") to be yes
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+    files.delete(path)
+end
+
+test "snapshot creation stays ordered when wall-clock nanoseconds regress"
+    import VectorCanvas
+    set path to "tests/.vc6_order.txt"
+    set prefix to ".vc6_order.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    for each candidate in [path, path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set last_snap to ""
+    set i to 0
+    while i < 40
+        set doc to VectorCanvas.new_document("Order")
+        set doc to VectorCanvas.add_node(doc, "V" + to_text(i), 0, 0)
+        expect VectorCanvas.save_document(path, doc).ok to be yes
+        set snap to VectorCanvas.snapshot_document(path, 100)
+        expect snap.ok to be yes
+        set last_snap to snap.path
+        set i to i + 1
+    end
+    set names to VectorCanvas.list_snapshots(path)
+    expect length(names) to be 40
+    expect names[39] to be last_snap
+    expect VectorCanvas.resolve_snapshot(path, "latest") to be last_snap
+    set restored to VectorCanvas.restore_snapshot(path, "latest")
+    expect restored.ok to be yes
+    expect VectorCanvas.load_document(path).doc.nodes[0].label to be "V39"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(path)
+    if files.exists(path + ".bak") then
+        files.delete(path + ".bak")
+    end
+end
+
+test "lock release verifies identity again and keeps corrupt reclaim safe"
+    import VectorCanvas
+    set path to "tests/.vc6_lock.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to VectorCanvas.current_pid()
+    set acquired to VectorCanvas.acquire_lock(path, pid, "session-a", "/proc")
+    expect acquired.ok to be yes
+    files.write(path, json.stringify({pid: pid, session: "session-b", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0"}))
+    set released to VectorCanvas.release_lock(path, pid, "session-a")
+    expect released.ok to be no
+    expect contains(released.message, "session") to be yes
+    expect files.exists(path) to be yes
+    files.delete(path)
+    expect VectorCanvas.release_lock(path, pid, "session-a").ok to be yes
+end

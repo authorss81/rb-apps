@@ -1,0 +1,188 @@
+// Vector Canvas Slice 2 completion tests.
+//
+// Edge and failure coverage for the exported helpers that previously had no
+// direct adversarial tests, plus regression tests for malformed documents,
+// invalid UTF-8/surrogate sanitization, missing-label drawing, path byte
+// truncation, and symlink-safe quarantine/recovery.
+
+test "id validation warning and text field helpers reject hostile input"
+    import VectorCanvas
+    expect VectorCanvas.is_valid_id_text("ok-1_A") to be yes
+    expect VectorCanvas.is_valid_id_text("") to be no
+    expect VectorCanvas.is_valid_id_text(nothing) to be no
+    expect VectorCanvas.is_valid_id_text("_") to be no
+    expect VectorCanvas.is_valid_id_text("bad id") to be no
+    expect VectorCanvas.is_valid_id_text("bad.id") to be no
+    set long_id to ""
+    set i to 0
+    while i < 70
+        set long_id to long_id + "a"
+        set i to i + 1
+    end
+    expect VectorCanvas.is_valid_id_text(long_id) to be no
+    expect VectorCanvas.is_valid_id_text("a_b") to be yes
+    expect VectorCanvas.warning_token("  hi" + bytes.text([7]) + "there  ") to be "hithere"
+    expect VectorCanvas.warning_token(nothing) to be "nothing"
+    set long_warn to ""
+    set j to 0
+    while j < 120
+        set long_warn to long_warn + "x"
+        set j to j + 1
+    end
+    set trimmed_warn to VectorCanvas.warning_token(long_warn)
+    expect length(trimmed_warn) to be 83
+    expect ends_with(trimmed_warn, "...") to be yes
+    expect VectorCanvas.vc_text_field("abc") to be "abc"
+    expect VectorCanvas.vc_text_field(5) to be ""
+    expect VectorCanvas.vc_text_field(nothing) to be ""
+    set long_field to ""
+    set k to 0
+    while k < 4200
+        set long_field to long_field + "a"
+        set k to k + 1
+    end
+    expect length(VectorCanvas.vc_text_field(long_field)) to be 4096
+    expect VectorCanvas.vc_truncate_text_bytes("abcdef", 3) to be "abc"
+    expect VectorCanvas.vc_truncate_text_bytes("日本", 4) to be "日"
+    expect VectorCanvas.vc_truncate_text_bytes("日本", 2) to be ""
+    expect VectorCanvas.vc_truncate_text_bytes("abc", 0) to be ""
+    expect VectorCanvas.vc_truncate_text_bytes("abc", "bad") to be ""
+end
+
+test "node and edge record normalizers clamp and reject malformed fields"
+    import VectorCanvas
+    expect VectorCanvas.vc_node_record(nothing) is nothing to be yes
+    expect VectorCanvas.vc_node_record("text") is nothing to be yes
+    set node to VectorCanvas.vc_node_record({id: 5, label: 9, x: "bad", y: 1e300, width: "bad", height: nothing})
+    expect node.id to be ""
+    expect node.label to be ""
+    expect node.x to be 0
+    expect node.y to be 1000000
+    expect node.width to be 7
+    expect node.height to be 3
+    set negative to VectorCanvas.vc_node_record({id: "a", label: "A", x: -1e300, y: 2.9, width: 1e300, height: 0})
+    expect negative.x to be -1000000
+    expect negative.y to be 2
+    expect negative.width to be 4096
+    expect negative.height to be 3
+    expect VectorCanvas.vc_edge_record(nothing) is nothing to be yes
+    expect VectorCanvas.vc_edge_record([]) is nothing to be yes
+    set edge to VectorCanvas.vc_edge_record({id: "e1", source: 5, target: "b", label: "go"})
+    expect edge.id to be "e1"
+    expect edge.source to be ""
+    expect edge.target to be "b"
+    expect edge.label to be "go"
+end
+
+test "path inspection helpers reject blanks and detect symlinked ancestors"
+    import VectorCanvas
+    expect VectorCanvas.vc_path_lstat_safe("") is nothing to be yes
+    expect VectorCanvas.vc_path_lstat_safe(nothing) is nothing to be yes
+    expect VectorCanvas.vc_path_lstat_safe("tests/.vc_completion_missing") is nothing to be yes
+    expect VectorCanvas.vc_path_lstat_safe("tests/fixtures/hardening/target.txt") is nothing to be no
+    expect VectorCanvas.vc_stat_is_regular(nothing) to be no
+    expect VectorCanvas.vc_stat_is_regular({kind: "file"}) to be yes
+    expect VectorCanvas.vc_stat_is_regular({kind: "file", is_symlink: yes}) to be no
+    expect VectorCanvas.vc_stat_is_regular({kind: "symlink"}) to be no
+    expect VectorCanvas.vc_stat_is_regular({kind: "directory"}) to be no
+    expect VectorCanvas.vc_path_appears_symlink("tests/fixtures/hardening/link.txt") to be yes
+    expect VectorCanvas.vc_path_appears_symlink("tests/fixtures/hardening/dangling.txt") to be yes
+    expect VectorCanvas.vc_path_appears_symlink("tests/fixtures/hardening/target.txt") to be no
+    expect VectorCanvas.vc_path_appears_symlink("tests/.vc_completion_missing") to be no
+    expect VectorCanvas.vc_path_appears_symlink(nothing) to be no
+    expect VectorCanvas.vc_path_has_unsafe_ancestor("tests/fixtures/hardening/linkdir/created.txt") to be yes
+    expect VectorCanvas.vc_path_has_unsafe_ancestor("tests/fixtures/hardening/target.txt") to be no
+    expect VectorCanvas.vc_path_has_unsafe_ancestor("") to be no
+    expect VectorCanvas.vc_path_has_unsafe_ancestor(nothing) to be no
+    expect VectorCanvas.vc_parent_of("tests/a.txt") to be "tests"
+    expect VectorCanvas.vc_parent_of("bare.txt") to be "."
+    expect VectorCanvas.vc_parent_of("") to be "."
+end
+
+test "Unicode noncharacters are sanitized from labels and SVG"
+    import VectorCanvas
+    set bmp_nonchar to bytes.text([239, 183, 144])
+    set supplementary_nonchar to bytes.text([240, 159, 191, 190])
+    set bad to bmp_nonchar + "ok" + supplementary_nonchar
+    set clean to VectorCanvas.sanitize_label(bad)
+    expect clean to be "ok"
+    expect contains(VectorCanvas.escape_xml(bad), bmp_nonchar) to be no
+    expect contains(VectorCanvas.escape_xml(bad), supplementary_nonchar) to be no
+    expect VectorCanvas.sanitize_label("日本") to be "日本"
+    set doc to VectorCanvas.new_document("Encoding")
+    set doc to VectorCanvas.add_node(doc, bad, 0, 0)
+    set markup to VectorCanvas.to_svg(doc)
+    expect contains(markup, "ok") to be yes
+    expect contains(markup, bmp_nonchar) to be no
+    expect contains(markup, supplementary_nonchar) to be no
+    set report to VectorCanvas.parse_report("title T\nnode a 0 0 " + bmp_nonchar + "\n")
+    expect length(report.doc.nodes) to be 1
+    expect contains(report.doc.nodes[0].label, bmp_nonchar) to be no
+end
+
+test "document mutators tolerate non-document and malformed inputs"
+    import VectorCanvas
+    set added to VectorCanvas.add_node(nothing, "A", 0, 0)
+    expect added.title to be "Untitled"
+    expect length(added.nodes) to be 1
+    set explicit to VectorCanvas.add_node_id({title: 5, nodes: "bad", edges: 7}, "x", "X", 0, 0)
+    expect explicit.title to be "Untitled"
+    expect length(explicit.nodes) to be 1
+    expect explicit.nodes[0].id to be "x"
+    expect length(VectorCanvas.move_node(nothing, "n1", 1, 1).nodes) to be 0
+    expect length(VectorCanvas.move_node_by(nothing, "n1", 1, 1).nodes) to be 0
+    expect length(VectorCanvas.rename_node(nothing, "n1", "Z").nodes) to be 0
+    expect length(VectorCanvas.resize_node(nothing, "n1", 5, 5).nodes) to be 0
+    expect length(VectorCanvas.replace_node(nothing, "n1", {id: "n1", label: "A", x: 0, y: 0, width: 7, height: 3}).nodes) to be 0
+    expect VectorCanvas.remove_node(nothing, "x").nodes to be []
+    expect VectorCanvas.connect(nothing, "a", "b", "").edges to be []
+    expect VectorCanvas.disconnect(nothing, "e").edges to be []
+    set relabeled to VectorCanvas.relabel_edge(nothing, "e", "L")
+    expect relabeled.ok to be no
+    expect contains(relabeled.error, "Unknown edge") to be yes
+    set renamed to VectorCanvas.rename_node_id(nothing, "a", "b")
+    expect renamed.ok to be no
+    expect contains(renamed.error, "Unknown node") to be yes
+    set duplicated to VectorCanvas.duplicate_node(nothing, "a", 0, 0, "")
+    expect duplicated.node is nothing to be yes
+    expect duplicated.doc.nodes to be []
+end
+
+test "drawing helpers guard malformed models and missing labels"
+    import VectorCanvas
+    expect VectorCanvas.simplify_points(nothing) to be []
+    set points to VectorCanvas.simplify_points([{x: 0, y: 0}, nothing, {x: 0, y: 0}, {x: 5, y: 0}])
+    expect length(points) to be 2
+    expect VectorCanvas.arrow_for(nothing) to be ">"
+    expect VectorCanvas.arrow_for([{x: 0, y: 0}]) to be ">"
+    expect VectorCanvas.arrow_for([{x: 0, y: 0}, nothing]) to be ">"
+    expect VectorCanvas.arrow_for([{x: 0, y: 0}, {x: 5, y: 0}]) to be ">"
+    expect VectorCanvas.svg_point(nothing, 0, 0) to be "0,0"
+    expect VectorCanvas.svg_point({x: 1, y: 2}, "bad", 0) to be "0,0"
+    expect VectorCanvas.list_replace(nothing, 0, "x") to be []
+    expect VectorCanvas.list_without_last(nothing) to be []
+    expect VectorCanvas.row_from_chunks(nothing) to be ""
+    set rows to VectorCanvas.blank_grid(7, 3)
+    set drawn to VectorCanvas.draw_box(rows, {x: 0, y: 0, width: 7, height: 3}, 0, 0)
+    expect drawn[1] to be "|     |"
+    expect contains(drawn[1], "nothing") to be no
+    set cells to VectorCanvas.box_cells([], {x: 0, y: 0, width: 7, height: 3}, 0, 0)
+    set joined to ""
+    for each cell in cells
+        set joined to joined + to_text(cell.ch)
+    end
+    expect contains(joined, "nothing") to be no
+end
+
+test "quarantine and recovery refuse symlink diagrams without moving them"
+    import VectorCanvas
+    set link to "tests/fixtures/hardening/link.txt"
+    expect VectorCanvas.quarantine_document(link) to be ""
+    expect files.exists(link) to be yes
+    set recovered to VectorCanvas.load_or_recover_document(link)
+    expect recovered.ok to be no
+    expect recovered.recovered to be no
+    expect recovered.quarantine to be ""
+    expect files.exists(link) to be yes
+    expect files.read(link) to be "original\n"
+end
