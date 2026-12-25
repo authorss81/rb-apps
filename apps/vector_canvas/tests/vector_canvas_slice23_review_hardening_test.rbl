@@ -1,0 +1,203 @@
+// Vector Canvas Slice 23 review hardening: one canonical blank/valid predicate
+// for load/backup/snapshot/copy, lone-title rejection, bounded validation/diff
+// output, pre-cap sanitization, fail-closed directory limits, and ownership
+// verified temporary cleanup under TOCTOU swaps.
+
+test "blank comment-only BOM-only and lone-title documents share one predicate"
+    import VectorCanvas
+    set bom to bytes.text([239, 187, 191])
+    set empty_report to VectorCanvas.parse_report("")
+    expect empty_report.recognized to be 0
+    expect VectorCanvas.vc_report_is_blank(empty_report) to be yes
+    expect VectorCanvas.vc_report_is_valid(empty_report) to be no
+    set comment_report to VectorCanvas.parse_report("# only comments\n\n   \n")
+    expect comment_report.recognized to be 0
+    expect VectorCanvas.vc_report_is_blank(comment_report) to be yes
+    set bom_report to VectorCanvas.parse_report(bom)
+    expect bom_report.recognized to be 0
+    expect VectorCanvas.vc_report_is_blank(bom_report) to be yes
+    set lone_report to VectorCanvas.parse_report("title\n")
+    expect lone_report.recognized to be 0
+    expect lone_report.content to be 1
+    expect contains(text.join(lone_report.warnings, " | "), "title directive needs a title") to be yes
+    expect VectorCanvas.vc_report_is_valid(lone_report) to be no
+    set spaced_lone to VectorCanvas.parse_report("title   \n")
+    expect spaced_lone.recognized to be 0
+    expect VectorCanvas.vc_report_is_blank(spaced_lone) to be yes
+    set valid_report to VectorCanvas.parse_report("title Real\n")
+    expect valid_report.recognized to be 1
+    expect VectorCanvas.vc_report_is_valid(valid_report) to be yes
+    expect VectorCanvas.vc_report_is_blank(valid_report) to be no
+    // Malformed public inputs never turn into valid documents.
+    expect VectorCanvas.vc_report_is_blank(VectorCanvas.parse_report(nothing)) to be yes
+    expect VectorCanvas.vc_report_is_blank(VectorCanvas.parse_report(42)) to be yes
+    expect VectorCanvas.vc_report_is_blank(VectorCanvas.parse_report([])) to be yes
+    set malformed_fixture to "tests/fixtures/hardening/malformed_utf8.txt"
+    expect VectorCanvas.load_document(malformed_fixture).ok to be no
+
+    set stamp to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set blank_path to "tests/.vc23_blank_" + stamp + ".txt"
+    set comment_path to "tests/.vc23_comment_" + stamp + ".txt"
+    set bom_path to "tests/.vc23_bom_" + stamp + ".txt"
+    set dest_path to "tests/.vc23_dest_" + stamp + ".txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc23_blank_") or starts_with(name, ".vc23_comment_") or starts_with(name, ".vc23_bom_") or starts_with(name, ".vc23_dest_") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(blank_path, "")
+        files.write(comment_path, "# comment only\n\n   \n")
+        files.write(bom_path, bom)
+        for each candidate in [blank_path, comment_path, bom_path]
+            set loaded to VectorCanvas.load_document(candidate)
+            expect loaded.ok to be no
+            expect loaded.kind to be "parse"
+            expect VectorCanvas.backup_document(candidate).ok to be no
+            expect VectorCanvas.snapshot_document(candidate, 5).ok to be no
+            expect VectorCanvas.copy_document(candidate, dest_path).ok to be no
+            expect files.exists(dest_path) to be no
+            set status to VectorCanvas.vc_blank_diagram_status(candidate)
+            expect status.readable to be yes
+            expect status.confirmed to be yes
+            expect status.blank to be yes
+        end
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc23_blank_") or starts_with(name, ".vc23_comment_") or starts_with(name, ".vc23_bom_") or starts_with(name, ".vc23_dest_") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "duplicate id documents normalize coherently across parse save load and diff"
+    import VectorCanvas
+    set source to "title Dup\nnode a 0 0 First\nnode b 5 0 B\nnode a 9 0 Last\nedge a b go\n"
+    set report to VectorCanvas.parse_report(source)
+    expect VectorCanvas.vc_report_is_valid(report) to be yes
+    expect contains(text.join(report.warnings, " | "), "duplicate node id a") to be yes
+    expect VectorCanvas.validate_document(report.doc) to be []
+    expect length(report.doc.nodes) to be 2
+    expect report.doc.nodes[0].id to be "a"
+    expect report.doc.nodes[0].label to be "Last"
+    set stamp to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set path to "tests/.vc23_dup_" + stamp + ".txt"
+    try
+        expect VectorCanvas.save_document(path, report.doc).ok to be yes
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect length(loaded.doc.nodes) to be 2
+        expect loaded.doc.nodes[0].label to be "Last"
+        expect VectorCanvas.diff_documents(report.doc, loaded.doc).changes to be 0
+        expect VectorCanvas.serialize(loaded.doc) to be VectorCanvas.serialize(report.doc)
+        // Duplicate edge ids still validate as an issue but normalize to
+        // distinct collision-free ids without dropping the edge.
+        set dup_edges to {
+            title: "Edges",
+            nodes: [
+                {id: "a", label: "A", x: 0, y: 0, width: 7, height: 3},
+                {id: "b", label: "B", x: 10, y: 0, width: 7, height: 3}
+            ],
+            edges: [
+                {id: "e1", source: "a", target: "b", label: "one"},
+                {id: "e1", source: "a", target: "b", label: "two"}
+            ],
+            next_node: 3,
+            next_edge: 3
+        }
+        expect contains(text.join(VectorCanvas.validate_document(dup_edges), " | "), "duplicate edge id e1") to be yes
+        set norm_edges to VectorCanvas.vc_as_document(dup_edges)
+        expect length(norm_edges.edges) to be 2
+        expect norm_edges.edges[0].id to be "e1"
+        expect norm_edges.edges[1].id is not "e1" to be yes
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
+
+test "validation and diff output stay bounded on hostile programmatic documents"
+    import VectorCanvas
+    set bad_nodes to []
+    set i to 0
+    while i < 200
+        set bad_nodes to push(bad_nodes, {id: "bad.id", label: "", x: 1e300, y: 0, width: 7, height: 3})
+        set i to i + 1
+    end
+    set bad_doc to {title: "Bad", nodes: bad_nodes, edges: [], next_node: 1, next_edge: 1}
+    set issues to VectorCanvas.validate_document(bad_doc)
+    expect contains(text.join(issues, " | "), "additional issues suppressed") to be yes
+    expect length(issues) <= 100 to be yes
+
+    set left_nodes to []
+    set right_nodes to []
+    set j to 0
+    while j < 1500
+        set id to "n" + to_text(j)
+        set left_nodes to push(left_nodes, {id: id, label: "A", x: 0, y: 0, width: 7, height: 3})
+        set right_nodes to push(right_nodes, {id: id, label: "B", x: 1, y: 2, width: 8, height: 4})
+        set j to j + 1
+    end
+    set left to {title: "Diff", nodes: left_nodes, edges: [], next_node: 2000, next_edge: 1}
+    set right to {title: "Diff", nodes: right_nodes, edges: [], next_node: 2000, next_edge: 1}
+    set difference to VectorCanvas.diff_documents(left, right)
+    expect difference.ok to be yes
+    expect difference.truncated to be yes
+    expect difference.changed_nodes to be 1500
+    expect difference.changes to be 4500
+    expect length(difference.lines) <= 4096 to be yes
+    expect contains(text.join(difference.lines, "\n"), "additional changes suppressed") to be yes
+end
+
+test "owned cleanup preserves swapped or foreign temporary files"
+    import VectorCanvas
+    set stamp to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set temp_a to "tests/.vc23_owned_a_" + stamp + ".tmp"
+    set temp_b to "tests/.vc23_owned_b_" + stamp + ".tmp"
+    try
+        files.write(temp_a, "owned body")
+        expect VectorCanvas.vc_remove_owned_anchored_text(temp_a, "different body") to be no
+        expect files.exists(temp_a) to be yes
+        expect files.read(temp_a) to be "owned body"
+        files.write(temp_b, "foreign body")
+        expect VectorCanvas.vc_write_atomic_cleanup_owned(temp_a, temp_b) to be no
+        expect files.exists(temp_a) to be yes
+        expect files.exists(temp_b) to be yes
+        expect VectorCanvas.vc_remove_owned_anchored_text(temp_a, "owned body") to be yes
+        expect files.exists(temp_a) to be no
+        // Swap the named leaf to a new inode with identical bytes: old pinned
+        // descriptor must not authorize deleting the replacement.
+        files.write(temp_a, "same bytes")
+        set real to VectorCanvas.vc_realpath_safe(temp_a)
+        set pinned to VectorCanvas.vc_pin_file_fd(temp_a, real)
+        expect pinned.ok to be yes
+        files.delete(temp_a)
+        files.write(temp_a, "same bytes")
+        expect VectorCanvas.vc_write_atomic_cleanup_owned(temp_a, pinned.fd_path) to be no
+        expect files.read(temp_a) to be "same bytes"
+        VectorCanvas.vc_close_handle_quiet(pinned.handle)
+        expect VectorCanvas.vc_remove_owned_anchored_text(temp_a, "same bytes") to be yes
+    finally
+        for each leftover in [temp_a, temp_b]
+            if files.exists(leftover) then
+                files.delete(leftover)
+            end
+        end
+    end
+end
+
+test "pre-cap sanitization and directory enumeration fail closed within bounds"
+    import VectorCanvas
+    set huge to text.pad("", 200000, "x")
+    expect length(VectorCanvas.sanitize_id(huge)) to be 64
+    expect length(VectorCanvas.sanitize_label(huge)) to be 4096
+    expect length(VectorCanvas.warning_token(huge)) to be 83
+    set listing to VectorCanvas.vc_directory_names_bounded("tests", 1)
+    expect listing.ok to be no
+    expect contains(listing.error, "too many entries") to be yes
+    expect VectorCanvas.vc_directory_names_bounded("tests", 0).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded(nothing, 10).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded("tests", "bad").ok to be no
+end

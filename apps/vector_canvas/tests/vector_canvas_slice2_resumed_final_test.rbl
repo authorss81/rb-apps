@@ -1,0 +1,132 @@
+// Vector Canvas slice 2 resumed final hardening: edge cases for the bounded
+// bucket index, list lookup helper, node map compatibility view, and
+// quarantine placeholder refusal when preconditions are not met.
+
+test "bucket map handles absent maps, updates, decrements, and odd keys"
+    import VectorCanvas
+    set missing to VectorCanvas.vc_bucket_map_get(nothing, "key")
+    expect missing.found to be no
+    expect missing.value is nothing to be yes
+    set broken to VectorCanvas.vc_bucket_map_put({buckets: [], size: 0}, "k", 4)
+    expect broken.size to be 1
+    expect VectorCanvas.vc_bucket_map_get(broken, "k").value to be 4
+    // Updating an existing key must not grow the map or create duplicate pairs.
+    set updated to VectorCanvas.vc_bucket_map_put(broken, "k", 9)
+    expect updated.size to be 1
+    expect VectorCanvas.vc_bucket_map_get(updated, "k").value to be 9
+    // Adjust treats a missing key as zero and can go negative without
+    // producing duplicate entries.
+    set adjusted to VectorCanvas.vc_bucket_map_adjust(updated, "absent", -3)
+    expect adjusted.size to be 2
+    expect VectorCanvas.vc_bucket_map_get(adjusted, "absent").value to be -3
+    set restored_counts to VectorCanvas.vc_bucket_map_adjust(adjusted, "absent", 3)
+    expect restored_counts.size to be 2
+    expect VectorCanvas.vc_bucket_map_get(restored_counts, "absent").value to be 0
+    // Empty and non-text keys are deterministic and cannot raise.
+    set empty_key to VectorCanvas.vc_bucket_map_put(restored_counts, "", "empty")
+    expect empty_key.size to be 3
+    expect VectorCanvas.vc_bucket_map_get(empty_key, "").value to be "empty"
+    set nil_key to VectorCanvas.vc_bucket_map_put(empty_key, nothing, "nil")
+    expect VectorCanvas.vc_bucket_map_get(nil_key, nothing).value to be "nil"
+    expect VectorCanvas.vc_bucket_hash("unicode-\u00e9", 64) >= 0 to be yes
+    expect VectorCanvas.vc_bucket_hash("unicode-\u00e9", 64) < 64 to be yes
+    // Malformed maps/buckets fail closed rather than raising.
+    set malformed_bucket to VectorCanvas.vc_bucket_hash("k", 64)
+    set bad_buckets to []
+    set bi to 0
+    while bi < 64
+        if bi is malformed_bucket then
+            append("bad_buckets", ["not-a-pair", 42])
+        else
+            append("bad_buckets", [])
+        end
+        set bi to bi + 1
+    end
+    set malformed_map to {buckets: bad_buckets, size: "bad"}
+    expect VectorCanvas.vc_bucket_map_get(malformed_map, "k").found to be no
+    set repaired to VectorCanvas.vc_bucket_map_put(malformed_map, "k", "ok")
+    expect repaired.size to be 1
+    expect VectorCanvas.vc_bucket_map_get(repaired, "k").value to be "ok"
+    set non_list_buckets to {buckets: "bad", size: 0}
+    expect VectorCanvas.vc_bucket_map_get(non_list_buckets, "k").found to be no
+    expect VectorCanvas.vc_bucket_map_put(non_list_buckets, "k", "v").size to be 1
+    expect VectorCanvas.vc_bucket_hash("k", nothing) to be 0
+    expect VectorCanvas.vc_bucket_hash(nothing, nothing) to be 0
+end
+
+test "list index helper is bounded and reports first match or absence"
+    import VectorCanvas
+    expect VectorCanvas.vc_list_index_value(nothing, "a") to be -1
+    expect VectorCanvas.vc_list_index_value([], "a") to be -1
+    expect VectorCanvas.vc_list_index_value(["a", "b", "a"], "a") to be 0
+    expect VectorCanvas.vc_list_index_value(["a", "b", "a"], "b") to be 1
+    expect VectorCanvas.vc_list_index_value(["a", "b", "a"], "missing") to be -1
+    set with_nothing to ["x", nothing, "y"]
+    expect VectorCanvas.vc_list_index_value(with_nothing, nothing) to be 1
+    // Strings are not coerced into character lists or numeric values.
+    expect VectorCanvas.vc_list_index_value("abc", "a") to be -1
+    expect VectorCanvas.vc_list_index_value([1, "1"], 1) to be 0
+    expect VectorCanvas.vc_list_index_value([1, "1"], "1") to be 1
+end
+
+test "node map duplicates keep last definition and legacy entries stay readable"
+    import VectorCanvas
+    set doc to {
+        title: "Map",
+        nodes: [
+            {id: "dup", label: "First", x: 0, y: 0, width: 9, height: 3},
+            {id: "dup", label: "Last", x: 10, y: 4, width: 10, height: 5},
+            {id: "solo", label: "Solo", x: 1, y: 2, width: 11, height: 3}
+        ],
+        edges: [],
+        next_node: 4,
+        next_edge: 1
+    }
+    set map to VectorCanvas.node_map(doc)
+    expect map.size to be 2
+    expect length(map.entries) to be 2
+    expect VectorCanvas.node_from_map(map, "dup").label to be "Last"
+    expect VectorCanvas.node_from_map(map, "dup").x to be 10
+    expect VectorCanvas.node_from_map(map, "solo").label to be "Solo"
+    expect VectorCanvas.node_from_map(map, "missing") is nothing to be yes
+    expect VectorCanvas.node_from_map(nothing, "dup") is nothing to be yes
+    expect VectorCanvas.node_from_map({}, "dup") is nothing to be yes
+    // Legacy collections-style maps without a bucket list remain supported.
+    set legacy to collections.defaultdict(nothing)
+    set slot to collections.get(legacy, "old")
+    set legacy to collections.put(slot.dict, "old", {id: "old", label: "Legacy", x: 0, y: 0, width: 7, height: 3})
+    expect VectorCanvas.node_from_map(legacy, "old").label to be "Legacy"
+    expect VectorCanvas.node_from_map(legacy, "missing") is nothing to be yes
+end
+
+test "placeholder quarantine refuses missing source and empty arguments without side effects"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set source to "tests/.vc2rf_src_" + suffix + ".txt"
+    set destination to "tests/.vc2rf_dst_" + suffix + ".txt"
+    try
+        // Both paths absent: refusal must not create the destination
+        // placeholder or touch the nonexistent source.
+        set refused to VectorCanvas.vc_rename_over_owned_placeholder(source, destination, source)
+        expect refused to be no
+        expect files.exists(source) to be no
+        expect files.exists(destination) to be no
+        expect VectorCanvas.vc_rename_over_owned_placeholder("", destination, source) to be no
+        expect VectorCanvas.vc_rename_over_owned_placeholder(source, "", source) to be no
+        expect VectorCanvas.vc_rename_over_owned_placeholder(source, destination, "") to be no
+        // Existing source with no pinned descriptor is rejected before any
+        // move, leaving both files exactly as they started.
+        files.write(source, "source payload")
+        files.write(destination, "destination payload")
+        set refused2 to VectorCanvas.vc_rename_over_owned_placeholder(source, destination, "tests/fixtures/hardening/target.txt")
+        expect refused2 to be no
+        expect files.read(source) to be "source payload"
+        expect files.read(destination) to be "destination payload"
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc2rf_") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

@@ -258,30 +258,89 @@ end
 
 test "svg export contains a document frame boxes arrows and labels"
     import VectorCanvas
+    import vector_canvas_xml_support
     set doc to VectorCanvas.new_document("Flow")
     set doc to VectorCanvas.add_node(doc, "A & B", 0, 0)
     set doc to VectorCanvas.add_node(doc, "End", 20, 0)
     set doc to VectorCanvas.connect(doc, "n1", "n2", "yes")
     set markup to VectorCanvas.to_svg(doc)
-    expect contains(markup, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>") to be yes
-    expect contains(markup, "<svg xmlns=\"http://www.w3.org/2000/svg\"") to be yes
-    expect contains(markup, "</svg>") to be yes
-    expect contains(markup, "<rect") to be yes
-    expect contains(markup, "marker-end=\"url(#arrow)\"") to be yes
-    expect contains(markup, "<polyline") to be yes
-    expect contains(markup, "A &amp; B") to be yes
-    expect contains(markup, ">yes</text>") to be yes
-    expect contains(markup, ">End</text>") to be yes
+    set parsed to vector_canvas_xml_support.check(markup)
+    expect parsed.ok to be yes
+    expect parsed.root to be "svg"
+    expect vector_canvas_xml_support.xc_has_attr(parsed.attrs, "svg", "xmlns", "http://www.w3.org/2000/svg") to be yes
+    expect vector_canvas_xml_support.xc_has_attr(parsed.attrs, "polyline", "marker-end", "url(#arrow)") to be yes
+    expect contains(parsed.texts, "A & B") to be yes
+    expect contains(parsed.texts, "End") to be yes
+    expect contains(parsed.texts, "yes") to be yes
 end
 
 test "svg export sizes the canvas in cells"
     import VectorCanvas
+    import vector_canvas_xml_support
     set doc to VectorCanvas.new_document("Flow")
     set doc to VectorCanvas.add_node(doc, "A", 0, 0)
     set markup to VectorCanvas.to_svg(doc)
-    expect contains(markup, "width=\"320\"") to be yes
-    expect contains(markup, "height=\"160\"") to be yes
-    expect contains(markup, "viewBox=\"0 0 320 160\"") to be yes
+    set parsed to vector_canvas_xml_support.check(markup)
+    expect parsed.ok to be yes
+    expect vector_canvas_xml_support.xc_has_attr(parsed.attrs, "svg", "width", "320") to be yes
+    expect vector_canvas_xml_support.xc_has_attr(parsed.attrs, "svg", "height", "160") to be yes
+    expect vector_canvas_xml_support.xc_has_attr(parsed.attrs, "svg", "viewBox", "0 0 320 160") to be yes
+end
+
+test "svg adversarial labels stay XML-safe and structurally valid"
+    import VectorCanvas
+    import vector_canvas_xml_support
+    set payload to "A \"quote\" <tag attr=\"x\"> &amp; &lt; ]]> 'single' & \" onload=\"evil\""
+    set edge_payload to "edge \" <b>&amp;</b>"
+    set doc to VectorCanvas.new_document("Flow")
+    set doc to VectorCanvas.add_node_id(doc, "n1", payload, 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "n2", "End", 20, 0)
+    set doc to VectorCanvas.connect(doc, "n1", "n2", edge_payload)
+    set markup to VectorCanvas.to_svg(doc)
+    expect markup is not "" to be yes
+    expect contains(markup, "<tag") to be no
+    expect contains(markup, "<b>") to be no
+    set parsed to vector_canvas_xml_support.check(markup)
+    expect parsed.ok to be yes
+    expect parsed.root to be "svg"
+    expect contains(parsed.texts, VectorCanvas.sanitize_label(payload)) to be yes
+    expect contains(parsed.texts, VectorCanvas.sanitize_label(edge_payload)) to be yes
+    set injected to no
+    for each pair in parsed.attrs
+        if pair.name is "onload" or pair.name is "attr" or pair.name is "b" then
+            set injected to yes
+        end
+    end
+    expect injected to be no
+    // The checker must reject malformed XML rather than accepting substrings.
+    set bad_markup to [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg width=\"1\" width=\"2\"></svg>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg><text>A &unknown; B</text></svg>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg><text>A &amp</text></svg>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg><text>raw <tag></text></svg>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg><text x=\"unterminated></text></svg>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg></g></svg>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg><g></svg>"
+    ]
+    for each sample in bad_markup
+        expect vector_canvas_xml_support.check(sample).ok to be no
+    end
+    set prefix to ".vc_adversarial_svg_" + to_text(VectorCanvas.current_pid())
+    set bad_svg_path to "tests/" + prefix + ".svg"
+    try
+        if files.exists(bad_svg_path) then
+            files.delete(bad_svg_path)
+        end
+        set failed to VectorCanvas.run(["svg", "tests/fixtures/hardening/malformed_utf8.txt", bad_svg_path])
+        expect failed.ok to be no
+        expect files.exists(bad_svg_path) to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
 end
 
 test "serialize and parse round trip the whole document"
@@ -399,8 +458,10 @@ end
 
 test "run edits a file and exports ascii and svg"
     import VectorCanvas
-    set path to "tests/vector_canvas_tmp.txt"
-    set svg_path to "tests/vector_canvas_tmp.svg"
+    import vector_canvas_xml_support
+    set prefix to ".vc_test_cli_" + to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set path to "tests/" + prefix + ".txt"
+    set svg_path to "tests/" + prefix + ".svg"
     try
         set created to VectorCanvas.run(["init", path, "CLI Flow"])
         expect created.ok to be yes
@@ -427,9 +488,11 @@ test "run edits a file and exports ascii and svg"
         expect exported.ok to be yes
         expect files.exists(svg_path) to be yes
         set markup to files.read(svg_path)
-        expect contains(markup, "<svg") to be yes
-        expect contains(markup, "CLI") to be no
-        expect contains(markup, "Start") to be yes
+        set parsed to vector_canvas_xml_support.check(markup)
+        expect parsed.ok to be yes
+        expect parsed.root to be "svg"
+        expect contains(parsed.texts, "CLI") to be no
+        expect contains(parsed.texts, "Start") to be yes
         set moved to VectorCanvas.run(["move", path, "n1", "2", "2"])
         expect moved.ok to be yes
         set renamed to VectorCanvas.run(["rename", path, "n1", "Begin Here"])
@@ -446,23 +509,31 @@ test "run edits a file and exports ascii and svg"
         set disconnected to VectorCanvas.run(["disconnect", path, "e1"])
         expect disconnected.ok to be no
     finally
-        if files.exists(path) then
-            files.delete(path)
-        end
-        if files.exists(svg_path) then
-            files.delete(svg_path)
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
         end
     end
 end
 
 test "run reports unknown node and edge ids"
     import VectorCanvas
-    set path to "tests/vector_canvas_tmp_errors.txt"
-    VectorCanvas.run(["init", path, "Errors"])
-    expect VectorCanvas.run(["move", path, "nope", "1", "1"]).error to be "Unknown node: nope"
-    expect VectorCanvas.run(["rename", path, "nope", "X"]).error to be "Unknown node: nope"
-    expect VectorCanvas.run(["remove", path, "nope"]).error to be "Unknown node: nope"
-    expect VectorCanvas.run(["connect", path, "nope", "nope2"]).error to be "Unknown node: nope"
-    expect VectorCanvas.run(["disconnect", path, "e9"]).error to be "Unknown edge: e9"
-    files.delete(path)
+    set prefix to ".vc_test_errors_" + to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set path to "tests/" + prefix + ".txt"
+    try
+        set init to VectorCanvas.run(["init", path, "Errors"])
+        expect init.ok to be yes
+        expect VectorCanvas.run(["move", path, "nope", "1", "1"]).error to be "Unknown node: nope"
+        expect VectorCanvas.run(["rename", path, "nope", "X"]).error to be "Unknown node: nope"
+        expect VectorCanvas.run(["remove", path, "nope"]).error to be "Unknown node: nope"
+        expect VectorCanvas.run(["connect", path, "nope", "nope2"]).error to be "Unknown node: nope"
+        expect VectorCanvas.run(["disconnect", path, "e9"]).error to be "Unknown edge: e9"
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
 end

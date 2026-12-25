@@ -116,10 +116,10 @@ test "caller supplied proc fd paths are not trusted"
     expect files.exists("/proc/self/fd/1") to be yes
     expect VectorCanvas.vc_path_is_forbidden_input("/proc/self/stat") to be yes
     expect VectorCanvas.vc_path_is_forbidden_input("/proc/self/fd/0") to be yes
-    expect VectorCanvas.vc_path_is_forbidden_input("/proc/self/fd/0/leaf") to be no
+    expect VectorCanvas.vc_path_is_forbidden_input("/proc/self/fd/0/leaf") to be yes
     expect VectorCanvas.vc_path_is_forbidden_input("/dev/null") to be yes
     expect VectorCanvas.vc_path_is_forbidden_input("tests") to be no
-    expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/0/leaf") to be yes
+    expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/0/leaf") to be no
     expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/0/../leaf") to be no
     expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/0/a/b") to be no
     expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/00/leaf") to be no

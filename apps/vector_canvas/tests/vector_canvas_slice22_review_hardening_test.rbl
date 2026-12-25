@@ -1,0 +1,127 @@
+// Vector Canvas Slice 22 review hardening: replace_node normalizes through the
+// same record validator as parsing, find_node/find_edge never expose raw
+// malformed fields, keyed lookup structures stay bounded, and quarantine
+// rename targets never clobber a pre-existing file.
+
+test "replace_node normalizes records and forbids identity changes"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Flow")
+    set doc to VectorCanvas.add_node_id(doc, "n1", "Keep", 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "n2", "Other", 20, 0)
+    set doc to VectorCanvas.connect(doc, "n1", "n2", "go")
+    set replaced to VectorCanvas.replace_node(doc, "n1", {
+        id: "n1",
+        label: 7,
+        x: "bad",
+        y: 99999999,
+        width: -5,
+        height: 99999999
+    })
+    set node to VectorCanvas.find_node(replaced, "n1")
+    expect node is not nothing to be yes
+    expect node.id to be "n1"
+    expect node.label to be ""
+    expect node.x to be 0
+    expect node.y to be 1000000
+    expect node.width to be 7
+    expect node.height to be 4096
+    expect length(replaced.edges) to be 1
+    expect replaced.edges[0].source to be "n1"
+    // Attempting to rename through replace_node is rejected, keeping edges
+    // attached to the original id.
+    set renamed to VectorCanvas.replace_node(doc, "n1", {id: "different", label: "X", x: 1, y: 1, width: 9, height: 3})
+    expect VectorCanvas.find_node(renamed, "n1").label to be "Keep"
+    expect VectorCanvas.find_node(renamed, "different") is nothing to be yes
+    // Malformed records and invalid ids are no-ops, not injections.
+    set malformed to VectorCanvas.replace_node(doc, "n1", {id: "", label: "Bad", x: 1, y: 1, width: 9, height: 3})
+    expect VectorCanvas.find_node(malformed, "n1").label to be "Keep"
+    expect length(malformed.nodes) to be 2
+    // Labels are sanitized and bounded on replacement.
+    set cleaned to VectorCanvas.replace_node(doc, "n1", {id: "n1", label: "  A\tline\nB\u0001  ", x: 3, y: 4, width: 12, height: 4})
+    set clean_node to VectorCanvas.find_node(cleaned, "n1")
+    expect clean_node.label to be "A line B"
+    expect clean_node.width to be 12
+    expect clean_node.height to be 4
+    // Raw malformed node/edge records exposed through lookup are normalized.
+    set raw to {
+        title: "Raw",
+        nodes: [{id: "a", label: "A", x: "bad", y: 0, width: -1, height: "bad"}],
+        edges: [{id: "e1", source: "a", target: "a", label: 5}],
+        next_node: 2,
+        next_edge: 2
+    }
+    set raw_node to VectorCanvas.find_node(raw, "a")
+    expect raw_node.x to be 0
+    expect raw_node.width to be 7
+    expect raw_node.height to be 3
+    set raw_edge to VectorCanvas.find_edge(raw, "e1")
+    expect raw_edge.label to be ""
+    expect raw_edge.source to be "a"
+end
+
+test "bucket map hashes distinct ids without collapsing prefixes"
+    import VectorCanvas
+    set seen to []
+    set i to 0
+    while i < 128
+        set id to "attacker-prefix-" + to_text(i)
+        set h to VectorCanvas.vc_bucket_hash(id, 64)
+        if contains(seen, h) is no then
+            append("seen", h)
+        end
+        set i to i + 1
+    end
+    // The hash is keyed and spreads a predictable prefix series rather than
+    // sending every crafted id to one bucket.
+    expect length(seen) > 32 to be yes
+    expect VectorCanvas.vc_bucket_hash("", 64) to be VectorCanvas.vc_bucket_hash("", 64)
+    expect VectorCanvas.vc_bucket_hash(nothing, 64) to be 0
+    expect VectorCanvas.vc_bucket_hash("x", 0) to be 0
+    set map to VectorCanvas.vc_bucket_map_new()
+    set map to VectorCanvas.vc_bucket_map_put(map, "k", 1)
+    set map to VectorCanvas.vc_bucket_map_put(map, "k", 2)
+    expect map.size to be 1
+    expect VectorCanvas.vc_bucket_map_get(map, "k").value to be 2
+    expect VectorCanvas.vc_bucket_map_get(map, "missing").found to be no
+end
+
+test "quarantine helper refuses an existing destination and moves only when absent"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set prefix to ".vc22_quarantine_" + suffix
+    set source to "tests/" + prefix + "_source.txt"
+    set destination to "tests/" + prefix + "_dest.txt"
+    try
+        files.write(source, "corrupt source bytes\n")
+        files.write(destination, "pre-existing foreign bytes\n")
+        set refused to VectorCanvas.vc_rename_over_owned_placeholder(source, destination, source)
+        expect refused to be no
+        expect files.read(destination) to be "pre-existing foreign bytes\n"
+        expect files.read(source) to be "corrupt source bytes\n"
+        // Direct quarantine of a pre-existing sidecar must also pick a new
+        // unique name and leave the foreign file untouched.
+        set quarantined to VectorCanvas.quarantine_document(source)
+        expect quarantined is not "" to be yes
+        expect files.exists(source) to be no
+        expect files.read(destination) to be "pre-existing foreign bytes\n"
+        expect files.read(quarantined) to be "corrupt source bytes\n"
+        files.delete(quarantined)
+        files.delete(destination)
+        // With a genuinely absent destination the placeholder is replaced by
+        // the authenticated source inode and no placeholder remains.
+        files.write(source, "second corrupt payload\n")
+        set pinned to VectorCanvas.vc_pin_regular_source(source)
+        expect pinned.ok to be yes
+        set moved to VectorCanvas.vc_rename_over_owned_placeholder(source, destination, pinned.pinned.fd_path)
+        VectorCanvas.vc_close_source_pin(pinned)
+        expect moved to be yes
+        expect files.exists(source) to be no
+        expect files.read(destination) to be "second corrupt payload\n"
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

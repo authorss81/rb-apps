@@ -138,17 +138,22 @@ test "load_document treats a non-empty unknown file as corrupt"
     files.delete(path)
 end
 
-test "empty and comment-only files load as empty documents"
+test "empty and comment-only files are rejected as blank documents"
     import VectorCanvas
     set path to "tests/.vc_empty.txt"
     files.write(path, "")
     set empty to VectorCanvas.load_document(path)
-    expect empty.ok to be yes
-    expect length(empty.doc.nodes) to be 0
+    expect empty.ok to be no
+    expect empty.kind to be "parse"
+    expect contains(empty.error, "no valid title, node, or edge lines") to be yes
     files.write(path, "# only comments\n\n   \n")
     set comments to VectorCanvas.load_document(path)
-    expect comments.ok to be yes
-    expect length(comments.doc.nodes) to be 0
+    expect comments.ok to be no
+    expect comments.kind to be "parse"
+    files.write(path, bytes.text([239, 187, 191]))
+    set bom_only to VectorCanvas.load_document(path)
+    expect bom_only.ok to be no
+    expect bom_only.kind to be "parse"
     files.delete(path)
 end
 

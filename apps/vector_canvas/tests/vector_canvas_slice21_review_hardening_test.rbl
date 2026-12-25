@@ -1,0 +1,77 @@
+// Vector Canvas Slice 21 review hardening: end-to-end CLI recovery must
+// quarantine both a corrupt primary and its corrupt backup, recreate a valid
+// empty diagram, and release its cooperative lock without leaving sidecars.
+
+test "recover CLI quarantines corrupt primary and backup and cleans its lock"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc21_recover_" + suffix + ".txt"
+    set backup to path + ".bak"
+    set lock to path + ".lock"
+    set prefix to ".vc21_recover_" + suffix
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(path, "primary corrupt\n")
+        files.write(backup, "backup corrupt\n")
+        set recovered to VectorCanvas.run(["recover", path])
+        expect recovered.ok to be yes
+        expect starts_with(recovered.output, "Recovered ") to be yes
+        expect files.exists(path) to be yes
+        expect files.exists(backup) to be no
+        expect files.exists(lock) to be no
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect length(loaded.doc.nodes) to be 0
+        set primary_q to 0
+        set backup_q to 0
+        for each name in path.list("tests")
+            if starts_with(name, prefix + ".txt.corrupt.") then
+                set primary_q to primary_q + 1
+            end
+            if starts_with(name, prefix + ".txt.bak.corrupt.") then
+                set backup_q to backup_q + 1
+            end
+        end
+        expect primary_q to be 1
+        expect backup_q to be 1
+        set again to VectorCanvas.run(["recover", path])
+        expect again.ok to be yes
+        expect contains(again.output, "intact") to be yes
+        expect files.exists(lock) to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "node map keeps legacy entries while using the bucket index"
+    import VectorCanvas
+    set doc to {
+        title: "Map",
+        nodes: [
+            {id: "a", label: "A", x: 0, y: 0, width: 7, height: 3},
+            {id: "a", label: "Last", x: 0, y: 0, width: 7, height: 3}
+        ],
+        edges: [],
+        next_node: 2,
+        next_edge: 1
+    }
+    set map to VectorCanvas.node_map(doc)
+    expect VectorCanvas.node_from_map(map, "a").label to be "Last"
+    expect VectorCanvas.node_from_map(map, "missing") is nothing to be yes
+    expect length(map.entries) to be 1
+    expect collections.get(map, "a").value.label to be "Last"
+    set legacy to collections.defaultdict(nothing)
+    set slot to collections.get(legacy, "b")
+    set legacy to collections.put(slot.dict, "b", {id: "b", label: "Legacy", x: 0, y: 0, width: 7, height: 3})
+    expect VectorCanvas.node_from_map(legacy, "b").label to be "Legacy"
+    expect VectorCanvas.node_from_map(legacy, "missing") is nothing to be yes
+end
+

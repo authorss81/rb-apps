@@ -1,0 +1,1 @@
+fixture directory for bounded /proc-style stat token reads
