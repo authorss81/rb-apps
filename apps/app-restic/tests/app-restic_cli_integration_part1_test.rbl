@@ -15,7 +15,8 @@ test "CLI initializes backs up snapshots and lists"
     expect AppRestic.run_command(["backup", "x"]).ok to be no
     set t_weak to AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "init", "--iterations", "2"])
     expect t_weak.ok to be no
-    set t_init to AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "init", "--iterations", "100000", "--salt", "00112233445566778899aabbccddeeff", "--master-key", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "--created", "1000"])
+    files.write("tests/restic_cli_master_4_0_0.txt", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n")
+    set t_init to AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "init", "--iterations", "100000", "--salt", "00112233445566778899aabbccddeeff", "--master-key-file", "tests/restic_cli_master_4_0_0.txt", "--created", "1000"])
     expect t_init.ok to be yes
     expect contains(t_init.output, "Created restic repository") to be yes
     expect AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_1.txt", "stats"]).ok to be no
@@ -37,6 +38,7 @@ test "CLI initializes backs up snapshots and lists"
     files.delete("tests/restic_unit_cli_a_a.txt")
     files.delete("tests/restic_unit_cli_a_b.txt")
     AppRestic.remove_repo(t_store)
+    files.delete("tests/restic_cli_master_4_0_0.txt")
     files.delete("tests/restic_cli_pw_4_0_0.txt")
     files.delete("tests/restic_cli_pw_4_0_1.txt")
 end

@@ -1,0 +1,220 @@
+// Consolidated security-property suite.
+//
+// This small suite intentionally covers the review-critical invariants in one
+// auditable place: canonical module/entrypoint split with a source size guard,
+// restore/backup path-traversal rejection, malformed/tampered token rejection,
+// iteration-cap enforcement on options/config, explicit (format, crypto_format)
+// pair validation, and config authentication tamper detection.
+
+test "security property canonical module boundary and source size guard"
+    import AppRestic
+    set t_entry to files.read("src/app-restic.rb")
+    set t_module to files.read("src/modules/AppRestic.rb")
+    set t_tables to files.read("src/modules/AppResticTables.rb")
+    expect length(bytes.from_text(t_entry)) < 2048 to be yes
+    expect length(bytes.from_text(t_module)) < 700000 to be yes
+    expect length(bytes.from_text(t_tables)) > 100000 to be yes
+    expect contains(t_entry, "import AppRestic") to be yes
+    expect contains(t_entry, "AppRestic.main_result") to be yes
+    expect contains(t_entry, "module AppRestic") to be no
+    expect contains(t_module, "module AppRestic") to be yes
+    expect contains(t_module, "constant XOR_BYTE_TABLE") to be no
+    expect contains(t_module, "constant UNICODE_FOLD_TABLE") to be no
+    expect contains(t_module, "constant CANONICAL_CCC_RANGES") to be no
+    expect contains(t_module, "constant COMPAT_DECOMP_RANGES") to be no
+    expect contains(t_tables, "module AppResticTables") to be yes
+    expect contains(t_tables, "constant XOR_BYTE_TABLE") to be yes
+    expect AppRestic.crypto_format_version() to be "app-restic-crypto:v2"
+    expect AppRestic.default_iterations() to be 600000
+    expect AppRestic.min_production_iterations() to be 100000
+    expect AppRestic.max_iterations() to be 600000
+end
+
+test "security property rejects path traversal and unsafe snapshot paths"
+    import AppRestic
+    expect AppRestic.valid_snapshot_path_text("dir/file.txt") to be yes
+    expect AppRestic.valid_snapshot_path_text("../escape.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/../../escape.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("/etc/passwd") to be no
+    expect AppRestic.valid_snapshot_path_text("dir\\..\\escape.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/./file.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir//file.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/file\u0000.txt") to be no
+    expect AppRestic.unsafe_restore_path("../escape.txt") to be yes
+    expect AppRestic.unsafe_restore_path("/abs/escape.txt") to be yes
+    expect AppRestic.unsafe_restore_path("a\\b.txt") to be yes
+    expect AppRestic.unsafe_restore_path("a/../b.txt") to be yes
+    expect AppRestic.unsafe_restore_path("a/b.txt") to be no
+    expect AppRestic.canonical_restore_path_key("dir/file.txt") is not "" to be yes
+end
+
+test "security property rejects malformed and tampered tokens"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_other to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_data to bytes.from_text("security property payload")
+    set t_token to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
+    expect AppRestic.valid_sealed_token(t_token) to be yes
+    expect AppResticTestFixture.open_bytes(t_master, t_token).ok to be yes
+    expect AppResticTestFixture.open_bytes(t_other, t_token).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master, "!!!not-base64!!!").ok to be no
+    expect AppResticTestFixture.open_bytes(t_master, "AAAA").ok to be no
+    expect AppResticTestFixture.open_bytes(t_master, t_token + "\n").ok to be no
+    expect AppRestic.valid_sealed_token("!!!not-base64!!!") to be no
+    expect AppRestic.valid_sealed_token(t_token + "\n") to be no
+    set t_raw to base64.decode(t_token)
+    set t_bad_ct to []
+    set t_bad_tag to []
+    set t_i to 0
+    while t_i < length(t_raw)
+        if t_i is 20 then
+            append("t_bad_ct", AppRestic.xor_byte(t_raw[t_i], 1))
+        else
+            append("t_bad_ct", t_raw[t_i])
+        end
+        if t_i is length(t_raw) - 1 then
+            append("t_bad_tag", AppRestic.xor_byte(t_raw[t_i], 1))
+        else
+            append("t_bad_tag", t_raw[t_i])
+        end
+        set t_i to t_i + 1
+    end
+    expect AppResticTestFixture.open_bytes(t_master, base64.encode(t_bad_ct)).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master, base64.encode(t_bad_tag)).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master, base64.encode(AppRestic.byte_slice(t_raw, 0, 47))).ok to be no
+    set t_identity to "chunk:security-property"
+    set t_obj to AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, t_identity)
+    expect AppRestic.open_object_bytes(t_master, t_obj, t_identity).ok to be yes
+    expect AppRestic.open_object_bytes(t_master, t_obj, "chunk:other").ok to be no
+    expect AppRestic.open_object_bytes(t_other, t_obj, t_identity).ok to be no
+end
+
+test "security property enforces iteration cap and crypto format pair"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    expect AppRestic.parse_init_options(["--iterations", "600000"]).ok to be yes
+    expect AppRestic.parse_init_options(["--iterations", "600001"]).ok to be no
+    expect AppRestic.derive_key("master", t_salt, 600001) to be ""
+    expect AppRestic.init_repo(AppRestic.store_open("tests/restic_sec_kdf").store, "master", {salt: t_salt, iterations: 600001, master_key: t_master, created: 1000}).ok to be no
+    set t_store to AppRestic.store_open("tests/restic_sec_cfg").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
+    expect t_repo.config.crypto_format to be "app-restic-crypto:v2"
+    expect AppRestic.config_payload(t_repo.config).crypto_format to be "app-restic-crypto:v2"
+    expect AppRestic.check_config(t_repo).ok to be yes
+    // Tampering with the stored config without recomputing the MAC is detected.
+    set t_cfg to json.parse(AppRestic.store_get(t_store, "config").text)
+    set t_cfg.iterations to 3
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_tampered to AppRestic.check_config(t_repo)
+    expect t_tampered.ok to be no
+    expect contains(join(t_tampered.errors, " "), "authentication") to be yes
+    expect AppRestic.open_repo(t_store, "master").ok to be no
+    // Even a correctly re-authenticated oversized iteration count is rejected
+    // before any KDF work.
+    set t_cfg.iterations to 600001
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_open_over to AppRestic.open_repo(t_store, "master")
+    expect t_open_over.ok to be no
+    expect t_open_over.code to be "config_corrupt"
+    // A valid MAC over a mismatched (version, crypto_format) pair is rejected
+    // explicitly on production open, check_config, and the test open parser.
+    set t_cfg to json.parse(AppRestic.store_get(t_store, "config").text)
+    set t_cfg.iterations to 2
+    set t_cfg.crypto_format to "app-restic-crypto:v1"
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_mismatch to AppRestic.open_repo(t_store, "master")
+    expect t_mismatch.ok to be no
+    expect t_mismatch.code to be "repo_version"
+    expect contains(t_mismatch.message, "mismatched") to be yes
+    set t_mismatch_check to AppRestic.check_config({store: t_store, master_key: t_master, config: t_cfg})
+    expect t_mismatch_check.ok to be no
+    expect contains(join(t_mismatch_check.errors, " "), "crypto_format") to be yes
+    set t_mismatch_fixture to AppResticTestFixture.open_repo_test(t_store, "master")
+    expect t_mismatch_fixture.ok to be no
+    expect t_mismatch_fixture.code to be "repo_version"
+    AppRestic.remove_repo(t_store)
+end
+
+test "security property config version and crypto format pair matrix"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_sec_pairs").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    expect AppRestic.crypto_format_supported(AppRestic.crypto_format_version()) to be yes
+    expect AppRestic.crypto_format_supported("app-restic-crypto:v1") to be no
+    expect AppRestic.crypto_format_supported(123) to be no
+    set t_valid to json.parse(AppRestic.store_get(t_store, "config").text)
+    for each t_bad_format in ["app-restic-crypto:v1", "app-restic-crypto:v3", ""]
+        set t_cfg to json.parse(json.stringify(t_valid))
+        set t_cfg.crypto_format to t_bad_format
+        set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+        expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+        set t_open to AppRestic.open_repo(t_store, "master")
+        expect t_open.ok to be no
+        expect t_open.code to be "repo_version"
+        set t_check to AppRestic.check_config({store: t_store, master_key: t_master, config: t_cfg})
+        expect t_check.ok to be no
+        set t_fix to AppResticTestFixture.open_repo_test(t_store, "master")
+        expect t_fix.ok to be no
+        expect t_fix.code to be "repo_version"
+    end
+    // A missing crypto_format field is rejected before any KDF work.
+    set t_missing_json to replace(json.stringify(t_valid), ", \"crypto_format\": \"app-restic-crypto:v2\"", "")
+    set t_cfg to json.parse(t_missing_json)
+    expect contains(t_missing_json, "crypto_format") to be no
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "repo_version"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "repo_version"
+    // A version bump paired with v2 crypto_format is also rejected explicitly.
+    set t_cfg to json.parse(json.stringify(t_valid))
+    set t_cfg.version to 2
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "repo_version"
+    expect AppRestic.check_config({store: t_store, master_key: t_master, config: t_cfg}).ok to be no
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "repo_version"
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_valid)).ok to be yes
+    expect AppResticTestFixture.open_repo_test(t_store, "master").ok to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "security property canonical path conflicts and KDF option validation"
+    import AppRestic
+    import AppResticTestFixture
+    set t_salt to "00112233445566778899aabbccddeeff"
+    // NFC/NFD aliases must collapse to the same canonical restore key so a
+    // parent/child alias pair cannot be written to the same destination.
+    set t_nfc to "caf\u00e9"
+    set t_nfd to "cafe\u0301"
+    expect AppRestic.canonical_restore_path_key(t_nfc) to be AppRestic.canonical_restore_path_key(t_nfd)
+    expect AppRestic.canonical_paths_have_prefix_conflict([AppRestic.canonical_restore_path_key(t_nfc), AppRestic.canonical_restore_path_key(t_nfd + "/child.txt")]) to be yes
+    expect AppRestic.canonical_paths_have_prefix_conflict(["a.txt", "b.txt", "dir/c.txt"]) to be no
+    expect AppRestic.canonical_paths_have_prefix_conflict("not-a-list") to be no
+    set t_lone_ok to no
+    try
+        set t_lone_surrogate to json.parse("\"\\ud800\"")
+        set t_lone_ok to AppRestic.valid_snapshot_path_text(t_lone_surrogate)
+    catch t_lone_error
+        set t_lone_ok to no
+    end
+    expect t_lone_ok to be no
+    // Malformed and out-of-range iteration options fail closed everywhere.
+    expect AppRestic.parse_init_options(["--iterations", "0"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "99999"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "600000.5"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "not-a-number"]).ok to be no
+    expect AppRestic.derive_key("master", t_salt, 600000.5) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt, 600001) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt, 1) to be ""
+end

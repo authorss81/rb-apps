@@ -1,1 +1,1 @@
-../src/app-restic.rb
+../src/modules/AppRestic.rb

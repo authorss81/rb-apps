@@ -18,8 +18,8 @@ test "round13 hardened v2 KDF policy rejects weak and accepts high iterations"
     expect length(AppResticTestFixture.derive_key_test("master", t_salt, 2)) to be 64
     expect AppRestic.parse_init_options(["--iterations", "99999"]).ok to be no
     expect AppRestic.parse_init_options(["--iterations", "100000"]).ok to be yes
-    expect AppRestic.parse_init_options(["--iterations", "10000000"]).ok to be yes
-    expect AppRestic.parse_init_options(["--iterations", "10000001"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "600000"]).ok to be yes
+    expect AppRestic.parse_init_options(["--iterations", "600001"]).ok to be no
     expect AppRestic.init_repo(AppRestic.store_open("tests/restic_r13_kdf").store, "master", {salt: t_salt, iterations: 99999, master_key: t_master, created: 1000}).ok to be no
     expect AppRestic.init_repo(AppRestic.store_open("tests/restic_r13_kdf").store, "master", {salt: t_salt, iterations: 10000001, master_key: t_master, created: 1000}).ok to be no
     set t_store to AppRestic.store_open("tests/restic_r13_cfg").store

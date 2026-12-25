@@ -34,7 +34,7 @@ module AppResticTestFixture
             give back ""
         end
         set dk_rounds to dk_iterations
-        if dk_rounds < 2 or dk_rounds > 10000000 then
+        if dk_rounds < 2 or dk_rounds > AppRestic.max_iterations() then
             give back ""
         end
         set dk_pads to AppRestic.hmac_pads(dk_password_bytes)
@@ -138,7 +138,7 @@ module AppResticTestFixture
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations must be a finite whole number."}
         end
         set ir_iterations to ir_iterations_raw
-        if ir_iterations < 2 or ir_iterations > 10000000 then
+        if ir_iterations < 2 or ir_iterations > AppRestic.max_iterations() then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Fixture iterations are outside the test range."}
         end
         set ir_master to AppRestic.option_get(ir_options, "master_key", AppRestic.random_hex(64))
@@ -166,7 +166,7 @@ module AppResticTestFixture
         if AppRestic.valid_sealed_token(ir_key_sealed) is no or AppRestic.valid_sealed_token(ir_check_sealed) is no then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Fixture sealed token generation failed."}
         end
-        set ir_config to {version: 1, repo_id: AppRestic.slice_hex(hash.sha256("app-restic:repo:" + ir_salt + ":" + ir_master), 0, 32), key_id: AppRestic.slice_hex(hash.sha256("app-restic:key:" + ir_master), 0, 32), salt: ir_salt, iterations: ir_iterations, key: ir_key_sealed, check: ir_check_sealed, chunker: ir_chunker, created: ir_created}
+        set ir_config to {version: 1, crypto_format: AppRestic.crypto_format_version(), repo_id: AppRestic.slice_hex(hash.sha256("app-restic:repo:" + ir_salt + ":" + ir_master), 0, 32), key_id: AppRestic.slice_hex(hash.sha256("app-restic:key:" + ir_master), 0, 32), salt: ir_salt, iterations: ir_iterations, key: ir_key_sealed, check: ir_check_sealed, chunker: ir_chunker, created: ir_created}
         set ir_config.mac to AppRestic.config_mac(ir_config, ir_master)
         set ir_index to AppRestic.index_with_mac(AppRestic.empty_index(), ir_master)
         set ir_snapshots to AppRestic.snapshots_with_mac([], ir_master)
@@ -241,10 +241,13 @@ module AppResticTestFixture
         if ort_config.version is not 1 then
             give back {ok: no, repo: nothing, code: "repo_version", message: "Unsupported repository version."}
         end
+        if ort_config.crypto_format is not AppRestic.crypto_format_version() then
+            give back {ok: no, repo: nothing, code: "repo_version", message: "Unsupported repository crypto format or mismatched (version, crypto_format) pair."}
+        end
         if AppRestic.valid_salt_hex(ort_config.salt) is no then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository salt is malformed."}
         end
-        if AppRestic.finite_integer(ort_config.iterations) is no or ort_config.iterations < 2 or ort_config.iterations > 10000000 then
+        if AppRestic.finite_integer(ort_config.iterations) is no or ort_config.iterations < 2 or ort_config.iterations > AppRestic.max_iterations() then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository iterations are outside the fixture-supported range."}
         end
         if AppRestic.valid_sealed_token(ort_config.key) is no or AppRestic.valid_sealed_token(ort_config.check) is no then

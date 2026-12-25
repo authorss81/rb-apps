@@ -1,0 +1,96 @@
+// Review round 16 adversarial regression coverage: raw --master-key argv
+// exposure rejection and file-based key loading, canonical path-prefix
+// conflicts in backup collection and snapshot loading, and controlled
+// corruption errors for malformed/lone-surrogate snapshot JSON fields.
+test "round16 raw master key argv rejected and file-based key accepted"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_raw to AppRestic.parse_init_options(["--master-key", t_master])
+    expect t_raw.ok to be no
+    expect contains(t_raw.message, "argv") to be yes
+    expect contains(t_raw.message, "--master-key-file") to be yes
+    set t_raw_eq to AppRestic.parse_init_options(["--master-key=" + t_master])
+    expect t_raw_eq.ok to be no
+    expect contains(t_raw_eq.message, "argv") to be yes
+    expect AppRestic.parse_init_options(["--master-key-file"]).ok to be no
+    set t_missing to AppRestic.parse_init_options(["--master-key-file", "tests/restic_r16_missing_key.txt"])
+    expect t_missing.ok to be no
+    set t_key_file to "tests/restic_r16_master_key.txt"
+    files.write(t_key_file, t_master + "\n")
+    set t_from_file to AppRestic.parse_init_options(["--master-key-file", t_key_file])
+    expect t_from_file.ok to be yes
+    expect t_from_file.options.master_key to be t_master
+    files.write(t_key_file, "zzzz\n")
+    set t_bad_file to AppRestic.parse_init_options(["--master-key-file", t_key_file])
+    expect t_bad_file.ok to be no
+    files.delete(t_key_file)
+end
+
+test "round16 backup rejects canonical path prefix conflicts"
+    import AppRestic
+    set t_conflict to AppRestic.collect_source_files(["tests/fixtures/r16_prefix_tree", "tests/fixtures/r16_prefix_file/sub"], [])
+    expect t_conflict.ok to be no
+    expect contains(t_conflict.message, "parent of another") to be yes
+    set t_ok to AppRestic.collect_source_files(["tests/fixtures/backup_tree"], [])
+    expect t_ok.ok to be yes
+    expect length(t_ok.entries) to be 2
+end
+
+test "round16 snapshot loader rejects parent-child path conflicts"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r16_prefix_snap").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_backup to AppRestic.backup(t_repo, ["tests/fixtures/backup_tree/a.txt"], {time: 160000, host: "r16"})
+    expect t_backup.ok to be yes
+    set t_file to t_backup.snapshot.files[0]
+    set t_parent_file to {path: "x", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_child_file to {path: "x/y", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_chunk_count to length(t_file.chunks)
+    set t_snap to {version: 1, id: "", parent: nothing, time: 160001, host: "r16", tags: [], paths: ["x", "x/y"], summary: {files: 2, bytes: t_file.size + t_file.size, chunks: t_chunk_count + t_chunk_count, new_chunks: 0, packs: 0}, files: [t_parent_file, t_child_file]}
+    set t_snap_id to AppRestic.snapshot_digest(t_snap)
+    set t_snap.id to t_snap_id
+    set t_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_snap), AppRestic.snapshot_nonce(t_snap_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_snap_id), t_sealed).ok to be yes
+    set t_loaded to AppRestic.load_snapshot(t_repo, t_snap_id)
+    expect t_loaded.ok to be no
+    expect contains(t_loaded.message, "Conflicting restore paths") to be yes
+    set t_restore to AppRestic.restore_snapshot(t_repo, t_snap_id, "tests/fixtures/restore", {})
+    expect t_restore.ok to be no
+    expect contains(t_restore.message, "Conflicting restore paths") to be yes
+    expect files.exists("tests/fixtures/restore/x") to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "round16 snapshot loader handles lone-surrogate JSON and malformed text safely"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r16_malformed_snap").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_ids to []
+    for each t_label in ["surrogate-tag", "surrogate-path", "surrogate-host", "truncated-json"]
+        set t_id to hash.sha256("r16 malformed " + t_label)
+        append("t_ids", t_id)
+    end
+    set t_tag_json to "{\"version\":1,\"id\":\"" + t_ids[0] + "\",\"parent\":null,\"time\":1,\"host\":\"h\",\"tags\":[\"\\ud800\"],\"paths\":[],\"summary\":{\"files\":0,\"bytes\":0,\"chunks\":0,\"new_chunks\":0,\"packs\":0},\"files\":[]}"
+    set t_path_json to "{\"version\":1,\"id\":\"" + t_ids[1] + "\",\"parent\":null,\"time\":1,\"host\":\"h\",\"tags\":[],\"paths\":[\"\\udc00\"],\"summary\":{\"files\":0,\"bytes\":0,\"chunks\":0,\"new_chunks\":0,\"packs\":0},\"files\":[]}"
+    set t_host_json to "{\"version\":1,\"id\":\"" + t_ids[2] + "\",\"parent\":null,\"time\":1,\"host\":\"\\ud800\",\"tags\":[],\"paths\":[],\"summary\":{\"files\":0,\"bytes\":0,\"chunks\":0,\"new_chunks\":0,\"packs\":0},\"files\":[]}"
+    set t_trunc_json to "{\"version\":1,\"id\":\""
+    set t_docs to [t_tag_json, t_path_json, t_host_json, t_trunc_json]
+    set t_i to 0
+    for each t_doc_text in t_docs
+        set t_doc_id to t_ids[t_i]
+        set t_sealed to AppRestic.seal_with_nonce(t_master, t_doc_text, AppRestic.snapshot_nonce(t_doc_id))
+        expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_doc_id), t_sealed).ok to be yes
+        set t_loaded to AppRestic.load_snapshot(t_repo, t_doc_id)
+        expect t_loaded.ok to be no
+        expect t_loaded.snapshot is nothing to be yes
+        expect t_loaded.message is not "" to be yes
+        set t_i to t_i + 1
+    end
+    AppRestic.remove_repo(t_store)
+end

@@ -17,8 +17,9 @@ upstream restic repository format.
 - Repository-keyed HMAC-SHA256 chunk ids and cross-snapshot deduplication.
 - PBKDF2-HMAC-SHA256 password key derivation with a per-repository salt and
   iteration count. Both the CLI `init` path and library `init_repo` require
-  iterations between 100000 and 10000000 (default 100000); production
-  `open_repo` rejects configs below 100000 as `config_corrupt`. Production
+  iterations between 100000 and 600000 (default 600000); production
+  `open_repo` rejects configs below 100000 or above 600000 as
+  `config_corrupt`. Production
   repository APIs (`init_repo`, `open_repo`, `derive_key`) provide no weak-KDF
   escape hatch;
   the isolated test fixture `AppResticTestFixture.derive_key_test` helper
@@ -32,10 +33,13 @@ upstream restic repository format.
 ### Versioned crypto threat model (`app-restic-crypto:v2`)
 
 The token construction and known-answer vectors remain frozen and self-contained;
-the format does not interoperate byte-for-byte with upstream restic. The v2
-boundary raises the production KDF policy to 100,000-10,000,000
-PBKDF2-HMAC-SHA256 iterations (v1's 10,000 floor and 100,000 ceiling were too
-weak/narrow and weak/oversized configs are now rejected). Its threat model is: offline attackers who
+the format does not interoperate byte-for-byte with upstream restic. Container
+format version 1 is explicitly bound to crypto construction
+`app-restic-crypto:v2`; config records carry both `version` and
+`crypto_format`, and every parser rejects mismatched pairs. The v2 boundary
+raises the production KDF policy to 100,000-600,000 PBKDF2-HMAC-SHA256
+iterations with a 600,000 default, and weak/oversized configs fail closed
+before derivation. Its threat model is: offline attackers who
 observe repository ciphertext may attempt bit forgery, truncation, cross-object
 transplant, cross-key decryption, or nonce-reuse keystream recovery, but must
 not be able to forge or decrypt without the master key. Every stored token is
@@ -44,7 +48,7 @@ authenticated encrypt-then-MAC over the effective nonce and ciphertext
 base64, zero nonces, truncated tokens, and cross-key opens; the effective
 stream nonce binds master-key, caller nonce, and plaintext digest so reusing a
 caller nonce with different plaintext never repeats keystream. The KDF requires
-100,000-10,000,000 PBKDF2-HMAC-SHA256 iterations (default 100,000).
+100,000-600,000 PBKDF2-HMAC-SHA256 iterations (default 600,000).
 
 Residual limits accepted for this boundary: the construction is implemented in
 pure Redblue rather than an audited native AEAD or KDF library, has a public
@@ -77,6 +81,13 @@ and hardened KDF floor/ceiling rejection/acceptance.
   staged overwrite fails post-rename verification; staged local and restore
   commits stage, verify, and rename relative to a pinned destination directory
   descriptor.
+- Master-key CLI hardening: `init` rejects raw `--master-key`/`--master-key=`
+  arguments because they expose key material in process argv; use
+  `--master-key-file FILE` (bounded local read, trailing newline stripped,
+  even-length hex required). Backup source collection and snapshot
+  loading/restore reject canonical parent/child path conflicts before reading
+  or writing files, and malformed/lone-surrogate snapshot JSON fails closed
+  with a controlled error.
 - Encrypted, content-addressed pack objects assembled with a bounded
   `--pack-size` buffer in addition to per-chunk objects. `check` and `prune`
   cross-check each pack's decrypted chunk list against its index record, so
@@ -107,10 +118,16 @@ and hardened KDF floor/ceiling rejection/acceptance.
 
 ## Layout
 
-- `src/app-restic.rb` - crypto, chunking, store backends, repository lifecycle,
-  snapshots, CLI, and module API.
-- `modules/AppRestic.rb` and `src/modules/AppRestic.rb` - import links so
-  `import AppRestic` resolves from the project root and from `src/`.
+- `src/app-restic.rb` - thin CLI entrypoint that imports `AppRestic` and
+  dispatches `main_result`; it contains no module definitions.
+- `src/modules/AppRestic.rb` - canonical module implementation (crypto,
+  chunking, store backends, repository lifecycle, snapshots, CLI command
+  dispatch, and module API), guarded by a source-size test.
+- `src/modules/AppResticTables.rb` - generated data-only module holding the
+  large XOR and Unicode lookup tables outside the production module body.
+- `modules/AppRestic.rb`, `modules/AppResticTables.rb`, and
+  `src/modules/AppRestic.rb` - import links/layout so `import AppRestic`
+  resolves from the project root and from `src/` without duplicate definitions.
 - `tests/app-restic_test.rb` - deterministic unit and integration tests.
 - `tests/app-restic_extra_test.rbl` - production-hardening coverage for
   repeated-file/incremental deduplication, integrity-driven repair, snapshot
@@ -165,7 +182,7 @@ supported.
 
 | Command | Description |
 | --- | --- |
-| `init [--iterations N] [--salt HEX] [--master-key HEX] [--created SECONDS]` | Create a repository. |
+| `init [--iterations N] [--salt HEX] [--master-key-file FILE] [--created SECONDS]` | Create a repository. |
 | `backup PATH... [--tag TAG] [--host NAME] [--time SECONDS] [--parent ID] [--exclude TEXT] [--dry-run] [--pack-size BYTES] [--part-size BYTES]` | Snapshot files and directories. Pack size bounds memory; part size controls resumable upload granularity (`0` disables part journaling). |
 | `snapshots` | List snapshots by time. |
 | `ls SNAPSHOT` | List files and sizes in a snapshot. |
@@ -192,7 +209,7 @@ set opened_store to AppRestic.store_open("repo-prefix")
 set initialized to AppRestic.init_repo(opened_store.store, "secret", {
     salt: "00112233445566778899aabbccddeeff",
     master_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    iterations: 100000,
+    iterations: 600000,
     created: 1000
 })
 
@@ -266,8 +283,12 @@ currently exposes no native AEAD, HMAC, PBKDF2, or constant-time comparison
 API. The v2 construction and policy are:
 
 - PBKDF2-HMAC-SHA256 (32-byte derived key) over password and per-repository
-  salt, with production iteration floor `MIN_PRODUCTION_ITERATIONS = 100000`
-  and maximum `10000000`. Production `open_repo` enforces the floor on the
+  salt, with production iteration floor `MIN_PRODUCTION_ITERATIONS = 100000`,
+  default `DEFAULT_ITERATIONS = 600000`, and maximum `MAX_ITERATIONS = 600000`.
+  Config records bind container `version: 1` to
+  `crypto_format: "app-restic-crypto:v2"`; production `open_repo`, config
+  validation, and the isolated fixture parser reject mismatched pairs and
+  enforce the iteration range. Production `open_repo` enforces the floor on the
   config before deriving; only the test-only `AppResticTestFixture.derive_key_test`
   helper or `AppResticTestFixture.open_repo_test` in the test namespace may
   derive/accept weak fixtures, and production repository APIs never call them.
