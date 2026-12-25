@@ -1,0 +1,129 @@
+// Review round 7 hardening coverage: pack/chunker size invariant, mixed and
+// lone-CR line endings through exact fallback and backup/restore, oversized
+// single-line reads, pinned-output rollback helpers, and directory-handle
+// lifecycle cleanup across repeated store_open/remove_repo cycles.
+
+test "round7 mixed LF CRLF and lone-CR files backup restore exactly"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r7_lines").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_mixed_text to "first\r\nsecond\nthird\rfourth\r\nfifth"
+    files.write("tests/restic_r7_mixed.txt", t_mixed_text)
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_r7_mixed.txt"], {time: 71000, host: "round7", min: 64, max: 256, divisor: 64, part_size: 0})
+    expect t_backup.ok to be yes
+    expect AppRestic.check_repo(t_backup.repo).ok to be yes
+    set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be yes
+    expect files.read("tests/fixtures/restore/restic_r7_mixed.txt") to be t_mixed_text
+    files.delete("tests/fixtures/restore/restic_r7_mixed.txt")
+    files.delete("tests/restic_r7_mixed.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "round7 oversized single line is capped without appending and growth fails closed"
+    import AppRestic
+    set t_file to "tests/restic_r7_oversized_line.txt"
+    set t_long to text.pad("", 4096, "x")
+    files.write(t_file, t_long)
+    set t_handle to files.open_lines(t_file)
+    set t_capped to AppRestic.read_handle_text_capped(t_handle, 4096, 512)
+    expect t_capped.ok to be no
+    expect t_capped.reason to be "cap"
+    files.close(t_handle)
+    set t_grow_file to "tests/restic_r7_growth.txt"
+    files.write(t_grow_file, "short\n")
+    set t_grow_handle to files.open_lines(t_grow_file)
+    files.write(t_grow_file, "short\nand much longer second line\n")
+    set t_grown to AppRestic.read_handle_text_capped(t_grow_handle, 6, 4096)
+    expect t_grown.ok to be no
+    expect t_grown.reason to be "changed"
+    files.close(t_grow_handle)
+    expect AppRestic.read_path_text_exact_capped(t_grow_file, 6, 4096).reason to be "changed"
+    expect AppRestic.read_path_text_exact_capped(t_file, 4096, 512).reason to be "cap"
+    files.delete(t_file)
+    files.delete(t_grow_file)
+end
+
+test "round7 chunker maximum is representable inside the sealed pack cap"
+    import AppRestic
+    set t_max_chars to AppRestic.chunk_sealed_token_chars(1048576)
+    expect t_max_chars to be 1398168
+    expect t_max_chars + 512 <= 4194304 to be yes
+    expect AppRestic.chunk_sealed_token_chars(-1) to be -1
+    expect AppRestic.chunk_sealed_token_chars("bad") to be -1
+    expect AppRestic.chunker_pack_invariant_ok({min: 64, max: 1048576, divisor: 1}) to be yes
+    expect AppRestic.chunker_pack_invariant_ok({min: 64, max: 1048576, divisor: 4096}) to be yes
+    expect AppRestic.chunker_pack_invariant_ok({min: 64, max: 2097151, divisor: 1}) to be no
+    expect AppRestic.chunker_pack_invariant_ok({min: 64, max: 128, divisor: "bad"}) to be no
+    expect AppRestic.chunker_pack_invariant_ok(nothing) to be no
+    set t_clamped to AppRestic.normalize_chunker({min: 1, max: 99999999, divisor: 0})
+    expect t_clamped.ok to be yes
+    expect t_clamped.chunker.max to be 1048576
+    expect AppRestic.chunker_pack_invariant_ok(t_clamped.chunker) to be yes
+    set t_bad to AppRestic.normalize_chunker({min: 1048576, max: 2097152, divisor: 1})
+    expect t_bad.ok to be yes
+    expect t_bad.chunker.max to be 1048576
+    set t_max_token to text.pad("", 1000000, "A") + text.pad("", 398168, "A")
+    set t_big_chunk to {id: hash.sha256("round7 max chunk"), size: 1048576, sealed: t_max_token, data: nothing}
+    expect AppRestic.projected_pack_bytes([t_big_chunk]) <= 4194304 to be yes
+    expect AppRestic.projected_pack_bytes(nothing) > 4194304 to be yes
+end
+
+test "round7 rollback helper deletes only matching pinned committed output"
+    import AppRestic
+    set t_file to "tests/restic_r7_rollback.txt"
+    files.write(t_file, "committed payload")
+    set t_rollback to AppRestic.rollback_committed_pinned_output(t_file, "committed payload")
+    expect t_rollback.ok to be yes
+    expect files.exists(t_file) to be no
+    expect AppRestic.rollback_committed_pinned_output(t_file, "committed payload").ok to be yes
+    files.write(t_file, "different payload")
+    set t_mismatch to AppRestic.rollback_committed_pinned_output(t_file, "committed payload")
+    expect t_mismatch.ok to be no
+    expect files.exists(t_file) to be yes
+    expect AppRestic.rollback_committed_pinned_output(t_file, "different payload").ok to be yes
+    expect files.exists(t_file) to be no
+    expect AppRestic.rollback_committed_pinned_output(nothing, "x").ok to be no
+    expect AppRestic.pinned_parent_matches("tests/fixtures", AppRestic.path_real_text("tests/fixtures")) to be yes
+    expect AppRestic.pinned_parent_matches("tests/fixtures", AppRestic.path_real_text("tests")) to be no
+    expect AppRestic.pinned_parent_matches(nothing, "x") to be no
+end
+
+test "round7 store_close and remove_repo release pinned directory descriptors"
+    import AppRestic
+    set t_dir_store to AppRestic.store_open("tests/fixtures").store
+    set t_before_direct to length(AppRestic.live_fd_names())
+    set t_closed to AppRestic.store_close(t_dir_store)
+    expect t_closed.ok to be yes
+    expect t_closed.closed >= 1 to be yes
+    set t_after_direct to length(AppRestic.live_fd_names())
+    expect t_after_direct < t_before_direct to be yes
+    expect AppRestic.store_close(t_dir_store).ok to be yes
+    expect AppRestic.store_close(nothing).ok to be no
+
+    set t_cycle_path to "tests/restic_r7_fd_cycle"
+    set t_seed to AppRestic.store_open(t_cycle_path).store
+    AppRestic.remove_repo(t_seed)
+    set t_baseline to length(AppRestic.live_fd_names())
+    set t_i to 0
+    while t_i < 6
+        set t_s to AppRestic.store_open(t_cycle_path).store
+        expect AppRestic.store_put(t_s, "probe", "x").ok to be yes
+        set t_rm to AppRestic.remove_repo(t_s)
+        expect t_rm.ok to be yes
+        set t_i to t_i + 1
+    end
+    set t_after_cycles to length(AppRestic.live_fd_names())
+    expect t_after_cycles <= t_baseline to be yes
+    // A store used after remove_repo remains path-revalidated and usable.
+    set t_after_remove to AppRestic.store_open(t_cycle_path).store
+    expect AppRestic.store_put(t_after_remove, "probe", "y").ok to be yes
+    expect AppRestic.store_get(t_after_remove, "probe").text to be "y"
+    AppRestic.remove_repo(t_after_remove)
+    if files.exists(t_cycle_path + "-probe") then
+        files.delete(t_cycle_path + "-probe")
+    end
+end

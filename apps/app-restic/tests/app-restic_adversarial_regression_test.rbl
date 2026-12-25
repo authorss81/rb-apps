@@ -320,7 +320,10 @@ test "adversarial pre-auth resource limits and authenticated loaders"
     expect t_many_loaded.code to be "snapshots_corrupt"
     expect contains(t_many_loaded.message, "exceeds") to be yes
 
-    set t_big_pack to AppRestic.parse_pack(t_oversized, "")
+    set t_pack_pad to text.pad("", 900000, "x")
+    set t_huge_pack_text to join([t_pack_pad, t_pack_pad, t_pack_pad, t_pack_pad, t_pack_pad], "")
+    expect length(t_huge_pack_text) > 4194304 to be yes
+    set t_big_pack to AppRestic.parse_pack(t_huge_pack_text, "")
     expect t_big_pack.ok to be no
     expect t_big_pack.code to be "pack_corrupt"
     expect contains(t_big_pack.message, "size") to be yes

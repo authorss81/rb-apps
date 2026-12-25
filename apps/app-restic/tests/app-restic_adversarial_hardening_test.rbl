@@ -29,14 +29,15 @@ test "adversarial library KDF floor requires explicit weak test escape"
     AppRestic.remove_repo(t_store)
 end
 
-test "adversarial mixed line endings fail closed without raw fallback reads"
+test "adversarial mixed line endings use exact bounded fallback and restore raw text"
     import AppRestic
     import AppResticTestFixture
     set t_mixed to "tests/restic_adv_mixed_endings.txt"
-    files.write(t_mixed, "one\r\ntwo\nthree\r\n")
+    set t_mixed_text to "one\r\ntwo\nthree\r\n"
+    files.write(t_mixed, t_mixed_text)
     set t_read to AppRestic.safe_local_read(t_mixed, 100)
-    expect t_read.ok to be no
-    expect t_read.text to be ""
+    expect t_read.ok to be yes
+    expect t_read.text to be t_mixed_text
     set t_capped_mixed to AppRestic.safe_local_read(t_mixed, 5)
     expect t_capped_mixed.ok to be yes
     expect t_capped_mixed.oversized to be yes
@@ -44,10 +45,10 @@ test "adversarial mixed line endings fail closed without raw fallback reads"
     set t_collected to AppRestic.collect_source_files([t_mixed], [])
     expect t_collected.ok to be yes
     set t_source_read to AppRestic.source_read_entry(t_collected.entries[0])
-    expect t_source_read.ok to be no
-    expect t_source_read.text to be ""
+    expect t_source_read.ok to be yes
+    expect t_source_read.text to be t_mixed_text
     set t_handle to files.open_lines(t_mixed)
-    set t_line_read to AppRestic.read_handle_text_capped(t_handle, length(bytes.from_text("one\r\ntwo\nthree\r\n")), 100)
+    set t_line_read to AppRestic.read_handle_text_capped(t_handle, length(bytes.from_text(t_mixed_text)), 100)
     expect t_line_read.ok to be no
     expect t_line_read.reason to be "line-endings"
     expect t_line_read.fallback to be yes

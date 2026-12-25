@@ -1,0 +1,162 @@
+// Review round 6 hardening coverage: bounded-read post/pre-stat regression,
+// malformed local URI rejection and guarded path operations, S3-compatible
+// bucket requirement, nonce reuse domain separation, and no-throw snapshot
+// field validators.
+
+test "round6 byte caps reject concurrent growth and malformed bounds without throwing"
+    import AppRestic
+    import AppResticTestFixture
+    set t_path to "tests/restic_r6_growth.txt"
+    files.write(t_path, "a\r\nb")
+    set t_handle to files.open_lines(t_path)
+    files.write(t_path, "a\r\nb\nc\nd\n")
+    set t_grown to AppRestic.read_handle_text_capped(t_handle, 4, 100)
+    expect t_grown.ok to be no
+    expect t_grown.reason to be "changed"
+    try
+        files.close(t_handle)
+    catch t_close_error
+    end
+    expect AppRestic.read_path_text_exact_capped(t_path, 4, 100).reason to be "changed"
+    expect AppRestic.read_path_text_exact_capped(t_path, 20, 10).reason to be "cap"
+    expect AppRestic.read_path_text_exact_capped(t_path, 10, 100).reason to be "changed"
+    expect AppRestic.read_path_text_exact_capped(nothing, 4, 100).reason to be "invalid"
+
+    set t_mixed to "tests/restic_r6_mixed.txt"
+    files.write(t_mixed, "a\r\nb")
+    set t_exact to AppRestic.read_path_text_exact_capped(t_mixed, 4, 100)
+    expect t_exact.ok to be yes
+    expect t_exact.text to be "a\r\nb"
+    files.write(t_mixed, "a\r\nb\n")
+    set t_mixed_read to AppRestic.read_path_text_exact_capped(t_mixed, 5, 100)
+    expect t_mixed_read.ok to be yes
+    expect t_mixed_read.text to be "a\r\nb\n"
+    files.write(t_mixed, "a\r\nb\nc\rd")
+    set t_mixed_cr to AppRestic.read_path_text_exact_capped(t_mixed, 8, 100)
+    expect t_mixed_cr.ok to be yes
+    expect t_mixed_cr.text to be "a\r\nb\nc\rd"
+    files.delete(t_path)
+    files.delete(t_mixed)
+end
+
+test "round6 local repository URI rejects controls and malformed store key paths"
+    import AppRestic
+    import AppResticTestFixture
+    set t_nul_path to "local:tests/restic_r6" + bytes.text([0]) + "bad"
+    expect AppRestic.store_open(t_nul_path).ok to be no
+    expect AppRestic.store_open("tests/restic_r6\nbad").ok to be no
+    expect AppRestic.store_open("local:tests/restic_r6\u0007bad").ok to be no
+    expect AppRestic.store_open("local:tests/restic_r6\u0085bad").ok to be no
+    expect AppRestic.store_open("local:tests/fixtures/r6_local_ok").ok to be yes
+    expect AppRestic.store_open(nothing).ok to be no
+    expect AppRestic.store_open(123).ok to be no
+
+    expect AppRestic.store_key_path(nothing, "config") to be ""
+    expect AppRestic.store_key_path({kind: "local", root: 123, list_prefix: ""}, "config") to be ""
+    expect AppRestic.store_key_path({kind: "local", root: "../../etc", list_prefix: ""}, "config") to be "../../etc/config"
+    expect AppRestic.store_key_path({kind: "local", root: "tests/bad\u0000root", list_prefix: ""}, "config") to be ""
+    expect AppRestic.store_key_path({kind: "local", root: "tests", list_prefix: ""}, "../escape") to be ""
+    expect AppRestic.store_key_path({kind: "local", root: "tests/restic_r6_prefix", list_prefix: "prefix-"}, "chunk") to be "tests/restic_r6_prefix-chunk"
+end
+
+test "round6 s3+https URI requires a non-empty bucket segment"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppRestic.store_open("s3+https://host").ok to be no
+    expect AppRestic.store_open("s3+https://host/").ok to be no
+    expect AppRestic.store_open("s3+https://host//bucket").ok to be no
+    expect AppRestic.store_open("s3+https://host/./bucket").ok to be no
+    expect AppRestic.store_open("s3+https://host/../bucket").ok to be no
+    expect AppRestic.store_open("s3+https://host/ bucket").ok to be no
+    expect AppRestic.store_open("s3+https://user@host/bucket").ok to be no
+    set t_ok to AppRestic.store_open("s3+https://s3.example.com/bucket")
+    expect t_ok.ok to be yes
+    expect t_ok.store.kind to be "remote"
+end
+
+test "round6 nonce derivation separates reused base nonces across plaintexts"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_a to AppRestic.seal_with_nonce(t_master, "first plaintext", t_nonce)
+    set t_b to AppRestic.seal_with_nonce(t_master, "second plaintext", t_nonce)
+    expect t_a is not t_b to be yes
+    expect AppRestic.open(t_master, t_a).ok to be yes
+    expect AppRestic.open(t_master, t_a).value to be "first plaintext"
+    expect AppRestic.open(t_master, t_b).ok to be yes
+    expect AppRestic.open(t_master, t_b).value to be "second plaintext"
+    set t_raw_a to base64.decode(t_a)
+    set t_raw_b to base64.decode(t_b)
+    expect AppRestic.byte_slice(t_raw_a, 0, 16) is not AppRestic.byte_slice(t_raw_b, 0, 16) to be yes
+    expect AppRestic.seal_with_nonce(t_master, "first plaintext", t_nonce) to be t_a
+    set t_same to AppRestic.seal_with_nonce(t_master, "first plaintext", t_nonce)
+    set t_raw_same to base64.decode(t_same)
+    expect AppRestic.byte_slice(t_raw_same, 0, 16) to be AppRestic.byte_slice(t_raw_a, 0, 16)
+    expect AppRestic.valid_nonce_hex(AppRestic.derive_seal_nonce(t_master, t_nonce, bytes.from_text("first plaintext"))) to be yes
+    expect AppRestic.derive_seal_nonce(t_master, "00000000000000000000000000000000", bytes.from_text("x")) to be ""
+    expect AppRestic.derive_seal_nonce(t_master, t_nonce, "bad") to be ""
+end
+
+test "round6 snapshot validators fail closed without throwing on malformed values"
+    import AppRestic
+    set t_long to text.pad("", 5000, "a")
+    expect AppRestic.valid_snapshot_path_text(t_long) to be no
+    expect AppRestic.valid_snapshot_path_text("dir/bad\u0000name") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/bad\u202ename") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/caf\u00e9") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/ok.txt") to be yes
+    expect AppRestic.valid_snapshot_path_text(nothing) to be no
+    expect AppRestic.valid_snapshot_text_field("host", "bad", no) to be no
+    expect AppRestic.valid_snapshot_text_field("host", -1, no) to be no
+    expect AppRestic.valid_snapshot_text_field("host", 1024, no) to be yes
+    expect AppRestic.valid_snapshot_text_field("bad\u0000host", 1024, no) to be no
+    expect AppRestic.valid_snapshot_text_field(text.pad("", 1025, "x"), 1024, no) to be no
+    expect AppRestic.valid_snapshot_text_field("", 1024, no) to be no
+    expect AppRestic.valid_snapshot_text_field("", 1024, yes) to be yes
+    expect AppRestic.valid_snapshot_text_field(nothing, 1024, yes) to be no
+end
+
+test "round6 malformed hmac keys and new object identity helpers fail closed"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_other_master to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    expect AppRestic.hmac_pads(123).ok to be no
+    expect AppRestic.hmac_pads([256]).ok to be no
+    expect AppRestic.hmac_pads("").ok to be yes
+    expect AppRestic.hmac_bytes(123, "payload") to be []
+    expect AppRestic.hmac_hex(123, "payload") to be ""
+    expect AppRestic.hmac_bytes("", "payload") is not [] to be yes
+
+    set t_data to bytes.from_text("identity bound payload")
+    set t_id_a to AppRestic.derive_chunk_id(t_master, t_data)
+    set t_id_b to AppRestic.derive_chunk_id(t_master, t_data)
+    expect AppRestic.is_hex_string(t_id_a) to be yes
+    expect length(t_id_a) to be 64
+    expect t_id_a to be t_id_b
+    expect AppRestic.derive_chunk_id(t_master, bytes.from_text("different")) is not t_id_a to be yes
+    expect AppRestic.derive_chunk_id(t_other_master, t_data) is not t_id_a to be yes
+    expect AppRestic.derive_chunk_id("bad", t_data) to be ""
+    expect AppRestic.derive_chunk_id(t_master, "bad") to be ""
+
+    expect AppRestic.auth_tag_bound([256], [0], [1], "id") to be []
+    expect AppRestic.auth_tag_bound([], [0], [1], "") to be []
+    expect AppRestic.auth_tag_bound([], [0], [1], "id") is not [] to be yes
+    expect AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "") to be ""
+    expect AppRestic.seal_object_bytes_with_nonce("bad", t_data, t_nonce, "chunk:a") to be ""
+    expect AppRestic.seal_object_bytes_with_nonce(t_master, "bad", t_nonce, "chunk:a") to be ""
+    set t_token_a to AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a")
+    expect t_token_a is not "" to be yes
+    expect AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a") to be t_token_a
+    set t_open_a to AppRestic.open_object_bytes(t_master, t_token_a, "chunk:a")
+    expect t_open_a.ok to be yes
+    expect t_open_a.value to be t_data
+    set t_cross to AppRestic.open_object_bytes(t_master, t_token_a, "chunk:b")
+    expect t_cross.ok to be no
+    expect contains(t_cross.error, "authentication") to be yes
+    expect AppRestic.open_object_bytes(t_other_master, t_token_a, "chunk:a").ok to be no
+    expect AppRestic.open_object_bytes(t_master, t_token_a, "").ok to be no
+    expect AppRestic.open_object_bytes(t_master, "not-base64", "chunk:a").ok to be no
+    expect AppRestic.open_object_bytes(t_master, "AAAA", "chunk:a").ok to be no
+end

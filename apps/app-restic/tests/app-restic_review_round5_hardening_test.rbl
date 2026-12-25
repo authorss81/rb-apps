@@ -162,7 +162,9 @@ test "round5 mixed and ambiguous endings read raw exactly while empty lines stay
 
     set t_mixed to "tests/restic_r5_mixed.txt"
     files.write(t_mixed, "a\r\nb\nc\n")
-    expect AppRestic.safe_local_read(t_mixed, 100).ok to be no
+    set t_mixed_read to AppRestic.safe_local_read(t_mixed, 100)
+    expect t_mixed_read.ok to be yes
+    expect t_mixed_read.text to be "a\r\nb\nc\n"
     files.delete(t_mixed)
 
     set t_empty to "tests/restic_r5_empty_lines.txt"
