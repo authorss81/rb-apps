@@ -1,0 +1,252 @@
+// Slice 2 requeued edge hardening: malformed-validator entries, collision-safe
+// explicit ids, multigraph topology/diff, SVG escaping, CLI failure paths, and
+// failure-safe persistence without leaving temporary siblings behind.
+
+test "validate_document reports non-record entries without rejecting empty docs"
+    import VectorCanvas
+    set doc to {
+        title: "Mixed",
+        nodes: [nothing, {id: "a", label: "A", x: 0, y: 0, width: 7, height: 3}],
+        edges: [nothing, {id: "e1", source: "", target: "a", label: ""}]
+    }
+    set joined to text.join(VectorCanvas.validate_document(doc), " | ")
+    expect contains(joined, "node entry is not a record") to be yes
+    expect contains(joined, "edge entry is not a record") to be yes
+    expect contains(joined, "empty endpoint") to be yes
+    // Empty/missing lists remain the documented empty valid document shape.
+    expect VectorCanvas.validate_document({}) to be []
+    set many to {nodes: [], edges: []}
+    set bad_nodes to []
+    set i to 0
+    while i < 130
+        set bad_nodes to push(bad_nodes, nothing)
+        set i to i + 1
+    end
+    set many.nodes to bad_nodes
+    set capped to VectorCanvas.validate_document(many)
+    expect length(capped) <= 100 to be yes
+    expect capped[99] to be "additional issues suppressed"
+end
+
+test "parse_report handles duplicate size directives and explicit empty labels"
+    import VectorCanvas
+    set source to "title Sizes\nsize a 12 5\nsize a 99999 0\nsize ghost 10 4\nsize a bad 2\nnode a 0 0 \\e\nnode b -9999999999 0 B\nedge a b\n"
+    set report to VectorCanvas.parse_report(source)
+    expect report.error to be ""
+    set node_a to report.doc.nodes[0]
+    expect node_a.label to be ""
+    expect node_a.width to be 4096
+    expect node_a.height to be 3
+    expect report.doc.nodes[1].x to be -1000000
+    set joined to text.join(report.warnings, " | ")
+    expect contains(joined, "repeated size directive") to be yes
+    expect contains(joined, "unknown node ghost") to be yes
+    expect contains(joined, "size needs whole-number") to be yes
+    // Explicit empty labels survive serialization and reparse unchanged.
+    set reparsed to VectorCanvas.parse_report(VectorCanvas.serialize(report.doc))
+    expect reparsed.doc.nodes[0].label to be ""
+    expect length(reparsed.doc.edges) to be 1
+end
+
+test "explicit node ids reject truncation collisions and identity swaps"
+    import VectorCanvas
+    set long_id to text.pad("", 64, "a")
+    set doc to VectorCanvas.new_document("Ids")
+    set doc to VectorCanvas.add_node_id(doc, long_id, "Original", 0, 0)
+    expect length(doc.nodes) to be 1
+    set collided to VectorCanvas.add_node_id(doc, long_id + "B", "Overwrite", 50, 50)
+    expect length(collided.nodes) to be 1
+    expect collided.nodes[0].label to be "Original"
+    expect collided.nodes[0].x to be 0
+    set replaced to VectorCanvas.add_node_id(doc, long_id, "Replaced", 25, 10)
+    expect length(replaced.nodes) to be 1
+    expect replaced.nodes[0].label to be "Replaced"
+    expect replaced.nodes[0].x to be 25
+    set swapped to VectorCanvas.replace_node(replaced, long_id, {id: "other", label: "X", x: 0, y: 0, width: 7, height: 3})
+    expect swapped.nodes[0].id to be long_id
+    expect swapped.nodes[0].label to be "Replaced"
+    set moved to VectorCanvas.move_node_by(replaced, long_id, "-99999999999999999999", "not-a-number")
+    expect moved.nodes[0].x to be -999975
+    expect moved.nodes[0].y to be 10
+    set resized to VectorCanvas.resize_node(moved, long_id, 5.9, "bad")
+    expect resized.nodes[0].width to be 7
+    expect resized.nodes[0].height to be 3
+end
+
+test "parallel edges topo cycles and edge cleanup stay deterministic"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Graph")
+    for each id in ["a", "b", "c", "d"]
+        set doc to VectorCanvas.add_node_id(doc, id, id, 0, 0)
+    end
+    set doc to VectorCanvas.connect(doc, "a", "b", "")
+    set doc to VectorCanvas.connect(doc, "a", "b", "")
+    set doc to VectorCanvas.connect(doc, "b", "c", "")
+    set doc to VectorCanvas.connect(doc, "c", "b", "")
+    set doc to VectorCanvas.connect(doc, "c", "d", "")
+    expect VectorCanvas.neighbors(doc, "a") to be ["b"]
+    expect VectorCanvas.neighbors(doc, "b") to be ["a", "c"]
+    set topo to VectorCanvas.topological_order(doc)
+    expect topo.ok to be no
+    expect contains(topo.cycle, "b") to be yes
+    expect contains(topo.cycle, "c") to be yes
+    expect contains(topo.cycle, "d") to be no
+    set looped to VectorCanvas.connect(doc, "a", "a", "loop")
+    set stats to VectorCanvas.stats_document(looped)
+    expect contains(stats, "self-loops: 1") to be yes
+    set removed to VectorCanvas.remove_node(looped, "b")
+    expect VectorCanvas.find_node(removed, "b") is nothing to be yes
+    expect length(removed.edges) to be 2
+    expect removed.edges[0].id to be "e5"
+    expect length(VectorCanvas.connect(removed, "a", "ghost", "").edges) to be 2
+    expect length(VectorCanvas.disconnect(removed, "missing").edges) to be 2
+end
+
+test "diff_documents treats edges as multisets and reports title changes"
+    import VectorCanvas
+    set left to VectorCanvas.new_document("Left")
+    set left to VectorCanvas.add_node_id(left, "a", "A", 0, 0)
+    set left to VectorCanvas.add_node_id(left, "b", "B", 20, 0)
+    set left to VectorCanvas.add_node_id(left, "c", "C", 40, 0)
+    set left to VectorCanvas.connect(left, "a", "b", "go")
+    set left to VectorCanvas.connect(left, "a", "b", "go")
+    set left to VectorCanvas.connect(left, "b", "c", "")
+    set right to VectorCanvas.new_document("Right")
+    set right to VectorCanvas.add_node_id(right, "a", "A", 0, 0)
+    set right to VectorCanvas.add_node_id(right, "b", "B", 20, 0)
+    set right to VectorCanvas.add_node_id(right, "c", "C", 40, 0)
+    set right to VectorCanvas.connect(right, "a", "b", "go")
+    set right to VectorCanvas.connect(right, "b", "c", "")
+    set diff to VectorCanvas.diff_documents(left, right)
+    expect diff.ok to be yes
+    expect diff.changes to be 2
+    expect diff.removed_edges to be 1
+    expect diff.added_edges to be 0
+    expect diff.added_nodes to be 0
+    expect diff.removed_nodes to be 0
+    expect diff.changed_nodes to be 0
+    expect diff.truncated to be no
+    expect VectorCanvas.diff_documents(left, left).changes to be 0
+    expect VectorCanvas.diff_documents(nothing, right).ok to be yes
+end
+
+test "render and svg escape hostile labels and clamp coordinates"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Escape")
+    set doc to VectorCanvas.add_node_id(doc, "a", "<tag> & \"q\" 'x'", 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "b", "B", 30, 0)
+    set doc to VectorCanvas.connect(doc, "a", "b", "a<b&c")
+    set svg to VectorCanvas.to_svg(doc)
+    expect contains(svg, "<svg") to be yes
+    expect contains(svg, "&lt;tag&gt; &amp; &quot;q&quot; &apos;x&apos;") to be yes
+    expect contains(svg, "a&lt;b&amp;c") to be yes
+    expect contains(svg, "<tag>") to be no
+    set ascii to VectorCanvas.render_ascii(doc)
+    expect is_text(ascii) to be yes
+    expect contains(ascii, "tag") to be yes
+    expect VectorCanvas.svg_point({x: 1e300, y: -1e300}, 0, 0) to be "40000000,-40000000"
+    expect VectorCanvas.svg_point({x: "bad", y: 0}, 0, 0) to be "0,0"
+    expect VectorCanvas.escape_xml("a" + bytes.text([27]) + "b") to be "ab"
+    expect VectorCanvas.to_svg("bad") to be ""
+    expect VectorCanvas.render_ascii({title: "Bad", nodes: "not-a-list", edges: []}) to be ""
+end
+
+test "snapshot selectors ignore malformed entries and reject bad shapes"
+    import VectorCanvas
+    set entries to [nothing, {path: ""}, {path: "one.bak.1-000000002"}, {path: "two.bak.2-000000003"}, {}]
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "latest").path to be "two.bak.2-000000003"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "OLDEST").path to be "one.bak.1-000000002"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "0").path to be "one.bak.1-000000002"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "1").path to be "two.bak.2-000000003"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "-1") is nothing to be yes
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "two.bak.2-000000003").path to be "two.bak.2-000000003"
+    expect VectorCanvas.vc_select_snapshot_entry([], "latest") is nothing to be yes
+    expect VectorCanvas.vc_select_snapshot_entry("bad", "latest") is nothing to be yes
+    expect VectorCanvas.vc_snapshot_rest_valid("1-2") to be yes
+    expect VectorCanvas.vc_snapshot_rest_valid("1-2-3") to be yes
+    expect VectorCanvas.vc_snapshot_rest_valid("1-2-3-4") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1-x") to be no
+    expect VectorCanvas.resolve_snapshot("", "latest") to be ""
+    expect VectorCanvas.list_snapshots("") to be []
+end
+
+test "CLI rejects malformed invocations without mutating files"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set path to "tests/.vc29_cli_" + suffix + ".txt"
+    try
+        expect VectorCanvas.run([]).error to be "No command given."
+        expect VectorCanvas.run(nothing).error to be "No command given."
+        expect VectorCanvas.run(["--"]).error to be "No command given."
+        expect VectorCanvas.run(["--", 5]).ok to be no
+        expect VectorCanvas.run(["RENDER"]).error to be "render needs a file path."
+        expect VectorCanvas.run(["add", path]).error to be "add needs <file> <label> <x> <y>."
+        expect VectorCanvas.run(["snapshot", path, "many"]).error to be "snapshot needs a whole-number keep count."
+        expect VectorCanvas.run(["unknown-command"]).error to be "Unknown command: unknown-command"
+        set help to VectorCanvas.run(["help", "not-a-command"])
+        expect help.ok to be yes
+        expect contains(help.output, "Usage:") to be yes
+        expect VectorCanvas.run(["init", path, "Cli"]).ok to be yes
+        expect VectorCanvas.run(["svg", path, path]).ok to be no
+        expect files.read(path) to be "title Cli"
+        expect VectorCanvas.run(["title", path]).error to be "title needs <file> <new title>."
+        expect VectorCanvas.run(["clear", path]).ok to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc29_cli_" + suffix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "persistence failure paths leave source and destination intact"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set source to "tests/.vc29_src_" + suffix + ".txt"
+    try
+        set doc to VectorCanvas.new_document("Persist")
+        set doc to VectorCanvas.add_node(doc, "Keep", 0, 0)
+        expect VectorCanvas.save_document(source, doc).ok to be yes
+        set before to files.read(source)
+        set target_dir to "tests/fixtures/hardening/realdir"
+        set copied to VectorCanvas.copy_document(source, target_dir)
+        expect copied.ok to be no
+        expect files.read(source) to be before
+        set loaded_dir to VectorCanvas.load_document(target_dir)
+        expect loaded_dir.ok to be no
+        expect loaded_dir.kind to be "io"
+        expect VectorCanvas.save_document(target_dir, doc).ok to be no
+        set missing to VectorCanvas.load_document("tests/.vc29_missing_" + suffix + ".txt")
+        expect missing.ok to be no
+        expect missing.kind to be "missing"
+        expect VectorCanvas.serialize(nothing) is not "" to be yes
+        expect VectorCanvas.document_digest(nothing) is not "" to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc29_src_" + suffix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "string and numeric helpers handle boundary arguments safely"
+    import VectorCanvas
+    expect VectorCanvas.join_range(["a", "b", "c"], -5, 100) to be "a b c"
+    expect VectorCanvas.join_range(["a", "b", "c"], 0, 0) to be ""
+    expect VectorCanvas.join_range(["a", "b"], "bad", 2) to be ""
+    expect VectorCanvas.trim_right("abc   ") to be "abc"
+    expect VectorCanvas.trim_right("abc\t") to be "abc\t"
+    expect VectorCanvas.trim_right(nothing) to be "nothing"
+    expect VectorCanvas.split_ws("a\tb\r\nc") to be ["a", "b", "c"]
+    expect VectorCanvas.list_without_last([]) to be []
+    expect VectorCanvas.list_without_last("bad") to be []
+    expect VectorCanvas.pad_left_text("x", 5, "") to be "0000x"
+    expect VectorCanvas.pad_left_text("x", "bad", "0") to be "x"
+    expect VectorCanvas.digest_hex8(-5) to be "00000000"
+    expect VectorCanvas.vc_range_table_contains(nothing, 0) to be no
+    expect VectorCanvas.vc_range_table_contains([10, 20], "bad") to be no
+    expect VectorCanvas.center_text("中", 1) to be " "
+    expect VectorCanvas.vc_cli_diagnostic("ok" + bytes.text([10]) + "line") to be "ok line"
+end

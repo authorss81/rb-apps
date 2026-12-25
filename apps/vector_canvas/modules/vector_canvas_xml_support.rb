@@ -5,6 +5,40 @@
 // validated through structure instead of raw substrings.
 module VectorCanvasXmlSupport
 
+    constant MAX_XML_CHECK_CHARS to 1048576
+    constant MAX_XML_CHECK_BYTES to 1048576
+
+    to xc_text_within_budget(value)
+        if not is_text(value) then
+            give back no
+        end
+        if length(value) > MAX_XML_CHECK_CHARS then
+            give back no
+        end
+        set xcb_n to length(value)
+        set xcb_off to 0
+        set xcb_used to 0
+        while xcb_off < xcb_n
+            set xcb_take to 4096
+            if xcb_off + xcb_take > xcb_n then
+                set xcb_take to xcb_n - xcb_off
+            end
+            set xcb_chunk to text.slice(value, xcb_off, xcb_take)
+            set xcb_bytes to []
+            try
+                set xcb_bytes to bytes.from_text(xcb_chunk)
+            catch xcb_encode_error
+                give back no
+            end
+            set xcb_used to xcb_used + length(xcb_bytes)
+            if xcb_used > MAX_XML_CHECK_BYTES then
+                give back no
+            end
+            set xcb_off to xcb_off + xcb_take
+        end
+        give back yes
+    end
+
     to xc_name_char(ch)
         if not is_text(ch) or length(ch) is not 1 then
             give back no
@@ -44,7 +78,10 @@ module VectorCanvasXmlSupport
 
     to xc_read_name(text_value, start_index)
         set xri to start_index
-        while xri < length(text_value) and xc_name_char(text.slice(text_value, xri, 1)) is yes
+        while xri < length(text_value)
+            if xc_name_char(text.slice(text_value, xri, 1)) is no then
+                break
+            end
             set xri to xri + 1
         end
         give back {name: text.slice(text_value, start_index, xri - start_index), next: xri}
@@ -71,19 +108,113 @@ module VectorCanvasXmlSupport
         give back xh_idx
     end
 
-    to xc_encode_codepoint(cp)
-        if cp < 0 or cp > 1114111 then
-            give back nothing
-        end
-        if (cp >= 55296 and cp <= 57343) then
-            give back nothing
+    // XML 1.0 character validity plus the application's full noncharacter and
+    // control exclusion set (C0, DEL, C1, surrogates, FDD0-FDEF and every
+    // plane's FFFE/FFFF).
+    to xc_xml_codepoint_valid(cp)
+        if not is_number(cp) then
+            give back no
         end
         if cp is 9 or cp is 10 or cp is 13 then
-            // allowed control characters
-        else if cp < 32 then
+            give back yes
+        end
+        if cp < 32 then
+            give back no
+        end
+        if cp >= 127 and cp <= 159 then
+            give back no
+        end
+        if cp >= 55296 and cp <= 57343 then
+            give back no
+        end
+        if cp > 1114111 then
+            give back no
+        end
+        if cp >= 64976 and cp <= 65007 then
+            give back no
+        end
+        set xv_low to cp % 65536
+        if xv_low is 65534 or xv_low is 65535 then
+            give back no
+        end
+        give back yes
+    end
+
+    to xc_codepoint_of_char(ch)
+        if not is_text(ch) or length(ch) is not 1 then
+            give back -1
+        end
+        set xcp_raw to []
+        try
+            set xcp_raw to bytes.from_text(to_text(ch))
+        catch xcp_encode_error
+            give back -1
+        end
+        set xcp_n to length(xcp_raw)
+        if xcp_n < 1 or xcp_n > 4 then
+            give back -1
+        end
+        set xcp_b0 to xcp_raw[0]
+        if xcp_n is 1 then
+            if xcp_b0 <= 127 then
+                give back xcp_b0
+            end
+            give back -1
+        end
+        set xcp_i to 1
+        while xcp_i < xcp_n
+            if xcp_raw[xcp_i] < 128 or xcp_raw[xcp_i] > 191 then
+                give back -1
+            end
+            set xcp_i to xcp_i + 1
+        end
+        if xcp_n is 2 then
+            if xcp_b0 < 194 or xcp_b0 > 223 then
+                give back -1
+            end
+            give back (xcp_b0 % 32) * 64 + (xcp_raw[1] % 64)
+        end
+        if xcp_n is 3 then
+            if xcp_b0 < 224 or xcp_b0 > 239 then
+                give back -1
+            end
+            set xcp_cp to (xcp_b0 % 16) * 4096 + (xcp_raw[1] % 64) * 64 + (xcp_raw[2] % 64)
+            if xcp_cp < 2048 or (xcp_cp >= 55296 and xcp_cp <= 57343) then
+                give back -1
+            end
+            give back xcp_cp
+        end
+        if xcp_b0 < 240 or xcp_b0 > 244 then
+            give back -1
+        end
+        set xcp_cp to (xcp_b0 % 8) * 262144 + (xcp_raw[1] % 64) * 4096 + (xcp_raw[2] % 64) * 64 + (xcp_raw[3] % 64)
+        if xcp_cp < 65536 or xcp_cp > 1114111 then
+            give back -1
+        end
+        give back xcp_cp
+    end
+
+    to xc_text_chars_valid(raw)
+        if not is_text(raw) then
+            give back no
+        end
+        set xcv_i to 0
+        while xcv_i < length(raw)
+            set xcv_ch to text.slice(raw, xcv_i, 1)
+            set xcv_cp to xc_codepoint_of_char(xcv_ch)
+            if xcv_cp < 0 or xc_xml_codepoint_valid(xcv_cp) is no then
+                give back no
+            end
+            set xcv_i to xcv_i + 1
+        end
+        give back yes
+    end
+
+    to xc_encode_codepoint(cp)
+        if not is_number(cp) or cp < 0 or cp > 1114111 then
             give back nothing
         end
-        if cp is 65534 or cp is 65535 then
+        if xc_xml_codepoint_valid(cp) is no then
             give back nothing
         end
         set xe_bytes to []
@@ -180,6 +311,10 @@ module VectorCanvasXmlSupport
                 end
                 set xd_i to xd_i + xd_semi + 1
             else
+                set xd_cp to xc_codepoint_of_char(xd_ch)
+                if xd_cp < 0 or xc_xml_codepoint_valid(xd_cp) is no then
+                    give back {ok: no, text: "", error: "invalid XML character"}
+                end
                 append("xd_out", xd_ch)
                 set xd_i to xd_i + 1
             end
@@ -200,6 +335,9 @@ module VectorCanvasXmlSupport
         if not is_text(markup) or markup is "" then
             give back {ok: no, error: "empty markup", root: "", texts: [], attrs: []}
         end
+        if xc_text_within_budget(markup) is no then
+            give back {ok: no, error: "markup exceeds size limit", root: "", texts: [], attrs: []}
+        end
         set xc_n to length(markup)
         if starts_with(markup, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>") is no then
             give back {ok: no, error: "missing or malformed XML declaration", root: "", texts: [], attrs: []}
@@ -219,6 +357,13 @@ module VectorCanvasXmlSupport
                     if xc_close is nothing then
                         give back {ok: no, error: "unterminated comment", root: xc_root, texts: xc_texts, attrs: xc_attrs}
                     end
+                    set xc_comment to text.slice(markup, xc_i + 4, xc_close)
+                    if contains(xc_comment, "--") is yes or ends_with(xc_comment, "-") is yes then
+                        give back {ok: no, error: "malformed XML comment", root: xc_root, texts: xc_texts, attrs: xc_attrs}
+                    end
+                    if xc_text_chars_valid(xc_comment) is no then
+                        give back {ok: no, error: "invalid XML character in comment", root: xc_root, texts: xc_texts, attrs: xc_attrs}
+                    end
                     set xc_i to xc_i + 4 + xc_close + 3
                 else if starts_with(xc_rest, "<![CDATA[") is yes then
                     set xc_close to text.index_of(text.slice(markup, xc_i + 9, xc_n - xc_i - 9), "]]>")
@@ -228,12 +373,34 @@ module VectorCanvasXmlSupport
                     if length(xc_stack) is 0 then
                         give back {ok: no, error: "CDATA outside root", root: xc_root, texts: xc_texts, attrs: xc_attrs}
                     end
-                    append("xc_texts", text.slice(markup, xc_i + 9, xc_close))
+                    set xc_cdata to text.slice(markup, xc_i + 9, xc_close)
+                    if xc_text_chars_valid(xc_cdata) is no then
+                        give back {ok: no, error: "invalid XML character in CDATA", root: xc_root, texts: xc_texts, attrs: xc_attrs}
+                    end
+                    append("xc_texts", xc_cdata)
                     set xc_i to xc_i + 9 + xc_close + 3
                 else if starts_with(xc_rest, "<?") is yes then
                     set xc_close to text.index_of(text.slice(markup, xc_i + 2, xc_n - xc_i - 2), "?>")
                     if xc_close is nothing then
                         give back {ok: no, error: "unterminated processing instruction", root: xc_root, texts: xc_texts, attrs: xc_attrs}
+                    end
+                    set xc_pi_inner to text.slice(markup, xc_i + 2, xc_close)
+                    if xc_text_chars_valid(xc_pi_inner) is no then
+                        give back {ok: no, error: "invalid XML character in processing instruction", root: xc_root, texts: xc_texts, attrs: xc_attrs}
+                    end
+                    set xc_pi_name_res to xc_read_name(xc_pi_inner, 0)
+                    set xc_pi_name to xc_pi_name_res.name
+                    if xc_valid_name(xc_pi_name) is no then
+                        give back {ok: no, error: "invalid processing instruction target", root: xc_root, texts: xc_texts, attrs: xc_attrs}
+                    end
+                    if lowercase(xc_pi_name) is "xml" then
+                        give back {ok: no, error: "misplaced XML declaration", root: xc_root, texts: xc_texts, attrs: xc_attrs}
+                    end
+                    if xc_pi_name_res.next < length(xc_pi_inner) then
+                        set xc_pi_sep to text.slice(xc_pi_inner, xc_pi_name_res.next, 1)
+                        if xc_pi_sep is not " " and xc_pi_sep is not "\t" and xc_pi_sep is not "\r" and xc_pi_sep is not "\n" then
+                            give back {ok: no, error: "malformed processing instruction", root: xc_root, texts: xc_texts, attrs: xc_attrs}
+                        end
                     end
                     set xc_i to xc_i + 2 + xc_close + 2
                 else if starts_with(xc_rest, "</") is yes then
@@ -333,6 +500,9 @@ module VectorCanvasXmlSupport
                 else
                     set xc_raw_text to text.slice(markup, xc_i, xc_next_lt)
                     set xc_i to xc_i + xc_next_lt
+                end
+                if contains(xc_raw_text, "]]>") is yes then
+                    give back {ok: no, error: "raw ']]>' in XML character data", root: xc_root, texts: xc_texts, attrs: xc_attrs}
                 end
                 set xc_decoded_text to xc_decode_entities(xc_raw_text)
                 if xc_decoded_text.ok is no then

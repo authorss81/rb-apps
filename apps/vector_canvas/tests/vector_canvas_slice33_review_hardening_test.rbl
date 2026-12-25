@@ -1,0 +1,236 @@
+// Vector Canvas slice 33 review hardening: atomic/exclusive bodies and lock
+// documents reject non-text and oversized input, all public path helpers use
+// bounded exception-isolated normalization, temp-path swaps and post-rename
+// mismatches are handled fail-closed, SVG edge labels clamp coordinates, writer
+// identity rejects spoofed/case-variant paths, and token comparisons are
+// constant-time.
+
+test "atomic and exclusive writers reject container record and oversized bodies"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set dest to "tests/.vc33_body_" + suffix + ".txt"
+    set exclusive_dest to "tests/.vc33_excl_" + suffix + ".txt"
+    try
+        set block to text.pad("", 10000, "x")
+        set blocks to []
+        set bi to 0
+        while bi < 840
+            set blocks to push(blocks, block)
+            set bi to bi + 1
+        end
+        set huge to text.join(blocks, "")
+        set container to ["body"]
+        set record_body to {text: "body"}
+        set list_result to VectorCanvas.write_text_atomic(dest, container)
+        expect list_result.ok to be no
+        expect contains(list_result.error, "content must be text") to be yes
+        expect files.exists(dest) to be no
+        expect VectorCanvas.write_text_atomic(dest, record_body).ok to be no
+        expect contains(VectorCanvas.write_text_atomic(dest, record_body).error, "content must be text") to be yes
+        expect VectorCanvas.write_text_atomic(dest, huge).ok to be no
+        expect files.exists(dest) to be no
+        set excl_container to VectorCanvas.vc_write_text_exclusive(exclusive_dest, container)
+        expect excl_container.ok to be no
+        expect excl_container.conflict to be no
+        expect contains(excl_container.error, "content must be text") to be yes
+        expect VectorCanvas.vc_write_text_exclusive(exclusive_dest, record_body).ok to be no
+        expect VectorCanvas.vc_write_text_exclusive(exclusive_dest, huge).ok to be no
+        expect files.exists(exclusive_dest) to be no
+        expect VectorCanvas.vc_text_to_bytes_safe([]) to be []
+        expect VectorCanvas.vc_text_to_bytes_safe({x: "y"}) to be []
+        expect VectorCanvas.vc_text_to_bytes_safe(nothing) to be []
+        expect VectorCanvas.vc_text_to_bytes_safe("ok") to be [111, 107]
+        // Scalar bodies remain supported via bounded conversion.
+        expect VectorCanvas.write_text_atomic(dest, 42).ok to be yes
+        expect files.read(dest) to be "42"
+        expect VectorCanvas.vc_write_text_exclusive(exclusive_dest, 7).ok to be yes
+        expect files.read(exclusive_dest) to be "7"
+    finally
+        VectorCanvas.vc_remove_quiet(dest)
+        VectorCanvas.vc_remove_quiet(exclusive_dest)
+    end
+end
+
+test "lock payload documents remain bounded and preserve nothing regression"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    set okay to VectorCanvas.vc_make_lock_payload(pid, "s33", "tests/.vc33_lock.txt")
+    expect okay is not nothing to be yes
+    expect okay.document to be "tests/.vc33_lock.txt"
+    expect VectorCanvas.vc_lock_owner_valid(okay) to be yes
+    set none_doc to VectorCanvas.vc_make_lock_payload(0, "s33-none", nothing)
+    expect none_doc is not nothing to be yes
+    expect none_doc.document to be "nothing"
+    expect none_doc.proc_start to be ""
+    expect VectorCanvas.vc_make_lock_payload(pid, "s33-list", ["tests/x"]) is nothing to be yes
+    expect VectorCanvas.vc_make_lock_payload(pid, "s33-rec", {document: "tests/x"}) is nothing to be yes
+    expect VectorCanvas.vc_make_lock_payload(pid, "s33-big", text.pad("", 4097, "x")) is nothing to be yes
+    set max_doc to VectorCanvas.vc_make_lock_payload(pid, "s33-max", text.pad("", 4096, "x"))
+    expect max_doc is not nothing to be yes
+    expect length(max_doc.document) to be 4096
+end
+
+test "public path helpers fail closed on oversized malformed NUL and non-text input"
+    import VectorCanvas
+    set huge to text.pad("", 4097, "a")
+    set nul_path to "tests/a" + bytes.text([0]) + "b"
+    for each candidate in [huge, nul_path]
+        expect VectorCanvas.vc_lock_document_path(candidate) to be ""
+        expect VectorCanvas.vc_remove_quiet(candidate) is nothing to be yes
+        expect VectorCanvas.vc_path_is_forbidden_input(candidate) to be yes
+        expect VectorCanvas.vc_path_is_special_device(candidate) to be yes
+        expect VectorCanvas.vc_same_path(candidate, "tests") to be no
+        expect VectorCanvas.vc_abs_lexical_path(candidate) to be ""
+        expect VectorCanvas.vc_app_path_matches(candidate) to be no
+        expect VectorCanvas.vc_normalize_path_bounded(candidate) to be ""
+    end
+    // Non-text programmatic values fail closed without throwing.
+    expect VectorCanvas.vc_lock_document_path([]) to be ""
+    expect VectorCanvas.vc_remove_quiet({}) is nothing to be yes
+    expect VectorCanvas.vc_path_is_forbidden_input([]) to be no
+    expect VectorCanvas.vc_path_is_special_device([]) to be no
+    expect VectorCanvas.vc_same_path([], "tests") to be no
+    expect VectorCanvas.vc_abs_lexical_path([]) to be ""
+    expect VectorCanvas.vc_app_path_matches([]) to be no
+    expect VectorCanvas.vc_normalize_path_bounded([]) to be ""
+    expect VectorCanvas.vc_lock_document_path(42) to be ""
+    expect VectorCanvas.vc_lock_document_path(nothing) to be ""
+    expect VectorCanvas.vc_lock_document_path("dir/../diagram.txt.lock") to be "diagram.txt"
+    expect VectorCanvas.vc_lock_document_path("x.lock.lock") to be "x.lock"
+    expect VectorCanvas.vc_normalize_path_bounded("tests/./fixtures") to be "tests/fixtures"
+    expect VectorCanvas.vc_same_path("tests/./fixtures", "tests/fixtures") to be yes
+    expect VectorCanvas.vc_app_path_matches("/repo/APPS/vector_canvas") to be no
+    expect VectorCanvas.vc_app_path_matches("/repo/apps/VECTOR_CANVAS/src/main.rb") to be no
+    expect VectorCanvas.vc_app_path_matches("/repo/apps/vector_canvas/src/main.rb") to be yes
+end
+
+test "writer identity keeps exact canonical root and case-sensitive segment checks"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(pid, "/proc") to be yes
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(0, "/proc") to be no
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(1, "/proc") to be no
+    set fake to "tests/fixtures/hardening/spoof_apps/apps/vector_canvas"
+    expect VectorCanvas.vc_app_path_matches(fake) to be yes
+    expect VectorCanvas.vc_real_app_root(fake) to be ""
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(pid, "/proc/nonexistent") to be no
+    expect VectorCanvas.vc_proc_start_token(pid, "/proc") is not "" to be yes
+end
+
+test "svg edge labels clamp coordinates and reject non-finite values"
+    import VectorCanvas
+    set clamped to VectorCanvas.vc_svg_edge_label_point({x: 1e308, y: -1e308}, 0, 0)
+    expect clamped.x to be 40000000
+    expect clamped.y to be -40000006
+    set offset_clamped to VectorCanvas.vc_svg_edge_label_point({x: 0, y: 0}, 1e308, -1e308)
+    expect offset_clamped.x to be 40000000
+    expect offset_clamped.y to be -40000006
+    set bad to VectorCanvas.vc_svg_edge_label_point({x: "bad", y: 0}, 0, 0)
+    expect bad.x to be 0
+    expect bad.y to be 0
+    expect VectorCanvas.vc_svg_edge_label_point(nothing, 0, 0).x to be 0
+    // Real serialization of skewed coordinates remains finite and parseable.
+    set doc to VectorCanvas.new_document("Edge Coords")
+    set doc to VectorCanvas.add_node_id(doc, "n1", "A", 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "n2", "B", 20, 0)
+    set doc to VectorCanvas.connect(doc, "n1", "n2", "go")
+    set markup to VectorCanvas.to_svg(doc)
+    expect markup is not "" to be yes
+    expect contains(markup, "inf") to be no
+    expect contains(markup, "nan,") to be no
+    expect contains(markup, ",nan") to be no
+    expect contains(markup, "x=\"nan") to be no
+    expect contains(markup, "y=\"nan") to be no
+end
+
+test "constant-time comparison matches equality semantics and rejects non-text"
+    import VectorCanvas
+    expect VectorCanvas.vc_constant_time_equals("abc", "abc") to be yes
+    expect VectorCanvas.vc_constant_time_equals("abc", "abd") to be no
+    expect VectorCanvas.vc_constant_time_equals("abc", "ab") to be no
+    expect VectorCanvas.vc_constant_time_equals("", "") to be yes
+    expect VectorCanvas.vc_constant_time_equals([], "x") to be no
+    expect VectorCanvas.vc_constant_time_equals("x", {a: "x"}) to be no
+    set giant to text.pad("", 16385, "a")
+    expect VectorCanvas.vc_constant_time_equals(giant, giant) to be no
+end
+
+test "temp swap check and mismatch recovery remove hostile destinations"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set temp to "tests/.vc33_temp_" + suffix + ".tmp"
+    set dest to "tests/.vc33_dest_" + suffix + ".txt"
+    set pin_handle to nothing
+    try
+        files.write(temp, "staged body")
+        set real to VectorCanvas.vc_realpath_safe(temp)
+        set pin to VectorCanvas.vc_pin_file_fd(temp, real)
+        expect pin.ok to be yes
+        set pin_handle to pin.handle
+        expect VectorCanvas.vc_write_atomic_temp_ready(temp, pin.fd_path) to be yes
+        // Swap the mutable temp leaf after the pinned identity was captured.
+        files.delete(temp)
+        files.write(temp, "attacker body")
+        expect VectorCanvas.vc_write_atomic_temp_ready(temp, pin.fd_path) to be no
+        expect VectorCanvas.vc_write_atomic_cleanup_owned(temp, pin.fd_path) to be no
+        expect files.read(temp) to be "attacker body"
+        // Post-rename mismatch with no previous file removes the installed leaf.
+        files.write(dest, "attacker body")
+        set recovered to VectorCanvas.vc_write_atomic_recover_mismatch(dest, "written body", no, no, "", "")
+        expect recovered.restored to be yes
+        expect files.exists(dest) to be no
+        // Post-rename mismatch with prior bytes restores the previous content.
+        files.write(dest, "attacker body")
+        set restored to VectorCanvas.vc_write_atomic_recover_mismatch(dest, "written body", yes, yes, "previous body", "")
+        expect restored.restored to be yes
+        expect files.read(dest) to be "previous body"
+        // Matching owned bytes still use the normal rollback path.
+        files.write(dest, "written body")
+        set owned_removed to VectorCanvas.vc_write_atomic_recover_mismatch(dest, "written body", no, no, "", "")
+        expect owned_removed.restored to be yes
+        expect files.exists(dest) to be no
+    finally
+        if pin_handle is not nothing then
+            VectorCanvas.vc_close_handle_quiet(pin_handle)
+        end
+        VectorCanvas.vc_remove_quiet(temp)
+        VectorCanvas.vc_remove_quiet(dest)
+    end
+end
+
+test "restore failure cleanup removes only verified owned destinations"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set prefix to ".vc33_restore_" + suffix
+    set source to "tests/" + prefix + "_src.txt"
+    set dest to "tests/" + prefix + "_dst.txt"
+    try
+        files.write(dest, "owned body")
+        expect VectorCanvas.vc_restore_fail_cleanup(dest, "owned body") to be yes
+        expect files.exists(dest) to be no
+        files.write(dest, "foreign body")
+        expect VectorCanvas.vc_restore_fail_cleanup(dest, "owned body") to be no
+        expect files.read(dest) to be "foreign body"
+        files.write(source, "source body")
+        expect VectorCanvas.vc_restore_no_replace(source, dest) to be no
+        expect files.read(dest) to be "foreign body"
+        expect files.read(source) to be "source body"
+        files.delete(dest)
+        expect VectorCanvas.vc_restore_no_replace(source, dest) to be yes
+        expect files.read(dest) to be "source body"
+        expect files.exists(source) to be no
+        set leftovers to 0
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                set leftovers to leftovers + 1
+            end
+        end
+        expect leftovers to be 1
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

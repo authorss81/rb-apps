@@ -177,6 +177,43 @@ test "restore_snapshot restores content and backs up the current file"
     files.delete(path + ".bak")
 end
 
+test "init refuses to overwrite an existing diagram unless forced"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc_review_init_" + suffix + ".txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc_review_init_" + suffix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        expect VectorCanvas.run(["init", path, "Original"]).ok to be yes
+        expect VectorCanvas.run(["add", path, "Keep", "0", "0"]).ok to be yes
+        set original to files.read(path)
+        set refused to VectorCanvas.run(["init", path, "Replacement"])
+        expect refused.ok to be no
+        expect contains(refused.error, "refusing to overwrite") to be yes
+        expect contains(refused.error, "--force") to be yes
+        expect files.read(path) to be original
+        files.write(path, "corrupt\n")
+        set corrupt_refused to VectorCanvas.run(["init", path, "Replacement"])
+        expect corrupt_refused.ok to be no
+        expect files.read(path) to be "corrupt\n"
+        set forced to VectorCanvas.run(["init", path, "--force", "Forced"])
+        expect forced.ok to be yes
+        expect files.read(path) to be "title Forced"
+        set forced_default to VectorCanvas.run(["init", path, "--force"])
+        expect forced_default.ok to be yes
+        expect files.read(path) to be "title Untitled"
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc_review_init_" + suffix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
 test "CLI diff fingerprint and snapshot discovery work end to end"
     import VectorCanvas
     set left_path to "tests/.vc_s4_cli_left.txt"

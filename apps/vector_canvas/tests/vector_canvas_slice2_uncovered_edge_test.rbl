@@ -165,6 +165,21 @@ test "lock parsing and anchored lock reads reject corrupt payloads"
     expect VectorCanvas.vc_parse_lock_text("{bad json").ok to be no
     expect VectorCanvas.vc_parse_lock_text("[]").ok to be no
     expect VectorCanvas.vc_parse_lock_text("{\"app\":\"other\"}").ok to be no
+    set deep_array to text.pad("", 4096, "[") + text.pad("", 4096, "]")
+    set deep_parsed to VectorCanvas.vc_parse_lock_text(deep_array)
+    expect deep_parsed.ok to be no
+    expect contains(deep_parsed.message, "nested") to be yes
+    set deep_object to text.pad("", 512, "{\"a\":") + "1" + text.pad("", 512, "}")
+    set deep_obj_parsed to VectorCanvas.vc_parse_lock_text(deep_object)
+    expect deep_obj_parsed.ok to be no
+    expect contains(deep_obj_parsed.message, "nested") to be yes
+    // Brackets and quotes inside string values do not count toward nesting.
+    set quoted to "{\"app\":\"vector_canvas\",\"session\":\"" + text.pad("", 200, "[{") + "\",\"pid\":0}"
+    expect VectorCanvas.vc_json_nesting_bounded(quoted, 16) to be yes
+    expect VectorCanvas.vc_json_nesting_bounded(nothing, 16) to be no
+    expect VectorCanvas.vc_json_nesting_bounded("{}", nothing) to be no
+    expect VectorCanvas.vc_json_nesting_bounded("}", 16) to be no
+    expect VectorCanvas.vc_parse_lock_text(quoted).message to be "lock payload is malformed or forged (session " + VectorCanvas.vc_cli_diagnostic(text.pad("", 200, "[{")) + ")"
     set legacy to json.stringify({app: "vector_canvas", pid: 0, session: "legacy", epoch: time.now().seconds})
     set parsed to VectorCanvas.vc_parse_lock_text(legacy)
     expect parsed.ok to be no

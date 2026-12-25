@@ -1,0 +1,220 @@
+// Slice 25 resumed edge/failure coverage for public helpers that had thin
+// direct coverage. Tests are deterministic and clean up any temp files.
+
+test "smaller larger and is_not_empty handle boundary and mixed inputs"
+    import VectorCanvas
+    expect VectorCanvas.smaller(2, 9) to be 2
+    expect VectorCanvas.smaller(-3, -7) to be -7
+    expect VectorCanvas.smaller(5, 5) to be 5
+    expect VectorCanvas.larger(2, 9) to be 9
+    expect VectorCanvas.larger(-3, -7) to be -3
+    expect VectorCanvas.larger(5, 5) to be 5
+    expect VectorCanvas.is_not_empty("") to be no
+    expect VectorCanvas.is_not_empty("x") to be yes
+    expect VectorCanvas.is_not_empty("0") to be yes
+end
+
+test "list helpers reject malformed input and preserve unaffected entries"
+    import VectorCanvas
+    expect VectorCanvas.join_range(nothing, 0, 2) to be ""
+    expect VectorCanvas.join_range(["a", "b", "c"], "x", 2) to be ""
+    expect VectorCanvas.join_range(["a", "b", "c"], 1, 9) to be "b c"
+    expect VectorCanvas.join_range(["a", "b", "c"], 5, 9) to be ""
+    set replaced to VectorCanvas.list_replace(["a", "b", "c"], 1, "B")
+    expect replaced[0] to be "a"
+    expect replaced[1] to be "B"
+    expect replaced[2] to be "c"
+    expect length(VectorCanvas.list_replace("nope", 0, "x")) to be 0
+    expect length(VectorCanvas.list_without_last([])) to be 0
+    expect length(VectorCanvas.list_without_last("nope")) to be 0
+    set trimmed to VectorCanvas.list_without_last(["a", "b", "c"])
+    expect length(trimmed) to be 2
+    expect trimmed[0] to be "a"
+    expect trimmed[1] to be "b"
+end
+
+test "node and edge mutation helpers fail closed on missing ids and bad deltas"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("M")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set doc to VectorCanvas.add_node(doc, "B", 10, 0)
+    set id_a to doc.nodes[0].id
+    set id_b to doc.nodes[1].id
+    set moved to VectorCanvas.move_node_by(doc, id_a, 2, 3)
+    expect moved.nodes[0].x to be 2
+    expect moved.nodes[0].y to be 3
+    expect VectorCanvas.move_node_by(doc, "missing", 2, 3).nodes[0].x to be 0
+    expect VectorCanvas.move_node_by("bad", id_a, 1, 1).title to be "Untitled"
+
+    set connected to VectorCanvas.connect(doc, id_a, id_b, "go")
+    set edge_id to connected.edges[0].id
+    expect VectorCanvas.edge_index(connected, edge_id) to be 0
+    expect VectorCanvas.edge_index(connected, "missing") to be -1
+    expect VectorCanvas.edge_index("bad", edge_id) to be -1
+    set disconnected to VectorCanvas.disconnect(connected, edge_id)
+    expect length(disconnected.edges) to be 0
+    expect length(VectorCanvas.disconnect(connected, "missing").edges) to be 1
+    expect length(VectorCanvas.disconnect("bad", edge_id).edges) to be 0
+
+    set removed to VectorCanvas.remove_node(connected, id_a)
+    expect length(removed.nodes) to be 1
+    expect length(removed.edges) to be 0
+    expect length(VectorCanvas.remove_node("bad", id_a).nodes) to be 0
+end
+
+test "clear_document and session/time helpers return safe defaults"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Keep")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set cleared to VectorCanvas.clear_document(doc)
+    expect cleared.title to be "Keep"
+    expect length(cleared.nodes) to be 0
+    expect length(cleared.edges) to be 0
+    expect VectorCanvas.clear_document("bad").title to be "Untitled"
+
+    set session to VectorCanvas.new_session(123)
+    expect contains(session, "123-") to be yes
+    expect VectorCanvas.pid_alive(0, "/proc") to be no
+    expect VectorCanvas.pid_alive(-1, "/proc") to be no
+    expect VectorCanvas.pid_alive("nope", "/proc") to be no
+    set stamp to VectorCanvas.snapshot_stamp()
+    expect contains(stamp, "-") to be yes
+end
+
+test "geometry and render helper edge cases fail closed"
+    import VectorCanvas
+    expect VectorCanvas.point_is_finite({x: 1, y: 2}) to be yes
+    expect VectorCanvas.point_is_finite({x: 1}) to be no
+    expect VectorCanvas.point_is_finite("nope") to be no
+
+    set points to [{x: 0, y: 0}, {x: 0, y: 0}, {x: 1, y: 0}, {x: 2, y: 0}, {x: 2, y: 1}]
+    set simplified to VectorCanvas.simplify_points(points)
+    expect is_list(simplified) to be yes
+    expect length(simplified) >= 2 to be yes
+    expect simplified[0].x to be 0
+    expect simplified[0].y to be 0
+    set last_s to simplified[length(simplified) - 1]
+    expect last_s.x to be 2
+    expect last_s.y to be 1
+    set bad_simple to VectorCanvas.simplify_points("bad")
+    expect is_list(bad_simple) to be yes
+    expect length(bad_simple) to be 0
+
+    set mid_empty to VectorCanvas.path_midpoint([])
+    expect is_record(mid_empty) to be yes
+    expect mid_empty.x is nothing to be no
+    set mid_one to VectorCanvas.path_midpoint([{x: 9, y: 3}])
+    expect mid_one.x to be 9
+    expect mid_one.y to be 3
+    set mid to VectorCanvas.path_midpoint([{x: 0, y: 0}, {x: 4, y: 0}])
+    expect is_record(mid) to be yes
+    expect mid.x is nothing to be no
+    expect mid.y is nothing to be no
+
+    set chunks to VectorCanvas.display_chunks("AB")
+    expect length(chunks) to be 2
+    set row to VectorCanvas.row_from_chunks(["hi", "  "])
+    expect row to be "hi"
+    expect VectorCanvas.row_from_chunks("bad") to be ""
+
+    set cells to VectorCanvas.segment_cells([], {x: 0, y: 0}, {x: 2, y: 0}, 1)
+    expect length(cells) >= 3 to be yes
+    set bad_seg to VectorCanvas.segment_cells("bad", {x: 0, y: 0}, {x: 1, y: 0}, 1)
+    expect is_list(bad_seg) to be no
+    set path_cells to VectorCanvas.path_cells([], [{x: 0, y: 0}, {x: 2, y: 0}], ">", 1)
+    expect length(path_cells) >= 3 to be yes
+    expect length(VectorCanvas.path_cells([], [], ">", 1)) to be 0
+    set bad_path to VectorCanvas.path_cells("bad", [{x: 0, y: 0}, {x: 1, y: 0}], ">", 1)
+    expect is_list(bad_path) to be no
+end
+
+test "bounds and canvas renderability reject malformed or oversized documents"
+    import VectorCanvas
+    expect VectorCanvas.canvas_renderable("bad") to be no
+    expect VectorCanvas.canvas_renderable({width: 0, height: 1}) to be no
+    expect VectorCanvas.canvas_renderable({width: 999999, height: 1}) to be no
+    expect VectorCanvas.canvas_renderable({width: 10, height: 5}) to be yes
+
+    expect VectorCanvas.canvas_bounds("bad").width to be 1
+    expect VectorCanvas.canvas_bounds_map("bad", "bad").width to be 1
+    set doc to VectorCanvas.new_document("B")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set bounds to VectorCanvas.canvas_bounds(doc)
+    expect bounds.width > 1 to be yes
+    expect bounds.height > 1 to be yes
+    set mapped to VectorCanvas.canvas_bounds_map(doc, VectorCanvas.node_map(doc))
+    expect mapped.width to be bounds.width
+    expect mapped.height to be bounds.height
+
+    set overflowed to VectorCanvas.cell_mark_overflow([])
+    expect VectorCanvas.cell_list_overflowed(overflowed) to be yes
+    expect VectorCanvas.cell_list_overflowed([]) to be no
+    expect VectorCanvas.cell_list_overflowed("bad") to be no
+end
+
+test "document/signature and cli result helpers are stable on bad input"
+    import VectorCanvas
+    expect VectorCanvas.error_result("boom\nline").ok to be no
+    expect contains(VectorCanvas.error_result("boom\nline").error, "boom line") to be yes
+    expect VectorCanvas.ok_result("ok").ok to be yes
+    expect VectorCanvas.usage() is not "" to be yes
+    expect contains(VectorCanvas.usage(), "vector_canvas") to be yes
+
+    set doc to VectorCanvas.new_document("S")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    set doc to VectorCanvas.add_node(doc, "B", 10, 0)
+    set doc to VectorCanvas.connect(doc, doc.nodes[0].id, doc.nodes[1].id, "e")
+    set sig to VectorCanvas.edge_signature(doc.edges[0])
+    expect sig is not "" to be yes
+    expect contains(sig, doc.nodes[0].id) to be yes
+    expect contains(sig, doc.nodes[1].id) to be yes
+    expect VectorCanvas.edge_signature("bad") to be ""
+
+    set fresh_n to VectorCanvas.fresh_node_id(doc)
+    expect fresh_n.id is "" to be no
+    set fresh_e to VectorCanvas.fresh_edge_id(doc)
+    expect fresh_e.id is "" to be no
+    set bad_n to VectorCanvas.fresh_node_id("bad")
+    expect bad_n.id is "n1" to be yes
+    set bad_e to VectorCanvas.fresh_edge_id("bad")
+    expect bad_e.id is "e1" to be yes
+end
+
+test "persistence helpers handle backup, save-with-backup and quarantine path failures"
+    import VectorCanvas
+    set path to "tests/.vc_slice25_save.txt"
+    set backup to path + ".bak"
+    for each name in [path, backup, path + ".tmp", "tests/.vc_slice25_missing.txt", "tests/.vc_slice25_missing.txt.bak"]
+        if files.exists(name) then
+            files.delete(name)
+        end
+    end
+    try
+        set doc to VectorCanvas.new_document("Persist")
+        set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+        // save_document_with_backup requires an existing source to back up.
+        files.write(path, "title Old\n")
+        set saved to VectorCanvas.save_document_with_backup(path, doc)
+        expect saved.ok to be yes
+        expect files.exists(path) to be yes
+        expect files.exists(backup) to be yes
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect loaded.doc.title to be "Persist"
+
+        set missing to VectorCanvas.save_document_with_backup("tests/.vc_slice25_missing.txt", doc)
+        // missing source means no backup possible; API may report error or no-backup result.
+        expect (missing.ok is no or missing.backup is "") to be yes
+
+        expect VectorCanvas.unique_quarantine_path("") to be ""
+        expect VectorCanvas.unique_quarantine_path(nothing) to be ""
+        set q to VectorCanvas.unique_quarantine_path("tests/.vc_slice25_q.txt")
+        expect contains(q, ".corrupt.") to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc_slice25_save.txt") or starts_with(name, ".vc_slice25_q.txt") or starts_with(name, ".vc_slice25_missing.txt") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

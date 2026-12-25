@@ -1,0 +1,87 @@
+// Direct edge-case coverage for the remaining exported helpers that had no
+// explicit assertions: bounded scalar text conversion, path bound validation,
+// descriptor-handle binding/unbinding, and pinned-directory kind validation.
+
+test "vc_text_bounded converts scalars and truncates at exact character caps"
+    import VectorCanvas
+    expect VectorCanvas.vc_text_bounded("abc", 3) to be {ok: yes, text: "abc", truncated: no}
+    expect VectorCanvas.vc_text_bounded("abcdef", 3) to be {ok: yes, text: "abc", truncated: yes}
+    expect VectorCanvas.vc_text_bounded("", 0) to be {ok: yes, text: "", truncated: no}
+    expect VectorCanvas.vc_text_bounded("x", 0).truncated to be yes
+    expect VectorCanvas.vc_text_bounded("x", 0).text to be ""
+    expect VectorCanvas.vc_text_bounded(42, 8) to be {ok: yes, text: "42", truncated: no}
+    expect VectorCanvas.vc_text_bounded(yes, 8).text to be "yes"
+    expect VectorCanvas.vc_text_bounded(no, 8).text to be "no"
+    expect VectorCanvas.vc_text_bounded(nothing, 8).text to be "nothing"
+    expect VectorCanvas.vc_text_bounded(123456, 2) to be {ok: yes, text: "12", truncated: yes}
+    expect VectorCanvas.vc_text_bounded({a: 1}, 8) to be {ok: no, text: "", truncated: no}
+    expect VectorCanvas.vc_text_bounded([1, 2], 8) to be {ok: no, text: "", truncated: no}
+    expect VectorCanvas.vc_text_bounded("abc", -1).ok to be no
+    expect VectorCanvas.vc_text_bounded("abc", "3").ok to be no
+    expect VectorCanvas.vc_text_bounded("abc", nothing).ok to be no
+    expect VectorCanvas.vc_text_bounded("abc", 2.5).ok to be no
+    // A multibyte character counts as one character cap unit, not one byte.
+    set accented to "\u00e9\u00e9"
+    set bounded to VectorCanvas.vc_text_bounded(accented, 1)
+    expect bounded.ok to be yes
+    expect bounded.text to be "\u00e9"
+    expect bounded.truncated to be yes
+end
+
+test "vc_path_is_bounded rejects empty overlong and NUL paths but accepts legal controls"
+    import VectorCanvas
+    expect VectorCanvas.vc_path_is_bounded("tests/fixtures/hardening/target.txt") to be yes
+    expect VectorCanvas.vc_path_is_bounded("a") to be yes
+    expect VectorCanvas.vc_path_is_bounded("") to be no
+    expect VectorCanvas.vc_path_is_bounded(nothing) to be no
+    expect VectorCanvas.vc_path_is_bounded(42) to be no
+    expect VectorCanvas.vc_path_is_bounded(bytes.text([0]) + "file") to be no
+    expect VectorCanvas.vc_path_is_bounded("dir\nfile") to be yes
+    expect VectorCanvas.vc_path_is_bounded("dir" + bytes.text([27]) + "x") to be yes
+    expect VectorCanvas.vc_path_is_bounded(bytes.text([194, 159])) to be yes
+    // Exactly at the byte budget passes when ASCII; one byte over fails.
+    set at_limit to text.pad("", 4096, "a")
+    expect VectorCanvas.vc_path_is_bounded(at_limit) to be yes
+    expect VectorCanvas.vc_path_is_bounded(at_limit + "a") to be no
+    set over_chars to text.pad("", 4097, "a")
+    expect VectorCanvas.vc_path_is_bounded(over_chars) to be no
+end
+
+test "descriptor handle bindings validate arguments and revoke anchors on close"
+    import VectorCanvas
+    expect VectorCanvas.vc_fd_handle_bind("", "id", "dir", 1) to be no
+    expect VectorCanvas.vc_fd_handle_bind("/proc/self/fd/notnum", "id", "dir", 1) to be no
+    expect VectorCanvas.vc_fd_handle_bind("/proc/self/fd/3", "", "dir", 1) to be no
+    expect VectorCanvas.vc_fd_handle_bind("/proc/self/fd/3", "id", "", 1) to be no
+    expect VectorCanvas.vc_fd_handle_bind("/proc/self/fd/3", "id", "dir", nothing) to be no
+    expect VectorCanvas.vc_fd_handle_binding("", "id") is nothing to be yes
+    expect VectorCanvas.vc_fd_handle_binding("/proc/self/fd/3", "") is nothing to be yes
+    expect VectorCanvas.vc_fd_handle_binding("/proc/self/fd/notnum", "id") is nothing to be yes
+
+    set pinned to VectorCanvas.vc_pin_dir_fd("tests")
+    expect pinned.ok to be yes
+    expect VectorCanvas.vc_anchor_dir_kind_valid(pinned.fd_path) to be yes
+    expect VectorCanvas.vc_anchor_dir_kind_valid("") to be no
+    expect VectorCanvas.vc_anchor_dir_kind_valid(nothing) to be no
+    expect VectorCanvas.vc_anchor_dir_kind_valid("/proc/self/fd/notnum") to be no
+    expect VectorCanvas.vc_anchor_dir_kind_valid("/proc/self/fd/999999") to be no
+    set binding to VectorCanvas.vc_fd_handle_binding(pinned.fd_path, pinned.identity)
+    expect binding is nothing to be no
+    expect binding.handle is pinned.handle to be yes
+    expect binding.dir is pinned.dir to be yes
+    expect VectorCanvas.vc_fd_handle_binding(pinned.fd_path, "mismatch") is nothing to be yes
+
+    // Rebinding the same descriptor with a bogus identity rejects without
+    // leaving a live binding behind for the old identity.
+    expect VectorCanvas.vc_fd_handle_bind(pinned.fd_path, pinned.identity, pinned.dir, pinned.handle) to be yes
+    set rebound to VectorCanvas.vc_fd_handle_binding(pinned.fd_path, pinned.identity)
+    expect rebound is nothing to be no
+    expect rebound.handle is pinned.handle to be yes
+
+    VectorCanvas.vc_fd_handle_unbind(pinned.handle)
+    expect VectorCanvas.vc_fd_handle_binding(pinned.fd_path, pinned.identity) is nothing to be yes
+    expect VectorCanvas.vc_anchor_dir_kind_valid(pinned.fd_path) to be yes
+    expect VectorCanvas.vc_close_handle_quiet(pinned.handle) to be yes
+    expect VectorCanvas.vc_anchor_dir_kind_valid(pinned.fd_path) to be no
+    expect VectorCanvas.vc_fd_handle_unbind(nothing) is nothing to be yes
+end

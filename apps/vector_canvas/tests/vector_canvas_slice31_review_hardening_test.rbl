@@ -1,0 +1,172 @@
+// Vector Canvas Slice 31 review hardening: canonical dangling-edge,
+// duplicate-id, dimension-floor, mixed-newline, bounded-numeric and
+// validation overflow invariants.
+
+test "dangling edges are dropped at canonical boundaries and round-trip"
+    import VectorCanvas
+    set raw to {
+        title: "Dangling",
+        nodes: [
+            {id: "a", label: "A", x: 0, y: 0, width: 7, height: 3},
+            {id: "b", label: "B", x: 20, y: 0, width: 7, height: 3}
+        ],
+        edges: [
+            {id: "e1", source: "a", target: "b", label: "ok"},
+            {id: "e2", source: "a", target: "ghost", label: "bad"}
+        ],
+        next_node: 3,
+        next_edge: 3
+    }
+    set normalized to VectorCanvas.vc_as_document(raw)
+    expect length(normalized.edges) to be 1
+    expect normalized.edges[0].source to be "a"
+    expect normalized.edges[0].target to be "b"
+    set serialized to VectorCanvas.serialize(raw)
+    expect contains(serialized, "ghost") to be no
+    set reparsed to VectorCanvas.parse(serialized)
+    expect length(reparsed.edges) to be 1
+    expect VectorCanvas.serialize(reparsed) to be serialized
+    expect VectorCanvas.document_digest(raw) to be VectorCanvas.document_digest(reparsed)
+    set path to "tests/.vc31_dangling_" + to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token() + ".txt"
+    try
+        expect VectorCanvas.save_document(path, raw).ok to be yes
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect length(loaded.doc.edges) to be 1
+        expect VectorCanvas.document_digest(loaded.doc) to be VectorCanvas.document_digest(raw)
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+    end
+end
+
+test "unknown-endpoint edge-only files are invalid non-documents"
+    import VectorCanvas
+    set report to VectorCanvas.parse_report("edge ghost1 ghost2\n")
+    expect report.recognized to be 0
+    expect length(report.doc.nodes) to be 0
+    expect length(report.doc.edges) to be 0
+    expect VectorCanvas.vc_report_is_blank(report) to be yes
+    expect VectorCanvas.vc_report_is_valid(report) to be no
+    set stamp to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set source to "tests/.vc31_ghost_" + stamp + ".txt"
+    set destination to "tests/.vc31_ghost_dest_" + stamp + ".txt"
+    try
+        files.write(source, "edge ghost1 ghost2\n")
+        set loaded to VectorCanvas.load_document(source)
+        expect loaded.ok to be no
+        expect loaded.kind to be "parse"
+        expect VectorCanvas.backup_document(source).ok to be no
+        expect VectorCanvas.snapshot_document(source, 5).ok to be no
+        expect VectorCanvas.copy_document(source, destination).ok to be no
+        expect files.exists(destination) to be no
+    finally
+        VectorCanvas.vc_remove_quiet(source)
+        VectorCanvas.vc_remove_quiet(destination)
+    end
+end
+
+test "mixed and lone-CR newline documents read back up copy and write exactly"
+    import VectorCanvas
+    set body to "title Mixed\rnode a 0 0 A\r\nnode b 20 0 B\nedge a b go\r"
+    set stamp to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set path to "tests/.vc31_mixed_" + stamp + ".txt"
+    set backup_path to path + ".bak"
+    set copy_path to "tests/.vc31_copy_" + stamp + ".txt"
+    set written_path to "tests/.vc31_written_" + stamp + ".txt"
+    try
+        files.write(path, body)
+        set loaded to VectorCanvas.load_document(path)
+        expect loaded.ok to be yes
+        expect loaded.doc.title to be "Mixed"
+        expect length(loaded.doc.nodes) to be 2
+        expect length(loaded.doc.edges) to be 1
+        set backed_up to VectorCanvas.backup_document(path)
+        expect backed_up.ok to be yes
+        expect files.read(backup_path) to be body
+        set copied to VectorCanvas.copy_document(path, copy_path)
+        expect copied.ok to be yes
+        set copied_doc to VectorCanvas.load_document(copy_path)
+        expect copied_doc.ok to be yes
+        expect copied_doc.doc.title to be "Mixed"
+        expect length(copied_doc.doc.nodes) to be 2
+        set written to VectorCanvas.write_text_atomic(written_path, body)
+        expect written.ok to be yes
+        expect files.read(written_path) to be body
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+        VectorCanvas.vc_remove_quiet(backup_path)
+        VectorCanvas.vc_remove_quiet(copy_path)
+        VectorCanvas.vc_remove_quiet(written_path)
+    end
+end
+
+test "duplicate node ids canonicalize before mutation and spatial lookup"
+    import VectorCanvas
+    set raw to {
+        title: "Shadow",
+        nodes: [
+            {id: "a", label: "First", x: 0, y: 0, width: 7, height: 3},
+            {id: "a", label: "Last", x: 40, y: 0, width: 7, height: 3}
+        ],
+        edges: [],
+        next_node: 2,
+        next_edge: 1
+    }
+    set normalized to VectorCanvas.vc_as_document(raw)
+    expect length(normalized.nodes) to be 2
+    expect VectorCanvas.node_at(raw, 0, 0) is nothing to be yes
+    expect VectorCanvas.node_at(raw, 41, 1).label to be "Last"
+    set moved to VectorCanvas.move_node(raw, "a", 10, 10)
+    expect length(moved.nodes) to be 2
+    // The last definition wins for mutations as well as rendering.
+    expect moved.nodes[1].label to be "Last"
+    expect moved.nodes[1].x to be 10
+    expect moved.nodes[1].y to be 10
+    expect moved.nodes[0].label to be "First"
+    expect VectorCanvas.node_at(moved, 11, 11).label to be "Last"
+    expect contains(VectorCanvas.render_ascii(moved), "Last") to be yes
+    expect contains(VectorCanvas.render_ascii(moved), "First") to be no
+end
+
+test "unbounded numeric strings are bounded before parsing"
+    import VectorCanvas
+    set huge to "   " + text.pad("", 20000, "9")
+    expect VectorCanvas.to_int_or(huge, 7) to be 7
+    expect VectorCanvas.is_integer_text(huge) to be no
+    expect VectorCanvas.clamp_dimension(huge, 9) to be 9
+    set doc to VectorCanvas.vc_as_document({title: "Numbers", nodes: [], edges: [], next_node: huge, next_edge: huge})
+    expect doc.next_node to be 1
+    expect doc.next_edge to be 1
+end
+
+test "sub-minimum node dimensions normalize identically across round-trip"
+    import VectorCanvas
+    set raw to {
+        title: "Floors",
+        nodes: [{id: "a", label: "A", x: 0, y: 0, width: 2, height: 1}],
+        edges: [],
+        next_node: 2,
+        next_edge: 1
+    }
+    set normalized to VectorCanvas.vc_as_document(raw)
+    expect normalized.nodes[0].width to be 7
+    expect normalized.nodes[0].height to be 3
+    set serialized to VectorCanvas.serialize(raw)
+    set parsed to VectorCanvas.parse(serialized)
+    expect parsed.nodes[0].width to be 7
+    expect parsed.nodes[0].height to be 3
+    expect VectorCanvas.serialize(parsed) to be serialized
+    expect VectorCanvas.document_digest(raw) to be VectorCanvas.document_digest(parsed)
+    set sized to VectorCanvas.parse_report("title S\nnode a 0 0 A\nsize a 3 2\n")
+    expect sized.doc.nodes[0].width to be 7
+    expect sized.doc.nodes[0].height to be 3
+    expect VectorCanvas.document_digest(sized.doc) to be VectorCanvas.document_digest(VectorCanvas.parse(VectorCanvas.serialize(sized.doc)))
+end
+
+test "validate_document reports non-list graphs and keeps empty records valid"
+    import VectorCanvas
+    set joined to text.join(VectorCanvas.validate_document({title: "Bad", nodes: "no", edges: 5}), " | ")
+    expect contains(joined, "nodes is not a list") to be yes
+    expect contains(joined, "edges is not a list") to be yes
+    expect VectorCanvas.validate_document({}) to be []
+end

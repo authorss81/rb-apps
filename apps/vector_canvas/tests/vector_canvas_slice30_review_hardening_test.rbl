@@ -1,0 +1,102 @@
+// Slice 30 review hardening: /proc/self/fd directory anchors must be live
+// registered directory pins, invalid lstat metadata fails closed, byte
+// replacement stays deterministic across public boundaries, and hot graph
+// operations scale on large documents.
+
+test "forged proc fd spellings and stale anchors cannot list directories"
+    import VectorCanvas
+    set forged0 to VectorCanvas.vc_directory_names_bounded("/proc/self/fd/0", 16)
+    expect forged0.ok to be no
+    set forged1 to VectorCanvas.vc_directory_names_bounded("/proc/self/fd/1", 16)
+    expect forged1.ok to be no
+    set forged_big to VectorCanvas.vc_directory_names_bounded("/proc/self/fd/999999", 16)
+    expect forged_big.ok to be no
+    set file_path to "tests/fixtures/hardening/target.txt"
+    set file_pin to VectorCanvas.vc_pin_file_fd(file_path, VectorCanvas.vc_realpath_safe(file_path))
+    expect file_pin.ok to be yes
+    try
+        // Registering a regular-file descriptor as an anchor still must not
+        // make it listable because the anchored target is not a directory.
+        VectorCanvas.vc_anchor_register(file_pin.fd_path, file_pin.identity)
+        set file_listing to VectorCanvas.vc_directory_names_bounded(file_pin.fd_path, 16)
+        expect file_listing.ok to be no
+    finally
+        VectorCanvas.vc_close_handle_quiet(file_pin.handle)
+    end
+    set anchor to VectorCanvas.vc_pin_dir_fd("tests/fixtures/hardening/realdir")
+    expect anchor.ok to be yes
+    set fd_path to anchor.fd_path
+    try
+        set live to VectorCanvas.vc_directory_names_bounded(fd_path, 16)
+        expect live.ok to be yes
+        expect live.names to be ["keep.txt"]
+    finally
+        VectorCanvas.vc_close_handle_quiet(anchor.handle)
+    end
+    set revoked to VectorCanvas.vc_directory_names_bounded(fd_path, 16)
+    expect revoked.ok to be no
+    expect revoked.error to be "cannot list directory"
+    // Ordinary symlinked directories and incomplete metadata fail closed.
+    expect VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/linkdir", 16).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/link.txt", 16).ok to be no
+    expect VectorCanvas.vc_directory_stat_within_entry_bound({size: 0}) to be no
+    expect VectorCanvas.vc_directory_stat_within_entry_bound({kind: ""}) to be no
+    expect VectorCanvas.vc_directory_stat_within_entry_bound({kind: "file"}) to be no
+    expect VectorCanvas.vc_directory_stat_within_entry_bound({kind: "directory", is_symlink: yes}) to be no
+end
+
+test "malformed bytes decode to deterministic replacement characters everywhere"
+    import VectorCanvas
+    set replacement to bytes.text([239, 191, 189])
+    expect VectorCanvas.vc_bytes_to_text_safe([255, 65]) to be replacement + "A"
+    expect VectorCanvas.vc_bytes_to_text_safe([128]) to be replacement
+    expect VectorCanvas.vc_bytes_to_text_safe([237, 160, 128]) to be replacement + replacement + replacement
+    expect VectorCanvas.vc_bytes_to_text_safe([224, 159, 128]) to be replacement + replacement + replacement
+    set malformed_text to VectorCanvas.vc_bytes_to_text_safe([255, 65])
+    expect malformed_text to be replacement + "A"
+    expect VectorCanvas.strip_control_chars(malformed_text) to be replacement + "A"
+    expect VectorCanvas.escape_xml(malformed_text) to be replacement + "A"
+    expect VectorCanvas.text_display_width(malformed_text) to be 2
+    expect VectorCanvas.utf8_char_list(malformed_text) to be [replacement, "A"]
+    expect VectorCanvas.codepoint_of_char(replacement) to be 65533
+    expect VectorCanvas.vc_text_byte_length_safe(malformed_text) to be 4
+    expect VectorCanvas.vc_text_to_bytes_safe(malformed_text) to be [239, 191, 189, 65]
+    expect VectorCanvas.vc_truncate_text_bytes(replacement, 2) to be ""
+    expect VectorCanvas.vc_truncate_text_bytes(replacement, 3) to be replacement
+    expect VectorCanvas.vc_truncate_text_bytes(replacement + "A", 4) to be replacement + "A"
+    set doc to VectorCanvas.add_node(VectorCanvas.new_document("Malformed"), malformed_text, 0, 0)
+    expect VectorCanvas.find_node(doc, "n1").label to be replacement + "A"
+    expect VectorCanvas.serialize(doc) is not "" to be yes
+    expect VectorCanvas.to_svg(doc) is not "" to be yes
+end
+
+test "mass connect and lookup stay bounded on a large normalized document"
+    import VectorCanvas
+    set nodes to []
+    set i to 0
+    while i < 300
+        append("nodes", {
+            id: "n" + to_text(i + 1),
+            label: "Node " + to_text(i + 1),
+            x: i * 10,
+            y: 0,
+            width: 7,
+            height: 3
+        })
+        set i to i + 1
+    end
+    set doc to {title: "Large", nodes: nodes, edges: [], next_node: 301, next_edge: 1}
+    set k to 0
+    while k < 200
+        set doc to VectorCanvas.connect(doc, "n1", "n" + to_text((k % 300) + 1), "edge " + to_text(k))
+        set k to k + 1
+    end
+    expect length(doc.edges) to be 200
+    expect doc.edges[0].id to be "e1"
+    expect doc.edges[199].id to be "e200"
+    expect doc.next_edge to be 201
+    expect VectorCanvas.find_node(doc, "n300").label to be "Node 300"
+    expect VectorCanvas.find_node(doc, "missing") is nothing to be yes
+    expect VectorCanvas.edge_index(doc, "e200") to be 199
+    expect VectorCanvas.node_index(doc, "n300") to be 299
+end

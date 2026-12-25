@@ -1,0 +1,127 @@
+// Slice 27 resumed hardening: bounds on public text helpers, non-clobbering
+// rollback/rename behavior, directory preflight, and edge/failure coverage for
+// the remaining exported helpers that lacked direct assertions.
+
+test "public text helpers cap hostile input and preserve clean text"
+    import VectorCanvas
+    set huge to text.pad("", 200000, "x")
+    set stripped to VectorCanvas.strip_control_chars(huge)
+    expect length(stripped) <= 32768 to be yes
+    set huge_markup to text.pad("", 200000, "<")
+    set escaped to VectorCanvas.escape_xml(huge_markup)
+    expect length(escaped) <= 131072 to be yes
+    expect starts_with(escaped, "&lt;") to be yes
+    expect VectorCanvas.strip_control_chars("clean") to be "clean"
+    expect VectorCanvas.escape_xml("a & b") to be "a &amp; b"
+end
+
+test "bucket map accessors fail closed on malformed inputs"
+    import VectorCanvas
+    expect VectorCanvas.vc_bucket_map_buckets(nothing) to be []
+    expect VectorCanvas.vc_bucket_map_buckets("bad") to be []
+    expect VectorCanvas.vc_bucket_map_buckets({buckets: "bad"}) to be []
+    expect VectorCanvas.vc_bucket_map_size(nothing) to be 0
+    expect VectorCanvas.vc_bucket_map_size({size: "bad"}) to be 0
+    expect VectorCanvas.vc_bucket_map_size({size: -5}) to be 0
+    set map to VectorCanvas.vc_bucket_map_new()
+    expect length(VectorCanvas.vc_bucket_map_buckets(map)) to be 64
+    expect VectorCanvas.vc_bucket_map_size(map) to be 0
+    set put to VectorCanvas.vc_bucket_map_put(map, "id", 7)
+    expect put.ok to be yes
+    expect VectorCanvas.vc_bucket_map_size(put) to be 1
+    expect VectorCanvas.vc_bucket_map_get(put, "id").value to be 7
+end
+
+test "anchor registry tick, prune, and unregister reject malformed paths"
+    import VectorCanvas
+    set first to VectorCanvas.vc_anchor_tick()
+    set second to VectorCanvas.vc_anchor_tick()
+    expect second > first to be yes
+    VectorCanvas.vc_anchor_unregister("")
+    VectorCanvas.vc_anchor_unregister(nothing)
+    VectorCanvas.vc_anchor_register("not-a-fd", "identity")
+    set pin to VectorCanvas.vc_pin_dir_fd("tests/fixtures/hardening/realdir")
+    try
+        expect pin.ok to be yes
+        expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be yes
+        VectorCanvas.vc_anchor_unregister(pin.fd_path)
+        expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be no
+        VectorCanvas.vc_anchor_register(pin.fd_path, pin.identity)
+        VectorCanvas.vc_anchor_prune_stale()
+        expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be yes
+    finally
+        if pin.handle is not nothing then
+            VectorCanvas.vc_close_handle_quiet(pin.handle)
+        end
+    end
+    VectorCanvas.vc_anchor_prune_stale()
+end
+
+test "fail-after-rename formatter reports rolled back and committed unverified outcomes"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set path to "tests/.vc27_fail_after_" + suffix + ".txt"
+    try
+        files.write(path, "old")
+        set restored to VectorCanvas.vc_write_atomic_fail_after_rename(path, {handle: nothing}, path, "old", yes, yes, "previous", "verify failed")
+        expect restored.ok to be no
+        expect restored.rolled_back to be yes
+        expect restored.committed_unverified to be no
+        expect contains(restored.error, "rolled back") to be yes
+        expect files.read(path) to be "previous"
+
+        files.write(path, "foreign")
+        set unverified to VectorCanvas.vc_write_atomic_fail_after_rename(path, {handle: nothing}, path, "written", yes, yes, "previous", "verify failed")
+        expect unverified.ok to be no
+        expect unverified.rolled_back to be no
+        expect unverified.committed_unverified to be yes
+        expect contains(unverified.error, "committed but unverified") to be yes
+        expect files.read(path) to be "foreign"
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
+
+test "directory helper preflights missing and non-directory targets"
+    import VectorCanvas
+    set missing to VectorCanvas.vc_directory_names_bounded("tests/.vc27_missing_" + to_text(VectorCanvas.current_pid()), 4)
+    expect missing.ok to be no
+    expect missing.error to be "cannot list directory"
+    set file_listing to VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/target.txt", 4)
+    expect file_listing.ok to be no
+    expect file_listing.error to be "cannot list directory"
+    set listing to VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/realdir", 1)
+    expect listing.ok to be yes
+    expect listing.names to be ["keep.txt"]
+end
+
+test "quarantine move helper never overwrites an existing destination"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set source to "tests/.vc27_qsrc_" + suffix
+    set dest to "tests/.vc27_qdst_" + suffix
+    try
+        files.write(source, "payload")
+        files.write(dest, "foreign")
+        expect VectorCanvas.vc_rename_over_owned_placeholder(source, dest, source) to be no
+        expect files.read(source) to be "payload"
+        expect files.read(dest) to be "foreign"
+        files.delete(dest)
+        set pin to VectorCanvas.vc_pin_regular_source(source)
+        expect pin.ok to be yes
+        set moved to VectorCanvas.vc_rename_over_owned_placeholder(source, dest, pin.pinned.fd_path)
+        VectorCanvas.vc_close_source_pin(pin)
+        expect moved to be yes
+        expect files.exists(source) to be no
+        expect files.read(dest) to be "payload"
+    finally
+        if files.exists(source) then
+            files.delete(source)
+        end
+        if files.exists(dest) then
+            files.delete(dest)
+        end
+    end
+end

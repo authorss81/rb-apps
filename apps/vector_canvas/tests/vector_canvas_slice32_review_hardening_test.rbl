@@ -1,0 +1,322 @@
+// Vector Canvas slice 32 review hardening: anchors require live owned
+// descriptor bindings, raw list overflow fails closed, public text helpers are
+// bounded and error-safe, the XML oracle rejects malformed comments/PIs and
+// oversized markup, and directory listings filter unsafe leaf names.
+
+test "anchors require live owned directory descriptors and revoke on close"
+    import VectorCanvas
+    set pin to VectorCanvas.vc_pin_dir_fd("tests")
+    try
+        expect pin.ok to be yes
+        set fd_path to pin.fd_path
+        set identity to pin.identity
+        expect VectorCanvas.vc_anchor_is_active(fd_path) to be yes
+        // A mismatched identity revokes the anchor instead of leaving it live.
+        VectorCanvas.vc_anchor_register(fd_path, "0:0")
+        expect VectorCanvas.vc_anchor_is_active(fd_path) to be no
+        VectorCanvas.vc_anchor_register(fd_path, identity)
+        expect VectorCanvas.vc_anchor_is_active(fd_path) to be yes
+        // Unbound descriptor spellings cannot be registered.
+        VectorCanvas.vc_anchor_register("/proc/self/fd/999999", identity)
+        expect VectorCanvas.vc_anchor_is_active("/proc/self/fd/999999") to be no
+        // Closing the owning handle unregisters the anchor permanently.
+        VectorCanvas.vc_close_handle_quiet(pin.handle)
+        expect VectorCanvas.vc_anchor_is_active(fd_path) to be no
+        VectorCanvas.vc_anchor_register(fd_path, identity)
+        expect VectorCanvas.vc_anchor_is_active(fd_path) to be no
+        // ABA: close the owning descriptor, then reopen a different directory
+        // that reuses the same /proc/self/fd/N slot. The stale identity must
+        // not reactivate the old anchor and cannot register over the new pin.
+        set stale_path to fd_path
+        set stale_identity to identity
+        // A raw reopen at the same descriptor number is still unbound, so
+        // the stale anchor remains dead even though the slot came back.
+        set raw_reuse to files.open_lines("tests/fixtures/hardening/realdir")
+        try
+            expect raw_reuse is not nothing to be yes
+            expect VectorCanvas.vc_anchor_is_active(stale_path) to be no
+            VectorCanvas.vc_anchor_register(stale_path, stale_identity)
+            expect VectorCanvas.vc_anchor_is_active(stale_path) to be no
+        finally
+            VectorCanvas.vc_close_handle_quiet(raw_reuse)
+        end
+        set replacement to VectorCanvas.vc_pin_dir_fd("tests/fixtures/hardening/realdir")
+        try
+            expect replacement.ok to be yes
+            expect replacement.fd_path to be stale_path
+            expect replacement.identity is not stale_identity to be yes
+            // Registering the stale identity against the reused descriptor
+            // revokes instead of reviving an anchor for the old inode.
+            VectorCanvas.vc_anchor_register(stale_path, stale_identity)
+            expect VectorCanvas.vc_anchor_is_active(stale_path) to be no
+            VectorCanvas.vc_anchor_register(stale_path, replacement.identity)
+            expect VectorCanvas.vc_anchor_is_active(stale_path) to be yes
+            VectorCanvas.vc_anchor_register(stale_path, stale_identity)
+            expect VectorCanvas.vc_anchor_is_active(stale_path) to be no
+        finally
+            VectorCanvas.vc_close_handle_quiet(replacement.handle)
+        end
+        expect VectorCanvas.vc_anchor_is_active(stale_path) to be no
+        set pin to {fd_path: fd_path, dir: pin.dir, identity: identity, ok: no, handle: nothing}
+    finally
+        if pin.handle is not nothing then
+            VectorCanvas.vc_close_handle_quiet(pin.handle)
+        end
+    end
+    set file_path to "tests/fixtures/hardening/target.txt"
+    set file_pin to VectorCanvas.vc_pin_file_fd(file_path, VectorCanvas.vc_realpath_safe(file_path))
+    try
+        expect file_pin.ok to be yes
+        VectorCanvas.vc_anchor_register(file_pin.fd_path, file_pin.identity)
+        expect VectorCanvas.vc_anchor_is_active(file_pin.fd_path) to be no
+        expect VectorCanvas.vc_directory_names_bounded(file_pin.fd_path, 16).ok to be no
+    finally
+        VectorCanvas.vc_close_handle_quiet(file_pin.handle)
+    end
+end
+
+test "raw list overflow past the inspection window fails closed"
+    import VectorCanvas
+    set valid_node to {id: "late", label: "Late", x: 0, y: 0, width: 7, height: 3}
+    set raw_nodes to []
+    set i to 0
+    while i < 8193
+        append("raw_nodes", 0)
+        set i to i + 1
+    end
+    append("raw_nodes", valid_node)
+    set raw_doc to {title: "Hostile", nodes: raw_nodes, edges: [], next_node: 1, next_edge: 1}
+    expect VectorCanvas.vc_raw_document_overflow(raw_doc) to be yes
+    expect VectorCanvas.serialize(raw_doc) to be ""
+    expect length(VectorCanvas.vc_as_document(raw_doc).nodes) to be 0
+
+    set valid_edge to {id: "e1", source: "n1", target: "n1", label: "ok"}
+    set raw_edges to []
+    set j to 0
+    while j < 16385
+        append("raw_edges", 0)
+        set j to j + 1
+    end
+    append("raw_edges", valid_edge)
+    set raw_edge_doc to {title: "Hostile", nodes: [{id: "n1", label: "N", x: 0, y: 0, width: 7, height: 3}], edges: raw_edges, next_node: 2, next_edge: 1}
+    expect VectorCanvas.vc_raw_document_overflow(raw_edge_doc) to be yes
+    expect VectorCanvas.serialize(raw_edge_doc) to be ""
+end
+
+test "raw overflow exact inspection window scans valid records behind malformed prefixes"
+    import VectorCanvas
+    // Exactly MAX_NODES * 2 entries: 4,095 malformed prefixes hide 4,097
+    // valid nodes, so the early length guard does not fire and the valid
+    // record scan itself must detect the overflow.
+    set raw_nodes to []
+    set i to 0
+    while i < 4095
+        append("raw_nodes", 0)
+        set i to i + 1
+    end
+    while i < 8192
+        append("raw_nodes", {id: "n" + to_text(i), label: "N", x: 0, y: 0, width: 7, height: 3})
+        set i to i + 1
+    end
+    expect length(raw_nodes) to be 8192
+    set node_doc to {title: "ExactNodes", nodes: raw_nodes, edges: [], next_node: 9000, next_edge: 1}
+    expect VectorCanvas.vc_raw_document_overflow(node_doc) to be yes
+    expect VectorCanvas.serialize(node_doc) to be ""
+    expect length(VectorCanvas.vc_as_document(node_doc).nodes) to be 4096
+
+    // Boundary below the cap: 4,096 valid nodes hidden behind 4,096 malformed
+    // entries must not trip the overflow preflight.
+    set bounded_nodes to []
+    set b to 0
+    while b < 4096
+        append("bounded_nodes", 0)
+        set b to b + 1
+    end
+    while b < 8192
+        append("bounded_nodes", {id: "n" + to_text(b), label: "N", x: 0, y: 0, width: 7, height: 3})
+        set b to b + 1
+    end
+    set bounded_doc to {title: "BoundaryNodes", nodes: bounded_nodes, edges: [], next_node: 9000, next_edge: 1}
+    expect VectorCanvas.vc_raw_document_overflow(bounded_doc) to be no
+
+    // Duplicate-heavy node lists still count every valid record toward the cap.
+    set dup_nodes to []
+    set d to 0
+    while d < 8192
+        append("dup_nodes", {id: "dup", label: "D", x: 0, y: 0, width: 7, height: 3})
+        set d to d + 1
+    end
+    set dup_doc to {title: "DupNodes", nodes: dup_nodes, edges: [], next_node: 2, next_edge: 1}
+    expect VectorCanvas.vc_raw_document_overflow(dup_doc) to be yes
+    expect VectorCanvas.serialize(dup_doc) to be ""
+
+    // Exactly MAX_EDGES * 2 entries: 8,191 malformed prefixes hide 8,193
+    // valid edges behind the inspection window.
+    set raw_edges to []
+    set j to 0
+    while j < 8191
+        append("raw_edges", 0)
+        set j to j + 1
+    end
+    while j < 16384
+        append("raw_edges", {id: "e" + to_text(j), source: "n1", target: "n1", label: "ok"})
+        set j to j + 1
+    end
+    expect length(raw_edges) to be 16384
+    set edge_doc to {title: "ExactEdges", nodes: [{id: "n1", label: "N", x: 0, y: 0, width: 7, height: 3}], edges: raw_edges, next_node: 2, next_edge: 17000}
+    expect VectorCanvas.vc_raw_document_overflow(edge_doc) to be yes
+    expect VectorCanvas.serialize(edge_doc) to be ""
+    expect length(VectorCanvas.vc_as_document(edge_doc).edges) to be 8192
+
+    // Duplicate-heavy edge lists also fail closed when raw valid entries exceed cap.
+    set dup_edges to []
+    set de to 0
+    while de < 8191
+        append("dup_edges", 0)
+        set de to de + 1
+    end
+    while de < 16384
+        append("dup_edges", {id: "e1", source: "n1", target: "n1", label: "dup"})
+        set de to de + 1
+    end
+    set dup_edge_doc to {title: "DupEdges", nodes: [{id: "n1", label: "N", x: 0, y: 0, width: 7, height: 3}], edges: dup_edges, next_node: 2, next_edge: 2}
+    expect VectorCanvas.vc_raw_document_overflow(dup_edge_doc) to be yes
+    expect VectorCanvas.serialize(dup_edge_doc) to be ""
+end
+
+test "public text helpers bound huge input and fail closed on unsupported values"
+    import VectorCanvas
+    set huge to text.pad("", 100000, "a")
+    expect VectorCanvas.vc_text_fits_bytes(huge, 100000) to be yes
+    expect VectorCanvas.vc_text_fits_bytes(huge, 99999) to be no
+    expect VectorCanvas.vc_text_byte_length_safe(huge) to be 100000
+    expect VectorCanvas.vc_text_exceeds_byte_limit(huge, 99999) to be yes
+    expect VectorCanvas.vc_text_exceeds_byte_limit(huge, 100000) to be no
+    expect length(VectorCanvas.vc_cli_line(huge)) <= 16384 to be yes
+    expect starts_with(VectorCanvas.vc_cli_line(huge), "aaa") to be yes
+    set split to VectorCanvas.vc_split_directive(huge, 1)
+    expect length(split.tokens) to be 1
+    expect length(split.tokens[0]) <= 16384 to be yes
+    expect split.rest to be ""
+    expect VectorCanvas.center_text(huge, 5) to be "aaaaa"
+    expect VectorCanvas.vc_truncate_text_bytes(huge, 10) to be "aaaaaaaaaa"
+    expect VectorCanvas.vc_text_exceeds_byte_limit([], 10) to be yes
+    expect VectorCanvas.vc_truncate_text_bytes([], 10) to be ""
+    expect VectorCanvas.vc_text_byte_length_safe([]) to be 0
+    expect VectorCanvas.vc_cli_line([]) to be ""
+    expect VectorCanvas.vc_split_directive([], 1).rest to be ""
+    expect VectorCanvas.center_text([], 5) to be ""
+    expect VectorCanvas.vc_text_fits_bytes([], 10) to be no
+    // Non-scalar programmatic inputs fail closed before any to_text expansion.
+    set huge_container to [huge]
+    set huge_record to {payload: huge}
+    expect VectorCanvas.vc_cli_diagnostic(huge_container) to be ""
+    expect VectorCanvas.vc_cli_diagnostic(huge_record) to be ""
+    expect VectorCanvas.sanitize_label(huge_container) to be ""
+    expect VectorCanvas.sanitize_id(huge_container) to be ""
+    expect VectorCanvas.warning_token(huge_record) to be ""
+    expect VectorCanvas.strip_control_chars(huge_container) to be ""
+    expect VectorCanvas.escape_xml(huge_container) to be ""
+    expect VectorCanvas.trim_right(huge_container) to be ""
+    expect VectorCanvas.pad_left_text(huge_container, 5, "0") to be ""
+    expect VectorCanvas.vc_find_nth_newline_offset(huge_container, 1) to be 0
+    set split_bad to VectorCanvas.vc_split_parse_lines(huge_container)
+    expect split_bad.lines to be []
+    expect split_bad.too_many to be no
+    expect VectorCanvas.utf8_char_list(huge_container) to be []
+    expect VectorCanvas.codepoint_of_char(huge_container) to be 0
+    expect VectorCanvas.display_chunks(huge_container) to be []
+    expect VectorCanvas.split_ws(huge_container) to be []
+    expect VectorCanvas.parse_report(huge_container).doc.nodes to be []
+    expect VectorCanvas.parse_report(huge_container).error to be ""
+end
+
+test "XML oracle rejects malformed comments processing instructions and oversized markup"
+    import VectorCanvas
+    import vector_canvas_xml_support
+    set decl to "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    expect vector_canvas_xml_support.check(decl + "<svg><!--ok--></svg>").ok to be yes
+    expect vector_canvas_xml_support.check(decl + "<?pi data?><svg><!--ok--></svg>").ok to be yes
+    expect vector_canvas_xml_support.check(decl + "<svg><?pi data?></svg>").ok to be yes
+    expect vector_canvas_xml_support.check(decl + "<?xml-stylesheet href=\"x\"?><svg/>").ok to be yes
+    set bad_markup to [
+        decl + "<svg><!-- bad -- comment --></svg>",
+        decl + "<svg><!-- bad -- --></svg>",
+        decl + "<svg><!-- bad ---></svg>",
+        decl + "<svg><!--" + bytes.text([7]) + "--></svg>",
+        decl + "<?xml version=\"1.0\" encoding=\"UTF-8\"?><svg/>",
+        decl + "<svg><?xml version=\"1.0\"?></svg>",
+        decl + "<svg><?pi!bad?></svg>",
+        decl + "<svg><?1bad?></svg>",
+        decl + "<svg><?pi " + bytes.text([7]) + "?></svg>",
+        decl + "<svg><?pi data"
+    ]
+    for each sample in bad_markup
+        expect vector_canvas_xml_support.check(sample).ok to be no
+    end
+    set oversized_body to text.pad("", 1000000, "x") + text.pad("", 48577, "x")
+    set oversized to decl + "<svg><text>" + oversized_body + "</text></svg>"
+    expect vector_canvas_xml_support.check(oversized).ok to be no
+
+    // Feed adversarial title/node/edge labels through the real serializer and
+    // validate the produced markup with the strict oracle.
+    set node_payload to "<tag attr=\"x\"> &amp; ]]> <!-- bad -- comment --> <?pi data?> 'quote' \"dq\""
+    set edge_payload to "edge " + VectorCanvas.vc_bytes_to_text_safe([255, 65]) + " <b>evil</b> & 'x'"
+    set title_payload to "Title <script>alert(1)</script> & \"x\""
+    set doc to VectorCanvas.new_document(title_payload)
+    set doc to VectorCanvas.add_node_id(doc, "n1", node_payload, 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "n2", "Safe", 20, 0)
+    set doc to VectorCanvas.connect(doc, "n1", "n2", edge_payload)
+    set markup to VectorCanvas.to_svg(doc)
+    expect markup is not "" to be yes
+    expect contains(markup, "<tag") to be no
+    expect contains(markup, "<script") to be no
+    expect contains(markup, "<b>") to be no
+    set parsed_markup to vector_canvas_xml_support.check(markup)
+    expect parsed_markup.ok to be yes
+    expect parsed_markup.root to be "svg"
+    expect contains(parsed_markup.texts, VectorCanvas.sanitize_label(node_payload)) to be yes
+    expect contains(parsed_markup.texts, VectorCanvas.sanitize_label(edge_payload)) to be yes
+
+    // Mutating the real serializer output to reintroduce raw/escaped injection
+    // must be rejected by the oracle, proving it is coupled to to_svg output.
+    set unescaped to text.replace(markup, "&lt;", "<")
+    expect vector_canvas_xml_support.check(unescaped).ok to be no
+    set raw_amp to text.replace(markup, "&amp;", "&")
+    expect vector_canvas_xml_support.check(raw_amp).ok to be no
+    set bad_comment to text.replace(markup, "</svg>", "<!-- bad -- comment --></svg>")
+    expect vector_canvas_xml_support.check(bad_comment).ok to be no
+    set bad_pi to text.replace(markup, "</svg>", "<?xml version=\"1.0\"?></svg>")
+    expect vector_canvas_xml_support.check(bad_pi).ok to be no
+    set extra_root to markup + "<svg/>"
+    expect vector_canvas_xml_support.check(extra_root).ok to be no
+end
+
+test "directory listings filter separators dots controls and malformed leaf names"
+    import VectorCanvas
+    expect VectorCanvas.vc_leaf_name_is_safe("keep.txt") to be yes
+    expect VectorCanvas.vc_leaf_name_is_safe("report-1_v2.bak.1") to be yes
+    expect VectorCanvas.vc_leaf_name_is_safe("") to be no
+    expect VectorCanvas.vc_leaf_name_is_safe(".") to be no
+    expect VectorCanvas.vc_leaf_name_is_safe("..") to be no
+    expect VectorCanvas.vc_leaf_name_is_safe("a/b") to be no
+    expect VectorCanvas.vc_leaf_name_is_safe("a\\b") to be no
+    expect VectorCanvas.vc_leaf_name_is_safe(bytes.text([0])) to be no
+    expect VectorCanvas.vc_leaf_name_is_safe(bytes.text([7])) to be no
+    expect VectorCanvas.vc_leaf_name_is_safe(bytes.text([27]) + "[31m") to be no
+    expect VectorCanvas.vc_leaf_name_is_safe(bytes.text([194, 159])) to be no
+    set bell to bytes.text([7])
+    set bad_leaf to ".vc32_bad_" + to_text(VectorCanvas.current_pid()) + bell + ".txt"
+    set good_leaf to ".vc32_good_" + to_text(VectorCanvas.current_pid()) + ".txt"
+    try
+        files.write("tests/" + bad_leaf, "x")
+        files.write("tests/" + good_leaf, "x")
+        set listing to VectorCanvas.vc_directory_names_bounded("tests", 4096)
+        expect listing.ok to be yes
+        expect VectorCanvas.vc_text_list_has(listing.names, bad_leaf) to be no
+        expect VectorCanvas.vc_text_list_has(listing.names, good_leaf) to be yes
+    finally
+        VectorCanvas.vc_remove_quiet("tests/" + bad_leaf)
+        VectorCanvas.vc_remove_quiet("tests/" + good_leaf)
+    end
+end

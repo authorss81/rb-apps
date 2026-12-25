@@ -76,7 +76,9 @@ test "neighbors and validate_document cap raw programmatic graph inputs"
         set j to j + 1
     end
     set doc to {title: "Caps", nodes: nodes, edges: edges, next_node: 5000, next_edge: 9500}
-    expect length(VectorCanvas.validate_document(doc)) to be 0
+    set cap_issues to text.join(VectorCanvas.validate_document(doc), " | ")
+    expect contains(cap_issues, "too many nodes") to be yes
+    expect contains(cap_issues, "too many edges") to be yes
     set near to VectorCanvas.neighbors(doc, "n1")
     expect near to be ["n2", "n3"]
     expect VectorCanvas.neighbors({title: "Raw", nodes: [], edges: [{id: "e1", source: "", target: "b"}]}, "a") to be []

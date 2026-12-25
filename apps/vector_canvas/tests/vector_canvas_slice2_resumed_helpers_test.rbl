@@ -36,6 +36,27 @@ test "secure token validation rejects malformed shapes and accepts generated tok
     expect VectorCanvas.vc_secure_token_valid(text.slice(token, 0, 16) + bad_variant + text.slice(token, 17, 15)) to be no
 end
 
+test "secure tokens are unique and duplicate issuance fails closed"
+    import VectorCanvas
+    set seen to []
+    set i to 0
+    while i < 64
+        set next_token to VectorCanvas.vc_secure_token()
+        expect VectorCanvas.vc_secure_token_valid(next_token) to be yes
+        expect contains(seen, next_token) to be no
+        // Re-remembering an already issued token must be rejected so a
+        // repeating or stalled UUID source cannot reuse a nonce.
+        expect VectorCanvas.vc_secure_token_remember(next_token) to be no
+        set seen to push(seen, next_token)
+        set i to i + 1
+    end
+    set fresh to VectorCanvas.vc_secure_token()
+    expect VectorCanvas.vc_secure_token_valid(fresh) to be yes
+    expect contains(seen, fresh) to be no
+    expect VectorCanvas.vc_secure_token_remember("not-a-token") to be no
+    expect VectorCanvas.vc_secure_token_remember(nothing) to be no
+end
+
 test "cli diagnostic and range table helpers fail closed on hostile inputs"
     import VectorCanvas
     expect VectorCanvas.vc_cli_diagnostic(nothing) to be "nothing"

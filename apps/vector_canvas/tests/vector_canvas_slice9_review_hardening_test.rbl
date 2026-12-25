@@ -39,8 +39,10 @@ test "pinned directory helper rejects real symlinked ancestors for prune and gc"
         expect length(VectorCanvas.list_snapshots(path)) to be 1
         files.write(orphan, "stale")
         set gc_link to VectorCanvas.gc_orphans(linkdir + "/.vc9_gc.txt", "/proc")
+        expect gc_link.ok to be no
         expect gc_link.removed to be 0
-        expect gc_link.kept to be 1
+        expect gc_link.kept to be 0
+        expect gc_link.inspected to be 0
         expect files.exists(orphan) to be yes
         set gc_real to VectorCanvas.gc_orphans(fixture + "/.vc9_gc.txt", "/proc")
         expect gc_real.removed to be 1
@@ -83,7 +85,7 @@ test "ID allocation uses one occupancy pass at full capacity"
     set nodes to []
     set i to 0
     while i < 4096
-        set nodes to push(nodes, {id: "n" + to_text(i + 1), label: "N", x: 0, y: 0, width: 7, height: 3})
+        append("nodes", {id: "n" + to_text(i + 1), label: "N", x: 0, y: 0, width: 7, height: 3})
         set i to i + 1
     end
     set full_nodes to {title: "Full", nodes: nodes, edges: [], next_node: 1, next_edge: 1}
@@ -93,7 +95,7 @@ test "ID allocation uses one occupancy pass at full capacity"
     set edges to []
     set j to 0
     while j < 8192
-        set edges to push(edges, {id: "e" + to_text(j + 1), source: "n1", target: "n2", label: ""})
+        append("edges", {id: "e" + to_text(j + 1), source: "n1", target: "n2", label: ""})
         set j to j + 1
     end
     set full_edges to {title: "Full", nodes: nodes, edges: edges, next_node: 1, next_edge: 1}
@@ -103,13 +105,13 @@ test "ID allocation uses one occupancy pass at full capacity"
     set oversized_nodes to []
     set k to 0
     while k < 4200
-        set oversized_nodes to push(oversized_nodes, {id: "x" + to_text(k), label: "X", x: 0, y: 0, width: 7, height: 3})
+        append("oversized_nodes", {id: "x" + to_text(k), label: "X", x: 0, y: 0, width: 7, height: 3})
         set k to k + 1
     end
     set oversized_edges to []
     set m to 0
     while m < 8300
-        set oversized_edges to push(oversized_edges, {id: "e" + to_text(m + 1), source: "x0", target: "x1", label: ""})
+        append("oversized_edges", {id: "e" + to_text(m + 1), source: "x0", target: "x1", label: ""})
         set m to m + 1
     end
     set normalized to VectorCanvas.vc_as_document({title: "Big", nodes: oversized_nodes, edges: oversized_edges, next_node: 1, next_edge: 1})

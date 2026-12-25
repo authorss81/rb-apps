@@ -1,0 +1,145 @@
+// Slice 24 review hardening: strict XML 1.0 oracle, live-lock preservation
+// before detaching, fail-closed reclaim handling, and rollback-safe atomic
+// write post-rename failures.
+
+test "XML oracle rejects noncharacters, invalid controls, and raw CDATA end markers"
+    import vector_canvas_xml_support
+    set decl to "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    expect vector_canvas_xml_support.check(decl + "<svg><text>ok</text></svg>").ok to be yes
+    expect vector_canvas_xml_support.check(decl + "<svg><text>&#x9;A&#xA;B&#xD;C</text></svg>").ok to be yes
+    expect vector_canvas_xml_support.check(decl + "<svg><text>&#x1F600;</text></svg>").ok to be yes
+    set bmp_nonchar to bytes.text([239, 183, 144])
+    set supp_nonchar to bytes.text([240, 159, 191, 190])
+    set del_char to bytes.text([127])
+    set c0_char to bytes.text([7])
+    set bad_markup to [
+        decl + "<svg><text>&#xFDD0;</text></svg>",
+        decl + "<svg><text>&#xFDEF;</text></svg>",
+        decl + "<svg><text>&#x1FFFE;</text></svg>",
+        decl + "<svg><text>&#x10FFFF;</text></svg>",
+        decl + "<svg><text>&#x0;</text></svg>",
+        decl + "<svg><text>&#x7F;</text></svg>",
+        decl + "<svg><text>" + bmp_nonchar + "</text></svg>",
+        decl + "<svg><text>" + supp_nonchar + "</text></svg>",
+        decl + "<svg><text>" + del_char + "</text></svg>",
+        decl + "<svg><text>" + c0_char + "</text></svg>",
+        decl + "<svg><text>a ]]> b</text></svg>",
+        decl + "<svg><text><![CDATA[" + c0_char + "]]></text></svg>",
+        decl + "<svg attr=\"" + c0_char + "\"></svg>",
+        decl + "<svg><text>&#xD800;</text></svg>"
+    ]
+    for each sample in bad_markup
+        expect vector_canvas_xml_support.check(sample).ok to be no
+    end
+end
+
+test "stale lock reclamation never detaches a live owner"
+    import VectorCanvas
+    set path to "tests/.vc_slice24_live_reclaim.lock"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc_slice24_live_reclaim.lock") then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        set pid to VectorCanvas.current_pid()
+        set live_payload to {
+            pid: pid,
+            session: "live-owner",
+            epoch: time.now().seconds,
+            app: "vector_canvas",
+            version: "0.2.0",
+            proc_start: VectorCanvas.vc_proc_start_token(pid, "/proc"),
+            nonce: VectorCanvas.vc_secure_token(),
+            document: ""
+        }
+        files.write(path, json.stringify(live_payload))
+        expect VectorCanvas.vc_reclaim_stale_lock(path, "/proc") to be no
+        expect files.exists(path) to be yes
+        set current to VectorCanvas.read_lock(path)
+        expect current.ok to be yes
+        expect current.owner.session to be "live-owner"
+        expect current.owner.nonce to be live_payload.nonce
+        set blocked to VectorCanvas.acquire_lock(path, pid, "other", "/proc")
+        expect blocked.ok to be no
+        set still to VectorCanvas.read_lock(path)
+        expect still.ok to be yes
+        expect still.owner.session to be "live-owner"
+        for each name in path.list("tests")
+            expect (starts_with(name, ".vc_slice24_live_reclaim.lock.stale.")) to be no
+        end
+        expect VectorCanvas.release_lock(path, pid, "live-owner").ok to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc_slice24_live_reclaim.lock") then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "atomic write rollback helper restores owned bytes without clobbering foreign files"
+    import VectorCanvas
+    set path to "tests/.vc_slice24_atomic_public.txt"
+    set prefix to ".vc_slice24_atomic_public.txt"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(path, "old-content")
+        // The committed bytes do not match: rollback must fail closed and
+        // leave the foreign content untouched.
+        set refused to VectorCanvas.vc_write_atomic_rollback(path, "written-content", yes, yes, "old-content")
+        expect refused.restored to be no
+        expect files.read(path) to be "old-content"
+
+        // Matching written bytes are replaced by the previous content through
+        // an exclusive recreate rather than an overwrite-capable rename.
+        set restored to VectorCanvas.vc_write_atomic_rollback(path, "old-content", yes, yes, "previous-content")
+        expect restored.restored to be yes
+        expect files.read(path) to be "previous-content"
+
+        // Previous content unreadable: fail closed and leave the written
+        // bytes in place for explicit recovery.
+        files.write(path, "new-content")
+        set unreadable to VectorCanvas.vc_write_atomic_rollback(path, "new-content", yes, no, "")
+        expect unreadable.restored to be no
+        expect files.read(path) to be "new-content"
+
+        // A newly created destination is removed only while it still holds
+        // the exact bytes this writer installed, leaving no debris.
+        expect VectorCanvas.vc_write_atomic_rollback(path, "new-content", no, no, "").restored to be yes
+        expect files.exists(path) to be no
+        set debris to 0
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                set debris to debris + 1
+            end
+        end
+        expect debris to be 0
+
+        // Normal atomic writes still commit and save_document routes through
+        // the same path with a clean sibling set.
+        set committed to VectorCanvas.write_text_atomic(path, "final")
+        expect committed.ok to be yes
+        expect files.read(path) to be "final"
+        set saved to VectorCanvas.save_document(path, VectorCanvas.new_document("New"))
+        expect saved.ok to be yes
+        expect VectorCanvas.load_document(path).doc.title to be "New"
+        set debris to 0
+        for each name in path.list("tests")
+            if starts_with(name, prefix) and name is not ".vc_slice24_atomic_public.txt" then
+                set debris to debris + 1
+            end
+        end
+        expect debris to be 0
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

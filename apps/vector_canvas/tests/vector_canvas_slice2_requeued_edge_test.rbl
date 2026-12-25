@@ -1,0 +1,190 @@
+// Slice 2 requeue hardening: fresh adversarial boundary, malformed-input,
+// and failure-path assertions across the public helper and CLI surface.
+
+test "numeric helpers saturate huge whole-number text and reject bad inputs"
+    import VectorCanvas
+    set huge_pos to text.pad("", 1200, "9")
+    set huge_neg to "-" + huge_pos
+    expect VectorCanvas.to_int_or(huge_pos, 7) to be 9007199254740992
+    expect VectorCanvas.to_int_or(huge_neg, 7) to be -9007199254740992
+    expect VectorCanvas.to_int_or("   +00042  ", 7) to be 42
+    expect VectorCanvas.to_int_or("1e309", 7) to be 7
+    expect VectorCanvas.to_int_or("inf", 7) to be 7
+    expect VectorCanvas.to_int_or("NaN", 7) to be 7
+    expect VectorCanvas.to_int_or(nothing, 7) to be 7
+    expect VectorCanvas.is_finite_number("12") to be no
+    expect VectorCanvas.is_finite_number(1e308) to be yes
+    expect VectorCanvas.clamp_coord(huge_pos, 0) to be 1000000
+    expect VectorCanvas.clamp_coord(huge_neg, 0) to be -1000000
+    expect VectorCanvas.clamp_coord("nan", 5) to be 5
+    expect VectorCanvas.clamp_dimension(huge_pos, 7) to be 4096
+    expect VectorCanvas.clamp_dimension("abc", 7) to be 7
+    expect VectorCanvas.safe_sequence(huge_pos, 1) to be 1
+    expect VectorCanvas.safe_sequence(-99, 3) to be 3
+end
+
+test "UTF-8 byte helpers stay valid across chunk boundaries and malformed bytes"
+    import VectorCanvas
+    set replacement to bytes.text([239, 191, 189])
+    set chunk_edge to text.pad("", 4095, "a") + "é" + text.pad("", 4095, "a")
+    expect VectorCanvas.vc_text_exceeds_byte_limit(chunk_edge, 8191) to be yes
+    expect VectorCanvas.vc_text_exceeds_byte_limit(chunk_edge, 8192) to be no
+    set truncated to VectorCanvas.vc_truncate_text_bytes(chunk_edge, 4096)
+    expect length(truncated) to be 4095
+    expect VectorCanvas.vc_text_exceeds_byte_limit(truncated, 4096) to be no
+    expect VectorCanvas.vc_truncate_text_bytes("abc", 0) to be ""
+    expect VectorCanvas.vc_text_exceeds_byte_limit("abc", "16") to be yes
+    expect VectorCanvas.vc_utf8_sequence_size([194], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([224, 160], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([237, 160, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([240, 144, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([244, 144, 128, 128], 0) to be 0
+    expect VectorCanvas.vc_utf8_sequence_size([128], 0) to be 0
+    set bad_bytes to [65, 237, 160, 128, 66, 240, 144, 128, 67]
+    expect VectorCanvas.vc_trim_utf8_bytes(bad_bytes) to be [65]
+    expect VectorCanvas.vc_bytes_to_text_safe(bad_bytes) to be "A" + replacement + replacement + replacement + "B" + replacement + replacement + replacement + "C"
+    expect VectorCanvas.strip_control_chars(bytes.text([65, 239, 191, 189, 66])) to be "A" + replacement + "B"
+    expect VectorCanvas.vc_trim_utf8_bytes("not-a-list") to be []
+    expect VectorCanvas.vc_bytes_to_text_safe("not-a-list") to be ""
+end
+
+test "display helpers handle wide, combining, and malformed codepoints"
+    import VectorCanvas
+    set combining to bytes.text([204, 129])
+    expect VectorCanvas.codepoint_of_char("") to be 0
+    expect VectorCanvas.codepoint_of_char("ab") to be 0
+    expect VectorCanvas.codepoint_display_width(-1) to be 0
+    expect VectorCanvas.codepoint_display_width(1114112) to be 0
+    expect VectorCanvas.text_display_width("a" + combining) to be 1
+    expect VectorCanvas.center_text("a" + combining, 5) to be "  a" + combining + "  "
+    expect VectorCanvas.center_text("中", 5) to be " 中  "
+    expect VectorCanvas.display_chunks("") to be []
+    expect VectorCanvas.display_chunks("a" + combining)[0].width to be 1
+    expect VectorCanvas.display_chunks("中")[0].width to be 2
+end
+
+test "parse and serialize round-trip hostile numeric and id directives"
+    import VectorCanvas
+    set huge to text.pad("", 1200, "9")
+    set raw to "title Safe\nnode " + huge + " -" + huge + " x" + huge + " " + huge + "\nnode a 0 0 " + text.pad("", 20000, "L") + "\nedge a a " + text.pad("", 20000, "E") + "\n"
+    set report to VectorCanvas.parse_report(raw)
+    expect report.error to be ""
+    expect report.recognized > 0 to be yes
+    expect length(report.doc.nodes) <= 4096 to be yes
+    set again to VectorCanvas.parse_report(VectorCanvas.serialize(report.doc))
+    expect again.error to be ""
+    expect VectorCanvas.document_digest(again.doc) to be VectorCanvas.document_digest(report.doc)
+    set bad_encoding to "title T\nnode a 0 0 %FF%FEbad\n"
+    set bad_report to VectorCanvas.parse_report(bad_encoding)
+    expect bad_report.error to be ""
+    expect bad_report.doc.nodes[0].label to be "%FF%FEbad"
+end
+
+test "graph helpers bound geometry and preserve deterministic topology"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("G")
+    set d1 to VectorCanvas.add_node_id(doc, "a", "A", 0, 0)
+    set d2 to VectorCanvas.add_node_id(d1, "b", "B", 20, 0)
+    set d3 to VectorCanvas.connect(d2, "a", "b", "go")
+    set d4 to VectorCanvas.add_node_id(d3, "c", "C", 40, 0)
+    expect VectorCanvas.node_at(d4, 0, 0).id to be "a"
+    expect VectorCanvas.node_at(d4, 100, 100) to be nothing
+    expect VectorCanvas.node_at("bad", 0, 0) to be nothing
+    set svg to VectorCanvas.to_svg(d4)
+    expect contains(svg, "<svg") to be yes
+    set ascii to VectorCanvas.render_ascii(d4)
+    expect contains(ascii, "A") to be yes
+    set path to VectorCanvas.edge_path(d4, d3.edges[0])
+    expect length(path) >= 2 to be yes
+    expect VectorCanvas.arrow_for(path) to be ">"
+    set topo to VectorCanvas.topological_order(d4)
+    expect length(topo.order) to be 3
+    set stats to VectorCanvas.stats_document(d4)
+    expect contains(stats, "nodes: 3") to be yes
+    expect contains(stats, "edges: 1") to be yes
+end
+
+test "bucket map and id allocation handle collisions, wrap, and malformed inputs"
+    import VectorCanvas
+    expect VectorCanvas.vc_bucket_hash("", 0) to be 0
+    expect VectorCanvas.vc_bucket_hash("k", -4) to be 0
+    expect VectorCanvas.vc_bucket_map_get(VectorCanvas.vc_bucket_map_new(), "missing").ok to be yes
+    expect VectorCanvas.vc_bucket_map_get(VectorCanvas.vc_bucket_map_new(), "missing").found to be no
+    set adjusted to VectorCanvas.vc_bucket_map_adjust(VectorCanvas.vc_bucket_map_new(), "k", 2)
+    expect adjusted.ok to be yes
+    expect VectorCanvas.vc_bucket_map_get(adjusted, "k").value to be 2
+    expect VectorCanvas.vc_sequence_number("n0001", "n") to be 0
+    expect VectorCanvas.vc_sequence_number("n01", "n") to be 0
+    expect VectorCanvas.vc_sequence_number("n" + text.pad("", 1200, "9"), "n") to be 0
+    expect VectorCanvas.vc_sorted_first_free([], 9007199254740992, 1000000000) to be 1000000001
+    set doc to VectorCanvas.new_document("Ids")
+    set d1 to VectorCanvas.add_node_id(doc, "n999999999", "X", 0, 0)
+    expect VectorCanvas.fresh_node_id(d1).id to be "n1000000000"
+    set d2 to VectorCanvas.add_node_id(d1, "n1000000000", "Y", 10, 0)
+    expect VectorCanvas.fresh_node_id(d2).id to be "n1"
+    expect VectorCanvas.vc_next_sequence_number("e", 1, [1, 2, 3]) to be 4
+end
+
+test "command canonicalization and help reject ambiguous and unknown names"
+    import VectorCanvas
+    expect VectorCanvas.canonical_command("--") to be "--"
+    expect VectorCanvas.canonical_command("  LS  ") to be "list"
+    expect VectorCanvas.canonical_command("ls") to be "list"
+    expect VectorCanvas.canonical_command("export") to be "svg"
+    expect VectorCanvas.canonical_command("version") to be "version"
+    expect VectorCanvas.command_help("__nonexistent__") to be ""
+    expect contains(VectorCanvas.command_help("snapshot"), "snapshot") to be yes
+    expect VectorCanvas.usage() is not "" to be yes
+    expect VectorCanvas.run_unlocked([]).ok to be no
+    expect VectorCanvas.run_unlocked(["--bogus-flag"]).ok to be no
+end
+
+test "directory and lock helpers reject malformed limits, payloads, and nesting"
+    import VectorCanvas
+    expect VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/realdir", 0).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/realdir", -1).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/realdir", "16").ok to be no
+    expect VectorCanvas.vc_json_nesting_bounded("[[[[", 2) to be no
+    expect VectorCanvas.vc_parse_lock_text("").ok to be no
+    expect VectorCanvas.vc_lock_owner_valid({}) to be no
+    expect VectorCanvas.vc_lock_owner_valid(nothing) to be no
+    expect VectorCanvas.read_lock("tests/fixtures/hardening/does_not_exist_zzz.lock").ok to be no
+    expect VectorCanvas.lock_status("tests/fixtures/hardening/does_not_exist_zzz.lock").exists to be no
+end
+
+test "path helpers reject virtual prefixes, traversal, and special devices"
+    import VectorCanvas
+    expect VectorCanvas.vc_path_is_virtual_prefix("/proc/self/fd/3/target") to be yes
+    expect VectorCanvas.vc_path_is_forbidden_input("/dev/null") to be yes
+    expect VectorCanvas.vc_path_is_forbidden_input("/sys/class") to be yes
+    expect VectorCanvas.vc_path_is_special_device("/proc/version") to be yes
+    expect VectorCanvas.vc_realpath_safe("tests/fixtures/hardening/does_not_exist_zzz") to be ""
+    expect VectorCanvas.vc_parent_of("/") to be "."
+    expect VectorCanvas.vc_join_child("", "leaf") to be "leaf"
+    expect VectorCanvas.vc_same_path("a", "a") to be yes
+end
+
+test "atomic write failure paths leave no temporary siblings or pinned anchors"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set dest to "tests/.vc2req_" + suffix + ".txt"
+    try
+        expect VectorCanvas.write_text_atomic("tests/fixtures/hardening/realdir", "body").ok to be no
+        expect VectorCanvas.write_text_atomic("/dev/null", "body").ok to be no
+        set oversized to ""
+        set fill to text.pad("", 900000, "x")
+        set chunk_index to 0
+        while chunk_index < 10
+            set oversized to oversized + fill
+            set chunk_index to chunk_index + 1
+        end
+        expect VectorCanvas.write_text_atomic(dest, oversized).ok to be no
+        expect VectorCanvas.write_text_atomic(dest, "title Ok\n") to be {ok: yes, error: "", committed: yes, committed_unverified: no, rolled_back: no}
+        expect VectorCanvas.vc_write_text_exclusive(dest, "title Conflict\n").conflict to be yes
+        expect VectorCanvas.vc_remove_owned_anchored_text(dest, "title Wrong\n") to be no
+        expect VectorCanvas.vc_verify_anchored_text(dest, "title Ok\n") to be yes
+        expect VectorCanvas.vc_directory_names_bounded("tests", 4096).ok to be yes
+    finally
+        VectorCanvas.vc_remove_quiet(dest)
+    end
+end

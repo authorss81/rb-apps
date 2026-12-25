@@ -537,3 +537,76 @@ test "run reports unknown node and edge ids"
         end
     end
 end
+
+test "svg with output refuses corrupt input without mutating it or bypassing the output lock"
+    import VectorCanvas
+    set prefix to ".vc_svg_readonly_" + to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set path to "tests/" + prefix + ".txt"
+    set backup to path + ".bak"
+    set out_path to "tests/" + prefix + ".svg"
+    try
+        files.write(path, "not a diagram at all\n")
+        set backup_doc to VectorCanvas.new_document("Backup")
+        set backup_doc to VectorCanvas.add_node(backup_doc, "Saved", 0, 0)
+        set backup_text to VectorCanvas.serialize(backup_doc)
+        files.write(backup, backup_text)
+        set failed to VectorCanvas.run(["svg", path, out_path])
+        expect failed.ok to be no
+        expect files.read(path) to be "not a diagram at all\n"
+        expect files.exists(out_path) to be no
+        set quarantined to no
+        for each name in path.list("tests")
+            if starts_with(name, prefix + ".txt.corrupt.") then
+                set quarantined to yes
+            end
+        end
+        expect quarantined to be no
+
+        set valid_path to "tests/" + prefix + "_valid.txt"
+        set valid_out to "tests/" + prefix + "_valid.svg"
+        set init to VectorCanvas.run(["init", valid_path, "Valid"])
+        expect init.ok to be yes
+        set pid to VectorCanvas.current_pid()
+        set held to VectorCanvas.acquire_lock(valid_out + ".lock", pid, "other-session", "/proc")
+        expect held.ok to be yes
+        set blocked to VectorCanvas.run(["svg", valid_path, valid_out])
+        expect blocked.ok to be no
+        expect contains(blocked.error, "already using") to be yes
+        expect files.exists(valid_out) to be no
+        expect VectorCanvas.release_lock(valid_out + ".lock", pid, "other-session").ok to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "run recovery warnings sanitize hostile filenames"
+    import VectorCanvas
+    set prefix to ".vc_warn_"
+    set bell to bytes.text([7])
+    set escape to bytes.text([27]) + "[31m"
+    set c1 to bytes.text([194, 159])
+    set bidi to bytes.text([226, 128, 174])
+    set path to "tests/" + prefix + to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token() + escape + c1 + bidi + ".txt"
+    try
+        files.write(path, "corrupt diagram\n")
+        set added to VectorCanvas.run(["add", path, "Healed", "0", "0"])
+        expect added.ok to be yes
+        expect (length(added.warnings) > 0) to be yes
+        set joined to text.join(added.warnings, " | ")
+        expect contains(joined, "Recovered from a corrupt diagram") to be yes
+        expect contains(joined, escape) to be no
+        expect contains(joined, bell) to be no
+        expect contains(joined, c1) to be no
+        expect contains(joined, bidi) to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

@@ -454,32 +454,76 @@ test "release_lock refuses to remove another owner's lock"
     files.delete(path)
 end
 
-test "a forged foreign live lock is reclaimed by the CLI"
+test "live lock holder blocks reclaim while PID reuse and forged start tokens are stale"
     import VectorCanvas
     set path to "tests/.vc_lock_foreign.txt"
     set lock_path to path + ".lock"
-    set status to ""
-    try
-        set status to files.read("/proc/self/status")
-    catch error
-        set status to ""
-    end
-    expect status is not "" to be yes
-    set parent_pid to 0
-    for each line in text.split(status, "\n")
-        if starts_with(line, "PPid:") then
-            set words to VectorCanvas.split_ws(line)
-            if length(words) > 1 then
-                set parent_pid to VectorCanvas.to_int_or(words[1], 0)
-            end
+    set pid to VectorCanvas.current_pid()
+    expect (pid > 0) to be yes
+    for each name in path.list("tests")
+        if starts_with(name, ".vc_lock_foreign.txt") then
+            files.delete("tests/" + name)
         end
     end
-    expect (parent_pid > 0) to be yes
     try
         files.write(path, "title Foreign\n")
-        files.write(lock_path, json.stringify({pid: parent_pid, session: "parent", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: VectorCanvas.vc_proc_start_token(parent_pid, "/proc"), nonce: VectorCanvas.vc_secure_token()}))
-        set added to VectorCanvas.run(["add", path, "Reclaimed", "0", "0"])
-        expect added.ok to be yes
+        // Hold a real live writer's lock and an open descriptor to the lock
+        // file while an independent CLI mutation attempts to reclaim it.
+        set held to VectorCanvas.acquire_lock(lock_path, pid, "live-holder", "/proc")
+        expect held.ok to be yes
+        set held_nonce to held.owner.nonce
+        set holder_fd to files.open_lines(lock_path)
+        expect VectorCanvas.vc_reclaim_stale_lock(lock_path, "/proc") to be no
+        expect VectorCanvas.lock_stale(lock_path, "/proc") to be no
+        set blocked to VectorCanvas.run(["add", path, "Blocked", "0", "0"])
+        expect blocked.ok to be no
+        expect contains(blocked.error, "already using") to be yes
+        expect files.exists(lock_path) to be yes
+        set still to VectorCanvas.read_lock(lock_path)
+        expect still.ok to be yes
+        expect still.owner.session to be "live-holder"
+        expect still.owner.nonce to be held_nonce
+        files.close(holder_fd)
+        expect VectorCanvas.release_lock(lock_path, pid, "live-holder").ok to be yes
+        expect files.exists(lock_path) to be no
+
+        // PID reuse: a live PID with a recorded start token from an earlier
+        // process instance (different from /proc/<pid>/stat) is stale.
+        set real_start to VectorCanvas.vc_proc_start_token(pid, "/proc")
+        expect real_start is not "" to be yes
+        set reused_start to to_text(VectorCanvas.to_int_or(real_start, 0) + 1)
+        files.write(lock_path, json.stringify({pid: pid, session: "reused", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: reused_start, nonce: VectorCanvas.vc_secure_token(), document: path}))
+        expect VectorCanvas.lock_stale(lock_path, "/proc") to be yes
+        expect VectorCanvas.vc_reclaim_stale_lock(lock_path, "/proc") to be yes
+        expect files.exists(lock_path) to be no
+
+        // Forged proc_start: a token copied from another live process (or not
+        // matching this PID's stat) cannot pin the lock to the live PID.
+        set parent_pid to 0
+        try
+            set status to files.read("/proc/self/status")
+            for each line in text.split(status, "\n")
+                if starts_with(line, "PPid:") then
+                    set words to VectorCanvas.split_ws(line)
+                    if length(words) > 1 then
+                        set parent_pid to VectorCanvas.to_int_or(words[1], 0)
+                    end
+                end
+            end
+        catch status_error
+            set parent_pid to 0
+        end
+        set forged_start to reused_start
+        if parent_pid > 0 then
+            set parent_start to VectorCanvas.vc_proc_start_token(parent_pid, "/proc")
+            if parent_start is not "" and parent_start is not real_start then
+                set forged_start to parent_start
+            end
+        end
+        files.write(lock_path, json.stringify({pid: pid, session: "forged", epoch: time.now().seconds, app: "vector_canvas", version: "0.2.0", proc_start: forged_start, nonce: VectorCanvas.vc_secure_token(), document: path}))
+        expect VectorCanvas.lock_stale(lock_path, "/proc") to be yes
+        set reclaimed to VectorCanvas.run(["add", path, "Reclaimed", "0", "0"])
+        expect reclaimed.ok to be yes
         expect files.exists(lock_path) to be no
         expect VectorCanvas.load_document(path).doc.nodes[0].label to be "Reclaimed"
     finally

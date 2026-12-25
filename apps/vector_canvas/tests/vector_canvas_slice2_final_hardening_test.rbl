@@ -1,0 +1,406 @@
+// Vector Canvas slice 2 final hardening tests: explicit edge/failure coverage
+// for every previously untested public helper, including bounded builders,
+// malformed snapshot selectors, anchored pins, quarantine inputs, and procfs
+// metadata parsing.
+
+test "validation issue lists are bounded and reject non-lists"
+    import VectorCanvas
+    expect VectorCanvas.vc_add_validation_issue(nothing, "issue") to be []
+    expect VectorCanvas.vc_add_validation_issue("bad", "issue") to be []
+    set issues to []
+    set i to 0
+    while i < 99
+        set issues to VectorCanvas.vc_add_validation_issue(issues, "issue")
+        set i to i + 1
+    end
+    expect length(issues) to be 99
+    set capped to VectorCanvas.vc_add_validation_issue(issues, "last issue")
+    expect length(capped) to be 100
+    expect capped[99] to be "additional issues suppressed"
+    set still_capped to VectorCanvas.vc_add_validation_issue(capped, "ignored")
+    expect length(still_capped) to be 100
+    expect still_capped[99] to be "additional issues suppressed"
+end
+
+test "sequence id helpers reject malformed ids and wrap safely at the cap"
+    import VectorCanvas
+    expect VectorCanvas.vc_sequence_number(nothing, "node") to be 0
+    expect VectorCanvas.vc_sequence_number("node1", nothing) to be 0
+    expect VectorCanvas.vc_sequence_number("node1", "") to be 0
+    expect VectorCanvas.vc_sequence_number("other1", "node") to be 0
+    expect VectorCanvas.vc_sequence_number("node", "node") to be 0
+    expect VectorCanvas.vc_sequence_number("node0", "node") to be 0
+    expect VectorCanvas.vc_sequence_number("node01", "node") to be 0
+    expect VectorCanvas.vc_sequence_number("node-1", "node") to be 0
+    expect VectorCanvas.vc_sequence_number("node1000000001", "node") to be 0
+    expect VectorCanvas.vc_sequence_number("node1000000000", "node") to be 1000000000
+    expect VectorCanvas.vc_sequence_number("node999", "node") to be 999
+
+    expect VectorCanvas.vc_sorted_first_free(nothing, 1, 10) to be 11
+    expect VectorCanvas.vc_sorted_first_free([], 5, 4) to be 5
+    expect VectorCanvas.vc_sorted_first_free([], 1, 10) to be 1
+    expect VectorCanvas.vc_sorted_first_free([nothing, {key: "bad"}, {key: 3}], 1, 10) to be 1
+    expect VectorCanvas.vc_sorted_first_free([{key: 1}, {key: 3.9}], 1, 10) to be 2
+    expect VectorCanvas.vc_sorted_first_free([{key: 1}, {key: 2}, {key: 3}], 1, 3) to be 4
+    expect VectorCanvas.vc_sorted_first_free([{key: 2}], 1, 2) to be 1
+    expect VectorCanvas.vc_sorted_first_free([{key: 1}], 1, 1) to be 2
+
+    set occupied to [1, 2, 2, -3, "bad", 1000000001, 3]
+    expect VectorCanvas.vc_next_sequence_number("node", 1, occupied) to be 4
+    expect VectorCanvas.vc_next_sequence_number("node", nothing, occupied) to be 4
+    expect VectorCanvas.vc_next_sequence_number("node", 2, [1]) to be 2
+    expect VectorCanvas.vc_next_sequence_number("node", 1000000000, [1000000000]) to be 1
+end
+
+test "cell builder helpers fail closed on malformed state and cells"
+    import VectorCanvas
+    set cleared to VectorCanvas.vc_cells_begin("not a list")
+    expect cleared is nothing to be yes
+    VectorCanvas.vc_cells_add_checked(nothing, 0, "x", 1, 0)
+    VectorCanvas.vc_cells_add_checked(0, 0, nothing, 1, 0)
+    VectorCanvas.vc_cells_add_checked(0, 0, "", 1, 0)
+    VectorCanvas.vc_cells_add_checked(0, 0, "x", 1, 101)
+    VectorCanvas.vc_cells_add_checked(1000001, 0, "x", 1, 0)
+    VectorCanvas.vc_cells_add_checked(0, 0, "x", nothing, 0)
+    expect VectorCanvas.vc_cells_finish() to be []
+
+    VectorCanvas.vc_cells_begin([{x: 0, y: 0, ch: "a", width: 1, key: 1}, {overflow: yes}])
+    VectorCanvas.vc_cells_add_checked(1, 0, "b", 1, 0)
+    set seeded to VectorCanvas.vc_cells_finish()
+    expect length(seeded) to be 2
+    expect seeded[1].overflow to be yes
+
+    VectorCanvas.vc_cells_begin([])
+    VectorCanvas.vc_cells_mark_overflow_builder()
+    expect VectorCanvas.vc_cells_mark_overflow_builder() is nothing to be yes
+    set marked to VectorCanvas.vc_cells_finish()
+    expect length(marked) to be 1
+    expect marked[0].overflow to be yes
+
+    VectorCanvas.vc_cells_begin([])
+    VectorCanvas.vc_segment_cells_append(nothing, {x: 0, y: 0}, 0)
+    VectorCanvas.vc_segment_cells_append({x: 0, y: 0}, {x: 2, y: 0}, 101)
+    VectorCanvas.vc_segment_cells_append({x: 0, y: 0}, {x: 2, y: 0}, 5)
+    set segment to VectorCanvas.vc_cells_finish()
+    expect length(segment) to be 3
+    expect segment[0].ch to be "-"
+
+    VectorCanvas.vc_cells_begin([])
+    VectorCanvas.vc_path_cells_append([], "-", 0)
+    VectorCanvas.vc_path_cells_append("bad", "-", 0)
+    VectorCanvas.vc_path_cells_append([{x: 0, y: 0}], nothing, 0)
+    expect length(VectorCanvas.vc_cells_finish()) to be 0
+
+    VectorCanvas.vc_cells_begin([])
+    VectorCanvas.vc_path_cells_append([{x: 0, y: 0}, {x: 2, y: 0}], ">", 0)
+    set path_cells to VectorCanvas.vc_cells_finish()
+    expect length(path_cells) to be 4
+    set has_arrow to no
+    for each cell in path_cells
+        if cell.ch is ">" then
+            set has_arrow to yes
+        end
+    end
+    expect has_arrow to be yes
+
+    VectorCanvas.vc_cells_begin([])
+    VectorCanvas.vc_box_cells_append(nothing, 0, 0)
+    VectorCanvas.vc_box_cells_append({x: 0, y: 0, width: 5, height: 3, label: "x"}, nothing, 0)
+    VectorCanvas.vc_box_cells_append({x: 10000000, y: 0, width: 5, height: 3, label: "x"}, 0, 0)
+    VectorCanvas.vc_box_cells_append({x: 0, y: 0, width: 0, height: 3, label: "x"}, 0, 0)
+    expect VectorCanvas.vc_cells_finish() to be []
+end
+
+test "serialize line helper rejects invalid budgets and oversized lines"
+    import VectorCanvas
+    set added to VectorCanvas.vc_serialize_add(["title T"], 7, "node a 0 0 A")
+    expect added.ok to be yes
+    expect length(added.lines) to be 2
+    expect VectorCanvas.vc_serialize_add("bad", 0, "line").ok to be no
+    expect VectorCanvas.vc_serialize_add([], -1, "line").ok to be no
+    expect VectorCanvas.vc_serialize_add([], 1.5, "line").ok to be no
+    expect VectorCanvas.vc_serialize_add([], 0, nothing).ok to be no
+    expect VectorCanvas.vc_serialize_add([], 8388600, "123456789").ok to be no
+    set block to text.pad("", 100000, "x")
+    set blocks to []
+    set block_index to 0
+    while block_index < 84
+        set blocks to push(blocks, block)
+        set block_index to block_index + 1
+    end
+    set huge_text to text.join(blocks, "")
+    expect (length(bytes.from_text(huge_text)) > 8388608) to be yes
+    expect VectorCanvas.vc_serialize_add([], 0, huge_text).ok to be no
+
+    expect VectorCanvas.vc_serialize_lower_exceeds(nothing) to be no
+    expect VectorCanvas.vc_serialize_lower_exceeds({title: "T", nodes: "bad", edges: []}) to be no
+    expect VectorCanvas.vc_serialize_lower_exceeds({title: "T", nodes: [], edges: []}) to be no
+    expect VectorCanvas.vc_serialize_lower_exceeds({title: huge_text, nodes: [], edges: []}) to be yes
+    set huge_node to {id: "a", label: huge_text, x: 0, y: 0}
+    expect VectorCanvas.vc_serialize_lower_exceeds({title: "T", nodes: [huge_node], edges: []}) to be yes
+end
+
+test "diff line and list helpers bound malformed and oversized input"
+    import VectorCanvas
+    expect VectorCanvas.vc_diff_bounded_line(nothing) to be "nothing"
+    set long_ascii to VectorCanvas.vc_diff_bounded_line(text.pad("", 20000, "a"))
+    expect length(long_ascii) to be 16384
+    set wide to VectorCanvas.vc_diff_bounded_line(text.pad("", 8000, "日"))
+    expect length(bytes.from_text(wide)) <= 16384 to be yes
+    expect length(wide) > 0 to be yes
+
+    set added to VectorCanvas.vc_diff_add([], 0, "line")
+    expect added.ok to be yes
+    expect added.used to be 4
+    expect VectorCanvas.vc_diff_add("bad", 0, "line").ok to be no
+    expect VectorCanvas.vc_diff_add([], -1, "line").ok to be no
+    expect VectorCanvas.vc_diff_add([], 0.5, "line").ok to be no
+    expect VectorCanvas.vc_diff_add([], nothing, "line").ok to be no
+    expect VectorCanvas.vc_diff_add([], 8388000, "123456789").ok to be no
+    set full_lines to []
+    set i to 0
+    while i < 4096
+        set full_lines to push(full_lines, "x")
+        set i to i + 1
+    end
+    expect VectorCanvas.vc_diff_add(full_lines, 4096, "more").ok to be no
+end
+
+test "anchored directory register and liveness reject bad inputs"
+    import VectorCanvas
+    expect VectorCanvas.vc_anchor_is_active(nothing) to be no
+    expect VectorCanvas.vc_anchor_is_active("/proc/self/fd/999999") to be no
+    expect VectorCanvas.vc_anchor_is_active("/tmp/not-a-fd") to be no
+    expect VectorCanvas.vc_anchor_register(nothing, "x") is nothing to be yes
+    expect VectorCanvas.vc_anchor_register("/proc/self/fd/999999", "") is nothing to be yes
+    expect VectorCanvas.vc_anchor_register("/tmp/not-a-fd", "x") is nothing to be yes
+
+    set pin to VectorCanvas.vc_pin_dir_fd("tests")
+    expect pin.ok to be yes
+    set identity to VectorCanvas.vc_fd_identity_info(pin.fd_path)
+    expect identity is not "" to be yes
+    VectorCanvas.vc_anchor_register(pin.fd_path, "forced-mismatch")
+    expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be no
+    VectorCanvas.vc_anchor_register(pin.fd_path, identity)
+    expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be yes
+    VectorCanvas.vc_anchor_register(pin.fd_path, identity)
+    expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be yes
+    VectorCanvas.vc_close_handle_quiet(pin.handle)
+    expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be no
+    // Scrub the global cache entry so reused fd numbers cannot look active.
+    VectorCanvas.vc_anchor_register(pin.fd_path, "0:0")
+end
+
+test "directory anchor validation and listing fail closed"
+    import VectorCanvas
+    expect VectorCanvas.vc_dir_anchor_valid(nothing) to be no
+    expect VectorCanvas.vc_dir_anchor_valid("bad") to be no
+    expect VectorCanvas.vc_dir_anchor_valid({ok: no}) to be no
+    expect VectorCanvas.vc_dir_anchor_valid({ok: yes, fd_path: "/proc/self/fd/999999", dir: "tests", identity: "x"}) to be no
+    expect VectorCanvas.vc_dir_anchor_valid({ok: yes, fd_path: "/proc/self/fd/0", dir: "tests", identity: ""}) to be no
+
+    expect VectorCanvas.vc_stat_is_directory_kind(nothing) to be no
+    expect VectorCanvas.vc_stat_is_directory_kind({kind: "symlink", is_symlink: yes}) to be no
+    expect VectorCanvas.vc_stat_is_directory_kind({kind: "directory", is_symlink: yes}) to be no
+    expect VectorCanvas.vc_stat_is_directory_kind({kind: "file"}) to be no
+    expect VectorCanvas.vc_stat_is_directory_kind({kind: "directory", is_symlink: no}) to be yes
+
+    set anchor to VectorCanvas.vc_pin_dir_fd("tests")
+    expect anchor.ok to be yes
+    expect VectorCanvas.vc_dir_anchor_valid(anchor) to be yes
+    set listed to VectorCanvas.vc_directory_names_anchored(anchor, 10000)
+    expect listed.ok to be yes
+    expect VectorCanvas.vc_text_list_has(listed.names, "vector_canvas_test.rb") to be yes
+    set too_small to VectorCanvas.vc_directory_names_anchored(anchor, 1)
+    expect too_small.ok to be no
+    expect VectorCanvas.vc_directory_names_anchored({ok: no}, 10).ok to be no
+    VectorCanvas.vc_close_handle_quiet(anchor.handle)
+    expect VectorCanvas.vc_dir_anchor_valid(anchor) to be no
+    expect VectorCanvas.vc_directory_names_anchored(anchor, 10).ok to be no
+end
+
+test "pinned once reader validates descriptors sizes paths and identities"
+    import VectorCanvas
+    expect VectorCanvas.vc_read_pinned_once("/tmp/not-a-fd", 4, "", "x").ok to be no
+    expect VectorCanvas.vc_read_pinned_once("/proc/self/fd/999999", 4, "", "x").ok to be no
+    set token to VectorCanvas.vc_secure_token()
+    set name to "tests/.vc052_pin_" + token + ".txt"
+    files.write(name, "abc\n")
+    try
+        set source to VectorCanvas.vc_pin_regular_source(name)
+        expect source.ok to be yes
+        set good to VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, 4, source.real, source.identity)
+        expect good.ok to be yes
+        expect good.text to be "abc\n"
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, nothing, source.real, source.identity).ok to be no
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, -1, source.real, source.identity).ok to be no
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, 1.5, source.real, source.identity).ok to be no
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, 90000000, source.real, source.identity).ok to be no
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, 4, nothing, source.identity).ok to be no
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, 4, source.real, "").ok to be no
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, 4, source.real, "wrong").ok to be no
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, 2, source.real, source.identity).ok to be no
+        expect VectorCanvas.vc_read_pinned_once(source.pinned.fd_path, 100, source.real, source.identity).ok to be no
+        VectorCanvas.vc_close_source_pin(source)
+    finally
+        if files.exists(name) then
+            files.delete(name)
+        end
+    end
+end
+
+test "snapshot rest tokens reject overlong and malformed suffixes"
+    import VectorCanvas
+    expect VectorCanvas.vc_snapshot_rest_valid("1-2") to be yes
+    expect VectorCanvas.vc_snapshot_rest_valid("100-200-3") to be yes
+    expect VectorCanvas.vc_snapshot_rest_valid(nothing) to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid(42) to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("-1-2") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1-") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1-2-") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1--2") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1-2-3-4") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1a-2") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1-2a") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1234567890123456-1") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1-1234567890123") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid("1-2-1234567890") to be no
+    expect VectorCanvas.vc_snapshot_rest_valid(text.pad("", 100, "1")) to be no
+end
+
+test "snapshot selector and anchored resolution reject malformed inputs"
+    import VectorCanvas
+    expect VectorCanvas.vc_select_snapshot_entry(nothing, "latest") is nothing to be yes
+    expect VectorCanvas.vc_select_snapshot_entry([], "latest") is nothing to be yes
+    set entries to [{path: "diagrams/x.bak.1-2"}, {path: "diagrams/x.bak.3-4-1"}]
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "latest").path to be "diagrams/x.bak.3-4-1"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "newest").path to be "diagrams/x.bak.3-4-1"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "oldest").path to be "diagrams/x.bak.1-2"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "0").path to be "diagrams/x.bak.1-2"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "1").path to be "diagrams/x.bak.3-4-1"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "x.bak.1-2").path to be "diagrams/x.bak.1-2"
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "2") is nothing to be yes
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "-1") is nothing to be yes
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "missing") is nothing to be yes
+    expect VectorCanvas.vc_select_snapshot_entry(entries, "999999999999999999999") is nothing to be yes
+    set malformed to [nothing, {path: 7}, {path: ""}, "bad"]
+    expect VectorCanvas.vc_select_snapshot_entry(malformed, "latest") is nothing to be yes
+    set mixed to [nothing, {path: "diagrams/ok.bak.1-2"}, {path: 5}]
+    expect VectorCanvas.vc_select_snapshot_entry(mixed, "latest").path to be "diagrams/ok.bak.1-2"
+    expect VectorCanvas.vc_select_snapshot_entry(mixed, "1") is nothing to be yes
+
+    expect VectorCanvas.vc_resolve_snapshot_pinned(nothing, "latest").ok to be no
+    expect VectorCanvas.vc_resolve_snapshot_pinned("", "latest").anchor is nothing to be yes
+    set missing to VectorCanvas.vc_resolve_snapshot_pinned("tests/.vc052_missing_" + VectorCanvas.vc_secure_token() + ".txt", "latest")
+    expect missing.ok to be no
+    expect missing.entry is nothing to be yes
+    expect missing.path to be ""
+
+    set anchor to VectorCanvas.vc_pin_dir_fd("tests")
+    expect VectorCanvas.vc_snapshot_entries_anchored(nothing, "x.bak.", "tests").ok to be no
+    expect VectorCanvas.vc_snapshot_entries_anchored(anchor, "", "tests").ok to be no
+    expect VectorCanvas.vc_snapshot_entries_anchored(anchor, "x.bak.", nothing).ok to be no
+    set none to VectorCanvas.vc_snapshot_entries_anchored(anchor, "vector_canvas_none.bak.", "tests")
+    expect none.ok to be yes
+    expect length(none.entries) to be 0
+
+    expect VectorCanvas.vc_read_snapshot_entry(nothing, nothing).ok to be no
+    expect VectorCanvas.vc_read_snapshot_entry(anchor, nothing).ok to be no
+    expect VectorCanvas.vc_read_snapshot_entry(anchor, {leaf: "", identity: "x"}).ok to be no
+    expect VectorCanvas.vc_read_snapshot_entry(anchor, {leaf: "fixtures", identity: "x"}).ok to be no
+    expect VectorCanvas.vc_read_snapshot_entry(anchor, {leaf: "no-such-file.bak.1-2", identity: "x"}).ok to be no
+    VectorCanvas.vc_close_handle_quiet(anchor.handle)
+end
+
+test "snapshot pinned resolution and read succeed and reject tampered entries"
+    import VectorCanvas
+    set token to VectorCanvas.vc_secure_token()
+    set name to "tests/.vc052_doc_" + token + ".txt"
+    files.write(name, "title Snap\nnode a 0 0 Box\n")
+    try
+        set snap to VectorCanvas.snapshot_document(name, 5)
+        expect snap.ok to be yes
+        set resolved to VectorCanvas.vc_resolve_snapshot_pinned(name, "latest")
+        expect resolved.ok to be yes
+        expect resolved.path is not "" to be yes
+        expect resolved.entry.leaf is not "" to be yes
+        set read to VectorCanvas.vc_read_snapshot_entry(resolved.anchor, resolved.entry)
+        expect read.ok to be yes
+        expect read.doc.title to be "Snap"
+        set tampered to {leaf: resolved.entry.leaf, identity: "0:0"}
+        expect VectorCanvas.vc_read_snapshot_entry(resolved.anchor, tampered).ok to be no
+        set escape to {leaf: "../README.md", identity: resolved.entry.identity}
+        expect VectorCanvas.vc_read_snapshot_entry(resolved.anchor, escape).ok to be no
+        expect VectorCanvas.vc_resolve_snapshot_pinned(name, "missing").ok to be no
+        VectorCanvas.vc_close_handle_quiet(resolved.anchor.handle)
+    finally
+        if files.exists(name) then
+            files.delete(name)
+        end
+        for each entry in path.list("tests")
+            if starts_with(entry, ".vc052_doc_" + token) then
+                files.delete("tests/" + entry)
+            end
+        end
+    end
+end
+
+test "quarantine result and source helpers reject malformed records"
+    import VectorCanvas
+    expect VectorCanvas.vc_quarantine_result_valid(nothing, nothing, nothing) to be ""
+    expect VectorCanvas.vc_quarantine_result_valid("", "", "") to be ""
+    expect VectorCanvas.vc_quarantine_result_valid("tests", "/proc/self/fd/1", "/") to be ""
+    expect VectorCanvas.vc_quarantine_result_valid("tests", "x", "") to be ""
+
+    expect VectorCanvas.vc_quarantine_from_source(nothing, nothing) to be ""
+    expect VectorCanvas.vc_quarantine_from_source("tests/x", nothing) to be ""
+    expect VectorCanvas.vc_quarantine_from_source("tests/x", {ok: no}) to be ""
+    expect VectorCanvas.vc_quarantine_from_source("tests/x", {ok: yes, anchor: nothing, pinned: nothing}) to be ""
+    set malformed to {ok: yes, anchor: {ok: yes}, pinned: {ok: yes}, leaf: nothing, parent_real: "tests", anchored: "x", read_ok: no}
+    expect VectorCanvas.vc_quarantine_from_source("tests/x", malformed) to be ""
+    set bad_read to {ok: yes, anchor: {ok: yes}, pinned: {ok: yes}, leaf: "x", parent_real: "tests", anchored: "x", read_ok: "yes", text: ""}
+    expect VectorCanvas.vc_quarantine_from_source("tests/x", bad_read) to be ""
+    set no_text to {ok: yes, anchor: {ok: yes}, pinned: {ok: yes}, leaf: "x", parent_real: "tests", anchored: "x", read_ok: yes, text: nothing}
+    expect VectorCanvas.vc_quarantine_from_source("tests/x", no_text) to be ""
+end
+
+test "proc stat bounded reader rejects bad pids and roots but reads current pid"
+    import VectorCanvas
+    set pid to VectorCanvas.current_pid()
+    expect VectorCanvas.vc_read_proc_stat_line_bounded(nothing, "/proc") to be ""
+    expect VectorCanvas.vc_read_proc_stat_line_bounded(0, "/proc") to be ""
+    expect VectorCanvas.vc_read_proc_stat_line_bounded(-3, "/proc") to be ""
+    expect VectorCanvas.vc_read_proc_stat_line_bounded("not-a-pid", "/proc") to be ""
+    expect VectorCanvas.vc_read_proc_stat_line_bounded(pid, "tests") to be ""
+    set line to VectorCanvas.vc_read_proc_stat_line_bounded(pid, "/proc")
+    expect line is not "" to be yes
+    expect contains(line, ")") to be yes
+    expect length(line) <= 4096 to be yes
+end
+
+test "app root identification rejects fake paths and trusts the running app"
+    import VectorCanvas
+    expect VectorCanvas.vc_is_app_root_dir(nothing) to be no
+    expect VectorCanvas.vc_is_app_root_dir("") to be no
+    expect VectorCanvas.vc_is_app_root_dir(42) to be no
+    expect VectorCanvas.vc_is_app_root_dir("/") to be no
+    expect VectorCanvas.vc_is_app_root_dir("tests") to be no
+    expect VectorCanvas.vc_find_app_root_from(nothing) to be ""
+    expect VectorCanvas.vc_find_app_root_from("") to be ""
+    expect VectorCanvas.vc_find_app_root_from("tests/.vc052_no_such_path") to be ""
+    expect VectorCanvas.vc_find_app_root_from("/") to be ""
+
+    set root to VectorCanvas.vc_find_app_root_from(".")
+    expect root is not "" to be yes
+    expect starts_with(root, "/") to be yes
+    expect VectorCanvas.vc_is_app_root_dir(root) to be yes
+    expect VectorCanvas.vc_find_app_root_from("src/main.rb") to be root
+    expect VectorCanvas.vc_is_app_root_dir(root + "/tests") to be no
+    expect VectorCanvas.vc_is_app_root_dir(root + "/src") to be no
+
+    set trusted to VectorCanvas.vc_trusted_app_root()
+    expect trusted is not "" to be yes
+    expect trusted to be root
+    expect VectorCanvas.vc_is_app_root_dir(trusted) to be yes
+end

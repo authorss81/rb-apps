@@ -1,0 +1,83 @@
+// Slice 28 review hardening: directory preflight rejects symlink targets and
+// oversized metadata before path.list, and rollback/restore refuse hostile
+// replacement shapes without clobbering foreign files.
+
+test "directory preflight rejects symlink targets and metadata overflow"
+    import VectorCanvas
+    set linkdir to "tests/fixtures/hardening/linkdir"
+    set linked to VectorCanvas.vc_directory_names_bounded(linkdir, 16)
+    expect linked.ok to be no
+    expect linked.error to be "cannot list directory"
+    set real to VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/realdir", 16)
+    expect real.ok to be yes
+    expect real.names to be ["keep.txt"]
+    // Internal pinned descriptor anchors remain listable.
+    set anchor to VectorCanvas.vc_pin_dir_fd("tests/fixtures/hardening/realdir")
+    expect anchor.ok to be yes
+    try
+        set anchored to VectorCanvas.vc_directory_names_anchored(anchor, 16)
+        expect anchored.ok to be yes
+        expect anchored.names to ["keep.txt"]
+    finally
+        VectorCanvas.vc_close_handle_quiet(anchor.handle)
+    end
+    set at_limit to VectorCanvas.vc_directory_stat_within_entry_bound({kind: "directory", size: 2097152})
+    expect at_limit to be yes
+    set over_limit to VectorCanvas.vc_directory_stat_within_entry_bound({kind: "directory", size: 2097152 + 1})
+    expect over_limit to be no
+    expect VectorCanvas.vc_directory_stat_within_entry_bound({kind: "directory", size: -1}) to be no
+    expect VectorCanvas.vc_directory_stat_within_entry_bound({kind: "directory"}) to be yes
+    expect VectorCanvas.vc_directory_stat_within_entry_bound({kind: "file", size: 1}) to be no
+    expect VectorCanvas.vc_directory_stat_within_entry_bound(nothing) to be no
+end
+
+test "rollback and no-replace restore leave symlink and foreign destinations intact"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set link_path to "tests/fixtures/hardening/link.txt"
+    set target to "tests/fixtures/hardening/target.txt"
+    set source to "tests/.vc28_source_" + suffix + ".txt"
+    for each name in [source]
+        if files.exists(name) then
+            files.delete(name)
+        end
+    end
+    set target_before to files.read(target)
+    try
+        // A symlink at rollback destination must not be followed or replaced.
+        set rb to VectorCanvas.vc_write_atomic_rollback(link_path, "written", no, no, "")
+        expect rb.restored to be no
+        expect files.read(target) to be target_before
+        expect VectorCanvas.vc_path_appears_symlink(link_path) to be yes
+        // No-replace restore also refuses a symlink destination.
+        files.write(source, "source-content")
+        expect VectorCanvas.vc_restore_no_replace(source, link_path) to be no
+        expect files.read(target) to be target_before
+        expect files.read(source) to be "source-content"
+        // Quarantine move helper leaves a preexisting destination untouched.
+        expect VectorCanvas.vc_rename_over_owned_placeholder(source, target, source) to be no
+        expect files.read(source) to be "source-content"
+        expect files.read(target) to be target_before
+    finally
+        if files.exists(source) then
+            files.delete(source)
+        end
+    end
+end
+
+test "public text helpers cap multibyte hostile input at byte boundaries"
+    import VectorCanvas
+    set block to text.pad("", 10000, "😀")
+    set hostile to ""
+    set i to 0
+    while i < 10
+        set hostile to hostile + block
+        set i to i + 1
+    end
+    set stripped to VectorCanvas.strip_control_chars(hostile)
+    expect length(stripped) <= 32768 to be yes
+    expect VectorCanvas.vc_text_byte_length_safe(stripped) <= 32768 to be yes
+    set escaped to VectorCanvas.escape_xml(hostile)
+    expect VectorCanvas.vc_text_byte_length_safe(escaped) <= (196608) to be yes
+    expect VectorCanvas.escape_xml("'\"<&>") to be "&apos;&quot;&lt;&amp;&gt;"
+end

@@ -1,0 +1,155 @@
+// Direct edge-case coverage for exported helpers that were previously only
+// exercised indirectly by CLI and persistence paths.
+
+test "clamp_dimension_floor and vc_text_fits_bytes edge inputs"
+    import VectorCanvas
+    expect VectorCanvas.clamp_dimension_floor(3, 7, 7) to be 7
+    expect VectorCanvas.clamp_dimension_floor(20, 7, 7) to be 20
+    expect VectorCanvas.clamp_dimension_floor(99999, 7, 7) to be 4096
+    expect VectorCanvas.clamp_dimension_floor(-4, 7, 7) to be 7
+    expect VectorCanvas.clamp_dimension_floor("12", 7, 7) to be 12
+    expect VectorCanvas.clamp_dimension_floor(nothing, 7, 7) to be 7
+    expect VectorCanvas.clamp_dimension_floor(7.9, 7, 7) to be 7
+    expect VectorCanvas.clamp_dimension_floor(7, 7, 9) to be 9
+
+    expect VectorCanvas.vc_text_fits_bytes("abc", 3) to be yes
+    expect VectorCanvas.vc_text_fits_bytes("abc", 2) to be no
+    set emoji to bytes.text([240, 159, 152, 128])
+    expect VectorCanvas.vc_text_fits_bytes(emoji, 4) to be yes
+    expect VectorCanvas.vc_text_fits_bytes(emoji, 3) to be no
+    expect VectorCanvas.vc_text_fits_bytes("", 0) to be yes
+    expect VectorCanvas.vc_text_fits_bytes(nothing, 10) to be no
+    expect VectorCanvas.vc_text_fits_bytes("abc", nothing) to be no
+    expect VectorCanvas.vc_text_fits_bytes("abc", -1) to be no
+end
+
+test "vc_sorted_key_has binary search handles missing malformed and empty lists"
+    import VectorCanvas
+    expect VectorCanvas.vc_sorted_key_has([], "a") to be no
+    set entries to [{key: "a"}, {key: "m"}, {key: "z"}]
+    expect VectorCanvas.vc_sorted_key_has(entries, "a") to be yes
+    expect VectorCanvas.vc_sorted_key_has(entries, "m") to be yes
+    expect VectorCanvas.vc_sorted_key_has(entries, "z") to be yes
+    expect VectorCanvas.vc_sorted_key_has(entries, "b") to be no
+    expect VectorCanvas.vc_sorted_key_has(entries, "") to be no
+    expect VectorCanvas.vc_sorted_key_has("bad", "a") to be no
+    expect VectorCanvas.vc_sorted_key_has([{key: 1}], "a") to be no
+    expect VectorCanvas.vc_sorted_key_has([5], "a") to be no
+end
+
+test "internal document index and lookup helpers tolerate malformed records"
+    import VectorCanvas
+    set doc to {
+        title: "Internal",
+        nodes: [
+            {id: "n1", label: "One", x: 0, y: 0, width: 7, height: 3},
+            {id: "n2", label: "Two", x: 20, y: 0, width: 7, height: 3},
+            {id: "n1", label: "Last", x: 40, y: 0, width: 7, height: 3}
+        ],
+        edges: [
+            {id: "e1", source: "n1", target: "n2", label: "go"},
+            {id: "e1", source: "n2", target: "n1", label: "back"}
+        ],
+        next_node: 3,
+        next_edge: 2
+    }
+    expect VectorCanvas.vc_node_index_in_document(doc, "n1") to be 0
+    expect VectorCanvas.vc_node_index_in_document(doc, "n2") to be 1
+    expect VectorCanvas.vc_node_index_in_document(doc, "missing") to be -1
+    expect VectorCanvas.vc_node_index_in_document(nothing, "n1") to be -1
+    expect VectorCanvas.vc_last_node_index_in_document(doc, "n1") to be 2
+    expect VectorCanvas.vc_last_node_index_in_document(doc, "missing") to be -1
+    expect VectorCanvas.vc_last_node_index_in_document(nothing, "n1") to be -1
+    expect VectorCanvas.vc_edge_index_in_document(doc, "e1") to be 0
+    expect VectorCanvas.vc_edge_index_in_document(doc, "missing") to be -1
+    expect VectorCanvas.vc_edge_index_in_document({title: "NoEdges"}, "e1") to be -1
+
+    set found_node to VectorCanvas.vc_find_node_in_document(doc, "n1")
+    expect found_node.label to be "One"
+    set last_node to VectorCanvas.vc_find_last_node_in_document(doc, "n1")
+    expect last_node.label to be "Last"
+    expect VectorCanvas.vc_find_node_in_document(doc, "missing") is nothing to be yes
+    expect VectorCanvas.vc_find_last_node_in_document(doc, "missing") is nothing to be yes
+    set found_edge to VectorCanvas.vc_find_edge_in_document(doc, "e1")
+    expect found_edge.target to be "n2"
+    expect VectorCanvas.vc_find_edge_in_document(doc, "missing") is nothing to be yes
+    set bad_doc to {title: "Bad", nodes: [{id: "bad id!", label: "X"}], edges: [{id: "bad id!", source: "a", target: "b"}]}
+    expect VectorCanvas.vc_find_node_in_document(bad_doc, "bad id!") is nothing to be yes
+    expect VectorCanvas.vc_find_edge_in_document(bad_doc, "bad id!") is nothing to be yes
+end
+
+test "internal id allocation and node mutation helpers stay bounded"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Allocate")
+    set doc to VectorCanvas.add_node(doc, "One", 0, 0)
+    set doc to VectorCanvas.add_node(doc, "Two", 10, 0)
+    expect VectorCanvas.vc_fresh_node_id_in_document(doc).id to be "n3"
+    expect VectorCanvas.vc_fresh_node_id_in_document({title: "Empty", nodes: [], edges: [], next_node: 1, next_edge: 1}).id to be "n1"
+    set filled to {title: "Dry", nodes: [{id: "n1", label: "A", x: 0, y: 0, width: 7, height: 3}], edges: [], next_node: 1, next_edge: 1}
+    expect VectorCanvas.vc_fresh_node_id_in_document(filled).id to be "n2"
+    set added to VectorCanvas.vc_add_node_in_document(doc, "Three", 8, 12)
+    expect length(added.nodes) to be 3
+    expect added.nodes[2].id to be "n3"
+    expect added.nodes[2].x to be 8
+    expect added.nodes[2].y to be 12
+    set clamped to VectorCanvas.vc_add_node_in_document(added, "Big", 99999999, -99999999)
+    expect clamped.nodes[3].x to be 1000000
+    expect clamped.nodes[3].y to be -1000000
+
+    set edge_doc to VectorCanvas.connect(doc, "n1", "n2", "go")
+    expect VectorCanvas.vc_fresh_edge_id_in_document(edge_doc).id to be "e2"
+    set edge_doc2 to VectorCanvas.connect(edge_doc, "n2", "n1", "back")
+    expect VectorCanvas.vc_fresh_edge_id_in_document(edge_doc2).id to be "e3"
+
+    set replacement to {id: "n1", label: "Replaced", x: 3, y: 4, width: 8, height: 3}
+    set replaced to VectorCanvas.vc_replace_node_in_document(doc, "n1", replacement)
+    expect replaced.nodes[0].label to be "Replaced"
+    expect replaced.nodes[0].x to be 3
+    set wrong_id to {id: "n9", label: "Wrong", x: 0, y: 0, width: 7, height: 3}
+    expect VectorCanvas.vc_replace_node_in_document(doc, "n1", wrong_id).nodes[0].label to be "One"
+    expect VectorCanvas.vc_replace_node_in_document(doc, "missing", replacement).nodes[0].label to be "One"
+    expect VectorCanvas.vc_replace_node_in_document(doc, "n1", nothing).nodes[0].label to be "One"
+end
+
+test "vc_directory_pin_identity validates real directories and refuses symlinks"
+    import VectorCanvas
+    set pinned to VectorCanvas.vc_directory_pin_identity("tests")
+    expect pinned.ok to be yes
+    expect starts_with(pinned.fd_path, "/proc/self/fd/") to be yes
+    expect pinned.identity is not "" to be yes
+    expect pinned.handle is not nothing to be yes
+    if pinned.handle is not nothing then
+        VectorCanvas.vc_close_handle_quiet(pinned.handle)
+    end
+    expect VectorCanvas.vc_directory_pin_identity("tests/fixtures/hardening/linkdir").ok to be no
+    expect VectorCanvas.vc_directory_pin_identity("tests/fixtures/hardening/target.txt").ok to be no
+    expect VectorCanvas.vc_directory_pin_identity("tests/does-not-exist-dir").ok to be no
+    expect VectorCanvas.vc_directory_pin_identity("").ok to be no
+end
+
+test "vc_snapshot_entries_scanned validates selectors and filters entries"
+    import VectorCanvas
+    set suffix to ".vc_cov_scan_" + to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set snap_path to "tests/" + suffix + ".bak.10-000000001"
+    set anchor to VectorCanvas.vc_pin_dir_fd("tests")
+    expect anchor.ok to be yes
+    try
+        expect VectorCanvas.vc_snapshot_entries_scanned(anchor, "", "tests", no).ok to be no
+        expect VectorCanvas.vc_snapshot_entries_scanned(anchor, ".vc_cov_scan_", nothing, no).ok to be no
+        files.write(snap_path, "title Scan\n")
+        set scanned to VectorCanvas.vc_snapshot_entries_scanned(anchor, suffix + ".bak.", "tests", no)
+        expect scanned.ok to be yes
+        expect length(scanned.entries) to be 1
+        expect scanned.entries[0].leaf to be suffix + ".bak.10-000000001"
+        expect scanned.entries[0].seconds to be 10
+        expect scanned.entries[0].nanos to be 1
+        set missing to VectorCanvas.vc_snapshot_entries_scanned(anchor, ".vc_cov_absent_", "tests", no)
+        expect missing.ok to be yes
+        expect length(missing.entries) to be 0
+    finally
+        if files.exists(snap_path) then
+            files.delete(snap_path)
+        end
+        VectorCanvas.vc_close_handle_quiet(anchor.handle)
+    end
+end

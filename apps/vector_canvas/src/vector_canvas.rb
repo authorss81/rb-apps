@@ -31,6 +31,8 @@ module VectorCanvas
     constant MAX_DRAW_CELLS to 2000000
     constant CELL_KEY_BASE to 4000000
     constant MAX_FILE_BYTES to 8388608
+    constant MAX_PATH_CHARS to 4096
+    constant MAX_PATH_BYTES to 4096
     constant MAX_LINE_CHARS to 16384
     constant MAX_LINE_BYTES to 16384
     // Keep every serialized label comfortably inside MAX_LINE_BYTES even after
@@ -42,10 +44,19 @@ module VectorCanvas
     constant MAX_DIFF_LINES to 4096
     constant MAX_SNAPSHOT_SCAN to 2048
     constant MAX_DIRECTORY_ENTRIES to MAX_SNAPSHOT_SCAN * 2
+    // Ext4/XFS-style directory inodes expose allocated metadata bytes in
+    // lstat.size. Reject obviously oversized directories before path.list
+    // materializes every entry when the platform reports a meaningful size.
+    constant MAX_DIRECTORY_METADATA_BYTES to MAX_DIRECTORY_ENTRIES * 512
     constant MAX_SNAPSHOT_SECONDS to 999999999999999
     constant MAX_LOCK_BYTES to 16384
+    constant MAX_LOCK_JSON_DEPTH to 16
+    constant MAX_RECENT_TOKENS to 256
     constant MAX_LOCK_SESSION_CHARS to 128
     constant MAX_LOCK_FIELD_CHARS to 64
+    constant MAX_BUCKET_SLOTS to 128
+    constant MAX_BUCKET_PROBES to 1024
+    constant MAX_ACTIVE_ANCHORS to 256
     constant MAX_PROC_START_BYTES to 4096
     constant MAX_CLI_DIAGNOSTIC_CHARS to 256
     constant MAX_POINTS to 100000
@@ -58,12 +69,18 @@ module VectorCanvas
     // canonical /proc/self/fd/<N> parent descriptors present here may be used
     // as the parent of an internal anchored child path.
     set vc_active_anchors to []
+    set vc_fd_handle_bindings to []
+    set vc_anchor_clock to 0
     // Reusable cell builder used while rendering. Redblue lists are copied by
     // push and by function arguments/returns, so hot render loops append in
     // place through this module-scope builder instead of growing lists with
     // push on every cell.
     set vc_cell_builder to []
     set vc_cell_builder_overflow to no
+    // Recently issued CSPRNG tokens. If the core UUID source ever repeats or
+    // stalls, fail closed instead of reusing a nonce or reservation token.
+    set vc_recent_tokens to []
+    set vc_bucket_secret to ""
 
     // ---- small shared helpers -------------------------------------------
     to smaller(f0_left, f0_right)
@@ -100,6 +117,65 @@ module VectorCanvas
         give back yes
     end
 
+    // Convert scalar values to bounded text without stringifying arbitrary
+    // containers or records. Oversized text is truncated to the requested
+    // character cap (truncated=yes); unsupported values fail closed with
+    // ok=no so huge programmatic inputs never force unbounded to_text work.
+    to vc_text_bounded(value, max_chars)
+        if not is_finite_number(max_chars) then
+            give back {ok: no, text: "", truncated: no}
+        end
+        set vtb_cap to floor(max_chars)
+        if vtb_cap < 0 or vtb_cap is not max_chars then
+            give back {ok: no, text: "", truncated: no}
+        end
+        if is_text(value) then
+            if length(value) > vtb_cap then
+                give back {ok: yes, text: text.slice(value, 0, vtb_cap), truncated: yes}
+            end
+            give back {ok: yes, text: value, truncated: no}
+        end
+        if is_number(value) or value is nothing or value is yes or value is no then
+            set vtb_raw to to_text(value)
+            if length(vtb_raw) > vtb_cap then
+                give back {ok: yes, text: text.slice(vtb_raw, 0, vtb_cap), truncated: yes}
+            end
+            give back {ok: yes, text: vtb_raw, truncated: no}
+        end
+        give back {ok: no, text: "", truncated: no}
+    end
+
+    to vc_text_fits_bytes(value, limit)
+        if not is_text(value) or not is_finite_number(limit) then
+            give back no
+        end
+        if limit < 0 then
+            give back no
+        end
+        set vcfb_n to length(value)
+        set vcfb_off to 0
+        set vcfb_used to 0
+        while vcfb_off < vcfb_n
+            set vcfb_take to 4096
+            if vcfb_off + vcfb_take > vcfb_n then
+                set vcfb_take to vcfb_n - vcfb_off
+            end
+            set vcfb_chunk to text.slice(value, vcfb_off, vcfb_take)
+            set vcfb_bytes to []
+            try
+                set vcfb_bytes to bytes.from_text(vcfb_chunk)
+            catch vcfb_error
+                give back no
+            end
+            set vcfb_used to vcfb_used + length(vcfb_bytes)
+            if vcfb_used > limit then
+                give back no
+            end
+            set vcfb_off to vcfb_off + vcfb_take
+        end
+        give back yes
+    end
+
     to to_int_or(f2_value, f2_fallback)
         if is_finite_number(f2_value) is yes then
             set f2_floor to floor(f2_value)
@@ -109,6 +185,13 @@ module VectorCanvas
             give back f2_fallback
         end
         if is_text(f2_value) then
+            // Pre-bound untrusted numeric text before trim/number/regex work.
+            if length(f2_value) > MAX_LINE_CHARS then
+                give back f2_fallback
+            end
+            if vc_text_fits_bytes(f2_value, MAX_LINE_BYTES) is no then
+                give back f2_fallback
+            end
             set f2_clean to trim(f2_value)
             set f2_result to f2_fallback
             try
@@ -139,100 +222,6 @@ module VectorCanvas
         give back f2a_value is not ""
     end
 
-    // Return the longest prefix whose UTF-8 encoding fits in limit bytes.
-    // Used to bound hostile text without splitting multi-byte characters.
-    // Walks bounded character chunks once (linear in input size) instead of
-    // materializing the full byte encoding of an untrusted string.
-    to vc_text_exceeds_byte_limit(value, limit)
-        if is_finite_number(limit) is no then
-            give back yes
-        end
-        set tebl_limit to floor(limit)
-        if tebl_limit < 0 then
-            give back yes
-        end
-        set tebl_text to to_text(value)
-        set tebl_n to length(tebl_text)
-        set tebl_off to 0
-        set tebl_used to 0
-        while tebl_off < tebl_n
-            set tebl_take to 4096
-            if tebl_off + tebl_take > tebl_n then
-                set tebl_take to tebl_n - tebl_off
-            end
-            set tebl_chunk to text.slice(tebl_text, tebl_off, tebl_take)
-            set tebl_bytes to 0
-            try
-                set tebl_bytes to length(bytes.from_text(tebl_chunk))
-            catch tebl_encode_error
-                give back yes
-            end
-            set tebl_used to tebl_used + tebl_bytes
-            if tebl_used > tebl_limit then
-                give back yes
-            end
-            set tebl_off to tebl_off + tebl_take
-        end
-        give back no
-    end
-
-    to vc_truncate_text_bytes(value, limit)
-        set ttb_text to to_text(value)
-        if is_finite_number(limit) is no then
-            give back ""
-        end
-        set ttb_limit to floor(limit)
-        if ttb_limit <= 0 then
-            give back ""
-        end
-        set ttb_len to length(ttb_text)
-        set ttb_off to 0
-        set ttb_used to 0
-        while ttb_off < ttb_len
-            set ttb_take to 4096
-            if ttb_off + ttb_take > ttb_len then
-                set ttb_take to ttb_len - ttb_off
-            end
-            set ttb_chunk to text.slice(ttb_text, ttb_off, ttb_take)
-            set ttb_chunk_bytes to []
-            try
-                set ttb_chunk_bytes to bytes.from_text(ttb_chunk)
-            catch ttb_chunk_error
-                give back text.slice(ttb_text, 0, ttb_off)
-            end
-            set ttb_chunk_len to length(ttb_chunk_bytes)
-            if ttb_used + ttb_chunk_len <= ttb_limit then
-                set ttb_used to ttb_used + ttb_chunk_len
-                set ttb_off to ttb_off + ttb_take
-            else
-                set ttb_remain to ttb_limit - ttb_used
-                set ttb_b to 0
-                set ttb_keep to 0
-                while ttb_b < ttb_chunk_len
-                    set ttb_b0 to ttb_chunk_bytes[ttb_b]
-                    set ttb_seq to 1
-                    if ttb_b0 >= 194 and ttb_b0 <= 223 then
-                        set ttb_seq to 2
-                    else if ttb_b0 >= 224 and ttb_b0 <= 239 then
-                        set ttb_seq to 3
-                    else if ttb_b0 >= 240 and ttb_b0 <= 244 then
-                        set ttb_seq to 4
-                    end
-                    if ttb_b + ttb_seq > ttb_remain then
-                        break
-                    end
-                    set ttb_b to ttb_b + ttb_seq
-                    set ttb_keep to ttb_keep + 1
-                end
-                give back text.slice(ttb_text, 0, ttb_off + ttb_keep)
-            end
-        end
-        give back ttb_text
-    end
-
-    // Validate one UTF-8 sequence at a byte offset and return its length, or
-    // 0 for a continuation byte, overlong form, surrogate, or out-of-range
-    // code point.
     to vc_utf8_sequence_size(value, index)
         if not is_list(value) or is_finite_number(index) is no then
             give back 0
@@ -321,10 +310,6 @@ module VectorCanvas
         end
         give back 4
     end
-
-    // Trim a byte list back to its longest valid UTF-8 prefix so byte
-    // truncation never splits a multi-byte character and malformed input
-    // never reaches bytes.text unchecked.
     to vc_trim_utf8_bytes(value)
         if not is_list(value) then
             give back []
@@ -340,9 +325,6 @@ module VectorCanvas
         end
         give back value
     end
-
-    // Convert arbitrary bytes to text, replacing each malformed byte with
-    // U+FFFD instead of letting the runtime throw.
     to vc_bytes_to_text_safe(value)
         if not is_list(value) then
             give back ""
@@ -383,6 +365,164 @@ module VectorCanvas
         end
         give back text.join(vbt_parts, "")
     end
+    to vc_text_to_bytes_safe(value)
+        if not is_text(value) then
+            give back []
+        end
+        if length(value) > MAX_FILE_BYTES then
+            give back []
+        end
+        set ttbs_text to value
+        try
+            give back bytes.from_text(ttbs_text)
+        catch ttbs_whole_error
+        end
+        set ttbs_out to []
+        set ttbs_i to 0
+        set ttbs_n to length(ttbs_text)
+        while ttbs_i < ttbs_n
+            set ttbs_ch to text.slice(ttbs_text, ttbs_i, 1)
+            try
+                set ttbs_chunk to bytes.from_text(ttbs_ch)
+                set ttbs_k to 0
+                while ttbs_k < length(ttbs_chunk)
+                    append("ttbs_out", ttbs_chunk[ttbs_k])
+                    set ttbs_k to ttbs_k + 1
+                end
+            catch ttbs_char_error
+                append("ttbs_out", 239)
+                append("ttbs_out", 191)
+                append("ttbs_out", 189)
+            end
+            set ttbs_i to ttbs_i + 1
+        end
+        give back ttbs_out
+    end
+    // Return the longest prefix whose UTF-8 encoding fits in limit bytes.
+    // Used to bound hostile text without splitting multi-byte characters.
+    // Walks bounded character chunks once (linear in input size) instead of
+    // materializing the full byte encoding of an untrusted string.
+    to vc_text_exceeds_byte_limit(value, limit)
+        if not is_text(value) then
+            give back yes
+        end
+        if is_finite_number(limit) is no then
+            give back yes
+        end
+        set tebl_limit to floor(limit)
+        if tebl_limit < 0 then
+            give back yes
+        end
+        set tebl_text to value
+        set tebl_n to length(tebl_text)
+        set tebl_off to 0
+        set tebl_used to 0
+        while tebl_off < tebl_n
+            set tebl_take to 4096
+            if tebl_off + tebl_take > tebl_n then
+                set tebl_take to tebl_n - tebl_off
+            end
+            set tebl_chunk to text.slice(tebl_text, tebl_off, tebl_take)
+            set tebl_bytes to length(vc_text_to_bytes_safe(tebl_chunk))
+            set tebl_used to tebl_used + tebl_bytes
+            if tebl_used > tebl_limit then
+                give back yes
+            end
+            set tebl_off to tebl_off + tebl_take
+        end
+        give back no
+    end
+
+    to vc_truncate_text_bytes(value, limit)
+        if not is_text(value) then
+            give back ""
+        end
+        if is_finite_number(limit) is no then
+            give back ""
+        end
+        set ttb_limit to floor(limit)
+        if ttb_limit <= 0 then
+            give back ""
+        end
+        set ttb_text to value
+        // Encode and trim in bounded chunks; malformed characters decode
+        // through the deterministic U+FFFD replacement path.
+        set ttb_len to length(ttb_text)
+        set ttb_off to 0
+        set ttb_used to 0
+        set ttb_parts to []
+        while ttb_off < ttb_len
+            set ttb_take to 4096
+            if ttb_off + ttb_take > ttb_len then
+                set ttb_take to ttb_len - ttb_off
+            end
+            set ttb_chunk to text.slice(ttb_text, ttb_off, ttb_take)
+            set ttb_chunk_valid to yes
+            set ttb_chunk_bytes to []
+            try
+                set ttb_chunk_bytes to bytes.from_text(ttb_chunk)
+            catch ttb_chunk_error
+                set ttb_chunk_valid to no
+                set ttb_chunk_bytes to vc_text_to_bytes_safe(ttb_chunk)
+            end
+            set ttb_chunk_len to length(ttb_chunk_bytes)
+            if ttb_used + ttb_chunk_len <= ttb_limit then
+                if ttb_chunk_valid is yes then
+                    append("ttb_parts", ttb_chunk)
+                else
+                    append("ttb_parts", vc_bytes_to_text_safe(ttb_chunk_bytes))
+                end
+                set ttb_used to ttb_used + ttb_chunk_len
+                set ttb_off to ttb_off + ttb_take
+            else
+                set ttb_remain to ttb_limit - ttb_used
+                if ttb_remain > 0 then
+                    // Bytes are valid UTF-8 here (or deterministic replacement
+                    // bytes), so the leading byte fixes each sequence length.
+                    set ttb_b to 0
+                    set ttb_keep to 0
+                    while ttb_b < ttb_chunk_len
+                        set ttb_b0 to ttb_chunk_bytes[ttb_b]
+                        set ttb_seq to 1
+                        if ttb_b0 >= 194 and ttb_b0 <= 223 then
+                            set ttb_seq to 2
+                        else if ttb_b0 >= 224 and ttb_b0 <= 239 then
+                            set ttb_seq to 3
+                        else if ttb_b0 >= 240 and ttb_b0 <= 244 then
+                            set ttb_seq to 4
+                        end
+                        if ttb_b + ttb_seq > ttb_remain then
+                            break
+                        end
+                        set ttb_b to ttb_b + ttb_seq
+                        set ttb_keep to ttb_keep + 1
+                    end
+                    if ttb_chunk_valid is yes then
+                        append("ttb_parts", text.slice(ttb_chunk, 0, ttb_keep))
+                    else
+                        append("ttb_parts", vc_bytes_to_text_safe(take(ttb_chunk_bytes, ttb_b)))
+                    end
+                end
+                give back text.join(ttb_parts, "")
+            end
+        end
+        give back text.join(ttb_parts, "")
+    end
+
+    // Validate one UTF-8 sequence at a byte offset and return its length, or
+    // 0 for a continuation byte, overlong form, surrogate, or out-of-range
+    // code point.
+
+    // Trim a byte list back to its longest valid UTF-8 prefix so byte
+    // truncation never splits a multi-byte character and malformed input
+    // never reaches bytes.text unchecked.
+
+    // Encode text to bytes with deterministic U+FFFD replacement if the
+    // runtime reports malformed UTF-8 instead of failing open or returning
+    // empty/zero-width output.
+
+    // Convert arbitrary bytes to text, replacing each malformed byte with
+    // U+FFFD instead of letting the runtime throw.
 
     // Cryptographically generated capability token. Core uuid.generate() is
     // the OS-backed UUID source used for lock nonces and reservation tokens;
@@ -407,6 +547,77 @@ module VectorCanvas
         give back yes
     end
 
+    // Constant-time comparison for capability-style tokens and lock fields.
+    // Lengths are mixed into the accumulator rather than returning early so
+    // callers do not branch on prefix equality. Non-text, malformed UTF-8, or
+    // oversized inputs fail closed without invoking to_text on containers.
+    to vc_constant_time_equals(left, right)
+        if not is_text(left) or not is_text(right) then
+            give back no
+        end
+        if length(left) > MAX_LOCK_BYTES or length(right) > MAX_LOCK_BYTES then
+            give back no
+        end
+        set cte_lb to []
+        set cte_rb to []
+        try
+            set cte_lb to bytes.from_text(left)
+            set cte_rb to bytes.from_text(right)
+        catch cte_error
+            give back no
+        end
+        set cte_ln to length(cte_lb)
+        set cte_rn to length(cte_rb)
+        set cte_max to cte_ln
+        if cte_rn > cte_max then
+            set cte_max to cte_rn
+        end
+        set cte_diff to 0
+        if cte_ln is not cte_rn then
+            set cte_diff to 1
+        end
+        set cte_i to 0
+        while cte_i < cte_max
+            set cte_lv to 0
+            set cte_rv to 0
+            if cte_i < cte_ln then
+                set cte_lv to cte_lb[cte_i]
+            end
+            if cte_i < cte_rn then
+                set cte_rv to cte_rb[cte_i]
+            end
+            set cte_delta to cte_lv - cte_rv
+            set cte_diff to cte_diff + cte_delta * cte_delta
+            if cte_diff > 1073741824 then
+                set cte_diff to cte_diff % 1073741824
+            end
+            set cte_i to cte_i + 1
+        end
+        if cte_diff is 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    // Remember an issued CSPRNG token after validating its RFC 4122 v4 shape
+    // and rejecting any repeat from the bounded recent-token window. Core's
+    // uuid.generate() is backed by getrandom()//dev/urandom and returns an
+    // error on entropy failure; this guard catches duplicate output as well.
+    to vc_secure_token_remember(token)
+        if vc_secure_token_valid(token) is no then
+            give back no
+        end
+        if contains(vc_recent_tokens, token) is yes then
+            give back no
+        end
+        set vctr_next to push(vc_recent_tokens, token)
+        if length(vctr_next) > MAX_RECENT_TOKENS then
+            set vctr_next to skip(vctr_next, length(vctr_next) - MAX_RECENT_TOKENS)
+        end
+        set vc_recent_tokens to vctr_next
+        give back yes
+    end
+
     to vc_secure_token()
         try
             set vst_raw to lowercase(to_text(uuid.generate()))
@@ -426,7 +637,7 @@ module VectorCanvas
                 end
             end
             set vst_token to text.replace(vst_raw, "-", "")
-            if vc_secure_token_valid(vst_token) is no then
+            if vc_secure_token_remember(vst_token) is no then
                 give back ""
             end
             give back vst_token
@@ -444,6 +655,17 @@ module VectorCanvas
             give back MAX_COORD
         end
         give back f2b_clean
+    end
+
+    to clamp_dimension_floor(f2c_value, f2c_fallback, f2c_min)
+        set f2c_clean to to_int_or(f2c_value, f2c_fallback)
+        if f2c_clean < f2c_min then
+            set f2c_clean to f2c_min
+        end
+        if f2c_clean > MAX_NODE_DIMENSION then
+            give back MAX_NODE_DIMENSION
+        end
+        give back f2c_clean
     end
 
     to clamp_dimension(f2c_value, f2c_fallback)
@@ -490,7 +712,11 @@ module VectorCanvas
     end
 
     to trim_right(f4_value)
-        set f4_out to to_text(f4_value)
+        set f4_conv to vc_text_bounded(f4_value, MAX_LINE_CHARS * 2)
+        if f4_conv.ok is no then
+            give back ""
+        end
+        set f4_out to f4_conv.text
         set f4_end to length(f4_out)
         while f4_end > 0
             if text.slice(f4_out, f4_end - 1, 1) is not " " then
@@ -543,7 +769,19 @@ module VectorCanvas
     end
 
     to strip_control_chars(f5a_value)
-        set f5a_text to to_text(f5a_value)
+        set f5a_conv to vc_text_bounded(f5a_value, MAX_LINE_CHARS * 2)
+        if f5a_conv.ok is no then
+            give back ""
+        end
+        set f5a_text to f5a_conv.text
+        // Bound direct public callers as well as internal label paths before
+        // regex checks, byte decoding, and whole-string reconstruction work.
+        if length(f5a_text) > MAX_LINE_CHARS * 2 then
+            set f5a_text to text.slice(f5a_text, 0, MAX_LINE_CHARS * 2)
+        end
+        if vc_text_exceeds_byte_limit(f5a_text, MAX_LINE_BYTES * 2) is yes then
+            set f5a_text to vc_truncate_text_bytes(f5a_text, MAX_LINE_BYTES * 2)
+        end
         set f5a_non_ascii to yes
         try
             set f5a_non_ascii to regex.is_match(f5a_text, "[^ -~]")
@@ -566,7 +804,7 @@ module VectorCanvas
         try
             set f5a_raw to bytes.from_text(f5a_text)
         catch f5a_decode_error
-            give back ""
+            set f5a_raw to vc_text_to_bytes_safe(f5a_text)
         end
         set f5a_out to []
         set f5a_i to 0
@@ -701,7 +939,14 @@ module VectorCanvas
         if f5_value is nothing then
             give back ""
         end
-        set f5_out to to_text(f5_value)
+        set f5_conv to vc_text_bounded(f5_value, MAX_LABEL_CHARS * 2)
+        if f5_conv.ok is no then
+            give back ""
+        end
+        set f5_out to f5_conv.text
+        if f5_out is "" then
+            give back ""
+        end
         // Pre-cap untrusted text before replacement/control stripping so a
         // hostile multi-megabyte label cannot force unbounded pre-sanitize work.
         if length(f5_out) > MAX_LABEL_CHARS * 2 then
@@ -729,7 +974,11 @@ module VectorCanvas
     // preserving every other label byte-for-byte without inflating bounded
     // labels.
     to vc_backslash_e_form(value)
-        set vbe_text to to_text(value)
+        set vbe_conv to vc_text_bounded(value, MAX_LINE_BYTES * 2)
+        if vbe_conv.ok is no then
+            give back no
+        end
+        set vbe_text to vbe_conv.text
         set vbe_len to length(vbe_text)
         if vbe_len < 2 then
             give back no
@@ -748,7 +997,11 @@ module VectorCanvas
     end
 
     to vc_encode_label(value)
-        set vel_text to to_text(value)
+        set vel_conv to vc_text_bounded(value, MAX_LINE_BYTES * 2)
+        if vel_conv.ok is no then
+            give back ""
+        end
+        set vel_text to vel_conv.text
         if vel_text is "" then
             give back "\\e"
         end
@@ -759,7 +1012,11 @@ module VectorCanvas
     end
 
     to vc_decode_label(value)
-        set vdl_text to to_text(value)
+        set vdl_conv to vc_text_bounded(value, MAX_LINE_BYTES * 2)
+        if vdl_conv.ok is no then
+            give back ""
+        end
+        set vdl_text to vdl_conv.text
         if vc_backslash_e_form(vdl_text) is no then
             give back vdl_text
         end
@@ -770,7 +1027,11 @@ module VectorCanvas
     end
 
     to vc_is_empty_label_marker(value)
-        set velm_text to to_text(value)
+        set velm_conv to vc_text_bounded(value, 16)
+        if velm_conv.ok is no then
+            give back no
+        end
+        set velm_text to velm_conv.text
         if length(velm_text) is not 2 then
             give back no
         end
@@ -787,7 +1048,16 @@ module VectorCanvas
     // and return the untouched remainder so labels retain repeated internal
     // spaces instead of being collapsed by split_ws/join_range.
     to vc_split_directive(value, count)
-        set vsdir_text to to_text(value)
+        if not is_text(value) then
+            give back {tokens: [], rest: ""}
+        end
+        set vsdir_text to value
+        if length(vsdir_text) > MAX_LINE_CHARS then
+            set vsdir_text to text.slice(vsdir_text, 0, MAX_LINE_CHARS)
+        end
+        if vc_text_exceeds_byte_limit(vsdir_text, MAX_LINE_BYTES) is yes then
+            set vsdir_text to vc_truncate_text_bytes(vsdir_text, MAX_LINE_BYTES)
+        end
         set vsdir_len to length(vsdir_text)
         set vsdir_need to to_int_or(count, 0)
         set vsdir_tokens to []
@@ -829,17 +1099,36 @@ module VectorCanvas
     end
 
     to vc_text_byte_length_safe(value)
-        set vbls_len to -1
-        try
-            set vbls_len to length(bytes.from_text(to_text(value)))
-        catch vbls_error
-            set vbls_len to -1
+        if not is_text(value) then
+            give back 0
         end
-        give back vbls_len
+        set vtbl_text to value
+        set vtbl_n to length(vtbl_text)
+        set vtbl_off to 0
+        set vtbl_total to 0
+        while vtbl_off < vtbl_n
+            set vtbl_take to 4096
+            if vtbl_off + vtbl_take > vtbl_n then
+                set vtbl_take to vtbl_n - vtbl_off
+            end
+            set vtbl_chunk to text.slice(vtbl_text, vtbl_off, vtbl_take)
+            set vtbl_total to vtbl_total + length(vc_text_to_bytes_safe(vtbl_chunk))
+            set vtbl_off to vtbl_off + vtbl_take
+        end
+        give back vtbl_total
     end
 
     to vc_cli_line(value)
-        set vcl_out to to_text(value)
+        if not is_text(value) then
+            give back ""
+        end
+        set vcl_out to value
+        if length(vcl_out) > MAX_LINE_CHARS then
+            set vcl_out to text.slice(vcl_out, 0, MAX_LINE_CHARS)
+        end
+        if vc_text_exceeds_byte_limit(vcl_out, MAX_LINE_BYTES) is yes then
+            set vcl_out to vc_truncate_text_bytes(vcl_out, MAX_LINE_BYTES)
+        end
         set vcl_out to text.replace(vcl_out, "\r", " ")
         set vcl_out to text.replace(vcl_out, "\n", " ")
         set vcl_out to text.replace(vcl_out, "\t", " ")
@@ -849,12 +1138,12 @@ module VectorCanvas
     // Keep diagnostic and whitespace tokenization bounded before any
     // whole-string replacement or escaping work runs on public input.
     to vc_cli_diagnostic(value)
-        set vcd_raw to to_text(value)
-        set vcd_truncated to no
-        if length(vcd_raw) > MAX_CLI_DIAGNOSTIC_CHARS then
-            set vcd_raw to text.slice(vcd_raw, 0, MAX_CLI_DIAGNOSTIC_CHARS)
-            set vcd_truncated to yes
+        set vcd_conv to vc_text_bounded(value, MAX_CLI_DIAGNOSTIC_CHARS)
+        if vcd_conv.ok is no then
+            give back ""
         end
+        set vcd_raw to vcd_conv.text
+        set vcd_truncated to vcd_conv.truncated
         set vcd_text to vc_cli_line(vcd_raw)
         if length(vcd_text) > MAX_CLI_DIAGNOSTIC_CHARS then
             set vcd_text to text.slice(vcd_text, 0, MAX_CLI_DIAGNOSTIC_CHARS)
@@ -866,13 +1155,608 @@ module VectorCanvas
         give back vcd_text
     end
 
+    to is_integer_text(f5c_value)
+        if not is_text(f5c_value) then
+            give back no
+        end
+        // Bound text before trim and regex evaluation for programmatic callers.
+        if length(f5c_value) > MAX_LINE_CHARS then
+            give back no
+        end
+        if vc_text_fits_bytes(f5c_value, MAX_LINE_BYTES) is no then
+            give back no
+        end
+        set f5c_clean to trim(f5c_value)
+        if f5c_clean is "" then
+            give back no
+        end
+        give back regex.is_match(f5c_clean, "^-?[0-9]+$")
+    end
+    to vc_text_list_has(items, target)
+        if not is_list(items) or not is_text(target) then
+            give back no
+        end
+        set vtlh_items to items
+        set vtlh_target to target
+        for each vtlh_item in vtlh_items
+            if is_text(vtlh_item) and vtlh_item is vtlh_target then
+                give back yes
+            end
+        end
+        give back no
+    end
+    // Reject overlong, malformed-UTF-8, or NUL-containing paths before any
+    // path normalization, resolution, lstat, or ancestor walk does work.
+    // Other control bytes are legal in POSIX names and are sanitized wherever
+    // paths or diagnostics are printed rather than rejected outright.
+    to vc_path_is_bounded(value)
+        if not is_text(value) or value is "" then
+            give back no
+        end
+        if length(value) > MAX_PATH_CHARS then
+            give back no
+        end
+        if vc_text_fits_bytes(value, MAX_PATH_BYTES) is no then
+            give back no
+        end
+        if contains(value, bytes.text([0])) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    // Normalize an already-bounded path with exception isolation and a bounded
+    // textual result. Any overlong, malformed, NUL, or throwing input yields
+    // an empty string so callers fail closed instead of leaking runtime errors.
+    to vc_normalize_path_bounded(value)
+        if vc_path_is_bounded(value) is no then
+            give back ""
+        end
+        try
+            set vnp_text to to_text(path.normalize(value))
+            if not is_text(vnp_text) or vnp_text is "" then
+                give back ""
+            end
+            if vc_path_is_bounded(vnp_text) is no then
+                give back ""
+            end
+            give back vnp_text
+        catch vnp_error
+            give back ""
+        end
+    end
+
+    to vc_leaf_name(value)
+        if vc_path_is_bounded(value) is no then
+            give back ""
+        end
+        set vln_base to path.filename(value)
+        if vln_base is nothing then
+            give back ""
+        end
+        give back to_text(vln_base)
+    end
+    // Reject separators, dot entries, control characters, and invalid UTF-8
+    // before any untrusted directory entry is joined into an anchored path.
+    to vc_leaf_name_is_safe(value)
+        if not is_text(value) or value is "" then
+            give back no
+        end
+        if value is "." or value is ".." then
+            give back no
+        end
+        if contains(value, "/") is yes or contains(value, "\\") is yes then
+            give back no
+        end
+        if length(value) > MAX_LINE_CHARS then
+            give back no
+        end
+        if vc_text_fits_bytes(value, MAX_LINE_BYTES) is no then
+            give back no
+        end
+        try
+            if regex.is_match(value, vc_control_pattern()) is yes then
+                give back no
+            end
+        catch vlns_control_error
+            give back no
+        end
+        give back yes
+    end
+    to vc_is_proc_fd_path(fd_path)
+        if not is_text(fd_path) then
+            give back no
+        end
+        if starts_with(fd_path, "/proc/self/fd/") is no then
+            give back no
+        end
+        set vpf_leaf to text.slice(fd_path, 14, length(fd_path) - 14)
+        if vpf_leaf is "" then
+            give back no
+        end
+        if length(vpf_leaf) > 10 then
+            give back no
+        end
+        if is_integer_text(vpf_leaf) is no then
+            give back no
+        end
+        set vpf_num to to_int_or(vpf_leaf, -1)
+        if vpf_num < 0 then
+            give back no
+        end
+        if to_text(vpf_num) is not vpf_leaf then
+            give back no
+        end
+        give back yes
+    end
+    to vc_fd_identity_info(fd_path)
+        if vc_is_proc_fd_path(fd_path) is no then
+            give back ""
+        end
+        set vfi_num to vc_leaf_name(fd_path)
+        if vfi_num is "" or is_integer_text(vfi_num) is no then
+            give back ""
+        end
+        set vfi_info to ""
+        try
+            set vfi_info to files.read("/proc/self/fdinfo/" + vfi_num)
+        catch vfi_read_error
+            give back ""
+        end
+        set vfi_ino to ""
+        set vfi_mnt to ""
+        for each vfi_line in text.split(vfi_info, "\n")
+            if starts_with(vfi_line, "ino:") then
+                set vfi_ino to trim(text.slice(vfi_line, 4, length(vfi_line) - 4))
+            else if starts_with(vfi_line, "mnt_id:") then
+                set vfi_mnt to trim(text.slice(vfi_line, 7, length(vfi_line) - 7))
+            end
+        end
+        if vfi_ino is "" or vfi_mnt is "" then
+            give back ""
+        end
+        give back vfi_mnt + ":" + vfi_ino
+    end
+    to vc_fd_link(fd_path)
+        if vc_is_proc_fd_path(fd_path) is no then
+            give back ""
+        end
+        try
+            give back to_text(path.readlink(fd_path))
+        catch vfl_error
+            give back ""
+        end
+    end
+    to vc_anchor_tick()
+        set vc_anchor_clock to vc_anchor_clock + 1
+        give back vc_anchor_clock
+    end
+    // Bind a verified pinned descriptor to the kernel handle that owns it.
+    // Registrations must match a live binding; closing that handle removes
+    // the binding and every anchor derived from it before descriptor numbers
+    // can be reused or recycled (ABA).
+    to vc_fd_handle_bind(fd_path, identity, dir, handle)
+        if vc_is_proc_fd_path(fd_path) is no or not is_text(identity) or identity is "" then
+            give back no
+        end
+        if not is_text(dir) or dir is "" or handle is nothing then
+            give back no
+        end
+        set vfhb_out to []
+        for each vfhb_rec in vc_fd_handle_bindings
+            if is_record(vfhb_rec) and (vfhb_rec.fd_path is fd_path or vfhb_rec.handle is handle) then
+                // Replace the old binding for this descriptor or handle.
+            else
+                append("vfhb_out", vfhb_rec)
+            end
+        end
+        append("vfhb_out", {fd_path: fd_path, identity: identity, dir: dir, handle: handle})
+        while length(vfhb_out) > MAX_ACTIVE_ANCHORS * 4
+            set vfhb_out to skip(vfhb_out, 1)
+        end
+        set vc_fd_handle_bindings to vfhb_out
+        give back yes
+    end
+    to vc_fd_handle_binding(fd_path, identity)
+        if vc_is_proc_fd_path(fd_path) is no or not is_text(identity) or identity is "" then
+            give back nothing
+        end
+        for each vfhb_rec in vc_fd_handle_bindings
+            if is_record(vfhb_rec) and vfhb_rec.fd_path is fd_path and vfhb_rec.identity is identity and vfhb_rec.handle is not nothing then
+                if vc_fd_identity_info(fd_path) is identity and vc_fd_link(fd_path) is vfhb_rec.dir then
+                    give back vfhb_rec
+                end
+            end
+        end
+        give back nothing
+    end
+    to vc_fd_handle_unbind(handle)
+        if handle is nothing then
+            give back nothing
+        end
+        set vfhu_paths to []
+        set vfhu_out to []
+        for each vfhu_rec in vc_fd_handle_bindings
+            if is_record(vfhu_rec) and vfhu_rec.handle is handle then
+                append("vfhu_paths", vfhu_rec.fd_path)
+            else
+                append("vfhu_out", vfhu_rec)
+            end
+        end
+        set vc_fd_handle_bindings to vfhu_out
+        if length(vfhu_paths) > 0 then
+            set vfhu_anchors to []
+            for each vfhu_anchor in vc_active_anchors
+                set vfhu_remove to no
+                if is_record(vfhu_anchor) and is_text(vfhu_anchor.fd_path) then
+                    for each vfhu_path in vfhu_paths
+                        if vfhu_anchor.fd_path is vfhu_path then
+                            set vfhu_remove to yes
+                        end
+                    end
+                end
+                if vfhu_remove is no then
+                    append("vfhu_anchors", vfhu_anchor)
+                end
+            end
+            set vc_active_anchors to vfhu_anchors
+        end
+        give back nothing
+    end
+    to vc_anchor_dir_kind_valid(fd_path)
+        if vc_is_proc_fd_path(fd_path) is no then
+            give back no
+        end
+        set vadk_stat to nothing
+        try
+            set vadk_stat to path.lstat(fd_path + "/")
+        catch vadk_stat_error
+            set vadk_stat to nothing
+        end
+        if vadk_stat is nothing then
+            give back no
+        end
+        if not is_record(vadk_stat) then
+            give back no
+        end
+        if vadk_stat.kind is not "directory" or vadk_stat.is_symlink is yes then
+            give back no
+        end
+        give back yes
+    end
+    to vc_anchor_prune_stale()
+        if length(vc_active_anchors) is 0 then
+            give back nothing
+        end
+        set vap_out to []
+        for each vap_record in vc_active_anchors
+            if is_record(vap_record) and is_text(vap_record.fd_path) and is_text(vap_record.identity) and is_text(vap_record.dir) then
+                set vap_binding to vc_fd_handle_binding(vap_record.fd_path, vap_record.identity)
+                if vap_binding is not nothing and vap_binding.handle is vap_record.handle and vap_binding.dir is vap_record.dir then
+                    if vc_anchor_dir_kind_valid(vap_record.fd_path) is yes then
+                        append("vap_out", vap_record)
+                    end
+                end
+            end
+        end
+        set vc_active_anchors to vap_out
+        give back nothing
+    end
+    to vc_anchor_unregister(fd_path)
+        if not is_text(fd_path) or fd_path is "" then
+            give back nothing
+        end
+        set vau_out to []
+        for each vau_record in vc_active_anchors
+            if not (is_record(vau_record) and vau_record.fd_path is fd_path) then
+                append("vau_out", vau_record)
+            end
+        end
+        set vc_active_anchors to vau_out
+        give back nothing
+    end
+    to vc_close_handle_quiet(handle)
+        if handle is nothing then
+            give back no
+        end
+        vc_fd_handle_unbind(handle)
+        try
+            files.close(handle)
+            vc_anchor_prune_stale()
+            give back yes
+        catch vchq_close_error
+            vc_anchor_prune_stale()
+            give back no
+        end
+        give back no
+    end
+    to vc_anchor_is_active(fd_path)
+        if vc_is_proc_fd_path(fd_path) is no then
+            give back no
+        end
+        vc_anchor_prune_stale()
+        set vac_current to vc_fd_identity_info(fd_path)
+        if vac_current is "" then
+            give back no
+        end
+        set vac_out to []
+        set vac_hit to no
+        set vac_tick to vc_anchor_tick()
+        for each vac_record in vc_active_anchors
+            if is_record(vac_record) and vac_record.fd_path is fd_path and vac_record.identity is vac_current then
+                append("vac_out", {fd_path: fd_path, identity: vac_current, dir: vac_record.dir, handle: vac_record.handle, used: vac_tick})
+                set vac_hit to yes
+            else
+                append("vac_out", vac_record)
+            end
+        end
+        if vac_hit is yes then
+            set vc_active_anchors to vac_out
+        end
+        give back vac_hit
+    end
+    to vc_anchor_register(fd_path, identity)
+        if vc_is_proc_fd_path(fd_path) is no then
+            give back nothing
+        end
+        // An invalid or mismatched registration revokes any prior anchor for
+        // this descriptor rather than leaving a stale privilege active.
+        set vca_out to []
+        for each vca_record in vc_active_anchors
+            if not (is_record(vca_record) and vca_record.fd_path is fd_path) then
+                append("vca_out", vca_record)
+            end
+        end
+        set vc_active_anchors to vca_out
+        if not is_text(identity) or identity is "" then
+            give back nothing
+        end
+        set vca_current to vc_fd_identity_info(fd_path)
+        if vca_current is "" or vca_current is not identity then
+            give back nothing
+        end
+        set vca_binding to vc_fd_handle_binding(fd_path, identity)
+        if vca_binding is nothing then
+            give back nothing
+        end
+        if vc_anchor_dir_kind_valid(fd_path) is no then
+            give back nothing
+        end
+        vc_anchor_prune_stale()
+        set vca_tick to vc_anchor_tick()
+        set vca_out to []
+        set vca_replaced to no
+        for each vca_record in vc_active_anchors
+            if is_record(vca_record) and vca_record.fd_path is fd_path then
+                append("vca_out", {fd_path: fd_path, identity: identity, dir: vca_binding.dir, handle: vca_binding.handle, used: vca_tick})
+                set vca_replaced to yes
+            else
+                append("vca_out", vca_record)
+            end
+        end
+        if vca_replaced is no then
+            append("vca_out", {fd_path: fd_path, identity: identity, dir: vca_binding.dir, handle: vca_binding.handle, used: vca_tick})
+        end
+        // Evict least-recently-used anchors instead of truncating the tail,
+        // which would discard the newly pinned descriptor under churn.
+        while length(vca_out) > MAX_ACTIVE_ANCHORS
+            set vca_min_idx to 0
+            set vca_min_used to 0
+            set vca_min_set to no
+            set vca_i to 0
+            while vca_i < length(vca_out)
+                set vca_used to 0
+                if is_record(vca_out[vca_i]) and is_finite_number(vca_out[vca_i].used) then
+                    set vca_used to vca_out[vca_i].used
+                end
+                if vca_min_set is no or vca_used < vca_min_used then
+                    set vca_min_idx to vca_i
+                    set vca_min_used to vca_used
+                    set vca_min_set to yes
+                end
+                set vca_i to vca_i + 1
+            end
+            set vca_evicted to []
+            set vca_i to 0
+            while vca_i < length(vca_out)
+                if vca_i is not vca_min_idx then
+                    append("vca_evicted", vca_out[vca_i])
+                end
+                set vca_i to vca_i + 1
+            end
+            set vca_out to vca_evicted
+        end
+        set vc_active_anchors to vca_out
+        give back nothing
+    end
     // path.list materializes every directory name before any caller-side cap
     // can run; core exposes no streaming/readdir-with-limit primitive. Every
     // caller passes the tightest bound it can retain, clamps to
     // MAX_DIRECTORY_ENTRIES, and fails closed immediately after listing so no
-    // caller sorts, scans, or retains an unbounded candidate set. The residual
-    // pre-materialization allocation window remains tracked as
-    // [BLOCKED_BY_CORE] VC-008 in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.
+    // caller sorts, scans, or retains an unbounded candidate set. Before
+    // listing, reject symlinked directory targets (except validated internal
+    // /proc/self/fd anchors), non-directories, and directories whose reported
+    // metadata size already exceeds the entry budget. The residual
+    // pre-materialization allocation window on filesystems that do not report
+    // directory size remains tracked as [BLOCKED_BY_CORE] VC-008 in
+    // docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.
+    to vc_directory_stat_within_entry_bound(stat)
+        if not is_record(stat) then
+            give back no
+        end
+        if not is_text(stat.kind) then
+            give back no
+        end
+        if stat.kind is not "directory" and stat.kind is not "symlink" then
+            give back no
+        end
+        if stat.is_symlink is yes then
+            give back no
+        end
+        if is_number(stat.size) then
+            if is_finite_number(stat.size) is no then
+                give back no
+            end
+            if stat.size < 0 then
+                give back no
+            end
+            if stat.size > MAX_DIRECTORY_METADATA_BYTES then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to vc_directory_pin_identity(dir_path)
+        set vdpi_real to ""
+        try
+            set vdpi_real to to_text(path.realpath(dir_path))
+        catch vdpi_real_error
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vdpi_real is "" then
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_stat to nothing
+        try
+            set vdpi_stat to path.lstat(dir_path)
+        catch vdpi_stat_error
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if not is_record(vdpi_stat) then
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vdpi_stat.kind is not "directory" or vdpi_stat.is_symlink is yes then
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_proc_stat to nothing
+        try
+            set vdpi_proc_stat to path.lstat("/proc/self/fd")
+        catch vdpi_proc_stat_error
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vdpi_proc_stat is nothing then
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vc_directory_stat_within_entry_bound(vdpi_proc_stat) is no then
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vdpi_proc_stat.kind is not "directory" or vdpi_proc_stat.is_symlink is yes then
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_before_list to []
+        try
+            set vdpi_before_list to path.list("/proc/self/fd")
+        catch vdpi_before_error
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if not is_list(vdpi_before_list) or length(vdpi_before_list) > MAX_DIRECTORY_ENTRIES then
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_before to []
+        for each vdpi_entry in vdpi_before_list
+            if is_text(vdpi_entry) then
+                set vdpi_cand to "/proc/self/fd/" + vdpi_entry
+                if vc_is_proc_fd_path(vdpi_cand) is yes and vc_fd_link(vdpi_cand) is vdpi_real then
+                    append("vdpi_before", vdpi_cand)
+                end
+            end
+        end
+        set vdpi_handle to nothing
+        try
+            set vdpi_handle to files.open_lines(dir_path)
+        catch vdpi_open_error
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vdpi_handle is nothing then
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_proc_after_stat to nothing
+        try
+            set vdpi_proc_after_stat to path.lstat("/proc/self/fd")
+        catch vdpi_proc_after_stat_error
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vdpi_proc_after_stat is nothing then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vc_directory_stat_within_entry_bound(vdpi_proc_after_stat) is no then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vdpi_proc_after_stat.kind is not "directory" or vdpi_proc_after_stat.is_symlink is yes then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_after_list to []
+        try
+            set vdpi_after_list to path.list("/proc/self/fd")
+        catch vdpi_after_error
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if not is_list(vdpi_after_list) or length(vdpi_after_list) > MAX_DIRECTORY_ENTRIES then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_new to []
+        for each vdpi_entry in vdpi_after_list
+            if is_text(vdpi_entry) then
+                set vdpi_cand to "/proc/self/fd/" + vdpi_entry
+                if vc_is_proc_fd_path(vdpi_cand) is yes and vc_fd_link(vdpi_cand) is vdpi_real then
+                    if vc_text_list_has(vdpi_before, vdpi_cand) is no then
+                        append("vdpi_new", vdpi_cand)
+                    end
+                end
+            end
+        end
+        if length(vdpi_new) is not 1 then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_fd to vdpi_new[0]
+        if vc_is_proc_fd_path(vdpi_fd) is no then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_identity to vc_fd_identity_info(vdpi_fd)
+        if vdpi_identity is "" or vc_fd_link(vdpi_fd) is not vdpi_real then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_dir_stat to nothing
+        try
+            set vdpi_dir_stat to path.lstat(vdpi_fd + "/")
+        catch vdpi_dir_stat_error
+            set vdpi_dir_stat to nothing
+        end
+        if vdpi_dir_stat is nothing then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vdpi_dir_stat.kind is not "directory" or vdpi_dir_stat.is_symlink is yes then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        set vdpi_same to no
+        try
+            set vdpi_same to path.same_file(vdpi_fd, vdpi_real)
+        catch vdpi_same_error
+            set vdpi_same to no
+        end
+        if vdpi_same is no or vc_fd_identity_info(vdpi_fd) is not vdpi_identity then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vc_fd_handle_bind(vdpi_fd, vdpi_identity, vdpi_real, vdpi_handle) is no then
+            vc_close_handle_quiet(vdpi_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        give back {ok: yes, fd_path: vdpi_fd, identity: vdpi_identity, handle: vdpi_handle}
+    end
+
     to vc_directory_names_bounded(parent, limit)
         if not is_text(parent) or parent is "" then
             give back {ok: no, names: [], error: "invalid directory path"}
@@ -887,25 +1771,101 @@ module VectorCanvas
         if vdnb_limit > MAX_DIRECTORY_ENTRIES then
             set vdnb_limit to MAX_DIRECTORY_ENTRIES
         end
-        set vdnb_names to []
+        set vdnb_parent_stat to nothing
         try
-            set vdnb_names to path.list(parent)
-        catch vdnb_error
+            set vdnb_parent_stat to path.lstat(parent)
+        catch vdnb_lstat_error
             give back {ok: no, names: [], error: "cannot list directory"}
         end
-        if not is_list(vdnb_names) then
+        if not is_record(vdnb_parent_stat) then
             give back {ok: no, names: [], error: "cannot list directory"}
         end
-        if length(vdnb_names) > vdnb_limit then
-            give back {ok: no, names: [], error: "directory has too many entries to scan safely"}
+        if not is_text(vdnb_parent_stat.kind) then
+            give back {ok: no, names: [], error: "cannot list directory"}
         end
-        set vdnb_out to []
-        for each vdnb_name in vdnb_names
-            if is_text(vdnb_name) then
-                set vdnb_out to push(vdnb_out, vdnb_name)
+        set vdnb_owned_handle to nothing
+        set vdnb_list_target to parent
+        // Only canonical /proc/self/fd descriptors that are live registered
+        // directory anchors may be listed through a symlink spelling. Ordinary
+        // paths are pinned by an opened descriptor and listed through its
+        // canonical /proc/self/fd anchor so the lstat/list race cannot redirect
+        // enumeration to a swapped symlink or directory.
+        if vc_is_proc_fd_path(parent) is yes then
+            if vc_anchor_is_active(parent) is no then
+                give back {ok: no, names: [], error: "cannot list directory"}
+            end
+            set vdnb_entry_stat to nothing
+            try
+                set vdnb_entry_stat to path.lstat(parent + "/")
+            catch vdnb_anchor_stat_error
+                set vdnb_entry_stat to nothing
+            end
+            if vdnb_entry_stat is nothing then
+                give back {ok: no, names: [], error: "cannot list directory"}
+            end
+            if vdnb_entry_stat.kind is not "directory" or vdnb_entry_stat.is_symlink is yes then
+                give back {ok: no, names: [], error: "cannot list directory"}
+            end
+            if vc_directory_stat_within_entry_bound(vdnb_entry_stat) is no then
+                give back {ok: no, names: [], error: "directory has too many entries to scan safely"}
+            end
+        else
+            if vdnb_parent_stat.kind is not "directory" or vdnb_parent_stat.is_symlink is yes then
+                give back {ok: no, names: [], error: "cannot list directory"}
+            end
+            if vc_directory_stat_within_entry_bound(vdnb_parent_stat) is no then
+                give back {ok: no, names: [], error: "directory has too many entries to scan safely"}
+            end
+            set vdnb_pin to vc_directory_pin_identity(parent)
+            if vdnb_pin.ok is no then
+                give back {ok: no, names: [], error: "cannot list directory"}
+            end
+            set vdnb_owned_handle to vdnb_pin.handle
+            set vdnb_list_target to vdnb_pin.fd_path
+            vc_anchor_register(vdnb_pin.fd_path, vdnb_pin.identity)
+            if vc_anchor_is_active(vdnb_list_target) is no then
+                vc_close_handle_quiet(vdnb_owned_handle)
+                give back {ok: no, names: [], error: "cannot list directory"}
             end
         end
-        give back {ok: yes, names: vdnb_out, error: ""}
+        set vdnb_result to {ok: no, names: [], error: "cannot list directory"}
+        try
+            set vdnb_names to path.list(vdnb_list_target)
+            if not is_list(vdnb_names) then
+                set vdnb_result to {ok: no, names: [], error: "cannot list directory"}
+            else if length(vdnb_names) > vdnb_limit then
+                set vdnb_result to {ok: no, names: [], error: "directory has too many entries to scan safely"}
+            else if vc_anchor_is_active(vdnb_list_target) is no then
+                set vdnb_result to {ok: no, names: [], error: "directory changed while listing"}
+            else
+                set vdnb_post_stat to nothing
+                try
+                    set vdnb_post_stat to path.lstat(vdnb_list_target + "/")
+                catch vdnb_post_error
+                    set vdnb_post_stat to nothing
+                end
+                if vdnb_post_stat is nothing then
+                    set vdnb_result to {ok: no, names: [], error: "directory changed while listing"}
+                else if vdnb_post_stat.kind is not "directory" or vdnb_post_stat.is_symlink is yes then
+                    set vdnb_result to {ok: no, names: [], error: "directory changed while listing"}
+                else
+                    set vdnb_out to []
+                    for each vdnb_name in vdnb_names
+                        if vc_leaf_name_is_safe(vdnb_name) is yes then
+                            set vdnb_out to push(vdnb_out, vdnb_name)
+                        end
+                    end
+                    set vdnb_result to {ok: yes, names: vdnb_out, error: ""}
+                end
+            end
+        catch vdnb_list_error
+            set vdnb_result to {ok: no, names: [], error: "cannot list directory"}
+        finally
+            if vdnb_owned_handle is not nothing then
+                vc_close_handle_quiet(vdnb_owned_handle)
+            end
+        end
+        give back vdnb_result
     end
 
     to add_parse_warning(items, message)
@@ -935,8 +1895,16 @@ module VectorCanvas
     end
 
     to pad_left_text(value, width, fill)
-        set plt_out to to_text(value)
-        set plt_fill to to_text(fill)
+        set plt_conv to vc_text_bounded(value, MAX_DRAW_CELLS)
+        if plt_conv.ok is no then
+            give back ""
+        end
+        set plt_out to plt_conv.text
+        set plt_fill_conv to vc_text_bounded(fill, 16)
+        set plt_fill to ""
+        if plt_fill_conv.ok is yes then
+            set plt_fill to plt_fill_conv.text
+        end
         if length(plt_fill) < 1 then
             set plt_fill to "0"
         end
@@ -972,7 +1940,24 @@ module VectorCanvas
         if f5b_value is nothing then
             give back ""
         end
-        set f5b_out to to_text(f5b_value)
+        set f5b_conv to vc_text_bounded(f5b_value, MAX_ID_CHARS * 4)
+        if f5b_conv.ok is no then
+            give back ""
+        end
+        set f5b_out to f5b_conv.text
+        if f5b_out is "" then
+            give back ""
+        end
+        // Fast path for already-canonical ids avoids control stripping,
+        // trimming, and regex replacement in every graph-normalization loop.
+        if length(f5b_out) <= MAX_ID_CHARS and f5b_out is not "_" then
+            try
+                if regex.is_match(f5b_out, "^[A-Za-z0-9_-]+$") is yes then
+                    give back f5b_out
+                end
+            catch f5b_id_error
+            end
+        end
         if length(f5b_out) > MAX_ID_CHARS * 4 then
             set f5b_out to text.slice(f5b_out, 0, MAX_ID_CHARS * 4)
         end
@@ -994,20 +1979,21 @@ module VectorCanvas
         if length(f5b2_value) < 1 or length(f5b2_value) > MAX_ID_CHARS then
             give back no
         end
-        if regex.is_match(f5b2_value, "^[A-Za-z0-9_-]+$") is no then
+        if f5b2_value is "_" then
             give back no
         end
-        if sanitize_id(f5b2_value) is not f5b2_value then
+        if regex.is_match(f5b2_value, "^[A-Za-z0-9_-]+$") is no then
             give back no
         end
         give back yes
     end
 
     to warning_token(f5b3_value)
-        set f5b3_text to to_text(f5b3_value)
-        if length(f5b3_text) > MAX_WARNING_TOKEN * 4 then
-            set f5b3_text to text.slice(f5b3_text, 0, MAX_WARNING_TOKEN * 4)
+        set f5b3_conv to vc_text_bounded(f5b3_value, MAX_WARNING_TOKEN * 4)
+        if f5b3_conv.ok is no then
+            give back ""
         end
+        set f5b3_text to f5b3_conv.text
         set f5b3_clean to trim(strip_control_chars(f5b3_text))
         if length(f5b3_clean) > MAX_WARNING_TOKEN then
             set f5b3_clean to text.slice(f5b3_clean, 0, MAX_WARNING_TOKEN) + "..."
@@ -1015,23 +2001,17 @@ module VectorCanvas
         give back f5b3_clean
     end
 
-    to is_integer_text(f5c_value)
-        if not is_text(f5c_value) then
-            give back no
-        end
-        set f5c_clean to trim(f5c_value)
-        if f5c_clean is "" then
-            give back no
-        end
-        give back regex.is_match(f5c_clean, "^-?[0-9]+$")
-    end
 
     to utf8_char_list(f5d_value)
+        set f5d_conv to vc_text_bounded(f5d_value, MAX_LINE_CHARS * 2)
+        if f5d_conv.ok is no then
+            give back []
+        end
         set f5d_raw to []
         try
-            set f5d_raw to bytes.from_text(to_text(f5d_value))
+            set f5d_raw to bytes.from_text(f5d_conv.text)
         catch f5d_decode_error
-            give back []
+            set f5d_raw to vc_text_to_bytes_safe(f5d_conv.text)
         end
         set f5d_out to []
         set f5d_i to 0
@@ -1105,12 +2085,16 @@ module VectorCanvas
     end
 
     to codepoint_of_char(f5e_value)
-        set f5e_text to to_text(f5e_value)
+        set f5e_conv to vc_text_bounded(f5e_value, 8)
+        if f5e_conv.ok is no then
+            give back 0
+        end
+        set f5e_text to f5e_conv.text
         set f5e_raw to []
         try
             set f5e_raw to bytes.from_text(f5e_text)
         catch f5e_encode_error
-            give back 0
+            set f5e_raw to vc_text_to_bytes_safe(f5e_text)
         end
         set f5e_n to length(f5e_raw)
         if f5e_n <= 0 then
@@ -1314,38 +2298,57 @@ module VectorCanvas
         give back -1
     end
 
-    // Small persistent bucket map used by hot document-graph paths. Redblue
-    // lists are value-copied, and collections.put copies its entry list per
-    // update; fixed buckets keep updates bounded while preserving the plain
-    // value/record semantics used across this module.
+    // Secret per-process key for the internal document-graph hash index. The
+    // salt is generated from the OS-backed UUID source so an attacker cannot
+    // precompute ids that collide in the same bucket series. If the CSPRNG
+    // source fails, return an empty secret so every index operation fails
+    // closed instead of falling back to predictable pid/time material.
+    to vc_bucket_secret_value()
+        if vc_bucket_secret is "" then
+            set vbs_secret to vc_secure_token()
+            if vbs_secret is "" then
+                give back ""
+            end
+            set vbs_digest to hash.sha256("vector_canvas:bucket-secret:v1:" + vbs_secret)
+            if not is_text(vbs_digest) or vbs_digest is "" then
+                give back ""
+            end
+            set vc_bucket_secret to vbs_digest
+        end
+        give back vc_bucket_secret
+    end
+
+    // Small persistent-immutable bucket map used by hot document-graph paths.
+    // Buckets start at 64 and double up to a hard cap as the map grows, while
+    // every lookup/update is also bounded by MAX_BUCKET_PROBES so a malformed
+    // foreign bucket list cannot trigger an unbounded scan.
     to vc_bucket_hash(key, count)
-        set vbh_hash to 0
         if not is_text(key) then
             give back 0
         end
-        if not is_number(count) then
+        if not is_finite_number(count) then
             give back 0
         end
         if count <= 0 then
             give back 0
         end
-        // Use a domain-separated SHA-256 prefix rather than a weak rolling
-        // byte polynomial: crafted ids cannot be lined up into one bucket to
-        // turn keyed lookups back into quadratic scans. Decoding one native
-        // hex word avoids per-hex-digit text slicing on hot graph lookups.
         try
-            set vbh_digest to hash.sha256(key)
-            if length(vbh_digest) < 8 then
-                give back length(key) % count
+            set vbh_secret to vc_bucket_secret_value()
+            if vbh_secret is "" then
+                give back -1
+            end
+            set vbh_digest to hash.sha256(vbh_secret + "|" + key)
+            if not is_text(vbh_digest) or length(vbh_digest) < 8 then
+                give back -1
             end
             set vbh_bytes to hex.decode(text.slice(vbh_digest, 0, 8))
-            if length(vbh_bytes) < 4 then
-                give back length(key) % count
+            if not is_list(vbh_bytes) or length(vbh_bytes) < 4 then
+                give back -1
             end
             set vbh_hash to vbh_bytes[0] * 16777216 + vbh_bytes[1] * 65536 + vbh_bytes[2] * 256 + vbh_bytes[3]
-            give back vbh_hash % count
+            give back vbh_hash % floor(count)
         catch vbh_error
-            give back length(key) % count
+            give back -1
         end
     end
 
@@ -1356,48 +2359,131 @@ module VectorCanvas
             append("vbm_buckets", [])
             set vbm_i to vbm_i + 1
         end
-        give back {buckets: vbm_buckets, size: 0}
+        give back {buckets: vbm_buckets, size: 0, ok: yes, error: ""}
+    end
+
+    to vc_bucket_map_buckets(mapping)
+        if not is_record(mapping) then
+            give back []
+        end
+        try
+            if is_list(mapping.buckets) then
+                give back mapping.buckets
+            end
+        catch vmb_error
+            give back []
+        end
+        give back []
+    end
+
+    to vc_bucket_map_size(mapping)
+        if not is_record(mapping) then
+            give back 0
+        end
+        try
+            set vms_size to mapping.size
+            if is_finite_number(vms_size) then
+                if vms_size >= 0 then
+                    give back vms_size
+                end
+            end
+        catch vms_error
+            give back 0
+        end
+        give back 0
     end
 
     to vc_bucket_map_get(mapping, key)
-        if not is_record(mapping) then
-            give back {found: no, value: nothing}
+        set vbg_buckets to vc_bucket_map_buckets(mapping)
+        if length(vbg_buckets) is 0 then
+            give back {found: no, value: nothing, ok: no, error: "empty bucket index"}
         end
-        if not is_list(mapping.buckets) then
-            give back {found: no, value: nothing}
+        set vbg_index to vc_bucket_hash(key, length(vbg_buckets))
+        if vbg_index < 0 then
+            give back {found: no, value: nothing, ok: no, error: "hash index unavailable"}
         end
-        if length(mapping.buckets) is 0 then
-            give back {found: no, value: nothing}
-        end
-        set vbg_bucket to mapping.buckets[vc_bucket_hash(key, length(mapping.buckets))]
+        set vbg_bucket to vbg_buckets[vbg_index]
         if not is_list(vbg_bucket) then
-            give back {found: no, value: nothing}
+            give back {found: no, value: nothing, ok: yes, error: ""}
+        end
+        if length(vbg_bucket) > MAX_BUCKET_PROBES then
+            give back {found: no, value: nothing, ok: no, error: "bucket probe limit exceeded"}
         end
         for each vbg_pair in vbg_bucket
             if is_list(vbg_pair) then
                 if length(vbg_pair) >= 2 then
                     if vbg_pair[0] is key then
-                        give back {found: yes, value: vbg_pair[1]}
+                        give back {found: yes, value: vbg_pair[1], ok: yes, error: ""}
                     end
                 end
             end
         end
-        give back {found: no, value: nothing}
+        give back {found: no, value: nothing, ok: yes, error: ""}
+    end
+
+    to vc_bucket_map_rehash(mapping)
+        set vbr_source to vc_bucket_map_buckets(mapping)
+        if length(vbr_source) is 0 then
+            give back vc_bucket_map_new()
+        end
+        set vbr_count to length(vbr_source) * 2
+        if vbr_count < 2 then
+            set vbr_count to 64
+        end
+        if vbr_count > MAX_BUCKET_SLOTS then
+            set vbr_count to MAX_BUCKET_SLOTS
+        end
+        set vbr_buckets to []
+        set vbr_i to 0
+        while vbr_i < vbr_count
+            append("vbr_buckets", [])
+            set vbr_i to vbr_i + 1
+        end
+        for each vbr_bucket in vbr_source
+            if is_list(vbr_bucket) then
+                if length(vbr_bucket) > MAX_BUCKET_PROBES then
+                    give back {buckets: [], size: 0, ok: no, error: "bucket probe limit exceeded during rehash", failed: yes}
+                end
+                for each vbr_pair in vbr_bucket
+                    if is_list(vbr_pair) and length(vbr_pair) >= 2 then
+                        set vbr_idx to vc_bucket_hash(vbr_pair[0], vbr_count)
+                        if vbr_idx < 0 then
+                            give back {buckets: [], size: 0, ok: no, error: "hash index unavailable during rehash", failed: yes}
+                        end
+                        set vbr_target to vbr_buckets[vbr_idx]
+                        if not is_list(vbr_target) then
+                            set vbr_target to []
+                        end
+                        if length(vbr_target) >= MAX_BUCKET_PROBES then
+                            give back {buckets: [], size: 0, ok: no, error: "bucket probe limit exceeded during rehash", failed: yes}
+                        end
+                        append("vbr_target", vbr_pair)
+                        set vbr_buckets to list_replace(vbr_buckets, vbr_idx, vbr_target)
+                    end
+                end
+            end
+        end
+        give back {buckets: vbr_buckets, size: vc_bucket_map_size(mapping), ok: yes, error: ""}
     end
 
     to vc_bucket_map_put(mapping, key, value)
-        if not is_record(mapping) then
+        set vbp_original_size to vc_bucket_map_size(mapping)
+        set vbp_buckets to vc_bucket_map_buckets(mapping)
+        if length(vbp_buckets) is 0 then
             set mapping to vc_bucket_map_new()
-        else if not is_list(mapping.buckets) then
-            set mapping to vc_bucket_map_new()
-        else if length(mapping.buckets) is 0 then
-            set mapping to vc_bucket_map_new()
+            set vbp_buckets to mapping.buckets
+            set vbp_original_size to 0
         end
-        set vbp_buckets to mapping.buckets
         set vbp_index to vc_bucket_hash(key, length(vbp_buckets))
+        if vbp_index < 0 then
+            give back {buckets: vbp_buckets, size: vbp_original_size, ok: no, error: "hash index unavailable", failed: yes}
+        end
         set vbp_bucket to vbp_buckets[vbp_index]
         if not is_list(vbp_bucket) then
             set vbp_bucket to []
+        end
+        if length(vbp_bucket) > MAX_BUCKET_PROBES then
+            give back {buckets: vbp_buckets, size: vbp_original_size, ok: no, error: "bucket probe limit exceeded", failed: yes}
         end
         set vbp_out to []
         set vbp_found to no
@@ -1411,28 +2497,51 @@ module VectorCanvas
                 end
             end
             if vbp_match is yes then
+                if length(vbp_out) >= MAX_BUCKET_PROBES then
+                    give back {buckets: vbp_buckets, size: vbp_original_size, ok: no, error: "bucket probe limit exceeded", failed: yes}
+                end
                 append("vbp_out", [key, value])
                 set vbp_found to yes
             else
+                if length(vbp_out) >= MAX_BUCKET_PROBES then
+                    give back {buckets: vbp_buckets, size: vbp_original_size, ok: no, error: "bucket probe limit exceeded", failed: yes}
+                end
                 append("vbp_out", vbp_pair)
             end
         end
         if vbp_found is no then
+            if length(vbp_out) >= MAX_BUCKET_PROBES then
+                give back {buckets: vbp_buckets, size: vbp_original_size, ok: no, error: "bucket probe limit exceeded", failed: yes, added: no}
+            end
             append("vbp_out", [key, value])
         end
         set vbp_buckets to list_replace(vbp_buckets, vbp_index, vbp_out)
-        set vbp_size to mapping.size
-        if not is_number(vbp_size) then
-            set vbp_size to 0
-        end
+        set vbp_size to vc_bucket_map_size(mapping)
         if vbp_found is no then
             set vbp_size to vbp_size + 1
         end
-        give back {buckets: vbp_buckets, size: vbp_size}
+        set vbp_added to no
+        if vbp_found is no then
+            set vbp_added to yes
+        end
+        if vbp_found is no and length(vbp_buckets) < MAX_BUCKET_SLOTS and vbp_size >= length(vbp_buckets) * 2 then
+            set vbp_rehashed to vc_bucket_map_rehash({buckets: vbp_buckets, size: vbp_size})
+            if vbp_rehashed.ok is no then
+                give back vbp_rehashed
+            end
+            give back {buckets: vbp_rehashed.buckets, size: vbp_rehashed.size, ok: yes, error: "", added: yes}
+        end
+        give back {buckets: vbp_buckets, size: vbp_size, ok: yes, error: "", added: vbp_added}
     end
 
     to vc_bucket_map_adjust(mapping, key, delta)
         set vba_slot to vc_bucket_map_get(mapping, key)
+        if vba_slot.ok is no and vba_slot.error is not "empty bucket index" then
+            if is_record(mapping) then
+                give back {buckets: vc_bucket_map_buckets(mapping), size: vc_bucket_map_size(mapping), ok: no, error: vba_slot.error, failed: yes}
+            end
+            give back {buckets: [], size: 0, ok: no, error: vba_slot.error, failed: yes}
+        end
         set vba_current to 0
         if vba_slot.found is yes then
             set vba_current to vba_slot.value
@@ -1444,11 +2553,15 @@ module VectorCanvas
         // Decode UTF-8 bytes once and build each chunk incrementally. This is
         // linear in the label length and avoids per-character helper calls on
         // hostile combining-mark labels.
+        set f5i_conv to vc_text_bounded(f5i_value, MAX_LABEL_CHARS * 2)
+        if f5i_conv.ok is no then
+            give back []
+        end
         set f5i_raw to []
         try
-            set f5i_raw to bytes.from_text(to_text(f5i_value))
+            set f5i_raw to bytes.from_text(f5i_conv.text)
         catch f5i_decode_error
-            give back []
+            set f5i_raw to vc_text_to_bytes_safe(f5i_conv.text)
         end
         set f5i_n to length(f5i_raw)
         set f5i_out to []
@@ -1578,10 +2691,11 @@ module VectorCanvas
     end
 
     to split_ws(f6_value)
-        set f6_raw to to_text(f6_value)
-        if length(f6_raw) > MAX_LINE_CHARS then
-            set f6_raw to text.slice(f6_raw, 0, MAX_LINE_CHARS)
+        set f6_conv to vc_text_bounded(f6_value, MAX_LINE_CHARS)
+        if f6_conv.ok is no then
+            give back []
         end
+        set f6_raw to f6_conv.text
         set f6_normalized to text.replace(f6_raw, "\t", " ")
         set f6_normalized to text.replace(f6_normalized, "\r", " ")
         set f6_normalized to text.replace(f6_normalized, "\n", " ")
@@ -1638,7 +2752,17 @@ module VectorCanvas
         if f10_width <= 0 then
             give back ""
         end
-        set f10_chunks to display_chunks(to_text(f10_value))
+        if not is_text(f10_value) then
+            give back ""
+        end
+        set f10_text to f10_value
+        if length(f10_text) > MAX_LINE_CHARS then
+            set f10_text to text.slice(f10_text, 0, MAX_LINE_CHARS)
+        end
+        if vc_text_exceeds_byte_limit(f10_text, MAX_LINE_BYTES) is yes then
+            set f10_text to vc_truncate_text_bytes(f10_text, MAX_LINE_BYTES)
+        end
+        set f10_chunks to display_chunks(f10_text)
         set f10_kept to []
         set f10_used to 0
         set f10_i to 0
@@ -1694,10 +2818,10 @@ module VectorCanvas
             set nn_y to clamp_coord(item.y, 0)
         end
         if is_finite_number(item.width) is yes then
-            set nn_width to clamp_dimension(item.width, MIN_NODE_WIDTH)
+            set nn_width to clamp_dimension_floor(item.width, MIN_NODE_WIDTH, MIN_NODE_WIDTH)
         end
         if is_finite_number(item.height) is yes then
-            set nn_height to clamp_dimension(item.height, NODE_HEIGHT)
+            set nn_height to clamp_dimension_floor(item.height, NODE_HEIGHT, NODE_HEIGHT)
         end
         give back {id: nn_id, label: nn_label, x: nn_x, y: nn_y, width: nn_width, height: nn_height}
     end
@@ -1714,6 +2838,34 @@ module VectorCanvas
         }
     end
 
+    to vc_sorted_key_has(entries, target)
+        if not is_list(entries) then
+            give back no
+        end
+        set vskh_low to 0
+        set vskh_high to length(entries) - 1
+        while vskh_low <= vskh_high
+            set vskh_mid to floor((vskh_low + vskh_high) / 2)
+            set vskh_entry to entries[vskh_mid]
+            if not is_record(vskh_entry) then
+                give back no
+            end
+            if not is_text(vskh_entry.key) then
+                give back no
+            end
+            if vskh_entry.key is target then
+                give back yes
+            end
+            set vskh_pair to sort([vskh_entry.key, target])
+            if vskh_pair[0] is vskh_entry.key then
+                set vskh_low to vskh_mid + 1
+            else
+                set vskh_high to vskh_mid - 1
+            end
+        end
+        give back no
+    end
+
     to vc_as_document(value)
         if not is_record(value) then
             give back new_document("Untitled")
@@ -1726,55 +2878,98 @@ module VectorCanvas
             set va_title to "Untitled"
         end
         set va_nodes to []
-        for each va_node in value.nodes
-            if length(va_nodes) >= MAX_NODES then
-                break
-            end
+        set va_nodes_overflow to no
+        // Bound raw inspection even when records are malformed and never
+        // advance the accepted-node counter. Lists longer than the raw
+        // inspection cap set an explicit overflow flag so a valid record
+        // hidden behind a malformed prefix is never silently discarded.
+        if length(value.nodes) > MAX_NODES * 2 then
+            set va_nodes_overflow to yes
+        end
+        set va_raw_nodes to take(value.nodes, MAX_NODES * 2)
+        set va_node_key_entries to []
+        for each va_node in va_raw_nodes
             set va_clean_node to vc_node_record(va_node)
             if va_clean_node is not nothing then
-                if is_valid_id_text(va_clean_node.id) is yes then
-                    append("va_nodes", va_clean_node)
+                if va_clean_node.id is not "" then
+                    if length(va_nodes) < MAX_NODES then
+                        append("va_nodes", va_clean_node)
+                        append("va_node_key_entries", {key: va_clean_node.id})
+                    else
+                        set va_nodes_overflow to yes
+                    end
                 end
             end
         end
+        set va_node_keys to sort(va_node_key_entries, "key")
         set va_edges to []
-        set va_seen_ids to vc_bucket_map_new()
-        set va_edge_seq to 1
-        for each va_edge in value.edges
-            if length(va_edges) >= MAX_EDGES then
-                break
-            end
+        set va_edges_overflow to no
+        // Bound raw edge inspection independently of accepted-edge count.
+        if length(value.edges) > MAX_EDGES * 2 then
+            set va_edges_overflow to yes
+        end
+        set va_raw_edges to take(value.edges, MAX_EDGES * 2)
+        for each va_edge in va_raw_edges
             set va_clean_edge to vc_edge_record(va_edge)
             if va_clean_edge is not nothing then
-                if is_valid_id_text(va_clean_edge.id) is yes and is_valid_id_text(va_clean_edge.source) is yes and is_valid_id_text(va_clean_edge.target) is yes then
-                    set va_seen_slot to vc_bucket_map_get(va_seen_ids, va_clean_edge.id)
-                    if va_seen_slot.found is no then
-                        if length(va_edges) < MAX_EDGES then
+                if va_clean_edge.id is not "" and va_clean_edge.source is not "" and va_clean_edge.target is not "" then
+                    // Dangling edges cannot round-trip through the parser:
+                    // drop them at the canonical document boundary so
+                    // serialize/parse/digest agree on the resolved graph.
+                    if vc_sorted_key_has(va_node_keys, va_clean_edge.source) is yes and vc_sorted_key_has(va_node_keys, va_clean_edge.target) is yes then
+                        if length(va_edges) >= MAX_EDGES then
+                            set va_edges_overflow to yes
+                        else
                             append("va_edges", va_clean_edge)
-                            set va_seen_ids to vc_bucket_map_put(va_seen_ids, va_clean_edge.id, yes)
-                        end
-                    else
-                        // Preserve duplicate edge records (diff treats edges as a
-                        // multiset) but give later copies a collision-free ID.
-                        // Candidate search is bounded by the total edge budget and
-                        // uses keyed membership instead of scanning a growing list.
-                        set va_new_edge to nothing
-                        while va_new_edge is nothing and va_edge_seq <= MAX_EDGES * 2
-                            set va_candidate to "e" + to_text(va_edge_seq)
-                            set va_edge_seq to va_edge_seq + 1
-                            if is_valid_id_text(va_candidate) is yes and vc_bucket_map_get(va_seen_ids, va_candidate).found is no then
-                                set va_new_edge to {id: va_candidate, source: va_clean_edge.source, target: va_clean_edge.target, label: va_clean_edge.label}
-                            end
-                        end
-                        if va_new_edge is not nothing then
-                            if length(va_edges) < MAX_EDGES then
-                                append("va_edges", va_new_edge)
-                                set va_seen_ids to vc_bucket_map_put(va_seen_ids, va_new_edge.id, yes)
-                            end
                         end
                     end
                 end
             end
+        end
+        // Detect duplicate edge ids through a sorted projection; unique ids
+        // stay O(n log n) without allocating persistent per-key maps.
+        set va_edge_keys_raw to []
+        for each va_edge in va_edges
+            append("va_edge_keys_raw", {key: va_edge.id})
+        end
+        set va_edge_keys_sorted to sort(va_edge_keys_raw, "key")
+        set va_has_dup_edge to no
+        set va_prev_edge_key to nothing
+        for each va_edge_key in va_edge_keys_sorted
+            if va_prev_edge_key is not nothing and va_edge_key.key is va_prev_edge_key then
+                set va_has_dup_edge to yes
+            end
+            set va_prev_edge_key to va_edge_key.key
+        end
+        if va_has_dup_edge is yes then
+            // Preserve duplicate edge records (diff treats edges as a
+            // multiset) but give later copies a collision-free ID. This path
+            // runs only for documents that actually contain duplicates.
+            set va_fixed_edges to []
+            set va_seen_ids to []
+            set va_edge_seq to 1
+            for each va_edge in va_edges
+                if vc_sorted_key_has(va_seen_ids, va_edge.id) is no then
+                    append("va_fixed_edges", va_edge)
+                    append("va_seen_ids", {key: va_edge.id})
+                    set va_seen_ids to sort(va_seen_ids, "key")
+                else
+                    set va_new_edge to nothing
+                    while va_new_edge is nothing and va_edge_seq <= MAX_EDGES * 2
+                        set va_candidate to "e" + to_text(va_edge_seq)
+                        set va_edge_seq to va_edge_seq + 1
+                        if is_valid_id_text(va_candidate) is yes and vc_sorted_key_has(va_seen_ids, va_candidate) is no then
+                            set va_new_edge to {id: va_candidate, source: va_edge.source, target: va_edge.target, label: va_edge.label}
+                        end
+                    end
+                    if va_new_edge is not nothing then
+                        append("va_fixed_edges", va_new_edge)
+                        append("va_seen_ids", {key: va_new_edge.id})
+                        set va_seen_ids to sort(va_seen_ids, "key")
+                    end
+                end
+            end
+            set va_edges to va_fixed_edges
         end
         give back {title: va_title, nodes: va_nodes, edges: va_edges, next_node: to_int_or(value.next_node, 1), next_edge: to_int_or(value.next_edge, 1)}
     end
@@ -1792,15 +2987,27 @@ module VectorCanvas
         set vdn_map to vc_bucket_map_new()
         for each vdn_node in vdn_doc.nodes
             if is_record(vdn_node) and is_text(vdn_node.id) then
-                if vc_bucket_map_get(vdn_map, vdn_node.id).found is no then
+                set vdn_slot to vc_bucket_map_get(vdn_map, vdn_node.id)
+                if vdn_slot.ok is no then
+                    give back new_document("Untitled")
+                end
+                if vdn_slot.found is no then
                     append("vdn_order", vdn_node.id)
                 end
-                set vdn_map to vc_bucket_map_put(vdn_map, vdn_node.id, vdn_node)
+                set vdn_put to vc_bucket_map_put(vdn_map, vdn_node.id, vdn_node)
+                if vdn_put.ok is no then
+                    give back new_document("Untitled")
+                end
+                set vdn_map to vdn_put
             end
         end
         set vdn_nodes to []
         for each vdn_id in vdn_order
-            append("vdn_nodes", vc_bucket_map_get(vdn_map, vdn_id).value)
+            set vdn_slot to vc_bucket_map_get(vdn_map, vdn_id)
+            if vdn_slot.ok is no then
+                give back new_document("Untitled")
+            end
+            append("vdn_nodes", vdn_slot.value)
         end
         give back {title: vdn_doc.title, nodes: vdn_nodes, edges: vdn_doc.edges, next_node: vdn_doc.next_node, next_edge: vdn_doc.next_edge}
     end
@@ -1816,19 +3023,105 @@ module VectorCanvas
         give back f12_width
     end
 
+    // Internal helpers operate on an already-normalized document so hot graph
+    // operations normalize exactly once instead of re-running vc_as_document
+    // for every lookup/helper call.
+    to vc_node_index_in_document(doc, id)
+        if not is_record(doc) then
+            give back -1
+        end
+        if not is_list(doc.nodes) then
+            give back -1
+        end
+        set vnid_i to 0
+        for each vnid_node in doc.nodes
+            if is_record(vnid_node) and vnid_node.id is id then
+                give back vnid_i
+            end
+            set vnid_i to vnid_i + 1
+        end
+        give back -1
+    end
+
+    to vc_edge_index_in_document(doc, id)
+        if not is_record(doc) then
+            give back -1
+        end
+        if not is_list(doc.edges) then
+            give back -1
+        end
+        set veid_i to 0
+        for each veid_edge in doc.edges
+            if is_record(veid_edge) and veid_edge.id is id then
+                give back veid_i
+            end
+            set veid_i to veid_i + 1
+        end
+        give back -1
+    end
+
+    to vc_find_node_in_document(doc, id)
+        set vfind_index to vc_node_index_in_document(doc, id)
+        if vfind_index < 0 then
+            give back nothing
+        end
+        // Never hand raw, unnormalized records back to callers: a malformed
+        // node injected into a document is still bounded and sanitized here.
+        set vfind_clean to vc_node_record(doc.nodes[vfind_index])
+        if vfind_clean is nothing or is_valid_id_text(vfind_clean.id) is no or vfind_clean.id is not id then
+            give back nothing
+        end
+        give back vfind_clean
+    end
+
+    to vc_last_node_index_in_document(doc, id)
+        if not is_record(doc) then
+            give back -1
+        end
+        if not is_list(doc.nodes) then
+            give back -1
+        end
+        set vlnid_i to length(doc.nodes) - 1
+        while vlnid_i >= 0
+            set vlnid_node to doc.nodes[vlnid_i]
+            if is_record(vlnid_node) and vlnid_node.id is id then
+                give back vlnid_i
+            end
+            set vlnid_i to vlnid_i - 1
+        end
+        give back -1
+    end
+
+    to vc_find_last_node_in_document(doc, id)
+        set vfln_index to vc_last_node_index_in_document(doc, id)
+        if vfln_index < 0 then
+            give back nothing
+        end
+        set vfln_clean to vc_node_record(doc.nodes[vfln_index])
+        if vfln_clean is nothing or is_valid_id_text(vfln_clean.id) is no or vfln_clean.id is not id then
+            give back nothing
+        end
+        give back vfln_clean
+    end
+
+    to vc_find_edge_in_document(doc, id)
+        set vfinde_index to vc_edge_index_in_document(doc, id)
+        if vfinde_index < 0 then
+            give back nothing
+        end
+        set vfinde_clean to vc_edge_record(doc.edges[vfinde_index])
+        if vfinde_clean is nothing or is_valid_id_text(vfinde_clean.id) is no or vfinde_clean.id is not id then
+            give back nothing
+        end
+        give back vfinde_clean
+    end
+
     to node_index(f13_doc, f13_id)
         if not is_record(f13_doc) then
             give back -1
         end
         set f13_doc to vc_as_document(f13_doc)
-        set f13_i to 0
-        for each f13_node in f13_doc.nodes
-            if f13_node.id is f13_id then
-                give back f13_i
-            end
-            set f13_i to f13_i + 1
-        end
-        give back -1
+        give back vc_node_index_in_document(f13_doc, f13_id)
     end
 
     to edge_index(f14_doc, f14_id)
@@ -1836,42 +3129,17 @@ module VectorCanvas
             give back -1
         end
         set f14_doc to vc_as_document(f14_doc)
-        set f14_i to 0
-        for each f14_edge in f14_doc.edges
-            if f14_edge.id is f14_id then
-                give back f14_i
-            end
-            set f14_i to f14_i + 1
-        end
-        give back -1
+        give back vc_edge_index_in_document(f14_doc, f14_id)
     end
 
     to find_node(f15_doc, f15_id)
         set f15_doc to vc_as_document(f15_doc)
-        set f15_index to node_index(f15_doc, f15_id)
-        if f15_index < 0 then
-            give back nothing
-        end
-        // Never hand raw, unnormalized records back to callers: a malformed
-        // node injected into a document is still bounded and sanitized here.
-        set f15_clean to vc_node_record(f15_doc.nodes[f15_index])
-        if f15_clean is nothing or is_valid_id_text(f15_clean.id) is no or f15_clean.id is not f15_id then
-            give back nothing
-        end
-        give back f15_clean
+        give back vc_find_node_in_document(f15_doc, f15_id)
     end
 
     to find_edge(f16_doc, f16_id)
         set f16_doc to vc_as_document(f16_doc)
-        set f16_index to edge_index(f16_doc, f16_id)
-        if f16_index < 0 then
-            give back nothing
-        end
-        set f16_clean to vc_edge_record(f16_doc.edges[f16_index])
-        if f16_clean is nothing or is_valid_id_text(f16_clean.id) is no or f16_clean.id is not f16_id then
-            give back nothing
-        end
-        give back f16_clean
+        give back vc_find_edge_in_document(f16_doc, f16_id)
     end
 
     to node_map(f16a_doc)
@@ -1880,7 +3148,11 @@ module VectorCanvas
         set f16a_entries to []
         for each f16a_node in f16a_doc.nodes
             if is_record(f16a_node) and is_text(f16a_node.id) then
-                set f16a_map to vc_bucket_map_put(f16a_map, f16a_node.id, f16a_node)
+                set f16a_put to vc_bucket_map_put(f16a_map, f16a_node.id, f16a_node)
+                if f16a_put.ok is no then
+                    give back {entries: [], factory: nothing, buckets: [], size: 0, ok: no, error: f16a_put.error}
+                end
+                set f16a_map to f16a_put
                 append("f16a_entries", [f16a_node.id, f16a_node])
             end
         end
@@ -1922,7 +3194,7 @@ module VectorCanvas
         if f17_x < -MAX_COORD or f17_x > MAX_COORD or f17_y < -MAX_COORD or f17_y > MAX_COORD then
             give back nothing
         end
-        set f17_doc to vc_as_document(f17_doc)
+        set f17_doc to vc_dedupe_nodes(f17_doc)
         set f17_i to length(f17_doc.nodes) - 1
         while f17_i >= 0
             set f17_node to f17_doc.nodes[f17_i]
@@ -2008,7 +3280,9 @@ module VectorCanvas
         end
         set vsff_candidate to low
         for each vsff_entry in entries
-            if is_record(vsff_entry) and is_finite_number(vsff_entry.key) then
+            if is_record(vsff_entry) is no then
+                // Skip malformed entries without touching properties.
+            else if is_finite_number(vsff_entry.key) then
                 set vsff_key to floor(vsff_entry.key)
                 if vsff_key is vsff_candidate then
                     set vsff_candidate to vsff_candidate + 1
@@ -2025,9 +3299,13 @@ module VectorCanvas
 
     to vc_next_sequence_number(prefix, start, occupied_numbers)
         set vnsn_entries to []
-        for each vnsn_number in occupied_numbers
-            if is_finite_number(vnsn_number) and vnsn_number >= 1 and vnsn_number <= MAX_ID_SEQUENCE then
-                append("vnsn_entries", {key: floor(vnsn_number)})
+        if is_list(occupied_numbers) then
+            for each vnsn_number in occupied_numbers
+                if is_finite_number(vnsn_number) is yes then
+                    if vnsn_number >= 1 and vnsn_number <= MAX_ID_SEQUENCE then
+                        append("vnsn_entries", {key: floor(vnsn_number)})
+                    end
+                end
             end
         end
         set vnsn_entries to sort(vnsn_entries, "key")
@@ -2045,15 +3323,12 @@ module VectorCanvas
         give back 0
     end
 
-    to fresh_node_id(f20_doc)
-        set f20_doc to vc_as_document(f20_doc)
-        set f20_start to safe_sequence(f20_doc.next_node, 1)
-        // Collect occupied ids once through keyed membership so allocation is
-        // bounded by MAX_NODES without copying or rescanning huge raw lists.
-        set f20_occupied to vc_bucket_map_new()
+    to vc_fresh_node_id_in_document(doc)
+        set f20_start to safe_sequence(doc.next_node, 1)
+        // Only ids of the form n<canonical-positive-int> can collide with the
+        // candidate sequence; collect them in one pass and compute first-free.
         set f20_numbers to []
-        for each f20_node in f20_doc.nodes
-            set f20_occupied to vc_bucket_map_put(f20_occupied, f20_node.id, yes)
+        for each f20_node in doc.nodes
             set f20_member to vc_sequence_number(f20_node.id, "n")
             if f20_member > 0 then
                 append("f20_numbers", f20_member)
@@ -2064,22 +3339,18 @@ module VectorCanvas
             give back {id: "", next: safe_sequence(f20_start + 1, 1)}
         end
         set f20_candidate to "n" + to_text(f20_number)
-        // Confirm membership through the same keyed map; the sorted numeric
-        // pass only accelerates a contiguous occupied run.
-        if vc_bucket_map_get(f20_occupied, f20_candidate).found is yes then
-            set f20_number to safe_sequence(f20_number + 1, 1)
-            set f20_candidate to "n" + to_text(f20_number)
-        end
         give back {id: f20_candidate, next: f20_number + 1}
     end
 
-    to fresh_edge_id(f21_doc)
-        set f21_doc to vc_as_document(f21_doc)
-        set f21_start to safe_sequence(f21_doc.next_edge, 1)
-        set f21_occupied to vc_bucket_map_new()
+    to fresh_node_id(f20_doc)
+        set f20_doc to vc_as_document(f20_doc)
+        give back vc_fresh_node_id_in_document(f20_doc)
+    end
+
+    to vc_fresh_edge_id_in_document(doc)
+        set f21_start to safe_sequence(doc.next_edge, 1)
         set f21_numbers to []
-        for each f21_edge in f21_doc.edges
-            set f21_occupied to vc_bucket_map_put(f21_occupied, f21_edge.id, yes)
+        for each f21_edge in doc.edges
             set f21_member to vc_sequence_number(f21_edge.id, "e")
             if f21_member > 0 then
                 append("f21_numbers", f21_member)
@@ -2090,37 +3361,67 @@ module VectorCanvas
             give back {id: "", next: safe_sequence(f21_start + 1, 1)}
         end
         set f21_candidate to "e" + to_text(f21_number)
-        if vc_bucket_map_get(f21_occupied, f21_candidate).found is yes then
-            set f21_number to safe_sequence(f21_number + 1, 1)
-            set f21_candidate to "e" + to_text(f21_number)
-        end
         give back {id: f21_candidate, next: f21_number + 1}
+    end
+
+    to fresh_edge_id(f21_doc)
+        // Compute the next free edge id over a bounded raw edge view without
+        // requiring edges to reference existing nodes: callers allocate ids
+        // before linking and historical callers pass edge-only documents.
+        // Canonical serialization still drops dangling edges separately.
+        if not is_record(f21_doc) then
+            give back {id: "e1", next: 2}
+        end
+        set f21_clean_edges to []
+        if is_list(f21_doc.edges) then
+            set f21_raw_edges to take(f21_doc.edges, MAX_EDGES * 2)
+            for each f21_raw_edge in f21_raw_edges
+                if length(f21_clean_edges) < MAX_EDGES then
+                    set f21_clean to vc_edge_record(f21_raw_edge)
+                    if f21_clean is not nothing then
+                        if f21_clean.id is not "" and f21_clean.source is not "" and f21_clean.target is not "" then
+                            append("f21_clean_edges", f21_clean)
+                        end
+                    end
+                end
+            end
+        end
+        set f21_view to {title: "", nodes: [], edges: f21_clean_edges, next_node: 1, next_edge: to_int_or(f21_doc.next_edge, 1)}
+        give back vc_fresh_edge_id_in_document(f21_view)
+    end
+
+    to vc_add_node_in_document(doc, label, x, y)
+        if length(doc.nodes) >= MAX_NODES then
+            give back doc
+        end
+        set vcani_fresh to vc_fresh_node_id_in_document(doc)
+        set vcani_clean_label to sanitize_label(label)
+        set vcani_node to {
+            id: vcani_fresh.id,
+            label: vcani_clean_label,
+            x: clamp_coord(x, 0),
+            y: clamp_coord(y, 0),
+            width: node_width_for(vcani_clean_label),
+            height: NODE_HEIGHT
+        }
+        give back {title: doc.title, nodes: push(doc.nodes, vcani_node), edges: doc.edges, next_node: vcani_fresh.next, next_edge: doc.next_edge}
     end
 
     to add_node(f22_doc, f22_label, f22_x, f22_y)
         set f22_doc to vc_as_document(f22_doc)
-        if length(f22_doc.nodes) >= MAX_NODES then
-            give back f22_doc
-        end
-        set f22_fresh to fresh_node_id(f22_doc)
-        set f22_clean_label to sanitize_label(f22_label)
-        set f22_node to {
-            id: f22_fresh.id,
-            label: f22_clean_label,
-            x: clamp_coord(f22_x, 0),
-            y: clamp_coord(f22_y, 0),
-            width: node_width_for(f22_clean_label),
-            height: NODE_HEIGHT
-        }
-        give back {title: f22_doc.title, nodes: push(f22_doc.nodes, f22_node), edges: f22_doc.edges, next_node: f22_fresh.next, next_edge: f22_doc.next_edge}
+        give back vc_add_node_in_document(f22_doc, f22_label, f22_x, f22_y)
     end
 
     to add_node_id(f23_doc, f23_id, f23_label, f23_x, f23_y)
         set f23_doc to vc_as_document(f23_doc)
-        set f23_raw_id to trim(to_text(f23_id))
+        set f23_id_conv to vc_text_bounded(f23_id, MAX_ID_CHARS * 4)
+        set f23_raw_id to ""
+        if f23_id_conv.ok is yes then
+            set f23_raw_id to trim(f23_id_conv.text)
+        end
         set f23_clean_id to sanitize_id(f23_id)
         if f23_clean_id is "" then
-            give back add_node(f23_doc, f23_label, f23_x, f23_y)
+            give back vc_add_node_in_document(f23_doc, f23_label, f23_x, f23_y)
         end
         set f23_clean_label to sanitize_label(f23_label)
         set f23_node to {
@@ -2131,7 +3432,7 @@ module VectorCanvas
             width: node_width_for(f23_clean_label),
             height: NODE_HEIGHT
         }
-        set f23_index to node_index(f23_doc, f23_clean_id)
+        set f23_index to vc_last_node_index_in_document(f23_doc, f23_clean_id)
         if f23_index >= 0 then
             // Exact ids keep the documented replace-on-existing-id behavior.
             // A distinct raw id that merely sanitizes or truncates to the same
@@ -2147,70 +3448,75 @@ module VectorCanvas
         give back {title: f23_doc.title, nodes: push(f23_doc.nodes, f23_node), edges: f23_doc.edges, next_node: bump_next(f23_doc.next_node, f23_clean_id, "n"), next_edge: f23_doc.next_edge}
     end
 
-    to replace_node(f24_doc, f24_id, f24_replacement)
-        set f24_base to vc_as_document(f24_doc)
-        set f24_index to node_index(f24_base, f24_id)
-        if f24_index < 0 then
-            give back f24_base
+    to vc_replace_node_in_document(base, id, replacement)
+        set vrni_index to vc_last_node_index_in_document(base, id)
+        if vrni_index < 0 then
+            give back base
         end
-        set f24_existing to f24_base.nodes[f24_index]
-        set f24_clean to vc_node_record(f24_replacement)
-        if f24_clean is nothing then
-            give back f24_base
+        set vrni_existing to base.nodes[vrni_index]
+        set vrni_clean to vc_node_record(replacement)
+        if vrni_clean is nothing then
+            give back base
         end
-        if is_valid_id_text(f24_clean.id) is no then
-            give back f24_base
+        if is_valid_id_text(vrni_clean.id) is no then
+            give back base
         end
         // Replacing a node may change geometry/label but never its identity:
         // allowing an id swap here would silently orphan incident edges.
-        if f24_clean.id is not f24_existing.id then
-            give back f24_base
+        if vrni_clean.id is not vrni_existing.id then
+            give back base
         end
-        give back {title: f24_base.title, nodes: list_replace(f24_base.nodes, f24_index, f24_clean), edges: f24_base.edges, next_node: f24_base.next_node, next_edge: f24_base.next_edge}
+        give back {title: base.title, nodes: list_replace(base.nodes, vrni_index, vrni_clean), edges: base.edges, next_node: base.next_node, next_edge: base.next_edge}
+    end
+
+    to replace_node(f24_doc, f24_id, f24_replacement)
+        set f24_base to vc_as_document(f24_doc)
+        give back vc_replace_node_in_document(f24_base, f24_id, f24_replacement)
     end
 
     to move_node(f25_doc, f25_id, f25_x, f25_y)
         set f25_doc to vc_as_document(f25_doc)
-        set f25_node to find_node(f25_doc, f25_id)
+        set f25_node to vc_find_last_node_in_document(f25_doc, f25_id)
         if f25_node is nothing then
             give back f25_doc
         end
         set f25_moved to {id: f25_node.id, label: f25_node.label, x: clamp_coord(f25_x, f25_node.x), y: clamp_coord(f25_y, f25_node.y), width: f25_node.width, height: f25_node.height}
-        give back replace_node(f25_doc, f25_id, f25_moved)
+        give back vc_replace_node_in_document(f25_doc, f25_id, f25_moved)
     end
 
     to move_node_by(f26_doc, f26_id, f26_dx, f26_dy)
         set f26_doc to vc_as_document(f26_doc)
-        set f26_node to find_node(f26_doc, f26_id)
+        set f26_node to vc_find_last_node_in_document(f26_doc, f26_id)
         if f26_node is nothing then
             give back f26_doc
         end
         set f26_new_x to clamp_coord(clamp_coord(f26_node.x, 0) + clamp_coord(f26_dx, 0), 0)
         set f26_new_y to clamp_coord(clamp_coord(f26_node.y, 0) + clamp_coord(f26_dy, 0), 0)
-        give back move_node(f26_doc, f26_id, f26_new_x, f26_new_y)
+        set f26_moved to {id: f26_node.id, label: f26_node.label, x: f26_new_x, y: f26_new_y, width: f26_node.width, height: f26_node.height}
+        give back vc_replace_node_in_document(f26_doc, f26_id, f26_moved)
     end
 
     to rename_node(f27_doc, f27_id, f27_label)
         set f27_doc to vc_as_document(f27_doc)
-        set f27_node to find_node(f27_doc, f27_id)
+        set f27_node to vc_find_last_node_in_document(f27_doc, f27_id)
         if f27_node is nothing then
             give back f27_doc
         end
         set f27_clean_label to sanitize_label(f27_label)
         set f27_renamed to {id: f27_node.id, label: f27_clean_label, x: f27_node.x, y: f27_node.y, width: node_width_for(f27_clean_label), height: f27_node.height}
-        give back replace_node(f27_doc, f27_id, f27_renamed)
+        give back vc_replace_node_in_document(f27_doc, f27_id, f27_renamed)
     end
 
     to resize_node(f28_doc, f28_id, f28_width, f28_height)
         set f28_doc to vc_as_document(f28_doc)
-        set f28_node to find_node(f28_doc, f28_id)
+        set f28_node to vc_find_last_node_in_document(f28_doc, f28_id)
         if f28_node is nothing then
             give back f28_doc
         end
-        set f28_new_width to larger(MIN_NODE_WIDTH, clamp_dimension(f28_width, f28_node.width))
-        set f28_new_height to larger(NODE_HEIGHT, clamp_dimension(f28_height, f28_node.height))
+        set f28_new_width to larger(MIN_NODE_WIDTH, clamp_dimension_floor(f28_width, f28_node.width, MIN_NODE_WIDTH))
+        set f28_new_height to larger(NODE_HEIGHT, clamp_dimension_floor(f28_height, f28_node.height, NODE_HEIGHT))
         set f28_resized to {id: f28_node.id, label: f28_node.label, x: f28_node.x, y: f28_node.y, width: f28_new_width, height: f28_new_height}
-        give back replace_node(f28_doc, f28_id, f28_resized)
+        give back vc_replace_node_in_document(f28_doc, f28_id, f28_resized)
     end
 
     to remove_node(f29_doc, f29_id)
@@ -2235,13 +3541,13 @@ module VectorCanvas
         if length(f30_doc.edges) >= MAX_EDGES then
             give back f30_doc
         end
-        if find_node(f30_doc, f30_from_id) is nothing then
+        if vc_find_node_in_document(f30_doc, f30_from_id) is nothing then
             give back f30_doc
         end
-        if find_node(f30_doc, f30_to_id) is nothing then
+        if vc_find_node_in_document(f30_doc, f30_to_id) is nothing then
             give back f30_doc
         end
-        set f30_fresh to fresh_edge_id(f30_doc)
+        set f30_fresh to vc_fresh_edge_id_in_document(f30_doc)
         set f30_edge to {id: f30_fresh.id, source: f30_from_id, target: f30_to_id, label: sanitize_label(f30_label)}
         give back {title: f30_doc.title, nodes: f30_doc.nodes, edges: push(f30_doc.edges, f30_edge), next_node: f30_doc.next_node, next_edge: f30_fresh.next}
     end
@@ -2269,14 +3575,30 @@ module VectorCanvas
         for each f32_edge in f32_doc.edges
             if is_record(f32_edge) and is_text(f32_edge.source) and is_text(f32_edge.target) then
                 if f32_edge.source is f32_id then
-                    if vc_bucket_map_get(f32_seen, f32_edge.target).found is no then
-                        set f32_seen to vc_bucket_map_put(f32_seen, f32_edge.target, yes)
+                    set f32_slot to vc_bucket_map_get(f32_seen, f32_edge.target)
+                    if f32_slot.ok is no then
+                        give back []
+                    end
+                    if f32_slot.found is no then
+                        set f32_put to vc_bucket_map_put(f32_seen, f32_edge.target, yes)
+                        if f32_put.ok is no then
+                            give back []
+                        end
+                        set f32_seen to f32_put
                         append("f32_out", f32_edge.target)
                     end
                 end
                 if f32_edge.target is f32_id then
-                    if vc_bucket_map_get(f32_seen, f32_edge.source).found is no then
-                        set f32_seen to vc_bucket_map_put(f32_seen, f32_edge.source, yes)
+                    set f32_slot to vc_bucket_map_get(f32_seen, f32_edge.source)
+                    if f32_slot.ok is no then
+                        give back []
+                    end
+                    if f32_slot.found is no then
+                        set f32_put to vc_bucket_map_put(f32_seen, f32_edge.source, yes)
+                        if f32_put.ok is no then
+                            give back []
+                        end
+                        set f32_seen to f32_put
                         append("f32_out", f32_edge.source)
                     end
                 end
@@ -2515,51 +3837,70 @@ module VectorCanvas
 
     // Expand a row into one record per display column. Wide characters own a
     // lead cell plus continuation cells so writes can safely replace or split
-    // them without corrupting the row width.
+    // them without corrupting the row width. Zero-width chunks attach to the
+    // nearest positive-width cell; a zero-width-only string is represented by
+    // one width-0 cell so cells_to_text still round-trips its marks.
     to display_cells(f37d_value)
         set f37d_out to []
-        set f37d_has to no
-        set f37d_ptext to ""
-        set f37d_pwidth to 0
-        set f37d_pcont to no
+        set f37d_has_pending to no
+        set f37d_pending to ""
         for each f37d_chunk in display_chunks(f37d_value)
             if f37d_chunk.width <= 0 then
-                if f37d_has is yes then
-                    set f37d_ptext to f37d_ptext + f37d_chunk.text
+                if f37d_has_pending is no then
+                    set f37d_pending to f37d_chunk.text
+                    set f37d_has_pending to yes
                 else
-                    set f37d_ptext to f37d_chunk.text
-                    set f37d_pwidth to 0
-                    set f37d_pcont to no
-                    set f37d_has to yes
+                    set f37d_pending to f37d_pending + f37d_chunk.text
                 end
             else if f37d_chunk.width is 1 then
-                if f37d_has is yes then
-                    append("f37d_out", {text: f37d_ptext, width: f37d_pwidth, cont: f37d_pcont})
+                set f37d_text to f37d_chunk.text
+                if f37d_has_pending is yes then
+                    set f37d_text to f37d_pending + f37d_text
+                    set f37d_pending to ""
+                    set f37d_has_pending to no
                 end
-                set f37d_ptext to f37d_chunk.text
-                set f37d_pwidth to 1
-                set f37d_pcont to no
-                set f37d_has to yes
+                append("f37d_out", {text: f37d_text, width: 1, cont: no})
             else
-                if f37d_has is yes then
-                    append("f37d_out", {text: f37d_ptext, width: f37d_pwidth, cont: f37d_pcont})
+                set f37d_text to f37d_chunk.text
+                if f37d_has_pending is yes then
+                    set f37d_text to f37d_pending + f37d_text
+                    set f37d_pending to ""
+                    set f37d_has_pending to no
                 end
-                append("f37d_out", {text: f37d_chunk.text, width: f37d_chunk.width, cont: no})
+                append("f37d_out", {text: f37d_text, width: f37d_chunk.width, cont: no})
                 set f37d_k to 1
-                while f37d_k < f37d_chunk.width - 1
+                while f37d_k < f37d_chunk.width
                     append("f37d_out", {text: "", width: 0, cont: yes})
                     set f37d_k to f37d_k + 1
                 end
-                set f37d_ptext to ""
-                set f37d_pwidth to 0
-                set f37d_pcont to yes
-                set f37d_has to yes
             end
         end
-        if f37d_has is yes then
-            append("f37d_out", {text: f37d_ptext, width: f37d_pwidth, cont: f37d_pcont})
+        if f37d_has_pending is yes then
+            if length(f37d_out) is 0 then
+                append("f37d_out", {text: f37d_pending, width: 0, cont: no})
+            else
+                set f37d_last_idx to length(f37d_out) - 1
+                set f37d_last_cell to f37d_out[f37d_last_idx]
+                if is_record(f37d_last_cell) and is_text(f37d_last_cell.text) then
+                    set f37d_last_cell to {text: f37d_last_cell.text + f37d_pending, width: f37d_last_cell.width, cont: f37d_last_cell.cont}
+                    set f37d_out to list_replace(f37d_out, f37d_last_idx, f37d_last_cell)
+                end
+            end
         end
         give back f37d_out
+    end
+
+    to vc_cells_display_width(cells)
+        if not is_list(cells) then
+            give back 0
+        end
+        set vcdw_width to 0
+        for each vcdw_cell in cells
+            if is_record(vcdw_cell) and is_finite_number(vcdw_cell.width) and vcdw_cell.width > 0 then
+                set vcdw_width to vcdw_width + floor(vcdw_cell.width)
+            end
+        end
+        give back vcdw_width
     end
 
     to cells_to_text(f37e_cells)
@@ -2580,7 +3921,10 @@ module VectorCanvas
     end
 
     // Replace display columns [start, stop) with replacement, materialising
-    // any wide character that straddles a boundary into two spaces.
+    // any wide character that straddles a boundary into two spaces. A
+    // non-empty zero-width/combining-only replacement keeps the replaced
+    // columns' exact display width by padding the remaining columns with
+    // spaces after the mark instead of collapsing the row.
     to display_replace_range(f37f_value, f37f_start, f37f_stop, f37f_replacement)
         if is_finite_number(f37f_start) is no or is_finite_number(f37f_stop) is no then
             give back f37f_value
@@ -2588,7 +3932,10 @@ module VectorCanvas
         set f37f_start to floor(f37f_start)
         set f37f_stop to floor(f37f_stop)
         set f37f_cells to display_cells(f37f_value)
-        set f37f_width to length(f37f_cells)
+        set f37f_width to vc_cells_display_width(f37f_cells)
+        set f37f_rep_cells to display_cells(f37f_replacement)
+        set f37f_rep_width to vc_cells_display_width(f37f_rep_cells)
+        set f37f_rep_text to cells_to_text(f37f_rep_cells)
         if f37f_start < 0 then
             set f37f_start to 0
         end
@@ -2601,6 +3948,9 @@ module VectorCanvas
         if f37f_stop < f37f_start then
             set f37f_stop to f37f_start
         end
+        if f37f_width <= 0 then
+            give back f37f_rep_text + cells_to_text(f37f_cells)
+        end
         // Record the (at most two) wide cells that straddle a replacement
         // boundary. Every display column of such a cell is materialised as a
         // space without rebuilding the cell list per column.
@@ -2609,7 +3959,7 @@ module VectorCanvas
         set f37f_i to 0
         while f37f_i < f37f_width
             set f37f_cell to f37f_cells[f37f_i]
-            if is_record(f37f_cell) and f37f_cell.cont is no and f37f_cell.width > 1 then
+            if is_record(f37f_cell) and f37f_cell.cont is no and is_finite_number(f37f_cell.width) and f37f_cell.width > 1 then
                 set f37f_span to floor(f37f_cell.width)
                 if f37f_i < f37f_stop and f37f_i + f37f_span > f37f_start then
                     if f37f_i < f37f_start or f37f_i + f37f_span > f37f_stop then
@@ -2626,8 +3976,16 @@ module VectorCanvas
         set f37f_i to 0
         while f37f_i < f37f_width
             if f37f_i is f37f_start then
-                for each f37f_rep in display_cells(f37f_replacement)
+                for each f37f_rep in f37f_rep_cells
                     append("f37f_out", f37f_rep)
+                end
+                if f37f_rep_width is 0 and f37f_rep_text is not "" and f37f_stop > f37f_start then
+                    set f37f_pad to f37f_stop - f37f_start
+                    set f37f_p to 0
+                    while f37f_p < f37f_pad
+                        append("f37f_out", {text: " ", width: 1, cont: no})
+                        set f37f_p to f37f_p + 1
+                    end
                 end
             end
             if f37f_i >= f37f_start and f37f_i < f37f_stop then
@@ -2650,7 +4008,7 @@ module VectorCanvas
             end
         end
         if f37f_start is f37f_width then
-            for each f37f_rep in display_cells(f37f_replacement)
+            for each f37f_rep in f37f_rep_cells
                 append("f37f_out", f37f_rep)
             end
         end
@@ -2674,7 +4032,10 @@ module VectorCanvas
         set f37_ch_text to to_text(f37_ch)
         set f37_ch_width to text_display_width(f37_ch_text)
         if f37_ch_width < 1 then
-            give back f37_rows
+            if f37_ch_text is "" then
+                give back f37_rows
+            end
+            set f37_ch_width to 1
         end
         if f37_x + f37_ch_width > f37_row_width then
             give back f37_rows
@@ -3054,6 +4415,9 @@ module VectorCanvas
         if is_finite_number(width) is no or is_finite_number(layer) is no then
             give back nothing
         end
+        if not is_text(ch) or ch is "" then
+            give back nothing
+        end
         if x < -MAX_COORD or x > MAX_COORD or y < -MAX_COORD or y > MAX_COORD then
             give back nothing
         end
@@ -3148,6 +4512,15 @@ module VectorCanvas
 
     to vc_path_cells_append(f41d_points, f41d_arrow, f41d_layer)
         if vc_cell_builder_overflow is yes then
+            give back nothing
+        end
+        if not is_list(f41d_points) then
+            give back nothing
+        end
+        if length(f41d_points) < 1 or length(f41d_points) > MAX_POINTS then
+            give back nothing
+        end
+        if not is_text(f41d_arrow) then
             give back nothing
         end
         if path_work_budget(f41d_points) < 0 then
@@ -3379,7 +4752,13 @@ module VectorCanvas
 
     // ---- SVG export ------------------------------------------------------
     to escape_xml(f42_value)
-        set f42_out to strip_control_chars(to_text(f42_value))
+        // strip_control_chars enforces the shared text-helper character and
+        // byte caps, so escaping expansion stays bounded for direct callers.
+        set f42_conv to vc_text_bounded(f42_value, MAX_LINE_CHARS * 2)
+        if f42_conv.ok is no then
+            give back ""
+        end
+        set f42_out to strip_control_chars(f42_conv.text)
         set f42_out to text.replace(f42_out, "&", "&amp;")
         set f42_out to text.replace(f42_out, "<", "&lt;")
         set f42_out to text.replace(f42_out, ">", "&gt;")
@@ -3433,6 +4812,23 @@ module VectorCanvas
         give back to_text(f44_x) + "," + to_text(f44_y)
     end
 
+    // Same clamping and finite-number guards as svg_point for edge label
+    // coordinates, including the fixed vertical text offset.
+    to vc_svg_edge_label_point(point, offset_x, offset_y)
+        if not is_record(point) then
+            give back {x: 0, y: 0}
+        end
+        if is_finite_number(point.x) is no or is_finite_number(point.y) is no or is_finite_number(offset_x) is no or is_finite_number(offset_y) is no then
+            give back {x: 0, y: 0}
+        end
+        set vsel_x to (vc_svg_coord(point.x) + vc_svg_coord(offset_x)) * CELL_SIZE
+        set vsel_y to (vc_svg_coord(point.y) + vc_svg_coord(offset_y)) * CELL_SIZE - 6
+        if is_finite_number(vsel_x) is no or is_finite_number(vsel_y) is no then
+            give back {x: 0, y: 0}
+        end
+        give back {x: vsel_x, y: vsel_y}
+    end
+
     to svg_push_line(lines, used, line)
         if not is_list(lines) or not is_text(line) then
             give back {ok: no, lines: lines, used: used}
@@ -3444,12 +4840,7 @@ module VectorCanvas
         if spl_used < 0 or spl_used is not used or spl_used >= MAX_SVG_BYTES then
             give back {ok: no, lines: lines, used: used}
         end
-        set spl_size to 0
-        try
-            set spl_size to length(bytes.from_text(line)) + 1
-        catch spl_size_error
-            give back {ok: no, lines: lines, used: used}
-        end
+        set spl_size to length(vc_text_to_bytes_safe(line)) + 1
         if spl_used + spl_size > MAX_SVG_BYTES then
             give back {ok: no, lines: lines, used: used}
         end
@@ -3506,8 +4897,9 @@ module VectorCanvas
                 set f45_used to f45_added.used
                 if f45_edge.label is not "" then
                     set f45_middle to path_midpoint(f45_points)
-                    set f45_label_x to (f45_middle.x + f45_bounds.offset_x) * CELL_SIZE
-                    set f45_label_y to (f45_middle.y + f45_bounds.offset_y) * CELL_SIZE - 6
+                    set f45_label_point to vc_svg_edge_label_point(f45_middle, f45_bounds.offset_x, f45_bounds.offset_y)
+                    set f45_label_x to f45_label_point.x
+                    set f45_label_y to f45_label_point.y
                     set f45_line to "  <text x=\"" + to_text(f45_label_x) + "\" y=\"" + to_text(f45_label_y) + "\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#475569\">" + escape_xml(f45_edge.label) + "</text>"
                     set f45_added to svg_push_line(f45_lines, f45_used, f45_line)
                     if f45_added.ok is no then
@@ -3554,6 +4946,9 @@ module VectorCanvas
         if not is_list(lines) or is_finite_number(used) is no or not is_text(line) then
             give back {ok: no, lines: lines, used: used}
         end
+        if used < 0 or floor(used) is not used then
+            give back {ok: no, lines: lines, used: used}
+        end
         set vsa_size to vc_text_byte_length_safe(line)
         if vsa_size < 0 then
             give back {ok: no, lines: lines, used: used}
@@ -3573,7 +4968,10 @@ module VectorCanvas
     // keeps oversized serialization linear and fail-closed without allocating
     // an unbounded output string.
     to vc_serialize_lower_exceeds(doc)
-        if not is_record(doc) or not is_list(doc.nodes) or not is_list(doc.edges) then
+        if not is_record(doc) then
+            give back no
+        end
+        if not is_list(doc.nodes) or not is_list(doc.edges) then
             give back no
         end
         set vsle_used to 0
@@ -3586,6 +4984,9 @@ module VectorCanvas
             give back yes
         end
         for each vsle_node in doc.nodes
+            if not is_record(vsle_node) then
+                give back yes
+            end
             set vsle_id to vc_text_byte_length_safe(vsle_node.id)
             set vsle_label to vc_text_byte_length_safe(vsle_node.label)
             if vsle_id < 0 or vsle_label < 0 then
@@ -3599,12 +5000,15 @@ module VectorCanvas
             end
         end
         for each vsle_edge in doc.edges
+            if not is_record(vsle_edge) then
+                give back yes
+            end
             set vsle_source to vc_text_byte_length_safe(vsle_edge.source)
             set vsle_target to vc_text_byte_length_safe(vsle_edge.target)
             if vsle_source < 0 or vsle_target < 0 then
                 give back yes
             end
-            set vsle_used to vsle_used + 8 + vsle_source + vsle_target
+            set vsle_used to vsle_used + 16 + vsle_source + vsle_target
             if vsle_used > MAX_FILE_BYTES then
                 give back yes
             end
@@ -3612,8 +5016,69 @@ module VectorCanvas
         give back no
     end
 
+    // Cheap fail-closed preflight for raw documents that contain more than
+    // the accepted cap of *valid* records. Malformed-only oversized lists
+    // still normalize to an empty list and serialize normally; this scan is
+    // capped at MAX_*2 exactly like vc_as_document so it cannot be abused.
+    to vc_raw_document_overflow(value)
+        if not is_record(value) then
+            give back no
+        end
+        if not is_list(value.nodes) or not is_list(value.edges) then
+            give back no
+        end
+        // A raw list beyond the inspection window may hide valid records
+        // behind malformed prefixes; fail closed instead of ignoring them.
+        if length(value.nodes) > MAX_NODES * 2 or length(value.edges) > MAX_EDGES * 2 then
+            give back yes
+        end
+        if length(value.nodes) > MAX_NODES then
+            set vrdo_valid_nodes to 0
+            set vrdo_raw_nodes to take(value.nodes, MAX_NODES * 2)
+            for each vrdo_node in vrdo_raw_nodes
+                if vrdo_valid_nodes > MAX_NODES then
+                    give back yes
+                end
+                set vrdo_clean_node to vc_node_record(vrdo_node)
+                if vrdo_clean_node is not nothing then
+                    if is_valid_id_text(vrdo_clean_node.id) is yes then
+                        set vrdo_valid_nodes to vrdo_valid_nodes + 1
+                    end
+                end
+            end
+            if vrdo_valid_nodes > MAX_NODES then
+                give back yes
+            end
+        end
+        if length(value.edges) > MAX_EDGES then
+            set vrdo_valid_edges to 0
+            set vrdo_raw_edges to take(value.edges, MAX_EDGES * 2)
+            for each vrdo_edge in vrdo_raw_edges
+                if vrdo_valid_edges > MAX_EDGES then
+                    give back yes
+                end
+                set vrdo_clean_edge to vc_edge_record(vrdo_edge)
+                if vrdo_clean_edge is not nothing then
+                    if is_valid_id_text(vrdo_clean_edge.id) is yes and is_valid_id_text(vrdo_clean_edge.source) is yes and is_valid_id_text(vrdo_clean_edge.target) is yes then
+                        set vrdo_valid_edges to vrdo_valid_edges + 1
+                    end
+                end
+            end
+            if vrdo_valid_edges > MAX_EDGES then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     to serialize(f46_doc)
+        if vc_raw_document_overflow(f46_doc) is yes then
+            give back ""
+        end
         set f46_doc to vc_dedupe_nodes(f46_doc)
+        if length(f46_doc.nodes) > MAX_NODES or length(f46_doc.edges) > MAX_EDGES then
+            give back ""
+        end
         if vc_serialize_lower_exceeds(f46_doc) is yes then
             give back ""
         end
@@ -3633,8 +5098,16 @@ module VectorCanvas
         for each f46_node in f46_doc.nodes
             set f46_node_id to sanitize_id(f46_node.id)
             if is_valid_id_text(f46_node_id) is yes then
-                if vc_bucket_map_get(f46_seen_node_ids, f46_node_id).found is no then
-                    set f46_seen_node_ids to vc_bucket_map_put(f46_seen_node_ids, f46_node_id, yes)
+                set f46_seen_slot to vc_bucket_map_get(f46_seen_node_ids, f46_node_id)
+                if f46_seen_slot.ok is no then
+                    give back ""
+                end
+                if f46_seen_slot.found is no then
+                    set f46_seen_put to vc_bucket_map_put(f46_seen_node_ids, f46_node_id, yes)
+                    if f46_seen_put.ok is no then
+                        give back ""
+                    end
+                    set f46_seen_node_ids to f46_seen_put
                     set f46_node_label to sanitize_label(f46_node.label)
                     set f46_node_line to "node " + f46_node_id + " " + to_text(f46_node.x) + " " + to_text(f46_node.y) + " " + vc_encode_label(f46_node_label)
                     set f46_added to vc_serialize_add(f46_lines, f46_used, f46_node_line)
@@ -3654,10 +5127,12 @@ module VectorCanvas
                 end
             end
         end
+        set f46_edge_seq to 0
         for each f46_edge in f46_doc.edges
             set f46_edge_source to sanitize_id(f46_edge.source)
             set f46_edge_target to sanitize_id(f46_edge.target)
             if is_valid_id_text(f46_edge_source) is yes and is_valid_id_text(f46_edge_target) is yes then
+                set f46_edge_seq to f46_edge_seq + 1
                 set f46_edge_line to "edge " + f46_edge_source + " " + f46_edge_target
                 set f46_edge_label to sanitize_label(f46_edge.label)
                 if f46_edge_label is not "" then
@@ -3669,6 +5144,16 @@ module VectorCanvas
                 end
                 set f46_lines to f46_added.lines
                 set f46_used to f46_added.used
+                set f46_edge_id to sanitize_id(f46_edge.id)
+                set f46_default_id to "e" + to_text(f46_edge_seq)
+                if is_valid_id_text(f46_edge_id) is yes and f46_edge_id is not f46_default_id then
+                    set f46_added to vc_serialize_add(f46_lines, f46_used, "edgeid " + f46_edge_id)
+                    if f46_added.ok is no then
+                        give back ""
+                    end
+                    set f46_lines to f46_added.lines
+                    set f46_used to f46_added.used
+                end
             end
         end
         give back text.join(f46_lines, "\n")
@@ -3688,7 +5173,10 @@ module VectorCanvas
         try
             set vcpl_bytes_len to length(bytes.from_text(vcpl_text))
         catch vcpl_encode_error
-            give back {line: "", clipped: yes}
+            set vcpl_safe_bytes to vc_text_to_bytes_safe(vcpl_text)
+            set vcpl_text to vc_bytes_to_text_safe(vcpl_safe_bytes)
+            set vcpl_bytes_len to length(bytes.from_text(vcpl_text))
+            set vcpl_clipped to yes
         end
         if vcpl_bytes_len > MAX_LINE_BYTES then
             set vcpl_text to vc_truncate_text_bytes(vcpl_text, MAX_LINE_BYTES)
@@ -3713,7 +5201,11 @@ module VectorCanvas
     end
 
     to vc_find_nth_newline_offset(value, target)
-        set vcfn_text to to_text(value)
+        set vcfn_conv to vc_text_bounded(value, MAX_FILE_BYTES)
+        if vcfn_conv.ok is no then
+            give back 0
+        end
+        set vcfn_text to vcfn_conv.text
         if is_finite_number(target) is no then
             give back 0
         end
@@ -3753,7 +5245,11 @@ module VectorCanvas
     end
 
     to vc_split_parse_lines(value)
-        set vspl_text to to_text(value)
+        set vspl_conv to vc_text_bounded(value, MAX_FILE_BYTES)
+        if vspl_conv.ok is no then
+            give back {lines: [], too_many: no, clipped: []}
+        end
+        set vspl_text to vspl_conv.text
         if vspl_text is "" then
             give back {lines: [], too_many: no, clipped: []}
         end
@@ -3761,6 +5257,12 @@ module VectorCanvas
         // scan more than MAX_FILE_BYTES, keeping malformed-UTF-8 boundaries.
         if vc_text_exceeds_byte_limit(vspl_text, MAX_FILE_BYTES) is yes then
             set vspl_text to vc_truncate_text_bytes(vspl_text, MAX_FILE_BYTES)
+        end
+        // Treat CRLF and lone CR as line breaks just like LF so mixed
+        // newline documents parse consistently after raw-byte reads.
+        if contains(vspl_text, "\r") then
+            set vspl_text to text.replace(vspl_text, "\r\n", "\n")
+            set vspl_text to text.replace(vspl_text, "\r", "\n")
         end
         set vspl_newlines to length(vspl_text) - length(text.replace(vspl_text, "\n", ""))
         set vspl_too_many to no
@@ -3786,7 +5288,11 @@ module VectorCanvas
     end
 
     to parse_report(f47_value)
-        set f47_text to to_text(f47_value)
+        set f47_conv to vc_text_bounded(f47_value, MAX_FILE_BYTES + 1)
+        set f47_text to ""
+        if f47_conv.ok is yes then
+            set f47_text to f47_conv.text
+        end
         set f47_bom to bytes.text([239, 187, 191])
         if starts_with(f47_text, f47_bom) then
             set f47_text to text.slice(f47_text, 1, length(f47_text) - 1)
@@ -3800,7 +5306,7 @@ module VectorCanvas
         set f47_recognized to 0
         set f47_content to 0
         set f47_line_number to 0
-        if vc_text_exceeds_byte_limit(f47_text, MAX_FILE_BYTES) is yes then
+        if f47_conv.truncated is yes or vc_text_exceeds_byte_limit(f47_text, MAX_FILE_BYTES) is yes then
             set f47_warnings to add_parse_warning(f47_warnings, "input is larger than " + to_text(MAX_FILE_BYTES) + " bytes; ignoring the rest")
             set f47_text to vc_truncate_text_bytes(f47_text, MAX_FILE_BYTES)
         end
@@ -3889,12 +5395,19 @@ module VectorCanvas
                                     set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": size needs whole-number <width> <height>")
                                 else
                                     set f47_size_slot to vc_bucket_map_get(f47_sizes, f47_size_id)
+                                    if f47_size_slot.ok is no then
+                                        give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+                                    end
                                     if f47_size_slot.found is yes then
                                         set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": repeated size directive for node " + f47_size_id + "; last one wins")
                                     else
                                         append("f47_size_ids", f47_size_id)
                                     end
-                                    set f47_sizes to vc_bucket_map_put(f47_sizes, f47_size_id, {width: to_int_or(f47_words[2], 0), height: to_int_or(f47_words[3], 0), line: f47_line_number})
+                                    set f47_size_put to vc_bucket_map_put(f47_sizes, f47_size_id, {width: to_int_or(f47_words[2], 0), height: to_int_or(f47_words[3], 0), line: f47_line_number})
+                                    if f47_size_put.ok is no then
+                                        give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+                                    end
+                                    set f47_sizes to f47_size_put
                                 end
                             else
                                 set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": size needs <id> <width> <height>")
@@ -3908,9 +5421,9 @@ module VectorCanvas
                                 else if length(f47_pending_edges) >= MAX_EDGES then
                                     set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": too many edges; ignoring extra edge")
                                 else
-                                    set f47_recognized to f47_recognized + 1
                                     set f47_edge_directive to vc_split_directive(f47_clean, 3)
                                     append("f47_pending_edges", {
+                                        id: "",
                                         source: f47_words[1],
                                         target: f47_words[2],
                                         label: vc_decode_label(f47_edge_directive.rest),
@@ -3919,6 +5432,20 @@ module VectorCanvas
                                 end
                             else
                                 set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": edge needs <from> <to> [label]")
+                            end
+                        else if f47_keyword is "edgeid" then
+                            if length(f47_words) >= 2 then
+                                if length(f47_pending_edges) < 1 then
+                                    set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": edgeid needs a preceding edge")
+                                else if is_valid_id_text(f47_words[1]) is no then
+                                    set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": edge id is invalid; keeping generated id")
+                                else
+                                    set f47_eid_index to length(f47_pending_edges) - 1
+                                    set f47_eid_prev to f47_pending_edges[f47_eid_index]
+                                    set f47_pending_edges to list_replace(f47_pending_edges, f47_eid_index, {id: f47_words[1], source: f47_eid_prev.source, target: f47_eid_prev.target, label: f47_eid_prev.label, line: f47_eid_prev.line})
+                                end
+                            else
+                                set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": edgeid needs <id>")
                             end
                         else
                             set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_line_number) + ": unknown directive " + warning_token(f47_words[0]))
@@ -3953,23 +5480,42 @@ module VectorCanvas
                 y: f47_node.y,
                 line: f47_node.line
             }
-            if vc_bucket_map_get(f47_node_ids, f47_node.id).found is yes then
+            set f47_id_slot to vc_bucket_map_get(f47_node_ids, f47_node.id)
+            if f47_id_slot.ok is no then
+                give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+            end
+            if f47_id_slot.found is yes then
                 set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_node.line) + ": duplicate node id " + f47_node.id + "; keeping the last definition")
             else
                 append("f47_node_order", f47_node.id)
-                set f47_node_ids to vc_bucket_map_put(f47_node_ids, f47_node.id, yes)
+                set f47_id_put to vc_bucket_map_put(f47_node_ids, f47_node.id, yes)
+                if f47_id_put.ok is no then
+                    give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+                end
+                set f47_node_ids to f47_id_put
             end
-            set f47_node_map to vc_bucket_map_put(f47_node_map, f47_node.id, f47_node)
+            set f47_node_put to vc_bucket_map_put(f47_node_map, f47_node.id, f47_node)
+            if f47_node_put.ok is no then
+                give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+            end
+            set f47_node_map to f47_node_put
         end
         for each f47_id in f47_node_order
-            set f47_node to vc_bucket_map_get(f47_node_map, f47_id).value
+            set f47_node_slot to vc_bucket_map_get(f47_node_map, f47_id)
+            if f47_node_slot.ok is no then
+                give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+            end
+            set f47_node to f47_node_slot.value
             set f47_label to sanitize_label(f47_node.label)
             set f47_width to node_width_for(f47_label)
             set f47_height to NODE_HEIGHT
             set f47_size_slot to vc_bucket_map_get(f47_sizes, f47_node.id)
+            if f47_size_slot.ok is no then
+                give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+            end
             if f47_size_slot.found is yes then
-                set f47_width to larger(MIN_NODE_WIDTH, clamp_dimension(f47_size_slot.value.width, f47_width))
-                set f47_height to larger(NODE_HEIGHT, clamp_dimension(f47_size_slot.value.height, f47_height))
+                set f47_width to larger(MIN_NODE_WIDTH, clamp_dimension_floor(f47_size_slot.value.width, f47_width, MIN_NODE_WIDTH))
+                set f47_height to larger(NODE_HEIGHT, clamp_dimension_floor(f47_size_slot.value.height, f47_height, NODE_HEIGHT))
             end
             append("f47_nodes", {
                 id: f47_node.id,
@@ -3982,24 +5528,72 @@ module VectorCanvas
             set f47_next_node to bump_next(f47_next_node, f47_node.id, "n")
         end
         for each f47_size_id in f47_size_ids
-            if vc_bucket_map_get(f47_node_ids, f47_size_id).found is no then
+            set f47_known_slot to vc_bucket_map_get(f47_node_ids, f47_size_id)
+            if f47_known_slot.ok is no then
+                give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+            end
+            if f47_known_slot.found is no then
                 set f47_size_slot to vc_bucket_map_get(f47_sizes, f47_size_id)
+                if f47_size_slot.ok is no then
+                    give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+                end
                 set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_size_slot.value.line) + ": size references unknown node " + f47_size_id)
             end
         end
         set f47_edges to []
         set f47_next_edge to 1
+        set f47_seen_edge_ids to vc_bucket_map_new()
         for each f47_edge in f47_pending_edges
-            if vc_bucket_map_get(f47_node_ids, f47_edge.source).found is no or vc_bucket_map_get(f47_node_ids, f47_edge.target).found is no then
+            set f47_source_slot to vc_bucket_map_get(f47_node_ids, f47_edge.source)
+            set f47_target_slot to vc_bucket_map_get(f47_node_ids, f47_edge.target)
+            if f47_source_slot.ok is no or f47_target_slot.ok is no then
+                give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+            end
+            if f47_source_slot.found is no or f47_target_slot.found is no then
                 set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_edge.line) + ": edge " + f47_edge.source + " -> " + f47_edge.target + ": unknown node")
             else
+                set f47_edge_id to "e" + to_text(f47_next_edge)
+                if is_valid_id_text(f47_edge.id) is yes then
+                    set f47_edge_id to f47_edge.id
+                end
+                set f47_eid_slot to vc_bucket_map_get(f47_seen_edge_ids, f47_edge_id)
+                if f47_eid_slot.ok is no then
+                    give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+                end
+                if f47_eid_slot.found is yes then
+                    set f47_warnings to add_parse_warning(f47_warnings, "line " + to_text(f47_edge.line) + ": duplicate edge id " + f47_edge_id + "; renumbering")
+                    set f47_eid_guard to 0
+                    set f47_eid_free to no
+                    while f47_eid_free is no and f47_eid_guard <= MAX_EDGES * 2
+                        set f47_edge_id to "e" + to_text(f47_next_edge)
+                        set f47_eid_slot to vc_bucket_map_get(f47_seen_edge_ids, f47_edge_id)
+                        if f47_eid_slot.ok is no then
+                            give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+                        end
+                        if f47_eid_slot.found is no then
+                            set f47_eid_free to yes
+                        else
+                            set f47_next_edge to f47_next_edge + 1
+                        end
+                        set f47_eid_guard to f47_eid_guard + 1
+                    end
+                    if f47_eid_free is no then
+                        give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+                    end
+                end
+                set f47_eid_put to vc_bucket_map_put(f47_seen_edge_ids, f47_edge_id, yes)
+                if f47_eid_put.ok is no then
+                    give back {doc: new_document("Untitled"), warnings: f47_warnings, recognized: 0, content: f47_content, error: "internal hash index failed"}
+                end
+                set f47_seen_edge_ids to f47_eid_put
                 append("f47_edges", {
-                    id: "e" + to_text(f47_next_edge),
+                    id: f47_edge_id,
                     source: f47_edge.source,
                     target: f47_edge.target,
                     label: sanitize_label(f47_edge.label)
                 })
-                set f47_next_edge to f47_next_edge + 1
+                set f47_recognized to f47_recognized + 1
+                set f47_next_edge to bump_next(f47_next_edge, f47_edge_id, "e")
             end
         end
         set f47_final to {title: f47_doc.title, nodes: f47_nodes, edges: f47_edges, next_node: f47_next_node, next_edge: f47_next_edge}
@@ -4044,7 +5638,7 @@ module VectorCanvas
 
     to duplicate_node(doc, id, x, y, label)
         set dn_base to vc_as_document(doc)
-        set dn_source to find_node(dn_base, id)
+        set dn_source to vc_find_node_in_document(dn_base, id)
         if dn_source is nothing then
             give back {doc: dn_base, node: nothing}
         end
@@ -4052,7 +5646,7 @@ module VectorCanvas
         if dn_label is "" then
             set dn_label to dn_source.label
         end
-        set dn_doc to add_node(dn_base, dn_label, x, y)
+        set dn_doc to vc_add_node_in_document(dn_base, dn_label, x, y)
         if length(dn_doc.nodes) is length(dn_base.nodes) then
             give back {doc: dn_base, node: nothing}
         end
@@ -4061,8 +5655,8 @@ module VectorCanvas
         set dn_index to length(dn_doc.nodes) - 1
         set dn_cloned to dn_doc.nodes[dn_index]
         set dn_width to larger(dn_source.width, node_width_for(dn_label))
-        set dn_width to larger(MIN_NODE_WIDTH, clamp_dimension(dn_width, dn_source.width))
-        set dn_height to larger(NODE_HEIGHT, clamp_dimension(dn_source.height, NODE_HEIGHT))
+        set dn_width to larger(MIN_NODE_WIDTH, clamp_dimension_floor(dn_width, dn_source.width, MIN_NODE_WIDTH))
+        set dn_height to larger(NODE_HEIGHT, clamp_dimension_floor(dn_source.height, NODE_HEIGHT, NODE_HEIGHT))
         set dn_cloned to {id: dn_cloned.id, label: dn_cloned.label, x: dn_cloned.x, y: dn_cloned.y, width: dn_width, height: dn_height}
         set dn_doc to {title: dn_doc.title, nodes: list_replace(dn_doc.nodes, dn_index, dn_cloned), edges: dn_doc.edges, next_node: dn_doc.next_node, next_edge: dn_doc.next_edge}
         give back {doc: dn_doc, node: dn_cloned}
@@ -4070,9 +5664,13 @@ module VectorCanvas
 
     to rename_node_id(doc, old_id, new_id)
         set doc to vc_as_document(doc)
-        set rni_old to trim(to_text(old_id))
+        set rni_old_conv to vc_text_bounded(old_id, MAX_ID_CHARS * 4)
+        set rni_old to ""
+        if rni_old_conv.ok is yes then
+            set rni_old to trim(rni_old_conv.text)
+        end
         set rni_new to sanitize_id(new_id)
-        if find_node(doc, rni_old) is nothing then
+        if vc_find_node_in_document(doc, rni_old) is nothing then
             give back {doc: doc, ok: no, error: "Unknown node: " + warning_token(rni_old)}
         end
         if rni_new is "" then
@@ -4081,7 +5679,7 @@ module VectorCanvas
         if rni_new is rni_old then
             give back {doc: doc, ok: yes, error: ""}
         end
-        if find_node(doc, rni_new) is not nothing then
+        if vc_find_node_in_document(doc, rni_new) is not nothing then
             give back {doc: doc, ok: no, error: "Node id already exists: " + warning_token(rni_new)}
         end
         set rni_nodes to []
@@ -4110,7 +5708,7 @@ module VectorCanvas
 
     to relabel_edge(doc, edge_id, label)
         set doc to vc_as_document(doc)
-        set rle_index to edge_index(doc, edge_id)
+        set rle_index to vc_edge_index_in_document(doc, edge_id)
         if rle_index < 0 then
             give back {doc: doc, ok: no, error: "Unknown edge: " + warning_token(edge_id)}
         end
@@ -4135,15 +5733,29 @@ module VectorCanvas
         set tpo_unique to 0
         for each tpo_node in doc.nodes
             set tpo_p_slot to vc_bucket_map_get(tpo_present, tpo_node.id)
+            if tpo_p_slot.ok is no then
+                give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+            end
             if tpo_p_slot.found is no then
                 set tpo_unique to tpo_unique + 1
             end
-            set tpo_present to vc_bucket_map_put(tpo_present, tpo_node.id, yes)
-            set tpo_indegree to vc_bucket_map_put(tpo_indegree, tpo_node.id, 0)
+            set tpo_p_put to vc_bucket_map_put(tpo_present, tpo_node.id, yes)
+            if tpo_p_put.ok is no then
+                give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+            end
+            set tpo_present to tpo_p_put
+            set tpo_i_put to vc_bucket_map_put(tpo_indegree, tpo_node.id, 0)
+            if tpo_i_put.ok is no then
+                give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+            end
+            set tpo_indegree to tpo_i_put
         end
         for each tpo_edge in doc.edges
             set tpo_source_slot to vc_bucket_map_get(tpo_present, tpo_edge.source)
             set tpo_target_slot to vc_bucket_map_get(tpo_present, tpo_edge.target)
+            if tpo_source_slot.ok is no or tpo_target_slot.ok is no then
+                give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+            end
             set tpo_endpoints_present to no
             if tpo_source_slot.found is yes and tpo_target_slot.found is yes then
                 if tpo_source_slot.value is yes and tpo_target_slot.value is yes then
@@ -4152,24 +5764,48 @@ module VectorCanvas
             end
             if tpo_endpoints_present is yes then
                 set tpo_slot to vc_bucket_map_get(tpo_indegree, tpo_edge.target)
-                set tpo_indegree to vc_bucket_map_put(tpo_indegree, tpo_edge.target, tpo_slot.value + 1)
+                if tpo_slot.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
+                set tpo_i_put to vc_bucket_map_put(tpo_indegree, tpo_edge.target, tpo_slot.value + 1)
+                if tpo_i_put.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
+                set tpo_indegree to tpo_i_put
                 set tpo_a_slot to vc_bucket_map_get(tpo_adjacency, tpo_edge.source)
+                if tpo_a_slot.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
                 set tpo_targets to []
                 if tpo_a_slot.found is yes and is_list(tpo_a_slot.value) then
                     set tpo_targets to tpo_a_slot.value
                 end
-                set tpo_adjacency to vc_bucket_map_put(tpo_adjacency, tpo_edge.source, push(tpo_targets, tpo_edge.target))
+                set tpo_a_put to vc_bucket_map_put(tpo_adjacency, tpo_edge.source, push(tpo_targets, tpo_edge.target))
+                if tpo_a_put.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
+                set tpo_adjacency to tpo_a_put
                 set tpo_in_slot to vc_bucket_map_get(tpo_incoming, tpo_edge.target)
+                if tpo_in_slot.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
                 set tpo_sources to []
                 if tpo_in_slot.found is yes and is_list(tpo_in_slot.value) then
                     set tpo_sources to tpo_in_slot.value
                 end
-                set tpo_incoming to vc_bucket_map_put(tpo_incoming, tpo_edge.target, push(tpo_sources, tpo_edge.source))
+                set tpo_in_put to vc_bucket_map_put(tpo_incoming, tpo_edge.target, push(tpo_sources, tpo_edge.source))
+                if tpo_in_put.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
+                set tpo_incoming to tpo_in_put
             end
         end
         set tpo_queue to []
         for each tpo_node in doc.nodes
             set tpo_i_slot to vc_bucket_map_get(tpo_indegree, tpo_node.id)
+            if tpo_i_slot.ok is no then
+                give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+            end
             if tpo_i_slot.found is yes and tpo_i_slot.value is 0 then
                 append("tpo_queue", tpo_node.id)
             end
@@ -4180,22 +5816,39 @@ module VectorCanvas
         while tpo_i < length(tpo_queue)
             set tpo_id to tpo_queue[tpo_i]
             set tpo_seen_slot to vc_bucket_map_get(tpo_seen, tpo_id)
+            if tpo_seen_slot.ok is no then
+                give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+            end
             if tpo_seen_slot.found is no or tpo_seen_slot.value is no then
-                set tpo_seen to vc_bucket_map_put(tpo_seen, tpo_id, yes)
+                set tpo_seen_put to vc_bucket_map_put(tpo_seen, tpo_id, yes)
+                if tpo_seen_put.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
+                set tpo_seen to tpo_seen_put
                 append("tpo_order", tpo_id)
                 set tpo_a_now_slot to vc_bucket_map_get(tpo_adjacency, tpo_id)
+                if tpo_a_now_slot.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
                 set tpo_targets_now to []
                 if tpo_a_now_slot.found is yes and is_list(tpo_a_now_slot.value) then
                     set tpo_targets_now to tpo_a_now_slot.value
                 end
                 for each tpo_target in tpo_targets_now
                     set tpo_slot to vc_bucket_map_get(tpo_indegree, tpo_target)
+                    if tpo_slot.ok is no then
+                        give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                    end
                     set tpo_existing_indegree to 0
                     if tpo_slot.found is yes then
                         set tpo_existing_indegree to tpo_slot.value
                     end
                     set tpo_remaining to tpo_existing_indegree - 1
-                    set tpo_indegree to vc_bucket_map_put(tpo_indegree, tpo_target, tpo_remaining)
+                    set tpo_i_put to vc_bucket_map_put(tpo_indegree, tpo_target, tpo_remaining)
+                    if tpo_i_put.ok is no then
+                        give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                    end
+                    set tpo_indegree to tpo_i_put
                     if tpo_remaining is 0 then
                         append("tpo_queue", tpo_target)
                     end
@@ -4209,8 +5862,15 @@ module VectorCanvas
             for each tpo_node in doc.nodes
                 set tpo_seen_here to vc_bucket_map_get(tpo_seen, tpo_node.id)
                 set tpo_r_slot to vc_bucket_map_get(tpo_reported, tpo_node.id)
+                if tpo_seen_here.ok is no or tpo_r_slot.ok is no then
+                    give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                end
                 if tpo_seen_here.found is no and tpo_r_slot.found is no then
-                    set tpo_reported to vc_bucket_map_put(tpo_reported, tpo_node.id, yes)
+                    set tpo_r_put to vc_bucket_map_put(tpo_reported, tpo_node.id, yes)
+                    if tpo_r_put.ok is no then
+                        give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                    end
+                    set tpo_reported to tpo_r_put
                     append("tpo_remaining_ids", tpo_node.id)
                 end
             end
@@ -4226,13 +5886,20 @@ module VectorCanvas
                 set tpo_guard to 0
                 set tpo_cur_pos_slot to vc_bucket_map_get(tpo_pos, tpo_cur)
                 while tpo_guard <= tpo_unique
+                    if tpo_cur_pos_slot.ok is no then
+                        give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                    end
                     if tpo_cur_pos_slot.found is yes then
                         if tpo_cur_pos_slot.value >= 0 then
                             break
                         end
                     end
                     set tpo_guard to tpo_guard + 1
-                    set tpo_pos to vc_bucket_map_put(tpo_pos, tpo_cur, length(tpo_path))
+                    set tpo_pos_put to vc_bucket_map_put(tpo_pos, tpo_cur, length(tpo_path))
+                    if tpo_pos_put.ok is no then
+                        give back {ok: no, order: [], cycle: [], error: "internal hash index failed"}
+                    end
+                    set tpo_pos to tpo_pos_put
                     append("tpo_path", tpo_cur)
                     set tpo_pred to nothing
                     set tpo_in_slot to vc_bucket_map_get(tpo_incoming, tpo_cur)
@@ -4278,12 +5945,65 @@ module VectorCanvas
             give back ["document is not a record"]
         end
         set vd_issues to []
+        // Canonical document envelope: title, nodes, edges and both sequence
+        // counters must be present and valid rather than silently defaulted.
+        // Permissive empty/missing record fields are treated as an empty
+        // document so programmatic `{}` remains valid. Present-but-malformed
+        // fields are still rejected below.
+        if doc.title is not nothing then
+            if not is_text(doc.title) then
+                set vd_issues to vc_add_validation_issue(vd_issues, "title is missing or not text")
+            else if length(doc.title) > MAX_LABEL_CHARS then
+                set vd_issues to vc_add_validation_issue(vd_issues, "title exceeds maximum length")
+            else
+                set vd_clean_title to sanitize_label(doc.title)
+                if vd_clean_title is not doc.title then
+                    set vd_issues to vc_add_validation_issue(vd_issues, "title is not canonical")
+                end
+            end
+        end
+        if doc.nodes is not nothing and not is_list(doc.nodes) then
+            set vd_issues to vc_add_validation_issue(vd_issues, "nodes is not a list")
+        end
+        if doc.edges is not nothing and not is_list(doc.edges) then
+            set vd_issues to vc_add_validation_issue(vd_issues, "edges is not a list")
+        end
+        set vd_next_node to doc.next_node
+        if vd_next_node is not nothing then
+            if is_finite_number(vd_next_node) is yes then
+                if floor(vd_next_node) is not vd_next_node then
+                    set vd_issues to vc_add_validation_issue(vd_issues, "next_node is missing or not a valid sequence")
+                else if vd_next_node < 1 or vd_next_node > MAX_ID_SEQUENCE then
+                    set vd_issues to vc_add_validation_issue(vd_issues, "next_node is missing or not a valid sequence")
+                end
+            else
+                set vd_issues to vc_add_validation_issue(vd_issues, "next_node is missing or not a valid sequence")
+            end
+        end
+        set vd_next_edge to doc.next_edge
+        if vd_next_edge is not nothing then
+            if is_finite_number(vd_next_edge) is yes then
+                if floor(vd_next_edge) is not vd_next_edge then
+                    set vd_issues to vc_add_validation_issue(vd_issues, "next_edge is missing or not a valid sequence")
+                else if vd_next_edge < 1 or vd_next_edge > MAX_ID_SEQUENCE then
+                    set vd_issues to vc_add_validation_issue(vd_issues, "next_edge is missing or not a valid sequence")
+                end
+            else
+                set vd_issues to vc_add_validation_issue(vd_issues, "next_edge is missing or not a valid sequence")
+            end
+        end
         set vd_raw_nodes to []
         if is_list(doc.nodes) then
+            if length(doc.nodes) > MAX_NODES then
+                set vd_issues to vc_add_validation_issue(vd_issues, "document has too many nodes; maximum is " + to_text(MAX_NODES))
+            end
             set vd_raw_nodes to take(doc.nodes, MAX_NODES)
         end
         set vd_raw_edges to []
         if is_list(doc.edges) then
+            if length(doc.edges) > MAX_EDGES then
+                set vd_issues to vc_add_validation_issue(vd_issues, "document has too many edges; maximum is " + to_text(MAX_EDGES))
+            end
             set vd_raw_edges to take(doc.edges, MAX_EDGES)
         end
         // Geometry issues are reported against raw values before
@@ -4292,13 +6012,19 @@ module VectorCanvas
             if is_record(vd_raw_node) then
                 set vd_raw_id to warning_token(vd_raw_node.id)
                 set vd_bad_number to no
+                set vd_fractional to no
                 for each vd_raw_field in [vd_raw_node.x, vd_raw_node.y, vd_raw_node.width, vd_raw_node.height]
                     if is_finite_number(vd_raw_field) is no then
                         set vd_bad_number to yes
+                    else if floor(vd_raw_field) is not vd_raw_field then
+                        set vd_fractional to yes
                     end
                 end
                 if vd_bad_number is yes then
                     set vd_issues to vc_add_validation_issue(vd_issues, "node " + vd_raw_id + " has a non-finite or invalid number")
+                end
+                if vd_fractional is yes then
+                    set vd_issues to vc_add_validation_issue(vd_issues, "node " + vd_raw_id + " has a fractional number")
                 end
                 if is_finite_number(vd_raw_node.x) is yes and is_finite_number(vd_raw_node.y) is yes then
                     if vd_raw_node.x < -MAX_COORD or vd_raw_node.x > MAX_COORD or vd_raw_node.y < -MAX_COORD or vd_raw_node.y > MAX_COORD then
@@ -4313,6 +6039,8 @@ module VectorCanvas
                         set vd_issues to vc_add_validation_issue(vd_issues, "node " + vd_raw_id + " is larger than the maximum box size")
                     end
                 end
+            else
+                set vd_issues to vc_add_validation_issue(vd_issues, "node entry is not a record")
             end
         end
         // Validate ids/labels and canonical duplicate ids directly against
@@ -4326,11 +6054,19 @@ module VectorCanvas
                     if is_valid_id_text(vc_text_field(vd_raw_node.id)) is no then
                         set vd_issues to vc_add_validation_issue(vd_issues, "node " + vd_node_id + " has an invalid id")
                     end
-                    if sanitize_label(vc_text_field(vd_raw_node.label)) is "" then
+                    if not is_text(vd_raw_node.label) then
+                        set vd_issues to vc_add_validation_issue(vd_issues, "node " + vd_node_id + " has an invalid empty label")
+                    else if sanitize_label(vd_raw_node.label) is "" then
                         set vd_issues to vc_add_validation_issue(vd_issues, "node " + vd_node_id + " has an empty label")
+                    else if sanitize_label(vd_raw_node.label) is not vd_raw_node.label then
+                        set vd_issues to vc_add_validation_issue(vd_issues, "node " + vd_node_id + " has a non-canonical label")
                     end
                     if vd_node.id is not "" then
                         set vd_seen_slot to vc_bucket_map_get(vd_seen, vd_node.id)
+                        if vd_seen_slot.ok is no then
+                            set vd_issues to vc_add_validation_issue(vd_issues, "document graph index failed closed")
+                            give back vd_issues
+                        end
                         set vd_seen_count to 0
                         if vd_seen_slot.found is yes then
                             set vd_seen_count to vd_seen_slot.value
@@ -4338,7 +6074,12 @@ module VectorCanvas
                         if vd_seen_count > 0 then
                             set vd_issues to vc_add_validation_issue(vd_issues, "duplicate node id " + vd_node.id)
                         end
-                        set vd_seen to vc_bucket_map_put(vd_seen, vd_node.id, vd_seen_count + 1)
+                        set vd_seen_put to vc_bucket_map_put(vd_seen, vd_node.id, vd_seen_count + 1)
+                        if vd_seen_put.ok is no then
+                            set vd_issues to vc_add_validation_issue(vd_issues, "document graph index failed closed")
+                            give back vd_issues
+                        end
+                        set vd_seen to vd_seen_put
                     end
                 end
             end
@@ -4353,8 +6094,17 @@ module VectorCanvas
                     if is_valid_id_text(vd_raw_edge_id) is no then
                         set vd_issues to vc_add_validation_issue(vd_issues, "edge " + vd_edge_id + " has an invalid id")
                     end
+                    if not is_text(vd_raw_edge.label) then
+                        set vd_issues to vc_add_validation_issue(vd_issues, "edge " + vd_edge_id + " has an invalid label")
+                    else if sanitize_label(vd_raw_edge.label) is not vd_raw_edge.label then
+                        set vd_issues to vc_add_validation_issue(vd_issues, "edge " + vd_edge_id + " has a non-canonical label")
+                    end
                     if vd_edge.id is not "" then
                         set vd_edge_slot to vc_bucket_map_get(vd_edges_seen, vd_edge.id)
+                        if vd_edge_slot.ok is no then
+                            set vd_issues to vc_add_validation_issue(vd_issues, "document graph index failed closed")
+                            give back vd_issues
+                        end
                         set vd_edge_count to 0
                         if vd_edge_slot.found is yes then
                             set vd_edge_count to vd_edge_slot.value
@@ -4362,7 +6112,12 @@ module VectorCanvas
                         if vd_edge_count > 0 then
                             set vd_issues to vc_add_validation_issue(vd_issues, "duplicate edge id " + vd_edge.id)
                         end
-                        set vd_edges_seen to vc_bucket_map_put(vd_edges_seen, vd_edge.id, vd_edge_count + 1)
+                        set vd_edge_put to vc_bucket_map_put(vd_edges_seen, vd_edge.id, vd_edge_count + 1)
+                        if vd_edge_put.ok is no then
+                            set vd_issues to vc_add_validation_issue(vd_issues, "document graph index failed closed")
+                            give back vd_issues
+                        end
+                        set vd_edges_seen to vd_edge_put
                     end
                     set vd_raw_source to vc_text_field(vd_raw_edge.source)
                     set vd_raw_target to vc_text_field(vd_raw_edge.target)
@@ -4377,14 +6132,20 @@ module VectorCanvas
                         end
                     end
                     set vd_source_slot to vc_bucket_map_get(vd_seen, vd_edge.source)
+                    set vd_target_slot to vc_bucket_map_get(vd_seen, vd_edge.target)
+                    if vd_source_slot.ok is no or vd_target_slot.ok is no then
+                        set vd_issues to vc_add_validation_issue(vd_issues, "document graph index failed closed")
+                        give back vd_issues
+                    end
                     if vd_edge.source is "" or vd_source_slot.found is no or vd_source_slot.value is 0 then
                         set vd_issues to vc_add_validation_issue(vd_issues, "edge " + vd_edge_id + " has unknown source " + vd_edge.source)
                     end
-                    set vd_target_slot to vc_bucket_map_get(vd_seen, vd_edge.target)
                     if vd_edge.target is "" or vd_target_slot.found is no or vd_target_slot.value is 0 then
                         set vd_issues to vc_add_validation_issue(vd_issues, "edge " + vd_edge_id + " has unknown target " + vd_edge.target)
                     end
                 end
+            else
+                set vd_issues to vc_add_validation_issue(vd_issues, "edge entry is not a record")
             end
         end
         give back vd_issues
@@ -4433,11 +6194,21 @@ module VectorCanvas
     // prefix keeps vector_canvas digests from colliding with hashes of the
     // bare document text used elsewhere.
     to digest_text(value)
-        give back lowercase(hash.sha256("vector_canvas:digest:v1:" + to_text(value)))
+        set dt_conv to vc_text_bounded(value, MAX_FILE_BYTES)
+        if dt_conv.ok is no then
+            give back ""
+        end
+        give back lowercase(hash.sha256("vector_canvas:digest:v1:" + dt_conv.text))
     end
 
+    // Fail closed: any serialization failure yields an empty digest rather
+    // than hashing the empty string into one shared placeholder fingerprint.
     to document_digest(doc)
-        give back "vc-" + digest_text(serialize(doc))
+        set dd_text to serialize(doc)
+        if dd_text is "" then
+            give back ""
+        end
+        give back "vc-" + digest_text(dd_text)
     end
 
     to edge_signature(edge)
@@ -4454,7 +6225,11 @@ module VectorCanvas
     end
 
     to vc_diff_bounded_line(value)
-        set vdbl_text to to_text(value)
+        set vdbl_conv to vc_text_bounded(value, MAX_LINE_CHARS * 2)
+        if vdbl_conv.ok is no then
+            give back ""
+        end
+        set vdbl_text to vdbl_conv.text
         if length(vdbl_text) > MAX_LINE_CHARS then
             set vdbl_text to text.slice(vdbl_text, 0, MAX_LINE_CHARS)
         end
@@ -4466,6 +6241,9 @@ module VectorCanvas
 
     to vc_diff_add(lines, used, value)
         if not is_list(lines) or is_finite_number(used) is no then
+            give back {ok: no, lines: lines, used: used}
+        end
+        if used < 0 or floor(used) is not used then
             give back {ok: no, lines: lines, used: used}
         end
         if length(lines) >= MAX_DIFF_LINES then
@@ -4509,11 +6287,19 @@ module VectorCanvas
         end
         set dd_left_map to vc_bucket_map_new()
         for each dd_ln in left.nodes
-            set dd_left_map to vc_bucket_map_put(dd_left_map, dd_ln.id, dd_ln)
+            set dd_map_put to vc_bucket_map_put(dd_left_map, dd_ln.id, dd_ln)
+            if dd_map_put.ok is no then
+                give back {ok: no, lines: [], changes: 0, truncated: no, added_nodes: 0, removed_nodes: 0, changed_nodes: 0, added_edges: 0, removed_edges: 0, error: "internal hash index failed"}
+            end
+            set dd_left_map to dd_map_put
         end
         set dd_right_map to vc_bucket_map_new()
         for each dd_rn in right.nodes
-            set dd_right_map to vc_bucket_map_put(dd_right_map, dd_rn.id, dd_rn)
+            set dd_map_put to vc_bucket_map_put(dd_right_map, dd_rn.id, dd_rn)
+            if dd_map_put.ok is no then
+                give back {ok: no, lines: [], changes: 0, truncated: no, added_nodes: 0, removed_nodes: 0, changed_nodes: 0, added_edges: 0, removed_edges: 0, error: "internal hash index failed"}
+            end
+            set dd_right_map to dd_map_put
         end
         for each dd_ln in left.nodes
             set dd_rn to node_from_map(dd_right_map, dd_ln.id)
@@ -4583,7 +6369,11 @@ module VectorCanvas
         set dd_right_counts to vc_bucket_map_new()
         for each dd_re in right.edges
             set dd_sig to edge_signature(dd_re)
-            set dd_right_counts to vc_bucket_map_adjust(dd_right_counts, dd_sig, 1)
+            set dd_count_put to vc_bucket_map_adjust(dd_right_counts, dd_sig, 1)
+            if dd_count_put.ok is no then
+                give back {ok: no, lines: [], changes: 0, truncated: no, added_nodes: 0, removed_nodes: 0, changed_nodes: 0, added_edges: 0, removed_edges: 0, error: "internal hash index failed"}
+            end
+            set dd_right_counts to dd_count_put
         end
         for each dd_le in left.edges
             set dd_sig to edge_signature(dd_le)
@@ -4595,7 +6385,11 @@ module VectorCanvas
                 end
             end
             if dd_pair_present is yes then
-                set dd_right_counts to vc_bucket_map_put(dd_right_counts, dd_sig, dd_slot.value - 1)
+                set dd_count_put to vc_bucket_map_put(dd_right_counts, dd_sig, dd_slot.value - 1)
+                if dd_count_put.ok is no then
+                    give back {ok: no, lines: [], changes: 0, truncated: no, added_nodes: 0, removed_nodes: 0, changed_nodes: 0, added_edges: 0, removed_edges: 0, error: "internal hash index failed"}
+                end
+                set dd_right_counts to dd_count_put
             else
                 set dd_removed_edges to dd_removed_edges + 1
                 set dd_total to dd_total + 1
@@ -4611,7 +6405,11 @@ module VectorCanvas
         set dd_left_counts to vc_bucket_map_new()
         for each dd_le in left.edges
             set dd_sig to edge_signature(dd_le)
-            set dd_left_counts to vc_bucket_map_adjust(dd_left_counts, dd_sig, 1)
+            set dd_count_put to vc_bucket_map_adjust(dd_left_counts, dd_sig, 1)
+            if dd_count_put.ok is no then
+                give back {ok: no, lines: [], changes: 0, truncated: no, added_nodes: 0, removed_nodes: 0, changed_nodes: 0, added_edges: 0, removed_edges: 0, error: "internal hash index failed"}
+            end
+            set dd_left_counts to dd_count_put
         end
         for each dd_re in right.edges
             set dd_sig to edge_signature(dd_re)
@@ -4623,7 +6421,11 @@ module VectorCanvas
                 end
             end
             if dd_pair_present is yes then
-                set dd_left_counts to vc_bucket_map_put(dd_left_counts, dd_sig, dd_slot.value - 1)
+                set dd_count_put to vc_bucket_map_put(dd_left_counts, dd_sig, dd_slot.value - 1)
+                if dd_count_put.ok is no then
+                    give back {ok: no, lines: [], changes: 0, truncated: no, added_nodes: 0, removed_nodes: 0, changed_nodes: 0, added_edges: 0, removed_edges: 0, error: "internal hash index failed"}
+                end
+                set dd_left_counts to dd_count_put
             else
                 set dd_added_edges to dd_added_edges + 1
                 set dd_total to dd_total + 1
@@ -4669,7 +6471,7 @@ module VectorCanvas
     end
 
     to vc_path_is_directory(value)
-        if not is_text(value) or value is "" then
+        if vc_path_is_bounded(value) is no then
             give back no
         end
         // lstat identifies a real directory without enumerating its entries;
@@ -4697,6 +6499,9 @@ module VectorCanvas
         if not is_text(value) or value is "" then
             give back no
         end
+        if length(value) > MAX_PATH_CHARS then
+            give back no
+        end
         if value is "/dev" or starts_with(value, "/dev/") then
             give back yes
         end
@@ -4713,6 +6518,9 @@ module VectorCanvas
         if not is_text(value) or value is "" then
             give back no
         end
+        if vc_path_is_bounded(value) is no then
+            give back yes
+        end
         // Reject any non-regular/non-directory lstat kind (character/block
         // devices, FIFOs, sockets, etc.) even outside the virtual trees.
         set vc_stat to nothing
@@ -4728,7 +6536,10 @@ module VectorCanvas
                 end
             end
         end
-        set vc_normalized to to_text(path.normalize(value))
+        set vc_normalized to vc_normalize_path_bounded(value)
+        if vc_normalized is "" then
+            give back yes
+        end
         if vc_path_is_virtual_prefix(vc_normalized) is yes then
             give back yes
         end
@@ -4760,23 +6571,31 @@ module VectorCanvas
     end
 
     to vc_same_path(left, right)
-        if not is_text(left) or not is_text(right) then
+        if vc_path_is_bounded(left) is no or vc_path_is_bounded(right) is no then
             give back no
         end
-        set vs_left to to_text(path.normalize(left))
-        set vs_right to to_text(path.normalize(right))
+        set vs_left to vc_normalize_path_bounded(left)
+        set vs_right to vc_normalize_path_bounded(right)
+        if vs_left is "" or vs_right is "" then
+            give back no
+        end
         try
-            set vs_left to to_text(path.resolve(left))
-            set vs_right to to_text(path.resolve(right))
-        catch error
-            set vs_left to to_text(path.normalize(left))
-            set vs_right to to_text(path.normalize(right))
+            set vs_left_resolved to to_text(path.resolve(left))
+            set vs_right_resolved to to_text(path.resolve(right))
+            set vs_left to vs_left_resolved
+            set vs_right to vs_right_resolved
+        catch vs_error
+            set vs_left to vc_normalize_path_bounded(left)
+            set vs_right to vc_normalize_path_bounded(right)
+        end
+        if vs_left is "" or vs_right is "" then
+            give back no
         end
         give back vs_left is vs_right
     end
 
     to vc_realpath_safe(value)
-        if not is_text(value) or value is "" then
+        if vc_path_is_bounded(value) is no then
             give back ""
         end
         try
@@ -4787,7 +6606,7 @@ module VectorCanvas
     end
 
     to vc_real_parent_safe(value)
-        if not is_text(value) or value is "" then
+        if vc_path_is_bounded(value) is no then
             give back ""
         end
         set vrp_raw to path.parent(value)
@@ -4802,7 +6621,7 @@ module VectorCanvas
     end
 
     to vc_path_lstat_safe(value)
-        if not is_text(value) or value is "" then
+        if vc_path_is_bounded(value) is no then
             give back nothing
         end
         try
@@ -4844,15 +6663,26 @@ module VectorCanvas
         if not is_text(value) or value is "" then
             give back no
         end
+        if vc_path_is_bounded(value) is no then
+            give back yes
+        end
         set vha_current to value
         set vha_steps to 0
         while vha_steps < 4097
             set vha_steps to vha_steps + 1
-            set vha_parent_raw to path.parent(vha_current)
+            set vha_parent_raw to nothing
+            try
+                set vha_parent_raw to path.parent(vha_current)
+            catch vha_parent_error
+                give back yes
+            end
             if vha_parent_raw is nothing then
                 give back no
             end
             set vha_parent to to_text(vha_parent_raw)
+            if vc_path_is_bounded(vha_parent) is no then
+                give back yes
+            end
             if vha_parent is "" or vha_parent is "." or vha_parent is vha_current then
                 give back no
             end
@@ -4873,29 +6703,6 @@ module VectorCanvas
         give back yes
     end
 
-    to vc_close_handle_quiet(handle)
-        if handle is nothing then
-            give back no
-        end
-        try
-            files.close(handle)
-            give back yes
-        catch close_error
-            give back no
-        end
-        give back no
-    end
-
-    to vc_leaf_name(value)
-        if not is_text(value) or value is "" then
-            give back ""
-        end
-        set vln_base to path.filename(value)
-        if vln_base is nothing then
-            give back ""
-        end
-        give back to_text(vln_base)
-    end
 
     // Core exposes path-based file operations rather than openat/O_NOFOLLOW.
     // On Linux, files.open_lines returns a kernel handle whose descriptor is
@@ -4903,113 +6710,20 @@ module VectorCanvas
     // lookups, creates, reads, and renames to the exact directory or file
     // inode opened here, so a same-user path swap after validation cannot
     // redirect I/O to a symlink or a different parent directory.
-    to vc_text_list_has(items, target)
-        if not is_list(items) or not is_text(target) then
-            give back no
-        end
-        for each item in items
-            if is_text(item) and item is target then
-                give back yes
-            end
-        end
-        give back no
-    end
 
     // Only canonical /proc/self/fd/<number> spellings are descriptors. Any
     // other caller-supplied path is rejected instead of being trusted as an
     // open descriptor reference.
-    to vc_is_proc_fd_path(fd_path)
-        if not is_text(fd_path) then
-            give back no
-        end
-        if starts_with(fd_path, "/proc/self/fd/") is no then
-            give back no
-        end
-        set vpf_leaf to text.slice(fd_path, 14, length(fd_path) - 14)
-        if vpf_leaf is "" then
-            give back no
-        end
-        if length(vpf_leaf) > 10 then
-            give back no
-        end
-        if is_integer_text(vpf_leaf) is no then
-            give back no
-        end
-        set vpf_num to to_int_or(vpf_leaf, -1)
-        if vpf_num < 0 then
-            give back no
-        end
-        if to_text(vpf_num) is not vpf_leaf then
-            give back no
-        end
-        give back yes
-    end
 
-    to vc_fd_identity_info(fd_path)
-        if vc_is_proc_fd_path(fd_path) is no then
-            give back ""
-        end
-        set vfi_num to vc_leaf_name(fd_path)
-        if vfi_num is "" or is_integer_text(vfi_num) is no then
-            give back ""
-        end
-        set vfi_info to ""
-        try
-            set vfi_info to files.read("/proc/self/fdinfo/" + vfi_num)
-        catch vfi_read_error
-            give back ""
-        end
-        set vfi_ino to ""
-        set vfi_mnt to ""
-        for each vfi_line in text.split(vfi_info, "\n")
-            if starts_with(vfi_line, "ino:") then
-                set vfi_ino to trim(text.slice(vfi_line, 4, length(vfi_line) - 4))
-            else if starts_with(vfi_line, "mnt_id:") then
-                set vfi_mnt to trim(text.slice(vfi_line, 7, length(vfi_line) - 7))
-            end
-        end
-        if vfi_ino is "" or vfi_mnt is "" then
-            give back ""
-        end
-        give back vfi_mnt + ":" + vfi_ino
-    end
 
-    to vc_anchor_is_active(fd_path)
-        if vc_is_proc_fd_path(fd_path) is no then
-            give back no
-        end
-        set vac_current to vc_fd_identity_info(fd_path)
-        if vac_current is "" then
-            give back no
-        end
-        for each vac_record in vc_active_anchors
-            if is_record(vac_record) and vac_record.fd_path is fd_path and vac_record.identity is vac_current then
-                give back yes
-            end
-        end
-        give back no
-    end
 
-    to vc_anchor_register(fd_path, identity)
-        if vc_is_proc_fd_path(fd_path) is no or not is_text(identity) or identity is "" then
-            give back nothing
-        end
-        set var_out to []
-        set var_replaced to no
-        for each var_record in vc_active_anchors
-            if is_record(var_record) and var_record.fd_path is fd_path then
-                append("var_out", {fd_path: fd_path, identity: identity})
-                set var_replaced to yes
-            else
-                append("var_out", var_record)
-            end
-        end
-        if var_replaced is no then
-            append("var_out", {fd_path: fd_path, identity: identity})
-        end
-        set vc_active_anchors to take(var_out, 256)
-        give back nothing
-    end
+    // Drop anchor records whose descriptor was closed or replaced. Called
+    // after every handle close and before every anchor lookup so stale
+    // descriptors never accumulate or keep rejecting later pins.
+
+
+
+
 
     // A verified anchored child path has exactly the canonical shape
     // /proc/self/fd/<number>/<single-leaf> whose parent descriptor is an
@@ -5043,7 +6757,13 @@ module VectorCanvas
         if not is_text(value) or value is "" then
             give back no
         end
-        set vpfi_norm to to_text(path.normalize(value))
+        if vc_path_is_bounded(value) is no then
+            give back yes
+        end
+        set vpfi_norm to vc_normalize_path_bounded(value)
+        if vpfi_norm is "" then
+            give back yes
+        end
         if vc_path_is_virtual_prefix(vpfi_norm) is no then
             give back no
         end
@@ -5053,32 +6773,41 @@ module VectorCanvas
         give back yes
     end
 
-    to vc_fd_link(fd_path)
-        if vc_is_proc_fd_path(fd_path) is no then
-            give back ""
-        end
-        try
-            give back to_text(path.readlink(fd_path))
-        catch vfl_error
-            give back ""
-        end
-    end
 
     to vc_fd_candidates(expected_real)
         if not is_text(expected_real) or expected_real is "" then
             give back []
         end
-        set vfc_entries to []
-        set vfc_listing to vc_directory_names_bounded("/proc/self/fd", MAX_DIRECTORY_ENTRIES)
-        if vfc_listing.ok is no then
+        // Enumerating /proc/self/fd is on the hot pinning path for every
+        // anchored read/write. Validate the virtual directory bounds directly
+        // instead of recursively pinning /proc/self/fd through the general
+        // directory-anchor gate, which would re-pin itself twice per call.
+        set vfc_dir_stat to vc_path_lstat_safe("/proc/self/fd")
+        if not is_record(vfc_dir_stat) then
             give back []
         end
-        set vfc_entries to vfc_listing.names
+        if vfc_dir_stat.is_symlink is yes or vfc_dir_stat.kind is not "directory" then
+            give back []
+        end
+        if vc_directory_stat_within_entry_bound(vfc_dir_stat) is no then
+            give back []
+        end
+        set vfc_entries to []
+        try
+            set vfc_entries to path.list("/proc/self/fd")
+        catch vfc_list_error
+            give back []
+        end
+        if not is_list(vfc_entries) or length(vfc_entries) > MAX_DIRECTORY_ENTRIES then
+            give back []
+        end
         set vfc_out to []
         for each vfc_entry in vfc_entries
-            set vfc_cand to "/proc/self/fd/" + to_text(vfc_entry)
-            if vc_fd_link(vfc_cand) is expected_real then
-                set vfc_out to push(vfc_out, vfc_cand)
+            if is_text(vfc_entry) then
+                set vfc_cand to "/proc/self/fd/" + to_text(vfc_entry)
+                if vc_is_proc_fd_path(vfc_cand) is yes and vc_fd_link(vfc_cand) is expected_real then
+                    set vfc_out to push(vfc_out, vfc_cand)
+                end
             end
         end
         give back vfc_out
@@ -5198,7 +6927,11 @@ module VectorCanvas
         end
         if vc_fd_identity_info(pef_exact_path) is not pef_exact_info then
             vc_close_handle_quiet(pef_handle)
-            give back {ok: no, fd_path: "", handle: nothing}
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
+        end
+        if vc_fd_handle_bind(pef_exact_path, pef_exact_info, expected_real, pef_handle) is no then
+            vc_close_handle_quiet(pef_handle)
+            give back {ok: no, fd_path: "", identity: "", handle: nothing}
         end
         if want_dir is yes then
             vc_anchor_register(pef_exact_path, pef_exact_info)
@@ -5211,7 +6944,7 @@ module VectorCanvas
     // inode/device fields, so this is the identity anchor compared against
     // the descriptor later used for reads.
     to vc_path_identity(value, want_dir)
-        if not is_text(value) or value is "" then
+        if vc_path_is_bounded(value) is no then
             give back ""
         end
         set vpi_real to vc_realpath_safe(value)
@@ -5239,7 +6972,7 @@ module VectorCanvas
     end
 
     to vc_pin_dir_fd(dir_path)
-        if not is_text(dir_path) or dir_path is "" then
+        if vc_path_is_bounded(dir_path) is no then
             give back {ok: no, fd_path: "", dir: "", handle: nothing}
         end
         // Never trust caller-supplied /proc/self/fd spellings as directories;
@@ -5306,6 +7039,19 @@ module VectorCanvas
         give back {ok: yes, fd_path: pdf_pin.fd_path, dir: pdf_real, identity: pdf_identity, handle: pdf_pin.handle}
     end
 
+    to vc_stat_is_directory_kind(stat)
+        if not is_record(stat) then
+            give back no
+        end
+        if stat.is_symlink is yes or stat.kind is "symlink" then
+            give back no
+        end
+        if stat.kind is "directory" then
+            give back yes
+        end
+        give back no
+    end
+
     // Verify a directory anchor is still valid and points at the same inode
     // before any anchored enumeration or mutation proceeds.
     to vc_dir_anchor_valid(anchor)
@@ -5335,19 +7081,6 @@ module VectorCanvas
             give back no
         end
         give back yes
-    end
-
-    to vc_stat_is_directory_kind(stat)
-        if not is_record(stat) then
-            give back no
-        end
-        if stat.is_symlink is yes or stat.kind is "symlink" then
-            give back no
-        end
-        if stat.kind is "directory" then
-            give back yes
-        end
-        give back no
     end
 
     // Enumerate a pinned directory through its descriptor and verify the
@@ -5405,6 +7138,24 @@ module VectorCanvas
     // before the line reader allocates it; CRLF fallback reads while the exact
     // handle remains open and verifies identity both before and after.
     to vc_read_pinned_once(fd_path, expected_size, expected_real, expected_identity)
+        if vc_is_proc_fd_path(fd_path) is no then
+            give back {ok: no, text: "", message: "invalid pinned descriptor"}
+        end
+        if is_finite_number(expected_size) is no then
+            give back {ok: no, text: "", message: "file size is unavailable or too large"}
+        end
+        if floor(expected_size) is not expected_size or expected_size < 0 or expected_size > MAX_FILE_BYTES then
+            give back {ok: no, text: "", message: "file size is unavailable or too large"}
+        end
+        if not is_text(expected_real) then
+            give back {ok: no, text: "", message: "invalid expected path"}
+        end
+        if not is_text(expected_identity) then
+            give back {ok: no, text: "", message: "invalid file identity"}
+        end
+        if expected_identity is "" then
+            give back {ok: no, text: "", message: "invalid file identity"}
+        end
         set rpo_handle to nothing
         try
             set rpo_handle to files.open_lines(fd_path)
@@ -5472,43 +7223,46 @@ module VectorCanvas
             end
         end
         if rpo_failed is no then
-            set rpo_joined to text.join(rpo_lines, "\n")
-            set rpo_bytes to vc_text_byte_length_safe(rpo_joined)
-            if rpo_bytes < 0 then
+            // The bounded line probe above enforced MAX_LINES and growth
+            // limits. Read the exact raw bytes through the still-open pinned
+            // descriptor so LF, CRLF, lone-CR and mixed endings are preserved
+            // byte-for-byte instead of being reconstructed ambiguously.
+            set rpo_raw_stat to vc_pinned_stat_any(fd_path, expected_real)
+            if vc_stat_is_regular(rpo_raw_stat) is no then
                 set rpo_failed to yes
-                set rpo_message to "cannot decode pinned descriptor"
-            else if rpo_bytes is expected_size then
-                set rpo_out to {ok: yes, text: rpo_joined, message: ""}
-            else if rpo_bytes + 1 is expected_size then
-                set rpo_out to {ok: yes, text: rpo_joined + "\n", message: ""}
+                set rpo_message to "path is no longer a regular file"
+            else if vc_fd_identity_info(fd_path) is not expected_identity then
+                set rpo_failed to yes
+                set rpo_message to "path changed while being read"
+            else if not is_number(rpo_raw_stat.size) or rpo_raw_stat.size is not expected_size or rpo_raw_stat.size > MAX_FILE_BYTES then
+                set rpo_failed to yes
+                set rpo_message to "file changed while being read"
             else
-                // CRLF is the only common reason the normalized join differs.
-                // Reconstruct CRLF from the already-bounded lines instead of
-                // materializing the file again with an unbounded files.read;
-                // reject mixed endings whose exact bytes cannot be verified.
-                set rpo_fallback_stat to vc_pinned_stat_any(fd_path, expected_real)
-                if vc_stat_is_regular(rpo_fallback_stat) is no then
+                set rpo_raw_text to nothing
+                try
+                    set rpo_raw_text to files.read(fd_path)
+                catch rpo_raw_error
+                    set rpo_raw_text to nothing
+                end
+                if rpo_raw_text is nothing then
                     set rpo_failed to yes
-                    set rpo_message to "path is no longer a regular file"
-                else if vc_fd_identity_info(fd_path) is not expected_identity then
-                    set rpo_failed to yes
-                    set rpo_message to "path changed while being read"
-                else if not is_number(rpo_fallback_stat.size) or rpo_fallback_stat.size is not expected_size or rpo_fallback_stat.size > MAX_FILE_BYTES then
+                    set rpo_message to "cannot decode pinned descriptor"
+                else if vc_text_byte_length_safe(rpo_raw_text) is not expected_size then
                     set rpo_failed to yes
                     set rpo_message to "file changed while being read"
                 else
-                    set rpo_crlf_joined to text.join(rpo_lines, "\r\n")
-                    set rpo_crlf_bytes to vc_text_byte_length_safe(rpo_crlf_joined)
-                    if rpo_crlf_bytes < 0 then
+                    set rpo_after_stat to vc_pinned_stat_any(fd_path, expected_real)
+                    if vc_stat_is_regular(rpo_after_stat) is no then
                         set rpo_failed to yes
-                        set rpo_message to "cannot decode pinned descriptor"
-                    else if rpo_crlf_bytes is expected_size then
-                        set rpo_out to {ok: yes, text: rpo_crlf_joined, message: ""}
-                    else if rpo_crlf_bytes + 2 is expected_size then
-                        set rpo_out to {ok: yes, text: rpo_crlf_joined + "\r\n", message: ""}
+                        set rpo_message to "path is no longer a regular file"
+                    else if vc_fd_identity_info(fd_path) is not expected_identity then
+                        set rpo_failed to yes
+                        set rpo_message to "path changed while being read"
+                    else if not is_number(rpo_after_stat.size) or rpo_after_stat.size is not expected_size or rpo_after_stat.size > MAX_FILE_BYTES then
+                        set rpo_failed to yes
+                        set rpo_message to "file changed while being read"
                     else
-                        set rpo_failed to yes
-                        set rpo_message to "file has mixed or changed line endings"
+                        set rpo_out to {ok: yes, text: rpo_raw_text, message: ""}
                     end
                 end
             end
@@ -5717,6 +7471,9 @@ module VectorCanvas
         if not is_text(value) or value is "" then
             give back {ok: no, text: "", message: "path is not valid text"}
         end
+        if vc_path_is_bounded(value) is no then
+            give back {ok: no, text: "", message: "path is too long or contains control characters"}
+        end
         set vrt_display to vc_cli_diagnostic(value)
         if vc_path_has_unsafe_ancestor(value) is yes then
             give back {ok: no, text: "", message: "refusing to read through a symlinked ancestor: " + vrt_display}
@@ -5891,7 +7648,11 @@ module VectorCanvas
         if vat_read.ok is no then
             give back no
         end
-        if vat_read.text is not expected_text then
+        if vat_expected_size <= MAX_LOCK_BYTES then
+            if vc_constant_time_equals(vat_read.text, expected_text) is no then
+                give back no
+            end
+        else if vat_read.text is not expected_text then
             give back no
         end
         give back yes
@@ -5970,12 +7731,21 @@ module VectorCanvas
     end
 
     to vc_parent_of(value)
-        set vpo_raw to path.parent(to_text(value))
+        set vpo_conv to vc_text_bounded(value, MAX_PATH_CHARS)
+        if vpo_conv.ok is no then
+            give back "."
+        end
+        set vpo_raw to path.parent(vpo_conv.text)
         if vpo_raw is nothing then
             give back "."
         end
-        set vpo_parent to to_text(vpo_raw)
-        if vpo_parent is "" then
+        set vpo_parent to ""
+        try
+            set vpo_parent to to_text(vpo_raw)
+        catch vpo_text_error
+            give back "."
+        end
+        if vpo_parent is "" or vc_path_is_bounded(vpo_parent) is no then
             give back "."
         end
         give back vpo_parent
@@ -6050,12 +7820,68 @@ module VectorCanvas
         give back {ok: yes, path: rcp_anchored, token: rcp_token}
     end
 
+    // Remove only a verified owned destination after a failed restore; a
+    // foreign or mutated destination stays untouched. Uses only helpers
+    // defined earlier in the module and detaches through a pinned descriptor.
+    to vc_restore_fail_cleanup(destination_anchored, body)
+        if not is_text(destination_anchored) or destination_anchored is "" or not is_text(body) then
+            give back no
+        end
+        if vc_verify_anchored_text(destination_anchored, body) is no then
+            give back no
+        end
+        set rfc_real to vc_realpath_safe(destination_anchored)
+        if rfc_real is "" then
+            give back no
+        end
+        set rfc_pin to vc_pin_file_fd(destination_anchored, rfc_real)
+        if rfc_pin.ok is no then
+            give back no
+        end
+        set rfc_removed to no
+        set rfc_hold to vc_unique_anchored_sibling(destination_anchored, ".restore-fail")
+        if rfc_hold is not "" and vc_verify_anchored_text(destination_anchored, body) is yes then
+            set rfc_detached to no
+            try
+                files.rename(destination_anchored, rfc_hold)
+                set rfc_detached to yes
+            catch rfc_rename_error
+                set rfc_detached to no
+            end
+            if rfc_detached is yes then
+                if vc_stat_is_regular(vc_path_lstat_safe(rfc_hold)) is yes then
+                    try
+                        if path.same_file(rfc_pin.fd_path, rfc_hold) is yes then
+                            files.delete(rfc_hold)
+                            if vc_path_lstat_safe(rfc_hold) is nothing then
+                                set rfc_removed to yes
+                            end
+                        end
+                    catch rfc_delete_error
+                        set rfc_removed to no
+                    end
+                end
+                if rfc_removed is no and vc_path_lstat_safe(destination_anchored) is nothing then
+                    try
+                        files.rename(rfc_hold, destination_anchored)
+                    catch rfc_restore_error
+                    end
+                end
+            end
+        end
+        vc_close_handle_quiet(rfc_pin.handle)
+        give back rfc_removed
+    end
+
     // Restore a detached entry without any overwrite-capable rename. The
     // destination is created O_EXCL with the pinned source bytes, read back
     // and verified, and only then is the exact pinned source inode removed.
     // A destination that appeared concurrently remains untouched.
     to vc_restore_no_replace(source_anchored, destination_anchored)
         if not is_text(source_anchored) or source_anchored is "" or not is_text(destination_anchored) or destination_anchored is "" then
+            give back no
+        end
+        if vc_path_is_bounded(source_anchored) is no or vc_path_is_bounded(destination_anchored) is no then
             give back no
         end
         if vc_path_lstat_safe(destination_anchored) is not nothing then
@@ -6103,6 +7929,7 @@ module VectorCanvas
             set rnr_verified to yes
         end
         if rnr_verified is no then
+            vc_restore_fail_cleanup(destination_anchored, rnr_body)
             vc_close_handle_quiet(rnr_src_pin.handle)
             give back no
         end
@@ -6110,6 +7937,7 @@ module VectorCanvas
         // verify its inode, then delete only that verified entry.
         set rnr_hold to vc_unique_anchored_sibling(source_anchored, ".restore-src")
         if rnr_hold is "" then
+            vc_restore_fail_cleanup(destination_anchored, rnr_body)
             vc_close_handle_quiet(rnr_src_pin.handle)
             give back no
         end
@@ -6121,6 +7949,7 @@ module VectorCanvas
             set rnr_detached to no
         end
         if rnr_detached is no then
+            vc_restore_fail_cleanup(destination_anchored, rnr_body)
             vc_close_handle_quiet(rnr_src_pin.handle)
             give back no
         end
@@ -6137,10 +7966,26 @@ module VectorCanvas
                 set rnr_removed to no
             end
         end
-        vc_close_handle_quiet(rnr_src_pin.handle)
         if rnr_removed is no then
+            // Do not leave both a new destination and a detached source. If
+            // the hold still is the pinned source inode, move it back to the
+            // now-absent original path; always remove the verified owned copy.
+            vc_restore_fail_cleanup(destination_anchored, rnr_body)
+            set rnr_hold_same to no
+            try
+                if vc_path_lstat_safe(rnr_hold) is not nothing and path.same_file(rnr_src_pin.fd_path, rnr_hold) is yes then
+                    set rnr_hold_same to yes
+                end
+            catch rnr_hold_check_error
+                set rnr_hold_same to no
+            end
+            if rnr_hold_same is yes and vc_path_lstat_safe(source_anchored) is nothing then
+                set rnr_reverted to vc_restore_no_replace(rnr_hold, source_anchored)
+            end
+            vc_close_handle_quiet(rnr_src_pin.handle)
             give back no
         end
+        vc_close_handle_quiet(rnr_src_pin.handle)
         give back yes
     end
 
@@ -6249,7 +8094,7 @@ module VectorCanvas
     end
 
     to vc_remove_quiet(value)
-        if not is_text(value) then
+        if vc_path_is_bounded(value) is no then
             give back nothing
         end
         if trim(value) is "" then
@@ -6257,7 +8102,11 @@ module VectorCanvas
         end
         // Public removal never trusts caller-supplied /proc/self/fd paths and
         // never traverses symlinked ancestors.
-        if vc_path_is_virtual_prefix(to_text(path.normalize(value))) is yes then
+        set vrq_norm to vc_normalize_path_bounded(value)
+        if vrq_norm is "" then
+            give back nothing
+        end
+        if vc_path_is_virtual_prefix(vrq_norm) is yes then
             give back nothing
         end
         if vc_path_has_unsafe_ancestor(value) is yes then
@@ -6289,6 +8138,26 @@ module VectorCanvas
             vc_close_handle_quiet(anchor.handle)
         end
         give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": " + vc_cli_diagnostic(reason)}
+    end
+
+    // Verify the mutable staged temp leaf still names the exact pinned
+    // inode immediately before rename so a swapped foreign temp is never
+    // renamed over the destination.
+    to vc_write_atomic_temp_ready(temp_anchored, temp_fd_path)
+        if not is_text(temp_anchored) or temp_anchored is "" or not is_text(temp_fd_path) or temp_fd_path is "" then
+            give back no
+        end
+        if vc_stat_is_regular(vc_path_lstat_safe(temp_anchored)) is no then
+            give back no
+        end
+        try
+            if path.same_file(temp_fd_path, temp_anchored) is yes then
+                give back yes
+            end
+        catch watr_error
+            give back no
+        end
+        give back no
     end
 
     to vc_write_atomic_cleanup_owned(temp_anchored, temp_fd_path)
@@ -6336,11 +8205,143 @@ module VectorCanvas
         give back rmo_removed
     end
 
+    // Best-effort rollback after a committed rename fails post-write
+    // verification. Only touches the destination while it still holds exactly
+    // the bytes this writer just installed; otherwise reports failure so the
+    // caller can surface an explicit committed-but-unverified result.
+    to vc_write_atomic_rollback(dest_anchored, written_body, prev_exists, prev_readable, prev_text)
+        if vc_verify_anchored_text(dest_anchored, written_body) is no then
+            give back {restored: no, reason: "destination changed before rollback"}
+        end
+        if prev_exists is no then
+            if vc_remove_owned_anchored_text(dest_anchored, written_body) is yes then
+                give back {restored: yes, reason: "removed newly written file"}
+            end
+            give back {restored: no, reason: "could not remove unverified destination"}
+        end
+        if prev_readable is no or not is_text(prev_text) then
+            give back {restored: no, reason: "previous file content is unavailable"}
+        end
+        // Remove only the exact owned inode, then recreate the previous bytes
+        // with an exclusive create. No overwrite-capable rename is used for
+        // rollback, so a file that appeared concurrently is never clobbered.
+        if vc_remove_owned_anchored_text(dest_anchored, written_body) is no then
+            give back {restored: no, reason: "destination changed before rollback"}
+        end
+        set war_created to no
+        try
+            if files.create_exclusive(dest_anchored, prev_text) is yes then
+                set war_created to yes
+            end
+        catch war_create_error
+            set war_created to no
+        end
+        if war_created is no then
+            give back {restored: no, reason: "destination was replaced concurrently"}
+        end
+        if vc_verify_anchored_text(dest_anchored, prev_text) is no then
+            vc_remove_owned_anchored_text(dest_anchored, prev_text)
+            give back {restored: no, reason: "restored content verification failed"}
+        end
+        give back {restored: yes, reason: "restored previous file"}
+    end
+
+    to vc_write_atomic_fail_after_rename(value, anchor, dest_anchored, body, prev_exists, prev_readable, prev_text, reason)
+        set wfr_rollback to vc_write_atomic_rollback(dest_anchored, body, prev_exists, prev_readable, prev_text)
+        vc_close_handle_quiet(anchor.handle)
+        if wfr_rollback.restored is yes then
+            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": " + vc_cli_diagnostic(reason) + " (rolled back)", committed: no, committed_unverified: no, rolled_back: yes}
+        end
+        give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": " + vc_cli_diagnostic(reason) + " (committed but unverified: " + wfr_rollback.reason + ")", committed: yes, committed_unverified: yes, rolled_back: no}
+    end
+
+    // Post-rename recovery that also handles an installed inode that does not
+    // match the pinned staging descriptor. Because the rename just succeeded
+    // from our uniquely staged leaf, a destination that is not our pinned
+    // inode is an attacker-swapped entry: detach/remove it and restore the
+    // previous bytes when they were readable instead of leaving hostile data.
+    to vc_write_atomic_recover_mismatch(dest_anchored, written_body, prev_exists, prev_readable, prev_text, pinned_fd_path)
+        if vc_verify_anchored_text(dest_anchored, written_body) is yes then
+            give back vc_write_atomic_rollback(dest_anchored, written_body, prev_exists, prev_readable, prev_text)
+        end
+        if vc_stat_is_regular(vc_path_lstat_safe(dest_anchored)) is no then
+            give back {restored: no, reason: "destination is not a regular file after rename"}
+        end
+        set warm_pinned_same to no
+        try
+            if is_text(pinned_fd_path) and pinned_fd_path is not "" and path.same_file(pinned_fd_path, dest_anchored) is yes then
+                set warm_pinned_same to yes
+            end
+        catch warm_pin_error
+            set warm_pinned_same to no
+        end
+        if warm_pinned_same is yes then
+            if vc_remove_owned_anchored_text(dest_anchored, written_body) is no then
+                give back {restored: no, reason: "written file changed before rollback"}
+            end
+            if prev_exists is no then
+                give back {restored: yes, reason: "removed newly written file"}
+            end
+        else
+            set warm_removed to no
+            try
+                if vc_remove_anchored_simple(dest_anchored) is yes then
+                    set warm_removed to yes
+                end
+            catch warm_remove_error
+                set warm_removed to no
+            end
+            if warm_removed is no then
+                give back {restored: no, reason: "could not remove mismatched destination after rename"}
+            end
+            if prev_exists is no then
+                give back {restored: yes, reason: "removed mismatched destination"}
+            end
+        end
+        if prev_readable is no or not is_text(prev_text) then
+            give back {restored: no, reason: "previous file content is unavailable"}
+        end
+        set warm_created to no
+        try
+            if vc_path_lstat_safe(dest_anchored) is nothing and files.create_exclusive(dest_anchored, prev_text) is yes then
+                set warm_created to yes
+            end
+        catch warm_create_error
+            set warm_created to no
+        end
+        if warm_created is no then
+            give back {restored: no, reason: "destination was replaced concurrently"}
+        end
+        if vc_verify_anchored_text(dest_anchored, prev_text) is no then
+            vc_remove_owned_anchored_text(dest_anchored, prev_text)
+            give back {restored: no, reason: "restored content verification failed"}
+        end
+        give back {restored: yes, reason: "restored previous file"}
+    end
+
+    to vc_write_atomic_fail_after_rename_with_pin(value, anchor, dest_anchored, body, prev_exists, prev_readable, prev_text, reason, pinned_fd_path)
+        set wfrp_rollback to vc_write_atomic_recover_mismatch(dest_anchored, body, prev_exists, prev_readable, prev_text, pinned_fd_path)
+        vc_close_handle_quiet(anchor.handle)
+        if wfrp_rollback.restored is yes then
+            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": " + vc_cli_diagnostic(reason) + " (rolled back)", committed: no, committed_unverified: no, rolled_back: yes}
+        end
+        give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": " + vc_cli_diagnostic(reason) + " (committed but unverified: " + wfrp_rollback.reason + ")", committed: yes, committed_unverified: yes, rolled_back: no}
+    end
+
     to write_text_atomic(value, body)
         if vc_is_blank_text(value) then
             give back {ok: no, error: "no diagram path given"}
         end
-        set wta_body to to_text(body)
+        // Reject containers/records and oversized input before any unbounded
+        // to_text conversion or temporary file creation.
+        set wta_body_conv to vc_text_bounded(body, MAX_FILE_BYTES)
+        if wta_body_conv.ok is no then
+            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": content must be text"}
+        end
+        if wta_body_conv.truncated is yes then
+            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": content is too large"}
+        end
+        set wta_body to wta_body_conv.text
         if vc_text_exceeds_byte_limit(wta_body, MAX_FILE_BYTES) is yes then
             give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": content is too large"}
         end
@@ -6385,6 +8386,7 @@ module VectorCanvas
         set wta_dest_anchored to wta_anchor.fd_path + "/" + wta_leaf
         set wta_base_temp to unique_temp_path(value, ".tmp")
         if wta_base_temp is nothing then
+            vc_close_handle_quiet(wta_anchor.handle)
             give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": no unique temporary path available"}
         end
         set wta_created to no
@@ -6458,12 +8460,21 @@ module VectorCanvas
             vc_close_handle_quiet(wta_temp_pin_handle)
             give back vc_write_atomic_fail(value, wta_anchor, "", "", "staged content verification failed")
         end
+        set wta_prev_exists to no
+        set wta_prev_readable to no
+        set wta_prev_text to ""
         set wta_dest_recheck to vc_path_lstat_safe(wta_dest_anchored)
         if wta_dest_recheck is not nothing then
             if vc_stat_is_regular(wta_dest_recheck) is no then
                 vc_write_atomic_cleanup_owned(wta_temp_anchored, wta_temp_fd_path)
                 vc_close_handle_quiet(wta_temp_pin_handle)
                 give back vc_write_atomic_fail(value, wta_anchor, "", "", "destination became non-regular")
+            end
+            set wta_prev_exists to yes
+            set wta_prev_read to vc_read_anchored_regular(wta_dest_anchored)
+            if wta_prev_read.ok is yes then
+                set wta_prev_readable to yes
+                set wta_prev_text to wta_prev_read.text
             end
         end
         if vc_path_has_unsafe_ancestor(value) is yes then
@@ -6483,6 +8494,14 @@ module VectorCanvas
             vc_close_handle_quiet(wta_temp_pin_handle)
             give back vc_write_atomic_fail(value, wta_anchor, "", "", "temporary path left its parent directory")
         end
+        // Re-verify the mutable staged leaf still names the exact pinned inode
+        // immediately before rename; a swapped foreign temp is never renamed
+        // over the destination.
+        if vc_write_atomic_temp_ready(wta_temp_anchored, wta_temp_fd_path) is no then
+            vc_write_atomic_cleanup_owned(wta_temp_anchored, wta_temp_fd_path)
+            vc_close_handle_quiet(wta_temp_pin_handle)
+            give back vc_write_atomic_fail(value, wta_anchor, "", "", "temporary path changed before rename")
+        end
         try
             files.rename(wta_temp_anchored, wta_dest_anchored)
         catch error of Error problem
@@ -6490,30 +8509,43 @@ module VectorCanvas
             vc_close_handle_quiet(wta_temp_pin_handle)
             give back vc_write_atomic_fail(value, wta_anchor, "", "", vc_cli_diagnostic(problem.message))
         end
+        set wta_post_fail to no
+        set wta_post_reason to ""
+        try
+            if vc_path_has_unsafe_ancestor(value) is yes then
+                set wta_post_fail to yes
+                set wta_post_reason to "parent became unsafe after rename"
+            else if vc_real_parent_safe(value) is not wta_parent_real or vc_realpath_safe(wta_anchor.fd_path) is not wta_parent_real then
+                set wta_post_fail to yes
+                set wta_post_reason to "parent directory changed during rename"
+            else
+                set wta_final_stat to vc_path_lstat_safe(wta_dest_anchored)
+                if vc_stat_is_regular(wta_final_stat) is no then
+                    set wta_post_fail to yes
+                    set wta_post_reason to "destination is not a regular file after rename"
+                else if path.same_file(wta_temp_fd_path, wta_dest_anchored) is no then
+                    set wta_post_fail to yes
+                    set wta_post_reason to "installed file identity mismatch after rename"
+                else if vc_verify_anchored_text(wta_dest_anchored, wta_body) is no then
+                    set wta_post_fail to yes
+                    set wta_post_reason to "written file verification failed"
+                else if vc_real_parent_safe(wta_dest_anchored) is not wta_parent_real then
+                    set wta_post_fail to yes
+                    set wta_post_reason to "parent directory changed after verification"
+                end
+            end
+        catch error of Error problem
+            set wta_post_fail to yes
+            set wta_post_reason to "post-rename failure: " + vc_cli_diagnostic(problem.message)
+        end
+        if wta_post_fail is yes then
+            set wta_failed to vc_write_atomic_fail_after_rename_with_pin(value, wta_anchor, wta_dest_anchored, wta_body, wta_prev_exists, wta_prev_readable, wta_prev_text, wta_post_reason, wta_temp_fd_path)
+            vc_close_handle_quiet(wta_temp_pin_handle)
+            give back wta_failed
+        end
         vc_close_handle_quiet(wta_temp_pin_handle)
-        if vc_path_has_unsafe_ancestor(value) is yes then
-            vc_close_handle_quiet(wta_anchor.handle)
-            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": parent became unsafe after rename"}
-        end
-        if vc_real_parent_safe(value) is not wta_parent_real or vc_realpath_safe(wta_anchor.fd_path) is not wta_parent_real then
-            vc_close_handle_quiet(wta_anchor.handle)
-            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": parent directory changed during rename"}
-        end
-        set wta_final_stat to vc_path_lstat_safe(wta_dest_anchored)
-        if vc_stat_is_regular(wta_final_stat) is no then
-            vc_close_handle_quiet(wta_anchor.handle)
-            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": destination is not a regular file after rename"}
-        end
-        if vc_verify_anchored_text(wta_dest_anchored, wta_body) is no then
-            vc_close_handle_quiet(wta_anchor.handle)
-            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": written file verification failed"}
-        end
-        if vc_real_parent_safe(wta_dest_anchored) is not wta_parent_real then
-            vc_close_handle_quiet(wta_anchor.handle)
-            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": parent directory changed after verification"}
-        end
         vc_close_handle_quiet(wta_anchor.handle)
-        give back {ok: yes, error: ""}
+        give back {ok: yes, error: "", committed: yes, committed_unverified: no, rolled_back: no}
     end
 
     // Create a brand-new file exclusively (O_EXCL) after path-safety checks.
@@ -6524,7 +8556,14 @@ module VectorCanvas
         if vc_is_blank_text(value) then
             give back {ok: no, error: "no path given", conflict: no}
         end
-        set wte_body to to_text(body)
+        set wte_body_conv to vc_text_bounded(body, MAX_FILE_BYTES)
+        if wte_body_conv.ok is no then
+            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": content must be text", conflict: no}
+        end
+        if wte_body_conv.truncated is yes then
+            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": content is too large", conflict: no}
+        end
+        set wte_body to wte_body_conv.text
         if vc_text_exceeds_byte_limit(wte_body, MAX_FILE_BYTES) is yes then
             give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": content is too large", conflict: no}
         end
@@ -6776,6 +8815,9 @@ module VectorCanvas
         end
         set sdb_saved to save_document(path, doc)
         if sdb_saved.ok is no then
+            if sdb_saved.committed_unverified is yes then
+                give back {ok: no, error: sdb_saved.error, backup: sdb_backup.path, committed: yes, committed_unverified: yes}
+            end
             give back {ok: no, error: sdb_saved.error, backup: sdb_backup.path}
         end
         give back {ok: yes, error: "", backup: sdb_backup.path}
@@ -6840,12 +8882,21 @@ module VectorCanvas
     end
 
     to snapshot_parent(value)
-        set spn_raw to path.parent(to_text(value))
+        set spn_conv to vc_text_bounded(value, MAX_PATH_CHARS)
+        if spn_conv.ok is no then
+            give back "."
+        end
+        set spn_raw to path.parent(spn_conv.text)
         if spn_raw is nothing then
             give back "."
         end
-        set spn_parent to to_text(spn_raw)
-        if spn_parent is "" then
+        set spn_parent to ""
+        try
+            set spn_parent to to_text(spn_raw)
+        catch spn_text_error
+            give back "."
+        end
+        if spn_parent is "" or vc_path_is_bounded(spn_parent) is no then
             give back "."
         end
         give back spn_parent
@@ -6856,6 +8907,9 @@ module VectorCanvas
     // seconds(1..15) - nanos(1..12) optionally followed by attempt(1..9).
     to vc_snapshot_rest_valid(value)
         if not is_text(value) or value is "" then
+            give back no
+        end
+        if length(value) > 38 then
             give back no
         end
         set vsrv_parts to text.split(value, "-")
@@ -6881,7 +8935,7 @@ module VectorCanvas
         give back yes
     end
 
-    to vc_snapshot_entries_anchored(anchor, prefix, parent)
+    to vc_snapshot_entries_scanned(anchor, prefix, parent, with_identity)
         if vc_is_blank_text(prefix) or not is_text(parent) then
             give back {ok: no, entries: [], error: "invalid snapshot selector"}
         end
@@ -6907,8 +8961,15 @@ module VectorCanvas
                     end
                     set sea_anchored_path to anchor.fd_path + "/" + sea_name
                     if vc_stat_is_regular(vc_path_lstat_safe(sea_anchored_path)) is yes then
-                        set sea_identity to vc_path_identity(sea_anchored_path, no)
-                        if sea_identity is not "" then
+                        set sea_identity to ""
+                        set sea_id_ok to yes
+                        if with_identity is yes then
+                            set sea_identity to vc_path_identity(sea_anchored_path, no)
+                            if sea_identity is "" then
+                                set sea_id_ok to no
+                            end
+                        end
+                        if sea_id_ok is yes then
                             set sea_sort_key to pad_left_text(sea_seconds, 15, "0") + "-" + pad_left_text(sea_nanos, 12, "0") + "-" + pad_left_text(sea_attempt, 9, "0")
                             set sea_entry to {
                                 path: vc_join_child(parent, sea_name),
@@ -6944,6 +9005,10 @@ module VectorCanvas
         give back {ok: yes, entries: sea_sorted, error: ""}
     end
 
+    to vc_snapshot_entries_anchored(anchor, prefix, parent)
+        return vc_snapshot_entries_scanned(anchor, prefix, parent, yes)
+    end
+
     to list_snapshots(value)
         if vc_is_blank_text(value) then
             give back []
@@ -6957,7 +9022,7 @@ module VectorCanvas
         if lsn_anchor.ok is no then
             give back []
         end
-        set lsn_result to vc_snapshot_entries_anchored(lsn_anchor, lsn_base, lsn_parent)
+        set lsn_result to vc_snapshot_entries_scanned(lsn_anchor, lsn_base, lsn_parent, no)
         vc_close_handle_quiet(lsn_anchor.handle)
         if lsn_result.ok is no then
             give back []
@@ -7076,7 +9141,7 @@ module VectorCanvas
         if prn_anchor_public.ok is no then
             give back {removed: 0, skipped: 0}
         end
-        set prn_entries_public to vc_snapshot_entries_anchored(prn_anchor_public, prn_prefix_public, prn_parent_public)
+        set prn_entries_public to vc_snapshot_entries_scanned(prn_anchor_public, prn_prefix_public, prn_parent_public, no)
         if prn_entries_public.ok is no then
             vc_close_handle_quiet(prn_anchor_public.handle)
             give back {removed: 0, skipped: 0}
@@ -7159,26 +9224,42 @@ module VectorCanvas
     // that belong to this diagram. Accepts an exact path, a basename, an
     // integer index (oldest first), or the words "latest"/"newest"/"oldest".
     to vc_select_snapshot_entry(entries, requested)
-        if not is_list(entries) or length(entries) is 0 then
+        if not is_list(entries) then
+            give back nothing
+        end
+        if length(entries) is 0 then
+            give back nothing
+        end
+        set sse_valid to []
+        for each sse_candidate in entries
+            if is_record(sse_candidate) is yes then
+                if is_text(sse_candidate.path) is yes then
+                    if sse_candidate.path is not "" then
+                        set sse_valid to push(sse_valid, sse_candidate)
+                    end
+                end
+            end
+        end
+        if length(sse_valid) is 0 then
             give back nothing
         end
         set sse_want to trim(to_text(requested))
         set sse_lower to lowercase(sse_want)
         if sse_lower is "latest" or sse_lower is "newest" then
-            give back entries[length(entries) - 1]
+            give back sse_valid[length(sse_valid) - 1]
         end
         if sse_lower is "oldest" then
-            give back entries[0]
+            give back sse_valid[0]
         end
-        for each sse_entry in entries
+        for each sse_entry in sse_valid
             if sse_entry.path is sse_want or snapshot_basename(sse_entry.path) is sse_want or vc_same_path(sse_entry.path, sse_want) is yes then
                 give back sse_entry
             end
         end
         if is_integer_text(sse_want) is yes then
             set sse_index to to_int_or(sse_want, 0)
-            if sse_index >= 0 and sse_index < length(entries) then
-                give back entries[sse_index]
+            if sse_index >= 0 and sse_index < length(sse_valid) then
+                give back sse_valid[sse_index]
             end
         end
         give back nothing
@@ -7197,7 +9278,7 @@ module VectorCanvas
         if rsp_anchor.ok is no then
             give back {ok: no, entry: nothing, path: "", anchor: nothing}
         end
-        set rsp_entries to vc_snapshot_entries_anchored(rsp_anchor, rsp_base, rsp_parent)
+        set rsp_entries to vc_snapshot_entries_scanned(rsp_anchor, rsp_base, rsp_parent, no)
         if rsp_entries.ok is no then
             vc_close_handle_quiet(rsp_anchor.handle)
             give back {ok: no, entry: nothing, path: "", anchor: nothing}
@@ -7207,6 +9288,28 @@ module VectorCanvas
             vc_close_handle_quiet(rsp_anchor.handle)
             give back {ok: no, entry: nothing, path: "", anchor: nothing}
         end
+        // Compute the inode identity only for the selected snapshot instead of
+        // pinning every candidate during listing.
+        if vc_dir_anchor_valid(rsp_anchor) is no then
+            vc_close_handle_quiet(rsp_anchor.handle)
+            give back {ok: no, entry: nothing, path: "", anchor: nothing}
+        end
+        set rsp_identity to vc_path_identity(rsp_entry.anchored, no)
+        if rsp_identity is "" then
+            vc_close_handle_quiet(rsp_anchor.handle)
+            give back {ok: no, entry: nothing, path: "", anchor: nothing}
+        end
+        set rsp_entry to {
+            path: rsp_entry.path,
+            leaf: rsp_entry.leaf,
+            anchored: rsp_entry.anchored,
+            identity: rsp_identity,
+            rest: rsp_entry.rest,
+            seconds: rsp_entry.seconds,
+            nanos: rsp_entry.nanos,
+            attempt: rsp_entry.attempt,
+            sort_key: rsp_entry.sort_key
+        }
         give back {ok: yes, entry: rsp_entry, path: rsp_entry.path, anchor: rsp_anchor}
     end
 
@@ -7224,7 +9327,10 @@ module VectorCanvas
         if vc_dir_anchor_valid(anchor) is no then
             give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: pinned snapshot directory changed", warnings: []}
         end
-        if not is_record(entry) or not is_text(entry.leaf) or entry.leaf is "" or not is_text(entry.identity) or entry.identity is "" then
+        if not is_record(entry) then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: invalid snapshot entry", warnings: []}
+        end
+        if not is_text(entry.leaf) or entry.leaf is "" or not is_text(entry.identity) or entry.identity is "" then
             give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: invalid snapshot entry", warnings: []}
         end
         set vse_anchored to anchor.fd_path + "/" + entry.leaf
@@ -7279,6 +9385,9 @@ module VectorCanvas
         end
         if vc_path_is_directory(value) is yes then
             give back {ok: no, path: "", backup: "", error: "cannot restore snapshot: path is a directory", warnings: []}
+        end
+        if vc_path_is_special_device(value) is yes then
+            give back {ok: no, path: "", backup: "", error: "cannot restore snapshot: path is not a regular file", warnings: []}
         end
         if vc_is_blank_text(requested) then
             give back {ok: no, path: "", backup: "", error: "no snapshot selector given", warnings: []}
@@ -7349,21 +9458,9 @@ module VectorCanvas
         // and deletions relative to that pinned descriptor.
         set gco_anchor_public to vc_pin_dir_fd(gco_parent_public)
         if gco_anchor_public.ok is no then
-            // Pin failed: never enumerate or delete through the untrusted path,
-            // but report candidate names as kept for caller compatibility.
-            set gco_fallback_kept to 0
-            set gco_fallback_listing to vc_directory_names_bounded(gco_parent_public, MAX_DIRECTORY_ENTRIES)
-            if gco_fallback_listing.ok is yes then
-                for each gco_fallback_name in gco_fallback_listing.names
-                    if is_text(gco_fallback_name) and starts_with(gco_fallback_name, gco_prefix_public) then
-                        set gco_fallback_rest to text.slice(gco_fallback_name, length(gco_prefix_public), length(gco_fallback_name) - length(gco_prefix_public))
-                        if regex.is_match(gco_fallback_rest, "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9]+)?$") then
-                            set gco_fallback_kept to gco_fallback_kept + 1
-                        end
-                    end
-                end
-            end
-            give back {ok: no, removed: 0, kept: gco_fallback_kept, inspected: gco_fallback_kept, error: "cannot scan orphan directory " + vc_cli_diagnostic(gco_parent_public) + ": cannot pin directory"}
+            // Pin failed: never enumerate or delete through the untrusted
+            // public path. Report no candidates as inspected or removed.
+            give back {ok: no, removed: 0, kept: 0, inspected: 0, error: "cannot scan orphan directory " + vc_cli_diagnostic(gco_parent_public) + ": cannot pin directory"}
         end
         set gco_listing_public to vc_directory_names_anchored(gco_anchor_public, MAX_DIRECTORY_ENTRIES)
         if gco_listing_public.ok is no then
@@ -7471,13 +9568,12 @@ module VectorCanvas
         give back public_path
     end
 
-    // Move an unreadable pinned source to a destination that we exclusively
-    // claimed first. The placeholder is created with O_EXCL (so a concurrent
-    // destination is never overwritten), authenticated by content and inode
-    // identity, and rechecked immediately before the rename; the rename only
-    // replaces our own placeholder. If the destination was claimed by a third
-    // party in the tiny check-to-rename window, post-rename identity checks
-    // still fail closed instead of ever deleting or reporting a foreign file.
+    // Move an unreadable pinned source onto a caller-supplied fresh absent
+    // sibling. No reservation placeholder is created or overwritten: the
+    // destination must be absent before the move and is verified to name the
+    // pinned source inode afterwards. Callers generate the destination leaf
+    // with a 128-bit CSPRNG suffix so a third party cannot preclaim it; core
+    // still lacks a true no-replace rename primitive (VC-004/VC-009).
     to vc_rename_over_owned_placeholder(source_anchored, dest_anchored, source_fd_path)
         if not is_text(source_anchored) or source_anchored is "" or not is_text(dest_anchored) or dest_anchored is "" then
             give back no
@@ -7485,35 +9581,10 @@ module VectorCanvas
         if not is_text(source_fd_path) or source_fd_path is "" then
             give back no
         end
-        if vc_path_lstat_safe(source_anchored) is nothing then
+        if vc_stat_is_regular(vc_path_lstat_safe(source_anchored)) is no then
             give back no
         end
         if vc_path_lstat_safe(dest_anchored) is not nothing then
-            give back no
-        end
-        set vrp_secret to vc_secure_token()
-        if vc_secure_token_valid(vrp_secret) is no then
-            give back no
-        end
-        set vrp_token to "vc-placeholder:" + to_text(current_pid()) + ":" + vrp_secret
-        set vrp_created to no
-        try
-            if files.create_exclusive(dest_anchored, vrp_token) is yes then
-                set vrp_created to yes
-            end
-        catch vrp_create_error
-            set vrp_created to no
-        end
-        if vrp_created is no then
-            give back no
-        end
-        if vc_verify_anchored_text(dest_anchored, vrp_token) is no then
-            vc_remove_owned_anchored_text(dest_anchored, vrp_token)
-            give back no
-        end
-        set vrp_placeholder_identity to vc_path_identity(dest_anchored, no)
-        if vrp_placeholder_identity is "" then
-            vc_remove_owned_anchored_text(dest_anchored, vrp_token)
             give back no
         end
         set vrp_source_same to no
@@ -7525,10 +9596,6 @@ module VectorCanvas
             set vrp_source_same to no
         end
         if vrp_source_same is no then
-            vc_remove_owned_anchored_text(dest_anchored, vrp_token)
-            give back no
-        end
-        if vc_verify_anchored_text(dest_anchored, vrp_token) is no or vc_path_identity(dest_anchored, no) is not vrp_placeholder_identity then
             give back no
         end
         set vrp_renamed to no
@@ -7539,13 +9606,9 @@ module VectorCanvas
             set vrp_renamed to no
         end
         if vrp_renamed is no then
-            if vc_path_identity(dest_anchored, no) is vrp_placeholder_identity then
-                vc_remove_owned_anchored_text(dest_anchored, vrp_token)
-            end
             give back no
         end
-        set vrp_dest_stat to vc_path_lstat_safe(dest_anchored)
-        if vc_stat_is_regular(vrp_dest_stat) is no then
+        if vc_stat_is_regular(vc_path_lstat_safe(dest_anchored)) is no then
             give back no
         end
         set vrp_moved_same to no
@@ -7563,13 +9626,31 @@ module VectorCanvas
     end
 
     to vc_quarantine_from_source(path, source)
-        if not is_record(source) or source.ok is not yes then
+        if not is_record(source) then
+            give back ""
+        end
+        if source.ok is not yes then
             give back ""
         end
         if source.anchor is nothing or source.pinned is nothing then
             give back ""
         end
+        if not is_record(source.anchor) then
+            give back ""
+        end
+        if not is_record(source.pinned) then
+            give back ""
+        end
         if source.pinned.ok is not yes or source.anchor.ok is not yes then
+            give back ""
+        end
+        if not is_text(source.leaf) or source.leaf is "" or not is_text(source.parent_real) or source.parent_real is "" or not is_text(source.anchored) or source.anchored is "" then
+            give back ""
+        end
+        if source.read_ok is not yes and source.read_ok is not no then
+            give back ""
+        end
+        if source.read_ok is yes and not is_text(source.text) then
             give back ""
         end
         set qds_leaf to source.leaf
@@ -7877,11 +9958,14 @@ module VectorCanvas
     // Verify that a live PID really belongs to a vector_canvas writer instead
     // of trusting any unrelated long-lived daemon that a forged lock names.
     to vc_app_path_matches(value)
-        if not is_text(value) or value is "" then
+        if vc_path_is_bounded(value) is no then
             give back no
         end
-        set vap_lower to lowercase(to_text(path.normalize(value)))
-        set vap_parts to text.split(vap_lower, "/")
+        set vap_norm to vc_normalize_path_bounded(value)
+        if vap_norm is "" then
+            give back no
+        end
+        set vap_parts to text.split(vap_norm, "/")
         set vap_i to 0
         while vap_i < length(vap_parts) - 1
             if vap_parts[vap_i] is "apps" and vap_parts[vap_i + 1] is "vector_canvas" then
@@ -8079,7 +10163,7 @@ module VectorCanvas
         end
         set vpw_cwd to ""
         try
-            set vpw_cwd to lowercase(to_text(path.readlink(vc_proc_file(root, to_text(vpw_pid) + "/cwd"))))
+            set vpw_cwd to to_text(path.readlink(vc_proc_file(root, to_text(vpw_pid) + "/cwd")))
         catch vpw_cwd_error
             set vpw_cwd to ""
         end
@@ -8094,9 +10178,9 @@ module VectorCanvas
         for each vpw_arg in vpw_args
             set vpw_cand to ""
             if starts_with(vpw_arg, "/") is yes then
-                set vpw_cand to to_text(path.normalize(vpw_arg))
+                set vpw_cand to vc_normalize_path_bounded(vpw_arg)
             else if vpw_cwd_real is not "" then
-                set vpw_cand to to_text(path.normalize(vpw_cwd_real + "/" + vpw_arg))
+                set vpw_cand to vc_normalize_path_bounded(vpw_cwd_real + "/" + vpw_arg)
             end
             if vpw_cand is not "" then
                 set vpw_cand_real to vc_realpath_safe(vpw_cand)
@@ -8110,6 +10194,21 @@ module VectorCanvas
                 end
             end
         end
+        // `rb test` with no explicit script path runs every discovered test
+        // from the canonical app root. Only accept the exact trusted app root
+        // cwd and the narrow interpreter `test` invocation shape; child
+        // directories and arbitrary argv are never accepted by this fallback.
+        if vpw_cwd_real is not "" and length(vpw_args) is 2 then
+            if vpw_args[1] is "test" then
+                set vpw_arg0_base to lowercase(vc_leaf_name(vpw_args[0]))
+                if vpw_arg0_base is "rb" or vpw_arg0_base is "redblue" then
+                    set vpw_cwd_root to vc_real_app_root(vpw_cwd_real)
+                    if vpw_cwd_root is not "" and vpw_cwd_real is vpw_cwd_root then
+                        give back yes
+                    end
+                end
+            end
+        end
         give back no
     end
 
@@ -8117,7 +10216,10 @@ module VectorCanvas
         if not is_text(value) or value is "" then
             give back ""
         end
-        set valp_norm to to_text(path.normalize(value))
+        set valp_norm to vc_normalize_path_bounded(value)
+        if valp_norm is "" then
+            give back ""
+        end
         if starts_with(valp_norm, "/") then
             give back valp_norm
         end
@@ -8136,6 +10238,9 @@ module VectorCanvas
         if not is_text(document) or trim(document) is "" then
             give back no
         end
+        if vc_path_is_bounded(document) is no then
+            give back no
+        end
         set vpm_pid to to_int_or(pid, 0)
         if vpm_pid <= 1 then
             give back no
@@ -8144,6 +10249,9 @@ module VectorCanvas
         try
             set vpm_cmd to to_text(files.read(vc_proc_file(root, to_text(vpm_pid) + "/cmdline")))
         catch vpm_read_error
+            give back no
+        end
+        if vc_text_exceeds_byte_limit(vpm_cmd, MAX_PROC_START_BYTES) is yes then
             give back no
         end
         set vpm_args to vc_cmdline_args(vpm_cmd)
@@ -8166,28 +10274,34 @@ module VectorCanvas
             set vpm_variants to push(vpm_variants, vpm_real)
         end
         if vpm_cwd_abs is not "" and starts_with(document, "/") is no then
-            set vpm_joined to to_text(path.normalize(vpm_cwd_abs + "/" + document))
-            set vpm_variants to push(vpm_variants, vpm_joined)
-            set vpm_joined_real to vc_realpath_safe(vpm_joined)
-            if vpm_joined_real is not "" then
-                set vpm_variants to push(vpm_variants, vpm_joined_real)
+            set vpm_joined to vc_normalize_path_bounded(vpm_cwd_abs + "/" + document)
+            if vpm_joined is not "" then
+                set vpm_variants to push(vpm_variants, vpm_joined)
+                set vpm_joined_real to vc_realpath_safe(vpm_joined)
+                if vpm_joined_real is not "" then
+                    set vpm_variants to push(vpm_variants, vpm_joined_real)
+                end
             end
         end
         for each vpm_arg in vpm_args
             set vpm_arg_variants to [vpm_arg]
             if starts_with(vpm_arg, "/") is yes then
-                set vpm_arg_norm to to_text(path.normalize(vpm_arg))
-                set vpm_arg_variants to push(vpm_arg_variants, vpm_arg_norm)
-                set vpm_arg_real to vc_realpath_safe(vpm_arg_norm)
-                if vpm_arg_real is not "" then
-                    set vpm_arg_variants to push(vpm_arg_variants, vpm_arg_real)
+                set vpm_arg_norm to vc_normalize_path_bounded(vpm_arg)
+                if vpm_arg_norm is not "" then
+                    set vpm_arg_variants to push(vpm_arg_variants, vpm_arg_norm)
+                    set vpm_arg_real to vc_realpath_safe(vpm_arg_norm)
+                    if vpm_arg_real is not "" then
+                        set vpm_arg_variants to push(vpm_arg_variants, vpm_arg_real)
+                    end
                 end
             else if vpm_cwd_abs is not "" then
-                set vpm_arg_joined to to_text(path.normalize(vpm_cwd_abs + "/" + vpm_arg))
-                set vpm_arg_variants to push(vpm_arg_variants, vpm_arg_joined)
-                set vpm_arg_real to vc_realpath_safe(vpm_arg_joined)
-                if vpm_arg_real is not "" then
-                    set vpm_arg_variants to push(vpm_arg_variants, vpm_arg_real)
+                set vpm_arg_joined to vc_normalize_path_bounded(vpm_cwd_abs + "/" + vpm_arg)
+                if vpm_arg_joined is not "" then
+                    set vpm_arg_variants to push(vpm_arg_variants, vpm_arg_joined)
+                    set vpm_arg_real to vc_realpath_safe(vpm_arg_joined)
+                    if vpm_arg_real is not "" then
+                        set vpm_arg_variants to push(vpm_arg_variants, vpm_arg_real)
+                    end
                 end
             end
             for each vpm_arg_variant in vpm_arg_variants
@@ -8286,7 +10400,10 @@ module VectorCanvas
         if not is_text(value) then
             give back ""
         end
-        set vldp_clean to to_text(path.normalize(value))
+        set vldp_clean to vc_normalize_path_bounded(value)
+        if vldp_clean is "" then
+            give back ""
+        end
         if text.ends_with(vldp_clean, LOCK_SUFFIX) and length(vldp_clean) > length(LOCK_SUFFIX) then
             give back text.slice(vldp_clean, 0, length(vldp_clean) - length(LOCK_SUFFIX))
         end
@@ -8309,17 +10426,77 @@ module VectorCanvas
     end
 
     to vc_make_lock_payload(pid, session, document)
+        // Bound and validate the document field before generating a payload:
+        // `nothing` keeps its historical textual form, while containers,
+        // records, malformed UTF-8, and oversized text fail closed.
+        set lp_doc to ""
+        if document is nothing then
+            set lp_doc to "nothing"
+        else
+            set lp_doc_conv to vc_text_bounded(document, MAX_PATH_CHARS)
+            if lp_doc_conv.ok is no or lp_doc_conv.truncated is yes then
+                give back nothing
+            end
+            set lp_doc to lp_doc_conv.text
+        end
         set lp_now to time.now().seconds
         set lp_nonce to vc_secure_token()
         if vc_secure_token_valid(lp_nonce) is no then
             // Fail closed: never emit a predictable placeholder nonce.
             give back nothing
         end
-        give back {pid: pid, session: session, epoch: lp_now, started_at: time.format(lp_now, "%Y-%m-%d %H:%M:%S"), app: APP_NAME, version: APP_VERSION, proc_start: vc_proc_start_token(pid, "/proc"), nonce: lp_nonce, document: to_text(document)}
+        give back {pid: pid, session: session, epoch: lp_now, started_at: time.format(lp_now, "%Y-%m-%d %H:%M:%S"), app: APP_NAME, version: APP_VERSION, proc_start: vc_proc_start_token(pid, "/proc"), nonce: lp_nonce, document: lp_doc}
     end
 
     to lock_payload(pid, session)
         give back vc_make_lock_payload(pid, session, "")
+    end
+
+    // Bounded iterative scan before handing attacker-controlled lock JSON to
+    // the recursive core parser. Reject excessive nesting so deep arrays or
+    // objects fail closed without risking parser stack exhaustion.
+    to vc_json_nesting_bounded(value, max_depth)
+        if not is_text(value) or is_finite_number(max_depth) is no then
+            give back no
+        end
+        set vjn_limit to floor(max_depth)
+        if vjn_limit < 1 then
+            give back no
+        end
+        set vjn_n to length(value)
+        set vjn_i to 0
+        set vjn_depth to 0
+        set vjn_in_string to no
+        set vjn_escaped to no
+        while vjn_i < vjn_n
+            set vjn_ch to text.slice(value, vjn_i, 1)
+            if vjn_in_string is yes then
+                if vjn_escaped is yes then
+                    set vjn_escaped to no
+                else if vjn_ch is "\\" then
+                    set vjn_escaped to yes
+                else if vjn_ch is "\"" then
+                    set vjn_in_string to no
+                end
+            else
+                if vjn_ch is "\"" then
+                    set vjn_in_string to yes
+                else if vjn_ch is "{" or vjn_ch is "[" then
+                    set vjn_depth to vjn_depth + 1
+                    if vjn_depth > vjn_limit then
+                        give back no
+                    end
+                else if vjn_ch is "}" or vjn_ch is "]" then
+                    if vjn_depth > 0 then
+                        set vjn_depth to vjn_depth - 1
+                    else
+                        give back no
+                    end
+                end
+            end
+            set vjn_i to vjn_i + 1
+        end
+        give back yes
     end
 
     to vc_parse_lock_text(raw)
@@ -8329,10 +10506,13 @@ module VectorCanvas
         if vc_text_exceeds_byte_limit(raw, MAX_LOCK_BYTES) is yes then
             give back {ok: no, owner: nothing, message: "lock payload is too large"}
         end
-        set plt_text to raw
+        set plt_text to trim(raw)
+        if vc_json_nesting_bounded(plt_text, MAX_LOCK_JSON_DEPTH) is no then
+            give back {ok: no, owner: nothing, message: "lock payload JSON is too deeply nested or malformed"}
+        end
         set plt_owner to nothing
         try
-            set plt_owner to json.parse(trim(plt_text))
+            set plt_owner to json.parse(plt_text)
         catch plt_error
             give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
         end
@@ -8401,7 +10581,7 @@ module VectorCanvas
             // token proves the PID was not recycled, its executable/cmdline is
             // actually a vector_canvas writer, and it is still alive.
             set los_start_now to vc_proc_start_token(los_pid, root)
-            if los_start_now is "" or los_start_now is not to_text(owner.proc_start) then
+            if los_start_now is "" or vc_constant_time_equals(los_start_now, to_text(owner.proc_start)) is no then
                 give back yes
             end
             if pid_alive(los_pid, root) is yes then
@@ -8505,7 +10685,7 @@ module VectorCanvas
         set vdr_matches to no
         if is_number(vdr_stat.size) and vdr_stat.size >= 0 and vdr_stat.size <= MAX_FILE_BYTES then
             set vdr_bounded to vc_read_pinned_file_status_checked(vdr_pin.fd_path, vdr_real, vdr_stat.size, vdr_pin.identity)
-            if vdr_bounded.ok is yes and vdr_bounded.text is token then
+            if vdr_bounded.ok is yes and vc_constant_time_equals(vdr_bounded.text, token) is yes then
                 set vdr_matches to yes
             end
         end
@@ -8540,8 +10720,60 @@ module VectorCanvas
         if vc_stat_is_regular(rsl_before_stat) is no then
             give back no
         end
+        set rsl_before_real to vc_realpath_safe(rsl_lock_anchored)
+        if rsl_before_real is "" then
+            give back no
+        end
+        set rsl_before_pin to vc_pin_file_fd(rsl_lock_anchored, rsl_before_real)
+        if rsl_before_pin.ok is no then
+            give back no
+        end
+        set rsl_doc_base to anchor.fd_path
+        if is_text(anchor.dir) and anchor.dir is not "" then
+            set rsl_doc_base to anchor.dir
+        end
+        set rsl_document to vc_lock_document_path(rsl_doc_base + "/" + leaf)
+        // Validate the owner and capture the exact pinned bytes before
+        // detaching. A live owner is never moved, so no lockless window is
+        // opened for it. Corrupt/oversized-in-parse payloads are stale, but
+        // still require a readable bounded payload so post-rename identity can
+        // be compared byte-for-byte.
+        set rsl_before_raw to ""
+        set rsl_before_ok to no
+        set rsl_before_stale to no
+        if is_finite_number(rsl_before_stat.size) and rsl_before_stat.size >= 0 and rsl_before_stat.size <= MAX_FILE_BYTES then
+            set rsl_before_read to vc_read_pinned_file_status_checked(rsl_before_pin.fd_path, rsl_before_real, rsl_before_stat.size, rsl_before_pin.identity)
+            if rsl_before_read.ok is yes then
+                set rsl_before_raw to rsl_before_read.text
+                set rsl_before_ok to yes
+                set rsl_before_parsed to vc_parse_lock_text(rsl_before_raw)
+                if rsl_before_parsed.ok is no then
+                    set rsl_before_stale to yes
+                else if vc_lock_owner_stale_for(rsl_before_parsed.owner, root, rsl_document) is yes then
+                    set rsl_before_stale to yes
+                end
+            end
+        end
+        if rsl_before_ok is no or rsl_before_stale is no then
+            vc_close_handle_quiet(rsl_before_pin.handle)
+            give back no
+        end
+        // Confirm the path still names the pinned inode until the rename.
+        set rsl_pre_same to no
+        try
+            if path.same_file(rsl_before_pin.fd_path, rsl_lock_anchored) is yes then
+                set rsl_pre_same to yes
+            end
+        catch rsl_pre_same_error
+            set rsl_pre_same to no
+        end
+        if rsl_pre_same is no then
+            vc_close_handle_quiet(rsl_before_pin.handle)
+            give back no
+        end
         set rsl_tomb_anchored to vc_unique_anchored_sibling(rsl_lock_anchored, ".stale")
         if rsl_tomb_anchored is "" then
+            vc_close_handle_quiet(rsl_before_pin.handle)
             give back no
         end
         try
@@ -8549,39 +10781,58 @@ module VectorCanvas
         catch rsl_rename_error
             // Never delete a path we did not move; a concurrent owner may
             // have won the absent-name race.
+            vc_close_handle_quiet(rsl_before_pin.handle)
             give back no
         end
-        if vc_stat_is_regular(vc_path_lstat_safe(rsl_tomb_anchored)) is no then
+        set rsl_tomb_stat to vc_path_lstat_safe(rsl_tomb_anchored)
+        if vc_stat_is_regular(rsl_tomb_stat) is no then
             if vc_path_lstat_safe(rsl_lock_anchored) is nothing then
                 vc_restore_no_replace(rsl_tomb_anchored, rsl_lock_anchored)
             end
+            vc_close_handle_quiet(rsl_before_pin.handle)
             give back no
         end
-        set rsl_detached to read_lock_anchored(rsl_tomb_anchored)
-        set rsl_owner_live to no
-        set rsl_doc_base to anchor.fd_path
-        if is_text(anchor.dir) and anchor.dir is not "" then
-            set rsl_doc_base to anchor.dir
+        // Fail closed unless the detached entry is the exact pinned inode and
+        // the exact pre-rename payload. If not, put it back without clobbering
+        // any fresh lock that appeared in the gap.
+        set rsl_tomb_same to no
+        try
+            if path.same_file(rsl_before_pin.fd_path, rsl_tomb_anchored) is yes then
+                set rsl_tomb_same to yes
+            end
+        catch rsl_tomb_same_error
+            set rsl_tomb_same to no
         end
-        set rsl_document to vc_lock_document_path(rsl_doc_base + "/" + leaf)
-        if rsl_detached.ok is yes then
-            if vc_lock_owner_stale_for(rsl_detached.owner, root, rsl_document) is no then
+        set rsl_tomb_read to vc_read_anchored_regular(rsl_tomb_anchored)
+        if rsl_tomb_same is no or rsl_tomb_read.ok is no or rsl_tomb_read.text is not rsl_before_raw then
+            if vc_path_lstat_safe(rsl_lock_anchored) is nothing then
+                vc_restore_no_replace(rsl_tomb_anchored, rsl_lock_anchored)
+            end
+            vc_close_handle_quiet(rsl_before_pin.handle)
+            give back no
+        end
+        set rsl_owner_live to no
+        set rsl_after_parsed to vc_parse_lock_text(rsl_tomb_read.text)
+        if rsl_after_parsed.ok is yes then
+            if vc_lock_owner_stale_for(rsl_after_parsed.owner, root, rsl_document) is no then
                 set rsl_owner_live to yes
             end
         end
         if rsl_owner_live is yes then
-            // A concurrent acquirer replaced the lock just before our rename;
-            // restore the live payload without overwrite so a fresh lock is
-            // never clobbered. If the original path was taken, keep the
-            // detached live payload intact rather than deleting it.
             if vc_path_lstat_safe(rsl_lock_anchored) is nothing then
                 vc_restore_no_replace(rsl_tomb_anchored, rsl_lock_anchored)
             end
+            vc_close_handle_quiet(rsl_before_pin.handle)
             give back no
         end
         if vc_remove_anchored_regular(rsl_tomb_anchored) is no then
+            if vc_path_lstat_safe(rsl_lock_anchored) is nothing then
+                vc_restore_no_replace(rsl_tomb_anchored, rsl_lock_anchored)
+            end
+            vc_close_handle_quiet(rsl_before_pin.handle)
             give back no
         end
+        vc_close_handle_quiet(rsl_before_pin.handle)
         give back yes
     end
 
@@ -8642,7 +10893,7 @@ module VectorCanvas
                         set al_owner_pid to to_int_or(al_current.owner.pid, 0)
                         if al_owner_pid > 0 then
                             if al_owner_pid is pid then
-                                if to_text(al_current.owner.session) is to_text(session) then
+                                if vc_constant_time_equals(to_text(al_current.owner.session), to_text(session)) is yes then
                                     set al_result to {ok: yes, acquired: yes, stale: no, owner: al_current.owner, message: ""}
                                     set al_done to yes
                                     set al_should_create to no
@@ -8679,8 +10930,15 @@ module VectorCanvas
                         set al_done to yes
                         set al_should_create to no
                     else
-                        vc_reclaim_stale_lock_anchored(al_anchor, al_leaf, root)
-                        if vc_path_lstat_safe(al_anchored) is not nothing then
+                        set al_reclaimed to vc_reclaim_stale_lock_anchored(al_anchor, al_leaf, root)
+                        if al_reclaimed is not yes then
+                            // Fail closed: a failed or ambiguous reclaim must
+                            // never be treated as an absent lock, or a live
+                            // owner could be joined by a second writer.
+                            set al_result to {ok: no, acquired: no, stale: al_stale, owner: nothing, message: "cannot safely reclaim stale lock " + vc_cli_diagnostic(path)}
+                            set al_done to yes
+                            set al_should_create to no
+                        else if vc_path_lstat_safe(al_anchored) is not nothing then
                             set al_result to {ok: no, acquired: no, stale: al_stale, owner: nothing, message: "cannot reclaim stale lock " + vc_cli_diagnostic(path)}
                             set al_done to yes
                             set al_should_create to no
@@ -8723,17 +10981,17 @@ module VectorCanvas
                         if al_verify.ok is no then
                             set al_result to {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "lock " + vc_cli_diagnostic(path) + " could not be verified after writing"}
                             set al_done to yes
-                        else if to_text(al_verify.owner.session) is not to_text(session) or to_int_or(al_verify.owner.pid, 0) is not pid then
+                        else if vc_constant_time_equals(to_text(al_verify.owner.session), to_text(session)) is no or to_int_or(al_verify.owner.pid, 0) is not pid then
                             set al_result to {ok: no, acquired: no, stale: al_stale, owner: al_verify.owner, message: "lock " + vc_cli_diagnostic(path) + " was taken by another process while acquiring it"}
                             set al_done to yes
-                        else if is_text(al_payload.nonce) and to_text(al_verify.owner.nonce) is not to_text(al_payload.nonce) then
+                        else if is_text(al_payload.nonce) and vc_constant_time_equals(to_text(al_verify.owner.nonce), to_text(al_payload.nonce)) is no then
                             set al_result to {ok: no, acquired: no, stale: al_stale, owner: al_verify.owner, message: "lock " + vc_cli_diagnostic(path) + " was replaced while acquiring it"}
                             set al_done to yes
                         else if vc_real_parent_safe(path) is not al_parent or vc_realpath_safe(al_anchor.fd_path) is not al_parent then
                             set al_recheck_lock to read_lock_anchored(al_anchored)
                             if al_recheck_lock.ok is yes then
                                 set al_check_owner to al_recheck_lock.owner
-                                if to_text(al_check_owner.session) is to_text(session) and to_int_or(al_check_owner.pid, 0) is pid then
+                                if vc_constant_time_equals(to_text(al_check_owner.session), to_text(session)) is yes and to_int_or(al_check_owner.pid, 0) is pid then
                                     vc_remove_anchored_regular(al_anchored)
                                 end
                             end
@@ -8797,7 +11055,7 @@ module VectorCanvas
                 give back {ok: no, message: "lock is owned by pid " + to_text(rel_owner_pid)}
             end
             if session is not nothing then
-                if to_text(rel_current.owner.session) is not to_text(session) then
+                if vc_constant_time_equals(to_text(rel_current.owner.session), to_text(session)) is no then
                     vc_close_handle_quiet(rel_anchor.handle)
                     give back {ok: no, message: "lock is owned by another session (pid " + to_text(rel_owner_pid) + ")"}
                 end
@@ -8822,7 +11080,7 @@ module VectorCanvas
                 give back {ok: no, message: "cannot verify lock owner before release: " + rel_verify.message}
             end
             set rel_verify_pid to to_int_or(rel_verify.owner.pid, 0)
-            if to_text(rel_verify.owner.session) is not to_text(rel_current.owner.session) or rel_verify_pid is not to_int_or(rel_current.owner.pid, 0) then
+            if vc_constant_time_equals(to_text(rel_verify.owner.session), to_text(rel_current.owner.session)) is no or rel_verify_pid is not to_int_or(rel_current.owner.pid, 0) then
                 vc_close_handle_quiet(rel_anchor.handle)
                 give back {ok: no, message: "lock owner changed before release"}
             end
@@ -8861,7 +11119,7 @@ module VectorCanvas
         set rel_detached to read_lock_anchored(rel_detach_anchored)
         set rel_matches to no
         if rel_current.ok is yes then
-            if rel_detached.ok is yes and to_text(rel_detached.owner.session) is to_text(rel_current.owner.session) and to_int_or(rel_detached.owner.pid, 0) is to_int_or(rel_current.owner.pid, 0) and to_text(rel_detached.owner.epoch) is to_text(rel_current.owner.epoch) then
+            if rel_detached.ok is yes and vc_constant_time_equals(to_text(rel_detached.owner.session), to_text(rel_current.owner.session)) is yes and to_int_or(rel_detached.owner.pid, 0) is to_int_or(rel_current.owner.pid, 0) and vc_constant_time_equals(to_text(rel_detached.owner.epoch), to_text(rel_current.owner.epoch)) is yes then
                 set rel_matches to yes
                 set rel_cur_nonce to ""
                 if is_text(rel_current.owner.nonce) then
@@ -8871,7 +11129,7 @@ module VectorCanvas
                 if is_text(rel_detached.owner.nonce) then
                     set rel_det_nonce to rel_detached.owner.nonce
                 end
-                if rel_cur_nonce is not rel_det_nonce then
+                if vc_constant_time_equals(rel_cur_nonce, rel_det_nonce) is no then
                     set rel_matches to no
                 end
                 set rel_cur_start to ""
@@ -8882,7 +11140,7 @@ module VectorCanvas
                 if is_text(rel_detached.owner.proc_start) then
                     set rel_det_start to rel_detached.owner.proc_start
                 end
-                if rel_cur_start is not rel_det_start then
+                if vc_constant_time_equals(rel_cur_start, rel_det_start) is no then
                     set rel_matches to no
                 end
             end
@@ -8892,7 +11150,7 @@ module VectorCanvas
             // same corrupt payload (not a fresh valid lock created in the gap).
             if rel_expected_raw_ok is yes and rel_detached.ok is no then
                 set rel_detached_raw_read to vc_read_anchored_regular(rel_detach_anchored)
-                if rel_detached_raw_read.ok is yes and rel_detached_raw_read.text is rel_expected_raw then
+                if rel_detached_raw_read.ok is yes and vc_constant_time_equals(rel_detached_raw_read.text, rel_expected_raw) is yes then
                     set rel_matches to yes
                 end
             end
@@ -9004,7 +11262,7 @@ module VectorCanvas
             give back "svg <diagram.txt> [out.svg] - write or print SVG"
         end
         if ch_name is "init" then
-            give back "init <diagram.txt> [title] - create a new diagram"
+            give back "init <diagram.txt> [--force] [title] - create a new diagram"
         end
         if ch_name is "add" then
             give back "add <diagram.txt> <label> <x> <y> - add a labelled box"
@@ -9103,7 +11361,7 @@ module VectorCanvas
             "Usage:",
             "  rb run src/main.rb render <diagram.txt>",
             "  rb run src/main.rb svg <diagram.txt> [out.svg]",
-            "  rb run src/main.rb init <diagram.txt> [title]",
+            "  rb run src/main.rb init <diagram.txt> [--force] [title]",
             "  rb run src/main.rb add <diagram.txt> <label> <x> <y>",
             "  rb run src/main.rb move <diagram.txt> <id> <x> <y>",
             "  rb run src/main.rb resize <diagram.txt> <id> <width> <height>",
@@ -9227,13 +11485,36 @@ module VectorCanvas
             if length(f54_arguments) < 2 then
                 give back error_result("init needs a file path.")
             end
-            set f54_title to "Untitled"
-            if length(f54_arguments) > 2 then
-                set f54_title to join_range(f54_arguments, 2, length(f54_arguments))
+            set f54_force to no
+            set f54_title_start to 2
+            if length(f54_arguments) > 2 and f54_arguments[2] is "--force" then
+                set f54_force to yes
+                set f54_title_start to 3
             end
-            set f54_saved to save_document(f54_arguments[1], new_document(f54_title))
-            if f54_saved.ok is no then
-                give back error_result(f54_saved.error)
+            set f54_title to "Untitled"
+            if length(f54_arguments) > f54_title_start then
+                set f54_title to join_range(f54_arguments, f54_title_start, length(f54_arguments))
+            end
+            set f54_new_doc to new_document(f54_title)
+            if f54_force is yes then
+                set f54_saved to save_document(f54_arguments[1], f54_new_doc)
+                if f54_saved.ok is no then
+                    give back error_result(f54_saved.error)
+                end
+                give back ok_result("Created " + f54_arguments[1])
+            end
+            // Never destroy an existing diagram without explicit --force:
+            // create the initial file exclusively and fail closed on conflict.
+            set f54_new_text to serialize(f54_new_doc)
+            if f54_new_text is "" then
+                give back error_result("cannot write " + vc_cli_diagnostic(f54_arguments[1]) + ": serialized diagram is too large")
+            end
+            set f54_exclusive to vc_write_text_exclusive(f54_arguments[1], f54_new_text)
+            if f54_exclusive.ok is no then
+                if f54_exclusive.conflict is yes then
+                    give back error_result("refusing to overwrite existing diagram: " + vc_cli_diagnostic(f54_arguments[1]) + " (use --force to replace)")
+                end
+                give back error_result(f54_exclusive.error)
             end
             give back ok_result("Created " + f54_arguments[1])
         end
@@ -9686,7 +11967,11 @@ module VectorCanvas
             if f54_fp.ok is no then
                 give back error_result(f54_fp.error)
             end
-            set f54_fp_line to "fingerprint " + document_digest(f54_fp.doc) + " nodes " + to_text(length(f54_fp.doc.nodes)) + " edges " + to_text(length(f54_fp.doc.edges))
+            set f54_fp_digest to document_digest(f54_fp.doc)
+            if f54_fp_digest is "" then
+                give back error_result("cannot fingerprint " + vc_cli_diagnostic(f54_arguments[1]) + ": serialized diagram is too large")
+            end
+            set f54_fp_line to "fingerprint " + f54_fp_digest + " nodes " + to_text(length(f54_fp.doc.nodes)) + " edges " + to_text(length(f54_fp.doc.edges))
             set f54_report to ok_result(f54_fp_line)
             set f54_report.warnings to f54_fp.warnings
             give back f54_report
@@ -9832,7 +12117,7 @@ module VectorCanvas
         end
         set rv_warnings to []
         set rv_probe_source to yes
-        if rv_command is "copy" or rv_command is "recover" or rv_command is "restore" or rv_command is "backup" or rv_command is "snapshot" or rv_command is "gc" then
+        if rv_command is "init" or rv_command is "copy" or rv_command is "recover" or rv_command is "restore" or rv_command is "backup" or rv_command is "snapshot" or rv_command is "gc" then
             set rv_probe_source to no
         end
         set rv_result to {ok: no, output: "", error: "", warnings: []}
@@ -9848,20 +12133,24 @@ module VectorCanvas
                             set rv_probe to {ok: no, kind: "parse", doc: new_document("Untitled"), error: "Cannot read diagram: no valid title, node, or edge lines", warnings: rv_probe.warnings}
                         end
                     end
-                    if rv_probe.ok is no and rv_probe.kind is "parse" then
+                    // svg treats its input as read-only: the output path is the
+                    // only locked target, so never quarantine or rewrite the
+                    // input during probing. A corrupt input is refused by the
+                    // svg command itself instead of being recovered here.
+                    if rv_probe.ok is no and rv_probe.kind is "parse" and rv_command is not "svg" then
                         set rv_recovery to load_or_recover_document(rv_path)
                         if rv_recovery.ok is no then
-                            set rv_result to error_result(rv_recovery.message)
+                            set rv_result to error_result(vc_cli_line(rv_recovery.message))
                             set rv_probe_failed to yes
                         else
                             set rv_advisory to "Recovered from a corrupt diagram."
                             if rv_recovery.quarantine is not "" then
-                                set rv_advisory to rv_advisory + " Backup saved to " + rv_recovery.quarantine + "."
+                                set rv_advisory to rv_advisory + " Backup saved to " + vc_cli_line(rv_recovery.quarantine) + "."
                             end
                             if rv_recovery.source is "backup" then
-                                set rv_advisory to rv_advisory + " Restored from " + rv_recovery.backup + "."
+                                set rv_advisory to rv_advisory + " Restored from " + vc_cli_line(rv_recovery.backup) + "."
                             end
-                            set rv_warnings to push(rv_warnings, rv_advisory)
+                            set rv_warnings to push(rv_warnings, vc_cli_line(rv_advisory))
                         end
                     end
                     if rv_probe_failed is no and rv_probe.ok is yes then
@@ -9878,25 +12167,29 @@ module VectorCanvas
             try
                 set rv_released to release_lock(rv_lock_path, rv_pid, rv_session)
                 if rv_released.ok is no then
-                    set rv_release_warning to rv_released.message
+                    set rv_release_warning to vc_cli_line(rv_released.message)
                 end
             catch rv_release_error of Error rv_release_problem
-                set rv_release_warning to "Unexpected failure releasing lock: " + to_text(rv_release_problem.message)
+                set rv_release_warning to vc_cli_line("Unexpected failure releasing lock: " + to_text(rv_release_problem.message))
             end
         end
         if rv_release_warning is not "" then
-            set rv_warnings to push(rv_warnings, rv_release_warning)
+            set rv_warnings to push(rv_warnings, vc_cli_line(rv_release_warning))
         end
-        set rv_result.warnings to chain(rv_warnings, rv_result.warnings)
+        set rv_warnings_clean to []
+        for each rv_warning in rv_warnings
+            set rv_warnings_clean to push(rv_warnings_clean, vc_cli_line(rv_warning))
+        end
+        set rv_result.warnings to chain(rv_warnings_clean, rv_result.warnings)
         give back rv_result
     end
 
     to main(f55_arguments)
         set f55_result to run(f55_arguments)
         if f55_result.ok is no then
-            console.error("Error: " + f55_result.error)
+            console.error("Error: " + vc_cli_line(f55_result.error))
             for each f55_warning in f55_result.warnings
-                console.error("Warning: " + f55_warning)
+                console.error("Warning: " + vc_cli_line(f55_warning))
             end
             give back nothing
         end
@@ -9904,7 +12197,7 @@ module VectorCanvas
             say f55_result.output
         end
         for each f55_warning in f55_result.warnings
-            console.error("Warning: " + f55_warning)
+            console.error("Warning: " + vc_cli_line(f55_warning))
         end
         give back nothing
     end

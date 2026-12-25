@@ -13,7 +13,8 @@ edited by the vector_canvas slice.
 | VC-005 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | No directory-creation API is exposed. Diagram, backup, lock, and quarantine paths must have existing parent directories; a missing parent makes the atomic write and lock acquisition fail with a descriptive error instead of creating nested folders. |
 | VC-006 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | `path.lstat` supplies kind/size/is-symlink metadata, so `load_document` rejects oversized files before reading and revalidates size/kind/realpath after reading; labels, node dimensions, coordinates, and rendered canvas cells are also bounded. Core still exposes no streaming or byte-limited read API, so `files.read` materializes the whole file before the post-read cap can reject a file that grew or was swapped after the lstat pre-check. |
 | VC-007 | [BLOCKED_BY_CORE] | vector_canvas / stdlib process | No portable process-id or process-liveness API is exposed. `current_pid` reads Linux `/proc/self/stat` and returns `0` when `/proc` is unavailable, while lock staleness probes `/proc/<pid>`; on non-Linux hosts or restricted containers the lock degrades to a best-effort file and logs a warning instead of proving ownership. |
-| VC-008 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | `path.list` returns a fully materialized directory name list with no streaming iterator or pagination. Snapshot and orphan scans now keep only a bounded candidate window in memory before sorting and compact during iteration, but the core list call itself still enumerates every directory entry before the loop can apply the cap. |
+| VC-008 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | `path.list` returns a fully materialized directory name list with no streaming iterator or pagination. Before listing, `vc_directory_names_bounded` rejects missing/non-directory targets, caller-controlled symlink directories, and directories whose reported `lstat.size` metadata already exceeds `MAX_DIRECTORY_METADATA_BYTES` (ext4/XFS-style filesystems), and snapshot/orphan scans keep only a bounded candidate window in memory before sorting and compacting during iteration. On filesystems that do not report meaningful directory sizes, the core list call can still materialize every entry before the post-list cap runs. |
+| VC-009 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | Core exposes no no-replace/exchange rename (`renameat2(RENAME_NOREPLACE)` or equivalent). Atomic rollback now removes only owned bytes and recreates previous content with `files.create_exclusive` (no overwrite-capable rename), and quarantine copies readable sources into an exclusive destination; remaining detach/quarantine moves target fresh 128-bit sibling names with no pre-created placeholder, but a hostile directory watcher can still race a preclaim between the absence check and `files.rename` because the rename itself is overwrite-capable. |
 
 Slice 2 hardening did not require new core features: atomic temporary-file
 writes, `.bak` backups, corrupt-file quarantine and restore, a two-pass parser
@@ -150,3 +151,55 @@ mismatched pinned descriptors during anchored removal, and PID-suffixed lock
 paths. Atomic no-replace rename, descriptor-relative unlink, and no-follow
 open remain impossible with the current core surface and are tracked as
 `[BLOCKED_BY_CORE]` in the shared ledger (VC-001 through VC-008).
+
+
+The slice 27 resumed review pass removed the public atomic-write fault
+injection hooks from production code, rewrote atomic-write rollback to avoid
+overwrite-capable renames (owned bytes are removed via the pinned detach path
+and previous content is recreated with exclusive create), removed quarantine's
+verified placeholder rename in favor of moving an unreadable source onto a
+fresh CSPRNG-named absent sibling, bounded the public `strip_control_chars` /
+`escape_xml` helpers by character and UTF-8 byte caps, added a fail-closed
+directory preflight before `path.list`, fixed compile-order dependency of the
+anchor registry helpers, and added edge/failure tests for every previously
+untested exported helper plus the new caps and race refusal paths. Core still
+lacks no-replace rename (VC-004/VC-009) and streaming directory enumeration
+(VC-008), so the documented residual races and pre-materialization directory
+window remain `[BLOCKED_BY_CORE]`.
+
+The slice 28 resumed review pass tightened the directory preflight before
+`path.list`: caller-controlled symlinked directories are refused (only
+internal pinned `/proc/self/fd` anchors pass), and directories whose reported
+`lstat.size` already exceeds `MAX_DIRECTORY_METADATA_BYTES` fail closed before
+enumeration, with boundary tests for the metadata budget and symlink refusal.
+Filesystems that omit meaningful directory sizes still hit the documented
+VC-008 post-list cap.
+
+The slice 2 requeue hardening pass added fresh boundary and failure-path tests
+for numeric saturation, UTF-8 chunk boundaries and malformed byte sequences,
+display widths, hostile parse/round-trip input, graph topology, bucket-map and
+id allocation wrap, command canonicalization, directory/lock/path validation,
+and oversized or conflicting atomic writes. It also closed a pinned-parent
+descriptor leak in `write_text_atomic` when no temporary sibling can be
+allocated. No new core features were required; the existing VC-001 through
+VC-009 `[BLOCKED_BY_CORE]` entries still describe the residual OS-level limits.
+
+The slice 33 review pass closed the remaining TOCTOU and public-boundary
+gaps. `write_text_atomic` and `vc_write_text_exclusive` now validate bodies
+through `vc_text_bounded` before any `to_text` work (rejecting containers,
+records, and oversized text), and `vc_text_to_bytes_safe`, `vc_make_lock_payload`
+document fields, and `vc_lock_document_path` fail closed on non-text or
+oversized input while preserving the `nothing` document regression. All public
+normalization sites route through the bounded exception-isolated helper; no
+unguarded `path.normalize` call remains. Atomic staging re-verifies the mutable
+temp leaf against its pinned inode immediately before rename, and post-rename
+identity/content mismatches now recover through pin-aware cleanup that removes
+an attacker-swapped installed leaf and restores previous readable bytes.
+`vc_restore_no_replace` cleans up only verified owned destination bytes on
+every failure after exclusive creation. SVG edge-label coordinates pass through
+`vc_svg_coord` with finite-number guards, capability comparisons use the new
+constant-time helper, and writer identification requires the exact canonical
+app root with the narrow `rb test` shape and case-sensitive app segments. New
+slice 33 tests cover each failure path and boundary. Descriptor-relative
+no-replace rename (`renameat2`/`RENAME_NOREPLACE`) and no-follow descriptor
+opens remain core gaps already tracked as `[BLOCKED_BY_CORE]` (VC-001..VC-009).

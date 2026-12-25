@@ -1,0 +1,140 @@
+// Vector Canvas slice 26 review hardening: graph bucket overflow fails
+// closed instead of silently dropping keys, anchor registry evicts LRU and
+// unregisters on close, GC never falls back to public-path enumeration, and
+// restore rejects special files before any read or backup write.
+
+test "bucket index fails closed on probe and rehash overflow"
+    import VectorCanvas
+    set key to "overflow-key"
+    set idx to VectorCanvas.vc_bucket_hash(key, 64)
+    set buckets to []
+    set i to 0
+    while i < 64
+        if i is idx then
+            set full_bucket to []
+            set j to 0
+            while j < 1024
+                append("full_bucket", ["k" + to_text(j), j])
+                set j to j + 1
+            end
+            append("buckets", full_bucket)
+        else
+            append("buckets", [])
+        end
+        set i to i + 1
+    end
+    set full_map to {buckets: buckets, size: 1024, ok: yes, error: ""}
+    set overflowed to VectorCanvas.vc_bucket_map_put(full_map, key, "new")
+    expect overflowed.ok to be no
+    expect contains(overflowed.error, "probe limit") to be yes
+    // Overfull foreign bucket lists fail both lookup and rehash closed.
+    set oversized_bucket to []
+    set j to 0
+    while j < 1025
+        append("oversized_bucket", ["x" + to_text(j), j])
+        set j to j + 1
+    end
+    set oversized_buckets to []
+    set i to 0
+    while i < 64
+        if i is idx then
+            append("oversized_buckets", oversized_bucket)
+        else
+            append("oversized_buckets", [])
+        end
+        set i to i + 1
+    end
+    set oversized_map to {buckets: oversized_buckets, size: 1025, ok: yes, error: ""}
+    set oversized_put to VectorCanvas.vc_bucket_map_put(oversized_map, key, 1)
+    expect oversized_put.ok to be no
+    expect contains(oversized_put.error, "probe limit") to be yes
+    set rehash to VectorCanvas.vc_bucket_map_rehash(oversized_map)
+    expect rehash.ok to be no
+    expect contains(rehash.error, "rehash") to be yes
+    expect VectorCanvas.vc_bucket_map_get(oversized_map, key).ok to be no
+    // Updating an existing key inside a full bucket keeps the size and works.
+    set update_bucket to []
+    set j to 0
+    while j < 1024
+        append("update_bucket", ["u" + to_text(j), j])
+        set j to j + 1
+    end
+    set idx2 to VectorCanvas.vc_bucket_hash("u7", 64)
+    set update_buckets to []
+    set i to 0
+    while i < 64
+        if i is idx2 then
+            append("update_buckets", update_bucket)
+        else
+            append("update_buckets", [])
+        end
+        set i to i + 1
+    end
+    set update_map to {buckets: update_buckets, size: 1024, ok: yes, error: ""}
+    set updated to VectorCanvas.vc_bucket_map_put(update_map, "u7", 99)
+    expect updated.ok to be yes
+    expect VectorCanvas.vc_bucket_map_get(updated, "u7").value to be 99
+    // A secret failure marker makes hash-dependent operations return -1.
+    expect length(VectorCanvas.vc_bucket_secret_value()) to be 64
+end
+
+test "anchor churn over 256 descriptors retains new anchors and unregisters on close"
+    import VectorCanvas
+    set pin to VectorCanvas.vc_pin_dir_fd("tests")
+    try
+        expect pin.ok to be yes
+        expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be yes
+        // Simulate more than 256 distinct descriptor registrations; the live
+        // pin must survive and the newest real anchor must remain usable.
+        set identity to VectorCanvas.vc_fd_identity_info(pin.fd_path)
+        set i to 0
+        while i < 300
+            set fake_fd to 1000 + i
+            VectorCanvas.vc_anchor_register("/proc/self/fd/" + to_text(fake_fd), identity)
+            set i to i + 1
+        end
+        expect VectorCanvas.vc_anchor_is_active(pin.fd_path) to be yes
+        VectorCanvas.vc_close_handle_quiet(pin.handle)
+        set closed_path to pin.fd_path
+        set pin to {fd_path: pin.fd_path, dir: pin.dir, identity: pin.identity, ok: no, handle: nothing}
+        expect VectorCanvas.vc_anchor_is_active(closed_path) to be no
+    finally
+        if pin.handle is not nothing then
+            VectorCanvas.vc_close_handle_quiet(pin.handle)
+        end
+    end
+end
+
+test "orphan gc pin failure never falls back to untrusted path listing"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid()) + "_" + VectorCanvas.vc_secure_token()
+    set fixture to "tests/fixtures/hardening"
+    set linkdir to fixture + "/linkdir"
+    set base to fixture + "/.vc26_gc_" + suffix + ".txt"
+    set orphan to base + ".tmp.999999999.1.1"
+    try
+        files.write(orphan, "orphan")
+        set result to VectorCanvas.gc_orphans(linkdir + "/.vc26_gc_" + suffix + ".txt", "/proc")
+        expect result.ok to be no
+        expect result.removed to be 0
+        expect result.kept to be 0
+        expect result.inspected to be 0
+        expect files.exists(orphan) to be yes
+    finally
+        if files.exists(orphan) then
+            files.delete(orphan)
+        end
+        if files.exists(base) then
+            files.delete(base)
+        end
+    end
+end
+
+test "restore snapshot rejects special device paths before reading"
+    import VectorCanvas
+    set result to VectorCanvas.restore_snapshot("/dev/null", "latest")
+    expect result.ok to be no
+    expect result.path to be ""
+    expect result.backup to be ""
+    expect contains(result.error, "not a regular file") to be yes
+end
