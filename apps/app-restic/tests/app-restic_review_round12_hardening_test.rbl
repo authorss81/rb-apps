@@ -1,0 +1,122 @@
+// Round-12 review hardening coverage: exact hex boundary membership, fail-closed
+// exclude validation, malformed/oversized exclude rejection, and frozen v1
+// crypto threat-model regressions (forgery, truncation, nonce reuse, key commitment).
+
+test "round12 hex exclusion boundary uses exact byte membership"
+    import AppRestic
+    import AppResticTestFixture
+    // 0xE5 and 0xF2 are substrings of "2f2e5f2d" but are not boundaries.
+    expect AppRestic.path_exclusion_boundary_hex("e5", 0, 1) to be no
+    expect AppRestic.path_exclusion_boundary_hex("f2", 0, 1) to be no
+    expect AppRestic.path_exclusion_boundary_hex("e5f2", 0, 2) to be no
+    expect AppRestic.path_exclusion_boundary_hex("f22f", 0, 2) to be no
+    expect AppRestic.path_exclusion_boundary_hex("f22f", 1, 2) to be yes
+    expect AppRestic.path_exclusion_boundary_hex("2f2e5f2d", 0, 4) to be yes
+    expect AppRestic.path_exclusion_boundary_hex("2f2e5f2d", 1, 4) to be yes
+    expect AppRestic.path_exclusion_boundary_hex("2f2e5f2d", 2, 4) to be yes
+    expect AppRestic.path_exclusion_boundary_hex("2f2e5f2d", 3, 4) to be yes
+    expect AppRestic.path_exclusion_boundary_hex("2f2e5f2d", 4, 4) to be yes
+    expect AppRestic.path_exclusion_boundary_hex("e5f2", -1, 2) to be yes
+    expect AppRestic.path_exclusion_boundary_hex(nothing, 0, 1) to be yes
+    // A non-ASCII byte adjacent to a pattern is not a segment delimiter.
+    expect AppRestic.path_excluded("a\u00e9", "/tmp/a\u00e9", ["a"]) to be no
+    expect AppRestic.path_excluded("a/b", "/tmp/a/b", ["a"]) to be yes
+    expect AppRestic.path_excluded("a_b", "/tmp/a_b", ["a"]) to be yes
+    expect AppRestic.path_excluded("a-b", "/tmp/a-b", ["a"]) to be yes
+end
+
+test "round12 exclude validation fails closed on malformed and oversized patterns"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppRestic.validate_excludes([""]).ok to be no
+    expect AppRestic.validate_excludes([nothing]).ok to be no
+    expect AppRestic.validate_excludes([["nested"]]).ok to be no
+    expect AppRestic.validate_excludes([text.pad("", 4097, "x")]).ok to be no
+    expect AppRestic.validate_excludes([text.pad("", 4096, "x")]).ok to be yes
+    expect AppRestic.path_excluded_bounded("a.txt", "/tmp/a.txt", [""], {steps: 0, work: 0}).ok to be no
+    set t_empty to AppRestic.path_excluded_bounded("a.txt", "/tmp/a.txt", [""], {steps: 0, work: 0})
+    expect t_empty.excluded to be yes
+    set t_nontext to AppRestic.path_excluded_bounded("a.txt", "/tmp/a.txt", [123], {steps: 0, work: 0})
+    expect t_nontext.ok to be no
+    expect t_nontext.excluded to be yes
+    set t_oversized to AppRestic.path_excluded_bounded("a.txt", "/tmp/a.txt", [text.pad("", 4097, "x")], {steps: 0, work: 0})
+    expect t_oversized.ok to be no
+    expect t_oversized.excluded to be yes
+    set t_bad_path to AppRestic.path_excluded_bounded(123, "/tmp/a.txt", ["a"], {steps: 0, work: 0})
+    expect t_bad_path.ok to be no
+    expect t_bad_path.excluded to be yes
+    set t_bad_full to AppRestic.path_excluded_bounded("a.txt", nothing, ["a"], {steps: 0, work: 0})
+    expect t_bad_full.ok to be no
+    expect t_bad_full.excluded to be yes
+    set t_bad_patterns to AppRestic.path_excluded_bounded("a.txt", "/tmp/a.txt", "bad", {steps: 0, work: 0})
+    expect t_bad_patterns.ok to be no
+    expect t_bad_patterns.excluded to be yes
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", [""]) to be yes
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", [123]) to be yes
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", "bad") to be yes
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", ["a.txt"]) to be yes
+    expect AppRestic.path_excluded("b.txt", "/tmp/b.txt", ["a.txt"]) to be no
+end
+
+test "round12 frozen v1 crypto rejects forgery truncation and cross-key transplant"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master_a to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_master_b to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_data to bytes.from_text("round12 authenticated payload")
+    set t_sealed to AppRestic.seal_bytes_with_nonce(t_master_a, t_data, t_nonce)
+    expect t_sealed is not "" to be yes
+    set t_raw to base64.decode(t_sealed)
+    expect length(t_raw) to be 16 + length(t_data) + 32
+    // Same key/plaintext/nonce remains deterministic; different plaintext
+    // under the same caller nonce yields a different effective stream nonce.
+    expect AppRestic.seal_bytes_with_nonce(t_master_a, t_data, t_nonce) to be t_sealed
+    set t_other to AppRestic.seal_bytes_with_nonce(t_master_a, bytes.from_text("round12 other payload"), t_nonce)
+    expect t_other is not t_sealed to be yes
+    expect AppResticTestFixture.open_bytes(t_master_a, t_other).ok to be yes
+    expect AppResticTestFixture.open_bytes(t_master_a, t_other).value to be bytes.from_text("round12 other payload")
+    // Cross-key key-commitment: a token sealed by A never opens under B.
+    expect AppResticTestFixture.open_bytes(t_master_b, t_sealed).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master_b, t_other).ok to be no
+    // Forgery: flip every region (nonce, ciphertext, tag) and fail closed.
+    set t_last to length(t_raw) - 1
+    set t_bad_nonce to []
+    set t_bad_ct to []
+    set t_bad_tag to []
+    set t_i to 0
+    while t_i < length(t_raw)
+        if t_i is 0 then
+            append("t_bad_nonce", AppRestic.xor_byte(t_raw[t_i], 1))
+        else
+            append("t_bad_nonce", t_raw[t_i])
+        end
+        if t_i is 16 then
+            append("t_bad_ct", AppRestic.xor_byte(t_raw[t_i], 1))
+        else
+            append("t_bad_ct", t_raw[t_i])
+        end
+        if t_i is t_last then
+            append("t_bad_tag", AppRestic.xor_byte(t_raw[t_i], 1))
+        else
+            append("t_bad_tag", t_raw[t_i])
+        end
+        set t_i to t_i + 1
+    end
+    expect AppResticTestFixture.open_bytes(t_master_a, base64.encode(t_bad_nonce)).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master_a, base64.encode(t_bad_ct)).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master_a, base64.encode(t_bad_tag)).ok to be no
+    // Truncation: dropping ciphertext/tag/prefix bytes must never verify.
+    expect AppResticTestFixture.open_bytes(t_master_a, base64.encode(AppRestic.byte_slice(t_raw, 0, length(t_raw) - 1))).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master_a, base64.encode(AppRestic.byte_slice(t_raw, 0, length(t_raw) - 32))).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master_a, base64.encode(AppRestic.byte_slice(t_raw, 0, 47))).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master_a, base64.encode(AppRestic.byte_slice(t_raw, 1, length(t_raw) - 1))).ok to be no
+    // Identity-bound object sealing rejects transplant across identities/keys.
+    set t_identity to "chunk:round12-a"
+    set t_obj to AppRestic.seal_object_bytes_with_nonce(t_master_a, t_data, t_nonce, t_identity)
+    expect t_obj is not "" to be yes
+    expect AppRestic.open_object_bytes(t_master_a, t_obj, t_identity).ok to be yes
+    expect AppRestic.open_object_bytes(t_master_a, t_obj, "chunk:round12-b").ok to be no
+    expect AppRestic.open_object_bytes(t_master_b, t_obj, t_identity).ok to be no
+    expect AppRestic.derive_seal_nonce(t_master_a, t_nonce, t_data) is not AppRestic.derive_seal_nonce(t_master_b, t_nonce, t_data) to be yes
+end

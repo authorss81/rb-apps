@@ -1,0 +1,207 @@
+// Review round 9 hardening coverage: frozen v1 crypto known-answer vectors,
+// production weak-KDF rejection with fixture-only escape, fixed-length
+// comparison enforcement, UTF-8 filename acceptance with canonical collision
+// rejection, excluded subtree pruning, bounded exact-read fallback cleanup,
+// and prior-destination-preserving restore rollback.
+
+test "round9 crypto v1 known answer vectors are frozen"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_data to bytes.from_text("restic crypto vector")
+    expect AppRestic.crypto_format_version() to be "app-restic-crypto:v2"
+    // RFC 4231 HMAC-SHA256 case 2.
+    expect AppRestic.hmac_hex("key", bytes.from_text("The quick brown fox jumps over the lazy dog")) to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    // PBKDF2-HMAC-SHA256 (password, hex salt, 2 iterations, 32 bytes).
+    expect AppResticTestFixture.derive_key_test("password", t_nonce, 2) to be "e8127e60afb449aec7afef58b660368783d928a3a987a85ab41416681b45435c"
+    set t_byte_token to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
+    set t_text_token to AppRestic.seal_with_nonce(t_master, "restic crypto vector", t_nonce)
+    set t_object_token to AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a")
+    expect t_byte_token to be "5EqxpkBv4h+Z5evedHXqXehW3tQXbzwNy3KSXQFvQ3E6BftN/Yq8BScE5iOTWxfIkmu4mmRVll3HMtRLn3y0lSKYgYE="
+    expect t_text_token to be t_byte_token
+    expect t_object_token to be "5EqxpkBv4h+Z5evedHXqXehW3tQXbzwNy3KSXQFvQ3E6BftNHFyuS7RWwa3Fo7n+eExoK60hJ3LOvqy9PzxGXvg82g8="
+    expect AppResticTestFixture.open_bytes(t_master, t_byte_token).ok to be yes
+    expect AppResticTestFixture.open_bytes(t_master, t_byte_token).value to be t_data
+    expect AppResticTestFixture.open_bytes(t_master, t_object_token).ok to be no
+    expect AppRestic.open_object_bytes(t_master, t_object_token, "chunk:a").ok to be yes
+    expect AppRestic.open_object_bytes(t_master, t_object_token, "chunk:a").value to be t_data
+    expect AppRestic.open_object_bytes(t_master, t_object_token, "chunk:b").ok to be no
+end
+
+test "round9 production open_repo rejects weak KDF while fixture opens only in tests"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r9_weak").store
+    AppRestic.remove_repo(t_store)
+    set t_init to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_init.ok to be yes
+    expect AppRestic.open_repo(t_store, "master").ok to be no
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect contains(AppRestic.open_repo(t_store, "master").message, "production minimum") to be yes
+    expect AppResticTestFixture.open_repo_test(t_store, "master").ok to be yes
+    expect AppResticTestFixture.open_repo_test(t_store, "wrong").code to be "password_mismatch"
+
+    // Malformed public config fields fail with their established error codes
+    // before the production iteration floor.
+    set t_original to AppRestic.store_get(t_store, "config").text
+    set t_cfg to json.parse(t_original)
+    set t_cfg.salt to "zz"
+    AppRestic.store_put(t_store, "config", json.stringify(t_cfg))
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    set t_cfg to json.parse(t_original)
+    set t_cfg.key_id to "not-hex"
+    AppRestic.store_put(t_store, "config", json.stringify(t_cfg))
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    set t_cfg to json.parse(t_original)
+    set t_cfg.key to "not-base64!"
+    AppRestic.store_put(t_store, "config", json.stringify(t_cfg))
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    set t_cfg to json.parse(t_original)
+    set t_cfg.mac to ""
+    AppRestic.store_put(t_store, "config", json.stringify(t_cfg))
+    expect AppRestic.open_repo(t_store, "master").code to be "config_tampered"
+    set t_cfg to json.parse(t_original)
+    set t_cfg.repo_id to "bad"
+    AppRestic.store_put(t_store, "config", json.stringify(t_cfg))
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    AppRestic.remove_repo(t_store)
+end
+
+test "round9 fixed length equality rejects mismatched expected lengths before compare"
+    import AppRestic
+    expect AppRestic.equal_bytes([1], [1]) to be yes
+    expect AppRestic.equal_bytes([], []) to be no
+    expect AppRestic.equal_bytes([1], [1, 2]) to be no
+    expect AppRestic.equal_bytes_fixed([1], [1], 1) to be yes
+    expect AppRestic.equal_bytes_fixed([1], [2], 1) to be no
+    expect AppRestic.equal_bytes_fixed([1], [1], 2) to be no
+    expect AppRestic.equal_bytes_fixed([1], [1, 2], 2) to be no
+    expect AppRestic.equal_bytes_fixed([1, 2], [1, 2], 1) to be no
+    expect AppRestic.equal_bytes_fixed([1], [1], 0) to be no
+    expect AppRestic.equal_bytes_fixed([1], [1], -1) to be no
+    expect AppRestic.equal_bytes_fixed([1], [1], 1.5) to be no
+    expect AppRestic.equal_bytes_fixed([1], [1], "1") to be no
+    expect AppRestic.equal_bytes_fixed([256], [156], 1) to be no
+    expect AppRestic.secure_text_equal_fixed("ab", "ab", 2) to be yes
+    expect AppRestic.secure_text_equal_fixed("ab", "ab", 3) to be no
+    expect AppRestic.secure_text_equal_fixed("ab", "abc", 3) to be no
+    expect AppRestic.secure_text_equal_fixed("abc", "abc", 2) to be no
+    expect AppRestic.secure_text_equal_fixed("", "", 0) to be no
+    expect AppRestic.secure_text_equal_fixed("", "", 1) to be no
+    expect AppRestic.secure_text_equal_fixed("ab", "ab", 2.5) to be no
+    expect AppRestic.secure_text_equal_fixed("ab", "ab", "2") to be no
+    expect AppRestic.secure_text_equal_fixed("ab", 123, 2) to be no
+    expect AppRestic.secure_text_equal("hello", "hello") to be yes
+    expect AppRestic.secure_text_equal("hello", "hellp") to be no
+    expect AppRestic.secure_text_equal("hello", "hello!") to be no
+end
+
+test "round9 valid UTF-8 filenames are accepted and NFC NFD keys collide"
+    import AppRestic
+    import AppResticTestFixture
+    set t_nfc to "caf\u00e9.txt"
+    set t_nfd to "cafe\u0301.txt"
+    expect AppRestic.valid_snapshot_path_text("dir/" + t_nfc) to be yes
+    expect AppRestic.valid_snapshot_path_text("dir/" + t_nfd) to be yes
+    expect AppRestic.valid_snapshot_path_text("dir/\u4e16\u754c.txt") to be yes
+    expect AppRestic.unsafe_restore_path(t_nfc) to be no
+    expect AppRestic.unsafe_restore_path(t_nfd) to be no
+    expect AppRestic.canonical_restore_path_key("dir/" + t_nfc) to be AppRestic.canonical_restore_path_key("dir/" + t_nfd)
+    expect AppRestic.valid_snapshot_path_text("dir/bad\u0000name") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/bad\u202ename") to be no
+
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r9_unicode").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_src to "tests/restic_r9_caf\u00e9.txt"
+    files.write(t_src, "unicode filename payload\n")
+    set t_backup to AppRestic.backup(t_repo, [t_src], {time: 91000, host: "r9"})
+    expect t_backup.ok to be yes
+    expect t_backup.snapshot.files[0].path to be "restic_r9_caf\u00e9.txt"
+    set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be yes
+    expect files.read("tests/fixtures/restore/restic_r9_caf\u00e9.txt") to be "unicode filename payload\n"
+    files.delete("tests/fixtures/restore/restic_r9_caf\u00e9.txt")
+    files.delete(t_src)
+    AppRestic.remove_repo(t_store)
+end
+
+test "round9 excludes prune entries before lstat accounting and descent"
+    import AppRestic
+    set t_loop_only to AppRestic.collect_source_files(["tests/fixtures/backup_cycle"], ["loop"])
+    expect t_loop_only.ok to be yes
+    expect length(t_loop_only.entries) to be 0
+    set t_excludes to ["backup_cycle", "cleanup_fail", "remove_repo_fail", "symlink_restore_target", "symlink_source", "symlink_backup_file", "symlink_backup_source"]
+    set t_collected to AppRestic.collect_source_files(["tests/fixtures"], t_excludes)
+    expect t_collected.ok to be yes
+    set t_pruned_found to no
+    for each t_entry in t_collected.entries
+        if starts_with(t_entry.path, "backup_cycle") then
+            set t_pruned_found to yes
+        end
+    end
+    expect t_pruned_found to be no
+end
+
+test "round9 exact bounded fallback preserves mixed endings and cleans temp"
+    import AppRestic
+    set t_path to "tests/restic_r9_exact.txt"
+    files.write(t_path, "one\r\ntwo\nthree\rfour")
+    set t_exact to AppRestic.read_path_text_exact_capped(t_path, 19, 32)
+    expect t_exact.ok to be yes
+    expect t_exact.text to be "one\r\ntwo\nthree\rfour"
+    expect AppRestic.read_path_text_exact_capped(t_path, 19, 16).reason to be "cap"
+    expect AppRestic.read_path_text_exact_capped(t_path, 20, 32).reason to be "changed"
+    set t_leftover to no
+    try
+        for each t_name in path.list("/tmp")
+            if contains(to_text(t_name), "app-restic-exact-") then
+                set t_leftover to yes
+            end
+        end
+    catch t_list_error
+    end
+    expect t_leftover to be no
+    files.delete(t_path)
+end
+
+test "round9 restore rollback preserves prior destination bytes"
+    import AppRestic
+    set t_target to "tests/fixtures/restore"
+    set t_target_real to AppRestic.path_real_text(t_target)
+    set t_name to "restic_r9_rollback.txt"
+    set t_path to t_target + "/" + t_name
+    if files.exists(t_path) then
+        files.delete(t_path)
+    end
+    files.write(t_path, "prior destination bytes\n")
+    set t_prior to "prior destination bytes\n"
+    set t_committed to "staged replacement bytes\n"
+    // Even when post-rename verification fails because the committed bytes do
+    // not match the staged payload, rollback must restore the captured prior
+    // destination instead of losing it.
+    set t_tampered to AppRestic.restore_rollback_pinned_output(t_target, t_path, t_name, t_committed, yes, t_prior)
+    expect t_tampered.ok to be yes
+    expect files.read(t_path) to be t_prior
+    // Restore-write staging overwrites successfully, then rollback through the
+    // same pinned-parent helper returns the prior bytes again.
+    set t_write to AppRestic.restore_write_staged(t_target, t_target_real, t_name, "second replacement\n")
+    expect t_write.ok to be yes
+    expect files.read(t_path) to be "second replacement\n"
+    set t_restore_prior to AppRestic.restore_rollback_pinned_output(t_target, t_path, t_name, "second replacement\n", yes, t_prior)
+    expect t_restore_prior.ok to be yes
+    expect files.read(t_path) to be t_prior
+    files.delete(t_path)
+    // No-prior rollback deletes only when committed bytes still match.
+    files.write(t_path, "new file bytes\n")
+    set t_changed to AppRestic.restore_rollback_pinned_output(t_target, t_path, t_name, "different expected", no, "")
+    expect t_changed.ok to be no
+    expect files.exists(t_path) to be yes
+    set t_delete to AppRestic.restore_rollback_pinned_output(t_target, t_path, t_name, "new file bytes\n", no, "")
+    expect t_delete.ok to be yes
+    expect files.exists(t_path) to be no
+end

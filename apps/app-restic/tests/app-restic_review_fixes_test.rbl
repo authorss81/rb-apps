@@ -191,7 +191,7 @@ test "review fixes local parent identity and symlinked parent writes"
     expect t_parent_changed.ok to be no
     expect contains(t_parent_changed.message, "changed") to be yes
 
-    set t_staged_sym to AppRestic.safe_local_write_staged("tests/fixtures/symlink_backup_source/restic_parent_probe.txt", "blocked")
+    set t_staged_sym to AppRestic.safe_local_write_staged_in(nothing, "tests/fixtures/symlink_backup_source/restic_parent_probe.txt", "blocked")
     expect t_staged_sym.ok to be no
     expect contains(t_staged_sym.message, "symlink") to be yes
     expect files.exists("tests/fixtures/backup_tree/restic_parent_probe.txt") to be no
@@ -224,7 +224,7 @@ test "review fixes non-UTF-8 restore refuses cleanly"
     set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
 
     set t_raw to [255, 254, 128, 129]
-    set t_chunk_id to hash.sha256(t_raw)
+    set t_chunk_id to AppRestic.derive_chunk_id(t_master, t_raw)
     set t_chunk_sealed to AppRestic.seal_bytes_with_nonce(t_master, t_raw, AppRestic.chunk_nonce(t_chunk_id))
     expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_chunk_id), t_chunk_sealed).ok to be yes
     set t_file_entry to {path: "binary.bin", size: length(t_raw), metadata: nothing, chunks: [{id: t_chunk_id, size: length(t_raw)}]}
@@ -244,12 +244,15 @@ end
 test "review fixes dry-run lock free and keep-file prune rejection"
     import AppRestic
     import AppResticTestFixture
+    files.write("tests/restic_cli_pw_14_4_0.txt", "master")
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     set t_path to "tests/restic_review_dry"
     set t_store to AppRestic.store_open(t_path).store
     AppRestic.remove_repo(t_store)
-    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    // CLI dry-run and forget commands open through production open_repo,
+    // which requires the production KDF floor.
+    set t_repo to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 100000, master_key: t_master, created: 1000}).repo
     files.write("tests/restic_review_dry_src.txt", "dry run source payload\n")
 
     set t_live_lock to AppRestic.lock_acquire(t_store, {owner: "live-writer"})
@@ -264,7 +267,7 @@ test "review fixes dry-run lock free and keep-file prune rejection"
     expect length(AppRestic.load_index(t_repo).index.chunks) to be 0
     expect files.exists(AppRestic.snapshot_key("tests/restic_review_should_not_exist")) to be no
 
-    set t_dry_cli to AppRestic.run_command(["--repo", t_path, "--password", "master", "backup", "--dry-run", "tests/restic_review_dry_src.txt"])
+    set t_dry_cli to AppRestic.run_command(["--repo", t_path, "--password-file", "tests/restic_cli_pw_14_4_0.txt", "backup", "--dry-run", "tests/restic_review_dry_src.txt"])
     expect t_dry_cli.ok to be yes
     expect AppRestic.store_get(t_store, "lock").text to be t_lock_before
     expect AppRestic.lock_inspect(t_store, {}).locked to be yes
@@ -273,7 +276,7 @@ test "review fixes dry-run lock free and keep-file prune rejection"
 
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_review_dry_src.txt"], {time: 73001, host: "review", part_size: 0})
     expect t_backup.ok to be yes
-    set t_forget to AppRestic.run_command(["--repo", t_path, "--password", "master", "forget", t_backup.snapshot.id, "--prune", "--keep-file"])
+    set t_forget to AppRestic.run_command(["--repo", t_path, "--password-file", "tests/restic_cli_pw_14_4_0.txt", "forget", t_backup.snapshot.id, "--prune", "--keep-file"])
     expect t_forget.ok to be no
     expect contains(t_forget.message, "--keep-file") to be yes
     expect contains(t_forget.message, "--prune") to be yes
@@ -284,6 +287,7 @@ test "review fixes dry-run lock free and keep-file prune rejection"
 
     files.delete("tests/restic_review_dry_src.txt")
     AppRestic.remove_repo(t_store)
+    files.delete("tests/restic_cli_pw_14_4_0.txt")
 end
 
 test "review fixes remote reads writes and deletes fail closed"

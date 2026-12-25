@@ -124,7 +124,7 @@ test "upload conflicts and forced lock recovery are reported cleanly"
     set t_begin to AppRestic.upload_begin(t_store, "conflict-one", t_pack_key, t_pack_text, 8)
     expect t_begin.ok to be yes
     set t_other_data to bytes.from_text("different valid pack payload")
-    set t_other_chunk to {id: hash.sha256(t_other_data), size: length(t_other_data), data: t_other_data}
+    set t_other_chunk to {id: AppRestic.derive_chunk_id(t_master, t_other_data), size: length(t_other_data), data: t_other_data}
     set t_other_built to AppRestic.build_pack(t_master, [t_other_chunk])
     set t_conflict to AppRestic.upload_pack_resumable(t_store, t_other_built.key, t_other_built.text, 8, "conflict-one")
     expect t_conflict.ok to be no

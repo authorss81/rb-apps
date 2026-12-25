@@ -7,19 +7,19 @@ test "adversarial config KDF nonce validation fails closed"
     import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt_custom to "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-    expect AppRestic.derive_key_test("master", t_salt_custom, 1) to be ""
-    expect AppRestic.derive_key_test("master", t_salt_custom, 2) is not "" to be yes
-    expect AppRestic.derive_key_test("master", t_salt_custom, 2) is not AppRestic.derive_key_test("master", t_salt_custom, 3) to be yes
-    expect AppRestic.derive_key_test("master", t_salt_custom, 2) to be AppRestic.derive_key_test("master", t_salt_custom, 2)
-    expect AppRestic.derive_key_test("master", "zz", 1) to be ""
-    expect AppRestic.derive_key_test("master", "00", 1) to be ""
-    expect AppRestic.derive_key_test("master", text.pad("", 130, "a"), 1) to be ""
-    expect AppRestic.derive_key_test("master", t_salt_custom, 0) to be ""
-    expect AppRestic.derive_key_test("master", t_salt_custom, -1) to be ""
-    expect AppRestic.derive_key_test("master", t_salt_custom, 1.5) to be ""
-    expect AppRestic.derive_key_test("master", t_salt_custom, "2") to be ""
-    expect AppRestic.derive_key_test("master", t_salt_custom, 10000001) to be ""
-    expect AppRestic.derive_key_test(123, t_salt_custom, 1) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, 1) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, 2) is not "" to be yes
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, 2) is not AppResticTestFixture.derive_key_test("master", t_salt_custom, 3) to be yes
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, 2) to be AppResticTestFixture.derive_key_test("master", t_salt_custom, 2)
+    expect AppResticTestFixture.derive_key_test("master", "zz", 1) to be ""
+    expect AppResticTestFixture.derive_key_test("master", "00", 1) to be ""
+    expect AppResticTestFixture.derive_key_test("master", text.pad("", 130, "a"), 1) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, 0) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, -1) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, 1.5) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, "2") to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt_custom, 10000001) to be ""
+    expect AppResticTestFixture.derive_key_test(123, t_salt_custom, 1) to be ""
 
     set t_zero to "00000000000000000000000000000000"
     set t_good_nonce to "ffeeddccbbaa99887766554433221100"
@@ -42,7 +42,7 @@ test "adversarial config KDF nonce validation fails closed"
     set t_cipher to AppRestic.xor_keystream(t_enc_key, t_zero_bytes, t_plain)
     set t_tag to AppRestic.auth_tag(t_mac_key, t_zero_bytes, t_cipher)
     set t_zero_token to base64.encode(chain(chain(t_zero_bytes, t_cipher), t_tag))
-    set t_zero_open to AppRestic.open_bytes(t_master, t_zero_token)
+    set t_zero_open to AppResticTestFixture.open_bytes(t_master, t_zero_token)
     expect t_zero_open.ok to be no
     expect contains(t_zero_open.error, "nonce") to be yes
 
@@ -69,25 +69,25 @@ test "adversarial config KDF nonce validation fails closed"
     set t_repo to t_init.repo
     expect t_repo.config.salt to be t_salt_custom
     expect t_repo.config.iterations to be 2
-    expect AppRestic.open_repo(t_store, "master").ok to be yes
-    expect AppRestic.open_repo(t_store, "wrong").code to be "password_mismatch"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").ok to be yes
+    expect AppResticTestFixture.open_repo_test(t_store, "wrong").code to be "password_mismatch"
 
     set t_original_config to AppRestic.store_get(t_store, "config").text
     set t_bad to json.parse(t_original_config)
     set t_bad.key_id to ""
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "config_corrupt"
 
     set t_bad to json.parse(t_original_config)
     set t_bad.key_id to "not-hex"
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "config_corrupt"
 
     set t_bad to json.parse(t_original_config)
     set t_bad.salt to "zz"
     set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "config_corrupt"
     set t_checked to AppRestic.check_config(t_repo)
     expect t_checked.ok to be no
     expect contains(join(t_checked.errors, " "), "salt") to be yes
@@ -96,42 +96,42 @@ test "adversarial config KDF nonce validation fails closed"
     set t_bad.iterations to 0
     set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "config_corrupt"
     expect contains(join(AppRestic.check_config(t_repo).errors, " "), "iterations") to be yes
 
     set t_bad to json.parse(t_original_config)
     set t_bad.iterations to 1.5
     set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "config_corrupt"
 
     set t_bad to json.parse(t_original_config)
     set t_bad.key to "not-base64!"
     set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "config_corrupt"
 
     set t_bad to json.parse(t_original_config)
     set t_bad.check to ""
     set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "config_corrupt"
 
     set t_bad to json.parse(t_original_config)
     set t_bad.mac to ""
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "config_tampered"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "config_tampered"
     expect AppRestic.check_config(t_repo).ok to be no
 
     set t_bad to json.parse(t_original_config)
     set t_bad.key_id to AppRestic.key_id_for("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
     set t_bad.mac to AppRestic.config_mac(t_bad, t_master)
     expect AppRestic.store_put(t_store, "config", json.stringify(t_bad)).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").code to be "key_mismatch"
+    expect AppResticTestFixture.open_repo_test(t_store, "master").code to be "key_mismatch"
     expect AppRestic.check_config(t_repo).ok to be no
 
     expect AppRestic.store_put(t_store, "config", t_original_config).ok to be yes
-    expect AppRestic.open_repo(t_store, "master").ok to be yes
+    expect AppResticTestFixture.open_repo_test(t_store, "master").ok to be yes
     AppRestic.remove_repo(t_store)
 
     set t_big_store to AppRestic.store_open("tests/restic_advreg_bigcfg").store

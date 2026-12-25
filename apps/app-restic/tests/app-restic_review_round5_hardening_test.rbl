@@ -105,12 +105,13 @@ test "round5 unicode normalization and NFC NFD restore aliases fail closed"
     import AppResticTestFixture
     set t_nfc to "caf\u00e9.txt"
     set t_nfd to "cafe\u0301.txt"
-    expect AppRestic.valid_snapshot_path_text(t_nfc) to be no
-    expect AppRestic.valid_snapshot_path_text(t_nfd) to be no
-    expect AppRestic.canonical_restore_path_key(t_nfc) to be ""
-    expect AppRestic.canonical_restore_path_key(t_nfd) to be ""
-    expect AppRestic.unsafe_restore_path(t_nfc) to be yes
-    expect AppRestic.unsafe_restore_path(t_nfd) to be yes
+    expect AppRestic.valid_snapshot_path_text(t_nfc) to be yes
+    expect AppRestic.valid_snapshot_path_text(t_nfd) to be yes
+    expect AppRestic.canonical_restore_path_key(t_nfc) is not "" to be yes
+    expect AppRestic.canonical_restore_path_key(t_nfd) is not "" to be yes
+    expect AppRestic.canonical_restore_path_key(t_nfc) to be AppRestic.canonical_restore_path_key(t_nfd)
+    expect AppRestic.unsafe_restore_path(t_nfc) to be no
+    expect AppRestic.unsafe_restore_path(t_nfd) to be no
 
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_store to AppRestic.store_open("tests/restic_r5_unicode").store
@@ -122,8 +123,15 @@ test "round5 unicode normalization and NFC NFD restore aliases fail closed"
     set t_orig to AppRestic.open(t_master, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text).value
     set t_doc to json.parse(t_orig)
     set t_file to t_doc.files[0]
-    set t_bad_file to {path: t_nfc, size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
-    set t_doc.files to [t_bad_file]
+    set t_nfc_file to {path: t_nfc, size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_nfd_file to {path: t_nfd, size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_doc.files to [t_nfc_file, t_nfd_file]
+    set t_doc.paths to [t_nfc, t_nfd]
+    set t_summary to t_doc.summary
+    set t_summary.files to 2
+    set t_summary.bytes to t_file.size + t_file.size
+    set t_summary.chunks to length(t_file.chunks) + length(t_file.chunks)
+    set t_doc.summary to t_summary
     set t_doc.id to ""
     set t_bad_id to AppRestic.snapshot_digest(t_doc)
     set t_doc.id to t_bad_id
@@ -131,10 +139,11 @@ test "round5 unicode normalization and NFC NFD restore aliases fail closed"
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), t_bad_sealed).ok to be yes
     set t_loaded to AppRestic.load_snapshot(t_repo, t_bad_id)
     expect t_loaded.ok to be no
-    expect contains(t_loaded.message, "unsafe restore path") to be yes
+    expect contains(t_loaded.message, "Duplicate restore path") to be yes
     set t_restore to AppRestic.restore_snapshot(t_repo, t_bad_id, "tests/fixtures/r5_store_b", {})
     expect t_restore.ok to be no
     expect files.exists("tests/fixtures/r5_store_b/" + t_nfc) to be no
+    expect files.exists("tests/fixtures/r5_store_b/" + t_nfd) to be no
     files.delete("tests/restic_r5_unicode_src.txt")
     AppRestic.remove_repo(t_store)
 end
@@ -211,7 +220,7 @@ test "round5 crypto byte helpers reject invalid domains without throwing"
     expect AppRestic.seal_with_nonce(t_master, [1, 2], t_nonce) to be ""
     expect AppRestic.seal(t_master, [1, 2]) to be ""
     expect AppRestic.seal(t_master, nothing) to be ""
-    set t_opened to AppRestic.open_bytes(t_master, [1, 2])
+    set t_opened to AppResticTestFixture.open_bytes(t_master, [1, 2])
     expect t_opened.ok to be no
     expect t_opened.value to be []
 end

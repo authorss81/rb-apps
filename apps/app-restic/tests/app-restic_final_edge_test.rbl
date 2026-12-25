@@ -258,14 +258,14 @@ test "final edge local reads staged writes capped reads and exclusive puts"
     expect t_link_read.ok to be no
     expect contains(t_link_read.message, "symlink") to be yes
 
-    set t_staged to AppRestic.safe_local_write_staged(t_write_file, "staged payload\n")
+    set t_staged to AppRestic.safe_local_write_staged_in(nothing, t_write_file, "staged payload\n")
     expect t_staged.ok to be yes
     expect files.read(t_write_file) to be "staged payload\n"
-    set t_staged_link to AppRestic.safe_local_write_staged("tests/fixtures/symlink_backup_file", "cannot write")
+    set t_staged_link to AppRestic.safe_local_write_staged_in(nothing, "tests/fixtures/symlink_backup_file", "cannot write")
     expect t_staged_link.ok to be no
     expect contains(t_staged_link.message, "symlink") to be yes
     expect AppRestic.is_symlink_path("tests/fixtures/symlink_backup_file") to be yes
-    set t_staged_bad to AppRestic.safe_local_write_staged("tests/restic_final_missing_dir/file.txt", "x")
+    set t_staged_bad to AppRestic.safe_local_write_staged_in(nothing, "tests/restic_final_missing_dir/file.txt", "x")
     expect t_staged_bad.ok to be no
     files.delete(t_write_file)
 

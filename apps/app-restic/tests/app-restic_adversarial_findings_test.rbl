@@ -24,10 +24,10 @@ test "review findings non-finite random_hex and draw failures fail closed"
     expect AppRestic.random_hex_from_draws(32, chain([nothing, nothing, nothing], t_draws)) to be ""
     expect AppRestic.is_hex_text(AppRestic.random_hex_from_draws(32, t_draws), 32) to be yes
     set t_salt to "00112233445566778899aabbccddeeff"
-    expect AppRestic.derive_key_test("password", t_salt, 9007199254740992 * 9007199254740992) to be ""
-    expect AppRestic.derive_key_test("password", t_salt, 1) to be ""
-    expect AppRestic.derive_key_test("password", t_salt, 100001) to be ""
-    expect length(AppRestic.derive_key_test("password", t_salt, 2)) to be 64
+    expect AppResticTestFixture.derive_key_test("password", t_salt, 9007199254740992 * 9007199254740992) to be ""
+    expect AppResticTestFixture.derive_key_test("password", t_salt, 1) to be ""
+    expect AppResticTestFixture.derive_key_test("password", t_salt, 10000001) to be ""
+    expect length(AppResticTestFixture.derive_key_test("password", t_salt, 2)) to be 64
 end
 
 test "review findings CSPRNG failure lock tokens and constant-time checks fail closed"
@@ -83,7 +83,7 @@ test "review findings multi-file restore preflight refuses unsafe destinations w
     set t_snap_token to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text
     set t_doc to json.parse(AppRestic.open(t_master, t_snap_token).value)
     set t_bad_data to [255, 254, 253]
-    set t_bad_id to hash.sha256(t_bad_data)
+    set t_bad_id to AppRestic.derive_chunk_id(t_master, t_bad_data)
     expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_bad_id), AppRestic.seal_bytes_with_nonce(t_master, t_bad_data, AppRestic.fresh_nonce())).ok to be yes
     set t_files to []
     set t_idx to 0
@@ -154,10 +154,10 @@ test "review findings invalid chunks lock metadata and upload numeric edges fail
     import AppResticTestFixture
     set t_bad_chunk_inputs to [[300], [-1], [1.5], ["x"], [nothing], [1, 300, 2], [yes]]
     for each t_bad in t_bad_chunk_inputs
-        expect AppRestic.chunk_bytes(t_bad, 1, 3, 1) to be []
-        expect AppRestic.chunk_bytes(t_bad, 1, 1, 1) to be []
+        expect AppRestic.chunk_bytes("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", t_bad, 1, 3, 1) to be []
+        expect AppRestic.chunk_bytes("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", t_bad, 1, 1, 1) to be []
     end
-    set t_good_chunks to AppRestic.chunk_bytes([1, 2, 3], 1, 2, 1)
+    set t_good_chunks to AppRestic.chunk_bytes("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [1, 2, 3], 1, 2, 1)
     set t_total to 0
     for each t_chunk in t_good_chunks
         expect t_chunk.size to be length(t_chunk.data)
@@ -280,15 +280,15 @@ test "review findings symlink swap staged commits and rollback helpers fail clos
     expect t_parent_write.ok to be no
     expect contains(t_parent_write.message, "symlink") to be yes
     expect files.exists("tests/fixtures/symlink_restore_outside/payload.txt") to be no
-    expect AppRestic.restore_delete_committed(t_sym_dir, t_sym_real, "escape.txt").ok to be no
+    expect AppRestic.restore_delete_committed(t_sym_dir, t_sym_real, "escape.txt", "attacker payload\n").ok to be no
     expect files.read(t_victim) to be "outside victim untouched\n"
     expect AppRestic.pin_directory_fd(t_sym_dir + "/linkdir", AppRestic.path_real_text("tests/fixtures/symlink_restore_outside")).ok to be no
     set t_restore_dir to "tests/fixtures/restore"
     set t_restore_real to AppRestic.path_real_text(t_restore_dir)
     set t_target to "tests/fixtures/restore/restic_r5_rollback.txt"
     files.write(t_target, "committed during restore\n")
-    expect AppRestic.restore_delete_committed(t_restore_dir, t_restore_real, "restic_r5_rollback.txt").ok to be yes
+    expect AppRestic.restore_delete_committed(t_restore_dir, t_restore_real, "restic_r5_rollback.txt", "committed during restore\n").ok to be yes
     expect files.exists(t_target) to be no
-    expect AppRestic.restore_delete_committed(t_restore_dir, t_restore_real, "restic_r5_rollback.txt").ok to be no
+    expect AppRestic.restore_delete_committed(t_restore_dir, t_restore_real, "restic_r5_rollback.txt", "committed during restore\n").ok to be no
     files.delete(t_victim)
 end

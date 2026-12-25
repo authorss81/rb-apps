@@ -31,7 +31,7 @@ test "round2 finite numeric and boolean option validation fails closed"
     expect AppRestic.normalize_chunker({min: 1, max: "4", divisor: 1}).ok to be no
     expect AppRestic.normalize_chunker({min: 1, max: 4, divisor: 1.5}).ok to be no
     expect AppRestic.normalize_chunker({min: 1, max: 4, divisor: 9007199254740992}).ok to be no
-    set t_chunks to AppRestic.chunk_text("abcdefghij", 1.5, 2.5, 1.5)
+    set t_chunks to AppRestic.chunk_text(t_master, "abcdefghij", 1.5, 2.5, 1.5)
     expect length(t_chunks) >= 1 to be yes
     set t_total to 0
     for each t_chunk in t_chunks

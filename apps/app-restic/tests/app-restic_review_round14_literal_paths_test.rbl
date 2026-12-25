@@ -1,0 +1,27 @@
+// Round-14 review regression: CLI "--" stop/consumption lets literal
+// option-looking paths be backed up instead of becoming commands/flags.
+test "round14 CLI backs up literal option-looking path after separator"
+    import AppRestic
+    import AppResticTestFixture
+
+    set t_store_path to "tests/restic_r14_literal_store"
+    set t_store to AppRestic.store_open(t_store_path).store
+    AppRestic.remove_repo(t_store)
+    set t_init to AppRestic.init_repo(t_store, "literal-secret", {salt: "00112233445566778899aabbccddeeff", iterations: 100000, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
+    expect t_init.ok to be yes
+    files.write("tests/restic_r14_literal_pw.txt", "literal-secret\n")
+    files.write("--repo", "literal option-looking source\n")
+    files.write("--password-file", "literal password-file source\n")
+
+    set t_backup to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_r14_literal_pw.txt", "backup", "--", "--repo", "--password-file"])
+    expect t_backup.ok to be yes
+    expect contains(t_backup.output, "2 files") to be yes
+    set t_snapshots to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_r14_literal_pw.txt", "snapshots"])
+    expect t_snapshots.ok to be yes
+    expect contains(t_snapshots.output, "files: 2") to be yes
+
+    files.delete("--repo")
+    files.delete("--password-file")
+    files.delete("tests/restic_r14_literal_pw.txt")
+    AppRestic.remove_repo(t_store)
+end

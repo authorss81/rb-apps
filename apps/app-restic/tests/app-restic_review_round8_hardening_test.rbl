@@ -1,0 +1,126 @@
+// Review round 8 hardening coverage: repository-keyed chunk identities wired
+// through backup/restore/check/cat, exclude matcher CPU/work budgets, and
+// strict lock_guard force validation.
+
+test "round8 backup uses repository-keyed chunk ids and isolates repositories"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master_a to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_master_b to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    set t_store_a to AppRestic.store_open("tests/restic_r8_keyed_a").store
+    set t_store_b to AppRestic.store_open("tests/restic_r8_keyed_b").store
+    AppRestic.remove_repo(t_store_a)
+    AppRestic.remove_repo(t_store_b)
+    set t_repo_a to AppResticTestFixture.init_repo(t_store_a, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master_a, created: 1000}).repo
+    set t_repo_b to AppResticTestFixture.init_repo(t_store_b, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master_b, created: 1000}).repo
+    set t_path to "tests/restic_r8_shared.txt"
+    set t_plain to "identical plaintext across repositories for correlation check\n"
+    files.write(t_path, t_plain)
+    set t_backup_a to AppRestic.backup(t_repo_a, [t_path], {time: 81000, host: "r8", min: 64, max: 4096, divisor: 1024, part_size: 0})
+    set t_backup_b to AppRestic.backup(t_repo_b, [t_path], {time: 81000, host: "r8", min: 64, max: 4096, divisor: 1024, part_size: 0})
+    expect t_backup_a.ok to be yes
+    expect t_backup_b.ok to be yes
+    set t_chunk_a to t_backup_a.snapshot.files[0].chunks[0]
+    set t_chunk_b to t_backup_b.snapshot.files[0].chunks[0]
+    set t_plain_bytes to bytes.from_text(t_plain)
+    expect t_chunk_a.id is not t_chunk_b.id to be yes
+    expect t_chunk_a.id is not hash.sha256(t_plain_bytes) to be yes
+    expect t_chunk_b.id is not hash.sha256(t_plain_bytes) to be yes
+    expect t_chunk_a.id to be AppRestic.derive_chunk_id(t_master_a, t_plain_bytes)
+    expect t_chunk_b.id to be AppRestic.derive_chunk_id(t_master_b, t_plain_bytes)
+    expect AppRestic.store_has(t_store_a, AppRestic.chunk_key(t_chunk_a.id)) to be yes
+    expect AppRestic.store_has(t_store_b, AppRestic.chunk_key(t_chunk_b.id)) to be yes
+    expect AppRestic.store_has(t_store_a, AppRestic.chunk_key(t_chunk_b.id)) to be no
+    expect AppRestic.check_repo(t_backup_a.repo).ok to be yes
+    expect AppRestic.check_repo(t_backup_b.repo).ok to be yes
+    expect AppRestic.cat_chunk(t_backup_a.repo, t_chunk_a.id).ok to be yes
+    expect AppRestic.cat_chunk(t_backup_a.repo, t_chunk_a.id).value to be t_plain
+    expect AppRestic.cat_chunk(t_backup_b.repo, t_chunk_a.id).ok to be no
+    // A legacy unkeyed-id chunk planted under the same key must fail validation.
+    set t_legacy_id to hash.sha256(t_plain_bytes)
+    set t_legacy_sealed to AppRestic.seal_bytes_with_nonce(t_master_a, t_plain_bytes, AppRestic.chunk_nonce(t_legacy_id))
+    expect AppRestic.store_put(t_store_a, AppRestic.chunk_key(t_legacy_id), t_legacy_sealed).ok to be yes
+    set t_legacy_check to AppRestic.cat_chunk(t_backup_a.repo, t_legacy_id)
+    expect t_legacy_check.ok to be no
+    expect contains(t_legacy_check.message, "does not match id") to be yes
+    // Same repository remains deterministic/deduplicating for identical content.
+    set t_backup_a2 to AppRestic.backup(t_backup_a.repo, [t_path], {time: 81001, host: "r8", min: 64, max: 4096, divisor: 1024, part_size: 0})
+    expect t_backup_a2.ok to be yes
+    expect t_backup_a2.snapshot.files[0].chunks[0].id to be t_chunk_a.id
+    expect t_backup_a2.summary.new_chunks to be 0
+    set t_restore_a to AppRestic.restore_snapshot(t_backup_a.repo, t_backup_a.snapshot.id, "tests/fixtures/restore", {flat: yes})
+    expect t_restore_a.ok to be yes
+    expect files.read("tests/fixtures/restore/restic_r8_shared.txt") to be t_plain
+    files.delete("tests/fixtures/restore/restic_r8_shared.txt")
+    files.delete(t_path)
+    AppRestic.remove_repo(t_store_a)
+    AppRestic.remove_repo(t_store_b)
+end
+
+test "round8 exclude matching enforces step and work budgets fail closed"
+    import AppRestic
+    import AppResticTestFixture
+    set t_huge_path to text.pad("", 4096, "a")
+    // Repeated non-boundary matches consume the work cap; direct helpers fail closed.
+    expect AppRestic.path_pattern_anchored_match(t_huge_path, "aa") to be yes
+    expect AppRestic.path_excluded(t_huge_path, t_huge_path, ["aa"]) to be yes
+    set t_bounded to AppRestic.path_excluded_bounded(t_huge_path, t_huge_path, ["aa"], {steps: 0, work: 0})
+    expect t_bounded.ok to be no
+    expect t_bounded.excluded to be yes
+    expect contains(t_bounded.message, "budget") to be yes
+    // Pre-exhausted/malformed budgets fail closed immediately.
+    set t_pre_work to AppRestic.path_pattern_anchored_match_bounded("x", "x", {steps: 0, work: 2097152})
+    expect t_pre_work.ok to be no
+    set t_pre_step to AppRestic.path_pattern_anchored_match_bounded("abc", "a", {steps: 65536, work: 0})
+    expect t_pre_step.ok to be no
+    set t_many_patterns to []
+    set t_i to 0
+    while t_i < 129
+        append("t_many_patterns", "p" + to_text(t_i))
+        set t_i to t_i + 1
+    end
+    expect AppRestic.path_excluded_bounded("a.txt", "/tmp/a.txt", t_many_patterns, {steps: 0, work: 0}).ok to be no
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", t_many_patterns) to be yes
+    // Shared collect budget aborts a crafted tree instead of doing quadratic work.
+    set t_sources to []
+    set t_many_files to []
+    set t_i to 0
+    while t_i < 40
+        set t_name to "tests/" + text.pad("", 240, "a") + to_text(t_i) + ".txt"
+        files.write(t_name, "x")
+        append("t_sources", t_name)
+        append("t_many_files", t_name)
+        set t_i to t_i + 1
+    end
+    set t_collected to AppRestic.collect_source_files(t_sources, ["aa"])
+    expect t_collected.ok to be no
+    expect contains(t_collected.message, "budget") to be yes
+    for each t_name in t_many_files
+        files.delete(t_name)
+    end
+    // Normal component-anchored excludes still behave as before.
+    expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["dir/sub"]) to be yes
+    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["sec"]) to be no
+end
+
+test "round8 lock_guard validates force strictly as a boolean"
+    import AppRestic
+    import AppResticTestFixture
+    set t_store to AppRestic.store_open("tests/restic_r8_lock_guard").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    AppResticTestFixture.init_repo(t_store, "master", t_options)
+    set t_holder to AppRestic.lock_acquire(t_store, {owner: "holder"})
+    expect t_holder.ok to be yes
+    set t_bad_forces to ["yes", "no", "true", "", 0, 1]
+    for each t_bad in t_bad_forces
+        set t_guard to AppRestic.lock_guard(t_store, {owner: "other", force: t_bad})
+        expect t_guard.ok to be no
+        expect t_guard.code to be "invalid_argument"
+    end
+    expect AppRestic.lock_guard(t_store, {owner: "other"}).code to be "lock_contention"
+    expect AppRestic.lock_guard(t_store, {owner: "other", force: no}).code to be "lock_contention"
+    expect AppRestic.lock_guard(t_store, {owner: "other", force: yes}).ok to be yes
+    expect AppRestic.lock_release(t_store, t_holder.token).ok to be yes
+    AppRestic.remove_repo(t_store)
+end

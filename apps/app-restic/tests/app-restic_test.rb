@@ -29,11 +29,11 @@ test "key derivation is deterministic and password salt and rounds matter"
     import AppRestic
     import AppResticTestFixture
     set t_salt to "00112233445566778899aabbccddeeff"
-    set t_a to AppRestic.derive_key_test("master", t_salt, 2)
-    set t_b to AppRestic.derive_key_test("master", t_salt, 2)
-    set t_c to AppRestic.derive_key_test("master", t_salt, 3)
-    set t_d to AppRestic.derive_key_test("other", t_salt, 2)
-    set t_e to AppRestic.derive_key_test("master", "ffeeddccbbaa99887766554433221100", 2)
+    set t_a to AppResticTestFixture.derive_key_test("master", t_salt, 2)
+    set t_b to AppResticTestFixture.derive_key_test("master", t_salt, 2)
+    set t_c to AppResticTestFixture.derive_key_test("master", t_salt, 3)
+    set t_d to AppResticTestFixture.derive_key_test("other", t_salt, 2)
+    set t_e to AppResticTestFixture.derive_key_test("master", "ffeeddccbbaa99887766554433221100", 2)
     expect length(t_a) to be 64
     expect t_a to be t_b
     expect t_a is not t_c to be yes
@@ -62,7 +62,8 @@ end
 test "content-defined chunking is deterministic and respects bounds"
     import AppRestic
     import AppResticTestFixture
-    expect AppRestic.chunk_bytes([], 16, 64, 16) to be []
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    expect AppRestic.chunk_bytes(t_master, [], 16, 64, 16) to be []
     set t_text to ""
     set t_i to 0
     while t_i < 120
@@ -70,21 +71,21 @@ test "content-defined chunking is deterministic and respects bounds"
         set t_i to t_i + 1
     end
     set t_bytes to bytes.from_text(t_text)
-    set t_chunks to AppRestic.chunk_bytes(t_bytes, 64, 256, 64)
+    set t_chunks to AppRestic.chunk_bytes(t_master, t_bytes, 64, 256, 64)
     expect length(t_chunks) > 1 to be yes
     set t_joined to []
     set t_total to 0
     for each t_chunk in t_chunks
         expect t_chunk.size <= 256 to be yes
         expect t_chunk.size > 0 to be yes
-        expect t_chunk.id to be hash_sha256(t_chunk.data)
+        expect t_chunk.id to be AppRestic.derive_chunk_id(t_master, t_chunk.data)
         expect length(t_chunk.data) to be t_chunk.size
         set t_joined to chain(t_joined, t_chunk.data)
         set t_total to t_total + t_chunk.size
     end
     expect t_total to be length(t_bytes)
     expect t_joined to be t_bytes
-    set t_again to AppRestic.chunk_bytes(t_bytes, 64, 256, 64)
+    set t_again to AppRestic.chunk_bytes(t_master, t_bytes, 64, 256, 64)
     expect length(t_again) to be length(t_chunks)
     expect t_again[0].id to be t_chunks[0].id
     expect t_again[length(t_again) - 1].id to be t_chunks[length(t_chunks) - 1].id
@@ -93,14 +94,15 @@ end
 test "chunking finds identical chunks in different files"
     import AppRestic
     import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_block to ""
     set t_i to 0
     while t_i < 40
         set t_block to t_block + "the quick brown fox " + to_text(t_i) + "\n"
         set t_i to t_i + 1
     end
-    set t_one to AppRestic.chunk_text("header one\n" + t_block + "tail one\n", 32, 128, 32)
-    set t_two to AppRestic.chunk_text("header two\n" + t_block + "tail two\n", 32, 128, 32)
+    set t_one to AppRestic.chunk_text(t_master, "header one\n" + t_block + "tail one\n", 32, 128, 32)
+    set t_two to AppRestic.chunk_text(t_master, "header two\n" + t_block + "tail two\n", 32, 128, 32)
     set t_shared to 0
     for each t_chunk in t_one
         for each t_other in t_two
@@ -130,8 +132,8 @@ test "init writes config index and snapshot list and rejects a second init"
     set t_again to AppResticTestFixture.init_repo(t_store, "master", t_options)
     expect t_again.ok to be no
     expect contains(t_again.message, "already exists") to be yes
-    expect AppRestic.open_repo(t_store, "master").ok to be yes
-    expect AppRestic.open_repo(t_store, "wrong").ok to be no
+    expect AppResticTestFixture.open_repo_test(t_store, "master").ok to be yes
+    expect AppResticTestFixture.open_repo_test(t_store, "wrong").ok to be no
     set t_removed to AppRestic.remove_repo(t_store)
     expect t_removed.ok to be yes
     expect AppRestic.store_has(t_store, "config") to be no
@@ -385,7 +387,7 @@ test "remote repositories work through a deterministic mirror transport"
     expect t_init.local_ok to be yes
     expect t_init.remote_ok to be no
     expect t_init.degraded to be yes
-    set t_opened to AppRestic.open_repo(t_remote, "remote-pass")
+    set t_opened to AppResticTestFixture.open_repo_test(t_remote, "remote-pass")
     expect t_opened.ok to be yes
     files.write("tests/restic_unit_remote_src.txt", "remote payload\n")
     set t_backup to AppRestic.backup(t_opened.repo, ["tests/restic_unit_remote_src.txt"], {time: 9100, host: "remote"})
@@ -418,73 +420,6 @@ test "store_open understands local directory prefix and remote uris"
     expect t_remote.base to be "https://example.test/r"
     expect AppRestic.store_open("https://example.test/r").store.kind to be "remote"
     expect AppRestic.store_open("").ok to be no
-end
-
-test "CLI initializes backs up lists restores and prunes"
-    import AppRestic
-    import AppResticTestFixture
-    set t_store to AppRestic.store_open("tests/restic_unit_cli").store
-    AppRestic.remove_repo(t_store)
-    set t_help to AppRestic.run_command(["help"])
-    expect t_help.ok to be yes
-    expect contains(t_help.output, "app-restic") to be yes
-    expect AppRestic.run_command([]).ok to be no
-    expect AppRestic.run_command(["backup", "x"]).ok to be no
-    set t_weak to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "init", "--iterations", "2"])
-    expect t_weak.ok to be no
-    set t_init to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "init", "--iterations", "10000", "--salt", "00112233445566778899aabbccddeeff", "--master-key", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "--created", "1000"])
-    expect t_init.ok to be yes
-    expect contains(t_init.output, "Created restic repository") to be yes
-    // Recreate the same credentials at low test iterations so the remaining
-    // CLI commands stay fast while still exercising every command path.
-    AppRestic.remove_repo(t_store)
-    set t_fast_repo to AppResticTestFixture.init_repo(t_store, "cli-pass", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
-    expect t_fast_repo.ok to be yes
-    expect AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "wrong", "stats"]).ok to be no
-    files.write("tests/restic_unit_cli_a.txt", "cli alpha\n")
-    files.write("tests/restic_unit_cli_b.txt", "cli beta\n")
-    set t_backup to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "backup", "--tag", "daily", "--host", "cli", "--time", "10000", "tests/restic_unit_cli_a.txt", "tests/restic_unit_cli_b.txt"])
-    expect t_backup.ok to be yes
-    expect contains(t_backup.output, "snapshot") to be yes
-    expect contains(t_backup.output, "2 files") to be yes
-    set t_id to ""
-    set t_snapshots to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "snapshots"])
-    expect t_snapshots.ok to be yes
-    expect contains(t_snapshots.output, "files: 2") to be yes
-    set t_opened to AppRestic.open_repo(t_store, "cli-pass")
-    set t_id to t_opened.repo.snapshots.ids[0]
-    set t_ls to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "ls", t_id])
-    expect t_ls.ok to be yes
-    expect contains(t_ls.output, "restic_unit_cli_a.txt") to be yes
-    set t_check to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "check"])
-    expect t_check.ok to be yes
-    expect contains(t_check.output, "No errors") to be yes
-    set t_stats to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "stats"])
-    expect t_stats.ok to be yes
-    expect contains(t_stats.output, "snapshots: 1") to be yes
-    set t_find to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "find", "cli_a"])
-    expect t_find.ok to be yes
-    expect contains(t_find.output, "restic_unit_cli_a.txt") to be yes
-    set t_restore to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "restore", t_id, "--target", "tests/fixtures/restore", "--flat"])
-    expect t_restore.ok to be yes
-    expect files.read("tests/fixtures/restore/restic_unit_cli_a.txt") to be "cli alpha\n"
-    set t_cat to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "cat", "snapshot", t_id])
-    expect t_cat.ok to be yes
-    expect contains(t_cat.output, "restic_unit_cli_a.txt") to be yes
-    set t_diff to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "diff", t_id, t_id])
-    expect t_diff.ok to be yes
-    expect t_diff.output to be "No changes."
-    set t_forget to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "forget", t_id, "--prune"])
-    expect t_forget.ok to be yes
-    expect contains(t_forget.output, "Forgot") to be yes
-    set t_stats_two to AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "stats"])
-    expect contains(t_stats_two.output, "snapshots: 0") to be yes
-    expect AppRestic.run_command(["--repo", "tests/restic_unit_cli", "--password", "cli-pass", "wat"]).ok to be no
-    files.delete("tests/fixtures/restore/restic_unit_cli_a.txt")
-    files.delete("tests/fixtures/restore/restic_unit_cli_b.txt")
-    files.delete("tests/restic_unit_cli_a.txt")
-    files.delete("tests/restic_unit_cli_b.txt")
-    AppRestic.remove_repo(t_store)
 end
 
 test "packs are encrypted content addressed and verified"
@@ -570,7 +505,7 @@ test "tampered index checksum is detected without trusting cached metadata"
     set t_checked to AppRestic.check_repo(t_backup.repo)
     expect t_checked.ok to be no
     expect contains(join(t_checked.errors, " "), "checksum") to be yes
-    set t_reopened to AppRestic.open_repo(t_store, "master")
+    set t_reopened to AppResticTestFixture.open_repo_test(t_store, "master")
     expect t_reopened.ok to be no
     expect t_reopened.code to be "index_tampered"
     files.delete("tests/restic_unit_tamper_index.txt")
@@ -659,7 +594,7 @@ test "interrupted uploads resume from verified parts"
         set t_i to t_i + 1
     end
     set t_pack_data to bytes.from_text(t_text)
-    set t_pack_chunk to {id: hash.sha256(t_pack_data), size: length(t_pack_data), data: t_pack_data}
+    set t_pack_chunk to {id: AppRestic.derive_chunk_id("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", t_pack_data), size: length(t_pack_data), data: t_pack_data}
     set t_pack_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [t_pack_chunk])
     set t_pack_text to t_pack_built.text
     set t_pack_key to t_pack_built.key
@@ -899,14 +834,14 @@ test "malformed config is rejected and untrusted chunkers are clamped"
     set t_config to json.parse(AppRestic.store_get(t_store, "config").text)
     set t_config.salt to "zzzz"
     AppRestic.store_put(t_store, "config", json.stringify(t_config))
-    set t_bad to AppRestic.open_repo(t_store, "master")
+    set t_bad to AppResticTestFixture.open_repo_test(t_store, "master")
     expect t_bad.ok to be no
     expect t_bad.code to be "config_corrupt"
     set t_config to json.parse(AppRestic.store_get(t_store, "config").text)
     set t_config.salt to t_good.salt
     set t_config.iterations to 50000000
     AppRestic.store_put(t_store, "config", json.stringify(t_config))
-    set t_bad to AppRestic.open_repo(t_store, "master")
+    set t_bad to AppResticTestFixture.open_repo_test(t_store, "master")
     expect t_bad.ok to be no
     expect t_bad.code to be "config_corrupt"
     set t_config to json.parse(AppRestic.store_get(t_store, "config").text)
@@ -914,13 +849,13 @@ test "malformed config is rejected and untrusted chunkers are clamped"
     set t_config.chunker to {min: 1, max: 1, divisor: 1, window: 48}
     set t_config.mac to AppRestic.config_mac(t_config, t_master)
     AppRestic.store_put(t_store, "config", json.stringify(t_config))
-    set t_opened to AppRestic.open_repo(t_store, "master")
+    set t_opened to AppResticTestFixture.open_repo_test(t_store, "master")
     expect t_opened.ok to be yes
     expect t_opened.repo.config.chunker.min to be 64
     set t_config to json.parse(AppRestic.store_get(t_store, "config").text)
     set t_config.mac to ""
     AppRestic.store_put(t_store, "config", json.stringify(t_config))
-    set t_bad to AppRestic.open_repo(t_store, "master")
+    set t_bad to AppResticTestFixture.open_repo_test(t_store, "master")
     expect t_bad.ok to be no
     expect t_bad.code to be "config_tampered"
     AppRestic.remove_repo(t_store)
@@ -954,12 +889,12 @@ test "tampered index and snapshot ids cannot escape the repository"
     set t_snapshots.checksum to AppRestic.snapshots_digest(t_snapshots.ids)
     set t_snapshots.mac to AppRestic.snapshots_mac(t_snapshots.ids, t_repo.master_key)
     AppRestic.store_put(t_store, "snapshots", json.stringify(t_snapshots))
-    set t_opened to AppRestic.open_repo(t_store, "master")
+    set t_opened to AppResticTestFixture.open_repo_test(t_store, "master")
     expect t_opened.ok to be no
     expect t_opened.code to be "snapshots_corrupt"
     expect files.exists("tests/restic_unit_victim.txt") to be yes
     AppRestic.store_put(t_store, "snapshots", t_original_snapshots)
-    expect AppRestic.open_repo(t_store, "master").ok to be yes
+    expect AppResticTestFixture.open_repo_test(t_store, "master").ok to be yes
     files.delete("tests/restic_unit_traversal_src.txt")
     files.delete("tests/restic_unit_victim.txt")
     AppRestic.remove_repo(t_store)
@@ -1001,31 +936,35 @@ end
 test "invalid CLI numeric options fail cleanly"
     import AppRestic
     import AppResticTestFixture
-    set t_bad_iter to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "p", "init", "--iterations", "abc"])
+    files.write("tests/restic_cli_pw_28_33_0.txt", "p")
+    files.write("tests/restic_cli_pw_28_33_1.txt", "master")
+    set t_bad_iter to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--iterations", "abc"])
     expect t_bad_iter.ok to be no
     expect contains(t_bad_iter.message, "iterations") to be yes
-    set t_bad_range to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "p", "init", "--iterations", "10000001"])
+    set t_bad_range to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--iterations", "10000001"])
     expect t_bad_range.ok to be no
     expect contains(t_bad_range.message, "range") to be yes
-    set t_bad_salt to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "p", "init", "--salt", "zzzz"])
+    set t_bad_salt to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--salt", "zzzz"])
     expect t_bad_salt.ok to be no
     expect contains(t_bad_salt.message, "salt") to be yes
     set t_store to AppRestic.store_open("tests/restic_unit_cli_numbers").store
     AppRestic.remove_repo(t_store)
-    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    AppResticTestFixture.init_repo(t_store, "master", t_options)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 100000, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    expect AppRestic.init_repo(t_store, "master", t_options).ok to be yes
     files.write("tests/restic_unit_cli_numbers_src.txt", "cli number payload\n")
-    set t_bad_time to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "master", "backup", "--time", "nope", "tests/restic_unit_cli_numbers_src.txt"])
+    set t_bad_time to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_1.txt", "backup", "--time", "nope", "tests/restic_unit_cli_numbers_src.txt"])
     expect t_bad_time.ok to be no
     expect contains(t_bad_time.message, "--time") to be yes
-    set t_bad_pack to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "master", "backup", "--pack-size", "nope", "tests/restic_unit_cli_numbers_src.txt"])
+    set t_bad_pack to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_1.txt", "backup", "--pack-size", "nope", "tests/restic_unit_cli_numbers_src.txt"])
     expect t_bad_pack.ok to be no
     expect contains(t_bad_pack.message, "--pack-size") to be yes
-    set t_bad_part to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password", "master", "backup", "--part-size", "nope", "tests/restic_unit_cli_numbers_src.txt"])
+    set t_bad_part to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_1.txt", "backup", "--part-size", "nope", "tests/restic_unit_cli_numbers_src.txt"])
     expect t_bad_part.ok to be no
     expect contains(t_bad_part.message, "--part-size") to be yes
     files.delete("tests/restic_unit_cli_numbers_src.txt")
     AppRestic.remove_repo(t_store)
+    files.delete("tests/restic_cli_pw_28_33_0.txt")
+    files.delete("tests/restic_cli_pw_28_33_1.txt")
 end
 
 test "backup repairs a missing chunk object referenced by the index"
@@ -1076,11 +1015,11 @@ test "malformed index and snapshot metadata return errors instead of crashing"
     set t_bad_snapshots to {version: 1, ids: [123], checksum: "", mac: ""}
     set t_bad_snapshots.mac to AppRestic.snapshots_mac(t_bad_snapshots.ids, t_backup.repo.master_key)
     AppRestic.store_put(t_store, "snapshots", json.stringify(t_bad_snapshots))
-    set t_opened to AppRestic.open_repo(t_store, "master")
+    set t_opened to AppResticTestFixture.open_repo_test(t_store, "master")
     expect t_opened.ok to be no
     expect t_opened.code to be "snapshots_corrupt"
     AppRestic.store_put(t_store, "snapshots", t_original_snapshots)
-    expect AppRestic.open_repo(t_store, "master").ok to be yes
+    expect AppResticTestFixture.open_repo_test(t_store, "master").ok to be yes
     files.delete("tests/restic_unit_malformed.txt")
     AppRestic.remove_repo(t_store)
 end

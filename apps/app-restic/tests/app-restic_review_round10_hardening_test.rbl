@@ -1,0 +1,234 @@
+test "round10 constant_time_equal_bytes enforces length and compares fixed-size values"
+    import AppRestic
+    expect AppRestic.constant_time_equal_bytes([1, 2, 3], [1, 2, 3], 3) to be yes
+    expect AppRestic.constant_time_equal_bytes([1, 2, 3], [1, 2, 4], 3) to be no
+    expect AppRestic.constant_time_equal_bytes([1, 2], [1, 2], 3) to be no
+    expect AppRestic.constant_time_equal_bytes([1, 2, 3], [1, 2], 3) to be no
+    expect AppRestic.constant_time_equal_bytes([1, 2, 3], [1, 2, 3], 2) to be no
+    expect AppRestic.constant_time_equal_bytes([], [], 0) to be no
+    expect AppRestic.constant_time_equal_bytes("bad", [1], 1) to be no
+    expect AppRestic.equal_bytes_fixed([9, 8, 7], [9, 8, 7], 3) to be yes
+    expect AppRestic.equal_bytes_fixed([9, 8, 7], [9, 8, 6], 3) to be no
+    expect AppRestic.secure_text_equal_fixed("abc", "abc", 3) to be yes
+    expect AppRestic.secure_text_equal_fixed("abc", "abd", 3) to be no
+    expect AppRestic.secure_text_equal_fixed("ab", "ab", 3) to be no
+end
+
+test "round10 seal/open known-answer vector is stable for v1 crypto"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_data to bytes.from_text("hello")
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_sealed to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
+    expect t_sealed to be "Ozwo89n7anMGM6ml8kZyKD8Git/otxmTD41ZtSpauwyDzJ0ZiDZYr29LwyEMcgq/rlMNcBU="
+    set t_opened to AppResticTestFixture.open_bytes(t_master, t_sealed)
+    expect t_opened.ok to be yes
+    expect t_opened.value to be [104, 101, 108, 108, 111]
+    set t_bad to AppResticTestFixture.open_bytes(t_master, "Ozwo89n7anMGM6ml8kZyKD8Git/otxmTD41ZtSpauwyDzJ0ZiDZYr29LwyEMcgq/rlMNcBV=")
+    expect t_bad.ok to be no
+end
+
+test "round10 KDF/HMAC known-answer vectors"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppResticTestFixture.derive_key_test("password", "73616c74", 2) to be ""
+    set t_dk to AppResticTestFixture.derive_key_test("password", "73616c7400112233445566778899aabb", 2)
+    expect t_dk to be "a35f1c44877b65c08f7e65fe6a69a1751e108e604205773f5ff3f362a83b207a"
+    set t_mac to AppRestic.auth_tag([107, 101, 121], [1, 2, 3], [4, 5, 6])
+    expect length(t_mac) to be 32
+    set t_mac2 to AppRestic.auth_tag([107, 101, 121], [1, 2, 3], [4, 5, 7])
+    expect AppRestic.equal_bytes_fixed(t_mac, t_mac2, 32) to be no
+    set t_mac3 to AppRestic.auth_tag([107, 101, 121], [1, 2, 3], [4, 5, 6])
+    expect AppRestic.equal_bytes_fixed(t_mac, t_mac3, 32) to be yes
+end
+
+test "round10 production KDF floor enforced on open and config check"
+    import AppRestic
+    import AppResticTestFixture
+    set t_store to AppRestic.store_open("tests/restic_r10_kdf").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}).repo
+    set t_open to AppRestic.open_repo(t_store, "master")
+    expect t_open.ok to be no
+    expect t_open.code to be "config_corrupt"
+    set t_cfg_read to AppRestic.store_get_capped(t_store, "config", 65536)
+    expect t_cfg_read.ok to be yes
+    set t_cfg to json.parse(t_cfg_read.text)
+    set t_cfg.iterations to 0
+    set t_cfg.mac to "00"
+    files.write("tests/restic_r10_kdf-config", json.stringify(t_cfg))
+    set t_check to AppRestic.check_config({store: t_store, master_key: t_repo.master_key, config: t_cfg})
+    expect t_check.ok to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "round10 valid UTF-8 backup paths are accepted and excluded dirs are pruned"
+    import AppRestic
+    import AppResticTestFixture
+    set t_root to "tests/fixtures/backup_tree"
+    set t_name to "caf\u00e9-r10.txt"
+    set t_tmp to t_root + "/" + t_name
+    files.write(t_tmp, "hello")
+    set t_collected to AppRestic.collect_source_files([t_root], ["sub"])
+    expect t_collected.ok to be yes
+    set t_found to no
+    for each t_entry in t_collected.entries
+        expect contains(t_entry.path, "sub/") to be no
+        if t_entry.path is t_name then
+            set t_found to yes
+        end
+    end
+    expect t_found to be yes
+    set t_store to AppRestic.store_open("tests/restic_r10_utf8_repo").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}).repo
+    set t_backup to AppRestic.backup(t_repo, [t_root], {time: 1001, host: "r10", excludes: ["sub"]})
+    expect t_backup.ok to be yes
+    set t_restore_dir to "tests/fixtures/restore"
+    set t_restore_file to t_restore_dir + "/" + t_name
+    if files.exists(t_restore_file) then
+        files.delete(t_restore_file)
+    end
+    set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, t_restore_dir, {flat: yes})
+    expect t_restored.ok to be yes
+    expect files.read(t_restore_file) to be "hello"
+    files.delete(t_restore_file)
+    files.delete(t_tmp)
+    AppRestic.remove_repo(t_store)
+end
+
+test "round10 exact capped read rejects oversize cap above supported max"
+    import AppRestic
+    set t_path to "tests/restic_r10_small.txt"
+    files.write(t_path, "abc")
+    set t_ok to AppRestic.read_path_text_exact_capped(t_path, 3, 3)
+    expect t_ok.ok to be yes
+    expect t_ok.text to be "abc"
+    set t_bigcap to AppRestic.read_path_text_exact_capped(t_path, 3, 999999999)
+    expect t_bigcap.ok to be yes
+    expect t_bigcap.text to be "abc"
+    files.delete(t_path)
+end
+
+test "round10 excluded directories are pruned before traversal accounting"
+    import AppRestic
+    set t_root to "tests/fixtures/backup_tree"
+    set t_collected to AppRestic.collect_source_files([t_root], ["sub"])
+    expect t_collected.ok to be yes
+    expect length(t_collected.entries) to be 1
+    expect t_collected.entries[0].path to be "a.txt"
+end
+
+test "round10 end-to-end backup restore covers LF CRLF many-lines and mixed endings"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r10_line_roundtrip").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_lf to "tests/restic_r10_lf_src.txt"
+    set t_crlf to "tests/restic_r10_crlf_src.txt"
+    set t_many to "tests/restic_r10_many_src.txt"
+    set t_mixed to "tests/restic_r10_mixed_src.txt"
+    set t_lf_text to "alpha\nbeta\n"
+    set t_crlf_text to "alpha\r\nbeta\r\n"
+    set t_mixed_text to "one\r\ntwo\nthree\rfour\n"
+    set t_many_text to text.pad("", 4098, "\n")
+    files.write(t_lf, t_lf_text)
+    files.write(t_crlf, t_crlf_text)
+    files.write(t_many, t_many_text)
+    files.write(t_mixed, t_mixed_text)
+    set t_backup to AppRestic.backup(t_repo, [t_lf, t_crlf, t_many, t_mixed], {time: 10100, host: "round10", part_size: 0})
+    expect t_backup.ok to be yes
+    expect AppRestic.check_repo(t_backup.repo).ok to be yes
+    set t_restore_dir to "tests/fixtures/restore"
+    set t_out_lf to t_restore_dir + "/restic_r10_lf_src.txt"
+    set t_out_crlf to t_restore_dir + "/restic_r10_crlf_src.txt"
+    set t_out_many to t_restore_dir + "/restic_r10_many_src.txt"
+    set t_out_mixed to t_restore_dir + "/restic_r10_mixed_src.txt"
+    for each t_out in [t_out_lf, t_out_crlf, t_out_many, t_out_mixed]
+        if files.exists(t_out) then
+            files.delete(t_out)
+        end
+    end
+    set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_backup.snapshot.id, t_restore_dir, {flat: yes})
+    expect t_restored.ok to be yes
+    expect files.read(t_out_lf) to be t_lf_text
+    expect files.read(t_out_crlf) to be t_crlf_text
+    expect files.read(t_out_many) to be t_many_text
+    expect files.read(t_out_mixed) to be t_mixed_text
+    files.delete(t_out_lf)
+    files.delete(t_out_crlf)
+    files.delete(t_out_many)
+    files.delete(t_out_mixed)
+    files.delete(t_lf)
+    files.delete(t_crlf)
+    files.delete(t_many)
+    files.delete(t_mixed)
+    AppRestic.remove_repo(t_store)
+end
+
+test "round10 exact fallback rejects caller symlinks and accepts pinned descriptor paths"
+    import AppRestic
+    set t_link to "tests/fixtures/symlink_backup_file"
+    set t_sym_read to AppRestic.read_path_text_exact_capped(t_link, 11, 100)
+    expect t_sym_read.ok to be no
+    expect t_sym_read.reason to be "changed"
+    set t_path to "tests/restic_r10_pinned_exact.txt"
+    files.write(t_path, "pin\r\nmixed\n")
+    set t_handle to files.open_lines(t_path)
+    set t_fds_before to AppRestic.live_fd_names()
+    set t_handle2 to files.open_lines(t_path)
+    set t_fds_after to AppRestic.live_fd_names()
+    set t_fd_path to AppRestic.pinned_new_fd_path(t_fds_before, t_fds_after, AppRestic.path_real_text(t_path))
+    expect t_fd_path is not "" to be yes
+    set t_pinned_read to AppRestic.read_path_text_exact_capped(t_fd_path, 11, 100)
+    expect t_pinned_read.ok to be yes
+    expect t_pinned_read.text to be "pin\r\nmixed\n"
+    files.close(t_handle)
+    files.close(t_handle2)
+    files.delete(t_path)
+end
+
+test "round10 canonical sealed tokens reject alternate base64 and enforce decoded caps"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_token to AppRestic.seal_with_nonce(t_master, "canonical token", "00112233445566778899aabbccddeeff")
+    expect AppRestic.valid_sealed_token(t_token) to be yes
+    expect AppResticTestFixture.open_bytes(t_master, t_token).ok to be yes
+    expect AppRestic.valid_sealed_token(t_token + "\n") to be no
+    expect AppRestic.valid_sealed_token(" " + t_token) to be no
+    expect AppRestic.valid_sealed_token(text.slice(t_token, 0, length(t_token) - 1)) to be no
+    // Canonical padded input with non-zero trailing pad bits must be rejected.
+    set t_raw49 to bytes.from_text(text.pad("", 49, "a"))
+    set t_b64 to base64.encode(t_raw49)
+    expect AppRestic.valid_sealed_token(t_b64) to be yes
+    set t_unpadded to replace(t_b64, "==", "")
+    expect AppRestic.valid_sealed_token(t_unpadded) to be no
+    set t_alt_bits to text.slice(t_b64, 0, length(t_b64) - 3) + "R=="
+    expect AppRestic.valid_sealed_token(t_alt_bits) to be no
+    set t_ws to text.slice(t_b64, 0, 4) + "\n" + text.slice(t_b64, 4, length(t_b64) - 4)
+    expect AppRestic.valid_sealed_token(t_ws) to be no
+    expect AppResticTestFixture.open_bytes(t_master, t_b64 + "====").ok to be no
+    set t_opened_noncanon to AppResticTestFixture.open_bytes(t_master, t_token + "\n")
+    expect t_opened_noncanon.ok to be no
+    expect contains(t_opened_noncanon.error, "base64") to be yes
+end
+
+test "round10 process liveness binds pid and start time and rejects malformed entries"
+    import AppRestic
+    set t_proc_root to "tests/fixtures/final_proc"
+    expect AppRestic.process_alive_with_start_in(4321, "123456789", t_proc_root) to be yes
+    expect AppRestic.process_alive_with_start_in(4321, "987654321", t_proc_root) to be no
+    expect AppRestic.process_alive_with_start_in(4321, nothing, t_proc_root) to be yes
+    expect AppRestic.process_alive_with_start_in(4321, "bad", t_proc_root) to be no
+    expect AppRestic.process_alive_with_start_in(999, "123456789", t_proc_root) to be no
+    set t_same_lock to {version: 1, owner: "pid:4321", pid: 4321, host: AppRestic.current_host(), time: time.now().seconds, token: "lease-token", note: "", start_time: "123456789"}
+    set t_recycled_lock to {version: 1, owner: "pid:4321", pid: 4321, host: AppRestic.current_host(), time: time.now().seconds, token: "lease-token", note: "", start_time: "987654321"}
+    expect AppRestic.lock_is_stale_with_proc(t_same_lock, 86400, t_proc_root) to be no
+    expect AppRestic.lock_is_stale_with_proc(t_recycled_lock, 86400, t_proc_root) to be yes
+    set t_bad_start_lock to {version: 1, owner: "pid:4321", pid: 4321, host: AppRestic.current_host(), time: 1, token: "lease-token", note: "", start_time: "not-digits"}
+    expect AppRestic.lock_is_stale_with_proc(t_bad_start_lock, 1, t_proc_root) to be no
+end

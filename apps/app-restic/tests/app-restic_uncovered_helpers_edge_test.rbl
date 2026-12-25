@@ -1,0 +1,223 @@
+// Edge-case and failure coverage for public helper functions that were not
+// directly exercised by the original test suite.
+test "uncovered result boolean and option helpers fail closed"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppRestic.result_locally_ok({ok: yes}) to be yes
+    expect AppRestic.result_locally_ok({partial: yes, local_ok: yes}) to be yes
+    expect AppRestic.result_locally_ok({partial: yes, local_ok: no}) to be no
+    expect AppRestic.result_locally_ok({ok: no}) to be no
+    expect AppRestic.result_locally_ok(nothing) to be no
+    expect AppRestic.result_locally_failed({ok: no}) to be yes
+    expect AppRestic.result_locally_failed({ok: yes}) to be no
+    expect AppRestic.result_locally_failed(nothing) to be yes
+    expect AppRestic.strict_bool(yes) to be yes
+    expect AppRestic.strict_bool(no) to be yes
+    expect AppRestic.strict_bool("yes") to be no
+    expect AppRestic.strict_bool(1) to be no
+    expect AppRestic.strict_bool(nothing) to be no
+    set t_opt to AppRestic.option_bool({dry_run: yes}, "dry_run", no)
+    expect t_opt.ok to be yes
+    expect t_opt.value to be yes
+    set t_opt_default to AppRestic.option_bool({}, "dry_run", no)
+    expect t_opt_default.ok to be yes
+    expect t_opt_default.value to be no
+    set t_opt_bad to AppRestic.option_bool({dry_run: "yes"}, "dry_run", no)
+    expect t_opt_bad.ok to be no
+    expect t_opt_bad.value to be no
+end
+
+test "uncovered unicode fold conversion and byte helpers reject malformed edges"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppRestic.text_char_from_codepoint(-1) to be ""
+    expect AppRestic.text_char_from_codepoint(55296) to be ""
+    expect AppRestic.text_char_from_codepoint(57343) to be ""
+    expect AppRestic.text_char_from_codepoint(1114112) to be ""
+    expect AppRestic.text_char_from_codepoint(65) to be "A"
+    set t_eacute to AppRestic.text_char_from_codepoint(233)
+    set t_ecomb to AppRestic.text_char_from_codepoint(101) + AppRestic.text_char_from_codepoint(769)
+    set t_upper_eacute to AppRestic.text_char_from_codepoint(201)
+    expect AppRestic.canonical_unicode_fold("CAF" + t_upper_eacute) to be AppRestic.canonical_unicode_fold("caf" + t_ecomb)
+    expect AppRestic.canonical_unicode_fold(t_eacute) to be AppRestic.canonical_unicode_fold(t_ecomb)
+    expect AppRestic.canonical_unicode_fold(123) to be ""
+    set t_hangul to AppRestic.text_char_from_codepoint(44032)
+    set t_hangul_jamo to AppRestic.text_char_from_codepoint(4352) + AppRestic.text_char_from_codepoint(4449)
+    expect AppRestic.canonical_unicode_fold(t_hangul) to be AppRestic.canonical_unicode_fold(t_hangul_jamo)
+    expect AppRestic.canonical_unicode_fold(AppRestic.text_char_from_codepoint(55204)) to be AppRestic.canonical_unicode_fold(AppRestic.text_char_from_codepoint(55204))
+    expect AppRestic.text_has_non_ascii("abc") to be no
+    expect AppRestic.text_has_non_ascii(t_eacute) to be yes
+    expect AppRestic.text_has_non_ascii(123) to be yes
+    expect AppRestic.valid_byte_value(0) to be yes
+    expect AppRestic.valid_byte_value(255) to be yes
+    expect AppRestic.valid_byte_value(-1) to be no
+    expect AppRestic.valid_byte_value(256) to be no
+    expect AppRestic.valid_byte_value(1.5) to be no
+    expect AppRestic.valid_byte_value("1") to be no
+    expect AppRestic.valid_byte_or_text("abc") to be yes
+    expect AppRestic.valid_byte_or_text([1, 2, 3]) to be yes
+    expect AppRestic.valid_byte_or_text([256]) to be no
+    expect AppRestic.valid_byte_or_text(123) to be no
+end
+
+test "uncovered snapshot metadata and restore decode validation reject malformed input"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppRestic.valid_snapshot_metadata(nothing) to be yes
+    expect AppRestic.valid_snapshot_metadata({path: "a.txt", mode: "0644", owner: "user", mtime: 1}) to be yes
+    expect AppRestic.valid_snapshot_metadata({path: "caf\u00e9.txt"}) to be yes
+    expect AppRestic.valid_snapshot_metadata({path: "../escape"}) to be no
+    expect AppRestic.valid_snapshot_metadata({path: "/absolute"}) to be no
+    expect AppRestic.valid_snapshot_metadata({path: 12}) to be no
+    expect AppRestic.valid_snapshot_metadata({mode: ""}) to be no
+    expect AppRestic.valid_snapshot_metadata({mode: "06\n44"}) to be no
+    expect AppRestic.valid_snapshot_metadata({owner: "bad\nowner"}) to be no
+    expect AppRestic.valid_snapshot_metadata({mtime: -1}) to be no
+    expect AppRestic.valid_snapshot_metadata({mtime: 1.5}) to be no
+    expect AppRestic.valid_snapshot_metadata({mtime: 9007199254740992}) to be no
+    expect AppRestic.valid_snapshot_metadata("not-a-record") to be no
+    set t_empty_file to AppRestic.restore_decode_file(nothing, {size: 0, chunks: []}, "empty.txt")
+    expect t_empty_file.ok to be yes
+    expect t_empty_file.text to be ""
+    set t_bad_name to AppRestic.restore_decode_file(nothing, {size: 0, chunks: []}, "")
+    expect t_bad_name.ok to be no
+    set t_bad_size to AppRestic.restore_decode_file(nothing, {size: -1, chunks: []}, "x.txt")
+    expect t_bad_size.ok to be no
+    set t_bad_chunks to AppRestic.restore_decode_file(nothing, {size: 1, chunks: "bad"}, "x.txt")
+    expect t_bad_chunks.ok to be no
+    set t_bad_chunk_id to AppRestic.restore_decode_file(nothing, {size: 1, chunks: [{id: "../bad", size: 1}]}, "x.txt")
+    expect t_bad_chunk_id.ok to be no
+end
+
+test "uncovered excludes boundary and pack validation reject malformed edges"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppRestic.validate_excludes(nothing).ok to be yes
+    expect AppRestic.validate_excludes(nothing).excludes to be []
+    expect AppRestic.validate_excludes("not-a-list").ok to be no
+    expect AppRestic.validate_excludes(["ok", 1]).ok to be no
+    set t_control to AppRestic.validate_excludes(["bad\npattern"])
+    expect t_control.ok to be no
+    set t_excludes to AppRestic.validate_excludes(["*.tmp", "sub/dir"])
+    expect t_excludes.ok to be yes
+    expect t_excludes.excludes to be ["*.tmp", "sub/dir"]
+    expect AppRestic.path_exclusion_boundary("abc", 0, 3) to be no
+    expect AppRestic.path_exclusion_boundary("abc", -1, 3) to be yes
+    expect AppRestic.path_exclusion_boundary("abc", 3, 3) to be yes
+    expect AppRestic.path_exclusion_boundary("a/c", 1, 3) to be yes
+    expect AppRestic.path_exclusion_boundary_hex("612f63", 1, 3) to be yes
+    expect AppRestic.path_exclusion_boundary_hex("616263", 1, 3) to be no
+    expect AppRestic.path_exclusion_boundary_hex("616263", -1, 3) to be yes
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_pack to AppRestic.build_pack(t_master, [])
+    expect AppRestic.pack_id_from_key("not-a-pack-key") to be ""
+    expect AppRestic.pack_id_from_key(t_pack.key) to be t_pack.id
+    expect AppRestic.validate_pack_text_for_key("not-a-key", t_pack.text).ok to be no
+    expect AppRestic.validate_pack_text_for_key(t_pack.key, 123).ok to be no
+    expect AppRestic.validate_pack_text_for_key(t_pack.key, "{").ok to be no
+    expect AppRestic.validate_pack_text_for_key(t_pack.key, t_pack.text).ok to be yes
+end
+
+test "uncovered object sealing token validation and KDF failure edges"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_token to AppResticTestFixture.seal_object_with_nonce(t_master, "payload", t_nonce, "test:object")
+    expect AppRestic.valid_sealed_token(t_token) to be yes
+    expect length(AppRestic.canonical_sealed_token_bytes(t_token)) > 48 to be yes
+    expect AppRestic.open_object(t_master, t_token, "test:object").value to be "payload"
+    expect AppRestic.open_object(t_master, t_token, "test:other").ok to be no
+    expect AppResticTestFixture.seal_object_with_nonce("bad", "payload", t_nonce, "x") to be ""
+    expect AppResticTestFixture.seal_object_with_nonce(t_master, "payload", "bad", "x") to be ""
+    expect AppResticTestFixture.seal_object_with_nonce(t_master, "payload", t_nonce, "") to be ""
+    expect AppRestic.valid_sealed_token("") to be no
+    expect AppRestic.valid_sealed_token("not-base64") to be no
+    expect AppRestic.canonical_sealed_token_bytes(t_token + "\n") to be []
+    expect AppRestic.canonical_sealed_token_bytes(123) to be []
+    expect AppRestic.derive_key_rounds("password", t_nonce, 2) to be ""
+    expect AppRestic.derive_key_rounds("password", t_nonce, 10000001) to be ""
+    expect AppRestic.derive_key_rounds("password", t_nonce, "10000") to be ""
+    expect AppRestic.derive_key_rounds("", t_nonce, 100000) to be ""
+    expect AppRestic.derive_key_rounds("   ", t_nonce, 100000) to be ""
+    expect AppRestic.derive_key_rounds("password", "not-hex", 100000) to be ""
+    expect AppRestic.derive_key("password", t_nonce, 9999) to be ""
+end
+
+test "uncovered process and lock identity helpers fail closed on malformed values"
+    import AppRestic
+    import AppResticTestFixture
+    set t_missing_proc to "tests/restic_uncovered_missing_proc"
+    expect AppRestic.proc_start_text_valid("") to be no
+    expect AppRestic.proc_start_text_valid("12a3") to be no
+    expect AppRestic.proc_start_text_valid(123) to be no
+    expect AppRestic.proc_start_text_valid("123") to be yes
+    expect AppRestic.proc_identity_from_root(nothing) to be 0
+    expect AppRestic.proc_identity_from_root("") to be 0
+    expect AppRestic.proc_stat_pid_from_text("") to be 0
+    expect AppRestic.proc_stat_pid_from_text("notpid (x)") to be 0
+    expect AppRestic.proc_stat_pid_from_text("0 (x)") to be 0
+    expect AppRestic.proc_stat_pid_from_text("4294967296 (x)") to be 0
+    expect AppRestic.proc_liveness_state_in(0, nothing, t_missing_proc) to be "unknown"
+    expect AppRestic.proc_liveness_state_in(1.5, nothing, t_missing_proc) to be "unknown"
+    expect AppRestic.proc_liveness_state_in(4294967296, nothing, t_missing_proc) to be "unknown"
+    expect AppRestic.proc_liveness_state_in(0, nothing, "/proc") to be "unknown"
+    set t_fallback_pid to AppRestic.current_pid_from_proc(t_missing_proc)
+    expect AppRestic.proc_liveness_state_in(t_fallback_pid, "notdigits", t_missing_proc) to be "unknown"
+    expect AppRestic.proc_liveness_state_in(t_fallback_pid, nothing, t_missing_proc) to be "alive"
+    expect AppRestic.process_alive_with_start_in(0, nothing, t_missing_proc) to be no
+    expect AppRestic.current_host_useable() to be yes
+end
+
+test "uncovered capped text and line-ending helpers handle boundary lengths"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppRestic.text_byte_length_capped("abc", 2) to be 3
+    expect AppRestic.text_byte_length_capped("abc", 3) to be 3
+    expect AppRestic.text_byte_length_capped("abc", 0) to be 3
+    expect AppRestic.text_byte_length_capped("", 0) to be 0
+    expect AppRestic.text_byte_length_capped(AppRestic.text_char_from_codepoint(233), 1) to be 2
+    expect AppRestic.text_byte_length_capped(nothing, 1) to be -1
+    expect AppRestic.text_byte_length_capped("abc", -1) to be -1
+    expect AppRestic.text_byte_length_capped("abc", "bad") to be -1
+    expect AppRestic.text_line_endings_uniform("a\nb\n") to be yes
+    expect AppRestic.text_line_endings_uniform("a\r\nb\r\n") to be yes
+    expect AppRestic.text_line_endings_uniform("a\nb\r\n") to be no
+    expect AppRestic.text_line_endings_uniform("a\rb") to be no
+    expect AppRestic.text_line_endings_uniform(123) to be no
+    expect AppRestic.is_pinned_fd_path_text("/proc/self/fd/12") to be yes
+    expect AppRestic.is_pinned_fd_path_text("/proc/self/fd/") to be no
+    expect AppRestic.is_pinned_fd_path_text("/proc/self/fd/12/3") to be no
+    expect AppRestic.is_pinned_fd_path_text("/proc/self/fd/1a") to be no
+    expect AppRestic.is_pinned_fd_path_text("/tmp/12") to be no
+    expect AppRestic.is_pinned_fd_path_text(12) to be no
+end
+
+test "uncovered local store helpers validate roots and reject traversal keys"
+    import AppRestic
+    import AppResticTestFixture
+    set t_store to AppRestic.store_open("tests/restic_uncovered_helper_repo").store
+    AppRestic.remove_repo(t_store)
+    set t_store to AppRestic.store_open("tests/restic_uncovered_helper_repo").store
+    expect AppRestic.local_root_identity_ok(t_store) to be yes
+    expect AppRestic.store_root_pin_state(t_store) to be "pinned"
+    set t_backend to AppRestic.store_local_backend(t_store, "no mirror")
+    expect t_backend.ok to be yes
+    set t_remote_only to {kind: "remote", mirror: nothing}
+    set t_remote_backend to AppRestic.store_local_backend(t_remote_only, "no mirror")
+    expect t_remote_backend.ok to be no
+    set t_put to AppRestic.store_put_local(t_store, "plain-helper", "value")
+    expect t_put.ok to be yes
+    expect AppRestic.store_get_local(t_store, "plain-helper").text to be "value"
+    set t_put_bad to AppRestic.store_put_local(t_store, "../escape", "x")
+    expect t_put_bad.ok to be no
+    set t_atomic_bad to AppRestic.store_put_atomic_local(t_store, "../escape", "x")
+    expect t_atomic_bad.ok to be no
+    set t_delete to AppRestic.store_delete_local(t_store, "plain-helper")
+    expect t_delete.ok to be yes
+    expect AppRestic.store_has(t_store, "plain-helper") to be no
+    expect AppRestic.path_same_file_text("tests/fixtures", "tests/fixtures") to be yes
+    expect AppRestic.path_same_file_text("tests/fixtures", "tests/fixtures/backup_tree") to be no
+    expect AppRestic.local_parent_real("tests/example-object") to be AppRestic.path_real_text("tests")
+    AppRestic.remove_repo(t_store)
+end

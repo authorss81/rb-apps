@@ -1,0 +1,54 @@
+// Round-14 review regressions (parser): strict CLI option allowlists, correct
+// "--" handling, literal option-looking paths, and raw password rejection.
+test "round14 CLI parser hardening"
+    import AppRestic
+    import AppResticTestFixture
+
+    // Password file policy: strip at most one trailing line ending.
+    expect AppRestic.strip_password_line_ending("secret\n") to be "secret"
+    expect AppRestic.strip_password_line_ending("secret\r\n") to be "secret"
+    expect AppRestic.strip_password_line_ending("secret\r") to be "secret"
+    expect AppRestic.strip_password_line_ending("  secret  \n") to be "  secret  "
+    expect AppRestic.strip_password_line_ending("secret\n\n") to be "secret\n"
+    expect AppRestic.strip_password_line_ending("secret") to be "secret"
+    expect AppRestic.strip_password_line_ending("x") to be "x"
+    expect AppRestic.strip_password_line_ending("") to be ""
+    expect AppRestic.strip_password_line_ending("\n") to be ""
+
+    // Strict prune allowlist rejects every unknown flag/argument.
+    expect AppRestic.parse_prune_options([]).ok to be yes
+    expect AppRestic.parse_prune_options(["--"]).ok to be yes
+    expect AppRestic.parse_prune_options(["--help"]).ok to be no
+    expect contains(AppRestic.parse_prune_options(["--help"]).message, "Unknown prune option") to be yes
+    expect AppRestic.parse_prune_options(["--dry-run"]).ok to be no
+    expect AppRestic.parse_prune_options(["--keep-last", "1"]).ok to be no
+    expect AppRestic.parse_prune_options(["extra"]).ok to be no
+
+    // Literal option-looking paths survive after the separator.
+    set t_backup_opts to AppRestic.parse_backup_options(["--", "--repo", "-r", "--password", "--password-file", "-p"])
+    expect t_backup_opts.ok to be yes
+    expect t_backup_opts.sources to be ["--repo", "-r", "--password", "--password-file", "-p"]
+    set t_restore_opts to AppRestic.parse_restore_options(["id", "--target", "--password-file", "--flat"])
+    expect t_restore_opts.ok to be yes
+    expect t_restore_opts.target to be "--password-file"
+    expect AppRestic.parse_restore_options(["--", "--repo", "--target", "--password-file"]).ok to be yes
+
+    // Raw password flags must be rejected without exposing or accepting them.
+    set t_raw_long to AppRestic.run_command(["--repo", "tests/restic_r14_absent", "--password", "secret", "stats"])
+    expect t_raw_long.ok to be no
+    expect contains(t_raw_long.message, "Raw password") to be yes
+    set t_raw_short to AppRestic.run_command(["--repo", "tests/restic_r14_absent", "-p", "secret", "stats"])
+    expect t_raw_short.ok to be no
+    expect contains(t_raw_short.message, "Raw password") to be yes
+    set t_both to AppRestic.run_command(["--repo", "tests/restic_r14_absent", "--password", "secret", "--password-file", "missing", "stats"])
+    expect t_both.ok to be no
+    expect contains(t_both.message, "Raw password") to be yes
+    set t_both_reverse to AppRestic.run_command(["--repo", "tests/restic_r14_absent", "--password-file", "missing", "-p", "secret", "stats"])
+    expect t_both_reverse.ok to be no
+
+    // A command token ends global option parsing; later --repo tokens are not
+    // promoted to global flags.
+    set t_after to AppRestic.run_command(["snapshots", "--repo", "other"])
+    expect t_after.ok to be no
+    expect contains(t_after.message, "Missing --password") to be yes
+end

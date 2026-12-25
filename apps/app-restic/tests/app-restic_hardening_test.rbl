@@ -108,7 +108,7 @@ test "interrupted upload leaves index intact and repo remains usable after clean
     expect AppRestic.check_repo(t_first.repo).ok to be yes
 
     set t_pack_data to bytes.from_text("interrupted upload payload that should not corrupt index\n")
-    set t_pack_chunk to {id: hash.sha256(t_pack_data), size: length(t_pack_data), data: t_pack_data}
+    set t_pack_chunk to {id: AppRestic.derive_chunk_id("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", t_pack_data), size: length(t_pack_data), data: t_pack_data}
     set t_pack_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [t_pack_chunk])
     set t_pack_text to t_pack_built.text
     set t_pack_key to t_pack_built.key

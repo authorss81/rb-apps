@@ -1,0 +1,67 @@
+test "round11 capped remote reads enforce caps at the transport boundary"
+    import AppRestic
+    import AppResticTestFixture
+    set t_remote to {kind: "remote", base: "https://invalid.test/repo", mirror: nothing}
+    set t_oversized to AppRestic.store_get_capped(t_remote, "config", 4)
+    expect t_oversized.ok to be no
+    expect t_oversized.found to be no
+    expect t_oversized.text to be ""
+    expect contains(t_oversized.message, "stream-cap") to be yes
+    set t_store_read to AppRestic.store_get(t_remote, "config")
+    expect t_store_read.ok to be no
+    expect t_store_read.found to be no
+    expect t_store_read.text to be ""
+    expect contains(t_store_read.message, "stream-cap") to be yes
+    set t_raw_bad_cap to AppRestic.remote_get_capped_raw(t_remote, "config", -1)
+    expect t_raw_bad_cap.ok to be no
+    expect t_raw_bad_cap.text to be ""
+    set t_raw_bad_key to AppRestic.remote_get_capped_raw(t_remote, "../escape", 10)
+    expect t_raw_bad_key.ok to be no
+    set t_raw_malformed to AppRestic.remote_get_capped_raw(t_remote, "config", "bad")
+    expect t_raw_malformed.ok to be no
+    expect t_raw_malformed.text to be ""
+
+    set t_mirror to AppRestic.store_open("tests/restic_r11_remote").store
+    AppRestic.remove_repo(t_mirror)
+    set t_mirrored_remote to {kind: "remote", base: "https://invalid.test/repo", mirror: t_mirror}
+    set t_big to text.pad("", 128, "r")
+    expect AppRestic.store_put(t_mirror, "config", t_big).ok to be yes
+    set t_capped_mirror to AppRestic.store_get_capped(t_mirrored_remote, "config", 16)
+    expect t_capped_mirror.ok to be yes
+    expect t_capped_mirror.found to be yes
+    expect t_capped_mirror.oversized to be yes
+    expect t_capped_mirror.text to be ""
+    expect contains(t_capped_mirror.message, "using local mirror") to be yes
+    set t_capped_allowed to AppRestic.store_get_capped(t_mirrored_remote, "config", 128)
+    expect t_capped_allowed.ok to be yes
+    expect t_capped_allowed.oversized to be no
+    expect t_capped_allowed.text to be t_big
+    AppRestic.remove_repo(t_mirror)
+end
+
+test "round11 canonical combining marks keep equal-class source order"
+    import AppRestic
+    set t_acute to "a\u0301\u0300"
+    set t_grave to "a\u0300\u0301"
+    expect AppRestic.unicode_ccc(769) to be 230
+    expect AppRestic.unicode_ccc(768) to be 230
+    expect AppRestic.canonical_unicode_fold(t_acute) to be t_acute
+    expect AppRestic.canonical_unicode_fold(t_grave) to be t_grave
+    set t_fold_acute to AppRestic.canonical_unicode_fold(t_acute)
+    set t_fold_grave to AppRestic.canonical_unicode_fold(t_grave)
+    expect t_fold_acute is not t_fold_grave to be yes
+    // Lower combining classes still sort before higher ones, stably.
+    expect AppRestic.unicode_ccc(803) to be 220
+    set t_mixed to "a\u0301\u0323\u0300"
+    set t_reordered to "a\u0323\u0301\u0300"
+    expect AppRestic.canonical_unicode_fold(t_mixed) to be t_reordered
+    expect AppRestic.canonical_unicode_fold(t_mixed) to be AppRestic.canonical_unicode_fold(t_reordered)
+    set t_sorted to AppRestic.canonical_marks_sorted([
+        {ccc: 230, order: 230000000001, ch: "\u0301"},
+        {ccc: 230, order: 230000000002, ch: "\u0300"},
+        {ccc: 230, order: 230000000000, ch: "\u0302"}
+    ])
+    expect t_sorted[0].ch to be "\u0302"
+    expect t_sorted[1].ch to be "\u0301"
+    expect t_sorted[2].ch to be "\u0300"
+end

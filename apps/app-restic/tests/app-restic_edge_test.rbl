@@ -48,8 +48,8 @@ test "helper edge cases clamp bounds and reject malformed records"
     expect t_clamped.chunker.min to be 64
     expect t_clamped.chunker.max to be 1048576
     expect t_clamped.chunker.divisor to be 1
-    expect AppRestic.chunk_bytes([], 0, -5, 0) to be []
-    expect AppRestic.chunk_text("", 64, 64, 1) to be []
+    expect AppRestic.chunk_bytes("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [], 0, -5, 0) to be []
+    expect AppRestic.chunk_text("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "", 64, 64, 1) to be []
     set t_pack_key to AppRestic.pack_key("../escape")
     expect starts_with(t_pack_key, "pack-") to be yes
     expect AppRestic.is_safe_component(t_pack_key) to be yes
@@ -190,7 +190,7 @@ test "pack build parse verify and resumable write edge cases"
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}
     set t_repo to AppResticTestFixture.init_repo(t_store, "master", t_options).repo
     set t_data to bytes.from_text("pack edge payload with enough bytes for testing\n")
-    set t_chunk to {id: hash.sha256(t_data), size: length(t_data), data: t_data}
+    set t_chunk to {id: AppRestic.derive_chunk_id(t_master, t_data), size: length(t_data), data: t_data}
     set t_built to AppRestic.build_pack(t_master, [t_chunk])
     expect length(t_built.id) to be 64
     expect t_built.key to be "pack-" + t_built.id
@@ -244,7 +244,7 @@ test "pack build parse verify and resumable write edge cases"
         set t_text to t_text + "writer row " + to_text(t_i) + " abcdefghijklmnopqrstuvwxyz\n"
         set t_i to t_i + 1
     end
-    set t_chunks to AppRestic.chunk_text(t_text, 64, 256, 64)
+    set t_chunks to AppRestic.chunk_text(t_master, t_text, 64, 256, 64)
     set t_writer to AppRestic.pack_writer_new(t_store, t_master, 1)
     expect t_writer.target to be 64
     set t_added to AppRestic.pack_writer_add(t_writer, t_chunks[0], {part_size: 0})
@@ -381,18 +381,17 @@ end
 test "path collection snapshot helpers and unsafe restore paths reject edge inputs"
     import AppRestic
     import AppResticTestFixture
-    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", [""]) to be no
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", [""]) to be yes
     expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", ["skip"]) to be no
     expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", ["a.txt"]) to be yes
-    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", "bad") to be no
+    expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", "bad") to be yes
     expect AppRestic.collect_source_files(["tests/restic_edge_missing_source"], []).ok to be no
     files.write("tests/restic_edge_path_a.txt", "path edge a\n")
     set t_dup to AppRestic.collect_source_files(["tests/restic_edge_path_a.txt", "tests/restic_edge_path_a.txt"], [])
     expect t_dup.ok to be no
     expect contains(t_dup.message, "Duplicate") to be yes
     set t_collected to AppRestic.collect_source_files(["tests/restic_edge_path_a.txt"], [""])
-    expect t_collected.ok to be yes
-    expect length(t_collected.entries) to be 1
+    expect t_collected.ok to be no
     expect AppRestic.metadata_for(nothing, "a") to be nothing
     expect AppRestic.metadata_for({path: "a", mode: "1"}, "a").mode to be "1"
     expect AppRestic.metadata_for([{path: "a", mode: "1"}, {path: "b", mode: "2"}], "b").mode to be "2"
@@ -581,16 +580,21 @@ test "init validates options and CLI parses edge arguments and password files"
     expect contains(AppRestic.usage(), "Usage") to be yes
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
     AppResticTestFixture.init_repo(t_store, "master", t_options)
-    expect AppRestic.open_repo(t_store, "wrong").code to be "password_mismatch"
+    expect AppResticTestFixture.open_repo_test(t_store, "wrong").code to be "password_mismatch"
     expect AppRestic.open_repo(AppRestic.store_open("tests/restic_edge_absent").store, "master").code to be "repo_missing"
+    set t_cat_snap to AppRestic.cat_snapshot({store: t_store, config: t_options, master_key: t_options.master_key, index: AppRestic.empty_index(), snapshots: AppRestic.empty_snapshots()}, hash.sha256("missing snapshot"))
+    expect t_cat_snap.ok to be no
+    AppRestic.remove_repo(t_store)
+    // The CLI always opens through production open_repo, so use a
+    // production-floor repository for the password-file path.
+    set t_prod_options to {salt: "00112233445566778899aabbccddeeff", iterations: 100000, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    expect AppRestic.init_repo(t_store, "master", t_prod_options).ok to be yes
     files.write("tests/restic_edge_password.txt", "master\n")
     set t_stats to AppRestic.run_command(["--repo", "tests/restic_edge_init", "--password-file", "tests/restic_edge_password.txt", "stats"])
     expect t_stats.ok to be yes
     expect contains(t_stats.output, "snapshots: 0") to be yes
     expect AppRestic.run_command(["--repo", "tests/restic_edge_init", "--password-file", "tests/restic_edge_missing_pw.txt", "stats"]).ok to be no
     expect AppRestic.run_command(["--repo", "tests/restic_edge_init", "stats"]).ok to be no
-    set t_cat_snap to AppRestic.cat_snapshot({store: t_store, config: t_options, master_key: t_options.master_key, index: AppRestic.empty_index(), snapshots: AppRestic.empty_snapshots()}, hash.sha256("missing snapshot"))
-    expect t_cat_snap.ok to be no
     files.delete("tests/restic_edge_password.txt")
     AppRestic.remove_repo(t_store)
 end

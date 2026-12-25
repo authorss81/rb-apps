@@ -18,7 +18,7 @@ test "concurrency caps remote degradation lock lease and CAS boundaries"
     expect t_init.remote_ok to be no
     expect t_init.degraded to be yes
     expect AppRestic.store_has(t_mirror, "config") to be yes
-    set t_opened to AppRestic.open_repo(t_remote, "remote-pass")
+    set t_opened to AppResticTestFixture.open_repo_test(t_remote, "remote-pass")
     expect t_opened.ok to be yes
 
     set t_lock to AppRestic.lock_acquire(t_remote, {owner: "remote-owner"})
@@ -72,8 +72,8 @@ test "concurrency caps remote degradation lock lease and CAS boundaries"
     set t_store to AppRestic.store_open("tests/restic_concurrency_cas").store
     AppRestic.remove_repo(t_store)
     set t_repo0 to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
-    set t_repo_a to AppRestic.open_repo(t_store, "master").repo
-    set t_repo_b to AppRestic.open_repo(t_store, "master").repo
+    set t_repo_a to AppResticTestFixture.open_repo_test(t_store, "master").repo
+    set t_repo_b to AppResticTestFixture.open_repo_test(t_store, "master").repo
     expect t_repo_a._base_id is not t_repo_b._base_id to be yes
     set t_id_a to hash.sha256("exact cas chunk a")
     set t_id_b to hash.sha256("exact cas chunk b")
@@ -147,12 +147,15 @@ end
 test "cli empty password separator failure contract and upload journal caps"
     import AppRestic
     import AppResticTestFixture
+    files.write("tests/restic_cli_pw_7_1_0.txt", "cli-pass")
     set t_store_path to "tests/restic_cli_boundary"
     set t_store to AppRestic.store_open(t_store_path).store
     AppRestic.remove_repo(t_store)
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
-    set t_init to AppResticTestFixture.init_repo(t_store, "cli-pass", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    // CLI commands always open repositories through production open_repo,
+    // which rejects weak-KDF fixtures; use a production-floor repo here.
+    set t_init to AppRestic.init_repo(t_store, "cli-pass", {salt: t_salt, iterations: 100000, master_key: t_master, created: 1000})
     expect t_init.ok to be yes
 
     set t_missing to AppRestic.run_command(["--repo", t_store_path, "init"])
@@ -160,14 +163,14 @@ test "cli empty password separator failure contract and upload journal caps"
     expect contains(t_missing.message, "Missing --password") to be yes
     set t_empty to AppRestic.run_command(["--repo", t_store_path, "--password", "", "snapshots"])
     expect t_empty.ok to be no
-    expect contains(t_empty.message, "Missing --password") to be yes
+    expect contains(t_empty.message, "Raw password") to be yes
 
-    set t_sep to AppRestic.run_command(["--repo", t_store_path, "--password", "cli-pass", "snapshots", "--", "--repo", "ignored-after-separator"])
-    expect t_sep.ok to be yes
-    expect contains(t_sep.output, "No snapshots") to be yes
-    set t_after_sep to AppRestic.run_command(["--repo", t_store_path, "--password", "cli-pass", "--", "snapshots"])
-    expect t_after_sep.ok to be no
-    expect contains(t_after_sep.message, "Unknown command") to be yes
+    set t_sep to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_cli_pw_7_1_0.txt", "snapshots", "--", "--repo", "ignored-after-separator"])
+    expect t_sep.ok to be no
+    expect contains(t_sep.message, "Unknown snapshots option") to be yes
+    set t_after_sep to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_cli_pw_7_1_0.txt", "--", "snapshots"])
+    expect t_after_sep.ok to be yes
+    expect contains(t_after_sep.output, "No snapshots") to be yes
 
     set t_main_fail to AppRestic.main_result([])
     expect t_main_fail.ok to be no
@@ -185,4 +188,5 @@ test "cli empty password separator failure contract and upload journal caps"
     expect AppRestic.store_has(t_store, "upload-meta-oversized-journal") to be no
 
     AppRestic.remove_repo(t_store)
+    files.delete("tests/restic_cli_pw_7_1_0.txt")
 end

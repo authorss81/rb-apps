@@ -1,0 +1,31 @@
+// CLI integration (3/3): cat, diff, forget/prune, post-prune stats, and
+// unknown-command failure through production open_repo.
+test "CLI cats diffs forgets prunes and reports unknown commands"
+    import AppRestic
+    files.write("tests/restic_cli_pw_6_0_0.txt", "cli-pass")
+    set t_store to AppRestic.store_open("tests/restic_unit_cli_c").store
+    AppRestic.remove_repo(t_store)
+    set t_init to AppRestic.init_repo(t_store, "cli-pass", {salt: "00112233445566778899aabbccddeeff", iterations: 100000, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
+    expect t_init.ok to be yes
+    files.write("tests/restic_unit_cli_c_a.txt", "cli alpha\n")
+    files.write("tests/restic_unit_cli_c_b.txt", "cli beta\n")
+    set t_backup to AppRestic.backup(t_init.repo, ["tests/restic_unit_cli_c_a.txt", "tests/restic_unit_cli_c_b.txt"], {time: 10000, host: "cli", tags: ["daily"]})
+    expect t_backup.ok to be yes
+    set t_id to t_backup.snapshot.id
+    set t_cat to AppRestic.run_command(["--repo", "tests/restic_unit_cli_c", "--password-file", "tests/restic_cli_pw_6_0_0.txt", "cat", "snapshot", t_id])
+    expect t_cat.ok to be yes
+    expect contains(t_cat.output, "restic_unit_cli_c_a.txt") to be yes
+    set t_diff to AppRestic.run_command(["--repo", "tests/restic_unit_cli_c", "--password-file", "tests/restic_cli_pw_6_0_0.txt", "diff", t_id, t_id])
+    expect t_diff.ok to be yes
+    expect t_diff.output to be "No changes."
+    set t_forget to AppRestic.run_command(["--repo", "tests/restic_unit_cli_c", "--password-file", "tests/restic_cli_pw_6_0_0.txt", "forget", t_id, "--prune"])
+    expect t_forget.ok to be yes
+    expect contains(t_forget.output, "Forgot") to be yes
+    set t_stats_two to AppRestic.run_command(["--repo", "tests/restic_unit_cli_c", "--password-file", "tests/restic_cli_pw_6_0_0.txt", "stats"])
+    expect contains(t_stats_two.output, "snapshots: 0") to be yes
+    expect AppRestic.run_command(["--repo", "tests/restic_unit_cli_c", "--password-file", "tests/restic_cli_pw_6_0_0.txt", "wat"]).ok to be no
+    files.delete("tests/restic_unit_cli_c_a.txt")
+    files.delete("tests/restic_unit_cli_c_b.txt")
+    AppRestic.remove_repo(t_store)
+    files.delete("tests/restic_cli_pw_6_0_0.txt")
+end

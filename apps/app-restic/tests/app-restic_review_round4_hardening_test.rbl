@@ -36,15 +36,17 @@ end
 test "production CLI KDF minimum rejects weak iteration counts"
     import AppRestic
     import AppResticTestFixture
-    expect AppRestic.parse_init_options(["--iterations", "9999"]).ok to be no
-    expect AppRestic.parse_init_options(["--iterations", "100001"]).ok to be no
-    expect AppRestic.parse_init_options(["--iterations", "10000"]).ok to be yes
-    set t_cli to AppRestic.run_command(["--repo", "tests/restic_r4_cli_weak", "--password", "pw", "init", "--iterations", "3"])
+    files.write("tests/restic_cli_pw_21_1_0.txt", "pw")
+    expect AppRestic.parse_init_options(["--iterations", "99999"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "10000001"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "100000"]).ok to be yes
+    set t_cli to AppRestic.run_command(["--repo", "tests/restic_r4_cli_weak", "--password-file", "tests/restic_cli_pw_21_1_0.txt", "init", "--iterations", "3"])
     expect t_cli.ok to be no
     expect contains(t_cli.message, "production-supported range") to be yes
     expect AppRestic.store_open("tests/restic_r4_cli_weak").ok to be yes
     set t_store to AppRestic.store_open("tests/restic_r4_cli_weak").store
     AppRestic.remove_repo(t_store)
+    files.delete("tests/restic_cli_pw_21_1_0.txt")
 end
 
 test "multi-file restore validates every chunk and UTF-8 before writing any file"
@@ -97,7 +99,7 @@ test "multi-file restore validates every chunk and UTF-8 before writing any file
     set t_snap_token to AppRestic.store_get(t_store2, AppRestic.snapshot_key(t_backup2.snapshot.id)).text
     set t_doc to json.parse(AppRestic.open(t_master, t_snap_token).value)
     set t_bad_data to [255, 254, 253, 252]
-    set t_bad_id to hash.sha256(t_bad_data)
+    set t_bad_id to AppRestic.derive_chunk_id(t_master, t_bad_data)
     set t_bad_chunk_token to AppRestic.seal_bytes_with_nonce(t_master, t_bad_data, AppRestic.fresh_nonce())
     expect AppRestic.store_put(t_store2, AppRestic.chunk_key(t_bad_id), t_bad_chunk_token).ok to be yes
     set t_old_bytes to t_doc.summary.bytes
@@ -213,7 +215,7 @@ test "pinned directory descriptors commit relative to the opened directory"
     expect files.read(t_dir + "/restic_r4_pinned_commit.txt") to be "descriptor pinned payload\n"
     files.delete(t_pinned_file)
     files.close(t_pin.handle)
-    set t_write to AppRestic.safe_local_write_staged(t_dir + "/restic_r4_staged_commit.txt", "staged through pinned dir\n")
+    set t_write to AppRestic.safe_local_write_staged_in(nothing, t_dir + "/restic_r4_staged_commit.txt", "staged through pinned dir\n")
     expect t_write.ok to be yes
     expect files.read(t_dir + "/restic_r4_staged_commit.txt") to be "staged through pinned dir\n"
     files.delete(t_dir + "/restic_r4_staged_commit.txt")

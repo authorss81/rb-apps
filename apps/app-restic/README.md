@@ -14,29 +14,69 @@ upstream restic repository format.
 
 - Content-defined chunking with a rolling hash (`min` 512, `max` 4096, divisor
   1024, window 48 by default).
-- SHA-256 chunk ids and cross-snapshot deduplication.
+- Repository-keyed HMAC-SHA256 chunk ids and cross-snapshot deduplication.
 - PBKDF2-HMAC-SHA256 password key derivation with a per-repository salt and
   iteration count. Both the CLI `init` path and library `init_repo` require
-  iterations between 10000 and 100000 (default 100000); there is no weak-KDF
-  escape hatch. Deterministic low-iteration repositories in tests are created
-  by an isolated test fixture module outside `src/`.
+  iterations between 100000 and 10000000 (default 100000); production
+  `open_repo` rejects configs below 100000 as `config_corrupt`. Production
+  repository APIs (`init_repo`, `open_repo`, `derive_key`) provide no weak-KDF
+  escape hatch;
+  the isolated test fixture `AppResticTestFixture.derive_key_test` helper
+  accepts only test-floor rounds and is never accepted by production config creation or opening.
+  Deterministic low-iteration repositories in tests are created and opened
+  through the isolated test fixture module outside `src/`
+  (`AppResticTestFixture`).
 - HMAC-SHA256 keystream encryption with encrypt-then-MAC authentication for
   config keys, chunks, and snapshots.
+
+### Versioned crypto threat model (`app-restic-crypto:v2`)
+
+The token construction and known-answer vectors remain frozen and self-contained;
+the format does not interoperate byte-for-byte with upstream restic. The v2
+boundary raises the production KDF policy to 100,000-10,000,000
+PBKDF2-HMAC-SHA256 iterations (v1's 10,000 floor and 100,000 ceiling were too
+weak/narrow and weak/oversized configs are now rejected). Its threat model is: offline attackers who
+observe repository ciphertext may attempt bit forgery, truncation, cross-object
+transplant, cross-key decryption, or nonce-reuse keystream recovery, but must
+not be able to forge or decrypt without the master key. Every stored token is
+authenticated encrypt-then-MAC over the effective nonce and ciphertext
+(identity-bound tags for chunks/snapshots/packs), rejects malformed/canonical
+base64, zero nonces, truncated tokens, and cross-key opens; the effective
+stream nonce binds master-key, caller nonce, and plaintext digest so reusing a
+caller nonce with different plaintext never repeats keystream. The KDF requires
+100,000-10,000,000 PBKDF2-HMAC-SHA256 iterations (default 100,000).
+
+Residual limits accepted for this boundary: the construction is implemented in
+pure Redblue rather than an audited native AEAD or KDF library, has a public
+fixed config `CHECK_NONCE`, and uses deterministic data-derived convergent
+nonces for content-addressed storage (so equal plaintext/nonce/master pairs
+are intentionally identical). Standard AEAD nonce-misuse resistance and
+third-party cryptographic audit are not claimed. A future v3 format boundary
+must migrate to vetted native AEAD/KDF primitives when core exposes them;
+token construction and known-answer vectors remain frozen for compatibility.
+Tests cover forgery, truncation, nonce reuse, key commitment/anti-transplant,
+and hardened KDF floor/ceiling rejection/acceptance.
 - Snapshot listing, restore, integrity checks, `find`, `diff`, `stats`,
   `forget`, and unreferenced-chunk `prune`. Restore re-verifies every
   decrypted chunk id and size before writing and rejects absolute or `..`
   traversal paths, so tampered repositories fail cleanly instead of producing
   corrupt or out-of-tree output.
 - Bounded-cryptographic-input hardening: OS random draws fail closed and
-  requested random hex lengths are capped at 256 characters; lock-release and
-  ownership tokens are compared without early-exit equality; local source and
-  repository reads pin descriptors through `/proc/self/fd`, stream capped
-  lines, reconstruct LF/CRLF content exactly, and reject oversized or changed
-  files; multi-file restore decrypts, authenticates, size-checks, and
-  UTF-8-validates every file before writing any destination, snapshots prior
-  destination bytes, and rolls back committed files if a later staged write
-  fails; staged local and restore commits stage, verify, and rename relative
-  to a pinned destination directory descriptor.
+  requested random hex lengths are capped at 256 characters; authentication
+  checks use fixed-length non-early-exit comparisons that enforce the expected
+  MAC/key-id/token length before comparing; local source and repository reads
+  pin descriptors through `/proc/self/fd`, stream capped lines, run a bounded preflight scan that aborts before
+  materializing or copying bytes beyond expected/max, reconstruct
+  LF/CRLF/lone-CR content exactly, and verify through a private temp copy,
+  and reject oversized or changed files; excludes are applied before
+  directory descent/accounting so pruned subtrees cannot trip entry or
+  directory caps; valid UTF-8 filenames are accepted with lowercase/NFD
+  canonical collision keys; multi-file restore decrypts, authenticates,
+  size-checks, and UTF-8-validates every file before writing any destination,
+  snapshots prior destination bytes, and restores those prior bytes if a
+  staged overwrite fails post-rename verification; staged local and restore
+  commits stage, verify, and rename relative to a pinned destination directory
+  descriptor.
 - Encrypted, content-addressed pack objects assembled with a bounded
   `--pack-size` buffer in addition to per-chunk objects. `check` and `prune`
   cross-check each pack's decrypted chunk list against its index record, so
@@ -83,18 +123,20 @@ upstream restic repository format.
 From `apps/app-restic`:
 
 ```sh
-rb run src/app-restic.rb --repo tests/restic_demo --password secret init
-rb run src/app-restic.rb --repo tests/restic_demo --password secret backup README.md
-rb run src/app-restic.rb --repo tests/restic_demo --password secret snapshots
-rb run src/app-restic.rb --repo tests/restic_demo --password secret ls <snapshot-id>
-rb run src/app-restic.rb --repo tests/restic_demo --password secret restore <snapshot-id> --target tests/fixtures/restore
-rb run src/app-restic.rb --repo tests/restic_demo --password secret check
-rb run src/app-restic.rb --repo tests/restic_demo --password secret stats
-rb run src/app-restic.rb --repo tests/restic_demo --password secret forget <snapshot-id> --prune
+rb run src/app-restic.rb --repo tests/restic_demo --password-file secret.txt init
+rb run src/app-restic.rb --repo tests/restic_demo --password-file secret.txt backup README.md
+rb run src/app-restic.rb --repo tests/restic_demo --password-file secret.txt snapshots
+rb run src/app-restic.rb --repo tests/restic_demo --password-file secret.txt ls <snapshot-id>
+rb run src/app-restic.rb --repo tests/restic_demo --password-file secret.txt restore <snapshot-id> --target tests/fixtures/restore
+rb run src/app-restic.rb --repo tests/restic_demo --password-file secret.txt check
+rb run src/app-restic.rb --repo tests/restic_demo --password-file secret.txt stats
+rb run src/app-restic.rb --repo tests/restic_demo --password-file secret.txt forget <snapshot-id> --prune
 ```
 
-Use `--password-file FILE` instead of `--password` to read a password from a
-file. `--help` prints full usage.
+Pass the repository password with `--password-file FILE`; raw `--password`/`-p`
+flags are rejected because they expose secrets in process argv. Password-file
+contents preserve whitespace and strip only one trailing line ending.
+`--help` prints full usage.
 
 ## Repository URIs
 
@@ -150,7 +192,7 @@ set opened_store to AppRestic.store_open("repo-prefix")
 set initialized to AppRestic.init_repo(opened_store.store, "secret", {
     salt: "00112233445566778899aabbccddeeff",
     master_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    iterations: 2048,
+    iterations: 100000,
     created: 1000
 })
 
@@ -215,13 +257,79 @@ and snapshot uses a deterministic nonce derived from its id, which makes test
 vectors stable; the master key supplies per-repository confidentiality and
 authentication.
 
+## Cryptography boundary (format version v2)
+
+`AppRestic.crypto_format_version()` returns `"app-restic-crypto:v2"`. All
+crypto in this format is implemented in pure Redblue over the core
+`hash.sha256`, `hex`, and `base64` primitives and OS CSPRNG draws; Redblue
+currently exposes no native AEAD, HMAC, PBKDF2, or constant-time comparison
+API. The v2 construction and policy are:
+
+- PBKDF2-HMAC-SHA256 (32-byte derived key) over password and per-repository
+  salt, with production iteration floor `MIN_PRODUCTION_ITERATIONS = 100000`
+  and maximum `10000000`. Production `open_repo` enforces the floor on the
+  config before deriving; only the test-only `AppResticTestFixture.derive_key_test`
+  helper or `AppResticTestFixture.open_repo_test` in the test namespace may
+  derive/accept weak fixtures, and production repository APIs never call them.
+- HMAC-SHA256 for config/index/snapshot authentication tags, lock-token
+  checks, key-id checks, repository-keyed chunk ids, and the block keystream.
+  Sealed tokens are encrypt-then-MAC with a plaintext-derived effective nonce
+  (subkey + caller nonce + plaintext SHA-256) and 32-byte tag; object-sealed
+  variants bind the tag to a caller identity. Secret comparisons use
+  fixed-length expected-size enforcement (`equal_bytes_fixed` /
+  `secure_text_equal_fixed`) before a branchless arithmetic accumulator.
+- Not byte-compatible with upstream restic repositories.
+
+Known-answer vectors are frozen in
+`tests/app-restic_review_round9_hardening_test.rbl` and backed by independent
+reference computation (Python `hmac`/`hashlib.pbkdf2_hmac`) plus frozen
+stored-token bytes:
+
+- HMAC-SHA256 key `"key"`, message `"The quick brown fox jumps over the lazy
+  dog"` (RFC 4231 case 2) = `f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8`.
+- PBKDF2-HMAC-SHA256 `"password"`, salt hex
+  `00112233445566778899aabbccddeeff`, 2 iterations, 32 bytes =
+  `e8127e60afb449aec7afef58b660368783d928a3a987a85ab41416681b45435c`.
+- `seal_bytes_with_nonce(master = 00112233445566778899aabbccddeeff repeated,
+  data = "restic crypto vector", nonce = 00112233445566778899aabbccddeeff)` =
+  `5EqxpkBv4h+Z5evedHXqXehW3tQXbzwNy3KSXQFvQ3E6BftN/Yq8BScE5iOTWxfIkmu4mmRVll3HMtRLn3y0lSKYgYE=`
+  (identical to `seal_with_nonce` for the same text bytes).
+- `seal_object_bytes_with_nonce` for the same input and identity `"chunk:a"` =
+  `5EqxpkBv4h+Z5evedHXqXehW3tQXbzwNy3KSXQFvQ3E6BftNHFyuS7RWwa3Fo7n+eExoK60hJ3LOvqy9PzxGXvg82g8=`.
+
+Boundary caveats are tracked as `[BLOCKED_BY_CORE] RESTIC-APP-029` and shared
+`RESTIC-011`: the pure-Redblue arithmetic/table-based equality is not backed by
+a native constant-time primitive, and the custom construction has not received
+an external cryptographic audit. Keying, nonce derivation, and frozen token
+vectors remain stable; any future primitive/format change requires a new
+version id and fresh vectors. Because this construction runs in pure Redblue,
+the 100,000-iteration production floor consumes a large share of the default
+interpreter step budget; a single production CLI command or `open_repo` fits,
+but tests that exercise many production-floor commands are split across files
+rather than weakening the KDF.
+
 ## Limitations
 
 - No directory-creation API: local repository directories and nested restore
   targets must already exist. Flat prefix repositories avoid this for storage.
 - No native binary-safe, bounded, or no-follow reader: local reads require
   `/proc/self/fd` descriptor pinning and line streaming, a single huge line can
-  still allocate before the app cap runs, and invalid UTF-8 files are rejected.
+  still allocate before the app cap runs, invalid UTF-8 files are rejected,
+  and exact mixed-ending fallback runs a bounded line preflight, writes only
+  the validated snapshot to a private `/tmp` temp via `files.write`
+  (size-verified before `files.read`, then removed), and preserves exact
+  endings. A same-inode source that grows in the narrow preflight-to-raw-read
+  window can still allocate before post-read validation rejects it, but cannot
+  fill `/tmp`. Core lacks a native bounded-byte read API.
+- Unicode path canonicalization uses lowercase plus a finite precomposed
+  Latin/Greek NFD table because Redblue exposes no Unicode normalization API;
+  valid UTF-8 names are accepted and aliases covered by the table collide
+  (NFC/NFD/case), but Unicode normalization aliases outside that table are not
+  folded. Invalid UTF-8/control/platform-unsafe segments remain rejected.
+- Constant-time comparison is implemented with a branchless arithmetic loop
+  after fixed expected-length checks; Redblue has no native constant-time
+  primitive or bitwise ops, so interpreter timing/allocation side channels
+  remain a documented residual.
 - No native directory-fd mutation API: staged writes, exclusive creates, and
   deletes approximate it through `/proc/self/fd/N` with parent identity
   revalidation; procfs is required and no-replace/no-follow renames are
@@ -240,8 +348,8 @@ authentication.
   `metadata` record (or list of records keyed by `path`) to preserve them.
 
 Core limitations are recorded in `docs/ledger/app-restic.md` as
-`RESTIC-APP-001` through `RESTIC-011`; the older shared summary entries
-remain `RESTIC-001` through `RESTIC-008`.
+`RESTIC-APP-001` through `RESTIC-029`; shared summary entries are
+`RESTIC-001` through `RESTIC-011`.
 
 ## Test
 
@@ -251,12 +359,17 @@ From `apps/app-restic`:
 rb test
 ```
 
-The suite covers PBKDF2 determinism, authenticated encryption and tamper
-rejection, chunking, init/open, deduplication, encrypted-at-rest storage,
-snapshot restore/stats/check/ls, corruption detection, forget/prune, diff/find,
-excludes, dry runs, remote mirror transport, URI handling, the CLI, pack
-integrity and tamper detection, index-checksum tamper detection, key-mismatch
-reporting, lock contention/stale reclaim, interrupted upload resume, metadata
-round-trips, orphan-pack pruning, repeated-file and incremental
-deduplication, tampered chunk/pack repair, strict snapshot metadata
-validation, upload conflicts, and forced lock recovery.
+The suite covers PBKDF2 determinism and frozen HMAC/PBKDF2/seal known-answer
+vectors, production weak-KDF rejection with fixture-only test opens,
+authenticated encryption and tamper rejection, fixed-length constant-time
+comparison length enforcement, chunking, init/open, deduplication,
+encrypted-at-rest storage, snapshot restore/stats/check/ls, corruption
+detection, forget/prune, diff/find, excludes (including pruned-subtree caps),
+dry runs, remote mirror transport, URI handling, the CLI, pack integrity and
+tamper detection, index-checksum tamper detection, key-mismatch reporting,
+lock contention/stale reclaim, interrupted upload resume, metadata round-trips,
+orphan-pack pruning, repeated-file and incremental deduplication, tampered
+chunk/pack repair, strict snapshot metadata validation, valid UTF-8 filename
+acceptance with canonical collision rejection, bounded exact-read preflight/temp
+cleanup, hardened v2 KDF floor/ceiling, pre-sort directory caps, rollback preserving prior destination bytes, upload conflicts, and
+forced lock recovery.

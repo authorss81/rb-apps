@@ -104,7 +104,7 @@ test "round6 snapshot validators fail closed without throwing on malformed value
     expect AppRestic.valid_snapshot_path_text(t_long) to be no
     expect AppRestic.valid_snapshot_path_text("dir/bad\u0000name") to be no
     expect AppRestic.valid_snapshot_path_text("dir/bad\u202ename") to be no
-    expect AppRestic.valid_snapshot_path_text("dir/caf\u00e9") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/caf\u00e9") to be yes
     expect AppRestic.valid_snapshot_path_text("dir/ok.txt") to be yes
     expect AppRestic.valid_snapshot_path_text(nothing) to be no
     expect AppRestic.valid_snapshot_text_field("host", "bad", no) to be no
@@ -130,15 +130,19 @@ test "round6 malformed hmac keys and new object identity helpers fail closed"
     expect AppRestic.hmac_bytes("", "payload") is not [] to be yes
 
     set t_data to bytes.from_text("identity bound payload")
-    set t_id_a to AppRestic.derive_chunk_id(t_master, t_data)
-    set t_id_b to AppRestic.derive_chunk_id(t_master, t_data)
+    // Exercise the production chunking path instead of a standalone helper.
+    set t_chunks_a to AppRestic.chunk_bytes(t_master, t_data, 64, 4096, 1024)
+    set t_chunks_b to AppRestic.chunk_bytes(t_other_master, t_data, 64, 4096, 1024)
+    expect length(t_chunks_a) to be 1
+    expect length(t_chunks_b) to be 1
+    set t_id_a to t_chunks_a[0].id
     expect AppRestic.is_hex_string(t_id_a) to be yes
     expect length(t_id_a) to be 64
-    expect t_id_a to be t_id_b
-    expect AppRestic.derive_chunk_id(t_master, bytes.from_text("different")) is not t_id_a to be yes
-    expect AppRestic.derive_chunk_id(t_other_master, t_data) is not t_id_a to be yes
-    expect AppRestic.derive_chunk_id("bad", t_data) to be ""
-    expect AppRestic.derive_chunk_id(t_master, "bad") to be ""
+    expect t_id_a to be t_chunks_a[0].id
+    expect t_id_a is not t_chunks_b[0].id to be yes
+    expect t_id_a is not hash.sha256(t_data) to be yes
+    expect AppRestic.chunk_bytes("bad", t_data, 64, 4096, 1024) to be []
+    expect AppRestic.chunk_text(t_master, "ct", 64, 4096, 1024)[0].id is not AppRestic.chunk_text(t_other_master, "ct", 64, 4096, 1024)[0].id to be yes
 
     expect AppRestic.auth_tag_bound([256], [0], [1], "id") to be []
     expect AppRestic.auth_tag_bound([], [0], [1], "") to be []

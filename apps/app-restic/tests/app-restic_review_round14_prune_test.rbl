@@ -1,0 +1,36 @@
+// Round-14 review regression: prune options are allowlisted before locking or
+// mutating the repository, and a valid prune still works.
+test "round14 prune rejects unknown options without mutating repository"
+    import AppRestic
+    import AppResticTestFixture
+
+    set t_store_path to "tests/restic_r14_prune_store"
+    set t_store to AppRestic.store_open(t_store_path).store
+    AppRestic.remove_repo(t_store)
+    set t_init to AppRestic.init_repo(t_store, "prune-secret", {salt: "00112233445566778899aabbccddeeff", iterations: 100000, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
+    expect t_init.ok to be yes
+    files.write("tests/restic_r14_prune_src.txt", "prune payload aaaaaaaaaaaaaaaaaaaa\n")
+    set t_backup to AppRestic.backup(t_init.repo, ["tests/restic_r14_prune_src.txt"], {time: 2000, host: "test"})
+    expect t_backup.ok to be yes
+    files.write("tests/restic_r14_prune_pw.txt", "prune-secret\n")
+    set t_listed_before to AppRestic.store_list(t_store, "")
+
+    for each t_flag in ["--help", "--dry-run", "--keep-last"]
+        set t_prune_bad to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_r14_prune_pw.txt", "prune", t_flag])
+        expect t_prune_bad.ok to be no
+        expect contains(t_prune_bad.message, "Unknown prune option") to be yes
+        expect AppRestic.store_list(t_store, "") to be t_listed_before
+        expect AppRestic.store_has(t_store, "lock") to be no
+    end
+    set t_prune_positional to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_r14_prune_pw.txt", "prune", "extra"])
+    expect t_prune_positional.ok to be no
+    expect AppRestic.store_list(t_store, "") to be t_listed_before
+
+    set t_prune_ok to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_r14_prune_pw.txt", "prune"])
+    expect t_prune_ok.ok to be yes
+    expect contains(t_prune_ok.output, "Removed") to be yes
+
+    files.delete("tests/restic_r14_prune_src.txt")
+    files.delete("tests/restic_r14_prune_pw.txt")
+    AppRestic.remove_repo(t_store)
+end

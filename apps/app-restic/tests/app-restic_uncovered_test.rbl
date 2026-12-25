@@ -77,24 +77,24 @@ test "sealed bytes reject malformed keys tokens and tampering"
     import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_other to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
-    expect AppRestic.open_bytes(t_master, "!!!not-base64!!!").ok to be no
-    expect contains(AppRestic.open_bytes(t_master, "!!!not-base64!!!").error, "base64") to be yes
-    expect AppRestic.open_bytes(t_master, 123).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master, "!!!not-base64!!!").ok to be no
+    expect contains(AppResticTestFixture.open_bytes(t_master, "!!!not-base64!!!").error, "base64") to be yes
+    expect AppResticTestFixture.open_bytes(t_master, 123).ok to be no
     set t_short to base64.encode([1, 2, 3])
-    set t_short_open to AppRestic.open_bytes(t_master, t_short)
+    set t_short_open to AppResticTestFixture.open_bytes(t_master, t_short)
     expect t_short_open.ok to be no
     expect contains(t_short_open.error, "short") to be yes
     set t_data to bytes.from_text("sealed edge payload")
     set t_nonce to "00112233445566778899aabbccddeeff"
     set t_sealed to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
-    set t_opened to AppRestic.open_bytes(t_master, t_sealed)
+    set t_opened to AppResticTestFixture.open_bytes(t_master, t_sealed)
     expect t_opened.ok to be yes
     expect t_opened.value to be t_data
-    expect AppRestic.open_bytes(t_other, t_sealed).ok to be no
+    expect AppResticTestFixture.open_bytes(t_other, t_sealed).ok to be no
     set t_raw to base64.decode(t_sealed)
     set t_tampered to chain(AppRestic.byte_slice(t_raw, 0, length(t_raw) - 1), [((t_raw[length(t_raw) - 1]) + 1) % 256])
     set t_tampered_token to base64.encode(t_tampered)
-    set t_tampered_open to AppRestic.open_bytes(t_master, t_tampered_token)
+    set t_tampered_open to AppResticTestFixture.open_bytes(t_master, t_tampered_token)
     expect t_tampered_open.ok to be no
     expect contains(t_tampered_open.error, "authentication") to be yes
     set t_bad_utf8_token to AppRestic.seal_bytes_with_nonce(t_master, [255, 254], t_nonce)

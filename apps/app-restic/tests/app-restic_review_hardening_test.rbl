@@ -77,6 +77,15 @@ test "identity helpers fail closed and reject pid zero without procfs"
     expect AppRestic.lock_force_release(t_store).ok to be yes
     set t_unknown_lock to {version: 1, owner: "pid:123", pid: 123, host: "unknown-host-" + hash.sha256("unknown-host-test"), time: 1, token: "unknown", note: ""}
     expect AppRestic.lock_is_stale(t_unknown_lock, 1) to be no
+    // Explicit pid zero must be rejected even for foreign-host locks where the
+    // age fallback would otherwise classify an old record as stale.
+    set t_zero_remote to {version: 1, owner: "pid:0", pid: 0, host: "foreign-host", time: 1, token: "zero-remote", note: ""}
+    expect AppRestic.lock_is_stale(t_zero_remote, 1) to be no
+    expect AppRestic.lock_is_stale_with_proc(t_zero_remote, 1, t_missing_proc) to be no
+    set t_missing_pid to {version: 1, owner: "pid:x", host: "foreign-host", time: 1, token: "missing-pid", note: ""}
+    expect AppRestic.lock_is_stale(t_missing_pid, 1) to be no
+    set t_bad_host to {version: 1, owner: "pid:123", pid: 123, host: 123, time: 1, token: "bad-host", note: ""}
+    expect AppRestic.lock_is_stale(t_bad_host, 1) to be no
     set t_local_stale to {version: 1, owner: "pid:4294967295", pid: 4294967295, host: AppRestic.current_host(), time: 1, token: "local", note: ""}
     expect AppRestic.lock_is_stale_with_proc(t_local_stale, 1, t_missing_proc) to be no
     expect AppRestic.lock_is_stale(t_local_stale, 1) to be yes
@@ -102,7 +111,7 @@ test "upload begin conflicts and abort cleans corrupt-journal orphan parts"
     expect t_begin.ok to be yes
     expect AppRestic.upload_write_part(t_store, "conflict-journal", 0, t_text).ok to be yes
     set t_other_data to bytes.from_text("different valid journal pack")
-    set t_other_chunk to {id: hash.sha256(t_other_data), size: length(t_other_data), data: t_other_data}
+    set t_other_chunk to {id: AppRestic.derive_chunk_id(t_master, t_other_data), size: length(t_other_data), data: t_other_data}
     set t_other_built to AppRestic.build_pack(t_master, [t_other_chunk])
     set t_conflict to AppRestic.upload_begin(t_store, "conflict-journal", t_other_built.key, t_other_built.text, 4)
     expect t_conflict.ok to be no
@@ -128,7 +137,7 @@ test "upload begin conflicts and abort cleans corrupt-journal orphan parts"
     expect AppRestic.store_has(t_store, t_orphan_key) to be no
 
     set t_retry_data to bytes.from_text("finish retry payload")
-    set t_retry_chunk to {id: hash.sha256(t_retry_data), size: length(t_retry_data), data: t_retry_data}
+    set t_retry_chunk to {id: AppRestic.derive_chunk_id(t_master, t_retry_data), size: length(t_retry_data), data: t_retry_data}
     set t_retry_built to AppRestic.build_pack(t_master, [t_retry_chunk])
     set t_retry_text to t_retry_built.text
     set t_retry_pack to t_retry_built.key

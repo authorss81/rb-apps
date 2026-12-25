@@ -1,0 +1,135 @@
+// Round-13 adversarial regression coverage: hardened v2 KDF policy bounds,
+// weak-iteration config rejection, bounded exact-fallback scan/copy bounds,
+// exclude byte-cap ordering, pre-sort directory listing caps, excluded
+// directory pruning, and source growth after collection.
+
+test "round13 hardened v2 KDF policy rejects weak and accepts high iterations"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    expect AppRestic.crypto_format_version() to be "app-restic-crypto:v2"
+    expect AppRestic.derive_key("master", t_salt, 2) to be ""
+    expect AppRestic.derive_key("master", t_salt, 9999) to be ""
+    expect AppRestic.derive_key("master", t_salt, 99999) to be ""
+    expect length(AppRestic.derive_key("master", t_salt, 100000)) to be 64
+    expect AppRestic.derive_key("master", t_salt, 10000001) to be ""
+    expect AppResticTestFixture.derive_key_test("master", t_salt, 10000001) to be ""
+    expect length(AppResticTestFixture.derive_key_test("master", t_salt, 2)) to be 64
+    expect AppRestic.parse_init_options(["--iterations", "99999"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "100000"]).ok to be yes
+    expect AppRestic.parse_init_options(["--iterations", "10000000"]).ok to be yes
+    expect AppRestic.parse_init_options(["--iterations", "10000001"]).ok to be no
+    expect AppRestic.init_repo(AppRestic.store_open("tests/restic_r13_kdf").store, "master", {salt: t_salt, iterations: 99999, master_key: t_master, created: 1000}).ok to be no
+    expect AppRestic.init_repo(AppRestic.store_open("tests/restic_r13_kdf").store, "master", {salt: t_salt, iterations: 10000001, master_key: t_master, created: 1000}).ok to be no
+    set t_store to AppRestic.store_open("tests/restic_r13_cfg").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_original to AppRestic.store_get(t_store, "config").text
+    // Old 10k floor is now a weak config and must fail closed before KDF.
+    set t_cfg to json.parse(t_original)
+    set t_cfg.iterations to 10000
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_weak_open to AppRestic.open_repo(t_store, "master")
+    expect t_weak_open.ok to be no
+    expect t_weak_open.code to be "config_corrupt"
+    expect contains(t_weak_open.message, "production minimum") to be yes
+    // Hardened in-range config is accepted by config validation (no slow KDF).
+    set t_cfg to json.parse(t_original)
+    set t_cfg.iterations to 500000
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_check to AppRestic.check_config({store: t_store, master_key: t_master, config: t_cfg})
+    expect t_check.ok to be yes
+    // Above the hardened ceiling fails before KDF.
+    set t_cfg.iterations to 10000001
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    expect AppRestic.open_repo(t_store, "master").code to be "config_corrupt"
+    AppRestic.remove_repo(t_store)
+end
+
+test "round13 exclude byte cap is checked before control-character scan"
+    import AppRestic
+    set t_oversized_control to text.pad("", 4097, "x") + "\u0001"
+    set t_bad to AppRestic.validate_excludes([t_oversized_control])
+    expect t_bad.ok to be no
+    expect contains(t_bad.message, "maximum supported size") to be yes
+    set t_control to AppRestic.validate_excludes(["ok\u0001pattern"])
+    expect t_control.ok to be no
+    expect contains(t_control.message, "control characters") to be yes
+    set t_max_ok to AppRestic.validate_excludes([text.pad("", 4096, "x")])
+    expect t_max_ok.ok to be yes
+    expect AppRestic.validate_excludes([text.pad("", 4097, "x")]).ok to be no
+    // Oversized excluding patterns fail before directory traversal can run.
+    set t_oversized_exclude to AppRestic.collect_source_files(["tests/fixtures/backup_cycle"], [text.pad("", 4097, "x")])
+    expect t_oversized_exclude.ok to be no
+    expect contains(t_oversized_exclude.message, "maximum supported size") to be yes
+end
+
+test "round13 pre-sort directory entry cap and excluded subtree pruning"
+    import AppRestic
+    set t_dir to "tests/fixtures/backup_tree/sub"
+    set t_extra_a to t_dir + "/z_round13_a.txt"
+    set t_extra_b to t_dir + "/z_round13_b.txt"
+    files.write(t_extra_a, "a")
+    files.write(t_extra_b, "b")
+    set t_capped to AppRestic.list_directory_names_sorted_capped(t_dir, 1)
+    expect t_capped.ok to be no
+    expect contains(t_capped.message, "maximum entry count") to be yes
+    set t_ok to AppRestic.list_directory_names_sorted_capped(t_dir, 100)
+    expect t_ok.ok to be yes
+    set t_pruned to AppRestic.collect_source_files(["tests/fixtures/backup_tree"], ["sub"])
+    expect t_pruned.ok to be yes
+    expect length(t_pruned.entries) to be 1
+    expect t_pruned.entries[0].path to be "a.txt"
+    files.delete(t_extra_a)
+    files.delete(t_extra_b)
+end
+
+test "round13 exact bounded fallback rejects caps and source growth before copy"
+    import AppRestic
+    set t_many to "tests/restic_r13_many.txt"
+    set t_lines to []
+    set t_i to 0
+    while t_i < 4200
+        append("t_lines", "line-" + to_text(t_i))
+        set t_i to t_i + 1
+    end
+    set t_many_text to join(t_lines, "\n")
+    files.write(t_many, t_many_text)
+    set t_many_size to length(bytes.from_text(t_many_text))
+    set t_exact_many to AppRestic.read_path_text_exact_capped(t_many, t_many_size, t_many_size)
+    expect t_exact_many.ok to be yes
+    expect t_exact_many.text to be t_many_text
+    expect AppRestic.read_path_text_exact_capped(t_many, t_many_size, t_many_size - 1).reason to be "cap"
+    set t_mixed to "tests/restic_r13_mixed.txt"
+    files.write(t_mixed, "a\r\nb\nc\rd")
+    set t_mixed_read to AppRestic.read_path_text_exact_capped(t_mixed, 8, 100)
+    expect t_mixed_read.ok to be yes
+    expect t_mixed_read.text to be "a\r\nb\nc\rd"
+    set t_leftover to no
+    try
+        for each t_name in path.list("/tmp")
+            if contains(to_text(t_name), "app-restic-exact-") then
+                set t_leftover to yes
+            end
+        end
+    catch t_list_error
+    end
+    expect t_leftover to be no
+
+    // A source that grows after collection is rejected at read time.
+    set t_grow to "tests/restic_r13_grow.txt"
+    files.write(t_grow, "short\n")
+    set t_collected to AppRestic.collect_source_files([t_grow], [])
+    expect t_collected.ok to be yes
+    files.write(t_grow, "short\nplus-concurrent-growth-payload\n")
+    set t_grown_read to AppRestic.source_read_entry(t_collected.entries[0])
+    expect t_grown_read.ok to be no
+    expect contains(t_grown_read.message, "changed size") to be yes
+    files.delete(t_many)
+    files.delete(t_mixed)
+    files.delete(t_grow)
+end
