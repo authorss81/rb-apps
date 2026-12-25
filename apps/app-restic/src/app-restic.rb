@@ -20,7 +20,6 @@ module AppRestic
     constant INDEX_KEY to "index"
     constant SNAPSHOTS_KEY to "snapshots"
     constant CHECK_PLAINTEXT to "app-restic:check:v1"
-    constant CHECK_NONCE to "00112233445566778899aabbccddeeff"
     constant STREAM_LABEL to "app-restic:stream:"
     constant TAG_LABEL to "app-restic:tag:"
     constant DEFAULT_ITERATIONS to 100000
@@ -3943,6 +3942,207 @@ module AppRestic
         {lo: 125258, hi: 125258, ccc: 7},
     ]
 
+    // Unicode compatibility-decomposition code points (Unicode 15/16 ranges).
+    // Snapshot paths reject these explicitly instead of attempting full NFKC
+    // folding, so fullwidth/ligature/numeric compatibility aliases cannot
+    // restore differently across Linux/macOS/Windows-style filesystems while
+    // appearing identical in a canonical key.
+    constant COMPAT_DECOMP_RANGES to [
+        {lo: 160, hi: 160},
+        {lo: 168, hi: 168},
+        {lo: 170, hi: 170},
+        {lo: 175, hi: 175},
+        {lo: 178, hi: 181},
+        {lo: 184, hi: 186},
+        {lo: 188, hi: 190},
+        {lo: 306, hi: 307},
+        {lo: 319, hi: 320},
+        {lo: 329, hi: 329},
+        {lo: 383, hi: 383},
+        {lo: 452, hi: 460},
+        {lo: 497, hi: 499},
+        {lo: 688, hi: 696},
+        {lo: 728, hi: 733},
+        {lo: 736, hi: 740},
+        {lo: 890, hi: 890},
+        {lo: 900, hi: 900},
+        {lo: 976, hi: 978},
+        {lo: 981, hi: 982},
+        {lo: 1008, hi: 1010},
+        {lo: 1012, hi: 1013},
+        {lo: 1017, hi: 1017},
+        {lo: 1415, hi: 1415},
+        {lo: 1653, hi: 1656},
+        {lo: 3635, hi: 3635},
+        {lo: 3763, hi: 3763},
+        {lo: 3804, hi: 3805},
+        {lo: 3852, hi: 3852},
+        {lo: 3959, hi: 3959},
+        {lo: 3961, hi: 3961},
+        {lo: 4348, hi: 4348},
+        {lo: 7468, hi: 7470},
+        {lo: 7472, hi: 7482},
+        {lo: 7484, hi: 7501},
+        {lo: 7503, hi: 7530},
+        {lo: 7544, hi: 7544},
+        {lo: 7579, hi: 7615},
+        {lo: 7834, hi: 7834},
+        {lo: 8125, hi: 8125},
+        {lo: 8127, hi: 8128},
+        {lo: 8190, hi: 8190},
+        {lo: 8194, hi: 8202},
+        {lo: 8209, hi: 8209},
+        {lo: 8215, hi: 8215},
+        {lo: 8228, hi: 8230},
+        {lo: 8239, hi: 8239},
+        {lo: 8243, hi: 8244},
+        {lo: 8246, hi: 8247},
+        {lo: 8252, hi: 8252},
+        {lo: 8254, hi: 8254},
+        {lo: 8263, hi: 8265},
+        {lo: 8279, hi: 8279},
+        {lo: 8287, hi: 8287},
+        {lo: 8304, hi: 8305},
+        {lo: 8308, hi: 8334},
+        {lo: 8336, hi: 8348},
+        {lo: 8360, hi: 8360},
+        {lo: 8448, hi: 8451},
+        {lo: 8453, hi: 8455},
+        {lo: 8457, hi: 8467},
+        {lo: 8469, hi: 8470},
+        {lo: 8473, hi: 8477},
+        {lo: 8480, hi: 8482},
+        {lo: 8484, hi: 8484},
+        {lo: 8488, hi: 8488},
+        {lo: 8492, hi: 8493},
+        {lo: 8495, hi: 8497},
+        {lo: 8499, hi: 8505},
+        {lo: 8507, hi: 8512},
+        {lo: 8517, hi: 8521},
+        {lo: 8528, hi: 8575},
+        {lo: 8585, hi: 8585},
+        {lo: 8748, hi: 8749},
+        {lo: 8751, hi: 8752},
+        {lo: 9312, hi: 9450},
+        {lo: 10764, hi: 10764},
+        {lo: 10868, hi: 10870},
+        {lo: 11388, hi: 11389},
+        {lo: 11631, hi: 11631},
+        {lo: 11935, hi: 11935},
+        {lo: 12019, hi: 12019},
+        {lo: 12032, hi: 12245},
+        {lo: 12288, hi: 12288},
+        {lo: 12342, hi: 12342},
+        {lo: 12344, hi: 12346},
+        {lo: 12443, hi: 12444},
+        {lo: 12447, hi: 12447},
+        {lo: 12543, hi: 12543},
+        {lo: 12593, hi: 12686},
+        {lo: 12690, hi: 12703},
+        {lo: 12800, hi: 12830},
+        {lo: 12832, hi: 12871},
+        {lo: 12880, hi: 12926},
+        {lo: 12928, hi: 13311},
+        {lo: 42652, hi: 42653},
+        {lo: 42864, hi: 42864},
+        {lo: 42994, hi: 42996},
+        {lo: 43000, hi: 43001},
+        {lo: 43868, hi: 43871},
+        {lo: 43881, hi: 43881},
+        {lo: 64256, hi: 64262},
+        {lo: 64275, hi: 64279},
+        {lo: 64288, hi: 64297},
+        {lo: 64335, hi: 64433},
+        {lo: 64467, hi: 64829},
+        {lo: 64848, hi: 64911},
+        {lo: 64914, hi: 64967},
+        {lo: 65008, hi: 65020},
+        {lo: 65040, hi: 65049},
+        {lo: 65072, hi: 65092},
+        {lo: 65095, hi: 65106},
+        {lo: 65108, hi: 65126},
+        {lo: 65128, hi: 65131},
+        {lo: 65136, hi: 65138},
+        {lo: 65140, hi: 65140},
+        {lo: 65142, hi: 65276},
+        {lo: 65281, hi: 65470},
+        {lo: 65474, hi: 65479},
+        {lo: 65482, hi: 65487},
+        {lo: 65490, hi: 65495},
+        {lo: 65498, hi: 65500},
+        {lo: 65504, hi: 65510},
+        {lo: 65512, hi: 65518},
+        {lo: 67457, hi: 67461},
+        {lo: 67463, hi: 67504},
+        {lo: 67506, hi: 67514},
+        {lo: 117974, hi: 118009},
+        {lo: 119808, hi: 119892},
+        {lo: 119894, hi: 119964},
+        {lo: 119966, hi: 119967},
+        {lo: 119970, hi: 119970},
+        {lo: 119973, hi: 119974},
+        {lo: 119977, hi: 119980},
+        {lo: 119982, hi: 119993},
+        {lo: 119995, hi: 119995},
+        {lo: 119997, hi: 120003},
+        {lo: 120005, hi: 120069},
+        {lo: 120071, hi: 120074},
+        {lo: 120077, hi: 120084},
+        {lo: 120086, hi: 120092},
+        {lo: 120094, hi: 120121},
+        {lo: 120123, hi: 120126},
+        {lo: 120128, hi: 120132},
+        {lo: 120134, hi: 120134},
+        {lo: 120138, hi: 120144},
+        {lo: 120146, hi: 120485},
+        {lo: 120488, hi: 120779},
+        {lo: 120782, hi: 120831},
+        {lo: 122928, hi: 122989},
+        {lo: 126464, hi: 126467},
+        {lo: 126469, hi: 126495},
+        {lo: 126497, hi: 126498},
+        {lo: 126500, hi: 126500},
+        {lo: 126503, hi: 126503},
+        {lo: 126505, hi: 126514},
+        {lo: 126516, hi: 126519},
+        {lo: 126521, hi: 126521},
+        {lo: 126523, hi: 126523},
+        {lo: 126530, hi: 126530},
+        {lo: 126535, hi: 126535},
+        {lo: 126537, hi: 126537},
+        {lo: 126539, hi: 126539},
+        {lo: 126541, hi: 126543},
+        {lo: 126545, hi: 126546},
+        {lo: 126548, hi: 126548},
+        {lo: 126551, hi: 126551},
+        {lo: 126553, hi: 126553},
+        {lo: 126555, hi: 126555},
+        {lo: 126557, hi: 126557},
+        {lo: 126559, hi: 126559},
+        {lo: 126561, hi: 126562},
+        {lo: 126564, hi: 126564},
+        {lo: 126567, hi: 126570},
+        {lo: 126572, hi: 126578},
+        {lo: 126580, hi: 126583},
+        {lo: 126585, hi: 126588},
+        {lo: 126590, hi: 126590},
+        {lo: 126592, hi: 126601},
+        {lo: 126603, hi: 126619},
+        {lo: 126625, hi: 126627},
+        {lo: 126629, hi: 126633},
+        {lo: 126635, hi: 126651},
+        {lo: 127232, hi: 127242},
+        {lo: 127248, hi: 127278},
+        {lo: 127280, hi: 127311},
+        {lo: 127338, hi: 127340},
+        {lo: 127376, hi: 127376},
+        {lo: 127488, hi: 127490},
+        {lo: 127504, hi: 127547},
+        {lo: 127552, hi: 127560},
+        {lo: 127568, hi: 127569},
+        {lo: 130032, hi: 130041},
+    ]
+
     // CAS preconditions are immutable fields on each repository record.
     // Records have value semantics, so copying a repository copies its
     // expected base digests too; advancing one copy never advances the
@@ -4427,113 +4627,116 @@ module AppRestic
         give back {used: 0, limit: MAX_VALIDATION_CHARS}
     end
 
+    to validation_budget_charge(vbc_budget, vbc_chars)
+        // Immutable validation budget: every charge returns a new budget and
+        // never mutates the argument. Records have value semantics, so copies
+        // and aliases cannot silently share or reset aggregate usage; callers
+        // thread the returned budget explicitly through nested validators.
+        if not is_record(vbc_budget) then
+            give back {ok: no, budget: vbc_budget}
+        end
+        if finite_integer(vbc_chars) is no or vbc_chars < 0 then
+            give back {ok: no, budget: vbc_budget}
+        end
+        set vbc_used to vbc_budget.used
+        set vbc_limit to vbc_budget.limit
+        if finite_integer(vbc_used) is no or finite_integer(vbc_limit) is no then
+            give back {ok: no, budget: vbc_budget}
+        end
+        if vbc_used < 0 or vbc_limit < 0 or vbc_limit > MAX_VALIDATION_CHARS then
+            give back {ok: no, budget: vbc_budget}
+        end
+        if vbc_chars > vbc_limit - vbc_used then
+            give back {ok: no, budget: vbc_budget}
+        end
+        give back {ok: yes, budget: {used: vbc_used + vbc_chars, limit: vbc_limit}}
+    end
+
     to validation_budget_get(vbg_repo, vbg_fresh)
-        // Repository handles carry a mutable validation budget. Public entry
-        // points may force a fresh budget for an isolated operation while
-        // nested load/restore work shares the record and its aggregate cap.
+        // Read-only baseline extraction for callers that thread an explicit
+        // budget. Never writes into the repository record.
         if is_record(vbg_repo) then
             if vbg_fresh is no then
                 if is_record(vbg_repo._validation_budget) then
                     give back vbg_repo._validation_budget
                 end
             end
-            set vbg_new to validation_budget_new()
-            set vbg_repo._validation_budget to vbg_new
-            give back vbg_new
         end
         give back validation_budget_new()
     end
 
     to validation_charge(vc_budget, vc_chars)
-        // Charge aggregate validated characters before any table scan,
-        // decoder, slice, or per-byte loop. Exceeding the cap fails closed.
-        if not is_record(vc_budget) then
-            give back no
-        end
-        if finite_integer(vc_chars) is no or vc_chars < 0 then
-            give back no
-        end
-        set vc_used to vc_budget.used
-        set vc_limit to vc_budget.limit
-        if finite_integer(vc_used) is no or finite_integer(vc_limit) is no then
-            give back no
-        end
-        if vc_used < 0 or vc_limit < 0 or vc_limit > MAX_VALIDATION_CHARS then
-            give back no
-        end
-        if vc_chars > vc_limit - vc_used then
-            give back no
-        end
-        set vc_budget.used to vc_used + vc_chars
-        give back yes
+        // Legacy boolean capacity check; no mutation. Use
+        // validation_budget_charge when the updated budget must be threaded.
+        give back validation_budget_charge(vc_budget, vc_chars).ok
     end
 
     to byte_table_allowed_budgeted(bta_value, bta_table, bta_budget)
         // Validate an ASCII-only grammar with one pass over the UTF-8 byte
-        // list and a 256-entry lookup table. No per-character text.slice or
-        // string contains scan is performed, validation work is charged to
-        // the aggregate operation budget, and invalid bytes reject at the
-        // first failure.
+        // list and a 256-entry lookup table. Validation work is charged to
+        // the immutable aggregate budget threaded through the result.
         if not is_text(bta_value) or not is_list(bta_table) then
-            give back no
+            give back {ok: no, budget: bta_budget}
         end
         set bta_bytes to []
         try
             set bta_bytes to bytes.from_text(bta_value)
         catch bta_error
-            give back no
+            give back {ok: no, budget: bta_budget}
         end
-        if validation_charge(bta_budget, length(bta_bytes)) is no then
-            give back no
+        set bta_charged to validation_budget_charge(bta_budget, length(bta_bytes))
+        if bta_charged.ok is no then
+            give back {ok: no, budget: bta_charged.budget}
         end
+        set bta_budget to bta_charged.budget
         set bta_len to length(bta_table)
         for each bta_byte in bta_bytes
             if not is_number(bta_byte) or floor(bta_byte) is not bta_byte then
-                give back no
+                give back {ok: no, budget: bta_budget}
             end
             if bta_byte < 0 or bta_byte >= bta_len then
-                give back no
+                give back {ok: no, budget: bta_budget}
             end
             if bta_table[bta_byte] is not 1 then
-                give back no
+                give back {ok: no, budget: bta_budget}
             end
         end
-        give back yes
+        give back {ok: yes, budget: bta_budget}
     end
 
     to byte_table_allowed(bta_value, bta_table)
-        give back byte_table_allowed_budgeted(bta_value, bta_table, validation_budget_new())
+        give back byte_table_allowed_budgeted(bta_value, bta_table, validation_budget_new()).ok
     end
 
     to is_hex_text_budget(iht_value, iht_length, iht_budget)
         if not is_text(iht_value) or finite_integer(iht_length) is no then
-            give back no
+            give back {ok: no, budget: iht_budget}
         end
         if iht_length < 0 or length(iht_value) is not iht_length then
-            give back no
+            give back {ok: no, budget: iht_budget}
         end
         give back byte_table_allowed_budgeted(iht_value, HEX_DIGIT_TABLE, iht_budget)
     end
 
     to is_hex_text(iht_value, iht_length)
-        give back is_hex_text_budget(iht_value, iht_length, validation_budget_new())
+        give back is_hex_text_budget(iht_value, iht_length, validation_budget_new()).ok
     end
 
     to is_hex_string_budget(ihs_value, ihs_budget)
         if not is_text(ihs_value) then
-            give back no
+            give back {ok: no, budget: ihs_budget}
         end
         if length(ihs_value) < 2 or length(ihs_value) % 2 is not 0 then
-            give back no
+            give back {ok: no, budget: ihs_budget}
         end
         if length(ihs_value) > MAX_SEALED_TOKEN_CHARS then
-            give back no
+            give back {ok: no, budget: ihs_budget}
         end
         give back byte_table_allowed_budgeted(ihs_value, HEX_DIGIT_TABLE, ihs_budget)
     end
 
     to is_hex_string(ihs_value)
-        give back is_hex_string_budget(ihs_value, validation_budget_new())
+        give back is_hex_string_budget(ihs_value, validation_budget_new()).ok
     end
 
     to is_valid_id_budget(ivi_value, ivi_budget)
@@ -4541,7 +4744,7 @@ module AppRestic
     end
 
     to is_valid_id(ivi_value)
-        give back is_valid_id_budget(ivi_value, validation_budget_new())
+        give back is_valid_id_budget(ivi_value, validation_budget_new()).ok
     end
 
     to safe_id_text(sit_value)
@@ -5107,51 +5310,62 @@ module AppRestic
         give back nothing
     end
 
-    to exact_path_scan_bounded(epsb_path, epsb_expected, epsb_max)
-        // Stream the validated source line by line and abort as soon as the
-        // accumulated bytes exceed the expected size or hard maximum. The
-        // returned raw bytes are only materialized after this bounded pass
-        // succeeds (with a narrow core read race documented in
-        // RESTIC-APP-011/028/033).
+    to exact_path_scan_bounded_budget(epsb_path, epsb_expected, epsb_max, epsb_budget)
+        // Stream the validated source line by line under an explicit immutable
+        // validation budget and the MAX_STREAM_LINES ceiling. The line preflight
+        // aborts as soon as the accumulated bytes or line count exceed the cap;
+        // once the line ceiling is reached it releases the line list and uses
+        // the bounded raw fallback. The returned raw bytes are only
+        // materialized after this bounded pass succeeds (with a narrow core read
+        // race documented in RESTIC-APP-011/028/033/037).
         if not is_text(epsb_path) or epsb_path is "" then
-            give back {ok: no, text: "", reason: "invalid"}
+            give back {ok: no, text: "", reason: "invalid", budget: epsb_budget}
         end
         if finite_integer(epsb_expected) is no or epsb_expected < 0 then
-            give back {ok: no, text: "", reason: "invalid"}
+            give back {ok: no, text: "", reason: "invalid", budget: epsb_budget}
         end
         if finite_integer(epsb_max) is no or epsb_max < 0 then
-            give back {ok: no, text: "", reason: "invalid"}
+            give back {ok: no, text: "", reason: "invalid", budget: epsb_budget}
         end
         if epsb_expected > epsb_max then
-            give back {ok: no, text: "", reason: "cap"}
+            give back {ok: no, text: "", reason: "cap", budget: epsb_budget}
         end
         if epsb_expected > MAX_SOURCE_FILE_BYTES or epsb_max > MAX_SOURCE_FILE_BYTES then
-            give back {ok: no, text: "", reason: "cap"}
+            give back {ok: no, text: "", reason: "cap", budget: epsb_budget}
         end
         set epsb_pre_stat to bounded_read_path_stat(epsb_path)
         if is_record(epsb_pre_stat) is no or valid_nonnegative_integer(epsb_pre_stat.size, nothing) is no or epsb_pre_stat.size is not epsb_expected or epsb_pre_stat.size > epsb_max then
-            give back {ok: no, text: "", reason: "changed"}
+            give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
         end
         set epsb_handle to nothing
         try
             set epsb_handle to files.open_lines(epsb_path)
         catch epsb_open_error
-            give back {ok: no, text: "", reason: "read"}
+            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
         end
         if epsb_handle is nothing then
-            give back {ok: no, text: "", reason: "read"}
+            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
         end
         set epsb_lines to []
         set epsb_content_bytes to 0
         set epsb_count to 0
+        set epsb_overflow to no
         set epsb_more to yes
         set epsb_failed to ""
-        while epsb_more is yes and epsb_failed is ""
+        while epsb_more is yes and epsb_failed is "" and epsb_overflow is no
             set epsb_stat to bounded_read_path_stat(epsb_path)
             if is_record(epsb_stat) is no or valid_nonnegative_integer(epsb_stat.size, nothing) is no or epsb_stat.size is not epsb_expected then
                 set epsb_failed to "changed"
             else if epsb_stat.size > epsb_max then
                 set epsb_failed to "cap"
+            else if epsb_count >= MAX_STREAM_LINES then
+                // Enforce the line/iteration ceiling before reading another
+                // line; many empty lines cannot grow epsb_lines or force
+                // millions of next_line/stat iterations. Drop accumulated lines
+                // and verify the bounded raw payload below.
+                set epsb_overflow to yes
+                set epsb_lines to []
+                set epsb_more to no
             else
                 set epsb_line to nothing
                 try
@@ -5171,17 +5385,23 @@ module AppRestic
                         else if epsb_line_bytes > epsb_max then
                             set epsb_failed to "cap"
                         else
-                            set epsb_next_content to epsb_content_bytes + epsb_line_bytes
-                            set epsb_next_count to epsb_count + 1
-                            set epsb_min_total to epsb_next_content + epsb_next_count - 1
-                            if epsb_next_content > epsb_max or epsb_min_total > epsb_max then
+                            set epsb_line_charge to validation_budget_charge(epsb_budget, epsb_line_bytes)
+                            if epsb_line_charge.ok is no then
                                 set epsb_failed to "cap"
-                            else if epsb_min_total > epsb_expected then
-                                set epsb_failed to "changed"
                             else
-                                set epsb_content_bytes to epsb_next_content
-                                set epsb_count to epsb_next_count
-                                append("epsb_lines", epsb_line)
+                                set epsb_budget to epsb_line_charge.budget
+                                set epsb_next_content to epsb_content_bytes + epsb_line_bytes
+                                set epsb_next_count to epsb_count + 1
+                                set epsb_min_total to epsb_next_content + epsb_next_count - 1
+                                if epsb_next_content > epsb_max or epsb_min_total > epsb_max then
+                                    set epsb_failed to "cap"
+                                else if epsb_min_total > epsb_expected then
+                                    set epsb_failed to "changed"
+                                else
+                                    set epsb_content_bytes to epsb_next_content
+                                    set epsb_count to epsb_next_count
+                                    append("epsb_lines", epsb_line)
+                                end
                             end
                         end
                     end
@@ -5193,62 +5413,72 @@ module AppRestic
         catch epsb_close_error
         end
         if epsb_failed is not "" then
-            give back {ok: no, text: "", reason: epsb_failed}
+            give back {ok: no, text: "", reason: epsb_failed, budget: epsb_budget}
         end
-        if epsb_count is 0 then
-            if epsb_expected is 0 then
-                give back {ok: yes, text: "", reason: ""}
+        if epsb_overflow is no then
+            if epsb_count is 0 then
+                if epsb_expected is 0 then
+                    give back {ok: yes, text: "", reason: "", budget: epsb_budget}
+                end
+                give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
             end
-            give back {ok: no, text: "", reason: "changed"}
-        end
-        // The line reader strips LF/CRLF, so only a minimum-size LF-only
-        // reconstruction or a single-line ending is unambiguous without a raw
-        // read. Mixed endings and multi-line CRLF/trailing ambiguity take the
-        // bounded preflight then exact raw read path below.
-        if epsb_expected is epsb_content_bytes + epsb_count - 1 then
-            give back {ok: yes, text: join(epsb_lines, "\n"), reason: ""}
-        end
-        if epsb_count is 1 then
-            if epsb_expected is epsb_content_bytes + 1 then
-                give back {ok: yes, text: epsb_lines[0] + "\n", reason: ""}
+            // The line reader strips LF/CRLF, so only a minimum-size LF-only
+            // reconstruction or a single-line ending is unambiguous without a
+            // raw read. Mixed endings and multi-line CRLF/trailing ambiguity
+            // take the bounded raw read path below.
+            if epsb_expected is epsb_content_bytes + epsb_count - 1 then
+                give back {ok: yes, text: join(epsb_lines, "\n"), reason: "", budget: epsb_budget}
             end
-            if epsb_expected is epsb_content_bytes + 2 then
-                give back {ok: yes, text: epsb_lines[0] + "\r\n", reason: ""}
+            if epsb_count is 1 then
+                if epsb_expected is epsb_content_bytes + 1 then
+                    give back {ok: yes, text: epsb_lines[0] + "\n", reason: "", budget: epsb_budget}
+                end
+                if epsb_expected is epsb_content_bytes + 2 then
+                    give back {ok: yes, text: epsb_lines[0] + "\r\n", reason: "", budget: epsb_budget}
+                end
             end
         end
         set epsb_post_scan_stat to bounded_read_path_stat(epsb_path)
         if is_record(epsb_post_scan_stat) is no or valid_nonnegative_integer(epsb_post_scan_stat.size, nothing) is no or epsb_post_scan_stat.size is not epsb_expected or epsb_post_scan_stat.size > epsb_max then
-            give back {ok: no, text: "", reason: "changed"}
+            give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
         end
         set epsb_raw to ""
         try
             set epsb_raw to files.read(epsb_path)
         catch epsb_raw_error
-            give back {ok: no, text: "", reason: "read"}
+            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
         end
         if not is_text(epsb_raw) then
-            give back {ok: no, text: "", reason: "read"}
+            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
         end
         set epsb_raw_bytes to text_byte_length_capped(epsb_raw, epsb_max)
         if epsb_raw_bytes < 0 then
-            give back {ok: no, text: "", reason: "read"}
+            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
         end
         if epsb_raw_bytes > epsb_max then
-            give back {ok: no, text: "", reason: "cap"}
+            give back {ok: no, text: "", reason: "cap", budget: epsb_budget}
         end
         if epsb_raw_bytes is not epsb_expected then
-            give back {ok: no, text: "", reason: "changed"}
+            give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
         end
-        give back {ok: yes, text: epsb_raw, reason: ""}
+        set epsb_raw_charge to validation_budget_charge(epsb_budget, epsb_raw_bytes)
+        if epsb_raw_charge.ok is no then
+            give back {ok: no, text: "", reason: "cap", budget: epsb_raw_charge.budget}
+        end
+        give back {ok: yes, text: epsb_raw, reason: "", budget: epsb_raw_charge.budget}
+    end
+
+    to exact_path_scan_bounded(epsb_path, epsb_expected, epsb_max)
+        set epsb_res to exact_path_scan_bounded_budget(epsb_path, epsb_expected, epsb_max, validation_budget_new())
+        give back {ok: epsb_res.ok, text: epsb_res.text, reason: epsb_res.reason}
     end
 
     to read_path_text_exact_capped(rpt_path, rpt_expected, rpt_max)
         // Exact raw fallback is used only for ambiguous line endings or >4096
-        // lines. A bounded line-stream preflight aborts before materializing
-        // bytes or touching /tmp once the expected/max cap is exceeded; the
-        // validated snapshot is then written with files.write into a private
-        // CSPRNG-named exclusive temp, verified, and always removed.
-        // Residual core gaps are tracked in RESTIC-005/RESTIC-009/RESTIC-APP-011/028/033.
+        // lines. A bounded line-stream preflight enforces the expected/max cap
+        // and MAX_STREAM_LINES line ceiling before materializing bytes; no
+        // plaintext temp file is created. Residual core gaps are tracked in
+        // RESTIC-005/RESTIC-009/RESTIC-APP-011/028/033/037.
         if not is_text(rpt_path) then
             give back {ok: no, text: "", reason: "invalid"}
         end
@@ -5292,67 +5522,11 @@ module AppRestic
         if not is_text(rpt_text) or rpt_scan_bytes < 0 or rpt_scan_bytes is not rpt_expected then
             give back {ok: no, text: "", reason: "changed"}
         end
-        set rpt_temp to ""
-        set rpt_attempt to 0
-        while rpt_temp is "" and rpt_attempt < 8
-            set rpt_attempt to rpt_attempt + 1
-            set rpt_nonce to random_hex(32)
-            if rpt_nonce is "" then
-                give back {ok: no, text: "", reason: "read"}
-            end
-            set rpt_candidate to "/tmp/app-restic-exact-" + rpt_nonce + ".tmp"
-            set rpt_created to no
-            try
-                set rpt_created to files.create_exclusive(rpt_candidate, "")
-            catch rpt_create_error
-                set rpt_created to no
-            end
-            if rpt_created is yes then
-                set rpt_temp to rpt_candidate
-            end
-        end
-        if rpt_temp is "" then
-            give back {ok: no, text: "", reason: "read"}
-        end
-        set rpt_copy_ok to yes
-        try
-            files.write(rpt_temp, rpt_text)
-        catch rpt_copy_error
-            set rpt_copy_ok to no
-        end
-        if rpt_copy_ok is no then
-            exact_temp_cleanup(rpt_temp)
-            give back {ok: no, text: "", reason: "changed"}
-        end
-        set rpt_temp_stat to safe_lstat(rpt_temp)
-        if is_record(rpt_temp_stat) is no or rpt_temp_stat.is_symlink is yes or rpt_temp_stat.kind is not "file" or valid_nonnegative_integer(rpt_temp_stat.size, nothing) is no or rpt_temp_stat.size is not rpt_expected or rpt_temp_stat.size > rpt_max then
-            exact_temp_cleanup(rpt_temp)
-            give back {ok: no, text: "", reason: "changed"}
-        end
-        set rpt_temp_text to ""
-        set rpt_read_ok to yes
-        try
-            set rpt_temp_text to files.read(rpt_temp)
-        catch rpt_read_error
-            set rpt_read_ok to no
-        end
-        if rpt_read_ok is no or not is_text(rpt_temp_text) then
-            exact_temp_cleanup(rpt_temp)
-            give back {ok: no, text: "", reason: "read"}
-        end
-        set rpt_read_bytes to text_byte_length_capped(rpt_temp_text, rpt_max)
-        if rpt_read_bytes < 0 or rpt_read_bytes is not rpt_expected or rpt_temp_text is not rpt_text then
-            exact_temp_cleanup(rpt_temp)
-            give back {ok: no, text: "", reason: "changed"}
-        end
-        set rpt_temp_post to safe_lstat(rpt_temp)
-        if is_record(rpt_temp_post) is no or rpt_temp_post.is_symlink is yes or rpt_temp_post.kind is not "file" or valid_nonnegative_integer(rpt_temp_post.size, nothing) is no or rpt_temp_post.size is not rpt_expected then
-            exact_temp_cleanup(rpt_temp)
-            give back {ok: no, text: "", reason: "changed"}
-        end
+        // No plaintext temp write is needed: the validated bounded text is
+        // already in memory. Revalidate the source identity/size (and the input
+        // path for non-pinned callers) after the scan before returning it.
         set rpt_post_validated to exact_read_validate_path(rpt_check_source, rpt_expected, rpt_max, rpt_real)
         if rpt_post_validated.ok is no then
-            exact_temp_cleanup(rpt_temp)
             give back {ok: no, text: "", reason: "changed"}
         end
         set rpt_verify_source to rpt_check_source
@@ -5361,11 +5535,47 @@ module AppRestic
         end
         set rpt_post_input to exact_read_validate_path(rpt_verify_source, rpt_expected, rpt_max, rpt_real)
         if rpt_post_input.ok is no then
-            exact_temp_cleanup(rpt_temp)
             give back {ok: no, text: "", reason: "changed"}
         end
-        exact_temp_cleanup(rpt_temp)
         give back {ok: yes, text: rpt_text, reason: ""}
+    end
+
+    to source_content_digest(scd_text, scd_size)
+        // Collection-time content digest used to detect same-size source
+        // mutation at read time. Operates only on bounded text whose exact
+        // byte length still matches the collected size.
+        if not is_text(scd_text) then
+            give back ""
+        end
+        if finite_integer(scd_size) is no or scd_size < 0 or scd_size > MAX_SOURCE_FILE_BYTES then
+            give back ""
+        end
+        set scd_bytes_len to text_byte_length_capped(scd_text, MAX_SOURCE_FILE_BYTES)
+        if scd_bytes_len < 0 or scd_bytes_len is not scd_size then
+            give back ""
+        end
+        try
+            give back hash.sha256(scd_text)
+        catch scd_hash_error
+            give back ""
+        end
+        give back ""
+    end
+
+    to source_collect_digest(scd_path, scd_size)
+        if not is_text(scd_path) or scd_path is "" then
+            give back ""
+        end
+        if finite_integer(scd_size) is no or scd_size < 0 or scd_size > MAX_SOURCE_FILE_BYTES then
+            give back ""
+        end
+        set scd_text to ""
+        try
+            set scd_text to files.read(scd_path)
+        catch scd_read_error
+            give back ""
+        end
+        give back source_content_digest(scd_text, scd_size)
     end
 
     to source_read_entry(sre_entry)
@@ -5543,21 +5753,39 @@ module AppRestic
         if length(sre_bytes) is not sre_size then
             give back {ok: no, text: "", message: "Backup source file payload size changed during read: " + sre_entry.source + "."}
         end
+        set sre_expected_digest to ""
+        try
+            set sre_expected_digest to sre_entry.digest
+        catch sre_digest_field_error
+            set sre_expected_digest to ""
+        end
+        if is_text(sre_expected_digest) and sre_expected_digest is not "" then
+            set sre_actual_digest to ""
+            try
+                set sre_actual_digest to hash.sha256(sre_text)
+            catch sre_digest_error
+                set sre_actual_digest to ""
+            end
+            if sre_actual_digest is not sre_expected_digest then
+                give back {ok: no, text: "", message: "Backup source file content changed during read: " + sre_entry.source + "."}
+            end
+        end
         give back {ok: yes, text: sre_text, message: ""}
     end
 
     to valid_salt_hex_budget(vsh_value, vsh_budget)
-        if is_hex_string_budget(vsh_value, vsh_budget) is no then
-            give back no
+        set vsh_res to is_hex_string_budget(vsh_value, vsh_budget)
+        if vsh_res.ok is no then
+            give back {ok: no, budget: vsh_res.budget}
         end
         if length(vsh_value) < MIN_SALT_HEX or length(vsh_value) > MAX_SALT_HEX then
-            give back no
+            give back {ok: no, budget: vsh_res.budget}
         end
-        give back yes
+        give back {ok: yes, budget: vsh_res.budget}
     end
 
     to valid_salt_hex(vsh_value)
-        give back valid_salt_hex_budget(vsh_value, validation_budget_new())
+        give back valid_salt_hex_budget(vsh_value, validation_budget_new()).ok
     end
 
     to valid_master_hex_budget(vmh_value, vmh_budget)
@@ -5565,21 +5793,22 @@ module AppRestic
     end
 
     to valid_master_hex(vmh_value)
-        give back valid_master_hex_budget(vmh_value, validation_budget_new())
+        give back valid_master_hex_budget(vmh_value, validation_budget_new()).ok
     end
 
     to valid_nonce_hex_budget(vnh_value, vnh_budget)
-        if is_hex_text_budget(vnh_value, 32, vnh_budget) is no then
-            give back no
+        set vnh_res to is_hex_text_budget(vnh_value, 32, vnh_budget)
+        if vnh_res.ok is no then
+            give back {ok: no, budget: vnh_res.budget}
         end
         if vnh_value is "00000000000000000000000000000000" then
-            give back no
+            give back {ok: no, budget: vnh_res.budget}
         end
-        give back yes
+        give back {ok: yes, budget: vnh_res.budget}
     end
 
     to valid_nonce_hex(vnh_value)
-        give back valid_nonce_hex_budget(vnh_value, validation_budget_new())
+        give back valid_nonce_hex_budget(vnh_value, validation_budget_new()).ok
     end
 
     to temp_zero_nonce_check(tzn_nonce)
@@ -5604,33 +5833,36 @@ module AppRestic
         // canonical padding, no whitespace, and exact decoded-size bounds.
         // Reject oversized input before touching bytes/decoder, charge the
         // aggregate validation budget before scanning, then validate with a
-        // 256-entry lookup table rather than per-character slices.
+        // 256-entry lookup table rather than per-character slices. Returns
+        // {ok, raw, budget}; the budget is immutable and never mutated.
         if not is_text(cstb_value) or cstb_value is "" then
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
         if length(cstb_value) > MAX_SEALED_TOKEN_CHARS then
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
         if length(cstb_value) % 4 is not 0 then
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
         set cstb_bytes to []
         try
             set cstb_bytes to bytes.from_text(cstb_value)
         catch cstb_bytes_error
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
         if length(cstb_bytes) is not length(cstb_value) then
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
-        if validation_charge(cstb_budget, length(cstb_bytes)) is no then
-            give back []
+        set cstb_charged to validation_budget_charge(cstb_budget, length(cstb_bytes))
+        if cstb_charged.ok is no then
+            give back {ok: no, raw: [], budget: cstb_charged.budget}
         end
+        set cstb_budget to cstb_charged.budget
         set cstb_i to 0
         while cstb_i < length(cstb_bytes)
             set cstb_byte to cstb_bytes[cstb_i]
             if cstb_byte < 0 or cstb_byte > 255 or BASE64_TOKEN_TABLE[cstb_byte] is not 1 then
-                give back []
+                give back {ok: no, raw: [], budget: cstb_budget}
             end
             set cstb_i to cstb_i + 1
         end
@@ -5638,44 +5870,48 @@ module AppRestic
         try
             set cstb_raw to base64.decode(cstb_value)
         catch cstb_decode_error
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
         try
             hex.encode(cstb_raw)
         catch cstb_byte_error
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
         if base64.encode(cstb_raw) is not cstb_value then
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
         if length(cstb_raw) < 48 or length(cstb_raw) > MAX_SEALED_TOKEN_BYTES then
-            give back []
+            give back {ok: no, raw: [], budget: cstb_budget}
         end
-        give back cstb_raw
+        give back {ok: yes, raw: cstb_raw, budget: cstb_budget}
     end
 
     to canonical_sealed_token_bytes(cstb_value)
-        give back canonical_sealed_token_bytes_budget(cstb_value, validation_budget_new())
+        give back canonical_sealed_token_bytes_budget(cstb_value, validation_budget_new()).raw
     end
 
     to valid_sealed_token_budget(vst_value, vst_budget)
-        give back length(canonical_sealed_token_bytes_budget(vst_value, vst_budget)) >= 48
+        set vst_res to canonical_sealed_token_bytes_budget(vst_value, vst_budget)
+        if vst_res.ok is no or length(vst_res.raw) < 48 then
+            give back {ok: no, budget: vst_res.budget}
+        end
+        give back {ok: yes, budget: vst_res.budget}
     end
 
     to valid_sealed_token(vst_value)
-        give back valid_sealed_token_budget(vst_value, validation_budget_new())
+        give back valid_sealed_token_budget(vst_value, validation_budget_new()).ok
     end
 
     to sealed_payload_length_budget(spl_token, spl_budget)
-        set spl_raw to canonical_sealed_token_bytes_budget(spl_token, spl_budget)
-        if length(spl_raw) < 48 then
-            give back -1
+        set spl_res to canonical_sealed_token_bytes_budget(spl_token, spl_budget)
+        if spl_res.ok is no or length(spl_res.raw) < 48 then
+            give back {ok: no, length: -1, budget: spl_res.budget}
         end
-        give back length(spl_raw) - 48
+        give back {ok: yes, length: length(spl_res.raw) - 48, budget: spl_res.budget}
     end
 
     to sealed_payload_length(spl_token)
-        give back sealed_payload_length_budget(spl_token, validation_budget_new())
+        give back sealed_payload_length_budget(spl_token, validation_budget_new()).length
     end
 
     to has_duplicates(hd_values)
@@ -5698,121 +5934,137 @@ module AppRestic
 
     to is_safe_component_budget(isc_value, isc_budget)
         if not is_text(isc_value) then
-            give back no
+            give back {ok: no, budget: isc_budget}
         end
         if isc_value is "" or isc_value is "." or isc_value is ".." then
-            give back no
+            give back {ok: no, budget: isc_budget}
         end
         if length(isc_value) > 128 then
-            give back no
+            give back {ok: no, budget: isc_budget}
         end
         if starts_with(isc_value, ".") or text.ends_with(isc_value, ".") then
-            give back no
+            give back {ok: no, budget: isc_budget}
         end
         set isc_bytes to []
         try
             set isc_bytes to bytes.from_text(isc_value)
         catch isc_bytes_error
-            give back no
+            give back {ok: no, budget: isc_budget}
         end
         if length(isc_bytes) is not length(isc_value) then
-            give back no
+            give back {ok: no, budget: isc_budget}
         end
-        if validation_charge(isc_budget, length(isc_bytes)) is no then
-            give back no
+        set isc_charged to validation_budget_charge(isc_budget, length(isc_bytes))
+        if isc_charged.ok is no then
+            give back {ok: no, budget: isc_charged.budget}
         end
+        set isc_budget to isc_charged.budget
         set isc_prev_dot to no
         for each isc_byte in isc_bytes
             if isc_byte < 0 or isc_byte > 255 or SAFE_COMPONENT_TABLE[isc_byte] is not 1 then
-                give back no
+                give back {ok: no, budget: isc_budget}
             end
             if isc_byte is 46 then
                 if isc_prev_dot is yes then
-                    give back no
+                    give back {ok: no, budget: isc_budget}
                 end
                 set isc_prev_dot to yes
             else
                 set isc_prev_dot to no
             end
         end
-        give back yes
+        give back {ok: yes, budget: isc_budget}
     end
 
     to is_safe_component(isc_value)
-        give back is_safe_component_budget(isc_value, validation_budget_new())
+        give back is_safe_component_budget(isc_value, validation_budget_new()).ok
     end
 
     to is_pack_key_budget(ipk_value, ipk_budget)
         if not is_text(ipk_value) then
-            give back no
+            give back {ok: no, budget: ipk_budget}
         end
         if length(ipk_value) <= length(PACK_PREFIX) or length(ipk_value) > 80 then
-            give back no
+            give back {ok: no, budget: ipk_budget}
         end
         if starts_with(ipk_value, PACK_PREFIX) is no then
-            give back no
+            give back {ok: no, budget: ipk_budget}
         end
-        if validation_charge(ipk_budget, length(ipk_value)) is no then
-            give back no
+        set ipk_charged to validation_budget_charge(ipk_budget, length(ipk_value))
+        if ipk_charged.ok is no then
+            give back {ok: no, budget: ipk_charged.budget}
         end
-        give back is_valid_id_budget(text.slice(ipk_value, length(PACK_PREFIX), length(ipk_value) - length(PACK_PREFIX)), ipk_budget)
+        set ipk_budget to ipk_charged.budget
+        set ipk_res to is_valid_id_budget(text.slice(ipk_value, length(PACK_PREFIX), length(ipk_value) - length(PACK_PREFIX)), ipk_budget)
+        if ipk_res.ok is no then
+            give back {ok: no, budget: ipk_res.budget}
+        end
+        give back {ok: yes, budget: ipk_res.budget}
     end
 
     to is_pack_key(ipk_value)
-        give back is_pack_key_budget(ipk_value, validation_budget_new())
+        give back is_pack_key_budget(ipk_value, validation_budget_new()).ok
     end
 
     to valid_chunk_record_budget(vcr_chunk, vcr_budget)
         if not is_record(vcr_chunk) then
-            give back no
+            give back {ok: no, budget: vcr_budget}
         end
-        if is_valid_id_budget(vcr_chunk.id, vcr_budget) is no then
-            give back no
+        set vcr_id_res to is_valid_id_budget(vcr_chunk.id, vcr_budget)
+        if vcr_id_res.ok is no then
+            give back {ok: no, budget: vcr_id_res.budget}
         end
+        set vcr_budget to vcr_id_res.budget
         if valid_nonnegative_integer(vcr_chunk.size, MAX_CHUNK_BYTES) is no then
-            give back no
+            give back {ok: no, budget: vcr_budget}
         end
-        give back yes
+        give back {ok: yes, budget: vcr_budget}
     end
 
     to valid_chunk_record(vcr_chunk)
-        give back valid_chunk_record_budget(vcr_chunk, validation_budget_new())
+        give back valid_chunk_record_budget(vcr_chunk, validation_budget_new()).ok
     end
 
     to valid_pack_record_budget(vpr_pack, vpr_budget)
         if not is_record(vpr_pack) then
-            give back no
+            give back {ok: no, budget: vpr_budget}
         end
-        if is_valid_id_budget(vpr_pack.id, vpr_budget) is no then
-            give back no
+        set vpr_id_res to is_valid_id_budget(vpr_pack.id, vpr_budget)
+        if vpr_id_res.ok is no then
+            give back {ok: no, budget: vpr_id_res.budget}
         end
-        if is_pack_key_budget(vpr_pack.key, vpr_budget) is no or vpr_pack.key is not PACK_PREFIX + vpr_pack.id then
-            give back no
+        set vpr_budget to vpr_id_res.budget
+        set vpr_key_res to is_pack_key_budget(vpr_pack.key, vpr_budget)
+        if vpr_key_res.ok is no or vpr_pack.key is not PACK_PREFIX + vpr_pack.id then
+            give back {ok: no, budget: vpr_key_res.budget}
         end
+        set vpr_budget to vpr_key_res.budget
         if valid_nonnegative_integer(vpr_pack.size, MAX_PACK_BYTES) is no then
-            give back no
+            give back {ok: no, budget: vpr_budget}
         end
         if not is_list(vpr_pack.chunks) then
-            give back no
+            give back {ok: no, budget: vpr_budget}
         end
         if length(vpr_pack.chunks) > MAX_PACK_ENTRIES then
-            give back no
+            give back {ok: no, budget: vpr_budget}
         end
         set vpr_seen to []
         for each vpr_id in vpr_pack.chunks
-            if is_valid_id_budget(vpr_id, vpr_budget) is no then
-                give back no
+            set vpr_chunk_res to is_valid_id_budget(vpr_id, vpr_budget)
+            if vpr_chunk_res.ok is no then
+                give back {ok: no, budget: vpr_chunk_res.budget}
             end
+            set vpr_budget to vpr_chunk_res.budget
             append("vpr_seen", vpr_id)
         end
         if has_duplicates(vpr_seen) is yes then
-            give back no
+            give back {ok: no, budget: vpr_budget}
         end
-        give back yes
+        give back {ok: yes, budget: vpr_budget}
     end
 
     to valid_pack_record(vpr_pack)
-        give back valid_pack_record_budget(vpr_pack, validation_budget_new())
+        give back valid_pack_record_budget(vpr_pack, validation_budget_new()).ok
     end
 
     // ---- Byte and cryptographic helpers -----------------------------------
@@ -6962,6 +7214,47 @@ module AppRestic
         give back 0
     end
 
+    to unicode_has_compat_decomposition(uhcd_code)
+        if finite_integer(uhcd_code) is no or uhcd_code < 0 or uhcd_code > 1114111 then
+            give back yes
+        end
+        set uhcd_lo to 0
+        set uhcd_hi to length(COMPAT_DECOMP_RANGES)
+        while uhcd_lo < uhcd_hi
+            set uhcd_mid to floor((uhcd_lo + uhcd_hi) / 2)
+            set uhcd_entry to COMPAT_DECOMP_RANGES[uhcd_mid]
+            if uhcd_code < uhcd_entry.lo then
+                set uhcd_hi to uhcd_mid
+            else if uhcd_code > uhcd_entry.hi then
+                set uhcd_lo to uhcd_mid + 1
+            else
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to text_has_compatibility_char(thcc_text)
+        if not is_text(thcc_text) then
+            give back yes
+        end
+        set thcc_i to 0
+        while thcc_i < length(thcc_text)
+            set thcc_char to text.slice(thcc_text, thcc_i, 1)
+            set thcc_code to text_char_codepoint(thcc_char)
+            if thcc_code < 0 then
+                give back yes
+            end
+            if thcc_code >= 128 then
+                if unicode_has_compat_decomposition(thcc_code) is yes then
+                    give back yes
+                end
+            end
+            set thcc_i to thcc_i + 1
+        end
+        give back no
+    end
+
     to unicode_hangul_decompose(uhd_code)
         // Algorithmic Hangul syllable decomposition (Unicode UAX #15).
         if uhd_code < 44032 or uhd_code > 55203 then
@@ -6989,8 +7282,10 @@ module AppRestic
         // Canonical caseless match key: full Unicode NFD + full casefold
         // (Unicode 16 table plus algorithmic Hangul decomposition), then
         // canonical combining-class ordering for each starter sequence.
-        // NFC/NFD, case, cross-script compatibility/expansion, and mark-order
-        // aliases collapse to one key while distinct text remains distinct.
+        // NFC/NFD, case, casefold expansion, and mark-order aliases collapse to
+        // one key while distinct text remains distinct. Compatibility
+        // decomposition characters are rejected by valid_snapshot_path_text
+        // rather than being folded here.
         if not is_text(cuf_text) then
             give back ""
         end
@@ -7070,6 +7365,13 @@ module AppRestic
         // collisions are rejected by canonical_restore_path_key instead of
         // blanket-rejecting non-ASCII input.
         if contains(vspt_path, "\\") or starts_with(vspt_path, "/") then
+            give back no
+        end
+        // Reject Unicode compatibility-decomposition characters (fullwidth,
+        // ligatures, etc.) instead of claiming full NFKC equivalence. This
+        // prevents cross-platform restore aliases that canonical NFD/casefold
+        // does not collapse.
+        if text_has_compatibility_char(vspt_path) is yes then
             give back no
         end
         for each vspt_segment in split(vspt_path, "/")
@@ -7615,41 +7917,116 @@ module AppRestic
         give back path_real_text(to_text(lpr_parent))
     end
 
+    to store_root_path_identity_matches(srpim_store)
+        // Re-open and re-verify a fresh pinned descriptor for the canonical
+        // root path against the mnt_id/ino captured when the store was opened.
+        // Used when the original pinned handle was closed (store_close /
+        // remove_repo lifecycle), so a directory swap at the same pathname is
+        // rejected instead of silently falling back to path checks.
+        if not is_record(srpim_store) then
+            give back no
+        end
+        set srpim_mnt to ""
+        set srpim_ino to ""
+        try
+            set srpim_mnt to srpim_store.root_pin_mnt
+            set srpim_ino to srpim_store.root_pin_ino
+        catch srpim_field_error
+            give back no
+        end
+        if not is_text(srpim_mnt) or srpim_mnt is "" or not is_text(srpim_ino) or srpim_ino is "" then
+            give back no
+        end
+        set srpim_real to srpim_store.root_real
+        if not is_text(srpim_real) or srpim_real is "" then
+            give back no
+        end
+        set srpim_stat to safe_lstat(srpim_real)
+        if is_record(srpim_stat) is no or srpim_stat.is_symlink is yes or srpim_stat.kind is not "directory" then
+            give back no
+        end
+        if path_real_text(srpim_real) is not srpim_real then
+            give back no
+        end
+        set srpim_pin to pin_directory_fd(srpim_real, srpim_real)
+        if srpim_pin.ok is no then
+            give back no
+        end
+        set srpim_id to fd_pin_identity(srpim_pin.fd_path)
+        close_quiet(srpim_pin.handle)
+        if srpim_id.ok is no then
+            give back no
+        end
+        if srpim_id.mnt_id is not srpim_mnt or srpim_id.ino is not srpim_ino then
+            give back no
+        end
+        give back yes
+    end
+
     to store_root_pin_state(srps_store)
         // Classify the optional pinned-root descriptor path. A live descriptor
         // that resolves to another directory means the pinned root was replaced
-        // (reject), while a closed descriptor path (missing or recycled by an
-        // unrelated non-directory handle, e.g. after store_close) degrades to
-        // path-revalidated checks. This keeps stores usable after remove_repo
-        // without silently accepting a directory swap.
+        // (reject). When the descriptor was closed (store_close/remove_repo
+        // lifecycle), re-open a fresh pinned descriptor and compare its
+        // mnt_id/ino to the identity captured at open: an actual directory swap
+        // returns "mismatch", while the same directory degrades to
+        // path-revalidated checks ("unpinned").
         if not is_record(srps_store) then
             give back "mismatch"
         end
         if not is_text(srps_store.root_real) or srps_store.root_real is "" then
             give back "mismatch"
         end
-        if not is_text(srps_store.root_fd) or srps_store.root_fd is "" then
-            give back "unpinned"
+        set srps_stored_mnt to ""
+        set srps_stored_ino to ""
+        try
+            set srps_stored_mnt to srps_store.root_pin_mnt
+            set srps_stored_ino to srps_store.root_pin_ino
+        catch srps_field_error
+            set srps_stored_mnt to ""
+            set srps_stored_ino to ""
         end
-        set srps_fd_real to path_real_text(srps_store.root_fd)
-        if srps_fd_real is "" then
-            give back "unpinned"
-        end
-        set srps_id to fd_pin_identity(srps_store.root_fd)
-        if srps_id.ok is no then
-            give back "unpinned"
-        end
-        set srps_stored_mnt to srps_store.root_pin_mnt
-        set srps_stored_ino to srps_store.root_pin_ino
+        set srps_has_stored to no
         if is_text(srps_stored_mnt) and srps_stored_mnt is not "" and is_text(srps_stored_ino) and srps_stored_ino is not "" then
-            if srps_id.mnt_id is not srps_stored_mnt or srps_id.ino is not srps_stored_ino then
-                // The original descriptor was closed and this fd number was
-                // recycled for a different object; degrade to path checks.
-                give back "unpinned"
+            set srps_has_stored to yes
+        end
+        if is_text(srps_store.root_fd) and srps_store.root_fd is not "" then
+            set srps_fd_real to path_real_text(srps_store.root_fd)
+            if srps_fd_real is not "" then
+                set srps_id to fd_pin_identity(srps_store.root_fd)
+                if srps_id.ok is yes then
+                    set srps_descriptor_usable to yes
+                    if srps_has_stored is yes then
+                        if srps_id.mnt_id is not srps_stored_mnt or srps_id.ino is not srps_stored_ino then
+                            set srps_descriptor_usable to no
+                        end
+                    end
+                    if srps_descriptor_usable is yes then
+                        if srps_fd_real is srps_store.root_real and path_same_file_text(srps_store.root_fd, srps_store.root_real) is yes then
+                            give back "pinned"
+                        end
+                        give back "mismatch"
+                    end
+                end
             end
         end
-        if srps_fd_real is srps_store.root_real and path_same_file_text(srps_store.root_fd, srps_store.root_real) is yes then
-            give back "pinned"
+        // Legacy/handcrafted store records created without store_open have no
+        // captured root descriptor or identity metadata; keep the existing
+        // path-revalidated behavior for them. Real stores carry either a
+        // descriptor path or captured mnt_id/ino and must verify it.
+        set srps_root_fd_present to no
+        try
+            if is_text(srps_store.root_fd) and srps_store.root_fd is not "" then
+                set srps_root_fd_present to yes
+            end
+        catch srps_root_fd_field_error
+            set srps_root_fd_present to no
+        end
+        if srps_has_stored is no and srps_root_fd_present is no then
+            give back "unpinned"
+        end
+        if store_root_path_identity_matches(srps_store) is yes then
+            give back "unpinned"
         end
         give back "mismatch"
     end
@@ -9294,7 +9671,10 @@ module AppRestic
         if length(li_parsed.chunks) > MAX_INDEX_ENTRIES or length(index_packs(li_parsed)) > MAX_INDEX_ENTRIES then
             give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index contains too many entries."}
         end
-        if valid_master_hex(li_repo.master_key) is no then
+        set li_budget to validation_budget_new()
+        set li_master_res to valid_master_hex_budget(li_repo.master_key, li_budget)
+        set li_budget to li_master_res.budget
+        if li_master_res.ok is no then
             give back {ok: no, index: empty_index(), code: "index_tampered", message: "Repository index cannot be authenticated without a valid master key."}
         end
         if secure_text_equal_fixed(li_parsed.mac, index_mac(li_parsed, li_repo.master_key), 64) is no then
@@ -9308,18 +9688,26 @@ module AppRestic
         set li_bad_entry to no
         set li_chunk_ids to []
         for each li_chunk in li_parsed.chunks
-            if valid_chunk_record(li_chunk) is no then
+            set li_chunk_res to valid_chunk_record_budget(li_chunk, li_budget)
+            set li_budget to li_chunk_res.budget
+            if li_chunk_res.ok is no then
                 set li_bad_entry to yes
+                break
             else
                 append("li_chunk_ids", li_chunk.id)
             end
         end
         set li_pack_ids to []
-        for each li_pack in index_packs(li_parsed)
-            if valid_pack_record(li_pack) is no then
-                set li_bad_entry to yes
-            else
-                append("li_pack_ids", li_pack.id)
+        if li_bad_entry is no then
+            for each li_pack in index_packs(li_parsed)
+                set li_pack_res to valid_pack_record_budget(li_pack, li_budget)
+                set li_budget to li_pack_res.budget
+                if li_pack_res.ok is no then
+                    set li_bad_entry to yes
+                    break
+                else
+                    append("li_pack_ids", li_pack.id)
+                end
             end
         end
         if has_duplicates(li_chunk_ids) is yes or has_duplicates(li_pack_ids) is yes then
@@ -9357,7 +9745,10 @@ module AppRestic
         if length(ls_parsed.ids) > MAX_SNAPSHOT_IDS then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list contains too many ids."}
         end
-        if valid_master_hex(ls_repo.master_key) is no then
+        set ls_budget to validation_budget_new()
+        set ls_master_res to valid_master_hex_budget(ls_repo.master_key, ls_budget)
+        set ls_budget to ls_master_res.budget
+        if ls_master_res.ok is no then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_tampered", message: "Snapshot list cannot be authenticated without a valid master key."}
         end
         if secure_text_equal_fixed(ls_parsed.mac, snapshots_mac(ls_parsed.ids, ls_repo.master_key), 64) is no then
@@ -9370,8 +9761,11 @@ module AppRestic
         end
         set ls_bad_entry to no
         for each ls_id in ls_parsed.ids
-            if is_valid_id(ls_id) is no then
+            set ls_id_res to is_valid_id_budget(ls_id, ls_budget)
+            set ls_budget to ls_id_res.budget
+            if ls_id_res.ok is no then
                 set ls_bad_entry to yes
+                break
             end
         end
         if has_duplicates(ls_parsed.ids) is yes then
@@ -10981,9 +11375,16 @@ module AppRestic
         if not is_text(pp_text) then
             give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack is not valid text."}
         end
-        if length(bytes.from_text(pp_text)) > MAX_PACK_BYTES then
+        set pp_text_bytes to length(bytes.from_text(pp_text))
+        if pp_text_bytes > MAX_PACK_BYTES then
             give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack exceeds the maximum supported size."}
         end
+        set pp_budget to validation_budget_new()
+        set pp_text_charge to validation_budget_charge(pp_budget, pp_text_bytes)
+        if pp_text_charge.ok is no then
+            give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack validation exceeded the aggregate validation budget."}
+        end
+        set pp_budget to pp_text_charge.budget
         set pp_parsed to nothing
         try
             set pp_parsed to json.parse(pp_text)
@@ -11007,17 +11408,29 @@ module AppRestic
         for each pp_entry in pp_parsed.chunks
             if not is_record(pp_entry) then
                 set pp_bad_entry to yes
-            else if is_valid_id(pp_entry.id) is no then
-                set pp_bad_entry to yes
-            else if valid_nonnegative_integer(pp_entry.size, MAX_CHUNK_BYTES) is no then
-                set pp_bad_entry to yes
-            else if not is_text(pp_entry.data) or valid_sealed_token(pp_entry.data) is no then
-                set pp_bad_entry to yes
-            else if sealed_payload_length(pp_entry.data) is not pp_entry.size then
-                set pp_bad_entry to yes
-            else
-                append("pp_seen_ids", pp_entry.id)
+                break
             end
+            set pp_id_res to is_valid_id_budget(pp_entry.id, pp_budget)
+            set pp_budget to pp_id_res.budget
+            if pp_id_res.ok is no then
+                set pp_bad_entry to yes
+                break
+            end
+            if valid_nonnegative_integer(pp_entry.size, MAX_CHUNK_BYTES) is no then
+                set pp_bad_entry to yes
+                break
+            end
+            if not is_text(pp_entry.data) then
+                set pp_bad_entry to yes
+                break
+            end
+            set pp_len_res to sealed_payload_length_budget(pp_entry.data, pp_budget)
+            set pp_budget to pp_len_res.budget
+            if pp_len_res.ok is no or pp_len_res.length is not pp_entry.size then
+                set pp_bad_entry to yes
+                break
+            end
+            append("pp_seen_ids", pp_entry.id)
         end
         if has_duplicates(pp_seen_ids) is yes then
             set pp_bad_entry to yes
@@ -12608,7 +13021,7 @@ module AppRestic
                                 end
                                 append("csf_stack", {dir: csf_full, rel: csf_rel, depth: floor(csf_frame.depth) + 1})
                             else if csf_child_stat.kind is "file" then
-                                append("csf_entries", {path: csf_rel, source: csf_full, root_real: csf_source_real, real: csf_child_real, size: csf_child_stat.size})
+                                append("csf_entries", {path: csf_rel, source: csf_full, root_real: csf_source_real, real: csf_child_real, size: csf_child_stat.size, digest: source_collect_digest(csf_full, csf_child_stat.size)})
                             else
                                 give back {ok: no, entries: [], message: "Refusing unsupported backup source entry type: " + csf_full}
                             end
@@ -12626,7 +13039,7 @@ module AppRestic
                     give back {ok: no, entries: [], message: csf_exclude_result.message}
                 end
                 if csf_exclude_result.excluded is no then
-                    append("csf_entries", {path: to_text(csf_name), source: csf_source, root_real: csf_source_real, real: csf_source_real, size: csf_source_stat.size})
+                    append("csf_entries", {path: to_text(csf_name), source: csf_source, root_real: csf_source_real, real: csf_source_real, size: csf_source_stat.size, digest: source_collect_digest(csf_source, csf_source_stat.size)})
                 end
             else
                 give back {ok: no, entries: [], message: "Refusing unsupported backup source type: " + csf_source}
@@ -12731,7 +13144,10 @@ module AppRestic
     end
 
     to load_snapshot(lsr_repo, lsr_id)
-        if is_valid_id(lsr_id) is no then
+        set lsr_budget to validation_budget_new()
+        set lsr_id_res to is_valid_id_budget(lsr_id, lsr_budget)
+        set lsr_budget to lsr_id_res.budget
+        if lsr_id_res.ok is no then
             give back {ok: no, snapshot: nothing, message: "Snapshot id is malformed."}
         end
         set lsr_read to store_get_capped(lsr_repo.store, snapshot_key(lsr_id), MAX_SNAPSHOT_TOKEN_CHARS)
@@ -12745,9 +13161,15 @@ module AppRestic
         if lsr_opened.ok is no then
             give back {ok: no, snapshot: nothing, message: "Cannot decrypt snapshot " + lsr_id + "."}
         end
-        if length(bytes.from_text(lsr_opened.value)) > MAX_SNAPSHOT_BYTES then
+        set lsr_snapshot_bytes to length(bytes.from_text(lsr_opened.value))
+        if lsr_snapshot_bytes > MAX_SNAPSHOT_BYTES then
             give back {ok: no, snapshot: nothing, message: "Snapshot exceeds the maximum supported size: " + lsr_id}
         end
+        set lsr_text_charge to validation_budget_charge(lsr_budget, lsr_snapshot_bytes)
+        if lsr_text_charge.ok is no then
+            give back {ok: no, snapshot: nothing, message: "Snapshot validation exceeded the aggregate validation budget: " + lsr_id}
+        end
+        set lsr_budget to lsr_text_charge.budget
         set lsr_snapshot to nothing
         try
             set lsr_snapshot to json.parse(lsr_opened.value)
@@ -12818,7 +13240,9 @@ module AppRestic
             give back {ok: no, snapshot: nothing, message: "Snapshot metadata is malformed: " + lsr_id}
         end
         if lsr_snapshot.parent is not nothing and lsr_snapshot.parent is not "" then
-            if is_valid_id(lsr_snapshot.parent) is no then
+            set lsr_parent_res to is_valid_id_budget(lsr_snapshot.parent, lsr_budget)
+            set lsr_budget to lsr_parent_res.budget
+            if lsr_parent_res.ok is no then
                 give back {ok: no, snapshot: nothing, message: "Snapshot parent id is malformed: " + lsr_id}
             end
         end
@@ -12857,12 +13281,16 @@ module AppRestic
                     end
                     if not is_record(lsr_chunk) then
                         set lsr_bad_entry to yes
-                    else if is_valid_id(lsr_chunk.id) is no then
-                        set lsr_bad_entry to yes
-                    else if valid_nonnegative_integer(lsr_chunk.size, MAX_CHUNK_BYTES) is no then
-                        set lsr_bad_entry to yes
                     else
-                        set lsr_file_bytes to lsr_file_bytes + lsr_chunk.size
+                        set lsr_chunk_id_res to is_valid_id_budget(lsr_chunk.id, lsr_budget)
+                        set lsr_budget to lsr_chunk_id_res.budget
+                        if lsr_chunk_id_res.ok is no then
+                            set lsr_bad_entry to yes
+                        else if valid_nonnegative_integer(lsr_chunk.size, MAX_CHUNK_BYTES) is no then
+                            set lsr_bad_entry to yes
+                        else
+                            set lsr_file_bytes to lsr_file_bytes + lsr_chunk.size
+                        end
                     end
                 end
                 if lsr_file_bytes is not lsr_file.size then
@@ -15717,7 +16145,7 @@ module AppRestic
         set mn_result to main_result(mn_arguments)
     end
 
-    export auth_tag, auth_tag_bound, backup, backup_impl, build_pack, byte_slice, canonical_marks_sorted, canonical_restore_path_key, canonical_sealed_token_bytes, canonical_unicode_fold, cat_chunk, cat_snapshot, check_config, check_lock_errors, check_orphans, check_repo, chunk_bytes, chunk_key, chunk_nonce, chunk_object_valid, chunk_sealed_token_chars, chunk_table_value, chunk_text, chunker_pack_invariant_ok, collect_source_files, command_error, command_success, commit_index, commit_index_exact, commit_index_retire, commit_snapshots, commit_snapshots_exact, concat_byte_parts, config_mac, config_payload, constant_time_equal_bytes, counter_bytes, crypto_format_version, current_host, current_host_from_proc, current_host_useable, current_owner, current_pid, current_pid_from_proc, current_process_start_time, default_chunker, degraded_command_error, derive_chunk_id, derive_key, derive_key_rounds, derive_seal_nonce, diff_snapshots, empty_index, empty_snapshots, equal_bytes, equal_bytes_fixed, fallback_host_identity, fallback_process_pid, file_digest, files_path_map, find_file, find_files, finite_integer, finite_number, forget_impl, forget_snapshot, format_snapshot_line, fresh_nonce, has_duplicates, hmac_bytes, hmac_bytes_with_pads, hmac_bytes_with_pads_unchecked, hmac_hex, hmac_pads, host_is_safe_remote, index_add, index_add_pack, index_chunk_map, index_digest, index_find, index_find_pack, index_generation, index_mac, index_normalized, index_pack_map, index_packs, index_payload, index_remove, index_with_mac, index_write_problem, init_repo, is_directory, is_hex_string, is_hex_text, is_pack_key, is_pinned_fd_path_text, is_repo_base_owned_key, is_repo_owned_key, is_repo_pending_key, is_safe_component, is_symlink_path, is_valid_id, kernel_random_uuid, key_id_for, list_add_unique, list_contains, list_directory_names_sorted_capped, list_snapshots, live_fd_names, load_index, load_pack, load_snapshot, load_snapshots, local_parent_identity, local_parent_identity_matches, local_parent_real, local_path_check, local_root_identity_ok, local_root_listing_check, lock_acquire, lock_acquire_with_token, lock_enter, lock_force_release, lock_guard, lock_inspect, lock_is_mine, lock_is_stale, lock_is_stale_with_proc, lock_leave, lock_load, lock_release, main, main_result, merge_degraded, merge_records_by_id, merge_records_by_id_prefer_right, metadata_for, new_repo_base_token, normalize_chunker, number_value, open, open_object, open_object_bytes, open_remote_store, open_repo, option_bool, option_get, pack_has_reference, pack_id_from_key, pack_key, pack_writer_add, pack_writer_finish, pack_writer_flush, pack_writer_new, parse_backup_options, parse_init_options, parse_no_argument_options, parse_number_option, parse_pack, parse_positional_arguments, parse_prune_options, parse_restore_options, path_excluded, path_excluded_bounded, path_exclusion_boundary, path_exclusion_boundary_hex, path_is_under, path_join_text, path_pattern_anchored_match, path_pattern_anchored_match_bounded, path_real_text, path_same_file_text, pin_directory_fd, pinned_new_fd_path, pinned_parent_matches, platform_unsafe_path_segment, positive_mod, proc_identity_from_root, proc_liveness_state_in, proc_liveness_trusted, proc_start_text_valid, proc_start_time_from_root, proc_start_time_from_text, proc_stat_pid_from_text, process_alive, process_alive_in, process_alive_with_start_in, projected_pack_bytes, prune_impl, prune_repo, prune_repo_with, random_hex, random_hex_from_draws, read_handle_text_capped, read_path_text_exact_capped, referenced_chunks, register_repo_base, remote_delete_raw, remote_get_capped_raw, remote_get_raw, remote_put_raw, remote_url, remove_repo, repo_key_matches, restore_cleanup_temp, restore_decode_file, restore_delete_committed, restore_path_has_symlink, restore_rollback_pinned_output, restore_snapshot, restore_write_staged, result_locally_failed, result_locally_ok, rollback_committed_pinned_output, run_command, safe_id_text, safe_local_read, safe_local_write_staged_in, safe_lstat, save_index, save_snapshots, seal, seal_bytes_with_nonce, seal_object_bytes_with_nonce, seal_with_nonce, sealed_payload_length, secure_text_equal, secure_text_equal_fixed, slice_hex, snapshot_digest, snapshot_key, snapshot_nonce, snapshot_unsigned, snapshots_digest, snapshots_mac, snapshots_normalized, snapshots_with_mac, snapshots_write_problem, sorted_contains, sorted_lists_equal, sorted_unique_list, source_read_entry, stats_repo, store_clear, store_close, store_delete, store_delete_local, store_get, store_get_capped, store_get_local, store_has, store_key_path, store_list, store_local_backend, store_open, store_put, store_put_atomic, store_put_atomic_local, store_put_exclusive, store_put_exclusive_local, store_put_local, store_root_pin_state, strict_bool, strip_password_line_ending, subkey_text, temp_zero_nonce_check, text_byte_length_capped, text_char_codepoint, text_char_from_codepoint, text_has_control_char, text_has_non_ascii, text_line_endings_uniform, unicode_ccc, unsafe_restore_path, upload_abort, upload_begin, upload_cleanup, upload_finish, upload_load, upload_meta_key, upload_pack_resumable, upload_part_count, upload_part_key, upload_part_key_belongs, upload_part_prefix, upload_part_ranges, upload_part_text, upload_parts_meta, upload_range_text, upload_status, upload_utf8_width, upload_write_part, url_segments_safe, usage, valid_byte_list, valid_byte_or_text, valid_byte_value, valid_chunk_record, valid_lock_record, valid_master_hex, valid_nonce_hex, valid_nonnegative_integer, valid_pack_record, valid_random_hex_count, valid_remote_base, valid_s3_bucket, valid_salt_hex, valid_sealed_token, valid_snapshot_metadata, valid_snapshot_path_text, valid_snapshot_text_field, valid_upload_record, validate_excludes, validate_pack_text_for_key, verify_pack, write_pack, xor_byte, xor_bytes_result, xor_keystream
+    export auth_tag, auth_tag_bound, backup, backup_impl, build_pack, byte_slice, canonical_marks_sorted, canonical_restore_path_key, canonical_sealed_token_bytes, canonical_unicode_fold, cat_chunk, cat_snapshot, check_config, check_lock_errors, check_orphans, check_repo, chunk_bytes, chunk_key, chunk_nonce, chunk_object_valid, chunk_sealed_token_chars, chunk_table_value, chunk_text, chunker_pack_invariant_ok, collect_source_files, command_error, command_success, commit_index, commit_index_exact, commit_index_retire, commit_snapshots, commit_snapshots_exact, concat_byte_parts, config_mac, config_payload, constant_time_equal_bytes, counter_bytes, crypto_format_version, current_host, current_host_from_proc, current_host_useable, current_owner, current_pid, current_pid_from_proc, current_process_start_time, default_chunker, degraded_command_error, derive_chunk_id, derive_key, derive_key_rounds, derive_seal_nonce, diff_snapshots, empty_index, empty_snapshots, equal_bytes, equal_bytes_fixed, fallback_host_identity, fallback_process_pid, file_digest, files_path_map, find_file, find_files, finite_integer, finite_number, forget_impl, forget_snapshot, format_snapshot_line, fresh_nonce, has_duplicates, hmac_bytes, hmac_bytes_with_pads, hmac_bytes_with_pads_unchecked, hmac_hex, hmac_pads, host_is_safe_remote, index_add, index_add_pack, index_chunk_map, index_digest, index_find, index_find_pack, index_generation, index_mac, index_normalized, index_pack_map, index_packs, index_payload, index_remove, index_with_mac, index_write_problem, init_repo, is_directory, is_hex_string, is_hex_text, is_pack_key, is_pinned_fd_path_text, is_repo_base_owned_key, is_repo_owned_key, is_repo_pending_key, is_safe_component, is_symlink_path, is_valid_id, kernel_random_uuid, key_id_for, list_add_unique, list_contains, list_directory_names_sorted_capped, list_snapshots, live_fd_names, load_index, load_pack, load_snapshot, load_snapshots, local_parent_identity, local_parent_identity_matches, local_parent_real, local_path_check, local_root_identity_ok, local_root_listing_check, lock_acquire, lock_acquire_with_token, lock_enter, lock_force_release, lock_guard, lock_inspect, lock_is_mine, lock_is_stale, lock_is_stale_with_proc, lock_leave, lock_load, lock_release, main, main_result, merge_degraded, merge_records_by_id, merge_records_by_id_prefer_right, metadata_for, new_repo_base_token, normalize_chunker, number_value, open, open_object, open_object_bytes, open_remote_store, open_repo, option_bool, option_get, pack_has_reference, pack_id_from_key, pack_key, pack_writer_add, pack_writer_finish, pack_writer_flush, pack_writer_new, parse_backup_options, parse_init_options, parse_no_argument_options, parse_number_option, parse_pack, parse_positional_arguments, parse_prune_options, parse_restore_options, path_excluded, path_excluded_bounded, path_exclusion_boundary, path_exclusion_boundary_hex, path_is_under, path_join_text, path_pattern_anchored_match, path_pattern_anchored_match_bounded, path_real_text, path_same_file_text, pin_directory_fd, pinned_new_fd_path, pinned_parent_matches, platform_unsafe_path_segment, positive_mod, proc_identity_from_root, proc_liveness_state_in, proc_liveness_trusted, proc_start_text_valid, proc_start_time_from_root, proc_start_time_from_text, proc_stat_pid_from_text, process_alive, process_alive_in, process_alive_with_start_in, projected_pack_bytes, prune_impl, prune_repo, prune_repo_with, random_hex, random_hex_from_draws, read_handle_text_capped, read_path_text_exact_capped, referenced_chunks, register_repo_base, remote_delete_raw, remote_get_capped_raw, remote_get_raw, remote_put_raw, remote_url, remove_repo, repo_key_matches, restore_cleanup_temp, restore_decode_file, restore_delete_committed, restore_path_has_symlink, restore_rollback_pinned_output, restore_snapshot, restore_write_staged, result_locally_failed, result_locally_ok, rollback_committed_pinned_output, run_command, safe_id_text, safe_local_read, safe_local_write_staged_in, safe_lstat, save_index, save_snapshots, seal, seal_bytes_with_nonce, seal_object_bytes_with_nonce, seal_with_nonce, sealed_payload_length, secure_text_equal, secure_text_equal_fixed, slice_hex, snapshot_digest, snapshot_key, snapshot_nonce, snapshot_unsigned, snapshots_digest, snapshots_mac, snapshots_normalized, snapshots_with_mac, snapshots_write_problem, sorted_contains, sorted_lists_equal, sorted_unique_list, source_read_entry, stats_repo, store_clear, store_close, store_delete, store_delete_local, store_get, store_get_capped, store_get_local, store_has, store_key_path, store_list, store_local_backend, store_open, store_put, store_put_atomic, store_put_atomic_local, store_put_exclusive, store_put_exclusive_local, store_put_local, store_root_pin_state, strict_bool, strip_password_line_ending, subkey_text, temp_zero_nonce_check, text_byte_length_capped, text_char_codepoint, text_char_from_codepoint, text_has_control_char, text_has_non_ascii, text_line_endings_uniform, unicode_ccc, unsafe_restore_path, upload_abort, upload_begin, upload_cleanup, upload_finish, upload_load, upload_meta_key, upload_pack_resumable, upload_part_count, upload_part_key, upload_part_key_belongs, upload_part_prefix, upload_part_ranges, upload_part_text, upload_parts_meta, upload_range_text, upload_status, upload_utf8_width, upload_write_part, url_segments_safe, usage, valid_byte_list, valid_byte_or_text, valid_byte_value, valid_chunk_record, valid_lock_record, valid_master_hex, valid_nonce_hex, valid_nonnegative_integer, valid_pack_record, valid_random_hex_count, valid_remote_base, valid_s3_bucket, valid_salt_hex, valid_sealed_token, valid_snapshot_metadata, valid_snapshot_path_text, valid_snapshot_text_field, valid_upload_record, validate_excludes, validate_pack_text_for_key, verify_pack, write_pack, xor_byte, xor_bytes_result, xor_keystream, exact_path_scan_bounded, exact_path_scan_bounded_budget, exact_temp_cleanup, byte_table_allowed_budgeted, canonical_sealed_token_bytes_budget, is_hex_string_budget, is_hex_text_budget, is_pack_key_budget, is_safe_component_budget, is_valid_id_budget, sealed_payload_length_budget, source_collect_digest, source_content_digest, store_root_path_identity_matches, text_has_compatibility_char, unicode_has_compat_decomposition, valid_chunk_record_budget, valid_master_hex_budget, valid_nonce_hex_budget, valid_pack_record_budget, valid_salt_hex_budget, valid_sealed_token_budget, validation_budget_charge, validation_budget_get, validation_budget_new, validation_charge
 end
 
 // Explicit CLI entrypoint guard: importing AppRestic for tests or embedding

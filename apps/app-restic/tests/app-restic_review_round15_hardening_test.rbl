@@ -1,0 +1,202 @@
+// Review round 15 adversarial hardening coverage: fresh config check nonces,
+// bounded many-empty-line exact fallback without plaintext temp files,
+// same-size source content mutation detection, unpinned-store directory swap
+// rejection, literal private remote target rejection, compatibility-character
+// snapshot path rejection, and immutable validation budget copy/alias semantics.
+
+test "round15 config check seals use fresh nonces"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store_a to AppRestic.store_open("tests/restic_r15_nonce_a").store
+    set t_store_b to AppRestic.store_open("tests/restic_r15_nonce_b").store
+    AppRestic.remove_repo(t_store_a)
+    AppRestic.remove_repo(t_store_b)
+    set t_a to AppResticTestFixture.init_repo(t_store_a, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_b to AppResticTestFixture.init_repo(t_store_b, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    expect AppRestic.valid_sealed_token(t_a.config.check) to be yes
+    expect AppRestic.valid_sealed_token(t_b.config.check) to be yes
+    expect t_a.config.check is not t_b.config.check to be yes
+    expect t_a.config.key is not t_b.config.key to be yes
+    expect AppResticTestFixture.open_repo_test(t_store_a, "master").ok to be yes
+    expect AppResticTestFixture.open_repo_test(t_store_b, "master").ok to be yes
+    AppRestic.remove_repo(t_store_a)
+    AppRestic.remove_repo(t_store_b)
+end
+
+test "round15 many empty lines exact fallback is bounded and leaves no temp"
+    import AppRestic
+    set t_many to "tests/restic_r15_many_empty.txt"
+    set t_text to text.pad("", 8192, "\n")
+    files.write(t_many, t_text)
+    set t_size to length(bytes.from_text(t_text))
+    set t_read to AppRestic.read_path_text_exact_capped(t_many, t_size, t_size)
+    expect t_read.ok to be yes
+    expect t_read.text is t_text to be yes
+    expect AppRestic.read_path_text_exact_capped(t_many, t_size, t_size - 1).reason to be "cap"
+    set t_handle to files.open_lines(t_many)
+    set t_capped to AppRestic.read_handle_text_capped(t_handle, t_size, t_size)
+    expect t_capped.ok to be no
+    expect t_capped.fallback to be yes
+    files.close(t_handle)
+    set t_sensitive to "tests/restic_r15_sensitive.txt"
+    files.write(t_sensitive, "secret\r\nline\nmixed")
+    set t_sensitive_read to AppRestic.read_path_text_exact_capped(t_sensitive, 18, 64)
+    expect t_sensitive_read.ok to be yes
+    expect t_sensitive_read.text to be "secret\r\nline\nmixed"
+    set t_leftover to no
+    try
+        for each t_name in path.list("/tmp")
+            if contains(to_text(t_name), "app-restic-exact-") then
+                set t_leftover to yes
+            end
+        end
+    catch t_list_error
+    end
+    expect t_leftover to be no
+    files.delete(t_many)
+    files.delete(t_sensitive)
+end
+
+test "round15 same-size source mutation rejected via collection digest"
+    import AppRestic
+    set t_src to "tests/restic_r15_same_size.txt"
+    files.write(t_src, "AAAA\n")
+    set t_collected to AppRestic.collect_source_files([t_src], [])
+    expect t_collected.ok to be yes
+    set t_entry to t_collected.entries[0]
+    expect is_text(t_entry.digest) to be yes
+    expect t_entry.digest is not "" to be yes
+    files.write(t_src, "BBBB\n")
+    set t_mutated to AppRestic.source_read_entry(t_entry)
+    expect t_mutated.ok to be no
+    expect contains(t_mutated.message, "content changed") to be yes
+    set t_handcrafted to {path: t_entry.path, source: t_entry.source, root_real: t_entry.root_real, real: t_entry.real, size: t_entry.size}
+    set t_ok to AppRestic.source_read_entry(t_handcrafted)
+    expect t_ok.ok to be yes
+    expect t_ok.text to be "BBBB\n"
+    files.delete(t_src)
+end
+
+test "round15 unpinned store rejects directory swap at same canonical path"
+    import AppRestic
+    set t_path to "tests/fixtures/r5_store_a"
+    set t_old to "tests/fixtures/r5_store_a_r15_old"
+    set t_other to "tests/fixtures/r5_store_b"
+    set t_store to AppRestic.store_open(t_path).store
+    expect AppRestic.store_root_pin_state(t_store) to be "pinned"
+    expect AppRestic.store_close(t_store).ok to be yes
+    expect AppRestic.store_root_pin_state(t_store) to be "unpinned"
+    expect AppRestic.local_root_identity_ok(t_store) to be yes
+    files.rename(t_path, t_old)
+    files.rename(t_other, t_path)
+    expect AppRestic.store_root_pin_state(t_store) to be "mismatch"
+    expect AppRestic.local_root_identity_ok(t_store) to be no
+    expect AppRestic.store_put(t_store, "r15-probe", "blocked").ok to be no
+    expect AppRestic.store_get(t_store, "r15-probe").ok to be no
+    files.rename(t_path, t_other)
+    files.rename(t_old, t_path)
+    expect AppRestic.local_root_identity_ok(t_store) to be yes
+    expect AppRestic.store_put(t_store, "r15-probe", "ok").ok to be yes
+    expect AppRestic.store_delete(t_store, "r15-probe").ok to be yes
+end
+
+test "round15 literal private metadata and reserved remote targets rejected"
+    import AppRestic
+    expect AppRestic.host_is_safe_remote("127.0.0.1") to be no
+    expect AppRestic.host_is_safe_remote("169.254.169.254") to be no
+    expect AppRestic.host_is_safe_remote("10.0.0.5") to be no
+    expect AppRestic.host_is_safe_remote("172.16.0.1") to be no
+    expect AppRestic.host_is_safe_remote("192.168.1.1") to be no
+    expect AppRestic.host_is_safe_remote("100.64.0.1") to be no
+    expect AppRestic.host_is_safe_remote("0.0.0.0") to be no
+    expect AppRestic.host_is_safe_remote("198.18.0.1") to be no
+    expect AppRestic.host_is_safe_remote("224.0.0.1") to be no
+    expect AppRestic.host_is_safe_remote("255.255.255.255") to be no
+    expect AppRestic.host_is_safe_remote("localhost") to be no
+    expect AppRestic.host_is_safe_remote("service.local") to be no
+    expect AppRestic.host_is_safe_remote("metadata.google.internal") to be no
+    expect AppRestic.host_is_safe_remote("redis.corp") to be no
+    expect AppRestic.host_is_safe_remote("127.0.0.1.nip.io") to be no
+    expect AppRestic.host_is_safe_remote("127.1") to be no
+    expect AppRestic.host_is_safe_remote("0x7f000001") to be no
+    expect AppRestic.host_is_safe_remote("2130706433") to be no
+    expect AppRestic.host_is_safe_remote("::1") to be no
+    expect AppRestic.host_is_safe_remote("[::1]") to be no
+    expect AppRestic.host_is_safe_remote("93.184.216.34") to be yes
+    expect AppRestic.host_is_safe_remote("example.com") to be yes
+    expect AppRestic.valid_remote_base("https://127.0.0.1/repo") to be no
+    expect AppRestic.valid_remote_base("https://169.254.169.254/latest") to be no
+    expect AppRestic.valid_remote_base("https://[::1]/repo") to be no
+    expect AppRestic.valid_remote_base("https://example.com/repo") to be yes
+    expect AppRestic.store_open("https://127.0.0.1/repo").ok to be no
+    expect AppRestic.store_open("https://169.254.169.254/latest").ok to be no
+    expect AppRestic.store_open("https://example.com/repo").ok to be yes
+end
+
+test "round15 compatibility characters rejected in snapshot paths and keys"
+    import AppRestic
+    set t_fullwidth to "dir/\uff41\uff42\uff43.txt"
+    set t_ligature to "dir/\ufb01le.txt"
+    set t_nbsp to "dir/a\u00a0b.txt"
+    expect AppRestic.valid_snapshot_path_text(t_fullwidth) to be no
+    expect AppRestic.valid_snapshot_path_text(t_ligature) to be no
+    expect AppRestic.valid_snapshot_path_text(t_nbsp) to be no
+    expect AppRestic.canonical_restore_path_key(t_fullwidth) to be ""
+    expect AppRestic.canonical_restore_path_key(t_ligature) to be ""
+    expect AppRestic.valid_snapshot_path_text("dir/abc.txt") to be yes
+    expect AppRestic.valid_snapshot_path_text("dir/caf\u00e9.txt") to be yes
+    expect AppRestic.valid_snapshot_path_text("dir/cafe\u0301.txt") to be yes
+    expect AppRestic.canonical_restore_path_key("dir/caf\u00e9.txt") is AppRestic.canonical_restore_path_key("dir/cafe\u0301.txt") to be yes
+    set t_real to "tests/restic_r15_\uff41\uff42.txt"
+    files.write(t_real, "compat")
+    set t_collected to AppRestic.collect_source_files([t_real], [])
+    expect t_collected.ok to be no
+    expect contains(t_collected.message, "unsafe path") to be yes
+    files.delete(t_real)
+end
+
+test "round15 validation budget stays immutable across copies aliases and exhaustion"
+    import AppRestic
+    set t_b0 to AppRestic.validation_budget_new()
+    expect t_b0.used to be 0
+    expect t_b0.limit > 0 to be yes
+    set t_alias to t_b0
+    set t_c1 to AppRestic.validation_budget_charge(t_b0, 10)
+    expect t_c1.ok to be yes
+    expect t_c1.budget.used to be 10
+    expect t_b0.used to be 0
+    expect t_alias.used to be 0
+    set t_c2 to AppRestic.validation_budget_charge(t_c1.budget, 5)
+    expect t_c2.ok to be yes
+    expect t_c2.budget.used to be 15
+    expect t_c1.budget.used to be 10
+    expect AppRestic.validation_charge(t_b0, 10) to be yes
+    expect t_b0.used to be 0
+    set t_low to {used: 0, limit: 3}
+    expect AppRestic.validation_charge(t_low, 4) to be no
+    expect t_low.used to be 0
+    set t_full to {used: 3, limit: 3}
+    set t_over to AppRestic.validation_budget_charge(t_full, 1)
+    expect t_over.ok to be no
+    expect t_over.budget.used to be 3
+    set t_repo to {_validation_budget: {used: 7, limit: 100}}
+    expect AppRestic.validation_budget_get(t_repo, no).used to be 7
+    expect AppRestic.validation_budget_get(t_repo, yes).used to be 0
+    expect t_repo._validation_budget.used to be 7
+    set t_hex to AppRestic.is_hex_text_budget("abcd", 4, t_b0)
+    expect t_hex.ok to be yes
+    expect t_hex.budget.used to be 4
+    expect t_b0.used to be 0
+    set t_hex_low to AppRestic.is_hex_text_budget("abcd", 4, t_low)
+    expect t_hex_low.ok to be no
+    expect t_low.used to be 0
+    set t_id to AppRestic.is_valid_id_budget(hash.sha256("round15 budget"), t_b0)
+    expect t_id.ok to be yes
+    expect t_id.budget.used to be 64
+    expect t_b0.used to be 0
+    set t_id_low to AppRestic.is_valid_id_budget(hash.sha256("round15 budget"), t_low)
+    expect t_id_low.ok to be no
+    expect t_low.used to be 0
+end
